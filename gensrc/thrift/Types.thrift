@@ -117,6 +117,7 @@ enum TTypeNodeType {
     STRUCT = 3,
     VARIANT = 4,
     FILE = 5,
+    AGG_STATE = 6,
 }
 
 enum TStorageBackendType {
@@ -183,6 +184,7 @@ struct TTypeNode {
 
     // update for map/struct type
     5: optional list<bool> contains_nulls
+    6: optional TAggStateSignature &agg_state
 }
 
 // A flattened representation of a tree of column types obtained by depth-first
@@ -201,6 +203,14 @@ struct TTypeDesc {
     5: optional bool result_is_nullable
     6: optional string function_name
     7: optional i32 be_exec_version
+}
+
+struct TAggStateSignature {
+    1: optional string function_name
+    2: optional list<TTypeDesc> sub_types
+    3: optional bool result_is_nullable
+    4: optional i32 be_exec_version
+    5: optional TTypeDesc result_type
 }
 
 enum TAggregationType {
@@ -288,6 +298,14 @@ enum TRuntimeFilterMode {
 
   // All fiters are computed in the BE, and are published globally.
   GLOBAL = 3
+}
+
+// How a VARIANT column shreds its paths. It only changes what variant_max_subcolumns_count == 0
+// means: V1 materializes every dynamic path, V2 none and keeps them in the sparse column.
+// Mirrors VariantSerializeTypePB in olap_file.proto.
+enum TVariantSerializeType {
+  V1 = 0,
+  V2 = 1
 }
 
 struct TColumnType {

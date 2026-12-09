@@ -186,6 +186,24 @@ class PrivateRpcHeartbeatCompatibilityTest {
         Assertions.assertEquals("first", heartbeat(backend).getVersion());
     }
 
+    @Test
+    void heartbeatPreservesIndependentLanceAndEncryptionCapabilities() throws Exception {
+        for (boolean lance : new boolean[] {false, true}) {
+            for (int encryption : new int[] {0, 2}) {
+                TBackendInfo info = new TBackendInfo(1, 2).setSupportsLanceApproxMode(lance)
+                        .setSupportsNativeFileEncryption(true).setNativeFileEncryptionVersion(encryption);
+                Peer peer = peer("127.0.0.1", 0, "fixture-version", info);
+                Backend backend = new Backend(101, "localhost", peer.port());
+                BackendHbResponse response = heartbeat(backend);
+                Assertions.assertEquals(lance, response.isLanceApproxModeSupported());
+                Assertions.assertEquals(encryption, response.getNativeFileEncryptionVersion());
+                backend.handleHbResponse(response, false);
+                Assertions.assertEquals(lance, backend.isLanceApproxModeSupported());
+                Assertions.assertEquals(encryption >= 2, backend.isNativeFileEncryptionSupported());
+            }
+        }
+    }
+
     private BackendHbResponse heartbeat(Backend backend) {
         HeartbeatResponse result = manager.new BackendHeartbeatHandler(backend, List.of()).call();
         Assertions.assertEquals(HbStatus.OK, result.getStatus(), result.getMsg());
@@ -198,6 +216,10 @@ class PrivateRpcHeartbeatCompatibilityTest {
     }
 
     private Peer peer(String address, int port, String version) throws Exception {
+        return peer(address, port, version, new TBackendInfo(1, 2));
+    }
+
+    private Peer peer(String address, int port, String version, TBackendInfo backendInfo) throws Exception {
         Config.tls_certificate_path = certificates.resolve("dns-fe.pem").toString();
         Config.tls_private_key_path = certificates.resolve("dns-fe.key").toString();
         SSLServerSocket listener;
@@ -208,7 +230,7 @@ class PrivateRpcHeartbeatCompatibilityTest {
         }
         TServerSocket transport = new TServerSocket(listener);
         HeartbeatService.Iface service = request -> new THeartbeatResult(new TStatus(TStatusCode.OK),
-                new TBackendInfo(1, 2).setVersion(version));
+                backendInfo.setVersion(version));
         TThreadPoolServer server = new TThreadPoolServer(new TThreadPoolServer.Args(transport)
                 .processor(new HeartbeatService.Processor<>(service)).minWorkerThreads(1).maxWorkerThreads(4));
         ExecutorService worker = Executors.newSingleThreadExecutor();

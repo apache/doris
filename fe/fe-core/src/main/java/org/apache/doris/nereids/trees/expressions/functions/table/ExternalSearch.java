@@ -29,14 +29,21 @@ import java.util.Set;
 /**
  * A search table function over a plugin catalog's table ({@code vector_search}, {@code full_text_search}); see
  * {@link ExternalSearchTableValuedFunction}. The analyzer wraps its relation in the TopN that merges the candidates
- * of the scan's ranges and moves the WHERE written on the function below that TopN; the analysis and
- * lazy-materialization rules recognize it by this class.
+ * of the scan's ranges. The connector search result determines whether an outer WHERE filters candidates or the
+ * merged results. The analysis and lazy-materialization rules recognize this class.
  */
 public abstract class ExternalSearch extends TableValuedFunction {
     protected final Set<String> deferredArguments;
+    protected final ExternalSearchTableValuedFunction preparedFunction;
 
     protected ExternalSearch(String functionName, Properties properties, Set<String> deferredArguments) {
+        this(functionName, properties, deferredArguments, null);
+    }
+
+    protected ExternalSearch(String functionName, Properties properties, Set<String> deferredArguments,
+            ExternalSearchTableValuedFunction preparedFunction) {
         super(functionName, properties);
+        this.preparedFunction = preparedFunction;
         this.deferredArguments = ImmutableSet.copyOf(deferredArguments);
     }
 
@@ -45,6 +52,8 @@ public abstract class ExternalSearch extends TableValuedFunction {
      * returns the columns without their values.
      */
     public abstract ExternalSearch withDeferredArguments(Set<String> deferredArguments);
+
+    public abstract ExternalSearch withSearchFunction(ExternalSearchTableValuedFunction function);
 
     public final ExternalSearchTableValuedFunction getSearchFunction() {
         return (ExternalSearchTableValuedFunction) getCatalogFunction();

@@ -30,6 +30,7 @@
 #include "storage/index/inverted/analysis/tokenizer/pinyin/pinyin_format.h"
 #include "storage/index/inverted/analysis/tokenizer/pinyin/pinyin_tokenizer_factory.h"
 #include "storage/index/inverted/analysis/tokenizer/pinyin/pinyin_util.h"
+#include "testutil/test_config.h"
 #include "unicode/utf8.h"
 
 using namespace doris::segment_v2;
@@ -38,16 +39,13 @@ using namespace doris::segment_v2::inverted_index;
 class PinyinAnalysisTest : public ::testing::Test {
 public:
     void SetUp() override {
-        original_dict_path_ = doris::config::inverted_index_dict_path;
         const char* doris_home = std::getenv("DORIS_HOME");
-        doris::config::inverted_index_dict_path = std::string(doris_home) + "../../dict";
+        ASSERT_NE(doris_home, nullptr);
+        doris::test::set_config(doris::config::inverted_index_dict_path,
+                                std::string(doris_home) + "../../dict");
     }
 
-    void TearDown() override { doris::config::inverted_index_dict_path = original_dict_path_; }
-
 private:
-    std::string original_dict_path_;
-
 protected:
     struct TokenWithPosition {
         std::string term;

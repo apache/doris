@@ -49,8 +49,8 @@
 #include "exprs/vslot_ref.h"
 #include "format_v2/column_mapper_nested.h"
 #include "format_v2/expr/cast.h"
+#include "format_v2/native_table_reader.h"
 #include "format_v2/schema_projection.h"
-#include "format_v2/table_reader.h"
 #include "gen_cpp/Exprs_types.h"
 #include "runtime/descriptors.h"
 #include "testutil/column_helper.h"
@@ -1297,7 +1297,7 @@ TEST(ColumnMapperCreateMappingTest, ByNameUsesNameMappingForNestedSchemaEvolutio
 // Scenario: SELECT * can carry only the full complex DataType without expanded nested
 // ColumnDefinitions. When an old file has map value STRUCT<age, name> and the table type is
 // STRUCT<age, full_name, gender>, the mapper must still build child mappings instead of letting
-// TableReader cast between incompatible struct shapes.
+// NativeTableReader cast between incompatible struct shapes.
 TEST(ColumnMapperCreateMappingTest, SynthesizesMissingMapValueStructChildrenFromType) {
     const auto int_type = i32();
     const auto string_type = str();
@@ -1877,7 +1877,7 @@ TEST(ColumnMapperCreateMappingTest, MissingColumnFallsBackToMissingMapping) {
 
 // ----------------------------------------------------------------------
 // L1 constants and virtual columns.
-// These tests verify non-file-backed mappings before TableReader materializes
+// These tests verify non-file-backed mappings before NativeTableReader materializes
 // their final values.
 // ----------------------------------------------------------------------
 
@@ -2236,7 +2236,7 @@ TEST(ColumnMapperLocalizeFiltersTest, VisibleLocalFilterAddsPredicateColumnAndCo
 // DORIS-29685: an ID-less Parquet file is matched by positional ids, so a struct root can be
 // mapped while its children stay unmatched. Final materialization then substitutes NULL for those
 // children, which means the physical slot no longer carries the table value: a whole-root predicate
-// such as LIKE(CAST(s AS STRING), '%null%') must stay above TableReader instead of being evaluated
+// such as LIKE(CAST(s AS STRING), '%null%') must stay above NativeTableReader instead of being evaluated
 // on the raw file slot (which would still see the child's physical value and drop the row).
 TEST(ColumnMapperLocalizeFiltersTest, PartiallyMappedStructRootPredicateStaysAboveFileReader) {
     auto table_struct = struct_col("s", 1, {field_id_col("inner", 2, i32())});
@@ -2430,7 +2430,7 @@ TEST(ColumnMapperScanRequestTest, OrdinaryPredicateSlotRetainsPayloadForScannerB
     EXPECT_EQ(request.predicate_columns[0].column_id(), LocalColumnId(0));
     ASSERT_EQ(request.non_predicate_columns.size(), 1);
     EXPECT_EQ(request.non_predicate_columns[0].column_id(), LocalColumnId(1));
-    // The scanner evaluates its table-level conjuncts after TableReader returns, so a visible
+    // The scanner evaluates its table-level conjuncts after NativeTableReader returns, so a visible
     // predicate slot cannot be replaced with a default-valued placeholder at the file boundary.
     EXPECT_TRUE(request.predicate_only_columns.empty());
 }
@@ -2622,7 +2622,7 @@ TEST(ColumnMapperScanRequestTest, ArrayStructPathBuildsNestedPredicateFilter) {
 
 // Production ARRAY and STRUCT accessors make their result nullable for missing indices and NULL
 // parents. That execution nullability must not hide a required table child when deciding whether
-// the file predicate may run before TableReader's schema validation.
+// the file predicate may run before NativeTableReader's schema validation.
 TEST(ColumnMapperScanRequestTest, ArrayStructPathKeepsNullableFileLeafAboveRequiredTableLeaf) {
     const auto required_int_type = i32();
     const auto nullable_int_type = make_nullable(required_int_type);
@@ -2653,7 +2653,7 @@ TEST(ColumnMapperScanRequestTest, ArrayStructPathKeepsNullableFileLeafAboveRequi
 }
 
 // ARRAY access projects every element child, so an unrelated narrowing sibling conversion must
-// remain visible to TableReader before any file-local predicate can discard its source row.
+// remain visible to NativeTableReader before any file-local predicate can discard its source row.
 TEST(ColumnMapperScanRequestTest, ArrayStructPathKeepsLossyProjectedSiblingAtTableLevel) {
     const auto int_type = i32();
     const auto bigint_type = i64();
@@ -3185,7 +3185,7 @@ TEST_F(ColumnMapperCastTest, NestedElementAtConjunctRewritesExactLiteralToFileTy
 
 // Scenario: an old file allows NULL for a nested leaf that the current table declares required.
 // Although every non-NULL INT value and the literal 15 can be promoted to BIGINT exactly, the
-// predicate must stay above TableReader. If `file_s.b > 15` ran first for rows [NULL, 20], it would
+// predicate must stay above NativeTableReader. If `file_s.b > 15` ran first for rows [NULL, 20], it would
 // discard NULL and prevent table-schema materialization from reporting the nullable-to-required
 // contract violation.
 TEST_F(ColumnMapperCastTest,
@@ -3219,7 +3219,7 @@ TEST_F(ColumnMapperCastTest,
 }
 
 // Scenario: a narrowing file-to-table cast can produce NULL or an error for values that do not fit
-// the table leaf. Evaluating that cast below TableReader can filter those rows before
+// the table leaf. Evaluating that cast below NativeTableReader can filter those rows before
 // _align_column_nullability() validates the required table child. Keep the predicate at table level
 // so schema materialization observes every source row first.
 TEST_F(ColumnMapperCastTest, NestedElementAtConjunctStaysTableLevelForNonLosslessFileToTableCast) {
@@ -4641,6 +4641,65 @@ TEST(ColumnMapperTest, PredicateAccessPathsCreateDeferredStructOutputProjection)
     EXPECT_EQ(request.local_positions.at(LocalColumnId(0)), LocalIndex(0));
     EXPECT_EQ(request.non_predicate_position(LocalColumnId(0)), LocalIndex(1));
     EXPECT_TRUE(request.is_predicate_only(LocalColumnId(0)));
+}
+
+TEST(ColumnMapperTest, HiddenKeyGrowthInvalidatesNestedPredicatesWithUnchangedDeferredOutput) {
+    auto k = field_id_col("k", 3, i64());
+    auto b = field_id_col("b", 4, i64());
+    auto nested = struct_col("nested", 2, {k, b});
+    auto payload = struct_col("payload", 1, {nested});
+    auto predicate_nested = nested;
+    predicate_nested.children = {b};
+    payload.has_predicate_access_paths = true;
+    payload.predicate_children = {predicate_nested};
+    auto file_nested = struct_col(
+            "nested", 2, {field_id_col("k", 3, i64(), 0), field_id_col("b", 4, i64(), 1)}, 0);
+    auto file_payload = struct_col("payload", 1, {file_nested}, 0);
+    ParquetColumnMapper mapper({.mode = TableColumnMappingMode::BY_FIELD_ID});
+    ASSERT_TRUE(mapper.create_mapping({payload}, {}, {file_payload}).ok());
+    auto leaf = struct_element(
+            struct_element(table_slot(0, 0, payload.type, "payload"), nested.type, "nested"), i64(),
+            "b");
+    auto predicate = binary_predicate(TExprOpcode::GT, leaf,
+                                      literal(i64(), Field::create_field<TYPE_BIGINT>(0)));
+    FileScanRequest request;
+    ASSERT_TRUE(mapper.create_scan_request({{.conjunct = VExprContext::create_shared(predicate),
+                                             .global_indices = {GlobalIndex(0)}}},
+                                           {payload}, &request)
+                        .ok());
+    ASSERT_EQ(request.conjuncts.size(), 1);
+    ASSERT_TRUE(request.has_deferred_non_predicate_column(LocalColumnId(0)));
+    ASSERT_TRUE(request.non_predicate_columns[0].project_all_children);
+    auto key = LocalColumnIndex::partial_local(0);
+    auto parent = LocalColumnIndex::partial_local(0);
+    parent.children.push_back(LocalColumnIndex::local(0));
+    key.children.push_back(std::move(parent));
+    ASSERT_TRUE(FileScanRequestBuilder(&request).add_predicate_column(std::move(key)).ok());
+    ASSERT_TRUE(mapper.reconcile_scan_request_after_customization(&request).ok());
+    // The inner selector declared STRUCT<b> before the key inserted k before b. Scanner retains
+    // the original conjunct; a stale localized copy would reject the now wider eager STRUCT.
+    EXPECT_TRUE(request.conjuncts.empty());
+    EXPECT_TRUE(request.non_predicate_columns[0].project_all_children);
+}
+
+TEST(ColumnMapperTest, EagerLocalizedPredicatesKeepRealCountCarrierValues) {
+    const auto table_id = name_col("id", i32());
+    const auto file_id = name_col("id", i32(), 0);
+    MaterializedColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
+    ASSERT_TRUE(mapper.create_mapping({table_id}, {}, {file_id}).ok());
+    auto predicate = int_gt(table_slot(0, 0, table_id.type, "id"), 0);
+    FileScanRequest request;
+    ASSERT_TRUE(mapper.create_scan_request({{.conjunct = VExprContext::create_shared(predicate),
+                                             .global_indices = {GlobalIndex(0)}}},
+                                           {table_id}, &request)
+                        .ok());
+    ASSERT_EQ(request.conjuncts.size(), 1);
+    ASSERT_TRUE(request.predicate_columns.empty());
+    ASSERT_EQ(request.non_predicate_columns.size(), 1);
+    request.mark_count_star_placeholders();
+    // Eager readers place even localized predicate inputs in the non-predicate scan list.
+    // Both the physical conjunct and Scanner's original predicate still need the actual id.
+    EXPECT_TRUE(request.count_star_placeholder_columns.empty());
 }
 
 TEST(ColumnMapperTest, RejectedMissingStructPredicateRestoresFullOutputMapping) {

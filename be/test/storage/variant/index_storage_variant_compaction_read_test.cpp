@@ -37,6 +37,7 @@
 #include "storage/segment/variant/nested_group_provider.h"
 #include "storage/variant/index_storage_variant_test_base.h"
 #include "testutil/mock/mock_slot_ref.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 
@@ -363,22 +364,14 @@ TEST_F(IndexStorageVariantCompactionReadTest, MixedNativeRebuildAndOrdinaryVaria
     for (const auto& rowset : rowsets.value()) {
         rowset->set_skip_index_compaction(3);
     }
-    const bool old_native = config::inverted_index_compaction_enable;
-    const bool old_vertical = config::enable_vertical_compact_variant_subcolumns;
-    const bool old_debug = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     const std::string reader_point = "Compaction::snii_eligibility_reader_initialized";
     size_t reader_opens = 0;
     std::function<void()> count_reader = [&reader_opens]() { ++reader_opens; };
     DebugPoints::instance()->add_with_callback(reader_point, count_reader);
-    config::inverted_index_compaction_enable = true;
-    config::enable_vertical_compact_variant_subcolumns = true;
-    DEFER({
-        config::inverted_index_compaction_enable = old_native;
-        config::enable_vertical_compact_variant_subcolumns = old_vertical;
-        config::enable_debug_points = old_debug;
-        DebugPoints::instance()->remove(reader_point);
-    });
+    test::set_config(config::inverted_index_compaction_enable, true);
+    test::set_config(config::enable_vertical_compact_variant_subcolumns, true);
+    DEFER({ DebugPoints::instance()->remove(reader_point); });
     FullCompaction compaction(*storage_engine(), tablet());
     compaction._input_rowsets = rowsets.value();
     ASSERT_TRUE(compaction.build_basic_info().ok());
@@ -405,7 +398,7 @@ TEST_F(IndexStorageVariantCompactionReadTest, MixedNativeRebuildAndOrdinaryVaria
     read_options.collect_variant_values = true;
     auto actual = read_rowsets({output}, read_options);
     ASSERT_TRUE(actual.has_value()) << actual.error();
-    config::inverted_index_compaction_enable = false;
+    test::set_config(config::inverted_index_compaction_enable, false);
     FullCompaction reference(*storage_engine(), tablet());
     reference._input_rowsets = rowsets.value();
     ASSERT_TRUE(reference.build_basic_info().ok());
@@ -444,14 +437,8 @@ TEST_F(IndexStorageVariantCompactionReadTest,
     auto historical = rowsets_with_variant_extended_schema({*source});
     ASSERT_TRUE(historical.has_value()) << historical.error();
     ASSERT_GT(historical->front()->tablet_schema()->num_columns(), 2);
-    const bool old_vertical = config::enable_vertical_compact_variant_subcolumns;
-    const bool old_native = config::inverted_index_compaction_enable;
-    config::enable_vertical_compact_variant_subcolumns = false;
-    config::inverted_index_compaction_enable = false;
-    DEFER({
-        config::enable_vertical_compact_variant_subcolumns = old_vertical;
-        config::inverted_index_compaction_enable = old_native;
-    });
+    test::set_config(config::enable_vertical_compact_variant_subcolumns, false);
+    test::set_config(config::inverted_index_compaction_enable, false);
     FullCompaction compaction(*storage_engine(), tablet());
     compaction._input_rowsets = *historical;
     ASSERT_TRUE(compaction.build_basic_info().ok());
@@ -489,9 +476,7 @@ TEST_F(IndexStorageVariantCompactionReadTest, MowClusterKeyNativeValuesMergeRemo
     ASSERT_TRUE(source.has_value()) << source.error();
     tablet()->tablet_meta()->delete_bitmap().add(
             {(*source)->rowset_id(), (*source)->segment(0).id(), 0}, 0);
-    const bool old_native = config::inverted_index_compaction_enable;
-    config::inverted_index_compaction_enable = true;
-    DEFER({ config::inverted_index_compaction_enable = old_native; });
+    test::set_config(config::inverted_index_compaction_enable, true);
     FullCompaction compaction(*storage_engine(), tablet());
     compaction._input_rowsets = {*source};
     ASSERT_TRUE(compaction.build_basic_info().ok());
@@ -532,9 +517,7 @@ TEST_F(IndexStorageVariantCompactionReadTest, UnreadableValuesIndexRebuildsFromW
         ASSERT_TRUE(damaged.is_open());
         damaged << "invalid SNII container";
     }
-    const bool old_native = config::inverted_index_compaction_enable;
-    config::inverted_index_compaction_enable = true;
-    DEFER({ config::inverted_index_compaction_enable = old_native; });
+    test::set_config(config::inverted_index_compaction_enable, true);
     FullCompaction compaction(*storage_engine(), tablet());
     compaction._input_rowsets = {*source};
     ASSERT_TRUE(compaction.build_basic_info().ok());
@@ -686,9 +669,7 @@ TEST_F(IndexStorageVariantCompactionReadTest,
     no_residual.enable_match_without_inverted_index = false;
     EXPECT_FALSE(read_rowsets(sources, no_residual).has_value());
 
-    const bool old_native = config::inverted_index_compaction_enable;
-    config::inverted_index_compaction_enable = true;
-    DEFER({ config::inverted_index_compaction_enable = old_native; });
+    test::set_config(config::inverted_index_compaction_enable, true);
     FullCompaction compaction(*storage_engine(), tablet());
     compaction._input_rowsets = {injected->front(), *complete_source};
     ASSERT_TRUE(compaction.build_basic_info().ok());
@@ -713,15 +694,7 @@ TEST_F(IndexStorageVariantCompactionReadTest,
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inside the mode matrix inflate complexity.
 TEST_F(IndexStorageVariantCompactionReadTest, ValuesMergeChecksActualHorizontalAndVerticalModes) {
-    const bool old_vertical = config::enable_vertical_compaction;
-    const bool old_ordered = config::enable_ordered_data_compaction;
-    const bool old_native = config::inverted_index_compaction_enable;
-    config::enable_ordered_data_compaction = false;
-    DEFER({
-        config::enable_vertical_compaction = old_vertical;
-        config::enable_ordered_data_compaction = old_ordered;
-        config::inverted_index_compaction_enable = old_native;
-    });
+    test::set_config(config::enable_ordered_data_compaction, false);
     int64_t tablet_id = 120310;
     for (bool mow : {false, true}) {
         for (bool doc : {false, true}) {
@@ -768,8 +741,8 @@ TEST_F(IndexStorageVariantCompactionReadTest, ValuesMergeChecksActualHorizontalA
                     }
                     auto sources = write_rowsets(specs);
                     ASSERT_TRUE(sources.has_value()) << sources.error();
-                    config::enable_vertical_compaction = vertical;
-                    config::inverted_index_compaction_enable = native;
+                    test::set_config(config::enable_vertical_compaction, vertical);
+                    test::set_config(config::inverted_index_compaction_enable, native);
                     FullCompaction compaction(*storage_engine(), tablet());
                     compaction._input_rowsets = *sources;
                     ASSERT_TRUE(compaction.build_basic_info().ok());
@@ -803,21 +776,9 @@ TEST_F(IndexStorageVariantCompactionReadTest, ValuesMergeChecksActualHorizontalA
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity,readability-function-size): one fixture checks the same physical index identities across layout and compaction modes.
 TEST_F(IndexStorageVariantCompactionReadTest, SameRootMultiIndexesSurviveCompactionGroups) {
-    const bool old_vertical = config::enable_vertical_compaction;
-    const bool old_expansion = config::enable_vertical_compact_variant_subcolumns;
-    const bool old_ordered = config::enable_ordered_data_compaction;
-    const bool old_native = config::inverted_index_compaction_enable;
-    const int old_group_size = config::vertical_compaction_num_columns_per_group;
-    config::enable_vertical_compaction = true;
-    config::enable_ordered_data_compaction = false;
-    config::vertical_compaction_num_columns_per_group = 1;
-    DEFER({
-        config::enable_vertical_compaction = old_vertical;
-        config::enable_vertical_compact_variant_subcolumns = old_expansion;
-        config::enable_ordered_data_compaction = old_ordered;
-        config::inverted_index_compaction_enable = old_native;
-        config::vertical_compaction_num_columns_per_group = old_group_size;
-    });
+    test::set_config(config::enable_vertical_compaction, true);
+    test::set_config(config::enable_ordered_data_compaction, false);
+    test::set_config(config::vertical_compaction_num_columns_per_group, 1);
     struct Mode {
         bool native;
         bool expand;
@@ -908,15 +869,15 @@ TEST_F(IndexStorageVariantCompactionReadTest, SameRootMultiIndexesSurviveCompact
                 sources.push_back(*source);
             }
         }
-        config::enable_vertical_compact_variant_subcolumns = mode.expand;
-        config::inverted_index_compaction_enable = mode.native;
+        test::set_config(config::enable_vertical_compact_variant_subcolumns, mode.expand);
+        test::set_config(config::inverted_index_compaction_enable, mode.native);
         if (mode.retry) {
             const bool old_debug = config::enable_debug_points;
-            config::enable_debug_points = true;
+            test::set_config(config::enable_debug_points, true);
             const std::string point = "Compaction::before_execute_snii_merge";
             DEFER({
                 DebugPoints::instance()->remove(point);
-                config::enable_debug_points = old_debug;
+                test::set_config(config::enable_debug_points, old_debug);
             });
             std::function<void(Status*)> fail_merge = [](Status* status) {
                 *status = Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>(
@@ -1052,21 +1013,10 @@ TEST_F(IndexStorageVariantCompactionReadTest, SameRootMultiIndexesSurviveCompact
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity,readability-function-size): one lifecycle follows rowid remapping, zero output, and refill for native/rebuild.
 TEST_F(IndexStorageVariantCompactionReadTest, ValuesMultiSegmentMowRowidsAndEmptyOutput) {
-    const bool old_native = config::inverted_index_compaction_enable;
-    const bool old_vertical = config::enable_vertical_compaction;
-    const bool old_ordered = config::enable_ordered_data_compaction;
-    const auto old_batch_size = config::compaction_batch_size;
-    config::compaction_batch_size = 1;
+    test::set_config(config::compaction_batch_size, 1);
     const auto old_segment_size = config::vertical_compaction_max_segment_size;
-    config::enable_vertical_compaction = true;
-    config::enable_ordered_data_compaction = false;
-    DEFER({
-        config::inverted_index_compaction_enable = old_native;
-        config::enable_vertical_compaction = old_vertical;
-        config::enable_ordered_data_compaction = old_ordered;
-        config::vertical_compaction_max_segment_size = old_segment_size;
-        config::compaction_batch_size = old_batch_size;
-    });
+    test::set_config(config::enable_vertical_compaction, true);
+    test::set_config(config::enable_ordered_data_compaction, false);
     int64_t tablet_id = 120500;
     for (bool native : {false, true}) {
         IndexTabletOptions options;
@@ -1104,12 +1054,13 @@ TEST_F(IndexStorageVariantCompactionReadTest, ValuesMultiSegmentMowRowidsAndEmpt
             tablet()->tablet_meta()->delete_bitmap().add(
                     {sources->front()->rowset_id(), sources->front()->segment(pos).id(), 0}, 1);
         }
-        config::inverted_index_compaction_enable = native;
+        test::set_config(config::inverted_index_compaction_enable, native);
         FullCompaction compaction(*storage_engine(), tablet());
         compaction._input_rowsets = *sources;
         ASSERT_TRUE(compaction.build_basic_info().ok());
-        config::vertical_compaction_max_segment_size =
-                (compaction._input_rowsets_data_size / (compaction._input_row_num + 1) + 1);
+        test::set_config(
+                config::vertical_compaction_max_segment_size,
+                (compaction._input_rowsets_data_size / (compaction._input_row_num + 1) + 1));
         ASSERT_EQ(compaction.get_avg_segment_rows(), 1);
         ASSERT_TRUE(compaction.merge_input_rowsets().ok());
         const auto output = compaction._output_rowset;
@@ -1164,7 +1115,7 @@ TEST_F(IndexStorageVariantCompactionReadTest, ValuesMultiSegmentMowRowidsAndEmpt
         next.batches.push_back(IndexBatch::single_variant({R"({"n":9,"s":"fresh"})"}, 9));
         auto fresh = write_rowset(next);
         ASSERT_TRUE(fresh.has_value()) << fresh.error();
-        config::vertical_compaction_max_segment_size = old_segment_size;
+        test::set_config(config::vertical_compaction_max_segment_size, old_segment_size);
         FullCompaction refill(*storage_engine(), tablet());
         refill._input_rowsets = {empty._output_rowset, *fresh};
         ASSERT_TRUE(refill.build_basic_info().ok());
@@ -1178,13 +1129,7 @@ TEST_F(IndexStorageVariantCompactionReadTest, ValuesMultiSegmentMowRowidsAndEmpt
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): keep real empty input and both NULL/empty-document expectations together.
 TEST_F(IndexStorageVariantCompactionReadTest, EmptyRowsetAndAllNullOrEmptyDocuments) {
-    const bool old_native = config::inverted_index_compaction_enable;
-    const bool old_ordered = config::enable_ordered_data_compaction;
-    config::enable_ordered_data_compaction = false;
-    DEFER({
-        config::inverted_index_compaction_enable = old_native;
-        config::enable_ordered_data_compaction = old_ordered;
-    });
+    test::set_config(config::enable_ordered_data_compaction, false);
     int64_t tablet_id = 120510;
     for (bool all_null : {true, false}) {
         IndexTabletOptions options;
@@ -1239,7 +1184,7 @@ TEST_F(IndexStorageVariantCompactionReadTest, EmptyRowsetAndAllNullOrEmptyDocume
             ASSERT_TRUE(source.has_value()) << source.error();
             sources.push_back(*source);
         }
-        config::inverted_index_compaction_enable = all_null;
+        test::set_config(config::inverted_index_compaction_enable, all_null);
         FullCompaction compaction(*storage_engine(), tablet());
         compaction._input_rowsets = sources;
         ASSERT_TRUE(compaction.build_basic_info().ok());

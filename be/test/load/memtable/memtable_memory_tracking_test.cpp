@@ -30,6 +30,7 @@
 #include "load/memtable/memtable_writer.h"
 #include "runtime/workload_management/resource_context.h"
 #include "testutil/creators.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 
@@ -38,10 +39,6 @@ namespace doris {
 class MemTableMemoryTrackingTest : public testing::TestWithParam<bool> {
 protected:
     void SetUp() override {
-        _old_inaccurate_detect = config::crash_in_memory_tracker_inaccurate;
-        _old_stack_trace = config::enable_address_sanitizers_with_stack_trace;
-        config::crash_in_memory_tracker_inaccurate = true;
-        config::enable_address_sanitizers_with_stack_trace = true;
         _thread_context = std::make_unique<ScopedInitThreadContext>();
         auto resource_ctx = ResourceContext::create_shared();
         resource_ctx->memory_context()->set_mem_tracker(MemTrackerLimiter::create_shared(
@@ -95,8 +92,6 @@ protected:
         EXPECT_EQ(tracker->consumption(), 0);
         EXPECT_TRUE(write_tracker->_address_sanitizers.empty());
         EXPECT_TRUE(write_tracker->_error_address_sanitizers.empty());
-        config::crash_in_memory_tracker_inaccurate = _old_inaccurate_detect;
-        config::enable_address_sanitizers_with_stack_trace = _old_stack_trace;
     }
 
     void check_sorted_output(const IColumn& primary_key, const IColumn& cluster_key) {
@@ -110,14 +105,17 @@ protected:
     }
 
     static constexpr uint32_t NUM_ROWS = 1024;
-    bool _old_inaccurate_detect = false;
-    bool _old_stack_trace = false;
     std::unique_ptr<ScopedInitThreadContext> _thread_context;
     ObjectPool _pool;
     Block _input;
     TabletAddRowsPayload _rows;
     std::unique_ptr<MemTable> _memtable;
 };
+
+DORIS_TEST_SUITE_CONFIG(MemTableMemoryTrackingTest) {
+    config::crash_in_memory_tracker_inaccurate = true;
+    config::enable_address_sanitizers_with_stack_trace = true;
+}
 
 TEST_P(MemTableMemoryTrackingTest, BatchedAllocationDiagnostics) {
     ASSERT_TRUE(_memtable->insert(&_input, _rows).ok());
@@ -146,14 +144,9 @@ TEST_P(MemTableMemoryTrackingTest, InsertAndReleaseRows) {
     EXPECT_GT(_memtable->memory_usage(),
               column_and_reference_bytes + num_rows * sizeof(RowInBlock));
 
-    const auto old_adaptive = config::enable_adaptive_write_buffer_size;
-    const auto old_buffer_size = config::write_buffer_size;
-    Defer restore_config {[&] {
-        config::enable_adaptive_write_buffer_size = old_adaptive;
-        config::write_buffer_size = old_buffer_size;
-    }};
-    config::enable_adaptive_write_buffer_size = false;
-    config::write_buffer_size = column_and_reference_bytes + num_rows * sizeof(RowInBlock);
+    test::set_config(config::enable_adaptive_write_buffer_size, false);
+    test::set_config(config::write_buffer_size,
+                     column_and_reference_bytes + num_rows * sizeof(RowInBlock));
     EXPECT_TRUE(_memtable->need_flush());
 
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(
@@ -293,7 +286,7 @@ TEST(MemTableMemoryTrackingAuxTest, TieMemoryTracking) {
 
 namespace {
 
-template <bool fail_create, bool fail_add>
+template <bool fail_create, bool fail_add, bool fail_result = false>
 struct TestStringMinData : AggregateFunctionMinData<SingleValueDataString> {
     using Base = AggregateFunctionMinData<SingleValueDataString>;
     using Base::change_if_better;
@@ -315,13 +308,22 @@ struct TestStringMinData : AggregateFunctionMinData<SingleValueDataString> {
         ++added;
         if constexpr (fail_add) {
             const auto old_probability = config::mem_alloc_fault_probability;
-            Defer restore {[&]() { config::mem_alloc_fault_probability = old_probability; }};
-            config::mem_alloc_fault_probability = 1.0;
+            Defer restore {[&]() {
+                test::set_config(config::mem_alloc_fault_probability, old_probability);
+            }};
+            test::set_config(config::mem_alloc_fault_probability, 1.0);
             // Exercise the native MIN state's allocation of its owning string buffer.
             Base::change_if_better(column, row_num, arena);
         } else {
             Base::change_if_better(column, row_num, arena);
         }
+    }
+
+    void insert_result_into(IColumn& to) const {
+        if constexpr (fail_result) {
+            throw Exception(ErrorCode::INTERNAL_ERROR, "injected aggregate result failure");
+        }
+        Base::insert_result_into(to);
     }
 
     static void reset_counts() { created = destroyed = added = 0; }
@@ -331,28 +333,12 @@ struct TestStringMinData : AggregateFunctionMinData<SingleValueDataString> {
 
 class MemTableWriterFailureTest : public testing::Test {
 protected:
-    void SetUp() override {
-        _old_debug_points = config::enable_debug_points;
-        _old_shrink = config::enable_shrink_memory;
-        _old_adaptive = config::enable_adaptive_write_buffer_size;
-        _old_buffer_size = config::write_buffer_size;
-        _old_agg_buffer_size = config::write_buffer_size_for_agg;
-        config::enable_debug_points = true;
-        config::enable_shrink_memory = false;
-        config::enable_adaptive_write_buffer_size = false;
-        config::write_buffer_size = std::numeric_limits<int64_t>::max();
-        _thread_context = std::make_unique<ScopedInitThreadContext>();
-    }
+    void SetUp() override { _thread_context = std::make_unique<ScopedInitThreadContext>(); }
 
     void TearDown() override {
         DebugPoints::instance()->remove("MemTable.insert.row_batch_allocation");
         DebugPoints::instance()->remove("MemTable.aggregate.row_batch_allocation");
         _writer.reset();
-        config::enable_debug_points = _old_debug_points;
-        config::enable_shrink_memory = _old_shrink;
-        config::enable_adaptive_write_buffer_size = _old_adaptive;
-        config::write_buffer_size = _old_buffer_size;
-        config::write_buffer_size_for_agg = _old_agg_buffer_size;
     }
 
     void init_writer(KeysType keys_type) {
@@ -462,8 +448,8 @@ protected:
         auto tracker = _writer->_mem_table->mem_tracker();
         // An ordinary add-block worker enters write() without allocation exception handling.
         ASSERT_EQ(enable_thread_catch_bad_alloc, 0);
-        config::enable_shrink_memory = true;
-        config::write_buffer_size_for_agg = 0;
+        test::set_config(config::enable_shrink_memory, true);
+        test::set_config(config::write_buffer_size_for_agg, 0);
         Status status;
         ASSERT_NO_THROW(status = _writer->write(&_input, _rows));
         EXPECT_EQ(status.code(), ErrorCode::MEM_LIMIT_EXCEEDED);
@@ -501,17 +487,27 @@ protected:
         check_pressure_flush();
     }
 
-    bool _old_debug_points = false;
-    bool _old_shrink = false;
-    bool _old_adaptive = false;
-    int64_t _old_buffer_size = 0;
-    int64_t _old_agg_buffer_size = 0;
     std::unique_ptr<ScopedInitThreadContext> _thread_context;
     ObjectPool _pool;
     Block _input;
     TabletAddRowsPayload _rows;
     std::unique_ptr<MemTableWriter> _writer;
 };
+
+static void declare_mem_table_writer_failure_test_config() {
+    config::enable_debug_points = true;
+    config::enable_shrink_memory = false;
+    config::enable_adaptive_write_buffer_size = false;
+    config::write_buffer_size = std::numeric_limits<int64_t>::max();
+}
+
+DORIS_TEST_SUITE_CONFIG(MemTableWriterFailureTest) {
+    declare_mem_table_writer_failure_test_config();
+}
+
+DORIS_TEST_SUITE_CONFIG(MemTableWriterAllocationFailureTest) {
+    declare_mem_table_writer_failure_test_config();
+}
 
 class MemTableWriterAllocationFailureTest : public MemTableWriterFailureTest,
                                             public testing::WithParamInterface<int> {};
@@ -525,8 +521,8 @@ TEST_P(MemTableWriterAllocationFailureTest, InsertFailureDiscardsMemTableBeforeP
 TEST_P(MemTableWriterAllocationFailureTest, RepackFailureDiscardsMemTableBeforePressureFlush) {
     init_writer(AGG_KEYS);
     ASSERT_TRUE(_writer->write(&_input, _rows).ok());
-    config::enable_shrink_memory = true;
-    config::write_buffer_size_for_agg = 0;
+    test::set_config(config::enable_shrink_memory, true);
+    test::set_config(config::write_buffer_size_for_agg, 0);
     check_failed_write("MemTable.aggregate.row_batch_allocation", false, GetParam());
 }
 
@@ -563,6 +559,35 @@ TEST_F(MemTableWriterFailureTest, SecondStateCreateFailureDestroysOnlyCompletedP
     EXPECT_EQ(Second::created, 0);
     EXPECT_EQ(Second::destroyed, 0);
     EXPECT_EQ(Second::added, 0);
+}
+
+TEST_F(MemTableWriterFailureTest, LaterResultFailureLeavesAllStatesForRowCleanup) {
+    using First = TestStringMinData<false, false>;
+    using Second = TestStringMinData<false, false, true>;
+    init_string_writer();
+    {
+        auto columns = _input.mutate_columns_scoped();
+        int32_t key = 1;
+        const std::string value(1024, 'v');
+        columns.mutable_columns()[0]->insert_data(reinterpret_cast<const char*>(&key), 0);
+        columns.mutable_columns()[1]->insert_data(value.data(), value.size());
+        columns.mutable_columns()[2]->insert_data(value.data(), value.size());
+    }
+    _rows.row_idxs = {0, 1};
+    ASSERT_TRUE(_writer->write(&_input, _rows).ok());
+    replace_string_min<First>(1);
+    replace_string_min<Second>(2);
+
+    std::unique_ptr<Block> output;
+    Status status = _writer->_mem_table->to_block(&output);
+    EXPECT_EQ(status.code(), ErrorCode::INTERNAL_ERROR);
+    EXPECT_EQ(First::destroyed, 0);
+    EXPECT_EQ(Second::destroyed, 0);
+    _writer->_mem_table.reset();
+    EXPECT_EQ(First::created, 1);
+    EXPECT_EQ(First::destroyed, 1);
+    EXPECT_EQ(Second::created, 1);
+    EXPECT_EQ(Second::destroyed, 1);
 }
 
 } // namespace doris

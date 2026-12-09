@@ -86,6 +86,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregat
 import org.apache.doris.nereids.trees.expressions.functions.agg.SupportMultiDistinct;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AIFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.IvmPlanSignatureFunc;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.udf.AliasUdfBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.udf.UdfBuilder;
@@ -686,7 +687,8 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
     private void disableSqlCacheForUnsupportedFunction(BoundFunction function) {
         if (wantToParseSqlFromSqlCache
-                && (function instanceof Udf || function instanceof AIFunction || function instanceof AIAgg)) {
+                && (function instanceof Udf || function instanceof AIFunction || function instanceof AIAgg
+                        || function instanceof IvmPlanSignatureFunc)) {
             getCascadesContext().getStatementContext().getSqlCacheContext()
                     .ifPresent(cache -> cache.setCannotProcessExpression(true));
         }
@@ -1065,6 +1067,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                     cast.child(), cast.getDataType());
             return TypeCoercionUtils.castIfNotSameType(value, cast.getDataType());
         }
+        cast = cast.withTargetType(TypeCoercionUtils.resolveAggStateDeclarations(cast.getDataType()));
 
         // NOTICE: just for compatibility with legacy planner.
         if (cast.child().getDataType().isComplexType() || cast.getDataType().isComplexType()) {

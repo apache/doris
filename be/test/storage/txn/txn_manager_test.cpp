@@ -45,6 +45,7 @@
 #include "storage/tablet/tablet_schema.h"
 #include "storage/task/engine_publish_version_task.h"
 #include "testutil/creators.h"
+#include "testutil/test_config.h"
 #include "util/uid_util.h"
 
 using ::testing::_;
@@ -166,11 +167,6 @@ public:
     }
 
     virtual void SetUp() {
-        config::max_runnings_transactions_per_txn_map = 500;
-
-        config::tablet_map_shard_size = 1;
-        config::txn_map_shard_size = 1;
-        config::txn_shard_size = 1;
         EngineOptions options;
         options.backend_uid = UniqueId::gen_uid();
         // won't open engine, options.path is needless
@@ -259,6 +255,14 @@ private:
     RowsetSharedPtr _rowset_diff_id;
     RowsetSharedPtr _rowset_ingested;
 };
+
+// The engine SetUp() builds reads the shard sizes.
+DORIS_TEST_SUITE_CONFIG(TxnManagerTest) {
+    config::max_runnings_transactions_per_txn_map = 500;
+    config::tablet_map_shard_size = 1;
+    config::txn_map_shard_size = 1;
+    config::txn_shard_size = 1;
+}
 
 TEST_F(TxnManagerTest, PrepareNewTxn) {
     Status status = k_engine->txn_manager()->prepare_txn(partition_id, transaction_id, tablet_id,

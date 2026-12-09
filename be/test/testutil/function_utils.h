@@ -15,20 +15,23 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#pragma once
+
 #include <memory>
 #include <vector>
 
 #include "core/data_type/data_type.h"
-#include "testutil/mock/mock_runtime_state.h"
 
 namespace doris {
 
 class FunctionContext;
+class MockRuntimeState;
 
 class FunctionUtils {
 public:
     FunctionUtils(const DataTypePtr& return_type, const std::vector<DataTypePtr>& arg_types,
                   bool enable_strict_cast);
+    ~FunctionUtils();
 
     doris::FunctionContext* get_fn_ctx() { return _fn_ctx.get(); }
 

@@ -281,6 +281,7 @@ public class SessionVariable implements Serializable, Writable {
     public static final String RUNTIME_FILTER_TREE_PUBLISH_MAX_SEND_BYTES =
             "runtime_filter_tree_publish_max_send_bytes";
 
+    public static final String ARROW_FLIGHT_SQL_MAP_AS_LIST = "arrow_flight_sql_map_as_list";
     public static final String ENABLE_PARALLEL_RESULT_SINK = "enable_parallel_result_sink";
 
     public static final String HIVE_TEXT_COMPRESSION = "hive_text_compression";
@@ -839,6 +840,7 @@ public class SessionVariable implements Serializable, Writable {
     public static final String FORCE_JNI_SCANNER = "force_jni_scanner";
 
     public static final String ENABLE_PAIMON_RUST_READER = "enable_paimon_rust_reader";
+    public static final String ENABLE_PAIMON_RUST_WRITER = "enable_paimon_rust_writer";
 
     public static final String ENABLE_COUNT_PUSH_DOWN_FOR_EXTERNAL_TABLE = "enable_count_push_down_for_external_table";
 
@@ -958,7 +960,8 @@ public class SessionVariable implements Serializable, Writable {
     public static final String ENABLE_SHUFFLE_KEY_PRUNE = "enable_shuffle_key_prune";
 
     public static final String HOT_VALUE_COLLECT_COUNT = "hot_value_collect_count";
-    @VarAttrDef.VarAttr(name = HOT_VALUE_COLLECT_COUNT, needForward = true,
+    // Zero collects no hot values; a negative count produces an invalid LIMIT.
+    @VarAttrDef.VarAttr(minValue = "0", name = HOT_VALUE_COLLECT_COUNT, needForward = true,
                 description = "When collecting column statistics, collect the top values ranked by their "
                         + "proportion as hot values, up to HOT_VALUE_COLLECT_COUNT.")
     public int hotValueCollectCount = 10; // Select the values that account for at least 10% of the column
@@ -1047,7 +1050,6 @@ public class SessionVariable implements Serializable, Writable {
 
     public static final String DEBUG_VARIANT_MAX_SPARSE_COLUMN_STATISTICS_SIZE =
                                                             "debug_variant_max_sparse_column_statistics_size";
-    public static final String DEBUG_VARIANT_SPARSE_HASH_SHARD_COUNT = "debug_variant_sparse_hash_shard_count";
 
     public static final String DEBUG_VARIANT_ENABLE_DOC_MODE = "debug_variant_enable_doc_mode";
 
@@ -1181,12 +1183,14 @@ public class SessionVariable implements Serializable, Writable {
     // max memory used on every backend. Default value to 100G.
     @VarAttrDef.VarAttr(name = EXEC_MEM_LIMIT, needForward = true)
     public long maxExecMemByte = 100147483648L;
-    @VarAttrDef.VarAttr(name = MAX_SCAN_MEM_RATIO, needForward = true)
+    // This fraction must stay between zero and one, including both bounds.
+    @VarAttrDef.VarAttr(minValue = "0", maxValue = "1", name = MAX_SCAN_MEM_RATIO, needForward = true)
     public double maxScanMemRatio = 0.3;
     @VarAttrDef.VarAttr(name = ENABLE_ADAPTIVE_SCAN, needForward = true)
     public boolean enableAdaptiveScan = true;
 
-    @VarAttrDef.VarAttr(name = SCAN_QUEUE_MEM_LIMIT, needForward = true,
+    // Do not silently replace negative bytes with the BE minimum buffer size.
+    @VarAttrDef.VarAttr(minValue = "0", name = SCAN_QUEUE_MEM_LIMIT, needForward = true,
             description = "How many bytes of block can be saved in the block queue of each Scan Instance")
     // 100MB
     public long maxScanQueueMemByte = 2147483648L / 20;
@@ -1215,7 +1219,8 @@ public class SessionVariable implements Serializable, Writable {
             description = "Deprecated compatibility variable. File scans always use FileScannerV2.")
     public boolean enableFileScannerV2 = true;
 
-    @VarAttrDef.VarAttr(name = LOCAL_EXCHANGE_FREE_BLOCKS_LIMIT, needForward = true)
+    // A negative limit becomes a huge unsigned queue bound in BE.
+    @VarAttrDef.VarAttr(minValue = "0", name = LOCAL_EXCHANGE_FREE_BLOCKS_LIMIT, needForward = true)
     public int localExchangeFreeBlocksLimit = 4;
 
     @VarAttrDef.VarAttr(name = MIN_SCANNERS_CONCURRENCY, needForward = true,
@@ -1234,7 +1239,9 @@ public class SessionVariable implements Serializable, Writable {
             varType = VariableAnnotation.DEPRECATED)
     public int minScanSchedulerConcurrency = 0;
 
-    @VarAttrDef.VarAttr(name = CTE_MAX_RECURSION_DEPTH, needForward = true, description = "The maximum depth of CTE "
+    // Zero permits no recursive rounds; a negative depth is invalid.
+    @VarAttrDef.VarAttr(minValue = "0", name = CTE_MAX_RECURSION_DEPTH, needForward = true,
+            description = "The maximum depth of CTE "
             + "recursion. Default is 100")
     public int cteMaxRecursionDepth = 100;
 
@@ -1664,10 +1671,12 @@ public class SessionVariable implements Serializable, Writable {
     @VarAttrDef.VarAttr(name = QUERY_CACHE_FORCE_REFRESH, needForward = true)
     private boolean queryCacheForceRefresh = false;
 
-    @VarAttrDef.VarAttr(name = QUERY_CACHE_ENTRY_MAX_BYTES, needForward = true)
+    // Negative cache limits reject even empty results.
+    @VarAttrDef.VarAttr(minValue = "0", name = QUERY_CACHE_ENTRY_MAX_BYTES, needForward = true)
     private long queryCacheEntryMaxBytes = 5242880;
 
-    @VarAttrDef.VarAttr(name = QUERY_CACHE_ENTRY_MAX_ROWS, needForward = true)
+    // Negative cache limits reject even empty results.
+    @VarAttrDef.VarAttr(minValue = "0", name = QUERY_CACHE_ENTRY_MAX_ROWS, needForward = true)
     private long queryCacheEntryMaxRows = 500000;
 
     @VarAttrDef.VarAttr(name = ENABLE_CONDITION_CACHE)
@@ -1749,7 +1758,9 @@ public class SessionVariable implements Serializable, Writable {
             needForward = true)
     private boolean enableParallelScan = true;
 
-    @VarAttrDef.VarAttr(name = ENABLE_AGGREGATE_FUNCTION_NULL_V2, fuzzy = true, needForward = true)
+    // Accepted for saved sessions and old clients; nullable aggregation always executes V2.
+    @Deprecated
+    @VarAttrDef.VarAttr(name = ENABLE_AGGREGATE_FUNCTION_NULL_V2, flag = VarAttrDef.INVISIBLE)
     private boolean enableAggregateFunctionNullV2 = true;
 
     @VarAttrDef.VarAttr(name = OPTIMIZE_INDEX_SCAN_PARALLELISM,
@@ -1763,7 +1774,8 @@ public class SessionVariable implements Serializable, Writable {
             checker = "checkParallelScanMaxScannersCount")
     private int parallelScanMaxScannersCount = 0;
 
-    @VarAttrDef.VarAttr(name = PARALLEL_SCAN_MIN_ROWS_PER_SCANNER, fuzzy = true,
+    // Reject negative row counts before applying the scanner minimum.
+    @VarAttrDef.VarAttr(minValue = "0", name = PARALLEL_SCAN_MIN_ROWS_PER_SCANNER, fuzzy = true,
             varType = VariableAnnotation.EXPERIMENTAL, needForward = true)
     private long parallelScanMinRowsPerScanner = 2097152; // 2M
 
@@ -1868,16 +1880,20 @@ public class SessionVariable implements Serializable, Writable {
     @VarAttrDef.VarAttr(name = RUNTIME_FILTER_MODE, needForward = true)
     private String runtimeFilterMode = "GLOBAL";
 
-    @VarAttrDef.VarAttr(name = RUNTIME_BLOOM_FILTER_SIZE, needForward = true)
+    // Bloom filter sizing and logarithms require a positive byte count.
+    @VarAttrDef.VarAttr(minValue = "1", name = RUNTIME_BLOOM_FILTER_SIZE, needForward = true)
     private int runtimeBloomFilterSize = 2097152;
 
-    @VarAttrDef.VarAttr(name = RUNTIME_BLOOM_FILTER_MIN_SIZE, needForward = true)
+    // Zero adds no lower bound; a negative byte count is invalid.
+    @VarAttrDef.VarAttr(minValue = "0", name = RUNTIME_BLOOM_FILTER_MIN_SIZE, needForward = true)
     private int runtimeBloomFilterMinSize = 1048576;
 
-    @VarAttrDef.VarAttr(name = RUNTIME_BLOOM_FILTER_MAX_SIZE, needForward = true)
+    // Bloom filter sizing and logarithms require a positive byte count.
+    @VarAttrDef.VarAttr(minValue = "1", name = RUNTIME_BLOOM_FILTER_MAX_SIZE, needForward = true)
     private int runtimeBloomFilterMaxSize = 67108864;
 
-    @VarAttrDef.VarAttr(name = RUNTIME_FILTER_WAIT_TIME_MS, needForward = true)
+    // Zero skips waiting; a negative duration is already expired.
+    @VarAttrDef.VarAttr(minValue = "0", name = RUNTIME_FILTER_WAIT_TIME_MS, needForward = true)
     private int runtimeFilterWaitTimeMs = 1000;
 
     @VarAttrDef.VarAttr(name = runtime_filter_wait_infinitely, fuzzy = true, needForward = true)
@@ -1904,6 +1920,19 @@ public class SessionVariable implements Serializable, Writable {
 
     @VarAttrDef.VarAttr(name = "runtime_filter_max_build_row_count", needForward = true, fuzzy = false)
     public long runtimeFilterMaxBuildRowCount = 64L * 1024L * 1024L;
+
+    @VarAttrDef.VarAttr(name = ARROW_FLIGHT_SQL_MAP_AS_LIST, needForward = true,
+            affectQueryResultInPlan = true,
+            description = "Return Arrow Flight MAP values as LIST<STRUCT<key, value>> with nullable keys.")
+    private boolean arrowFlightSqlMapAsList = false;
+
+    public boolean isArrowFlightSqlMapAsList() {
+        return arrowFlightSqlMapAsList;
+    }
+
+    public void setArrowFlightSqlMapAsList(boolean value) {
+        arrowFlightSqlMapAsList = value;
+    }
 
     @VarAttrDef.VarAttr(name = ENABLE_PARALLEL_RESULT_SINK, needForward = true, fuzzy = true)
     private boolean enableParallelResultSink = true;
@@ -2056,13 +2085,17 @@ public class SessionVariable implements Serializable, Writable {
     @VarAttrDef.VarAttr(name = ENABLE_PARTITION_TOPN, needForward = true)
     private boolean enablePartitionTopN = true;
 
-    @VarAttrDef.VarAttr(name = PARTITION_TOPN_MAX_PARTITIONS, needForward = true, description = "This threshold "
+    // A negative count makes the first partition exceed the threshold.
+    @VarAttrDef.VarAttr(minValue = "0", name = PARTITION_TOPN_MAX_PARTITIONS, needForward = true,
+            description = "This threshold "
             + "determines how many partitions will be allocated for window function get topn."
             + " if this threshold is exceeded and input rows less than the estimated total rows, the remaining"
             + " data will be pass through to other node directly.")
     private int partitionTopNMaxPartitions = 1024;
 
-    @VarAttrDef.VarAttr(name = PARTITION_TOPN_PER_PARTITION_ROWS, needForward = true, description = "This value is "
+    // A negative row estimate disables the passthrough comparison.
+    @VarAttrDef.VarAttr(minValue = "0", name = PARTITION_TOPN_PER_PARTITION_ROWS, needForward = true,
+            description = "This value is "
             + "used for partition_topn to estimate the number of rows in each partition, to calculate "
             + " the estimated total amount of data for all partitions, and to determine whether the next operator "
             + " can be passed transparently.")
@@ -2649,7 +2682,8 @@ public class SessionVariable implements Serializable, Writable {
                     + "A nonpositive value does not disable BE refinement.")
     public long fileSplitSizeOnBe = 64L * 1024L * 1024L;
 
-    @VarAttrDef.VarAttr(
+    // A zero or negative split size prevents the file cursor from advancing.
+    @VarAttrDef.VarAttr(minValue = "1",
             name = MAX_INITIAL_FILE_SPLIT_SIZE,
             description = "For each table scan, The maximum initial file split size. "
                     + "Initialize using MAX_INITIAL_FILE_SPLIT_SIZE,"
@@ -2657,7 +2691,8 @@ public class SessionVariable implements Serializable, Writable {
             needForward = true)
     public long maxInitialSplitSize = 32L * 1024L * 1024L;
 
-    @VarAttrDef.VarAttr(
+    // A zero or negative split size prevents the file cursor from advancing.
+    @VarAttrDef.VarAttr(minValue = "1",
             name = MAX_FILE_SPLIT_SIZE,
             description = "For each table scan, the maximum initial file split size. "
                     + "Initialize using MAX_INITIAL_FILE_SPLIT_SIZE,"
@@ -2928,7 +2963,8 @@ public class SessionVariable implements Serializable, Writable {
                     + " use a skiplist to optimize the intersection.")
     public int invertedIndexConjunctionOptThreshold = 1000;
 
-    @VarAttrDef.VarAttr(name = INVERTED_INDEX_MAX_EXPANSIONS,
+    // Zero expands all terms; a negative term count is invalid.
+    @VarAttrDef.VarAttr(minValue = "0", name = INVERTED_INDEX_MAX_EXPANSIONS,
             affectQueryResultInExecution = true,
             description = "This parameter is used to limit the number of term expansions during a query,"
                     + " thereby controlling query performance")
@@ -3019,7 +3055,9 @@ public class SessionVariable implements Serializable, Writable {
     )
     public int statsInsertMergeItemCount = 200;
 
-    @VarAttrDef.VarAttr(name = HUGE_TABLE_DEFAULT_SAMPLE_ROWS, flag = VarAttrDef.GLOBAL, description = "This defines "
+    // This row count is both a LIMIT value and a divisor.
+    @VarAttrDef.VarAttr(minValue = "1", name = HUGE_TABLE_DEFAULT_SAMPLE_ROWS, flag = VarAttrDef.GLOBAL,
+            description = "This defines "
             + "the number of sample percent for large tables when automatic sampling for"
             + "large tables is enabled")
     public long hugeTableDefaultSampleRows = 4194304;
@@ -3150,6 +3188,10 @@ public class SessionVariable implements Serializable, Writable {
             description = "Prefer paimon-rust for eligible Paimon reads")
     private boolean enablePaimonRustReader = false;
 
+    @VarAttrDef.VarAttr(name = ENABLE_PAIMON_RUST_WRITER, needForward = true,
+            description = "Prefer the Paimon Rust writer; unsupported writes use JNI")
+    private boolean enablePaimonRustWriter = true;
+
     @VarAttrDef.VarAttr(name = ENABLE_COUNT_PUSH_DOWN_FOR_EXTERNAL_TABLE,
             fuzzy = true,
             description = "enable count(*) pushdown optimization for external table")
@@ -3229,7 +3271,7 @@ public class SessionVariable implements Serializable, Writable {
                     + "Enabled by default and not limited by topn_lazy_materialization_threshold")
     public boolean enableLanceLazyMaterialization = true;
 
-    @VarAttrDef.VarAttr(name = MINIMUM_OPERATOR_MEMORY_REQUIRED_KB, needForward = true,
+    @VarAttrDef.VarAttr(minValue = "0", name = MINIMUM_OPERATOR_MEMORY_REQUIRED_KB, needForward = true,
             description = "The minimum memory required to be used by an operator, if not meet, the operator will not "
                     + "run")
     public int minimumOperatorMemoryRequiredKB = 32000;
@@ -3519,10 +3561,12 @@ public class SessionVariable implements Serializable, Writable {
     // CLOUD_VARIABLES_END
 
     // fetch remote schema rpc timeout
-    @VarAttrDef.VarAttr(name = FETCH_REMOTE_SCHEMA_TIMEOUT_SECONDS, fuzzy = true)
+    // Zero keeps the no-wait behavior; a negative timeout is invalid.
+    @VarAttrDef.VarAttr(minValue = "0", name = FETCH_REMOTE_SCHEMA_TIMEOUT_SECONDS, fuzzy = true)
     public long fetchRemoteSchemaTimeoutSeconds = 120;
     // max tablet count for fetch remote schema
-    @VarAttrDef.VarAttr(name = MAX_FETCH_REMOTE_TABLET_COUNT, fuzzy = true)
+    // A negative count gives subList a negative end index.
+    @VarAttrDef.VarAttr(minValue = "0", name = MAX_FETCH_REMOTE_TABLET_COUNT, fuzzy = true)
     public int maxFetchRemoteTabletCount = 512;
 
     @VarAttrDef.VarAttr(
@@ -3533,7 +3577,8 @@ public class SessionVariable implements Serializable, Writable {
     )
     public boolean enableCompressMaterialize = false;
 
-    @VarAttrDef.VarAttr(
+    // Zero requests immediate backpressure; a negative block count has no meaning.
+    @VarAttrDef.VarAttr(minValue = "0",
             name = DATA_QUEUE_MAX_BLOCKS,
             description = "Max blocks in DataQueue.",
             needForward = true, fuzzy = true)
@@ -3561,68 +3606,81 @@ public class SessionVariable implements Serializable, Writable {
             needForward = true, fuzzy = true)
     public boolean enableReserveMemory = true;
 
-    @VarAttrDef.VarAttr(name = SPILL_MIN_REVOCABLE_MEM, needForward = true, fuzzy = true)
+    // Reject negative values before BE applies its minimum working size.
+    @VarAttrDef.VarAttr(minValue = "0", name = SPILL_MIN_REVOCABLE_MEM, needForward = true, fuzzy = true)
     public long spillMinRevocableMem = 4 * 1024 * 1024;
 
-    @VarAttrDef.VarAttr(name = SPILL_BUFFER_SIZE_BYTES, fuzzy = true, needForward = true,
+    // Reject new negative inputs; FE clamps nonnegative values to the working range.
+    @VarAttrDef.VarAttr(minValue = "0", name = SPILL_BUFFER_SIZE_BYTES, fuzzy = true, needForward = true,
             description = "Maximum block size for spill writes (in bytes). Blocks larger than this threshold are "
                     + "split before writing to disk. Also controls per-file read buffer size during merge sort. "
                     + "Default is 8 MiB. Range is [1 MiB, 256 MiB]; "
-                    + "out-of-range values are clamped to the nearest bound.")
+                    + "new negative inputs are rejected; FE clamps nonnegative values to the nearest bound.")
     public long spillBufferSizeBytes = 8L * 1024L * 1024L;
 
-    @VarAttrDef.VarAttr(name = SPILL_AGGREGATION_PARTITION_COUNT, needForward = true, fuzzy = true,
+    // Reject new negative inputs; FE clamps nonnegative values to the working range.
+    @VarAttrDef.VarAttr(minValue = "0", name = SPILL_AGGREGATION_PARTITION_COUNT, needForward = true, fuzzy = true,
             description = "Number of partitions for aggregation spill. Default is 4. Range is [2, 32]; "
-                    + "out-of-range values are clamped to the nearest bound.")
+                    + "new negative inputs are rejected; FE clamps nonnegative values to the nearest bound.")
     public int spillAggregationPartitionCount = 4;
 
-    @VarAttrDef.VarAttr(name = LOW_MEMORY_MODE_BUFFER_LIMIT, needForward = true, fuzzy = false)
+    // Reject negative values before BE applies its minimum working size.
+    @VarAttrDef.VarAttr(minValue = "0", name = LOW_MEMORY_MODE_BUFFER_LIMIT, needForward = true, fuzzy = false)
     public long lowMemoryModeBufferLimit = 33554432;
 
     // The memory limit of streaming agg when spilling is enabled. It is applied on top of the
     // query-limit-based budget (1/5 of the query memory limit shared among the tasks);
     // 0 disables this explicit bound.
     // NOTE: streaming agg operator will not spill to disk.
-    @VarAttrDef.VarAttr(name = SPILL_STREAMING_AGG_MEM_LIMIT, needForward = true, fuzzy = false)
+    // Zero disables the fixed limit; negative bytes are not a limit.
+    @VarAttrDef.VarAttr(minValue = "0", name = SPILL_STREAMING_AGG_MEM_LIMIT, needForward = true, fuzzy = false)
     public long spillStreamingAggMemLimit = 268435456; //256MB
 
-    @VarAttrDef.VarAttr(name = SPILL_HASH_JOIN_PARTITION_COUNT, needForward = true, fuzzy = true,
+    // Reject new negative inputs; FE clamps nonnegative values to the working range.
+    @VarAttrDef.VarAttr(minValue = "0", name = SPILL_HASH_JOIN_PARTITION_COUNT, needForward = true, fuzzy = true,
             description = "Number of partitions for hash join spill. Default is 4. Range is [2, 32]; "
-                    + "out-of-range values are clamped to the nearest bound.")
+                    + "new negative inputs are rejected; FE clamps nonnegative values to the nearest bound.")
     public int spillHashJoinPartitionCount = 4;
 
-    @VarAttrDef.VarAttr(name = SPILL_REPARTITION_MAX_DEPTH, fuzzy = true, needForward = true,
+    // Reject new negative inputs; FE clamps nonnegative values to the working range.
+    @VarAttrDef.VarAttr(minValue = "0", name = SPILL_REPARTITION_MAX_DEPTH, fuzzy = true, needForward = true,
             description = "Maximum depth for repartition recursion. When exceeded, repartitioning will stop. Default "
-                    + "is 8. Range is [1, 128]; out-of-range values are clamped to the nearest bound.")
+                    + "is 8. Range is [1, 128]; new negative inputs are rejected; "
+                    + "FE clamps nonnegative values to the nearest bound.")
     public int spillRepartitionMaxDepth = 8;
 
-    @VarAttrDef.VarAttr(name = SPILL_JOIN_BUILD_SINK_MEM_LIMIT_BYTES, fuzzy = true, needForward = true,
+    // Reject negative values before BE applies its minimum working size.
+    @VarAttrDef.VarAttr(minValue = "0", name = SPILL_JOIN_BUILD_SINK_MEM_LIMIT_BYTES, fuzzy = true, needForward = true,
             description = "After spill is triggered, join build sink will proactively spill when revocable memory "
                     + "exceeds this threshold (in bytes). Default is 64MB.")
     public long spillJoinBuildSinkMemLimitBytes = 64L * 1024L * 1024L;
 
-    @VarAttrDef.VarAttr(name = SPILL_AGGREGATION_SINK_MEM_LIMIT_BYTES, fuzzy = true, needForward = true,
+    // Reject new negative inputs; FE clamps nonnegative values to the working range.
+    @VarAttrDef.VarAttr(minValue = "0", name = SPILL_AGGREGATION_SINK_MEM_LIMIT_BYTES, fuzzy = true, needForward = true,
             description = "After aggregation starts spilling, the sink proactively spills when revocable memory "
                     + "reaches this threshold (in bytes), not a query memory limit or the initial spill trigger. "
                     + "Default is 64 MiB. Range is [1 MiB, 4 GiB]; "
-                    + "out-of-range values are clamped to the nearest bound.")
+                    + "new negative inputs are rejected; FE clamps nonnegative values to the nearest bound.")
     public long spillAggregationSinkMemLimitBytes = 64L * 1024L * 1024L;
 
-    @VarAttrDef.VarAttr(name = SPILL_SORT_SINK_MEM_LIMIT_BYTES, fuzzy = true, needForward = true,
+    // Reject negative values before BE applies its minimum working size.
+    @VarAttrDef.VarAttr(minValue = "0", name = SPILL_SORT_SINK_MEM_LIMIT_BYTES, fuzzy = true, needForward = true,
             description = "After spill is triggered, sort sink will proactively spill when revocable memory "
                     + "exceeds this threshold (in bytes). Default is 64MB.")
     public long spillSortSinkMemLimitBytes = 64L * 1024L * 1024L;
 
-    @VarAttrDef.VarAttr(name = SPILL_ANALYTIC_SINK_MEM_LIMIT_BYTES, fuzzy = true, needForward = true,
+    // Reject negative values before BE applies its minimum working size.
+    @VarAttrDef.VarAttr(minValue = "0", name = SPILL_ANALYTIC_SINK_MEM_LIMIT_BYTES, fuzzy = true, needForward = true,
             description = "Non-streaming analytic partitions will proactively spill when revocable memory "
                     + "exceeds this threshold (in bytes). Default is 64MB.")
     public long spillAnalyticSinkMemLimitBytes = 64L * 1024L * 1024L;
 
-    @VarAttrDef.VarAttr(name = SPILL_SORT_MERGE_MEM_LIMIT_BYTES, fuzzy = true, needForward = true,
+    // Reject new negative inputs; FE clamps nonnegative values to the working range.
+    @VarAttrDef.VarAttr(minValue = "0", name = SPILL_SORT_MERGE_MEM_LIMIT_BYTES, fuzzy = true, needForward = true,
             description = "Budget used to derive spill sort merge fan-in (in bytes), not a hard memory limit. "
                     + "Query sort merges up to max(8, floor(budget / spill_buffer_size_bytes)) files at a time. "
                     + "Default is 64 MiB. Range is [1 MiB, 4 GiB]; "
-                    + "out-of-range values are clamped to the nearest bound.")
+                    + "new negative inputs are rejected; FE clamps nonnegative values to the nearest bound.")
     public long spillSortMergeMemLimitBytes = 64L * 1024L * 1024L;
 
     @VarAttrDef.VarAttr(name = SPILL_REVOCABLE_MEMORY_HIGH_WATERMARK_PERCENT, fuzzy = true)
@@ -3877,15 +3935,6 @@ public class SessionVariable implements Serializable, Writable {
             description = "Whether to fall back to RE2 when Hyperscan cannot compile a regular expression")
     public boolean enableHyperscanFallback = true;
 
-    @VarAttrDef.VarAttr(
-            name = DEBUG_VARIANT_SPARSE_HASH_SHARD_COUNT,
-            flag = VarAttrDef.INVISIBLE,
-            needForward = true,
-            checker = "checkDefaultVariantSettable",
-            fuzzy = true
-    )
-    public int defaultVariantSparseHashShardCount = 0;
-
     @VarAttrDef.VarAttr(name = CLOUD_PARTITIONS_TABLE_USE_CACHED_VISIBLE_VERSION, needForward = false,
             description = "Whether cache is used for the visible_version column"
                     + "in the partitions system table on cloud mode")
@@ -3909,6 +3958,7 @@ public class SessionVariable implements Serializable, Writable {
     )
     public long defaultVariantDocMaterializationMinRows = 0L;
 
+    // the shard count with and without doc mode
     @VarAttrDef.VarAttr(
             name = DEBUG_VARIANT_DOC_HASH_SHARD_COUNT,
             flag = VarAttrDef.INVISIBLE,
@@ -3916,7 +3966,7 @@ public class SessionVariable implements Serializable, Writable {
             checker = "checkDefaultVariantSettable",
             fuzzy = true
     )
-    public int defaultVariantDocHashShardCount = 64;
+    public int defaultVariantDocHashShardCount = 0;
 
     @VarAttrDef.VarAttr(
             name = DEBUG_VARIANT_ENABLE_NESTED_GROUP,
@@ -4010,19 +4060,14 @@ public class SessionVariable implements Serializable, Writable {
         int maxBytes = 10 * 1024 * 1024;
         this.exchangeMultiBlocksByteSize = minBytes + (int) (random.nextDouble() * (maxBytes - minBytes));
         this.defaultVariantMaxSubcolumnsCount = random.nextInt(10);
-        this.defaultVariantSparseHashShardCount = random.nextInt(5) + 1;
+        this.defaultVariantDocHashShardCount = random.nextInt(5) + 1;
         this.useV3StorageFormat = random.nextBoolean();
         this.defaultVariantEnableDocMode = random.nextBoolean();
-        this.defaultVariantDocHashShardCount = random.nextInt(5);
         boolean zeroOrOne = random.nextBoolean();
+        // the row threshold applies with and without doc mode
         this.defaultVariantDocMaterializationMinRows = zeroOrOne ? 0 : random.nextInt(20);
-        if (this.defaultVariantEnableDocMode) {
-            this.defaultVariantMaxSubcolumnsCount = 0;
-            this.defaultEnableTypedPathsToSparse = false;
-        } else {
-            this.defaultVariantDocMaterializationMinRows = 0L;
-            this.defaultVariantDocHashShardCount = 0;
-        }
+        // Deprecated and ignored on newly created V2 columns; dedicated suites enable it explicitly.
+        this.defaultEnableTypedPathsToSparse = false;
         int randomInt = random.nextInt(4);
         if (randomInt % 2 == 0) {
             this.rewriteOrToInPredicateThreshold = 100000;
@@ -6069,7 +6114,9 @@ public class SessionVariable implements Serializable, Writable {
         tResult.setCteMaxRecursionDepth(cteMaxRecursionDepth);
         tResult.setEnableParallelScan(enableParallelScan);
         tResult.setEnableLeftSemiDirectReturnOpt(enableLeftSemiDirectReturnOpt);
-        tResult.setEnableAggregateFunctionNullV2(enableAggregateFunctionNullV2);
+        // String is the common codec for old V1-only BEs and old BEs with the V2 switch.
+        // Version 21 ignores this compatibility field and always uses native V2 columns.
+        tResult.setEnableAggregateFunctionNullV2(false);
         tResult.setParallelScanMaxScannersCount(parallelScanMaxScannersCount);
         tResult.setParallelScanMinRowsPerScanner(parallelScanMinRowsPerScanner);
         tResult.setOptimizeIndexScanParallelism(optimizeIndexScanParallelism);
@@ -6390,31 +6437,41 @@ public class SessionVariable implements Serializable, Writable {
      * Set forwardedSessionVariables for variables.
      **/
     public void setForwardedSessionVariables(Map<String, String> variables) {
-        try {
-            Field[] fields = SessionVariable.class.getDeclaredFields();
-            for (Field f : fields) {
-                f.setAccessible(true);
-                VarAttr varAttr = f.getAnnotation(VarAttr.class);
-                if (varAttr == null || !(varAttr.needForward() || varAttr.affectQueryResultInPlan()
-                        || varAttr.affectQueryResultInExecution())) {
-                    continue;
-                }
-                String val = variables.get(varAttr.name());
-                if (val == null) {
-                    continue;
-                }
-
-                if (LOG.isDebugEnabled()) {
-                    LOG.debug("set forward variable: {} = {}", varAttr.name(), val);
-                }
-
-                // set config field
-                VariableMgr.setValue(this, val, f, varAttr.name());
+        Map<Field, Object> values = new HashMap<>();
+        for (Field field : SessionVariable.class.getDeclaredFields()) {
+            VarAttr attr = field.getAnnotation(VarAttr.class);
+            if (attr == null || !(attr.needForward() || attr.affectQueryResultInPlan()
+                    || attr.affectQueryResultInExecution())) {
+                continue;
             }
-            refreshDerivedSessionVariables();
-        } catch (Throwable e) {
-            LOG.error("failed to set forward variables", e);
+            String value = variables.get(attr.name());
+            if (value == null) {
+                continue;
+            }
+            try {
+                values.put(field, VariableMgr.parseAndCheckValue(field, value));
+            } catch (DdlException e) {
+                throw new IllegalArgumentException(e.getMessage(), e);
+            }
         }
+
+        // Parse derived state before assigning any field, including when only a later entry is invalid.
+        Map<String, Action> eagerAggHints;
+        try {
+            String value = variables.get("force_eager_agg_hint");
+            eagerAggHints = EagerAggHints.parse(value == null ? forceEagerAggHint : value);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("Invalid force_eager_agg_hint: " + e.getMessage(), e);
+        }
+        try {
+            for (Map.Entry<Field, Object> entry : values.entrySet()) {
+                entry.getKey().setAccessible(true);
+                entry.getKey().set(this, entry.getValue());
+            }
+        } catch (IllegalAccessException e) {
+            throw new IllegalStateException("Cannot restore parsed session variables", e);
+        }
+        forceEagerAggHintMap = eagerAggHints;
     }
 
     private void refreshDerivedSessionVariables() {
@@ -6918,6 +6975,14 @@ public class SessionVariable implements Serializable, Writable {
         return enablePaimonRustReader;
     }
 
+    public boolean isEnablePaimonRustWriter() {
+        return enablePaimonRustWriter;
+    }
+
+    public void setEnablePaimonRustWriter(boolean enable) {
+        enablePaimonRustWriter = enable;
+    }
+
     public String getIgnoreSplitType() {
         return ignoreSplitType;
     }
@@ -7137,10 +7202,6 @@ public class SessionVariable implements Serializable, Writable {
 
     public int getDefaultVariantMaxSparseColumnStatisticsSize() {
         return defaultVariantMaxSparseColumnStatisticsSize;
-    }
-
-    public int getDefaultVariantSparseHashShardCount() {
-        return defaultVariantSparseHashShardCount;
     }
 
     public boolean getCloudPartitionsTableUseCachedVisibleVersion() {

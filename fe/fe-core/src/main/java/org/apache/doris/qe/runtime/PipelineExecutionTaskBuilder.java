@@ -137,7 +137,8 @@ public class PipelineExecutionTaskBuilder {
                                 () -> NativeFileEncryptionSupport.supported(((BackendWorker) kv.getKey()).getBackend()),
                                 isInternalWorker(kv.getKey()));
                         ByteString serializeString =
-                                new TFastSerializer(1024, new Factory()).serialize(kv.getValue());
+                                new TFastSerializer(1024, new Factory(),
+                                        needsCapability ? 64 << 20 : Integer.MAX_VALUE).serialize(kv.getValue());
                         return Pair.of(kv.getKey(), new SerializedFragments(serializeString, needsCapability));
                     } catch (Throwable t) {
                         throw new IllegalStateException(t.getMessage(), t);

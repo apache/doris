@@ -17,7 +17,7 @@
 
 suite("test_lower_case_mtmv", "p0,external") {
 
-    String jdbcUrl = context.config.jdbcUrl
+    String jdbcUrl = context.config.catalogJdbcUrl
     String jdbcUser = "test_lower_case_mtmv_user"
     String jdbcPassword = "C123_567p"
     String s3_endpoint = getS3Endpoint()

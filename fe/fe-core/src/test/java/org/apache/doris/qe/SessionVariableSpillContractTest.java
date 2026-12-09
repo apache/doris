@@ -78,7 +78,7 @@ class SessionVariableSpillContractTest {
     void setStoresAndForwardsEffectiveValue(String name, long min, long interior, long max, long defaultValue)
             throws Exception {
         long[][] samples = {{min - 1, min}, {min, min}, {interior, interior}, {max, max},
-                {max + 1, max}, {0, min}, {-1, min}};
+                {max + 1, max}, {0, min}};
         SessionVariable session = new SessionVariable();
         for (long[] sample : samples) {
             set(session, name, sample[0]);
@@ -93,6 +93,7 @@ class SessionVariableSpillContractTest {
     @MethodSource("ranges")
     void historicalReadPathsAndHintRestoration(String name, long min, long interior, long max, long defaultValue)
             throws Exception {
+        // Historical values still normalize, even when SET and forwarding reject the same input.
         long[][] samples = {{max + 1, max}, {0, min}, {-1, min}};
         for (long[] sample : samples) {
             Map<String, String> raw = Collections.singletonMap(name, Long.toString(sample[0]));
@@ -103,9 +104,17 @@ class SessionVariableSpillContractTest {
             SessionVariable fromMap = new SessionVariable();
             fromMap.readFromMap(raw);
             assertRestoredValue(fromMap, name, interior, sample[1]);
+        }
+    }
 
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("ranges")
+    void forwardedValuesAreNormalizedAndRestored(String name, long min, long interior, long max, long defaultValue)
+            throws Exception {
+        long[][] samples = {{max + 1, max}, {0, min}};
+        for (long[] sample : samples) {
             SessionVariable forwarded = new SessionVariable();
-            forwarded.setForwardedSessionVariables(raw);
+            forwarded.setForwardedSessionVariables(Collections.singletonMap(name, Long.toString(sample[0])));
             assertRestoredValue(forwarded, name, interior, sample[1]);
         }
     }
@@ -144,14 +153,16 @@ class SessionVariableSpillContractTest {
         SessionVariable session = new SessionVariable();
         set(session, name, interior);
         boolean isInt = VariableMgr.getVarContext(name).getField().getType() == int.class;
+        String minimum = Long.toString(isInt ? Integer.MIN_VALUE : Long.MIN_VALUE);
         String overflow = isInt ? "2147483648" : "9223372036854775808";
-        for (String invalid : new String[] {"not_an_integer", "1.5", overflow}) {
+        for (String invalid : new String[] {"-1", minimum, "not_an_integer", "1.5", overflow}) {
             Assertions.assertThrows(DdlException.class, () -> VariableMgr.setVar(session,
                     new SetVar(SetType.SESSION, name, new StringLiteral(invalid))), name);
             assertStoredValue(session, name, interior);
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> session.setForwardedSessionVariables(Collections.singletonMap(name, invalid)), name);
+            assertStoredValue(session, name, interior);
         }
-        set(session, name, isInt ? Integer.MIN_VALUE : Long.MIN_VALUE);
-        assertStoredValue(session, name, min);
         set(session, name, isInt ? Integer.MAX_VALUE : Long.MAX_VALUE);
         assertStoredValue(session, name, max);
     }

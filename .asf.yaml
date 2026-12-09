@@ -66,10 +66,7 @@ github:
           parameters:
             strict_required_status_checks_policy: false
             required_status_checks:
-              - context: License Check
-              - context: Check for secrets
-              - context: Clang Formatter
-              - context: CheckStyle
+              - context: Code Style
               - context: TeamCity/p0
               - context: TeamCity/nonconcurrent
               - context: TeamCity/external
@@ -106,7 +103,6 @@ github:
             required_status_checks:
               - context: License Check
               - context: Clang Formatter
-              - context: CheckStyle
               - context: Build Broker
               - context: TeamCity/feut
               - context: TeamCity/beut

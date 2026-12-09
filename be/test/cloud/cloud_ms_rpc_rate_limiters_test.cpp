@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "cloud/config.h"
+#include "testutil/test_config.h"
 #include "util/cpu_info.h"
 #include "util/time.h"
 
@@ -33,26 +34,19 @@ namespace doris::cloud {
 // Basic tests using uniform QPS constructor (completely independent of config and CPU cores)
 class HostLevelMSRpcRateLimitersTest : public testing::Test {
 protected:
-    void SetUp() override {
-        _saved_enable = config::enable_ms_rpc_host_level_rate_limit;
-        _saved_dry_run = config::enable_ms_rpc_host_level_rate_limit_dry_run;
-        config::enable_ms_rpc_host_level_rate_limit_dry_run = false;
-    }
-
-    void TearDown() override {
-        config::enable_ms_rpc_host_level_rate_limit = _saved_enable;
-        config::enable_ms_rpc_host_level_rate_limit_dry_run = _saved_dry_run;
-    }
-
 private:
-    bool _saved_enable;
-    bool _saved_dry_run;
 };
 
-// Test that limit returns 0 when rate limiting is disabled
-TEST_F(HostLevelMSRpcRateLimitersTest, DisabledRateLimiting) {
-    config::enable_ms_rpc_host_level_rate_limit = false;
+DORIS_TEST_SUITE_CONFIG(HostLevelMSRpcRateLimitersTest) {
+    config::enable_ms_rpc_host_level_rate_limit_dry_run = false;
+}
 
+// Test that limit returns 0 when rate limiting is disabled
+DORIS_TEST_CONFIG(HostLevelMSRpcRateLimitersTest, DisabledRateLimiting) {
+    config::enable_ms_rpc_host_level_rate_limit = false;
+}
+
+TEST_F(HostLevelMSRpcRateLimitersTest, DisabledRateLimiting) {
     HostLevelMSRpcRateLimiters limiters(100);
 
     // Should return 0 immediately when disabled
@@ -62,9 +56,11 @@ TEST_F(HostLevelMSRpcRateLimitersTest, DisabledRateLimiting) {
 }
 
 // Test that all RPC types exist and can be rate limited
-TEST_F(HostLevelMSRpcRateLimitersTest, AllRpcTypesExist) {
+DORIS_TEST_CONFIG(HostLevelMSRpcRateLimitersTest, AllRpcTypesExist) {
     config::enable_ms_rpc_host_level_rate_limit = true;
+}
 
+TEST_F(HostLevelMSRpcRateLimitersTest, AllRpcTypesExist) {
     HostLevelMSRpcRateLimiters limiters(10000); // High QPS to avoid waiting
 
     // All RPC types should return 0 (no wait) for first call with high QPS
@@ -75,9 +71,11 @@ TEST_F(HostLevelMSRpcRateLimitersTest, AllRpcTypesExist) {
 }
 
 // Test that rate limiting actually throttles requests with low QPS
-TEST_F(HostLevelMSRpcRateLimitersTest, RateLimitingThrottles) {
+DORIS_TEST_CONFIG(HostLevelMSRpcRateLimitersTest, RateLimitingThrottles) {
     config::enable_ms_rpc_host_level_rate_limit = true;
+}
 
+TEST_F(HostLevelMSRpcRateLimitersTest, RateLimitingThrottles) {
     // Use low QPS (50) - burst is also 50, so after 50 calls we should start throttling
     HostLevelMSRpcRateLimiters limiters(50);
 
@@ -93,11 +91,13 @@ TEST_F(HostLevelMSRpcRateLimitersTest, RateLimitingThrottles) {
 
 // Test that dry-run mode evaluates throttling without delaying requests, regardless of the
 // enforcement switch.
-TEST_F(HostLevelMSRpcRateLimitersTest, DryRunObservesWithoutThrottling) {
+DORIS_TEST_CONFIG(HostLevelMSRpcRateLimitersTest, DryRunObservesWithoutThrottling) {
     config::enable_ms_rpc_host_level_rate_limit_dry_run = true;
+}
 
+TEST_F(HostLevelMSRpcRateLimitersTest, DryRunObservesWithoutThrottling) {
     for (bool rate_limit_enabled : {false, true}) {
-        config::enable_ms_rpc_host_level_rate_limit = rate_limit_enabled;
+        test::set_config(config::enable_ms_rpc_host_level_rate_limit, rate_limit_enabled);
         HostLevelMSRpcRateLimiters limiters(1);
 
         EXPECT_EQ(limiters.limit(MetaServiceRPC::GET_TABLET_META), 0);
@@ -115,17 +115,20 @@ TEST_F(HostLevelMSRpcRateLimitersTest, DryRunObservesWithoutThrottling) {
     }
 }
 
-TEST_F(HostLevelMSRpcRateLimitersTest, DryRunReservationIsSharedWithEnforcement) {
+DORIS_TEST_CONFIG(HostLevelMSRpcRateLimitersTest, DryRunReservationIsSharedWithEnforcement) {
     config::enable_ms_rpc_host_level_rate_limit = false;
     config::enable_ms_rpc_host_level_rate_limit_dry_run = true;
+}
+
+TEST_F(HostLevelMSRpcRateLimitersTest, DryRunReservationIsSharedWithEnforcement) {
     HostLevelMSRpcRateLimiters limiters(10);
 
     for (int i = 0; i < 11; ++i) {
         EXPECT_EQ(limiters.limit(MetaServiceRPC::GET_TABLET_META), 0);
     }
 
-    config::enable_ms_rpc_host_level_rate_limit = true;
-    config::enable_ms_rpc_host_level_rate_limit_dry_run = false;
+    test::set_config(config::enable_ms_rpc_host_level_rate_limit, true);
+    test::set_config(config::enable_ms_rpc_host_level_rate_limit_dry_run, false);
     EXPECT_GT(limiters.limit(MetaServiceRPC::GET_TABLET_META), 0);
 }
 
@@ -141,9 +144,11 @@ TEST_F(HostLevelMSRpcRateLimitersTest, RateLimitLogIsRateLimitedPerRpc) {
 }
 
 // Test multiple RPC types have independent rate limiters
-TEST_F(HostLevelMSRpcRateLimitersTest, IndependentRateLimiters) {
+DORIS_TEST_CONFIG(HostLevelMSRpcRateLimitersTest, IndependentRateLimiters) {
     config::enable_ms_rpc_host_level_rate_limit = true;
+}
 
+TEST_F(HostLevelMSRpcRateLimitersTest, IndependentRateLimiters) {
     HostLevelMSRpcRateLimiters limiters(50);
 
     const int num_calls = 100;
@@ -163,9 +168,11 @@ TEST_F(HostLevelMSRpcRateLimitersTest, IndependentRateLimiters) {
 }
 
 // Test concurrent access from multiple threads
-TEST_F(HostLevelMSRpcRateLimitersTest, MultiThreadedAccess) {
+DORIS_TEST_CONFIG(HostLevelMSRpcRateLimitersTest, MultiThreadedAccess) {
     config::enable_ms_rpc_host_level_rate_limit = true;
+}
 
+TEST_F(HostLevelMSRpcRateLimitersTest, MultiThreadedAccess) {
     HostLevelMSRpcRateLimiters limiters(50);
 
     const int num_threads = 10;
@@ -195,9 +202,11 @@ TEST_F(HostLevelMSRpcRateLimitersTest, MultiThreadedAccess) {
 }
 
 // Test reset functionality
-TEST_F(HostLevelMSRpcRateLimitersTest, ResetSingleRpc) {
+DORIS_TEST_CONFIG(HostLevelMSRpcRateLimitersTest, ResetSingleRpc) {
     config::enable_ms_rpc_host_level_rate_limit = true;
+}
 
+TEST_F(HostLevelMSRpcRateLimitersTest, ResetSingleRpc) {
     HostLevelMSRpcRateLimiters limiters(20);
 
     // Exhaust tokens with low QPS
@@ -265,45 +274,14 @@ TEST_F(HostLevelMSRpcRateLimitersTest, InvalidRpcDisplayName) {
 // Config-dependent tests: verify each config controls the corresponding rate limiter
 class HostLevelMSRpcRateLimitersConfigTest : public testing::Test {
 protected:
-    void SetUp() override {
-        doris::CpuInfo::init();
-
-        _saved_enable = config::enable_ms_rpc_host_level_rate_limit;
-        _saved_default = config::ms_rpc_qps_default;
-
-// Save all per-RPC configs
-#define SAVE_CONFIG(enum_name, config_suffix, display_name) \
-    _saved_##config_suffix = config::ms_rpc_qps_##config_suffix;
-        META_SERVICE_RPC_TYPES(SAVE_CONFIG)
-#undef SAVE_CONFIG
-    }
-
-    void TearDown() override {
-        config::enable_ms_rpc_host_level_rate_limit = _saved_enable;
-        config::ms_rpc_qps_default = _saved_default;
-
-// Restore all per-RPC configs
-#define RESTORE_CONFIG(enum_name, config_suffix, display_name) \
-    config::ms_rpc_qps_##config_suffix = _saved_##config_suffix;
-        META_SERVICE_RPC_TYPES(RESTORE_CONFIG)
-#undef RESTORE_CONFIG
-    }
-
-private:
-    bool _saved_enable;
-    int32_t _saved_default;
-
-// Declare saved config variables for each RPC
-#define DECLARE_SAVED_CONFIG(enum_name, config_suffix, display_name) int32_t _saved_##config_suffix;
-    META_SERVICE_RPC_TYPES(DECLARE_SAVED_CONFIG)
-#undef DECLARE_SAVED_CONFIG
+    void SetUp() override { doris::CpuInfo::init(); }
 };
 
 // Test that each per-RPC config controls its corresponding rate limiter
 // Directly check limiter QPS values instead of relying on throttling behavior
 TEST_F(HostLevelMSRpcRateLimitersConfigTest, EachConfigControlsCorrespondingLimiter) {
-    config::enable_ms_rpc_host_level_rate_limit = true;
-    config::ms_rpc_qps_default = 10; // Default QPS
+    test::set_config(config::enable_ms_rpc_host_level_rate_limit, true);
+    test::set_config(config::ms_rpc_qps_default, 10); // Default QPS
 
     int num_cores = doris::CpuInfo::num_cores();
 
@@ -311,14 +289,14 @@ TEST_F(HostLevelMSRpcRateLimitersConfigTest, EachConfigControlsCorrespondingLimi
 #define TEST_RPC_CONFIG(enum_name, config_suffix, display_name)                            \
     {                                                                                      \
         /* Test with config = 0 (disabled) */                                              \
-        config::ms_rpc_qps_##config_suffix = 0;                                            \
+        test::set_config(config::ms_rpc_qps_##config_suffix, 0);                           \
         HostLevelMSRpcRateLimiters limiters1;                                              \
         size_t idx = static_cast<size_t>(MetaServiceRPC::enum_name);                       \
         EXPECT_EQ(limiters1._limiters[idx].load(), nullptr)                                \
                 << "RPC " << #enum_name << " should be disabled when config=0";            \
                                                                                            \
         /* Test with config = -1 (use default) */                                          \
-        config::ms_rpc_qps_##config_suffix = -1;                                           \
+        test::set_config(config::ms_rpc_qps_##config_suffix, -1);                          \
         HostLevelMSRpcRateLimiters limiters2;                                              \
         ASSERT_NE(limiters2._limiters[idx].load(), nullptr)                                \
                 << "RPC " << #enum_name << " should use default when config=-1";           \
@@ -327,7 +305,7 @@ TEST_F(HostLevelMSRpcRateLimitersConfigTest, EachConfigControlsCorrespondingLimi
                 << "RPC " << #enum_name << " should use default QPS when config=-1";       \
                                                                                            \
         /* Test with config = specific value */                                            \
-        config::ms_rpc_qps_##config_suffix = 5;                                            \
+        test::set_config(config::ms_rpc_qps_##config_suffix, 5);                           \
         HostLevelMSRpcRateLimiters limiters3;                                              \
         ASSERT_NE(limiters3._limiters[idx].load(), nullptr)                                \
                 << "RPC " << #enum_name << " should be enabled with config=5";             \
@@ -342,9 +320,9 @@ TEST_F(HostLevelMSRpcRateLimitersConfigTest, EachConfigControlsCorrespondingLimi
 
 // Test that reset_all re-reads config
 TEST_F(HostLevelMSRpcRateLimitersConfigTest, ResetAllReadsConfig) {
-    config::enable_ms_rpc_host_level_rate_limit = true;
-    config::ms_rpc_qps_default = -1;
-    config::ms_rpc_qps_get_tablet_meta = 0; // Disabled initially
+    test::set_config(config::enable_ms_rpc_host_level_rate_limit, true);
+    test::set_config(config::ms_rpc_qps_default, -1);
+    test::set_config(config::ms_rpc_qps_get_tablet_meta, 0); // Disabled initially
 
     HostLevelMSRpcRateLimiters limiters;
 
@@ -353,7 +331,7 @@ TEST_F(HostLevelMSRpcRateLimitersConfigTest, ResetAllReadsConfig) {
     EXPECT_EQ(limiters._limiters[idx].load(), nullptr) << "Should be disabled when config=0";
 
     // Change config to enable with specific QPS
-    config::ms_rpc_qps_get_tablet_meta = 20;
+    test::set_config(config::ms_rpc_qps_get_tablet_meta, 20);
 
     // Reset all limiters
     limiters.reset_all();

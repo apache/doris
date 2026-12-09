@@ -88,13 +88,16 @@ import org.apache.doris.transaction.PluginDrivenTransactionManager;
 
 import com.google.common.base.Preconditions;
 import com.google.common.net.HostAndPort;
+import okhttp3.HttpUrl;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.URL;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -371,7 +374,8 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         if (!checker.isEnabled()) {
             return;
         }
-        List<String> endpointKeys = securitySurface(candidate).ssrfEndpointKeys();
+        ConnectorSecuritySurface surface = securitySurface(candidate);
+        List<String> endpointKeys = surface.ssrfEndpointKeys();
         if (endpointKeys.isEmpty()) {
             return;
         }
@@ -399,7 +403,9 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
             }
             // A value may list several comma-separated endpoints (e.g. HA hive.metastore.uris).
             for (String endpoint : rawValue.split(",")) {
-                HostAndPort hostAndPort = parseEndpoint(endpoint.trim());
+                // A bare host can still name a concrete destination when the client supplies its port.
+                HostAndPort hostAndPort = parseEndpoint(endpoint.trim(),
+                        surface.ssrfEndpointDefaultPorts().getOrDefault(key, -1));
                 if (hostAndPort == null) {
                     continue;
                 }
@@ -415,19 +421,40 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
      * probe); {@link HostAndPort} handles IPv6 literals in brackets natively.
      */
     static HostAndPort parseEndpoint(String value) {
+        return parseEndpoint(value, -1);
+    }
+
+    private static HostAndPort parseEndpoint(String value, int defaultPort) {
         if (value == null || value.isEmpty()) {
             return null;
         }
         try {
-            if (value.contains("://")) {
+            if (value.regionMatches(true, 0, "http://", 0, 7)
+                    || value.regionMatches(true, 0, "https://", 0, 8)) {
+                // Web clients decode host escapes before connecting; URI.getHost() can miss that destination.
+                HttpUrl target = HttpUrl.parse(value);
+                return target == null ? null : HostAndPort.fromParts(target.host(), target.port());
+            }
+            if (value.matches("[A-Za-z][A-Za-z0-9+.-]*://.*")) {
                 // Match the HMS client's URI semantics: query, fragment and userinfo do not name
                 // the socket destination. HostAndPort.fromParts also strips IPv6 brackets.
                 URI uri = new URI(value);
-                int port = uri.getPort() >= 0 ? uri.getPort() : defaultWebPort(uri.getScheme());
+                int port = uri.getPort();
                 if (uri.getHost() == null || port < 0) {
                     return null;
                 }
                 return HostAndPort.fromParts(uri.getHost(), port);
+            }
+            if (defaultPort >= 0) {
+                // Web clients parse userinfo and suffixes as URL components, then normalize the host
+                // through OkHttp (including percent escapes). Probe the same socket destination.
+                URL url = new URL("https://" + value);
+                HttpUrl target = HttpUrl.get(url);
+                // URL accepts authorities that OkHttp rejects; its nullable result has no destination to probe.
+                if (target == null) {
+                    return null;
+                }
+                return HostAndPort.fromParts(target.host(), url.getPort() >= 0 ? url.getPort() : defaultPort);
             }
             String authority = value;
             int slashIdx = authority.indexOf('/');
@@ -439,24 +466,9 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
                 return null;
             }
             return hostAndPort;
-        } catch (URISyntaxException | IllegalArgumentException e) {
+        } catch (URISyntaxException | MalformedURLException | IllegalArgumentException e) {
             return null;
         }
-    }
-
-    /**
-     * The port an http or https client connects to when the URI names none, 80 or 443 (RFC 9110 section 4.2), so a
-     * REST endpoint such as {@code https://host/ns} is probed where it connects; -1 for any other scheme, whose
-     * default, if it has one, is its client's.
-     */
-    private static int defaultWebPort(String scheme) {
-        if ("http".equalsIgnoreCase(scheme)) {
-            return 80;
-        }
-        if ("https".equalsIgnoreCase(scheme)) {
-            return 443;
-        }
-        return -1;
     }
 
     private void checkHiveParquetTimeZone(CatalogProperty property) throws DdlException {

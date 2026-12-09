@@ -74,7 +74,7 @@ def redact_java(source):
     # Gson omits transient fields. Thrift reads/writes fields explicitly, so wire bytes are unchanged.
     source = re.sub(r"(?m)^(  (?:public|private|protected)) (?!static\b|transient\b)"
                             r"([^\n(){};]*;)", r"\1 transient \2", source)
-    for field in ("version", "key", "aad_prefix"):
+    for field in ("version", "key", "aad_prefix", "column_keys"):
         if not re.search(r"(?m)^  public transient [^\n;]*\b" + field + r";", source):
             raise ValueError("Unexpected generated secret-carrier fields")
     return source + "\n// " + MARKER + "\n"

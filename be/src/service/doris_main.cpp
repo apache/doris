@@ -536,7 +536,7 @@ int main(int argc, char** argv) {
             ++it;
         }
     }
-    // With spill_storage_type=s3 query spill goes to object storage (validated by
+    // With spill_storage_type=remote query spill goes to object storage (validated by
     // SpillFileManager::init()), so local spill paths are optional.
     if (!doris::spill_storage_type::is_remote(doris::config::spill_storage_type) &&
         spill_paths.empty()) {

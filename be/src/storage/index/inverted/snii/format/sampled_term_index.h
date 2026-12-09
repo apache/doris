@@ -31,15 +31,19 @@
 // Stores the first term of each DICT block in a framed, front-coded array. The reader keeps these samples resident to locate a candidate block; terms use unsigned byte order.
 namespace doris::snii::format {
 
-// SSO-aware heap-byte accounting for a std::string. libstdc++ keeps up to 15
-// chars inline (SSO), so only capacity() > 15 implies a separate heap buffer of
-// capacity()+1 bytes (the +1 is the NUL terminator); an SSO string owns no heap
-// and contributes 0. Shared by the resident format readers' heap_bytes() charge
+// SSO-aware heap-byte accounting for a std::string. A short string is kept
+// inline (SSO), in a buffer inside the string object itself, and owns no heap;
+// otherwise the characters live in a separate heap buffer of capacity()+1 bytes
+// (the +1 is the NUL terminator). Where data() points tells the two apart for
+// every standard library, whose inline capacities differ (15 chars in libstdc++,
+// 22 in libc++). Shared by the resident format readers' heap_bytes() charge
 // helpers, which back LogicalIndexReader::memory_usage() (the searcher-cache
-// charge). NOTE: the threshold 15 is libstdc++-specific; a different standard
-// library needs a different SSO bound here.
+// charge).
 inline size_t std_string_heap_bytes(const std::string& s) {
-    return s.capacity() > 15 ? s.capacity() + 1 : 0;
+    const auto object = reinterpret_cast<uintptr_t>(&s);
+    const auto data = reinterpret_cast<uintptr_t>(s.data());
+    const bool inline_buffer = data >= object && data < object + sizeof(s);
+    return inline_buffer ? 0 : s.capacity() + 1;
 }
 
 // Builder: appends the first_term of each DICT block in block ordinal order (must be strictly ascending),

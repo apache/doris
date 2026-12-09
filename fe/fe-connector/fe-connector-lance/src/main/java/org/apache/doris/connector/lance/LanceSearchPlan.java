@@ -35,6 +35,7 @@ final class LanceSearchPlan {
     static final String PROP_SEARCH_TYPE = "lance.search_type";
     static final String PROP_SEARCH_COLUMN = "lance.search_column";
     static final String PROP_VECTOR_INDEX_STATUS = "lance.vector_index_status";
+    static final String PROP_APPROX_MODE = "lance.approx_mode";
     static final String PROP_QUERY_PARALLELISM = "lance.query_parallelism";
     static final String PROP_DISTANCE_RANGE = "lance.distance_range";
     static final String PROP_METRIC = "lance.metric";
@@ -121,6 +122,9 @@ final class LanceSearchPlan {
                 props.put(PROP_QUERY_PARALLELISM,
                         String.valueOf(request.getVectorSearchOptions().getQueryParallelism()));
             }
+            if (request.isSetVectorSearchOptions() && request.getVectorSearchOptions().isSetApproxMode()) {
+                props.put(PROP_APPROX_MODE, request.getVectorSearchOptions().getApproxMode().name());
+            }
             if (vector.isSetDistanceLowerBound() || vector.isSetDistanceUpperBound()) {
                 props.put(PROP_DISTANCE_RANGE, "["
                         + (vector.isSetDistanceLowerBound() ? String.valueOf(vector.getDistanceLowerBound()) : "-inf")
@@ -163,6 +167,7 @@ final class LanceSearchPlan {
                     .append(nodeProperties.get(PROP_VECTOR_INDEX_STATUS)).append("\n");
             output.append(prefix).append("lanceVectorColumn=").append(nodeProperties.get(PROP_SEARCH_COLUMN))
                     .append("\n");
+            appendIfPresent(output, prefix, "lanceApproxMode", nodeProperties.get(PROP_APPROX_MODE));
             appendIfPresent(output, prefix, "lanceQueryParallelism", nodeProperties.get(PROP_QUERY_PARALLELISM));
             appendIfPresent(output, prefix, "lanceDistanceRange", nodeProperties.get(PROP_DISTANCE_RANGE));
             output.append(prefix).append("lanceMetric=").append(nodeProperties.get(PROP_METRIC)).append("\n");

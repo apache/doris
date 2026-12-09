@@ -783,7 +783,7 @@ protected:
     void check_count_state(bool variable_binary, int width = 8) {
         set_column_type(make_nullable(std::make_shared<DataTypeAggState>(
                 DataTypes {std::make_shared<DataTypeInt32>()}, false, "count",
-                BeExecVersionManager::get_newest_version())));
+                BeExecVersionManager::get_newest_version(), std::make_shared<DataTypeInt64>())));
         std::unique_ptr<arrow::ArrayBuilder> builder;
         const auto wire_type = variable_binary ? arrow::binary() : arrow::fixed_size_binary(width);
         ASSERT_TRUE(arrow::MakeBuilder(arrow::default_memory_pool(), wire_type, &builder).ok());
@@ -1258,6 +1258,43 @@ TEST_F(LoadArrowPipeTest, Date64RetainsDorisRangeValidation) {
             << status;
     EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
     EXPECT_NE(status.to_string().find("Doris DATE range"), std::string::npos) << status;
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(LoadArrowPipeTest, RejectsInvalidDate64InNullList) {
+    set_column_type(make_nullable(
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeDateV2>()))));
+
+    // Full Arrow validation checks the DATE64 child before Doris masks the NULL list.
+    arrow::Date64Builder dates;
+    ASSERT_TRUE(dates.AppendValues({1, 86400000}).ok());
+    auto values = dates.Finish();
+    ASSERT_TRUE(values.ok());
+    arrow::Int32Builder offsets;
+    ASSERT_TRUE(offsets.AppendValues({0, 1, 2}).ok());
+    auto positions = offsets.Finish();
+    ASSERT_TRUE(positions.ok());
+    arrow::BooleanBuilder validity;
+    ASSERT_TRUE(validity.AppendValues(std::vector<bool> {false, true}).ok());
+    auto valid = validity.Finish();
+    ASSERT_TRUE(valid.ok());
+    auto lists = arrow::ListArray::FromArrays(**positions, **values, arrow::default_memory_pool(),
+                                              (*valid)->data()->buffers[1], 1);
+    ASSERT_TRUE(lists.ok());
+    append_batch(arrow::RecordBatch::Make(
+            arrow::schema({arrow::field("raw_value", (*lists)->type())}), 2, {*lists}));
+    ASSERT_TRUE(_pipe->finish().ok());
+
+    LoadTableReader reader(source.get(), destination.get());
+    ASSERT_TRUE(prepare(reader, FileFormat::ARROW).ok());
+    Block output(destination->slots(), 0);
+    bool eos = false;
+    const auto status = reader.get_block(&output, &eos);
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("does not represent a whole number of days"),
+              std::string::npos)
+            << status;
+    EXPECT_EQ(output.rows(), 0);
     ASSERT_TRUE(reader.close().ok());
 }
 

@@ -124,7 +124,7 @@ enum TFileFormatType {
     FORMAT_JSON = 9,
     FORMAT_PROTO = 10,
     FORMAT_JNI = 11,
-    FORMAT_AVRO = 12, // Deprecated: reading this format is no longer supported.
+    FORMAT_AVRO = 12,
     FORMAT_CSV_LZ4BLOCK = 13,
     FORMAT_CSV_SNAPPYBLOCK = 14,
     FORMAT_WAL = 15,
@@ -135,7 +135,11 @@ enum TFileFormatType {
     FORMAT_ES_HTTP = 20,
     FORMAT_MONGODB = 21,
     // Older readers must reject this format instead of ignoring optional file or delete keys.
-    FORMAT_PARQUET_PME = 22
+    FORMAT_PARQUET_PME = 22,
+    // Plaintext ORC data with independently encrypted delete resources.
+    FORMAT_ORC_ENCRYPTED_DELETES = 23,
+    // AGS1 Avro data, or plaintext Avro data with independently encrypted delete resources.
+    FORMAT_AVRO_ENCRYPTED = 24
 }
 
 // In previous versions, the data compression format and file format were stored together, as TFileFormatType,
@@ -330,12 +334,17 @@ struct TFileAttributes {
 // redact_file_encryption.py runs after code generation to hide these fields in diagnostics.
 // Only binary/compact RPC preserves this payload; diagnostic JSON is deliberately lossy.
 struct TFileEncryptionInfo {
-    // Version 1: Parquet AES_GCM_V1, with an unwrapped file key and the exact SDK AAD prefix.
+    // Version 1: Parquet AES_GCM_V1. Version 2: GCM/CTR and signed plaintext footers, independent
+    // column keys, or AGS1 for Puffin deletion vectors. The physical descriptor selects the reader.
     1: optional i32 version;
     // Unwrapped file data-encryption key for the BE reader; never a KMS master key.
     2: optional binary key;
-    // Presence is required by version 1, including when the prefix is empty.
+    // Presence is required, including when the prefix is empty.
     3: optional binary aad_prefix;
+    // Version 2 only: independent Parquet column keys. Index = (row-group ordinal << 16) | leaf ordinal;
+    // each ordinal is 0..32767. AGS1 deletion-vector descriptors never carry column keys.
+    // Kept inside this redacted carrier so diagnostics and JSON cannot expose map values.
+    4: optional map<i32, binary> column_keys;
 }
 
 struct TIcebergDeleteFileDesc {
@@ -445,8 +454,8 @@ struct TPaimonFileDesc {
     // Reader implementation for logical paimon split. Native file split uses range format type.
     17: optional TPaimonReaderType reader_type;
     // Reserved for the Paimon Rust reader. Keep these ids aligned with branch-4.1.
-    18: optional string paimon_table_schema_json
-    19: optional string paimon_branch
+    18: optional string paimon_table_schema_json // deprecated; use scan-level paimon_table_desc
+    19: optional string paimon_branch // deprecated; use scan-level paimon_table_desc
     // Original Paimon RawFile.path() before Doris storage path normalization. Native readers use this
     // to materialize the public file-location metadata column. This master-only field is appended after
     // the branch-4.1 fields instead of reusing field 18.
@@ -633,6 +642,12 @@ struct TSearchFilter {
 
 // Optional vector search tuning. Logical query fields stay in TVectorSearchParams so providers
 // can reuse the same request and interpret the supported tuning fields independently.
+enum TVectorApproxMode {
+    FAST = 0,
+    NORMAL = 1,
+    ACCURATE = 2
+}
+
 struct TVectorSearchOptions {
     1: optional i32 nprobes
     2: optional i32 refine_factor
@@ -640,9 +655,7 @@ struct TVectorSearchOptions {
     4: optional bool use_index
     // Lance: -1 uses available CPU parallelism, 0 selects automatically, positive values cap it.
     5: optional i32 query_parallelism
-    // Reserved for branch-4.2 (#69852) until approx_mode is introduced on master:
-    // 6: optional TVectorApproxMode approx_mode
-    //    with enum TVectorApproxMode { FAST = 0, NORMAL = 1, ACCURATE = 2 }
+    6: optional TVectorApproxMode approx_mode
 }
 
 // The active union field identifies the logical search kind. A future hybrid field can contain both
@@ -971,6 +984,8 @@ struct TFileScanRangeParams {
     // Reserved for the scan-level Paimon vector search request in #69493.
     // The per-split physical payload stays in TPaimonFileDesc.vector_payload.
     42: optional TExternalSearchRequest external_search_request
+    // FE-pinned Paimon table, shared by all Rust splits in this scan node.
+    43: optional Descriptors.TPaimonTableDesc paimon_table_desc
 }
 
 struct TFileRangeDesc {

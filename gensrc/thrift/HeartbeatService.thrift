@@ -78,7 +78,13 @@ struct TBackendInfo {
     11: optional bool supports_paimon_rust_reader
     // Requires the native PME reader and authenticated, encrypted private RPC providers.
     12: optional bool supports_native_file_encryption
-    // 13: reserved for optional bool supports_lance_approx_mode on master.
+    // Explicit vector search modes must not be silently ignored by older readers.
+    13: optional bool supports_lance_approx_mode
+    // Keep field 13 reserved for Lance across upgrades; PME must have an independent wire ID.
+    // Version 2 additionally covers AGS1 deletion vectors and extended Parquet key/algorithm handling.
+    14: optional i32 native_file_encryption_version
+    // FORMAT_AVRO was reserved before native Avro data/delete reads were implemented.
+    15: optional bool supports_native_avro_reader
     // For cloud
     1000: optional i64 fragment_executing_count
     1001: optional i64 fragment_last_active_time

@@ -33,6 +33,7 @@ import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.thrift.TExternalSearchRequest;
 import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TLanceScanParams;
+import org.apache.doris.thrift.TVectorApproxMode;
 
 import org.apache.arrow.vector.types.pojo.Field;
 import org.apache.arrow.vector.types.pojo.Schema;
@@ -168,7 +169,16 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
     private List<ConnectorScanRange> planRanges(ConnectorSession session, ConnectorScanRequest request,
             ConnectorTableHandle handle, LanceTableMetadata metadata, LanceMetadataMetrics metrics) {
         if (handle instanceof LanceSearchTableHandle) {
-            return planSearch(session, (LanceSearchTableHandle) handle, metadata, metrics).ranges();
+            LanceSearchTableHandle search = (LanceSearchTableHandle) handle;
+            if (search.getRequest().isSetVectorSearchOptions()
+                    && search.getRequest().getVectorSearchOptions().isSetApproxMode()
+                    && search.getRequest().getVectorSearchOptions().getApproxMode() != TVectorApproxMode.NORMAL
+                    && !request.allBackendsSupport("lance-approx-mode")) {
+                // Old readers ignore the optional wire field. FAST/ACCURATE would then run as NORMAL
+                // on part of a rolling-upgrade cluster and mix different candidate policies.
+                throw new DorisConnectorException("Lance approx_mode requires all candidate backends to support it");
+            }
+            return planSearch(session, search, metadata, metrics).ranges();
         }
         List<ConnectorExpression> conjuncts = LancePredicateConverter.conjuncts(request.getFilter());
         // Any filter, pushed or not, makes the version's row count larger than the result.
@@ -269,17 +279,19 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
      */
     @Override
     public void appendExplainInfo(StringBuilder output, String prefix, Map<String, String> nodeProperties) {
-        if (LanceSearchPlan.isSearch(nodeProperties)) {
-            LanceSearchPlan.appendExplain(output, prefix, nodeProperties, nodeProperties.get(PROP_VERSION));
-            return;
-        }
         output.append(prefix).append("lanceCatalogType=").append(nodeProperties.get(PROP_CATALOG_TYPE))
                 .append("\n");
-        output.append(prefix).append("lanceVersion=").append(nodeProperties.get(PROP_VERSION)).append("\n");
+        if (!LanceSearchPlan.isSearch(nodeProperties)) {
+            output.append(prefix).append("lanceVersion=").append(nodeProperties.get(PROP_VERSION)).append("\n");
+        }
         output.append(prefix).append("lanceManagedVersioning=").append(nodeProperties.get(PROP_MANAGED_VERSIONING))
                 .append("\n");
         if (nodeProperties.containsKey(PROP_BRANCH)) {
             output.append(prefix).append("lanceBranch=").append(nodeProperties.get(PROP_BRANCH)).append("\n");
+        }
+        if (LanceSearchPlan.isSearch(nodeProperties)) {
+            LanceSearchPlan.appendExplain(output, prefix, nodeProperties, nodeProperties.get(PROP_VERSION));
+            return;
         }
         output.append(prefix).append("lanceFragments=").append(nodeProperties.get(PROP_FRAGMENTS)).append("\n");
         LanceScanPlan.appendExplain(output, prefix, nodeProperties);

@@ -26,6 +26,8 @@
 #include "common/status.h"
 #include "gtest/gtest_pred_impl.h"
 #include "runtime/runtime_profile.h"
+#include "storage/options.h"
+#include "storage/storage_engine.h"
 #include "testutil/test_util.h"
 #include "util/threadpool.h"
 
@@ -91,6 +93,21 @@ TEST_F(UniqueRowsetIdGeneratorTest, GenerateIdTest) {
     std::string rowset_mid_str = rowset_id.to_string().substr(16, 16);
     std::string backend_mid_str = backend_uid.to_string().substr(0, 16);
     EXPECT_EQ(rowset_mid_str, backend_mid_str);
+}
+
+// A process can build many engines (a unit test builds one per case), and the segment cache and
+// the page cache outlive them, keyed on rowset ids and on the file names made from them. If two
+// engines from default options shared a uid, both would name their first rowset
+// 020000000000000100000000000000000000000000000000, and the second would be handed the segment
+// the first one cached under that id.
+TEST_F(UniqueRowsetIdGeneratorTest, EnginesFromDefaultOptionsGenerateDistinctIds) {
+    RowsetId first_id;
+    {
+        StorageEngine engine {EngineOptions {}};
+        first_id = engine.next_rowset_id();
+    }
+    StorageEngine engine {EngineOptions {}};
+    EXPECT_NE(first_id, engine.next_rowset_id());
 }
 
 TEST_F(UniqueRowsetIdGeneratorTest, GenerateIdBenchmark) {

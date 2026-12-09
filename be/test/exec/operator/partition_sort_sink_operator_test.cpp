@@ -20,7 +20,9 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <memory>
+#include <thread>
 
 #include "core/block/block.h"
 #include "exec/operator/operator_helper.h"
@@ -29,6 +31,8 @@
 #include "testutil/mock/mock_descriptors.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/mock/mock_slot_ref.h"
+#include "util/countdown_latch.h"
+#include "util/defer_op.h"
 namespace doris {
 
 class PartitionSortOperatorMockOperator : public OperatorXBase {
@@ -79,7 +83,7 @@ struct PartitionSortOperatorTest : public ::testing::Test {
 
     std::shared_ptr<BasicSharedState> shared_state;
 
-    bool is_ready(std::vector<Dependency*> deps) {
+    bool is_ready(const std::vector<Dependency*>& deps) {
         for (auto* dep : deps) {
             if (!dep->ready()) {
                 return false;
@@ -179,37 +183,51 @@ struct PartitionSortOperatorTest : public ::testing::Test {
     }
 
     void test_thread_mutex() {
-        auto sink_func = [&]() {
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
-            Block block = ColumnHelper::create_block<DataTypeInt64>({1, 2, 3, 4});
-            EXPECT_TRUE(sink->sink(state.get(), &block, true));
-        };
-
-        auto source_func = [&]() {
+        const std::vector<int64_t> input {1, 2, 3, 4};
+        const auto dependencies = source_local_state->dependencies();
+        CountDownLatch source_waiting(1);
+        std::atomic<bool> sink_finished {false};
+        std::jthread source_thread([&] {
+            EXPECT_FALSE(is_ready(dependencies));
+            source_waiting.count_down();
+            std::vector<int64_t> rows;
             bool eos = false;
-            while (true) {
-                if (is_ready(source_local_state->dependencies())) {
-                    Block block;
-                    EXPECT_TRUE(source->get_block(state.get(), &block, &eos).ok());
-                    std::cout << "source block\n" << block.dump_data() << std::endl;
-                    if (eos) {
-                        break;
-                    }
+            // Each partition can return a data block and an empty block marking its end.
+            for (size_t i = 0; i < 2 * input.size() && !eos; ++i) {
+                while (!is_ready(dependencies) && !sink_finished.load()) {
+                    std::this_thread::yield();
+                }
+                ASSERT_TRUE(is_ready(dependencies)) << "source still blocked after the sink ended";
+                Block block;
+                auto status = source->get_block(state.get(), &block, &eos);
+                ASSERT_TRUE(status.ok()) << status;
+                for (size_t row = 0; row < block.rows(); ++row) {
+                    rows.push_back(block.get_by_position(0).column->get_int(row));
                 }
             }
-        };
+            EXPECT_TRUE(eos);
+            std::ranges::sort(rows);
+            EXPECT_EQ(input, rows);
+        });
 
-        std::thread sink_thread(sink_func);
-        std::thread source_thread(source_func);
-        sink_thread.join();
+        // Allow the source to observe each dependency transition during sink(), including
+        // readiness before the last partition is prepared. Wake it on any sink exit.
+        auto status = [&] {
+            Defer mark_finished {[&] { sink_finished.store(true); }};
+            source_waiting.wait();
+            Block block = ColumnHelper::create_block<DataTypeInt64>(input);
+            return sink->sink(state.get(), &block, true);
+        }();
         source_thread.join();
+        ASSERT_TRUE(status.ok()) << status;
     }
 };
 
 TEST_F(PartitionSortOperatorTest, test) {
     for (int i = 0; i < 100; i++) {
-        test_for_sink_and_source();
-        test_thread_mutex();
+        // One result per partition lets the reader check the data published at readiness.
+        test_for_sink_and_source(1, false, 1);
+        ASSERT_NO_FATAL_FAILURE(test_thread_mutex());
     }
 }
 

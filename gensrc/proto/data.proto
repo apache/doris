@@ -74,6 +74,7 @@ message PColumnMeta {
     optional int32 varbinary_length = 13 [default = -1];
     optional string spatial_crs = 14;
     optional string spatial_algorithm = 15;
+    optional PTypeDesc agg_state_result_type = 16;
 }
 
 message PBlock {

@@ -16,17 +16,14 @@
 # under the License.
 #
 ---
-name: 'Check Large File'
+name: PR Event Checks
 
 on:
   workflow_run:
     workflows: [Pull Request Events]
     types: [completed]
 
-permissions:
-  contents: read
-  pull-requests: write
-  issues: write
+permissions: {}
 
 jobs:
   resolve-event:
@@ -37,10 +34,28 @@ jobs:
       contents: read
       pull-requests: read
 
+  sync-status:
+    name: Sync review status
+    needs: resolve-event
+    strategy:
+      fail-fast: false
+      matrix:
+        head_sha: ${{ fromJSON(needs.resolve-event.outputs.head_shas) }}
+    uses: ./.github/workflows/code-review-aggregate-status.yml
+    with:
+      head_sha: ${{ matrix.head_sha }}
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+
   large-file-checker:
     needs: resolve-event
     if: needs.resolve-event.outputs.check_large_files == 'true'
     name: "Check large file"
+    permissions:
+      contents: read
+      pull-requests: write
     runs-on: ubuntu-24.04
     steps:
       # Replaces the previous checkout + ppremk/lfs-warning action with plain

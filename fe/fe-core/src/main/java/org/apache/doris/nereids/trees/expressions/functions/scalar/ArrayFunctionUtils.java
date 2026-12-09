@@ -81,7 +81,7 @@ final class ArrayFunctionUtils {
         return dataType.isNumericType() || dataType.isBooleanType() || dataType.isStringLikeType()
                 || dataType.isVarBinaryType() || dataType.isArrayType() || dataType.isIPType()
                 || (dataType.isDateLikeType() && !dataType.isTimeStampTzType())
-                || dataType.isTimeType() || dataType.isNullType();
+                || dataType.isTimeType() || dataType.isUuidType() || dataType.isNullType();
     }
 
     /** Whether the element type supports the serialized-key path used by variadic array functions. */

@@ -610,8 +610,17 @@ public class ConnectorPluginManager {
      * @return the matching provider, or empty if none matches
      */
     public Optional<ConnectorProvider> findProvider(String catalogType, Map<String, String> properties) {
+        return findProvider(catalogType, properties, false);
+    }
+
+    Optional<ConnectorProvider> findStandaloneCatalogProvider(String catalogType, Map<String, String> properties) {
+        return findProvider(catalogType, properties, true);
+    }
+
+    private Optional<ConnectorProvider> findProvider(String catalogType, Map<String, String> properties,
+            boolean standaloneOnly) {
         for (ConnectorProvider provider : providers) {
-            if (provider.supports(catalogType, properties)) {
+            if (provider.supports(catalogType, properties) && (!standaloneOnly || provider.isStandaloneCatalogType())) {
                 return Optional.of(provider);
             }
         }

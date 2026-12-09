@@ -22,6 +22,7 @@ import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.NamedColumnHandle;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
@@ -102,6 +103,102 @@ class LanceConnectorNativeTest {
         Assertions.assertEquals(Collections.singletonList("all_types"), metadata.listTableNames(session, "default"));
         Assertions.assertFalse(metadata.getTableHandle(session, "default", "missing").isPresent());
         Assertions.assertTrue(connector.testConnection(session).isSuccess());
+    }
+
+    @Test
+    void namespaceAndTableDdlRoundTripThroughTheConnector() {
+        metadata.createDatabase(session, "ddl_db", Collections.emptyMap());
+        connector.invalidateAll();
+        session = new LanceTestSession();
+        Assertions.assertTrue(metadata.databaseExists(session, "ddl_db"));
+        metadata.createTable(session, ConnectorCreateTableRequest.builder()
+                .dbName("ddl_db").tableName("ddl_table")
+                .columns(Collections.singletonList(new ConnectorColumn("id", ConnectorType.of("BIGINT"),
+                        null, true, null))).build());
+        connector.invalidateAll();
+        session = new LanceTestSession();
+        ConnectorTableHandle created = metadata.getTableHandle(session, "ddl_db", "ddl_table").get();
+        Assertions.assertEquals("id", metadata.getTableSchema(session, created).getColumns().get(0).getName());
+        metadata.addColumn(session, created, new ConnectorColumn("extra", ConnectorType.of("INT"), null, true, null),
+                null);
+        connector.invalidateAll();
+        session = new LanceTestSession();
+        Assertions.assertEquals(2, metadata.getTableSchema(session, created).getColumns().size());
+        metadata.renameColumn(session, created, "EXTRA", "renamed");
+        connector.invalidateAll();
+        session = new LanceTestSession();
+        Assertions.assertEquals("renamed", metadata.getTableSchema(session, created).getColumns().get(1).getName());
+        metadata.dropColumn(session, created, "RENAMED");
+        connector.invalidateAll();
+        session = new LanceTestSession();
+        Assertions.assertEquals(1, metadata.getTableSchema(session, created).getColumns().size());
+        metadata.dropTable(session, created);
+        connector.invalidateAll();
+        session = new LanceTestSession();
+        Assertions.assertFalse(metadata.getTableHandle(session, "ddl_db", "ddl_table").isPresent());
+        metadata.dropDatabase(session, "ddl_db", false, false);
+        connector.invalidateAll();
+        session = new LanceTestSession();
+        Assertions.assertFalse(metadata.databaseExists(session, "ddl_db"));
+    }
+
+    @Test
+    void tablePropertiesAndCommentsSurviveColumnEvolution() {
+        metadata.createTable(session, ConnectorCreateTableRequest.builder().dbName("default")
+                .tableName("ddl_properties").comment("table comment")
+                .properties(Collections.singletonMap("owner", "doris"))
+                .columns(Arrays.asList(new ConnectorColumn("id", ConnectorType.of("BIGINT"),
+                                "identifier", false, null),
+                        new ConnectorColumn("score", ConnectorType.of("INT"), null, true, null))).build());
+        connector.invalidateAll();
+        session = new LanceTestSession();
+        ConnectorTableHandle created = metadata.getTableHandle(session, "default", "ddl_properties").get();
+        String ddl = metadata.renderShowCreateTableDdl(session, created).get();
+        Assertions.assertTrue(ddl.contains("`id` BIGINT NOT NULL COMMENT \"identifier\""), ddl);
+        Assertions.assertTrue(ddl.contains("COMMENT \"table comment\""), ddl);
+        Assertions.assertTrue(ddl.contains("\"owner\" = \"doris\""), ddl);
+        Assertions.assertFalse(ddl.contains(warehouse.toString()), ddl);
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadata.modifyColumn(session, created,
+                        new ConnectorColumn("score", ConnectorType.of("BIGINT"), null, false, null)
+                                .withSpecified(true, false), null));
+        Assertions.assertEquals(ConnectorType.of("INT"),
+                column(metadata.getTableSchema(new LanceTestSession(), created), "score").getType());
+        metadata.modifyColumn(session, created,
+                new ConnectorColumn("score", ConnectorType.of("BIGINT"), null, true, null), null);
+        connector.invalidateAll();
+        session = new LanceTestSession();
+        Assertions.assertEquals(ConnectorType.of("BIGINT"),
+                column(metadata.getTableSchema(session, created), "score").getType());
+        metadata.modifyColumn(session, created,
+                new ConnectorColumn("score", ConnectorType.of("BIGINT"), null, false, null)
+                        .withSpecified(true, false), null);
+        connector.invalidateAll();
+        session = new LanceTestSession();
+        Assertions.assertFalse(column(metadata.getTableSchema(session, created), "score").isNullable());
+        Assertions.assertTrue(metadata.renderShowCreateTableDdl(session, created).get()
+                .contains("COMMENT \"table comment\""));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadata.renameTable(session, created, "renamed"));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadata.createDatabase(session, "default", Collections.emptyMap()));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadata.dropDatabase(session, "default", false, false));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadata.addColumn(session, created,
+                        new ConnectorColumn("ID", ConnectorType.of("BIGINT"), null, true, null), null));
+    }
+
+    @Test
+    void unchangedDecimalModifyKeepsTheType() {
+        ConnectorColumn decimal = new ConnectorColumn("amount", ConnectorType.of("DECIMAL32", 9, 2), null,
+                true, null);
+        metadata.createTable(session, ConnectorCreateTableRequest.builder().dbName("default")
+                .tableName("decimal_ddl").columns(Collections.singletonList(decimal)).build());
+        connector.invalidateAll();
+        session = new LanceTestSession();
+        ConnectorTableHandle created = metadata.getTableHandle(session, "default", "decimal_ddl").get();
+        Assertions.assertDoesNotThrow(() -> metadata.modifyColumn(session, created, decimal, null));
     }
 
     @Test

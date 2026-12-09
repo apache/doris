@@ -22,6 +22,7 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <unordered_set>
 
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/cloud_tablet.h"
@@ -54,6 +55,8 @@
 #include "storage/segment/segment_loader.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
+#include "storage/utils.h"
+#include "testutil/test_config.h"
 #include "util/thrift_util.h"
 
 namespace doris {
@@ -296,8 +299,50 @@ std::shared_ptr<TabletSchema> ReusableTestHelper::tablet_schema = []() {
         schema->append_column(TabletColumn(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
                                            FieldType::OLAP_FIELD_TYPE_BIGINT));
     }
+    // Point queries only run on unique key tables, which always have the hidden delete sign
+    // column; Reusable::init() looks it up.
+    TabletColumn delete_sign(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_REPLACE,
+                             FieldType::OLAP_FIELD_TYPE_TINYINT);
+    delete_sign.set_name(DELETE_SIGN);
+    schema->append_column(delete_sign);
     return schema;
 }();
+
+// Point queries only run on merge-on-write unique key tables, whose tablet schema always has the
+// hidden delete sign column. Reusable::init() looks that column up: for the block layout when the
+// tuple has the delete sign slot, and for the columns to read. A tablet schema without it must
+// fail the check rather than index the schema's columns with -1.
+TEST(ReusableTest, InitChecksTheTabletSchemaHasADeleteSignColumn) {
+    TabletSchema schema;
+    schema.append_column(TabletColumn(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
+                                      FieldType::OLAP_FIELD_TYPE_BIGINT));
+    ASSERT_EQ(schema.delete_sign_idx(), -1);
+
+    auto init = [&schema](bool with_delete_sign_slot) {
+        TDescriptorTableBuilder dtb;
+        TTupleDescriptorBuilder tuple_builder;
+        tuple_builder.add_slot(
+                TSlotDescriptorBuilder().type(TYPE_BIGINT).column_name("k1").column_pos(0).build());
+        if (with_delete_sign_slot) {
+            tuple_builder.add_slot(TSlotDescriptorBuilder()
+                                           .type(TYPE_TINYINT)
+                                           .column_name(DELETE_SIGN)
+                                           .column_pos(1)
+                                           .build());
+        }
+        tuple_builder.build(&dtb);
+        Reusable reusable;
+        static_cast<void>(
+                reusable.init(dtb.desc_tbl(), {}, TQueryOptions(), "+08:00", "", schema, 1));
+    };
+#ifndef NDEBUG
+    EXPECT_DEATH(init(false), "Check failed: schema.delete_sign_idx\\(\\) >= 0");
+    EXPECT_DEATH(init(true), "Check failed: schema.delete_sign_idx\\(\\) >= 0");
+#else
+    EXPECT_THROW(init(false), Exception);
+    EXPECT_THROW(init(true), Exception);
+#endif
+}
 
 // RowCache test class
 class RowCacheTest : public testing::Test {
@@ -561,10 +606,6 @@ TEST_F(LookupConnectionCacheTest, PQTestEntryLifetime) {
 class PointQuerySegmentReuseTest : public testing::TestWithParam<bool> {
 protected:
     void SetUp() override {
-        _saved_disable_row_cache = config::disable_storage_row_cache;
-        _saved_disable_segment_cache = config::disable_segment_cache;
-        config::disable_storage_row_cache = true;
-        config::disable_segment_cache = false;
         auto* env = ExecEnv::GetInstance();
         _saved_cache_manager = env->get_cache_manager();
         _cache_manager.reset(CacheManager::create_global_instance());
@@ -598,12 +639,10 @@ protected:
         _segment_loader.reset();
         env->set_cache_manager(_saved_cache_manager);
         _cache_manager.reset();
-        config::disable_storage_row_cache = _saved_disable_row_cache;
-        config::disable_segment_cache = _saved_disable_segment_cache;
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
     }
 
-    Status create_tablet() {
+    Status create_tablet(bool partial_row_store = false) {
         TabletMetaPB meta_pb;
         meta_pb.set_tablet_id(987654);
         meta_pb.set_enable_unique_key_merge_on_write(true);
@@ -612,9 +651,14 @@ protected:
         schema_pb->set_keys_type(UNIQUE_KEYS);
         schema_pb->set_num_short_key_columns(1);
         schema_pb->set_num_rows_per_row_block(1024);
-        schema_pb->set_next_column_unique_id(5);
-        schema_pb->set_delete_sign_idx(3);
+        schema_pb->set_next_column_unique_id(6);
+        schema_pb->set_delete_sign_idx(4);
         schema_pb->set_store_row_column(true);
+        if (partial_row_store) {
+            for (int uid : {1, 2, 3}) {
+                schema_pb->add_row_store_column_unique_ids(uid);
+            }
+        }
         auto add_column = [&](int uid, const std::string& name, const std::string& type, int length,
                               bool nullable) {
             auto* column = schema_pb->add_column();
@@ -630,8 +674,9 @@ protected:
         add_column(0, "k", "INT", 4, false);
         add_column(1, "v1", "INT", 4, false);
         add_column(2, "v2", "INT", 4, true);
-        add_column(3, DELETE_SIGN, "TINYINT", 1, false);
-        add_column(4, BeConsts::ROW_STORE_COL, "STRING", 2147483643, false);
+        add_column(3, "v3", "INT", 4, false);
+        add_column(4, DELETE_SIGN, "TINYINT", 1, false);
+        add_column(5, BeConsts::ROW_STORE_COL, "STRING", 2147483643, false);
         auto meta = std::make_shared<TabletMeta>();
         meta->init_from_pb(meta_pb);
         if (GetParam()) {
@@ -656,7 +701,8 @@ protected:
         return Status::OK();
     }
 
-    Status write_rowset(int64_t version, const std::vector<std::vector<int32_t>>& keys) {
+    Status write_rowset(int64_t version, const std::vector<std::vector<int32_t>>& keys,
+                        int8_t delete_sign = 0) {
         RowsetWriterContext context;
         context.rowset_id = _engine->next_rowset_id();
         context.tablet_id = _tablet->tablet_id();
@@ -682,8 +728,9 @@ protected:
                     } else {
                         columns[2]->insert(Field::create_field<TYPE_INT>(key * 100));
                     }
-                    columns[3]->insert_default();
-                    columns[4]->insert_default();
+                    columns[3]->insert(Field::create_field<TYPE_INT>(key * 1000));
+                    columns[4]->insert(Field::create_field<TYPE_TINYINT>(delete_sign));
+                    columns[5]->insert_default();
                 }
             }
             RETURN_IF_ERROR(writer.flush_single_block(&block));
@@ -712,13 +759,15 @@ protected:
         return Status::OK();
     }
 
-    Status prepare_executor(PointQueryExecutor* executor, const std::vector<int32_t>& keys) {
+    Status prepare_executor(PointQueryExecutor* executor, const std::vector<int32_t>& keys,
+                            const std::vector<int>& scan_positions = {0, 1, 2, 4},
+                            const std::vector<int>& output_positions = {0, 1, 2}) {
         TDescriptorTableBuilder descriptor_builder;
         TTupleDescriptorBuilder tuple_builder;
-        for (int pos = 0; pos < 4; ++pos) {
+        for (int pos : scan_positions) {
             const auto& column = _tablet->tablet_schema()->column(pos);
             auto slot = TSlotDescriptorBuilder()
-                                .type(pos == 3 ? TYPE_TINYINT : TYPE_INT)
+                                .type(pos == 4 ? TYPE_TINYINT : TYPE_INT)
                                 .column_name(column.name())
                                 .column_pos(pos)
                                 .nullable(column.is_nullable())
@@ -729,11 +778,12 @@ protected:
         tuple_builder.build(&descriptor_builder);
         auto descriptor = descriptor_builder.desc_tbl();
         std::vector<TExpr> output_exprs;
-        for (int pos = 0; pos < 3; ++pos) {
+        for (int pos : output_positions) {
             TExprNode node;
             node.__set_node_type(TExprNodeType::SLOT_REF);
             node.__set_type(descriptor.slotDescriptors[pos].slotType);
-            node.__set_is_nullable(_tablet->tablet_schema()->column(pos).is_nullable());
+            node.__set_is_nullable(
+                    _tablet->tablet_schema()->column(scan_positions[pos]).is_nullable());
             node.__set_num_children(0);
             TSlotRef slot_ref;
             slot_ref.__set_slot_id(descriptor.slotDescriptors[pos].id);
@@ -744,6 +794,8 @@ protected:
             output_exprs.push_back(expr);
         }
         TQueryOptions options;
+        options.__set_enable_short_circuit_query_access_column_store(
+                !_tablet->tablet_schema()->row_columns_uids().empty());
         executor->_tablet = _tablet;
         executor->_reusable = std::make_shared<Reusable>();
         RETURN_IF_ERROR(executor->_reusable->init(descriptor, output_exprs, options, "+08:00", "",
@@ -800,11 +852,14 @@ protected:
     CacheManager* _saved_cache_manager = nullptr;
     RowCache* _saved_row_cache = nullptr;
     SegmentLoader* _saved_segment_loader = nullptr;
-    bool _saved_disable_row_cache = true;
-    bool _saved_disable_segment_cache = false;
 };
 
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): gtest assertions expand to branches; keep the key/data lifetime checks together.
+DORIS_TEST_SUITE_CONFIG(PointQuerySegmentReuseTest) {
+    config::disable_storage_row_cache = true;
+    config::disable_segment_cache = false;
+}
+
 TEST_P(PointQuerySegmentReuseTest, ReuseAfterKeyLookupAndCacheEviction) {
     ASSERT_EQ(Status::OK(), create_tablet());
     std::vector<std::weak_ptr<segment_v2::Segment>> retained_segments;
@@ -857,7 +912,7 @@ TEST_P(PointQuerySegmentReuseTest, ReuseAfterKeyLookupAndCacheEviction) {
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): compare cold and cached execution using the same request and expected result.
 TEST_P(PointQuerySegmentReuseTest, LookupUpAndRowCacheHit) {
     ASSERT_EQ(Status::OK(), create_tablet());
-    config::disable_storage_row_cache = false;
+    test::set_config(config::disable_storage_row_cache, false);
     // MySQL text rows: length-prefixed cells, with 0xfb for SQL NULL.
     const std::vector<std::string> expected_rows {"\00230\003300\0043000", "\00210\003100\0041000",
                                                   "\00240\003400\0044000", "\00211\003110\373"};
@@ -886,6 +941,110 @@ TEST_P(PointQuerySegmentReuseTest, LookupUpAndRowCacheHit) {
             }
         }
         evict_segments();
+    }
+}
+
+TEST_P(PointQuerySegmentReuseTest, PartialRowStoreProjectionKeepsBlockRowsAligned) {
+    ASSERT_EQ(Status::OK(), create_tablet(true));
+    {
+        PointQueryExecutor executor;
+        ASSERT_EQ(Status::OK(), prepare_executor(&executor, {10}, {0, 1, 4}, {1}));
+        ASSERT_EQ(Status::OK(), executor._lookup_row_key());
+        ASSERT_EQ(executor._row_hits, 1);
+        EXPECT_EQ(executor._reusable->include_col_uids().size(), 3);
+        EXPECT_EQ(executor._reusable->missing_col_uids(), (std::unordered_set<int32_t> {4}));
+        ASSERT_EQ(Status::OK(), executor._lookup_row_data());
+        const auto& block = *executor._result_block;
+        for (const auto& column : block.get_columns()) {
+            ASSERT_EQ(column->size(), 1);
+        }
+        EXPECT_EQ(block.rows(), 1);
+        EXPECT_EQ(block.get_by_position(1).column->get_int(0), 100);
+        EXPECT_EQ(block.get_by_position(2).column->get_int(0), 0);
+    }
+    {
+        PointQueryExecutor executor;
+        ASSERT_EQ(Status::OK(), prepare_executor(&executor, {30, 99, 10, 20, 11}, {0, 2, 4}, {1}));
+        ASSERT_EQ(Status::OK(), executor._lookup_row_key());
+        ASSERT_EQ(executor._row_hits, 3);
+        ASSERT_EQ(Status::OK(), executor._lookup_row_data());
+        const auto& block = *executor._result_block;
+        for (const auto& column : block.get_columns()) {
+            ASSERT_EQ(column->size(), 3);
+        }
+        EXPECT_EQ(block.rows(), 3);
+        const auto& values = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+        EXPECT_EQ(values.get_nested_column().get_int(0), 3000);
+        EXPECT_EQ(values.get_nested_column().get_int(1), 1000);
+        EXPECT_FALSE(values.is_null_at(0));
+        EXPECT_FALSE(values.is_null_at(1));
+        EXPECT_TRUE(values.is_null_at(2));
+        for (size_t row = 0; row < 3; ++row) {
+            EXPECT_EQ(block.get_by_position(2).column->get_int(row), 0);
+        }
+    }
+    {
+        PointQueryExecutor executor;
+        ASSERT_EQ(Status::OK(), prepare_executor(&executor, {99, 20}, {0, 1, 4}, {1}));
+        ASSERT_EQ(Status::OK(), executor._lookup_row_key());
+        EXPECT_EQ(executor._row_hits, 0);
+        ASSERT_EQ(Status::OK(), executor._lookup_row_data());
+        for (const auto& column : executor._result_block->get_columns()) {
+            EXPECT_EQ(column->size(), 0);
+        }
+    }
+}
+
+TEST_P(PointQuerySegmentReuseTest, PartialRowStoreBypassesIncompleteRowCache) {
+    ASSERT_EQ(Status::OK(), create_tablet(true));
+    test::set_config(config::disable_storage_row_cache, false);
+    for (bool preloaded : {false, true}) {
+        PointQueryExecutor executor;
+        ASSERT_EQ(Status::OK(), prepare_executor(&executor, {10}, {0, 1, 4}, {0, 1}));
+        ASSERT_EQ(Status::OK(), executor._lookup_row_key());
+        EXPECT_EQ(executor._row_hits, 1);
+        EXPECT_EQ(executor._profile_metrics.row_cache_hits, 0);
+        const auto& context = executor._row_read_ctxs.front();
+        ASSERT_TRUE(context._row_location.has_value());
+        ASSERT_EQ(Status::OK(), executor._lookup_row_data());
+        const auto& block = *executor._result_block;
+        for (const auto& column : block.get_columns()) {
+            ASSERT_EQ(column->size(), 1);
+        }
+        EXPECT_EQ(block.get_by_position(0).column->get_int(0), 10);
+        EXPECT_EQ(block.get_by_position(1).column->get_int(0), 100);
+        EXPECT_EQ(block.get_by_position(2).column->get_int(0), 0);
+        RowCache::CacheHandle handle;
+        EXPECT_EQ(_row_cache->lookup({_tablet->tablet_id(), context._primary_key}, &handle),
+                  preloaded);
+        if (!preloaded) {
+            // Seed a real partial payload, as a BE without the fix could have cached it.
+            std::string value;
+            io::IOContext io_ctx;
+            io_ctx.reader_type = ReaderType::READER_QUERY;
+            ASSERT_EQ(Status::OK(),
+                      _tablet->lookup_row_data(context._primary_key, context._row_location.value(),
+                                               context._segment, *context._rowset_ptr,
+                                               executor._profile_metrics.read_stats, value, true,
+                                               &io_ctx));
+            RowCache::CacheHandle seeded_handle;
+            ASSERT_TRUE(_row_cache->lookup({_tablet->tablet_id(), context._primary_key},
+                                           &seeded_handle));
+        }
+    }
+}
+
+TEST_P(PointQuerySegmentReuseTest, PartialRowStoreFiltersDeleteSign) {
+    ASSERT_EQ(Status::OK(), create_tablet(true));
+    // No delete bitmap for key 50: its stored delete sign must still filter the row.
+    ASSERT_EQ(Status::OK(), write_rowset(3, {{50}}, 1));
+    PointQueryExecutor executor;
+    ASSERT_EQ(Status::OK(), prepare_executor(&executor, {50}, {0, 1, 4}, {1}));
+    ASSERT_EQ(Status::OK(), executor._lookup_row_key());
+    EXPECT_EQ(executor._row_hits, 1);
+    ASSERT_EQ(Status::OK(), executor._lookup_row_data());
+    for (const auto& column : executor._result_block->get_columns()) {
+        EXPECT_EQ(column->size(), 0);
     }
 }
 

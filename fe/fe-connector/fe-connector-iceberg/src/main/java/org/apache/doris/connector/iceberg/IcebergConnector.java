@@ -1090,6 +1090,8 @@ public class IcebergConnector implements Connector {
                 break;
         }
 
+        IcebergCatalogFactory.preserveHadoopGcsFileIO(catalogProps, catalogOptions, conf);
+
         // Every REST catalog (plain or iceberg.rest.session=user) is built as a session-aware RESTSessionCatalog
         // (not the all-in-one RESTCatalog) wrapped for 401 re-authentication. The default (non-delegated) catalog
         // is asCatalog(empty), identical to what a RESTCatalog exposes; wrapping it recovers a catalog-identity
@@ -1126,13 +1128,35 @@ public class IcebergConnector implements Connector {
         if (!chosenS3.isPresent() || !"OSS".equals(chosenS3.get().providerName())) {
             throw new DorisConnectorException("Iceberg dlf catalog requires OSS storage properties");
         }
+        Map<String, String> storageHadoopConfig = buildStorageHadoopConfig();
         DlfMetaStoreProperties dlf = (DlfMetaStoreProperties) MetaStoreProviders.bindForType(
-                IcebergCatalogProperties.TYPE_DLF, properties, buildStorageHadoopConfig());
-        Configuration conf = IcebergCatalogFactory.buildDlfConfiguration(dlf.toDlfCatalogConf());
+                IcebergCatalogProperties.TYPE_DLF, properties, storageHadoopConfig);
+        Map<String, String> dlfConf = dlf.toDlfCatalogConf();
+        Configuration conf;
+        AbstractHmsMetaStoreProperties proxyHms;
+        if ("DLF_ONLY".equals(dlfConf.get("dlf.catalog.proxyMode"))) {
+            conf = IcebergCatalogFactory.buildDlfConfiguration(dlfConf);
+            proxyHms = null;
+        } else {
+            // Proxy modes also open HMS clients: preserve their URI, resources and metadata identity
+            // without running FileIO under that identity or repeating the storage overlay afterwards.
+            AbstractHmsMetaStoreProperties hms = (AbstractHmsMetaStoreProperties) MetaStoreProviders.bindForType(
+                    IcebergCatalogProperties.TYPE_HMS, properties, storageHadoopConfig);
+            Map<String, String> overrides = hms.toHiveConfOverrides(IcebergConf.metastoreClientTimeoutSecond(context));
+            dlfConf.forEach((key, value) -> {
+                if (key.startsWith("dlf.")) {
+                    overrides.put(key, value);
+                }
+            });
+            conf = IcebergCatalogFactory.buildDlfConfiguration(hms.getConfResources(), overrides);
+            proxyHms = hms;
+        }
         Map<String, String> catalogOptions =
                 IcebergCatalogFactory.buildBaseCatalogProperties(properties, hasMetaCacheWeightLimit());
         return buildCatalogAuthenticated(IcebergCatalogProperties.TYPE_DLF, () -> {
-            DLFCatalog catalog = new DLFCatalog(chosenS3.get());
+            // Authenticator construction can initialize Hadoop UGI, so it must run under the plugin TCCL.
+            HadoopAuthenticator hmsAuth = proxyHms == null ? null : buildHmsAuthenticator(proxyHms);
+            DLFCatalog catalog = new DLFCatalog(chosenS3.get(), hmsAuth);
             catalog.setConf(conf);
             catalog.initialize(catalogName, catalogOptions);
             return catalog;
@@ -1469,6 +1493,10 @@ public class IcebergConnector implements Connector {
         }
         AbstractHmsMetaStoreProperties hms = (AbstractHmsMetaStoreProperties) MetaStoreProviders.bindForType(
                 IcebergCatalogProperties.TYPE_HMS, properties, storageHadoopConfig);
+        return buildHmsAuthenticator(hms);
+    }
+
+    private static HadoopAuthenticator buildHmsAuthenticator(AbstractHmsMetaStoreProperties hms) {
         Optional<KerberosAuthSpec> spec = hms.kerberos();
         if (spec.isPresent() && spec.get().hasCredentials()) {
             Configuration conf = IcebergCatalogFactory.assembleHiveConf(

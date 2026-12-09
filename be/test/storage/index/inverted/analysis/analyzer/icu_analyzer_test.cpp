@@ -27,18 +27,12 @@
 #include "storage/index/inverted/analysis/inverted_index_parser.h"
 #include "storage/index/inverted/analysis/text_stream_contract.h"
 #include "storage/index/inverted/clucene/lucene_analyzer_bridge.h"
+#include "testutil/test_config.h"
 
 namespace doris::segment_v2 {
 
 class ICUTokenizerTest : public ::testing::Test {
 protected:
-    void SetUp() override {
-        _saved_dict_path = config::inverted_index_dict_path;
-        config::inverted_index_dict_path = "./be/dict";
-    }
-
-    void TearDown() override { config::inverted_index_dict_path = _saved_dict_path; }
-
     // The builtin icu parser.
     static inverted_index::TextAnalyzerPtr icu_analyzer(bool lowercase) {
         return inverted_index::InvertedIndexAnalyzer::create_builtin_analyzer(
@@ -53,8 +47,11 @@ protected:
     }
 
 private:
-    std::string _saved_dict_path;
 };
+
+DORIS_TEST_SUITE_CONFIG(ICUTokenizerTest) {
+    config::inverted_index_dict_path = "./be/dict";
+}
 
 TEST_F(ICUTokenizerTest, TestICUTokenizer) {
     std::vector<std::string> datas;

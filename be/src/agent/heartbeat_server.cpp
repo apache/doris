@@ -107,8 +107,12 @@ void HeartbeatServer::heartbeat(THeartbeatResult& heartbeat_result,
         heartbeat_result.backend_info.__set_be_mem(MemInfo::physical_mem());
         // Reader enum support cannot be inferred from a release version during rolling upgrades.
         heartbeat_result.backend_info.__set_supports_paimon_rust_reader(true);
-        heartbeat_result.backend_info.__set_supports_native_file_encryption(
-                rpc_tls::supports_native_file_encryption());
+        heartbeat_result.backend_info.__set_supports_lance_approx_mode(true);
+        const bool encryption = rpc_tls::supports_native_file_encryption();
+        heartbeat_result.backend_info.__set_supports_native_file_encryption(encryption);
+        // The legacy boolean cannot prove the expanded reader contract to a newer FE.
+        heartbeat_result.backend_info.__set_native_file_encryption_version(encryption ? 2 : 0);
+        heartbeat_result.backend_info.__set_supports_native_avro_reader(true);
     }
     watch.stop();
     if (watch.elapsed_time() > 1000L * 1000L * 1000L) {

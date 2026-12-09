@@ -97,6 +97,9 @@ static void get_missing_and_include_cids(const TabletSchema& schema,
         missing_cids.insert(slot->col_unique_id());
     }
     // insert delete sign column id
+    // Point queries only run on merge-on-write unique key tables, whose tablet schema always has
+    // the hidden delete sign column.
+    DORIS_CHECK_GE(schema.delete_sign_idx(), 0);
     missing_cids.insert(schema.columns()[schema.delete_sign_idx()]->unique_id());
     if (target_rs_column_id == -1) {
         // no row store columns
@@ -188,6 +191,7 @@ Status Reusable::init(const TDescriptorTable& t_desc_tbl, const std::vector<TExp
 
     // get the delete sign idx in block
     if (has_delete_sign) {
+        DORIS_CHECK_GE(schema.delete_sign_idx(), 0);
         _delete_sign_idx = _col_uid_to_idx[schema.columns()[schema.delete_sign_idx()]->unique_id()];
     }
 
@@ -197,6 +201,17 @@ Status Reusable::init(const TDescriptorTable& t_desc_tbl, const std::vector<TExp
     }
     get_missing_and_include_cids(schema, output_slot_descs, _row_store_column_ids,
                                  _missing_col_uids, _include_col_uids);
+    // An empty include set means JSONB decodes every slot only for full-row storage.
+    // Otherwise, e.g. tuple [k, v, delete_sign] with row-store columns [v, z, w], k is
+    // read by neither storage path even though the two collections have the same size.
+    if (!has_full_row_store()) {
+        for (size_t i = 0; i < tuple_desc()->slots().size(); ++i) {
+            int uid = tuple_desc()->slots()[i]->col_unique_id();
+            if (!_include_col_uids.contains(uid) && !_missing_col_uids.contains(uid)) {
+                _unmaterialized_slot_indices.push_back(i);
+            }
+        }
+    }
 
     return Status::OK();
 }
@@ -514,9 +529,12 @@ Status PointQueryExecutor::_lookup_row_key() {
     io_ctx.file_cache_stats = &_profile_metrics.read_stats.file_cache_stats;
     io_ctx.remote_scan_cache_write_limiter = _remote_scan_cache_write_limiter.get();
     std::vector<std::unique_ptr<SegmentCacheHandle>> segment_caches(specified_rowsets.size());
+    // A cached partial row (e.g. only v) has no row location for reading k or the delete sign.
+    const bool use_row_cache =
+            !config::disable_storage_row_cache && _reusable->has_full_row_store();
     for (size_t i = 0; i < _row_read_ctxs.size(); ++i) {
         RowLocation location;
-        if (!config::disable_storage_row_cache) {
+        if (use_row_cache) {
             RowCache::CacheHandle cache_handle;
             auto hit_cache = RowCache::instance()->lookup(
                     {_tablet->tablet_id(), _row_read_ctxs[i]._primary_key}, &cache_handle);
@@ -569,7 +587,9 @@ Status PointQueryExecutor::_lookup_row_data() {
             std::string value;
             // fill block by row store
             if (_reusable->rs_column_uid() != -1) {
-                bool use_row_cache = !config::disable_storage_row_cache;
+                // Match the lookup guard: partial payloads cannot satisfy column-store reads.
+                const bool use_row_cache =
+                        !config::disable_storage_row_cache && _reusable->has_full_row_store();
                 io::IOContext io_ctx;
                 io_ctx.reader_type = ReaderType::READER_QUERY;
                 io_ctx.file_cache_stats = &_profile_metrics.read_stats.file_cache_stats;
@@ -651,19 +671,10 @@ Status PointQueryExecutor::_lookup_row_data() {
                             read_column, slot, row_ids, column, storage_read_options, iter));
                 }
             }
-        }
-        if (result_columns.size() > _reusable->include_col_uids().size()) {
-            // Padding rows for some columns that no need to output to mysql client
-            // eg. SELECT k1,v1,v2 FROM TABLE WHERE k1 = 1, k1 is not in output slots, tuple as bellow
-            // TupleDescriptor{id=1, tbl=table_with_column_group}
-            // SlotDescriptor{id=8, col=v1, colUniqueId=1 ...}
-            // SlotDescriptor{id=9, col=v2, colUniqueId=2 ...}
-            // thus missing in include_col_uids and missing_col_uids
-            for (auto& column : result_columns) {
-                int padding_rows = _row_hits - cast_set<int>(column->size());
-                if (padding_rows > 0) {
-                    column->insert_many_defaults(padding_rows);
-                }
+            // Keep every tuple slot aligned before the next key: JSONB decoding uses the
+            // first column's size as the number of rows already materialized.
+            for (size_t pos : _reusable->unmaterialized_slot_indices()) {
+                result_columns[pos]->insert_default();
             }
         }
     }

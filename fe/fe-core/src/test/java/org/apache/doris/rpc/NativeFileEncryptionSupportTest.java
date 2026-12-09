@@ -248,6 +248,7 @@ class NativeFileEncryptionSupportTest {
         BackendHbResponse heartbeat = new BackendHbResponse(id, 9060, 8040, 8060, now, now,
                 "fixture-version", Tag.VALUE_MIX, 0, 0, false, 8070);
         heartbeat.setNativeFileEncryptionSupported(supported);
+        heartbeat.setNativeFileEncryptionVersion(2);
         backend.handleHbResponse(heartbeat, false);
         return backend;
     }

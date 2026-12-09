@@ -48,6 +48,7 @@
 #include "core/string_buffer.hpp"
 #include "core/value/jsonb_value.h"
 #include "core/value/uuid_value.h"
+#include "core/value/variant/variant_assembler.h"
 #include "core/value/variant/variant_batch_builder.h"
 #include "core/value/variant/variant_parquet_encoding.h"
 #include "exec/common/variant_util.h"
@@ -90,7 +91,6 @@
 #include "storage/segment/variant/nested_group_provider.h"
 #include "storage/segment/variant/nested_group_streaming_write_plan.h"
 #include "storage/segment/variant/sparse_column_merge_iterator.h"
-#include "storage/segment/variant/v2/variant_assembler.h"
 #include "storage/segment/variant/v2/variant_column_writer.h"
 #include "storage/segment/variant/v2/variant_path_builder.h"
 #include "storage/segment/variant/v2/variant_shredder.h"
@@ -101,6 +101,8 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_manager.h"
 #include "testutil/creators.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "testutil/variant_util.h"
 #include "util/debug_points.h"
 #include "util/jsonb_writer.h"
@@ -291,14 +293,14 @@ TEST(VariantPathBuilderTest, MemoryFailureBypassesJsonbFallback) {
         segment_v2::VariantPathBuilder builder(PathInData("metric"));
         ASSERT_TRUE(builder.append(value, 0).ok());
         const bool old_enable_debug_points = config::enable_debug_points;
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->add_with_callback(
                 point, std::function<void()>([] {
                     throw Exception(ErrorCode::MEM_ALLOC_FAILED, "Injected allocation failure");
                 }));
         Defer cleanup {[&] {
             DebugPoints::instance()->remove(point);
-            config::enable_debug_points = old_enable_debug_points;
+            test::set_config(config::enable_debug_points, old_enable_debug_points);
         }};
         const Status status = builder.append(value, 1);
         EXPECT_TRUE(status.is<ErrorCode::MEM_ALLOC_FAILED>()) << status;
@@ -974,13 +976,52 @@ TEST(VariantPathBuilderTest, SelectsMaterializedAndSparsePathsInStableOrder) {
             {false, {"a", "b.c", "typed"}, {"a.c", "z"}},
             {true, {"a", "b.c"}, {"a.c", "z"}},
     };
+    const auto select = [&](size_t count, bool typed_paths_to_sparse,
+                            VariantSerializeTypePB serialize_type, size_t min_rows) {
+        segment_v2::VariantShredderOptions options;
+        options.max_subcolumns_count = count;
+        options.typed_paths_to_sparse = typed_paths_to_sparse;
+        options.serialize_type = serialize_type;
+        options.doc_materialization_min_rows = min_rows;
+        // the candidates come from a data file of 10 rows
+        return segment_v2::select_variant_paths(candidates, 10, options);
+    };
     for (const auto& test_case : cases) {
         SCOPED_TRACE(testing::Message()
                      << "typed_paths_to_sparse=" << test_case.typed_paths_to_sparse);
-        const auto selection =
-                segment_v2::select_variant_paths(candidates, 2, test_case.typed_paths_to_sparse);
+        const auto selection = select(2, test_case.typed_paths_to_sparse,
+                                      VariantSerializeTypePB::VARIANT_SERIALIZE_V1, 0);
         EXPECT_EQ(selected_paths(selection.materialized), test_case.materialized);
         EXPECT_EQ(selected_paths(selection.sparse), test_case.sparse);
+    }
+    // A count of 0 materializes every dynamic path under V1 and none under V2; typed paths stay.
+    const auto v1_zero = select(0, false, VariantSerializeTypePB::VARIANT_SERIALIZE_V1, 0);
+    EXPECT_EQ(selected_paths(v1_zero.materialized),
+              (std::vector<std::string> {"a", "a.c", "b.c", "typed", "z"}));
+    EXPECT_TRUE(v1_zero.sparse.empty());
+    const auto v2_zero = select(0, false, VariantSerializeTypePB::VARIANT_SERIALIZE_V2, 0);
+    EXPECT_EQ(selected_paths(v2_zero.materialized), (std::vector<std::string> {"typed"}));
+    EXPECT_EQ(selected_paths(v2_zero.sparse), (std::vector<std::string> {"a", "a.c", "b.c", "z"}));
+    // with typed_paths_to_sparse the typed path is not materialized either; this one has no row, so
+    // it is not stored at all
+    const auto v2_zero_typed_to_sparse =
+            select(0, true, VariantSerializeTypePB::VARIANT_SERIALIZE_V2, 0);
+    EXPECT_TRUE(v2_zero_typed_to_sparse.materialized.empty());
+    EXPECT_EQ(selected_paths(v2_zero_typed_to_sparse.sparse),
+              (std::vector<std::string> {"a", "a.c", "b.c", "z"}));
+    // Below the row threshold no dynamic path is materialized under either serialize type; typed
+    // paths stay. At the threshold the count applies again.
+    for (const auto serialize_type : {VariantSerializeTypePB::VARIANT_SERIALIZE_V1,
+                                      VariantSerializeTypePB::VARIANT_SERIALIZE_V2}) {
+        SCOPED_TRACE(testing::Message() << "serialize_type=" << serialize_type);
+        const auto below = select(2, false, serialize_type, 11);
+        EXPECT_EQ(selected_paths(below.materialized), (std::vector<std::string> {"typed"}));
+        EXPECT_EQ(selected_paths(below.sparse),
+                  (std::vector<std::string> {"a", "a.c", "b.c", "z"}));
+        const auto at = select(2, false, serialize_type, 10);
+        EXPECT_EQ(selected_paths(at.materialized),
+                  (std::vector<std::string> {"a", "b.c", "typed"}));
+        EXPECT_EQ(selected_paths(at.sparse), (std::vector<std::string> {"a.c", "z"}));
     }
 }
 
@@ -1037,7 +1078,9 @@ TEST(VariantShredderTest, SparseRowsUseByteOrderWithoutChangingStatisticsSelecti
             options.sparse_bucket_count = buckets;
             options.max_sparse_column_statistics_size = 1;
             options.doc_bucket_count = buckets;
-            options.doc_materialization_min_rows = 4;
+            // the threshold is the doc layout's here; the ordinary layout keeps none
+            options.doc_materialization_min_rows =
+                    layout == segment_v2::VariantShredderPhysicalLayout::DOC ? 4 : 0;
             segment_v2::VariantShredder shredder(options);
             segment_v2::VariantShredder::TestAccess::set_binary_cells_per_chunk(shredder, 2);
             ASSERT_TRUE(shredder.append(values.read_view(), 0, values.size()).ok());
@@ -1256,12 +1299,16 @@ TEST(VariantShredderTest, ChunkedBinaryTransposeMatchesSingleChunkForOrdinaryAnd
         SCOPED_TRACE(physical_layout == segment_v2::VariantShredderPhysicalLayout::ORDINARY
                              ? "ordinary"
                              : "doc");
+        // the threshold is the doc layout's here; the ordinary layout keeps none
         const segment_v2::VariantShredderOptions options {
                 .physical_layout = physical_layout,
                 .max_subcolumns_count = 1,
                 .sparse_bucket_count = 2,
                 .doc_bucket_count = 2,
-                .doc_materialization_min_rows = sparse_masks.size() + 1,
+                .doc_materialization_min_rows =
+                        physical_layout == segment_v2::VariantShredderPhysicalLayout::DOC
+                                ? sparse_masks.size() + 1
+                                : 0,
         };
         segment_v2::VariantShredder single_chunk(options);
         ASSERT_TRUE(single_chunk.append(values->read_view(), 0, values->size()).ok());
@@ -1383,9 +1430,11 @@ class ScopedVariantStorageParseMode {
 public:
     explicit ScopedVariantStorageParseMode(int32_t value)
             : _old_value(config::variant_storage_parse_mode) {
-        config::variant_storage_parse_mode = value;
+        test::set_config(config::variant_storage_parse_mode, value);
     }
-    ~ScopedVariantStorageParseMode() { config::variant_storage_parse_mode = _old_value; }
+    ~ScopedVariantStorageParseMode() {
+        test::set_config(config::variant_storage_parse_mode, _old_value);
+    }
 
 private:
     int32_t _old_value;
@@ -1501,6 +1550,9 @@ static void expect_data_and_inline_index_bytes(const ColumnWriter& writer,
 }
 
 class VariantColumnWriterReaderTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 public:
     // Parent VARIANT column with an extracted VARIANT subcolumn `v.payload`, i.e. the layout
     // VariantSubcolumnWriter is responsible for.
@@ -1538,7 +1590,7 @@ public:
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         Status st = tmp_file_dirs->init();
         EXPECT_TRUE(st.ok()) << st.to_json();
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // storage engine
         doris::EngineOptions options;
@@ -1601,9 +1653,7 @@ protected:
     RowsetSharedPtr create_variant_rowset(const std::vector<std::vector<std::string>>& batches,
                                           int64_t version, int64_t max_rows_per_segment = 200) {
         RowsetWriterContext ctx;
-        RowsetId rowset_id;
-        rowset_id.init(version + 1000);
-        ctx.rowset_id = rowset_id;
+        ctx.rowset_id = _engine_ref->next_rowset_id();
         ctx.rowset_type = BETA_ROWSET;
         ctx.data_dir = _data_dir.get();
         ctx.rowset_state = VISIBLE;
@@ -1693,13 +1743,13 @@ protected:
     }
 
     Status compact_escaped_rowsets(const std::vector<RowsetSharedPtr>& inputs, int group_width,
-                                   int64_t rowset_id, RowsetSharedPtr* output) {
+                                   RowsetSharedPtr* output) {
         auto schema = std::make_shared<TabletSchema>(*_tablet_schema);
         auto paths = std::make_shared<VariantCompactionPathsMap>();
         RETURN_IF_ERROR(variant_util::VariantCompactionUtil::get_extended_compaction_schema(
                 inputs, schema, *paths));
         RowsetWriterContext context;
-        context.rowset_id.init(rowset_id);
+        context.rowset_id = _engine_ref->next_rowset_id();
         context.rowset_type = BETA_ROWSET;
         context.data_dir = _data_dir.get();
         context.rowset_state = VISIBLE;
@@ -3422,6 +3472,178 @@ TEST_F(VariantColumnWriterReaderTest,
                               "{}",
                               "NULL",
                       }));
+}
+
+// variant_max_subcolumns_count == 0 materializes every dynamic path under V1 and none under V2;
+// the predefined typed path is materialized under both. The reader rebuilds the same value from
+// either layout.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- GTest macros inflate the matrix.
+TEST_F(VariantColumnWriterReaderTest, serialize_type_decides_what_count_zero_materializes) {
+    struct LayoutCase {
+        VariantSerializeTypePB serialize_type;
+        int64_t tablet_id;
+        std::string_view rowset_id;
+        bool expect_materialized;
+    };
+    const std::vector<LayoutCase> cases {
+            {.serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V1,
+             .tablet_id = 11201,
+             .rowset_id = "v1_count_zero_materializes_every_path",
+             .expect_materialized = true},
+            {.serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V2,
+             .tablet_id = 11202,
+             .rowset_id = "v2_count_zero_dynamic_paths_sparse",
+             .expect_materialized = false},
+    };
+    const std::vector<std::string> jsons {
+            R"({"hot":"h0","nested":{"a":1,"b":[1,2]},"typed":1})",
+            R"({"nested":{"c":{"deep":true}},"typed":2})",
+            R"({"hot":"h2","z":[3,4]})",
+    };
+    const std::vector<std::string_view> paths {"typed",    "hot",           "nested.a",
+                                               "nested.b", "nested.c.deep", "z"};
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.rowset_id);
+        TabletSchemaPB schema_pb;
+        schema_pb.set_keys_type(KeysType::DUP_KEYS);
+        construct_column(schema_pb.add_column(), 1, "VARIANT", "v",
+                         /*variant_max_subcolumns_count=*/0);
+        schema_pb.mutable_column(0)->set_variant_serialize_type(test_case.serialize_type);
+        _tablet_schema = std::make_shared<TabletSchema>();
+        _tablet_schema->init_from_pb(schema_pb);
+        auto typed = make_int_typed_path_template("typed");
+        _tablet_schema->mutable_column_by_uid(1).add_sub_column(typed);
+        init_tablet_from_current_schema(test_case.tablet_id);
+
+        ColumnPtr source;
+        DataTypePtr source_type;
+        ASSERT_TRUE(create_variant_writer_source(VariantWriterInput::V2, jsons, 0, false, {},
+                                                 &source, &source_type)
+                            .ok());
+        SegmentFooterPB footer;
+        std::string file_path;
+        ASSERT_TRUE(
+                write_variant_segment(source, source_type, test_case.rowset_id, &footer, &file_path)
+                        .ok());
+
+        // every path is either its own footer column or only in the sparse column's stats
+        const auto* sparse_meta =
+                find_footer_column_meta_by_relative_path(footer, SPARSE_COLUMN_PATH);
+        ASSERT_NE(sparse_meta, nullptr);
+        const auto& sparse_stats = sparse_meta->variant_statistics().sparse_column_non_null_size();
+        for (std::string_view path : paths) {
+            const bool materialized = path == "typed" || test_case.expect_materialized;
+            EXPECT_EQ(find_footer_column_meta_by_relative_path(footer, path) != nullptr,
+                      materialized)
+                    << path;
+            EXPECT_EQ(sparse_stats.count(std::string(path)) > 0, !materialized) << path;
+        }
+
+        std::vector<std::optional<std::string>> actual;
+        ASSERT_TRUE(read_variant_root_rows(footer, file_path, &actual).ok());
+        ASSERT_EQ(actual.size(), jsons.size());
+        for (size_t row = 0; row < jsons.size(); ++row) {
+            ASSERT_TRUE(actual[row].has_value()) << row;
+            EXPECT_EQ(*actual[row], jsons[row]) << row;
+        }
+    }
+}
+
+// V2 with count 0 and typed_paths_to_sparse writes no subcolumn: every path, the typed one too, is
+// only in the sparse column. The typed path is cast to its declared INT before it is stored, so "1"
+// reads back as 1, and "x", which cannot be cast, is dropped.
+TEST_F(VariantColumnWriterReaderTest, v2_count_zero_typed_paths_to_sparse_keeps_every_path_sparse) {
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(KeysType::DUP_KEYS);
+    construct_column(schema_pb.add_column(), 1, "VARIANT", "v",
+                     /*variant_max_subcolumns_count=*/0);
+    schema_pb.mutable_column(0)->set_variant_serialize_type(
+            VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
+    schema_pb.mutable_column(0)->set_variant_enable_typed_paths_to_sparse(true);
+    _tablet_schema = std::make_shared<TabletSchema>();
+    _tablet_schema->init_from_pb(schema_pb);
+    auto typed = make_int_typed_path_template("typed");
+    _tablet_schema->mutable_column_by_uid(1).add_sub_column(typed);
+    init_tablet_from_current_schema(11203);
+
+    const std::vector<std::string> jsons {
+            R"({"hot":"h0","nested":{"a":1},"typed":"1"})",
+            R"({"nested":{"b":[1,2]},"typed":"2"})",
+            R"({"hot":"h2","typed":"x"})",
+    };
+    ColumnPtr source;
+    DataTypePtr source_type;
+    ASSERT_TRUE(create_variant_writer_source(VariantWriterInput::V2, jsons, 0, false, {}, &source,
+                                             &source_type)
+                        .ok());
+    SegmentFooterPB footer;
+    std::string file_path;
+    ASSERT_TRUE(write_variant_segment(source, source_type, "v2_count_zero_typed_to_sparse", &footer,
+                                      &file_path)
+                        .ok());
+
+    // no subcolumn at all: every path is only in the sparse column
+    const auto* sparse_meta = find_footer_column_meta_by_relative_path(footer, SPARSE_COLUMN_PATH);
+    ASSERT_NE(sparse_meta, nullptr);
+    const auto& sparse_stats = sparse_meta->variant_statistics().sparse_column_non_null_size();
+    for (std::string_view path : {"typed", "hot", "nested.a", "nested.b"}) {
+        EXPECT_EQ(find_footer_column_meta_by_relative_path(footer, path), nullptr) << path;
+        EXPECT_TRUE(sparse_stats.count(std::string(path)) > 0) << path;
+    }
+    // "x" cannot be cast to INT, so only two rows keep the typed path
+    EXPECT_EQ(sparse_stats.at("typed"), 2);
+
+    std::vector<std::optional<std::string>> actual;
+    ASSERT_TRUE(read_variant_root_rows(footer, file_path, &actual).ok());
+    const std::vector<std::string> expected {
+            R"({"hot":"h0","nested":{"a":1},"typed":1})",
+            R"({"nested":{"b":[1,2]},"typed":2})",
+            R"({"hot":"h2"})",
+    };
+    ASSERT_EQ(actual.size(), expected.size());
+    for (size_t row = 0; row < expected.size(); ++row) {
+        ASSERT_TRUE(actual[row].has_value()) << row;
+        EXPECT_EQ(*actual[row], expected[row]) << row;
+    }
+}
+
+// A V2 column with count 0 materializes no dynamic path, so opening a segment of such a column that
+// holds one fails: here a segment written as V1, where count 0 materializes `a`, is opened with the
+// column declared V2.
+TEST_F(VariantColumnWriterReaderTest, reader_rejects_dynamic_subcolumn_of_v2_count_zero_column) {
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(KeysType::DUP_KEYS);
+    construct_column(schema_pb.add_column(), 1, "VARIANT", "v",
+                     /*variant_max_subcolumns_count=*/0);
+    schema_pb.mutable_column(0)->set_variant_serialize_type(
+            VariantSerializeTypePB::VARIANT_SERIALIZE_V1);
+    _tablet_schema = std::make_shared<TabletSchema>();
+    _tablet_schema->init_from_pb(schema_pb);
+    init_tablet_from_current_schema(11204);
+
+    ColumnPtr source;
+    DataTypePtr source_type;
+    ASSERT_TRUE(create_variant_writer_source(VariantWriterInput::V2, {R"({"a":1})", R"({"a":2})"},
+                                             0, false, {}, &source, &source_type)
+                        .ok());
+    SegmentFooterPB footer;
+    std::string file_path;
+    ASSERT_TRUE(write_variant_segment(source, source_type, "v1_count_zero_read_as_v2", &footer,
+                                      &file_path)
+                        .ok());
+    ASSERT_NE(find_footer_column_meta_by_relative_path(footer, "a"), nullptr);
+
+    schema_pb.mutable_column(0)->set_variant_serialize_type(
+            VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
+    auto v2_schema = std::make_shared<TabletSchema>();
+    v2_schema->init_from_pb(schema_pb);
+    io::FileReaderSPtr file_reader;
+    ASSERT_TRUE(io::global_local_filesystem()->open_file(file_path, &file_reader).ok());
+    std::shared_ptr<ColumnReader> column_reader;
+    const Status st = create_variant_root_reader(footer, file_reader, v2_schema, &column_reader);
+    EXPECT_TRUE(st.is<ErrorCode::INTERNAL_ERROR>()) << st;
+    EXPECT_NE(st.to_string().find("materializes path a"), std::string::npos) << st;
+    EXPECT_NE(st.to_string().find(file_path), std::string::npos) << st;
 }
 
 TEST_F(VariantColumnWriterReaderTest, v2_root_only_preserves_layout_validation) {
@@ -5460,6 +5682,18 @@ TEST_P(VariantSpecializedWriterCompatibilityTest, doc_compact_writer_round_trip)
     RowsetWriterContext rowset_ctx;
     rowset_ctx.write_type = DataWriteType::TYPE_DIRECT;
     rowset_ctx.tablet_schema = _tablet_schema;
+    // A doc value column is only in a compaction output schema, which chooses the dynamic paths
+    // that every doc bucket extracts; here up to the count of 3, all of them in bucket 0.
+    auto compaction_paths = std::make_shared<VariantCompactionPathsMap>();
+    auto& extracted_paths = (*compaction_paths)[parent_column.unique_id()].sub_path_set;
+    for (int j = 0; j < 10 && extracted_paths.size() < 3; ++j) {
+        const std::string key = "key" + std::to_string(j);
+        if (variant_util::variant_binary_shard_of(StringRef {key.data(), key.size()},
+                                                  kDocBuckets) == static_cast<uint32_t>(kBucket)) {
+            extracted_paths.insert(key);
+        }
+    }
+    rowset_ctx.variant_compaction_paths = compaction_paths;
 
     ColumnWriterOptions root_opts;
     root_opts.meta = footer.add_columns();
@@ -5640,12 +5874,7 @@ TEST_F(VariantColumnWriterReaderTest, test_doc_compact_sparse_write_array_gap) {
     constexpr int kDocBuckets = 1;
     constexpr int kBucket = 0;
 
-    struct ConfigGuard {
-        bool old_value;
-        ~ConfigGuard() { config::enable_variant_doc_sparse_write_subcolumns = old_value; }
-    };
-    ConfigGuard guard {config::enable_variant_doc_sparse_write_subcolumns};
-    config::enable_variant_doc_sparse_write_subcolumns = true;
+    test::set_config(config::enable_variant_doc_sparse_write_subcolumns, true);
 
     TabletSchemaPB schema_pb;
     schema_pb.set_keys_type(KeysType::DUP_KEYS);
@@ -5681,6 +5910,10 @@ TEST_F(VariantColumnWriterReaderTest, test_doc_compact_sparse_write_array_gap) {
     RowsetWriterContext rowset_ctx;
     rowset_ctx.write_type = DataWriteType::TYPE_DIRECT;
     rowset_ctx.tablet_schema = _tablet_schema;
+    // A doc value column is only in a compaction output schema, which chose `arr` to extract.
+    auto compaction_paths = std::make_shared<VariantCompactionPathsMap>();
+    (*compaction_paths)[parent_column.unique_id()].sub_path_set.insert("arr");
+    rowset_ctx.variant_compaction_paths = compaction_paths;
 
     TabletColumn extracted_doc_bucket_col = _tablet_schema->column(1);
     ColumnWriterOptions doc_compact_opts;
@@ -5742,12 +5975,7 @@ TEST_F(VariantColumnWriterReaderTest, test_write_doc_sparse_write_array_gap_and_
     constexpr int kRows = 2;
     constexpr int kDocBuckets = 1;
 
-    struct ConfigGuard {
-        bool old_value;
-        ~ConfigGuard() { config::enable_variant_doc_sparse_write_subcolumns = old_value; }
-    };
-    ConfigGuard guard {config::enable_variant_doc_sparse_write_subcolumns};
-    config::enable_variant_doc_sparse_write_subcolumns = true;
+    test::set_config(config::enable_variant_doc_sparse_write_subcolumns, true);
 
     TabletSchemaPB schema_pb;
     schema_pb.set_keys_type(KeysType::DUP_KEYS);
@@ -6516,14 +6744,10 @@ TEST_F(VariantColumnWriterReaderTest,
     constexpr int kRows = 2;
     constexpr double kExpectedFpp = 0.013;
 
-    auto old_enable_debug_points = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add_with_params("BloomFilterIndexWriter::create",
                                              {{"fpp", std::to_string(kExpectedFpp)}});
-    Defer defer([old_enable_debug_points]() {
-        DebugPoints::instance()->remove("BloomFilterIndexWriter::create");
-        config::enable_debug_points = old_enable_debug_points;
-    });
+    Defer defer([]() { DebugPoints::instance()->remove("BloomFilterIndexWriter::create"); });
 
     TabletSchemaPB schema_pb;
     schema_pb.set_keys_type(KeysType::DUP_KEYS);
@@ -9201,9 +9425,7 @@ TEST_F(VariantColumnWriterReaderTest, test_compaction_nokey_variant_uid0) {
     ASSERT_TRUE(st.ok()) << st.to_string();
 
     RowsetWriterContext ctx;
-    RowsetId rowset_id;
-    rowset_id.init(9999);
-    ctx.rowset_id = rowset_id;
+    ctx.rowset_id = _engine_ref->next_rowset_id();
     ctx.rowset_type = BETA_ROWSET;
     ctx.data_dir = _data_dir.get();
     ctx.rowset_state = VISIBLE;
@@ -9234,8 +9456,7 @@ TEST_F(VariantColumnWriterReaderTest, legacy_v1_segment_compaction_preserves_ful
 
     constexpr std::string_view FIXTURE =
             "./be/test/storage/test_data/variant/legacy_v1_compaction/segment_0.dat";
-    RowsetId legacy_rowset_id;
-    legacy_rowset_id.init(12002);
+    const auto legacy_rowset_id = _engine_ref->next_rowset_id();
     const std::string legacy_segment_path =
             local_segment_path(_tablet->tablet_path(), legacy_rowset_id.to_string(), 0);
     Status status =
@@ -9298,9 +9519,7 @@ TEST_F(VariantColumnWriterReaderTest, legacy_v1_segment_compaction_preserves_ful
     ASSERT_TRUE(status.ok()) << status;
 
     RowsetWriterContext context;
-    RowsetId output_rowset_id;
-    output_rowset_id.init(12004);
-    context.rowset_id = output_rowset_id;
+    context.rowset_id = _engine_ref->next_rowset_id();
     context.rowset_type = BETA_ROWSET;
     context.data_dir = _data_dir.get();
     context.rowset_state = VISIBLE;
@@ -9862,7 +10081,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedKeysSurviveWholeValueAndDocCompacti
                                 .ok());
         }
         RowsetWriterContext context;
-        context.rowset_id.init(doc ? 12345 : 12344);
+        context.rowset_id = _engine_ref->next_rowset_id();
         context.rowset_type = BETA_ROWSET;
         context.data_dir = _data_dir.get();
         context.rowset_state = VISIBLE;
@@ -9916,7 +10135,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedKeysChangeLayoutAcrossTwoRealCompac
         const std::vector<std::string> percent(5, R"({"a%2Eb":302})");
         auto second = create_variant_rowset({percent}, 2);
         RowsetSharedPtr output;
-        auto status = compact_escaped_rowsets({first, second}, width, 22400, &output);
+        auto status = compact_escaped_rowsets({first, second}, width, &output);
         ASSERT_TRUE(status.ok()) << status;
         ASSERT_TRUE(read_rowset_metas(output, &metas).ok());
         EXPECT_EQ(metas.columns(0).variant_path_encoding(), 1);
@@ -9932,7 +10151,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedKeysChangeLayoutAcrossTwoRealCompac
         const std::vector<std::string> dot(8, R"({"a.b":103})");
         auto third = create_variant_rowset({dot}, 3);
         RowsetSharedPtr final_output;
-        status = compact_escaped_rowsets({output, third}, width, 22401, &final_output);
+        status = compact_escaped_rowsets({output, third}, width, &final_output);
         ASSERT_TRUE(status.ok()) << status;
         ASSERT_TRUE(read_rowset_metas(final_output, &metas).ok());
         EXPECT_EQ(metas.columns(0).variant_path_encoding(), 1);
@@ -9979,7 +10198,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedDocCompactionMixesHybridAndDocOnlyS
         EXPECT_EQ(stats.materialized_columns, 0);
     }
     RowsetSharedPtr output;
-    auto status = compact_escaped_rowsets({first, second}, 1, 22420, &output);
+    auto status = compact_escaped_rowsets({first, second}, 1, &output);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_TRUE(read_rowset_metas(output, &metas).ok());
     VariantStorageParseWriteResult stats;
@@ -9992,7 +10211,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedDocCompactionMixesHybridAndDocOnlyS
     EXPECT_EQ(actual, std::vector<std::string>(6, json));
     auto third = create_variant_rowset({{json}}, 3);
     RowsetSharedPtr final_output;
-    status = compact_escaped_rowsets({output, third}, 2, 22421, &final_output);
+    status = compact_escaped_rowsets({output, third}, 2, &final_output);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_TRUE(read_rowset_metas(final_output, &metas).ok());
     collect_variant_footer_stats(metas, 0, &stats);
@@ -10014,7 +10233,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedUnlimitedAndFiniteCapsUseVerticalGr
             auto first = create_variant_rowset({{jsons[0], jsons[1]}}, 1);
             auto second = create_variant_rowset({{jsons[2]}}, 2);
             RowsetSharedPtr output;
-            auto status = compact_escaped_rowsets({first, second}, width, 22430, &output);
+            auto status = compact_escaped_rowsets({first, second}, width, &output);
             ASSERT_TRUE(status.ok()) << status;
             SegmentFooterPB metas;
             ASSERT_TRUE(read_rowset_metas(output, &metas).ok());
@@ -10034,9 +10253,7 @@ TEST_F(VariantColumnWriterReaderTest, EscapedUnlimitedAndFiniteCapsUseVerticalGr
 }
 
 TEST_F(VariantColumnWriterReaderTest, EscapedCompactionRejectsBadMarkersBeforePublication) {
-    const bool ordered = config::enable_ordered_data_compaction;
-    config::enable_ordered_data_compaction = false;
-    Defer restore([ordered] { config::enable_ordered_data_compaction = ordered; });
+    test::set_config(config::enable_ordered_data_compaction, false);
     for (uint32_t marker : {2}) {
         SCOPED_TRACE(marker);
         init_variant_tablet(12440 + marker, 0, false, false, false, 0, 0, true);
@@ -10245,7 +10462,7 @@ TEST_F(VariantColumnWriterReaderTest, CrossEncodingVariantSinkPreservesObjectsAn
                     _tablet_schema = target;
                     init_tablet_from_current_schema(12611, format);
                     RowsetWriterContext context;
-                    context.rowset_id.init(12612);
+                    context.rowset_id = _engine_ref->next_rowset_id();
                     context.rowset_type = BETA_ROWSET;
                     context.rowset_state = VISIBLE;
                     context.data_dir = _data_dir.get();

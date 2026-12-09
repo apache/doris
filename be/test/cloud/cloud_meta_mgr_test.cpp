@@ -38,6 +38,7 @@
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/tablet/tablet_meta.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/uid_util.h"
 
@@ -111,15 +112,11 @@ TEST_F(CloudMetaMgrTest, PreRowsetDeleteBitmapStatsRequestEncoding) {
     DeleteBitmap delete_bitmap(tablet->tablet_id());
     std::map<std::string, int64_t> rowset_to_versions;
 
-    int32_t old_write_version = config::delete_bitmap_store_write_version;
-    bool old_remove_agg_by_keys = config::enable_remove_agg_pre_rowsets_delete_bitmap_by_keys;
-    config::delete_bitmap_store_write_version = 1;
+    test::set_config(config::delete_bitmap_store_write_version, 1);
     auto* sp = SyncPoint::get_instance();
     sp->clear_all_call_backs();
     sp->enable_processing();
     Defer cleanup {[&] {
-        config::delete_bitmap_store_write_version = old_write_version;
-        config::enable_remove_agg_pre_rowsets_delete_bitmap_by_keys = old_remove_agg_by_keys;
         sp->disable_processing();
         sp->clear_all_call_backs();
     }};
@@ -146,7 +143,7 @@ TEST_F(CloudMetaMgrTest, PreRowsetDeleteBitmapStatsRequestEncoding) {
         return captured_req;
     };
 
-    config::enable_remove_agg_pre_rowsets_delete_bitmap_by_keys = false;
+    test::set_config(config::enable_remove_agg_pre_rowsets_delete_bitmap_by_keys, false);
     auto config_disabled_req = capture_request(nullptr);
     EXPECT_FALSE(config_disabled_req.enable_remove_agg_pre_rowsets_delete_bitmap_by_keys());
     EXPECT_FALSE(config_disabled_req.enable_remove_pre_rowsets_delete_bitmap_by_keys());
@@ -159,7 +156,7 @@ TEST_F(CloudMetaMgrTest, PreRowsetDeleteBitmapStatsRequestEncoding) {
     empty_stats.emplace(
             "second_rowset_without_delete_bitmap",
             std::vector<std::tuple<DeleteBitmap::SegmentId, DeleteBitmap::Version, size_t>> {});
-    config::enable_remove_agg_pre_rowsets_delete_bitmap_by_keys = true;
+    test::set_config(config::enable_remove_agg_pre_rowsets_delete_bitmap_by_keys, true);
     auto config_enabled_req = capture_request(&empty_stats);
     EXPECT_TRUE(config_enabled_req.enable_remove_agg_pre_rowsets_delete_bitmap_by_keys());
     EXPECT_TRUE(config_enabled_req.enable_remove_pre_rowsets_delete_bitmap_by_keys());

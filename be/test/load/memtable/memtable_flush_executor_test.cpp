@@ -50,6 +50,7 @@
 #include "storage/tablet/tablet_meta_manager.h"
 #include "storage/utils.h"
 #include "testutil/creators.h"
+#include "testutil/test_config.h"
 #include "util/countdown_latch.h"
 #include "util/defer_op.h"
 
@@ -166,7 +167,7 @@ protected:
     void SetUp() override {
         char buffer[1024];
         ASSERT_NE(getcwd(buffer, 1024), nullptr);
-        config::storage_root_path = std::string(buffer) + "/flush_test";
+        test::set_config(config::storage_root_path, std::string(buffer) + "/flush_test");
         auto st = io::global_local_filesystem()->delete_directory(config::storage_root_path);
         ASSERT_TRUE(st.ok()) << st;
         st = io::global_local_filesystem()->create_directory(config::storage_root_path);
@@ -312,7 +313,7 @@ protected:
 void set_up() {
     char buffer[1024];
     ASSERT_NE(getcwd(buffer, 1024), nullptr);
-    config::storage_root_path = std::string(buffer) + "/flush_test";
+    test::set_config(config::storage_root_path, std::string(buffer) + "/flush_test");
     auto st = io::global_local_filesystem()->delete_directory(config::storage_root_path);
     ASSERT_TRUE(st.ok()) << st;
     st = io::global_local_filesystem()->create_directory(config::storage_root_path);
@@ -344,13 +345,6 @@ TEST(MemTableFlushExecutorTest, TestDynamicThreadPoolUpdate) {
     auto* flush_executor = ExecEnv::GetInstance()->storage_engine().memtable_flush_executor();
     ASSERT_NE(flush_executor, nullptr);
 
-    // Store original config values
-    int32_t original_flush_thread_num = config::flush_thread_num_per_store;
-    int32_t original_high_priority_flush_thread_num =
-            config::high_priority_flush_thread_num_per_store;
-    int32_t original_max_flush_thread_num = config::max_flush_thread_num_per_cpu;
-    bool original_adaptive = config::enable_adaptive_flush_threads;
-
     // Test 1: Get initial thread pool sizes
     int initial_max_threads = flush_executor->flush_pool()->max_threads();
     int initial_min_threads = flush_executor->flush_pool()->min_threads();
@@ -358,17 +352,17 @@ TEST(MemTableFlushExecutorTest, TestDynamicThreadPoolUpdate) {
     EXPECT_GT(initial_min_threads, 0);
 
     // Disable adaptive mode so flush_thread_num_per_store takes effect
-    config::enable_adaptive_flush_threads = false;
+    test::set_config(config::enable_adaptive_flush_threads, false);
 
     // Test 2: Update flush_thread_num_per_store and verify thread pool updates
-    config::flush_thread_num_per_store = 10;
+    test::set_config(config::flush_thread_num_per_store, 10);
     flush_executor->update_memtable_flush_threads();
 
     int new_min_threads = flush_executor->flush_pool()->min_threads();
     EXPECT_EQ(new_min_threads, 10);
 
     // Test 3: Update max_flush_thread_num_per_cpu and verify thread pool updates
-    config::max_flush_thread_num_per_cpu = 2;
+    test::set_config(config::max_flush_thread_num_per_cpu, 2);
     flush_executor->update_memtable_flush_threads();
 
     int num_cpus = std::thread::hardware_concurrency();
@@ -379,26 +373,19 @@ TEST(MemTableFlushExecutorTest, TestDynamicThreadPoolUpdate) {
     }
 
     // Test 4: Update high_priority_flush_thread_num_per_store
-    config::high_priority_flush_thread_num_per_store = 8;
+    test::set_config(config::high_priority_flush_thread_num_per_store, 8);
     flush_executor->update_memtable_flush_threads();
     // Note: We can't directly access _high_prio_flush_pool, but update should not crash
 
     // Test 5: Set very small values
-    config::flush_thread_num_per_store = 0; // Should be adjusted to 1 by std::max
+    test::set_config(config::flush_thread_num_per_store, 0); // Should be adjusted to 1 by std::max
     flush_executor->update_memtable_flush_threads();
     EXPECT_GE(flush_executor->flush_pool()->min_threads(), 1);
 
     // Test 6: Set large values
-    config::flush_thread_num_per_store = 100;
+    test::set_config(config::flush_thread_num_per_store, 100);
     flush_executor->update_memtable_flush_threads();
     EXPECT_GE(flush_executor->flush_pool()->min_threads(), 1);
-
-    // Restore original config values
-    config::flush_thread_num_per_store = original_flush_thread_num;
-    config::high_priority_flush_thread_num_per_store = original_high_priority_flush_thread_num;
-    config::max_flush_thread_num_per_cpu = original_max_flush_thread_num;
-    config::enable_adaptive_flush_threads = original_adaptive;
-    flush_executor->update_memtable_flush_threads();
 
     // Cleanup
     tear_down();
@@ -411,30 +398,21 @@ TEST(MemTableFlushExecutorTest, TestConfigUpdateTrigger) {
     auto* flush_executor = ExecEnv::GetInstance()->storage_engine().memtable_flush_executor();
     ASSERT_NE(flush_executor, nullptr);
 
-    // Store original config values
-    int32_t original_flush_thread_num = config::flush_thread_num_per_store;
-    bool original_adaptive = config::enable_adaptive_flush_threads;
-
     // Disable adaptive mode so flush_thread_num_per_store takes effect
-    config::enable_adaptive_flush_threads = false;
+    test::set_config(config::enable_adaptive_flush_threads, false);
     flush_executor->update_memtable_flush_threads();
 
     // Get initial thread pool size
     int initial_min_threads = flush_executor->flush_pool()->min_threads();
 
     // Test: Simulate config update via set_config
-    config::flush_thread_num_per_store = 15;
+    test::set_config(config::flush_thread_num_per_store, 15);
     config::update_config("flush_thread_num_per_store", "15");
 
     // Verify thread pool was updated
     int updated_min_threads = flush_executor->flush_pool()->min_threads();
     EXPECT_EQ(updated_min_threads, 15);
     EXPECT_NE(updated_min_threads, initial_min_threads);
-
-    // Restore original config values
-    config::flush_thread_num_per_store = original_flush_thread_num;
-    config::enable_adaptive_flush_threads = original_adaptive;
-    flush_executor->update_memtable_flush_threads();
 
     // Cleanup
     tear_down();
@@ -447,28 +425,17 @@ TEST(MemTableFlushExecutorTest, TestThreadPoolMinMaxRelationship) {
     auto* flush_executor = ExecEnv::GetInstance()->storage_engine().memtable_flush_executor();
     ASSERT_NE(flush_executor, nullptr);
 
-    // Store original config values
-    int32_t original_flush_thread_num = config::flush_thread_num_per_store;
-    int32_t original_max_flush_thread_num = config::max_flush_thread_num_per_cpu;
-    bool original_adaptive = config::enable_adaptive_flush_threads;
-
     // Disable adaptive mode so flush_thread_num_per_store takes effect
-    config::enable_adaptive_flush_threads = false;
+    test::set_config(config::enable_adaptive_flush_threads, false);
 
     // Test: Ensure min_threads <= max_threads always
-    config::flush_thread_num_per_store = 20;
-    config::max_flush_thread_num_per_cpu = 1; // Very restrictive
+    test::set_config(config::flush_thread_num_per_store, 20);
+    test::set_config(config::max_flush_thread_num_per_cpu, 1); // Very restrictive
     flush_executor->update_memtable_flush_threads();
 
     int min_threads = flush_executor->flush_pool()->min_threads();
     int max_threads = flush_executor->flush_pool()->max_threads();
     EXPECT_LE(min_threads, max_threads);
-
-    // Restore original config values
-    config::flush_thread_num_per_store = original_flush_thread_num;
-    config::max_flush_thread_num_per_cpu = original_max_flush_thread_num;
-    config::enable_adaptive_flush_threads = original_adaptive;
-    flush_executor->update_memtable_flush_threads();
 
     // Cleanup
     tear_down();

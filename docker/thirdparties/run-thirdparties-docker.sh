@@ -1454,54 +1454,38 @@ start_hive_stack() {
 }
 
 start_iceberg() {
-    # iceberg
-    ICEBERG_DIR=${ROOT}/docker-compose/iceberg
+    local iceberg_dir="${ROOT}/docker-compose/iceberg"
+    local compose_file="${iceberg_dir}/iceberg.yaml"
+    local env_file="${iceberg_dir}/iceberg.env"
+
     if [[ "${HOST_OS}" == "Darwin" ]]; then
         export ICEBERG_POSTGRES_IMAGE="${ICEBERG_POSTGRES_IMAGE:-postgres:14}"
     fi
-    render_uid_template "${ROOT}/docker-compose/iceberg/iceberg.yaml.tpl" "${ROOT}/docker-compose/iceberg/iceberg.yaml"
-    render_uid_template "${ROOT}/docker-compose/iceberg/entrypoint.sh.tpl" "${ROOT}/docker-compose/iceberg/entrypoint.sh"
-    cp "${ROOT}/docker-compose/iceberg/entrypoint.sh" "${ROOT}/docker-compose/iceberg/scripts/entrypoint.sh"
-    register_stack_metadata "iceberg" "${ROOT}/docker-compose/iceberg/iceberg.yaml" "${ROOT}/docker-compose/iceberg/iceberg.env"
-    compose_down_stack "${ROOT}/docker-compose/iceberg/iceberg.yaml" "${ROOT}/docker-compose/iceberg/iceberg.env" --remove-orphans
-    if [[ "${STOP}" -ne 1 ]]; then
-        # data/ is extracted from the fixture archive once and then reused. A data/ from an older archive lacks
-        # jars that iceberg.yaml now mounts, and Compose would create empty directories in their place, so
-        # start over from the current archive.
-        if [[ -d "${ICEBERG_DIR}/data" ]]; then
-            local jar
-            for jar in $(grep -o '\./data/input/jars/[^:]*\.jar' "${ICEBERG_DIR}/iceberg.yaml"); do
-                if [[ ! -f "${ICEBERG_DIR}/${jar#./}" ]]; then
-                    echo "${ICEBERG_DIR}/${jar#./} is missing, ${ICEBERG_DIR}/data is from an older archive"
-                    reset_data_dirs "${ICEBERG_DIR:?}/data"
-                    rmdir "${ICEBERG_DIR}/data"
-                    break
-                fi
-            done
-        fi
-        if [[ ! -d "${ICEBERG_DIR}/data" ]]; then
-            echo "${ICEBERG_DIR}/data does not exist"
-            (
-                cd "${ICEBERG_DIR}" || exit 1
-                rm -f iceberg_data*.zip
-                if [[ "${HOST_OS}" == "Darwin" ]]; then
-                    curl -fL -o iceberg_data_spark40_paimon142.zip \
-                        "https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/iceberg_data_spark40_paimon142.zip"
-                else
-                    wget -P "${ROOT}/docker-compose/iceberg" \
-                        "https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/iceberg_data_spark40_paimon142.zip"
-                fi
-                unzip iceberg_data_spark40_paimon142.zip
-                mv iceberg_data data
-                rm -rf iceberg_data_spark40_paimon142.zip
-            )
-        else
-            echo "${ICEBERG_DIR}/data exist, continue !"
-        fi
+    render_uid_template "${compose_file}.tpl" "${compose_file}"
+    render_uid_template "${iceberg_dir}/entrypoint.sh.tpl" "${iceberg_dir}/scripts/entrypoint.sh"
+    register_stack_metadata "iceberg" "${compose_file}" "${env_file}"
 
-        bash "${ICEBERG_DIR}/encryption/prepare-jars.sh"
-        compose_up_stack "${ROOT}/docker-compose/iceberg/iceberg.yaml" "${ROOT}/docker-compose/iceberg/iceberg.env" -d --wait
+    if [[ "${STOP}" -eq 1 ]]; then
+        compose_down_stack "${compose_file}" "${env_file}" --remove-orphans
+        return
     fi
+
+    if [[ ! -d "${iceberg_dir}/data" ]]; then
+        (
+            archive_dir="$(mktemp -d "${iceberg_dir}/.fixture.XXXXXX")"
+            trap 'rm -rf "${archive_dir}"' EXIT
+            curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 \
+                "https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/iceberg_data_spark40_paimon142.zip" \
+                -o "${archive_dir}/fixture.zip"
+            unzip -q "${archive_dir}/fixture.zip" -d "${archive_dir}"
+            mv "${archive_dir}/iceberg_data" "${iceberg_dir}/data"
+        )
+    fi
+
+    bash "${iceberg_dir}/prepare-jars.sh"
+    bash "${iceberg_dir}/prepare-paimon-jars.sh"
+    compose_down_stack "${compose_file}" "${env_file}" --remove-orphans
+    compose_up_stack "${compose_file}" "${env_file}" -d --wait
 }
 
 start_hudi() {

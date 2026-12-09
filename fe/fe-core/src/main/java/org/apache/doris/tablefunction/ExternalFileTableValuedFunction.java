@@ -94,6 +94,7 @@ import org.apache.doris.thrift.THdfsParams;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TPrimitiveType;
 import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.thrift.TVariantSerializeType;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
@@ -581,7 +582,8 @@ public abstract class ExternalFileTableValuedFunction extends TableValuedFunctio
                     /*variantEnableDocMode*/ enableDocMode,
                     /*variantDocMaterializationMinRows*/ 0,
                     /*variantDocShardCount*/ 0,
-                    /*enableNestedGroup*/ false);
+                    /*enableNestedGroup*/ false,
+                    /*variantSerializeType*/ TVariantSerializeType.V1);
             parsedNodes = 1;
         } else {
             type = ScalarType.createType(PrimitiveType.fromThrift(tPrimitiveType),
@@ -619,6 +621,10 @@ public abstract class ExternalFileTableValuedFunction extends TableValuedFunctio
             }
             columnLowerNames.add(colLowerName);
             columns.add(new Column(colName, ScalarType.createVarcharType(ScalarType.MAX_VARCHAR_LENGTH), false));
+        }
+        if (columns.isEmpty() && fileFormatProperties.getFileFormatType() == TFileFormatType.FORMAT_AVRO) {
+            // Zero-field records still have rows; a nullable missing column carries COUNT(*) batches.
+            columns.add(new Column("__dummy_col", ScalarType.createStringType(), true));
         }
     }
 
