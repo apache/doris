@@ -66,6 +66,7 @@ public class JdbcScanNode extends ExternalScanNode {
 
     private final List<String> columns = new ArrayList<String>();
     private final List<String> filters = new ArrayList<String>();
+    private final List<String> clickHouseTimestampRangeFilters = new ArrayList<>();
     private final List<Expr> pushedDownConjuncts = new ArrayList<>();
     private String tableName;
     private TOdbcTableType jdbcType;
@@ -146,7 +147,11 @@ public class JdbcScanNode extends ExternalScanNode {
 
         for (Expr individualConjunct : pushDownConjuncts) {
             String filter = conjunctExprToString(jdbcType, individualConjunct, tbl);
-            filters.add(filter);
+            if (jdbcType == TOdbcTableType.CLICKHOUSE && isClickHouseTimestampRange(individualConjunct)) {
+                clickHouseTimestampRangeFilters.add(filter);
+            } else {
+                filters.add(filter);
+            }
             pushedDownConjuncts.add(individualConjunct);
         }
     }
@@ -155,6 +160,11 @@ public class JdbcScanNode extends ExternalScanNode {
             ExternalFunctionRules functionRules) {
         List<Expr> pushDownConjuncts = new ArrayList<>();
         for (Expr p : conjunctsList) {
+            // Manual JDBC schemas do not establish the physical type behind a declared TIMESTAMPTZ.
+            if (jdbcType == TOdbcTableType.CLICKHOUSE && isClickHouseTimestampRange(p)
+                    && !(desc.getTable() instanceof JdbcExternalTable)) {
+                continue;
+            }
             if (shouldPushDownConjunct(jdbcType, p)) {
                 List<Expr> individualConjuncts = p.getConjuncts();
                 for (Expr individualConjunct : individualConjuncts) {
@@ -421,10 +431,18 @@ public class JdbcScanNode extends ExternalScanNode {
         }
 
         sql.append(Joiner.on(", ").join(columns));
-        // Filter source columns before introducing same-name timestamp projections.
-        boolean filterBeforeProjection = jdbcType == TOdbcTableType.CLICKHOUSE && projectsTimestamps;
+        // Only the new native bounds precede projection; existing predicates retain alias semantics.
+        boolean filterBeforeProjection = jdbcType == TOdbcTableType.CLICKHOUSE
+                && !clickHouseTimestampRangeFilters.isEmpty();
         if (filterBeforeProjection) {
-            sql.append(" FROM (SELECT * FROM ").append(tableName);
+            List<String> sourceColumns = desc.getSlots().stream()
+                    .map(slot -> tbl.getProperRemoteColumnName(jdbcType, slot.getColumn().getName()))
+                    .collect(Collectors.toList());
+            // A wildcard excludes ALIAS/MATERIALIZED columns and can require unrelated column privileges.
+            sql.append(" FROM (SELECT ").append(Joiner.on(", ").join(sourceColumns));
+            sql.append(" FROM ").append(tableName).append(" WHERE (");
+            sql.append(Joiner.on(") AND (").join(clickHouseTimestampRangeFilters));
+            sql.append(")) doris_jdbc_source");
         } else {
             sql.append(" FROM ").append(tableName);
         }
@@ -433,10 +451,6 @@ public class JdbcScanNode extends ExternalScanNode {
             sql.append(" WHERE (");
             sql.append(Joiner.on(") AND (").join(filters));
             sql.append(")");
-        }
-
-        if (filterBeforeProjection) {
-            sql.append(") doris_jdbc_source");
         }
 
         // Other DataBase use limit do top n

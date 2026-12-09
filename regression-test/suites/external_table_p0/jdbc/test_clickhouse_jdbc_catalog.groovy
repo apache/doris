@@ -28,8 +28,10 @@ suite("test_clickhouse_jdbc_catalog", "p0,external,clickhouse,external_docker,ex
         String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
         String s3_endpoint = getS3Endpoint()
         String bucket = getS3BucketName()
-        String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/clickhouse-jdbc-0.4.2-all.jar"
-        String driver_url_7 = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/clickhouse-jdbc-0.7.1-patch1-all.jar"
+        String driver_url = context.config.otherConfigs.getOrDefault("clickhouseJdbcDriver42",
+                "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/clickhouse-jdbc-0.4.2-all.jar")
+        String driver_url_7 = context.config.otherConfigs.getOrDefault("clickhouseJdbcDriver71",
+                "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/clickhouse-jdbc-0.7.1-patch1-all.jar")
 
         String inDorisTable = "test_clickhouse_jdbc_doris_in_tb";
 
@@ -112,6 +114,51 @@ suite("test_clickhouse_jdbc_catalog", "p0,external,clickhouse,external_docker,ex
             where dt2 >= '2022-01-01 23:59:59.999999'
                 and dt2 < '2022-01-02 00:00:00.000000' order by id"""
 
+
+        def executeClickHouse = { String statement ->
+            sql("CALL EXECUTE_STMT('${catalog_name}', '" + statement.replace("'", "''") + "')")
+        }
+        executeClickHouse("DROP TABLE IF EXISTS doris_test.jdbc_timestamp_generated")
+        executeClickHouse("""CREATE TABLE doris_test.jdbc_timestamp_generated (
+            id UInt8, ts DateTime64(6, 'Asia/Shanghai'),
+            materialized_ts DateTime64(6, 'Asia/Shanghai') MATERIALIZED ts,
+            alias_ts DateTime64(6, 'Asia/Shanghai') ALIAS ts) ENGINE = MergeTree ORDER BY id""")
+        executeClickHouse("""INSERT INTO doris_test.jdbc_timestamp_generated (id, ts) VALUES
+            (1, '2022-01-02 00:00:00.000000'), (2, '2022-01-02 00:02:00.000000')""")
+        executeClickHouse("DROP TABLE IF EXISTS doris_test.jdbc_timestamp_nanos")
+        executeClickHouse("""CREATE TABLE doris_test.jdbc_timestamp_nanos (
+            id UInt8, a DateTime64(9, 'Asia/Shanghai'), b DateTime64(9, 'Asia/Shanghai')) ENGINE = MergeTree ORDER BY id""")
+        executeClickHouse("""INSERT INTO doris_test.jdbc_timestamp_nanos VALUES
+            (1, '2022-01-02 00:00:00.000000000', '2022-01-02 00:00:00.000000001'),
+            (2, '2022-01-02 00:00:00.000001000', '2022-01-02 00:00:00.000001999'),
+            (3, '2022-01-02 00:00:00.000001999', '2022-01-02 00:00:00.000002000'),
+            (4, '2022-01-02 00:02:00.000000000', '2022-01-02 00:02:00.000000000')""")
+        executeClickHouse("DROP TABLE IF EXISTS doris_test.jdbc_timestamp_text")
+        executeClickHouse("CREATE TABLE doris_test.jdbc_timestamp_text (ts String) ENGINE = Memory")
+        executeClickHouse("""INSERT INTO doris_test.jdbc_timestamp_text VALUES
+            ('2022-01-01 23:59:59.999999'), ('2022-01-02 00:00:00.000001'), ('2022-01-02 00:02:00')""")
+        sql """REFRESH CATALOG ${catalog_name}"""
+
+        order_qt_timestamp_generated """select id, materialized_ts, alias_ts
+            from jdbc_timestamp_generated order by id"""
+        order_qt_timestamp_generated_range """select id, materialized_ts, alias_ts
+            from jdbc_timestamp_generated where materialized_ts >= '2022-01-02 00:00:00'
+                and materialized_ts < '2022-01-02 00:01:00' order by id"""
+        order_qt_timestamp_column_equality """select id, a, b from jdbc_timestamp_nanos where a = b order by id"""
+        order_qt_timestamp_bounded_column_equality """select id, a, b from jdbc_timestamp_nanos
+            where a >= '2022-01-02 00:00:00' and a < '2022-01-02 00:01:00' and a = b order by id"""
+
+        sql """DROP TABLE IF EXISTS internal.${internal_db_name}.jdbc_timestamp_text"""
+        sql """DROP RESOURCE IF EXISTS clickhouse_timestamp_text_resource"""
+        sql """CREATE EXTERNAL RESOURCE clickhouse_timestamp_text_resource PROPERTIES (
+            "type"="jdbc", "user"="default", "password"="123456",
+            "jdbc_url"="jdbc:clickhouse://${externalEnvIp}:${clickhouse_port}/doris_test",
+            "driver_url"="${driver_url}", "driver_class"="com.clickhouse.jdbc.ClickHouseDriver")"""
+        sql """CREATE EXTERNAL TABLE internal.${internal_db_name}.jdbc_timestamp_text (
+            ts TIMESTAMPTZ(6)) ENGINE=JDBC PROPERTIES (
+            "resource"="clickhouse_timestamp_text_resource", "table"="jdbc_timestamp_text", "table_type"="clickhouse")"""
+        qt_timestamp_manual_mapping """select ts from internal.${internal_db_name}.jdbc_timestamp_text
+            where ts >= '2022-01-02 00:00:00+00:00' and ts < '2022-01-02 00:01:00+00:00' limit 1"""
 
         sql """ drop catalog if exists ${catalog_name} """
 

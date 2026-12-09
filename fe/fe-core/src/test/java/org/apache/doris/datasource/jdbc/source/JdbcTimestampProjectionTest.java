@@ -18,12 +18,19 @@
 
 package org.apache.doris.datasource.jdbc.source;
 
+import org.apache.doris.analysis.BinaryPredicate;
+import org.apache.doris.analysis.BinaryPredicate.Operator;
+import org.apache.doris.analysis.DateLiteral;
+import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.SlotDescriptor;
+import org.apache.doris.analysis.SlotId;
+import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.JdbcTable;
 import org.apache.doris.catalog.ScalarType;
+import org.apache.doris.datasource.jdbc.JdbcExternalTable;
 import org.apache.doris.thrift.TOdbcTableType;
 
 import org.junit.jupiter.api.Assertions;
@@ -32,7 +39,9 @@ import org.mockito.Mockito;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
@@ -129,13 +138,12 @@ class JdbcTimestampProjectionTest {
         limitField.setAccessible(true);
         limitField.setLong(node, -1);
         setField(node, "tableName", "`event_stream`");
-        String filter = "`event_time` >= fromUnixTimestamp64Micro(toInt64(1), 'UTC')";
-        setField(node, "filters", Collections.singletonList(filter));
+        setField(node, "filters", Collections.emptyList());
+        setField(node, "clickHouseTimestampRangeFilters", Collections.emptyList());
         Method jdbcQuery = JdbcScanNode.class.getDeclaredMethod("getJdbcQueryStr");
         jdbcQuery.setAccessible(true);
-        Assertions.assertEquals("SELECT " + columns.get(0)
-                + " FROM (SELECT * FROM `event_stream` WHERE (" + filter + ")) doris_jdbc_source",
-                jdbcQuery.invoke(node));
+        // Without a new native bound, keep the original explicit projection and query scope.
+        Assertions.assertEquals("SELECT " + columns.get(0) + " FROM `event_stream`", jdbcQuery.invoke(node));
     }
 
     @Test
@@ -165,6 +173,107 @@ class JdbcTimestampProjectionTest {
         tvfQuery.setAccessible(true);
         Assertions.assertEquals("SELECT " + columns.get(0)
                 + " FROM (SELECT events FROM event_stream\n) doris_jdbc_source", tvfQuery.invoke(node));
+    }
+
+    @Test
+    void testClickHouseGeneratedColumnsUseExplicitSourceProjection() throws Exception {
+        String query = clickHouseQuery(true, Arrays.asList("materialized_ts", "alias_ts"),
+                timestampBounds("materialized_ts"), 1);
+        Assertions.assertTrue(query.contains(
+                "FROM (SELECT \"materialized_ts\", \"alias_ts\" FROM \"event_stream\""), query);
+        Assertions.assertFalse(query.contains("SELECT *"), query);
+        Assertions.assertTrue(query.contains("WHERE (\"materialized_ts\" >= fromUnixTimestamp64Micro"), query);
+        Assertions.assertTrue(query.endsWith(" LIMIT 1"), query);
+    }
+
+    @Test
+    void testClickHouseColumnComparisonsRetainMicrosecondAliasScope() throws Exception {
+        Expr equality = new BinaryPredicate(Operator.EQ, timestampSlot("a"), timestampSlot("b"));
+        String plain = clickHouseQuery(true, Arrays.asList("a", "b"), Collections.singletonList(equality), 1);
+        Assertions.assertFalse(plain.contains("doris_jdbc_source"), plain);
+        Assertions.assertTrue(plain.contains("\"a\" = \"b\""), plain);
+
+        List<Expr> predicates = new ArrayList<>(timestampBounds("a"));
+        predicates.add(equality);
+        String bounded = clickHouseQuery(true, Arrays.asList("a", "b"), predicates, 1);
+        int sourceEnd = bounded.indexOf(") doris_jdbc_source");
+        Assertions.assertTrue(sourceEnd > 0, bounded);
+        Assertions.assertTrue(bounded.indexOf("fromUnixTimestamp64Micro") < sourceEnd, bounded);
+        Assertions.assertTrue(bounded.indexOf("\"a\" = \"b\"") > sourceEnd, bounded);
+        Assertions.assertTrue(bounded.endsWith(" LIMIT 1"), bounded);
+    }
+
+    @Test
+    void testClickHouseManualTimestampMappingKeepsBoundsAndLimitLocal() throws Exception {
+        String query = clickHouseQuery(false, Collections.singletonList("event_time"),
+                timestampBounds("event_time"), 1);
+        Assertions.assertTrue(query.contains("toUnixTimestamp64Micro(toDateTime64(\"event_time\", 6))"), query);
+        Assertions.assertFalse(query.contains("WHERE"), query);
+        Assertions.assertFalse(query.contains(" LIMIT "), query);
+    }
+
+    private static SlotRef timestampSlot(String name) {
+        SlotDescriptor descriptor = Mockito.mock(SlotDescriptor.class);
+        ScalarType type = ScalarType.createTimeStampTzType(6);
+        Mockito.when(descriptor.getId()).thenReturn(new SlotId(name.hashCode()));
+        Mockito.when(descriptor.getColumn()).thenReturn(new Column(name, type));
+        Mockito.when(descriptor.getType()).thenReturn(type);
+        Mockito.when(descriptor.getLabel()).thenReturn(name);
+        return new SlotRef(descriptor);
+    }
+
+    private static List<Expr> timestampBounds(String column) {
+        return Arrays.asList(
+                new BinaryPredicate(Operator.GE, timestampSlot(column), new DateLiteral(
+                        LocalDateTime.parse("2026-12-04T03:21:00"), ScalarType.createTimeStampTzType(6))),
+                new BinaryPredicate(Operator.LT, timestampSlot(column), new DateLiteral(
+                        LocalDateTime.parse("2026-12-04T03:22:00"), ScalarType.createTimeStampTzType(6))));
+    }
+
+    private static String clickHouseQuery(boolean catalogMapping, List<String> names, List<Expr> predicates,
+            long limit) throws Exception {
+        JdbcScanNode node = Mockito.mock(JdbcScanNode.class, Mockito.CALLS_REAL_METHODS);
+        for (Field field : JdbcScanNode.class.getDeclaredFields()) {
+            if (List.class.isAssignableFrom(field.getType())) {
+                field.setAccessible(true);
+                field.set(node, new ArrayList<>());
+            }
+        }
+        TupleDescriptor descriptor = Mockito.mock(TupleDescriptor.class);
+        JdbcTable table = Mockito.mock(JdbcTable.class);
+        Mockito.when(table.getJdbcTableType()).thenReturn(TOdbcTableType.CLICKHOUSE);
+        Mockito.when(table.getProperRemoteColumnName(Mockito.eq(TOdbcTableType.CLICKHOUSE), Mockito.anyString()))
+                .thenAnswer(invocation -> "\"" + invocation.getArgument(1) + "\"");
+        ArrayList<SlotDescriptor> slots = new ArrayList<>();
+        for (String name : names) {
+            SlotDescriptor slot = Mockito.mock(SlotDescriptor.class);
+            Mockito.when(slot.getColumn()).thenReturn(new Column(name, ScalarType.createTimeStampTzType(6)));
+            slots.add(slot);
+        }
+        Mockito.when(descriptor.getSlots()).thenReturn(slots);
+        if (catalogMapping) {
+            Mockito.when(descriptor.getTable()).thenReturn(Mockito.mock(JdbcExternalTable.class));
+        } else {
+            Mockito.when(descriptor.getTable()).thenReturn(table);
+        }
+        node.setDesc(descriptor);
+        setField(node, "tbl", table);
+        setField(node, "jdbcType", TOdbcTableType.CLICKHOUSE);
+        setField(node, "tableName", "\"event_stream\"");
+        Field conjuncts = org.apache.doris.planner.PlanNode.class.getDeclaredField("conjuncts");
+        conjuncts.setAccessible(true);
+        conjuncts.set(node, new ArrayList<>(predicates));
+        Field limitField = org.apache.doris.planner.PlanNode.class.getDeclaredField("limit");
+        limitField.setAccessible(true);
+        limitField.setLong(node, limit);
+        for (String method : Arrays.asList("createJdbcColumns", "createJdbcFilters")) {
+            Method create = JdbcScanNode.class.getDeclaredMethod(method);
+            create.setAccessible(true);
+            create.invoke(node);
+        }
+        Method query = JdbcScanNode.class.getDeclaredMethod("getJdbcQueryStr");
+        query.setAccessible(true);
+        return (String) query.invoke(node);
     }
 
     private static void setField(JdbcScanNode node, String name, Object value) throws Exception {
