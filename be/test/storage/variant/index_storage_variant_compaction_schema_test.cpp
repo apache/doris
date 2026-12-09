@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "cloud/pb_convert.h"
@@ -28,8 +29,12 @@
 #include "cpp/sync_point.h"
 #include "exec/common/variant_util.h"
 #include "io/fs/local_file_system.h"
+#include "runtime/exec_env.h"
+#include "storage/cache/page_cache.h"
 #include "storage/olap_define.h"
+#include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset_meta.h"
+#include "storage/segment/segment.h"
 #include "storage/segment/segment_loader.h"
 #include "storage/segment/variant/variant_desc_fingerprint.h"
 #include "storage/tablet/tablet.h"
@@ -182,6 +187,63 @@ TEST_F(IndexStorageVariantCompactionSchemaTest, DescFailsWhenVariantRootMetadata
     ASSERT_TRUE(recovered.has_value()) << recovered.error();
     EXPECT_TRUE(schema_has_extracted_variant_path(*recovered.value(), 2, "existing"));
     EXPECT_TRUE(schema_has_extracted_variant_path(*recovered.value(), 2, "extra"));
+}
+
+TEST_F(IndexStorageVariantCompactionSchemaTest, DescFailsWhenCachedSegmentFooterIsMissing) {
+    std::vector<RowsetSharedPtr> rowsets;
+    const auto status = write_desc_rowsets(rowsets, 110058);
+    ASSERT_TRUE(status.ok()) << status;
+    rowsets.resize(1);
+
+    auto rowset = std::static_pointer_cast<BetaRowset>(rowsets.front());
+    auto* loader = SegmentLoader::instance();
+    // The default BE test segment cache is too small to retain this segment.
+    auto& cache = *loader->_segment_cache->_cache;
+    const auto previous_capacity = cache.get_capacity();
+    cache.set_capacity(64 << 20);
+    Defer restore_cache {[&] {
+        loader->erase_segments(rowset->rowset_id(), rowset->num_segments());
+        cache.set_capacity(previous_capacity);
+    }};
+
+    SegmentCacheHandle cached;
+    ASSERT_TRUE(loader->load_segments(rowset, &cached, true).ok());
+    ASSERT_EQ(1, cached.get_segments().size());
+    SegmentCacheHandle lookup;
+    ASSERT_TRUE(loader->load_segments(rowset, &lookup).ok());
+    ASSERT_EQ(cached.get_segments(), lookup.get_segments());
+    auto footer_key = segment_v2::Segment::get_segment_footer_cache_key(
+            cached.get_segments().front()->file_reader());
+    ExecEnv::GetInstance()->get_storage_page_cache()->erase(footer_key,
+                                                            segment_v2::PageTypePB::INDEX_PAGE);
+
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    bool read_failed = false;
+    sync->set_call_back(
+            "LocalFileReader::read_at_impl",
+            [&](auto&& values) {
+                auto* result = try_any_cast<std::pair<Status, bool>*>(values.back());
+                *result = {Status::NotFound("cached segment footer object missing"), true};
+                read_failed = true;
+            },
+            &guard);
+    {
+        sync->enable_processing();
+        Defer cleanup {[&] { sync->disable_processing(); }};
+        auto result = variant_util::VariantCompactionUtil::calculate_variant_extended_schema(
+                rowsets, tablet_schema());
+        ASSERT_TRUE(read_failed);
+        ASSERT_FALSE(result.has_value()) << "DESC returned a partial schema";
+        EXPECT_TRUE(result.error().is<ErrorCode::IO_ERROR>()) << result.error();
+        EXPECT_NE(result.error().to_string().find("cached segment footer object missing"),
+                  std::string::npos);
+    }
+
+    auto recovered = variant_util::VariantCompactionUtil::calculate_variant_extended_schema(
+            rowsets, tablet_schema());
+    ASSERT_TRUE(recovered.has_value()) << recovered.error();
+    EXPECT_TRUE(schema_has_extracted_variant_path(*recovered.value(), 2, "existing"));
 }
 
 TEST_F(IndexStorageVariantCompactionSchemaTest, DescHandlesMetadataAllocationException) {

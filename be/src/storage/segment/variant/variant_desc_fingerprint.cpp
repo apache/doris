@@ -243,7 +243,7 @@ static Status read_rowset_desc_schemas(const RowsetSharedPtr& rs,
             }
             std::shared_ptr<segment_v2::ColumnReader> column_reader;
             OlapReaderStatistics stats;
-            auto st = segment->get_column_reader(column->unique_id(), &column_reader, &stats);
+            auto st = segment->get_variant_root_reader_for_desc(*column, &column_reader, &stats);
             TEST_SYNC_POINT_CALLBACK("VariantDescFingerprint::root_reader_status", &st);
             if (st.is<ErrorCode::NOT_FOUND>()) {
                 // Old segments predating an ALTER-added VARIANT have no physical subcolumn
