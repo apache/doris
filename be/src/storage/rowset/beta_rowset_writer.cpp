@@ -26,6 +26,7 @@
 #include <chrono>
 #include <ctime> // time
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -114,7 +115,7 @@ SegmentStatistics copy_segment_statistics_with_truncated_key_bounds(const Segmen
     dst.row_num = src.row_num;
     dst.data_size = src.data_size;
     dst.index_size = src.index_size;
-    dst.locally_generated_key_bounds = src.locally_generated_key_bounds;
+    dst.local_key_bounds_prefix = src.local_key_bounds_prefix;
     key_bounds_truncated = copy_key_bounds_with_truncation(src.key_bounds, &dst.key_bounds);
     return dst;
 }
@@ -326,7 +327,8 @@ BaseBetaRowsetWriter::BaseBetaRowsetWriter()
           _num_rows_written(0),
           _total_data_size(0),
           _total_index_size(0),
-          _segment_creator(_context, _seg_files, _idx_files) {}
+          _segment_creator(_context, _seg_files, _idx_files,
+                           /*allow_prefix_only_key_bounds=*/true) {}
 
 BetaRowsetWriter::BetaRowsetWriter(StorageEngine& engine)
         : _engine(engine), _segcompaction_worker(std::make_shared<SegcompactionWorker>(this)) {}
@@ -1096,6 +1098,10 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
     std::vector<int64_t> segment_ids;
     std::optional<bool> segments_key_bounds_truncated;
     bool local_key_bounds = !_has_linked_input;
+    constexpr auto full_key = std::numeric_limits<uint32_t>::max();
+    auto encoded_prefix_limit = _vertical_encoded_key_bounds_prefix > 0
+                                        ? _vertical_encoded_key_bounds_prefix
+                                        : full_key;
     const bool record_segment_ids =
             _context.write_type == DataWriteType::TYPE_COMPACTION && _segment_start_id != 0;
     {
@@ -1118,11 +1124,20 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
             total_data_size += itr.second.data_size;
             total_index_size += itr.second.index_size;
             segments_encoded_key_bounds.push_back(itr.second.key_bounds);
-            local_key_bounds &= itr.second.locally_generated_key_bounds;
+            local_key_bounds &= itr.second.local_key_bounds_prefix.has_value();
+            // A zero count means full bytes; a positive count limits what can be projected.
+            if (const auto encoded = itr.second.local_key_bounds_prefix.value_or(0); encoded > 0) {
+                encoded_prefix_limit = std::min(encoded_prefix_limit, encoded);
+            }
             // segcompaction don't modify _segment_num_rows, so we need to get segment rows from _segid_statistics_map for load
             segment_rows.push_back(cast_set<uint32_t>(itr.second.row_num));
         }
         segments_key_bounds_truncated = _segments_key_bounds_truncated;
+    }
+    // Prefix-only bounds also omit bytes, even when no byte threshold was hit
+    // or another segment came from an untrusted stream and precludes certification.
+    if (encoded_prefix_limit != full_key) {
+        segments_key_bounds_truncated = true;
     }
     if (segment_rows.empty()) {
         // vertical compaction and linked schema change will not record segment statistics,
@@ -1144,7 +1159,8 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
         if (_linked_source_meta != nullptr) {
             prefix = _linked_bounds_prefix;
         } else if (local_key_bounds) {
-            prefix = RowKeyEncoder::ordered_prefix_columns(logical_schema);
+            prefix = std::min(RowKeyEncoder::ordered_prefix_columns(logical_schema),
+                              encoded_prefix_limit);
         }
         // Linked VARIANT can keep the physical schema instead of the logical one.
         prefix = RowKeyEncoder::matching_key_prefix(logical_schema, stored_schema, prefix);
@@ -1195,10 +1211,12 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
             is_segment_overlapping(segments_encoded_key_bounds, truncated)) {
             rowset_meta->set_segments_overlap(OVERLAPPING);
         }
-    } else if (!_context.enable_unique_key_merge_on_write &&
-               _context.write_type != DataWriteType::TYPE_COMPACTION &&
-               !RowKeyEncoder::full_key_is_order_preserving(stored_schema)) {
+    } else if (encoded_prefix_limit != full_key ||
+               (!_context.enable_unique_key_merge_on_write &&
+                _context.write_type != DataWriteType::TYPE_COMPACTION &&
+                !RowKeyEncoder::full_key_is_order_preserving(stored_schema))) {
         // Independent flushes can be byte-disjoint while logically reversed.
+        // Shortened bytes also cannot prove order without a common trusted prefix.
         rowset_meta->set_segments_overlap(OVERLAPPING);
     } else if (!segments_encoded_key_bounds.empty() &&
                !is_segment_overlapping(segments_encoded_key_bounds, truncated) &&
@@ -1365,6 +1383,7 @@ Status BetaRowsetWriter::create_segment_writer_for_segcompaction(
     writer_options.write_type = _context.write_type;
     writer_options.write_type = DataWriteType::TYPE_COMPACTION;
     writer_options.max_rows_per_segment = _context.max_rows_per_segment;
+    writer_options.allow_prefix_only_key_bounds = true;
 
     RETURN_IF_CATCH_EXCEPTION({
         *writer = std::make_unique<segment_v2::VerticalSegmentWriter>(
@@ -1473,7 +1492,7 @@ Status BetaRowsetWriter::flush_segment_writer_for_segcompaction(
     segstat.row_num = row_num;
     segstat.data_size = segment_size;
     segstat.index_size = inverted_index_file_size;
-    segstat.locally_generated_key_bounds = true;
+    segstat.local_key_bounds_prefix = (*writer)->encoded_key_bounds_prefix();
     bool key_bounds_truncated = copy_key_bounds_with_truncation(key_bounds, &segstat.key_bounds);
     {
         std::lock_guard<std::mutex> lock(_segid_statistics_map_mutex);

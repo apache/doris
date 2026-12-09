@@ -103,7 +103,8 @@ private:
 class SegmentFlusher {
 public:
     SegmentFlusher(RowsetWriterContext& context, SegmentFileCollection& seg_files,
-                   InvertedIndexFileCollection& idx_files);
+                   InvertedIndexFileCollection& idx_files,
+                   bool allow_prefix_only_key_bounds = false);
 
     ~SegmentFlusher();
 
@@ -152,7 +153,8 @@ public:
 
 private:
     Status _create_segment_writer(std::unique_ptr<segment_v2::VerticalSegmentWriter>& writer,
-                                  int32_t segment_id, bool no_compression = false);
+                                  int32_t segment_id, bool has_ordered_input,
+                                  bool no_compression = false);
     Status _flush_segment_writer(std::unique_ptr<segment_v2::VerticalSegmentWriter>& writer,
                                  int64_t* flush_size = nullptr);
     void _record_segment_index_file_cache_preload(
@@ -163,6 +165,7 @@ private:
     RowsetWriterContext& _context;
     SegmentFileCollection& _seg_files;
     InvertedIndexFileCollection& _idx_files;
+    const bool _allow_prefix_only_key_bounds;
 
     // written rows by add_block/add_row
     std::atomic<int64_t> _num_rows_written = 0;
@@ -177,7 +180,8 @@ private:
 class SegmentCreator {
 public:
     SegmentCreator(RowsetWriterContext& context, SegmentFileCollection& seg_files,
-                   InvertedIndexFileCollection& idx_files);
+                   InvertedIndexFileCollection& idx_files,
+                   bool allow_prefix_only_key_bounds = false);
 
     ~SegmentCreator() = default;
 

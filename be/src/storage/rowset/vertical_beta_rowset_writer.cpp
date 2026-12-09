@@ -138,6 +138,13 @@ Status VerticalBetaRowsetWriter<T>::_flush_columns(
         DCHECK_LE(min_key.compare(max_key), 0);
         key_bounds.set_min_key(min_key.to_string());
         key_bounds.set_max_key(max_key.to_string());
+        // All vertical key groups use the same writer schema and representation.
+        const auto encoded_prefix = segment_writer->encoded_key_bounds_prefix();
+        if (this->_segments_encoded_key_bounds.empty()) {
+            this->_vertical_encoded_key_bounds_prefix = encoded_prefix;
+        } else {
+            DORIS_CHECK_EQ(this->_vertical_encoded_key_bounds_prefix, encoded_prefix);
+        }
         this->_segments_encoded_key_bounds.emplace_back(std::move(key_bounds));
         this->_segment_num_rows.emplace_back(segment_writer->row_count());
     }
@@ -181,6 +188,8 @@ Status VerticalBetaRowsetWriter<WriterType>::_create_segment_writer(
     writer_options.rowset_ctx = &context;
     writer_options.max_rows_per_segment = context.max_rows_per_segment;
     writer_options.write_type = DataWriteType::TYPE_COMPACTION;
+    writer_options.allow_prefix_only_key_bounds =
+            context.write_type == DataWriteType::TYPE_COMPACTION;
     *writer = std::make_unique<segment_v2::VerticalSegmentWriter>(
             segment_file_writer.get(), seg_id, context.tablet_schema, context.tablet,
             context.data_dir, writer_options, index_file_writer.get());

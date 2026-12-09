@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <any>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -26,6 +27,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -35,6 +37,7 @@
 #include "core/column/column.h"
 #include "core/data_type/data_type.h"
 #include "core/field.h"
+#include "cpp/sync_point.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 #include "storage/compaction/cumulative_compaction.h"
@@ -65,6 +68,7 @@
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
+#include "util/defer_op.h"
 
 namespace doris {
 
@@ -187,6 +191,87 @@ protected:
             blocks.push_back(int_block(tablet_schema, rows));
         }
         ASSERT_NO_FATAL_FAILURE(write_blocks(tablet_schema, std::move(blocks), rowset));
+    }
+
+    enum class WideKeyWritePath { MEMTABLE, HORIZONTAL, VERTICAL, GENERAL_APPEND };
+
+    void write_wide_keys(const TabletSchemaSPtr& schema, WideKeyWritePath path,
+                         bool expect_prefix_encoding, RowsetSharedPtr* rowset) {
+        constexpr int batch_rows = 16;
+        const std::string wide_key(48 * 1024, 'x');
+        const auto make_batch = [&](int first) {
+            auto block = schema->create_storage_block();
+            {
+                auto guard = block.mutate_columns_scoped();
+                auto& columns = guard.mutable_columns();
+                for (int row = 0; row < batch_rows; ++row) {
+                    // Without a sorted-input contract the middle row can lie
+                    // outside the endpoints (e.g. after direct schema change).
+                    const int key = (path == WideKeyWritePath::GENERAL_APPEND && row == 1)
+                                            ? first + batch_rows + 10
+                                            : first + row;
+                    columns[0]->insert(Field::create_field<TYPE_INT>(key));
+                    columns[1]->insert_data(wide_key.data(), wide_key.size());
+                    columns[2]->insert(Field::create_field<TYPE_INT>(0));
+                }
+            }
+            return block;
+        };
+
+        const bool vertical = path == WideKeyWritePath::VERTICAL;
+        auto ctx = context(schema);
+        if (path == WideKeyWritePath::HORIZONTAL || vertical) {
+            ctx.write_type = DataWriteType::TYPE_COMPACTION;
+        } else if (path == WideKeyWritePath::GENERAL_APPEND) {
+            ctx.write_type = DataWriteType::TYPE_SCHEMA_CHANGE;
+        }
+        auto result = RowsetFactory::create_rowset_writer(_engine, ctx, vertical);
+        ASSERT_TRUE(result.has_value()) << result.error();
+        auto& writer = *result.value();
+
+        std::vector<size_t> encoded_columns;
+        auto* sync_point = SyncPoint::get_instance();
+        const auto caller = std::this_thread::get_id();
+        const auto was_enabled = sync_point->get_enable();
+        Defer restore_sync_point {[sync_point, was_enabled] {
+            if (!was_enabled) {
+                sync_point->disable_processing();
+            }
+        }};
+        SyncPoint::CallbackGuard guard;
+        sync_point->set_call_back(
+                "RowKeyEncoder::_full_encode",
+                [&](std::vector<std::any>&& args) {
+                    if (std::this_thread::get_id() == caller) {
+                        encoded_columns.push_back(try_any_cast<size_t>(args[0]));
+                    }
+                },
+                &guard);
+        sync_point->enable_processing();
+
+        const int batches = path == WideKeyWritePath::MEMTABLE ? 1 : 2;
+        for (int batch = 0; batch < batches; ++batch) {
+            auto block = make_batch(10 + batch * batch_rows);
+            if (path == WideKeyWritePath::MEMTABLE) {
+                ASSERT_TRUE(writer.flush_memtable(&block, 0, nullptr).ok());
+            } else if (vertical) {
+                ASSERT_TRUE(writer.add_columns(&block, {0, 1, 2}, true, 1024, false).ok());
+            } else {
+                ASSERT_TRUE(writer.add_block(&block).ok());
+            }
+        }
+        if (vertical) {
+            ASSERT_TRUE(writer.flush_columns(true).ok());
+            ASSERT_TRUE(writer.final_flush().ok());
+        } else {
+            ASSERT_TRUE(writer.flush().ok());
+        }
+        ASSERT_TRUE(writer.build(*rowset).ok());
+        ASSERT_EQ(1, (*rowset)->num_segments());
+        EXPECT_EQ(batches * batch_rows, (*rowset)->num_rows());
+        EXPECT_EQ(std::vector<size_t>(batches * (expect_prefix_encoding ? 2 : batch_rows),
+                                      expect_prefix_encoding ? 1 : 3),
+                  encoded_columns);
     }
 
     void link(const RowsetSharedPtr& source, const TabletSchemaSPtr& base,
@@ -883,6 +968,39 @@ TEST_F(LinkedSchemaChangeKeyBoundsTest, PartialPrefixPrunesAndOrdersOnlyStrictSe
     EXPECT_EQ((std::vector<std::string> {"a", std::string("a\x01z", 3)}), keys);
 }
 
+TEST_F(LinkedSchemaChangeKeyBoundsTest, WideKeyWriterOnlyEncodesPrefixEndpoints) {
+    TabletSchemaPB pb;
+    one_short_key(schema({1, 2, 3}))->to_schema_pb(&pb);
+    pb.mutable_column(1)->set_type("VARCHAR");
+    pb.mutable_column(1)->set_length(48 * 1024 + sizeof(uint16_t));
+    auto schema = from_pb(pb);
+    test::set_config(config::segments_key_bounds_truncation_threshold, -1);
+
+    for (auto path : {WideKeyWritePath::MEMTABLE, WideKeyWritePath::HORIZONTAL,
+                      WideKeyWritePath::VERTICAL, WideKeyWritePath::GENERAL_APPEND}) {
+        SCOPED_TRACE(static_cast<int>(path));
+        test::set_config(config::enable_ordered_prefix_key_bounds, false);
+        RowsetSharedPtr full;
+        ASSERT_NO_FATAL_FAILURE(write_wide_keys(schema, path, false, &full));
+        const auto& full_meta = *full->rowset_meta();
+        ASSERT_EQ(0, full_meta.stored_ordered_key_bounds_prefix());
+        ASSERT_FALSE(full_meta.is_segments_key_bounds_truncated());
+
+        test::set_config(config::enable_ordered_prefix_key_bounds, true);
+        RowsetSharedPtr shortened;
+        ASSERT_NO_FATAL_FAILURE(write_wide_keys(
+                schema, path, path != WideKeyWritePath::GENERAL_APPEND, &shortened));
+        const auto& meta = *shortened->rowset_meta();
+        ASSERT_EQ(1, meta.ordered_key_bounds_prefix(*schema));
+        ASSERT_TRUE(meta.is_segments_key_bounds_truncated());
+        const auto& bounds = meta.get_segments_key_bounds().Get(0);
+        const auto& full_bounds = full_meta.get_segments_key_bounds().Get(0);
+        ASSERT_GT(full_bounds.max_key().size(), 48 * 1024);
+        EXPECT_EQ(full_bounds.min_key().substr(0, 5), bounds.min_key());
+        EXPECT_EQ(full_bounds.max_key().substr(0, 5), bounds.max_key());
+    }
+}
+
 TEST_F(LinkedSchemaChangeKeyBoundsTest, LinkedVariantBindsPrefixToPersistedSchema) {
     test::set_config(config::enable_ordered_prefix_key_bounds, true);
     TabletSchemaPB base_pb;
@@ -942,7 +1060,7 @@ TEST_F(LinkedSchemaChangeKeyBoundsTest, StreamStatisticsDoNotCertifyReceiverBoun
     stat.data_size = sizes[0];
     stat.index_size = 0;
     stat.key_bounds = source->rowset_meta()->get_segments_key_bounds().Get(0);
-    stat.locally_generated_key_bounds = true;
+    stat.local_key_bounds_prefix = 0;
     SegmentStatisticsPB wire;
     stat.to_pb(&wire);
     ASSERT_TRUE(receiver.value()->add_segment(0, SegmentStatistics(wire)).ok());
@@ -951,6 +1069,44 @@ TEST_F(LinkedSchemaChangeKeyBoundsTest, StreamStatisticsDoNotCertifyReceiverBoun
     EXPECT_EQ(0, received->rowset_meta()->stored_ordered_key_bounds_prefix());
     const auto absent = int_fields({20});
     ASSERT_NO_FATAL_FAILURE(scan_bounds(received, target, {{absent, absent}}, 1, 0));
+}
+
+TEST_F(LinkedSchemaChangeKeyBoundsTest, LocalPrefixAndStreamBoundsDoNotCertifyMixedRowset) {
+    TabletSchemaPB pb;
+    one_short_key(schema({1, 2, 3}, true))->to_schema_pb(&pb);
+    pb.mutable_column(1)->set_type("VARCHAR");
+    pb.mutable_column(1)->set_length(32);
+    auto target = from_pb(pb);
+    test::set_config(config::segments_key_bounds_truncation_threshold, -1);
+    test::set_config(config::enable_ordered_prefix_key_bounds, false);
+    RowsetSharedPtr source;
+    ASSERT_NO_FATAL_FAILURE(write_blocks(target, {varchar_block(target, "aaa", 1, 10)}, &source));
+
+    test::set_config(config::enable_ordered_prefix_key_bounds, true);
+    auto ctx = context(target);
+    auto receiver = RowsetFactory::create_rowset_writer(_engine, ctx, false);
+    ASSERT_TRUE(receiver.has_value()) << receiver.error();
+    ASSERT_TRUE(source->link_files_to(ctx.tablet_path, ctx.rowset_id).ok());
+    std::vector<size_t> sizes;
+    ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(source)->get_segments_size(&sizes).ok());
+    ASSERT_EQ(1, sizes.size());
+    SegmentStatisticsPB wire;
+    wire.set_row_num(1);
+    wire.set_data_size(sizes[0]);
+    wire.set_index_size(0);
+    *wire.mutable_key_bounds() = source->rowset_meta()->get_segments_key_bounds().Get(0);
+    ASSERT_TRUE(receiver.value()->add_segment(0, SegmentStatistics(wire)).ok());
+    auto local = varchar_block(target, "zzz", 1, 11);
+    ASSERT_TRUE(receiver.value()->flush_memtable(&local, 1, nullptr).ok());
+    RowsetSharedPtr received;
+    ASSERT_TRUE(receiver.value()->build(received).ok());
+    const auto& meta = *received->rowset_meta();
+    ASSERT_EQ(2, meta.get_segments_key_bounds().size());
+    EXPECT_GT(meta.get_segments_key_bounds().Get(0).max_key().size(), 5);
+    EXPECT_EQ(5, meta.get_segments_key_bounds().Get(1).max_key().size());
+    EXPECT_TRUE(meta.is_segments_key_bounds_truncated());
+    EXPECT_EQ(0, meta.stored_ordered_key_bounds_prefix());
+    EXPECT_EQ(OVERLAPPING, meta.segments_overlap());
 }
 
 TEST_F(LinkedSchemaChangeKeyBoundsTest, AggregatingTruncatedBoundsKeepsWiderUpperBound) {

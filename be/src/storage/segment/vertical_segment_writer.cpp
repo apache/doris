@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <numeric>
+#include <span>
 
 // IWYU pragma: no_include <opentelemetry/common/threadlocal.h>
 #include <crc32c/crc32c.h>
@@ -107,6 +108,13 @@ VerticalSegmentWriter::VerticalSegmentWriter(io::FileWriter* file_writer, uint32
           _key_encoder(*_tablet_schema, _is_mow()) {
     CHECK_NOTNULL(file_writer);
     _num_short_key_columns = _tablet_schema->num_short_key_columns();
+    if (_opts.allow_prefix_only_key_bounds && config::enable_ordered_prefix_key_bounds &&
+        !_is_mow()) {
+        const auto prefix = RowKeyEncoder::ordered_prefix_columns(*_tablet_schema);
+        if (prefix < _tablet_schema->num_key_columns()) {
+            _encoded_key_bounds_prefix = prefix;
+        }
+    }
 }
 
 VerticalSegmentWriter::~VerticalSegmentWriter() {
@@ -606,7 +614,14 @@ Status VerticalSegmentWriter::_generate_primary_key_index(
 Status VerticalSegmentWriter::_generate_short_key_index(std::vector<const IColumn*>& key_columns,
                                                         size_t row_pos, size_t num_rows,
                                                         const std::vector<size_t>& short_key_pos) {
-    if (_is_mow() || RowKeyEncoder::full_key_is_order_preserving(*_tablet_schema)) {
+    if (_encoded_key_bounds_prefix > 0) {
+        // For (INT, VARCHAR, INT), the INT prefix is monotonic even when
+        // the full encoding isn't. Only encode the two prefix endpoints
+        // of each batch, then accumulate their extrema across batches.
+        const auto prefix = std::span(key_columns).first(_encoded_key_bounds_prefix);
+        _set_min_max_key(_key_encoder.full_encode_prefix(prefix, row_pos));
+        _set_min_max_key(_key_encoder.full_encode_prefix(prefix, row_pos + num_rows - 1));
+    } else if (_is_mow() || RowKeyEncoder::full_key_is_order_preserving(*_tablet_schema)) {
         _set_min_key(_key_encoder.full_encode(key_columns, row_pos));
         _set_max_key(_key_encoder.full_encode(key_columns, row_pos + num_rows - 1));
     } else {

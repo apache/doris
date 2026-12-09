@@ -269,6 +269,7 @@ protected:
 
     // for unique key table with merge-on-write
     std::vector<KeyBoundsPB> _segments_encoded_key_bounds;
+    uint32_t _vertical_encoded_key_bounds_prefix = 0;
     std::optional<bool> _segments_key_bounds_truncated;
 
     // counters and statistics maintained during add_rowset

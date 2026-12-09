@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -54,8 +55,7 @@ public:
                                                               const TabletSchema& schema,
                                                               uint32_t columns, bool truncated);
 
-    std::string full_encode_prefix(const std::vector<const IColumn*>& key_columns,
-                                   size_t pos) const;
+    std::string full_encode_prefix(std::span<const IColumn* const> key_columns, size_t pos) const;
 
     // Encode the sort key columns at `pos` with full length.
     std::string full_encode(const std::vector<const IColumn*>& key_columns, size_t pos) const;
@@ -98,7 +98,7 @@ private:
     static KeyColumnCoder _key_column_coder(const TabletColumn& column);
 
     static std::string _full_encode(const std::vector<KeyColumnCoder>& key_coders,
-                                    const std::vector<const IColumn*>& key_columns, size_t pos);
+                                    std::span<const IColumn* const> key_columns, size_t pos);
 
     void _init_mow(const TabletSchema& schema);
     void _init_non_mow(const TabletSchema& schema);

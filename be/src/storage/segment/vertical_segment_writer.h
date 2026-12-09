@@ -72,6 +72,9 @@ struct VerticalSegmentWriterOptions {
     uint32_t max_rows_per_segment = UINT32_MAX;
     bool enable_unique_key_merge_on_write = false;
     CompressionTypePB compression_type = UNKNOWN_COMPRESSION;
+    // The collector can preserve the in-process column count. V2 stream
+    // statistics have no such field and must keep full-key bytes.
+    bool allow_prefix_only_key_bounds = false;
 
     RowsetWriterContext* rowset_ctx = nullptr;
     DataWriteType write_type = DataWriteType::TYPE_DEFAULT;
@@ -159,6 +162,8 @@ public:
 
     Slice min_encoded_key();
     Slice max_encoded_key();
+    // Zero means the bounds use the full-key representation.
+    [[nodiscard]] uint32_t encoded_key_bounds_prefix() const { return _encoded_key_bounds_prefix; }
 
     void clear();
 
@@ -242,6 +247,7 @@ private:
     BaseTabletSPtr _tablet;
     DataDir* _data_dir = nullptr;
     VerticalSegmentWriterOptions _opts;
+    uint32_t _encoded_key_bounds_prefix = 0;
 
     // Not owned. owned by RowsetWriter or SegmentFlusher
     io::FileWriter* _file_writer = nullptr;

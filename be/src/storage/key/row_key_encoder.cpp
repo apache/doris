@@ -31,6 +31,7 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "cpp/sync_point.h"
 #include "storage/key_coder.h"
 #include "storage/storage_layout.h"
 #include "storage/tablet/tablet_schema.h"
@@ -292,7 +293,7 @@ std::string RowKeyEncoder::full_encode(const std::vector<const IColumn*>& key_co
     return full_encode_prefix(key_columns, pos);
 }
 
-std::string RowKeyEncoder::full_encode_prefix(const std::vector<const IColumn*>& key_columns,
+std::string RowKeyEncoder::full_encode_prefix(std::span<const IColumn* const> key_columns,
                                               size_t pos) const {
     return _full_encode(_sort_key_coders, key_columns, pos);
 }
@@ -309,7 +310,7 @@ namespace {
 // appends. `encode_field(cid, column, row_pos, out)` is the only thing that differs between
 // the full key encode and the short-key prefix encode.
 template <typename EncodeField>
-std::string encode_key_columns(const std::vector<const IColumn*>& key_columns, size_t row_pos,
+std::string encode_key_columns(std::span<const IColumn* const> key_columns, size_t row_pos,
                                EncodeField&& encode_field) {
     std::string encoded_keys;
     size_t cid = 0;
@@ -329,9 +330,11 @@ std::string encode_key_columns(const std::vector<const IColumn*>& key_columns, s
 } // namespace
 
 std::string RowKeyEncoder::_full_encode(const std::vector<KeyColumnCoder>& key_coders,
-                                        const std::vector<const IColumn*>& key_columns,
-                                        size_t pos) {
+                                        std::span<const IColumn* const> key_columns, size_t pos) {
     assert(key_columns.size() <= key_coders.size());
+#ifdef BE_TEST
+    TEST_SYNC_POINT_CALLBACK("RowKeyEncoder::_full_encode", key_columns.size());
+#endif
     return encode_key_columns(
             key_columns, pos,
             [&](size_t cid, const IColumn& column, size_t row_pos, std::string* out) {

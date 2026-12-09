@@ -74,8 +74,12 @@ segment_v2::TransformExecContext make_transform_exec_context(RowsetWriterContext
 } // namespace
 
 SegmentFlusher::SegmentFlusher(RowsetWriterContext& context, SegmentFileCollection& seg_files,
-                               InvertedIndexFileCollection& idx_files)
-        : _context(context), _seg_files(seg_files), _idx_files(idx_files) {}
+                               InvertedIndexFileCollection& idx_files,
+                               bool allow_prefix_only_key_bounds)
+        : _context(context),
+          _seg_files(seg_files),
+          _idx_files(idx_files),
+          _allow_prefix_only_key_bounds(allow_prefix_only_key_bounds) {}
 
 SegmentFlusher::~SegmentFlusher() = default;
 
@@ -91,7 +95,9 @@ Status SegmentFlusher::flush_single_block(const Block* block, int32_t segment_id
     segment_v2::DerivedColumn derived_column;
     RETURN_IF_ERROR(transform_block(&flush_block, segment_id, &derived_column));
     std::unique_ptr<segment_v2::VerticalSegmentWriter> writer;
-    RETURN_IF_ERROR(_create_segment_writer(writer, segment_id, no_compression));
+    // Whole-block flush takes sorted memtables or an explicitly ordered block.
+    RETURN_IF_ERROR(
+            _create_segment_writer(writer, segment_id, /*has_ordered_input=*/true, no_compression));
     // write_block pumps the derived column from its generator in small batches
     writer->set_derived_column(std::move(derived_column));
     RETURN_IF_ERROR_OR_CATCH_EXCEPTION(writer->write_block(&flush_block, 0, flush_block.rows()));
@@ -143,7 +149,7 @@ Status SegmentFlusher::_preload_segment_indexes_to_file_cache() {
 
 Status SegmentFlusher::_create_segment_writer(
         std::unique_ptr<segment_v2::VerticalSegmentWriter>& writer, int32_t segment_id,
-        bool no_compression) {
+        bool has_ordered_input, bool no_compression) {
     io::FileWriterPtr segment_file_writer;
     RETURN_IF_ERROR(_context.file_writer_creator->create(segment_id, segment_file_writer));
 
@@ -157,6 +163,8 @@ Status SegmentFlusher::_create_segment_writer(
     writer_options.rowset_ctx = &_context;
     writer_options.write_type = _context.write_type;
     writer_options.max_rows_per_segment = _context.max_rows_per_segment;
+    writer_options.allow_prefix_only_key_bounds =
+            _allow_prefix_only_key_bounds && has_ordered_input;
     if (no_compression) {
         writer_options.compression_type = NO_COMPRESSION;
     }
@@ -232,7 +240,7 @@ Status SegmentFlusher::_flush_segment_writer(
     segstat.data_size = segment_file_size;
     segstat.index_size = inverted_index_file_size;
     segstat.key_bounds = std::move(key_bounds);
-    segstat.locally_generated_key_bounds = true;
+    segstat.local_key_bounds_prefix = writer->encoded_key_bounds_prefix();
 
     writer.reset();
     _record_segment_index_file_cache_preload(segment_id, index_file_cache_info);
@@ -263,7 +271,10 @@ Status SegmentFlusher::_flush_segment_writer(
 Status SegmentFlusher::create_writer(std::unique_ptr<SegmentFlusher::Writer>& writer,
                                      uint32_t segment_id) {
     std::unique_ptr<segment_v2::VerticalSegmentWriter> segment_writer;
-    RETURN_IF_ERROR(_create_segment_writer(segment_writer, segment_id));
+    // Merge compaction produces ordered blocks. Other append callers (for
+    // example direct schema change with a key expression) cannot prove that.
+    RETURN_IF_ERROR(_create_segment_writer(segment_writer, segment_id,
+                                           _context.write_type == DataWriteType::TYPE_COMPACTION));
     DCHECK(segment_writer != nullptr);
     RETURN_IF_ERROR(segment_writer->init());
     writer.reset(new SegmentFlusher::Writer(this, segment_writer));
@@ -292,8 +303,9 @@ int64_t SegmentFlusher::Writer::max_row_to_add(size_t row_avg_size_in_bytes) {
 }
 
 SegmentCreator::SegmentCreator(RowsetWriterContext& context, SegmentFileCollection& seg_files,
-                               InvertedIndexFileCollection& idx_files)
-        : _segment_flusher(context, seg_files, idx_files) {}
+                               InvertedIndexFileCollection& idx_files,
+                               bool allow_prefix_only_key_bounds)
+        : _segment_flusher(context, seg_files, idx_files, allow_prefix_only_key_bounds) {}
 
 Status SegmentCreator::add_block(const Block* block) {
     if (block->rows() == 0) {

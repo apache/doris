@@ -21,6 +21,7 @@
 #include <gen_cpp/olap_file.pb.h>
 #include <gen_cpp/types.pb.h>
 
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -43,8 +44,9 @@ struct SegmentStatistics {
     int64_t data_size;
     int64_t index_size;
     KeyBoundsPB key_bounds;
-    // In-process writer evidence; untrusted stream statistics cannot set it.
-    bool locally_generated_key_bounds = false;
+    // In-process only: nullopt is untrusted stream statistics, 0 is locally
+    // encoded full-key bounds, and N > 0 is locally encoded prefix-only bounds.
+    std::optional<uint32_t> local_key_bounds_prefix;
 
     SegmentStatistics() = default;
 
