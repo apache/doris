@@ -108,7 +108,7 @@ private:
 };
 
 struct VariantPathSelectionCandidate {
-    const VariantPathBuilder* builder = nullptr;
+    VariantPathBuilder* builder = nullptr;
     bool is_typed_path = false;
 };
 
