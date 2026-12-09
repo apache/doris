@@ -49,7 +49,7 @@ import java.util.stream.Collectors;
 public class AggStateType extends DataType {
 
     public static final int WIDTH = 16;
-    private static final int MAX_AGG_STATE_OCCURRENCES = 4096;
+    private static final int MAX_AGG_STATE_OCCURRENCES = 100;
 
     private static final Map<String, String> aliasToName = ImmutableMap.<String, String>builder()
             .put("substr", "substring")

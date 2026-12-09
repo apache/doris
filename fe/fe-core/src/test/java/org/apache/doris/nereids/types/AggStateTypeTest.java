@@ -40,10 +40,10 @@ import java.util.ArrayList;
 import java.util.List;
 
 class AggStateTypeTest {
-    private static StructType intStruct(int fieldCount) {
+    private static StructType structOf(DataType fieldType, int fieldCount) {
         List<StructField> fields = new ArrayList<>(fieldCount);
         for (int i = 0; i < fieldCount; i++) {
-            fields.add(new StructField("f" + i, IntegerType.INSTANCE, true, ""));
+            fields.add(new StructField("f" + i, fieldType, true, ""));
         }
         return new StructType(fields);
     }
@@ -69,7 +69,7 @@ class AggStateTypeTest {
     void testGroupConcatChecksSignatureAfterInputCast() {
         ConnectContext context = MemoTestUtils.createConnectContext();
         context.getSessionVariable().enableAggState = true;
-        SlotReference input = new SlotReference("s", intStruct(8190));
+        SlotReference input = new SlotReference("s", structOf(IntegerType.INSTANCE, 8190));
         for (String name : List.of("group_concat_state", "group_concat_combine")) {
             Expression producer = ExpressionAnalyzer.analyzeFunction(null, null,
                     new UnboundFunction(name, List.of(input)));
@@ -84,10 +84,10 @@ class AggStateTypeTest {
     @Test
     void testExpandedStateOccurrencesThroughContainers() {
         MemoTestUtils.createConnectContext();
-        // Each ANY_VALUE counts its argument and its result: 11 wrappers expand to 4095 states.
-        AggStateType nested = nestedAnyValueState(11);
+        // ANY_VALUE over COUNT has three state occurrences. Sharing it across 33 fields gives 99.
+        StructType states = structOf(nestedAnyValueState(1), 33);
         StructType payload = new StructType(List.of(
-                new StructField("states", MapType.of(IntegerType.INSTANCE, ArrayType.of(nested)), true, ""),
+                new StructField("states", MapType.of(IntegerType.INSTANCE, ArrayType.of(states)), true, ""),
                 new StructField("file", FileType.INSTANCE, true, "")));
         Count count = new Count(new SlotReference("p", payload));
         AggStateType atLimit = (AggStateType) StateCombinator.create(count).getDataType();
@@ -97,9 +97,9 @@ class AggStateTypeTest {
                 AggStateType.declaration("count", List.of(payload), List.of(count.child(0).nullable()), false)
                         .resolveDeclaration());
 
-        // COUNT adds one state, so wrapping the 4096-state signature once more must fail.
+        // COUNT adds the 100th state. One more COUNT must fail.
         Count overLimit = new Count(new SlotReference("s", atLimit));
-        String expected = "AGG_STATE signature for count exceeds the limit of 4096 AGG_STATE occurrences";
+        String expected = "AGG_STATE signature for count exceeds the limit of 100 AGG_STATE occurrences";
         Assertions.assertEquals(expected, Assertions.assertThrows(AnalysisException.class,
                 () -> StateCombinator.create(overLimit).getDataType()).getMessage());
         Assertions.assertEquals(expected, Assertions.assertThrows(AnalysisException.class,
@@ -111,7 +111,8 @@ class AggStateTypeTest {
     @Test
     void testStoredSignatureCountsOnlySerializedStates() {
         MemoTestUtils.createConnectContext();
-        AggStateType nested = nestedAnyValueState(11);
+        // The argument has 63 states. The legacy signature contains 64, the explicit one 127.
+        AggStateType nested = nestedAnyValueState(5);
         Type argument = nested.toCatalogDataType();
         org.apache.doris.catalog.AggStateType legacy = new org.apache.doris.catalog.AggStateType(
                 "any_value", true, List.of(argument), List.of(true));
@@ -127,7 +128,7 @@ class AggStateTypeTest {
     @Test
     void testCopyLegacyStateWithWideStructResult() {
         MemoTestUtils.createConnectContext();
-        Type argument = intStruct(4095).toCatalogDataType();
+        Type argument = structOf(IntegerType.INSTANCE, 4095).toCatalogDataType();
         org.apache.doris.catalog.AggStateType source = new org.apache.doris.catalog.AggStateType(
                 "any_value", true, List.of(argument), List.of(true));
         ColumnDefinition copy = new ColumnDefinition("s", DataType.fromCatalogType(source), true);
