@@ -34,7 +34,7 @@ case " $* " in
 esac
 [[ "$MYSQL_PWD" == "$EXPECTED_PASSWORD" && "$*" != *"$MYSQL_PWD"* ]]
 [[ "$#" -eq 10 && "$7" == '-uadmin user' && "${10}" == 'show frontends;' ]]
-echo "${0##*/}"
+echo "$0"
 CLIENT
 chmod +x "$work/mysql"
 export EXPECTED_PASSWORD=$'space\t$?#*\x27\\'
@@ -44,14 +44,24 @@ QUERY_PORT=9030
 log_stderr() { :; }
 
 entrypoint="$runtime/fe/resource/fe_entrypoint.sh"
-for expected in mysql doris-sql; do
-    if [[ "$expected" == doris-sql ]]; then
-        cp "$work/mysql" "$DORIS_ROOT/doris-sql"
-    fi
-    # Exercise the actual root probe, 1045/28000 retry and credential dispatch.
-    source <(sed -n '/^sql_client=/,+1p; /^function show_frontends_with_no_tls()/,/^}/p' "$entrypoint")
+source <(sed -n '/^function show_frontends_with_no_tls()/,/^}/p' "$entrypoint")
+image_root="$work/image"
+mkdir -p "$image_root"
+
+check_dispatch() {
+    local expected=$1
+    # Point the fixed install directory at the fixture so this test also works
+    # on a developer machine that already has a real /opt/apache-doris.
+    source <(sed -n '/^sql_client=/,/sql_client=mysql$/p' "$entrypoint" |
+        sed "s|/opt/apache-doris|$image_root|g")
     test "$(show_frontends_with_no_tls fe)" = "$expected"
-done
+}
+
+check_dispatch "$work/mysql"
+cp "$work/mysql" "$image_root/doris-sql"
+check_dispatch "$image_root/doris-sql"
+cp "$work/mysql" "$DORIS_ROOT/doris-sql"
+check_dispatch "$DORIS_ROOT/doris-sql"
 
 # Both clients receive one statement per invocation. Keep the password out of argv.
 source <(sed -n '/^account_literal()/,/^}/p; /^create_and_grant_admin()/,/^}/p' "$entrypoint")

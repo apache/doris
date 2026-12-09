@@ -16,6 +16,7 @@
 # under the License.
 
 sql_client="${DORIS_ROOT:-/opt/apache-doris}/doris-sql"
+[[ -x "$sql_client" ]] || sql_client=/opt/apache-doris/doris-sql
 [[ -x "$sql_client" ]] || sql_client=mysql
 
 export MASTER_FE_IP=""
