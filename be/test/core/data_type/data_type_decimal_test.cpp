@@ -42,6 +42,7 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/get_least_supertype.h"
 #include "core/field.h"
 #include "core/types.h"
 #include "gen_cpp/segment_v2.pb.h"
@@ -745,6 +746,38 @@ TEST_F(DataTypeDecimalTest, decimal_result_type) {
         }
     }
 }
+TEST_F(DataTypeDecimalTest, least_supertype_preserves_decimal_range_and_scale) {
+    const auto scale_two = create_decimal(9, 2, false);
+    const auto scale_four = create_decimal(9, 4, false);
+    const auto expected = create_decimal(11, 4, false);
+    DataTypePtr result;
+    get_least_supertype_jsonb(DataTypes {scale_two, scale_four}, &result);
+    EXPECT_TRUE(result->equals(*expected));
+    get_least_supertype_jsonb(DataTypes {scale_four, scale_two}, &result);
+    EXPECT_TRUE(result->equals(*expected));
+    get_least_supertype_jsonb(DataTypes {scale_two, scale_two}, &result);
+    EXPECT_EQ(result, scale_two);
+}
+
+TEST_F(DataTypeDecimalTest, least_supertype_preserves_wide_decimals_as_jsonb) {
+    const auto scale_two = create_decimal(38, 2, false);
+    const auto scale_four = create_decimal(38, 4, false);
+    DataTypePtr result;
+    get_least_supertype_jsonb(DataTypes {scale_two, scale_four}, &result);
+    EXPECT_EQ(result->get_primitive_type(), TYPE_JSONB);
+    get_least_supertype_jsonb(DataTypes {scale_four, scale_two}, &result);
+    EXPECT_EQ(result->get_primitive_type(), TYPE_JSONB);
+
+    const auto array_two = make_nullable(std::make_shared<DataTypeArray>(make_nullable(scale_two)));
+    const auto array_four =
+            make_nullable(std::make_shared<DataTypeArray>(make_nullable(scale_four)));
+    get_least_supertype_jsonb(DataTypes {array_two, array_four}, &result);
+    ASSERT_TRUE(result->is_nullable());
+    const auto& array = assert_cast<const DataTypeArray&>(*remove_nullable(result));
+    ASSERT_TRUE(array.get_nested_type()->is_nullable());
+    EXPECT_EQ(remove_nullable(array.get_nested_type())->get_primitive_type(), TYPE_JSONB);
+}
+
 TEST_F(DataTypeDecimalTest, get_decimal_scale) {
     auto test_func = [](auto dt) { EXPECT_EQ(get_decimal_scale(dt), dt.get_scale()); };
     test_func(dt_decimal32_1);
