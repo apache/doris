@@ -100,7 +100,7 @@ suite("decompose_repeat_agg_state") {
     // An unsupported aggregate must prevent rewriting the whole query, including AVG.
     for (expression in ["ndv(v)", "percentile(cast(v as double),0.5)",
                         "bitmap_union_count(to_bitmap(n))", "group_concat(label)",
-                        "topn(n,3)", "min_by(v,n)", "max_by(v,n)"]) {
+                        "topn(n,3)", "min_by(v,n)", "max_by(v,n)", "sum_combine(v)"]) {
         explain {
             sql """select a,b,c,avg(v),${expression}
                    from decompose_repeat_agg_state group by rollup(a,b,c)"""
@@ -109,5 +109,29 @@ suite("decompose_repeat_agg_state") {
             notContains "avg_finalize"
             notContains "UNION"
         }
+    }
+
+    // A view keeps its defining precision when read under the opposite Decimal256 setting.
+    sql "set enable_sql_cache=false"
+    sql "set enable_query_cache=false"
+    for (createDecimal256 in [true, false]) {
+        sql "drop view if exists decompose_repeat_avg_view"
+        sql "set enable_decimal256=${createDecimal256}"
+        sql """create view decompose_repeat_avg_view as
+               select a,b,c,avg(v) as mean from decompose_repeat_agg_state group by rollup(a,b,c)"""
+        sql "set enable_decimal256=${!createDecimal256}"
+        def viewQuery = "select a,b,c,mean from decompose_repeat_avg_view"
+        sql "set disable_nereids_rules='DECOMPOSE_REPEAT'"
+        def baseline = order_sql(viewQuery)
+        sql "set disable_nereids_rules=''"
+        explain {
+            verbose true
+            sql viewQuery
+            contains "avg_combine"
+            contains "avg_merge"
+            contains "avg_finalize"
+            contains "type=decimalv3(${createDecimal256 ? 76 : 38},4)"
+        }
+        assertEquals(baseline, order_sql(viewQuery))
     }
 }

@@ -29,6 +29,7 @@ import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.OrderExpression;
+import org.apache.doris.nereids.trees.expressions.SessionVarGuardExpr;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
@@ -234,13 +235,20 @@ public class DecomposeRepeatWithPreAggregation extends DefaultPlanRewriter<Disti
         for (int i = 0; i < producerOutputs.size(); i++) {
             NamedExpression output = producerOutputs.get(i);
             Slot slot = consumerOutputs.get(i);
-            if (output instanceof Alias && output.child(0) instanceof CombineCombinator) {
-                CombineCombinator combine = (CombineCombinator) output.child(0);
-                builder.add(new Alias(new FinalizeCombinator(ImmutableList.of(slot), combine.getNestedFunction()),
-                        output.getName()));
-            } else {
-                builder.add(slot);
+            if (output instanceof Alias) {
+                Expression value = output.child(0);
+                Expression unwrapped = SessionVarGuardExpr.getSessionVarGuardChild(value);
+                if (unwrapped instanceof CombineCombinator) {
+                    CombineCombinator combine = (CombineCombinator) unwrapped;
+                    FinalizeCombinator finalize = new FinalizeCombinator(ImmutableList.of(slot),
+                            combine.getNestedFunction());
+                    // Keep the view's session settings around the finalized result.
+                    builder.add(new Alias(value.rewriteDownShortCircuit(e -> e == combine ? finalize : e),
+                            output.getName()));
+                    continue;
+                }
             }
+            builder.add(slot);
         }
         for (List<Long> values : groupingFunctionsValues) {
             builder.add(new Alias(new BigIntLiteral(values.get(maxGroupIndex))));
