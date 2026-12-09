@@ -84,10 +84,18 @@ public:
                                     .page_driven = true};
         call.rowids = *request.candidate_rows;
         calls.push_back(std::move(call));
+        if (_prepare_order != nullptr) {
+            _prepare_order->push_back(_ordinal);
+        }
         if (!_prepare_status.ok()) {
             return _prepare_status;
         }
         return Status::OK();
+    }
+
+    void record_prepare_order(ColumnId ordinal, std::vector<ColumnId>* order) {
+        _ordinal = ordinal;
+        _prepare_order = order;
     }
 
     void set_prepare_status(Status status) { _prepare_status = std::move(status); }
@@ -99,6 +107,8 @@ public:
 
 private:
     Status _prepare_status;
+    ColumnId _ordinal {0};
+    std::vector<ColumnId>* _prepare_order {nullptr};
 };
 
 TabletSchemaSPtr make_tablet_schema(size_t column_count) {
@@ -166,6 +176,7 @@ protected:
     RecordingColumnIterator* set_column(SegmentIterator* iterator, ColumnId ordinal) {
         auto column = std::make_unique<RecordingColumnIterator>();
         auto* result = column.get();
+        result->record_prepare_order(ordinal, &_prepare_order);
         iterator->_column_iterators[ordinal] = std::move(column);
         return result;
     }
@@ -175,6 +186,7 @@ protected:
     OlapReaderStatistics _stats;
     std::unique_ptr<ThreadPool> _pool;
     std::unique_ptr<io::FileRangeReadScheduler> _scheduler;
+    std::vector<ColumnId> _prepare_order;
 };
 
 TEST_F(SegmentIteratorReadAheadTest, SubmitsAllPlannableRolesBeforeDecoding) {
@@ -220,15 +232,34 @@ TEST_F(SegmentIteratorReadAheadTest, DeferredShortCircuitColumnsKeepTheEagerWind
     iterator->_prepare_scan_read_ahead();
 
     // The deferred column is decoded after vectorized filtering, but its window is still planned
-    // from the pre-filter candidate rows. A narrower window therefore saves no I/O; it only splits
-    // one contiguous cold range into separate submissions (three adjacent 600 KiB pages: one 4 MiB
-    // eager window plans all three in one submission, a 1 MiB lazy window plans two and leaves the
+    // from the pre-filter candidate rows. A narrower window therefore saves no I/O; it only
+    // fragments one contiguous cold page run across window extensions (three adjacent 600 KiB
+    // pages: one 4 MiB eager window plans all three, a 1 MiB lazy window plans two and leaves the
     // third to the trigger page).
     ASSERT_EQ(deferred->calls.size(), 1);
     EXPECT_EQ(deferred->calls[0].role, ColumnReadAheadRole::EAGER);
     EXPECT_EQ(deferred->calls[0].rowids, iterator->_row_bitmap);
     ASSERT_EQ(vectorized->calls.size(), 1);
     EXPECT_EQ(vectorized->calls[0].role, ColumnReadAheadRole::EAGER);
+}
+
+TEST_F(SegmentIteratorReadAheadTest, SubmitsDeferredAndFirstReadPredicatesInScanOrder) {
+    auto iterator = make_iterator();
+    set_column(iterator.get(), 0);
+    set_column(iterator.get(), 1);
+    set_column(iterator.get(), 2);
+    iterator->_is_need_vec_eval = true;
+    iterator->_is_need_short_eval = true;
+    // The deferred column has the smaller ordinal, so submitting the two eager groups separately
+    // would reserve the shared read-ahead budget for ordinal 1 first and could reject ordinal 0's
+    // coalesced range. Both groups must go out in one pass ordered by scan ordinal.
+    iterator->_predicate_ordinals = {1};
+    iterator->_short_circuit_ordinals = {0};
+    iterator->_output_ordinals = {2};
+
+    iterator->_prepare_scan_read_ahead();
+
+    EXPECT_EQ(_prepare_order, (std::vector<ColumnId> {0, 1, 2}));
 }
 
 TEST_F(SegmentIteratorReadAheadTest, LeavesPrefetchMechanismSelectionToColumns) {

@@ -770,14 +770,19 @@ void SegmentIterator::_prepare_scan_read_ahead() {
 
     const bool need_predicate_eval = _is_need_vec_eval || _is_need_short_eval;
     if (need_predicate_eval) {
-        prepare_columns(_predicate_ordinals, ColumnReadAheadRole::EAGER);
-        // Deferred short-circuit columns are decoded after vectorized filtering, but their window
-        // is still planned from the pre-filter candidate rows, so a narrower window saves no I/O.
-        // It only turns one contiguous cold range into several submissions, and each submission is
-        // its own remote request: three adjacent 600 KiB pages coalesce into one 1.8 MiB range
-        // under the 4 MiB eager window, while the 1 MiB lazy window plans two pages and leaves the
-        // third to the trigger page. Only the decode is deferred; keep the eager window.
-        prepare_columns(_short_circuit_ordinals, ColumnReadAheadRole::EAGER);
+        // Submit every predicate column in one pass ordered by scan ordinal. Read-ahead admission
+        // reserves query and BE bytes for each admitted range, and a rejected range is completed
+        // without a buffer, so the page is never planned again and falls back to a synchronous
+        // read. Preparing the deferred group in a second pass would let a larger-ordinal
+        // first-read column take a tight budget first and reject the deferred column's already
+        // coalesced cold range, turning one remote request into one request per page. Both groups
+        // are built in ascending ordinal order, so merge them here; only the read and decode
+        // phases stay split.
+        std::vector<ColumnId> read_ahead_ordinals = _predicate_ordinals;
+        read_ahead_ordinals.insert(read_ahead_ordinals.end(), _short_circuit_ordinals.begin(),
+                                   _short_circuit_ordinals.end());
+        std::sort(read_ahead_ordinals.begin(), read_ahead_ordinals.end());
+        prepare_columns(read_ahead_ordinals, ColumnReadAheadRole::EAGER);
         prepare_columns(_common_expr_ordinals, ColumnReadAheadRole::LAZY);
     } else if (_is_need_expr_eval) {
         prepare_columns(_common_expr_ordinals, ColumnReadAheadRole::EAGER);
