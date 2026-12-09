@@ -110,8 +110,10 @@ public final class ExprToConnectorExpressionConverter {
         } else if (expr instanceof CastExpr) {
             // Instant casts can change precision or apply the session zone. Removing them
             // would let a connector treat a transformed value as a direct column bound.
+            // Inspect the direct cast types: wrapping an ordinary function of an instant in opaque SQL
+            // would hide its timestamp arguments from the connector's existing function guards.
             if (!((CastExpr) expr).isNoOp()
-                    && expr.contains((Expr child) -> child.getType().isTimeStampTz())) {
+                    && (expr.getType().isTimeStampTz() || expr.getChild(0).getType().isTimeStampTz())) {
                 return fallback(expr);
             }
             return convert(expr.getChild(0));

@@ -20,10 +20,16 @@ package org.apache.doris.datasource.scan;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.connector.jdbc.JdbcColumnHandle;
+import org.apache.doris.connector.jdbc.JdbcDbType;
+import org.apache.doris.connector.jdbc.JdbcFunctionPushdownConfig;
+import org.apache.doris.connector.jdbc.JdbcQueryBuilder;
 import org.apache.doris.connector.spi.ConnectorMetadata;
+import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.datasource.connector.converter.ExprToConnectorExpressionConverter;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -64,7 +70,7 @@ public class PluginDrivenScanNodeCastPredicateTest extends TestWithFeService {
         FeConstants.runningUnitTest = true;
         createDatabase("db1");
         createTables("create table db1.cast_predicates (id int, code string, amount decimal(10, 2),"
-                + " arr array<int>, m map<string, int>, s struct<f:int>)"
+                + " arr array<int>, m map<string, int>, s struct<f:int>, ts timestamptz(6))"
                 + " distributed by hash(id) properties('replication_num' = '1')");
     }
 
@@ -88,6 +94,66 @@ public class PluginDrivenScanNodeCastPredicateTest extends TestWithFeService {
                 Deencapsulation.getField(node, "filteredToOriginalIndex"), predicate);
         // ... and every conjunct must remain for Doris to evaluate.
         Assertions.assertEquals(before, conjuncts, predicate);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "cast(ts as timestamptz(0)) < cast('2022-01-02 00:00:00.2+00:00' as timestamptz(6))",
+            "cast(ts as string) = '2022-01-02 00:00:00.000000+00:00'",
+            "cast(ts as datetimev2(6)) < '2022-01-03 00:00:00'",
+            "cast(ts as string) is null",
+            "cast(ts as string) = 'x' or id = 1"})
+    public void timestampCastsKeepPredicatesAndLimitLocalForEveryConnector(String predicate) throws Exception {
+        List<Expr> conjuncts = planConjuncts(predicate);
+        Assertions.assertTrue(conjuncts.stream().anyMatch(PluginDrivenScanNode::containsTimestampTzCast),
+                "the planned predicate must retain its timestamp cast: " + predicate);
+        List<Expr> before = Expr.cloneList(conjuncts);
+        for (boolean supportsCast : new boolean[] {false, true}) {
+            PluginDrivenScanNode node = nodeWith(conjuncts, supportsCast);
+            Optional<ConnectorExpression> filter = Deencapsulation.invoke(node, "buildRemainingFilter");
+            List<Integer> mapping = Deencapsulation.getField(node, "filteredToOriginalIndex");
+            Assertions.assertTrue(filter.isEmpty(), predicate);
+            Assertions.assertEquals(Collections.emptyList(), mapping);
+            Assertions.assertEquals(-1L, PluginDrivenScanNode.effectiveSourceLimit(1L, mapping != null));
+            Assertions.assertEquals(before, conjuncts, "the original expression must still be evaluated locally");
+        }
+    }
+
+    @Test
+    public void castAroundTimestampFunctionKeepsJdbcInstantGuard() throws Exception {
+        List<Expr> conjuncts = planConjuncts("cast(days_diff(ts, ts) as string) = '0'");
+        Assertions.assertTrue(conjuncts.stream().anyMatch(PluginDrivenScanNode::containsCastExpr));
+        // The cast's direct input and output are not instants: this passes the scan CAST gate.
+        Assertions.assertFalse(conjuncts.stream().anyMatch(PluginDrivenScanNode::containsTimestampTzCast));
+        ConnectorExpression filter = ExprToConnectorExpressionConverter.convertConjuncts(conjuncts);
+        for (JdbcDbType dialect : new JdbcDbType[] {JdbcDbType.MYSQL, JdbcDbType.CLICKHOUSE,
+                JdbcDbType.ORACLE, JdbcDbType.OCEANBASE_ORACLE}) {
+            JdbcQueryBuilder builder = new JdbcQueryBuilder(dialect,
+                    JdbcFunctionPushdownConfig.create(dialect, null, true), Collections.emptyMap());
+            String sql = builder.buildQuery("db", "tbl", Collections.singletonList(
+                    new JdbcColumnHandle("ts", "ts", ConnectorType.of("TIMESTAMPTZ", 6, 0))),
+                    Optional.of(filter), 1);
+            Assertions.assertFalse(sql.contains("WHERE"), sql);
+            Assertions.assertFalse(sql.contains("LIMIT"), sql);
+        }
+    }
+
+    @Test
+    public void timestampCastDoesNotBlockIndependentPlainFilter() throws Exception {
+        List<Expr> conjuncts = planConjuncts("cast(ts as string) = 'x' and id = 1");
+        Assertions.assertEquals(2, conjuncts.size());
+        List<Expr> before = Expr.cloneList(conjuncts);
+        for (boolean supportsCast : new boolean[] {false, true}) {
+            PluginDrivenScanNode node = nodeWith(conjuncts, supportsCast);
+            Optional<ConnectorExpression> filter = Deencapsulation.invoke(node, "buildRemainingFilter");
+            ConnectorComparison comparison = Assertions.assertInstanceOf(ConnectorComparison.class,
+                    filter.orElseThrow());
+            Assertions.assertEquals("id", ((ConnectorColumnRef) comparison.getLeft()).getColumnName());
+            List<Integer> mapping = Deencapsulation.getField(node, "filteredToOriginalIndex");
+            Assertions.assertEquals(1, mapping.size());
+            Assertions.assertEquals(-1L, PluginDrivenScanNode.effectiveSourceLimit(1L, mapping != null));
+            Assertions.assertEquals(before, conjuncts);
+        }
     }
 
     @Test

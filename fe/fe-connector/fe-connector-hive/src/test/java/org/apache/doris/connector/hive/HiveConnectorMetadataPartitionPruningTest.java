@@ -942,6 +942,25 @@ public class HiveConnectorMetadataPartitionPruningTest {
     }
 
     @Test
+    public void timestampCastFallbackKeepsResidualAndIndependentPartitionPruning() {
+        List<String> parts = Arrays.asList("p=a", "p=x");
+        HiveConnectorMetadata metadata = new HiveConnectorMetadata(
+                new FakeHmsClient(parts), HiveTestProperties.minimal(), new FakeConnectorContext());
+        HiveTableHandle handle = typedHandle("p", "STRING");
+        ConnectorExpression cast = new ConnectorFunctionCall(
+                "CAST(CAST(p AS TIMESTAMPTZ(6)) AS STRING)", ConnectorType.of("STRING"),
+                Collections.emptyList());
+        ConnectorExpression predicate = new ConnectorComparison(ConnectorComparison.Operator.EQ, cast, lit("x"));
+        Assertions.assertFalse(applyFilter(metadata, handle, predicate).isPresent());
+        Assertions.assertEquals(parts, partitionNames(metadata.listPartitions(null, handle, Optional.of(predicate))));
+        ConnectorExpression combined = and(predicate, eq("p", "x"));
+        Optional<FilterApplicationResult<ConnectorTableHandle>> result = applyFilter(metadata, handle, combined);
+        Assertions.assertTrue(result.isPresent());
+        Assertions.assertEquals(Collections.singletonList("p=x"), prunedLocations(result));
+        Assertions.assertEquals(combined, result.get().getRemainingFilter());
+    }
+
+    @Test
     public void testInListWithAnItemThatIsNotALiteralDoesNotPrune() {
         // p IN (f(), 'x') with a call the planner did not fold: skipping the call would keep only p=x and lose the
         // rows whose p equals what f() returns. A NULL item matches no partition, so the IN still prunes without it.

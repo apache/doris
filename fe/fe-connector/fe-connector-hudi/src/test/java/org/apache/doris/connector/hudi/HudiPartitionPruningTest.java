@@ -381,6 +381,25 @@ public class HudiPartitionPruningTest {
     }
 
     @Test
+    public void timestampCastFallbackKeepsResidualAndIndependentPartitionPruning() {
+        HudiConnectorMetadata metadata = metadata(
+                new FakeHmsClient(PARTITIONS), HudiTestProperties.minimal(),
+                new StubMetaClientExecutor(Arrays.asList("a", "x")));
+        HudiTableHandle handle = singleKeyHandle("p");
+        ConnectorExpression cast = new ConnectorFunctionCall(
+                "CAST(CAST(p AS TIMESTAMPTZ(6)) AS STRING)", ConnectorType.of("STRING"),
+                Collections.emptyList());
+        ConnectorExpression predicate = new ConnectorComparison(ConnectorComparison.Operator.EQ, cast, lit("x"));
+        Assertions.assertFalse(metadata.applyFilter(null, handle, new ConnectorFilterConstraint(predicate)).isPresent());
+        ConnectorExpression combined = and(predicate, eq("p", "x"));
+        Optional<FilterApplicationResult<ConnectorTableHandle>> result = metadata.applyFilter(
+                null, handle, new ConnectorFilterConstraint(combined));
+        Assertions.assertTrue(result.isPresent());
+        Assertions.assertEquals(Collections.singletonList("x"), prunedPaths(result));
+        Assertions.assertEquals(combined, result.get().getRemainingFilter());
+    }
+
+    @Test
     public void inListWithAnItemThatIsNotALiteralDoesNotPrune() {
         // p IN (f(), 'x') with a call the planner did not fold: skipping the call would keep only p=x and lose the
         // rows whose p equals what f() returns. A NULL item matches no partition, so the IN still prunes without it.

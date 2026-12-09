@@ -86,6 +86,17 @@ public class ExprToConnectorExpressionConverterTest {
     }
 
     @Test
+    public void nonTimestampCastsKeepTheirExistingConversion() {
+        for (ScalarType type : Arrays.asList(ScalarType.createVarcharType(64),
+                ScalarType.createDatetimeV2Type(6), ScalarType.createDecimalV3Type(10, 2))) {
+            SlotRef column = new SlotRef(null, "value");
+            column.setType(type);
+            Assertions.assertInstanceOf(ConnectorColumnRef.class, ExprToConnectorExpressionConverter.convert(
+                    new CastExpr(ScalarType.createVarcharType(128), column, true)));
+        }
+    }
+
+    @Test
     public void arrayLiteralCarriesItsElementsRatherThanItsText() {
         // Rendered as text, this array reads "[red, a, b, it's]": three elements or four, and no way
         // to tell which.
