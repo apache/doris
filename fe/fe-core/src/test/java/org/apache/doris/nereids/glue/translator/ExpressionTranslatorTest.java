@@ -38,17 +38,22 @@ import org.apache.doris.indexpolicy.IndexPolicy;
 import org.apache.doris.indexpolicy.IndexPolicyMgr;
 import org.apache.doris.indexpolicy.IndexPolicyTypeEnum;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
 import org.apache.doris.nereids.trees.expressions.BitNot;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.MatchAny;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.SearchExpression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.SearchDslParser;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.thrift.TExprNode;
 import org.apache.doris.thrift.TPatternType;
@@ -67,6 +72,25 @@ import java.util.Map;
 public class ExpressionTranslatorTest {
 
     @Test
+    public void testTimestampTzIntervalPreservesReturnTypeAndScale() {
+        NereidsParser parser = new NereidsParser();
+        for (int scale = 0; scale <= TimeStampTzType.MAX_SCALE; scale++) {
+            TimeStampTzType type = TimeStampTzType.of(scale);
+            for (String unit : new String[] {"YEAR", "MONTH", "WEEK", "DAY", "HOUR", "MINUTE", "SECOND"}) {
+                for (String op : new String[] {"+", "-"}) {
+                    String sql = "CAST(NULL AS TIMESTAMPTZ(" + scale + ")) " + op + " INTERVAL 1 " + unit;
+                    Expression expression = ExpressionAnalyzer.analyzeFunction(null, null, parser.parseExpression(sql));
+                    Assertions.assertEquals(type, expression.getDataType(), sql);
+                    Expr translated = ExpressionTranslator.translate(expression, new PlanTranslatorContext());
+                    Assertions.assertEquals(type.toCatalogDataType(), translated.getType(), sql);
+                    Assertions.assertEquals(type.toCatalogDataType().toThrift(),
+                            translated.treeToThrift().getNodes().get(0).getType(), sql);
+                }
+            }
+        }
+    }
+
+    @Test
     public void testUnaryArithmetic() throws Exception {
         BitNot bitNot = new BitNot(new IntegerLiteral(1));
         ExpressionTranslator translator = ExpressionTranslator.INSTANCE;
@@ -81,6 +105,39 @@ public class ExpressionTranslatorTest {
         MatchAny matchAny = new MatchAny(new VarcharLiteral("collections"), new NullLiteral());
         ExpressionTranslator translator = ExpressionTranslator.INSTANCE;
         Assertions.assertThrows(AnalysisException.class, () -> translator.visitMatch(matchAny, null));
+    }
+
+    @Test
+    public void testVariantRootMatchBindsOnlyValuesIndex() {
+        OlapTable table = new OlapTable();
+        Column column = new Column("v", Type.VARIANT);
+        SlotReference root = SlotReference.fromColumn(
+                StatementScopeIdGenerator.newExprId(),
+                table, column, ImmutableList.of());
+        Index path = new Index(1, "path", ImmutableList.of("v"),
+                IndexType.INVERTED, ImmutableMap.of("parser", "english"), "");
+        Index values = new Index(2, "values", ImmutableList.of("v"),
+                IndexType.INVERTED,
+                ImmutableMap.of("parser", "unicode", "variant_index_scope", "values", "support_phrase", "false"), "");
+        PlanTranslatorContext context = new PlanTranslatorContext();
+        context.addExprIdSlotRefPair(root.getExprId(), new SlotRef(Type.VARIANT, true));
+        table.setIndexes(ImmutableList.of(path, values));
+        for (String analyzer : new String[] {null, "unicode"}) {
+            MatchPredicate translated = Assertions.assertInstanceOf(MatchPredicate.class,
+                    ExpressionTranslator.INSTANCE.visitMatch(
+                            new MatchAny(root, new VarcharLiteral("hello"), analyzer), context));
+            TExprNode node = translated.treeToThrift().getNodes().get(0);
+            Assertions.assertEquals("unicode", node.getMatchPredicate().getParserType());
+        }
+        AnalysisException mismatch = Assertions.assertThrows(AnalysisException.class,
+                () -> ExpressionTranslator.INSTANCE.visitMatch(
+                        new MatchAny(root, new VarcharLiteral("hello"), "english"), context));
+        Assertions.assertTrue(mismatch.getMessage().contains("values index matching its analyzer"));
+        table.setIndexes(ImmutableList.of(path));
+        AnalysisException missing = Assertions.assertThrows(AnalysisException.class,
+                () -> ExpressionTranslator.INSTANCE.visitMatch(
+                        new MatchAny(root, new VarcharLiteral("hello")), context));
+        Assertions.assertTrue(missing.getMessage().contains("values index"));
     }
 
     @Test
@@ -163,7 +220,11 @@ public class ExpressionTranslatorTest {
         }
         Column column = new Column("v", new org.apache.doris.catalog.VariantType(fields));
         OlapTable table = Mockito.spy(new OlapTable());
-        table.setIndexes(indexes);
+        Index values = new Index(100, "values_idx", ImmutableList.of("v"), IndexType.INVERTED,
+                ImmutableMap.of("variant_index_scope", "values", "parser", "unicode"), "");
+        List<Index> allIndexes = new ArrayList<>(indexes);
+        allIndexes.add(0, values);
+        table.setIndexes(allIndexes);
         table.setVariantEscapeDotsInKeys(true);
         for (int i = 0; i < paths.size(); ++i) {
             PlanTranslatorContext context = new PlanTranslatorContext();

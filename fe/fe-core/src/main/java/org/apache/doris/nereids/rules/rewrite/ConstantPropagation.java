@@ -32,6 +32,7 @@ import org.apache.doris.nereids.trees.expressions.EqualPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.Match;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Or;
@@ -326,13 +327,15 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
             joinType = JoinType.INNER_JOIN;
         }
 
-        return new LogicalJoin<>(joinType,
+        LogicalJoin<Plan, Plan> rewrittenJoin = new LogicalJoin<>(joinType,
                 newHashJoinConjuncts,
                 newOtherJoinConjuncts,
                 join.getMarkJoinConjuncts(),
                 join.getDistributeHint(),
                 join.getMarkJoinSlotReference(),
                 join.children(), join.getJoinReorderContext());
+        Plan eliminatedJoin = EliminateJoinCondition.eliminateJoinCondition(rewrittenJoin);
+        return eliminatedJoin == null ? rewrittenJoin : eliminatedJoin;
     }
 
     @Override
@@ -471,8 +474,7 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
         Set<Slot> inputSlots = expression.getInputSlots();
         ImmutableEqualSet<Slot> newEqualSet = equalAndConstantOptions.get().first;
         Map<Slot, Literal> newConstants = equalAndConstantOptions.get().second;
-        // myInferConstantSlots : the slots that are inferred by this expression, not inferred by parent
-        // myInferConstantSlots[slot] = true means expression had contains conjunct `slot = constant`
+        // Track whether each constant inferred by this expression already has an enforcing conjunct.
         Map<Slot, Boolean> myInferConstantSlots = Maps.newLinkedHashMapWithExpectedSize(
                 Math.max(0, newConstants.size() - parentConstants.size()));
         for (Slot slot : newConstants.keySet()) {
@@ -499,13 +501,18 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
                 builder.add(newChild);
             }
         }
-        // if the expression infer `slot = constant`, but not contains conjunct `slot = constant`, need to add it
+        // Add a conjunct for each inferred constant that is not already enforced.
         for (Map.Entry<Slot, Boolean> entry : myInferConstantSlots.entrySet()) {
             // if this expression don't contain the slot, no add it, to avoid the expression size increase too long
             if (!entry.getValue() && inputSlots.contains(entry.getKey())) {
                 Slot slot = entry.getKey();
-                EqualTo equal = new EqualTo(slot, newConstants.get(slot), true);
-                builder.add(TypeCoercionUtils.processComparisonPredicate(equal));
+                Literal value = newConstants.get(slot);
+                if (value.isNullLiteral()) {
+                    // NULL inferred through null-safe equality must still match NULL.
+                    builder.add(new IsNull(slot));
+                } else {
+                    builder.add(TypeCoercionUtils.processComparisonPredicate(new EqualTo(slot, value, true)));
+                }
             }
         }
         return expression.withChildren(builder.build());
@@ -528,15 +535,17 @@ public class ConstantPropagation extends DefaultPlanRewriter<CascadesContext> im
 
     private boolean needReplaceWithConstant(Expression expression, Map<Slot, Literal> constants,
             Map<Slot, Boolean> myInferConstantSlots) {
-        if (expression instanceof EqualTo && expression.child(0) instanceof Slot) {
+        if ((expression instanceof EqualTo || expression instanceof IsNull) && expression.child(0) instanceof Slot) {
             Slot slot = (Slot) expression.child(0);
-            // my infer constant slots contain this slot and hadn't replaced with slot=constant yet,
-            // so let it alone and don't replace it.
-            if (myInferConstantSlots.containsKey(slot)
-                    && !myInferConstantSlots.get(slot)
-                    && expression.child(1).equals(constants.get(slot))) {
-                myInferConstantSlots.put(slot, true);
-                return false;
+            if (Boolean.FALSE.equals(myInferConstantSlots.get(slot))) {
+                Literal value = constants.get(slot);
+                boolean enforcesConstant = expression instanceof IsNull
+                        ? value.isNullLiteral() : expression.child(1).equals(value);
+                if (enforcesConstant) {
+                    // Preserve one enforcing conjunct across propagation iterations.
+                    myInferConstantSlots.put(slot, true);
+                    return false;
+                }
             }
         }
 

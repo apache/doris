@@ -18,7 +18,11 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.plans.commands.CreateEncryptkeyCommand;
+import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.planner.GroupCommitPlanner;
 
 import java.io.ByteArrayOutputStream;
@@ -32,6 +36,10 @@ public class PreparedStatementContext {
     public ConnectContext ctx;
     StatementContext statementContext;
     public String stmtString;
+    // Preserve the effective PREPARE hash, including SQL conversion fallback, across connection commands.
+    private final String sqlHash;
+    private final long auditSqlMode;
+    private Boolean auditTemplateHasProperties;
     public Optional<ShortCircuitQueryContext> shortCircuitQueryContext = Optional.empty();
     public Optional<GroupCommitPlanner> groupCommitPlanner = Optional.empty();
     // Long data belongs to a prepared statement and survives individual upload commands.
@@ -44,10 +52,41 @@ public class PreparedStatementContext {
 
     public PreparedStatementContext(PrepareCommand command,
                 ConnectContext ctx, StatementContext statementContext, String stmtString) {
+        this(command, ctx, statementContext, stmtString, SqlModeHelper.MODE_DEFAULT);
+    }
+
+    public PreparedStatementContext(PrepareCommand command, ConnectContext ctx,
+            StatementContext statementContext, String stmtString, long auditSqlMode) {
         this.command = command;
         this.ctx = ctx;
         this.statementContext = statementContext;
         this.stmtString = stmtString;
+        this.sqlHash = ctx.getSqlHash();
+        this.auditSqlMode = auditSqlMode;
+    }
+
+    /** Returns a masked template or the fallback marker only when audit text needs protection. */
+    public String maskAuditTemplate() {
+        LogicalPlan plan = command.getLogicalPlan();
+        String sql = command.getOriginalStmt().originStmt;
+        boolean sensitiveCommand = plan instanceof CreateEncryptkeyCommand
+                || (plan instanceof NeedAuditEncryption && ((NeedAuditEncryption) plan).needAuditEncryption());
+        if (!sensitiveCommand) {
+            if (auditTemplateHasProperties == null) {
+                // Each property uses '='. Inspect this immutable template at most once for property syntax.
+                auditTemplateHasProperties = sql.indexOf('=') >= 0
+                        && SqlModeHelper.withSqlMode(auditSqlMode, () -> NereidsParser.hasAuditProperties(sql));
+            }
+            if (!auditTemplateHasProperties) {
+                return null;
+            }
+        }
+        String masked = SqlModeHelper.withSqlMode(auditSqlMode, () -> NeedAuditEncryption.maskSqlForAudit(sql));
+        return masked.equals(sql) ? null : masked;
+    }
+
+    public String getSqlHash() {
+        return sqlHash;
     }
 
     public boolean isEmptyCursorOpen() {

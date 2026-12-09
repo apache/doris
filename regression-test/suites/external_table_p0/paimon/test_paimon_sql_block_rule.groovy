@@ -114,6 +114,13 @@ suite("test_paimon_sql_block_rule", "p0,external,doris,external_docker,external_
             sql """select * from ${catalog_name}.${db_name}.${table_name}"""
             exception """sql hits sql block rule: paimon_cardinality_rule, reach cardinality : 1"""
         }
+        // A scan limit below or at the rule threshold should allow the query.
+        sql """select * from ${catalog_name}.${db_name}.${table_name} limit 1"""
+        // The aggregate still needs to scan all input rows. Its LIMIT only bounds the output.
+        test {
+            sql """select sum(id) from ${catalog_name}.${db_name}.${table_name} limit 1"""
+            exception """sql hits sql block rule: paimon_cardinality_rule, reach cardinality : 1"""
+        }
         // Test EXPLAIN should not be blocked
         sql """explain select * from ${catalog_name}.${db_name}.${table_name}"""
     }

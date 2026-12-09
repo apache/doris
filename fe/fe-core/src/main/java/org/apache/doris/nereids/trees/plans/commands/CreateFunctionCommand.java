@@ -326,22 +326,6 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
             throw new AnalysisException("do not support 'NATIVE' udf type after doris version 1.2.0,"
                     + "please use JAVA_UDF or RPC instead");
         }
-        userFile = properties.getOrDefault(FILE_KEY, properties.get(OBJECT_FILE_KEY));
-        originalUserFile = userFile; // Keep original jar name for BE
-        // Inline Python code is authoritative. Keep FILE in metadata for replay, but do not load or validate it here.
-        if (Strings.isNullOrEmpty(functionCode) && !Strings.isNullOrEmpty(userFile)
-                && binaryType != TFunctionBinaryType.RPC) {
-            userFile = getRealUrl(userFile);
-            try {
-                computeObjectChecksum();
-            } catch (IOException | NoSuchAlgorithmException e) {
-                throw new AnalysisException("cannot to compute object's checksum. err: " + e.getMessage());
-            }
-            String md5sum = properties.get(MD5_CHECKSUM);
-            if (md5sum != null && !md5sum.equalsIgnoreCase(checksum)) {
-                throw new AnalysisException("library's checksum is not equal with input, checksum=" + checksum);
-            }
-        }
         if (binaryType == TFunctionBinaryType.JAVA_UDF) {
             FunctionUtil.checkEnableJavaUdf();
             checkUdfSupportedTypes();
@@ -380,6 +364,22 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
             runtimeVersion = runtimeVersionString;
         } else if (properties.containsKey(VOLATILITY)) {
             throw new AnalysisException("volatility property only supports JAVA_UDF and PYTHON_UDF");
+        }
+        userFile = properties.getOrDefault(FILE_KEY, properties.get(OBJECT_FILE_KEY));
+        originalUserFile = userFile; // Keep original jar name for BE
+        // Inline Python code is authoritative. Keep FILE in metadata for replay, but do not load or validate it here.
+        if (Strings.isNullOrEmpty(functionCode) && !Strings.isNullOrEmpty(userFile)
+                && (binaryType == TFunctionBinaryType.JAVA_UDF || binaryType == TFunctionBinaryType.PYTHON_UDF)) {
+            userFile = getRealUrl(userFile);
+            try {
+                computeObjectChecksum();
+            } catch (IOException | NoSuchAlgorithmException e) {
+                throw new AnalysisException("cannot to compute object's checksum. err: " + e.getMessage());
+            }
+            String md5sum = properties.get(MD5_CHECKSUM);
+            if (md5sum != null && !md5sum.equalsIgnoreCase(checksum)) {
+                throw new AnalysisException("library's checksum is not equal with input, checksum=" + checksum);
+            }
         }
     }
 

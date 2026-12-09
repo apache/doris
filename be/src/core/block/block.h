@@ -30,6 +30,7 @@
 #include <memory>
 #include <ostream>
 #include <set>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -353,7 +354,9 @@ public:
                      segment_v2::CompressionTypePB compression_type,
                      bool allow_transfer_large_data = false) const;
 
-    Status deserialize(const PBlock& pblock, size_t* uncompressed_bytes, int64_t* decompress_time);
+    // Preferred execution types are in wire column order. Empty entries use the wire type.
+    Status deserialize(const PBlock& pblock, size_t* uncompressed_bytes, int64_t* decompress_time,
+                       std::span<const DataTypePtr> preferred_types = {});
 
     std::unique_ptr<Block> create_same_struct_block(size_t size, bool is_reserve = false) const;
 

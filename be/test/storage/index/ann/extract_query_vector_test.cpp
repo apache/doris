@@ -178,7 +178,7 @@ TEST_F(ExtractQueryVectorTest, ValuesMatchInput) {
 
     auto result = extract_query_vector(mock);
     ASSERT_TRUE(result.has_value());
-    auto* float_col = assert_cast<const ColumnFloat32*>(result.value().get());
+    const auto& float_col = result.value();
     ASSERT_EQ(float_col->size(), 4u);
     for (size_t i = 0; i < input.size(); ++i) {
         EXPECT_FLOAT_EQ(float_col->get_data()[i], input[i]);
@@ -195,8 +195,8 @@ TEST_F(ExtractQueryVectorTest, NonConstantExprFails) {
     EXPECT_TRUE(result.error().to_string().find("must be constant") != std::string::npos);
 }
 
-// Error: NULL array
-TEST_F(ExtractQueryVectorTest, NullArrayFails) {
+// NULL queries use the same missing-vector representation as [].
+TEST_F(ExtractQueryVectorTest, NullArrayProducesMissingQuery) {
     auto float_col = ColumnFloat32::create();
     auto null_map_inner = ColumnUInt8::create(0, 0);
     auto nullable_inner = ColumnNullable::create(std::move(float_col), std::move(null_map_inner));
@@ -211,20 +211,20 @@ TEST_F(ExtractQueryVectorTest, NullArrayFails) {
     mock->set_column(std::move(nullable_outer));
 
     auto result = extract_query_vector(mock);
-    ASSERT_FALSE(result.has_value());
-    EXPECT_TRUE(result.error().to_string().find("cannot be NULL") != std::string::npos);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result.value()->size(), 0);
 }
 
-// Error: empty array
-TEST_F(ExtractQueryVectorTest, EmptyArrayFails) {
+// Empty queries require scalar NULL evaluation, never a FAISS search.
+TEST_F(ExtractQueryVectorTest, EmptyArrayProducesMissingQuery) {
     auto col = make_nullable_array_column({});
 
     auto mock = std::make_shared<MockConstVExpr>();
     mock->set_column(std::move(col));
 
     auto result = extract_query_vector(mock);
-    ASSERT_FALSE(result.has_value());
-    EXPECT_TRUE(result.error().to_string().find("cannot be empty") != std::string::npos);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result.value()->size(), 0);
 }
 
 // Error: not an array column at all
@@ -238,6 +238,22 @@ TEST_F(ExtractQueryVectorTest, NonArrayColumnFails) {
     auto result = extract_query_vector(mock);
     ASSERT_FALSE(result.has_value());
     EXPECT_TRUE(result.error().to_string().find("Array literal") != std::string::npos);
+}
+
+TEST_F(ExtractQueryVectorTest, NonFloatArrayFails) {
+    auto int_col = ColumnInt32::create();
+    int_col->insert_value(1);
+    int_col->insert_value(2);
+    auto offsets = ColumnArray::ColumnOffsets::create();
+    offsets->insert_value(2);
+    auto array_col = ColumnArray::create(std::move(int_col), std::move(offsets));
+
+    auto mock = std::make_shared<MockConstVExpr>();
+    mock->set_column(std::move(array_col));
+
+    auto result = extract_query_vector(mock);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_TRUE(result.error().to_string().find("must be Float32") != std::string::npos);
 }
 
 } // namespace doris::segment_v2

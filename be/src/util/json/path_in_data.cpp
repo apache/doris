@@ -156,10 +156,8 @@ void PathInData::build_path(const Parts& other_parts) {
     }
 }
 void PathInData::build_parts(const Parts& other_parts) {
-    if (other_parts.empty()) {
-        return;
-    }
     parts.clear();
+    has_nested = false;
     parts.reserve(other_parts.size());
     const char* begin = path.data();
     for (const auto& part : other_parts) {

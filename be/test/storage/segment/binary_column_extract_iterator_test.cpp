@@ -41,9 +41,9 @@
 #include "core/data_type_serde/data_type_variant_v2_serde.h"
 #include "core/string_buffer.hpp"
 #include "core/value/jsonb_value.h"
+#include "core/value/variant/variant_assembler.h"
 #include "storage/iterators.h"
 #include "storage/segment/variant/sparse_column_merge_iterator.h"
-#include "storage/segment/variant/v2/variant_assembler.h"
 
 namespace doris::segment_v2 {
 namespace {

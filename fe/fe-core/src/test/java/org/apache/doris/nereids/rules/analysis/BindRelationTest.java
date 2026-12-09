@@ -17,16 +17,26 @@
 
 package org.apache.doris.nereids.rules.analysis;
 
+import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.systable.NativeSysTable;
+import org.apache.doris.datasource.systable.SysTable;
+import org.apache.doris.datasource.systable.TvfSysTable;
+import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.pattern.GeneratedPlanPatterns;
+import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.RulePromise;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Properties;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.table.Numbers;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSchemaScan;
@@ -34,14 +44,20 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanVisitor;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.nereids.util.PlanRewriter;
+import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -89,6 +105,44 @@ class BindRelationTest extends TestWithFeService implements GeneratedPlanPattern
         Assertions.assertEquals(
                 ImmutableList.of("internal", DEFAULT_CLUSTER_PREFIX + DB1, "t"),
                 ((LogicalOlapScan) plan).qualified());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void systemTableBindingDisablesSqlCache(boolean nativeScan) {
+        String systemTableName = "t$metadata";
+        List<String> qualifiedName = ImmutableList.of("internal", DB1, systemTableName);
+        ExternalTable sourceTable = Mockito.mock(ExternalTable.class);
+        SysTable systemTable;
+        if (nativeScan) {
+            NativeSysTable nativeTable = Mockito.mock(NativeSysTable.class);
+            ExternalTable scanTable = Mockito.mock(ExternalTable.class);
+            Mockito.when(nativeTable.createSysExternalTable(sourceTable)).thenReturn(scanTable);
+            systemTable = nativeTable;
+        } else {
+            TvfSysTable tvfTable = Mockito.mock(TvfSysTable.class);
+            Mockito.when(tvfTable.createFunction("internal", DB1, systemTableName))
+                    .thenReturn(new Numbers(new Properties(ImmutableMap.of("number", "1"))));
+            systemTable = tvfTable;
+        }
+        Mockito.when(sourceTable.findSysTable(systemTableName)).thenReturn(Optional.of(systemTable));
+
+        boolean previous = connectContext.getSessionVariable().isEnableSqlCache();
+        connectContext.getSessionVariable().setEnableSqlCache(true);
+        String sql = "SELECT * FROM internal.db1.`t$metadata`";
+        try (StatementContext statement = new StatementContext(connectContext, new OriginStatement(sql, 0))) {
+            statement.setTables(ImmutableMap.of(qualifiedName, sourceTable));
+            UnboundRelation relation = new UnboundRelation(statement.getNextRelationId(), qualifiedName);
+            CascadesContext cascades = CascadesContext.initContext(statement, relation, PhysicalProperties.ANY);
+            Assertions.assertTrue(statement.getSqlCacheContext().orElseThrow(AssertionError::new).supportSqlCache());
+
+            Plan bound = new BindRelation().build().transform(relation, cascades).get(0);
+            Assertions.assertEquals(nativeScan ? PlanType.LOGICAL_FILE_SCAN : PlanType.LOGICAL_TVF_RELATION,
+                    bound.getType());
+            Assertions.assertFalse(statement.getSqlCacheContext().orElseThrow(AssertionError::new).supportSqlCache());
+        } finally {
+            connectContext.getSessionVariable().setEnableSqlCache(previous);
+        }
     }
 
     @Test

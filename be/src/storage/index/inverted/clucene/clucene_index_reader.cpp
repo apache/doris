@@ -47,6 +47,7 @@
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
 #include "storage/index/bkd_field_encoding.h"
+#include "storage/index/index_compound_reader.h"
 #include "storage/index/index_file_reader.h"
 #include "storage/index/index_fs_directory.h"
 #include "storage/index/index_reader_helper.h"
@@ -333,7 +334,8 @@ Status create_index_searcher(IndexSearcherBuilder* index_searcher_builder,
 }
 
 Status run_clucene_leaf(const IndexQueryContextPtr& context, std::wstring field,
-                        const logical::Node& leaf, const roaring::Roaring* candidates, bool scoring,
+                        const std::wstring& statistics_field, const logical::Node& leaf,
+                        const roaring::Roaring* candidates, bool scoring,
                         const FulltextIndexSearcherPtr& searcher,
                         const std::shared_ptr<roaring::Roaring>& result) {
     auto* reader = searcher->getReader();
@@ -345,8 +347,7 @@ Status run_clucene_leaf(const IndexQueryContextPtr& context, std::wstring field,
         auto source =
                 clucene_index_source(std::shared_ptr<lucene::index::IndexReader>(searcher, reader),
                                      std::move(field), context->io_ctx);
-        const auto& source_field = source->field();
-        RETURN_IF_ERROR(run_leaf(context, source_field, leaf, candidates, scoring,
+        RETURN_IF_ERROR(run_leaf(context, statistics_field, leaf, candidates, scoring,
                                  std::move(source), reader->maxDoc(), result));
     } catch (const CLuceneError& e) {
         return clucene_error_status(fmt::format("CLuceneError occurred: {}", e.what()));
@@ -408,15 +409,26 @@ Status CluceneTextIndexReader::_term_document_frequency(const std::string& colum
     return Status::OK();
 }
 
+Status run_clucene_leaf(const IndexQueryContextPtr& context, std::wstring field,
+                        const logical::Node& leaf, const roaring::Roaring* candidates, bool scoring,
+                        const FulltextIndexSearcherPtr& searcher,
+                        const std::shared_ptr<roaring::Roaring>& result) {
+    const std::wstring statistics_field = field;
+    return run_clucene_leaf(context, std::move(field), statistics_field, leaf, candidates, scoring,
+                            searcher, result);
+}
+
 Status CluceneTextIndexReader::_run_leaf(const IndexQueryContextPtr& context,
                                          const std::string& column_name, OpenedIndex& index,
                                          const logical::Node& leaf,
                                          const roaring::Roaring* candidates, bool scoring,
                                          std::shared_ptr<roaring::Roaring>* out) {
     auto result = std::make_shared<roaring::Roaring>();
-    RETURN_IF_ERROR(run_clucene_leaf(context, StringUtil::string_to_wstring(column_name), leaf,
-                                     candidates, scoring,
-                                     static_cast<CluceneOpenedIndex&>(index).searcher, result));
+    auto field = StringUtil::string_to_wstring(column_name);
+    auto statistics_field = _statistics_field(field);
+    RETURN_IF_ERROR(run_clucene_leaf(context, std::move(field), statistics_field, leaf, candidates,
+                                     scoring, static_cast<CluceneOpenedIndex&>(index).searcher,
+                                     result));
     result->runOptimize();
     *out = std::move(result);
     return Status::OK();
@@ -769,9 +781,16 @@ Status BkdIndexReader::query(const IndexQueryContextPtr& context, const std::str
             return Status::OK();
         }
 
-        RETURN_IF_ERROR(invoke_bkd_query(context, query_value, query_type, r, bit_map));
-        bit_map->runOptimize();
-        cache->insert(cache_key, bit_map, &cache_handler);
+        // Every scanner of a split segment asks for the whole segment at once, so they share one
+        // run, as text queries do.
+        RETURN_IF_ERROR(run_query_single_flight(
+                cache_key.encode(), &bit_map, [&](std::shared_ptr<roaring::Roaring>* result) {
+                    *result = std::make_shared<roaring::Roaring>();
+                    RETURN_IF_ERROR(invoke_bkd_query(context, query_value, query_type, r, *result));
+                    (*result)->runOptimize();
+                    cache->insert(cache_key, *result, &cache_handler);
+                    return Status::OK();
+                }));
 
         VLOG_DEBUG << "BKD index search column: " << column_name
                    << " result: " << bit_map->cardinality();

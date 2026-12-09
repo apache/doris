@@ -367,9 +367,9 @@ public abstract class LiteralExpr extends Expr implements Comparable<LiteralExpr
             case DECIMAL_LITERAL: return new DecimalLiteral(node.decimal_literal.value);
             case STRING_LITERAL: return new StringLiteral(node.string_literal.value);
             case JSON_LITERAL: return new JsonLiteral(node.json_literal.value);
-            case DATE_LITERAL: Type literalType = Type.fromThrift(node.type);
-                return DateLiteralUtils.createLiteral(node.date_literal.value,
-                        literalType.isTimeStampNs() ? literalType : null);
+            case DATE_LITERAL:
+                // Preserve the sender's date type and declared fractional scale.
+                return DateLiteralUtils.createLiteral(node.date_literal.value, Type.fromThrift(node.type));
             case IPV4_LITERAL: return new IPv4Literal(node.ipv4_literal.value);
             case IPV6_LITERAL: return new IPv6Literal(node.ipv6_literal.value);
             case UUID_LITERAL: return new UuidLiteral(new java.util.UUID(

@@ -92,10 +92,18 @@ public class FileSplitter {
     public List<Split> splitFile(LocationPath path, long specifiedFileSplitSize,
             BlockLocation[] blockLocations, long length, long modificationTime, boolean splittable,
             List<String> partitionValues, SplitCreator splitCreator) throws IOException {
+        return splitFile(path, specifiedFileSplitSize, blockLocations, length, modificationTime,
+                splittable, TFileCompressType.UNKNOWN, partitionValues, splitCreator);
+    }
+
+    public List<Split> splitFile(LocationPath path, long specifiedFileSplitSize,
+            BlockLocation[] blockLocations, long length, long modificationTime, boolean splittable,
+            TFileCompressType configuredCompression, List<String> partitionValues, SplitCreator splitCreator)
+            throws IOException {
         List<Split> result = Lists.newArrayList();
         try {
             splitFileIterator(path, specifiedFileSplitSize, blockLocations, length, modificationTime,
-                    splittable, partitionValues, splitCreator).forEachRemaining(result::add);
+                    splittable, configuredCompression, partitionValues, splitCreator).forEachRemaining(result::add);
         } catch (UncheckedIOException e) {
             throw e.getCause();
         }
@@ -106,14 +114,26 @@ public class FileSplitter {
     public Iterator<Split> splitFileIterator(LocationPath path, long specifiedFileSplitSize,
             BlockLocation[] blockLocations, long length, long modificationTime, boolean splittable,
             List<String> partitionValues, SplitCreator splitCreator) throws IOException {
+        return splitFileIterator(path, specifiedFileSplitSize, blockLocations, length, modificationTime,
+                splittable, TFileCompressType.UNKNOWN, partitionValues, splitCreator);
+    }
+
+    public Iterator<Split> splitFileIterator(LocationPath path, long specifiedFileSplitSize,
+            BlockLocation[] blockLocations, long length, long modificationTime, boolean splittable,
+            TFileCompressType configuredCompression, List<String> partitionValues, SplitCreator splitCreator)
+            throws IOException {
         if (length <= 0) {
             return Collections.emptyIterator();
         }
         long targetFileSplitSize = specifiedFileSplitSize > 0 ? specifiedFileSplitSize : maxSplitSize;
         BlockLocation[] locations = blockLocations == null
                 ? new BlockLocation[] {new BlockLocation(null, null, 0L, length)} : blockLocations;
-        boolean canSplit = splittable
-                && Util.inferFileCompressTypeByPath(path.getNormalizedLocation()) == TFileCompressType.PLAIN;
+        // Match schema inference and BE ranges while retaining lazy split construction.
+        // Parquet/ORC leave the envelope codec unset because their compression is internal.
+        TFileCompressType compressType = Util.getOrInferCompressType(
+                configuredCompression == null ? TFileCompressType.UNKNOWN : configuredCompression,
+                path.getNormalizedLocation());
+        boolean canSplit = splittable && compressType == TFileCompressType.PLAIN;
         ImmutableList.Builder<InternalBlock> blockBuilder = ImmutableList.builder();
         if (canSplit && specifiedFileSplitSize <= 0) {
             for (BlockLocation block : locations) {

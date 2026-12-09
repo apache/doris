@@ -25,20 +25,27 @@ import java.util.Objects;
 /**
  * Cache key for one iceberg manifest entry.
  *
- * <p>This key only contains stable identity dimensions (manifest path + content type).
+ * <p>This key contains the manifest path, content type, and inherited first row ID.
  * Runtime loader context (manifest instance, table instance) must not be stored here.
  */
 public class IcebergManifestEntryKey {
     private final String manifestPath;
     private final ManifestContent content;
+    private final Long firstRowId;
 
     public IcebergManifestEntryKey(String manifestPath, ManifestContent content) {
+        this(manifestPath, content, null);
+    }
+
+    private IcebergManifestEntryKey(String manifestPath, ManifestContent content, Long firstRowId) {
         this.manifestPath = Objects.requireNonNull(manifestPath, "manifestPath can not be null");
         this.content = Objects.requireNonNull(content, "content can not be null");
+        this.firstRowId = firstRowId;
     }
 
     public static IcebergManifestEntryKey of(ManifestFile manifest) {
-        return new IcebergManifestEntryKey(manifest.path(), manifest.content());
+        // A V2-to-V3 commit assigns row IDs without rewriting the manifest; parsed files inherit that context.
+        return new IcebergManifestEntryKey(manifest.path(), manifest.content(), manifest.firstRowId());
     }
 
     public String getManifestPath() {
@@ -47,6 +54,10 @@ public class IcebergManifestEntryKey {
 
     public ManifestContent getContent() {
         return content;
+    }
+
+    Long getFirstRowId() {
+        return firstRowId;
     }
 
     @Override
@@ -59,11 +70,12 @@ public class IcebergManifestEntryKey {
         }
         IcebergManifestEntryKey that = (IcebergManifestEntryKey) o;
         return Objects.equals(manifestPath, that.manifestPath)
-                && content == that.content;
+                && content == that.content
+                && Objects.equals(firstRowId, that.firstRowId);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(manifestPath, content);
+        return Objects.hash(manifestPath, content, firstRowId);
     }
 }

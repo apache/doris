@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.cloud.CacheHotspotManager;
 import org.apache.doris.cloud.catalog.CloudEnv;
@@ -29,10 +30,12 @@ import org.apache.doris.common.AuthenticationException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.PrintableMap;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.maxcompute.MCTransaction;
 import org.apache.doris.datasource.maxcompute.MaxComputeExternalCatalog;
+import org.apache.doris.insertoverwrite.InsertOverwriteUtil;
 import org.apache.doris.mysql.authenticate.TestLogAppender;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.Command;
@@ -57,6 +60,7 @@ import org.apache.doris.thrift.TGetTablesResult;
 import org.apache.doris.thrift.TGetTabletReplicaInfosRequest;
 import org.apache.doris.thrift.TGetTabletReplicaInfosResult;
 import org.apache.doris.thrift.TListTableStatusResult;
+import org.apache.doris.thrift.TLoadTxnBeginRequest;
 import org.apache.doris.thrift.TLoadTxnCommitRequest;
 import org.apache.doris.thrift.TLoadTxnRollbackRequest;
 import org.apache.doris.thrift.TMaxComputeBlockIdRequest;
@@ -64,6 +68,7 @@ import org.apache.doris.thrift.TMaxComputeBlockIdResult;
 import org.apache.doris.thrift.TMetadataTableRequestParams;
 import org.apache.doris.thrift.TMetadataType;
 import org.apache.doris.thrift.TNullableStringLiteral;
+import org.apache.doris.thrift.TOlapTablePartition;
 import org.apache.doris.thrift.TPrivilegeCtrl;
 import org.apache.doris.thrift.TPrivilegeHier;
 import org.apache.doris.thrift.TPrivilegeType;
@@ -90,7 +95,6 @@ import org.junit.Assert;
 import org.junit.BeforeClass;
 import org.junit.Rule;
 import org.junit.Test;
-import org.junit.jupiter.api.Assertions;
 import org.junit.rules.ExpectedException;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -100,10 +104,12 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
@@ -577,6 +583,95 @@ public class FrontendServiceImplTest {
     }
 
     @Test
+    public void testReplacePartitionSnapshotAllowsUnpartitionedTempPartition() throws Exception {
+        createTable("CREATE TABLE test.replace_snapshot_unpartitioned (k INT) "
+                + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES(\"replication_num\" = \"1\")");
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("test");
+        OlapTable table = (OlapTable) db.getTableOrAnalysisException("replace_snapshot_unpartitioned");
+        InsertOverwriteUtil.addTempPartitions(table, Collections.singletonList(table.getName()),
+                Collections.singletonList("replace_snapshot_temp"));
+        Partition tempPartition = table.getPartition("replace_snapshot_temp", true);
+        Assert.assertNotNull(tempPartition);
+        Assert.assertNull(table.getPartitionInfo().getItem(tempPartition.getId()));
+
+        TOlapTablePartition result = snapshotReplacePartition(table, tempPartition.getId());
+        Assert.assertEquals(tempPartition.getId(), result.getId());
+        Assert.assertEquals(1, result.getIndexesSize());
+        Assert.assertEquals(1, result.getNumBuckets());
+        Assert.assertFalse(result.isSetStartKeys());
+        Assert.assertFalse(result.isSetEndKeys());
+        Assert.assertFalse(result.isSetInKeys());
+    }
+
+    @Test
+    public void testReplacePartitionSnapshotPreservesPartitionItemChecks() throws Exception {
+        for (String partitionType : Arrays.asList("RANGE", "LIST")) {
+            String tableName = "replace_snapshot_" + partitionType.toLowerCase(Locale.ROOT);
+            String partitionClause = partitionType.equals("RANGE")
+                    ? "PARTITION BY RANGE(k) (PARTITION p1 VALUES LESS THAN (10)) "
+                    : "PARTITION BY LIST(k) (PARTITION p1 VALUES IN (1)) ";
+            createTable("CREATE TABLE test." + tableName + " (k INT) " + partitionClause
+                    + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES(\"replication_num\" = \"1\")");
+            Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("test");
+            OlapTable table = (OlapTable) db.getTableOrAnalysisException(tableName);
+            InsertOverwriteUtil.addTempPartitions(table, Collections.singletonList("p1"),
+                    Collections.singletonList("replace_snapshot_temp"));
+            Partition tempPartition = table.getPartition("replace_snapshot_temp", true);
+            Assert.assertNotNull(tempPartition);
+            Assert.assertNotNull(table.getPartitionInfo().getItem(tempPartition.getId()));
+            TOlapTablePartition result = snapshotReplacePartition(table, tempPartition.getId());
+            Assert.assertEquals(tempPartition.getId(), result.getId());
+            if (partitionType.equals("RANGE")) {
+                Assert.assertEquals(10, result.getEndKeys().get(0).getIntLiteral().getValue());
+            } else {
+                Assert.assertEquals(1, result.getInKeys().get(0).get(0).getIntLiteral().getValue());
+            }
+
+            // Model a missing item without removing the temporary Partition object.
+            PartitionItem item = table.getPartitionInfo().getItem(tempPartition.getId());
+            table.writeLock();
+            try {
+                table.getPartitionInfo().setItem(tempPartition.getId(), true, null);
+            } finally {
+                table.writeUnlock();
+            }
+            try {
+                InvocationTargetException exception = Assert.assertThrows(InvocationTargetException.class,
+                        () -> snapshotReplacePartition(table, tempPartition.getId()));
+                Assert.assertTrue(exception.getCause() instanceof UserException);
+                UserException cause = (UserException) exception.getCause();
+                Assert.assertEquals("partition item of " + tempPartition.getId()
+                        + " was dropped concurrently while building replace partition result, please retry",
+                        cause.getDetailMessage());
+            } finally {
+                table.writeLock();
+                try {
+                    table.getPartitionInfo().setItem(tempPartition.getId(), true, item);
+                } finally {
+                    table.writeUnlock();
+                }
+            }
+        }
+    }
+
+    private static TOlapTablePartition snapshotReplacePartition(OlapTable table, long partitionId) throws Exception {
+        Method method = FrontendServiceImpl.class.getDeclaredMethod("snapshotPartitionResultsById",
+                OlapTable.class, Collection.class, boolean.class, boolean.class, String.class);
+        method.setAccessible(true);
+        table.readLock();
+        try {
+            List<?> snapshots = (List<?>) method.invoke(null, table, Collections.singletonList(partitionId),
+                    false, false, "replace partition");
+            Assert.assertEquals(1, snapshots.size());
+            Field field = snapshots.get(0).getClass().getDeclaredField("tPartition");
+            field.setAccessible(true);
+            return (TOlapTablePartition) field.get(snapshots.get(0));
+        } finally {
+            table.readUnlock();
+        }
+    }
+
+    @Test
     public void testCreatePartitionList() throws Exception {
         String createOlapTblStmt = new String("CREATE TABLE test.partition_list(\n"
                 + "    event_day DATETIME,\n"
@@ -691,12 +786,12 @@ public class FrontendServiceImplTest {
         TShowUserRequest adminRequest = new TShowUserRequest();
         adminRequest.setCurrentUserIdent(UserIdentity.ROOT.toThrift());
         List<List<String>> adminRows = impl.showUser(adminRequest).getUserinfoList();
-        Assertions.assertTrue(adminRows.size() >= 2, "admin should see all accounts");
-        Assertions.assertTrue(adminRows.stream().anyMatch(r -> "show_user_a".equals(r.get(userNameIdx))));
-        Assertions.assertTrue(adminRows.stream().anyMatch(r -> "show_user_b".equals(r.get(userNameIdx))));
+        Assert.assertTrue("admin should see all accounts", adminRows.size() >= 2);
+        Assert.assertTrue(adminRows.stream().anyMatch(r -> "show_user_a".equals(r.get(userNameIdx))));
+        Assert.assertTrue(adminRows.stream().anyMatch(r -> "show_user_b".equals(r.get(userNameIdx))));
         for (List<String> row : adminRows) {
-            Assertions.assertEquals("***", row.get(authStringIdx));
-            Assertions.assertEquals("***", row.get(historyPwIdx));
+            Assert.assertEquals("***", row.get(authStringIdx));
+            Assert.assertEquals("***", row.get(historyPwIdx));
         }
 
         // A non-privileged user only sees their own row, with the password columns masked, so
@@ -705,10 +800,10 @@ public class FrontendServiceImplTest {
         userRequest.setCurrentUserIdent(
                 UserIdentity.createAnalyzedUserIdentWithIp("show_user_a", "%").toThrift());
         List<List<String>> userRows = impl.showUser(userRequest).getUserinfoList();
-        Assertions.assertEquals(1, userRows.size());
-        Assertions.assertEquals("show_user_a", userRows.get(0).get(userNameIdx));
-        Assertions.assertEquals("***", userRows.get(0).get(authStringIdx));
-        Assertions.assertEquals("***", userRows.get(0).get(historyPwIdx));
+        Assert.assertEquals(1, userRows.size());
+        Assert.assertEquals("show_user_a", userRows.get(0).get(userNameIdx));
+        Assert.assertEquals("***", userRows.get(0).get(authStringIdx));
+        Assert.assertEquals("***", userRows.get(0).get(historyPwIdx));
 
         // Same name, different host are distinct accounts: a non-privileged caller must see only
         // its exact user@host row, not the same-named account bound to another host.
@@ -718,13 +813,13 @@ public class FrontendServiceImplTest {
         dupRequest.setCurrentUserIdent(
                 UserIdentity.createAnalyzedUserIdentWithIp("dup_host_user", "192.168.0.1").toThrift());
         List<List<String>> dupRows = impl.showUser(dupRequest).getUserinfoList();
-        Assertions.assertEquals(1, dupRows.size());
-        Assertions.assertEquals("dup_host_user", dupRows.get(0).get(userNameIdx));
-        Assertions.assertEquals("192.168.0.1", dupRows.get(0).get(0));
+        Assert.assertEquals(1, dupRows.size());
+        Assert.assertEquals("dup_host_user", dupRows.get(0).get(userNameIdx));
+        Assert.assertEquals("192.168.0.1", dupRows.get(0).get(0));
 
         // Fail closed: a request without a caller identity (e.g. a pre-upgrade BE that does not
         // set the field) exposes no rows rather than leaking every account.
-        Assertions.assertTrue(impl.showUser(new TShowUserRequest()).getUserinfoList().isEmpty());
+        Assert.assertTrue(impl.showUser(new TShowUserRequest()).getUserinfoList().isEmpty());
     }
 
     @Test
@@ -954,61 +1049,122 @@ public class FrontendServiceImplTest {
     }
 
     @Test
-    public void testLoadTxnCommitRejectsInvalidToken() {
-        FrontendServiceImpl impl = Mockito.spy(new FrontendServiceImpl(exeEnv));
-        TLoadTxnCommitRequest request = new TLoadTxnCommitRequest();
-        request.setToken("bad-token");
-        Mockito.doReturn(false).when(impl).checkToken("bad-token");
+    public void testLoadPlanningAndPreCommitRejectInvalidToken() {
+        for (boolean legacyAuthCode : new boolean[] {false, true}) {
+            FrontendServiceImpl impl = Mockito.spy(new FrontendServiceImpl(exeEnv));
+            Mockito.doReturn(false).when(impl).checkToken("bad-token");
+            TLoadTxnBeginRequest begin = new TLoadTxnBeginRequest().setToken("bad-token");
+            TLoadTxnCommitRequest preCommit = new TLoadTxnCommitRequest().setToken("bad-token");
+            TStreamLoadPutRequest plan = new TStreamLoadPutRequest().setToken("bad-token");
+            if (legacyAuthCode) {
+                begin.setAuthCode(0);
+                preCommit.setAuthCode(0);
+                plan.setAuthCode(0);
+            }
+            assertInvalidToken(impl, "loadTxnBeginImpl", begin, "127.0.0.1");
+            assertInvalidToken(impl, "loadTxnPreCommitImpl", preCommit);
+            assertInvalidToken(impl, "httpStreamPutImpl", plan, new TStreamLoadPutResult());
+        }
+    }
 
-        assertInvalidToken(impl, "loadTxnCommitImpl", request);
+    @Test
+    public void testLegacyAuthCodeStillRequiresPassword() throws TException {
+        FrontendServiceImpl impl = new FrontendServiceImpl(exeEnv);
+        TLoadTxnBeginRequest request = new TLoadTxnBeginRequest()
+                .setUser("root").setPasswd("wrong_password").setUserIp("127.0.0.1")
+                .setDb("test").setTbl("missing_table").setLabel("legacy_auth_code").setAuthCode(0);
+        Assert.assertTrue(impl.loadTxnBegin(request).getStatus().getErrorMsgs().get(0)
+                .contains("Access denied"));
+    }
+
+    @Test
+    public void testInternalTokenWithLegacyAuthCodePassesAuthentication() throws TException {
+        FrontendServiceImpl impl = Mockito.spy(new FrontendServiceImpl(exeEnv));
+        Mockito.doReturn(true).when(impl).checkToken("internal-token");
+        TLoadTxnBeginRequest request = new TLoadTxnBeginRequest()
+                .setToken("internal-token").setAuthCode(0);
+        // An empty label is rejected only after successful authentication.
+        Assert.assertTrue(impl.loadTxnBegin(request).getStatus().getErrorMsgs().get(0)
+                .contains("empty label"));
+        Mockito.verify(impl).checkToken("internal-token");
+    }
+
+    @Test
+    public void testLoadTxnCommitRejectsInvalidToken() {
+        for (boolean legacyAuthCode : new boolean[] {false, true}) {
+            FrontendServiceImpl impl = Mockito.spy(new FrontendServiceImpl(exeEnv));
+            TLoadTxnCommitRequest request = new TLoadTxnCommitRequest();
+            if (legacyAuthCode) {
+                request.setAuthCode(0);
+            }
+            request.setToken("bad-token");
+            Mockito.doReturn(false).when(impl).checkToken("bad-token");
+
+            assertInvalidToken(impl, "loadTxnCommitImpl", request);
+        }
     }
 
     @Test
     public void testLoadTxnRollbackRejectsInvalidToken() {
-        FrontendServiceImpl impl = Mockito.spy(new FrontendServiceImpl(exeEnv));
-        TLoadTxnRollbackRequest request = new TLoadTxnRollbackRequest();
-        request.setToken("bad-token");
-        Mockito.doReturn(false).when(impl).checkToken("bad-token");
+        for (boolean legacyAuthCode : new boolean[] {false, true}) {
+            FrontendServiceImpl impl = Mockito.spy(new FrontendServiceImpl(exeEnv));
+            TLoadTxnRollbackRequest request = new TLoadTxnRollbackRequest();
+            if (legacyAuthCode) {
+                request.setAuthCode(0);
+            }
+            request.setToken("bad-token");
+            Mockito.doReturn(false).when(impl).checkToken("bad-token");
 
-        assertInvalidToken(impl, "loadTxnRollbackImpl", request);
+            assertInvalidToken(impl, "loadTxnRollbackImpl", request);
+        }
     }
 
     @Test
     public void testCommitTxnRejectsInvalidToken() {
-        FrontendServiceImpl impl = Mockito.spy(new FrontendServiceImpl(exeEnv));
-        TCommitTxnRequest request = new TCommitTxnRequest();
-        request.setUser("root");
-        request.setPasswd("");
-        request.setDb("test");
-        request.setTxnId(100L);
-        request.setCommitInfos(Collections.emptyList());
-        request.setToken("bad-token");
-        Mockito.doReturn(false).when(impl).checkToken("bad-token");
+        for (boolean legacyAuthCode : new boolean[] {false, true}) {
+            FrontendServiceImpl impl = Mockito.spy(new FrontendServiceImpl(exeEnv));
+            TCommitTxnRequest request = new TCommitTxnRequest();
+            request.setUser("root");
+            request.setPasswd("");
+            request.setDb("test");
+            request.setTxnId(100L);
+            request.setCommitInfos(Collections.emptyList());
+            if (legacyAuthCode) {
+                request.setAuthCode(0);
+            }
+            request.setToken("bad-token");
+            Mockito.doReturn(false).when(impl).checkToken("bad-token");
 
-        mockTransactionForTokenValidation(100L);
-        try {
-            assertInvalidToken(impl, "commitTxnImpl", request);
-        } finally {
-            closeTransactionValidationMock();
+            mockTransactionForTokenValidation(100L);
+            try {
+                assertInvalidToken(impl, "commitTxnImpl", request);
+            } finally {
+                closeTransactionValidationMock();
+            }
         }
     }
 
     @Test
     public void testRollbackTxnRejectsInvalidToken() {
-        FrontendServiceImpl impl = Mockito.spy(new FrontendServiceImpl(exeEnv));
-        TRollbackTxnRequest request = new TRollbackTxnRequest();
-        request.setUser("root");
-        request.setPasswd("");
-        request.setDb("test");
-        request.setTxnId(100L);
-        request.setToken("bad-token");
-        Mockito.doReturn(false).when(impl).checkToken("bad-token");
+        for (boolean legacyAuthCode : new boolean[] {false, true}) {
+            FrontendServiceImpl impl = Mockito.spy(new FrontendServiceImpl(exeEnv));
+            TRollbackTxnRequest request = new TRollbackTxnRequest();
+            request.setUser("root");
+            request.setPasswd("");
+            request.setDb("test");
+            request.setTxnId(100L);
+            if (legacyAuthCode) {
+                request.setAuthCode(0);
+            }
+            request.setToken("bad-token");
+            Mockito.doReturn(false).when(impl).checkToken("bad-token");
 
-        mockTransactionForTokenValidation(100L);
-        try {
-            assertInvalidToken(impl, "rollbackTxnImpl", request);
-        } finally {
-            closeTransactionValidationMock();
+            mockTransactionForTokenValidation(100L);
+            try {
+                assertInvalidToken(impl, "rollbackTxnImpl", request);
+            } finally {
+                closeTransactionValidationMock();
+            }
         }
     }
 
@@ -1064,7 +1220,8 @@ public class FrontendServiceImplTest {
                 .setTbl(table)
                 .setUserIp("127.0.0.1")
                 .setLoadId(new TUniqueId(1L, 1L))
-                .setGroupCommitMode("async_mode");
+                .setGroupCommitMode("async_mode")
+                .setAuthCode(0);
     }
 
     private MockedStatic<Env> transactionValidationEnvMock;
@@ -1100,11 +1257,12 @@ public class FrontendServiceImplTest {
         }
     }
 
-    private void assertInvalidToken(FrontendServiceImpl impl, String methodName, Object request) {
+    private void assertInvalidToken(FrontendServiceImpl impl, String methodName, Object... args) {
         try {
-            Method method = FrontendServiceImpl.class.getDeclaredMethod(methodName, request.getClass());
+            Class<?>[] types = Arrays.stream(args).map(Object::getClass).toArray(Class<?>[]::new);
+            Method method = FrontendServiceImpl.class.getDeclaredMethod(methodName, types);
             method.setAccessible(true);
-            method.invoke(impl, request);
+            method.invoke(impl, args);
             Assert.fail("expected invalid token");
         } catch (InvocationTargetException e) {
             Assert.assertTrue(e.getCause() instanceof AuthenticationException);

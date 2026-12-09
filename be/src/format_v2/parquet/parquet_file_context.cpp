@@ -277,6 +277,25 @@ std::string build_page_cache_file_key(const io::FileReader& file_reader,
             static_cast<int64_t>(file_reader.size()), file_description.is_immutable);
 }
 
+bool page_index_matches_encoding_stats(const tparquet::OffsetIndex& index,
+                                       const tparquet::ColumnMetaData& metadata) {
+    if (!metadata.__isset.encoding_stats) {
+        return false;
+    }
+    auto remaining_pages = index.page_locations.size();
+    for (const auto& statistics : metadata.encoding_stats) {
+        if (statistics.page_type == tparquet::PageType::DATA_PAGE ||
+            statistics.page_type == tparquet::PageType::DATA_PAGE_V2) {
+            // Negative or excess counts cannot independently confirm the indexed page count.
+            if (statistics.count < 0 || std::cmp_greater(statistics.count, remaining_pages)) {
+                return false;
+            }
+            remaining_pages -= static_cast<size_t>(statistics.count);
+        }
+    }
+    return remaining_pages == 0;
+}
+
 } // namespace
 
 bool ParquetFileContext::can_refine_physical_splits() const {
@@ -596,6 +615,12 @@ Status ParquetFileContext::load_native_page_indexes(
         if (!native::validate_offset_index(indexes.offset_index, chunk_range,
                                            chunk.meta_data.data_page_offset, row_group.num_rows)) {
             continue;
+        }
+        // A location can absorb an omitted page's bytes while both indexes still agree.
+        // Independent footer counts must confirm the page count before pruning; missing counts
+        // retain candidates without eagerly reading headers. Keep OffsetIndex lazy navigation.
+        if (!page_index_matches_encoding_stats(indexes.offset_index, chunk.meta_data)) {
+            indexes.column_index = {};
         }
         page_indexes->emplace(leaf_column_id, std::move(indexes));
     }

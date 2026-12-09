@@ -17,6 +17,8 @@
 
 package org.apache.doris.common;
 
+import org.apache.doris.qe.QueryAuditPolicy;
+
 import java.io.File;
 import java.lang.reflect.Field;
 
@@ -113,7 +115,8 @@ public class Config extends ConfigBase {
             "The maximum number of FE audit log files. "
                     + "After exceeding this number, the oldest log file will be deleted"})
     public static int audit_log_roll_num = 90;
-    @ConfField(description = {"FE 审计日志文件的种类", "The type of FE audit log file"},
+    @ConfField(description = {"FE 审计日志文件的种类。启用强制查询审计时始终包含 query。",
+            "The type of FE audit log file. query is always included when query_audit_always_on is true."},
             options = {"slow_query", "query", "load", "stream_load"})
     public static String[] audit_log_modules = {"slow_query", "query", "load", "stream_load"};
 
@@ -146,6 +149,18 @@ public class Config extends ConfigBase {
     @ConfField(description = {"是否压缩 FE 的 Audit 日志", "enable compression for FE audit log file"})
     public static boolean audit_log_enable_compress = false;
 
+    @ConfField(description = {
+            "启用后，此 FE 的 MySQL 查询审计不可在运行时关闭或削弱，修改配置后需重启 FE。",
+            "When true, MySQL query auditing stays enabled for this FE and sends events to "
+            + "fe.audit.log and __internal_schema.audit_log. "
+            + "enable_audit_plugin and enable_prepared_stmt_audit_log stay on. The protected audit_plugin_* "
+            + "variables "
+            + "and the configs audit_event_log_queue_size, query_audit_log_timeout_ms, "
+            + "be_report_query_statistics_timeout_ms and workload_runtime_status_thread_interval_ms cannot be set "
+            + "weaker than their defaults, skip_audit_user_list is ignored, and audit_log_modules always includes "
+            + "query. Changing it requires editing fe.conf and restarting the FE."})
+    public static boolean query_audit_always_on = false;
+
     @ConfField(mutable = false,
             description = "The local resource group passed when forwarding requests between frontend nodes. "
                     + "An empty string means unset.")
@@ -156,10 +171,11 @@ public class Config extends ConfigBase {
     public static String[] activate_lineage_plugin = {};
 
     @ConfField(description = {"是否使用文件记录日志。当使用 --console 启动 FE 时，全部日志同时写入到标准输出和文件。"
-            + "如果关闭这个选项，不再使用文件记录日志。",
+            + "如果关闭这个选项，不再使用文件记录日志。启用强制查询审计时仍写入审计文件。",
             "Whether to use file to record log. When starting FE with --console, "
                     + "all logs will be written to both standard output and file. "
-                    + "Close this option will no longer use file to record log."})
+                    + "Close this option will no longer use file to record log. "
+                    + "query_audit_always_on keeps the audit file enabled."})
     public static boolean enable_file_logger = true;
 
     @ConfField(mutable = false, masterOnly = false,
@@ -197,6 +213,19 @@ public class Config extends ConfigBase {
                     + "if set to empty, it also means to allow all. When set to concrete paths, driver URLs "
                     + "are matched structurally, so path traversal and prefix confusion are rejected."})
     public static String jdbc_driver_secure_path = "*";
+
+    @ConfField(description = {
+            "CREATE CATALOG 和 ALTER CATALOG 设置实际使用的 URL 时受限的 MySQL JDBC URL 参数名。"
+                    + "参数名以逗号分隔，不区分大小写。FE 启动时加载此配置，fe_custom.conf 优先于 fe.conf，"
+                    + "更改后需要重启 FE。默认的两个 LOCAL INFILE 开关只允许禁用值，目录参数只允许空值，"
+                    + "其余列出的参数均被拒绝。",
+            "Comma-separated, case-insensitive MySQL JDBC URL parameter names restricted during CREATE CATALOG "
+                    + "and when ALTER CATALOG sets the effective URL. The list is loaded at FE startup, with "
+                    + "fe_custom.conf overriding fe.conf. Changes require an FE restart. The two default LOCAL "
+                    + "INFILE flags only allow disabled values, the directory option only allows an empty value, "
+                    + "and other listed names are blocked."})
+    public static String[] jdbc_mysql_restricted_url_parameters = {
+            "allowLoadLocalInfile", "allowUrlInLocalInfile", "allowLoadLocalInfileInPath"};
 
     @ConfField(description = {"MySQL Jdbc Catalog mysql 不支持下推的函数",
             "MySQL Jdbc Catalog mysql does not support pushdown functions"})
@@ -1885,11 +1914,11 @@ public class Config extends ConfigBase {
     public static boolean enable_restore_snapshot_rpc_compression = true;
 
     /**
-     * A internal config, to indicate whether to reset the index id when restore olap table.
-     *
-     * The inverted index saves the index id in the file path/header, so the index id between
-     * two clusters must be the same.
+     * @deprecated No-op: secondary table index IDs are table-scoped and embedded in inverted index
+     *     file names and compound headers, so restore never resets them. Retained so existing
+     *     fe.conf files and external callers (e.g. ccr-syncer) that set it do not fail.
      */
+    @Deprecated
     @ConfField(mutable = true, masterOnly = true)
     public static boolean restore_reset_index_id = false;
 
@@ -2839,6 +2868,10 @@ public class Config extends ConfigBase {
     @ConfField
     public static long stats_cache_size = 50_0000;
 
+    @ConfField(mutable = false, description = "Maximum queued statistics cache loads. Must be positive. "
+            + "When full, new lookups use unknown statistics. Takes effect after restarting FE.")
+    public static int stats_fetch_queue_size = 100000;
+
     /**
      * This config used for ranger cache data mask/row policy
      */
@@ -2901,6 +2934,42 @@ public class Config extends ConfigBase {
 
     @ConfField(mutable = true)
     public static long statistics_sql_mem_limit_in_bytes = 2L * 1024 * 1024 * 1024;
+
+    public static final int MAX_SQL_SCANNER_CONCURRENCY = 256;
+
+    @ConfField(mutable = true, callback = StatisticsScannerConcurrencyConfHandler.class,
+            description = {"统计 SQL 中内表的每个扫描实例的最大扫描并发数。0 表示继承全局 max_scanners_concurrency。",
+                    "Maximum scanner concurrency per scan instance for internal tables in statistics SQL. "
+                            + "0 inherits the global max_scanners_concurrency session default."})
+    public static volatile int statistics_sql_max_scanners_concurrency = 1;
+
+    @ConfField(mutable = true, callback = StatisticsScannerConcurrencyConfHandler.class,
+            description = {"统计 SQL 中每个文件扫描实例的最大扫描并发数。0 表示继承全局 max_file_scanners_concurrency。",
+                    "Maximum scanner concurrency per file scan instance in statistics SQL. "
+                            + "0 inherits the global max_file_scanners_concurrency session default."})
+    public static volatile int statistics_sql_max_file_scanners_concurrency = 1;
+
+    public static class StatisticsScannerConcurrencyConfHandler implements ConfHandler {
+        @Override
+        public void handle(Field field, String value) throws Exception {
+            int concurrency = Integer.parseInt(value.trim());
+            validateStatisticsScannerConcurrency(field.getName(), concurrency);
+            field.setInt(null, concurrency);
+        }
+    }
+
+    public static void validateStatisticsScannerConcurrency() throws ConfigException {
+        validateStatisticsScannerConcurrency("statistics_sql_max_scanners_concurrency",
+                statistics_sql_max_scanners_concurrency);
+        validateStatisticsScannerConcurrency("statistics_sql_max_file_scanners_concurrency",
+                statistics_sql_max_file_scanners_concurrency);
+    }
+
+    private static void validateStatisticsScannerConcurrency(String name, int concurrency) throws ConfigException {
+        if (concurrency < 0 || concurrency > MAX_SQL_SCANNER_CONCURRENCY) {
+            throw new ConfigException(name + " must be between 0 and " + MAX_SQL_SCANNER_CONCURRENCY);
+        }
+    }
 
     @ConfField(mutable = true, masterOnly = true, description = {
             "用于强制设定内表的副本数，如果该参数大于零，则用户在建表时指定的副本数将被忽略，而使用本参数设置的值。"
@@ -3194,22 +3263,25 @@ public class Config extends ConfigBase {
     @ConfField(mutable = true, masterOnly = true)
     public static int workload_max_action_num_in_policy = 5; // mainly used to limit set session var action
 
-    @ConfField(mutable = true)
-    public static int workload_runtime_status_thread_interval_ms = 2000;
+    @ConfField(mutable = true, callback = QueryAuditPolicy.ProtectedConfHandler.class)
+    public static int workload_runtime_status_thread_interval_ms
+            = QueryAuditPolicy.DEFAULT_WORKLOAD_RUNTIME_STATUS_THREAD_INTERVAL_MS;
 
     // NOTE: it should bigger than be config report_query_statistics_interval_ms
-    @ConfField(mutable = true)
-    public static int query_audit_log_timeout_ms = 5000;
+    @ConfField(mutable = true, callback = QueryAuditPolicy.ProtectedConfHandler.class)
+    public static int query_audit_log_timeout_ms = QueryAuditPolicy.DEFAULT_QUERY_AUDIT_LOG_TIMEOUT_MS;
 
     @ConfField(description = {
-            "在这个列表中的用户的操作，不会被记录到审计日志中。多个用户之间用逗号分隔。",
+            "在这个列表中的用户的操作，不会被记录到审计日志中。多个用户之间用逗号分隔。启用强制查询审计时忽略该列表。",
             "The operations of the users in this list will not be recorded in the audit log. "
-                    + "Multiple users are separated by commas."
+                    + "Multiple users are separated by commas. "
+                    + "Ignored when query_audit_always_on is true."
     })
     public static String skip_audit_user_list = "";
 
-    @ConfField(mutable = true)
-    public static int be_report_query_statistics_timeout_ms = 60000;
+    @ConfField(mutable = true, callback = QueryAuditPolicy.ProtectedConfHandler.class)
+    public static int be_report_query_statistics_timeout_ms
+            = QueryAuditPolicy.DEFAULT_BE_REPORT_QUERY_STATISTICS_TIMEOUT_MS;
 
     @ConfField(mutable = true, masterOnly = true)
     public static int workload_group_max_num = 15;
@@ -3838,8 +3910,8 @@ public class Config extends ConfigBase {
     public static boolean enable_cloud_running_txn_check = true;
 
     //* audit_event_log_queue_size = qps * query_audit_log_timeout_ms
-    @ConfField(mutable = true)
-    public static int audit_event_log_queue_size = 250000;
+    @ConfField(mutable = true, callback = QueryAuditPolicy.ProtectedConfHandler.class)
+    public static int audit_event_log_queue_size = QueryAuditPolicy.DEFAULT_AUDIT_EVENT_LOG_QUEUE_SIZE;
 
     @ConfField(description = {"血缘事件队列最大长度，超过长度事件会被舍弃",
             "Max size of lineage event queue， events will be discarded when exceeded"})
@@ -4178,10 +4250,16 @@ public class Config extends ConfigBase {
     public static String doris_tde_key_region = "";
 
     @ConfField(mutable = true, description = {
-        "TDE（透明数据加密）的密钥提供方，目前支持 aws_kms",
-        "The key provider for TDE (Transparent Data Encryption), currently supports aws_kms"
+        "TDE（透明数据加密）的密钥提供方，可选 aws_kms 或 local。使用 local 时须设置 doris_tde_root_key_file。",
+        "The TDE key provider (aws_kms or local). For local mode, set doris_tde_root_key_file to a key file path."
     })
     public static String doris_tde_key_provider = "";
+
+    @ConfField(description = {
+        "TDE 本地根密钥文件的路径，文件内容为 Base64 编码的密钥。",
+        "Path to the root key file for TDE local mode. The file content must be a Base64-encoded key."
+    })
+    public static String doris_tde_root_key_file = "";
 
     @ConfField(mutable = true, description = {
         "数据加密所使用的算法，默认 AES256，后续可能置空由 KMS 自动决定",

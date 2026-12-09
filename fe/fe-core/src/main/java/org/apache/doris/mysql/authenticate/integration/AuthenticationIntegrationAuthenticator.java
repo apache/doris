@@ -23,6 +23,8 @@ import org.apache.doris.authentication.AuthenticationFailureType;
 import org.apache.doris.authentication.AuthenticationIntegration;
 import org.apache.doris.authentication.AuthenticationIntegrationMeta;
 import org.apache.doris.authentication.AuthenticationRequest;
+import org.apache.doris.authentication.AuthenticationTransportPolicy;
+import org.apache.doris.authentication.AuthenticationTransportPolicy.SecureTransportRequiredException;
 import org.apache.doris.authentication.Principal;
 import org.apache.doris.authentication.handler.AuthenticationOutcome;
 import org.apache.doris.catalog.Env;
@@ -33,9 +35,12 @@ import org.apache.doris.mysql.authenticate.Authenticator;
 import org.apache.doris.mysql.authenticate.password.AuthPacketAwarePasswordResolver;
 import org.apache.doris.mysql.authenticate.password.ClearPassword;
 import org.apache.doris.mysql.authenticate.password.ClearPasswordResolver;
+import org.apache.doris.mysql.authenticate.password.NativePassword;
+import org.apache.doris.mysql.authenticate.password.NativePasswordResolver;
 import org.apache.doris.mysql.authenticate.password.Password;
 import org.apache.doris.mysql.authenticate.password.PasswordResolver;
 import org.apache.doris.mysql.privilege.Auth;
+import org.apache.doris.mysql.privilege.User;
 
 import com.google.common.base.Splitter;
 import com.google.common.base.Strings;
@@ -55,19 +60,72 @@ import java.util.Set;
 public class AuthenticationIntegrationAuthenticator implements Authenticator {
     private static final Logger LOG = LogManager.getLogger(AuthenticationIntegrationAuthenticator.class);
 
-    private final PasswordResolver passwordResolver;
+    private PasswordResolver passwordResolver;
+    private final User binding;
     private final String chainConfig;
     private final String chainConfigName;
 
     public AuthenticationIntegrationAuthenticator(String chainConfig, String chainConfigName) {
+        this(chainConfig, chainConfigName, null);
+    }
+
+    private AuthenticationIntegrationAuthenticator(String chainConfig, String chainConfigName, User binding) {
         this.chainConfig = chainConfig;
         this.chainConfigName = chainConfigName;
-        validateChainConfig(chainConfig, chainConfigName);
+        this.binding = binding;
+        if (binding == null) {
+            validateChainConfig(chainConfig, chainConfigName);
+        }
         this.passwordResolver = new AuthPacketAwarePasswordResolver(new ClearPasswordResolver());
+    }
+
+    public AuthenticationIntegrationAuthenticator(User binding) {
+        this(binding.getAuthIntegration(), "user authentication binding", binding);
+    }
+
+    public boolean isBoundAuthentication() {
+        return binding != null;
+    }
+
+    /** Prepare the resolver and report whether this binding requires a protected connection. */
+    public boolean prepareBoundAuthentication() throws AuthenticationException {
+        AuthenticationIntegrationMeta meta = Env.getCurrentEnv().getAuthenticationIntegrationMgr()
+                .getAuthenticationIntegration(binding.getAuthIntegration());
+        if (meta == null) {
+            throw new AuthenticationException("Bound authentication integration does not exist",
+                    AuthenticationFailureType.MISCONFIGURED);
+        }
+        boolean clear = Env.getCurrentEnv().getAuthenticationIntegrationRuntime().requiresClearPassword(meta);
+        passwordResolver = new AuthPacketAwarePasswordResolver(clear
+                ? new ClearPasswordResolver() : new NativePasswordResolver());
+        return clear || AuthenticationTransportPolicy.requiresSecureTransport(meta.getType());
+    }
+
+    /** Avoid a clear credential exchange when every integration in the chain needs TLS. */
+    public boolean requiresTlsForClearPasswordExchange() {
+        try {
+            return resolveAuthenticationChain().stream()
+                    .allMatch(meta -> AuthenticationTransportPolicy.requiresSecureTransport(meta.getType()));
+        } catch (AuthenticationException e) {
+            // The runtime will report the broken chain without a new clear credential.
+            return true;
+        }
     }
 
     @Override
     public AuthenticateResponse authenticate(AuthenticateRequest request) throws IOException {
+        if (binding == null && Env.getCurrentEnv().getAuth()
+                .getAuthenticationBinding(request.getUserName(), request.getRemoteIp()) != null) {
+            return AuthenticateResponse.failedResponse;
+        }
+        if (binding != null && request.getUserIdentity() != null
+                && !binding.getUserIdentity().equals(request.getUserIdentity())) {
+            User preferred = Env.getCurrentEnv().getAuth().getUserManager()
+                    .getUserByUserIdentity(request.getUserIdentity());
+            if (preferred == null || !binding.getUserIdentity().equals(preferred.getDomainUserIdentity())) {
+                return AuthenticateResponse.failedResponse;
+            }
+        }
         AuthenticationRequest integrationRequest = toIntegrationRequest(request);
         if (integrationRequest == null) {
             return AuthenticateResponse.failed(AuthenticationFailureSummary.forFailureType(
@@ -78,10 +136,12 @@ public class AuthenticationIntegrationAuthenticator implements Authenticator {
         AuthenticationOutcome outcome;
         try {
             outcome = Env.getCurrentEnv().getAuthenticationIntegrationRuntime()
-                    .authenticate(resolveAuthenticationChain(), integrationRequest);
+                    .authenticate(resolveAuthenticationChain(), integrationRequest, request.isSecureTransport());
+        } catch (SecureTransportRequiredException e) {
+            return AuthenticateResponse.failed(AuthenticationFailureSummary.secureTransportRequired());
         } catch (AuthenticationException e) {
             LOG.warn("Authentication integration chain failed for user '{}': {}", request.getUserName(),
-                    e.getMessage());
+                    e.getFailureType());
             return AuthenticateResponse.failed(AuthenticationFailureSummary.forException(e,
                     "Authentication integration chain failed"));
         }
@@ -99,7 +159,7 @@ public class AuthenticationIntegrationAuthenticator implements Authenticator {
                 LOG.info("Authentication integration '{}' rejected user '{}': {}",
                         outcome.getIntegration().getName(),
                         request.getUserName(),
-                        outcome.getAuthResult().getException().getMessage());
+                        outcome.getAuthResult().getException().getFailureType());
                 return AuthenticateResponse.failed(summarizeFailure(outcome.getIntegration(),
                         outcome.getAuthResult().getException(),
                         "Authentication integration '" + outcome.getIntegration().getName()
@@ -112,6 +172,11 @@ public class AuthenticationIntegrationAuthenticator implements Authenticator {
         }
 
         return mapSuccessfulAuthentication(request.getUserName(), request.getRemoteIp(), outcome);
+    }
+
+    @Override
+    public boolean acceptsSingleStepRequest() {
+        return true;
     }
 
     @Override
@@ -142,6 +207,13 @@ public class AuthenticationIntegrationAuthenticator implements Authenticator {
         // TODO(authentication): drop password fallback once protocol adapters emit
         // generic credentials for all plugin-based authenticators.
         Password password = request.getPassword();
+        if (password instanceof NativePassword) {
+            NativePassword nativePassword = (NativePassword) password;
+            return builder.credentialType(org.apache.doris.authentication.CredentialType.MYSQL_NATIVE_PASSWORD)
+                    .credential(nativePassword.getRemotePasswd())
+                    .property(NativePasswordResolver.MYSQL_RANDOM_STRING_PROPERTY, nativePassword.getRandomString())
+                    .build();
+        }
         if (!(password instanceof ClearPassword)) {
             return null;
         }
@@ -167,6 +239,21 @@ public class AuthenticationIntegrationAuthenticator implements Authenticator {
         Principal principal = outcome.getPrincipal()
                 .orElseThrow(() -> new IllegalStateException("principal is required for successful authentication"));
         Set<String> authenticatedRoles = outcome.getGrantedRoles();
+        if (binding != null) {
+            if (binding.getAuthIdentity() != null
+                    && !principal.getExternalPrincipal().filter(binding.getAuthIdentity()::equals).isPresent()) {
+                return AuthenticateResponse.failedResponse;
+            }
+            AuthenticateResponse response = new AuthenticateResponse(true, binding.getUserIdentity(), false,
+                    principal, authenticatedRoles);
+            response.setAuthenticationIntegration(integration.getName());
+            response.setBoundIdentity(binding.getAuthIdentity());
+            return withCredentialExpiration(response, outcome);
+        }
+        if (Env.getCurrentEnv().getAuth().getAuthenticationBinding(qualifiedUser, remoteIp) != null) {
+            return AuthenticateResponse.failedResponse;
+        }
+
         List<UserIdentity> userIdentities =
                 Env.getCurrentEnv().getAuth().getUserIdentityForExternalAuth(qualifiedUser, remoteIp);
         if (!userIdentities.isEmpty()) {
@@ -190,7 +277,8 @@ public class AuthenticationIntegrationAuthenticator implements Authenticator {
     }
 
     private List<AuthenticationIntegrationMeta> resolveAuthenticationChain() throws AuthenticationException {
-        List<String> chainNames = parseAuthenticationChain(chainConfig);
+        List<String> chainNames = binding == null ? parseAuthenticationChain(chainConfig)
+                : Collections.singletonList(binding.getAuthIntegration());
         if (chainNames.isEmpty()) {
             throw new AuthenticationException(
                     chainConfigName + " is empty",

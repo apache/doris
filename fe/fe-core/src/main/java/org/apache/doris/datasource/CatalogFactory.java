@@ -94,7 +94,7 @@ public class CatalogFactory {
                 catalog = new EsExternalCatalog(catalogId, name, resource, props, comment);
                 break;
             case "jdbc":
-                catalog = new JdbcExternalCatalog(catalogId, name, resource, props, comment);
+                catalog = new JdbcExternalCatalog(catalogId, name, resource, props, comment, isReplay);
                 break;
             case "iceberg":
                 catalog = IcebergExternalCatalogFactory.createCatalog(catalogId, name, resource, props, comment);
@@ -133,7 +133,10 @@ public class CatalogFactory {
         if (!isReplay) {
             catalog.checkWhenCreating();
             // This will check if the customized access controller can be created successfully.
-            // If failed, it will throw exception and the catalog will not be created.
+            // If failed, it will throw exception and the catalog will not be created. A Ranger source refuses
+            // to be built without its service's policies, so a Ranger admin that cannot be reached and has
+            // left no policy cache fails the CREATE here, with the cause, rather than leaving a catalog
+            // behind that refuses every statement.
             try {
                 catalog.initAccessController(true);
             } catch (Throwable e) {

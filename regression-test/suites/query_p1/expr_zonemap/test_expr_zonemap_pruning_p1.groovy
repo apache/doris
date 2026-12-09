@@ -131,7 +131,8 @@ suite("test_expr_zonemap_pruning_p1") {
     assertEquals(0L, compoundRows[0][1] as long)
     assertExprZonemapPruned(compoundToken)
 
-    def largeInValues = (100000..100064).collect { "'left_" + it.toString() + "'" }.join(", ")
+    // Exceed the default 8192-value point-check limit to exercise range-only pruning.
+    def largeInValues = (100000..108192).collect { "'left_" + it.toString() + "'" }.join(", ")
     def rangeOnlyToken = "expr_zonemap_pruning_p1_large_in_" + UUID.randomUUID().toString()
     def rangeOnlyRows = sql """
         SELECT '${rangeOnlyToken}', COUNT(*) FROM test_expr_zonemap_pruning_p1

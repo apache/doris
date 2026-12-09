@@ -898,7 +898,7 @@ TEST_F(TabletSchemaTest, test_tablet_schema_need_record_variant_extended_schema)
     EXPECT_FALSE(schema_multiple_variants.need_record_variant_extended_schema());
 }
 
-TEST_F(TabletSchemaTest, test_tablet_schema_get_index) {
+TEST_F(TabletSchemaTest, test_tablet_schema_index_lookups) {
     TabletSchema schema;
 
     TabletColumn col1;
@@ -913,13 +913,23 @@ TEST_F(TabletSchemaTest, test_tablet_schema_get_index) {
     col2.set_type(FieldType::OLAP_FIELD_TYPE_VARCHAR);
     schema.append_column(col2);
 
-    TabletIndex inverted_index;
-    TabletIndexPB inverted_index_pb;
-    inverted_index_pb.set_index_id(5001);
-    inverted_index_pb.set_index_name("inverted_idx");
-    inverted_index_pb.set_index_type(IndexType::INVERTED);
-    inverted_index_pb.add_col_unique_id(14001);
-    inverted_index.init_from_pb(inverted_index_pb);
+    TabletIndex inverted_index_1;
+    TabletIndexPB inverted_index_pb_1;
+    inverted_index_pb_1.set_index_id(5001);
+    inverted_index_pb_1.set_index_name("inverted_idx_1");
+    inverted_index_pb_1.set_index_type(IndexType::INVERTED);
+    inverted_index_pb_1.add_col_unique_id(14001);
+    (*inverted_index_pb_1.mutable_properties())["analyzer"] = "icu";
+    inverted_index_1.init_from_pb(inverted_index_pb_1);
+
+    TabletIndex inverted_index_2;
+    TabletIndexPB inverted_index_pb_2;
+    inverted_index_pb_2.set_index_id(5002);
+    inverted_index_pb_2.set_index_name("inverted_idx_2");
+    inverted_index_pb_2.set_index_type(IndexType::INVERTED);
+    inverted_index_pb_2.add_col_unique_id(14001);
+    (*inverted_index_pb_2.mutable_properties())["analyzer"] = "bigram";
+    inverted_index_2.init_from_pb(inverted_index_pb_2);
 
     TabletIndex ann_index;
     TabletIndexPB ann_index_pb;
@@ -937,41 +947,29 @@ TEST_F(TabletSchemaTest, test_tablet_schema_get_index) {
     ngram_bf_index_pb.add_col_unique_id(14002);
     ngram_bf_index.init_from_pb(ngram_bf_index_pb);
 
-    schema.append_index(std::move(inverted_index));
+    schema.append_index(std::move(inverted_index_1));
+    schema.append_index(std::move(inverted_index_2));
     schema.append_index(std::move(ann_index));
     schema.append_index(std::move(ngram_bf_index));
 
-    const TabletIndex* found_inverted = schema.get_index(14001, IndexType::INVERTED, "");
-    EXPECT_NE(nullptr, found_inverted);
-    EXPECT_EQ("inverted_idx", found_inverted->index_name());
-    EXPECT_EQ(5001, found_inverted->index_id());
-    const TabletIndex* found_ann = schema.get_index(14002, IndexType::ANN, "");
-    EXPECT_NE(nullptr, found_ann);
+    auto found_inverted = schema.inverted_indexs(14001, "");
+    ASSERT_EQ(2, found_inverted.size());
+    EXPECT_EQ("inverted_idx_1", found_inverted[0]->index_name());
+    EXPECT_EQ(5001, found_inverted[0]->index_id());
+    EXPECT_EQ("inverted_idx_2", found_inverted[1]->index_name());
+    EXPECT_EQ(5002, found_inverted[1]->index_id());
+    EXPECT_TRUE(schema.inverted_indexs(99999, "").empty());
+    EXPECT_TRUE(schema.inverted_indexs(14001, "test_suffix").empty());
+
+    const TabletIndex* found_ann = schema.ann_index(14002, "");
+    ASSERT_NE(nullptr, found_ann);
     EXPECT_EQ("ann_idx", found_ann->index_name());
     EXPECT_EQ(5003, found_ann->index_id());
-    const TabletIndex* found_ngram_bf = schema.get_index(14002, IndexType::NGRAM_BF, "");
-    EXPECT_NE(nullptr, found_ngram_bf);
+
+    const TabletIndex* found_ngram_bf = schema.get_ngram_bf_index(14002);
+    ASSERT_NE(nullptr, found_ngram_bf);
     EXPECT_EQ("ngram_bf_idx", found_ngram_bf->index_name());
     EXPECT_EQ(5004, found_ngram_bf->index_id());
-    const TabletIndex* not_found = schema.get_index(99999, IndexType::INVERTED, "");
-    EXPECT_EQ(nullptr, not_found);
-    const TabletIndex* empty_suffix = schema.get_index(14001, IndexType::INVERTED, "");
-    EXPECT_NE(nullptr, empty_suffix);
-    EXPECT_EQ("inverted_idx", empty_suffix->index_name());
-    const TabletIndex* with_suffix = schema.get_index(14001, IndexType::INVERTED, "test_suffix");
-    EXPECT_EQ(nullptr, with_suffix);
-
-    EXPECT_TRUE(found_inverted->is_inverted_index());
-    EXPECT_EQ(IndexType::INVERTED, found_inverted->index_type());
-    EXPECT_EQ(IndexType::ANN, found_ann->index_type());
-    EXPECT_EQ(IndexType::NGRAM_BF, found_ngram_bf->index_type());
-
-    const auto& inverted_col_ids = found_inverted->col_unique_ids();
-    EXPECT_EQ(1, inverted_col_ids.size());
-    EXPECT_EQ(14001, inverted_col_ids[0]);
-    const auto& ann_col_ids = found_ann->col_unique_ids();
-    EXPECT_EQ(1, ann_col_ids.size());
-    EXPECT_EQ(14002, ann_col_ids[0]);
 }
 
 // Rolling-upgrade compat: a TabletSchemaPB persisted by an old BE has the three
@@ -1154,6 +1152,56 @@ TEST_F(TabletSchemaTest, CurrentSchemaKeepsPersistedTablePolicy) {
     current.build_current_tablet_schema(1, 2, &index, persisted);
     EXPECT_TRUE(current.variant_escape_dots_in_keys());
     EXPECT_TRUE(current.column(0).variant_is_v2());
+}
+
+TEST_F(TabletSchemaTest, SniiValuesIndexSelectsV2WithLegacyKeys) {
+    TabletSchemaPB pb;
+    pb.set_inverted_index_storage_format(InvertedIndexStorageFormatPB::SNII);
+    for (int32_t uid : {7, 8}) {
+        auto* column = pb.add_column();
+        column->set_name(uid == 7 ? "indexed" : "unindexed");
+        column->set_unique_id(uid);
+        column->set_type("VARIANT");
+    }
+    TabletSchema plain;
+    plain.init_from_pb(pb, false, true);
+
+    auto* values_index = pb.add_index();
+    values_index->set_index_id(70);
+    values_index->set_index_type(IndexType::INVERTED);
+    values_index->add_col_unique_id(7);
+    (*values_index->mutable_properties())["variant_index_scope"] = "values";
+
+    TabletSchema indexed;
+    indexed.init_from_pb(pb, false, true);
+    EXPECT_FALSE(indexed.variant_escape_dots_in_keys());
+    EXPECT_TRUE(indexed.column(0).variant_is_v2());
+    EXPECT_FALSE(indexed.column(1).variant_is_v2());
+    EXPECT_FALSE(plain.column(0).variant_is_v2());
+    EXPECT_EQ(&plain.column(1), &indexed.column(1));
+
+    TabletSchema copied;
+    copied.copy_from(indexed);
+    EXPECT_TRUE(copied.column(0).variant_is_v2());
+    auto rewrite = indexed.copy_without_variant_extracted_columns();
+    EXPECT_TRUE(rewrite->column(0).variant_is_v2());
+
+    TabletColumn indexed_column(pb.column(0));
+    TabletColumn other_column(pb.column(1));
+    TabletIndex incoming_index;
+    incoming_index.init_from_pb(*values_index);
+    OlapTableIndexSchema index_schema;
+    index_schema.columns = {&indexed_column, &other_column};
+    index_schema.indexes = {&incoming_index};
+    TabletSchema current;
+    current.build_current_tablet_schema(1, 2, &index_schema, plain);
+    EXPECT_TRUE(current.column(0).variant_is_v2());
+    EXPECT_FALSE(current.column(1).variant_is_v2());
+
+    pb.set_inverted_index_storage_format(InvertedIndexStorageFormatPB::V2);
+    TabletSchema old_format;
+    old_format.init_from_pb(pb, false, true);
+    EXPECT_FALSE(old_format.column(0).variant_is_v2());
 }
 
 } // namespace doris

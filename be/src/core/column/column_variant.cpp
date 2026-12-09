@@ -861,6 +861,9 @@ void ColumnVariant::for_each_subcolumn(ColumnCallback callback) {
 
 void ColumnVariant::insert_from(const IColumn& src, size_t n) {
     const auto* src_v = check_and_get_column<ColumnVariant>(src);
+    if (UNLIKELY(src_v == nullptr)) {
+        throw_incompatible_variant_layout();
+    }
     ENABLE_CHECK_CONSISTENCY(src_v);
     ENABLE_CHECK_CONSISTENCY(this);
     // Preserve the original root-only copy path for ordinary variant columns.
@@ -1215,7 +1218,11 @@ bool ColumnVariant::try_add_new_subcolumn(const PathInData& path) {
 }
 
 void ColumnVariant::insert_range_from(const IColumn& src, size_t start, size_t length) {
-    const auto& src_object = assert_cast<const ColumnVariant&>(src);
+    const auto* src_object_ptr = check_and_get_column<ColumnVariant>(src);
+    if (UNLIKELY(src_object_ptr == nullptr)) {
+        throw_incompatible_variant_layout();
+    }
+    const auto& src_object = *src_object_ptr;
     ENABLE_CHECK_CONSISTENCY(&src_object);
     ENABLE_CHECK_CONSISTENCY(this);
 
@@ -2472,13 +2479,29 @@ DataTypePtr ColumnVariant::get_root_type() const {
     return subcolumns.get_root()->data.get_least_common_type();
 }
 
+void ColumnVariant::append_data_by_selector(IColumn::MutablePtr& res,
+                                            const IColumn::Selector& selector) const {
+    append_data_by_selector(res, selector, 0, selector.size());
+}
+
+void ColumnVariant::append_data_by_selector(IColumn::MutablePtr& res,
+                                            const IColumn::Selector& selector, size_t begin,
+                                            size_t end) const {
+    if (UNLIKELY(typeid_cast<const ColumnVariant*>(res.get()) == nullptr)) {
+        throw_incompatible_variant_layout();
+    }
+    append_data_by_selector_impl<ColumnVariant>(res, selector, begin, end);
+}
+
 void ColumnVariant::insert_indices_from(const IColumn& src, const uint32_t* indices_begin,
                                         const uint32_t* indices_end) {
     // optimize when src and this column are scalar variant, since try_insert is inefficiency
     const auto* src_v = check_and_get_column<ColumnVariant>(src);
+    if (UNLIKELY(src_v == nullptr)) {
+        throw_incompatible_variant_layout();
+    }
 
-    bool src_can_do_quick_insert =
-            src_v != nullptr && src_v->is_scalar_variant() && src_v->is_finalized();
+    bool src_can_do_quick_insert = src_v->is_scalar_variant() && src_v->is_finalized();
     // num_rows == 0 means this column is empty, we not need to check it type
     if (num_rows == 0 && src_can_do_quick_insert) {
         // add a new root column, and insert from src root column

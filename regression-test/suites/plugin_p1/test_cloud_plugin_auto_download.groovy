@@ -23,7 +23,7 @@ suite("test_cloud_plugin_auto_download", "p1,external") {
         return
     }
 
-    String jdbcUrl = context.config.jdbcUrl
+    String jdbcUrl = context.config.catalogJdbcUrl
     String jdbcUser = context.config.jdbcUser
     String jdbcPassword = context.config.jdbcPassword
 

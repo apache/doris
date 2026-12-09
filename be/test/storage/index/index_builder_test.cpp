@@ -27,6 +27,7 @@
 #include "storage/index/index_file_reader.h"
 #include "storage/index/index_writer.h"
 #include "storage/index/inverted/snii/snii_query_oracle.h"
+#include "storage/iterators.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset_factory.h"
@@ -35,6 +36,7 @@
 #include "storage/tablet/tablet_fwd.h"
 #include "storage/tablet/tablet_schema.h"
 #include "util/debug_points.h"
+#include "util/defer_op.h"
 
 namespace doris {
 using namespace testing;
@@ -198,8 +200,8 @@ protected:
     // Builds a k2 index over a rowset whose schema owns a k1 index that was never
     // written, and returns the index ids present in the output rowset's index
     // file. `leave_empty_index_file` picks between the two shapes a source
-    // segment with no index content can have on disk: a zero-byte file (read as
-    // INVERTED_INDEX_BYPASS) or no file at all (INVERTED_INDEX_FILE_NOT_FOUND).
+    // segment with no index content can have on disk: a zero-byte file or no file
+    // at all. Both are read as INVERTED_INDEX_FILE_NOT_FOUND.
     //
     // The rowset is written BEFORE the schema gains k1, so k1 has no content
     // anywhere and nothing can be lost by either shape. That is not an artifact
@@ -280,9 +282,7 @@ protected:
             auto reader = std::make_unique<segment_v2::IndexFileReader>(
                     io::global_local_filesystem(), source_prefix, InvertedIndexStorageFormatPB::V2);
             auto st = reader->init();
-            EXPECT_TRUE(leave_empty_index_file ? st.is<ErrorCode::INVERTED_INDEX_BYPASS>()
-                                               : st.is<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>())
-                    << st;
+            EXPECT_TRUE(st.is<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>()) << st;
         }
 
         TOlapTableIndex k2_index;
@@ -1161,7 +1161,7 @@ TEST_F(IndexBuilderTest, BuildInvertedIndexAfterWritingDataTest) {
 // nothing to carry over, and every requested index is built from the raw columns.
 TEST_F(IndexBuilderTest, BuildIndexOverEmptyIndexFileTest) {
     // Without tolerating the empty index file this fails the whole ALTER with
-    // [E-6004]inverted index file ... is empty.
+    // [E-6003]inverted index file ... is empty.
     EXPECT_EQ(build_k2_index_over_unwritten_k1(14695, 15695, true), (std::set<int64_t> {2}));
 }
 
@@ -3683,6 +3683,19 @@ TEST_F(IndexBuilderTest, DropOneSniiIndexPreservesSurvivingPhysicalIndex) {
 // build; same key with a changed definition -> rebuild, never inherit; a container
 // key the target schema no longer holds is not inherited; two build indexes on one
 // column share one column group (the "scan the column once" pin).
+TEST_F(IndexBuilderTest, SniiBuildRejectsUnsupportedColumnWithoutCrashing) {
+    auto schema = create_snii_schema(
+            {SniiIndexSpec {.index_id = 1, .index_name = "values", .column_unique_id = 2}});
+    schema->mutable_column(schema->field_index(2)).set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    IndexBuilder::SniiIndexRewritePlan plan;
+    plan.build_columns.emplace_back(2, schema->inverted_indexs(2));
+    IndexBuilder builder(*_engine_ref, nullptr, {}, {}, false);
+    auto status = builder._build_snii_indexes_for_segment(schema, plan, nullptr, nullptr);
+    EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>()) << status;
+    EXPECT_NE(status.to_string().find("Generic index builder does not support column"),
+              std::string::npos);
+}
+
 TEST_F(IndexBuilderTest, SniiBuildPlanClassifiesInheritBuildReplaceAndDrop) {
     const auto input_schema = create_snii_schema(
             {SniiIndexSpec {.index_id = 1, .index_name = "idx_a", .column_unique_id = 2}});
@@ -3945,6 +3958,81 @@ TEST_F(IndexBuilderTest, SniiBuildFailureCommitsNoRowset) {
     auto rowset = tablet->get_rowset_by_version(Version(10, 10));
     ASSERT_NE(rowset, nullptr);
     EXPECT_EQ(rowset->rowset_id(), source_rowset->rowset_id());
+}
+
+// With empty-array support disabled, an all-[] read batch must fail the ANN build rather than
+// being skipped and sliding the vectors from the next batch onto the empty rows' ids.
+TEST_F(IndexBuilderTest, BuildAnnIndexRejectsAllEmptyBlock) {
+    // The [] rows must fill exactly the first read batch, which the adaptive predictor could cut
+    // short of block_row_max.
+    const bool saved_adaptive = config::enable_adaptive_batch_size;
+    const bool saved_empty_array = config::enable_ann_index_empty_array;
+    Defer restore_config {[&] {
+        config::enable_adaptive_batch_size = saved_adaptive;
+        config::enable_ann_index_empty_array = saved_empty_array;
+    }};
+    config::enable_adaptive_batch_size = false;
+    config::enable_ann_index_empty_array = false;
+
+    const auto tablet_path = _absolute_dir + "/15703";
+    auto tablet_schema = create_ann_tablet_schema();
+    TabletSharedPtr tablet;
+    ASSERT_TRUE(create_snii_drop_tablet(tablet_schema, tablet_path, &tablet).ok());
+
+    RowsetWriterContext writer_context;
+    writer_context.rowset_id.init(15703);
+    writer_context.tablet_id = tablet->tablet_id();
+    writer_context.tablet_schema_hash = tablet->schema_hash();
+    writer_context.partition_id = 10;
+    writer_context.rowset_type = BETA_ROWSET;
+    writer_context.tablet_path = tablet_path;
+    writer_context.rowset_state = VISIBLE;
+    writer_context.tablet_schema = tablet_schema;
+    writer_context.version = Version(10, 10);
+    auto res = RowsetFactory::create_rowset_writer(*_engine_ref, writer_context, false);
+    ASSERT_TRUE(res.has_value()) << res.error();
+    auto rowset_writer = std::move(res).value();
+
+    // No vector shares a read batch with a [] row, so only the all-[] batch can fail the build.
+    const StorageReadOptions options;
+    const auto empty_rows = static_cast<int32_t>(options.block_row_max);
+    Block block = tablet_schema->create_block();
+    auto columns = std::move(block).mutate_columns();
+    for (int32_t i = 0; i < empty_rows; ++i) {
+        columns[0]->insert(Field::create_field<TYPE_ARRAY>(Array()));
+    }
+    for (const auto& row : {std::vector<float> {1.0F, 2.0F, 3.0F, 4.0F},
+                            std::vector<float> {5.0F, 6.0F, 7.0F, 8.0F}}) {
+        Array arr;
+        for (float value : row) {
+            arr.push_back(Field::create_field<TYPE_FLOAT>(value));
+        }
+        columns[0]->insert(Field::create_field<TYPE_ARRAY>(arr));
+    }
+    block = tablet_schema->create_block();
+    block.set_columns(std::move(columns));
+    ASSERT_TRUE(rowset_writer->add_block(&block).ok());
+    ASSERT_TRUE(rowset_writer->flush().ok());
+    RowsetSharedPtr source_rowset;
+    ASSERT_TRUE(rowset_writer->build(source_rowset).ok());
+    ASSERT_TRUE(tablet->add_rowset(source_rowset).ok());
+
+    TOlapTableIndex ann_index;
+    ann_index.__set_index_id(1);
+    ann_index.__set_columns({"arr1"});
+    ann_index.__set_index_name("arr1_ann_index");
+    ann_index.__set_index_type(TIndexType::ANN);
+    ann_index.__set_properties({{"index_type", "hnsw"},
+                                {"metric_type", "l2_distance"},
+                                {"dim", "4"},
+                                {"max_degree", "16"}});
+    std::vector<RowsetSharedPtr> output_rowsets;
+    const Status status = build_snii_index(tablet, {ann_index}, &output_rowsets);
+    EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+    EXPECT_EQ(status.msg(),
+              "Empty arrays in ANN-indexed columns require enable_ann_index_empty_array=true. "
+              "Writing them prevents downgrade to versions without sparse ANN support. "
+              "Index: arr1_ann_index, row: 0");
 }
 
 } // namespace doris

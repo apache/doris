@@ -32,6 +32,8 @@ suite("dotted_key_escape_condition_cache", "p0,nonConcurrent") {
     sql "set enable_sql_cache=false"
     sql "set enable_query_cache=false"
     sql "set enable_parallel_scan=false"
+    // The condition cache is local to a BE. Warm and probe the same replica.
+    sql "set use_fix_replica=0"
     sql "set enable_condition_cache=true"
     sql "set enable_profile=true"
     sql "set profile_level=2"

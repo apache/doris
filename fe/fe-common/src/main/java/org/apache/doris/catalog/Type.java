@@ -439,6 +439,24 @@ public abstract class Type {
         return isScalarType(PrimitiveType.UNSUPPORTED);
     }
 
+    /** Whether this type contains an external type that BE cannot execute. */
+    public boolean typeContainsUnsupported() {
+        // An external ARRAY<UNSUPPORTED>, for example, must not become a scan fallback column.
+        if (isStructType()) {
+            return ((StructType) this).getFields().stream()
+                    .anyMatch(field -> field.getType().typeContainsUnsupported());
+        } else if (isMapType()) {
+            MapType mapType = (MapType) this;
+            return mapType.getKeyType().typeContainsUnsupported()
+                    || mapType.getValueType().typeContainsUnsupported();
+        } else if (isArrayType()) {
+            return ((ArrayType) this).getItemType().typeContainsUnsupported();
+        } else if (isAggStateType()) {
+            return ((AggStateType) this).getSubTypes().stream().anyMatch(Type::typeContainsUnsupported);
+        }
+        return isUnsupported();
+    }
+
     public boolean isValid() {
         return !isInvalid();
     }
@@ -1033,6 +1051,11 @@ public abstract class Type {
                     Preconditions.checkState(scalarType.isSetPrecision()
                             && scalarType.isSetScale());
                     type = ScalarType.createDatetimeV2Type(scalarType.getScale());
+                } else if (scalarType.getType() == TPrimitiveType.TIMESTAMPTZ) {
+                    // Use the declared scale. For example, TIMESTAMPTZ(6) must not become TIMESTAMPTZ(0).
+                    Preconditions.checkState(scalarType.isSetPrecision()
+                            && scalarType.isSetScale());
+                    type = ScalarType.createTimeStampTzType(scalarType.getScale());
                 } else if (scalarType.getType() == TPrimitiveType.TIMESTAMP_NS) {
                     type = ScalarType.createTimeStampNsType();
                 } else if (scalarType.getType() == TPrimitiveType.TIMEV2) {

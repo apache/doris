@@ -23,14 +23,19 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "cloud/config.h"
 #include "common/config.h"
 #include "core/block/block.h"
+#include "core/column/variant_v2/column_variant_v2.h"
+#include "core/data_type/data_type_variant_v2.h"
+#include "core/data_type_serde/data_type_variant_v2_serde.h"
 #include "cpp/obj-client/s3_obj_storage_client.h"
 #include "cpp/sync_point.h"
+#include "fmt/format.h"
 #include "io/cache/block_file_cache_factory.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
@@ -44,7 +49,11 @@
 #include "storage/rowset/rowset_writer.h"
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/segment/segment_index_file_cache_loader.h"
+#include "storage/segment/segment_writer.h"
+#include "storage/segment/vertical_segment_writer.h"
 #include "storage/storage_engine.h"
+#include "testutil/variant_util.h"
+#include "util/defer_op.h"
 #include "util/threadpool.h"
 #include "util/time.h"
 
@@ -670,6 +679,121 @@ TEST_F(CloudFileCacheWriteIndexOnlyTest,
     expect_inverted_index_writes_file_cache(created_files);
     expect_loader_open_file_is_mocked_out(s3_write_counters);
 }
+
+class CloudFileCacheWriteIndexOnlyVariantTest
+        : public CloudFileCacheWriteIndexOnlyTest,
+          public testing::WithParamInterface<std::tuple<bool, bool>> {};
+
+TEST_P(CloudFileCacheWriteIndexOnlyVariantTest, InlineIndexesCountTowardSizeWithoutPreloading) {
+    const auto [use_variant_v2, use_vertical_writer] = GetParam();
+    const auto original_parse_mode = config::variant_storage_parse_mode;
+    Defer restore_parse_mode {[&] { config::variant_storage_parse_mode = original_parse_mode; }};
+    config::variant_storage_parse_mode = 2; // V1 uses KV staging.
+
+    TabletSchemaPB schema_pb;
+    create_schema()->to_schema_pb(&schema_pb);
+    auto* variant = schema_pb.mutable_column(1);
+    variant->set_type("VARIANT");
+    variant->set_length(0);
+    variant->set_index_length(0);
+    variant->set_is_bf_column(true);
+    variant->set_variant_max_subcolumns_count(1);
+    auto* typed_path = variant->add_children_columns();
+    typed_path->set_unique_id(-1);
+    typed_path->set_name("hot");
+    typed_path->set_type("STRING");
+    typed_path->set_is_nullable(true);
+    typed_path->set_pattern_type(PatternTypePB::MATCH_NAME);
+    auto schema = std::make_shared<TabletSchema>();
+    schema->init_from_pb(schema_pb);
+    auto context = create_context(schema, DataWriteType::TYPE_DIRECT);
+
+    auto block = schema->create_block();
+    auto columns = std::move(block).mutate_columns();
+    if (use_variant_v2) {
+        block.get_by_position(1).type = std::make_shared<DataTypeVariantV2>(1, false);
+        columns[1] = ColumnVariantV2::create();
+    }
+    DataTypeVariantV2SerDe serde;
+    DataTypeSerDe::FormatOptions serde_opts;
+    for (int32_t row = 0; row < 4; ++row) {
+        columns[0]->insert_data(reinterpret_cast<const char*>(&row), sizeof(row));
+        const std::string json = row == 1 ? "{}" : fmt::format(R"({{"hot":"value{}"}})", row);
+        if (use_variant_v2) {
+            Slice slice(json.data(), json.size());
+            auto st = serde.deserialize_one_cell_from_json(*columns[1], slice, serde_opts);
+            ASSERT_TRUE(st.ok()) << st;
+        } else {
+            VariantUtil::insert_root_scalar_field(assert_cast<ColumnVariant&>(*columns[1]),
+                                                  Field::create_field<TYPE_STRING>(json));
+        }
+    }
+    block.set_columns(std::move(columns));
+
+    const std::string path = fmt::format("{}/inline_variant_indexes.dat", kTestDir);
+    io::FileWriterPtr file_writer;
+    ASSERT_TRUE(io::global_local_filesystem()->create_file(path, &file_writer).ok());
+    uint64_t tail_start = 0;
+    uint64_t index_size = 0;
+    uint64_t segment_size = 0;
+    segment_v2::SegmentIndexFileCacheInfo preload;
+    if (use_vertical_writer) {
+        segment_v2::VerticalSegmentWriterOptions opts;
+        opts.rowset_ctx = &context;
+        opts.write_type = context.write_type;
+        segment_v2::VerticalSegmentWriter writer(file_writer.get(), 0, schema, nullptr, nullptr,
+                                                 opts, nullptr);
+        ASSERT_TRUE(writer.init().ok());
+        ASSERT_TRUE(writer.batch_block(&block, 0, block.rows()).ok());
+        ASSERT_TRUE(writer.write_batch().ok());
+        tail_start = file_writer->bytes_appended();
+        auto st = writer.finalize(&segment_size, &index_size, &preload);
+        ASSERT_TRUE(st.ok()) << st;
+    } else {
+        segment_v2::SegmentWriterOptions opts;
+        opts.rowset_ctx = &context;
+        opts.write_type = context.write_type;
+        segment_v2::SegmentWriter writer(file_writer.get(), 0, schema, nullptr, nullptr, opts,
+                                         nullptr);
+        ASSERT_TRUE(writer.init().ok());
+        ASSERT_TRUE(writer.append_block(&block, 0, block.rows()).ok());
+        ASSERT_TRUE(writer.finalize_columns_data().ok());
+        tail_start = file_writer->bytes_appended();
+        auto st = writer.finalize_columns_index(&index_size);
+        ASSERT_TRUE(st.ok()) << st;
+        st = writer.finalize_footer(&segment_size, &preload);
+        ASSERT_TRUE(st.ok()) << st;
+    }
+    ASSERT_TRUE(file_writer->close().ok());
+
+    std::vector<segment_v2::SegmentIndexFileCacheRange> warmed_ranges;
+    SyncPoint::CallbackGuard load_guard;
+    auto* sync_point = SyncPoint::get_instance();
+    sync_point->enable_processing();
+    sync_point->set_call_back(
+            "SegmentIndexFileCacheLoader::load_segment_index_to_file_cache",
+            [&warmed_ranges](auto&& args) {
+                const auto* ctx = try_any_cast<const SegmentIndexFileCacheLoadContext*>(args[0]);
+                warmed_ranges.push_back(ctx->range);
+                *try_any_cast_ret<Status>(args) = {Status::OK(), true};
+            },
+            &load_guard);
+    auto st = segment_v2::SegmentIndexFileCacheLoader::preload_segment_index_to_file_cache(
+            context, 0, context.segment_path(0), preload);
+    ASSERT_TRUE(st.ok()) << st;
+    ASSERT_EQ(warmed_ranges.size(), 2);
+    EXPECT_EQ(warmed_ranges[0].offset, tail_start);
+    EXPECT_EQ(warmed_ranges[1].offset, tail_start + warmed_ranges[0].size);
+    EXPECT_EQ(warmed_ranges[1].offset + warmed_ranges[1].size, segment_size);
+    EXPECT_GT(index_size, warmed_ranges[0].size);
+}
+
+INSTANTIATE_TEST_SUITE_P(VariantWriters, CloudFileCacheWriteIndexOnlyVariantTest,
+                         testing::Combine(testing::Bool(), testing::Bool()), [](const auto& info) {
+                             return fmt::format(
+                                     "V{}{}", std::get<0>(info.param) ? 2 : 1,
+                                     std::get<1>(info.param) ? "Vertical" : "Horizontal");
+                         });
 
 TEST_F(CloudFileCacheWriteIndexOnlyTest,
        VerticalCompactionUsesSegmentWriterAndPreloadsAfterAllSegmentFilesClosed) {

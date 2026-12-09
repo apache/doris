@@ -658,10 +658,16 @@ bool VariantColumnReader::_has_prefix_path_unlocked(const PathInData& relative_p
     return false;
 }
 
-bool VariantColumnReader::_need_read_flat_leaves(const StorageReadOptions* opts) {
+bool VariantColumnReader::_need_read_flat_leaves(const StorageReadOptions* opts,
+                                                 const TabletColumn& target_col) {
+    const int32_t uid = target_col.is_extracted_column() ? target_col.parent_unique_id()
+                                                         : target_col.unique_id();
     return opts != nullptr && opts->tablet_schema != nullptr &&
            std::ranges::any_of(opts->tablet_schema->columns(),
-                               [](const auto& column) { return column->is_extracted_column(); }) &&
+                               [uid](const auto& column) {
+                                   return column->is_extracted_column() &&
+                                          column->parent_unique_id() == uid;
+                               }) &&
            is_compaction_or_checksum_reader(opts);
 }
 
@@ -848,7 +854,7 @@ bool VariantColumnReader::_try_build_nested_group_plan(ReadPlan* plan,
         return false;
     }
 
-    if (_need_read_flat_leaves(opt)) {
+    if (_need_read_flat_leaves(opt, target_col)) {
         return false;
     }
     return _try_fill_nested_group_plan(plan, target_col, opt, col_uid, relative_path);
@@ -917,7 +923,7 @@ Status VariantColumnReader::_build_read_plan(ReadPlan* plan, const TabletColumn&
 
     if (needs_legacy_path_projection(_path_encoding, target_col,
                                      opt ? opt->tablet_schema.get() : nullptr) &&
-        !_need_read_flat_leaves(opt)) {
+        !_need_read_flat_leaves(opt, target_col)) {
         plan->kind = ReadKind::LEGACY_V2_PATH;
         TabletColumn v2_column = target_col;
         v2_column.set_variant_is_v2(true);
@@ -932,7 +938,7 @@ Status VariantColumnReader::_build_read_plan(ReadPlan* plan, const TabletColumn&
     // get the correct data if has extracted columns.
     // Flat-leaf compaction/checksum mode: delegate to dedicated planner which handles locking
     // and external meta loading internally.
-    if (_need_read_flat_leaves(opt)) {
+    if (_need_read_flat_leaves(opt, target_col)) {
         return _build_read_plan_flat_leaves(plan, target_col, opt, column_reader_cache,
                                             binary_column_cache_ptr);
     }
@@ -1308,6 +1314,9 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
                 .footer_ordinal = root_footer_ordinal});
         RETURN_IF_ERROR(ColumnReader::create(opts, self_column_pb, num_rows, file_reader,
                                              &_root_column_reader));
+        // The outer VARIANT reader uses the default base constructor. Reuse the physical
+        // root hint here, before this reader is published to the cache.
+        _raw_data_bytes = _root_column_reader->raw_data_bytes();
     }
 
     _path_encoding = self_column_pb.variant_path_encoding();
@@ -1578,6 +1587,32 @@ Status VariantColumnReader::create_path_reader(
     return st;
 }
 
+Status VariantColumnReader::healthy_status() const {
+    RETURN_IF_ERROR(ColumnReader::healthy_status());
+    // These reader collections are built by init() and immutable afterwards.
+    // External-meta loading changes metadata/statistics, not reader ownership.
+    RETURN_IF_ERROR(_root_column_reader->healthy_status());
+    RETURN_IF_ERROR(_binary_column_reader->healthy_status());
+    auto check_groups = [&](auto&& self, const NestedGroupReaders& groups) -> Status {
+        for (const auto& [path, group] : groups) {
+            // Match find_in_nested_groups(): absent/invalid groups cannot serve
+            // a read. Path resolution also permits an absent child reader.
+            if (!group || !group->is_valid()) {
+                continue;
+            }
+            RETURN_IF_ERROR(group->offsets_reader->healthy_status());
+            for (const auto& [child_path, reader] : group->child_readers) {
+                if (reader != nullptr) {
+                    RETURN_IF_ERROR(reader->healthy_status());
+                }
+            }
+            RETURN_IF_ERROR(self(self, group->nested_group_readers));
+        }
+        return Status::OK();
+    };
+    return check_groups(check_groups, _nested_group_readers);
+}
+
 Status VariantColumnReader::load_external_meta_once(OlapReaderStatistics* stats,
                                                     const io::IOContext* source_io_ctx) {
     if (!_ext_meta_reader || !_ext_meta_reader->available()) {
@@ -1586,19 +1621,19 @@ Status VariantColumnReader::load_external_meta_once(OlapReaderStatistics* stats,
     // Ensure only one writer can populate `_subcolumns_meta_info` / `_statistics`
     // while readers of these structures hold shared locks.
     std::unique_lock<std::shared_mutex> lock(_subcolumns_meta_mutex);
-    Status status = _external_meta_load_once->call([&] {
-        VariantStatistics* variant_stats = variant_util::should_record_variant_path_stats(
-                                                   _tablet_schema->column_by_uid(_root_unique_id))
-                                                   ? _statistics.get()
-                                                   : nullptr;
-        return _ext_meta_reader->load_all(_subcolumns_meta_info.get(), variant_stats, stats,
-                                          source_io_ctx);
+    // A partial merge may already have modified the tree/statistics. Rebuild the
+    // cached reader after any failure instead of retrying that shared state.
+    return _load_with_health_check([&] {
+        return _external_meta_load_once.call([&] {
+            VariantStatistics* variant_stats =
+                    variant_util::should_record_variant_path_stats(
+                            _tablet_schema->column_by_uid(_root_unique_id))
+                            ? _statistics.get()
+                            : nullptr;
+            return _ext_meta_reader->load_all(_subcolumns_meta_info.get(), variant_stats, stats,
+                                              source_io_ctx);
+        });
     });
-    if (status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
-        // A retry skips paths already merged by load_all.
-        _external_meta_load_once.emplace();
-    }
-    return status;
 }
 
 TabletIndexes VariantColumnReader::find_subcolumn_tablet_indexes(const TabletColumn& column,
@@ -1654,7 +1689,12 @@ TabletIndexes VariantColumnReader::find_subcolumn_tablet_indexes(const TabletCol
         index_data_type->get_primitive_type() != PrimitiveType::TYPE_VARIANT &&
         index_data_type->get_primitive_type() != PrimitiveType::TYPE_MAP /*SPARSE COLUMN*/) {
         // type in column maynot be real type, so use data_type to get the real type
-        PathInData index_path {*column.path_info_ptr()};
+        // RENAME changes the query path (payload.s), but an old segment's index suffix
+        // still uses its stored root name (v.s), just like the template-index branch above.
+        auto index_path_parts = column.path_info_ptr()->get_parts();
+        index_path_parts.front().key =
+                _tablet_schema->column_by_uid(column.parent_unique_id()).name_lower_case();
+        PathInData index_path {index_path_parts};
         TabletColumn target_column =
                 variant_util::get_column_by_type(index_data_type, column.name(),
                                                  {.unique_id = -1,

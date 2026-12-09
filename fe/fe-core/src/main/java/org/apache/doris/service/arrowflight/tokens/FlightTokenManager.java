@@ -19,7 +19,7 @@
 
 package org.apache.doris.service.arrowflight.tokens;
 
-import org.apache.doris.service.arrowflight.auth2.FlightAuthResult;
+import org.apache.doris.mysql.authenticate.AuthenticateResponse;
 
 /**
  * Token manager.
@@ -40,7 +40,7 @@ public interface FlightTokenManager extends AutoCloseable {
      * @param flightAuthResult auth result
      * @return token details
      */
-    FlightTokenDetails createToken(String username, FlightAuthResult flightAuthResult);
+    FlightTokenDetails createToken(String username, AuthenticateResponse response, String remoteIp);
 
     /**
      * Validate the token, and return details about the token.

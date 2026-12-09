@@ -17,7 +17,7 @@
 
 // An analyzed index writes dense BM25 norms (.nrm, one byte per segment row), on a variant path as
 // on any other column, and "norms" = "false" drops them. Norms on a variant path cost rows * paths
-// bytes, so inverted_index_skip_norms_for_variant leaves them out there whatever the property says.
+// bytes, so inverted_index_skip_norms_for_variant leaves them out when "norms" is not specified.
 // This covers both an index declared with a field_pattern and a whole-column
 // index on a VARIANT column, whose per-subcolumn copies inherit the properties of the index they
 // come from. BM25 scoring needs norms: score() on an index without them fails, also while only
@@ -172,8 +172,8 @@ suite("test_variant_subcolumn_index_norms", "p0,nonConcurrent") {
     assertEquals(true, normsOf(normsBySuffix, "a_host"))
     assertEquals(false, normsOf(normsBySuffix, "b_host"))
 
-    // the skip is a dynamic BE config: with it turned on, every index on a variant path leaves norms
-    // out, even one that asks for them, while an ordinary column index is untouched
+    // The dynamic BE config skips norms by default on variant paths. An explicit norms=true
+    // overrides it, including on the subcolumn copies of a whole-column VARIANT index.
     setBeConfigTemporary([inverted_index_skip_norms_for_variant: true]) {
         sql "DROP TABLE IF EXISTS test_variant_subcolumn_index_norms_config"
         sql """
@@ -220,14 +220,21 @@ suite("test_variant_subcolumn_index_norms", "p0,nonConcurrent") {
 
         def configNorms = normsBySuffixOf("test_variant_subcolumn_index_norms_config")
         assertEquals(false, normsOf(configNorms, "s_host"))
-        assertEquals(false, normsOf(configNorms, "c_host"))
+        assertEquals(true, normsOf(configNorms, "c_host"))
         assertEquals(true, configNorms[""])
     }
+    order_qt_config_explicit_norms_score """
+        select id, round(score(), 4)
+        from test_variant_subcolumn_index_norms_config
+        where cast(vf["c_host"] as string) match_phrase "alpha"
+        order by score() desc
+        limit 10
+    """
     test {
         sql """
             select id, score()
             from test_variant_subcolumn_index_norms_config
-            where cast(vf["c_host"] as string) match_phrase "alpha"
+            where cast(v["s_host"] as string) match_phrase "alpha"
             order by score() desc
             limit 10
         """

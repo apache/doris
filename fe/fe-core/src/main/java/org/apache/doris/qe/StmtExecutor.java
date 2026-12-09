@@ -694,10 +694,15 @@ public class StmtExecutor {
         List<ScanNode> scanNodeList = planner.getScanNodes();
         for (ScanNode scanNode : scanNodeList) {
             if (scanNode instanceof OlapScanNode || scanNode instanceof FileScanNode) {
+                long cardinality = scanNode.getCardinality();
+                if (scanNode instanceof FileScanNode && scanNode.hasLimit()) {
+                    // File scans keep their uncapped estimate, even when the scan itself enforces a limit.
+                    cardinality = Math.min(cardinality, scanNode.getLimit());
+                }
                 Env.getCurrentEnv().getSqlBlockRuleMgr().checkLimitations(
                         scanNode.getSelectedPartitionNum(),
                         scanNode.getSelectedSplitNum(),
-                        scanNode.getCardinality(),
+                        cardinality,
                         scanNode.isPartitionedTable(),
                         scanNode.hasPartitionPredicate(),
                         context.getQualifiedUser());
@@ -725,7 +730,8 @@ public class StmtExecutor {
         Preconditions.checkState(parsedStmt instanceof LogicalPlanAdapter,
                 "Nereids only process LogicalPlanAdapter, but parsedStmt is " + parsedStmt.getClass().getName());
         context.getState().setNereids(true);
-        LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
+        LogicalPlanAdapter parsedPlan = (LogicalPlanAdapter) parsedStmt;
+        LogicalPlan logicalPlan = parsedPlan.getLogicalPlan();
         checkSqlBlocked(logicalPlan.getClass());
         if (context.getCommand() == MysqlCommand.COM_STMT_PREPARE) {
             if (isForwardToMaster()) {
@@ -738,7 +744,8 @@ public class StmtExecutor {
             // But context.statementContext is created in LogicalPlanBuilder.
             List<Placeholder> placeholders = context == null
                     ? statementContext.getPlaceholders() : context.getStatementContext().getPlaceholders();
-            logicalPlan = new PrepareCommand(prepareStmtName, logicalPlan, placeholders, originStmt);
+            long sqlMode = parsedPlan.getParsingSqlMode(context.getSessionVariable().getSqlMode());
+            logicalPlan = new PrepareCommand(prepareStmtName, logicalPlan, placeholders, originStmt, sqlMode);
         }
         // when we in transaction mode, we only support insert into command and transaction command
         if (context.isTxnModel()) {
@@ -826,6 +833,15 @@ public class StmtExecutor {
                 // so we need forward the query to master until the meta data is sync with master
                 if (context.getCommand() == MysqlCommand.COM_STMT_PREPARE) {
                     throw new UserException("Forward master command is not supported for prepare statement");
+                }
+                if (context.getConnectType() == ConnectType.ARROW_FLIGHT_SQL) {
+                    // The master returns a query result as MySQL wire packets in
+                    // TMasterOpResult.queryResultBufList, which only ConnectProcessor.finalizeCommand()
+                    // can replay and which cannot be converted to Arrow batches. Refuse here, before
+                    // the RPC, rather than let the master build a result set this FE would discard
+                    // and answer the client with a synthesized empty success.
+                    throw new UserException("Forwarding a query to the master FE is not supported on an"
+                            + " Arrow Flight SQL connection. Connect to the master FE to run this query.");
                 }
                 if (isProxy) {
                     // This is already a stmt forwarded from other FE.
@@ -1485,15 +1501,15 @@ public class StmtExecutor {
                         context.getSessionVariable().getMaxMsgSizeOfResultReceiver());
             context.getState().setIsQuery(true);
         } else if (planner instanceof NereidsPlanner && ((NereidsPlanner) planner).getDistributedPlans() != null) {
-            coord = new NereidsCoordinator(context,
-                    (NereidsPlanner) planner, context.getStatsErrorEstimator());
+            setCoord(new NereidsCoordinator(context,
+                    (NereidsPlanner) planner, context.getStatsErrorEstimator()));
             profile.addExecutionProfile(coord.getExecutionProfile());
             QeProcessorImpl.INSTANCE.registerQuery(context.queryId(),
                     new QueryInfo(context, originStmt.originStmt, coord));
             coordBase = coord;
         } else {
-            coord = EnvFactory.getInstance().createCoordinator(
-                    context, planner, context.getStatsErrorEstimator());
+            setCoord(EnvFactory.getInstance().createCoordinator(
+                    context, planner, context.getStatsErrorEstimator()));
             profile.addExecutionProfile(coord.getExecutionProfile());
             QeProcessorImpl.INSTANCE.registerQuery(context.queryId(),
                     new QueryInfo(context, originStmt.originStmt, coord));
@@ -1652,7 +1668,7 @@ public class StmtExecutor {
             LOG.warn(internalErrorSt.getErrorMsg());
             coordBase.cancel(internalErrorSt);
             // set to null so that the retry logic will generate a new coordinator
-            this.coord = null;
+            setCoord(null);
             throw e;
         } finally {
             // For deferred Arrow Flight queries the coordinator is closed later by ConnectContext

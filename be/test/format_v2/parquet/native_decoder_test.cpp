@@ -2117,6 +2117,66 @@ TEST(ParquetV2NativeDecoderTest, ByteArrayDictionaryReferencesOwnedPageAndValida
     EXPECT_TRUE(decoder.set_data(&oversized_bit_width_slice).is<ErrorCode::CORRUPTION>());
 }
 
+std::vector<uint8_t> make_sparse_dictionary_ids(size_t count, bool corrupt) {
+    faststring ids;
+    RleEncoder<uint32_t> encoder(&ids, 2);
+    for (size_t row = 0; row < count; ++row) {
+        encoder.Put(corrupt && row == 20 ? 3 : row % 2);
+    }
+    // Parquet bit-packed literal runs contain complete groups of eight values.
+    for (size_t padding = count; padding % 8 != 0; ++padding) {
+        encoder.Put(0);
+    }
+    encoder.Flush();
+    std::vector<uint8_t> payload(ids.size() + 1);
+    payload[0] = 2;
+    memcpy(payload.data() + 1, ids.data(), ids.size());
+    return payload;
+}
+
+void check_sparse_dictionary_selection(size_t count, bool corrupt) {
+    int32_t length = 0;
+    auto dictionary = make_byte_array_dictionary({"a", "b"}, &length);
+    ByteArrayDictDecoder decoder;
+    ASSERT_TRUE(decoder.set_dict(dictionary, length, 2).ok());
+
+    ParquetSelection selection {.total_values = count, .selected_values = 0, .ranges = {}};
+    std::vector<uint32_t> expected;
+    for (size_t row = 1; row < count; row += 21) {
+        selection.ranges.push_back({.first = row, .count = 1});
+        expected.push_back(row % 2);
+    }
+    selection.selected_values = expected.size();
+
+    auto payload = make_sparse_dictionary_ids(count, corrupt);
+    Slice data(payload.data(), payload.size());
+    ASSERT_TRUE(decoder.set_data(&data).ok());
+    CaptureDictionaryConsumer consumer;
+    auto status = decoder.decode_selected_dictionary_values(selection, consumer);
+    Slice replay(payload.data(), payload.size());
+    ASSERT_TRUE(decoder.set_data(&replay).ok());
+    std::vector<uint32_t> indices;
+    auto index_status = decoder.decode_selected_dictionary_indices(selection, &indices);
+    if (corrupt) {
+        EXPECT_TRUE(status.is<ErrorCode::CORRUPTION>());
+        EXPECT_TRUE(index_status.is<ErrorCode::CORRUPTION>());
+        return;
+    }
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_TRUE(index_status.ok()) << index_status.to_string();
+    EXPECT_EQ(consumer.consume_calls, count <= 8192 ? 1 : expected.size());
+    EXPECT_EQ(consumer.indices, expected);
+    EXPECT_EQ(indices, expected);
+}
+
+TEST(ParquetV2NativeDecoderTest, SparseShortGapsBatchAndValidateUnselectedIds) {
+    for (size_t count : {192, 8192, 8193}) {
+        SCOPED_TRACE(count);
+        check_sparse_dictionary_selection(count, false);
+        check_sparse_dictionary_selection(count, true);
+    }
+}
+
 TEST(ParquetV2NativeDecoderTest, ByteArrayDictionaryBoundsEntryCountBeforeReserve) {
     auto dictionary = make_unique_buffer<uint8_t>(1);
     dictionary.get()[0] = 0;
@@ -2785,6 +2845,31 @@ TEST(ParquetV2NativeDecoderTest, NestedReadersRejectRleAndBitPackedLevelsAboveMa
 
         EXPECT_TRUE(load_malformed_nested_page(header, payload, 1, 2).is<ErrorCode::CORRUPTION>());
     }
+}
+
+TEST(ParquetV2NativeDecoderTest, PlainBooleanDenseBatchesKeepUnreadBits) {
+    std::vector<uint8_t> packed(33);
+    for (size_t i = 0; i < packed.size(); ++i) {
+        packed[i] = static_cast<uint8_t>(37 * i + 21);
+    }
+    std::unique_ptr<Decoder> decoder;
+    ASSERT_TRUE(
+            Decoder::get_decoder(tparquet::Type::BOOLEAN, tparquet::Encoding::PLAIN, decoder).ok());
+    Slice data(reinterpret_cast<char*>(packed.data()), packed.size());
+    ASSERT_TRUE(decoder->set_data(&data).ok());
+
+    CaptureFixedConsumer consumer;
+    for (size_t batch : {137, 5, 115}) {
+        ASSERT_TRUE(decoder->decode_fixed_values(batch, consumer).ok());
+    }
+    const auto values = consumer.values<uint8_t>();
+    ASSERT_EQ(values.size(), 257);
+    for (size_t i = 0; i < values.size(); ++i) {
+        EXPECT_EQ(values[i], (packed[i / 8] >> (i % 8)) & 1) << "index " << i;
+    }
+    CaptureFixedConsumer truncated;
+    EXPECT_FALSE(decoder->decode_fixed_values(8, truncated).ok());
+    EXPECT_TRUE(truncated.bytes.empty());
 }
 
 TEST(ParquetV2NativeDecoderTest, TruncatedBooleanStreamsFailWhileSkipping) {
@@ -6241,6 +6326,80 @@ TEST(ParquetV2NativeDecoderTest, NestedBatchScratchEnforcesAggregateRetentionLim
     reader.release_batch_scratch(max_retained_bytes);
     reader.release_batch_scratch(max_retained_bytes);
     EXPECT_LE(reader.retained_batch_scratch_bytes_for_test(), max_retained_bytes);
+}
+
+TEST(ParquetV2NativeDecoderTest, IndexedNestedPartialReadRejectsUnderstatedV1RowSpan) {
+    for (const bool cache : {false, true}) {
+        for (const bool levels_only : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "cache=" << cache << ", levels=" << levels_only);
+            NestedNavigationFile file({true, false, false}, {1, 2, 2}, true);
+            // The middle page has two physical rows, but its indexed span claims only one.
+            file.index.page_locations[2].__set_first_row_index(2);
+            const auto ranges = RowRanges::create_single(0, 3);
+            std::vector<int32_t> sequential;
+            ASSERT_TRUE(file.read(ranges, 1, false, cache, &sequential, levels_only).ok());
+            EXPECT_EQ(sequential, levels_only ? std::vector<int32_t>(3, 0) : file.expected(ranges));
+            std::vector<int32_t> indexed;
+            const auto status = file.read(ranges, 1, true, cache, &indexed, levels_only);
+            EXPECT_TRUE(status.is<ErrorCode::CORRUPTION>()) << status;
+        }
+    }
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Share the lazy-skip and fallback oracle.
+void check_runtime_filtered_indexed_pages(bool stale_last_page) {
+    NestedNavigationFile file({true, true, true}, {2, 2, 2}, false, false, false, false);
+    if (stale_last_page) {
+        // Keep complete byte coverage while the final location includes one unclassified byte.
+        // Only its selected header can invalidate the map after the runtime-filtered middle skip.
+        file.bytes.push_back(0);
+        ++file.chunk.meta_data.total_compressed_size;
+        ++file.index.page_locations.back().compressed_page_size;
+    }
+    const auto ranges = RowRanges::create_single(0, 6);
+    ScalarColumnReader<false, true> reader(ranges, file.rows, file.chunk, &file.index, nullptr,
+                                           nullptr);
+    auto input = std::make_shared<NativeDecoderMemoryFileReader>(file.bytes);
+    ASSERT_TRUE(reader.init(input, &file.field, file.bytes.size(), nullptr, "",
+                            ParquetReaderCompat(), true)
+                        .ok());
+    const std::vector<uint8_t> filter_bytes {0, 0, 0, 0, 1, 1};
+    FilterMap filter;
+    ASSERT_TRUE(filter.init(filter_bytes.data(), filter_bytes.size(), false).ok());
+    ColumnPtr output = ColumnInt32::create();
+    size_t total = 0;
+    bool eof = false;
+    auto status = Status::OK();
+    for (size_t call = 0; call < 4 && !eof; ++call) {
+        size_t rows = 0;
+        status = reader.read_column_data(output, file.field.data_type, nullptr, filter, 2, &rows,
+                                         &eof, false);
+        if (!status.ok()) {
+            break;
+        }
+        total += rows;
+    }
+    if (stale_last_page) {
+        EXPECT_TRUE(status.is<ErrorCode::CORRUPTION>()) << status;
+        EXPECT_TRUE(output->empty());
+        EXPECT_EQ(total, 4);
+    } else {
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_TRUE(eof);
+        EXPECT_EQ(total, 6);
+        EXPECT_EQ(assert_cast<const ColumnInt32&>(*output).get_data(),
+                  (ColumnInt32::Container {104, 105}));
+        // The required first and selected last headers suffice; the middle page stays unread.
+        EXPECT_EQ(reader.column_statistics().parse_page_header_num, 2);
+    }
+}
+
+TEST(ParquetV2NativeDecoderTest, RuntimeFilteredIndexedPagesKeepHeadersLazy) {
+    check_runtime_filtered_indexed_pages(false);
+}
+
+TEST(ParquetV2NativeDecoderTest, RuntimeFilteredIndexedSkipRejectsLateFallback) {
+    check_runtime_filtered_indexed_pages(true);
 }
 
 } // namespace

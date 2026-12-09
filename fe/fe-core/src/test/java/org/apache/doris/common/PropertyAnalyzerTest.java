@@ -33,6 +33,7 @@ import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.resource.Tag;
+import org.apache.doris.thrift.TCompressionType;
 import org.apache.doris.thrift.TInvertedIndexFileStorageFormat;
 import org.apache.doris.thrift.TStorageFormat;
 import org.apache.doris.thrift.TStorageMedium;
@@ -658,5 +659,31 @@ public class PropertyAnalyzerTest {
         // A compute-only type is transient; enabling it cannot authorize persistent escaped storage.
         Assertions.assertTrue(org.apache.doris.nereids.types.VariantType.COMPUTE_V2_INSTANCE.isExecutionV2());
         Assertions.assertThrows(AnalysisException.class, () -> PropertyAnalyzer.requireVariantV2ForEscape(true));
+    }
+
+    @Test
+    public void testCompressionTypeCaseAndDefaultResolution() throws Exception {
+        String original = Config.default_compression_type;
+        try {
+            Config.default_compression_type = "default_compression";
+            Assertions.assertEquals(TCompressionType.LZ4F,
+                    PropertyAnalyzer.getDefaultCompressionType());
+            Assertions.assertEquals(TCompressionType.LZ4F,
+                    PropertyAnalyzer.stringToCompressionType("DEFAULT_COMPRESSION"));
+
+            Config.default_compression_type = "none";
+            Assertions.assertEquals(TCompressionType.NO_COMPRESSION,
+                    PropertyAnalyzer.getDefaultCompressionType());
+            Assertions.assertEquals(TCompressionType.NO_COMPRESSION,
+                    PropertyAnalyzer.stringToCompressionType("default_compression"));
+
+            Config.default_compression_type = "zstd";
+            Assertions.assertEquals(TCompressionType.ZSTD,
+                    PropertyAnalyzer.getDefaultCompressionType());
+            Assertions.assertEquals(TCompressionType.ZSTD,
+                    PropertyAnalyzer.stringToCompressionType("DEFAULT_COMPRESSION"));
+        } finally {
+            Config.default_compression_type = original;
+        }
     }
 }

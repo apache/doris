@@ -123,10 +123,13 @@ public:
     MOCK_FUNCTION uint32_t num_rows() const { return _num_rows; }
 
     // if variant_sparse_column_cache is nullptr, means the sparse column cache is not used
+    // Optionally returns the physical raw-byte hint from the resolved reader on success.
+    // Schema defaults and dynamic VARIANT paths have no physical hint and return zero.
     Status new_column_iterator(const TabletColumn& tablet_column,
                                std::unique_ptr<ColumnIterator>* iter, const StorageReadOptions* opt,
                                const std::unordered_map<int32_t, PathToBinaryColumnCacheUPtr>*
-                                       variant_sparse_column_cache = nullptr);
+                                       variant_sparse_column_cache = nullptr,
+                               uint64_t* column_raw_data_bytes = nullptr);
 
     Status new_index_iterator(const TabletColumn& tablet_column, const TabletIndex* index_meta,
                               const StorageReadOptions& read_options,
@@ -231,13 +234,6 @@ public:
 
     Status traverse_column_meta_pbs(const std::function<void(const ColumnMetaPB&)>& visitor);
 
-    // Returns the cached raw_data_bytes for the given column unique id, or 0 if not found.
-    // Data is populated during _create_column_meta (under call_once), so thread-safe after init.
-    uint64_t column_raw_data_bytes(int32_t column_uid) const {
-        auto it = _column_uid_to_raw_bytes.find(column_uid);
-        return it != _column_uid_to_raw_bytes.end() ? it->second : 0;
-    }
-
     static StoragePageCache::CacheKey get_segment_footer_cache_key(
             const io::FileReaderSPtr& file_reader);
 
@@ -256,8 +252,7 @@ private:
     Status _parse_footer(std::shared_ptr<SegmentFooterPB>& footer,
                          OlapReaderStatistics* stats = nullptr,
                          const io::IOContext* io_ctx = nullptr) const;
-    Status _create_column_meta(const SegmentFooterPB& footer, OlapReaderStatistics* stats = nullptr,
-                               const io::IOContext* io_ctx = nullptr);
+    Status _create_column_meta(const SegmentFooterPB& footer);
     Status _load_pk_bloom_filter(OlapReaderStatistics* stats,
                                  const io::IOContext* io_ctx = nullptr);
 
@@ -318,9 +313,6 @@ private:
     DorisCallOnce<Status> _load_pk_bf_once;
 
     DorisCallOnce<Status> _create_column_meta_once_call;
-
-    // Cached raw_data_bytes per column unique id, populated once in _create_column_meta().
-    std::unordered_map<int32_t, uint64_t> _column_uid_to_raw_bytes;
 
     // used to hold short key index page in memory
     PageHandle _sk_index_handle;

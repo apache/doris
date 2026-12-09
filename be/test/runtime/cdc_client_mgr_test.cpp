@@ -40,6 +40,7 @@ namespace doris {
 class CdcClientMgrTest : public testing::Test {
 public:
     void SetUp() override {
+        ASSERT_EQ(sigaction(SIGCHLD, nullptr, &_original_sigchld_action), 0);
         // Save original environment variables
         _original_doris_home = getenv("DORIS_HOME");
         _original_log_dir = getenv("LOG_DIR");
@@ -76,6 +77,10 @@ public:
     }
 
     void TearDown() override {
+        // start_cdc_client() installs a process-wide handler that can reap children
+        // created by system() in later tests. Restore it before running cleanup commands.
+        EXPECT_EQ(sigaction(SIGCHLD, &_original_sigchld_action, nullptr), 0);
+
         // Restore original environment variables
         if (_original_doris_home) {
             setenv("DORIS_HOME", _original_doris_home, 1);
@@ -104,6 +109,7 @@ public:
     }
 
 protected:
+    struct sigaction _original_sigchld_action {};
     std::string _doris_home;
     std::string _log_dir;
     std::string _lib_dir;

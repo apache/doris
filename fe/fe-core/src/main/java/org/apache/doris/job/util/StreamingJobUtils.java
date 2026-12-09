@@ -37,6 +37,7 @@ import org.apache.doris.common.util.SmallFileMgr.SmallFile;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.jdbc.client.JdbcClient;
 import org.apache.doris.datasource.jdbc.client.JdbcClientConfig;
+import org.apache.doris.datasource.jdbc.client.JdbcMySQLClient;
 import org.apache.doris.info.TableNameInfo;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.cdc.split.SnapshotSplit;
@@ -44,6 +45,7 @@ import org.apache.doris.job.common.DataSourceType;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.extensions.insert.streaming.PostgresResourceValidator;
 import org.apache.doris.job.extensions.insert.streaming.StreamingInsertJob;
+import org.apache.doris.job.extensions.insert.streaming.StreamingJdbcUrlNormalizer;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
@@ -261,7 +263,6 @@ public class StreamingJobUtils {
         ctx.getState().reset();
         ctx.getState().setInternal(true);
         ctx.getState().setNereids(true);
-        ctx.setThreadLocalInfo();
         UUID uuid = UUID.randomUUID();
         TUniqueId queryId = new TUniqueId(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits());
         ctx.setQueryId(queryId);
@@ -284,8 +285,17 @@ public class StreamingJobUtils {
         config.setPassword(properties.get(DataSourceConfigKeys.PASSWORD));
         config.setDriverClass(properties.get(DataSourceConfigKeys.DRIVER_CLASS));
         config.setDriverUrl(properties.get(DataSourceConfigKeys.DRIVER_URL));
-        config.setJdbcUrl(properties.get(DataSourceConfigKeys.JDBC_URL));
-        return JdbcClient.createJdbcClient(config);
+        String jdbcUrl = properties.get(DataSourceConfigKeys.JDBC_URL);
+        if (sourceType == DataSourceType.MYSQL) {
+            // Discover native types such as VECTOR without changing the CDC reader's JDBC URL.
+            jdbcUrl = StreamingJdbcUrlNormalizer.appendDefaultParam(jdbcUrl, "useInformationSchema", "true");
+        }
+        config.setJdbcUrl(jdbcUrl);
+        JdbcClient jdbcClient = JdbcClient.createJdbcClient(config);
+        if (sourceType == DataSourceType.MYSQL) {
+            ((JdbcMySQLClient) jdbcClient).enableVectorMapping();
+        }
+        return jdbcClient;
     }
 
     public static Backend selectBackend(String cloudCluster) throws JobException {
@@ -502,6 +512,24 @@ public class StreamingJobUtils {
                     + ". Add a primary key or exclude these tables.");
         }
         return createtblCmds;
+    }
+
+    public static void validateAndCreateTables(String targetDb, DataSourceType sourceType,
+            Map<String, String> properties, Map<String, String> targetProperties,
+            List<String> updatedTables, List<String> addedTables) throws Exception {
+        Map<String, Optional<CreateTableCommand>> commands = generateCreateTableCmds(
+                targetDb, sourceType, properties, targetProperties);
+        for (String table : updatedTables) {
+            if (!commands.containsKey(table)) {
+                throw new JobException("Source table does not exist: " + table);
+            }
+        }
+        for (String table : addedTables) {
+            Optional<CreateTableCommand> command = commands.get(table);
+            if (command.isPresent()) {
+                command.get().run(ConnectContext.get(), null);
+            }
+        }
     }
 
     public static Type getCdcTransportType(Type sourceType) {

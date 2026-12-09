@@ -95,6 +95,43 @@ class AuthenticationIntegrationRuntimeTest {
     }
 
     @Test
+    void testPlaintextChainSkipsIamBeforeLdap() throws Exception {
+        AuthenticationIntegrationMeta iam = meta("corp_iam", "aws_iam", Collections.emptyMap());
+        AuthenticationIntegrationMeta ldap = meta("corp_ldap", "ldap", Collections.emptyMap());
+        AuthenticationPlugin iamPlugin = Mockito.mock(AuthenticationPlugin.class);
+        AuthenticationPlugin ldapPlugin = Mockito.mock(AuthenticationPlugin.class);
+        AuthenticationPluginManager pluginManager = Mockito.mock(AuthenticationPluginManager.class);
+        Mockito.when(pluginManager.hasFactory("aws_iam")).thenReturn(true);
+        Mockito.when(pluginManager.hasFactory("ldap")).thenReturn(true);
+        Mockito.when(pluginManager.getPlugin(Mockito.argThat(
+                integration -> integration != null && integration.getType().equals("aws_iam"))))
+                .thenReturn(iamPlugin);
+        Mockito.when(pluginManager.getPlugin(Mockito.argThat(
+                integration -> integration != null && integration.getType().equals("ldap"))))
+                .thenReturn(ldapPlugin);
+
+        AuthenticationRequest request = request();
+        Mockito.when(iamPlugin.supports(request)).thenReturn(true);
+        Mockito.when(ldapPlugin.supports(request)).thenReturn(true);
+        Mockito.when(ldapPlugin.authenticate(Mockito.eq(request), Mockito.any())).thenReturn(
+                AuthenticationResult.success(BasicPrincipal.builder().name("alice").authenticator("corp_ldap").build()),
+                AuthenticationResult.failure(AuthenticationFailureType.USER_NOT_FOUND, "User not found"),
+                AuthenticationResult.failure(AuthenticationFailureType.BAD_CREDENTIAL, "Bad credential"));
+
+        AuthenticationIntegrationRuntime runtime = new AuthenticationIntegrationRuntime(pluginManager);
+        List<AuthenticationIntegrationMeta> chain = Arrays.asList(iam, ldap);
+        AuthenticationOutcome accepted = runtime.authenticate(chain, request, false);
+        Assertions.assertTrue(accepted.isSuccess());
+        Assertions.assertEquals("corp_ldap", accepted.getIntegration().getName());
+        Assertions.assertThrows(AuthenticationTransportPolicy.SecureTransportRequiredException.class,
+                () -> runtime.authenticate(chain, request, false));
+        AuthenticationOutcome refused = runtime.authenticate(chain, request, false);
+        Assertions.assertEquals(AuthenticationFailureType.BAD_CREDENTIAL,
+                refused.getAuthResult().getException().getFailureType());
+        Mockito.verify(iamPlugin, Mockito.never()).authenticate(Mockito.any(), Mockito.any());
+    }
+
+    @Test
     void testAuthenticateStopsOnBadCredential() throws Exception {
         AuthenticationPluginManager pluginManager = new AuthenticationPluginManager();
         pluginManager.registerFactory(new ChainTestPluginFactory());

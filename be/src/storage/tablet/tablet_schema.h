@@ -379,6 +379,8 @@ public:
 
     bool is_inverted_index() const { return _index_type == IndexType::INVERTED; }
 
+    bool is_variant_values_index() const;
+
     bool is_ann_index() const { return _index_type == IndexType::ANN; }
 
     void remove_parser_and_analyzer() {
@@ -623,8 +625,6 @@ public:
 
     bool has_ngram_bf_index(int32_t col_unique_id) const;
     const TabletIndex* get_ngram_bf_index(int32_t col_unique_id) const;
-    const TabletIndex* get_index(int32_t col_unique_id, IndexType index_type,
-                                 const std::string& suffix_path) const;
     void update_indexes_from_thrift(const std::vector<doris::TOlapTableIndex>& indexes);
     // If schema version is not set, it should be -1
     int32_t schema_version() const { return _schema_version; }
@@ -792,6 +792,8 @@ private:
     friend bool operator==(const TabletSchema& a, const TabletSchema& b);
     friend bool operator!=(const TabletSchema& a, const TabletSchema& b);
     TabletSchema(const TabletSchema&) = default;
+
+    bool _requires_variant_v2(int32_t root_uid) const;
 
     KeysType _keys_type = DUP_KEYS;
     SortType _sort_type = SortType::LEXICAL;

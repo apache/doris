@@ -272,7 +272,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         properties.put(PROP_CLEAN_TABLES, String.valueOf(isCleanTables));
         properties.put(PROP_CLEAN_PARTITIONS, String.valueOf(isCleanPartitions));
         properties.put(PROP_ATOMIC_RESTORE, String.valueOf(isAtomicRestore));
-        properties.put(PROP_FORCE_REPLACE, String.valueOf(isForceReplace));
+        properties.put(PROP_FORCE_REPLACE, String.valueOf(this.isForceReplace));
     }
 
     public RestoreJob(String label, String backupTs, long dbId, String dbName, BackupJobInfo jobInfo, boolean allowLoad,
@@ -758,7 +758,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                                 BackupHandler.SIGNATURE_VERSION, intersectPartNames);
                         String remoteTblSignature = remoteOlapTbl.getSignature(
                                 BackupHandler.SIGNATURE_VERSION, intersectPartNames);
-                        if (!localTblSignature.equals(remoteTblSignature)) {
+                        if (!localTblSignature.equals(remoteTblSignature)
+                                || (!isAtomicRestore && !localOlapTbl.hasSameStorageSchema(remoteOlapTbl))) {
                             if (isForceReplace) {
                                 LOG.info("Table {} already exists but with different schema, will force replace, "
                                         + "local table: {}, remote table: {}",
@@ -2247,10 +2248,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     }
 
     protected void updateOlapTablesVersion(Database db, boolean isReplay) {
-        if (Env.getCurrentEnv().invalidCacheForCloud()) {
-            return;
-        }
-
+        boolean cloudCacheInvalidated = Env.getCurrentEnv().invalidCacheForCloud();
         for (String tableName : jobInfo.backupOlapTableObjects.keySet()) {
             Table tbl = db.getTableNullable(jobInfo.getAliasByOriginNameIfSet(tableName));
             if (tbl == null) {
@@ -2266,8 +2264,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 continue;
             }
             try {
-                long nextVersion = olapTbl.getNextVersion();
-                olapTbl.updateVisibleVersionAndTime(nextVersion, System.currentTimeMillis());
+                if (!cloudCacheInvalidated) {
+                    long nextVersion = olapTbl.getNextVersion();
+                    olapTbl.updateVisibleVersionAndTime(nextVersion, System.currentTimeMillis());
+                }
+                env.onTableChanged(olapTbl);
             } finally {
                 olapTbl.writeUnlock();
             }
@@ -2815,7 +2816,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         isCleanTables = Boolean.parseBoolean(properties.get(PROP_CLEAN_TABLES));
         isCleanPartitions = Boolean.parseBoolean(properties.get(PROP_CLEAN_PARTITIONS));
         isAtomicRestore = Boolean.parseBoolean(properties.get(PROP_ATOMIC_RESTORE));
-        isForceReplace = Boolean.parseBoolean(properties.get(PROP_FORCE_REPLACE));
+        isForceReplace = isAtomicRestore && Boolean.parseBoolean(properties.get(PROP_FORCE_REPLACE));
         showState = state;
     }
 

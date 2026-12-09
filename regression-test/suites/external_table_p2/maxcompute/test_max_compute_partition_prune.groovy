@@ -99,9 +99,12 @@ suite("test_max_compute_partition_prune", "p2,external,maxcompute,external_remot
 
     String enabled = context.config.otherConfigs.get("enableMaxComputeTest")
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
+        String endpoint = context.config.otherConfigs.get("mcEndpoint")
+        assertTrue(endpoint != null && !endpoint.trim().isEmpty(),
+                "Configure mcEndpoint before enabling MaxCompute suites")
         String ak = context.config.otherConfigs.get("ak")
         String sk = context.config.otherConfigs.get("sk");
-        String mc_db = "mc_datalake"
+        String mc_db = context.config.otherConfigs.get("mcDefaultProject") ?: "mc_datalake"
         String mc_catalog_name = "test_max_compute_partition_prune"
 
 
@@ -121,7 +124,7 @@ suite("test_max_compute_partition_prune", "p2,external,maxcompute,external_remot
                             "mc.default.project" = "${mc_db}",
                             "mc.access_key" = "${ak}",
                             "mc.secret_key" = "${sk}",
-                            "mc.endpoint" = "http://service.cn-beijing-vpc.maxcompute.aliyun-inc.com/api",
+                            "mc.endpoint" = "${endpoint}",
                             "mc.split_cross_partition" = "${cross_partition}"
                         );
                     """

@@ -32,3 +32,6 @@
 [submodule "contrib/datasketches-cpp"]
 	path = contrib/datasketches-cpp
 	url = https://github.com/apache/datasketches-cpp.git
+[submodule "contrib/h3"]
+	path = contrib/h3
+	url = https://github.com/uber/h3.git

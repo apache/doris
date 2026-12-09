@@ -18,22 +18,30 @@
 package org.apache.doris.nereids.parser;
 
 import org.apache.doris.analysis.ExplainOptions;
+import org.apache.doris.analysis.StageProperties;
 import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.util.PrintableMap;
+import org.apache.doris.load.routineload.KafkaRoutineLoadJob;
+import org.apache.doris.load.routineload.kafka.KafkaDataSourceProperties;
 import org.apache.doris.nereids.DorisLexer;
 import org.apache.doris.nereids.DorisParser;
 import org.apache.doris.nereids.DorisParser.NonReservedContext;
+import org.apache.doris.nereids.DorisParserBaseVisitor;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.plsql.PLSqlLogicalPlanBuilder;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.plans.commands.AdminSetEncryptionRootKeyCommand;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
+import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.plugin.DialectConverterPlugin;
 import org.apache.doris.plugin.PluginMgr;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.GlobalVariable;
 import org.apache.doris.qe.OriginStatement;
@@ -65,6 +73,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.Function;
 import javax.annotation.Nullable;
 
@@ -132,10 +141,12 @@ public class NereidsParser {
      * ParseSQL with logicalPlanBuilder.
      */
     public List<StatementBase> parseSQL(String originStr, @Nullable LogicalPlanBuilder logicalPlanBuilder) {
+        long parsingSqlMode = SqlModeHelper.readingMode();
         List<Pair<LogicalPlan, StatementContext>> logicalPlans = parseMultiple(originStr, logicalPlanBuilder);
         List<StatementBase> statementBases = Lists.newArrayList();
         for (Pair<LogicalPlan, StatementContext> parsedPlanToContext : logicalPlans) {
-            statementBases.add(new LogicalPlanAdapter(parsedPlanToContext.first, parsedPlanToContext.second));
+            statementBases.add(new LogicalPlanAdapter(
+                    parsedPlanToContext.first, parsedPlanToContext.second, parsingSqlMode));
         }
         return statementBases;
     }
@@ -373,6 +384,114 @@ public class NereidsParser {
         LogicalPlanBuilder realLogicalPlanBuilder = new LogicalPlanBuilderForEncryption(
                 ImmutableMap.of(), indexInSqlToString);
         return (LogicalPlan) realLogicalPlanBuilder.visit(tree);
+    }
+
+    /** Property syntax can be nested in a command whose logical plan does not expose the property list. */
+    public static boolean hasAuditProperties(String sql) {
+        AuditPropertyVisitor visitor = new AuditPropertyVisitor(null);
+        try {
+            visitor.visit(toAst(sql, DorisParser::multiStatements));
+            return visitor.found;
+        } catch (RuntimeException e) {
+            // The audit parser will emit the unavailable marker if it cannot inspect this template.
+            return true;
+        }
+    }
+
+    private static final class AuditPropertyVisitor extends DorisParserBaseVisitor<Void> {
+        private final Map<Pair<Integer, Integer>, String> ranges;
+        private boolean found;
+
+        AuditPropertyVisitor(Map<Pair<Integer, Integer>, String> ranges) {
+            this.ranges = ranges;
+        }
+
+        @Override
+        public Void visitCreateEncryptkey(DorisParser.CreateEncryptkeyContext context) {
+            if (ranges != null) {
+                Token key = context.STRING_LITERAL().getSymbol();
+                ranges.put(Pair.of(key.getStartIndex(), key.getStopIndex()), "'*XXX'");
+            }
+            return null;
+        }
+
+        @Override
+        public Void visitPropertyItemList(DorisParser.PropertyItemListContext context) {
+            found = true;
+            if (ranges == null) {
+                return null;
+            }
+            boolean stage = context.getParent() instanceof DorisParser.PropertyClauseContext
+                    && context.getParent().getParent() instanceof DorisParser.CreateStageContext;
+            boolean encryptionRootKey = context.getParent() instanceof DorisParser.AdminSetEncryptionRootKeyContext;
+            boolean routineLoad = context.getParent() instanceof DorisParser.CreateRoutineLoadContext
+                    || context.getParent() instanceof DorisParser.AlterRoutineLoadContext;
+            String kafkaPrefix = KafkaDataSourceProperties.CUSTOM_KAFKA_PROPERTY_PREFIX;
+            LogicalPlanBuilder builder = new LogicalPlanBuilder(ImmutableMap.of());
+            for (DorisParser.PropertyItemContext item : context.properties) {
+                String key = builder.parsePropertyKey(item.key);
+                String value = builder.parsePropertyValue(item.value);
+                if ((stage && (StageProperties.AK.equalsIgnoreCase(key) || StageProperties.SK.equalsIgnoreCase(key)))
+                        || (encryptionRootKey && (AdminSetEncryptionRootKeyCommand.PROPERTIES_AK.equalsIgnoreCase(key)
+                                || AdminSetEncryptionRootKeyCommand.PROPERTIES_SK.equalsIgnoreCase(key)))
+                        || (routineLoad && KafkaRoutineLoadJob.isSensitiveCustomProperty(
+                                key.startsWith(kafkaPrefix) ? key.substring(kafkaPrefix.length()) : key))
+                        || !value.equals(PrintableMap.redactProperty(key, value))) {
+                    ranges.put(Pair.of(item.value.start.getStartIndex(), item.value.stop.getStopIndex()), "'*XXX'");
+                }
+            }
+            return null;
+        }
+    }
+
+    /** Collect code-point masking ranges across an audit packet without applying its statement hints. */
+    public void parseAuditStatementsForEncryption(String sql, Map<Pair<Integer, Integer>, String> ranges) {
+        DorisParser.MultiStatementsContext tree =
+                (DorisParser.MultiStatementsContext) toAst(sql, DorisParser::multiStatements);
+        ConnectContext caller = ConnectContext.get();
+        if (caller == null) {
+            collectAuditMaskRanges(tree, ranges);
+        } else {
+            // The production builder can set namespace and statement state even with no hints.
+            ConnectContext auditContext = caller.createInternalQueryContext();
+            auditContext.getSessionVariable().setEnableSqlCache(false);
+            try (AutoCloseConnectContext scope = new AutoCloseConnectContext(auditContext);
+                    StatementContext statementContext = new StatementContext(auditContext, null)) {
+                scope.connectContext.setStatementContext(statementContext);
+                collectAuditMaskRanges(tree, ranges);
+            }
+        }
+    }
+
+    private static void collectAuditMaskRanges(DorisParser.MultiStatementsContext tree,
+            Map<Pair<Integer, Integer>, String> codePointRanges) {
+        Map<Pair<Integer, Integer>, String> statementRanges = new TreeMap<>(new Pair.PairComparator<>());
+        for (DorisParser.StatementContext statement : tree.statement()) {
+            statementRanges.clear();
+            try {
+                LogicalPlanBuilder builder = new LogicalPlanBuilderForEncryption(ImmutableMap.of(), statementRanges) {
+                    @Override
+                    protected void encryptProperty(Map<String, String> properties, int start, int stop) {
+                        // The syntax visitor masks values without replacing the property list or its formatting.
+                    }
+
+                    @Override
+                    public LogicalPlan visitInsertTable(DorisParser.InsertTableContext insert) {
+                        // Visit the INSERT expressions without constructing an executable command.
+                        LogicalPlan query = visitQuery(insert.query());
+                        parseInsertPartitionSpec(insert.partitionSpec());
+                        return withCte(query, insert.cte());
+                    }
+                };
+                new AuditPropertyVisitor(statementRanges).visit(statement);
+                ParserUtils.withOrigin(statement, () -> builder.visit(statement));
+                codePointRanges.putAll(statementRanges);
+            } catch (RuntimeException e) {
+                // A failure in one statement's legacy redactor must not discard other statements' text.
+                codePointRanges.put(Pair.of(statement.start.getStartIndex(), statement.stop.getStopIndex()),
+                        NeedAuditEncryption.AUDIT_SQL_UNAVAILABLE);
+            }
+        }
     }
 
     /** parseForSyncMv */

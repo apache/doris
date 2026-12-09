@@ -130,6 +130,15 @@ Status OlapScanLocalState::_init_profile() {
     _reader_init_timer = ADD_TIMER(_scanner_profile, "ReaderInitTime");
     _scanner_init_timer = ADD_TIMER(_scanner_profile, "ScannerInitTime");
     _process_conjunct_timer = ADD_TIMER(custom_profile(), "ProcessConjunctTime");
+    // Match FileCacheProfileReporter so realtime bytes retain their level-1 hierarchy.
+    static const char* cache_profile = "FileCache";
+    ADD_TIMER(_segment_profile, cache_profile);
+    _bytes_scanned_from_cache = ADD_CHILD_COUNTER_WITH_LEVEL(
+            _segment_profile, "BytesScannedFromCache", TUnit::BYTES, cache_profile, 1);
+    _bytes_scanned_from_remote = ADD_CHILD_COUNTER_WITH_LEVEL(
+            _segment_profile, "BytesScannedFromRemote", TUnit::BYTES, cache_profile, 1);
+    _bytes_write_into_cache = ADD_CHILD_COUNTER_WITH_LEVEL(_segment_profile, "BytesWriteIntoCache",
+                                                           TUnit::BYTES, cache_profile, 1);
     _read_compressed_counter = ADD_COUNTER(_segment_profile, "CompressedBytesRead", TUnit::BYTES);
     _read_uncompressed_counter =
             ADD_COUNTER(_segment_profile, "UncompressedBytesRead", TUnit::BYTES);
@@ -1133,6 +1142,12 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
                 // In either case, predicates with negation semantics (effective NE / NOT_IN_LIST)
                 // are never subsumed by scan key ranges and must always be preserved.
                 auto can_erase_predicate = [is_fixed_value_range](const ColumnPredicate& pred) {
+                    // A full-range scan key cannot replace a runtime predicate that later tightens
+                    // to k1 <= 100. Keep the shared predicate installed so readers can observe
+                    // later updates.
+                    if (pred.is_runtime_filter()) {
+                        return false;
+                    }
                     PredicateType pt = pred.type();
                     bool opposite = pred.opposite();
 

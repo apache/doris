@@ -199,7 +199,11 @@ public class FEOpExecutor {
         }
 
         // session variables
-        params.setSessionVariables(ctx.getSessionVariable().getForwardVariables());
+        Map<String, String> forwardVariables = ctx.getSessionVariable().getForwardVariables();
+        if (ctx.getCommand() == MysqlCommand.COM_STMT_EXECUTE && QueryAuditPolicy.isAlwaysOn() && !ctx.isProxy()) {
+            forwardVariables.put(QueryAuditPolicy.PREPARED_AUDIT_BY_RECEIVER, Boolean.TRUE.toString());
+        }
+        params.setSessionVariables(forwardVariables);
         params.setUserVariables(getForwardUserVariables(ctx.getUserVars()));
         if (null != ctx.queryId()) {
             params.setQueryId(ctx.queryId());

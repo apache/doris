@@ -80,6 +80,10 @@ using collection_statistics_detail::sum_non_null_norm_lengths;
 using collection_statistics_detail::resolve_snii_scoring_segment;
 using collection_statistics_detail::SniiScoringSegmentStats;
 
+// Where a MATCH on the field of column 1 keeps the statistics of index 1 and of index 2.
+const std::wstring kMatchField = segment_v2::match_statistics_field(L"1", 1);
+const std::wstring kMatchField2 = segment_v2::match_statistics_field(L"1", 2);
+
 namespace collection_statistics {
 
 class MockVExpr : public VExpr {
@@ -143,18 +147,18 @@ private:
 
 class FixedAnalyzerProvider final : public segment_v2::inverted_index::AnalyzerProvider {
 public:
-    explicit FixedAnalyzerProvider(std::shared_ptr<lucene::analysis::Analyzer> analyzer)
+    explicit FixedAnalyzerProvider(segment_v2::inverted_index::TextAnalyzerPtr analyzer)
             : _analyzer(std::move(analyzer)) {}
 
-    std::shared_ptr<lucene::analysis::Analyzer> get_analyzer() const override { return _analyzer; }
+    segment_v2::inverted_index::TextAnalyzerPtr get_analyzer() const override { return _analyzer; }
 
 private:
-    std::shared_ptr<lucene::analysis::Analyzer> _analyzer;
+    segment_v2::inverted_index::TextAnalyzerPtr _analyzer;
 };
 
 class FailingAnalyzerProvider final : public segment_v2::inverted_index::AnalyzerProvider {
 public:
-    std::shared_ptr<lucene::analysis::Analyzer> get_analyzer() const override {
+    segment_v2::inverted_index::TextAnalyzerPtr get_analyzer() const override {
         throw Exception(ErrorCode::INVERTED_INDEX_ANALYZER_ERROR,
                         "forced missing dictionary failure");
     }
@@ -843,7 +847,7 @@ TEST_F(CollectionStatisticsTest, CollectWithMockRowsetSplits) {
             stats_->collect(runtime_state_.get(), splits, tablet_schema, expr_contexts, nullptr);
 
     EXPECT_TRUE(status.ok()) << status;
-    expect_no_collected_tokens(L"1");
+    expect_no_collected_tokens(kMatchField);
 }
 
 TEST_F(CollectionStatisticsTest, CollectWithEmptySegments) {
@@ -899,8 +903,8 @@ TEST_F(CollectionStatisticsTest, LegacyV3SegmentsUsePhysicalScoringStatistics) {
                                   create_match_expr_contexts("alpha"), nullptr);
 
     ASSERT_TRUE(status.ok()) << status;
-    expect_collected_stats(L"1", 2, 4);
-    expect_collected_term(L"1", L"alpha", 2);
+    expect_collected_stats(kMatchField, 2, 4);
+    expect_collected_term(kMatchField, L"alpha", 2);
 }
 
 TEST_F(CollectionStatisticsTest, MissingFieldIndexPreservesOtherFieldStatistics) {
@@ -997,11 +1001,11 @@ TEST_F(CollectionStatisticsTest, HiddenRowsAreCollectedLikeCompactedAway) {
                               create_match_expr_contexts("alpha gamma"), nullptr, &hidden);
         EXPECT_TRUE(status.ok()) << status;
         return {.doc_count = stats.get_doc_num(),
-                .token_count = stats.get_total_term_cnt_by_col(L"1"),
-                .alpha_doc_frequency = stats.get_term_doc_freq_by_col(L"1", L"alpha"),
-                .gamma_doc_frequency = stats.get_term_doc_freq_by_col(L"1", L"gamma"),
-                .avg_dl = stats.get_or_calculate_avg_dl(L"1"),
-                .alpha_idf = stats.get_or_calculate_idf(L"1", L"alpha")};
+                .token_count = stats.get_total_term_cnt_by_col(kMatchField),
+                .alpha_doc_frequency = stats.get_term_doc_freq_by_col(kMatchField, L"alpha"),
+                .gamma_doc_frequency = stats.get_term_doc_freq_by_col(kMatchField, L"gamma"),
+                .avg_dl = stats.get_or_calculate_avg_dl(kMatchField),
+                .alpha_idf = stats.get_or_calculate_idf(kMatchField, L"alpha")};
     };
 
     const Collected uncompacted = collect(uncompacted_path, {1});
@@ -1027,8 +1031,8 @@ TEST_F(CollectionStatisticsTest, HiddenRowsAreCollectedLikeCompactedAway) {
     ASSERT_TRUE(stats_->collect(runtime_state_.get(), splits, tablet_schema,
                                 create_match_expr_contexts("alpha gamma"), nullptr)
                         .ok());
-    expect_collected_stats(L"1", 3, 50);
-    expect_collected_term(L"1", L"alpha", 2);
+    expect_collected_stats(kMatchField, 3, 50);
+    expect_collected_term(kMatchField, L"alpha", 2);
 }
 
 // A tablet whose rows were all deleted or overwritten still has segments to collect from, but no
@@ -1055,9 +1059,9 @@ TEST_F(CollectionStatisticsTest, AllRowsHiddenCollectsEmptyStatistics) {
                                           create_match_expr_contexts("alpha"), nullptr, &hidden);
     ASSERT_TRUE(status.ok()) << status;
     EXPECT_EQ(stats_->get_doc_num(), 0);
-    expect_collected_term(L"1", L"alpha", 0);
-    EXPECT_TRUE(std::isfinite(stats_->get_or_calculate_avg_dl(L"1")));
-    EXPECT_TRUE(std::isfinite(stats_->get_or_calculate_idf(L"1", L"alpha")));
+    expect_collected_term(kMatchField, L"alpha", 0);
+    EXPECT_TRUE(std::isfinite(stats_->get_or_calculate_avg_dl(kMatchField)));
+    EXPECT_TRUE(std::isfinite(stats_->get_or_calculate_idf(kMatchField, L"alpha")));
 
     // Without any collected segment the statistics are still reported missing.
     CollectionStatistics nothing_collected;
@@ -1084,7 +1088,7 @@ TEST_F(CollectionStatisticsTest, NullRowsCountAsDocumentsWithoutTokens) {
         const Status status = stats.collect(runtime_state_.get(), splits, tablet_schema,
                                             create_match_expr_contexts("alpha"), nullptr, hidden);
         EXPECT_TRUE(status.ok()) << status;
-        return std::make_pair(stats.get_doc_num(), stats.get_total_term_cnt_by_col(L"1"));
+        return std::make_pair(stats.get_doc_num(), stats.get_total_term_cnt_by_col(kMatchField));
     };
 
     const auto without_bitmap = collect(nullptr);
@@ -1334,8 +1338,8 @@ TEST_F(CollectionStatisticsTest, LegacyV3SkipsMissingSegmentAfterCollectingAvail
                                   create_match_expr_contexts("alpha"), nullptr);
 
     ASSERT_TRUE(status.ok()) << status;
-    expect_collected_stats(L"1", 1, 2);
-    expect_collected_term(L"1", L"alpha", 1);
+    expect_collected_stats(kMatchField, 1, 2);
+    expect_collected_term(kMatchField, L"alpha", 1);
 }
 
 TEST_F(CollectionStatisticsTest, LegacyV3SkipsEmptySegmentAfterCollectingAvailableStatistics) {
@@ -1367,8 +1371,8 @@ TEST_F(CollectionStatisticsTest, LegacyV3SkipsEmptySegmentAfterCollectingAvailab
                                           create_match_expr_contexts("alpha"), nullptr);
 
     ASSERT_TRUE(status.ok()) << status;
-    expect_collected_stats(L"1", 1, 2);
-    expect_collected_term(L"1", L"alpha", 1);
+    expect_collected_stats(kMatchField, 1, 2);
+    expect_collected_term(kMatchField, L"alpha", 1);
 }
 
 // BM25 needs norms from every segment of an analyzed index: a segment written without them makes
@@ -1399,11 +1403,11 @@ TEST_F(CollectionStatisticsTest, LegacyV3RejectsSegmentWrittenWithoutNorms) {
     Status status = collect({without_norms_path});
     EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED) << status;
     EXPECT_NE(status.to_string().find("written without norms"), std::string::npos) << status;
-    expect_no_collected_tokens(L"1");
+    expect_no_collected_tokens(kMatchField);
 
     status = collect({with_norms_path, without_norms_path});
     EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED) << status;
-    expect_no_collected_tokens(L"1");
+    expect_no_collected_tokens(kMatchField);
 }
 
 TEST_F(CollectionStatisticsTest, LegacyV3KeywordIndexWithoutNormsCollectsScoring) {
@@ -1466,8 +1470,8 @@ TEST_F(CollectionStatisticsTest, SniiScoringUsesPhysicalStatistics) {
             stats_->collect(runtime_state_.get(), splits, tablet_schema, expr_contexts, nullptr);
 
     ASSERT_TRUE(status.ok()) << status;
-    expect_collected_stats(L"1", 2, 3);
-    expect_collected_term(L"1", L"alpha", 2);
+    expect_collected_stats(kMatchField, 2, 3);
+    expect_collected_term(kMatchField, L"alpha", 2);
 }
 
 TEST_F(CollectionStatisticsTest, SniiScoringLookupUsesCallerIoContext) {
@@ -1578,7 +1582,7 @@ TEST_F(CollectionStatisticsTest, SniiScoringRejectsMissingLogicalIndexForWholeCo
             stats_->collect(runtime_state_.get(), splits, tablet_schema, expr_contexts, nullptr);
 
     EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED);
-    expect_no_collected_tokens(L"1");
+    expect_no_collected_tokens(kMatchField2);
 }
 
 // A VARIANT path can be absent from a segment, as in {"a": 1} next to {"host": "x"}. Unlike the
@@ -2041,8 +2045,10 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantSubcolumnIndex) {
                                                &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(segment_v2::inverted_index::StringHelper::to_wstring(
-            std::to_string(kVariantUid) + ".v.host"));
+    auto it = collect_infos.find(segment_v2::match_statistics_field(
+            segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kVariantUid) +
+                                                                 ".v.host"),
+            2001));
     ASSERT_NE(it, collect_infos.end());
     ASSERT_NE(it->second.index_meta, nullptr);
     EXPECT_EQ(it->second.index_meta->index_name(), "variant_subcolumn_idx");
@@ -2111,8 +2117,10 @@ TEST_F(CollectionStatisticsTest, MatchScoringUsesTextSemanticsForVariantParentIn
                                                &collect_infos);
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_EQ(collect_infos.size(), 1U);
-    auto it = collect_infos.find(segment_v2::inverted_index::StringHelper::to_wstring(
-            std::to_string(kVariantUid) + ".v.key"));
+    auto it = collect_infos.find(segment_v2::match_statistics_field(
+            segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kVariantUid) +
+                                                                 ".v.key"),
+            2004));
     ASSERT_NE(it, collect_infos.end());
     ASSERT_NE(it->second.index_meta, nullptr);
     ASSERT_NE(it->second.owned_index_meta, nullptr);
@@ -2197,8 +2205,10 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantFieldPatternIndex) 
                                                &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(segment_v2::inverted_index::StringHelper::to_wstring(
-            std::to_string(kVariantUid) + ".meta.host"));
+    auto it = collect_infos.find(segment_v2::match_statistics_field(
+            segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kVariantUid) +
+                                                                 ".meta.host"),
+            2002));
     ASSERT_NE(it, collect_infos.end());
     ASSERT_NE(it->second.index_meta, nullptr);
     ASSERT_NE(it->second.owned_index_meta, nullptr);
@@ -2274,8 +2284,10 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantFieldPatternGlobInd
                                                &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(segment_v2::inverted_index::StringHelper::to_wstring(
-            std::to_string(kVariantUid) + ".meta.user.name"));
+    auto it = collect_infos.find(segment_v2::match_statistics_field(
+            segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kVariantUid) +
+                                                                 ".meta.user.name"),
+            2003));
     ASSERT_NE(it, collect_infos.end());
     ASSERT_NE(it->second.index_meta, nullptr);
     ASSERT_NE(it->second.owned_index_meta, nullptr);
@@ -2468,8 +2480,8 @@ TEST_F(CollectionStatisticsTest, CollectDirectIndexHitFromSchema) {
             collector.collect(runtime_state_.get(), tablet_schema, match_expr, &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(
-            segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kColUid)));
+    auto it = collect_infos.find(segment_v2::match_statistics_field(
+            segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kColUid)), 2100));
     ASSERT_NE(it, collect_infos.end());
     EXPECT_NE(it->second.index_meta, nullptr);
     EXPECT_EQ(it->second.owned_index_meta, nullptr); // O1: schema-direct meta is not owned
@@ -2835,8 +2847,8 @@ TEST_F(CollectionStatisticsTest, CollectPreservesLogicalClauseShapesForSameField
                                     build_match("alpha alpha beta"), &collect_infos);
     ASSERT_TRUE(second.ok()) << second.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
-    auto it = collect_infos.find(
-            segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kColUid)));
+    auto it = collect_infos.find(segment_v2::match_statistics_field(
+            segment_v2::inverted_index::StringHelper::to_wstring(std::to_string(kColUid)), 2400));
     ASSERT_NE(it, collect_infos.end());
     ASSERT_EQ(it->second.unique_terms, std::vector<std::string>({"alpha", "beta"}));
     ASSERT_EQ(it->second.unique_term_slots.size(), 2u);
@@ -2860,8 +2872,10 @@ TEST_F(CollectionStatisticsTest, CollectPreservesLogicalClauseShapesForSameField
 TEST_F(CollectionStatisticsTest, CollectUsesMatchRequestAnalyzerProvider) {
     auto tablet_schema = create_tablet_schema_with_inverted_index();
 
-    auto analyzer = segment_v2::inverted_index::InvertedIndexAnalyzer::create_builtin_analyzer(
-            InvertedIndexParserType::PARSER_ENGLISH, "", INVERTED_INDEX_PARSER_FALSE, "none");
+    segment_v2::inverted_index::TextAnalyzerPtr analyzer =
+            segment_v2::inverted_index::InvertedIndexAnalyzer::create_builtin_analyzer(
+                    InvertedIndexParserType::PARSER_ENGLISH, "", INVERTED_INDEX_PARSER_FALSE,
+                    "none");
     auto provider =
             std::make_shared<collection_statistics::FixedAnalyzerProvider>(std::move(analyzer));
     auto analyzer_ctx = std::make_shared<InvertedIndexAnalyzerCtx>();
@@ -3383,7 +3397,8 @@ TEST_F(CollectionStatisticsTest, NestedSearchScoringIsRejected) {
     EXPECT_TRUE(collect_infos.empty());
 }
 
-TEST_F(CollectionStatisticsTest, OneScoringFieldCannotSelectDifferentPhysicalIndexes) {
+// Two indexes of one column hold different terms and lengths, so each keeps its own statistics.
+TEST_F(CollectionStatisticsTest, OneColumnKeepsTheStatisticsOfEachSelectedIndex) {
     auto tablet_schema = create_tablet_schema_with_two_fulltext_indexes();
     auto build_match = [](const std::string& analyzer_name, InvertedIndexParserType parser_type) {
         auto match_expr =
@@ -3418,7 +3433,15 @@ TEST_F(CollectionStatisticsTest, OneScoringFieldCannotSelectDifferentPhysicalInd
                                     build_match("english", InvertedIndexParserType::PARSER_ENGLISH),
                                     &collect_infos);
 
-    EXPECT_EQ(second.code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED);
+    ASSERT_TRUE(second.ok()) << second.msg();
+
+    ASSERT_EQ(collect_infos.size(), 2U);
+    for (const auto& [field, collect_info] : collect_infos) {
+        EXPECT_EQ(collect_info.lucene_field, L"1");
+        ASSERT_NE(collect_info.index_meta, nullptr);
+        EXPECT_EQ(field,
+                  segment_v2::match_statistics_field(L"1", collect_info.index_meta->index_id()));
+    }
 }
 
 // Test-only subclass that exposes the protected helpers of PredicateCollector.
@@ -3462,6 +3485,105 @@ TEST_F(CollectionStatisticsTest, BuildFieldNameWithSuffix) {
 TEST_F(CollectionStatisticsTest, BuildFieldNameWithoutSuffix) {
     TestablePredicateCollector collector;
     EXPECT_EQ(collector.build_field_name(42, ""), "42");
+}
+
+// SEARCH keys its statistics by the field itself, and '@' is legal in a VARIANT key, so the key of
+// a MATCH must not be a string that a field name can spell.
+TEST_F(CollectionStatisticsTest, MatchStatisticsFieldIsNeverAFieldName) {
+    TestablePredicateCollector collector;
+    const auto field = [&](const std::string& suffix) {
+        return segment_v2::inverted_index::StringHelper::to_wstring(
+                collector.build_field_name(9016, suffix));
+    };
+    EXPECT_NE(segment_v2::match_statistics_field(field("v.key"), 2004), field("v.key@2004"));
+    EXPECT_NE(segment_v2::match_statistics_field(field(""), 2004), field("@2004"));
+    EXPECT_NE(segment_v2::match_statistics_field(field("v.key"), 2004),
+              segment_v2::match_statistics_field(field("v.key"), 2005));
+    EXPECT_NE(segment_v2::match_statistics_field(field("v.key"), 2004),
+              segment_v2::match_statistics_field(field("v.ke"), 2004));
+}
+
+// A MATCH on v['key'] and a SEARCH on the VARIANT key "key@2004" read different fields through one
+// parent index, so they keep separate statistics instead of colliding on one entry.
+TEST_F(CollectionStatisticsTest, MatchAndSearchOnLookalikeVariantKeysKeepSeparateStatistics) {
+    auto tablet_schema = std::make_shared<TabletSchema>();
+    constexpr int32_t kVariantUid = 9016;
+
+    TabletColumn variant_col;
+    variant_col.set_unique_id(kVariantUid);
+    variant_col.set_name("v");
+    variant_col.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    tablet_schema->append_column(variant_col);
+
+    TabletColumn sub_col;
+    sub_col.set_unique_id(-1);
+    sub_col.set_name("v.key");
+    sub_col.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    sub_col.set_parent_unique_id(kVariantUid);
+    sub_col.set_path_info(PathInData("v.key"));
+    tablet_schema->append_column(sub_col);
+
+    TabletIndexPB index_pb;
+    index_pb.set_index_id(2004);
+    index_pb.set_index_name("variant_parent_idx");
+    index_pb.set_index_type(IndexType::INVERTED);
+    index_pb.add_col_unique_id(kVariantUid);
+    (*index_pb.mutable_properties())["parser"] = "english";
+    (*index_pb.mutable_properties())["support_phrase"] = "true";
+    TabletIndex index;
+    index.init_from_pb(index_pb);
+    tablet_schema->append_index(std::move(index));
+
+    constexpr int kSlotId = 46;
+    runtime_state_->_mock_desc_tbl->add_slot_descriptor(SlotId(kSlotId), kVariantUid, "v.key",
+                                                        {"key"});
+    auto match_expr = std::make_shared<collection_statistics::MockVExpr>(TExprNodeType::MATCH_PRED);
+    auto cast_expr = std::make_shared<collection_statistics::MockVExpr>(TExprNodeType::CAST_EXPR);
+    cast_expr->_data_type = std::make_shared<DataTypeString>();
+    cast_expr->_children.push_back(
+            std::make_shared<collection_statistics::MockVSlotRef>("v.key", SlotId(kSlotId)));
+    match_expr->_children.push_back(cast_expr);
+    match_expr->_children.push_back(std::make_shared<collection_statistics::MockVLiteral>("apple"));
+
+    TSearchClause clause;
+    clause.clause_type = "TERM";
+    clause.field_name = "v.key@2004";
+    clause.value = "pear";
+    clause.__isset.field_name = true;
+    clause.__isset.value = true;
+    TSearchFieldBinding binding;
+    binding.field_name = "v.key@2004";
+    binding.slot_index = 0;
+    binding.is_variant_subcolumn = true;
+    binding.__isset.is_variant_subcolumn = true;
+    binding.parent_field_name = "v";
+    binding.__isset.parent_field_name = true;
+    binding.subcolumn_path = "key@2004";
+    binding.__isset.subcolumn_path = true;
+    binding.index_properties["parser"] = "english";
+    binding.index_properties["support_phrase"] = "true";
+    binding.__isset.index_properties = true;
+
+    VExprContextSPtrs contexts = create_search_contexts(std::move(clause), {std::move(binding)});
+    contexts.insert(contexts.begin(), std::make_shared<VExprContext>(match_expr));
+
+    CollectInfoMap collect_infos;
+    auto status = stats_->extract_collect_info(runtime_state_.get(), contexts, tablet_schema,
+                                               &collect_infos);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(collect_infos.size(), 2U);
+    const std::wstring match_field = segment_v2::inverted_index::StringHelper::to_wstring(
+            std::to_string(kVariantUid) + ".v.key");
+    const std::wstring search_field = segment_v2::inverted_index::StringHelper::to_wstring(
+            std::to_string(kVariantUid) + ".v.key@2004");
+    auto match_it = collect_infos.find(segment_v2::match_statistics_field(match_field, 2004));
+    ASSERT_NE(match_it, collect_infos.end());
+    EXPECT_EQ(match_it->second.lucene_field, match_field);
+    EXPECT_EQ(match_it->second.unique_terms, std::vector<std::string>({"apple"}));
+    auto search_it = collect_infos.find(search_field);
+    ASSERT_NE(search_it, collect_infos.end());
+    EXPECT_EQ(search_it->second.lucene_field, search_field);
+    EXPECT_EQ(search_it->second.unique_terms, std::vector<std::string>({"pear"}));
 }
 
 TEST_F(CollectionStatisticsTest, MatchScoresLegacyMetadataUsingTheResolvedPolicy) {

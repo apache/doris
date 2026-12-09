@@ -53,6 +53,8 @@ import java.util.Map;
 
 public class IcebergRestProperties extends AbstractIcebergProperties {
 
+    public static final String DROP_WITH_PURGE_ENABLED = "iceberg.rest.drop-with-purge-enabled";
+
     private static final Logger LOG = LogManager.getLogger(IcebergRestProperties.class);
 
     // REST catalog property constants
@@ -77,6 +79,12 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
     private BaseViewSessionCatalog restSessionCatalog;
 
     @Getter
+    @ConnectorProperty(names = {DROP_WITH_PURGE_ENABLED},
+            required = false,
+            description = "Delete table data and metadata files when dropping an Iceberg REST table. Default: true.")
+    private boolean icebergRestDropWithPurgeEnabled = true;
+
+    @Getter
     @ConnectorProperty(names = {"iceberg.rest.uri", "uri"},
             description = "The uri of the iceberg rest catalog service.")
     private String icebergRestUri = "";
@@ -89,8 +97,16 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
     @ConnectorProperty(names = {"iceberg.rest.security.type"},
             required = false,
             description = "The security type of the iceberg rest catalog service,"
-                    + "optional: (none, oauth2), default: none.")
+                    + "optional: (none, oauth2, google), default: none.")
     private String icebergRestSecurityType = "none";
+
+    @ConnectorProperty(names = {"iceberg.rest.io-impl"}, required = false,
+            description = "The FileIO implementation for the iceberg rest catalog service.")
+    private String icebergRestIoImpl;
+
+    @ConnectorProperty(names = {"iceberg.rest.google.user-project"}, required = false,
+            description = "The Google project billed for using the iceberg rest catalog service.")
+    private String icebergRestGoogleUserProject;
 
     @ConnectorProperty(names = {"iceberg.rest.session"},
             required = false,
@@ -334,7 +350,7 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
             Security.valueOf(icebergRestSecurityType.toUpperCase());
         } catch (IllegalArgumentException e) {
             throw new IllegalArgumentException("Invalid security type: " + icebergRestSecurityType
-                    + ". Supported values are: none, oauth2");
+                    + ". Supported values are: none, oauth2, google");
         }
     }
 
@@ -421,6 +437,13 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
     }
 
     private void addOptionalProperties() {
+        if (Strings.isNotBlank(icebergRestIoImpl)) {
+            icebergRestCatalogProperties.put(CatalogProperties.FILE_IO_IMPL, icebergRestIoImpl);
+        }
+        if (Strings.isNotBlank(icebergRestGoogleUserProject)) {
+            icebergRestCatalogProperties.put("header.x-goog-user-project", icebergRestGoogleUserProject);
+        }
+
         if (Strings.isNotBlank(icebergRestPrefix)) {
             icebergRestCatalogProperties.put(PREFIX_PROPERTY, icebergRestPrefix);
         }
@@ -450,6 +473,8 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
         Security security = Security.valueOf(icebergRestSecurityType.toUpperCase());
         if (security == Security.OAUTH2) {
             addOAuth2Properties();
+        } else if (security == Security.GOOGLE) {
+            icebergRestCatalogProperties.put(AuthProperties.AUTH_TYPE, AuthProperties.AUTH_MANAGER_IMPL_GOOGLE);
         }
     }
 
@@ -550,6 +575,7 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
     public enum Security {
         NONE,
         OAUTH2,
+        GOOGLE,
     }
 
     public enum Session {

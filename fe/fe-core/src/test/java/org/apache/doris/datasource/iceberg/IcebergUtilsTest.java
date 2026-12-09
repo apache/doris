@@ -260,6 +260,27 @@ public class IcebergUtilsTest {
     }
 
     @Test
+    public void testTimestampStaticPartitionGapRounding() {
+        ConnectContext previous = ConnectContext.get();
+        ConnectContext context = new ConnectContext();
+        context.setThreadLocalInfo();
+        try {
+            context.getSessionVariable().setTimeZone("America/New_York");
+            Assert.assertEquals(1615707000123456L, IcebergUtils.parsePartitionValueFromString(
+                    "2021-03-14 02:30:00.123456", Types.TimestampType.withZone()));
+            Assert.assertEquals(1615707000123456L, IcebergUtils.parsePartitionValueFromString(
+                    "2021-03-14 02:30:00.1234556", Types.TimestampType.withZone()));
+            Assert.assertEquals(1615705200000000L, IcebergUtils.parsePartitionValueFromString(
+                    "2021-03-14 02:59:59.9999996", Types.TimestampType.withZone()));
+        } finally {
+            ConnectContext.remove();
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
+    @Test
     public void testStaticBinaryPartitionContextUsesTypedHex() {
         UnboundIcebergTableSink<?> sink = Mockito.mock(UnboundIcebergTableSink.class);
         Mockito.when(sink.hasStaticPartition()).thenReturn(true);

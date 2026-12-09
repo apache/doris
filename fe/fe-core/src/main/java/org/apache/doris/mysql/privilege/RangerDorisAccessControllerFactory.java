@@ -22,10 +22,11 @@ import org.apache.doris.catalog.authorizer.ranger.doris.RangerDorisAccessControl
 import java.util.Map;
 
 public class RangerDorisAccessControllerFactory implements AccessControllerFactory {
-    private static class SingletonHolder {
-        // Every controller starts a Ranger policy refresher, so all Env instances must share one controller.
-        private static final RangerDorisAccessController INSTANCE = new RangerDorisAccessController("doris");
-    }
+    // Every controller starts a Ranger policy refresher, so all Env instances must share one controller.
+    // It is kept only once it is built: the plugin refuses to be built without its service's policies, and a
+    // build that failed must leave nothing behind, so that the next caller tries again. A static initializer
+    // that threw would leave the factory unusable until the FE restarts.
+    private static volatile RangerDorisAccessController instance;
 
     @Override
     public String factoryIdentifier() {
@@ -34,6 +35,15 @@ public class RangerDorisAccessControllerFactory implements AccessControllerFacto
 
     @Override
     public RangerDorisAccessController createAccessController(Map<String, String> prop) {
-        return SingletonHolder.INSTANCE;
+        RangerDorisAccessController controller = instance;
+        if (controller != null) {
+            return controller;
+        }
+        synchronized (RangerDorisAccessControllerFactory.class) {
+            if (instance == null) {
+                instance = new RangerDorisAccessController("doris");
+            }
+            return instance;
+        }
     }
 }

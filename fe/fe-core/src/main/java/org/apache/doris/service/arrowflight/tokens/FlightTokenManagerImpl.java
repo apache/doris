@@ -22,9 +22,9 @@ package org.apache.doris.service.arrowflight.tokens;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.CustomThreadFactory;
 import org.apache.doris.common.util.TokenMasker;
+import org.apache.doris.mysql.authenticate.AuthenticateResponse;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.service.ExecuteEnv;
-import org.apache.doris.service.arrowflight.auth2.FlightAuthResult;
 
 import com.google.common.base.Preconditions;
 import com.google.common.cache.CacheBuilder;
@@ -111,13 +111,13 @@ public class FlightTokenManagerImpl implements FlightTokenManager {
     }
 
     @Override
-    public FlightTokenDetails createToken(final String username, final FlightAuthResult flightAuthResult) {
+    public FlightTokenDetails createToken(String username, AuthenticateResponse response, String remoteIp) {
         final String token = newToken();
         final long now = System.currentTimeMillis();
         final long expires = now + TimeUnit.MILLISECONDS.convert(cacheExpiration, TimeUnit.MINUTES);
 
         final FlightTokenDetails flightTokenDetails = new FlightTokenDetails(token, username, now, expires,
-                flightAuthResult.getUserIdentity(), flightAuthResult.getRemoteIp());
+                response, remoteIp);
 
         tokenCache.put(token, flightTokenDetails);
         if (!usersTokenLRU.containsKey(username)) {

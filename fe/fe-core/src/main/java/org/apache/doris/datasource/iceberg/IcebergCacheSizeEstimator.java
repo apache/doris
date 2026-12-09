@@ -128,6 +128,7 @@ final class IcebergCacheSizeEstimator {
      */
     private static final long AUTHENTICATION_CONTEXT_WEIGHT = 16L * 1024L;
     private static final long MANIFEST_ENTRY_BASE_WEIGHT = 512L;
+    private static final long MANIFEST_ROW_ID_WEIGHT = 24L;
     private static final long DATA_FILE_WEIGHT = 1024L;
     private static final long DELETE_FILE_WEIGHT = 1024L;
     private static final long FILE_METRIC_ENTRY_WEIGHT = 128L;
@@ -213,6 +214,7 @@ final class IcebergCacheSizeEstimator {
         long bytes = MetaCacheWeightUtils.saturatedAdd(
                 MANIFEST_ENTRY_BASE_WEIGHT,
                 MetaCacheWeightUtils.estimatedStringBytes(key.getManifestPath()));
+        bytes = MetaCacheWeightUtils.saturatedAdd(bytes, key.getFirstRowId() == null ? 0L : MANIFEST_ROW_ID_WEIGHT);
         bytes = addCount(bytes, value.getDataFiles().size(), DATA_FILE_WEIGHT);
         bytes = addCount(bytes, value.getDeleteFiles().size(), DELETE_FILE_WEIGHT);
         bytes = addCount(bytes, value.getDataFileMetricEntryCount(), FILE_METRIC_ENTRY_WEIGHT);

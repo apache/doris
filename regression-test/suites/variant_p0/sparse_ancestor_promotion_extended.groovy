@@ -45,7 +45,8 @@ suite("sparse_ancestor_promotion_extended", "p0,nonConcurrent") {
         assert after.rowsets.size() == 1 : after
         assert after.rowsets.intersect(before.rowsets).isEmpty() : after
         qt_output_rows """SELECT count(*), sum(NUM_SEGMENTS), sum(ROWSET_NUM_ROWS)
-            FROM information_schema.rowsets WHERE TABLET_ID=${tablet.TabletId} AND NUM_SEGMENTS>0"""
+            FROM information_schema.rowsets
+            WHERE TABLET_ID=${tablet.TabletId} AND BACKEND_ID=${tablet.BackendId} AND NUM_SEGMENTS>0"""
         logger.info("${tableName}: replaced ${before.rowsets} with ${after.rowsets}")
     }
     // The existing sparse_ancestor_promotion suite covers the format/shard/key-model

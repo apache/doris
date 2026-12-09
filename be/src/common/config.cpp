@@ -77,6 +77,8 @@ DEFINE_Int32(arrow_flight_sql_port, "8050");
 // Validate Arrow input buffers in opted-in Arrow readers before converting them to Doris columns.
 DEFINE_Bool(enable_arrow_input_validation, "true");
 
+DEFINE_Bool(enable_low_compression_quantile_state, "false");
+
 DEFINE_Int32(cdc_client_port, "9096");
 
 DEFINE_String(cdc_client_java_opts, "");
@@ -956,6 +958,10 @@ DEFINE_String(thrift_server_type_of_fe, "THREAD_POOL");
 // disable zone map index when page row is too few
 DEFINE_mInt32(zone_map_row_num_threshold, "20");
 
+// Maximum number of IN values checked exactly against a zone map. For larger sets, only the
+// IN-set min/max range is checked.
+DEFINE_mInt32(in_zonemap_point_check_threshold, "8192");
+
 // aws sdk log level
 //    Off = 0,
 //    Fatal = 1,
@@ -1292,6 +1298,7 @@ DEFINE_mInt32(file_cache_exit_need_evict_cache_in_advance_percent, "85");
 DEFINE_mInt32(file_cache_evict_in_advance_interval_ms, "1000");
 DEFINE_mInt64(file_cache_evict_in_advance_batch_bytes, "31457280"); // 30MB
 DEFINE_mInt64(file_cache_evict_in_advance_recycle_keys_num_threshold, "1000");
+DEFINE_mInt64(file_cache_evict_max_scan_entries, "4096");
 
 DEFINE_mBool(enable_read_cache_file_directly, "true");
 DEFINE_mBool(file_cache_enable_evict_from_other_queue_by_size, "true");
@@ -1527,8 +1534,8 @@ DEFINE_mBool(inverted_index_ram_dir_enable, "true");
 DEFINE_mBool(inverted_index_ram_dir_enable_when_base_compaction, "true");
 // Norms cost one byte per segment row, including rows that hold no value for the field. A segment
 // holds one index per variant path, so writing norms for them costs rows * paths bytes. Turn this on
-// to leave norms out of every index on a variant path, whatever its "norms" property says; BM25
-// scoring (score()) on those indexes then fails.
+// to omit norms by default on variant paths; an explicit index "norms" property takes precedence.
+// BM25 scoring (score()) on analyzed indexes written without norms then fails.
 DEFINE_mBool(inverted_index_skip_norms_for_variant, "false");
 // use num_broadcast_buffer blocks as buffer to do broadcast
 DEFINE_Int32(num_broadcast_buffer, "32");
@@ -2037,6 +2044,13 @@ DEFINE_mInt32(ann_index_ivf_list_cache_stale_sweep_time_sec, "3600");
 DEFINE_mInt64(ann_index_build_min_segment_rows, "0");
 DEFINE_Validator(ann_index_build_min_segment_rows,
                  [](const int64_t config) -> bool { return config >= 0; });
+// Opt in to empty arrays in ANN-indexed columns after upgrading all FEs and BEs. Empty rows have no
+// vector and retain their physical rowids. Once such data is written, keep this enabled for
+// subsequent index writes, including compaction, index rebuilds and Group Commit WAL replay.
+// Downgrading to a version without sparse ANN label support is unsupported. Readers do not
+// check this flag. Scalar distance evaluation returns NULL for empty arrays. ANN TopN ranks
+// indexed vectors only and does not pad LIMIT with empty rows for NULLS FIRST/LAST.
+DEFINE_mBool(enable_ann_index_empty_array, "false");
 
 DEFINE_mBool(enable_wal_tde, "false");
 

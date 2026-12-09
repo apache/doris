@@ -149,6 +149,9 @@ bvar::Status<int64_t> g_bvar_recycler_task_max_concurrency("recycler_task_max_co
 // current status of recycle task (submitted, completed, error)
 mBvarIntAdder g_bvar_recycler_instance_recycle_task_status("recycler_instance_recycle_task_status", { "status"});
 // recycler's mbvars
+// 1 while the local Recycler is running a task for the instance, 0 when idle.
+mBvarStatus<int64_t> g_bvar_recycler_instance_recycle_task_active(
+        "recycler_instance_recycle_task_active", {"instance_id"});
 // cost time of the last whole recycle process
 mBvarStatus<int64_t> g_bvar_recycler_instance_last_round_recycle_duration("recycler_instance_last_round_recycle_duration",{"instance_id"});
 mBvarStatus<int64_t> g_bvar_recycler_instance_next_ts("recycler_instance_next_ts",{"instance_id"});
@@ -168,6 +171,16 @@ mBvarStatus<int64_t> g_bvar_recycler_instance_last_round_to_recycle_num("recycle
 mBvarStatus<int64_t> g_bvar_recycler_instance_last_round_recycled_bytes("recycler_instance_last_round_recycled_bytes", {"instance_id", "resource_type"});
 mBvarStatus<int64_t> g_bvar_recycler_instance_last_round_to_recycle_bytes("recycler_instance_last_round_to_recycle_bytes", {"instance_id", "resource_type"});
 mBvarStatus<double> g_bvar_recycler_instance_last_round_recycle_elpased_ts("recycler_instance_last_round_recycle_elpased_ts", {"instance_id", "resource_type"});
+// Current round TxnKV statistics.
+mBvarStatus<int64_t> g_bvar_recycler_instance_current_round_kv_scanned(
+        "recycler_instance_current_round_kv_scanned",
+        {"instance_id", "resource_type"});
+mBvarStatus<int64_t> g_bvar_recycler_instance_current_round_kv_expired(
+        "recycler_instance_current_round_kv_expired",
+        {"instance_id", "resource_type"});
+mBvarStatus<int64_t> g_bvar_recycler_instance_current_round_kv_recycled(
+        "recycler_instance_current_round_kv_recycled",
+        {"instance_id", "resource_type"});
 // total recycled num and bytes of resources since recycler started
 mBvarInt64Adder g_bvar_recycler_instance_recycle_total_num_since_started("recycler_instance_recycle_total_num_since_started", {"instance_id", "resource_type"});
 mBvarInt64Adder g_bvar_recycler_instance_recycle_total_bytes_since_started("recycler_instance_recycle_total_bytes_since_started", {"instance_id", "resource_type"});

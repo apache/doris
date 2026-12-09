@@ -277,9 +277,9 @@ suite("refactor_storage_backup_restore_object_storage", "p0,external,external_do
     /*-----------------Aliyun OSS----------------*/
     ak = context.config.otherConfigs.get("aliYunAk")
     sk = context.config.otherConfigs.get("aliYunSk")
-    s3_endpoint = getConfigOrDefault("aliYunEndpoint","oss-cn-hongkong.aliyuncs.com")
-    region = getConfigOrDefault ("aliYunRegion","oss-cn-hongkong")
-    bucket = getConfigOrDefault ("aliYunBucket","doris-regression-hk");
+    s3_endpoint = getConfigOrDefault("aliYunEndpoint", getS3Endpoint())
+    region = getConfigOrDefault("aliYunRegion", getS3Region())
+    bucket = getConfigOrDefault("aliYunBucket", getS3BucketName());
     objPrefix="oss"
     // oss has some problem, so we comment it.
     //test_backup_restore(ak,sk,s3_endpoint,region,bucket,objPrefix)

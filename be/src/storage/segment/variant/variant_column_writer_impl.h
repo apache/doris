@@ -236,6 +236,9 @@ private:
     std::unique_ptr<ColumnWriter> _root_writer;
     std::vector<std::unique_ptr<ColumnWriter>> _subcolumn_writers;
     std::vector<ColumnWriterOptions> _subcolumn_opts;
+    uint64_t _materialized_raw_data_bytes = 0;
+    uint64_t _materialized_uncompressed_data_bytes = 0;
+    uint64_t _materialized_compressed_data_bytes = 0;
     std::unique_ptr<VariantBinaryWriter> _binary_writer;
     // hold the references of subcolumns indexes
     std::vector<TabletIndexes> _subcolumns_indexes;

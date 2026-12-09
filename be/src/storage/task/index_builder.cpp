@@ -22,6 +22,7 @@
 #include "common/cast_set.h"
 #include "common/logging.h"
 #include "common/status.h"
+#include "storage/index/ann/ann_index_writer.h"
 #include "storage/index/index_file_reader.h"
 #include "storage/index/index_file_writer.h"
 #include "storage/index/index_fs_directory.h"
@@ -922,7 +923,11 @@ Status IndexBuilder::_build_snii_indexes_for_segment(const TabletSchemaSPtr& out
         const int32_t column_idx = output_rowset_schema->field_index(col_unique_id);
         DORIS_CHECK_GE(column_idx, 0);
         const TabletColumn& column = output_rowset_schema->column(column_idx);
-        DORIS_CHECK(segment_v2::IndexColumnWriter::check_support_inverted_index(column));
+        if (!segment_v2::IndexColumnWriter::check_support_inverted_index(column)) {
+            return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED, false>(
+                    "Generic index builder does not support column {} of type {}", column.name(),
+                    TabletColumn::get_string_by_field_type(column.type()));
+        }
         _olap_data_convertor->add_column_data_convertor(column);
         return_columns.emplace_back(column_idx);
         std::vector<std::pair<int64_t, int64_t>> signs;
@@ -1150,7 +1155,10 @@ Status IndexBuilder::_add_data(const std::string& column_name,
             auto element_cnt = size_t((unsigned long)(*data_ptr));
             auto offset_data = *(data_ptr + 1);
             const auto* offsets_ptr = (const uint8_t*)offset_data;
-            if (element_cnt > 0) {
+            // ANN must consume empty rows too: they either fail validation or occupy
+            // data-file row IDs that subsequent non-empty vectors must not reuse.
+            if (element_cnt > 0 ||
+                dynamic_cast<segment_v2::AnnIndexColumnWriter*>(index_column_writer) != nullptr) {
                 auto data = *(data_ptr + 2);
                 auto nested_null_map = *(data_ptr + 3);
                 RETURN_IF_ERROR(index_column_writer->add_array_values(

@@ -22,16 +22,20 @@
 #include <iostream>
 #include <vector>
 
+#include "benchmark_analyzer.hpp"
 #include "benchmark_array_range.hpp"
 #include "benchmark_arrow_validation.hpp"
 #include "benchmark_bit_pack.hpp"
 #include "benchmark_column_array_view.hpp"
 #include "benchmark_column_array_view_distance.hpp"
 #include "benchmark_fastunion.hpp"
+#include "benchmark_file_cache_evict_scan.hpp"
 #include "benchmark_fmod.hpp"
 #include "benchmark_gram_extractor.hpp"
 #include "benchmark_hll_merge.hpp"
+#include "benchmark_hybrid_set.hpp"
 #include "benchmark_rowid_conversion.hpp"
+#include "benchmark_timestamptz_round.hpp"
 #include "benchmark_variant_assembler.hpp"
 #include "benchmark_zone_map_index.hpp"
 #include "binary_cast_benchmark.hpp"

@@ -129,44 +129,30 @@ public:
             int key_number = cast_set<int>(_tablet->num_key_columns());
 
             std::vector<AggregateFunctionPtr> agg_functions;
-            std::vector<AggregateDataPtr> agg_places;
+            // States must be destroyed before the functions they reference.
+            std::vector<std::unique_ptr<AggregateFunctionGuard>> agg_states;
+            agg_functions.reserve(columns - key_number);
+            agg_states.reserve(columns - key_number);
 
             for (int i = key_number; i < columns; i++) {
-                try {
-                    AggregateFunctionPtr function = tablet_schema->column(i).get_aggregate_function(
-                            AGG_LOAD_SUFFIX, tablet_schema->column(i).get_be_exec_version());
-                    if (!function) {
-                        return Status::InternalError(
-                                "could not find aggregate function on column {}, aggregation={}",
-                                tablet_schema->column(i).name(),
-                                tablet_schema->column(i).aggregation());
-                    }
-                    agg_functions.push_back(function);
-                    // create aggregate data
-                    auto* place = new char[function->size_of_data()];
-                    function->create(place);
-                    agg_places.push_back(place);
-                } catch (...) {
-                    for (int j = 0; j < i - key_number; ++j) {
-                        agg_functions[j]->destroy(agg_places[j]);
-                        delete[] agg_places[j];
-                    }
-                    throw;
+                AggregateFunctionPtr function = tablet_schema->column(i).get_aggregate_function(
+                        AGG_LOAD_SUFFIX, tablet_schema->column(i).get_be_exec_version());
+                if (!function) {
+                    return Status::InternalError(
+                            "could not find aggregate function on column {}, aggregation={}",
+                            tablet_schema->column(i).name(),
+                            tablet_schema->column(i).aggregation());
                 }
+                agg_functions.push_back(std::move(function));
+                agg_states.push_back(
+                        std::make_unique<AggregateFunctionGuard>(agg_functions.back().get()));
             }
-
-            DEFER({
-                for (int i = 0; i < columns - key_number; i++) {
-                    agg_functions[i]->destroy(agg_places[i]);
-                    delete[] agg_places[i];
-                }
-            });
 
             for (int i = 0; i < rows; i++) {
                 auto row_ref = row_refs[i];
                 for (int j = key_number; j < columns; j++) {
                     const auto* column_ptr = row_ref.get_column(j).get();
-                    agg_functions[j - key_number]->add(agg_places[j - key_number],
+                    agg_functions[j - key_number]->add(agg_states[j - key_number]->data(),
                                                        const_cast<const IColumn**>(&column_ptr),
                                                        row_ref.position, _arena);
                 }
@@ -183,9 +169,9 @@ public:
                         auto& column_ptr = finalized_block.get_by_position(j).column;
                         auto column = IColumn::mutate(std::move(column_ptr));
                         agg_functions[j - key_number]->insert_result_into(
-                                agg_places[j - key_number], *column);
+                                agg_states[j - key_number]->data(), *column);
                         column_ptr = std::move(column);
-                        agg_functions[j - key_number]->reset(agg_places[j - key_number]);
+                        agg_functions[j - key_number]->reset(agg_states[j - key_number]->data());
                     }
 
                     if (i == rows - 1 || finalized_block.rows() == ALTER_TABLE_BATCH_SIZE) {
@@ -887,22 +873,42 @@ Status SchemaChangeJob::process_alter_tablet(const TAlterTabletReqV2& request) {
     return res;
 }
 
+TabletSchemaSPtr SchemaChangeJob::build_read_schema(const TabletSchema& base_schema,
+                                                    const std::vector<TColumn>& request_columns,
+                                                    const TabletSchema& target_schema) {
+    auto read_schema = std::make_shared<TabletSchema>();
+    read_schema->update_tablet_columns(base_schema, request_columns);
+    if (read_schema->num_variant_columns() == 0 || target_schema.num_variant_columns() == 0) {
+        return read_schema;
+    }
+    // BlockChanger passes unchanged columns through without converting their representation.
+    for (const auto& column : target_schema.columns()) {
+        if (!column->is_variant_type() || column->is_extracted_column()) {
+            continue;
+        }
+        const int32_t read_pos = read_schema->field_index(column->name());
+        if (read_pos >= 0 && read_schema->column(read_pos).is_variant_type()) {
+            read_schema->mutable_column(read_pos).set_variant_is_v2(column->variant_is_v2());
+        }
+    }
+    return read_schema;
+}
+
 SchemaChangeJob::SchemaChangeJob(StorageEngine& local_storage_engine,
                                  const TAlterTabletReqV2& request, const std::string& job_id)
         : _local_storage_engine(local_storage_engine) {
     _base_tablet = _local_storage_engine.tablet_manager()->get_tablet(request.base_tablet_id);
     _new_tablet = _local_storage_engine.tablet_manager()->get_tablet(request.new_tablet_id);
     if (_base_tablet && _new_tablet) {
-        _base_tablet_schema = std::make_shared<TabletSchema>();
-        _base_tablet_schema->update_tablet_columns(*_base_tablet->tablet_schema(), request.columns);
-        // The request only include column info, do not include bitmap or bloomfilter index info,
-        // So we also need to copy index info from the real base tablet
-        _base_tablet_schema->update_index_info_from(*_base_tablet->tablet_schema());
         // During a schema change, the extracted columns of a variant should not be included in the tablet schema.
         // This is because the schema change for a variant needs to ignore the extracted columns.
         // Otherwise, the schema types in different rowsets might be inconsistent. When performing a schema change,
         // the complete variant is constructed by reading all the sub-columns of the variant.
         _new_tablet_schema = _new_tablet->tablet_schema()->copy_without_variant_extracted_columns();
+        const auto base_schema = _base_tablet->tablet_schema();
+        _base_tablet_schema = build_read_schema(*base_schema, request.columns, *_new_tablet_schema);
+        // Restore the base tablet's bloom filter flags after applying the request columns.
+        _base_tablet_schema->update_index_info_from(*base_schema);
     }
     _job_id = job_id;
 }

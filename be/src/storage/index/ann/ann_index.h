@@ -40,12 +40,14 @@
 #include "common/status.h"
 #include "core/types.h"
 
-namespace lucene::store {
-class Directory;
-}
+namespace doris::io {
+struct IOContext;
+} // namespace doris::io
 
 #include "common/compile_check_begin.h"
 namespace doris::segment_v2 {
+class AnnIndexSink;
+class AnnIndexSource;
 struct IndexSearchParameters;
 struct IndexSearchResult;
 
@@ -89,6 +91,11 @@ public:
      */
     virtual doris::Status add(Int64 n, const float* x) = 0;
 
+    // Build a segment with empty ARRAY rows omitted. FAISS stores the physical rowids.
+    virtual doris::Status add_with_ids(Int64 n, const float* x, const Int64* rowids) = 0;
+
+    virtual Int64 get_num_rows_in_index() const = 0;
+
     /**
      * @brief Returns the minimum number of rows required for training the index.
      *
@@ -122,9 +129,11 @@ public:
                                        const segment_v2::IndexSearchParameters& params,
                                        segment_v2::IndexSearchResult& result) = 0;
 
-    virtual doris::Status save(lucene::store::Directory*) = 0;
+    virtual doris::Status save(AnnIndexSink* sink) = 0;
 
-    virtual doris::Status load(lucene::store::Directory*) = 0;
+    // io_ctx is charged with every read the load makes. An index that keeps reading after the load
+    // (IVF_ON_DISK) takes each search's context from that search instead, so this one is not kept.
+    virtual doris::Status load(AnnIndexSource* source, const io::IOContext* io_ctx) = 0;
 
     size_t get_dimension() const { return _dimension; }
 

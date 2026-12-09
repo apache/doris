@@ -62,6 +62,7 @@ import java.nio.charset.Charset;
 import java.nio.charset.CharsetDecoder;
 import java.nio.charset.CodingErrorAction;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.UnaryOperator;
@@ -96,11 +97,23 @@ public class AuditLogHelper {
     public static void logAuditLog(ConnectContext ctx, String origStmt, StatementBase parsedStmt,
             org.apache.doris.proto.Data.PQueryStatistics statistics, boolean printFuzzyVariables,
             UnaryOperator<String> auditSqlRedactor) {
+        logAuditLog(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables, auditSqlRedactor, null);
+    }
+
+    // A prepared audit event can have a different hash from the live connection's execution state.
+    static void logAuditLog(ConnectContext ctx, String origStmt, StatementBase parsedStmt,
+            org.apache.doris.proto.Data.PQueryStatistics statistics, boolean printFuzzyVariables,
+            UnaryOperator<String> auditSqlRedactor, String sqlHash) {
         try {
-            logAuditLogImpl(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables, auditSqlRedactor);
+            logAuditLogImpl(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables, auditSqlRedactor, sqlHash);
         } catch (Throwable t) {
             LOG.warn("Failed to write audit log.", t);
         }
+    }
+
+    private static String truncateStmt(String stmt) {
+        int maxLen = QueryAuditPolicy.maxSqlLength(GlobalVariable.auditPluginMaxSqlLength);
+        return truncateByBytes(stmt, maxLen, " ... /* truncated. audit_plugin_max_sql_length=" + maxLen + " */");
     }
 
     /**
@@ -122,10 +135,7 @@ public class AuditLogHelper {
         }
 
         // 2. handle other statement
-        int maxLen = GlobalVariable.auditPluginMaxSqlLength;
-        origStmt = truncateByBytes(origStmt, maxLen, " ... /* truncated. audit_plugin_max_sql_length=" + maxLen
-                + " */");
-        return origStmt;
+        return truncateStmt(origStmt);
     }
 
     private static Optional<String> handleInsertStmt(String origStmt, StatementBase parsedStmt) {
@@ -143,7 +153,8 @@ public class AuditLogHelper {
         if (rowCnt > 0) {
             // This is an insert statement.
             int maxLen = Math.max(0,
-                    Math.min(GlobalVariable.auditPluginMaxInsertStmtLength, GlobalVariable.auditPluginMaxSqlLength));
+                    Math.min(QueryAuditPolicy.maxInsertStmtLength(GlobalVariable.auditPluginMaxInsertStmtLength),
+                            QueryAuditPolicy.maxSqlLength(GlobalVariable.auditPluginMaxSqlLength)));
             origStmt = truncateByBytes(origStmt, maxLen, " ... /* total " + rowCnt
                     + " rows, truncated. audit_plugin_max_insert_stmt_length=" + maxLen + " */");
             return Optional.of(origStmt);
@@ -194,7 +205,7 @@ public class AuditLogHelper {
 
     private static void logAuditLogImpl(ConnectContext ctx, String origStmt, StatementBase parsedStmt,
             org.apache.doris.proto.Data.PQueryStatistics statistics, boolean printFuzzyVariables,
-            UnaryOperator<String> auditSqlRedactor) {
+            UnaryOperator<String> auditSqlRedactor, String sqlHash) {
         // slow query
         long endTime = System.currentTimeMillis();
         long elapseMs = endTime - ctx.getStartTime();
@@ -220,6 +231,14 @@ public class AuditLogHelper {
         long queueTimeMs = getQueueTimeMs(ctx);
 
 
+        // A sensitive prepared statement can also echo secret text in execution diagnostics.
+        boolean checkedPreparedSql = auditSqlRedactor != null && ctx.getCommand() == MysqlCommand.COM_STMT_EXECUTE;
+        String preparedSql = checkedPreparedSql ? auditSqlRedactor.apply(origStmt) : origStmt;
+        boolean hidePreparedError = checkedPreparedSql && !Objects.equals(preparedSql, origStmt);
+        String errorMessage = ctx.getState().getErrorMessage();
+        if (hidePreparedError && ctx.getState().getStateType() == MysqlStateType.ERR) {
+            errorMessage = "Prepared statement failed";
+        }
         AuditEventBuilder auditEventBuilder = ctx.getAuditEventBuilder();
         // ATTN: MUST reset, otherwise, the same AuditEventBuilder instance will be used in the next query.
         auditEventBuilder.reset();
@@ -234,8 +253,7 @@ public class AuditLogHelper {
                 .setDb(ClusterNamespace.getNameFromFullName(ctx.getDatabase()))
                 .setState(ctx.getState().toString())
                 .setErrorCode(ctx.getState().getErrorCode() == null ? 0 : ctx.getState().getErrorCode().getCode())
-                .setErrorMessage((ctx.getState().getErrorMessage() == null ? "" :
-                        ctx.getState().getErrorMessage().replace("\n", " ").replace("\t", " ")))
+                .setErrorMessage(errorMessage == null ? "" : errorMessage.replace("\n", " ").replace("\t", " "))
                 .setQueryTime(elapseMs)
                 .setQueueTimeMs(queueTimeMs)
                 .setCpuTimeMs(statistics == null ? 0 : statistics.getCpuMs())
@@ -255,7 +273,7 @@ public class AuditLogHelper {
                 .setCommandType(ctx.getCommand().toString())
                 .setStmtType(stmtType)
                 .setStmtId(ctx.getStmtId())
-                .setSqlHash(ctx.getSqlHash())
+                .setSqlHash(sqlHash == null ? ctx.getSqlHash() : sqlHash)
                 .setIsQuery(ctx.getState().isQuery())
                 .setIsNereids(ctx.getState().isNereids())
                 .setisInternal(ctx.getState().isInternal())
@@ -356,7 +374,9 @@ public class AuditLogHelper {
             auditEventBuilder.setErrorMessage("Syntax Error");
         }
         // We put origin query stmt at the end of audit log, for parsing the log more convenient.
-        if (auditSqlRedactor != null) {
+        if (checkedPreparedSql) {
+            encryptSql = isSyntaxErr ? "Syntax Error" : preparedSql;
+        } else if (auditSqlRedactor != null) {
             // A resolved file batch has trusted structure that a generic URI parser cannot recover from SQL text.
             encryptSql = isSyntaxErr ? "Syntax Error" : auditSqlRedactor.apply(origStmt);
         } else if (parsedStmt instanceof LogicalPlanAdapter) {
@@ -373,11 +393,17 @@ public class AuditLogHelper {
 
         if (!Env.getCurrentEnv().isMaster()) {
             if (ctx.executor != null && ctx.executor.hasForwardedToMaster()) {
-                auditEventBuilder.setState(ctx.executor.getProxyStatus());
+                String proxyStatus = ctx.executor.getProxyStatus();
+                auditEventBuilder.setState(proxyStatus);
                 int proxyStatusCode = ctx.executor.getProxyStatusCode();
-                if (proxyStatusCode != 0) {
+                // Older FEs can send an error code with a successful EOF reply.
+                boolean auditedPreparedEof = QueryAuditPolicy.isAlwaysOn()
+                        && ctx.getCommand() == MysqlCommand.COM_STMT_EXECUTE
+                        && MysqlStateType.EOF.name().equals(proxyStatus);
+                if (proxyStatusCode != 0 && !auditedPreparedEof) {
                     auditEventBuilder.setErrorCode(proxyStatusCode);
-                    auditEventBuilder.setErrorMessage(ctx.executor.getProxyErrMsg());
+                    auditEventBuilder.setErrorMessage(hidePreparedError
+                            ? "Prepared statement failed" : ctx.executor.getProxyErrMsg());
                 }
             }
         }

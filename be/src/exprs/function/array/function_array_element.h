@@ -49,6 +49,7 @@
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_map.h"
+#include "core/data_type/data_type_nothing.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_struct.h"
@@ -107,6 +108,12 @@ public:
     }
 
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
+        // A bare NULL container (element_at(NULL, x)) reaches the BE as a null-literal type when
+        // the FE skips constant folding. It carries no array/map type, so resolve it the way the
+        // default null implementation does (Nullable(Nothing)) instead of reading it as BOOL.
+        if (arguments[0]->is_null_literal()) {
+            return make_nullable(std::make_shared<DataTypeNothing>());
+        }
         DataTypePtr arg_0 = remove_nullable(arguments[0]);
         DCHECK(arg_0->get_primitive_type() == TYPE_ARRAY || arg_0->get_primitive_type() == TYPE_MAP)
                 << "first argument for function: " << name
@@ -130,6 +137,12 @@ public:
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
+        if (block.get_by_position(arguments[0]).type->is_null_literal()) {
+            // Null-literal container: every row is NULL, matching the Nullable(Nothing) return type.
+            auto& res = block.get_by_position(result);
+            res.column = res.type->create_column_const_with_default_value(input_rows_count);
+            return Status::OK();
+        }
         if (remove_nullable(block.get_by_position(arguments[0]).type)->get_primitive_type() ==
             TYPE_STRUCT) {
             return _execute_struct(block, arguments, result, input_rows_count);
@@ -181,15 +194,18 @@ private:
         }
         size_t index = 0;
         if (is_int_or_bool(index_type->get_primitive_type())) {
-            int64_t offset = index_column->get_int(0);
-            size_t limit = struct_type.get_elements().size() + 1;
-            if (offset < 1 || offset >= static_cast<int64_t>(limit)) {
+            // get_int() returns 64 bits. It would turn a LARGEINT such as 2^64 + 1 into 1.
+            const Int128 offset = index_type->get_primitive_type() == TYPE_LARGEINT
+                                          ? (*index_column)[0].get<TYPE_LARGEINT>()
+                                          : static_cast<Int128>(index_column->get_int(0));
+            const auto limit = static_cast<Int128>(struct_type.get_elements().size());
+            if (offset < 1 || offset > limit) {
                 return Status::RuntimeError(
                         "Index out of bound for function {}: index {} should base from 1 and less "
                         "than {}.",
-                        get_name(), offset, limit);
+                        get_name(), offset, limit + 1);
             }
-            index = offset - 1; // the index starts from 1
+            index = static_cast<size_t>(offset - 1);
         } else if (is_string_type(index_type->get_primitive_type())) {
             std::string field_name = index_column->get_data_at(0).to_string();
             std::optional<size_t> pos = struct_type.try_get_position_by_name(field_name);
