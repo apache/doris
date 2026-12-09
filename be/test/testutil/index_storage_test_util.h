@@ -40,6 +40,7 @@
 #include "storage/rowset/rowset.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/tmp_file_dirs_util.h"
 
 namespace doris {
 
@@ -76,6 +77,8 @@ struct VariantColumnSpec {
     bool nullable = false;
     bool is_bf_column = false;
     int32_t max_subcolumns_count = 8;
+    bool enable_typed_paths_to_sparse = false;
+    VariantSerializeTypePB serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V1;
     int32_t max_sparse_column_statistics_size = 10000;
     int32_t sparse_hash_shard_count = 0;
     bool enable_doc_mode = false;
@@ -332,6 +335,8 @@ protected:
     DataDir* data_dir() const { return _data_dir.get(); }
 
 private:
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
     std::string _test_dir;
     std::string _tmp_dir;
     TabletSchemaSPtr _tablet_schema;

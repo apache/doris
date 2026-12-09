@@ -55,6 +55,7 @@
 #include "storage/storage_layout_test_util.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/tablet/tablet_schema_helper.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/slice.h"
 
 namespace doris::segment_v2 {
@@ -67,6 +68,9 @@ public:
 };
 
 class InvertedIndexReaderTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 public:
     const std::string kTestDir = "./ut_dir/inverted_index_reader_test";
 
@@ -83,7 +87,7 @@ public:
             std::cout << "init tmp file dirs error:" << st.to_string() << std::endl;
             return;
         }
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // Initialize cache
         int64_t inverted_index_cache_limit = 1024 * 1024 * 1024;

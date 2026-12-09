@@ -37,12 +37,10 @@ FileMetaData::~FileMetaData() {
     ExecEnv::GetInstance()->parquet_meta_tracker()->release(_mem_size);
 }
 
-Status FileMetaData::init_schema(const bool enable_mapping_varbinary,
-                                 bool enable_mapping_timestamp_tz) {
+Status FileMetaData::init_schema(bool enable_mapping_timestamp_tz) {
     if (_metadata.schema[0].num_children <= 0) {
         return Status::Corruption("Invalid parquet schema");
     }
-    _schema.set_enable_mapping_varbinary(enable_mapping_varbinary);
     _schema.set_enable_mapping_timestamp_tz(enable_mapping_timestamp_tz);
     return _schema.parse_from_thrift(_metadata.schema);
 }

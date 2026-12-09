@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -48,6 +49,7 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/value/jsonb_value.h"
 #include "cpp/obj-storage/client/obj_storage_client_factory.h"
+#include "cpp/sync_point.h"
 #include "exec/scan/scanner.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
@@ -60,6 +62,7 @@
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/mock/obj_storage_client_test_stub.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
 
@@ -561,6 +564,13 @@ TEST_F(JsonReaderSplitTest, FourRangesPreserveEveryRecord) {
 // Cover line scans, whole-document scans, and schema probes through the same S3 reader lifecycle.
 class JsonReaderPrefetchTest : public testing::TestWithParam<int> {
 protected:
+    // Each copy out of the prefetch buffer pauses this long. A copy of this small fixture takes
+    // less than one tick of the clock on some platforms (1 us on macOS) and would count as 0.
+    static constexpr auto kCopyPause = std::chrono::milliseconds(2);
+    // At least half of it must show in CopyTime: the pause and the timer use different clocks.
+    static constexpr int64_t kMinCopyTimeNs =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(kCopyPause).count() / 2;
+
     static void read_rows(JsonReader& reader, RuntimeState& state) {
         ASSERT_TRUE(reader.init(&state).ok());
         std::vector<ColumnDefinition> schema;
@@ -599,6 +609,7 @@ protected:
             EXPECT_GT(counter->value(), 0) << name;
             snapshots.emplace_back(counter, counter->value());
         }
+        EXPECT_GE(profile.get_counter("CopyTime")->value(), kMinCopyTimeNs);
         ASSERT_TRUE(reader.close().ok());
         for (const auto& [counter, collected] : snapshots) {
             EXPECT_EQ(counter->value(), collected);
@@ -609,11 +620,17 @@ protected:
 TEST_P(JsonReaderPrefetchTest, ClosePublishesReadStatisticsOnce) {
     auto* env = ExecEnv::GetInstance();
     auto saved_pool = std::move(env->_buffered_reader_prefetch_thread_pool);
-    const auto saved_in_memory_size = config::in_memory_file_size;
+    auto* sync_point = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard copy_guard;
+    sync_point->set_call_back(
+            "PrefetchBuffer::read_buffer:copy",
+            [](auto&&) { std::this_thread::sleep_for(kCopyPause); }, &copy_guard);
+    sync_point->enable_processing();
     Defer restore([&] {
+        sync_point->disable_processing();
+        sync_point->clear_all_call_backs();
         env->_buffered_reader_prefetch_thread_pool.reset();
         env->_buffered_reader_prefetch_thread_pool = std::move(saved_pool);
-        config::in_memory_file_size = saved_in_memory_size;
         ObjStorageClientFactory::instance().clear_client_creator_for_test();
     });
     ASSERT_TRUE(ThreadPoolBuilder("JsonPrefetchTest")
@@ -622,7 +639,7 @@ TEST_P(JsonReaderPrefetchTest, ClosePublishesReadStatisticsOnce) {
                         .build(&env->_buffered_reader_prefetch_thread_pool)
                         .ok());
     // A small fixture must still use prefetch rather than the in-memory S3 optimization.
-    config::in_memory_file_size = 0;
+    test::set_config(config::in_memory_file_size, 0);
     auto client = std::make_shared<JsonPrefetchS3Client>();
     ObjStorageClientFactory::instance().set_client_creator_for_test(
             [client](const ObjStorageClientConfig&) { return client; });

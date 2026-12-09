@@ -18,6 +18,7 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
 import org.apache.doris.planner.GroupCommitPlanner;
 
@@ -33,6 +34,8 @@ public class PreparedStatementContext {
     private StatementContext statementContext;
     final long prepareSqlMode;
     public String stmtString;
+    // Preserve the effective PREPARE hash, including SQL conversion fallback, across connection commands.
+    private final String sqlHash;
     public Optional<ShortCircuitQueryContext> shortCircuitQueryContext = Optional.empty();
     public Optional<GroupCommitPlanner> groupCommitPlanner = Optional.empty();
     // Long data belongs to a prepared statement and survives individual upload commands.
@@ -45,13 +48,28 @@ public class PreparedStatementContext {
 
     public PreparedStatementContext(PrepareCommand command,
                 ConnectContext ctx, StatementContext statementContext, String stmtString) {
+        this(command, ctx, statementContext, stmtString, statementContext == null
+                ? ctx.getSessionVariable().getSqlMode()
+                : statementContext.getParsedSqlMode(ctx.getSessionVariable().getSqlMode()));
+    }
+
+    public PreparedStatementContext(PrepareCommand command, ConnectContext ctx,
+            StatementContext statementContext, String stmtString, long auditSqlMode) {
         this.command = command;
         this.ctx = ctx;
         this.statementContext = statementContext;
-        long sessionSqlMode = ctx.getSessionVariable().getSqlMode();
-        this.prepareSqlMode = statementContext == null ? sessionSqlMode
-                : statementContext.getParsedSqlMode(sessionSqlMode);
+        this.prepareSqlMode = auditSqlMode;
         this.stmtString = stmtString;
+        this.sqlHash = ctx.getSqlHash();
+    }
+
+    public boolean shouldMaskAuditTemplate() {
+        return command.getLogicalPlan() instanceof NeedAuditEncryption redactor
+                && redactor.needAuditEncryption();
+    }
+
+    public String getSqlHash() {
+        return sqlHash;
     }
 
     public boolean isEmptyCursorOpen() {

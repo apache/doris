@@ -2,7 +2,7 @@ name: Code Review
 
 on:
   workflow_run:
-    workflows: [Pull Request Events, Code Review Dismissal]
+    workflows: [Code Review Dismissal]
     types: [completed]
   issue_comment:
     types: [created]
@@ -19,7 +19,7 @@ jobs:
       github.event.workflow_run.event == 'pull_request_review' &&
       github.event.workflow_run.path == '.github/workflows/code-review-dismissed.yml' &&
       github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       head_sha: ${{ steps.record.outputs.head_sha }}
     steps:
@@ -49,7 +49,7 @@ jobs:
 
   accept-skill-review:
     name: Accept local skill review PASS
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       accepted: ${{ steps.validation.outputs.valid }}
       head_sha: ${{ steps.validation.outputs.head_sha }}
@@ -240,7 +240,7 @@ jobs:
 
   skip-on-comment:
     name: Skip review via skip buildall comment
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       accepted: ${{ steps.skip.outputs.accepted }}
       head_sha: ${{ steps.skip.outputs.head_sha }}
@@ -339,32 +339,6 @@ jobs:
     uses: ./.github/workflows/code-review-aggregate-status.yml
     with:
       head_sha: ${{ needs.skip-on-comment.outputs.head_sha }}
-    permissions:
-      contents: read
-      pull-requests: read
-      statuses: write
-
-  resolve-event:
-    if: >-
-      github.event_name == 'workflow_run' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'pull_request'
-    uses: ./.github/workflows/resolve-pr-event.yml
-    permissions:
-      actions: read
-      contents: read
-      pull-requests: read
-
-  sync-status:
-    name: Sync review status
-    needs: resolve-event
-    strategy:
-      fail-fast: false
-      matrix:
-        head_sha: ${{ fromJSON(needs.resolve-event.outputs.head_shas) }}
-    uses: ./.github/workflows/code-review-aggregate-status.yml
-    with:
-      head_sha: ${{ matrix.head_sha }}
     permissions:
       contents: read
       pull-requests: read

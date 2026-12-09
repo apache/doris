@@ -40,6 +40,7 @@
 #include "io/fs/file_writer.h"
 #include "io/fs/packed_file_trailer.h"
 #include "io/fs/path.h"
+#include "testutil/test_config.h"
 #include "util/coding.h"
 #include "util/slice.h"
 
@@ -218,26 +219,6 @@ private:
 class PackedFileManagerTest : public testing::Test {
 protected:
     void SetUp() override {
-        _old_merge_threshold = config::packed_file_size_threshold_bytes;
-        _old_small_threshold = config::small_file_threshold_bytes;
-        _old_retention = config::uploaded_file_retention_seconds;
-        _old_time_threshold = config::packed_file_time_threshold_ms;
-        _old_small_file_count_threshold = config::packed_file_small_file_count_threshold;
-        _old_deploy_mode = config::deploy_mode;
-        _old_cloud_id = config::cloud_unique_id;
-        _old_enable_file_cache = config::enable_file_cache;
-        _old_enable_file_cache_write_from_s3_file_writer =
-                config::enable_file_cache_write_from_s3_file_writer;
-
-        config::packed_file_size_threshold_bytes = 1024;
-        config::small_file_threshold_bytes = 1024;
-        config::uploaded_file_retention_seconds = 60;
-        config::packed_file_time_threshold_ms = 100; // Default 100ms
-        config::packed_file_small_file_count_threshold = 100;
-        config::deploy_mode.clear();
-        config::cloud_unique_id.clear();
-        config::enable_file_cache_write_from_s3_file_writer = true;
-
         file_system = std::make_shared<MockFileSystem>();
         manager = std::make_unique<PackedFileManager>();
         manager->_file_systems[_resource_id] = file_system;
@@ -251,17 +232,6 @@ protected:
     void TearDown() override {
         manager.reset();
         file_system.reset();
-
-        config::packed_file_size_threshold_bytes = _old_merge_threshold;
-        config::small_file_threshold_bytes = _old_small_threshold;
-        config::uploaded_file_retention_seconds = _old_retention;
-        config::packed_file_time_threshold_ms = _old_time_threshold;
-        config::packed_file_small_file_count_threshold = _old_small_file_count_threshold;
-        config::deploy_mode = _old_deploy_mode;
-        config::cloud_unique_id = _old_cloud_id;
-        config::enable_file_cache = _old_enable_file_cache;
-        config::enable_file_cache_write_from_s3_file_writer =
-                _old_enable_file_cache_write_from_s3_file_writer;
     }
 
     // Most tests do not care about the handle they get back
@@ -285,20 +255,25 @@ protected:
     std::unique_ptr<PackedFileManager> manager;
 
 private:
-    int64_t _old_merge_threshold = 0;
-    int64_t _old_small_threshold = 0;
-    int64_t _old_retention = 0;
-    int64_t _old_time_threshold = 0;
-    int64_t _old_small_file_count_threshold = 0;
-    std::string _old_deploy_mode;
-    std::string _old_cloud_id;
-    bool _old_enable_file_cache = false;
-    bool _old_enable_file_cache_write_from_s3_file_writer = true;
     std::string _resource_id = "test_resource";
     int64_t _tablet_id = 12345;
     std::string _rowset_id = "rowset_1";
     int64_t _txn_id = 6789;
 };
+
+DORIS_TEST_SUITE_CONFIG(PackedFileManagerTest) {
+    config::packed_file_size_threshold_bytes = 1024;
+    config::small_file_threshold_bytes = 1024;
+    config::uploaded_file_retention_seconds = 60;
+    config::packed_file_time_threshold_ms = 100; // Default 100ms
+    config::packed_file_small_file_count_threshold = 100;
+    config::deploy_mode.clear();
+    config::cloud_unique_id.clear();
+    // No file cache is set up here, so keep appended small files from being written to one.
+    // A test that needs the cache switches it on itself.
+    config::enable_file_cache = false;
+    config::enable_file_cache_write_from_s3_file_writer = true;
+}
 
 TEST_F(PackedFileManagerTest, CreateNewMergeFileStateFailure) {
     auto failing_fs = std::make_shared<MockFileSystem>();
@@ -316,6 +291,7 @@ TEST_F(PackedFileManagerTest, AppendSmallFileSuccess) {
     Slice slice(payload);
 
     auto info = default_append_info();
+    info.write_file_cache = false;
     Status st = append_small_file("s/path", slice, info);
     EXPECT_TRUE(st.ok());
     EXPECT_EQ(writer->append_calls(), 1);
@@ -332,8 +308,8 @@ TEST_F(PackedFileManagerTest, AppendSmallFileSuccess) {
 }
 
 TEST_F(PackedFileManagerTest, DisableFileCacheWriteFromS3FileWriter) {
-    config::enable_file_cache = true;
-    config::enable_file_cache_write_from_s3_file_writer = false;
+    test::set_config(config::enable_file_cache, true);
+    test::set_config(config::enable_file_cache_write_from_s3_file_writer, false);
 
     auto writer = file_system->last_writer();
     ASSERT_NE(writer, nullptr);
@@ -359,7 +335,7 @@ TEST_F(PackedFileManagerTest, AppendFailsWithoutTxnId) {
 }
 
 TEST_F(PackedFileManagerTest, AppendLargeFileSkipped) {
-    config::small_file_threshold_bytes = 4;
+    test::set_config(config::small_file_threshold_bytes, 4);
     auto writer = file_system->last_writer();
     ASSERT_NE(writer, nullptr);
 
@@ -386,7 +362,7 @@ TEST_F(PackedFileManagerTest, AppendWriterFailure) {
 }
 
 TEST_F(PackedFileManagerTest, AppendTriggersRotationWhenThresholdReached) {
-    config::packed_file_size_threshold_bytes = 8;
+    test::set_config(config::packed_file_size_threshold_bytes, 8);
     std::string payload1 = "aaaa";
     std::string payload2 = "bbbb";
     Slice slice1(payload1);
@@ -402,8 +378,9 @@ TEST_F(PackedFileManagerTest, AppendTriggersRotationWhenThresholdReached) {
 }
 
 TEST_F(PackedFileManagerTest, AppendTriggersRotationWhenFileCountThresholdReached) {
-    config::packed_file_small_file_count_threshold = 2;
-    config::packed_file_size_threshold_bytes = 1024; // keep size threshold out of the way
+    test::set_config(config::packed_file_small_file_count_threshold, 2);
+    test::set_config(config::packed_file_size_threshold_bytes,
+                     1024); // keep size threshold out of the way
 
     std::string payload = "data";
     Slice slice(payload);
@@ -713,7 +690,7 @@ TEST_F(PackedFileManagerTest, AppendPackedFileInfoToFileTail) {
 }
 
 TEST_F(PackedFileManagerTest, CleanupExpiredDataRemovesOldEntries) {
-    config::uploaded_file_retention_seconds = 0;
+    test::set_config(config::uploaded_file_retention_seconds, 0);
     auto state = std::make_shared<PackedFileManager::PackedFileContext>();
     state->packed_file_path = "old";
     state->resource_id = _resource_id;
@@ -727,7 +704,7 @@ TEST_F(PackedFileManagerTest, CleanupExpiredDataRemovesOldEntries) {
 }
 
 TEST_F(PackedFileManagerTest, CleanupKeepsIndexEntryWhileSliceIsStillHeld) {
-    config::uploaded_file_retention_seconds = -1;
+    test::set_config(config::uploaded_file_retention_seconds, -1);
     std::string payload = "abc";
     Slice slice(payload);
     auto info = default_append_info();
@@ -749,7 +726,7 @@ TEST_F(PackedFileManagerTest, CleanupKeepsIndexEntryWhileSliceIsStillHeld) {
 }
 
 TEST_F(PackedFileManagerTest, CleanupRemovesIndexEntryOnceNothingHoldsTheSlice) {
-    config::uploaded_file_retention_seconds = -1;
+    test::set_config(config::uploaded_file_retention_seconds, -1);
     std::string payload = "abc";
     Slice slice(payload);
     auto info = default_append_info();
@@ -785,7 +762,7 @@ TEST_F(PackedFileManagerTest, WaitUploadDoneSurvivesRecycledContext) {
     // A load that runs far longer than the retention time: the packed file context is
     // recycled while the writer that produced the slice is still open. A negative retention
     // expires everything, including entries created in this very second.
-    config::uploaded_file_retention_seconds = -1;
+    test::set_config(config::uploaded_file_retention_seconds, -1);
     manager->uploaded_packed_files_for_test().begin()->second->upload_time = 1;
     uploading.reset(); // the test's own reference, so recycling really drops the context
     manager->cleanup_expired_data();
@@ -841,7 +818,7 @@ TEST_F(PackedFileManagerTest, WaitUploadDoneReportsFailureAfterContextRecycled) 
     ASSERT_EQ(manager->uploaded_packed_files_for_test().size(), 1);
     EXPECT_EQ(handle->upload_state(), PackedSliceUploadState::FAILED);
 
-    config::uploaded_file_retention_seconds = 0;
+    test::set_config(config::uploaded_file_retention_seconds, 0);
     manager->uploaded_packed_files_for_test().begin()->second->upload_time = 1;
     manager->cleanup_expired_data();
     ASSERT_TRUE(manager->uploaded_packed_files_for_test().empty());
@@ -921,28 +898,32 @@ TEST_F(PackedFileManagerTest, MergeFileBvarMetricsUpdated) {
     state->slice_locations["a"] = std::make_shared<PackedSliceHandle>(idx1);
     state->slice_locations["b"] = std::make_shared<PackedSliceHandle>(idx2);
 
+    // The bvar collector owns the rolling windows. Check the samples that this write adds to
+    // their recorders without resetting the cumulative input shared by other tests.
+    const auto before = manager->packed_file_metric_samples_for_test();
     manager->record_packed_file_metrics_for_test(state.get());
+    const auto after = manager->packed_file_metric_samples_for_test();
 
     EXPECT_EQ(manager->packed_file_total_count_for_test(), 1);
     EXPECT_EQ(manager->packed_file_total_small_file_num_for_test(), 2);
     EXPECT_EQ(manager->packed_file_total_size_bytes_for_test(), 300);
-    EXPECT_DOUBLE_EQ(manager->packed_file_avg_small_file_num_for_test(), 2.0);
-    EXPECT_DOUBLE_EQ(manager->packed_file_avg_file_size_for_test(), 300.0);
+    EXPECT_EQ(after.small_file_sum - before.small_file_sum, 2);
+    EXPECT_EQ(after.small_file_sample_count - before.small_file_sample_count, 1);
+    EXPECT_EQ(after.size_sum - before.size_sum, 300);
+    EXPECT_EQ(after.size_sample_count - before.size_sample_count, 1);
 
     manager->reset_packed_file_bvars_for_test();
     EXPECT_EQ(manager->packed_file_total_count_for_test(), 0);
     EXPECT_EQ(manager->packed_file_total_small_file_num_for_test(), 0);
     EXPECT_EQ(manager->packed_file_total_size_bytes_for_test(), 0);
-    EXPECT_DOUBLE_EQ(manager->packed_file_avg_small_file_num_for_test(), 0.0);
-    EXPECT_DOUBLE_EQ(manager->packed_file_avg_file_size_for_test(), 0.0);
 }
 
 // Multiple small file imports, segment size < threshold, triggers merge file
 TEST_F(PackedFileManagerTest, MultipleSmallFilesTriggerMergeFile) {
     // Set small file threshold to 100 bytes
-    config::small_file_threshold_bytes = 100;
+    test::set_config(config::small_file_threshold_bytes, 100);
     // Set merge file size threshold to 500 bytes (will trigger rotation when reached)
-    config::packed_file_size_threshold_bytes = 500;
+    test::set_config(config::packed_file_size_threshold_bytes, 500);
 
     auto writer = file_system->last_writer();
     ASSERT_NE(writer, nullptr);
@@ -1032,9 +1013,9 @@ TEST_F(PackedFileManagerTest, MultipleSmallFilesTriggerMergeFile) {
 // Multiple files close to threshold, boundary value verification for merge file
 TEST_F(PackedFileManagerTest, FilesNearThresholdBoundaryMergeFile) {
     // Set small file threshold to 100 bytes
-    config::small_file_threshold_bytes = 100;
+    test::set_config(config::small_file_threshold_bytes, 100);
     // Set merge file size threshold to 500 bytes
-    config::packed_file_size_threshold_bytes = 500;
+    test::set_config(config::packed_file_size_threshold_bytes, 500);
 
     auto writer = file_system->last_writer();
     ASSERT_NE(writer, nullptr);
@@ -1166,9 +1147,9 @@ TEST_F(PackedFileManagerTest, MergeFilePathAndFilenameFormat) {
 // Test timeout triggers upload, causing small files to be uploaded directly
 TEST_F(PackedFileManagerTest, TimeoutTriggersDirectUpload) {
     // Set a very large merge file size threshold so size won't trigger upload
-    config::packed_file_size_threshold_bytes = 10 * 1024 * 1024; // 10MB
+    test::set_config(config::packed_file_size_threshold_bytes, 10 * 1024 * 1024); // 10MB
     // Set a short timeout threshold - 50ms to trigger timeout quickly
-    config::packed_file_time_threshold_ms = 50;
+    test::set_config(config::packed_file_time_threshold_ms, 50);
 
     // Reset manager to use new config
     manager.reset();
@@ -1263,8 +1244,8 @@ TEST_F(PackedFileManagerTest, TimeoutTriggersDirectUpload) {
 // Continuous import of small files while modifying threshold, merge file should still trigger
 TEST_F(PackedFileManagerTest, ModifyThresholdDuringContinuousImport) {
     // Set initial threshold to 100 bytes
-    config::small_file_threshold_bytes = 100;
-    config::packed_file_size_threshold_bytes = 500;
+    test::set_config(config::small_file_threshold_bytes, 100);
+    test::set_config(config::packed_file_size_threshold_bytes, 500);
 
     auto writer = file_system->last_writer();
     ASSERT_NE(writer, nullptr);
@@ -1290,7 +1271,7 @@ TEST_F(PackedFileManagerTest, ModifyThresholdDuringContinuousImport) {
     }
 
     // Phase 2: Modify threshold to 200 bytes (larger than before)
-    config::small_file_threshold_bytes = 200;
+    test::set_config(config::small_file_threshold_bytes, 200);
 
     // Phase 3: Continue importing files with new threshold
     // Files should still be merged because 50 < 200
@@ -1311,7 +1292,7 @@ TEST_F(PackedFileManagerTest, ModifyThresholdDuringContinuousImport) {
     }
 
     // Phase 4: Modify threshold to 30 bytes (smaller than file size)
-    config::small_file_threshold_bytes = 30;
+    test::set_config(config::small_file_threshold_bytes, 30);
 
     // Phase 5: Import a file larger than new threshold
     // This file should NOT be merged because 50 > 30
@@ -1372,7 +1353,7 @@ TEST_F(PackedFileManagerTest, ModifyThresholdDuringContinuousImport) {
 
     // Phase 6: Modify threshold back to a larger value (e.g., 100 bytes)
     // This verifies that threshold changes are applied dynamically
-    config::small_file_threshold_bytes = 100;
+    test::set_config(config::small_file_threshold_bytes, 100);
 
     // Phase 7: Verify merge file rotation can still be triggered after threshold change
     // Add a small file (25 bytes) that should be merged with new threshold

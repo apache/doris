@@ -315,6 +315,14 @@ class LanceSearchPlannerTest {
                 () -> LanceScanPlanner.planSearch(metadata,
                         search(fullTextRequest(10, 0, TFtsCoverageMode.STRICT), TEXT_FIELD_ID), () -> indexes));
         Assertions.assertTrue(strict.getMessage().contains("1 unindexed fragments"), strict.getMessage());
+        LanceTableMetadata branch = new LanceTableMetadata(metadata.getAccess().onBranch("dev",
+                metadata.getDatasetUri() + "/tree/dev"),
+                metadata.getVersion(), metadata.getSchema(), metadata.getFragments());
+        DorisConnectorException branchError = Assertions.assertThrows(DorisConnectorException.class,
+                () -> LanceScanPlanner.planSearch(branch,
+                        search(fullTextRequest(10, 0, TFtsCoverageMode.STRICT), TEXT_FIELD_ID), () -> indexes));
+        Assertions.assertTrue(branchError.getMessage().contains("of branch 'dev'"), branchError.getMessage());
+
 
         List<ConnectorScanRange> ranges = LanceScanPlanner.planSearch(metadata,
                 search(fullTextRequest(10, 0, TFtsCoverageMode.INDEX_ONLY), TEXT_FIELD_ID), () -> indexes).ranges();

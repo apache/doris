@@ -38,6 +38,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
@@ -80,6 +81,7 @@ import org.apache.iceberg.rest.responses.LoadTableResponse;
 import org.apache.iceberg.rest.responses.LoadTableResponseParser;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.ByteBuffers;
+import org.apache.iceberg.util.JsonUtil;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
@@ -95,24 +97,39 @@ public final class IcebergEncryptionFixture {
     private final String kms;
     private final String s3;
     private final String keyId;
+    private final String sparkClasspath;
+    private final software.amazon.awssdk.services.kms.KmsClient kmsInspector;
     private final AtomicBoolean decryptDenied = new AtomicBoolean();
     private final AtomicLong decryptRequests = new AtomicLong();
+    private record KmsFault(String mode, int delayMillis, int remaining) {
+    }
+
+    private final AtomicReference<KmsFault> kmsFault = new AtomicReference<>(new KmsFault("throttle", 0, 0));
+    private final AtomicLong kmsInjectedFailures = new AtomicLong();
+    private final AtomicLong kmsDelayedRequests = new AtomicLong();
+    private final AtomicLong restNotModifiedResponses = new AtomicLong();
+    private final AtomicLong restEncryptedNotModifiedResponses = new AtomicLong();
 
     private IcebergEncryptionFixture(String[] args) throws IOException {
         hms = args[0];
         kms = args[1];
         s3 = args[2];
+        sparkClasspath = args[4];
         Properties state = new Properties();
         try (InputStream input = Files.newInputStream(Path.of(args[3]))) {
             state.load(input);
         }
         keyId = state.getProperty("key-id");
+        kmsInspector = software.amazon.awssdk.services.kms.KmsClient.builder()
+                .endpointOverride(java.net.URI.create(kms)).region(software.amazon.awssdk.regions.Region.US_EAST_1)
+                .credentialsProvider(new FixtureCredentials())
+                .overrideConfiguration(config -> config.apiCallTimeout(java.time.Duration.ofSeconds(15))).build();
         check("1.12.0".equals(IcebergBuild.version()), "Fixture must use Iceberg 1.12.0");
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 4) {
-            throw new IllegalArgumentException("Expected HMS URI, KMS endpoint, S3 endpoint and test key state");
+        if (args.length != 5) {
+            throw new IllegalArgumentException("Expected HMS URI, KMS endpoint, S3 endpoint, test key state and Spark classpath");
         }
         IcebergEncryptionFixture fixture = new IcebergEncryptionFixture(args);
         HttpServer server = HttpServer.create(new InetSocketAddress(8181), 0);
@@ -135,6 +152,132 @@ public final class IcebergEncryptionFixture {
             } catch (Exception | LinkageError e) {
                 e.printStackTrace(System.err);
                 reply(request, 500, "{\"error\":\"Fixture verification failed\"}");
+            }
+        });
+        server.createContext("/objects/state", request -> {
+            try {
+                check("GET".equals(request.getRequestMethod()), "GET required");
+                reply(request, 200, fixture.encryptedObjectsState());
+            } catch (Exception | LinkageError e) {
+                e.printStackTrace(System.err);
+                reply(request, 500, "{\"error\":\"Encrypted fixture object inventory failed\"}");
+            }
+        });
+        server.createContext("/metadata/verify", request -> {
+            try {
+                reply(request, 200, fixture.verifyMetadataTables());
+            } catch (Exception | LinkageError e) {
+                e.printStackTrace(System.err);
+                reply(request, 500, "{\"error\":\"Metadata-table reference verification failed\"}");
+            }
+        });
+        server.createContext("/v4/reset", request -> {
+            try (HiveCatalog catalog = fixture.catalog(fixture.properties()); S3FileIO cleanup = new S3FileIO()) {
+                check("POST".equals(request.getRequestMethod()), "POST required");
+                cleanup.initialize(fixture.properties());
+                IcebergV4Fixture.reset(catalog, cleanup);
+                reply(request, 200, "{\"created\":true}");
+            } catch (Exception | LinkageError e) {
+                e.printStackTrace(System.err);
+                reply(request, 500, "{\"error\":\"V4 fixture creation failed\"}");
+            }
+        });
+        server.createContext("/encrypted-dv/reset", request -> {
+            try (HiveCatalog catalog = fixture.catalog(fixture.properties()); S3FileIO cleanup = new S3FileIO()) {
+                check("POST".equals(request.getRequestMethod()), "POST required");
+                cleanup.initialize(fixture.properties());
+                EncryptedDvFixture.reset(catalog, cleanup, fixture.keyId);
+                reply(request, 200, "{\"created\":true}");
+            } catch (Exception | LinkageError e) {
+                e.printStackTrace(System.err);
+                reply(request, 500, "{\"error\":\"Encrypted DV fixture creation failed\"}");
+            }
+        });
+        server.createContext("/mixed-lazy-count/reset", request -> {
+            try (HiveCatalog catalog = fixture.catalog(fixture.properties()); S3FileIO cleanup = new S3FileIO()) {
+                check("POST".equals(request.getRequestMethod()), "POST required");
+                cleanup.initialize(fixture.properties());
+                NativeDeleteFixture.resetMixedLazyCounts(catalog, cleanup, fixture.keyId);
+                reply(request, 200, "{\"created\":true}");
+            } catch (Exception | LinkageError e) {
+                e.printStackTrace(System.err);
+                reply(request, 500, "{\"error\":\"Mixed lazy COUNT fixture creation failed\"}");
+            }
+        });
+        server.createContext("/mixed-lazy-count/verify", request -> {
+            try (HiveCatalog catalog = fixture.catalog(fixture.properties())) {
+                reply(request, 200, NativeDeleteFixture.verifyMixedLazyCounts(catalog));
+            } catch (Exception | LinkageError e) {
+                e.printStackTrace(System.err);
+                reply(request, 500, "{\"error\":\"Mixed lazy COUNT fixture verification failed\"}");
+            }
+        });
+        server.createContext("/pme-variants/reset", request -> {
+            try (HiveCatalog catalog = fixture.catalog(fixture.properties()); S3FileIO cleanup = new S3FileIO()) {
+                check("POST".equals(request.getRequestMethod()), "POST required");
+                cleanup.initialize(fixture.properties());
+                PmeVariantsFixture.reset(catalog, cleanup, fixture.keyId, fixture.properties());
+                reply(request, 200, "{\"created\":true}");
+            } catch (Exception | LinkageError e) {
+                e.printStackTrace(System.err);
+                reply(request, 500, "{\"error\":\"PME variants fixture creation failed\"}");
+            }
+        });
+        server.createContext("/pme-variants/verify", request -> {
+            try (HiveCatalog catalog = fixture.catalog(fixture.properties())) {
+                reply(request, 200, PmeVariantsFixture.verify(catalog, fixture.properties()));
+            } catch (Exception | LinkageError e) {
+                e.printStackTrace(System.err);
+                reply(request, 500, "{\"error\":\"PME variants fixture verification failed\"}");
+            }
+        });
+        server.createContext("/pme-evolution/reset", request -> {
+            try (HiveCatalog catalog = fixture.catalog(fixture.properties()); S3FileIO cleanup = new S3FileIO()) {
+                check("POST".equals(request.getRequestMethod()), "POST required");
+                cleanup.initialize(fixture.properties());
+                PmeEvolutionFixture.reset(catalog, cleanup, fixture.keyId);
+                reply(request, 200, "{\"created\":true}");
+            } catch (Exception | LinkageError e) {
+                e.printStackTrace(System.err);
+                reply(request, 500, "{\"error\":\"PME evolution fixture creation failed\"}");
+            }
+        });
+        server.createContext("/pme-evolution/verify", request -> {
+            try (HiveCatalog catalog = fixture.catalog(fixture.properties())) {
+                reply(request, 200, PmeEvolutionFixture.verify(catalog));
+            } catch (Exception | LinkageError e) {
+                e.printStackTrace(System.err);
+                reply(request, 500, "{\"error\":\"PME evolution fixture verification failed\"}");
+            }
+        });
+        server.createContext("/kms-rotation/reset", request -> {
+            try (HiveCatalog catalog = fixture.catalog(fixture.properties()); S3FileIO cleanup = new S3FileIO()) {
+                check("POST".equals(request.getRequestMethod()), "POST required");
+                cleanup.initialize(fixture.properties());
+                KmsRotationFixture.reset(catalog, cleanup, fixture.properties());
+                reply(request, 200, "{\"created\":true}");
+            } catch (Exception | LinkageError e) {
+                e.printStackTrace(System.err);
+                reply(request, 500, "{\"error\":\"KMS rotation fixture creation failed\"}");
+            }
+        });
+        server.createContext("/kms-rotation/verify", request -> {
+            String endpoint = "http://127.0.0.1:8181/kms/runtime";
+            Map<String, String> properties = fixture.properties();
+            properties.put("kms.endpoint", endpoint);
+            try (HiveCatalog catalog = fixture.catalog(properties)) {
+                reply(request, 200, KmsRotationFixture.verify(catalog, endpoint));
+            } catch (Exception | LinkageError e) {
+                e.printStackTrace(System.err);
+                reply(request, 500, "{\"error\":\"KMS rotation fixture verification failed\"}");
+            }
+        });
+        server.createContext("/encrypted-dv/verify", request -> {
+            try (HiveCatalog catalog = fixture.catalog(fixture.properties())) {
+                reply(request, 200, EncryptedDvFixture.verify(catalog));
+            } catch (Exception | LinkageError e) {
+                e.printStackTrace(System.err);
+                reply(request, 500, "{\"error\":\"Encrypted DV fixture verification failed\"}");
             }
         });
         server.createContext("/native-deletes/reset", request -> {
@@ -175,11 +318,13 @@ public final class IcebergEncryptionFixture {
             }
         });
         server.createContext("/rest/v1/", fixture::restRequest);
+        server.createContext("/rest/access", fixture::restRequest);
         server.createContext("/benchmark/reset", request -> {
             try {
                 check("POST".equals(request.getRequestMethod()), "POST required");
-                fixture.resetBenchmark();
-                reply(request, 200, "{\"created\":true,\"rows\":1048576,\"files\":4}");
+                int files = benchmarkFiles(request);
+                fixture.resetBenchmark(files);
+                reply(request, 200, "{\"created\":true,\"rows\":1048576,\"files\":" + files + "}");
             } catch (Exception | LinkageError e) {
                 e.printStackTrace(System.err);
                 reply(request, 500, "{\"error\":\"Benchmark fixture creation failed\"}");
@@ -187,7 +332,7 @@ public final class IcebergEncryptionFixture {
         });
         server.createContext("/benchmark/verify", request -> {
             try {
-                reply(request, 200, fixture.verifyBenchmark());
+                reply(request, 200, fixture.verifyBenchmark(benchmarkFiles(request)));
             } catch (Exception | LinkageError e) {
                 e.printStackTrace(System.err);
                 reply(request, 500, "{\"error\":\"Benchmark fixture verification failed\"}");
@@ -195,6 +340,33 @@ public final class IcebergEncryptionFixture {
         });
         // Keep the Doris catalog and endpoint unchanged while revoking access after cache warmup.
         server.createContext("/kms/runtime", fixture::proxyKms);
+        server.createContext("/kms/fault", request -> {
+            String[] path = request.getRequestURI().getPath().split("/");
+            if ("POST".equals(request.getRequestMethod())) {
+                try {
+                    if (path.length == 4 && path[3].equals("clear")) {
+                        fixture.kmsFault.set(new KmsFault("throttle", 0, 0));
+                    } else {
+                        check(path.length == 6 && List.of("throttle", "internal", "credentials").contains(path[3]),
+                                "Invalid fixture KMS fault mode");
+                        int failures = Integer.parseInt(path[4]);
+                        int delay = Integer.parseInt(path[5]);
+                        check(failures >= 0 && failures <= 10000 && delay >= 0 && delay <= 10000,
+                                "Fixture KMS fault bounds exceeded");
+                        fixture.kmsFault.set(new KmsFault(path[3], delay, failures));
+                    }
+                } catch (IllegalArgumentException | IllegalStateException malformed) {
+                    reply(request, 400, "{\"error\":\"Invalid fixture KMS fault configuration\"}");
+                    return;
+                }
+            } else if (!"GET".equals(request.getRequestMethod())) {
+                reply(request, 400, "{\"error\":\"Expected GET or POST\"}");
+                return;
+            }
+            reply(request, 200, "{\"injectedFailures\":" + fixture.kmsInjectedFailures.get()
+                    + ",\"delayedRequests\":" + fixture.kmsDelayedRequests.get()
+                    + ",\"remaining\":" + fixture.kmsFault.get().remaining() + "}");
+        });
         server.createContext("/kms/access", request -> {
             String path = request.getRequestURI().getPath();
             if ("POST".equals(request.getRequestMethod()) && path.endsWith("/deny")) {
@@ -216,6 +388,7 @@ public final class IcebergEncryptionFixture {
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
             server.stop(0);
             executor.shutdownNow();
+            fixture.kmsInspector.close();
         }));
         server.start();
         System.out.println("Iceberg 1.12.0 encrypted metadata fixture ready");
@@ -228,6 +401,28 @@ public final class IcebergEncryptionFixture {
             if (decryptDenied.get()) {
                 reply(request, 403, "{\"__type\":\"AccessDeniedException\","
                         + "\"message\":\"Fixture decrypt permission revoked\"}");
+                return;
+            }
+            // One immutable snapshot prevents concurrent requests from mixing modes and budgets.
+            KmsFault fault = kmsFault.getAndUpdate(value -> value.remaining() > 0
+                    ? new KmsFault(value.mode(), value.delayMillis(), value.remaining() - 1) : value);
+            // Exhausted faults must not keep delaying successful retries or later queries.
+            if (fault.remaining() > 0 && fault.delayMillis() > 0) {
+                kmsDelayedRequests.incrementAndGet();
+                try {
+                    Thread.sleep(fault.delayMillis());
+                } catch (InterruptedException interrupted) {
+                    Thread.currentThread().interrupt();
+                    throw new IOException("Fixture KMS delay interrupted", interrupted);
+                }
+            }
+            if (fault.remaining() > 0) {
+                kmsInjectedFailures.incrementAndGet();
+                String mode = fault.mode();
+                String type = mode.equals("internal") ? "KMSInternalException"
+                        : mode.equals("credentials") ? "UnrecognizedClientException" : "ThrottlingException";
+                reply(request, mode.equals("internal") ? 500 : 400,
+                        "{\"__type\":\"" + type + "\",\"message\":\"Fixture KMS temporary failure\"}");
                 return;
             }
         }
@@ -258,6 +453,25 @@ public final class IcebergEncryptionFixture {
             try (InputStream response = status >= 400 ? upstream.getErrorStream() : upstream.getInputStream()) {
                 byte[] bytes = response.readNBytes(1_048_577);
                 check(bytes.length <= 1_048_576, "Fixture KMS response is too large");
+                if (status == 200 && target != null && target.endsWith(".Decrypt")) {
+                    // Moto ignores disabled keys and Decrypt.KeyId. Enforce those two AWS protocol
+                    // conditions explicitly so rotation/revocation tests cannot pass on stale wraps.
+                    var result = JsonUtil.mapper().readTree(bytes);
+                    String actualId = result.path("KeyId").asText();
+                    var actual = kmsInspector.describeKey(builder -> builder.keyId(actualId)).keyMetadata();
+                    if (!Boolean.TRUE.equals(actual.enabled())) {
+                        reply(request, 400, "{\"__type\":\"DisabledException\","
+                                + "\"message\":\"Fixture wrapping key is disabled\"}");
+                        return;
+                    }
+                    String requestedId = JsonUtil.mapper().readTree(body).path("KeyId").asText();
+                    if (!requestedId.isEmpty() && !kmsInspector.describeKey(builder -> builder.keyId(requestedId))
+                            .keyMetadata().arn().equals(actual.arn())) {
+                        reply(request, 400, "{\"__type\":\"IncorrectKeyException\","
+                                + "\"message\":\"Fixture ciphertext belongs to a different wrapping key\"}");
+                        return;
+                    }
+                }
                 reply(request, status, new String(bytes, StandardCharsets.UTF_8));
             }
         } finally {
@@ -296,6 +510,77 @@ public final class IcebergEncryptionFixture {
         reset(DB, WAREHOUSE);
     }
 
+    private String encryptedObjectsState() throws Exception {
+        String prefix = WAREHOUSE + "/encrypted_v3/";
+        try (S3FileIO io = new S3FileIO(); HiveCatalog catalog = catalog(properties())) {
+            io.initialize(properties());
+            List<org.apache.iceberg.io.FileInfo> files = new ArrayList<>();
+            for (org.apache.iceberg.io.FileInfo file : io.listPrefix(prefix)) {
+                check(files.size() < 1024 && file.size() <= (16L << 20), "Fixture inventory bounds exceeded");
+                files.add(file);
+            }
+            files.sort(java.util.Comparator.comparing(org.apache.iceberg.io.FileInfo::location));
+            java.security.MessageDigest digest = java.security.MessageDigest.getInstance("SHA-256");
+            long bytes = 0;
+            for (org.apache.iceberg.io.FileInfo file : files) {
+                digest.update(file.location().getBytes(StandardCharsets.UTF_8));
+                try (InputStream input = io.newInputFile(file.location()).newStream()) {
+                    byte[] buffer = new byte[65536];
+                    int read;
+                    while ((read = input.read(buffer)) != -1) {
+                        bytes += read;
+                        check(bytes <= (32L << 20), "Fixture inventory bytes exceeded");
+                        digest.update(buffer, 0, read);
+                    }
+                }
+            }
+            long snapshot = catalog.loadTable(TableIdentifier.of(DB, "encrypted_v3"))
+                    .currentSnapshot().snapshotId();
+            return "{\"objects\":" + files.size() + ",\"snapshotId\":" + snapshot
+                    + ",\"digest\":\"" + java.util.HexFormat.of().formatHex(digest.digest()) + "\"}";
+        }
+    }
+
+    private String verifyMetadataTables() throws Exception {
+        try (HiveCatalog catalog = catalog(properties())) {
+            return JsonUtil.generate(json -> {
+                json.writeStartObject();
+                json.writeArrayFieldStart("tables");
+                for (TableIdentifier id : List.of(TableIdentifier.of(DB, "encrypted_v3"),
+                        TableIdentifier.of(EncryptedDvFixture.DB, "encrypted_v4"))) {
+                    Table table = catalog.loadTable(id);
+                    try (org.apache.iceberg.io.FileIO ignored = table.io()) {
+                        json.writeStartObject();
+                        json.writeStringField("database", id.namespace().toString());
+                        json.writeStringField("name", id.name());
+                        json.writeObjectFieldStart("rows");
+                        for (org.apache.iceberg.MetadataTableType type : org.apache.iceberg.MetadataTableType.values()) {
+                            if (type == org.apache.iceberg.MetadataTableType.POSITION_DELETES) {
+                                continue;
+                            }
+                            Table metadata = org.apache.iceberg.MetadataTableUtils.createMetadataTableInstance(table, type);
+                            long count = 0;
+                            try (CloseableIterable<FileScanTask> tasks = metadata.newScan().planFiles()) {
+                                for (FileScanTask task : tasks) {
+                                    try (CloseableIterable<org.apache.iceberg.StructLike> rows = task.asDataTask().rows()) {
+                                        for (org.apache.iceberg.StructLike ignoredRow : rows) {
+                                            check(++count <= 1_000_000, "Metadata reference row limit exceeded");
+                                        }
+                                    }
+                                }
+                            }
+                            json.writeNumberField(type.name().toLowerCase(java.util.Locale.ROOT), count);
+                        }
+                        json.writeEndObject();
+                        json.writeEndObject();
+                    }
+                }
+                json.writeEndArray();
+                json.writeEndObject();
+            }, false);
+        }
+    }
+
     private synchronized void reset(String db, String warehouse) throws Exception {
         try (HiveCatalog catalog = catalog(properties()); S3FileIO cleanup = new S3FileIO()) {
             cleanup.initialize(properties());
@@ -316,6 +601,10 @@ public final class IcebergEncryptionFixture {
                 tableProperties.put(TableProperties.FORMAT_VERSION, "3");
                 if (name.equals("encrypted_v3")) {
                     tableProperties.put(TableProperties.ENCRYPTION_TABLE_KEY, keyId);
+                    // Reach the encryption write fence instead of the independent copy-on-write rejection.
+                    tableProperties.put(TableProperties.DELETE_MODE, "merge-on-read");
+                    tableProperties.put(TableProperties.UPDATE_MODE, "merge-on-read");
+                    tableProperties.put(TableProperties.MERGE_MODE, "merge-on-read");
                 }
                 Table table = catalog.buildTable(id, SCHEMA).withLocation(location)
                         .withProperties(tableProperties).create();
@@ -340,14 +629,27 @@ public final class IcebergEncryptionFixture {
         table.newAppend().appendFile(writer.toDataFile()).commit();
     }
 
-    private synchronized void resetBenchmark() throws Exception {
+    private static int benchmarkFiles(HttpExchange request) {
+        String query = request.getRequestURI().getRawQuery();
+        // Two fixed shapes bound fixture work while keeping many-file acceptance independent of the P0 sample.
+        check(query == null || query.equals("files=4") || query.equals("files=64"),
+                "Benchmark supports files=4 or files=64");
+        return "files=64".equals(query) ? 64 : 4;
+    }
+
+    private static String benchmarkName(boolean encrypted, int files) {
+        return (files == 4 ? "benchmark_" : "benchmark_many_") + (encrypted ? "encrypted" : "plain") + "_v3";
+    }
+
+    private synchronized void resetBenchmark(int files) throws Exception {
         try (HiveCatalog catalog = catalog(properties()); S3FileIO cleanup = new S3FileIO()) {
             cleanup.initialize(properties());
             Namespace namespace = Namespace.of(DB);
             if (!catalog.namespaceExists(namespace)) {
                 catalog.createNamespace(namespace, Map.of("location", "file:/tmp/" + DB));
             }
-            for (String name : List.of("benchmark_plain_v3", "benchmark_encrypted_v3")) {
+            for (boolean encrypted : List.of(false, true)) {
+                String name = benchmarkName(encrypted, files);
                 TableIdentifier id = TableIdentifier.of(DB, name);
                 catalog.dropTable(id, false);
                 String location = WAREHOUSE + "/" + name;
@@ -357,22 +659,24 @@ public final class IcebergEncryptionFixture {
                 tableProperties.put(TableProperties.PARQUET_ROW_GROUP_SIZE_BYTES, "65536");
                 tableProperties.put(TableProperties.PARQUET_COMPRESSION, "zstd");
                 tableProperties.put("write.parquet.bloom-filter-enabled.column.id", "true");
-                if (name.equals("benchmark_encrypted_v3")) {
+                if (encrypted) {
                     tableProperties.put(TableProperties.ENCRYPTION_TABLE_KEY, keyId);
                 }
                 Table table = catalog.buildTable(id, SCHEMA).withLocation(location)
                         .withProperties(tableProperties).create();
                 // Identical row boundaries and writer settings keep the plaintext comparison meaningful.
-                for (int file = 0; file < 4; file++) {
-                    append(table, file * 262144 + 1, (file + 1) * 262144);
+                int rowsPerFile = 1048576 / files;
+                for (int file = 0; file < files; file++) {
+                    append(table, file * rowsPerFile + 1, (file + 1) * rowsPerFile);
                 }
             }
         }
     }
 
-    private synchronized String verifyBenchmark() throws Exception {
+    private synchronized String verifyBenchmark(int expectedFiles) throws Exception {
         try (HiveCatalog catalog = catalog(properties())) {
-            for (String name : List.of("benchmark_plain_v3", "benchmark_encrypted_v3")) {
+            for (boolean encrypted : List.of(false, true)) {
+                String name = benchmarkName(encrypted, expectedFiles);
                 Table table = catalog.loadTable(TableIdentifier.of(DB, name));
                 long count = 0;
                 long sum = 0;
@@ -394,11 +698,12 @@ public final class IcebergEncryptionFixture {
                         }
                     }
                 }
-                check(files == 4, "Benchmark must retain four physical files");
-                check(keys.size() == (name.equals("benchmark_encrypted_v3") ? 4 : 0),
+                check(files == expectedFiles, "Benchmark physical file count differs");
+                check(keys.size() == (encrypted ? expectedFiles : 0),
                         "Benchmark file key independence differs");
             }
-            return "{\"rows\":1048576,\"sum\":549756338176,\"files\":4,\"independentFileKeys\":true}";
+            return "{\"rows\":1048576,\"sum\":549756338176,\"files\":" + expectedFiles
+                    + ",\"independentFileKeys\":true}";
         }
     }
 
@@ -453,39 +758,75 @@ public final class IcebergEncryptionFixture {
         try {
             check("GET".equals(request.getRequestMethod()) || "HEAD".equals(request.getRequestMethod()),
                     "Read-only REST fixture");
+            if (path.equals("/rest/access")) {
+                reply(request, 200, JsonUtil.mapper().writeValueAsString(
+                        Map.of("notModifiedResponses", restNotModifiedResponses.get(),
+                                "encryptedNotModifiedResponses", restEncryptedNotModifiedResponses.get())));
+                return;
+            }
             if (path.equals("/rest/v1/config")) {
                 reply(request, 200, "{\"defaults\":{\"scan-planning-mode\":\"client\"},\"overrides\":{}}");
                 return;
             }
             if (path.equals("/rest/v1/namespaces")) {
-                reply(request, 200, "{\"namespaces\":[[\"" + REST_DB + "\"]]}");
+                reply(request, 200, JsonUtil.mapper().writeValueAsString(Map.of("namespaces",
+                        List.of(List.of(REST_DB), List.of(DB), List.of(NativeDeleteFixture.DB),
+                                List.of(EncryptedDvFixture.DB), List.of(PmeVariantsFixture.DB),
+                                List.of(PmeEvolutionFixture.DB), List.of(KmsRotationFixture.DB)))));
                 return;
             }
-            String namespace = "/rest/v1/namespaces/" + REST_DB;
-            if (path.equals(namespace)) {
-                reply(request, 200, "{\"namespace\":[\"" + REST_DB + "\"],\"properties\":{}}");
-                return;
-            }
-            if (path.equals(namespace + "/tables")) {
-                reply(request, 200, "{\"identifiers\":[{\"namespace\":[\"" + REST_DB
-                        + "\"],\"name\":\"plain_v3\"},{\"namespace\":[\"" + REST_DB
-                        + "\"],\"name\":\"encrypted_v3\"}]}");
-                return;
-            }
-            for (String name : List.of("plain_v3", "encrypted_v3")) {
-                if (path.equals(namespace + "/tables/" + name)) {
+            // Both catalog entry points must read the same physical data/delete files and independent keys.
+            for (String database : List.of(REST_DB, DB, NativeDeleteFixture.DB, EncryptedDvFixture.DB,
+                    PmeVariantsFixture.DB, PmeEvolutionFixture.DB, KmsRotationFixture.DB)) {
+                String namespace = "/rest/v1/namespaces/" + database;
+                if (path.equals(namespace)) {
+                    reply(request, 200, JsonUtil.mapper().writeValueAsString(
+                            Map.of("namespace", List.of(database), "properties", Map.of())));
+                    return;
+                }
+                if (path.equals(namespace + "/tables")) {
                     try (HiveCatalog catalog = catalog(properties())) {
-                        Table table = catalog.loadTable(TableIdentifier.of(REST_DB, name));
-                        // Return trusted catalog metadata directly. A REST client must not reopen metadata.json
-                        // from the object store to reconstruct the encryption key chain.
+                        List<Object> identifiers = new ArrayList<>();
+                        for (TableIdentifier table : catalog.listTables(Namespace.of(database))) {
+                            identifiers.add(Map.of("namespace", List.of(database), "name", table.name()));
+                        }
+                        reply(request, 200, JsonUtil.mapper().writeValueAsString(Map.of("identifiers", identifiers)));
+                    }
+                    return;
+                }
+                String prefix = namespace + "/tables/";
+                if (path.startsWith(prefix) && path.length() > prefix.length()
+                        && path.indexOf('/', prefix.length()) < 0) {
+                    try (HiveCatalog catalog = catalog(properties())) {
+                        Table table = catalog.loadTable(TableIdentifier.of(database, path.substring(prefix.length())));
+                        // Keep REST metadata authoritative rather than reopening metadata.json in the client.
                         try (org.apache.iceberg.io.FileIO io = table.io()) {
-                            reply(request, 200, LoadTableResponseParser.toJson(LoadTableResponse.builder()
-                                    .withTableMetadata(((HasTableOperations) table).operations().current()).build()));
+                            TableMetadata metadata = ((HasTableOperations) table).operations().current();
+                            String body = LoadTableResponseParser.toJson(LoadTableResponse.builder()
+                                    .withTableMetadata(metadata).build());
+                            String etag = "\"" + java.util.UUID.nameUUIDFromBytes(
+                                    body.getBytes(StandardCharsets.UTF_8)) + "\"";
+                            request.getResponseHeaders().set("ETag", etag);
+                            if (etag.equals(request.getRequestHeaders().getFirst("If-None-Match"))) {
+                                restNotModifiedResponses.incrementAndGet();
+                                if (metadata.properties().containsKey(TableProperties.ENCRYPTION_TABLE_KEY)
+                                        || !metadata.encryptionKeys().isEmpty()) {
+                                    restEncryptedNotModifiedResponses.incrementAndGet();
+                                }
+                                request.sendResponseHeaders(304, -1);
+                                request.close();
+                            } else {
+                                reply(request, 200, body);
+                            }
                         }
                     }
                     return;
                 }
             }
+            reply(request, 404, "{\"error\":{\"message\":\"Unknown fixture table\","
+                    + "\"type\":\"NoSuchTableException\",\"code\":404}}");
+        } catch (org.apache.iceberg.exceptions.NoSuchNamespaceException
+                | org.apache.iceberg.exceptions.NoSuchTableException missing) {
             reply(request, 404, "{\"error\":{\"message\":\"Unknown fixture table\","
                     + "\"type\":\"NoSuchTableException\",\"code\":404}}");
         } catch (Exception | LinkageError e) {
@@ -583,10 +924,8 @@ public final class IcebergEncryptionFixture {
         for (Snapshot snapshot : table.snapshots()) {
             snapshots.add(snapshot.snapshotId());
         }
-        String classpath = "/fixtures/jars/iceberg-spark-runtime-4.0_2.13-1.12.0.jar:"
-                + "/fixtures/jars/iceberg-aws-bundle-1.12.0.jar:/tmp/encryption-classes";
         List<String> command = new ArrayList<>(List.of("/opt/spark/bin/spark-sql", "--master", "local[2]",
-                "--driver-class-path", classpath, "--conf", "spark.executor.extraClassPath=" + classpath,
+                "--driver-class-path", sparkClasspath, "--conf", "spark.executor.extraClassPath=" + sparkClasspath,
                 "--conf", "spark.ui.enabled=false", "--conf", "spark.sql.shuffle.partitions=2",
                 "--conf", "spark.sql.catalog.reference=org.apache.iceberg.spark.SparkCatalog",
                 "--conf", "spark.sql.catalog.reference.type=hive"));

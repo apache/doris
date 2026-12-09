@@ -38,7 +38,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_reader.h"
 #include "storage/tablet/tablet_schema.h"
-#include "util/defer_op.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 static std::string kSegmentDir = "./ut_dir/segments_key_bounds_truncation_test";
@@ -49,7 +49,6 @@ private:
     std::string absolute_dir;
     std::unique_ptr<DataDir> data_dir;
     int cur_version {2};
-    bool _saved_aggregate_non_mow_key_bounds {false};
 
 public:
     void SetUp() override {
@@ -66,19 +65,17 @@ public:
 
         // This suite asserts per-segment key bounds; force the non-MOW aggregation
         // feature off so it is isolated from that orthogonal code path.
-        _saved_aggregate_non_mow_key_bounds = config::enable_aggregate_non_mow_key_bounds;
-        config::enable_aggregate_non_mow_key_bounds = false;
+        test::set_config(config::enable_aggregate_non_mow_key_bounds, false);
     }
 
     void TearDown() override {
-        config::enable_aggregate_non_mow_key_bounds = _saved_aggregate_non_mow_key_bounds;
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kSegmentDir).ok());
         engine_ref = nullptr;
         ExecEnv::GetInstance()->set_storage_engine(nullptr);
     }
 
     void disable_segments_key_bounds_truncation() {
-        config::segments_key_bounds_truncation_threshold = -1;
+        test::set_config(config::segments_key_bounds_truncation_threshold, -1);
     }
 
     TabletSchemaSPtr create_schema(int varchar_length) {
@@ -292,7 +289,8 @@ public:
         for (size_t i {0}; i < data.size(); i++) {
             const auto rows = data[i];
             if (!truncate_lengths.empty()) {
-                config::segments_key_bounds_truncation_threshold = truncate_lengths[i];
+                test::set_config(config::segments_key_bounds_truncation_threshold,
+                                 truncate_lengths[i]);
             }
             std::vector<std::vector<std::string>> rowset_data {rows};
             auto blocks = generate_blocks(tablet_schema, rowset_data);
@@ -396,7 +394,7 @@ TEST_F(SegmentsKeyBoundsTruncationTest, CompareFuncTest) {
 TEST_F(SegmentsKeyBoundsTruncationTest, BasicTruncationTest) {
     {
         // 1. don't do segments key bounds truncation when the config is off
-        config::segments_key_bounds_truncation_threshold = -1;
+        test::set_config(config::segments_key_bounds_truncation_threshold, -1);
 
         auto tablet_schema = create_schema(100);
         std::vector<std::vector<std::string>> data {{std::string(2, 'x'), std::string(3, 'y')},
@@ -416,7 +414,7 @@ TEST_F(SegmentsKeyBoundsTruncationTest, BasicTruncationTest) {
 
     {
         // 2. do segments key bounds truncation when the config is on
-        config::segments_key_bounds_truncation_threshold = 10;
+        test::set_config(config::segments_key_bounds_truncation_threshold, 10);
 
         auto tablet_schema = create_schema(100);
         std::vector<std::vector<std::string>> data {{std::string(2, 'x'), std::string(3, 'y')},
@@ -436,7 +434,7 @@ TEST_F(SegmentsKeyBoundsTruncationTest, BasicTruncationTest) {
 
     {
         // 3. segments_key_bounds_truncated should be set to false if no actual truncation happend
-        config::segments_key_bounds_truncation_threshold = 100;
+        test::set_config(config::segments_key_bounds_truncation_threshold, 100);
 
         auto tablet_schema = create_schema(100);
         std::vector<std::vector<std::string>> data {{std::string(2, 'x'), std::string(3, 'y')},
@@ -469,7 +467,7 @@ TEST_F(SegmentsKeyBoundsTruncationTest, BlockReaderJudgeFuncTest) {
         }
 
         {
-            config::segments_key_bounds_truncation_threshold = 3;
+            test::set_config(config::segments_key_bounds_truncation_threshold, 3);
             TabletReader::ReaderParams read_params = create_reader_params(tablet_schema, data);
             BlockReader block_reader;
             // can still determine that segments are non ascending after truncation
@@ -493,14 +491,14 @@ TEST_F(SegmentsKeyBoundsTruncationTest, BlockReaderJudgeFuncTest) {
         }
 
         {
-            config::segments_key_bounds_truncation_threshold = 6;
+            test::set_config(config::segments_key_bounds_truncation_threshold, 6);
             TabletReader::ReaderParams read_params = create_reader_params(tablet_schema, data);
             BlockReader block_reader;
             EXPECT_FALSE(block_reader._rowsets_not_mono_asc_disjoint(read_params));
         }
 
         {
-            config::segments_key_bounds_truncation_threshold = 3;
+            test::set_config(config::segments_key_bounds_truncation_threshold, 3);
             TabletReader::ReaderParams read_params = create_reader_params(tablet_schema, data);
             BlockReader block_reader;
             // can not determine wether rowset 2 and rowset 3 are mono ascending
@@ -523,7 +521,7 @@ TEST_F(SegmentsKeyBoundsTruncationTest, BlockReaderJudgeFuncTest) {
         }
 
         {
-            config::segments_key_bounds_truncation_threshold = 3;
+            test::set_config(config::segments_key_bounds_truncation_threshold, 3);
             TabletReader::ReaderParams read_params = create_reader_params(tablet_schema, data);
             BlockReader block_reader;
             EXPECT_TRUE(block_reader._rowsets_not_mono_asc_disjoint(read_params));
@@ -660,15 +658,8 @@ TEST_F(SegmentsKeyBoundsTruncationTest, BlockReaderJudgeFuncTest) {
 
 TEST_F(SegmentsKeyBoundsTruncationTest, OrderedCompactionTest) {
     auto tablet_schema = create_schema(100);
-    Defer restore_config([saved_enable = config::enable_ordered_data_compaction,
-                          saved_min_size = config::ordered_data_compaction_min_segment_size] {
-        // Otherwise a one-byte minimum segment size leaks into every later suite and sends its
-        // compactions down the ordered link-file path instead of a real merge.
-        config::enable_ordered_data_compaction = saved_enable;
-        config::ordered_data_compaction_min_segment_size = saved_min_size;
-    });
-    config::enable_ordered_data_compaction = true;
-    config::ordered_data_compaction_min_segment_size = 1;
+    test::set_config(config::enable_ordered_data_compaction, true);
+    test::set_config(config::ordered_data_compaction_min_segment_size, 1);
 
     {
         disable_segments_key_bounds_truncation();

@@ -39,6 +39,7 @@
 #include "storage/iterator/vertical_merge_iterator.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -237,11 +238,6 @@ void check_vertical_spilled_batch(bool unique_keys) {
 
 class BlockReaderRowTtlTest : public testing::Test {
 protected:
-    void SetUp() override { _original_cloud_unique_id = config::cloud_unique_id; }
-
-    void TearDown() override { config::cloud_unique_id = _original_cloud_unique_id; }
-
-    std::string _original_cloud_unique_id;
 };
 
 TEST_F(BlockReaderRowTtlTest, FiltersRowsAfterMerge) {
@@ -264,8 +260,11 @@ TEST_F(BlockReaderRowTtlTest, FiltersRowsAfterMerge) {
     EXPECT_FALSE(rowid_conversion.is_visibility_filtered(RowLocation(17, 1)));
 }
 
-TEST_F(BlockReaderRowTtlTest, DoesNotFilterAfterReadFailure) {
+DORIS_TEST_CONFIG(BlockReaderRowTtlTest, DoesNotFilterAfterReadFailure) {
     config::cloud_unique_id = "block_reader_row_ttl_test";
+}
+
+TEST_F(BlockReaderRowTtlTest, DoesNotFilterAfterReadFailure) {
     BlockReader reader;
     configure_reader(&reader, make_row_ttl_schema(), true, false);
     Block block = reader._read_schema->create_read_block();
@@ -278,12 +277,12 @@ TEST_F(BlockReaderRowTtlTest, DoesNotFilterAfterReadFailure) {
     EXPECT_EQ(block.rows(), 0);
 }
 
-TEST_F(BlockReaderRowTtlTest, VerticalVisibilityMaskSurvivesLargerSpilledBatch) {
+DORIS_TEST_CONFIG(BlockReaderRowTtlTest, VerticalVisibilityMaskSurvivesLargerSpilledBatch) {
     config::cloud_unique_id.clear();
-    const auto original_limit = config::vertical_compaction_max_row_source_memory_mb;
-    Defer restore_limit(
-            [&] { config::vertical_compaction_max_row_source_memory_mb = original_limit; });
     config::vertical_compaction_max_row_source_memory_mb = 1;
+}
+
+TEST_F(BlockReaderRowTtlTest, VerticalVisibilityMaskSurvivesLargerSpilledBatch) {
     for (bool unique_keys : {false, true}) {
         SCOPED_TRACE(unique_keys);
         check_vertical_spilled_batch(unique_keys);

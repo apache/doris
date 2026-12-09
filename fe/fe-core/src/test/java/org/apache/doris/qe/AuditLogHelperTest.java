@@ -17,11 +17,13 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.nereids.StatementContext;
@@ -33,6 +35,7 @@ import org.apache.doris.plugin.audit.AuditLoader;
 import org.apache.doris.plugin.audit.AuditLogBuilder;
 import org.apache.doris.resource.workloadschedpolicy.WorkloadRuntimeStatusMgr;
 
+import com.google.common.base.Strings;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -178,7 +181,7 @@ public class AuditLogHelperTest {
 
         SqlModeHelper.withSqlMode(SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES, () -> {
             Assertions.assertEquals(sql, captureAuditEvent(ctx, sql, statement).stmt);
-            Assertions.assertEquals(SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES, SqlModeHelper.getEffectiveSqlMode());
+            Assertions.assertEquals(SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES, SqlModeHelper.readingMode());
             return null;
         });
     }
@@ -226,7 +229,7 @@ public class AuditLogHelperTest {
         ConnectContext ctx = createMockContext(false, false);
         ctx.getState().setError("Cannot process " + PLACEHOLDER);
         AuditEvent event = captureAuditEvent(() -> AuditLogHelper.logPreparedAuditLog(
-                ctx, sql, SqlModeHelper.MODE_DEFAULT, null, null, () -> {
+                ctx, sql, SqlModeHelper.MODE_DEFAULT, null, null, null, () -> {
                     throw new AssertionError("Credential-bearing statements must skip binding display");
                 }));
         Assertions.assertTrue(event.stmt.contains("*XXX"));
@@ -240,7 +243,7 @@ public class AuditLogHelperTest {
         ctx.getState().setError("Cannot process " + PLACEHOLDER);
         String sql = "UPDATE " + PLACEHOLDER + " SET";
         AuditEvent event = captureAuditEvent(() -> AuditLogHelper.logPreparedAuditLog(
-                ctx, sql, SqlModeHelper.MODE_DEFAULT, null, null, () -> {
+                ctx, sql, SqlModeHelper.MODE_DEFAULT, null, null, null, () -> {
                     throw new AssertionError("An unparseable statement must skip binding display");
                 }));
         Assertions.assertEquals("[statement redacted]", event.stmt);
@@ -316,5 +319,77 @@ public class AuditLogHelperTest {
         ctx.setEffectiveCloudCluster("hint_cluster");
 
         Assertions.assertEquals("hint_cluster", AuditLogHelper.getCloudClusterForAudit(ctx));
+    }
+
+    // With query_audit_always_on, a statement is truncated at the default audit_plugin_max_sql_length at the
+    // earliest, whatever the variable says.
+    @Test
+    public void testAlwaysOnTruncatesAtTheDefaultLengthAtTheEarliest() {
+        int originalMaxSqlLength = GlobalVariable.auditPluginMaxSqlLength;
+        boolean alwaysOn = Config.query_audit_always_on;
+        try {
+            Config.query_audit_always_on = true;
+            GlobalVariable.auditPluginMaxSqlLength = 0;
+            Assertions.assertEquals("select 1", auditAndCapture("select 1").stmt);
+            String head = "select '" + Strings.repeat("x", 2097152 - 8);
+            String stmt = auditAndCapture(head + "tail'").stmt;
+            Assertions.assertEquals(head + " ... /* truncated. audit_plugin_max_sql_length=2097152 */", stmt);
+        } finally {
+            GlobalVariable.auditPluginMaxSqlLength = originalMaxSqlLength;
+            Config.query_audit_always_on = alwaysOn;
+        }
+    }
+
+    // audit_plugin_max_insert_stmt_length cannot cut INSERT ... VALUES shorter either.
+    @Test
+    public void testAlwaysOnKeepsInsertValuesAtTheSqlLength() {
+        int originalMaxSqlLength = GlobalVariable.auditPluginMaxSqlLength;
+        int originalMaxInsertStmtLength = GlobalVariable.auditPluginMaxInsertStmtLength;
+        boolean alwaysOn = Config.query_audit_always_on;
+        ConnectContext ctx = new ConnectContext();
+        ctx.changeDefaultCatalog("internal");
+        ctx.setDatabase("db1");
+        try {
+            ctx.setThreadLocalInfo();
+            String insert = "INSERT INTO t VALUES (1, 'a'), (2, 'b')";
+            StatementBase parsed = new NereidsParser().parseSQL(insert).get(0);
+            GlobalVariable.auditPluginMaxSqlLength = 0;
+            GlobalVariable.auditPluginMaxInsertStmtLength = 10;
+
+            Config.query_audit_always_on = false;
+            Assertions.assertEquals(" ... /* total 2 rows, truncated. audit_plugin_max_insert_stmt_length=0 */",
+                    AuditLogHelper.handleStmt(insert, parsed));
+            Config.query_audit_always_on = true;
+            Assertions.assertEquals(insert, AuditLogHelper.handleStmt(insert, parsed));
+        } finally {
+            GlobalVariable.auditPluginMaxSqlLength = originalMaxSqlLength;
+            GlobalVariable.auditPluginMaxInsertStmtLength = originalMaxInsertStmtLength;
+            Config.query_audit_always_on = alwaysOn;
+            ConnectContext.remove();
+        }
+    }
+
+    // Runs logAuditLog for a statement and returns the event it submitted.
+    private AuditEvent auditAndCapture(String stmt) {
+        ConnectContext ctx = createMockContext(false, false);
+        ctx.getState().setOk();
+
+        Env env = Mockito.mock(Env.class);
+        CatalogMgr catalogMgr = Mockito.mock(CatalogMgr.class);
+        CatalogIf catalog = Mockito.mock(CatalogIf.class);
+        WorkloadRuntimeStatusMgr statusMgr = Mockito.mock(WorkloadRuntimeStatusMgr.class);
+        Mockito.when(env.getCatalogMgr()).thenReturn(catalogMgr);
+        Mockito.when(catalogMgr.getCatalog(Mockito.anyString())).thenReturn(catalog);
+        Mockito.when(catalog.getName()).thenReturn("internal");
+        Mockito.when(env.getWorkloadRuntimeStatusMgr()).thenReturn(statusMgr);
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+
+            AuditLogHelper.logAuditLog(ctx, stmt, null, null, true);
+
+            ArgumentCaptor<AuditEvent> captor = ArgumentCaptor.forClass(AuditEvent.class);
+            Mockito.verify(statusMgr).submitFinishQueryToAudit(captor.capture());
+            return captor.getValue();
+        }
     }
 }

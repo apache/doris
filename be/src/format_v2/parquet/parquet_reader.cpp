@@ -682,23 +682,24 @@ ParquetReader::ParquetReader(std::shared_ptr<io::FileSystemProperties>& system_p
                              std::unique_ptr<io::FileDescription>& file_description,
                              std::shared_ptr<io::IOContext> io_ctx, RuntimeProfile* profile,
                              std::optional<format::GlobalRowIdContext> global_rowid_context,
-                             bool enable_mapping_timestamp_tz, bool enable_mapping_varbinary,
+                             bool enable_mapping_timestamp_tz,
                              std::optional<std::string> hive_parquet_time_zone,
                              bool preserve_binary_uuid, ParquetProfileCache* profile_cache,
                              std::optional<TFileEncryptionInfo> encryption_info,
                              std::shared_ptr<const FileContext> file_context,
-                             int64_t format_split_id, int64_t format_split_id_end)
+                             int64_t format_split_id, int64_t format_split_id_end,
+                             bool spatial_annotations_as_bytes)
         : FileReader(system_properties, file_description, io_ctx, profile),
           _profile_cache(profile_cache),
           _global_rowid_context(global_rowid_context),
           _enable_mapping_timestamp_tz(enable_mapping_timestamp_tz),
-          _enable_mapping_varbinary(enable_mapping_varbinary),
           _preserve_binary_uuid(preserve_binary_uuid),
           _hive_parquet_time_zone(std::move(hive_parquet_time_zone)),
           _encryption_info(std::move(encryption_info)),
           _file_context(std::move(file_context)),
           _format_split_id(format_split_id),
-          _format_split_id_end(format_split_id_end) {}
+          _format_split_id_end(format_split_id_end),
+          _spatial_annotations_as_bytes(spatial_annotations_as_bytes) {}
 
 ParquetReader::~ParquetReader() {
     _clear_decryption_parameters();
@@ -706,8 +707,16 @@ ParquetReader::~ParquetReader() {
 
 void ParquetReader::_clear_decryption_parameters() {
     if (_encryption_info.has_value()) {
-        ::arrow::util::SecureString::SecureClear(&_encryption_info->key);
+        _wipe_decryption_keys(*_encryption_info);
         _encryption_info.reset();
+    }
+}
+
+void ParquetReader::_wipe_decryption_keys(TFileEncryptionInfo& info) {
+    ::arrow::util::SecureString::SecureClear(&info.key);
+    // The descriptor owns temporary column DEKs as well as the footer DEK.
+    for (auto& [ordinal, key] : info.column_keys) {
+        ::arrow::util::SecureString::SecureClear(&key);
     }
 }
 
@@ -761,8 +770,9 @@ Status ParquetReader::init(RuntimeState* state) {
         SCOPED_TIMER(_parquet_profile.parse_footer_time);
         file_context_status = _state->file_context.open(
                 _tracing_file_reader, _io_ctx.get(), _state->enable_page_cache, *_file_description,
-                _enable_mapping_timestamp_tz, _enable_mapping_varbinary, _preserve_binary_uuid,
-                _encryption_info.has_value() ? &*_encryption_info : nullptr, _file_context);
+                _enable_mapping_timestamp_tz, _preserve_binary_uuid,
+                _encryption_info.has_value() ? &*_encryption_info : nullptr, _file_context,
+                _spatial_annotations_as_bytes);
         // The file context owns a SecureString after opening; discard the temporary wire copy
         // on success and failure, before any scan request can retain it.
         _clear_decryption_parameters();
@@ -917,6 +927,12 @@ Status ParquetReader::get_schema(std::vector<format::ColumnDefinition>* file_sch
     if (_global_rowid_context.has_value()) {
         file_schema->push_back(format::global_rowid_column_definition());
     }
+    return Status::OK();
+}
+
+Status ParquetReader::apply_spatial_binary_types(format::ColumnDefinition* file_column) {
+    auto* schema = _state->file_schema.at(file_column->local_id).get();
+    parquet::apply_spatial_binary_types(file_column, schema);
     return Status::OK();
 }
 
@@ -1208,6 +1224,56 @@ Status ParquetReader::get_aggregate_result(const format::FileAggregateRequest& r
         }
         const auto& count_projection = request.columns[0].projection;
         const auto& root_schema = projected_root_schema(_state->file_schema, count_projection);
+        std::vector<const ParquetColumnSchema*> date_leaves;
+        if (_state->enable_strict_mode ||
+            remove_nullable(root_schema.type)->get_primitive_type() == TYPE_DATEV2) {
+            const auto collect_dates = [&](auto&& self, const ParquetColumnSchema& schema,
+                                           const format::LocalColumnIndex* projection) -> void {
+                if (schema.kind == ParquetColumnSchemaKind::PRIMITIVE) {
+                    if (remove_nullable(schema.type)->get_primitive_type() == TYPE_DATEV2) {
+                        date_leaves.push_back(&schema);
+                    }
+                    return;
+                }
+                for (const auto& child : schema.children) {
+                    if (format::is_child_projected(projection, child->local_id)) {
+                        self(self, *child,
+                             format::find_child_projection(projection, child->local_id));
+                    }
+                }
+            };
+            collect_dates(collect_dates, root_schema, &count_projection);
+        }
+        const auto& footer = _state->file_context.native_metadata->to_thrift();
+        // Older writers can publish incorrect all-NULL counts. They must not let COUNT
+        // bypass DATE conversion when the same statistics are distrusted by normal reads.
+        const bool null_count_trusted =
+                native::parquet_reader_compat(footer.__isset.created_by ? footer.created_by : "")
+                        .null_count_trusted;
+        for (const auto* date_leaf : date_leaves) {
+            // Definition levels count physical NULLs only. DATE conversion can add logical NULLs
+            // or raise an error, including for nested children in strict mode. Validate every
+            // projected DATE leaf before allowing a levels-only count to bypass conversion.
+            for (const auto& row_group_plan : _state->scan_plan->row_groups) {
+                const auto& group = _state->file_context.native_metadata->to_thrift()
+                                            .row_groups[row_group_plan.row_group_id];
+                const auto& chunk = group.columns[date_leaf->leaf_column_id];
+                if (!chunk.__isset.meta_data || !chunk.meta_data.__isset.statistics) {
+                    return Status::NotSupported("Parquet DATE COUNT requires value validation");
+                }
+                const auto stats = detail::sanitize_native_footer_statistics(
+                        date_leaf->type_descriptor, chunk.meta_data.statistics,
+                        detail::has_supported_type_defined_order(
+                                _state->file_context.native_metadata->to_thrift(),
+                                date_leaf->leaf_column_id));
+                const auto decoded = ParquetStatisticsUtils::TransformColumnStatistics(
+                        *date_leaf, &stats, chunk.meta_data.num_values, _state->timezone,
+                        null_count_trusted);
+                if (!decoded.has_min_max && !(decoded.has_null_count && !decoded.has_not_null)) {
+                    return Status::NotSupported("Parquet DATE COUNT requires value validation");
+                }
+            }
+        }
         // A required primitive COUNT(col) still carries its projection so the unsupported-type
         // validation above cannot be bypassed. Once validated, its definition level proves that
         // every selected row is non-NULL, so preserve the already-computed footer row count and

@@ -57,6 +57,7 @@ import org.apache.doris.thrift.TUniqueId;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
+import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -68,6 +69,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 /**
  * Process one mysql connection, receive one packet, process, send one packet.
@@ -157,10 +160,13 @@ public class MysqlConnectProcessor extends ConnectProcessor {
         MysqlProtocolAdapter.of(ctx).beginPreparedExecute(prepCtx);
         int paramCount = prepareCommand.placeholderCount();
         LOG.debug("execute prepared statement {}, paramCount {}", stmtId, paramCount);
-        ExecuteCommand executeStmt = null;
+        ExecuteCommand auditedExecute = null;
         try {
             if (prepCtx.getLongDataError() != null) {
                 ctx.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, prepCtx.getLongDataError());
+                if (QueryAuditPolicy.isAlwaysOn()) {
+                    auditExecute(null, prepCtx);
+                }
                 return;
             }
             ctx.getProtocolAdapter().beforeStatement(ctx);
@@ -266,7 +272,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
                     ctx.setPrepareExecuteBuffer(forwarded.toByteBuffer());
                 }
             }
-            executeStmt = new ExecuteCommand(String.valueOf(stmtId), prepareCommand, statementContext);
+            ExecuteCommand executeStmt = new ExecuteCommand(String.valueOf(stmtId), prepareCommand, statementContext);
             // TODO set real origin statement
             if (LOG.isDebugEnabled()) {
                 LOG.debug("executeStmt {}", executeStmt);
@@ -284,6 +290,7 @@ public class MysqlConnectProcessor extends ConnectProcessor {
             } finally {
                 finishExecution(prepCtx);
             }
+            auditedExecute = executeStmt;
         } catch (Throwable e) {
             // Catch all throwable.
             // If reach here, maybe doris bug.
@@ -293,15 +300,49 @@ public class MysqlConnectProcessor extends ConnectProcessor {
         } finally {
             prepCtx.clearLongData();
         }
-        if (ctx.getSessionVariable().isEnablePreparedStmtAuditLog() && executor != null && executeStmt != null) {
-            OriginStatement original = prepareCommand.getOriginalStmt();
-            AuditLogHelper.logPreparedAuditLog(ctx, original == null ? null : original.originStmt,
-                    prepCtx.prepareSqlMode, executor.getParsedStmt(), executor.getQueryStatisticsForAuditLog(),
-                    executeStmt::toSql);
-        } else {
+        auditExecute(auditedExecute, prepCtx);
+    }
+
+    // See QueryAuditPolicy.shouldAuditPreparedExecute: with query_audit_always_on, the FE that received the
+    // COM_STMT_EXECUTE audits it, and the master leaves an execution forwarded to it to that FE.
+    private boolean shouldAuditExecute() {
+        return QueryAuditPolicy.shouldAuditPreparedExecute(ctx.getSessionVariable().isEnablePreparedStmtAuditLog(),
+                ctx.isProxy());
+    }
+
+    private void auditExecute(ExecuteCommand executeStmt, PreparedStatementContext prepared) {
+        boolean alwaysOn = QueryAuditPolicy.isAlwaysOn();
+        if (!shouldAuditExecute() || (executor == null && !alwaysOn)) {
             // When audit log is disabled for prepared statements, still update QPS metrics.
             AuditLogHelper.updateMetrics(ctx);
+            return;
         }
+        OriginStatement original = prepared.command.getOriginalStmt();
+        String originalSql = original == null ? null : original.originStmt;
+        String sqlHash = null;
+        if (alwaysOn) {
+            sqlHash = prepared.getSqlHash();
+            if (sqlHash == null) {
+                sqlHash = DigestUtils.md5Hex(Strings.nullToEmpty(originalSql));
+            }
+        }
+        if (executor == null) {
+            resetAuditStateWithoutExecutor();
+        }
+        // Audit the template before rendering any bound values.
+        Supplier<String> executeDisplay = executeStmt == null || prepared.shouldMaskAuditTemplate()
+                ? null : executeStmt::toSql;
+        AuditLogHelper.logPreparedAuditLog(ctx, originalSql, prepared.prepareSqlMode,
+                executor == null ? null : executor.getParsedStmt(),
+                executor == null ? null : executor.getQueryStatisticsForAuditLog(), sqlHash, executeDisplay);
+    }
+
+    private void resetAuditStateWithoutExecutor() {
+        // No executor assigned query/statement IDs, so do not retain the previous statement's IDs.
+        ctx.resetQueryId();
+        ctx.setStmtId(0);
+        ctx.setExecutor(null);
+        ctx.setEffectiveCloudCluster("");
     }
 
     /**
@@ -343,6 +384,12 @@ public class MysqlConnectProcessor extends ConnectProcessor {
             LOG.warn("No such statement in context, stmtId:{}", stmtId);
             ctx.getState().setError(ErrorCode.ERR_UNKNOWN_STMT_HANDLER,
                     String.format("Unknown prepared statement handler (%s) given to mysqld_stmt_execute", stmtId));
+            if (QueryAuditPolicy.isAlwaysOn()) {
+                String stmtStr = "EXECUTE `" + Integer.toUnsignedString(stmtId) + "`";
+                resetAuditStateWithoutExecutor();
+                // The audit label is constructed from the numeric handler ID.
+                auditAfterExec(stmtStr, null, null, true, DigestUtils.md5Hex(stmtStr), UnaryOperator.identity());
+            }
             return;
         }
         handleExecute(preparedStatementContext.command, stmtId, preparedStatementContext, packetBuf, null);

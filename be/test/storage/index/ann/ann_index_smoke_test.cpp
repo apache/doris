@@ -30,12 +30,16 @@
 #include "storage/index/index_file_writer.h"
 #include "storage/index/index_fs_directory.h"
 #include "storage/olap_common.h"
+#include "testutil/tmp_file_dirs_util.h"
 
 using namespace doris::vector_search_utils;
 
 namespace doris {
 
 class AnnIndexTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
         // Create a tmp_file_dirs, this will be used by
@@ -46,7 +50,7 @@ protected:
         paths.emplace_back(testDir, 1024);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         ASSERT_TRUE(tmp_file_dirs->init());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         _ram_dir = std::make_shared<segment_v2::DorisRAMFSDirectory>();
         auto fs = io::global_local_filesystem();

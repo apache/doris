@@ -34,6 +34,7 @@
 #include "storage/rowset/rowset_meta.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
 
@@ -167,20 +168,14 @@ TEST(ChangelogTtlTest, SubmissionDeduplicatesAndBoundsOutstandingWork) {
 }
 
 TEST(ChangelogTtlTest, DisabledScannerStillPrunesExpiredRegistrationsPastLiveTablets) {
-    const bool original_enable = config::enable_feature_changelog;
-    const bool original_disable = config::disable_auto_compaction;
     auto* previous = ExecEnv::GetInstance()->cluster_info();
-    Defer restore([&] {
-        config::enable_feature_changelog = original_enable;
-        config::disable_auto_compaction = original_disable;
-        ExecEnv::GetInstance()->set_cluster_info(previous);
-    });
+    Defer restore([&] { ExecEnv::GetInstance()->set_cluster_info(previous); });
     for (int disabled_by = 0; disabled_by < 3; ++disabled_by) {
         ClusterInfo cluster;
         cluster.advance_changelog_ttl_reference_tso(disabled_by == 2 ? 0 : 100);
         ExecEnv::GetInstance()->set_cluster_info(&cluster);
-        config::enable_feature_changelog = disabled_by != 0;
-        config::disable_auto_compaction = disabled_by == 1;
+        test::set_config(config::enable_feature_changelog, disabled_by != 0);
+        test::set_config(config::disable_auto_compaction, disabled_by == 1);
         StorageEngine engine(EngineOptions {});
         std::vector<std::shared_ptr<Tablet>> live;
         // A full batch of live entries must not prevent reaching evicted tablets at the tail.

@@ -683,6 +683,60 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
     }
 
     @Test
+    void mapPolicyIsRecursiveAndSharedByGetSchemaAndPrepare() throws Exception {
+        String map = "CAST(MAP(NULL, 100, 'key', NULL) AS MAP<STRING, INT>)";
+        String query = "SELECT " + map + " AS m, ARRAY(" + map + ") AS a, "
+                + "NAMED_STRUCT('m', " + map + ") AS s";
+        boolean original = flightContext.getSessionVariable().isArrowFlightSqlMapAsList();
+        try {
+            for (boolean asList : Arrays.asList(false, true)) {
+                flightContext.getSessionVariable().setArrowFlightSqlMapAsList(asList);
+                Schema schema = schema(query);
+                Assertions.assertEquals(schema, preparedSchema(query));
+                List<Field> maps = Arrays.asList(schema.getFields().get(0),
+                        schema.getFields().get(1).getChildren().get(0),
+                        schema.getFields().get(2).getChildren().get(0));
+                for (Field field : maps) {
+                    Assertions.assertEquals(asList ? new ArrowType.List() : new ArrowType.Map(false),
+                            field.getType());
+                    Field entries = field.getChildren().get(0);
+                    Assertions.assertFalse(entries.isNullable());
+                    Assertions.assertEquals(asList, entries.getChildren().get(0).isNullable());
+                    Assertions.assertTrue(entries.getChildren().get(1).isNullable());
+                }
+            }
+        } finally {
+            flightContext.getSessionVariable().setArrowFlightSqlMapAsList(original);
+        }
+    }
+
+    @Test
+    void preparedMapSchemaCannotDriftWithSessionPolicy() throws Exception {
+        boolean original = flightContext.getSessionVariable().isArrowFlightSqlMapAsList();
+        try {
+            for (boolean fetchSchema : Arrays.asList(true, false)) {
+                flightContext.getSessionVariable().setArrowFlightSqlMapAsList(false);
+                ActionCreatePreparedStatementResult result = prepare("SELECT MAP('key', 1) AS m");
+                CommandPreparedStatementQuery command = command(result);
+                flightContext.getSessionVariable().setArrowFlightSqlMapAsList(true);
+                FlightRuntimeException error = Assertions.assertThrows(FlightRuntimeException.class, () -> {
+                    if (fetchSchema) {
+                        producer.getSchemaPreparedStatement(command, callContext,
+                                FlightDescriptor.command(new byte[0]));
+                    } else {
+                        producer.getFlightInfoPreparedStatement(command, callContext,
+                                FlightDescriptor.command(new byte[0]));
+                    }
+                });
+                Assertions.assertEquals(FlightStatusCode.NOT_FOUND, error.status().code());
+                Assertions.assertNull(flightContext.getPreparedQuery(preparedId(result)));
+            }
+        } finally {
+            flightContext.getSessionVariable().setArrowFlightSqlMapAsList(original);
+        }
+    }
+
+    @Test
     void preparedSchemaCannotDriftWithSqlMode() throws Exception {
         long mode = flightContext.getSessionVariable().getSqlMode();
         try {

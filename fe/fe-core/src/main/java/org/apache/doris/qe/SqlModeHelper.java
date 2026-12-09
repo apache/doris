@@ -270,7 +270,7 @@ public class SqlModeHelper {
      * {@link #withSqlMode} put in force if one is, this session's otherwise, and the global one when there is
      * no session on the thread.
      */
-    public static long getEffectiveSqlMode() {
+    public static long readingMode() {
         Long override = MODE_OVERRIDE.get();
         if (override != null) {
             return override;
@@ -282,15 +282,15 @@ public class SqlModeHelper {
     }
 
     public static boolean hasNoBackSlashEscapes() {
-        return ((getEffectiveSqlMode() & MODE_ALLOWED_MASK) & MODE_NO_BACKSLASH_ESCAPES) != 0;
+        return ((readingMode() & MODE_ALLOWED_MASK) & MODE_NO_BACKSLASH_ESCAPES) != 0;
     }
 
     public static boolean hasPipeAsConcat() {
-        return ((getEffectiveSqlMode() & MODE_ALLOWED_MASK) & MODE_PIPES_AS_CONCAT) != 0;
+        return ((readingMode() & MODE_ALLOWED_MASK) & MODE_PIPES_AS_CONCAT) != 0;
     }
 
     public static boolean hasOnlyFullGroupBy() {
-        return ((getEffectiveSqlMode() & MODE_ALLOWED_MASK) & MODE_ONLY_FULL_GROUP_BY) != 0;
+        return ((readingMode() & MODE_ALLOWED_MASK) & MODE_ONLY_FULL_GROUP_BY) != 0;
     }
 
 }

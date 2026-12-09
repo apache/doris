@@ -61,6 +61,8 @@ import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.cost.CostWeight;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.hint.Hint;
+import org.apache.doris.nereids.hint.LeadingHint;
+import org.apache.doris.nereids.hint.OrderedHint;
 import org.apache.doris.nereids.hint.UseMvHint;
 import org.apache.doris.nereids.memo.Group;
 import org.apache.doris.nereids.rules.RuleType;
@@ -369,6 +371,7 @@ public class StatementContext implements Closeable {
     private Set<PlannerHook> plannerHooks = new HashSet<>();
 
     private String disableJoinReorderReason;
+    private boolean joinReorderDisabledByStats;
 
     private Backend groupCommitMergeBackend;
 
@@ -1531,6 +1534,12 @@ public class StatementContext implements Closeable {
         this.hints.add(hint);
     }
 
+    /** Whether the statement has a successful join-order hint. */
+    public boolean hasSuccessfulJoinOrderHint() {
+        return hints.stream().anyMatch(hint -> (hint instanceof OrderedHint || hint instanceof LeadingHint)
+                && hint.isSuccess());
+    }
+
     public List<Hint> getHints() {
         return ImmutableList.copyOf(hints);
     }
@@ -1593,6 +1602,10 @@ public class StatementContext implements Closeable {
     @VisibleForTesting
     public Map<RelationId, Statistics> getRelationIdToStatisticsMap() {
         return relationIdToStatisticsMap;
+    }
+
+    public synchronized boolean hasTableLocks() {
+        return !plannerResources.isEmpty();
     }
 
     /**
@@ -2294,6 +2307,14 @@ public class StatementContext implements Closeable {
         tableId = StatementScopeIdGenerator.newTableId();
         this.tableIdMapping.put(tableIf.getFullQualifiers(), tableId);
         return tableId;
+    }
+
+    public boolean isJoinReorderDisabledByStats() {
+        return joinReorderDisabledByStats;
+    }
+
+    public void markJoinReorderDisabledByStats() {
+        joinReorderDisabledByStats = true;
     }
 
     public Optional<String> getDisableJoinReorderReason() {

@@ -19,11 +19,13 @@ package org.apache.doris.nereids.parser;
 
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.DatasourcePrintableMap;
+import org.apache.doris.common.util.SqlUtils;
 import org.apache.doris.load.routineload.kafka.KafkaConfiguration;
 import org.apache.doris.nereids.DorisParser;
 import org.apache.doris.nereids.DorisParserBaseVisitor;
 import org.apache.doris.nereids.trees.plans.commands.info.BaseViewInfo;
 import org.apache.doris.nereids.util.SqlLiteralUtils;
+import org.apache.doris.qe.SqlModeHelper;
 
 import org.antlr.v4.runtime.ParserRuleContext;
 import org.antlr.v4.runtime.Token;
@@ -161,10 +163,9 @@ public final class AuditSqlRedactor extends DorisParserBaseVisitor<Void> {
     }
 
     private void maskPropertyValue(DorisParser.PropertyItemContext ctx, String masked) {
-        String literal = SqlLiteralUtils.quoteStringLiteral(masked);
-        if (DatasourcePrintableMap.PASSWORD_MASK.equals(masked) && ctx.value.start.getText().startsWith("'")) {
-            literal = "'*XXX'";
-        }
+        String literal = ctx.value.start.getText().startsWith("'")
+                ? SqlUtils.quoteSingleQuotedStringLiteral(masked, SqlModeHelper.hasNoBackSlashEscapes())
+                : SqlLiteralUtils.quoteStringLiteral(masked);
         hasCredentials = true;
         replace(ctx.value.start, ctx.value.stop, literal);
     }

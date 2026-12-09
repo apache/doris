@@ -17,6 +17,7 @@
 
 package org.apache.doris.authentication;
 
+import org.apache.doris.authentication.AuthenticationTransportPolicy.SecureTransportRequiredException;
 import org.apache.doris.authentication.handler.AuthenticationOutcome;
 import org.apache.doris.authentication.handler.AuthenticationPluginManager;
 import org.apache.doris.authentication.rolemapping.DefinitionBackedRoleMappingEvaluator;
@@ -167,6 +168,11 @@ public class AuthenticationIntegrationRuntime {
 
     public AuthenticationOutcome authenticate(List<AuthenticationIntegrationMeta> chain, AuthenticationRequest request)
             throws AuthenticationException {
+        return authenticate(chain, request, false);
+    }
+
+    public AuthenticationOutcome authenticate(List<AuthenticationIntegrationMeta> chain, AuthenticationRequest request,
+            boolean secureTransport) throws AuthenticationException {
         Objects.requireNonNull(chain, "chain");
         Objects.requireNonNull(request, "request");
         if (chain.isEmpty()) {
@@ -177,6 +183,7 @@ public class AuthenticationIntegrationRuntime {
 
         AuthenticationOutcome lastFailure = null;
         boolean anySupported = false;
+        boolean secureTransportRequired = false;
         for (AuthenticationIntegrationMeta meta : chain) {
             ResolvedAuthenticationPlugin resolved;
             try {
@@ -198,6 +205,10 @@ public class AuthenticationIntegrationRuntime {
             if (!plugin.supports(request)) {
                 continue;
             }
+            if (!secureTransport && AuthenticationTransportPolicy.requiresSecureTransport(integration.getType())) {
+                secureTransportRequired = true;
+                continue;
+            }
             anySupported = true;
 
             AuthenticationOutcome outcome;
@@ -215,6 +226,10 @@ public class AuthenticationIntegrationRuntime {
             }
         }
 
+        // A recorded transport refusal matters only after the eligible candidates are exhausted.
+        if (secureTransportRequired) {
+            throw new SecureTransportRequiredException();
+        }
         if (lastFailure != null) {
             return lastFailure;
         }

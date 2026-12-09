@@ -34,12 +34,26 @@ import java.util.logging.Logger;
 /**
  * Copied from Flink CDC 3.6.0-1.20 (flink-connector-mysql-cdc).
  *
- * <p>Lines 109-111 and 204: decode VECTOR_DIMENSIONALITY (field 13) as packed integers and
- * store the dimensions in TableMapEventMetadata; retain the signedness block boundary handling.
+ * <p>Lines 123-125 and 223: decode VECTOR_DIMENSIONALITY (field 13) as packed integers
+ * and store the dimensions in TableMapEventMetadata; retain the signedness block boundary handling.
+ *
+ * <p>Lines 48-56: store a connection-scoped tag-12 vector flag, defaulting to false.
+ *
+ * <p>Lines 126-133: decode field 12 as packed VECTOR dimensions when the PolarDB flag is
+ * enabled; otherwise retain MySQL's column visibility bitmap interpretation.
  */
 public class TableMapEventMetadataDeserializer {
 
     private final Logger logger = Logger.getLogger(getClass().getName());
+    private final boolean vectorMetadataUsesTag12;
+
+    public TableMapEventMetadataDeserializer() {
+        this(false);
+    }
+
+    public TableMapEventMetadataDeserializer(boolean vectorMetadataUsesTag12) {
+        this.vectorMetadataUsesTag12 = vectorMetadataUsesTag12;
+    }
 
     public TableMapEventMetadata deserialize(
             ByteArrayInputStream inputStream, int nColumns, int nNumericColumns)
@@ -110,7 +124,12 @@ public class TableMapEventMetadataDeserializer {
                     result.setVectorDimensionality(readIntegers(inputStream));
                     break;
                 case VISIBILITY:
-                    result.setVisibility(readBooleanList(inputStream, nColumns));
+                    // PolarDB's vector metadata reuses MySQL's visibility tag.
+                    if (vectorMetadataUsesTag12) {
+                        result.setVectorDimensionality(readIntegers(inputStream));
+                    } else {
+                        result.setVisibility(readBooleanList(inputStream, nColumns));
+                    }
                     break;
                 default:
                     inputStream.enterBlock(remainingBytes);

@@ -102,26 +102,33 @@ public class AuditLogHelper {
     public static void logAuditLog(ConnectContext ctx, String origStmt, StatementBase parsedStmt,
             org.apache.doris.proto.Data.PQueryStatistics statistics, boolean printFuzzyVariables,
             UnaryOperator<String> auditSqlRedactor) {
+        logAuditLog(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables, auditSqlRedactor, null);
+    }
+
+    // A prepared audit event can have a different hash from the live connection's execution state.
+    static void logAuditLog(ConnectContext ctx, String origStmt, StatementBase parsedStmt,
+            org.apache.doris.proto.Data.PQueryStatistics statistics, boolean printFuzzyVariables,
+            UnaryOperator<String> auditSqlRedactor, String sqlHash) {
         // A resolved file batch has trusted structure that a generic URI parser cannot recover from SQL text.
         Supplier<RedactedCommand> renderSql = auditSqlRedactor == null ? null
                 : () -> new RedactedCommand(auditSqlRedactor.apply(origStmt), false);
-        logAuditLogSafely(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables, renderSql);
+        logAuditLogSafely(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables, renderSql, sqlHash);
     }
 
     static void logPreparedAuditLog(ConnectContext ctx, String originalSql, long prepareSqlMode,
             StatementBase parsedStmt, org.apache.doris.proto.Data.PQueryStatistics statistics,
-            Supplier<String> executeDisplay) {
+            String sqlHash, Supplier<String> executeDisplay) {
         if (!Config.enable_bdbje_debug_mode) {
             logAuditLogSafely(ctx, originalSql, parsedStmt, statistics, true,
-                    () -> renderPreparedAuditSql(originalSql, prepareSqlMode, executeDisplay));
+                    () -> renderPreparedAuditSql(originalSql, prepareSqlMode, executeDisplay), sqlHash);
         }
     }
 
     private static void logAuditLogSafely(ConnectContext ctx, String origStmt, StatementBase parsedStmt,
             org.apache.doris.proto.Data.PQueryStatistics statistics, boolean printFuzzyVariables,
-            Supplier<RedactedCommand> renderSql) {
+            Supplier<RedactedCommand> renderSql, String sqlHash) {
         try {
-            logAuditLogImpl(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables, renderSql);
+            logAuditLogImpl(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables, renderSql, sqlHash);
         } catch (Throwable t) {
             LOG.warn("Failed to write audit log.", t);
         }
@@ -138,10 +145,15 @@ public class AuditLogHelper {
         }
 
         // 2. handle other statement
-        int maxLen = GlobalVariable.auditPluginMaxSqlLength;
-        origStmt = truncateByBytes(origStmt, maxLen, " ... /* truncated. audit_plugin_max_sql_length=" + maxLen
-            + " */");
-        return origStmt;
+        return truncateStmt(origStmt);
+    }
+
+    /**
+     * Truncate a statement other than INSERT ... VALUES to the effective audit_plugin_max_sql_length.
+     */
+    private static String truncateStmt(String stmt) {
+        int maxLen = QueryAuditPolicy.maxSqlLength();
+        return truncateByBytes(stmt, maxLen, " ... /* truncated. audit_plugin_max_sql_length=" + maxLen + " */");
     }
 
     /**
@@ -163,10 +175,7 @@ public class AuditLogHelper {
         }
 
         // 2. handle other statement
-        int maxLen = GlobalVariable.auditPluginMaxSqlLength;
-        origStmt = truncateByBytes(origStmt, maxLen, " ... /* truncated. audit_plugin_max_sql_length=" + maxLen
-                + " */");
-        return origStmt;
+        return truncateStmt(origStmt);
     }
 
     private static Optional<String> handleInsertCommand(String origStmt, Command command) {
@@ -181,7 +190,7 @@ public class AuditLogHelper {
         if (rowCnt > 0) {
             // This is an insert statement.
             int maxLen = Math.max(0,
-                    Math.min(GlobalVariable.auditPluginMaxInsertStmtLength, GlobalVariable.auditPluginMaxSqlLength));
+                    Math.min(QueryAuditPolicy.maxInsertStmtLength(), QueryAuditPolicy.maxSqlLength()));
             origStmt = truncateByBytes(origStmt, maxLen, " ... /* total " + rowCnt
                 + " rows, truncated. audit_plugin_max_insert_stmt_length=" + maxLen + " */");
             return Optional.of(origStmt);
@@ -205,7 +214,7 @@ public class AuditLogHelper {
         if (rowCnt > 0) {
             // This is an insert statement.
             int maxLen = Math.max(0,
-                    Math.min(GlobalVariable.auditPluginMaxInsertStmtLength, GlobalVariable.auditPluginMaxSqlLength));
+                    Math.min(QueryAuditPolicy.maxInsertStmtLength(), QueryAuditPolicy.maxSqlLength()));
             origStmt = truncateByBytes(origStmt, maxLen, " ... /* total " + rowCnt
                     + " rows, truncated. audit_plugin_max_insert_stmt_length=" + maxLen + " */");
             return Optional.of(origStmt);
@@ -256,7 +265,7 @@ public class AuditLogHelper {
 
     private static void logAuditLogImpl(ConnectContext ctx, String origStmt, StatementBase parsedStmt,
             org.apache.doris.proto.Data.PQueryStatistics statistics, boolean printFuzzyVariables,
-            Supplier<RedactedCommand> renderSql) {
+            Supplier<RedactedCommand> renderSql, String sqlHash) {
         // slow query
         long endTime = System.currentTimeMillis();
         long elapseMs = endTime - ctx.getStartTime();
@@ -321,7 +330,7 @@ public class AuditLogHelper {
                 .setCommandType(ctx.getCommand().toString())
                 .setStmtType(stmtType)
                 .setStmtId(ctx.getStmtId())
-                .setSqlHash(ctx.getSqlHash())
+                .setSqlHash(sqlHash == null ? ctx.getSqlHash() : sqlHash)
                 .setIsQuery(ctx.getState().isQuery())
                 .setIsNereids(ctx.getState().isNereids())
                 .setisInternal(ctx.getState().isInternal())
@@ -478,7 +487,7 @@ public class AuditLogHelper {
             return new RedactedCommand(sql, false);
         }
         StatementContext statementContext = statement.getStatementContext();
-        long sqlMode = SqlModeHelper.getEffectiveSqlMode();
+        long sqlMode = statement.getParsingSqlMode(SqlModeHelper.readingMode());
         if (statementContext != null) {
             sqlMode = statementContext.getParsedSqlMode(sqlMode);
         }
@@ -494,7 +503,7 @@ public class AuditLogHelper {
         // A session can change sql_mode between PREPARE and EXECUTE.
         RedactedCommand redacted = SqlModeHelper.withSqlMode(prepareSqlMode,
                 () -> redactSql(() -> AuditSqlRedactor.redactCommand(originalSql, false)));
-        if (redacted.hasCredentials()) {
+        if (redacted.hasCredentials() || executeDisplay == null) {
             return redacted;
         }
         try {

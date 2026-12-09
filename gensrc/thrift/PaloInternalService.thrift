@@ -421,6 +421,8 @@ struct TQueryOptions {
   180: optional i32 max_file_scanners_concurrency = 0;
   181: optional i32 min_file_scanners_concurrency = 0;
   182: optional i32 ivf_nprobe = 32;
+  // Deprecated: retained for pre-version-21 nullable intermediate column compatibility.
+  // New execution always uses V2; never reuse field id 183.
   183: optional bool enable_aggregate_function_null_v2 = false;
 
   184: optional i32 cte_max_recursion_depth;
@@ -570,6 +572,8 @@ struct TQueryOptions {
   // Use the cache option range to avoid unrelated query-option IDs allocated on other branches.
   // Explicitly sent by new FEs; an omitted field keeps older-FE queries on the local policy.
   1007: optional bool enable_file_cache_io_adaptor = false;
+  // Session-scoped scan read-ahead; absent fields from older FEs keep it disabled.
+  1008: optional bool enable_query_read_ahead = false;
 }
 
 

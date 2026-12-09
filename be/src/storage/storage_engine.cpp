@@ -739,7 +739,12 @@ void StorageEngine::stop() {
         }
     }
 
-    _stop_background_threads_latch.count_down();
+    {
+        std::lock_guard lock(_compaction_producer_sleep_mutex);
+        _stop_background_threads_latch.count_down();
+    }
+    // An idle compaction producer can be waiting on its own condition, separate from the latch.
+    _compaction_producer_sleep_cv.notify_one();
     _stop_changelog_ttl_scanner();
 #define THREAD_JOIN(thread) \
     if (thread) {           \

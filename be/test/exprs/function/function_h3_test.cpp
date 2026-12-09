@@ -17,11 +17,14 @@
 
 #include <limits>
 
+#include "core/block/block.h"
 #include "core/column/column_const.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_nothing.h"
 #include "core/data_type/data_type_number.h"
 #include "exprs/function/function_test_util.h"
+#include "exprs/function/simple_function_factory.h"
+#include "exprs/function_context.h"
 
 namespace doris {
 using namespace ut_type;

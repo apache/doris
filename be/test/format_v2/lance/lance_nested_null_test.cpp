@@ -29,18 +29,13 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_struct.h"
 #include "format_v2/lance/lance_reader_helper.h"
+#include "testutil/test_config.h"
 
 namespace doris::format::lance {
 namespace {
 
 class LanceNestedNullTest : public testing::Test {
 protected:
-    void SetUp() override {
-        _old_validation = config::enable_arrow_input_validation;
-        config::enable_arrow_input_validation = true;
-    }
-    void TearDown() override { config::enable_arrow_input_validation = _old_validation; }
-
     DataTypePtr null_type() {
         return DataTypeFactory::instance().create_data_type(TYPE_NULL, true);
     }
@@ -69,8 +64,11 @@ protected:
     }
 
 private:
-    bool _old_validation;
 };
+
+DORIS_TEST_SUITE_CONFIG(LanceNestedNullTest) {
+    config::enable_arrow_input_validation = true;
+}
 
 TEST_F(LanceNestedNullTest, MapsNestedNullSchemas) {
     const auto null_field = arrow::field("value", arrow::null());
@@ -139,7 +137,7 @@ TEST_F(LanceNestedNullTest, ReadsNullLeafRangesWithoutPhysicalBuffers) {
     const auto type = null_type();
     const auto source = std::make_shared<arrow::NullArray>(7)->Slice(2, 4);
     for (bool validation : {false, true}) {
-        config::enable_arrow_input_validation = validation;
+        test::set_config(config::enable_arrow_input_validation, validation);
         auto column = type->create_column();
         column->insert_default();
         ASSERT_TRUE(
@@ -159,7 +157,7 @@ TEST_F(LanceNestedNullTest, RejectsInvalidNullRangesBeforeAppending) {
     const auto type = null_type();
     const arrow::NullArray source(3);
     for (bool validation : {false, true}) {
-        config::enable_arrow_input_validation = validation;
+        test::set_config(config::enable_arrow_input_validation, validation);
         auto column = type->create_column();
         column->insert_default();
         for (const auto& [start, end] :

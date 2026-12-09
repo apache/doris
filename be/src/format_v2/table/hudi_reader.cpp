@@ -75,15 +75,11 @@ Status HudiReader::create_file_reader(std::unique_ptr<format::FileReader>* reade
     const bool enable_mapping_timestamp_tz = _scan_params != nullptr &&
                                              _scan_params->__isset.enable_mapping_timestamp_tz &&
                                              _scan_params->enable_mapping_timestamp_tz;
-    const bool enable_mapping_varbinary = _scan_params != nullptr &&
-                                          _scan_params->__isset.enable_mapping_varbinary &&
-                                          _scan_params->enable_mapping_varbinary;
     *reader = std::make_unique<format::parquet::ParquetReader>(
             _system_properties, _current_task->data_file, _io_ctx, _scanner_profile,
-            _global_rowid_context, enable_mapping_timestamp_tz, enable_mapping_varbinary,
-            parquet_int96_time_zone(), false, _parquet_profile_cache, std::nullopt,
-            _current_task->file_context, _current_task->format_split_id,
-            _current_task->format_split_id_end);
+            _global_rowid_context, enable_mapping_timestamp_tz, parquet_int96_time_zone(), false,
+            _parquet_profile_cache, std::nullopt, _current_task->file_context,
+            _current_task->format_split_id, _current_task->format_split_id_end);
     return Status::OK();
 }
 

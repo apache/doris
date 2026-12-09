@@ -348,6 +348,22 @@ LOG_ROOT="${ROOT}/logs"
 
 mkdir -p "${LOG_ROOT}"
 
+record_start_failure() {
+    # CI retains reviewed event templates and source names, but withholds arbitrary command output.
+    # Keep the component/location and status in the filename without copying arguments or credentials.
+    printf 'Fixture exited before readiness:\n' >"${LOG_ROOT}/start_${1}_exit_${2}.log" || true
+}
+
+record_launcher_failure() {
+    local status="$1"
+    local location="$2"
+    if [[ "${BASHPID}" -eq "$$" && "${status}" -ne 0 ]]; then
+        record_start_failure "${location}" "${status}"
+    fi
+}
+trap 'record_launcher_failure "$?" "launcher_line_${LINENO}"' ERR
+trap 'record_launcher_failure "$?" launcher' EXIT
+
 JUICEFS_LOCAL_BIN="${JUICEFS_RUNTIME_ROOT}/bin/juicefs"
 
 find_juicefs_hadoop_jar() {
@@ -722,6 +738,18 @@ cleanup_started_stacks() {
 
     for ((i = ${#START_ORDER[@]} - 1; i >= 0; --i)); do
         component="${START_ORDER[$i]}"
+        if [[ "${component}" == "mongodb" ]]; then
+            # Metadata registered by the background worker is not visible in this parent shell.
+            # Use the known MongoDB paths so another component's failure cannot leak these services.
+            if [[ -x "${ROOT}/docker-compose/mongodb/.ci-venv/bin/python" ]]; then
+                "${ROOT}/docker-compose/mongodb/.ci-venv/bin/python" \
+                    "${ROOT}/docker-compose/mongodb/ci_fixture.py" \
+                    --state-dir "${MONGODB_CI_STATE_DIR:-${ROOT}/docker-compose/mongodb/.ci-state}" --remove || true
+            fi
+            compose_down_stack "${ROOT}/docker-compose/mongodb/mongodb.yaml" \
+                "${ROOT}/docker-compose/mongodb/mongodb.env" --remove-orphans >/dev/null 2>&1 || true
+            continue
+        fi
         compose_file="${START_COMPOSE_FILES["${component}"]:-}"
         env_file="${START_ENV_FILES["${component}"]:-}"
         [[ -n "${compose_file}" ]] || continue
@@ -747,6 +775,7 @@ handle_start_failure() {
     local component="$1"
     local status="$2"
 
+    record_start_failure "${component}" "${status}"
     dump_start_failure "${component}" "${status}"
     kill_running_jobs
     wait_remaining_jobs_quietly
@@ -948,6 +977,10 @@ start_mysql() {
 }
 
 start_mongodb() {
+    local mongodb_dir="${ROOT}/docker-compose/mongodb"
+    local fixture_python="${mongodb_dir}/.ci-venv/bin/python"
+    local fixture_state="${MONGODB_CI_STATE_DIR:-${mongodb_dir}/.ci-state}"
+    local fixture_network="bridge"
     # Pass the selected port through the rendered env file.
     export MONGODB_PORT="${MONGODB_PORT:-27017}"
     envsubst '${MONGODB_PORT}' <"${ROOT}/docker-compose/mongodb/mongodb.env.tpl" \
@@ -957,6 +990,32 @@ start_mongodb() {
         "${ROOT}/docker-compose/mongodb/mongodb.yaml" \
         "${ROOT}/docker-compose/mongodb/mongodb.env" \
         -d --wait --
+    if [[ "${STOP}" -eq 1 ]]; then
+        if [[ -x "${fixture_python}" ]]; then
+            exec "${fixture_python}" "${mongodb_dir}/ci_fixture.py" --state-dir "${fixture_state}" --remove
+        fi
+        return 0
+    fi
+    if [[ ! -x "${fixture_python}" ]]; then
+        # Minimal distro Python can provide venv without ensurepip; bootstrap only inside our venv.
+        python3 -m venv --without-pip "${mongodb_dir}/.ci-venv"
+    fi
+    if ! "${fixture_python}" -m pip --version >/dev/null 2>&1; then
+        "${fixture_python}" "${mongodb_dir}/bootstrap_ci_pip.py"
+    fi
+    "${fixture_python}" -m pip install --disable-pip-version-check -r "${mongodb_dir}/requirements-ci.txt"
+    "${fixture_python}" -m unittest discover -s "${mongodb_dir}" -p test_snapshot_fixture.py
+    # A bridge member resolves an advertised loopback peer inside its own container.
+    # CI's loopback topology therefore needs the shared rootless host network.
+    if [[ "${HOST_OS}" == "Darwin" || "${IP_HOST}" == 127.* || "${IP_HOST}" == "localhost" ]]; then
+        fixture_network="host"
+        require_rootless_host_network
+    fi
+    # External's enabled split/parameter suites require real secondaries and mongos, not just
+    # the standalone fixture above. Exec keeps the controller under the launcher's tracked PID.
+    exec "${fixture_python}" "${mongodb_dir}/ci_fixture.py" --state-dir "${fixture_state}" \
+        --advertised-host "${IP_HOST}" --base-port "${MONGODB_CI_BASE_PORT:-28100}" \
+        --network-mode "${fixture_network}" --image "${MONGODB_CI_IMAGE:-mongo:8.0.20}"
 }
 
 start_pg() {
@@ -1395,54 +1454,38 @@ start_hive_stack() {
 }
 
 start_iceberg() {
-    # iceberg
-    ICEBERG_DIR=${ROOT}/docker-compose/iceberg
+    local iceberg_dir="${ROOT}/docker-compose/iceberg"
+    local compose_file="${iceberg_dir}/iceberg.yaml"
+    local env_file="${iceberg_dir}/iceberg.env"
+
     if [[ "${HOST_OS}" == "Darwin" ]]; then
         export ICEBERG_POSTGRES_IMAGE="${ICEBERG_POSTGRES_IMAGE:-postgres:14}"
     fi
-    render_uid_template "${ROOT}/docker-compose/iceberg/iceberg.yaml.tpl" "${ROOT}/docker-compose/iceberg/iceberg.yaml"
-    render_uid_template "${ROOT}/docker-compose/iceberg/entrypoint.sh.tpl" "${ROOT}/docker-compose/iceberg/entrypoint.sh"
-    cp "${ROOT}/docker-compose/iceberg/entrypoint.sh" "${ROOT}/docker-compose/iceberg/scripts/entrypoint.sh"
-    register_stack_metadata "iceberg" "${ROOT}/docker-compose/iceberg/iceberg.yaml" "${ROOT}/docker-compose/iceberg/iceberg.env"
-    compose_down_stack "${ROOT}/docker-compose/iceberg/iceberg.yaml" "${ROOT}/docker-compose/iceberg/iceberg.env" --remove-orphans
-    if [[ "${STOP}" -ne 1 ]]; then
-        # data/ is extracted from the fixture archive once and then reused. A data/ from an older archive lacks
-        # jars that iceberg.yaml now mounts, and Compose would create empty directories in their place, so
-        # start over from the current archive.
-        if [[ -d "${ICEBERG_DIR}/data" ]]; then
-            local jar
-            for jar in $(grep -o '\./data/input/jars/[^:]*\.jar' "${ICEBERG_DIR}/iceberg.yaml"); do
-                if [[ ! -f "${ICEBERG_DIR}/${jar#./}" ]]; then
-                    echo "${ICEBERG_DIR}/${jar#./} is missing, ${ICEBERG_DIR}/data is from an older archive"
-                    reset_data_dirs "${ICEBERG_DIR:?}/data"
-                    rmdir "${ICEBERG_DIR}/data"
-                    break
-                fi
-            done
-        fi
-        if [[ ! -d "${ICEBERG_DIR}/data" ]]; then
-            echo "${ICEBERG_DIR}/data does not exist"
-            (
-                cd "${ICEBERG_DIR}" || exit 1
-                rm -f iceberg_data*.zip
-                if [[ "${HOST_OS}" == "Darwin" ]]; then
-                    curl -fL -o iceberg_data_spark40_paimon142.zip \
-                        "https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/iceberg_data_spark40_paimon142.zip"
-                else
-                    wget -P "${ROOT}/docker-compose/iceberg" \
-                        "https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/iceberg_data_spark40_paimon142.zip"
-                fi
-                unzip iceberg_data_spark40_paimon142.zip
-                mv iceberg_data data
-                rm -rf iceberg_data_spark40_paimon142.zip
-            )
-        else
-            echo "${ICEBERG_DIR}/data exist, continue !"
-        fi
+    render_uid_template "${compose_file}.tpl" "${compose_file}"
+    render_uid_template "${iceberg_dir}/entrypoint.sh.tpl" "${iceberg_dir}/scripts/entrypoint.sh"
+    register_stack_metadata "iceberg" "${compose_file}" "${env_file}"
 
-        bash "${ICEBERG_DIR}/encryption/prepare-jars.sh"
-        compose_up_stack "${ROOT}/docker-compose/iceberg/iceberg.yaml" "${ROOT}/docker-compose/iceberg/iceberg.env" -d --wait
+    if [[ "${STOP}" -eq 1 ]]; then
+        compose_down_stack "${compose_file}" "${env_file}" --remove-orphans
+        return
     fi
+
+    if [[ ! -d "${iceberg_dir}/data" ]]; then
+        (
+            archive_dir="$(mktemp -d "${iceberg_dir}/.fixture.XXXXXX")"
+            trap 'rm -rf "${archive_dir}"' EXIT
+            curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 \
+                "https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/iceberg_data_spark40_paimon142.zip" \
+                -o "${archive_dir}/fixture.zip"
+            unzip -q "${archive_dir}/fixture.zip" -d "${archive_dir}"
+            mv "${archive_dir}/iceberg_data" "${iceberg_dir}/data"
+        )
+    fi
+
+    bash "${iceberg_dir}/prepare-jars.sh"
+    bash "${iceberg_dir}/prepare-paimon-jars.sh"
+    compose_down_stack "${compose_file}" "${env_file}" --remove-orphans
+    compose_up_stack "${compose_file}" "${env_file}" -d --wait
 }
 
 start_hudi() {

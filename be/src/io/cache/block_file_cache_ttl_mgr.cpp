@@ -52,7 +52,14 @@ BlockFileCacheTtlMgr::~BlockFileCacheTtlMgr() {
 
 void BlockFileCacheTtlMgr::stop() {
     std::lock_guard<std::mutex> lifecycle_lock(_thread_lifecycle_mutex);
-    _stop_background.store(true, std::memory_order_release);
+    {
+        // A worker can read the atomic stop flag as false just before it starts waiting.
+        // Set the flag under the wait mutex so the notification cannot land in that gap
+        // and leave the worker asleep until its interval expires.
+        std::lock_guard<std::mutex> lock(_stop_mutex);
+        _stop_background.store(true, std::memory_order_release);
+    }
+    _stop_cv.notify_all();
 
     if (_update_ttl_thread.joinable()) {
         _update_ttl_thread.join();
@@ -85,6 +92,14 @@ void BlockFileCacheTtlMgr::resume() {
 
 void BlockFileCacheTtlMgr::register_tablet_id(int64_t tablet_id) {
     _tablet_id_queue.enqueue(tablet_id);
+}
+
+void BlockFileCacheTtlMgr::wait_for_stop(std::chrono::milliseconds interval) {
+    // Use stop()'s mutex for the predicate. wait_for releases it as the worker goes to sleep
+    // and reacquires it before checking the flag again.
+    std::unique_lock<std::mutex> lock(_stop_mutex);
+    _stop_cv.wait_for(lock, interval,
+                      [this]() { return _stop_background.load(std::memory_order_acquire); });
 }
 
 void BlockFileCacheTtlMgr::update_ttl_info_map_size_metrics() {
@@ -136,7 +151,7 @@ void BlockFileCacheTtlMgr::run_background_tablet_id_flush() {
         flush_pending(&pending);
 
         if (!drained) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(
+            wait_for_stop(std::chrono::milliseconds(
                     config::file_cache_background_tablet_id_flush_interval_ms));
         }
     }
@@ -345,12 +360,12 @@ void BlockFileCacheTtlMgr::run_backgroud_update_ttl_info_map() {
                 }
             }
 
-            std::this_thread::sleep_for(std::chrono::milliseconds(
+            wait_for_stop(std::chrono::milliseconds(
                     config::file_cache_background_ttl_info_update_interval_ms));
 
         } catch (const std::exception& e) {
             LOG(WARNING) << "Exception in TTL update thread: " << e.what();
-            std::this_thread::sleep_for(std::chrono::seconds(10));
+            wait_for_stop(std::chrono::seconds(10));
         }
     }
 }
@@ -382,12 +397,12 @@ void BlockFileCacheTtlMgr::run_backgroud_expiration_check() {
                 reconcile_tablet_blocks(tablet_id);
             }
 
-            std::this_thread::sleep_for(
+            wait_for_stop(
                     std::chrono::milliseconds(config::file_cache_background_ttl_gc_interval_ms));
 
         } catch (const std::exception& e) {
             LOG(WARNING) << "Exception in TTL expiration check thread: " << e.what();
-            std::this_thread::sleep_for(std::chrono::seconds(10));
+            wait_for_stop(std::chrono::seconds(10));
         }
     }
 }

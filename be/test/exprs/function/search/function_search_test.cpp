@@ -89,6 +89,7 @@
 #include "storage/index/inverted/reader/collection_statistics.h"
 #include "storage/index/inverted/snii/snii_index_reader.h"
 #include "storage/segment/variant/nested_group_provider.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/thrift_util.h"
 
@@ -3989,10 +3990,8 @@ TEST_F(FunctionSearchTest, TestSniiNativePrefixAppliesTheIndexCharacterFilterToA
 // A prefix is lowercased the way the parser lowercases the text it indexes: the ICU parser folds
 // every letter and the standard parser only ASCII letters.
 TEST_F(FunctionSearchTest, TestSniiNativePrefixLowercasesLikeTheParser) {
-    const std::string saved_dict_path = config::inverted_index_dict_path;
-    DEFER(config::inverted_index_dict_path = saved_dict_path);
     // Unit tests run from the source root, as in the ICU tokenizer tests.
-    config::inverted_index_dict_path = "./be/dict";
+    test::set_config(config::inverted_index_dict_path, "./be/dict");
     OlapReaderStatistics stats;
     auto context = std::make_shared<IndexQueryContext>();
     context->stats = &stats;

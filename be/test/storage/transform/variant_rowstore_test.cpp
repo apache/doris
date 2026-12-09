@@ -41,6 +41,7 @@
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/tablet/base_tablet.h"
 #include "storage/transform/block_transform.h"
+#include "testutil/test_config.h"
 #include "testutil/variant_util.h"
 #include "util/jsonb/serialize.h"
 #include "util/jsonb_document.h"
@@ -324,8 +325,7 @@ TEST_F(VariantRowStoreTest, VariantAfterPartialUpdateFill) {
     ASSERT_TRUE(pui->init(kTabletId, 1, *schema, UniqueKeyUpdateModePB::UPDATE_FIXED_COLUMNS,
                           PartialUpdateNewRowPolicyPB::APPEND, {"k", "v"}, false, 0, 0, "UTC", "")
                         .ok());
-    RowsetId new_rsid;
-    new_rsid.init(8002);
+    const auto new_rsid = fixture_rowset_id(8002);
     RowsetWriterContext rwc = direct_rwc(schema);
     rwc.tablet_id = kTabletId;
     rwc.tablet = tablet;
@@ -353,9 +353,9 @@ TEST_F(VariantRowStoreTest, VariantAfterPartialUpdateFill) {
     insert_variant_json(block, 1, R"({"p":8})");
 
     auto saved = config::enable_merge_on_write_correctness_check;
-    config::enable_merge_on_write_correctness_check = false;
+    test::set_config(config::enable_merge_on_write_correctness_check, false);
     auto st = chain.apply(ctx, &block);
-    config::enable_merge_on_write_correctness_check = saved;
+    test::set_config(config::enable_merge_on_write_correctness_check, saved);
     ASSERT_TRUE(st.ok()) << st;
 
     // the chain widened to full width and kept both rows
@@ -873,8 +873,7 @@ TEST_F(VariantRowStoreTest, RowStoreFillAfterPartialUpdate) {
     ASSERT_TRUE(pui->init(kTabletId, 1, *schema, UniqueKeyUpdateModePB::UPDATE_FIXED_COLUMNS,
                           PartialUpdateNewRowPolicyPB::APPEND, {"k"}, false, 0, 0, "UTC", "")
                         .ok());
-    RowsetId new_rsid;
-    new_rsid.init(8102);
+    const auto new_rsid = fixture_rowset_id(8102);
     RowsetWriterContext rwc = direct_rwc(schema);
     rwc.tablet_id = kTabletId;
     rwc.tablet = tablet;
@@ -898,9 +897,9 @@ TEST_F(VariantRowStoreTest, RowStoreFillAfterPartialUpdate) {
     }
 
     auto saved = config::enable_merge_on_write_correctness_check;
-    config::enable_merge_on_write_correctness_check = false;
+    test::set_config(config::enable_merge_on_write_correctness_check, false);
     auto st = chain.apply(ctx, &block);
-    config::enable_merge_on_write_correctness_check = saved;
+    test::set_config(config::enable_merge_on_write_correctness_check, saved);
     ASSERT_TRUE(st.ok()) << st;
 
     // widened to full width; generator registered on the post-fill block

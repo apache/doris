@@ -37,6 +37,7 @@
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_map.h"
+#include "core/data_type/data_type_spatial.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/primitive_type.h"
 #include "exprs/vexpr_context.h"
@@ -435,6 +436,22 @@ DataTypePtr restore_current_primitive_type(const schema::external::TField& field
     }
     DORIS_CHECK(fallback_type != nullptr);
     const auto primitive_type = thrift_to_type(field.type.type);
+    // A hidden equality-delete key can fall back to unannotated VARBINARY. The table's
+    // declared GEOGRAPHY('EPSG:4326', 'karney') must come from the schema, not that file.
+    if (primitive_type == TYPE_GEOMETRY || primitive_type == TYPE_GEOGRAPHY) {
+        DORIS_CHECK(field.type.__isset.spatial_crs);
+        DORIS_CHECK(primitive_type != TYPE_GEOGRAPHY || field.type.__isset.spatial_algorithm);
+        DataTypePtr spatial = std::make_shared<DataTypeSpatial>(
+                primitive_type, field.type.spatial_crs, field.type.spatial_algorithm);
+        return fallback_type->is_nullable() ? make_nullable(spatial) : spatial;
+    }
+    // Legacy schema carriers used STRING placeholders. Retain the spatial type for those
+    // descriptors, but honor a declared BINARY even when its file has a spatial annotation.
+    const auto fallback_primitive = fallback_type->get_primitive_type();
+    if (primitive_type != TYPE_VARBINARY &&
+        (fallback_primitive == TYPE_GEOMETRY || fallback_primitive == TYPE_GEOGRAPHY)) {
+        return fallback_type;
+    }
     if (is_complex_type(primitive_type)) {
         return fallback_type;
     }
@@ -1539,30 +1556,25 @@ Status TableReader::create_file_reader(std::unique_ptr<FileReader>* reader) {
     const bool enable_mapping_timestamp_tz = _scan_params != nullptr &&
                                              _scan_params->__isset.enable_mapping_timestamp_tz &&
                                              _scan_params->enable_mapping_timestamp_tz;
-    const bool enable_mapping_varbinary = _scan_params != nullptr &&
-                                          _scan_params->__isset.enable_mapping_varbinary &&
-                                          _scan_params->enable_mapping_varbinary;
     const std::optional<std::string> hive_parquet_time_zone =
             _get_int96_timezone_override(_scan_params);
     if (_format == FileFormat::PARQUET) {
-        // V2 must honor the scan contract directly; otherwise Hive STRING columns backed by an
-        // unannotated BYTE_ARRAY are silently exposed as VARBINARY and predicate bytes no longer
-        // match the table type.
+        // File types retain binary semantics; the table mapper owns any conversion to a declared
+        // STRING column and localizes its predicates against the binary file type.
         *reader = std::make_unique<format::parquet::ParquetReader>(
                 _system_properties, _current_task->data_file, _io_ctx, _scanner_profile,
-                _global_rowid_context, enable_mapping_timestamp_tz, enable_mapping_varbinary,
-                hive_parquet_time_zone, preserve_binary_uuid(), _parquet_profile_cache,
+                _global_rowid_context, enable_mapping_timestamp_tz, hive_parquet_time_zone,
+                preserve_binary_uuid(), _parquet_profile_cache,
                 encryption == nullptr ? std::nullopt : std::optional(*encryption),
                 _current_task->file_context, _current_task->format_split_id,
-                _current_task->format_split_id_end);
+                _current_task->format_split_id_end, parquet_spatial_annotations_as_bytes());
         return Status::OK();
     }
     if (_format == FileFormat::ORC) {
         *reader = std::make_unique<format::orc::OrcReader>(
                 _system_properties, _current_task->data_file, _io_ctx, _scanner_profile,
-                _global_rowid_context, enable_mapping_timestamp_tz, enable_mapping_varbinary,
-                _current_task->file_context, _current_task->format_split_id,
-                _current_task->format_split_id_end);
+                _global_rowid_context, enable_mapping_timestamp_tz, _current_task->file_context,
+                _current_task->format_split_id, _current_task->format_split_id_end);
         return Status::OK();
     }
     if (_format == FileFormat::CSV) {
@@ -1925,60 +1937,62 @@ Status TableReader::_parse_delete_predicates(const SplitReadOptions& options) {
     RETURN_IF_ERROR(_parse_deletion_vector_file(options.current_range.table_format_params, &desc,
                                                 &has_delete_file));
     if (has_delete_file) {
-        DORIS_CHECK(options.cache != nullptr);
         Status create_status = Status::OK();
 
         bool decoded_cache_hit = false;
-        _deletion_vector = options.cache->get<DeletionVector>(
-                desc.key,
-                [&]() -> std::shared_ptr<DeletionVector> {
-                    auto deletion_vector = std::make_shared<DeletionVector>();
+        const auto load = [&]() -> std::shared_ptr<DeletionVector> {
+            auto deletion_vector = std::make_shared<DeletionVector>();
 
-                    DeletionVectorReader dv_reader(_runtime_state, _scanner_profile, *_scan_params,
-                                                   desc, _io_ctx.get());
-                    create_status = dv_reader.open();
-                    if (!create_status.ok()) [[unlikely]] {
-                        return nullptr;
-                    }
+            DeletionVectorReader dv_reader(_runtime_state, _scanner_profile, *_scan_params, desc,
+                                           _io_ctx.get(), options.cache);
+            create_status = dv_reader.open();
+            if (!create_status.ok()) [[unlikely]] {
+                return nullptr;
+            }
 
-                    DBUG_EXECUTE_IF("TableReader.parse_deletion_vector.io_error", {
-                        create_status =
-                                Status::IOError("injected format v2 deletion vector read failure");
-                        return nullptr;
-                    });
-                    DBUG_EXECUTE_IF("TableReader.parse_deletion_vector.should_stop", {
-                        create_status = Status::EndOfFile("stop read.");
-                        return nullptr;
-                    });
-                    std::vector<char> buffer;
-                    if (desc.format == DeleteFileDesc::Format::PAIMON) {
-                        create_status = read_paimon_deletion_vector_buffer(dv_reader, desc, buffer);
-                    } else {
-                        buffer.resize(desc.size);
-                        create_status = dv_reader.read_at(desc.start_offset,
-                                                          {buffer.data(), buffer.size()});
-                    }
-                    const auto& file_cache_stats = dv_reader.file_cache_statistics();
-                    COUNTER_UPDATE(_profile.dv_file_cache_hit_count,
-                                   file_cache_stats.num_local_io_total);
-                    COUNTER_UPDATE(_profile.dv_file_cache_miss_count,
-                                   file_cache_stats.num_remote_io_total);
-                    COUNTER_UPDATE(_profile.dv_file_cache_peer_read_count,
-                                   file_cache_stats.num_peer_io_total);
-                    if (!create_status.ok()) [[unlikely]] {
-                        return nullptr;
-                    }
+            DBUG_EXECUTE_IF("TableReader.parse_deletion_vector.io_error", {
+                create_status = Status::IOError("injected format v2 deletion vector read failure");
+                return nullptr;
+            });
+            DBUG_EXECUTE_IF("TableReader.parse_deletion_vector.should_stop", {
+                create_status = Status::EndOfFile("stop read.");
+                return nullptr;
+            });
+            std::vector<char> buffer;
+            if (desc.format == DeleteFileDesc::Format::PAIMON) {
+                create_status = read_paimon_deletion_vector_buffer(dv_reader, desc, buffer);
+            } else {
+                buffer.resize(desc.size);
+                create_status =
+                        dv_reader.read_at(desc.start_offset, {buffer.data(), buffer.size()});
+            }
+            const auto& file_cache_stats = dv_reader.file_cache_statistics();
+            COUNTER_UPDATE(_profile.dv_file_cache_hit_count, file_cache_stats.num_local_io_total);
+            COUNTER_UPDATE(_profile.dv_file_cache_miss_count, file_cache_stats.num_remote_io_total);
+            COUNTER_UPDATE(_profile.dv_file_cache_peer_read_count,
+                           file_cache_stats.num_peer_io_total);
+            if (!create_status.ok()) [[unlikely]] {
+                return nullptr;
+            }
 
-                    SCOPED_TIMER(_profile.parse_delete_file_time);
-                    create_status = parse_deletion_vector(buffer.data(), buffer.size(), desc.format,
-                                                          deletion_vector.get());
-                    if (!create_status.ok()) [[unlikely]] {
-                        return nullptr;
-                    }
-                    COUNTER_UPDATE(_profile.num_delete_rows, deletion_vector->cardinality());
-                    return deletion_vector;
-                },
-                &decoded_cache_hit);
+            SCOPED_TIMER(_profile.parse_delete_file_time);
+            create_status = parse_deletion_vector(buffer.data(), buffer.size(), desc.format,
+                                                  deletion_vector.get());
+            if (!create_status.ok()) [[unlikely]] {
+                return nullptr;
+            }
+            COUNTER_UPDATE(_profile.num_delete_rows, deletion_vector->cardinality());
+            return deletion_vector;
+        };
+        // A decoded path/range cache hit cannot authenticate this statement's independent DV key.
+        // The disk-backed File Cache remains eligible because it stores only ciphertext.
+        if (desc.encryption_info != nullptr) {
+            _deletion_vector = load();
+        } else {
+            DORIS_CHECK(options.cache != nullptr);
+            _deletion_vector =
+                    options.cache->get<DeletionVector>(desc.key, load, &decoded_cache_hit);
+        }
         RETURN_IF_ERROR(create_status);
         COUNTER_UPDATE(decoded_cache_hit ? _profile.decoded_dv_cache_hit_count
                                          : _profile.decoded_dv_cache_miss_count,

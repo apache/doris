@@ -34,6 +34,7 @@
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/txn/txn_manager.h"
+#include "testutil/test_config.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -153,11 +154,6 @@ public:
     }
 
     void SetUp() override {
-        config::max_runnings_transactions_per_txn_map = 500;
-
-        config::tablet_map_shard_size = 1;
-        config::txn_map_shard_size = 1;
-        config::txn_shard_size = 1;
         EngineOptions options;
         // won't open engine, options.path is needless
         options.backend_uid = UniqueId::gen_uid();
@@ -219,6 +215,8 @@ public:
     void TearDown() override {
         delete _meta;
         EXPECT_TRUE(std::filesystem::remove_all("./meta"));
+        // An engine left in ExecEnv is destroyed at process exit, after DorisMetrics.
+        ExecEnv::GetInstance()->set_storage_engine(nullptr);
     }
 
 private:
@@ -235,6 +233,13 @@ private:
     TabletSharedPtr _tablet;
     TabletMetaSharedPtr _tablet_meta;
 };
+
+DORIS_TEST_SUITE_CONFIG(CompactionDeleteBitmapCalculatorTest) {
+    config::max_runnings_transactions_per_txn_map = 500;
+    config::tablet_map_shard_size = 1;
+    config::txn_map_shard_size = 1;
+    config::txn_shard_size = 1;
+}
 
 TEST_F(CompactionDeleteBitmapCalculatorTest, test) {
     // publish rowset 1

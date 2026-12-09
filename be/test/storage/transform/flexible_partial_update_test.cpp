@@ -52,6 +52,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/transform/block_transform.h"
 #include "storage/transform/partial_update_fill.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -149,10 +150,10 @@ protected:
     // cardinality / contains assertions are meaningful).
     Status run_flexible_fill(TransformExecContext& ctx, Block* block) {
         auto saved = config::enable_merge_on_write_correctness_check;
-        config::enable_merge_on_write_correctness_check = false;
+        test::set_config(config::enable_merge_on_write_correctness_check, false);
         FlexiblePartialUpdateFillStage stage;
         auto st = stage.apply(ctx, block);
-        config::enable_merge_on_write_correctness_check = saved;
+        test::set_config(config::enable_merge_on_write_correctness_check, saved);
         return st;
     }
 
@@ -338,8 +339,7 @@ TEST_F(FlexiblePartialUpdateTest, FlexibleFillFromHistoryAndDefault) {
     auto mow = make_mow_context(100, {rowset});
 
     auto pui = make_flexible_pui(schema);
-    RowsetId new_rsid;
-    new_rsid.init(3102);
+    const auto new_rsid = fixture_rowset_id(3102);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -385,8 +385,7 @@ TEST_F(FlexiblePartialUpdateTest, FlexibleProvidedCellKeptSkippedFilled) {
     auto mow = make_mow_context(100, {rowset});
 
     auto pui = make_flexible_pui(schema);
-    RowsetId new_rsid;
-    new_rsid.init(3312);
+    const auto new_rsid = fixture_rowset_id(3312);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -432,8 +431,7 @@ TEST_F(FlexiblePartialUpdateTest, FlexibleDeleteSign) {
     auto mow = make_mow_context(100, {rowset});
 
     auto pui = make_flexible_pui(schema);
-    RowsetId new_rsid;
-    new_rsid.init(3322);
+    const auto new_rsid = fixture_rowset_id(3322);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -477,8 +475,7 @@ TEST_F(FlexiblePartialUpdateTest, FlexibleDeleteSignNewKey) {
     auto rowset = write_rowset(schema, 3671, 2, {{7, 70}}, &tablet); // key 99 is absent
     auto mow = make_mow_context(100, {rowset});
     auto pui = make_flexible_pui(schema, PartialUpdateNewRowPolicyPB::ERROR);
-    RowsetId new_rsid;
-    new_rsid.init(3672);
+    const auto new_rsid = fixture_rowset_id(3672);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -516,8 +513,7 @@ TEST_F(FlexiblePartialUpdateTest, FlexibleNewKeyErrorPolicyRejected) {
     auto rowset = write_rowset(schema, 3675, 2, {{7, 70}}, &tablet); // key 99 is absent
     auto mow = make_mow_context(100, {rowset});
     auto pui = make_flexible_pui(schema, PartialUpdateNewRowPolicyPB::ERROR);
-    RowsetId new_rsid;
-    new_rsid.init(3676);
+    const auto new_rsid = fixture_rowset_id(3676);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -563,8 +559,7 @@ TEST_F(FlexiblePartialUpdateTest, FlexibleNewKeyAppendRequiredColumnMissing) {
             &tablet);
     auto mow = make_mow_context(100, {rowset});
     auto pui = make_flexible_pui(schema);
-    RowsetId new_rsid;
-    new_rsid.init(3679);
+    const auto new_rsid = fixture_rowset_id(3679);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -599,8 +594,7 @@ TEST_F(FlexiblePartialUpdateTest, FlexibleInsertAfterDeleteNewKey) {
     auto mow = make_mow_context(100, {rowset});
 
     auto pui = make_flexible_pui(schema);
-    RowsetId new_rsid;
-    new_rsid.init(3332);
+    const auto new_rsid = fixture_rowset_id(3332);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -651,8 +645,7 @@ TEST_F(FlexiblePartialUpdateTest, FlexibleInsertAfterDeleteExistingKeyNoResurrec
     auto mow = make_mow_context(100, {rowset});
 
     auto pui = make_flexible_pui(schema);
-    RowsetId new_rsid;
-    new_rsid.init(3402);
+    const auto new_rsid = fixture_rowset_id(3402);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -708,8 +701,7 @@ TEST_F(FlexiblePartialUpdateTest, FlexibleSeqColumnDedupHigherWinsFoundArm) {
     auto mow = make_mow_context(100, {rowset});
 
     auto pui = make_flexible_pui(schema);
-    RowsetId new_rsid;
-    new_rsid.init(3302);
+    const auto new_rsid = fixture_rowset_id(3302);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -757,8 +749,7 @@ TEST_F(FlexiblePartialUpdateTest, FlexibleSeqLoserSelfMarkAfterShrink) {
     auto rowset = write_rowset(schema, 3651, 2, {{1, 11, 5, 0}, {2, 22, 10, 0}}, &tablet);
     auto mow = make_mow_context(100, {rowset});
     auto pui = make_flexible_pui(schema);
-    RowsetId new_rsid;
-    new_rsid.init(3652);
+    const auto new_rsid = fixture_rowset_id(3652);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -826,8 +817,7 @@ TEST_F(FlexiblePartialUpdateTest, AggFoundStaleFirstRowSkipped) {
     auto rowset = write_rowset(schema, 3501, 2, {{1, 11, 10, 0}}, &tablet); // baseline seq=10
     auto mow = make_mow_context(100, {rowset});
     auto pui = make_flexible_pui(schema);
-    RowsetId new_rsid;
-    new_rsid.init(3502);
+    const auto new_rsid = fixture_rowset_id(3502);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -867,8 +857,7 @@ TEST_F(FlexiblePartialUpdateTest, AggFoundFirstRowWithSeqBecomesStart) {
     auto rowset = write_rowset(schema, 3511, 2, {{1, 11, 5, 0}}, &tablet);
     auto mow = make_mow_context(100, {rowset});
     auto pui = make_flexible_pui(schema);
-    RowsetId new_rsid;
-    new_rsid.init(3512);
+    const auto new_rsid = fixture_rowset_id(3512);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -908,8 +897,7 @@ TEST_F(FlexiblePartialUpdateTest, AggFoundFirstRowWithoutSeqInheritsBaseline) {
     auto rowset = write_rowset(schema, 3521, 2, {{1, 11, 5, 0}}, &tablet);
     auto mow = make_mow_context(100, {rowset});
     auto pui = make_flexible_pui(schema);
-    RowsetId new_rsid;
-    new_rsid.init(3522);
+    const auto new_rsid = fixture_rowset_id(3522);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -961,8 +949,7 @@ TEST_F(FlexiblePartialUpdateTest, AggNotFoundFirstRowWithSeq) {
     auto rowset = write_rowset(schema, 3531, 2, {{7, 70, 1, 0}}, &tablet); // k=3 absent
     auto mow = make_mow_context(100, {rowset});
     auto pui = make_flexible_pui(schema);
-    RowsetId new_rsid;
-    new_rsid.init(3532);
+    const auto new_rsid = fixture_rowset_id(3532);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -1003,8 +990,7 @@ TEST_F(FlexiblePartialUpdateTest, AggNotFoundFirstRowWithoutSeqDefaultSeq) {
     auto rowset = write_rowset(schema, 3541, 2, {{7, 70, 1, 0}}, &tablet);
     auto mow = make_mow_context(100, {rowset});
     auto pui = make_flexible_pui(schema);
-    RowsetId new_rsid;
-    new_rsid.init(3542);
+    const auto new_rsid = fixture_rowset_id(3542);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -1057,8 +1043,7 @@ TEST_F(FlexiblePartialUpdateTest, AggMainLoopThreeArms) {
     auto rowset = write_rowset(schema, 3551, 2, {{1, 11, 5, 0}}, &tablet);
     auto mow = make_mow_context(100, {rowset});
     auto pui = make_flexible_pui(schema);
-    RowsetId new_rsid;
-    new_rsid.init(3552);
+    const auto new_rsid = fixture_rowset_id(3552);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -1120,8 +1105,7 @@ TEST_F(FlexiblePartialUpdateTest, AggAllRowsStaleKeyVanishes) {
     auto rowset = write_rowset(schema, 3561, 2, {{1, 11, 20, 0}, {9, 99, 1, 0}}, &tablet);
     auto mow = make_mow_context(100, {rowset});
     auto pui = make_flexible_pui(schema);
-    RowsetId new_rsid;
-    new_rsid.init(3562);
+    const auto new_rsid = fixture_rowset_id(3562);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -1173,8 +1157,7 @@ TEST_F(FlexiblePartialUpdateTest, AggDeleteInsideSeqGroupClearsState) {
     auto rowset = write_rowset(schema, 3571, 2, {{1, 11, 5, 0}}, &tablet);
     auto mow = make_mow_context(100, {rowset});
     auto pui = make_flexible_pui(schema);
-    RowsetId new_rsid;
-    new_rsid.init(3572);
+    const auto new_rsid = fixture_rowset_id(3572);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -1229,8 +1212,7 @@ TEST_F(FlexiblePartialUpdateTest, AggInsertAfterDeleteSeqInheritance) {
             write_seq2_history(schema, 3601, /*k=*/2, /*v1=*/300, /*v2=*/400, /*seq=*/2, &tablet);
     auto mow = make_mow_context(100, {rowset});
     auto pui = make_flexible_pui(schema);
-    RowsetId new_rsid;
-    new_rsid.init(3602);
+    const auto new_rsid = fixture_rowset_id(3602);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -1291,8 +1273,7 @@ TEST_F(FlexiblePartialUpdateTest, FlexibleRowStoreReadPath) {
     auto mow = make_mow_context(100, {rowset});
 
     auto pui = make_flexible_pui(schema);
-    RowsetId new_rsid;
-    new_rsid.init(3612);
+    const auto new_rsid = fixture_rowset_id(3612);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -1366,12 +1347,12 @@ TEST_F(FlexiblePartialUpdateTest, FlushCountsAggregatedAwayRows) {
     }
 
     const bool saved_correctness_check = config::enable_merge_on_write_correctness_check;
-    config::enable_merge_on_write_correctness_check = false;
+    test::set_config(config::enable_merge_on_write_correctness_check, false);
     RowsetSharedPtr output;
     int64_t writer_num_rows = 0;
     const auto flush_status = flush_partial_rowset(schema, 3726, 3, tablet, mow, pui, &block,
                                                    &output, nullptr, &writer_num_rows);
-    config::enable_merge_on_write_correctness_check = saved_correctness_check;
+    test::set_config(config::enable_merge_on_write_correctness_check, saved_correctness_check);
     ASSERT_TRUE(flush_status.ok()) << flush_status;
     ASSERT_NE(output, nullptr);
     EXPECT_EQ(output->rowset_meta()->num_rows(), 1);
@@ -1421,11 +1402,11 @@ TEST_F(FlexiblePartialUpdateTest, VerticalWriterPersistsFilledRows) {
     }
 
     const bool saved_correctness_check = config::enable_merge_on_write_correctness_check;
-    config::enable_merge_on_write_correctness_check = false;
+    test::set_config(config::enable_merge_on_write_correctness_check, false);
     RowsetSharedPtr output;
     const auto flush_status =
             flush_partial_rowset(schema, 3712, 3, tablet, mow, pui, &block, &output);
-    config::enable_merge_on_write_correctness_check = saved_correctness_check;
+    test::set_config(config::enable_merge_on_write_correctness_check, saved_correctness_check);
     ASSERT_TRUE(flush_status.ok()) << flush_status;
     ASSERT_NE(output, nullptr);
     ASSERT_EQ(output->rowset_meta()->num_rows(), 2);
@@ -1502,13 +1483,13 @@ TEST_F(FlexiblePartialUpdateTest, VerticalWriterPersistsRowsAcrossSegments) {
     Block third_segment = make_block({{3, 33, 8}});
 
     const bool saved_correctness_check = config::enable_merge_on_write_correctness_check;
-    config::enable_merge_on_write_correctness_check = false;
+    test::set_config(config::enable_merge_on_write_correctness_check, false);
     RowsetSharedPtr output;
     int64_t writer_num_rows = 0;
     const auto flush_status = flush_partial_rowset_segments(
             schema, 3742, 3, tablet, mow, pui, {&first_segment, &second_segment, &third_segment},
             &output, nullptr, &writer_num_rows);
-    config::enable_merge_on_write_correctness_check = saved_correctness_check;
+    test::set_config(config::enable_merge_on_write_correctness_check, saved_correctness_check);
     ASSERT_TRUE(flush_status.ok()) << flush_status;
     ASSERT_NE(output, nullptr);
     EXPECT_EQ(output->rowset_meta()->num_rows(), 3);
@@ -1548,8 +1529,7 @@ TEST_F(FlexiblePartialUpdateTest, VerticalWriterPersistsRowsAcrossSegments) {
     // before finding key 2 and restoring its skipped value.
     auto next_mow = make_mow_context(101, {output});
     auto next_pui = make_flexible_pui(schema);
-    RowsetId next_rsid;
-    next_rsid.init(3743);
+    const auto next_rsid = fixture_rowset_id(3743);
     RowsetWriterContext next_rwc;
     fill_rowset_ctx(&next_rwc, schema, tablet, next_pui, next_rsid);
     TransformExecContext next_ctx =

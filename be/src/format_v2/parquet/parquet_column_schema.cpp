@@ -23,6 +23,7 @@
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "format_v2/parquet/native_schema_desc.h"
@@ -178,13 +179,15 @@ void propagate_native_max_levels(ParquetColumnSchema* schema) {
     }
 }
 
-void rebuild_logical_complex_type(ParquetColumnSchema* schema) {
+void rebuild_logical_complex_type(ParquetColumnSchema* schema, bool force = false) {
     DORIS_CHECK(schema != nullptr);
     schema->contains_variant = schema->kind == ParquetColumnSchemaKind::VARIANT;
     for (const auto& child : schema->children) {
         schema->contains_variant |= child->contains_variant;
     }
-    if (schema->kind == ParquetColumnSchemaKind::VARIANT || !schema->contains_variant) {
+    // Replacing Variant DATE leaves also needs a forced rebuild of their physical STRUCT;
+    // retaining the old DATEV2 child type would send raw epoch days to the wrong SerDe.
+    if (!force && (schema->kind == ParquetColumnSchemaKind::VARIANT || !schema->contains_variant)) {
         return;
     }
 
@@ -197,7 +200,8 @@ void rebuild_logical_complex_type(ParquetColumnSchema* schema) {
         logical_type = std::make_shared<DataTypeMap>(make_nullable(schema->children[0]->type),
                                                      make_nullable(schema->children[1]->type));
     } else {
-        DORIS_CHECK(schema->kind == ParquetColumnSchemaKind::STRUCT);
+        DORIS_CHECK(schema->kind == ParquetColumnSchemaKind::STRUCT ||
+                    schema->kind == ParquetColumnSchemaKind::VARIANT);
         DataTypes child_types;
         Strings child_names;
         child_types.reserve(schema->children.size());
@@ -209,8 +213,39 @@ void rebuild_logical_complex_type(ParquetColumnSchema* schema) {
         logical_type =
                 std::make_shared<DataTypeStruct>(std::move(child_types), std::move(child_names));
     }
-    schema->type = schema->type->is_nullable() ? make_nullable(std::move(logical_type))
-                                               : std::move(logical_type);
+    auto& target = schema->kind == ParquetColumnSchemaKind::VARIANT ? schema->variant_physical_type
+                                                                    : schema->type;
+    target = target->is_nullable() ? make_nullable(logical_type) : std::move(logical_type);
+}
+
+bool preserve_variant_date_storage(ParquetColumnSchema* schema, bool variant_owned = false) {
+    // Ordinary nested schemas need no Variant DATE normalization. Reuse the cached flag
+    // instead of walking every ARRAY/STRUCT child again at each file split.
+    if (!variant_owned && !schema->contains_variant) {
+        return false;
+    }
+    variant_owned |= schema->kind == ParquetColumnSchemaKind::VARIANT;
+    if (schema->kind == ParquetColumnSchemaKind::PRIMITIVE) {
+        // Variant DATE is a Gregorian int32, not a Doris calendar value. In particular,
+        // 0000-02-29 (-719469) must survive even though DATEV2 cannot represent that day.
+        if (variant_owned && remove_nullable(schema->type)->get_primitive_type() == TYPE_DATEV2) {
+            DataTypePtr raw_type = std::make_shared<DataTypeInt32>();
+            schema->type =
+                    schema->type->is_nullable() ? make_nullable(raw_type) : std::move(raw_type);
+            schema->type_descriptor.doris_type = schema->type;
+            schema->type_descriptor.is_variant_date = true;
+            return true;
+        }
+        return false;
+    }
+    bool changed = false;
+    for (const auto& child : schema->children) {
+        changed |= preserve_variant_date_storage(child.get(), variant_owned);
+    }
+    if (changed) {
+        rebuild_logical_complex_type(schema, true);
+    }
+    return changed;
 }
 
 std::unique_ptr<ParquetColumnSchema> build_native_node_schema(const NativeFieldSchema& field,
@@ -291,6 +326,9 @@ Status apply_variant_schema_override(const NativeFieldSchema& native_schema,
                                                  : std::move(variant_type);
         field->kind = ParquetColumnSchemaKind::VARIANT;
         field->contains_variant = true;
+        // Table-format overrides can create Variant carriers without a Parquet annotation.
+        // Apply the same physical DATE representation as annotated Variant schemas.
+        preserve_variant_date_storage(field);
         return Status::OK();
     }
     for (const auto& child_override : override.children) {
@@ -325,8 +363,52 @@ Status build_parquet_column_schema(const NativeFieldDescriptor& schema,
         // Arrow changes legacy LIST/STRUCT boundaries and makes valid nested values look absent.
         fields->push_back(
                 build_native_node_schema(native_fields[field_idx], cast_set<int32_t>(field_idx)));
+        preserve_variant_date_storage(fields->back().get());
     }
     return Status::OK();
+}
+
+void sync_schema_types_from_column(const format::ColumnDefinition& column,
+                                   ParquetColumnSchema* schema) {
+    DORIS_CHECK(schema != nullptr);
+    DORIS_CHECK(column.type != nullptr);
+    // ColumnDefinition wraps required file fields as nullable for table mapping.
+    schema->type =
+            schema->type->is_nullable() ? make_nullable(column.type) : remove_nullable(column.type);
+    schema->type_descriptor.doris_type = schema->type;
+    DORIS_CHECK(column.children.size() == schema->children.size());
+    for (size_t i = 0; i < column.children.size(); ++i) {
+        sync_schema_types_from_column(column.children[i], schema->children[i].get());
+    }
+}
+
+bool apply_spatial_binary_types(format::ColumnDefinition* column, ParquetColumnSchema* schema) {
+    DORIS_CHECK(column->local_id == schema->local_id);
+    // A table-mapped BINARY leaf may have a spatial native annotation. Update the split-local
+    // reader schema used by both dictionary and plain-page readers, leaving the footer cache alone.
+    const auto physical_type = remove_nullable(schema->type)->get_primitive_type();
+    if ((physical_type == TYPE_GEOMETRY || physical_type == TYPE_GEOGRAPHY) &&
+        remove_nullable(column->type)->get_primitive_type() == TYPE_VARBINARY) {
+        schema->type = schema->type->is_nullable() ? column->type : remove_nullable(column->type);
+        schema->type_descriptor.doris_type = schema->type;
+        return true;
+    }
+    bool changed = false;
+    for (size_t i = 0; i < column->children.size(); ++i) {
+        changed |= apply_spatial_binary_types(&column->children[i], schema->children[i].get());
+    }
+    // Keep sibling semantics already applied to this split, such as a TIMESTAMPTZ marker on
+    // another child of the same STRUCT. Rebuilding from the native footer would restore the
+    // old DATETIMEV2 child and make the file block disagree with the reader output.
+    if (changed) {
+        DORIS_CHECK(column->children.size() == schema->children.size());
+        for (size_t i = 0; i < column->children.size(); ++i) {
+            sync_schema_types_from_column(column->children[i], schema->children[i].get());
+        }
+        rebuild_logical_complex_type(schema, true);
+        column->type = make_nullable(schema->type);
+    }
+    return changed;
 }
 
 Status apply_variant_schema_overrides(

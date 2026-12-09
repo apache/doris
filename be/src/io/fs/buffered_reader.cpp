@@ -31,6 +31,7 @@
 #include "common/config.h"
 #include "common/status.h"
 #include "core/custom_allocator.h"
+#include "cpp/sync_point.h"
 #include "runtime/exec_env.h"
 #include "runtime/file_scan_profile.h"
 #include "runtime/runtime_profile.h"
@@ -609,6 +610,9 @@ Status PrefetchBuffer::read_buffer(size_t off, const char* out, size_t buf_len,
         size_t read_len = std::min({buf_len, _offset + _size - off, _offset + _len - off});
         {
             SCOPED_RAW_TIMER(&_statis.copy_time);
+            // A copy can take less than one tick of the clock (1 us on macOS); tests pause here to
+            // check that its time is counted.
+            TEST_SYNC_POINT("PrefetchBuffer::read_buffer:copy");
             memcpy((void*)out, _buf.data() + (off - _offset), read_len);
         }
         *bytes_read = read_len;

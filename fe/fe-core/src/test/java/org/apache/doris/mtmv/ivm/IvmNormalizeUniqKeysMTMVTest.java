@@ -89,6 +89,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.LargeIntType;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanConstructor;
@@ -202,17 +203,25 @@ class IvmNormalizeUniqKeysMTMVTest {
     }
 
     private Plan signatureTestSink(MTMV mtmv) {
-        return new LogicalOlapTableSink<>(new Database(), mtmv, ImmutableList.of(), ImmutableList.of(),
-                ImmutableList.copyOf(scan.getOutput()), false, TPartialUpdateNewRowPolicy.APPEND,
+        LogicalOlapTableSink<Plan> sink = new LogicalOlapTableSink<>(new Database(), mtmv, ImmutableList.of(),
+                ImmutableList.of(), ImmutableList.copyOf(scan.getOutput()), false, TPartialUpdateNewRowPolicy.APPEND,
                 DMLCommandType.INSERT, scan);
+        ImmutableList<Slot> targetSlots = ImmutableList.<Slot>builder()
+                .add(new SlotReference(Column.IVM_ROW_ID_COL, IntegerType.INSTANCE, false))
+                .addAll(scan.getOutput())
+                .build();
+        return sink.withChildAndUpdateOutput(scan, ImmutableList.of(), Collections.emptyMap(), targetSlots);
     }
 
     private static MTMV mockIvmMtmv(String signature) {
         MTMV mtmv = Mockito.mock(MTMV.class);
         IvmInfo ivmInfo = new IvmInfo();
         ivmInfo.setPlanSignature(signature);
+        Column rowIdCol = new Column(Column.IVM_ROW_ID_COL, org.apache.doris.catalog.Type.INT, true, null, false,
+                null, "row_id");
         Mockito.when(mtmv.getName()).thenReturn("mv_signature_test");
         Mockito.when(mtmv.getIvmInfo()).thenReturn(ivmInfo);
+        Mockito.when(mtmv.getBaseSchema(true)).thenReturn(ImmutableList.of(rowIdCol));
         return mtmv;
     }
 

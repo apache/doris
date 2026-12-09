@@ -59,6 +59,7 @@
 #include "cpp/sync_point.h"
 #include "fmt/format.h"
 #include "glog/logging.h"
+#include "io/cache/block_file_cache.h"
 #include "io/cache/block_file_cache_factory.h"
 #include "io/cache/cached_remote_file_reader.h"
 #include "io/cache/file_cache_common.h"
@@ -76,6 +77,7 @@
 #include "runtime/exec_env.h"
 #include "runtime/thread_context.h"
 #include "testutil/mock/obj_storage_client_test_stub.h"
+#include "testutil/test_config.h"
 #include "util/slice.h"
 #include "util/threadpool.h"
 
@@ -541,6 +543,12 @@ void create_file_cache_once(const std::string& base_path) {
         auto settings = get_file_cache_settings(64 * 1024 * 1024, 8 * 1024 * 1024);
         auto status = FileCacheFactory::instance()->create_file_cache(base_path, settings);
         ASSERT_TRUE(status.ok()) << status;
+        auto* cache = FileCacheFactory::instance()->get_by_path(base_path);
+        ASSERT_NE(cache, nullptr);
+        for (int attempt = 0; attempt < 200 && !cache->get_async_open_success(); ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        ASSERT_TRUE(cache->get_async_open_success());
         g_cache_initialized = true;
         g_cache_base_path = base_path;
     });
@@ -590,7 +598,7 @@ protected:
 
         std::string cache_path =
                 (std::filesystem::current_path() / "ut_dir/packed_file_cache").string();
-        create_file_cache_once(cache_path);
+        ASSERT_NO_FATAL_FAILURE(create_file_cache_once(cache_path));
     }
 
     static void TearDownTestSuite() {
@@ -603,40 +611,25 @@ protected:
 
     void SetUp() override {
         reset_mock_s3_store();
-        _old_small_threshold = config::small_file_threshold_bytes;
-        _old_merge_threshold = config::packed_file_size_threshold_bytes;
-        _old_cleanup_seconds = config::uploaded_file_retention_seconds;
-        _old_time_threshold = config::packed_file_time_threshold_ms;
-        _old_enable_file_cache = config::enable_file_cache;
-
-        config::small_file_threshold_bytes = kLargeThreshold;
-        config::packed_file_size_threshold_bytes = kLargeThreshold * 2;
-        config::uploaded_file_retention_seconds = 10;
-        config::packed_file_time_threshold_ms = 1;
-        config::enable_file_cache = true;
 
         reset_manager_state(PackedFileManager::instance());
         PackedFileManager::instance()->start_background_manager();
     }
 
-    void TearDown() override {
-        config::small_file_threshold_bytes = _old_small_threshold;
-        config::packed_file_size_threshold_bytes = _old_merge_threshold;
-        config::uploaded_file_retention_seconds = _old_cleanup_seconds;
-        config::packed_file_time_threshold_ms = _old_time_threshold;
-        config::enable_file_cache = _old_enable_file_cache;
-        reset_manager_state(PackedFileManager::instance());
-    }
+    void TearDown() override { reset_manager_state(PackedFileManager::instance()); }
 
     static std::shared_ptr<ObjStorageFileSystem> _s3_fs;
 
 private:
-    int64_t _old_small_threshold = 0;
-    int64_t _old_merge_threshold = 0;
-    int64_t _old_cleanup_seconds = 0;
-    int64_t _old_time_threshold = 0;
-    bool _old_enable_file_cache = false;
 };
+
+DORIS_TEST_SUITE_CONFIG(MergeFileConcurrencyTest) {
+    config::small_file_threshold_bytes = kLargeThreshold;
+    config::packed_file_size_threshold_bytes = kLargeThreshold * 2;
+    config::uploaded_file_retention_seconds = 10;
+    config::packed_file_time_threshold_ms = 1;
+    config::enable_file_cache = true;
+}
 
 std::shared_ptr<ObjStorageFileSystem> MergeFileConcurrencyTest::_s3_fs;
 

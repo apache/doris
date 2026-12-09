@@ -22,6 +22,7 @@
 #include <limits>
 
 #include "common/config.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -100,28 +101,28 @@ void expect_only_qps_sleep_grows(const RateLimiterMetricSnapshot& before,
 void verify_cpu_aware_bytes_and_legacy_qps_metrics(ObjStorageRateLimitType type,
                                                    ObjStorageRateLimitType other_type,
                                                    int64_t& qps_per_core, int64_t& bytes_per_core) {
-    config::enable_s3_rate_limiter = true;
-    config::s3_rate_limiter_cpu_cores_override = 1;
-    config::s3_get_requests_per_second_max = 0;
-    config::s3_put_requests_per_second_max = 0;
-    config::s3_get_bytes_per_second_max = 0;
-    config::s3_put_bytes_per_second_max = 0;
-    config::s3_get_token_per_second = 1000;
-    config::s3_put_token_per_second = 1000;
-    config::s3_get_bucket_tokens = 1;
-    config::s3_put_bucket_tokens = 1;
-    config::s3_get_token_limit = 0;
-    config::s3_put_token_limit = 0;
+    test::set_config(config::enable_s3_rate_limiter, true);
+    test::set_config(config::s3_rate_limiter_cpu_cores_override, 1);
+    test::set_config(config::s3_get_requests_per_second_max, 0);
+    test::set_config(config::s3_put_requests_per_second_max, 0);
+    test::set_config(config::s3_get_bytes_per_second_max, 0);
+    test::set_config(config::s3_put_bytes_per_second_max, 0);
+    test::set_config(config::s3_get_token_per_second, 1000);
+    test::set_config(config::s3_put_token_per_second, 1000);
+    test::set_config(config::s3_get_bucket_tokens, 1);
+    test::set_config(config::s3_put_bucket_tokens, 1);
+    test::set_config(config::s3_get_token_limit, 0);
+    test::set_config(config::s3_put_token_limit, 0);
 
     auto& manager = ObjStorageRateLimiterManager::instance();
 
     // Enable only the target direction's CPU-aware bytes limiter. Keep a low
     // legacy QPS configuration in place to prove requests_per_second_per_core=0 bypasses it.
-    config::s3_get_requests_per_second_per_core = 0;
-    config::s3_put_requests_per_second_per_core = 0;
-    config::s3_get_bytes_per_second_per_core = 0;
-    config::s3_put_bytes_per_second_per_core = 0;
-    bytes_per_core = 1000;
+    test::set_config(config::s3_get_requests_per_second_per_core, 0);
+    test::set_config(config::s3_put_requests_per_second_per_core, 0);
+    test::set_config(config::s3_get_bytes_per_second_per_core, 0);
+    test::set_config(config::s3_put_bytes_per_second_per_core, 0);
+    test::set_config(bytes_per_core, 1000);
     manager.refresh();
 
     auto* qps = manager.qps_limiter(type);
@@ -141,8 +142,8 @@ void verify_cpu_aware_bytes_and_legacy_qps_metrics(ObjStorageRateLimitType type,
 
     // Disable CPU-aware bytes and select requests_per_second_per_core=-1. The same low legacy
     // configuration now becomes effective, so only the original QPS metrics grow.
-    qps_per_core = -1;
-    bytes_per_core = 0;
+    test::set_config(qps_per_core, -1);
+    test::set_config(bytes_per_core, 0);
     manager.refresh();
 
     EXPECT_TRUE(qps->is_enabled());
@@ -159,46 +160,13 @@ void verify_cpu_aware_bytes_and_legacy_qps_metrics(ObjStorageRateLimitType type,
     expect_metrics_unchanged(other_before, other_after);
 }
 
-// Saves every rate limiter related config on construction, restores it and re-applies
-// the limiters on destruction so tests do not leak state into each other.
-struct RateLimiterConfigGuard {
-    bool enable = config::enable_s3_rate_limiter;
-    int64_t get_tps = config::s3_get_token_per_second;
-    int64_t get_bucket = config::s3_get_bucket_tokens;
-    int64_t get_limit = config::s3_get_token_limit;
-    int64_t put_tps = config::s3_put_token_per_second;
-    int64_t put_bucket = config::s3_put_bucket_tokens;
-    int64_t put_limit = config::s3_put_token_limit;
-    int64_t get_per_core = config::s3_get_requests_per_second_per_core;
-    int64_t put_per_core = config::s3_put_requests_per_second_per_core;
-    int64_t get_qps_max = config::s3_get_requests_per_second_max;
-    int64_t put_qps_max = config::s3_put_requests_per_second_max;
-    int64_t get_bytes_per_core = config::s3_get_bytes_per_second_per_core;
-    int64_t put_bytes_per_core = config::s3_put_bytes_per_second_per_core;
-    int64_t get_bytes_max = config::s3_get_bytes_per_second_max;
-    int64_t put_bytes_max = config::s3_put_bytes_per_second_max;
-    int32_t cpu_cores_override = config::s3_rate_limiter_cpu_cores_override;
-
-    ~RateLimiterConfigGuard() {
-        config::enable_s3_rate_limiter = enable;
-        config::s3_get_token_per_second = get_tps;
-        config::s3_get_bucket_tokens = get_bucket;
-        config::s3_get_token_limit = get_limit;
-        config::s3_put_token_per_second = put_tps;
-        config::s3_put_bucket_tokens = put_bucket;
-        config::s3_put_token_limit = put_limit;
-        config::s3_get_requests_per_second_per_core = get_per_core;
-        config::s3_put_requests_per_second_per_core = put_per_core;
-        config::s3_get_requests_per_second_max = get_qps_max;
-        config::s3_put_requests_per_second_max = put_qps_max;
-        config::s3_get_bytes_per_second_per_core = get_bytes_per_core;
-        config::s3_put_bytes_per_second_per_core = put_bytes_per_core;
-        config::s3_get_bytes_per_second_max = get_bytes_max;
-        config::s3_put_bytes_per_second_max = put_bytes_max;
-        config::s3_rate_limiter_cpu_cores_override = cpu_cores_override;
-        ObjStorageRateLimiterManager::instance().refresh();
-    }
-};
+// The process's rate limiter manager reads the limiter config only in refresh(). A test that sets
+// the config and refreshes the manager calls this first: once the test has ended and config is
+// back where the next test starts, the manager refreshes again, so no test sees the limiters, or
+// the tokens, that another one left.
+void refresh_manager_after_test() {
+    test::on_config_reset([] { ObjStorageRateLimiterManager::instance().refresh(); });
+}
 
 constexpr int64_t kCores = 4;
 constexpr size_t kNoThrottle = 1ULL << 40;
@@ -214,8 +182,7 @@ TEST(S3RateLimiterResolveTest, registered_defaults_preserve_legacy_compatibility
     EXPECT_STREQ("0", fields.at("s3_rate_limiter_cpu_cores_override").defval);
 }
 
-TEST(S3RateLimiterResolveTest, legacy_config_wins_when_per_core_unset) {
-    RateLimiterConfigGuard guard;
+DORIS_TEST_CONFIG(S3RateLimiterResolveTest, legacy_config_wins_when_per_core_unset) {
     config::s3_get_requests_per_second_per_core = -1;
     config::s3_get_token_per_second = 123;
     config::s3_get_bucket_tokens = 456;
@@ -228,7 +195,9 @@ TEST(S3RateLimiterResolveTest, legacy_config_wins_when_per_core_unset) {
     config::s3_put_requests_per_second_max = 8; // must be ignored on the legacy path
     config::s3_get_bytes_per_second_per_core = -1;
     config::s3_put_bytes_per_second_per_core = -1;
+}
 
+TEST(S3RateLimiterResolveTest, legacy_config_wins_when_per_core_unset) {
     auto get_limit = resolve_obj_storage_rate_limit(ObjStorageRateLimitType::GET, kCores);
     EXPECT_EQ(123, get_limit.qps);
     EXPECT_EQ(456, get_limit.burst);
@@ -242,8 +211,8 @@ TEST(S3RateLimiterResolveTest, legacy_config_wins_when_per_core_unset) {
     EXPECT_EQ(0, put_limit.bytes_per_second);
 }
 
-TEST(S3RateLimiterResolveTest, get_and_put_per_core_configs_override_legacy_independently) {
-    RateLimiterConfigGuard guard;
+DORIS_TEST_CONFIG(S3RateLimiterResolveTest,
+                  get_and_put_per_core_configs_override_legacy_independently) {
     config::s3_get_requests_per_second_per_core = 3;
     config::s3_get_requests_per_second_max = 0;
     config::s3_get_token_per_second = 321;
@@ -254,7 +223,9 @@ TEST(S3RateLimiterResolveTest, get_and_put_per_core_configs_override_legacy_inde
     config::s3_put_token_per_second = 123;
     config::s3_put_bucket_tokens = 456;
     config::s3_put_token_limit = 789;
+}
 
+TEST(S3RateLimiterResolveTest, get_and_put_per_core_configs_override_legacy_independently) {
     auto get_limit = resolve_obj_storage_rate_limit(ObjStorageRateLimitType::GET, kCores);
     EXPECT_EQ(3 * kCores, get_limit.qps);
     EXPECT_EQ(3 * kCores, get_limit.burst);
@@ -266,15 +237,16 @@ TEST(S3RateLimiterResolveTest, get_and_put_per_core_configs_override_legacy_inde
     EXPECT_EQ(0, put_limit.count_limit);
 }
 
-TEST(S3RateLimiterResolveTest, per_core_zero_disables_qps_limiting) {
-    RateLimiterConfigGuard guard;
+DORIS_TEST_CONFIG(S3RateLimiterResolveTest, per_core_zero_disables_qps_limiting) {
     config::s3_get_requests_per_second_per_core = 0;
     config::s3_get_token_per_second = 123;
     config::s3_get_token_limit = 789;
     config::s3_put_requests_per_second_per_core = 0;
     config::s3_put_token_per_second = 321;
     config::s3_put_token_limit = 987;
+}
 
+TEST(S3RateLimiterResolveTest, per_core_zero_disables_qps_limiting) {
     auto get_limit = resolve_obj_storage_rate_limit(ObjStorageRateLimitType::GET, kCores);
     EXPECT_EQ(0, get_limit.qps);
     EXPECT_EQ(0, get_limit.burst);
@@ -286,13 +258,15 @@ TEST(S3RateLimiterResolveTest, per_core_zero_disables_qps_limiting) {
     EXPECT_EQ(0, put_limit.count_limit);
 }
 
-TEST(S3RateLimiterResolveTest, get_and_put_qps_max_cap_per_core_results_independently) {
-    RateLimiterConfigGuard guard;
+DORIS_TEST_CONFIG(S3RateLimiterResolveTest,
+                  get_and_put_qps_max_cap_per_core_results_independently) {
     config::s3_get_requests_per_second_per_core = 1000000;
     config::s3_get_requests_per_second_max = 256;
     config::s3_put_requests_per_second_per_core = 2000000;
     config::s3_put_requests_per_second_max = 512;
+}
 
+TEST(S3RateLimiterResolveTest, get_and_put_qps_max_cap_per_core_results_independently) {
     auto get_limit = resolve_obj_storage_rate_limit(ObjStorageRateLimitType::GET, kCores);
     EXPECT_EQ(256, get_limit.qps);
     EXPECT_EQ(256, get_limit.burst);
@@ -302,64 +276,68 @@ TEST(S3RateLimiterResolveTest, get_and_put_qps_max_cap_per_core_results_independ
     EXPECT_EQ(512, put_limit.burst);
 }
 
-TEST(S3RateLimiterResolveTest, overflowing_multiplication_is_capped) {
-    RateLimiterConfigGuard guard;
+DORIS_TEST_CONFIG(S3RateLimiterResolveTest, overflowing_multiplication_is_capped) {
     config::s3_get_requests_per_second_per_core = std::numeric_limits<int64_t>::max();
     config::s3_get_requests_per_second_max = 1024;
+}
 
+TEST(S3RateLimiterResolveTest, overflowing_multiplication_is_capped) {
     auto limit = resolve_obj_storage_rate_limit(ObjStorageRateLimitType::GET, kCores);
     EXPECT_EQ(1024, limit.qps);
 
     // Without a cap the overflowing product saturates instead of wrapping around.
-    config::s3_get_requests_per_second_max = 0;
+    test::set_config(config::s3_get_requests_per_second_max, 0);
     limit = resolve_obj_storage_rate_limit(ObjStorageRateLimitType::GET, kCores);
     EXPECT_EQ(std::numeric_limits<int64_t>::max(), limit.qps);
 }
 
-TEST(S3RateLimiterResolveTest, get_and_put_bytes_caps_are_resolved_independently) {
-    RateLimiterConfigGuard guard;
+DORIS_TEST_CONFIG(S3RateLimiterResolveTest, get_and_put_bytes_caps_are_resolved_independently) {
     config::s3_get_bytes_per_second_per_core = 1024;
     config::s3_get_bytes_per_second_max = 0;
     config::s3_put_bytes_per_second_per_core = 2048;
     config::s3_put_bytes_per_second_max = 6144;
+}
 
+TEST(S3RateLimiterResolveTest, get_and_put_bytes_caps_are_resolved_independently) {
     auto get_limit = resolve_obj_storage_rate_limit(ObjStorageRateLimitType::GET, kCores);
     EXPECT_EQ(1024 * kCores, get_limit.bytes_per_second);
 
     auto put_limit = resolve_obj_storage_rate_limit(ObjStorageRateLimitType::PUT, kCores);
     EXPECT_EQ(6144, put_limit.bytes_per_second);
 
-    config::s3_get_bytes_per_second_max = 2048;
+    test::set_config(config::s3_get_bytes_per_second_max, 2048);
     get_limit = resolve_obj_storage_rate_limit(ObjStorageRateLimitType::GET, kCores);
     EXPECT_EQ(2048, get_limit.bytes_per_second);
 
     // Non-positive per-core values disable bandwidth limiting.
-    config::s3_get_bytes_per_second_per_core = 0;
-    config::s3_put_bytes_per_second_per_core = -1;
+    test::set_config(config::s3_get_bytes_per_second_per_core, 0);
+    test::set_config(config::s3_put_bytes_per_second_per_core, -1);
     get_limit = resolve_obj_storage_rate_limit(ObjStorageRateLimitType::GET, kCores);
     put_limit = resolve_obj_storage_rate_limit(ObjStorageRateLimitType::PUT, kCores);
     EXPECT_EQ(0, get_limit.bytes_per_second);
     EXPECT_EQ(0, put_limit.bytes_per_second);
 }
 
-TEST(S3RateLimiterResolveTest, cpu_cores_override_config_wins) {
-    RateLimiterConfigGuard guard;
+DORIS_TEST_CONFIG(S3RateLimiterResolveTest, cpu_cores_override_config_wins) {
     config::s3_rate_limiter_cpu_cores_override = 16;
+}
+
+TEST(S3RateLimiterResolveTest, cpu_cores_override_config_wins) {
     EXPECT_EQ(16, obj_storage_rate_limiter_cpu_cores());
 
-    config::s3_rate_limiter_cpu_cores_override = 0;
+    test::set_config(config::s3_rate_limiter_cpu_cores_override, 0);
     EXPECT_GE(obj_storage_rate_limiter_cpu_cores(), 1); // auto-detect always yields >= 1
 }
 
 TEST(S3RateLimiterManagerTest, refresh_with_same_parameters_keeps_consumed_state) {
-    RateLimiterConfigGuard guard;
+    refresh_manager_after_test();
     auto& manager = ObjStorageRateLimiterManager::instance();
     auto* get_qps = manager.qps_limiter(ObjStorageRateLimitType::GET);
 
-    config::s3_get_requests_per_second_per_core = -1;
-    config::s3_get_token_per_second = kNoThrottle;
-    config::s3_get_bucket_tokens = kNoThrottle;
-    config::s3_get_token_limit = 2;
+    test::set_config(config::s3_get_requests_per_second_per_core, -1);
+    test::set_config(config::s3_get_token_per_second, kNoThrottle);
+    test::set_config(config::s3_get_bucket_tokens, kNoThrottle);
+    test::set_config(config::s3_get_token_limit, 2);
     manager.refresh();
 
     EXPECT_EQ(0, get_qps->add(1));
@@ -372,14 +350,14 @@ TEST(S3RateLimiterManagerTest, refresh_with_same_parameters_keeps_consumed_state
 }
 
 TEST(S3RateLimiterManagerTest, legacy_get_config_throttles_when_per_core_is_unset) {
-    RateLimiterConfigGuard guard;
+    refresh_manager_after_test();
     auto& manager = ObjStorageRateLimiterManager::instance();
     auto* get_qps = manager.qps_limiter(ObjStorageRateLimitType::GET);
 
-    config::s3_get_requests_per_second_per_core = -1;
-    config::s3_get_token_per_second = 100;
-    config::s3_get_bucket_tokens = 1;
-    config::s3_get_token_limit = 0;
+    test::set_config(config::s3_get_requests_per_second_per_core, -1);
+    test::set_config(config::s3_get_token_per_second, 100);
+    test::set_config(config::s3_get_bucket_tokens, 1);
+    test::set_config(config::s3_get_token_limit, 0);
     manager.refresh();
 
     EXPECT_EQ(100, get_qps->get_max_speed());
@@ -391,29 +369,29 @@ TEST(S3RateLimiterManagerTest, legacy_get_config_throttles_when_per_core_is_unse
 }
 
 TEST(S3RateLimiterManagerTest, refresh_applies_qps_speed_burst_and_limit_changes) {
-    RateLimiterConfigGuard guard;
+    refresh_manager_after_test();
     auto& manager = ObjStorageRateLimiterManager::instance();
     auto* get_qps = manager.qps_limiter(ObjStorageRateLimitType::GET);
 
-    config::s3_get_requests_per_second_per_core = -1;
-    config::s3_get_token_per_second = 100;
-    config::s3_get_bucket_tokens = 200;
-    config::s3_get_token_limit = 300;
+    test::set_config(config::s3_get_requests_per_second_per_core, -1);
+    test::set_config(config::s3_get_token_per_second, 100);
+    test::set_config(config::s3_get_bucket_tokens, 200);
+    test::set_config(config::s3_get_token_limit, 300);
     manager.refresh();
     EXPECT_EQ(100, get_qps->get_max_speed());
     EXPECT_EQ(200, get_qps->get_max_burst());
     EXPECT_EQ(300, get_qps->get_limit());
 
-    config::s3_rate_limiter_cpu_cores_override = kCores;
-    config::s3_get_requests_per_second_per_core = 100;
-    config::s3_get_requests_per_second_max = 0;
+    test::set_config(config::s3_rate_limiter_cpu_cores_override, kCores);
+    test::set_config(config::s3_get_requests_per_second_per_core, 100);
+    test::set_config(config::s3_get_requests_per_second_max, 0);
     manager.refresh();
     EXPECT_EQ(100 * kCores, get_qps->get_max_speed());
     EXPECT_EQ(100 * kCores, get_qps->get_max_burst());
     EXPECT_EQ(0, get_qps->get_limit());
 
     // Simulate a serverless resize: the core count is an input of refresh().
-    config::s3_rate_limiter_cpu_cores_override = 2 * kCores;
+    test::set_config(config::s3_rate_limiter_cpu_cores_override, 2 * kCores);
     manager.refresh();
     EXPECT_EQ(100 * 2 * kCores, get_qps->get_max_speed());
     EXPECT_EQ(100 * 2 * kCores, get_qps->get_max_burst());
@@ -421,23 +399,23 @@ TEST(S3RateLimiterManagerTest, refresh_applies_qps_speed_burst_and_limit_changes
 }
 
 TEST(S3RateLimiterManagerTest, refresh_applies_bytes_limit_and_enables_bucket) {
-    RateLimiterConfigGuard guard;
+    refresh_manager_after_test();
     auto& manager = ObjStorageRateLimiterManager::instance();
     auto* put_bytes = manager.bytes_limiter(ObjStorageRateLimitType::PUT);
 
-    config::s3_rate_limiter_cpu_cores_override = kCores;
-    config::s3_put_bytes_per_second_per_core = -1;
+    test::set_config(config::s3_rate_limiter_cpu_cores_override, kCores);
+    test::set_config(config::s3_put_bytes_per_second_per_core, -1);
     manager.refresh();
     EXPECT_FALSE(put_bytes->is_enabled());
 
-    config::s3_put_bytes_per_second_per_core = 1000;
+    test::set_config(config::s3_put_bytes_per_second_per_core, 1000);
     manager.refresh();
     EXPECT_TRUE(put_bytes->is_enabled());
     EXPECT_EQ(1000 * kCores, put_bytes->get_max_speed());
     EXPECT_EQ(1000 * kCores, put_bytes->get_max_burst());
     EXPECT_EQ(0, put_bytes->get_limit());
 
-    config::s3_put_bytes_per_second_per_core = -1;
+    test::set_config(config::s3_put_bytes_per_second_per_core, -1);
     manager.refresh();
     EXPECT_FALSE(put_bytes->is_enabled());
 }
@@ -455,7 +433,7 @@ TEST(TokenBucketRateLimiterTest, rejected_add_rolls_back_count_and_tokens) {
 }
 
 TEST(S3RateLimiterManagerTest, qps_and_bytes_buckets_are_independent) {
-    RateLimiterConfigGuard guard;
+    refresh_manager_after_test();
     auto& manager = ObjStorageRateLimiterManager::instance();
     auto* qps = manager.qps_limiter(ObjStorageRateLimitType::GET);
     auto* bytes = manager.bytes_limiter(ObjStorageRateLimitType::GET);
@@ -469,7 +447,7 @@ TEST(S3RateLimiterManagerTest, qps_and_bytes_buckets_are_independent) {
 }
 
 TEST(S3RateLimiterManagerTest, get_and_put_qps_buckets_are_independent) {
-    RateLimiterConfigGuard guard;
+    refresh_manager_after_test();
     auto& manager = ObjStorageRateLimiterManager::instance();
     auto* get_qps = manager.qps_limiter(ObjStorageRateLimitType::GET);
     auto* put_qps = manager.qps_limiter(ObjStorageRateLimitType::PUT);
@@ -483,7 +461,7 @@ TEST(S3RateLimiterManagerTest, get_and_put_qps_buckets_are_independent) {
 }
 
 TEST(S3RateLimiterManagerTest, get_and_put_bytes_buckets_are_independent) {
-    RateLimiterConfigGuard guard;
+    refresh_manager_after_test();
     auto& manager = ObjStorageRateLimiterManager::instance();
     auto* get_bytes = manager.bytes_limiter(ObjStorageRateLimitType::GET);
     auto* put_bytes = manager.bytes_limiter(ObjStorageRateLimitType::PUT);
@@ -496,9 +474,12 @@ TEST(S3RateLimiterManagerTest, get_and_put_bytes_buckets_are_independent) {
     EXPECT_EQ(-1, put_bytes->add(1));
 }
 
-TEST(S3RateLimitGuardTest, disabled_limiter_does_not_consume_qps_or_bytes) {
-    RateLimiterConfigGuard guard;
+DORIS_TEST_CONFIG(S3RateLimitGuardTest, disabled_limiter_does_not_consume_qps_or_bytes) {
     config::enable_s3_rate_limiter = false;
+}
+
+TEST(S3RateLimitGuardTest, disabled_limiter_does_not_consume_qps_or_bytes) {
+    refresh_manager_after_test();
     auto& manager = ObjStorageRateLimiterManager::instance();
     auto* get_qps = manager.qps_limiter(ObjStorageRateLimitType::GET);
     auto* put_qps = manager.qps_limiter(ObjStorageRateLimitType::PUT);
@@ -529,7 +510,7 @@ TEST(S3RateLimitGuardTest, disabled_limiter_does_not_consume_qps_or_bytes) {
 }
 
 TEST(S3RateLimiterMetricsTest, bytes_wait_and_rejection_have_distinct_counters) {
-    RateLimiterConfigGuard guard;
+    refresh_manager_after_test();
     auto* bytes =
             ObjStorageRateLimiterManager::instance().bytes_limiter(ObjStorageRateLimitType::GET);
     const int64_t sleep_count_before = s3_get_bytes_rate_limit_sleep_count.get_value();
@@ -550,22 +531,25 @@ TEST(S3RateLimiterMetricsTest, bytes_wait_and_rejection_have_distinct_counters) 
 }
 
 TEST(S3RateLimiterMetricsTest, get_cpu_aware_bytes_and_legacy_qps_update_separate_metrics) {
-    RateLimiterConfigGuard guard;
+    refresh_manager_after_test();
     verify_cpu_aware_bytes_and_legacy_qps_metrics(
             ObjStorageRateLimitType::GET, ObjStorageRateLimitType::PUT,
             config::s3_get_requests_per_second_per_core, config::s3_get_bytes_per_second_per_core);
 }
 
 TEST(S3RateLimiterMetricsTest, put_cpu_aware_bytes_and_legacy_qps_update_separate_metrics) {
-    RateLimiterConfigGuard guard;
+    refresh_manager_after_test();
     verify_cpu_aware_bytes_and_legacy_qps_metrics(
             ObjStorageRateLimitType::PUT, ObjStorageRateLimitType::GET,
             config::s3_put_requests_per_second_per_core, config::s3_put_bytes_per_second_per_core);
 }
 
-TEST(S3RateLimitGuardTest, legacy_count_limit_rejects) {
-    RateLimiterConfigGuard guard;
+DORIS_TEST_CONFIG(S3RateLimitGuardTest, legacy_count_limit_rejects) {
     config::enable_s3_rate_limiter = true;
+}
+
+TEST(S3RateLimitGuardTest, legacy_count_limit_rejects) {
+    refresh_manager_after_test();
     auto& manager = ObjStorageRateLimiterManager::instance();
     // No throttling, hard count limit of 2.
     manager.qps_limiter(ObjStorageRateLimitType::GET)->reset(0, 0, 2);
@@ -583,9 +567,12 @@ TEST(S3RateLimitGuardTest, legacy_count_limit_rejects) {
     EXPECT_FALSE(g3.ok());
 }
 
-TEST(S3RateLimitGuardTest, settle_refunds_short_read) {
-    RateLimiterConfigGuard guard;
+DORIS_TEST_CONFIG(S3RateLimitGuardTest, settle_refunds_short_read) {
     config::enable_s3_rate_limiter = true;
+}
+
+TEST(S3RateLimitGuardTest, settle_refunds_short_read) {
+    refresh_manager_after_test();
     auto& manager = ObjStorageRateLimiterManager::instance();
     auto* bytes = manager.bytes_limiter(ObjStorageRateLimitType::GET);
     manager.qps_limiter(ObjStorageRateLimitType::GET)->reset(0, 0, 0);
@@ -603,9 +590,12 @@ TEST(S3RateLimitGuardTest, settle_refunds_short_read) {
     EXPECT_EQ(-1, bytes->add(1));
 }
 
-TEST(S3RateLimitGuardTest, put_payload_reservation_remains_charged_without_settle) {
-    RateLimiterConfigGuard guard;
+DORIS_TEST_CONFIG(S3RateLimitGuardTest, put_payload_reservation_remains_charged_without_settle) {
     config::enable_s3_rate_limiter = true;
+}
+
+TEST(S3RateLimitGuardTest, put_payload_reservation_remains_charged_without_settle) {
+    refresh_manager_after_test();
     auto& manager = ObjStorageRateLimiterManager::instance();
     auto* bytes = manager.bytes_limiter(ObjStorageRateLimitType::PUT);
     manager.qps_limiter(ObjStorageRateLimitType::PUT)->reset(0, 0, 0);
@@ -620,9 +610,12 @@ TEST(S3RateLimitGuardTest, put_payload_reservation_remains_charged_without_settl
     EXPECT_EQ(-1, bytes->add(1));
 }
 
-TEST(S3RateLimitGuardTest, settle_across_reset_does_not_pollute_new_bucket) {
-    RateLimiterConfigGuard guard;
+DORIS_TEST_CONFIG(S3RateLimitGuardTest, settle_across_reset_does_not_pollute_new_bucket) {
     config::enable_s3_rate_limiter = true;
+}
+
+TEST(S3RateLimitGuardTest, settle_across_reset_does_not_pollute_new_bucket) {
+    refresh_manager_after_test();
     auto& manager = ObjStorageRateLimiterManager::instance();
     auto* bytes = manager.bytes_limiter(ObjStorageRateLimitType::GET);
     manager.qps_limiter(ObjStorageRateLimitType::GET)->reset(0, 0, 0);
@@ -642,9 +635,12 @@ TEST(S3RateLimitGuardTest, settle_across_reset_does_not_pollute_new_bucket) {
     EXPECT_EQ(-1, bytes->add(1));
 }
 
-TEST(S3RateLimitGuardTest, reservation_is_clamped_to_one_second_of_bandwidth) {
-    RateLimiterConfigGuard guard;
+DORIS_TEST_CONFIG(S3RateLimitGuardTest, reservation_is_clamped_to_one_second_of_bandwidth) {
     config::enable_s3_rate_limiter = true;
+}
+
+TEST(S3RateLimitGuardTest, reservation_is_clamped_to_one_second_of_bandwidth) {
+    refresh_manager_after_test();
     auto& manager = ObjStorageRateLimiterManager::instance();
     auto* bytes = manager.bytes_limiter(ObjStorageRateLimitType::GET);
     manager.qps_limiter(ObjStorageRateLimitType::GET)->reset(0, 0, 0);
@@ -664,9 +660,12 @@ TEST(S3RateLimitGuardTest, reservation_is_clamped_to_one_second_of_bandwidth) {
     EXPECT_EQ(-1, bytes->add(1));
 }
 
-TEST(S3RateLimitGuardTest, first_oversized_reservation_is_admitted_without_waiting) {
-    RateLimiterConfigGuard guard;
+DORIS_TEST_CONFIG(S3RateLimitGuardTest, first_oversized_reservation_is_admitted_without_waiting) {
     config::enable_s3_rate_limiter = true;
+}
+
+TEST(S3RateLimitGuardTest, first_oversized_reservation_is_admitted_without_waiting) {
+    refresh_manager_after_test();
     auto& manager = ObjStorageRateLimiterManager::instance();
     auto* bytes = manager.bytes_limiter(ObjStorageRateLimitType::GET);
     manager.qps_limiter(ObjStorageRateLimitType::GET)->reset(0, 0, 0);

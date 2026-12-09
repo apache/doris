@@ -21,11 +21,17 @@ import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Session context passed to every connector operation.
  */
 public interface ConnectorSession {
+
+    /** Capabilities supported by every currently available backend; empty for offline sessions. */
+    default Set<String> getBackendCapabilities() {
+        return java.util.Collections.emptySet();
+    }
 
     /**
      * Query-owned scheduling captured with this session, shared by all scans/catalogs of the statement.

@@ -32,5 +32,10 @@
 
 # Encrypted-read admission intent only; default false, with no fe.conf fallback.
 # Enabling this does not enable encrypted writes or bypass missing backend read capabilities.
-# Encrypted scan execution remains unavailable until explicit backend negotiation and readers exist.
+# Standard-encrypted V3 HMS/REST reads require capable native readers and protected private RPC.
 # enable_encryption_read=false
+
+# Optional, operator-installed IcebergParquetColumnKeyProvider implementation for producer-specific
+# independent Parquet column keys. The class must already be in this connector's local plugin classpath.
+# Catalog, table and REST-vended properties cannot select a provider or download its artifacts.
+# parquet_column_key_provider_class=
