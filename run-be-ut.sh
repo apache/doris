@@ -295,6 +295,10 @@ update_submodule "contrib/openblas" "openblas" "https://github.com/apache/doris-
 update_submodule "contrib/faiss" "faiss" "https://github.com/apache/doris-thirdparty/archive/refs/heads/faiss.tar.gz"
 update_submodule "contrib/h3" "h3" "https://github.com/uber/h3/archive/refs/tags/v4.5.0.tar.gz"
 
+. "${DORIS_HOME}/build-support/prepare-regexp-jit.sh"
+if [[ -n "${regexp_jit_llvm_archive:-}" ]]; then
+    update_submodule "contrib/llvm-project" "llvm-project" "${regexp_jit_llvm_archive}"
+fi
 if [[ "_${DENABLE_CLANG_COVERAGE}" == "_ON" ]]; then
     echo "export DORIS_TOOLCHAIN=clang" >>custom_env.sh
 fi
@@ -391,6 +395,7 @@ cd "${CMAKE_BUILD_DIR}"
     -DDORIS_JAVA_HOME="${JAVA_HOME}" \
     -DBUILD_AZURE="${BUILD_AZURE}" \
     "${BE_EXTRA_CMAKE_ARGS[@]}" \
+    ${DORIS_RE2_AST_SOURCE:+"-DDORIS_RE2_AST_SOURCE:PATH=${DORIS_RE2_AST_SOURCE}"} \
     "${DORIS_HOME}/be"
 "${BUILD_SYSTEM}" -j "${PARALLEL}"
 
