@@ -232,10 +232,10 @@ protected:
 
     void init_op(bool merging = false, int offset = 0, int limit = -1, bool projection = false,
                  bool remote = false, TRuntimeFilterType::type filter_type = TRuntimeFilterType::IN,
-                 bool block_dedup = false) {
+                 int filter_id = 0) {
         auto key_expr = slot_expr(9);
         key_expr.nodes[0].__set_is_nullable(_tbl._slot_desc_map[9]->type()->is_nullable());
-        _desc = TRuntimeFilterDescBuilder(0, key_expr)
+        _desc = TRuntimeFilterDescBuilder(filter_id, key_expr)
                         .set_type(filter_type)
                         .set_mode(!remote)
                         .set_bloom_filter_size_bytes(65536)
@@ -243,9 +243,6 @@ protected:
                         // An unrelated target must not be used for this receiver.
                         .add_planId_to_target_expr(99, slot_expr(777))
                         .build();
-        if (block_dedup) {
-            _desc.__set_block_dedup_target_ids({17});
-        }
         TExchangeNode exchange;
         exchange.__set_offset(offset);
         if (merging) {
@@ -546,8 +543,8 @@ TEST_P(ExchangeRuntimeFilterTypeTest, RemoteFilterPrunesReceivedRows) {
     EXPECT_EQ(block.get_by_position(1).column->get_int(0), 2);
 }
 
-TEST_P(ExchangeRuntimeFilterTypeTest, RepeatFilterSkipsOnlyCertifiedBlocks) {
-    ASSERT_NO_FATAL_FAILURE(init_op(false, 0, -1, false, true, GetParam(), true));
+TEST_P(ExchangeRuntimeFilterTypeTest, SkipsBlocksWithMatchingBitByDefault) {
+    ASSERT_NO_FATAL_FAILURE(init_op(false, 0, -1, false, true, GetParam()));
     auto* state = _runtime_states[0].get();
     ASSERT_TRUE(_local_state->open(state).ok());
 
@@ -567,22 +564,24 @@ TEST_P(ExchangeRuntimeFilterTypeTest, RepeatFilterSkipsOnlyCertifiedBlocks) {
     EXPECT_EQ(block.get_by_position(1).column->get_int(0), 2);
     ASSERT_TRUE(block.applied_runtime_filters().test(0));
 
-    feed({2, 2});
+    // Another node can bind this filter ID to a different probe. Exchange can skip once
+    // the upstream target has evaluated it, even if the receiver would reject a row.
+    feed({1, 2, 3});
     _recvr->_block.set_applied_runtime_filters(block.applied_runtime_filters());
     block.clear_column_data();
     ASSERT_TRUE(_op->get_block_after_projects(state, &block, &eos).ok());
-    ASSERT_EQ(block.rows(), 2);
-    EXPECT_EQ(block.get_by_position(1).column->get_int(0), 2);
-    EXPECT_EQ(block.get_by_position(1).column->get_int(1), 2);
+    ASSERT_EQ(block.rows(), 3);
+    EXPECT_EQ(block.get_by_position(1).column->get_int(0), 1);
+    EXPECT_EQ(block.get_by_position(1).column->get_int(2), 3);
 
     ASSERT_TRUE(_local_state->close(state).ok());
     auto* skipped = _local_state->custom_profile()->get_counter("RF0 AlreadyAppliedRows");
     ASSERT_NE(skipped, nullptr);
-    EXPECT_EQ(skipped->value(), 2);
+    EXPECT_EQ(skipped->value(), 3);
 }
 
-TEST_F(ExchangeRuntimeFilterTest, IgnoresBitmapWithoutPlannerCertification) {
-    ASSERT_NO_FATAL_FAILURE(init_op(false, 0, -1, false, true));
+TEST_F(ExchangeRuntimeFilterTest, BitForFilterZeroDoesNotSkipFilterOne) {
+    ASSERT_NO_FATAL_FAILURE(init_op(false, 0, -1, false, true, TRuntimeFilterType::IN, 1));
     auto* state = _runtime_states[0].get();
     ASSERT_TRUE(_local_state->open(state).ok());
     ASSERT_NO_FATAL_FAILURE(publish_filter({2}));
@@ -595,6 +594,7 @@ TEST_F(ExchangeRuntimeFilterTest, IgnoresBitmapWithoutPlannerCertification) {
     ASSERT_TRUE(_op->get_block_after_projects(state, &block, &eos).ok());
     ASSERT_EQ(block.rows(), 1);
     EXPECT_EQ(block.get_by_position(1).column->get_int(0), 2);
+    EXPECT_TRUE(block.applied_runtime_filters().test(1));
 }
 
 INSTANTIATE_TEST_SUITE_P(FilterTypes, ExchangeRuntimeFilterTypeTest,

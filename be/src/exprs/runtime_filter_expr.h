@@ -106,10 +106,11 @@ public:
         }
     }
 
-    enum class DedupComponent { SINGLE, MIN, MAX };
+    enum class DedupComponent { NONE, SINGLE, MIN, MAX };
 
-    void enable_block_dedup(std::shared_ptr<RuntimeProfile::Counter> skipped_rows,
-                            DedupComponent component) {
+    // Both expressions of a MIN_MAX filter share the skipped-rows counter.
+    void track_block_evaluation(DedupComponent component,
+                                std::shared_ptr<RuntimeProfile::Counter> skipped_rows) {
         _dedup_skipped_rows = std::move(skipped_rows);
         _dedup_component = component;
     }
@@ -156,7 +157,7 @@ private:
     VExprSPtr _impl;
 
     std::shared_ptr<RuntimeProfile::Counter> _dedup_skipped_rows;
-    DedupComponent _dedup_component = DedupComponent::SINGLE;
+    DedupComponent _dedup_component = DedupComponent::NONE;
     std::shared_ptr<RuntimeProfile::Counter> _rf_input_rows =
             std::make_shared<RuntimeProfile::Counter>(TUnit::UNIT, 0);
     std::shared_ptr<RuntimeProfile::Counter> _rf_filter_rows =

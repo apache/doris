@@ -88,7 +88,7 @@ struct RuntimeFilterBitmap {
     }
 };
 
-// A MIN_MAX filter has two independent predicates. Neither alone certifies the RF.
+// Both predicates of a MIN_MAX filter must run before its bit is set.
 struct RuntimeFilterEvaluation {
     RuntimeFilterBitmap single;
     RuntimeFilterBitmap min;

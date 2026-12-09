@@ -90,8 +90,6 @@ private:
     RuntimeFilterConsumer(const RuntimeState* state, const TRuntimeFilterDesc* desc, int node_id)
             : RuntimeFilter(desc),
               _probe_expr(desc->planId_to_target_expr.find(node_id)->second),
-              _track_block_dedup(desc->__isset.block_dedup_target_ids &&
-                                 desc->block_dedup_target_ids.contains(node_id)),
               _registration_time(MonotonicMillis()),
               _rf_state(State::NOT_READY) {
         if (desc->__isset.wait_time_ms) {
@@ -137,7 +135,6 @@ private:
     }
 
     TExpr _probe_expr;
-    const bool _track_block_dedup;
 
     std::vector<std::shared_ptr<RuntimeFilterTimer>> _filter_timer;
 

@@ -144,7 +144,6 @@ public final class RuntimeFilter {
     // runtime filter and mapped to the legacy target scan id during translation.
     private final Map<PlanNodeId, Map<Long, TTargetExprMonotonicity>> targetPartitionMonotonicityByScanId
             = new HashMap<>();
-    private final Set<Integer> blockDedupTargetIds = new HashSet<>();
     private final Set<PlanNodeId> partitionPruningTargetScanIds = new HashSet<>();
     private final Set<PlanNodeId> bucketPruningTargetScanIds = new HashSet<>();
 
@@ -292,9 +291,6 @@ public final class RuntimeFilter {
         tFilter.setIsBroadcastJoin(isBroadcastJoin);
         tFilter.setHasLocalTargets(hasLocalTargets);
         tFilter.setHasRemoteTargets(hasRemoteTargets);
-        if (!blockDedupTargetIds.isEmpty()) {
-            tFilter.setBlockDedupTargetIds(blockDedupTargetIds);
-        }
 
         boolean hasSerialTargets = false;
         boolean forceLocalMerge = false;
@@ -413,11 +409,6 @@ public final class RuntimeFilter {
         if (!partitionMonotonicity.isEmpty()) {
             targetPartitionMonotonicityByScanId.put(scanNodeId, partitionMonotonicity);
         }
-    }
-
-    /** Records a target whose probe is equivalent to an upstream probe of this RF. */
-    public void markBlockDedupTarget(PlanNodeId nodeId) {
-        blockDedupTargetIds.add(nodeId.asInt());
     }
 
     /**
