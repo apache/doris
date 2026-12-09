@@ -65,30 +65,25 @@ enum CompressionTypePB : int;
   * Allows to insert, remove columns in arbitrary position, to change order of columns.
   */
 struct RuntimeFilterBitmap {
-    uint64_t low = 0;
-    uint64_t high = 0;
+    uint64_t bits = 0;
 
-    static bool supports(int id) { return static_cast<unsigned>(id) < 128; }
+    static bool supports(int id) { return static_cast<unsigned>(id) < 64; }
 
-    bool test(int id) const {
-        return supports(id) && ((id < 64 ? low : high) & (uint64_t {1} << (id & 63))) != 0;
-    }
+    bool test(int id) const { return supports(id) && (bits & (uint64_t {1} << id)) != 0; }
 
     void set(int id) {
         if (supports(id)) {
-            (id < 64 ? low : high) |= uint64_t {1} << (id & 63);
+            bits |= uint64_t {1} << id;
         }
     }
 
     RuntimeFilterBitmap& operator&=(const RuntimeFilterBitmap& rhs) {
-        low &= rhs.low;
-        high &= rhs.high;
+        bits &= rhs.bits;
         return *this;
     }
 
     RuntimeFilterBitmap& operator|=(const RuntimeFilterBitmap& rhs) {
-        low |= rhs.low;
-        high |= rhs.high;
+        bits |= rhs.bits;
         return *this;
     }
 };

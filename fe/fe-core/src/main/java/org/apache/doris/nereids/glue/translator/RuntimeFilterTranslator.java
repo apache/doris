@@ -419,7 +419,7 @@ public class RuntimeFilterTranslator {
             Expr target = expression.accept(translator, ctx);
             exchangeTargets.put(exchange, castTargetToSourceTypeIfNeeded(source, target));
             Plan input = exchangeInputs.get(planId);
-            if (input != null && legacyFilter.getFilterId().asInt() < 128) {
+            if (input != null && legacyFilter.getFilterId().asInt() < Long.SIZE) {
                 for (int i = 0; i < filters.size(); i++) {
                     ScanNode scan = scans.get(i);
                     // Thrift carries one probe per node. A repeated scan target can overwrite
