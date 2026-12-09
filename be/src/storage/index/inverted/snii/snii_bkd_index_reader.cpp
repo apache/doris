@@ -91,7 +91,7 @@ Status SniiBkdIndexReader::_get_searcher(const IndexQueryContextPtr& context,
     RETURN_IF_ERROR(
             _index_file_reader->init(config::inverted_index_read_buffer_size, context->io_ctx));
     auto opened = DORIS_TRY(_index_file_reader->open_snii_bkd_index(
-            &_index_meta, context->io_ctx, cast_set<uint32_t>(_rows_of_segment), &_bkd_data_checked,
+            &_index_meta, context->io_ctx, cast_set<uint32_t>(_rows_of_segment), &_bkd_data_check,
             context->runtime_state));
 
     if (!enable_searcher_cache) {

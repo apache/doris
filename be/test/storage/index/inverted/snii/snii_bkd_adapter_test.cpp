@@ -20,26 +20,32 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <optional>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
 #include "common/config.h"
+#include "common/exception.h"
 #include "common/status.h"
 #include "cpp/sync_point.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
 #include "runtime/memory/mem_tracker.h"
 #include "runtime/runtime_state.h"
+#include "runtime/thread_context.h"
 #include "storage/index/index_file_reader.h"
 #include "storage/index/index_file_writer.h"
 #include "storage/index/index_query_context.h"
@@ -1380,6 +1386,387 @@ TEST_F(SniiBkdAdapterTest, CancelledQueryStopsTheCheckOfACachedSearcher) {
     const QueryOutcome answered = query_snii_bkd(reader, &fixture, type, 0);
     assert_ok(answered.status);
     EXPECT_TRUE(answered.rows == brute_force(rows, 0, std::numeric_limits<int64_t>::max()));
+}
+
+// Bounds every wait of the concurrency tests below, so a failing test stops instead of hanging.
+constexpr auto kProbeWaitLimit = std::chrono::seconds(60);
+constexpr size_t kConcurrentOpens = 4;
+
+// Holds every bkd_data check before its first read until release(), and counts the bkd_data bytes
+// read. A thread reaches the probe when its check is about to read, or when it starts waiting for
+// another thread's check, so a test knows when concurrent opens have all met at the check.
+class BkdDataCheckProbe {
+public:
+    explicit BkdDataCheckProbe(NamedBlobFileRef data) : _data(std::move(data)) {
+        _sync_point->enable_processing();
+        _sync_point->set_call_back(
+                "IndexFileReader::check_bkd_data::before_read",
+                [this](auto&& /*args*/) {
+                    std::unique_lock lock(_mutex);
+                    _reached.insert(std::this_thread::get_id());
+                    _changed.notify_all();
+                    _changed.wait_for(lock, kProbeWaitLimit, [this] { return _released; });
+                },
+                &_before_read_guard);
+        _sync_point->set_call_back(
+                "IndexFileReader::check_bkd_data_once::wait",
+                [this](auto&& /*args*/) {
+                    std::scoped_lock lock(_mutex);
+                    _reached.insert(std::this_thread::get_id());
+                    _changed.notify_all();
+                },
+                &_wait_guard);
+        _sync_point->set_call_back(
+                "DorisSniiFileReader::_read_at",
+                [this](auto&& args) {
+                    const auto offset = try_any_cast<uint64_t>(args[0]);
+                    const auto length = try_any_cast<size_t>(args[1]);
+                    if (offset >= _data.offset && offset - _data.offset < _data.length) {
+                        std::scoped_lock lock(_mutex);
+                        _data_bytes_read += length;
+                    }
+                },
+                &_read_guard);
+    }
+    // Leaves SyncPoint processing as it was, so a caller that had it on keeps its own callbacks.
+    ~BkdDataCheckProbe() {
+        release();
+        if (!_sync_point_was_enabled) {
+            _sync_point->disable_processing();
+        }
+    }
+
+    BkdDataCheckProbe(const BkdDataCheckProbe&) = delete;
+    BkdDataCheckProbe& operator=(const BkdDataCheckProbe&) = delete;
+
+    // Waits until `count` threads reached the probe. Returns false if they did not within the limit.
+    bool wait_until_reached(size_t count) {
+        std::unique_lock lock(_mutex);
+        return _changed.wait_for(lock, kProbeWaitLimit, [&] { return _reached.size() >= count; });
+    }
+
+    // Lets every held check read, and no later check is held.
+    void release() {
+        std::scoped_lock lock(_mutex);
+        _released = true;
+        _changed.notify_all();
+    }
+
+    uint64_t data_bytes_read() {
+        std::scoped_lock lock(_mutex);
+        return _data_bytes_read;
+    }
+
+private:
+    SyncPoint* const _sync_point = SyncPoint::get_instance();
+    // Read before the constructor turns processing on.
+    const bool _sync_point_was_enabled = _sync_point->get_enable();
+    const NamedBlobFileRef _data;
+    std::mutex _mutex;
+    std::condition_variable _changed;
+    std::set<std::thread::id> _reached;
+    bool _released = false;
+    uint64_t _data_bytes_read = 0;
+    // Declared last, so the callbacks are cleared before the state they use is destroyed.
+    SyncPoint::CallbackGuard _before_read_guard;
+    SyncPoint::CallbackGuard _wait_guard;
+    SyncPoint::CallbackGuard _read_guard;
+};
+
+// Runs queries on threads of their own. finish(), and the destructor of a test that stopped early,
+// releases the probe and joins every thread.
+class QueriesOnThreads {
+public:
+    explicit QueriesOnThreads(BkdDataCheckProbe* probe) : _probe(probe) {}
+    ~QueriesOnThreads() { join(); }
+
+    QueriesOnThreads(const QueriesOnThreads&) = delete;
+    QueriesOnThreads& operator=(const QueriesOnThreads&) = delete;
+
+    void start(std::function<Status()> query) {
+        Query* started = _queries.emplace_back(std::make_unique<Query>()).get();
+        started->thread = std::thread([this, started, query = std::move(query)] {
+            // The reads allocate through the Doris allocator, which needs a thread context.
+            SCOPED_INIT_THREAD_CONTEXT();
+            Status status = query();
+            std::scoped_lock lock(_mutex);
+            started->status = std::move(status);
+            started->done = true;
+            _done.notify_all();
+        });
+    }
+
+    // Waits until the query started `index`-th returned. Returns false if it did not within the
+    // limit.
+    bool wait_until_done(size_t index) {
+        std::unique_lock lock(_mutex);
+        return _done.wait_for(lock, kProbeWaitLimit, [&] { return _queries[index]->done; });
+    }
+
+    // Releases the probe, joins every thread and returns the statuses in the order the queries
+    // started.
+    std::vector<Status> finish() {
+        join();
+        std::vector<Status> statuses;
+        for (const auto& query : _queries) {
+            statuses.push_back(query->status);
+        }
+        return statuses;
+    }
+
+private:
+    struct Query {
+        std::thread thread;
+        Status status;
+        bool done = false;
+    };
+
+    void join() {
+        _probe->release();
+        for (const auto& query : _queries) {
+            if (query->thread.joinable()) {
+                query->thread.join();
+            }
+        }
+    }
+
+    BkdDataCheckProbe* const _probe;
+    std::mutex _mutex;
+    std::condition_variable _done;
+    std::vector<std::unique_ptr<Query>> _queries;
+};
+
+// try_query reads no leaf, so its reads of bkd_data are the checksum check.
+Status try_query_bkd(const std::shared_ptr<SniiBkdIndexReader>& reader,
+                     QueryContextFixture* fixture) {
+    size_t count = 0;
+    return reader->try_query(fixture->context(), "c1", int64_field(0),
+                             InvertedIndexQueryType::GREATER_EQUAL_QUERY, &count);
+}
+
+// Opens that miss the searcher cache at the same time share one check of bkd_data: the first open
+// checks it, and the others wait for that check and take its pass.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, ConcurrentFirstOpensCheckBkdDataOnce) {
+    ScopedSearcherCache searcher_cache;
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_concurrent_opens");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    std::vector<std::unique_ptr<QueryContextFixture>> fixtures;
+    for (size_t i = 0; i < kConcurrentOpens; ++i) {
+        fixtures.push_back(std::make_unique<QueryContextFixture>(/*enable_searcher_cache=*/true));
+    }
+    BkdDataCheckProbe probe(data);
+    QueriesOnThreads queries(&probe);
+    for (const auto& fixture : fixtures) {
+        queries.start([&reader, query = fixture.get()] { return try_query_bkd(reader, query); });
+    }
+    EXPECT_TRUE(probe.wait_until_reached(fixtures.size()));
+    for (const Status& status : queries.finish()) {
+        EXPECT_TRUE(status.ok()) << status.to_string();
+    }
+    EXPECT_EQ(probe.data_bytes_read(), data.length);
+    for (const auto& fixture : fixtures) {
+        EXPECT_EQ(fixture->stats().inverted_index_searcher_cache_miss, 1);
+    }
+    EXPECT_TRUE(searcher_cached(reader));
+}
+
+// Concurrent opens of damaged bkd_data share the failed check: every open fails with
+// INVERTED_INDEX_FILE_CORRUPTED and the checksum message, so each scan falls back, and nothing is
+// cached. A failure is not kept, so the next open checks bkd_data again.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, DamagedBkdDataFailsEveryConcurrentOpen) {
+    ScopedSearcherCache searcher_cache;
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string pristine = test_path("crc_concurrent_damaged_pristine");
+    write_segment(pristine, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(pristine, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+    std::vector<uint8_t> damaged;
+    ASSERT_NO_FATAL_FAILURE(read_index_bytes(pristine, &damaged));
+    damaged[data.offset + data.length / 2] ^= 0x01;
+    const std::string path = test_path("crc_concurrent_damaged");
+    ASSERT_NO_FATAL_FAILURE(write_index_bytes(path, damaged));
+
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    const auto type = InvertedIndexQueryType::GREATER_EQUAL_QUERY;
+    std::vector<std::unique_ptr<QueryContextFixture>> fixtures;
+    for (size_t i = 0; i < kConcurrentOpens; ++i) {
+        fixtures.push_back(std::make_unique<QueryContextFixture>(/*enable_searcher_cache=*/true));
+    }
+    std::vector<QueryOutcome> outcomes(fixtures.size());
+    {
+        BkdDataCheckProbe probe(data);
+        QueriesOnThreads queries(&probe);
+        for (size_t i = 0; i < fixtures.size(); ++i) {
+            queries.start([&, i] {
+                outcomes[i] = query_snii_bkd(reader, fixtures[i].get(), type, 0);
+                return outcomes[i].status;
+            });
+        }
+        EXPECT_TRUE(probe.wait_until_reached(fixtures.size()));
+        static_cast<void>(queries.finish());
+        EXPECT_EQ(probe.data_bytes_read(), data.length);
+    }
+    for (const QueryOutcome& outcome : outcomes) {
+        const std::string message = outcome.status.to_string();
+        EXPECT_TRUE(outcome.status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << message;
+        EXPECT_NE(message.find("bkd_data does not match its crc32c"), std::string::npos) << message;
+        EXPECT_NE(message.find(InvertedIndexDescriptor::get_index_file_path_v2(path)),
+                  std::string::npos)
+                << message;
+        EXPECT_FALSE(outcome.cached);
+    }
+    EXPECT_FALSE(searcher_cached(reader));
+
+    QueryContextFixture later(/*enable_searcher_cache=*/true);
+    SniiReadRecorder recorder;
+    const QueryOutcome outcome = query_snii_bkd(reader, &later, type, 0);
+    EXPECT_TRUE(outcome.status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>())
+            << outcome.status.to_string();
+    EXPECT_FALSE(recorder.reads_inside(data).empty());
+}
+
+// When the query whose check the other opens wait for is cancelled, its check stops before reading,
+// does not count as passed, and returns the cancel reason to that query alone. One of the waiting
+// opens then checks bkd_data itself and the other takes its pass.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, CancelledFirstCheckLeavesTheNextOpenToCheck) {
+    ScopedSearcherCache searcher_cache;
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_concurrent_cancelled");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    QueryContextFixture cancelled(/*enable_searcher_cache=*/true);
+    QueryContextFixture second(/*enable_searcher_cache=*/true);
+    QueryContextFixture third(/*enable_searcher_cache=*/true);
+    BkdDataCheckProbe probe(data);
+    QueriesOnThreads queries(&probe);
+    queries.start([&] { return try_query_bkd(reader, &cancelled); });
+    ASSERT_TRUE(probe.wait_until_reached(1));
+    cancelled.cancel(Status::InternalError("query cancelled by the test"));
+    queries.start([&] { return try_query_bkd(reader, &second); });
+    queries.start([&] { return try_query_bkd(reader, &third); });
+    EXPECT_TRUE(probe.wait_until_reached(3));
+    const std::vector<Status> statuses = queries.finish();
+
+    const std::string message = statuses[0].to_string();
+    EXPECT_TRUE(statuses[0].is<ErrorCode::INTERNAL_ERROR>()) << message;
+    EXPECT_NE(message.find("query cancelled by the test"), std::string::npos) << message;
+    EXPECT_TRUE(statuses[1].ok()) << statuses[1].to_string();
+    EXPECT_TRUE(statuses[2].ok()) << statuses[2].to_string();
+    // The cancelled check read nothing, and one later check read all of bkd_data.
+    EXPECT_EQ(probe.data_bytes_read(), data.length);
+    EXPECT_TRUE(searcher_cached(reader));
+}
+
+// An open waiting for another query's check stops waiting once its own query is cancelled, and
+// gets its cancel reason back while that check is still held.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, CancelledQueryStopsWaitingForAnotherCheck) {
+    ScopedSearcherCache searcher_cache;
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_concurrent_cancelled_waiter");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    QueryContextFixture checking(/*enable_searcher_cache=*/true);
+    QueryContextFixture waiting(/*enable_searcher_cache=*/true);
+    BkdDataCheckProbe probe(data);
+    QueriesOnThreads queries(&probe);
+    queries.start([&] { return try_query_bkd(reader, &checking); });
+    ASSERT_TRUE(probe.wait_until_reached(1));
+    queries.start([&] { return try_query_bkd(reader, &waiting); });
+    ASSERT_TRUE(probe.wait_until_reached(2));
+    waiting.cancel(Status::InternalError("query cancelled by the test"));
+    EXPECT_TRUE(queries.wait_until_done(1));
+    const std::vector<Status> statuses = queries.finish();
+
+    EXPECT_TRUE(statuses[0].ok()) << statuses[0].to_string();
+    const std::string message = statuses[1].to_string();
+    EXPECT_TRUE(statuses[1].is<ErrorCode::INTERNAL_ERROR>()) << message;
+    EXPECT_NE(message.find("query cancelled by the test"), std::string::npos) << message;
+    EXPECT_EQ(probe.data_bytes_read(), data.length);
+}
+
+// Uses of a searcher cached unchecked above the limit share one check once the limit is raised.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, ConcurrentUsesOfACachedSearcherCheckBkdDataOnce) {
+    ScopedSearcherCache searcher_cache;
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_concurrent_cached");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    QueryContextFixture caching(/*enable_searcher_cache=*/true);
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes,
+                     static_cast<int64_t>(data.length) - 1);
+    EXPECT_TRUE(bkd_data_check_reads(reader, &caching, data).empty());
+    ASSERT_TRUE(searcher_cached(reader));
+
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, static_cast<int64_t>(data.length));
+    std::vector<std::unique_ptr<QueryContextFixture>> fixtures;
+    for (size_t i = 0; i < kConcurrentOpens; ++i) {
+        fixtures.push_back(std::make_unique<QueryContextFixture>(/*enable_searcher_cache=*/true));
+    }
+    BkdDataCheckProbe probe(data);
+    QueriesOnThreads queries(&probe);
+    for (const auto& fixture : fixtures) {
+        queries.start([&reader, query = fixture.get()] { return try_query_bkd(reader, query); });
+    }
+    EXPECT_TRUE(probe.wait_until_reached(fixtures.size()));
+    for (const Status& status : queries.finish()) {
+        EXPECT_TRUE(status.ok()) << status.to_string();
+    }
+    EXPECT_EQ(probe.data_bytes_read(), data.length);
+    for (const auto& fixture : fixtures) {
+        EXPECT_EQ(fixture->stats().inverted_index_searcher_cache_hit, 1);
+        EXPECT_EQ(fixture->stats().inverted_index_searcher_cache_miss, 0);
+    }
+}
+
+// A check that throws, such as at a memory limit, ends without an answer, so the next caller checks
+// bkd_data itself instead of waiting for the check that threw.
+TEST_F(SniiBkdAdapterTest, CheckThatThrowsLetsTheNextCallerCheck) {
+    ::doris::snii::bkd::BkdDataCheck check;
+    const auto never_stop = [] { return Status::OK(); };
+    EXPECT_THROW(static_cast<void>(check.run(
+                         []() -> Status {
+                             throw Exception(ErrorCode::MEM_ALLOC_FAILED, "memory limit reached");
+                         },
+                         never_stop)),
+                 Exception);
+    EXPECT_FALSE(check.passed());
+
+    // A caller that waits for a check calls `stop` first, so this fails the test instead of hanging.
+    const auto must_not_wait = [] { return Status::Cancelled("waited for the check that threw"); };
+    bool checked = false;
+    const Status status = check.run(
+            [&] {
+                checked = true;
+                return Status::OK();
+            },
+            must_not_wait);
+    EXPECT_TRUE(status.ok()) << status.to_string();
+    EXPECT_TRUE(checked);
+    EXPECT_TRUE(check.passed());
 }
 
 // A hand-made BKD of kCraftedRows rows, kCraftedPointsPerLeaf points per leaf:

@@ -19,7 +19,6 @@
 
 #include <gen_cpp/olap_file.pb.h>
 
-#include <atomic>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -91,14 +90,15 @@ public:
     // directory and hands back a reader bound to this IndexFileReader's file.
     // The caller must keep this IndexFileReader alive for the reader's lifetime,
     // exactly as open_snii_index requires. `rows_of_segment` bounds the leaf doc ids.
-    // bkd_data is checked against its crc32c unless *bkd_data_checked is set, and a
-    // check that passes sets it. A cancelled `runtime_state` stops the check before its next
-    // read; a null one never does.
+    // bkd_data is checked against its crc32c through `bkd_data_check` unless it passed there
+    // already; concurrent opens that share it check once. A cancelled `runtime_state` stops the
+    // check before its next read, or the wait for another open's check; a null one never does.
     Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> open_snii_bkd_index(
             const TabletIndex* index_meta, const io::IOContext* io_ctx, uint32_t rows_of_segment,
-            std::atomic<bool>* bkd_data_checked, RuntimeState* runtime_state) const;
+            doris::snii::bkd::BkdDataCheck* bkd_data_check, RuntimeState* runtime_state) const;
     // Checks the bkd_data of a searcher taken from the searcher cache as open_snii_bkd_index
-    // does, unless the searcher passed already. It reads only through the searcher's own file.
+    // does, unless the searcher passed already, and concurrent uses of the searcher check once.
+    // It reads only through the searcher's own file.
     static Status check_cached_snii_bkd_data(doris::snii::bkd::BkdSearcher* searcher,
                                              const io::IOContext* io_ctx,
                                              RuntimeState* runtime_state);
