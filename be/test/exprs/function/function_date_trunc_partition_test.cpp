@@ -88,29 +88,4 @@ TEST(DateTruncPartitionTest, TimestampTzUsesUtcOnlyForPartitionExpressions) {
     }
 }
 
-TEST(DateTruncPartitionTest, TimestampTzAutomaticWeekUsesDorisCalendar) {
-    for (const auto* zone : {"Etc/GMT-8", "Etc/GMT+8"}) {
-        check_date_trunc(zone, true, make_timestamptz(0, 1, 1, 0, 0, 0, 0),
-                         make_timestamptz(0, 1, 1, 12, 0, 0, 0), "week");
-        check_date_trunc(zone, true, make_timestamptz(0, 1, 2, 0, 0, 0, 0),
-                         make_timestamptz(0, 1, 2, 12, 0, 0, 0), "week");
-        check_date_trunc(zone, true, make_timestamptz(0, 2, 27, 0, 0, 0, 0),
-                         make_timestamptz(0, 3, 1, 12, 0, 0, 0), "week");
-    }
-}
-
-TEST(DateTruncPartitionTest, TimestampTzAutomaticFloorStaysWithinDateDomain) {
-    const auto lower = make_timestamptz(0, 1, 1, 0, 0, 0, 0);
-    check_date_trunc("Etc/GMT-8", true, lower, make_timestamptz(0, 1, 1, 12, 0, 0, 0));
-    check_date_trunc("Etc/GMT+8", true, lower, make_timestamptz(0, 1, 1, 4, 0, 0, 0));
-    check_date_trunc("Etc/GMT-8", true, make_timestamptz(9999, 12, 31, 0, 0, 0, 0),
-                     make_timestamptz(9999, 12, 31, 20, 0, 0, 0));
-    for (const auto* zone : {"Etc/GMT-8", "Etc/GMT+8"}) {
-        check_date_trunc(zone, true, make_timestamptz(0, 3, 1, 0, 0, 0, 0),
-                         make_timestamptz(0, 3, 1, 1, 0, 0, 0));
-    }
-    check_date_trunc("Etc/GMT-8", true, make_timestamptz(2024, 1, 4, 0, 0, 0, 0),
-                     make_timestamptz(2024, 1, 4, 20, 0, 0, 0));
-}
-
 } // namespace doris

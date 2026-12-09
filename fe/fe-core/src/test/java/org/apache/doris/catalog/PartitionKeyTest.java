@@ -18,7 +18,6 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.analysis.DateLiteral;
-import org.apache.doris.analysis.NullLiteral;
 import org.apache.doris.analysis.PartitionValue;
 import org.apache.doris.analysis.TimeStampNsLiteral;
 import org.apache.doris.common.AnalysisException;
@@ -39,7 +38,6 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashSet;
 import java.util.List;
 import java.util.TimeZone;
 
@@ -60,26 +58,6 @@ public class PartitionKeyTest {
     private static Column uuid;
 
     private Env env;
-
-    @Test
-    public void testNullHashMatchesEqualityAfterReplay() throws Exception {
-        NullLiteral declared = NullLiteral.create(ScalarType.createTimeStampTzType(6));
-        for (Type type : new Type[] {Type.NULL, Type.INT, Type.TIMESTAMPTZ,
-                ScalarType.createTimeStampTzType(0)}) {
-            NullLiteral other = NullLiteral.create(type);
-            Assertions.assertEquals(declared, other);
-            Assertions.assertEquals(declared.hashCode(), other.hashCode());
-        }
-        PartitionKey key = PartitionKey.createListPartitionKeyWithTypes(
-                List.of(new PartitionValue("", true)), List.of(ScalarType.createTimeStampTzType(6)), false);
-        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-        key.write(new DataOutputStream(bytes));
-        PartitionKey restored = PartitionKey.read(
-                new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
-        Assertions.assertEquals(key, restored);
-        Assertions.assertEquals(key.hashCode(), restored.hashCode());
-        Assertions.assertTrue(new HashSet<>(List.of(key)).contains(restored));
-    }
 
     @Test
     public void binaryPartitionKeysRetainTrailingZeroBytes() throws AnalysisException {

@@ -121,7 +121,7 @@ public class AutoBucketCalculator {
     /**
      * Calculate auto bucket number for a partition.
      * This is the unified method that replaces the logic in both
-     * DynamicPartitionScheduler.getBucketsNum and PartitionExprUtil.planAutomaticPartitions
+     * DynamicPartitionScheduler.getBucketsNum and PartitionExprUtil.getAddPartitionClauseFromPartitionValues
      *
      * @param context the context for auto bucket calculation
      * @return AutoBucketResult containing bucket numbers and calculation status

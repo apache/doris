@@ -114,24 +114,6 @@ public class FrontendServiceImplTest extends TestWithFeService {
 
     private ExecuteEnv exeEnv = Mockito.mock(ExecuteEnv.class);
 
-    @Test
-    public void testCreatePartitionLogsCountsWithoutInfoPayload() throws Exception {
-        String value = "2024-01-04 00:00:00.123456+00:00";
-        TCreatePartitionRequest request = new TCreatePartitionRequest().setDbId(-42).setTableId(7).setTxnId(9)
-                .setPartitionValues(Collections.nCopies(8192, List.of(new TNullableStringLiteral().setValue(value))));
-        FrontendServiceImpl service = new FrontendServiceImpl(exeEnv);
-        for (Level level : List.of(Level.INFO, Level.DEBUG)) {
-            try (TestLogAppender appender = TestLogAppender.attach(FrontendServiceImpl.class, level)) {
-                TCreatePartitionResult result = service.createPartition(request);
-                Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, result.getStatus().getStatusCode());
-                Assertions.assertFalse(appender.contains(Level.INFO, value));
-                Assertions.assertTrue(appender.contains(Level.INFO,
-                        "db=-42, table=7, txn=9, keys=8192"));
-                Assertions.assertEquals(level == Level.DEBUG, appender.contains(Level.DEBUG, value));
-            }
-        }
-    }
-
     @Override
     protected void beforeCreatingConnectContext() throws Exception {
         FeConstants.runningUnitTest = true;
@@ -733,24 +715,6 @@ public class FrontendServiceImplTest extends TestWithFeService {
         }
     }
 
-    @Test
-    public void testTimestampTzCreateUsesUtcFloorRequest() throws Exception {
-        createTable("CREATE TABLE test.partition_timestamptz_utc_writer (id INT, ts TIMESTAMPTZ NOT NULL) "
-                + "DUPLICATE KEY(id) AUTO PARTITION BY RANGE (date_trunc(ts, 'day')) "
-                + "(PARTITION p_existing VALUES [('2024-01-04 00:00:00+00:00'), "
-                + "('2024-01-05 00:00:00+00:00'))) "
-                + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num' = '1')");
-        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("test");
-        OlapTable table = (OlapTable) db.getTableOrAnalysisException("partition_timestamptz_utc_writer");
-        long existingId = table.getPartition("p_existing").getId();
-        TCreatePartitionResult result = new FrontendServiceImpl(exeEnv).createPartition(
-                createPartitionRequest(db, table, "2024-01-04 00:00:00+00:00"));
-        Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode());
-        Assertions.assertEquals(1, result.getPartitionsSize());
-        Assertions.assertEquals(existingId, result.getPartitions().get(0).getId());
-        Assertions.assertEquals(1, table.getPartitionNum());
-    }
-
     private static TCreatePartitionRequest createPartitionRequest(Database db, OlapTable table, String... values) {
         List<List<TNullableStringLiteral>> partitionValues = new ArrayList<>();
         for (String value : values) {
@@ -831,12 +795,12 @@ public class FrontendServiceImplTest extends TestWithFeService {
         AtomicBoolean hideResultPartition = new AtomicBoolean(true);
         Mockito.doAnswer(invocation -> {
             Partition partition = (Partition) invocation.callRealMethod();
-            // Model a retention drop before formal-partition validation without timing-dependent threads.
+            // Model the lookup result after a concurrent retention drop without timing-dependent test threads.
             if (partition != null && hideResultPartition.compareAndSet(true, false)) {
                 return null;
             }
             return partition;
-        }).when(spyTable).getPartition(partitionName, false);
+        }).when(spyTable).getPartition(partitionName);
 
         db.unregisterTable(table.getName());
         db.registerTable(spyTable);
@@ -850,11 +814,10 @@ public class FrontendServiceImplTest extends TestWithFeService {
 
             TCreatePartitionResult result = new FrontendServiceImpl(exeEnv).createPartition(request);
 
-            Assertions.assertFalse(hideResultPartition.get(), "The formal partition lookup must inject the failure");
             Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, result.getStatus().getStatusCode());
             Assertions.assertTrue(result.getStatus().getErrorMsgs().get(0)
-                    .contains("Formal partition " + partitionName + " of table " + spyTable.getId()
-                            + " was not found after automatic partition creation; retry the load"));
+                    .contains("was dropped concurrently while building auto partition result, please retry"));
+            Assertions.assertFalse(hideResultPartition.get());
         } finally {
             db.unregisterTable(spyTable.getName());
             db.registerTable(table);

@@ -1063,15 +1063,6 @@ public class Alter {
             }
         }
 
-        if (!PropertyAnalyzer.analyzeBooleanProp(Maps.newHashMap(properties),
-                PropertyAnalyzer.PROPERTIES_MUTABLE, true)) {
-            // The inner overwrite transaction can commit table-stream offsets before the partition swap.
-            // Reject this ALTER before modifying any partition, rather than failing that later swap.
-            Set<Long> partitionIds = partitionNames.stream()
-                    .map(name -> olapTable.getPartition(name, isTempPartition).getId()).collect(Collectors.toSet());
-            Env.getCurrentEnv().getInsertOverwriteManager().checkNoPartitionOverwrite(olapTable, partitionIds);
-        }
-
         boolean hasInMemory = false;
         if (properties.containsKey(PropertyAnalyzer.PROPERTIES_INMEMORY)) {
             hasInMemory = true;

@@ -26,7 +26,6 @@
 
 #include <cstdint>
 #include <functional>
-#include <set>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -102,12 +101,6 @@ public:
         _block_convertor = ctx.block_convertor;
         _tablet_finder = ctx.tablet_finder;
         _vpartition = ctx.vpartition;
-        // Only automatic creation receives repeated formal-partition metadata from FE.
-        if (_vpartition->is_auto_partition()) {
-            for (const auto* partition : _vpartition->get_partitions()) {
-                _known_partition_ids.insert(partition->id);
-            }
-        }
         _add_partition_request_timer = ctx.add_partition_request_timer;
         _txn_id = ctx.txn_id;
         _remote_endpoint = ctx.remote_endpoint;
@@ -137,9 +130,6 @@ public:
     Status open(RowDescriptor* output_row_desc) {
         if (_vpartition->is_auto_partition()) {
             auto [part_ctxs, part_funcs] = _get_partition_function();
-            _is_timestamptz_auto_range =
-                    part_funcs.front()->data_type()->get_primitive_type() == TYPE_TIMESTAMPTZ &&
-                    part_funcs.front()->fn().name.function_name == "date_trunc";
             for (auto part_ctx : part_ctxs) {
                 RETURN_IF_ERROR(part_ctx->prepare(_state, *output_row_desc));
                 part_ctx->set_auto_partition_boundary_context();
@@ -181,7 +171,7 @@ private:
 
     Status _save_missing_values(const Block& input_block,
                                 std::vector<std::vector<std::string>>& col_strs, int col_size,
-                                const std::vector<uint32_t>& filter,
+                                Block* block, const std::vector<uint32_t>& filter,
                                 const std::vector<const NullMap*>& col_null_maps);
 
     void _get_tablet_ids(Block* block, int32_t index_idx, std::vector<int64_t>& tablet_ids);
@@ -196,23 +186,26 @@ private:
 
     Status _generate_rows_distribution_for_auto_partition(
             const Block& input_block, Block* block, const std::vector<uint16_t>& partition_col_idx,
-            std::vector<RowPartTabletIds>& row_part_tablet_ids, int64_t& rows_stat_val);
+            bool has_filtered_rows, std::vector<RowPartTabletIds>& row_part_tablet_ids,
+            int64_t& rows_stat_val);
     // the whole process to deal missing rows. will call _save_missing_values
     Status _deal_missing_map(const Block& input_block, Block* block,
                              const std::vector<uint16_t>& partition_cols_idx,
                              int64_t& rows_stat_val);
 
     Status _generate_rows_distribution_for_non_auto_partition(
-            Block* block, std::vector<RowPartTabletIds>& row_part_tablet_ids);
+            Block* block, bool has_filtered_rows,
+            std::vector<RowPartTabletIds>& row_part_tablet_ids);
 
     Status _generate_rows_distribution_for_auto_overwrite(
             const Block& input_block, Block* block, const std::vector<uint16_t>& partition_cols_idx,
-            std::vector<RowPartTabletIds>& row_part_tablet_ids, int64_t& rows_stat_val);
+            bool has_filtered_rows, std::vector<RowPartTabletIds>& row_part_tablet_ids,
+            int64_t& rows_stat_val);
     Status _replace_overwriting_partition();
 
     void _reset_row_part_tablet_ids(std::vector<RowPartTabletIds>& row_part_tablet_ids,
                                     int64_t rows);
-    void _reset_find_tablets(int64_t rows, bool has_filtered_rows);
+    void _reset_find_tablets(int64_t rows);
 
     struct NullableStringListHash {
         std::size_t _hash(const TNullableStringLiteral& arg) const {
@@ -234,7 +227,6 @@ private:
     int _batch_size = 0;
 
     // for auto partitions
-    bool _is_timestamptz_auto_range = false;
     std::vector<std::vector<TNullableStringLiteral>> _partitions_need_create;
     size_t _batching_rows = 0, _batching_bytes = 0;
     std::unordered_set<std::vector<TNullableStringLiteral>, NullableStringListHash> _deduper;
@@ -263,8 +255,6 @@ private:
     std::vector<uint32_t> _tablet_indexes;
     std::vector<int64_t> _tablet_ids;
     std::vector<uint32_t> _missing_map; // indice of missing values in partition_col
-    // Avoid adding the same partition metadata from successive automatic-create responses.
-    std::set<int64_t> _known_partition_ids;
     // for auto detect overwrite partition
     std::set<int64_t> _new_partition_ids; // if contains, not to replace it again.
 };

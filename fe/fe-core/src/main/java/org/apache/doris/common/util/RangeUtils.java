@@ -49,24 +49,10 @@ public class RangeUtils {
     public static final Comparator<PartitionItem> RANGE_COMPARATOR =
             Comparator.comparing(o -> ((RangePartitionItem) o).getItems().lowerEndpoint());
 
-    /** Identifies the range rejected by overlap validation without parsing the error text. */
-    public static class RangeOverlapException extends DdlException {
-        private final Range<PartitionKey> range;
-
-        public RangeOverlapException(Range<PartitionKey> range, Range<PartitionKey> other) {
-            super("Range " + range + " is intersected with range: " + other);
-            this.range = range;
-        }
-
-        public Range<PartitionKey> getRange() {
-            return range;
-        }
-    }
-
     public static void checkRangeIntersect(Range<PartitionKey> range1, Range<PartitionKey> range2) throws DdlException {
         if (range2.isConnected(range1)) {
             if (!range2.intersection(range1).isEmpty()) {
-                throw new RangeOverlapException(range1, range2);
+                throw new DdlException("Range " + range1 + " is intersected with range: " + range2);
             }
         }
     }

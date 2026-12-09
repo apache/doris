@@ -93,25 +93,11 @@ public class ListPartitionInfo extends PartitionInfo {
                 isDefaultListPartition = partitionKey.isDefaultListPartitionKey();
             }
         } catch (AnalysisException e) {
-            throw new DdlException("Invalid list value format: " + e.getMessage(), e);
+            throw new DdlException("Invalid list value format: " + e.getMessage());
         }
         ListPartitionItem item = new ListPartitionItem(partitionKeys);
         item.setDefaultPartition(isDefaultListPartition);
         return item;
-    }
-
-    /** An existing partition already contains this typed LIST key. */
-    public static class PartitionKeyConflictException extends AnalysisException {
-        private final PartitionKey partitionKey;
-
-        public PartitionKeyConflictException(PartitionKey partitionKey, String message) {
-            super(message);
-            this.partitionKey = partitionKey;
-        }
-
-        public PartitionKey getPartitionKey() {
-            return partitionKey;
-        }
     }
 
     private void checkNewPartitionKey(PartitionKey newKey, PartitionKeyDesc keyDesc,
@@ -127,7 +113,7 @@ public class ListPartitionInfo extends PartitionInfo {
                 sb.append("The partition key[").append(newKey.toSql()).append("] in partition item[")
                         .append(keyDesc.toSql()).append("] is conflict with current partitionKeys[")
                         .append(((ListPartitionItem) entry.getValue()).toSql()).append("]");
-                throw new PartitionKeyConflictException(newKey, sb.toString());
+                throw new AnalysisException(sb.toString());
             }
         }
     }
