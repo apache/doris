@@ -64,6 +64,12 @@ public final class AuditSqlRedactor extends DorisParserBaseVisitor<Void> {
         return redact(sql, normalizeProperties, true);
     }
 
+    static void collectAuditRanges(DorisParser.StatementContext statement, Map<Pair<Integer, Integer>, String> ranges) {
+        AuditSqlRedactor redactor = new AuditSqlRedactor(true);
+        redactor.visit(statement);
+        ranges.putAll(redactor.replacements);
+    }
+
     /** Fast precheck for already parsed SQL. Unknown or invalid SQL must go through the parser. */
     public static boolean mayContainCredentials(String sql) {
         // propertyItem requires an equals sign and is enclosed in parentheses, except for SET PROPERTY.
@@ -214,7 +220,9 @@ public final class AuditSqlRedactor extends DorisParserBaseVisitor<Void> {
 
     @Override
     public Void visitInstallPlugin(DorisParser.InstallPluginContext ctx) {
-        redactLocation(ctx.source.start);
+        DorisParser.IdentifierOrTextContext source = ctx.source;
+        String value = source.identifier() == null ? decode(source.start.getText()) : source.identifier().getText();
+        redactLocation(source.start, value);
         return visitChildren(ctx);
     }
 
@@ -228,7 +236,10 @@ public final class AuditSqlRedactor extends DorisParserBaseVisitor<Void> {
     }
 
     private void redactLocation(Token location) {
-        String value = decode(location.getText());
+        redactLocation(location, decode(location.getText()));
+    }
+
+    private void redactLocation(Token location, String value) {
         String masked = DatasourcePrintableMap.redactProperty("location", value);
         if (!value.equals(masked)) {
             hasCredentials = true;

@@ -143,6 +143,7 @@ public class AuditLogHelperTest {
                     + " PROPERTIES ('s3.endpoint'='https://s3.us-east-1.amazonaws.com', 's3.region'='us-east-1',"
                     + " 's3.access_key'='<credential>', 's3.secret_key'='<credential>')",
             "INSTALL PLUGIN FROM 'https://host/plugin.zip?token=<credential>'",
+            "INSTALL PLUGIN FROM `https://example.invalid/plugin.zip?token=<credential>`",
             "SET LDAP_ADMIN_PASSWORD = PASSWORD('<credential>')"
     })
     public void testCommandCredentialsMaskedInBothAuditSinks(String template) {

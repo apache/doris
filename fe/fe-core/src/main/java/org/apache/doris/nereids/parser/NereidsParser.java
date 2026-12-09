@@ -421,11 +421,12 @@ public class NereidsParser {
 
     private static void collectAuditMaskRanges(DorisParser.MultiStatementsContext tree,
             Map<Pair<Integer, Integer>, String> codePointRanges) {
-        Map<Pair<Integer, Integer>, String> statementRanges = new TreeMap<>(new Pair.PairComparator<>());
+        Map<Pair<Integer, Integer>, String> validationRanges = new TreeMap<>(new Pair.PairComparator<>());
         for (DorisParser.StatementContext statement : tree.statement()) {
-            statementRanges.clear();
+            validationRanges.clear();
             try {
-                LogicalPlanBuilder builder = new LogicalPlanBuilderForEncryption(ImmutableMap.of(), statementRanges) {
+                // Keep the recovery path's per-statement checks. The shared visitor supplies the output ranges.
+                LogicalPlanBuilder builder = new LogicalPlanBuilderForEncryption(ImmutableMap.of(), validationRanges) {
                     @Override
                     public LogicalPlan visitInsertTable(DorisParser.InsertTableContext insert) {
                         // Visit the INSERT expressions without constructing an executable command.
@@ -435,9 +436,9 @@ public class NereidsParser {
                     }
                 };
                 ParserUtils.withOrigin(statement, () -> builder.visit(statement));
-                codePointRanges.putAll(statementRanges);
+                AuditSqlRedactor.collectAuditRanges(statement, codePointRanges);
             } catch (RuntimeException e) {
-                // A failure in one statement's legacy redactor must not discard other statements' text.
+                // Keep the other statements when one cannot be validated or masked.
                 codePointRanges.put(Pair.of(statement.start.getStartIndex(), statement.stop.getStopIndex()),
                         NeedAuditEncryption.AUDIT_SQL_UNAVAILABLE);
             }
