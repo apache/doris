@@ -63,7 +63,8 @@ public final class FileScanEncryption {
 
     public static boolean isProtectedFormat(TFileFormatType format) {
         return format == TFileFormatType.FORMAT_PARQUET_PME
-                || format == TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES;
+                || format == TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES
+                || format == TFileFormatType.FORMAT_AVRO_ENCRYPTED;
     }
 
     /** Returns true for data encryption or any independently encrypted delete file. */

@@ -48,6 +48,11 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
             id BIGINT, value INT DEFAULT 42
         ) USING paimon
         TBLPROPERTIES ('bucket' = '-1', 'file.format' = 'parquet');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_tracking;
+        CREATE TABLE paimon.test_paimon_rust_write_db.t_tracking (
+            id BIGINT, payload STRING
+        ) USING paimon TBLPROPERTIES (
+            'bucket' = '-1', 'file.format' = 'parquet', 'row-tracking.enabled' = 'true');
     """
     sql "DROP CATALOG IF EXISTS test_paimon_rust_write_catalog"
     sql """
@@ -92,6 +97,23 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
             SELECT 1, 'rust', -2.50, DATE '2026-02-02'
             UNION ALL SELECT 2, NULL, NULL, NULL"""
         checkWriter("Rust FFI", "supported_append", ["InputRows", "RustWriteTime"])
+        // Row tracking needs Java to assign stable row IDs even when Rust is the default writer.
+        sql "INSERT INTO t_tracking SELECT 1, 'tracked' UNION ALL SELECT 2, CAST(NULL AS STRING)"
+        checkWriter("Java JNI", "table_option:row-tracking.enabled", [])
+        order_qt_tracking_fallback_insert "SELECT id, payload FROM t_tracking ORDER BY id"
+        qt_tracking_fallback_unique_ids """SELECT COUNT(*), COUNT(DISTINCT _ROW_ID)
+                FROM t_tracking\$row_tracking"""
+        assertSparkDorisResultEquals(
+                spark_paimon("SELECT id, payload FROM paimon.test_paimon_rust_write_db.t_tracking ORDER BY id"),
+                sql("SELECT id, payload FROM t_tracking ORDER BY id"))
+        sql "INSERT OVERWRITE TABLE t_tracking SELECT 3, 'replacement'"
+        checkWriter("Java JNI", "table_option:row-tracking.enabled", [])
+        order_qt_tracking_fallback_overwrite "SELECT id, payload FROM t_tracking ORDER BY id"
+        qt_tracking_fallback_overwrite_ids """SELECT COUNT(*), COUNT(DISTINCT _ROW_ID)
+                FROM t_tracking\$row_tracking"""
+        assertSparkDorisResultEquals(
+                spark_paimon("SELECT id, payload FROM paimon.test_paimon_rust_write_db.t_tracking ORDER BY id"),
+                sql("SELECT id, payload FROM t_tracking ORDER BY id"))
         // One writer must flush while its cumulative input exceeds the 64 MiB budget.
         // Repeated strings keep encoded Parquet small, so raw input must trigger flush.
         sql "SET parallel_pipeline_task_num = 1"

@@ -73,12 +73,12 @@
 #include "format_v2/expr/delete_predicate.h"
 #include "format_v2/file_reader.h"
 #include "format_v2/file_scan_context.h"
+#include "format_v2/native_table_reader.h"
 #include "format_v2/parquet/parquet_column_schema.h"
 #include "format_v2/parquet/parquet_scan.h"
 #include "format_v2/parquet/reader/column_reader.h"
 #include "format_v2/schema_projection.h"
 #include "format_v2/schema_reader.h"
-#include "format_v2/table_reader.h"
 #include "gen_cpp/Types_types.h"
 #include "io/fs/buffered_reader.h"
 #include "io/fs/file_meta_cache.h"
@@ -2664,7 +2664,7 @@ TEST_F(NewParquetReaderTest, RootOnlyPartitionProjectionSurvivesFeSubdivision) {
             {0, file_size}, {0, half}, {half, file_size - half}};
     for (const auto& [start, length] : ranges) {
         SCOPED_TRACE(testing::Message() << "range [" << start << ", " << start + length << ")");
-        format::TableReader reader;
+        format::NativeTableReader reader;
         ASSERT_TRUE(reader.init({.projected_columns = projected_columns,
                                  .conjuncts = {},
                                  .format = format::FileFormat::PARQUET,
@@ -3560,7 +3560,7 @@ TEST_F(NewParquetReaderTest, ReadsFullyShreddedVariantTypedLeafProjection) {
     EXPECT_EQ(mutable_filtered->filter(keep), 1);
     EXPECT_TRUE(assert_cast<const ColumnVariantV2&>(*mutable_filtered).is_shredded());
 
-    // TableReader detaches mapped output columns before upper expressions run. Detachment must
+    // NativeTableReader detaches mapped output columns before upper expressions run. Detachment must
     // preserve an incomplete leaf projection because it has no canonical Variant to materialize.
     auto detached = IColumn::mutate(block.get_by_position(0).column);
     const auto& detached_variants = assert_cast<const ColumnVariantV2&>(

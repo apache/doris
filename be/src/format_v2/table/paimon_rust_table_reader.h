@@ -31,7 +31,8 @@
 
 #include "cctz/time_zone.h"
 #include "common/status.h"
-#include "format_v2/table_reader.h"
+#include "core/block/block.h"
+#include "format_v2/table_reader_runtime.h"
 #include "gen_cpp/PlanNodes_types.h" // TVectorMetric
 #include "runtime/runtime_profile.h"
 
@@ -54,10 +55,10 @@ namespace doris::format::paimon {
 // split, not a file range, so this reader does not go through
 // FileReader/TableColumnMapper and fills the table-schema output block directly
 // (same shape as LanceTableReader). Partition columns that paimon-rust does not
-// emit are materialized from the partition values captured by the TableReader
+// emit are materialized from the partition values captured by the NativeTableReader
 // base class; columns with default expressions are materialized from those
 // expressions.
-class PaimonRustTableReader final : public format::TableReader {
+class PaimonRustTableReader final : public format::TableReaderRuntime {
 public:
     // Out-of-line (in the .cpp) so TUs that construct or destroy the reader do not
     // need the complete PaimonHandles pimpl type.

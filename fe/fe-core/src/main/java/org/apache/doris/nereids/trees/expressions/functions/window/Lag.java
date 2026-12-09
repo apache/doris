@@ -28,6 +28,7 @@ import org.apache.doris.nereids.trees.expressions.shape.TernaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.VariantType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -41,7 +42,9 @@ public class Lag extends WindowFunction implements TernaryExpression, Explicitly
 
     static {
         List<FunctionSignature> signatures = Lists.newArrayList();
-        trivialTypes.forEach(t -> {
+        List<DataType> supportedTypes = Lists.newArrayList(trivialTypes);
+        supportedTypes.add(VariantType.INSTANCE);
+        supportedTypes.forEach(t -> {
             signatures.add(FunctionSignature.ret(t).args(t, BigIntType.INSTANCE, t));
             signatures.add(FunctionSignature.ret(t).args(t, BigIntType.INSTANCE));
             signatures.add(FunctionSignature.ret(t).args(t));

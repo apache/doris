@@ -45,7 +45,7 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "format_v2/column_mapper.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "io/fs/local_file_system.h"
 #include "load/group_commit/wal/wal_file_reader.h"
 #include "load/group_commit/wal/wal_writer.h"

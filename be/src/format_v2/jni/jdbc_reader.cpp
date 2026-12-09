@@ -29,7 +29,7 @@
 #include "core/data_type/data_type_string.h"
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/vexpr_context.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "util/jdbc_utils.h"
 
 namespace doris::format::jdbc {

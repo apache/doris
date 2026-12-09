@@ -223,10 +223,10 @@ inline void merge(benchmark::State& state, const char* name, bool decimal = fals
     }
     // Model the actual sink's scratch allocation policy on each revision.
 #ifdef DORIS_NULLABLE_AGGREGATION_REFERENCE
-    const bool allocate_scratch = true;
+    const auto scratch_bytes = rows * function->size_of_data();
     std::vector<char> legacy_scratch;
 #else
-    const bool allocate_scratch = function->needs_deserialize_and_merge_scratch();
+    const auto scratch_bytes = function->deserialize_and_merge_scratch_size(rows);
 #endif
     Arena scratch_arena;
     for ([[maybe_unused]] auto _ : state) {
@@ -234,18 +234,17 @@ inline void merge(benchmark::State& state, const char* name, bool decimal = fals
             function->reset(place);
         }
         AggregateDataPtr scratch = nullptr;
-        if (allocate_scratch) {
+        if (scratch_bytes != 0) {
 #ifdef DORIS_NULLABLE_AGGREGATION_REFERENCE
             // The old sink grows a retained byte vector, rather than allocating every batch.
-            const auto bytes = rows * function->size_of_data();
+            const auto bytes = scratch_bytes;
             if (legacy_scratch.size() < bytes) {
                 legacy_scratch.resize(bytes);
             }
             scratch = legacy_scratch.data();
 #else
             scratch_arena.clear();
-            scratch = scratch_arena.aligned_alloc(rows * function->size_of_data(),
-                                                  function->align_of_data());
+            scratch = scratch_arena.aligned_alloc(scratch_bytes, function->align_of_data());
 #endif
         }
         for (int64_t batch = 0; batch < batches; ++batch) {
@@ -260,10 +259,13 @@ inline void merge(benchmark::State& state, const char* name, bool decimal = fals
         check_weighted_results(function, group_places, inputs, rows);
     }
     // This is the reader's declared scratch requirement, not a malloc allocation measurement.
+#ifdef DORIS_NULLABLE_AGGREGATION_REFERENCE
     state.counters["reader_scratch_bytes"] =
             function->needs_deserialize_and_merge_scratch() ? rows * function->size_of_data() : 0;
-    state.counters["allocated_scratch_bytes"] =
-            allocate_scratch ? rows * function->size_of_data() : 0;
+#else
+    state.counters["reader_scratch_bytes"] = scratch_bytes;
+#endif
+    state.counters["allocated_scratch_bytes"] = scratch_bytes;
     state.SetItemsProcessed(state.iterations() * rows * batches);
 }
 

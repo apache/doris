@@ -78,9 +78,9 @@
 #include "format_v2/expr/cast.h"
 #include "format_v2/expr/delete_predicate.h"
 #include "format_v2/file_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "format_v2/parquet/parquet_profile.h"
 #include "format_v2/schema_reader.h"
-#include "format_v2/table_reader.h"
 #include "gen_cpp/Types_types.h"
 #include "io/fs/buffered_reader.h"
 #include "io/fs/file_meta_cache.h"
@@ -5055,7 +5055,7 @@ TEST_F(NewOrcReaderTest, MetadataAggregatesKeepTablePlanningReader) {
     column.name = "id";
     column.type = make_nullable(std::make_shared<DataTypeInt32>());
     for (auto agg : {TPushAggOp::COUNT, TPushAggOp::MINMAX}) {
-        format::TableReader reader;
+        format::NativeTableReader reader;
         ASSERT_TRUE(
                 reader.init({
                                     .projected_columns = {column},
@@ -5253,7 +5253,7 @@ TEST_F(NewOrcReaderTest, PhysicalStripeChildrenBoundSargDirectoryVisits) {
     column.identifier = Field::create_field<TYPE_STRING>("id");
     column.name = "id";
     column.type = make_nullable(std::make_shared<DataTypeInt32>());
-    const auto init_reader = [&](format::TableReader* reader, RuntimeProfile* profile,
+    const auto init_reader = [&](format::NativeTableReader* reader, RuntimeProfile* profile,
                                  int32_t cutoff = 1000000, bool with_sarg = true) {
         const auto int_type = std::make_shared<DataTypeInt32>();
         const auto bool_type = make_nullable(std::make_shared<DataTypeUInt8>());
@@ -5291,7 +5291,7 @@ TEST_F(NewOrcReaderTest, PhysicalStripeChildrenBoundSargDirectoryVisits) {
         });
     };
     // Exercise both one-stripe children and the inclusive id-end of coalesced children through
-    // TableReader's real factory, so dropping either id argument reintroduces full-file visits.
+    // NativeTableReader's real factory, so dropping either id argument reintroduces full-file visits.
     // A child may receive a stronger predicate after planning (for example, a late RF).
     // Share file statistics, never the parent's predicate applier or selection result.
     // Planning without a SARG must leave the handle lazy for filters received by children.
@@ -5301,7 +5301,7 @@ TEST_F(NewOrcReaderTest, PhysicalStripeChildrenBoundSargDirectoryVisits) {
                 SCOPED_TRACE(fmt::format("parent_sarg={}, child_cutoff={}, target={}", parent_sarg,
                                          child_cutoff, target));
                 RuntimeProfile profile("shared_stripe_statistics");
-                format::TableReader source_reader;
+                format::NativeTableReader source_reader;
                 ASSERT_TRUE(init_reader(&source_reader, &profile, 1000000, parent_sarg).ok());
                 format::SplitReadOptions options;
                 options.current_split_format = format::FileFormat::ORC;
@@ -5330,7 +5330,7 @@ TEST_F(NewOrcReaderTest, PhysicalStripeChildrenBoundSargDirectoryVisits) {
                 size_t directory_visits = 0;
                 size_t total_rows = 0;
                 for (const auto& child : children) {
-                    format::TableReader reader;
+                    format::NativeTableReader reader;
                     ASSERT_TRUE(init_reader(&reader, &profile, child_cutoff).ok());
                     options.current_range = child.materialize_range();
                     options.file_context = child.file_context;
@@ -5394,7 +5394,7 @@ TEST_F(NewOrcReaderTest, PhysicalChildrenBoundSdkSetupWithoutPredicates) {
          {int64_t {0}, int64_t {1}, cast_set<int64_t>(layout[0].length * 4)}) {
         SCOPED_TRACE(target);
         RuntimeProfile profile("shared_sdk_setup");
-        const auto init_reader = [&](format::TableReader* reader) {
+        const auto init_reader = [&](format::NativeTableReader* reader) {
             return reader->init({.projected_columns = {column},
                                  .conjuncts = {},
                                  .format = format::FileFormat::ORC,
@@ -5403,7 +5403,7 @@ TEST_F(NewOrcReaderTest, PhysicalChildrenBoundSdkSetupWithoutPredicates) {
                                  .runtime_state = &state,
                                  .scanner_profile = &profile});
         };
-        format::TableReader source_reader;
+        format::NativeTableReader source_reader;
         ASSERT_TRUE(init_reader(&source_reader).ok());
         format::SplitReadOptions options;
         options.current_split_format = format::FileFormat::ORC;
@@ -5426,7 +5426,7 @@ TEST_F(NewOrcReaderTest, PhysicalChildrenBoundSdkSetupWithoutPredicates) {
         ASSERT_TRUE(source_reader.close().ok());
         size_t total_rows = 0;
         for (const auto& child : children) {
-            format::TableReader reader;
+            format::NativeTableReader reader;
             ASSERT_TRUE(init_reader(&reader).ok());
             options.current_range = child.materialize_range();
             options.file_context = child.file_context;
@@ -5595,7 +5595,7 @@ TEST_F(NewOrcReaderTest, MetadataFloatingFallbackPreservesRowsAndNaN) {
             column.name = "value";
             column.type = single_precision ? make_nullable(std::make_shared<DataTypeFloat32>())
                                            : make_nullable(std::make_shared<DataTypeFloat64>());
-            format::TableReader reader;
+            format::NativeTableReader reader;
             ASSERT_TRUE(reader.init({.projected_columns = {column},
                                      .conjuncts = {},
                                      .format = format::FileFormat::ORC,
@@ -11563,7 +11563,7 @@ TEST_F(NewOrcReaderTest, SargConjunctReturnsEofWhenAllStripesArePruned) {
     request->conjuncts.push_back(
             VExprContext::create_shared(std::make_shared<NullableInt32GreaterThanExpr>(0, 5000)));
     ASSERT_TRUE(reader->open(request).ok());
-    // TableReader uses this value to decide whether a condition-cache MISS bitmap should be
+    // NativeTableReader uses this value to decide whether a condition-cache MISS bitmap should be
     // created. When SARG pruning removes every stripe, there is no row-reader range to cache.
     EXPECT_EQ(reader->get_total_rows(), 0);
 
@@ -11660,7 +11660,7 @@ TEST_F(NewOrcReaderTest, SessionBatchSizeLimitsPhysicalReads) {
 TEST_F(NewOrcReaderTest, BatchSizeChangesPreserveReadPosition) {
     auto reader = create_reader();
     const std::array<size_t, 3> batch_sizes {2, 1, 4};
-    // TableReader supplies its first adaptive cap before FileReader::init().
+    // NativeTableReader supplies its first adaptive cap before FileReader::init().
     reader->set_batch_size(batch_sizes[0]);
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     ASSERT_TRUE(reader->init(&state).ok());

@@ -22,6 +22,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.InternalErrorCode;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.credentials.CloudCredential;
+import org.apache.doris.foundation.fs.ObjectStorageEndpoint;
 
 import com.google.common.base.Strings;
 import org.apache.logging.log4j.LogManager;
@@ -395,11 +396,7 @@ public class S3Util {
     public static void validateAndTestEndpoint(String endpoint) throws UserException {
         HttpURLConnection connection = null;
         try {
-            String urlStr = endpoint;
-            // Add default protocol if not specified
-            if (!endpoint.startsWith("http://") && !endpoint.startsWith("https://")) {
-                urlStr = "http://" + endpoint;
-            }
+            String urlStr = buildEndpointUrl(endpoint);
             endpoint = endpoint.replaceFirst("^http://", "");
             endpoint = endpoint.replaceFirst("^https://", "");
             List<String> whiteList = new ArrayList<>(Arrays.asList(Config.s3_load_endpoint_white_list));
@@ -436,10 +433,7 @@ public class S3Util {
     }
 
     public static String buildEndpointUrl(String endpoint) {
-        if (endpoint.startsWith("http://") || endpoint.startsWith("https://")) {
-            return endpoint;
-        }
-        return Config.s3_client_http_scheme + "://" + endpoint;
+        return ObjectStorageEndpoint.resolve(endpoint, Config.s3_client_http_scheme);
     }
 
     /**
