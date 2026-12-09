@@ -19,17 +19,43 @@
 
 #include <stdint.h>
 
+#include <array>
 #include <atomic>
 #include <memory>
+#include <optional>
 
 #include "common/status.h"
 #include "core/block/block.h"
+#include "core/data_type/primitive_type.h"
 #include "exec/common/agg_utils.h"
 #include "exec/operator/operator.h"
 #include "runtime/runtime_profile.h"
 
 namespace doris {
 class RuntimeState;
+
+class PackedGroupKeyCache {
+public:
+    struct KeyColumns {
+        const ColumnString* left;
+        const ColumnString* right;
+        bool single_byte;
+    };
+
+    std::optional<KeyColumns> key_columns(const ColumnRawPtrs& columns, size_t rows);
+    bool find_all(const KeyColumns& columns, size_t rows, AggregateDataPtr* places) const;
+    void remember(const KeyColumns& columns, size_t rows, const AggregateDataPtr* places);
+    size_t memory_usage() const;
+
+private:
+    using Page = std::array<AggregateDataPtr, 256>;
+    std::array<std::unique_ptr<Page>, 256> _pages {};
+    size_t _page_count = 0;
+    std::optional<uint8_t> _nullability;
+    using ShortKeyMap = AggData<unsigned __int128>;
+    std::unique_ptr<ShortKeyMap> _short_strings;
+    bool _short_strings_disabled = false;
+};
 
 class StreamingAggOperatorX;
 
@@ -86,6 +112,10 @@ private:
     RuntimeProfile::Counter* _deserialize_data_timer = nullptr;
     RuntimeProfile::Counter* _hash_table_memory_usage = nullptr;
     RuntimeProfile::HighWaterMarkCounter* _serialize_key_arena_memory_usage = nullptr;
+    std::unique_ptr<PackedGroupKeyCache> _packed_group_keys;
+    RuntimeProfile::Counter* _packed_rows = nullptr;
+    RuntimeProfile::Counter* _packed_fallback_rows = nullptr;
+    RuntimeProfile::Counter* _packed_seed_rows = nullptr;
     RuntimeProfile::Counter* _hash_table_size_counter = nullptr;
     RuntimeProfile::Counter* _memory_use_limit = nullptr;
     RuntimeProfile::Counter* _get_results_timer = nullptr;

@@ -18,8 +18,15 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <initializer_list>
 #include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
 
+#include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
 #include "core/data_type/data_type_bitmap.h"
 #include "core/data_type/data_type_number.h"
 #include "core/value/bitmap_value.h"
@@ -666,4 +673,188 @@ TEST_F(StreamingAggOperatorTest, test4) {
     { EXPECT_TRUE(local_state->close(state.get()).ok()); }
 }
 
+namespace {
+
+auto key_strings(std::initializer_list<std::string_view> values) {
+    auto col = ColumnString::create();
+    for (auto value : values) {
+        col->insert_data(value.data(), value.size());
+    }
+    return col;
+}
+
+TEST(PackedGroupKeyCacheTest, RememberVariableLengthKeysWithoutConflatingBoundaries) {
+    PackedGroupKeyCache cache;
+    auto left = key_strings({"paid", "refunded", "A", "AB", "ABCDEFGHIJKLM", "AB"});
+    auto right = key_strings({"CN", "US", "BC", "C", "Z", std::string_view("C\0", 2)});
+    std::array<char, 6> states {};
+    std::array<AggregateDataPtr, 6> seeded {states.data(), &states[1], &states[2],
+                                            &states[3],    &states[4], &states[5]};
+    std::array<AggregateDataPtr, 6> places {};
+    auto keys = cache.key_columns({left.get(), right.get()}, seeded.size());
+    ASSERT_TRUE(keys);
+    EXPECT_FALSE(cache.find_all(*keys, seeded.size(), places.data()));
+    cache.remember(*keys, seeded.size(), seeded.data());
+
+    const std::array<uint32_t, 6> order {5, 3, 0, 4, 3, 2};
+    auto reordered_left = ColumnString::create();
+    auto reordered_right = ColumnString::create();
+    reordered_left->insert_indices_from(*left, order.data(), order.data() + order.size());
+    reordered_right->insert_indices_from(*right, order.data(), order.data() + order.size());
+    keys = cache.key_columns({reordered_left.get(), reordered_right.get()}, order.size());
+    ASSERT_TRUE(keys);
+    ASSERT_TRUE(cache.find_all(*keys, order.size(), places.data()));
+    for (size_t i = 0; i < order.size(); ++i) {
+        EXPECT_EQ(places[i], seeded[order[i]]);
+    }
+}
+
+TEST(PackedGroupKeyCacheTest, ReleasesShortKeyCacheAboveCapacity) {
+    PackedGroupKeyCache cache;
+    const size_t initial = cache.memory_usage();
+    auto small = key_strings({"paid", "new"});
+    auto region = key_strings({"CN", "CA"});
+    std::array<char, 65> states {};
+    std::array<AggregateDataPtr, 2> small_states {states.data(), &states[1]};
+    auto keys = cache.key_columns({small.get(), region.get()}, small_states.size());
+    ASSERT_TRUE(keys);
+    cache.remember(*keys, small_states.size(), small_states.data());
+    EXPECT_GT(cache.memory_usage(), initial);
+
+    auto many = ColumnString::create();
+    auto regions = ColumnString::create();
+    std::array<AggregateDataPtr, 65> many_states {};
+    for (size_t i = 0; i < many_states.size(); ++i) {
+        const auto key = "key" + std::to_string(i);
+        many->insert_data(key.data(), key.size());
+        regions->insert_data("CN", 2);
+        many_states[i] = &states[i];
+    }
+    keys = cache.key_columns({many.get(), regions.get()}, many_states.size());
+    ASSERT_TRUE(keys);
+    cache.remember(*keys, many_states.size(), many_states.data());
+    EXPECT_EQ(cache.memory_usage(), initial);
+    EXPECT_FALSE(cache.key_columns({small.get(), region.get()}, small_states.size()));
+
+    // The direct one-byte lookup remains available.
+    auto byte = key_strings({"A", "B"});
+    keys = cache.key_columns({byte.get(), byte.get()}, small_states.size());
+    ASSERT_TRUE(keys);
+    cache.remember(*keys, small_states.size(), small_states.data());
+    std::array<AggregateDataPtr, 2> places {};
+    ASSERT_TRUE(cache.find_all(*keys, places.size(), places.data()));
+    EXPECT_EQ(places, small_states);
+}
+
+TEST(PackedGroupKeyCacheTest, RejectsOversizeRowsEvenWhenAverageFits) {
+    PackedGroupKeyCache cache;
+    auto small = key_strings({"paid", "new"});
+    auto region = key_strings({"CN", "CA"});
+    std::array<char, 2> states {};
+    std::array<AggregateDataPtr, 2> expected {states.data(), &states[1]};
+    auto keys = cache.key_columns({small.get(), region.get()}, expected.size());
+    ASSERT_TRUE(keys);
+    cache.remember(*keys, expected.size(), expected.data());
+
+    auto mixed = key_strings({"a", "ABCDEFGHIJKLM"});
+    keys = cache.key_columns({mixed.get(), region.get()}, expected.size());
+    ASSERT_TRUE(keys);
+    std::array<AggregateDataPtr, 2> places {};
+    EXPECT_FALSE(cache.find_all(*keys, places.size(), places.data()));
+    cache.remember(*keys, expected.size(), expected.data());
+    EXPECT_FALSE(cache.key_columns({small.get(), region.get()}, expected.size()));
+}
+
+TEST(PackedGroupKeyCacheTest, RememberAndLookupSelectedRows) {
+    PackedGroupKeyCache cache;
+    auto left = key_strings({"A", "N", "N", "R"});
+    auto right = key_strings({"F", "F", "O", "F"});
+    std::array<char, 4> states {};
+    std::array<AggregateDataPtr, 4> seeded {states.data(), &states[1], &states[2], &states[3]};
+    std::array<AggregateDataPtr, 4> places {};
+    auto keys = cache.key_columns({left.get(), right.get()}, 4);
+    ASSERT_TRUE(keys);
+    EXPECT_FALSE(cache.find_all(*keys, 4, places.data()));
+    cache.remember(*keys, 4, seeded.data());
+
+    // Materialize disjoint source rows, in a different order, with one repeated group.
+    std::array<uint32_t, 4> selected {3, 0, 3, 2};
+    auto a = ColumnString::create();
+    auto b = ColumnString::create();
+    a->insert_indices_from(*left, selected.data(), selected.data() + selected.size());
+    b->insert_indices_from(*right, selected.data(), selected.data() + selected.size());
+    keys = cache.key_columns({a.get(), b.get()}, selected.size());
+    ASSERT_TRUE(keys);
+    ASSERT_TRUE(cache.find_all(*keys, selected.size(), places.data()));
+    for (size_t i = 0; i < selected.size(); ++i) {
+        EXPECT_EQ(places[i], seeded[selected[i]]);
+    }
+
+    auto next = key_strings({"F", "F", "X", "F"});
+    keys = cache.key_columns({left.get(), next.get()}, 4);
+    ASSERT_TRUE(keys);
+    EXPECT_FALSE(cache.find_all(*keys, 4, places.data()));
+    keys = cache.key_columns({left.get(), right.get()}, 4);
+    ASSERT_TRUE(keys);
+    ASSERT_TRUE(cache.find_all(*keys, 4, places.data()));
+    EXPECT_EQ(seeded, places);
+}
+
+TEST(PackedGroupKeyCacheTest, RejectAmbiguousOffsetsAndNulls) {
+    PackedGroupKeyCache cache;
+    auto mixed = key_strings({"", "AB"});
+    auto plain = key_strings({"A", "B"});
+    EXPECT_FALSE(cache.key_columns({mixed.get(), plain.get()}, 2));
+    EXPECT_FALSE(cache.key_columns({plain.get(), mixed.get()}, 2));
+    EXPECT_FALSE(cache.key_columns({plain.get()}, 2));
+    EXPECT_FALSE(cache.key_columns({plain.get(), plain.get()}, 0));
+    auto nulls = ColumnUInt8::create();
+    nulls->get_data().push_back(0);
+    nulls->get_data().push_back(1);
+    auto nullable = ColumnNullable::create(key_strings({"A", "B"}), std::move(nulls));
+    EXPECT_FALSE(cache.key_columns({nullable.get(), plain.get()}, 2));
+    EXPECT_FALSE(cache.key_columns({plain.get(), nullable.get()}, 2));
+    auto all_present = ColumnNullable::create(key_strings({"A", "B"}), ColumnUInt8::create(2, 0));
+    EXPECT_TRUE(cache.key_columns({all_present.get(), plain.get()}, 2));
+    EXPECT_FALSE(cache.key_columns({plain.get(), all_present.get()}, 2));
+    EXPECT_FALSE(cache.key_columns({plain.get(), plain.get()}, 2));
+    EXPECT_TRUE(cache.key_columns({all_present.get(), plain.get()}, 2));
+}
+
+TEST(PackedGroupKeyCacheTest, DistinguishAllBytePairsAcrossBatches) {
+    PackedGroupKeyCache cache;
+    const size_t initial = cache.memory_usage();
+    std::vector<char> states(65536);
+    constexpr size_t keys_per_batch = 256;
+    const size_t num_batches = states.size() / keys_per_batch;
+    // Seed the pairs in ascending order, then look them up in descending order.
+    for (size_t batch = 0; batch < 2 * num_batches; ++batch) {
+        const bool reverse = batch >= num_batches;
+        auto left = ColumnString::create();
+        auto right = ColumnString::create();
+        std::array<AggregateDataPtr, keys_per_batch> expected {};
+        std::array<AggregateDataPtr, keys_per_batch> places {};
+        for (size_t row = 0; row < places.size(); ++row) {
+            const size_t index = (batch % num_batches) * places.size() + row;
+            const size_t group = reverse ? states.size() - 1 - index : index;
+            char a = static_cast<char>(group >> 8);
+            char b = static_cast<char>(group & 0xff);
+            left->insert_data(&a, 1);
+            right->insert_data(&b, 1);
+            expected[row] = &states[group];
+        }
+        auto keys = cache.key_columns({left.get(), right.get()}, places.size());
+        ASSERT_TRUE(keys);
+        if (!reverse) {
+            ASSERT_FALSE(cache.find_all(*keys, places.size(), places.data()));
+            cache.remember(*keys, places.size(), expected.data());
+        } else {
+            ASSERT_TRUE(cache.find_all(*keys, places.size(), places.data()));
+            ASSERT_EQ(expected, places);
+        }
+    }
+    EXPECT_GE(cache.memory_usage() - initial, states.size() * sizeof(AggregateDataPtr));
+}
+
+} // namespace
 } // namespace doris
