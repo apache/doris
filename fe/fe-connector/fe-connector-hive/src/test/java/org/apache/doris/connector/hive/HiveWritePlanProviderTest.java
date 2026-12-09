@@ -48,6 +48,7 @@ import org.apache.doris.thrift.THivePartition;
 import org.apache.doris.thrift.THiveTableSink;
 import org.apache.doris.thrift.TNetworkAddress;
 
+import org.apache.hadoop.hive.common.FileUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -58,6 +59,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Supplier;
 
 /**
@@ -66,11 +68,12 @@ import java.util.function.Supplier;
  * Mockito).
  *
  * <p><b>WHY this matters:</b> the {@code THiveTableSink} assembly moved out of the fe-core planner into the
- * connector. The sink Thrift goes to BE unchanged (zero BE change), so every field must be byte-identical to
- * the legacy sink: the tagged column list, the existing-partition list, bucket info, file format/compression,
- * the staging-vs-in-place location, the SerDe delimiters, and the overwrite flag. A parity-by-omission (a
- * dropped/mis-tagged field) silently corrupts hive writes once hive cuts over. Each assertion pins the WHY the
- * field is load-bearing for BE.</p>
+ * connector. The sink Thrift structure goes to BE unchanged (zero BE change), so every field must match the
+ * legacy sink in structure and semantics: the tagged column list, bucket info, file format/compression, the
+ * staging-vs-in-place location, the SerDe delimiters, and the overwrite flag. The existing-partition list is
+ * semantically equivalent, but a fully static string write may carry only its target partition instead of the
+ * full listing. A parity-by-omission (a dropped/mis-tagged field) silently corrupts hive writes once hive cuts
+ * over. Each assertion pins the WHY the field is load-bearing for BE.</p>
  */
 public class HiveWritePlanProviderTest {
 
@@ -627,6 +630,288 @@ public class HiveWritePlanProviderTest {
     // ───────────────────────────── existing partitions ─────────────────────────────
 
     @Test
+    public void fullyStaticWritesLoadOnlyTargetWithoutListingPartitions() {
+        for (boolean overwrite : Arrays.asList(false, true)) {
+            for (String key : Arrays.asList("dt", "DT", "Dt")) {
+                RecordingHmsClient client = new RecordingHmsClient();
+                client.table = tableBuilder().partitionKeys(Collections.singletonList(col("dt", "string"))).build();
+                client.rejectPartitionListing = true;
+                client.partitions = Arrays.asList(
+                        partition(Collections.singletonList("2026-10-19")),
+                        partition(Collections.singletonList("2026-10-20")));
+
+                THiveTableSink sink = planSink(client, new RecordingConnectorContext(),
+                        handle().overwrite(overwrite).staticSpec(Collections.singletonMap(key, "2026-10-19")));
+
+                Assertions.assertEquals(Collections.singletonList("dt=2026-10-19"), client.requestedPartitions);
+                Assertions.assertEquals(1, sink.getPartitionsSize());
+                Assertions.assertEquals(Collections.singletonList("2026-10-19"),
+                        sink.getPartitions().get(0).getValues());
+                Assertions.assertEquals(overwrite, sink.isOverwrite());
+            }
+        }
+    }
+
+    @Test
+    public void staticPartitionNamesFollowSchemaOrderAndEscapeValues() {
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = tableBuilder().partitionKeys(Arrays.asList(col("dt", "string"), col("region", "string")))
+                .build();
+        client.rejectPartitionListing = true;
+        Map<String, String> spec = new java.util.LinkedHashMap<>();
+        spec.put("REGION", "a/b=c%z");
+        spec.put("DT", "2026-10-19");
+        client.partitions = Collections.singletonList(partition(Arrays.asList("2026-10-19", "a/b=c%z")));
+
+        THiveTableSink sink = planSink(client, new RecordingConnectorContext(), handle().staticSpec(spec));
+
+        Assertions.assertEquals(Collections.singletonList("dt=2026-10-19/region=a%2Fb%3Dc%25z"),
+                client.requestedPartitions);
+        Assertions.assertEquals(Arrays.asList("2026-10-19", "a/b=c%z"), sink.getPartitions().get(0).getValues());
+    }
+
+    @Test
+    public void missingStaticTargetDoesNotLoadUnrelatedPartitions() {
+        for (boolean overwrite : Arrays.asList(false, true)) {
+            RecordingHmsClient client = new RecordingHmsClient();
+            client.table = tableBuilder().partitionKeys(Collections.singletonList(col("dt", "string"))).build();
+            client.rejectPartitionListing = true;
+            client.partitions = Collections.singletonList(partition(Collections.singletonList("old")));
+
+            THiveTableSink sink = planSink(client, new RecordingConnectorContext(),
+                    handle().overwrite(overwrite).staticSpec(Collections.singletonMap("DT", "new")));
+
+            Assertions.assertEquals(Collections.singletonList("dt=new"), client.requestedPartitions);
+            Assertions.assertTrue(sink.getPartitions().isEmpty(), "BE must classify the absent target as NEW");
+        }
+    }
+
+    @Test
+    public void emptyStringStaticValueUsesHiveDefaultPartition() {
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = tableBuilder().partitionKeys(Collections.singletonList(col("dt", "string"))).build();
+        client.rejectPartitionListing = true;
+        client.partitions = Collections.singletonList(
+                partition(Collections.singletonList("__HIVE_DEFAULT_PARTITION__")));
+
+        THiveTableSink sink = planSink(client, new RecordingConnectorContext(),
+                handle().staticSpec(Collections.singletonMap("DT", "")));
+
+        Assertions.assertEquals(Collections.singletonList("dt=__HIVE_DEFAULT_PARTITION__"),
+                client.requestedPartitions);
+        Assertions.assertEquals(1, sink.getPartitionsSize());
+    }
+
+    @Test
+    public void sqlNullStaticValueRetainsFullListing() {
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = tableBuilder().partitionKeys(Collections.singletonList(col("dt", "string"))).build();
+        client.partitionNames = Collections.singletonList("dt=__HIVE_DEFAULT_PARTITION__");
+        client.partitions = Collections.singletonList(
+                partition(Collections.singletonList("__HIVE_DEFAULT_PARTITION__")));
+        WriteHandle writeHandle = handle().staticSpec(Collections.singletonMap("DT", "NULL"))
+                .staticNullKeys(Collections.singleton("DT"));
+
+        THiveTableSink sink = planSink(client, new RecordingConnectorContext(), writeHandle);
+
+        Assertions.assertTrue(client.calls.contains("listPartitionNames"));
+        Assertions.assertEquals(1, sink.getPartitionsSize());
+    }
+
+    @Test
+    public void staticPartitionLookupUsesCastValues() {
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = tableBuilder().partitionKeys(Collections.singletonList(col("dt", "string"))).build();
+        client.rejectPartitionListing = true;
+        WriteHandle writeHandle = handle().staticSpec(Collections.singletonMap("DT", "too-long"));
+        writeHandle.castStaticSpec = Collections.singletonMap("DT", "too");
+
+        planSink(client, new RecordingConnectorContext(), writeHandle);
+
+        Assertions.assertEquals(Collections.singletonList("dt=too"), client.requestedPartitions,
+                "metadata must locate the partition from the value actually materialized into the row");
+    }
+
+    @Test
+    public void partialAndNullStaticSpecsRetainFullPartitionListing() {
+        for (Map<String, String> spec : Arrays.asList(Collections.<String, String>emptyMap(),
+                Collections.singletonMap("DT", "x"), Collections.<String, String>singletonMap("DT", null))) {
+            RecordingHmsClient client = new RecordingHmsClient();
+            client.table = tableBuilder().partitionKeys(Arrays.asList(col("dt", "string"), col("region", "string")))
+                    .build();
+            client.partitionNames = Collections.singletonList("dt=x/region=bj");
+            client.partitions = Collections.singletonList(partition(Arrays.asList("x", "bj")));
+
+            THiveTableSink sink = planSink(client, new RecordingConnectorContext(), handle().staticSpec(spec));
+
+            Assertions.assertTrue(client.calls.contains("listPartitionNames"));
+            Assertions.assertEquals(client.partitionNames, client.requestedPartitions);
+            Assertions.assertEquals(1, sink.getPartitionsSize());
+        }
+    }
+
+    @Test
+    public void typedPartitionSpecsRetainFullPartitionListing() {
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = tableBuilder().partitionKeys(Collections.singletonList(col("flag", "boolean"))).build();
+        client.partitionNames = Collections.singletonList("flag=1");
+        client.partitions = Collections.singletonList(partition(Collections.singletonList("1")));
+
+        THiveTableSink sink = planSink(client, new RecordingConnectorContext(),
+                handle().staticSpec(Collections.singletonMap("FLAG", "true")));
+
+        Assertions.assertTrue(client.calls.contains("listPartitionNames"));
+        Assertions.assertEquals(Collections.singletonList("1"), sink.getPartitions().get(0).getValues());
+    }
+
+    @Test
+    public void charAndVarcharPartitionsUseTargetLookup() {
+        // A CHAR/VARCHAR column carries its length in precision, not in typeName; the string-type gate must
+        // still recognize the type and narrow the listing.
+        for (String type : Arrays.asList("CHAR", "VARCHAR")) {
+            RecordingHmsClient client = new RecordingHmsClient();
+            client.table = tableBuilder().partitionKeys(Collections.singletonList(
+                    new ConnectorColumn("dt", ConnectorType.of(type, 8, -1), "", true, null))).build();
+            client.rejectPartitionListing = true;
+            client.partitions = Collections.singletonList(partition(Collections.singletonList("2026-10-19")));
+
+            THiveTableSink sink = planSink(client, new RecordingConnectorContext(),
+                    handle().staticSpec(Collections.singletonMap("DT", "2026-10-19")));
+
+            Assertions.assertEquals(Collections.singletonList("dt=2026-10-19"), client.requestedPartitions);
+            Assertions.assertEquals(1, sink.getPartitionsSize());
+        }
+    }
+
+    @Test
+    public void staleCachedStaticTargetUsesFreshHmsLookup() {
+        // The object cache can still hold a partition that HMS has already dropped. The static target must be
+        // re-read from HMS, otherwise BE sends APPEND and the commit statistics update fails.
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = tableBuilder().partitionKeys(Collections.singletonList(col("dt", "string"))).build();
+        client.rejectPartitionListing = true;
+        client.partitions = Collections.singletonList(partition(Collections.singletonList("2026-10-19")));
+        client.freshPartitions = Collections.emptyList();
+
+        THiveTableSink sink = planSink(client, new RecordingConnectorContext(),
+                handle().staticSpec(Collections.singletonMap("DT", "2026-10-19")));
+
+        Assertions.assertEquals(Collections.singletonList("dt=2026-10-19"), client.requestedPartitions);
+        Assertions.assertTrue(sink.getPartitions().isEmpty(),
+                "a dropped target must be absent from the sink so BE classifies it as NEW");
+        Assertions.assertTrue(client.calls.stream().anyMatch(c -> c.startsWith("getExistingPartitionsFresh")),
+                "the static target must bypass the partition-object cache; calls=" + client.calls);
+        Assertions.assertFalse(client.calls.stream().anyMatch(c -> c.startsWith("getExistingPartitions:")),
+                "the cached lookup must not prove existence; calls=" + client.calls);
+    }
+
+    @Test
+    public void mixedStaticSpecDoesNotEvaluateCastBeforeCompleteness() {
+        // PARTITION(p=123) leaves q dynamic. The row path never asks FE to cast 123 to CHAR(2), so the
+        // completeness check must run before the cast spec is evaluated.
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = tableBuilder().partitionKeys(Arrays.asList(
+                new ConnectorColumn("p", ConnectorType.of("CHAR", 2, -1), "", true, null),
+                col("q", "string"))).build();
+        client.partitionNames = Collections.singletonList("p=123/q=bj");
+        client.partitions = Collections.singletonList(partition(Arrays.asList("123", "bj")));
+        boolean[] castEvaluated = {false};
+
+        THiveTableSink sink = planSink(client, new RecordingConnectorContext(),
+                handle().staticSpec(Collections.singletonMap("P", "123"))
+                        .casting(() -> {
+                            castEvaluated[0] = true;
+                            throw new DorisConnectorException("numeric literal cannot be cast to CHAR(2)");
+                        }));
+
+        Assertions.assertFalse(castEvaluated[0],
+                "a mixed static/dynamic write must not cast the static literal at all");
+        Assertions.assertTrue(client.calls.contains("listPartitionNames"));
+        Assertions.assertEquals(1, sink.getPartitionsSize());
+    }
+
+    @Test
+    public void fullyStaticUncastableSpecFallsBackToFullListing() {
+        // Inject a cast failure after eligibility has been established.
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = tableBuilder().partitionKeys(Collections.singletonList(col("p", "string"))).build();
+        client.partitionNames = Collections.singletonList("p=x");
+        client.partitions = Collections.singletonList(partition(Collections.singletonList("x")));
+        boolean[] castEvaluated = {false};
+
+        THiveTableSink sink = planSink(client, new RecordingConnectorContext(),
+                handle().staticSpec(Collections.singletonMap("P", "x")).casting(() -> {
+                    castEvaluated[0] = true;
+                    throw new DorisConnectorException("cannot evaluate partition lookup cast");
+                }));
+
+        Assertions.assertTrue(castEvaluated[0], "the test must reach the cast fallback");
+        Assertions.assertTrue(client.calls.contains("listPartitionNames"),
+                "an uncastable fully static spec must keep the full listing");
+        Assertions.assertEquals(1, sink.getPartitionsSize());
+    }
+
+    @Test
+    public void staticPartitionCastBindingFailureDoesNotFallBack() {
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = tableBuilder().partitionKeys(Collections.singletonList(col("dt", "string"))).build();
+        IllegalStateException failure = new IllegalStateException("static partition values are not bound");
+
+        WriteHandle writeHandle = handle().staticSpec(Collections.singletonMap("DT", "2026-10-19"))
+                .casting(() -> {
+                    throw failure;
+                });
+
+        Assertions.assertSame(failure, Assertions.assertThrows(IllegalStateException.class,
+                () -> planSink(client, new RecordingConnectorContext(), writeHandle)));
+        Assertions.assertFalse(client.calls.contains("listPartitionNames"));
+    }
+
+    @Test
+    public void numericStaticLiteralRetainsFullListing() {
+        // A numeric literal can render as "1E+3" in FE planning and "1000" on BE. The lookup must keep the
+        // full listing so an existing p=1000 partition is found instead of being classified NEW.
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = tableBuilder().partitionKeys(Collections.singletonList(col("p", "string"))).build();
+        client.partitionNames = Collections.singletonList("p=1000");
+        client.partitions = Collections.singletonList(partition(Collections.singletonList("1000")));
+        boolean[] castEvaluated = {false};
+
+        THiveTableSink sink = planSink(client, new RecordingConnectorContext(),
+                handle().staticSpec(Collections.singletonMap("P", "1000"))
+                        .onlyStringStaticPartitionLiterals(false)
+                        .casting(() -> {
+                            castEvaluated[0] = true;
+                            return Collections.singletonMap("P", "1E+3");
+                        }));
+
+        Assertions.assertFalse(castEvaluated[0],
+                "a numeric literal must not use the FE cast to narrow the lookup");
+        Assertions.assertTrue(client.calls.contains("listPartitionNames"));
+        Assertions.assertEquals(1, sink.getPartitionsSize());
+        Assertions.assertEquals(Collections.singletonList("1000"), sink.getPartitions().get(0).getValues());
+    }
+
+    @Test
+    public void numericLookingStringStaticLiteralStillUsesTargetLookup() {
+        RecordingHmsClient client = new RecordingHmsClient();
+        client.table = tableBuilder().partitionKeys(Collections.singletonList(col("p", "string"))).build();
+        client.rejectPartitionListing = true;
+        client.partitions = Collections.singletonList(partition(Collections.singletonList("1000")));
+
+        THiveTableSink sink = planSink(client, new RecordingConnectorContext(),
+                handle().staticSpec(Collections.singletonMap("P", "1000")));
+
+        Assertions.assertEquals(Collections.singletonList("p=1000"), client.requestedPartitions);
+        Assertions.assertEquals(1, sink.getPartitionsSize());
+    }
+
+    private static HmsPartitionInfo partition(List<String> values) {
+        return new HmsPartitionInfo(values, "oss://bucket/db/t/partition", PARQUET_INPUT_FORMAT,
+                TEXT_OUTPUT_FORMAT, LAZY_SIMPLE_SERDE, Collections.emptyMap());
+    }
+
+    @Test
     public void planWritePartitionedTableEmitsExistingPartitions() {
         // For a partitioned table BE needs the existing partition dirs (to distinguish APPEND from NEW); the
         // list is fetched live. Each THivePartition carries its values, its own file format, and its in-place
@@ -783,6 +1068,11 @@ public class HiveWritePlanProviderTest {
         private boolean overwrite;
         private List<ConnectorColumn> boundTargetColumns = Collections.emptyList();
         private String boundWriteMetadataIdentity;
+        private Map<String, String> staticSpec = Collections.emptyMap();
+        private Set<String> staticPartitionNullKeys = Collections.emptySet();
+        private Map<String, String> castStaticSpec;
+        private Supplier<Map<String, String>> castStaticSpecSupplier;
+        private boolean onlyStringStaticPartitionLiterals = true;
 
         WriteHandle(ConnectorTableHandle tableHandle) {
             this.tableHandle = tableHandle;
@@ -790,6 +1080,26 @@ public class HiveWritePlanProviderTest {
 
         WriteHandle overwrite(boolean v) {
             this.overwrite = v;
+            return this;
+        }
+
+        WriteHandle staticSpec(Map<String, String> spec) {
+            this.staticSpec = spec;
+            return this;
+        }
+
+        WriteHandle staticNullKeys(Set<String> keys) {
+            this.staticPartitionNullKeys = keys;
+            return this;
+        }
+
+        WriteHandle onlyStringStaticPartitionLiterals(boolean value) {
+            this.onlyStringStaticPartitionLiterals = value;
+            return this;
+        }
+
+        WriteHandle casting(Supplier<Map<String, String>> supplier) {
+            this.castStaticSpecSupplier = supplier;
             return this;
         }
 
@@ -825,7 +1135,25 @@ public class HiveWritePlanProviderTest {
 
         @Override
         public Map<String, String> getStaticPartitionSpec() {
-            return Collections.emptyMap();
+            return staticSpec;
+        }
+
+        @Override
+        public Set<String> getStaticPartitionNullKeys() {
+            return staticPartitionNullKeys;
+        }
+
+        @Override
+        public boolean hasOnlyStringStaticPartitionLiterals() {
+            return onlyStringStaticPartitionLiterals;
+        }
+
+        @Override
+        public Map<String, String> getCastStaticPartitionSpec() {
+            if (castStaticSpecSupplier != null) {
+                return castStaticSpecSupplier.get();
+            }
+            return castStaticSpec == null ? staticSpec : castStaticSpec;
         }
 
         @Override
@@ -925,6 +1253,9 @@ public class HiveWritePlanProviderTest {
         private Map<String, String> defaultValues = Collections.emptyMap();
         private List<String> partitionNames = Collections.emptyList();
         private List<HmsPartitionInfo> partitions = Collections.emptyList();
+        private List<HmsPartitionInfo> freshPartitions;
+        private List<String> requestedPartitions = Collections.emptyList();
+        private boolean rejectPartitionListing;
 
         @Override
         public List<String> listDatabases() {
@@ -972,6 +1303,9 @@ public class HiveWritePlanProviderTest {
 
         @Override
         public List<String> listPartitionNames(String dbName, String tableName, int maxParts) {
+            if (rejectPartitionListing) {
+                throw new AssertionError("fully static writes must not list unrelated partitions");
+            }
             calls.add("listPartitionNames");
             return partitionNames;
         }
@@ -979,7 +1313,37 @@ public class HiveWritePlanProviderTest {
         @Override
         public List<HmsPartitionInfo> getPartitions(String dbName, String tableName, List<String> partNames) {
             calls.add("getPartitions:" + partNames);
+            requestedPartitions = new ArrayList<>(partNames);
             return partitions;
+        }
+
+        @Override
+        public List<HmsPartitionInfo> getExistingPartitions(String dbName, String tableName, List<String> partNames) {
+            calls.add("getExistingPartitions:" + partNames);
+            getPartitions(dbName, tableName, partNames);
+            return filterExisting(partNames, partitions);
+        }
+
+        @Override
+        public List<HmsPartitionInfo> getExistingPartitionsFresh(
+                String dbName, String tableName, List<String> partNames) {
+            calls.add("getExistingPartitionsFresh:" + partNames);
+            requestedPartitions = new ArrayList<>(partNames);
+            return filterExisting(partNames, freshPartitions == null ? partitions : freshPartitions);
+        }
+
+        private List<HmsPartitionInfo> filterExisting(List<String> partNames, List<HmsPartitionInfo> source) {
+            List<String> keys = new ArrayList<>();
+            for (ConnectorColumn column : table.getPartitionKeys()) {
+                keys.add(column.getName());
+            }
+            List<HmsPartitionInfo> existing = new ArrayList<>();
+            for (HmsPartitionInfo partition : source) {
+                if (partNames.contains(FileUtils.makePartName(keys, partition.getValues()))) {
+                    existing.add(partition);
+                }
+            }
+            return existing;
         }
 
         @Override

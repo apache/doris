@@ -148,8 +148,8 @@ public class PluginDrivenTableSink extends BaseExternalTableDataSink {
         // EXPLAIN), so the connector derives the detail from the write handle.
         ConnectorWriteHandle handle = new PluginDrivenWriteHandle(
                 tableHandle, connectorColumns, boundTargetColumns, false, Collections.emptyMap(),
-                Collections.emptySet(), Collections::emptyMap, null, null, Optional.empty(), writeOperation,
-                writesDataFiles, requireMergeCardinalityCheck, beExecVersion);
+                Collections.emptySet(), Collections::emptyMap, false, null, null, Optional.empty(),
+                writeOperation, writesDataFiles, requireMergeCardinalityCheck, beExecVersion);
         writePlanProvider.appendExplainInfo(sb, prefix, connectorSession, handle);
         return sb.toString();
     }
@@ -177,6 +177,7 @@ public class PluginDrivenTableSink extends BaseExternalTableDataSink {
         Map<String, String> writeContext = Collections.emptyMap();
         Set<String> staticPartitionNullKeys = Collections.emptySet();
         Supplier<Map<String, String>> castStaticPartitionSpec = Collections::emptyMap;
+        boolean onlyStringStaticPartitionLiterals = false;
         Optional<String> branchName = Optional.empty();
         if (insertCtx.isPresent() && insertCtx.get() instanceof PluginDrivenInsertCommandContext) {
             PluginDrivenInsertCommandContext ctx = (PluginDrivenInsertCommandContext) insertCtx.get();
@@ -184,6 +185,7 @@ public class PluginDrivenTableSink extends BaseExternalTableDataSink {
             writeContext = ctx.getStaticPartitionSpec();
             staticPartitionNullKeys = ctx.getStaticPartitionNullKeys();
             castStaticPartitionSpec = ctx::castStaticPartitionSpec;
+            onlyStringStaticPartitionLiterals = ctx.hasOnlyStringStaticPartitionLiterals();
             branchName = ctx.getBranchName();
         }
         ConnectorTableHandle boundTableHandle = tableHandle;
@@ -198,8 +200,8 @@ public class PluginDrivenTableSink extends BaseExternalTableDataSink {
         }
         ConnectorWriteHandle handle = new PluginDrivenWriteHandle(
                 boundTableHandle, connectorColumns, boundTargetColumns, overwrite, writeContext,
-                staticPartitionNullKeys, castStaticPartitionSpec, writeSortInfo,
-                boundWriteMetadataIdentity, branchName, writeOperation, writesDataFiles,
+                staticPartitionNullKeys, castStaticPartitionSpec, onlyStringStaticPartitionLiterals,
+                writeSortInfo, boundWriteMetadataIdentity, branchName, writeOperation, writesDataFiles,
                 requireMergeCardinalityCheck, beExecVersion);
         ConnectorSinkPlan sinkPlan = writePlanProvider.planWrite(connectorSession, handle);
         this.tDataSink = sinkPlan.getDataSink();
@@ -236,6 +238,7 @@ public class PluginDrivenTableSink extends BaseExternalTableDataSink {
         // Computed on demand, so only a connector that reads the cast values can fail on a value that does not
         // fit its column type.
         private final Supplier<Map<String, String>> castStaticPartitionSpec;
+        private final boolean onlyStringStaticPartitionLiterals;
         private final TSortInfo sortInfo;
         private final String boundWriteMetadataIdentity;
         private final Optional<String> branchName;
@@ -248,7 +251,7 @@ public class PluginDrivenTableSink extends BaseExternalTableDataSink {
                 List<ConnectorColumn> boundTargetColumns, boolean overwrite,
                 Map<String, String> writeContext, Set<String> staticPartitionNullKeys,
                 Supplier<Map<String, String>> castStaticPartitionSpec,
-                TSortInfo sortInfo, String boundWriteMetadataIdentity,
+                boolean onlyStringStaticPartitionLiterals, TSortInfo sortInfo, String boundWriteMetadataIdentity,
                 Optional<String> branchName, WriteOperation writeOperation,
                 boolean writesDataFiles, boolean requireMergeCardinalityCheck,
                 int beExecVersion) {
@@ -259,6 +262,7 @@ public class PluginDrivenTableSink extends BaseExternalTableDataSink {
             this.writeContext = writeContext;
             this.staticPartitionNullKeys = staticPartitionNullKeys;
             this.castStaticPartitionSpec = castStaticPartitionSpec;
+            this.onlyStringStaticPartitionLiterals = onlyStringStaticPartitionLiterals;
             this.sortInfo = sortInfo;
             this.boundWriteMetadataIdentity = boundWriteMetadataIdentity;
             this.branchName = branchName == null ? Optional.empty() : branchName;
@@ -331,6 +335,11 @@ public class PluginDrivenTableSink extends BaseExternalTableDataSink {
         @Override
         public Map<String, String> getCastStaticPartitionSpec() {
             return castStaticPartitionSpec.get();
+        }
+
+        @Override
+        public boolean hasOnlyStringStaticPartitionLiterals() {
+            return onlyStringStaticPartitionLiterals;
         }
 
         @Override

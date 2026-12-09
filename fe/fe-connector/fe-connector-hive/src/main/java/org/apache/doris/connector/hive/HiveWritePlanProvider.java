@@ -48,6 +48,8 @@ import org.apache.doris.thrift.TNetworkAddress;
 
 import com.google.common.base.Strings;
 import org.apache.hadoop.fs.Path;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -57,6 +59,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.UUID;
 
 /**
@@ -65,9 +69,10 @@ import java.util.UUID;
  * <p>Builds the opaque {@link THiveTableSink} for a bound write and binds the write to the current
  * {@link HiveConnectorTransaction}: it loads the table under the catalog auth context, opens the write via
  * {@link HiveConnectorTransaction#beginWrite} (which applies the begin-guards, incl. the transactional-table
- * reject), then assembles the sink Thrift from the same loaded table. The Thrift is
- * byte-identical to the legacy fe-core {@code planner.HiveTableSink.bindDataSink} (zero BE change), so the
- * BE writer is unaffected by the migration.</p>
+ * reject), then assembles the sink Thrift from the same loaded table. The Thrift structure is unchanged from
+ * the legacy fe-core {@code planner.HiveTableSink.bindDataSink} (zero BE change), so the BE writer is
+ * unaffected by the migration. The existing-partition list is semantically equivalent, but a fully static
+ * string write may carry only its target partition instead of the full listing.</p>
  *
  * <p><b>Scope.</b> INSERT / OVERWRITE only ({@code THiveTableSink}); an overwriting INSERT is promoted to the
  * OVERWRITE operation in {@link #buildWriteContext}. The write distribution capability
@@ -81,6 +86,7 @@ import java.util.UUID;
  */
 public class HiveWritePlanProvider implements ConnectorWritePlanProvider {
 
+    private static final Logger LOG = LogManager.getLogger(HiveWritePlanProvider.class);
     private static final String WRITE_METADATA_SCOPE_PREFIX = "hive-write-metadata:";
 
     private final HmsClient hmsClient;
@@ -256,7 +262,7 @@ public class HiveWritePlanProvider implements ConnectorWritePlanProvider {
         tSink.setColumns(buildColumns(table));
 
         // Existing partitions (partitioned table only; empty otherwise).
-        tSink.setPartitions(buildExistingPartitions(table));
+        tSink.setPartitions(buildExistingPartitions(table, handle));
 
         // Bucket info.
         THiveBucket bucketInfo = new THiveBucket();
@@ -322,18 +328,20 @@ public class HiveWritePlanProvider implements ConnectorWritePlanProvider {
         return columns;
     }
 
-    // Port of legacy HiveTableSink.setPartitionValues: for a partitioned table, list live partitions and
-    // convert each to a THivePartition (values + per-partition file format + in-place location). Live/uncached
-    // (matches the scan path; registered deviation DV-INC4-livepart). HmsClient calls self-authenticate.
-    private List<THivePartition> buildExistingPartitions(HmsTableInfo table) {
+    // Load only the target of a fully static string-partition write. Other writes retain the full listing.
+    // Missing partitions are omitted by getExistingPartitions and classified as NEW by BE.
+    private List<THivePartition> buildExistingPartitions(HmsTableInfo table, ConnectorWriteHandle handle) {
         List<THivePartition> partitions = new ArrayList<>();
         if (table.getPartitionKeys().isEmpty()) {
             return partitions;
         }
-        List<String> partitionNames = hmsClient.listPartitionNames(
-                table.getDbName(), table.getTableName(), -1);
-        List<HmsPartitionInfo> hmsPartitions = hmsClient.getExistingPartitions(
-                table.getDbName(), table.getTableName(), partitionNames);
+        Optional<String> staticPartitionName = fullyStaticPartitionName(table, handle);
+        List<String> partitionNames = staticPartitionName.map(Collections::singletonList)
+                .orElseGet(() -> hmsClient.listPartitionNames(table.getDbName(), table.getTableName(), -1));
+        // A cached partition object can outlive an external drop; the static target needs a live HMS answer.
+        List<HmsPartitionInfo> hmsPartitions = staticPartitionName.isPresent()
+                ? hmsClient.getExistingPartitionsFresh(table.getDbName(), table.getTableName(), partitionNames)
+                : hmsClient.getExistingPartitions(table.getDbName(), table.getTableName(), partitionNames);
         for (HmsPartitionInfo partition : hmsPartitions) {
             THivePartition hivePartition = new THivePartition();
             hivePartition.setValues(partition.getValues());
@@ -349,6 +357,65 @@ public class HiveWritePlanProvider implements ConnectorWritePlanProvider {
             partitions.add(hivePartition);
         }
         return partitions;
+    }
+
+    private static Optional<String> fullyStaticPartitionName(HmsTableInfo table, ConnectorWriteHandle handle) {
+        // Non-string target types can render differently in FE planning and the BE writer.
+        // Only string targets whose source values are also string literals are eligible.
+        for (ConnectorColumn column : table.getPartitionKeys()) {
+            String type = column.getType().getTypeName();
+            if (!"STRING".equalsIgnoreCase(type) && !"VARCHAR".equalsIgnoreCase(type)
+                    && !"CHAR".equalsIgnoreCase(type)) {
+                return Optional.empty();
+            }
+        }
+        // Decide completeness from the literal spec BEFORE asking the handle to cast it: a partially specified
+        // write can carry a literal whose FE cast fails even though another partition key is dynamic and the
+        // full listing would be used. A missing or SQL NULL key is not a fully static write.
+        Map<String, String> literalSpec = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        literalSpec.putAll(handle.getStaticPartitionSpec());
+        Set<String> nullKeys = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        nullKeys.addAll(handle.getStaticPartitionNullKeys());
+        for (ConnectorColumn column : table.getPartitionKeys()) {
+            String literal = literalSpec.get(column.getName());
+            if (literal == null || nullKeys.contains(column.getName())) {
+                return Optional.empty();
+            }
+        }
+        // A non-string source literal can render differently in FE and BE even when the cast succeeds.
+        if (!handle.hasOnlyStringStaticPartitionLiterals()) {
+            return Optional.empty();
+        }
+        // The cast is only for the lookup optimization. If the FE cannot evaluate it, keep the full
+        // listing and leave the row value to BE, as the existing row path does.
+        Map<String, String> castValues;
+        try {
+            castValues = handle.getCastStaticPartitionSpec();
+        } catch (RuntimeException e) {
+            // These indicate a binding or connector implementation bug, not an uncastable literal.
+            if (e instanceof NullPointerException
+                    || e instanceof IllegalStateException
+                    || e instanceof ClassCastException) {
+                throw e;
+            }
+            LOG.debug("Falling back to full partition listing for {}.{}: static partition cast failed ({})",
+                    table.getDbName(), table.getTableName(), e.getClass().getSimpleName());
+            return Optional.empty();
+        }
+        Map<String, String> castSpec = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        castSpec.putAll(castValues);
+        List<String> names = new ArrayList<>(table.getPartitionKeys().size());
+        List<String> values = new ArrayList<>(table.getPartitionKeys().size());
+        for (ConnectorColumn column : table.getPartitionKeys()) {
+            String value = castSpec.get(column.getName());
+            if (value == null) {
+                // The cast spec may omit a key that names no column; fall back to the full listing.
+                return Optional.empty();
+            }
+            names.add(column.getName());
+            values.add(value);
+        }
+        return Optional.of(HiveWriteUtils.makePartName(names, values));
     }
 
     // Port of legacy HiveTableSink.setCompressType: the compression codec is read from the table parameters by

@@ -204,6 +204,17 @@ public interface HmsClient extends Closeable {
     }
 
     /**
+     * Returns the requested partitions that still exist without consulting a local partition-object cache.
+     * A cached object must not be treated as proof of existence when an external system may have dropped the
+     * partition; callers that need a live answer use this instead of {@link #getExistingPartitions}. Missing
+     * partitions are omitted and remote failures propagate.
+     */
+    default List<HmsPartitionInfo> getExistingPartitionsFresh(String dbName, String tableName,
+            List<String> partNames) {
+        return getExistingPartitions(dbName, tableName, partNames);
+    }
+
+    /**
      * Returns partition objects together with transport-invocation batching statistics. Implementations that do not
      * expose transport details retain the regular result and report a logical-only event.
      */

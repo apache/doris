@@ -409,6 +409,25 @@ public class CachingHmsClientTest {
     }
 
     @Test
+    public void freshPartitionLookupBypassesTheObjectCache() {
+        RecordingHmsClient delegate = new RecordingHmsClient();
+        CachingHmsClient cache = cache(delegate, Collections.emptyMap());
+        List<String> names = Collections.singletonList("p=1");
+
+        HmsPartitionInfo cached = cache.getPartitions("db", "t", names).get(0);
+        Assertions.assertEquals(1, delegate.getPartitionsCalls);
+        Assertions.assertSame(cached, cache.getExistingPartitions("db", "t", names).get(0),
+                "the existing lookup still serves the cached object");
+        Assertions.assertEquals(1, delegate.getPartitionsCalls);
+
+        delegate.absentPartitionNames.add("p=1");
+        Assertions.assertTrue(cache.getExistingPartitionsFresh("db", "t", names).isEmpty(),
+                "a fresh lookup must observe the external drop");
+        Assertions.assertEquals(2, delegate.getPartitionsCalls,
+                "a fresh lookup must not use the cached object as proof of existence");
+    }
+
+    @Test
     public void getPartitionsSharesPerPartitionEntriesAcrossRequests() {
         RecordingHmsClient delegate = new RecordingHmsClient();
         CachingHmsClient cache = cache(delegate, Collections.emptyMap());

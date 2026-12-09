@@ -79,6 +79,12 @@ public class PluginDrivenInsertCommandContext extends BaseExternalTableInsertCom
         return staticPartitionNullKeys;
     }
 
+    /** Whether the captured partition values are all string literals before target-type coercion. */
+    public boolean hasOnlyStringStaticPartitionLiterals() {
+        return !staticPartitionLiterals.isEmpty()
+                && staticPartitionLiterals.values().stream().allMatch(StringLikeLiteral.class::isInstance);
+    }
+
     /** Retains literal partition values and distinguishes SQL NULL from the string "NULL". */
     public void setStaticPartitionSpecFromExpressions(Map<String, Expression> partitionValues) {
         setStaticPartitionSpecFromExpressions(partitionValues, Collections.emptyList());
