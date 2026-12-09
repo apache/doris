@@ -326,7 +326,7 @@ TEST_F(BlockFileCacheTest, evict_scan_untouched_or_hot_donor_allows_self_evictio
     settings.storage = "memory";
     BlockFileCache cache((caches_dir / "untouched_donor").string(), settings);
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     auto disposable = BlockFileCache::hash("restored_disposable");
     auto normal = BlockFileCache::hash("normal");

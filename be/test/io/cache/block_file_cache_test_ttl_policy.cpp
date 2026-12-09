@@ -123,7 +123,7 @@ void sweep_all(BlockFileCache& cache, int64_t now) {
 
 void open_cache(BlockFileCache& cache) {
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 }
 
 bool is_cached(BlockFileCache& cache, const std::string& key, size_t index) {
