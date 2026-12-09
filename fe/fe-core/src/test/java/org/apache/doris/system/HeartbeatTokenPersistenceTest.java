@@ -28,6 +28,7 @@ import org.apache.doris.thrift.TMasterInfo;
 
 import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -39,10 +40,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class HeartbeatTokenPersistenceTest {
     private HeartbeatMgr manager;
@@ -94,7 +91,7 @@ class HeartbeatTokenPersistenceTest {
     void recordsTimeAfterSuccessfulWriteAndPreservesItAcrossHeartbeats() {
         AtomicLong writeCompleted = new AtomicLong();
         Mockito.doAnswer(invocation -> {
-            assertTrue(manager.getTokenPersistTimeMs(pending).isEmpty());
+            Assertions.assertTrue(manager.getTokenPersistTimeMs(pending).isEmpty());
             writeCompleted.set(System.currentTimeMillis());
             return null;
         }).when(editLog).logHeartbeat(Mockito.any());
@@ -102,24 +99,24 @@ class HeartbeatTokenPersistenceTest {
         ArgumentCaptor<HbPackage> records = ArgumentCaptor.forClass(HbPackage.class);
         Mockito.verify(editLog).logHeartbeat(records.capture());
         HbPackage record = records.getValue();
-        assertTrue(record.getHbResults().isEmpty());
-        assertEquals(pending.getTokens(), record.getTokens());
-        assertEquals("T1", record.getActiveSigningTokenId());
+        Assertions.assertTrue(record.getHbResults().isEmpty());
+        Assertions.assertEquals(pending.getTokens(), record.getTokens());
+        Assertions.assertEquals("T1", record.getActiveSigningTokenId());
         long firstTime = manager.getTokenPersistTimeMs(pending).orElseThrow();
-        assertTrue(firstTime - writeCompleted.get() >= 0);
-        assertTrue(System.currentTimeMillis() - firstTime >= 0);
+        Assertions.assertTrue(firstTime - writeCompleted.get() >= 0);
+        Assertions.assertTrue(System.currentTimeMillis() - firstTime >= 0);
 
         Mockito.doNothing().when(editLog).logHeartbeat(Mockito.any());
         manager.runAfterCatalogReady();
-        assertEquals(firstTime, manager.getTokenPersistTimeMs(pending).orElseThrow());
+        Assertions.assertEquals(firstTime, manager.getTokenPersistTimeMs(pending).orElseThrow());
         Mockito.verify(editLog, Mockito.times(2)).logHeartbeat(Mockito.any());
     }
 
     @Test
     void failedWritesDoNotStartTheDelayForANewSnapshot() {
         Mockito.doThrow(new IllegalStateException("journal failure")).when(editLog).logHeartbeat(Mockito.any());
-        assertThrows(IllegalStateException.class, () -> manager.runAfterCatalogReady());
-        assertTrue(manager.getTokenPersistTimeMs(pending).isEmpty());
+        Assertions.assertThrows(IllegalStateException.class, () -> manager.runAfterCatalogReady());
+        Assertions.assertTrue(manager.getTokenPersistTimeMs(pending).isEmpty());
         Mockito.verify(tokens, Mockito.never()).advance(env);
         Mockito.doNothing().when(editLog).logHeartbeat(Mockito.any());
         manager.runAfterCatalogReady();
@@ -128,38 +125,38 @@ class HeartbeatTokenPersistenceTest {
         TokenManager.Snapshot activated = new TokenManager.Snapshot(pending.getTokens(), "T2");
         Mockito.when(tokens.getSnapshot()).thenReturn(activated);
         Mockito.doThrow(new IllegalStateException("journal failure")).when(editLog).logHeartbeat(Mockito.any());
-        assertThrows(IllegalStateException.class, () -> manager.runAfterCatalogReady());
-        assertTrue(manager.getTokenPersistTimeMs(activated).isEmpty());
-        assertEquals(firstTime, manager.getTokenPersistTimeMs(pending).orElseThrow());
+        Assertions.assertThrows(IllegalStateException.class, () -> manager.runAfterCatalogReady());
+        Assertions.assertTrue(manager.getTokenPersistTimeMs(activated).isEmpty());
+        Assertions.assertEquals(firstTime, manager.getTokenPersistTimeMs(pending).orElseThrow());
     }
 
     @Test
     void advancesOnlyAfterLoggingAndPersistsTheChangeInTheNextRound() {
         TokenManager.Snapshot activated = new TokenManager.Snapshot(pending.getTokens(), "T2");
         Mockito.doAnswer(invocation -> {
-            assertTrue(manager.getTokenPersistTimeMs(pending).isPresent());
+            Assertions.assertTrue(manager.getTokenPersistTimeMs(pending).isPresent());
             Mockito.when(tokens.getSnapshot()).thenReturn(activated);
             return null;
         }).when(tokens).advance(env);
         manager.runAfterCatalogReady();
-        assertTrue(manager.getTokenPersistTimeMs(activated).isEmpty());
+        Assertions.assertTrue(manager.getTokenPersistTimeMs(activated).isEmpty());
         Mockito.doNothing().when(tokens).advance(env);
         manager.runAfterCatalogReady();
         ArgumentCaptor<HbPackage> records = ArgumentCaptor.forClass(HbPackage.class);
         Mockito.verify(editLog, Mockito.times(2)).logHeartbeat(records.capture());
-        assertEquals("T1", records.getAllValues().get(0).getActiveSigningTokenId());
-        assertEquals("T2", records.getAllValues().get(1).getActiveSigningTokenId());
-        assertTrue(manager.getTokenPersistTimeMs(activated).isPresent());
+        Assertions.assertEquals("T1", records.getAllValues().get(0).getActiveSigningTokenId());
+        Assertions.assertEquals("T2", records.getAllValues().get(1).getActiveSigningTokenId());
+        Assertions.assertTrue(manager.getTokenPersistTimeMs(activated).isPresent());
     }
 
     @Test
     void masterChangeRequiresTheRecoveredSnapshotToBePersistedAgain() {
         manager.runAfterCatalogReady();
-        assertTrue(manager.getTokenPersistTimeMs(pending).isPresent());
+        Assertions.assertTrue(manager.getTokenPersistTimeMs(pending).isPresent());
         manager.setMaster(1, "cluster-token", 8);
-        assertTrue(manager.getTokenPersistTimeMs(pending).isEmpty());
+        Assertions.assertTrue(manager.getTokenPersistTimeMs(pending).isEmpty());
         long beforeWrite = System.currentTimeMillis();
         manager.runAfterCatalogReady();
-        assertTrue(manager.getTokenPersistTimeMs(pending).orElseThrow() - beforeWrite >= 0);
+        Assertions.assertTrue(manager.getTokenPersistTimeMs(pending).orElseThrow() - beforeWrite >= 0);
     }
 }

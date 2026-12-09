@@ -40,16 +40,16 @@ std::string ClusterInfo::get_auth_token() const {
     return _curr_auth_token;
 }
 
-bool ClusterInfo::check_auth_token(const std::string& token) const {
-    if (token.empty()) {
+bool ClusterInfo::check_auth_token(const std::string& auth_token) const {
+    if (auth_token.empty()) {
         return false;
     }
     std::lock_guard lock(_auth_token_mutex);
-    if (token == _curr_auth_token || token == _last_auth_token) {
+    if (auth_token == _curr_auth_token || auth_token == _last_auth_token) {
         return true;
     }
     for (const auto& entry : _tokens) {
-        if (entry.second == token) {
+        if (entry.second == auth_token) {
             return true;
         }
     }

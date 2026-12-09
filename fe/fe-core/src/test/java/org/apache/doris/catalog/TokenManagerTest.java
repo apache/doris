@@ -27,6 +27,7 @@ import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.system.HeartbeatMgr;
 
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -38,13 +39,6 @@ import java.io.DataOutputStream;
 import java.util.List;
 import java.util.OptionalLong;
 import java.util.concurrent.TimeUnit;
-
-import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
-import static org.junit.jupiter.api.Assertions.assertSame;
-import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class TokenManagerTest {
     private final Env env = Mockito.mock(Env.class);
@@ -81,7 +75,7 @@ class TokenManagerTest {
         Deencapsulation.setField(manager, "lastRotationTimeMs",
                 System.currentTimeMillis() - TimeUnit.HOURS.toMillis(1));
         manager.advance(env);
-        assertTrue(manager.getSnapshot().hasPendingToken());
+        Assertions.assertTrue(manager.getSnapshot().hasPendingToken());
         return manager.getSnapshot();
     }
 
@@ -103,15 +97,15 @@ class TokenManagerTest {
         String active = pending.getActiveToken().getTokenId();
         // An overdue generation cycle cannot activate a candidate without a successful log write.
         manager.advance(env);
-        assertSame(pending, manager.getSnapshot());
+        Assertions.assertSame(pending, manager.getSnapshot());
         persisted();
         manager.advance(env);
-        assertSame(pending, manager.getSnapshot());
+        Assertions.assertSame(pending, manager.getSnapshot());
         elapsePropagationDelay();
         manager.advance(env);
-        assertFalse(manager.getSnapshot().hasPendingToken());
-        assertNotEquals(active, manager.getSnapshot().getActiveToken().getTokenId());
-        assertTrue(manager.getSnapshot().contains(pending.getActiveToken().getToken()));
+        Assertions.assertFalse(manager.getSnapshot().hasPendingToken());
+        Assertions.assertNotEquals(active, manager.getSnapshot().getActiveToken().getTokenId());
+        Assertions.assertTrue(manager.getSnapshot().contains(pending.getActiveToken().getToken()));
     }
 
     @Test
@@ -119,10 +113,10 @@ class TokenManagerTest {
         Config.token_rotation_wait_timeout_second = 0;
         Snapshot pending = prepare();
         manager.advance(env);
-        assertSame(pending, manager.getSnapshot());
+        Assertions.assertSame(pending, manager.getSnapshot());
         persisted();
         manager.advance(env);
-        assertFalse(manager.getSnapshot().hasPendingToken());
+        Assertions.assertFalse(manager.getSnapshot().hasPendingToken());
     }
 
     @Test
@@ -130,7 +124,7 @@ class TokenManagerTest {
         Snapshot pending = prepare();
         persistedAt(System.currentTimeMillis() + TimeUnit.HOURS.toMillis(1));
         manager.advance(env);
-        assertSame(pending, manager.getSnapshot());
+        Assertions.assertSame(pending, manager.getSnapshot());
     }
 
     @Test
@@ -140,7 +134,7 @@ class TokenManagerTest {
         elapsePropagationDelay();
         Mockito.when(env.getEpoch()).thenReturn(8L);
         manager.advance(env);
-        assertSame(pending, manager.getSnapshot());
+        Assertions.assertSame(pending, manager.getSnapshot());
     }
 
     @Test
@@ -157,16 +151,17 @@ class TokenManagerTest {
         manager.replay(loaded.getTokens(), loaded.getActiveSigningTokenId());
         Mockito.when(env.getEpoch()).thenReturn(8L);
         manager.initializeMaster(env);
-        assertEquals(pending.getActiveToken().getTokenId(), manager.getSnapshot().getActiveToken().getTokenId());
-        assertTrue(manager.getSnapshot().hasPendingToken());
+        Assertions.assertEquals(pending.getActiveToken().getTokenId(),
+                manager.getSnapshot().getActiveToken().getTokenId());
+        Assertions.assertTrue(manager.getSnapshot().hasPendingToken());
         manager.advance(env);
-        assertTrue(manager.getSnapshot().hasPendingToken());
+        Assertions.assertTrue(manager.getSnapshot().hasPendingToken());
         persisted();
         manager.advance(env);
-        assertTrue(manager.getSnapshot().hasPendingToken());
+        Assertions.assertTrue(manager.getSnapshot().hasPendingToken());
         elapsePropagationDelay();
         manager.advance(env);
-        assertFalse(manager.getSnapshot().hasPendingToken());
+        Assertions.assertFalse(manager.getSnapshot().hasPendingToken());
     }
 
     @Test
@@ -180,17 +175,18 @@ class TokenManagerTest {
         elapsePropagationDelay();
         manager.advance(env);
         String activatedToken = manager.getSnapshot().getActiveToken().getToken();
-        assertNotEquals(pending.getActiveToken().getToken(), activatedToken);
+        Assertions.assertNotEquals(pending.getActiveToken().getToken(), activatedToken);
 
         HbPackage restored = HbPackage.read(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
         TokenManager follower = new TokenManager();
         follower.replay(restored.getTokens(), restored.getActiveSigningTokenId());
-        assertEquals(pending.getActiveToken().getToken(), follower.getSnapshot().getActiveToken().getToken());
-        assertTrue(follower.getSnapshot().contains(activatedToken));
+        Assertions.assertEquals(pending.getActiveToken().getToken(),
+                follower.getSnapshot().getActiveToken().getToken());
+        Assertions.assertTrue(follower.getSnapshot().contains(activatedToken));
         Snapshot recovered = follower.getSnapshot();
         HbPackage ordinary = GsonUtils.GSON.fromJson("{\"hbr\":[]}", HbPackage.class);
         follower.replay(ordinary.getTokens(), ordinary.getActiveSigningTokenId());
-        assertSame(recovered, follower.getSnapshot());
+        Assertions.assertSame(recovered, follower.getSnapshot());
     }
 
     @Test
@@ -200,29 +196,29 @@ class TokenManagerTest {
         Deencapsulation.setField(manager, "lastRotationTimeMs",
                 System.currentTimeMillis() - TimeUnit.HOURS.toMillis(1));
         manager.advance(env);
-        assertSame(pending, manager.getSnapshot());
+        Assertions.assertSame(pending, manager.getSnapshot());
         persisted();
         elapsePropagationDelay();
         manager.advance(env);
-        assertEquals(2, manager.getSnapshot().getTokens().size());
+        Assertions.assertEquals(2, manager.getSnapshot().getTokens().size());
         prepare();
-        assertEquals(3, manager.getSnapshot().getTokens().size());
-        assertTrue(manager.getSnapshot().contains(original));
+        Assertions.assertEquals(3, manager.getSnapshot().getTokens().size());
+        Assertions.assertTrue(manager.getSnapshot().contains(original));
         persisted();
         elapsePropagationDelay();
         manager.advance(env);
-        assertEquals(2, manager.getSnapshot().getTokens().size());
-        assertFalse(manager.getSnapshot().contains(original));
+        Assertions.assertEquals(2, manager.getSnapshot().getTokens().size());
+        Assertions.assertFalse(manager.getSnapshot().contains(original));
     }
 
     @Test
     void rejectsMalformedSnapshotsWithoutChangingState() {
         Snapshot previous = manager.getSnapshot();
-        assertThrows(IllegalArgumentException.class, () -> manager.replay(null, "T1"));
-        assertThrows(IllegalArgumentException.class,
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.replay(null, "T1"));
+        Assertions.assertThrows(IllegalArgumentException.class,
                 () -> manager.replay(List.of(new TokenEntry("T1", "A")), "missing"));
-        assertThrows(IllegalArgumentException.class,
+        Assertions.assertThrows(IllegalArgumentException.class,
                 () -> manager.replay(List.of(new TokenEntry("T1", "A"), new TokenEntry("T1", "B")), "T1"));
-        assertSame(previous, manager.getSnapshot());
+        Assertions.assertSame(previous, manager.getSnapshot());
     }
 }
