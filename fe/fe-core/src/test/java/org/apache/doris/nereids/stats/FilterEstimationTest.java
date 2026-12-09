@@ -148,17 +148,70 @@ class FilterEstimationTest {
                 .putColumnStatistics(v1, columnStats)
                 .putColumnStatistics(v2, columnStats).build();
 
-        Expression condition = new Or(new EqualTo(v1, new IntegerLiteral(1)),
-                new EqualTo(v2, new IntegerLiteral(2)));
-        for (int i = 0; i < 4; i++) {
-            condition = new Not(condition);
-        }
-        Expression scalarPredicate = new GreaterThan(new If(condition, v1, v2), new IntegerLiteral(5));
+        Expression scalarPredicate = deepScalarComparison(v1, v2);
         Expression left = new LessThan(a, new IntegerLiteral(50));
         Expression right = new And(new GreaterThan(a, new IntegerLiteral(50)), scalarPredicate);
         // The OR is in a scalar IF condition, not a recursively estimated filter. The ranges on a
         // are disjoint, so the union must not subtract any overlap.
         Assertions.assertEquals(750, new FilterEstimation().estimate(new Or(left, right), input).getRowCount(), 0.01);
+    }
+
+    @Test
+    public void testShallowFilterOrWithDeepScalarConditionPreservesOverlap() {
+        double rowCount = 1000;
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE);
+        SlotReference v1 = new SlotReference("v1", IntegerType.INSTANCE);
+        SlotReference v2 = new SlotReference("v2", IntegerType.INSTANCE);
+        ColumnStatistic columnStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setNumNulls(0).setMinValue(0).setMaxValue(100).build();
+        Statistics input = new StatisticsBuilder().setRowCount(rowCount)
+                .putColumnStatistics(a, columnStats).putColumnStatistics(b, columnStats)
+                .putColumnStatistics(v1, columnStats).putColumnStatistics(v2, columnStats).build();
+
+        Expression left = new LessThan(a, new IntegerLiteral(50));
+        Expression right = new And(new GreaterThan(a, new IntegerLiteral(50)),
+                new Or(new GreaterThan(b, new IntegerLiteral(50)), deepScalarComparison(v1, v2)));
+        // Only the inner filter OR contributes to repeated estimation; the deep IF condition does not.
+        // The ranges on a are disjoint: 500 + 500 * (0.5 + 0.5 - 0.25) = 875.
+        Assertions.assertEquals(875, new FilterEstimation().estimate(new Or(left, right), input).getRowCount(), 0.01);
+    }
+
+    @Test
+    public void testUnknownIsNullSkipsNestedOrEstimation() {
+        double rowCount = 1000;
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE);
+        SlotReference u = new SlotReference("u", IntegerType.INSTANCE, true);
+        ColumnStatistic columnStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setNumNulls(0).setMinValue(0).setMaxValue(100).build();
+        Statistics input = new StatisticsBuilder().setRowCount(rowCount)
+                .putColumnStatistics(a, columnStats).putColumnStatistics(b, columnStats)
+                .putColumnStatistics(u, ColumnStatistic.UNKNOWN).build();
+
+        ComparisonPredicate unknownPredicate = new GreaterThan(u, new IntegerLiteral(0));
+        Expression nested = new GreaterThan(b, new IntegerLiteral(50));
+        for (int i = 0; i < 4; i++) {
+            nested = new Or(new LessThan(b, new IntegerLiteral(25)),
+                    new And(new GreaterThan(b, new IntegerLiteral(75)), nested));
+        }
+        Expression p = new Or(unknownPredicate, nested);
+        Expression left = new LessThan(a, new IntegerLiteral(50));
+        Expression right = new And(new Not(new IsNull(p)), new GreaterThan(a, new IntegerLiteral(50)));
+        CountingFilterEstimation estimator = new CountingFilterEstimation(unknownPredicate);
+        // The scalar estimate of p is unknown, so IS NULL falls back without invoking FilterEstimation on p.
+        // The a ranges are disjoint: 500 + 1000 * (1 - 0.005) * 0.5 = 997.5.
+        Assertions.assertEquals(997.5, estimator.estimate(new Or(left, right), input).getRowCount(), 0.01);
+        Assertions.assertEquals(0, estimator.visits);
+    }
+
+    private static Expression deepScalarComparison(SlotReference v1, SlotReference v2) {
+        Expression condition = new Or(new EqualTo(v1, new IntegerLiteral(1)),
+                new EqualTo(v2, new IntegerLiteral(2)));
+        for (int i = 0; i < 4; i++) {
+            condition = new Not(condition);
+        }
+        return new GreaterThan(new If(condition, v1, v2), new IntegerLiteral(5));
     }
 
     private static class CountingFilterEstimation extends FilterEstimation {

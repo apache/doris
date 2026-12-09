@@ -83,9 +83,9 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
     public static final double DEFAULT_LIKE_COMPARISON_SELECTIVITY = 0.2;
     public static final double DEFAULT_ISNULL_SELECTIVITY = 0.005;
 
-    // An exact OR overlap visits the right subtree twice. Limit the depth of subtrees containing
-    // another OR that can be re-estimated, so repeated visits cannot grow with the total tree depth.
-    private static final int MAX_OR_OVERLAP_DEPTH = 8;
+    // Each conditioned OR overlap doubles the visits to its later branch. Track this multiplier
+    // on actual filter-estimation paths, rather than using the depth of the expression tree.
+    private static final int MAX_OR_EVALUATION_MULTIPLIER = 8;
 
     public FilterEstimation() {
     }
@@ -141,7 +141,7 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             throw new IllegalArgumentException("and expression abnormal: " + and);
         }
         for (Expression child : children) {
-            outputStats = child.accept(this, new EstimationContext(inputStats));
+            outputStats = child.accept(this, new EstimationContext(inputStats, context.orEvaluationMultiplier));
             outputStats.enforceValid();
             inputStats = outputStats;
         }
@@ -168,21 +168,23 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             Expression child = children.get(i);
             Statistics rightStats;
             double andStatsRowCount;
-            if (child.getDepth() > MAX_OR_OVERLAP_DEPTH && hasReachableOr(child)) {
-                // Preserve the right branch's own column statistics, but avoid recursively estimating
-                // the entire subtree again just for the intersection. Assume independent selectivities
-                // for this overlap. Shallow branches and branches without nested ORs still use the
-                // input-dependent estimation below.
+            if (context.orEvaluationMultiplier >= MAX_OR_EVALUATION_MULTIPLIER) {
+                // This path has exhausted the repeated-evaluation budget. Estimate the branch once
+                // and use independent selectivities only for its overlap.
                 rightStats = child.accept(this, context);
                 double leftRows = leftStats.getRowCount();
                 double rightRows = rightStats.getRowCount();
                 andStatsRowCount = Math.min(leftRows, rightRows) * Math.min(1.0,
                         StatsMathUtil.divide(Math.max(leftRows, rightRows), context.statistics.getRowCount()));
             } else {
-                Statistics andStats = child.accept(this, new EstimationContext(leftStats));
+                // Both visits contribute to the multiplier. The first branch above does not,
+                // and scalar expression estimation or a wrapper that returns early consumes no budget.
+                int childMultiplier = context.orEvaluationMultiplier * 2;
+                Statistics andStats = child.accept(this, new EstimationContext(leftStats, childMultiplier));
                 // Some estimations have a lower limit, which can make andStats.row > leftStats.row.
                 andStatsRowCount = Math.min(andStats.getRowCount(), leftStats.getRowCount());
-                rightStats = child.accept(this, context);
+                rightStats = child.accept(this,
+                        new EstimationContext(context.statistics, childMultiplier, context.keyColumns));
             }
             rightStats.enforceValid();
             double rowCount = leftStats.getRowCount() + rightStats.getRowCount() - andStatsRowCount;
@@ -221,22 +223,6 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             leftInputSlots.addAll(child.getInputSlots());
         }
         return outputStats;
-    }
-
-    private static boolean hasReachableOr(Expression expression) {
-        if (expression instanceof Or) {
-            return true;
-        }
-        // Follow only the edges on which FilterEstimation may recursively visit a child. Scalar
-        // operands of comparisons and other predicates are handled by ExpressionEstimation instead.
-        if (expression instanceof And || expression instanceof Not || expression instanceof IsNull) {
-            for (Expression child : expression.children()) {
-                if (hasReachableOr(child)) {
-                    return true;
-                }
-            }
-        }
-        return false;
     }
 
     @Override
@@ -1070,11 +1056,21 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
 
     static class EstimationContext {
         private final Statistics statistics;
-
-        private final Set<Slot> keyColumns = Sets.newHashSet();
+        private final int orEvaluationMultiplier;
+        private final Set<Slot> keyColumns;
 
         public EstimationContext(Statistics statistics) {
+            this(statistics, 1);
+        }
+
+        private EstimationContext(Statistics statistics, int orEvaluationMultiplier) {
+            this(statistics, orEvaluationMultiplier, Sets.newHashSet());
+        }
+
+        private EstimationContext(Statistics statistics, int orEvaluationMultiplier, Set<Slot> keyColumns) {
             this.statistics = statistics;
+            this.orEvaluationMultiplier = orEvaluationMultiplier;
+            this.keyColumns = keyColumns;
         }
 
         public void addKeyIfSlot(Expression expr) {
