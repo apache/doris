@@ -265,7 +265,7 @@ Status PaimonReader::customize_file_scan_request(format::FileScanRequest* file_r
     return Status::OK();
 }
 
-Status PaimonReader::materialize_virtual_columns(Block* table_block) {
+Status PaimonReader::fill_virtual_columns(Block* table_block) {
     DORIS_CHECK(table_block != nullptr);
     for (size_t column_idx = 0; column_idx < _data_reader.column_mapper->mappings().size();
          ++column_idx) {

@@ -744,7 +744,7 @@ Status LoadTableReader::validate_file_mapping(const TableColumnMapper& mapper) c
     return Status::OK();
 }
 
-Status LoadTableReader::prepare_output_materializer() {
+Status LoadTableReader::prepare_output() {
     _avro_load.reset();
     if (_format != FileFormat::AVRO) {
         return Status::OK();
@@ -857,7 +857,8 @@ Status LoadTableReader::materialize_output(Block* block, size_t physical_rows) {
     if (_avro_load) {
         RETURN_IF_ERROR(_materialize_avro_source(physical_rows));
     } else {
-        RETURN_IF_ERROR(NativeTableReader::finalize_chunk(&_source, physical_rows));
+        // Run the native table-schema stage before applying load defaults and row filters.
+        RETURN_IF_ERROR(NativeTableReader::materialize_output(&_source, physical_rows));
     }
     RETURN_IF_ERROR(_materialize_missing_values());
     const auto rows = _source.rows();

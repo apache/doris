@@ -46,7 +46,7 @@ protected:
         return Status::OK();
     }
 
-    Status prepare_output_materializer() override;
+    Status prepare_output() override;
     Status materialize_output(Block* block, size_t rows) override;
     Status validate_file_mapping(const TableColumnMapper& mapper) const override;
     Status customize_file_scan_request(FileScanRequest* request) override;

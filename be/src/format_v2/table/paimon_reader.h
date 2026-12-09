@@ -67,7 +67,7 @@ protected:
     format::TableColumnMappingMode mapping_mode() const;
     Status annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema);
     Status customize_file_scan_request(format::FileScanRequest* file_request) override;
-    Status materialize_virtual_columns(Block* table_block) override;
+    Status fill_virtual_columns(Block* table_block) override;
 
     Status _parse_deletion_vector_file(const TTableFormatFileDesc& t_desc, DeleteFileDesc* desc,
                                        bool* has_delete_file) override;

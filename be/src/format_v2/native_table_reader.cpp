@@ -2327,11 +2327,8 @@ Status NativeTableReader::_parse_deletion_vector_file(const TTableFormatFileDesc
 Status NativeTableReader::plan_file_mapping(TableFileMappingPlan*) {
     return Status::OK();
 }
-Status NativeTableReader::prepare_output_materializer() {
+Status NativeTableReader::prepare_output() {
     return Status::OK();
-}
-Status NativeTableReader::materialize_output(Block* block, size_t rows) {
-    return finalize_chunk(block, rows);
 }
 
 Status NativeTableReader::validate_file_mapping(const TableColumnMapper&) const {
@@ -2474,7 +2471,7 @@ Status NativeTableReader::open_reader() {
     }
     _file_scan_request = std::move(file_request);
     RETURN_IF_ERROR(_init_reader_condition_cache(*_file_scan_request));
-    return prepare_output_materializer();
+    return prepare_output();
 }
 
 Status NativeTableReader::_evaluate_constant_filters(bool* can_filter_all) {
@@ -2666,7 +2663,7 @@ Status NativeTableReader::close_current_reader() {
     return Status::OK();
 }
 
-Status NativeTableReader::finalize_chunk(Block* block, const size_t rows) {
+Status NativeTableReader::materialize_output(Block* block, const size_t rows) {
     SCOPED_TIMER(_profile.finalize_timer);
     DORIS_CHECK(block->columns() == _projected_columns.size());
     DORIS_CHECK(block->columns() == _data_reader.column_mapper->mappings().size());
@@ -2688,7 +2685,7 @@ Status NativeTableReader::finalize_chunk(Block* block, const size_t rows) {
         block->replace_by_position(idx, IColumn::mutate(std::move(column)));
         idx++;
     }
-    RETURN_IF_ERROR(materialize_virtual_columns(block));
+    RETURN_IF_ERROR(fill_virtual_columns(block));
     // Enforce CHAR/VARCHAR length declared by the table schema after all file-to-table
     // materialization has finished.
     RETURN_IF_ERROR(_truncate_char_or_varchar_columns(block));
@@ -2699,7 +2696,7 @@ Status NativeTableReader::finalize_chunk(Block* block, const size_t rows) {
     return Status::OK();
 }
 
-Status NativeTableReader::materialize_virtual_columns(Block* table_block) {
+Status NativeTableReader::fill_virtual_columns(Block* table_block) {
     return Status::OK();
 }
 

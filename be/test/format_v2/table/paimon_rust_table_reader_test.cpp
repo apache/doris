@@ -806,7 +806,7 @@ TEST_F(PaimonRustTableReaderTest, DirectPathTruncatesBoundedStringColumns) {
     // Utf8, so the direct Arrow path must enforce truncate_char_or_varchar_
     // columns itself: a value written under an old wider schema and read into
     // a column narrowed to VARCHAR(3) truncates to "abc" — the semantics
-    // NativeTableReader::finalize_chunk applies on the normal path, which this
+    // NativeTableReader::materialize_output applies on the normal path, which this
     // direct path bypasses. Unbounded STRING columns and non-string columns
     // stay untouched, and with the option off nothing truncates.
     const auto fill_block = [] {
