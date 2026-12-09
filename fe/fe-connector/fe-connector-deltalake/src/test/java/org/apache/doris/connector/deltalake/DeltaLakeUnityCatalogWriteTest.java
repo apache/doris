@@ -101,6 +101,8 @@ class DeltaLakeUnityCatalogWriteTest {
     private DeleteCheckpoint afterRatify = () -> { };
 
     private volatile String tableId = "registration";
+    private String sourceFormat = "DELTA";
+    private int tableGetStatus = 200;
     private final List<String> requests = Collections.synchronizedList(new ArrayList<>());
 
     @BeforeEach
@@ -177,7 +179,8 @@ class DeltaLakeUnityCatalogWriteTest {
                         callback.run();
                         reply(exchange, registered.getAndSet(false) ? 200 : 404, "{}");
                     } else {
-                        reply(exchange, registered.get() ? 200 : 404, tableInfo());
+                        int status = tableGetStatus != 200 ? tableGetStatus : registered.get() ? 200 : 404;
+                        reply(exchange, status, status == 200 ? tableInfo() : PRIVATE_BODY);
                     }
                 }
                 case "temporary-table-credentials" -> {
@@ -259,7 +262,7 @@ class DeltaLakeUnityCatalogWriteTest {
 
     private String tableInfo() throws IOException {
         return JSON.writeValueAsString(Map.of("table_id", tableId, "table_type", managed.get() ? "MANAGED" : "EXTERNAL",
-                "storage_location", location, "data_source_format", "DELTA"));
+                "storage_location", location, "data_source_format", sourceFormat));
     }
 
     private static void reply(HttpExchange exchange, int status, String body) throws IOException {
@@ -576,6 +579,45 @@ class DeltaLakeUnityCatalogWriteTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rejectsNonDeltaRegistrationBeforeAnyStorageOrGrant(boolean catalogManaged) throws Exception {
+        registered.set(true);
+        sourceFormat = "ICEBERG";
+        try (var uc = resolver(); var io = new DeltaLakeCtasRollbackTest.GuardedFileIO()) {
+            Assertions.assertTrue(uc.tableLocation("db", "t").isEmpty());
+            requests.clear();
+            io.armed = true;
+            var request = DeltaLakeDdlTest.table("t");
+            if (!catalogManaged) {
+                request.properties(Map.of("location", location));
+            }
+            var failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> uc.createTable(DeltaLakeEngine.create(io), request.build()));
+            Assertions.assertTrue(failure.getMessage().contains("registration already exists"));
+            Assertions.assertEquals(List.of("GET tables/main.db.t"), requests);
+            Assertions.assertEquals(0, io.calls);
+            Assertions.assertTrue(registered.get());
+            Assertions.assertFalse(Files.exists(logFile(0)));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {403, 500})
+    void registrationLookupFailureCannotInitializeStorage(int status) throws Exception {
+        tableGetStatus = status;
+        try (var uc = resolver(); var io = new DeltaLakeCtasRollbackTest.GuardedFileIO()) {
+            io.armed = true;
+            var failure = Assertions.assertThrows(DorisConnectorException.class, () -> uc.createTable(
+                    DeltaLakeEngine.create(io), DeltaLakeDdlTest.table("t").properties(Map.of("location", location)).build()));
+            Assertions.assertTrue(failure.getMessage().contains("HTTP " + status));
+            Assertions.assertFalse(failure.toString().contains(PRIVATE_BODY));
+            Assertions.assertEquals(List.of("GET tables/main.db.t"), requests);
+            Assertions.assertEquals(0, io.calls);
+            Assertions.assertFalse(Files.exists(logFile(0)));
+        }
+    }
+
     @Test
     void pathGrantDenialPreventsCloudInitialization() throws Exception {
         var engine = DefaultEngine.create(new Configuration());
@@ -583,7 +625,7 @@ class DeltaLakeUnityCatalogWriteTest {
             var request = DeltaLakeDdlTest.table("t").properties(Map.of("location", "s3a://warehouse/table%20name")).build();
             var error = Assertions.assertThrows(DorisConnectorException.class, () -> uc.createTable(engine, request));
             Assertions.assertFalse(error.toString().contains(PRIVATE_BODY));
-            Assertions.assertEquals(List.of("POST temporary-path-credentials",
+            Assertions.assertEquals(List.of("GET tables/main.db.t", "POST temporary-path-credentials",
                     "PATH_CREATE_TABLE s3://warehouse/table%20name"), requests);
         }
     }
@@ -596,7 +638,7 @@ class DeltaLakeUnityCatalogWriteTest {
                     DefaultEngine.create(new Configuration()), DeltaLakeDdlTest.table("t").build()));
             Assertions.assertTrue(denied.getMessage().contains("403"));
             Assertions.assertFalse(denied.getMessage().contains(PRIVATE_BODY));
-            Assertions.assertEquals(List.of("POST " + DELTA_API + "staging-tables",
+            Assertions.assertEquals(List.of("GET tables/main.db.t", "POST " + DELTA_API + "staging-tables",
                     "GET delta/v1/staging-tables/" + MANAGED_ID + "/credentials"), requests);
         }
     }
@@ -681,8 +723,8 @@ class DeltaLakeUnityCatalogWriteTest {
             Assertions.assertTrue(uc.createTable(engine, request).isPresent());
             Assertions.assertTrue(Files.isRegularFile(logFile(0)));
             Assertions.assertTrue(registered.get());
-            Assertions.assertEquals(List.of("POST temporary-path-credentials", "PATH_CREATE_TABLE s3://warehouse/table",
-                    "POST temporary-path-credentials", "PATH_CREATE_TABLE s3://warehouse/table", "POST tables"),
+            Assertions.assertEquals(List.of("GET tables/main.db.t", "POST temporary-path-credentials", "PATH_CREATE_TABLE s3://warehouse/table",
+                    "GET tables/main.db.t", "POST temporary-path-credentials", "PATH_CREATE_TABLE s3://warehouse/table", "POST tables"),
                     requests);
         }
     }
@@ -693,8 +735,11 @@ class DeltaLakeUnityCatalogWriteTest {
         registrationStatus.set(status);
         var request = DeltaLakeDdlTest.table("t").properties(Map.of("location", location)).build();
         if (status == 409) {
-            registered.set(true);
-            location = Files.createDirectory(warehouse.resolve("winner")).toUri().toString();
+            String winner = Files.createDirectory(warehouse.resolve("winner")).toUri().toString();
+            beforeRegistration = () -> {
+                registered.set(true);
+                location = winner;
+            };
         }
         try (var uc = resolver()) {
             var error = Assertions.assertThrows(DorisConnectorException.class,
@@ -710,7 +755,7 @@ class DeltaLakeUnityCatalogWriteTest {
     @Test
     void registrationConflictPreservesV0AdoptedByConcurrentRegistration() throws Exception {
         registrationStatus.set(409);
-        registered.set(true);
+        beforeRegistration = () -> registered.set(true);
         var request = DeltaLakeDdlTest.table("t").properties(Map.of("location", location)).build();
         try (var uc = resolver()) {
             var engine = DefaultEngine.create(new Configuration());

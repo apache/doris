@@ -89,6 +89,7 @@ class DeltaLakeGlueWriteTest {
 
     private volatile String createError;
     private volatile boolean denyUpdate;
+    private volatile boolean denyGetTable;
 
     private record Call(String operation, JsonNode request, boolean signed) {
     }
@@ -167,7 +168,10 @@ class DeltaLakeGlueWriteTest {
                     }
                 }
                 case "GetTable" -> {
-                    if (tables.containsKey(name)) {
+                    if (denyGetTable) {
+                        error = "AccessDeniedException";
+                        status = 403;
+                    } else if (tables.containsKey(name)) {
                         result = Map.of("Table", tables.get(name));
                     } else {
                         error = "EntityNotFoundException";
@@ -304,6 +308,38 @@ class DeltaLakeGlueWriteTest {
     private static List<String> hiveColumns(JsonNode columns) {
         return StreamSupport.stream(columns.spliterator(), false).map(column -> column.path("Name").asText() + ":"
                 + column.path("Type").asText()).toList();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ICEBERG", "hive"})
+    void rejectsExistingNonDeltaRegistrationBeforeResolvingStorage(String provider) throws Exception {
+        ObjectNode existing = JSON.createObjectNode().put("Name", "t");
+        existing.putObject("Parameters").put("table_type", provider);
+        tables.put("t", existing);
+        try (var connector = connect(); var metadata = connector.getMetadata(null)) {
+            Assertions.assertTrue(metadata.getTableHandle(null, "db", "t").isEmpty());
+            var failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> metadata.createTable(null, DeltaLakeDdlTest.table("t").build()));
+            Assertions.assertTrue(failure.getMessage().contains("registration already exists"));
+            Assertions.assertTrue(requests("GetDatabase").isEmpty());
+            Assertions.assertTrue(requests("CreateTable").isEmpty());
+            Assertions.assertEquals(existing, tables.get("t"));
+            Assertions.assertFalse(Files.exists(warehouse.resolve("db/t")));
+        }
+    }
+
+    @Test
+    void deniedRegistrationLookupCannotInitializeStorage() throws Exception {
+        denyGetTable = true;
+        try (var connector = connect(); var metadata = connector.getMetadata(null)) {
+            var failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> metadata.createTable(null, DeltaLakeDdlTest.table("t").build()));
+            Assertions.assertTrue(failure.getMessage().contains("AccessDeniedException"));
+            assertRedacted(failure);
+            Assertions.assertTrue(requests("GetDatabase").isEmpty());
+            Assertions.assertTrue(requests("CreateTable").isEmpty());
+            Assertions.assertFalse(Files.exists(warehouse.resolve("db/t")));
+        }
     }
 
     @Test

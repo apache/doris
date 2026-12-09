@@ -134,6 +134,11 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
         if (locations.size() > 1) {
             throw new DorisConnectorException("Duplicate Unity Catalog table location");
         }
+        // Inspect the unfiltered registration before grants, staging allocation or external storage I/O.
+        if (request("tables/" + encode(registeredTableName(db, table)), null, true) != null) {
+            throw new DorisConnectorException("Unity Catalog table registration already exists: "
+                    + registeredTableName(db, table));
+        }
         if (locations.isEmpty()) {
             io.delta.storage.commit.uccommitcoordinator.UCDeltaModels.StagingTableInfo staging;
             try {

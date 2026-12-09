@@ -243,6 +243,11 @@ final class DeltaLakeGlueCatalog implements DeltaLakeTableResolver {
         if (explicit.size() > 1) {
             throw new DorisConnectorException("Duplicate Glue table location");
         }
+        // A non-Delta registration is invisible to tableLocation, but must block storage initialization.
+        if (getTable(db, table).isPresent()) {
+            throw new DorisConnectorException("Glue table registration already exists: "
+                    + registeredTableName(db, table));
+        }
         Database database = call("GetDatabase", () -> glue.getDatabase(
                 r -> r.catalogId(catalogId).name(db)).database());
         String name = registeredTableName(db, table);
