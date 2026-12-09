@@ -770,19 +770,10 @@ void SegmentIterator::_prepare_scan_read_ahead() {
 
     const bool need_predicate_eval = _is_need_vec_eval || _is_need_short_eval;
     if (need_predicate_eval) {
-        // Submit every predicate column in one pass ordered by scan ordinal. Read-ahead admission
-        // reserves query and BE bytes for each admitted range, and a rejected range is completed
-        // without a buffer, so the page is never planned again and falls back to a synchronous
-        // read. Preparing the deferred group in a second pass would let a larger-ordinal
-        // first-read column take a tight budget first and reject the deferred column's already
-        // coalesced cold range, turning one remote request into one request per page. Both groups
-        // are built in ascending ordinal order, so merge them here; only the read and decode
-        // phases stay split.
-        std::vector<ColumnId> read_ahead_ordinals = _predicate_ordinals;
-        read_ahead_ordinals.insert(read_ahead_ordinals.end(), _short_circuit_ordinals.begin(),
-                                   _short_circuit_ordinals.end());
-        std::sort(read_ahead_ordinals.begin(), read_ahead_ordinals.end());
-        prepare_columns(read_ahead_ordinals, ColumnReadAheadRole::EAGER);
+        prepare_columns(_predicate_ordinals, ColumnReadAheadRole::EAGER);
+        // Deferred short-circuit columns are fetched after vectorized filtering, so prefetch
+        // them lazily like the expression and output columns.
+        prepare_columns(_short_circuit_ordinals, ColumnReadAheadRole::LAZY);
         prepare_columns(_common_expr_ordinals, ColumnReadAheadRole::LAZY);
     } else if (_is_need_expr_eval) {
         prepare_columns(_common_expr_ordinals, ColumnReadAheadRole::EAGER);
@@ -2489,12 +2480,16 @@ void SegmentIterator::_split_short_circuit_predicates(const std::vector<bool>& v
         const auto& predicate = _short_cir_eval_predicate[i];
         auto cid = predicate->column_id();
         last_predicate_end[cid] = i + 1;
-        // Keep the first-read seek cadence for legacy-prefetched scalar predicates.
-        // An empty segment has no column iterators.
+        // Preserve the first-read timing for both prefetch implementations. In particular, a
+        // page-driven range holds shared budget until its slices are consumed. If a deferred A is
+        // still unread when another column extends into its next window, A's range can make that
+        // window fail admission; rejected pages are completed without buffers and later read
+        // synchronously. An empty segment has no column iterators.
         const auto& column_iter = _column_iterators[cid];
         if (vec_pred_columns[cid] || _column_states[cid].has_delete_pred ||
             predicate->is_runtime_filter() ||
-            (column_iter && column_iter->uses_legacy_prefetch())) {
+            (column_iter &&
+             (column_iter->uses_legacy_prefetch() || column_iter->uses_page_read_ahead()))) {
             first_read_count = i + 1;
         }
     }

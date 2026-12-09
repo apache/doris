@@ -441,6 +441,10 @@ public:
 
     virtual bool uses_legacy_prefetch() const { return false; }
 
+    // Page-driven read-ahead reserves shared budget until its ranges are consumed. Predicate
+    // grouping checks this before prepare_read_ahead(), so the adapter reports resource ownership.
+    virtual bool uses_page_read_ahead() const { return false; }
+
     virtual Status prepare_read_ahead(const ColumnReadAheadHint& hint) { return Status::OK(); }
 
     virtual void collect_prefetchers(

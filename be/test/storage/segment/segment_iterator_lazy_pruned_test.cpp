@@ -53,10 +53,13 @@ namespace {
 
 class TrackingLazyColumnIterator final : public ColumnIterator {
 public:
-    explicit TrackingLazyColumnIterator(bool supports_sequential_read = true)
-            : _supports_sequential_read(supports_sequential_read) {}
+    explicit TrackingLazyColumnIterator(bool supports_sequential_read = true,
+                                        bool uses_page_read_ahead = false)
+            : _supports_sequential_read(supports_sequential_read),
+              _uses_page_read_ahead(uses_page_read_ahead) {}
 
     bool supports_sequential_read_for_rowids() const override { return _supports_sequential_read; }
+    bool uses_page_read_ahead() const override { return _uses_page_read_ahead; }
 
     Status seek_to_ordinal(ordinal_t ord) override {
         seek_ordinals.push_back(ord);
@@ -107,6 +110,7 @@ public:
 
 private:
     const bool _supports_sequential_read;
+    const bool _uses_page_read_ahead;
 };
 
 TabletSchemaSPtr make_tablet_schema() {
@@ -303,6 +307,31 @@ TEST_F(SegmentIteratorLazyPrunedTest, splitsShortCircuitOnlyColumnsFromFirstRead
     EXPECT_EQ(iter._dense_short_circuit_predicates[0]->column_id(), 5);
     EXPECT_TRUE(iter._is_need_vec_eval);
     EXPECT_TRUE(iter._is_need_short_eval);
+}
+
+TEST_F(SegmentIteratorLazyPrunedTest, pageReadAheadPredicateStaysInFirstRead) {
+    auto tablet_schema = make_multi_int_tablet_schema(3);
+    auto read_schema = make_read_schema(tablet_schema);
+    StorageReadOptions opts(_stats);
+    SegmentIterator iter(nullptr, read_schema, opts);
+
+    iter._col_predicates = {ComparisonPredicateBase<TYPE_INT, PredicateType::EQ>::create_shared(
+                                    0, "c0", Field::create_field<TYPE_INT>(1)),
+                            NullPredicate::create_shared(1, "c1", false, TYPE_INT),
+                            NullPredicate::create_shared(2, "c2", false, TYPE_INT)};
+    iter._column_iterators.resize(3);
+    iter._column_iterators[1] = std::make_unique<TrackingLazyColumnIterator>(true, true);
+
+    ASSERT_TRUE(iter._vec_init_lazy_materialization().ok());
+
+    // c1 owns page-driven ranges whose budget is released when the first read consumes them.
+    // Keeping c1 sparse preserves that timing, while c2 can still use the deferred dense path.
+    EXPECT_EQ(iter._predicate_ordinals, (std::vector<ColumnId> {0, 1}));
+    EXPECT_EQ(iter._short_circuit_ordinals, (std::vector<ColumnId> {2}));
+    ASSERT_EQ(iter._short_cir_eval_predicate.size(), 1);
+    EXPECT_EQ(iter._short_cir_eval_predicate[0]->column_id(), 1);
+    ASSERT_EQ(iter._dense_short_circuit_predicates.size(), 1);
+    EXPECT_EQ(iter._dense_short_circuit_predicates[0]->column_id(), 2);
 }
 
 TEST_F(SegmentIteratorLazyPrunedTest,
