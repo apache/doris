@@ -667,7 +667,9 @@ Status OlapScanLocalState::_normalize_string_prefix_range(VExprContext* context,
     }
     auto& string_range = std::get<ColumnValueRange<TYPE_VARCHAR>>(range);
     RETURN_IF_ERROR(string_range.add_range(SQLFilterOp::FILTER_LARGER_OR_EQUAL, std::move(prefix)));
-    return string_range.add_range(SQLFilterOp::FILTER_LESS, std::move(*upper));
+    RETURN_IF_ERROR(string_range.add_range(SQLFilterOp::FILTER_LESS, std::move(*upper)));
+    _has_string_prefix_range = true;
+    return Status::OK();
 }
 
 Status OlapScanLocalState::_should_push_down_function_filter(VectorizedFnCall* fn_call,
@@ -1507,8 +1509,10 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
                     },
                     value_range));
 
-            // Perform the erase operation after the visit is complete, still under lock
-            if (key_to_erase.has_value()) {
+            // Old FE plans can send keys for ZORDER readers, which skip lexical seeks.
+            // IN('abc1','zzz') exceeds budget 1 until a prefix intersection leaves {'abc1'}.
+            // Keep all row filters after inference: that point can also unlock later key columns.
+            if (key_to_erase.has_value() && !_has_string_prefix_range) {
                 _slot_id_to_value_range.erase(*key_to_erase);
 
                 // Determine which predicates are subsumed by the scan key range and can

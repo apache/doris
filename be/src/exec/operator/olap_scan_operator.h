@@ -161,6 +161,9 @@ private:
     std::atomic_bool _sync_tablet = false;
     std::vector<std::unique_ptr<doris::OlapScanRange>> _cond_ranges;
     OlapScanKeys _scan_keys;
+    // Prefix intersections may make previously inexact scan keys exact. Keep independent row
+    // filters because legacy plans can describe keys that the physical reader does not seek.
+    bool _has_string_prefix_range = false;
     // If column id in this set, indicate that we need to read data after index filtering
     std::set<int32_t> _output_column_ids;
 

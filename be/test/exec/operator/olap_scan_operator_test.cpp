@@ -749,7 +749,7 @@ TEST_F(OlapScanPrefixRangeTest, IntersectionsPreserveNecessaryNotSufficientSeman
     EXPECT_TRUE(range().is_empty_value_range());
 }
 
-TEST_F(OlapScanPrefixRangeTest, NonSeekableScanKeepsInPredicateAcrossPrefixBudgetBoundary) {
+TEST_F(OlapScanPrefixRangeTest, ScanKeepsInPredicateAcrossPrefixBudgetBoundary) {
     _parent->_max_scan_key_num = 1;
     for (auto keys_type : {TKeysType::DUP_KEYS, TKeysType::AGG_KEYS, TKeysType::UNIQUE_KEYS}) {
         _parent->_olap_scan_node.__set_keyType(keys_type);
@@ -782,23 +782,19 @@ TEST_F(OlapScanPrefixRangeTest, NonSeekableScanKeepsInPredicateAcrossPrefixBudge
                 ASSERT_TRUE(normalize(function(name, pattern)).ok());
                 ASSERT_EQ(range().get_fixed_value_size(), seekable ? 1 : 2);
                 ASSERT_TRUE(_local->_build_key_ranges_and_filters().ok());
-                if (seekable) {
-                    EXPECT_EQ(_local->_slot_id_to_predicates.count(_slot->id()), 0);
-                } else {
-                    const auto& predicates = _local->_slot_id_to_predicates.at(_slot->id());
-                    ASSERT_EQ(predicates.size(), 1);
-                    EXPECT_EQ(predicates.front(), in);
-                    auto column = ColumnHelper::create_nullable_column<DataTypeString>(
-                            {"abc1", "abc2", "zzz"}, {0, 0, 0});
-                    std::array<uint16_t, 3> selected {0, 1, 2};
-                    ASSERT_EQ(
-                            predicates.front()->evaluate(*column, selected.data(), selected.size()),
-                            2);
-                    EXPECT_EQ(selected[0], 0);
-                    EXPECT_EQ(selected[1], 2);
-                    // The retained prefix expression rejects zzz; the retained IN rejects abc2.
-                    EXPECT_EQ(_local->_scan_keys.size(), 0);
-                }
+                const auto& predicates = _local->_slot_id_to_predicates.at(_slot->id());
+                ASSERT_EQ(predicates.size(), 1);
+                EXPECT_EQ(predicates.front(), in);
+                auto column = ColumnHelper::create_nullable_column<DataTypeString>(
+                        {"abc1", "abc2", "zzz"}, {0, 0, 0});
+                std::array<uint16_t, 3> selected {0, 1, 2};
+                ASSERT_EQ(predicates.front()->evaluate(*column, selected.data(), selected.size()),
+                          2);
+                EXPECT_EQ(selected[0], 0);
+                EXPECT_EQ(selected[1], 2);
+                // A nonempty key list may also come from an old FE planning a ZORDER scan.
+                // Keep IN in both cases, but lexical readers still use the inferred point seek.
+                EXPECT_EQ(_local->_scan_keys.size(), seekable ? 1 : 0);
             }
         }
     }
