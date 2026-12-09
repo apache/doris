@@ -24,6 +24,7 @@
 #include <thread>
 
 #include "common/object_pool.h"
+#include "core/block/block.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_number.h"
 #include "exec/operator/hashjoin_build_sink.h"
@@ -34,6 +35,7 @@
 #include "exec/runtime_filter/runtime_filter_consumer_helper.h"
 #include "exec/runtime_filter/runtime_filter_test_utils.h"
 #include "runtime/descriptors.h"
+#include "testutil/column_helper.h"
 
 namespace doris {
 
@@ -253,6 +255,46 @@ TEST_F(RuntimeFilterConsumerHelperTest, FilterPublishedBeforeTimerCreation) {
     EXPECT_TRUE(filter->ready());
     EXPECT_TRUE(timer->ready_to_check_timeout());
     EXPECT_FALSE(startup->ready());
+}
+
+TEST_F(RuntimeFilterConsumerHelperTest, ScanConsumerFiltersUnmarkedBlocksAndSkipsMarkedBlocks) {
+    auto desc = TRuntimeFilterDescBuilder()
+                        .set_type(TRuntimeFilterType::IN)
+                        .set_mode(false)
+                        .add_planId_to_target_expr(0)
+                        .build();
+    auto* state = _runtime_states[0].get();
+    RuntimeFilterConsumerHelper helper({desc});
+    ASSERT_TRUE(helper.register_consumers(state, false, 0).ok());
+
+    SlotDescriptor slot_desc;
+    slot_desc._type = std::make_shared<DataTypeInt32>();
+    TupleDescriptor tuple_desc;
+    tuple_desc.add_slot(&slot_desc);
+    RowDescriptor row_desc;
+    _tbl._slot_desc_map[0] = &slot_desc;
+    const_cast<std::vector<TupleDescriptor*>&>(row_desc._tuple_desc_map).push_back(&tuple_desc);
+
+    std::shared_ptr<RuntimeFilterProducer> producer;
+    ASSERT_TRUE(RuntimeFilterProducer::create(_query_ctx.get(), &desc, &producer).ok());
+    ASSERT_TRUE(producer->init(1).ok());
+    ASSERT_TRUE(producer->insert(ColumnHelper::create_column<DataTypeInt32>({2}), 0).ok());
+    producer->set_wrapper_state_and_ready_to_publish(RuntimeFilterWrapper::State::READY);
+    ASSERT_TRUE(producer->_send_to_local_targets(state, producer.get(), true).ok());
+
+    VExprContextSPtrs conjuncts;
+    ASSERT_TRUE(helper.acquire_runtime_filter(state, conjuncts, row_desc).ok());
+    auto block = ColumnHelper::create_block<DataTypeInt32>({1, 2, 3});
+    ASSERT_TRUE(VExprContext::filter_block(conjuncts, &block, 1).ok());
+    ASSERT_EQ(block.rows(), 1);
+    EXPECT_EQ(block.get_by_position(0).column->get_int(0), 2);
+    ASSERT_TRUE(block.applied_runtime_filters().test(desc.filter_id));
+
+    // Use rows that would be rejected by the predicate to distinguish a skip from evaluation.
+    auto next_block = ColumnHelper::create_block<DataTypeInt32>({1, 2, 3});
+    next_block.set_applied_runtime_filters(block.applied_runtime_filters());
+    ASSERT_TRUE(VExprContext::filter_block(conjuncts, &next_block, 1).ok());
+    EXPECT_EQ(next_block.rows(), 3);
 }
 
 TEST_F(RuntimeFilterConsumerHelperTest, BoundedWaitStartsLocalAndGlobalFiltersTogether) {

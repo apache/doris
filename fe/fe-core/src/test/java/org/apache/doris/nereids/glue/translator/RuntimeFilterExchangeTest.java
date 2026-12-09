@@ -81,7 +81,6 @@ public class RuntimeFilterExchangeTest extends SSBTestBase {
     @AfterEach
     void resetExchangeFilters() {
         connectContext.getSessionVariable().enableRuntimeFilterOnExchange = false;
-        connectContext.getSessionVariable().enableRuntimeFilterDedupOnExchange = false;
     }
 
     @Test
@@ -114,7 +113,8 @@ public class RuntimeFilterExchangeTest extends SSBTestBase {
     void testAliasBelowExchangeUsesBoundaryExpression() {
         TranslatedPlan plan = translate("select x from (select lo_custkey + 1 as x from lineorder) t"
                 + " join [shuffle] customer on x = c_custkey");
-        Assertions.assertFalse(plan.exchangeTargets().isEmpty());
+        Assertions.assertEquals(1, plan.exchangeTargets().size());
+        Assertions.assertEquals(2, plan.exchangeTargets().get(0).filter.getPlanIdToTargetExpr().size());
         Assertions.assertTrue(plan.filters.getNereidsRuntimeFilter().stream()
                 .anyMatch(filter -> !(filter.getTargetExpression() instanceof Slot)
                         && filter.getExchangeTargets().values().stream().anyMatch(Slot.class::isInstance)));
@@ -122,41 +122,13 @@ public class RuntimeFilterExchangeTest extends SSBTestBase {
     }
 
     @Test
-    void testBlockDedupCertifiesDirectScanProbe() {
-        connectContext.getSessionVariable().enableRuntimeFilterDedupOnExchange = true;
-        TranslatedPlan plan = translate(SHUFFLE_JOIN);
-        Assertions.assertEquals(1, plan.filters.getLegacyFilters().size());
-        TRuntimeFilterDesc desc = plan.filters.getLegacyFilters().get(0).toThrift();
-        Assertions.assertEquals(desc.getPlanIdToTargetExpr().keySet(), desc.getBlockDedupTargetIds());
-        Assertions.assertEquals(2, desc.getBlockDedupTargetIds().size());
-    }
-
-    @Test
-    void testBlockDedupCertifiesComputedProbeBelowExchange() {
-        connectContext.getSessionVariable().enableRuntimeFilterDedupOnExchange = true;
-        TranslatedPlan plan = translate("select x from (select lo_custkey + 1 as x from lineorder) t"
-                + " join [shuffle] customer on x = c_custkey");
-        Assertions.assertEquals(1, plan.exchangeTargets().size());
-        ExchangeTarget receiver = plan.exchangeTargets().get(0);
-        Assertions.assertTrue(receiver.filter.isSetBlockDedupTargetIds());
-        Assertions.assertEquals(2, receiver.filter.getBlockDedupTargetIds().size());
-        Assertions.assertTrue(receiver.filter.getBlockDedupTargetIds().contains(receiver.exchange.getId().asInt()));
-        Assertions.assertEquals(receiver.filter.getPlanIdToTargetExpr().keySet(),
-                receiver.filter.getBlockDedupTargetIds());
-        plan.checkExchangeBindings();
-    }
-
-    @Test
-    void testBlockDedupDoesNotCertifyComputedProbeAcrossJoin() {
-        connectContext.getSessionVariable().enableRuntimeFilterDedupOnExchange = true;
+    void testComputedProbeAboveJoinRetainsExchangeAndScanTargets() {
         TranslatedPlan plan = translate("select x from (select lo_custkey + 1 as x from lineorder"
                 + " join [broadcast] part on lo_partkey = p_partkey) t"
                 + " join [shuffle] customer on x = c_custkey");
-        ExchangeTarget receiver = plan.exchangeTargets().stream()
-                .filter(target -> target.filter.getPlanIdToTargetExpr().size() > 1
-                        && target.exchange.getChild(0) instanceof HashJoinNode)
-                .findFirst().orElseThrow();
-        Assertions.assertFalse(receiver.filter.isSetBlockDedupTargetIds());
+        Assertions.assertTrue(plan.exchangeTargets().stream()
+                .anyMatch(target -> target.filter.getPlanIdToTargetExpr().size() > 1
+                        && target.exchange.getChild(0) instanceof HashJoinNode));
         plan.checkExchangeBindings();
     }
 

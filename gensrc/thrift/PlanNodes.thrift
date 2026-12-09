@@ -2120,8 +2120,7 @@ struct TRuntimeFilterDesc {
   // exact IN set before using it for bucket pruning.
   22: optional set<Types.TPlanNodeId> bucket_pruning_target_ids;
 
-  // Targets certified to use the same global RF probe along a scan-to-exchange path.
-  23: optional set<Types.TPlanNodeId> block_dedup_target_ids;
+  // Field 23 (formerly block_dedup_target_ids) is reserved and must not be reused.
 }
 
 

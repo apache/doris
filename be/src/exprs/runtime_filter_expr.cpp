@@ -82,7 +82,7 @@ Status RuntimeFilterExpr::clone_node(VExprSPtr* cloned_expr) const {
             _sampling_frequency, _runtime_filter_wrapper);
     cloned_runtime_filter->attach_profile_counter(_rf_input_rows, _rf_filter_rows,
                                                   _always_true_filter_rows);
-    cloned_runtime_filter->enable_block_dedup(_dedup_skipped_rows, _dedup_component);
+    cloned_runtime_filter->track_block_evaluation(_dedup_component, _dedup_skipped_rows);
     *cloned_expr = std::move(cloned_runtime_filter);
     return Status::OK();
 }
@@ -134,8 +134,8 @@ Status RuntimeFilterExpr::execute_filter(VExprContext* context, const Block* blo
                 "Runtime filter does not support accept_null in execute_filter");
     }
 
-    const bool track = applied != nullptr && _dedup_skipped_rows != nullptr;
-    if (track && block->applied_runtime_filters().test(_filter_id)) {
+    if (applied != nullptr && _dedup_skipped_rows != nullptr &&
+        block->applied_runtime_filters().test(_filter_id)) {
         // Both MIN_MAX expressions skip, but a row is counted once per RF.
         if (_dedup_component != DedupComponent::MIN) {
             COUNTER_UPDATE(_dedup_skipped_rows, rows);
@@ -164,8 +164,10 @@ Status RuntimeFilterExpr::execute_filter(VExprContext* context, const Block* blo
         filter_column = change_null_to_true(std::move(filter_column), arg_column);
     }
 
-    if (track) {
+    if (applied != nullptr) {
         switch (_dedup_component) {
+        case DedupComponent::NONE:
+            break;
         case DedupComponent::SINGLE:
             applied->single.set(_filter_id);
             break;
