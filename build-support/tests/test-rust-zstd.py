@@ -16,16 +16,82 @@
 # specific language governing permissions and limitations
 # under the License.
 
-"""Exercise Cargo's real links override and final native link without network access."""
+"""Exercise Rust zstd patch recovery and Cargo linkage without network access."""
 
+import difflib
+import hashlib
 import os
 from pathlib import Path
+import shutil
 import subprocess
+import tarfile
 import tempfile
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+class RustZstdPatchTest(unittest.TestCase):
+    def test_patch_retry_after_missing_marker(self):
+        for package, name in (("LANCE_C", "lance-c"), ("PAIMON_RUST", "paimon-rust")):
+            with self.subTest(package=package), tempfile.TemporaryDirectory() as directory:
+                work = Path(directory)
+                source = work / "src" / name
+                source.mkdir(parents=True)
+                patches = work / "patches"
+                patches.mkdir()
+                old_lock = 'name = "zstd-sys"\nversion = "2.0.16+zstd.1.5.7"\n'
+                new_lock = 'name = "zstd-sys"\nversion = "2.2.0+zstd.1.6.0"\n'
+                (source / "Cargo.lock").write_text(old_lock)
+                (source / "Cargo.toml").write_text('name = "upstream"\n')
+                archive = work / "src" / (name + ".tar.gz")
+                with tarfile.open(str(archive), "w:gz") as output:
+                    output.add(str(source), arcname=name)
+                shutil.rmtree(str(source))
+                checksum = hashlib.md5(archive.read_bytes()).hexdigest()
+                (work / "vars.sh").write_text(
+                    'TP_SOURCE_DIR="${TP_DIR}/src"\nTP_PATCH_DIR="${TP_DIR}/patches"\n'
+                    + 'TP_ARCHIVES=(' + package + ')\n'
+                    + package + '_NAME=' + archive.name + '\n'
+                    + package + '_SOURCE=' + name + '\n'
+                    + package + '_DOWNLOAD=https://example.invalid/' + archive.name + '\n'
+                    + package + '_MD5SUM=' + checksum + '\n')
+                for filename, before, after, patch_name in (
+                        ("Cargo.lock", old_lock, new_lock, name + "-zstd-1.6.0.patch"),
+                        ("Cargo.toml", 'name = "upstream"\n', 'name = "foyer"\n',
+                         "lance-c-foyer.patch")):
+                    (patches / patch_name).write_text("".join(difflib.unified_diff(
+                        before.splitlines(True), after.splitlines(True),
+                        fromfile="a/" + filename, tofile="b/" + filename)))
+                env = dict(os.environ, TP_DIR=str(work), DORIS_HOME=str(work))
+
+                def run():
+                    return subprocess.run(["bash", str(ROOT / "thirdparty/download-thirdparty.sh"),
+                                           package], env=env, stdout=subprocess.PIPE,
+                                          stderr=subprocess.PIPE, universal_newlines=True)
+
+                def succeeds():
+                    result = run()
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    self.assertEqual((source / "Cargo.lock").read_text(), new_lock)
+                    self.assertTrue(marker.exists())
+
+                marker = source / "patched_mark_zstd_1_6_0"
+                succeeds()
+                # Model interruption after Cargo.lock is published but before touch.
+                marker.unlink()
+                sentinel = source / "keep-local-file"
+                sentinel.write_text("keep")
+                succeeds()
+                self.assertEqual(sentinel.read_text(), "keep")
+                succeeds()
+                # An unrelated lockfile must fail and must not get a completion marker.
+                marker.unlink()
+                (source / "Cargo.lock").write_text("incompatible lockfile\n")
+                result = run()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(marker.exists())
 
 
 class RustZstdTest(unittest.TestCase):

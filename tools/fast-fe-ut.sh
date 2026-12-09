@@ -245,7 +245,10 @@ echo "=== Step 3/3: Run unit tests (surefire) ==="
 # -pl selects the modules to run tests in, -am includes their dependencies in the
 # reactor so that ${revision} placeholders are resolved correctly for sibling
 # modules (fe-foundation, fe-catalog, etc.) without triggering compilation.
+# Direct surefire:test skips generate-test-resources. Refresh the FE host runtime
+# classpath with the execution configured in fe-core before loading its codec tests.
 SUREFIRE_ARGS=(
+    dependency:build-classpath@host-runtime-classpath
     surefire:test
     -pl "${MVN_MODULES}"
     -am
