@@ -43,6 +43,11 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
     fixture("/kms/fault/clear", "POST")
     assertTrue(fixture("/reset", "POST").created)
     assertTrue(fixture("/native-deletes/reset", "POST").created)
+    assertTrue(fixture("/encrypted-avro/reset", "POST").created)
+    def avro = fixture("/encrypted-avro/verify", "GET")
+    assertEquals(16, avro.tables)
+    assertEquals([1, 3, 4, 6, 8], avro.rows)
+    assertTrue(avro.independentFileKeys)
     def reference = fixture("/verify", "GET")
     assertEquals(reference.snapshots, reference.sparkSnapshots)
     assertTrue(reference.encryptedManifests)
@@ -170,6 +175,21 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                 sql "SET enable_external_table_batch_mode=${batch}"
                 for (String pushdown : ["false", "true"]) {
                     sql "SET enable_count_push_down_for_external_table=${pushdown}"
+                    for (int avroVersion : [3, 4]) {
+                        for (int avroMode = 0; avroMode < 8; avroMode++) {
+                            String avroTable = "${catalog}.iceberg_encryption_avro_db.avro_deletes_${avroMode}_v${avroVersion}"
+                            check_sqls_result_equal "SELECT id,payload FROM ${avroTable} ORDER BY id",
+                                    "SELECT 1,'row-1' UNION ALL SELECT 3,'row-3' UNION ALL SELECT 4,'row-4' UNION ALL SELECT 6,'row-6' UNION ALL SELECT 8,'row-8'"
+                            // id is an equality-delete key even when only payload is projected.
+                            check_sqls_result_equal "SELECT payload FROM ${avroTable} ORDER BY payload",
+                                    "SELECT 'row-1' UNION ALL SELECT 'row-3' UNION ALL SELECT 'row-4' UNION ALL SELECT 'row-6' UNION ALL SELECT 'row-8'"
+                            check_sqls_result_equal "SELECT COUNT(*) FROM ${avroTable}", "SELECT 5"
+                            check_sqls_result_equal "SELECT id FROM ${avroTable} ORDER BY id LIMIT 3",
+                                    "SELECT 1 UNION ALL SELECT 3 UNION ALL SELECT 4"
+                            check_sqls_result_equal "SELECT pos FROM ${avroTable}\$position_deletes ORDER BY pos",
+                                    "SELECT 1 UNION ALL SELECT 4"
+                        }
+                    }
                     for (String prune : ["false", "true"]) {
                         sql "SET enable_parquet_filter_by_min_max=${prune}"
                         sql "SET enable_parquet_filter_by_bloom_filter=${prune}"

@@ -29,6 +29,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <orc/OrcFile.hh>
 #include <orc/Vector.hh>
@@ -43,7 +44,9 @@
 #include "exec/common/endian.h"
 #include "format/format_common.h"
 #include "format/table/deletion_vector_reader.h"
+#include "format_v2/avro/avro_encryption_test_util.h"
 #include "io/fs/file_meta_cache.h"
+#include "io/hdfs_util.h"
 #include "roaring/roaring64map.hh"
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
@@ -98,6 +101,193 @@ TNetworkAddress make_fe_addr() {
     fe_addr.hostname = "127.0.0.1";
     fe_addr.port = 9030;
     return fe_addr;
+}
+
+struct DeleteLocationCase {
+    std::string path;
+    TFileType::type fallback;
+    TFileType::type type;
+    std::string fs_name;
+    std::string resolved_path;
+};
+
+std::vector<DeleteLocationCase> delete_location_cases() {
+    return {
+            {.path = "hdfs://delete-ns/deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_HDFS,
+             .fs_name = "hdfs://delete-ns",
+             .resolved_path = ""},
+            {.path = "s3://bucket/deletes/rows.puffin",
+             .fallback = TFileType::FILE_HDFS,
+             .type = TFileType::FILE_S3,
+             .fs_name = "",
+             .resolved_path = ""},
+            {.path = "jfs://delete-volume/deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_HDFS,
+             .fs_name = "jfs://delete-volume",
+             .resolved_path = ""},
+            {.path = "JFS://delete-volume/deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_HDFS,
+             .fs_name = "JFS://delete-volume",
+             .resolved_path = ""},
+            {.path = "abfs://workspace@onelake.dfs.fabric.microsoft.com/deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_HDFS,
+             .fs_name = "abfs://workspace@onelake.dfs.fabric.microsoft.com",
+             .resolved_path = ""},
+            {.path = "abfss://workspace@region.dfs.fabric.microsoft.com/deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_HDFS,
+             .fs_name = "abfss://workspace@region.dfs.fabric.microsoft.com",
+             .resolved_path = ""},
+            {.path = "ABFSS://workspace@REGION.DFS.FABRIC.MICROSOFT.COM/deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_HDFS,
+             .fs_name = "ABFSS://workspace@REGION.DFS.FABRIC.MICROSOFT.COM",
+             .resolved_path = ""},
+            {.path = "oss://bucket.cn-shanghai.oss-dls.aliyuncs.com/deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_HDFS,
+             .fs_name = "oss://bucket.cn-shanghai.oss-dls.aliyuncs.com",
+             .resolved_path = ""},
+            {.path = "viewfs:///deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_HDFS,
+             .fs_name = "viewfs:///",
+             .resolved_path = ""},
+            {.path = "viewfs:/deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_HDFS,
+             .fs_name = "viewfs:///",
+             .resolved_path = "viewfs:///deletes/rows.puffin"},
+            {.path = "file:/deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_LOCAL,
+             .fs_name = "",
+             .resolved_path = ""},
+            {.path = "file:///deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_LOCAL,
+             .fs_name = "",
+             .resolved_path = ""},
+            {.path = "file://localhost/deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_LOCAL,
+             .fs_name = "",
+             .resolved_path = ""},
+    };
+}
+
+TEST(IcebergDeleteFileReaderHelperTest, RetainedResourceSchemesSelectFileSystems) {
+    for (const auto& location : delete_location_cases()) {
+        SCOPED_TRACE(location.path);
+        const auto range = build_iceberg_delete_file_range(location.path, 64, location.fallback,
+                                                           "hdfs://data-ns");
+        EXPECT_EQ(range.file_type, location.type);
+        EXPECT_EQ(range.fs_name, location.fs_name);
+        EXPECT_EQ(range.path,
+                  location.resolved_path.empty() ? location.path : location.resolved_path);
+        if (location.type == TFileType::FILE_HDFS) {
+            EXPECT_EQ(io::convert_path(range.path, range.fs_name), "/deletes/rows.puffin");
+        }
+    }
+}
+
+TEST(IcebergDeleteFileReaderHelperTest, DeleteRangeUsesItsOwnUriAndAuthority) {
+    const auto range = build_iceberg_delete_file_range("hdfs://delete-ns/deletes/rows.avro", 64);
+    EXPECT_TRUE(range.__isset.file_type);
+    EXPECT_EQ(range.file_type, TFileType::FILE_HDFS);
+    EXPECT_EQ(range.fs_name, "hdfs://delete-ns");
+    const auto root = build_iceberg_delete_file_range("hdfs://delete-ns", 64);
+    EXPECT_EQ(root.fs_name, "hdfs://delete-ns");
+}
+
+TEST(IcebergDeleteFileReaderHelperTest, DeleteLocationPreservesDelegatedAndAmbiguousFallbacks) {
+    const auto broker = build_iceberg_delete_file_range("hdfs://delete-ns/deletes/rows.avro", 64,
+                                                        TFileType::FILE_BROKER, "broker-routing");
+    EXPECT_EQ(broker.file_type, TFileType::FILE_BROKER);
+    EXPECT_EQ(broker.fs_name, "broker-routing");
+    for (const auto* path :
+         {"https://endpoint/bucket/rows.avro", "http://endpoint/bucket/rows.avro",
+          "deletes/rows.avro", "/warehouse/deletes/rows.avro",
+          "abfs://container@account.dfs.core.windows.net/deletes/rows.avro",
+          "oss://bucket/deletes/oss-dls.aliyuncs.com/rows.avro", "viewfs:relative.avro"}) {
+        for (const auto type : {TFileType::FILE_S3, TFileType::FILE_HDFS, TFileType::FILE_LOCAL}) {
+            const auto range = build_iceberg_delete_file_range(path, 64, type, "legacy-namespace");
+            EXPECT_EQ(range.file_type, type);
+            EXPECT_EQ(range.fs_name, "legacy-namespace");
+        }
+    }
+    const auto view = build_iceberg_delete_file_range("viewfs://view-ns/deletes/rows.avro", 64,
+                                                      TFileType::FILE_S3, "hdfs://data-ns");
+    EXPECT_EQ(view.file_type, TFileType::FILE_HDFS);
+    EXPECT_EQ(view.fs_name, "viewfs://view-ns");
+    const auto object = build_iceberg_delete_file_range("s3://bucket/deletes/rows.avro", 64,
+                                                        TFileType::FILE_HDFS, "hdfs://data-ns");
+    EXPECT_EQ(object.file_type, TFileType::FILE_S3);
+    EXPECT_TRUE(object.fs_name.empty());
+}
+
+TEST(IcebergDeleteFileReaderHelperTest, RewriteParamsRetainHdfsCredentialsWithS3Output) {
+    const auto params = build_iceberg_delete_scan_range_params(
+            {{"hadoop.setting", "hdfs"}, {"storage.setting", "object-store"}}, TFileType::FILE_S3,
+            {});
+    EXPECT_EQ(params.file_type, TFileType::FILE_S3);
+    EXPECT_EQ(params.properties.at("storage.setting"), "object-store");
+    ASSERT_TRUE(params.__isset.hdfs_params);
+    EXPECT_TRUE(std::ranges::any_of(params.hdfs_params.hdfs_conf, [](const auto& conf) {
+        return conf.key == "hadoop.setting" && conf.value == "hdfs";
+    }));
+}
+
+void check_deletion_vector_location(const DeleteLocationCase& location, bool from_range) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("deletion-vector");
+    TFileScanRangeParams params;
+    params.__set_file_type(location.fallback);
+    params.__set_properties({{"storage.setting", "object-store"}});
+    THdfsParams hadoop;
+    hadoop.__set_fs_name("hdfs://fallback-ns");
+    params.__set_hdfs_params(hadoop);
+    DeleteFileDesc desc;
+    desc.path = location.path;
+    desc.fs_name = "hdfs://data-ns";
+    desc.size = 64;
+    desc.file_size = 128;
+    desc.format = DeleteFileDesc::Format::ICEBERG;
+    TFileRangeDesc range;
+    range.__set_path(desc.path);
+    range.__set_fs_name(desc.fs_name);
+    range.__set_file_type(location.type);
+    range.__set_start_offset(0);
+    range.__set_size(desc.size);
+    range.__set_file_size(desc.file_size);
+    io::IOContext context;
+    context.should_stop = true;
+    auto reader = from_range ? std::make_unique<DeletionVectorReader>(&state, &profile, params,
+                                                                      range, &context)
+                             : std::make_unique<DeletionVectorReader>(&state, &profile, params,
+                                                                      desc, &context);
+    const auto status = reader->open();
+    ASSERT_TRUE(status.is<ErrorCode::END_OF_FILE>()) << status;
+    EXPECT_EQ(reader->_system_properties.system_type, location.type);
+    EXPECT_EQ(reader->_file_description.fs_name, location.fs_name);
+    EXPECT_EQ(reader->_file_description.path,
+              location.resolved_path.empty() ? location.path : location.resolved_path);
+    EXPECT_EQ(reader->_system_properties.properties.at("storage.setting"), "object-store");
+    EXPECT_EQ(params.hdfs_params.fs_name, "hdfs://fallback-ns");
+}
+
+TEST(IcebergDeleteFileReaderHelperTest, DeletionVectorConstructorsResolveTheirOwnTransport) {
+    for (const auto& location : delete_location_cases()) {
+        SCOPED_TRACE(location.path);
+        for (const bool from_range : {false, true}) {
+            check_deletion_vector_location(location, from_range);
+        }
+    }
 }
 
 class CollectPositionDeleteVisitor final : public IcebergPositionDeleteVisitor {
@@ -1101,6 +1291,120 @@ TEST(IcebergDeleteFileReaderHelperTest, OrcPositionDeletesPreserveRowsAndRejectN
         } else {
             EXPECT_FALSE(status.ok());
             EXPECT_NE(status.to_string().find("contains null values"), std::string::npos) << status;
+        }
+    }
+}
+
+TEST(IcebergDeleteFileReaderHelperTest, LocalUriPositionDeletesOpenWithS3OutputParams) {
+    const auto path = std::filesystem::absolute(
+                              "./be/test/format_v2/avro/test_data/iceberg_timestamps/"
+                              "iceberg_position_deletes.avro")
+                              .string();
+    for (const auto* prefix : {"file:", "file://", "file://localhost"}) {
+        RuntimeProfile profile("local_uri_deletes");
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        IcebergDeleteFileIOContext context(&state);
+        TFileScanRangeParams params;
+        params.__set_file_type(TFileType::FILE_S3);
+        TIcebergDeleteFileDesc file;
+        file.__set_path(std::string(prefix) + path);
+        file.__set_file_format(TFileFormatType::FORMAT_AVRO);
+        auto options = delete_reader_options(&state, &profile, &params, &context, nullptr);
+        CollectPositionDeleteVisitor visitor;
+        const auto status = read_iceberg_position_delete_file(file, options, &visitor);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(visitor.total_rows, 2);
+        EXPECT_EQ(visitor.delete_rows["data.avro"], (std::vector<int64_t> {0, 2}));
+    }
+}
+
+TEST(IcebergDeleteFileReaderHelperTest, IcebergAvroUnprojectedCivilNanosRowPreservesPositions) {
+    RuntimeProfile profile("iceberg_avro_positions");
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    state.set_timezone("Asia/Shanghai");
+    IcebergDeleteFileIOContext io_context(&state);
+    TFileScanRangeParams params;
+    params.__set_file_type(TFileType::FILE_LOCAL);
+    params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+    TIcebergDeleteFileDesc file;
+    file.__set_path(
+            "./be/test/format_v2/avro/test_data/iceberg_timestamps/iceberg_position_deletes.avro");
+    file.__set_file_format(TFileFormatType::FORMAT_AVRO);
+    IcebergDeleteFileReaderOptions options;
+    options.state = &state;
+    options.profile = &profile;
+    options.scan_params = &params;
+    options.io_ctx = &io_context.io_ctx;
+    options.batch_size = 1;
+    CollectPositionDeleteVisitor visitor;
+    const auto status = read_iceberg_position_delete_file(file, options, &visitor);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(visitor.total_rows, 2);
+    EXPECT_EQ(visitor.delete_rows["data.avro"], (std::vector<int64_t> {0, 2}));
+}
+TEST(IcebergDeleteFileReaderHelperTest, EncryptedRewriteRejectsUnsupportedFormatBeforeIo) {
+    for (const auto format : {TFileFormatType::FORMAT_ORC}) {
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        RuntimeProfile profile("encrypted_rewrite");
+        IcebergDeleteFileIOContext context(&state);
+        TFileScanRangeParams params;
+        params.__set_file_type(TFileType::FILE_LOCAL);
+        TIcebergDeleteFileDesc file;
+        file.__set_path("missing-encrypted-delete");
+        file.__set_file_format(format);
+        file.__set_encryption_info(TFileEncryptionInfo {});
+        auto options = delete_reader_options(&state, &profile, &params, &context, nullptr);
+        CollectPositionDeleteVisitor visitor;
+        const auto status = read_iceberg_position_delete_file(file, options, &visitor);
+        EXPECT_FALSE(status.ok());
+        EXPECT_NE(status.to_string().find("UNSUPPORTED_FILE_FORMAT"), std::string::npos) << status;
+        EXPECT_EQ(visitor.total_rows, 0);
+    }
+}
+TEST(IcebergDeleteFileReaderHelperTest, EncryptedDeletionVectorRewriteRejectsMalformedDescriptor) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("encrypted_vector_rewrite");
+    IcebergDeleteFileIOContext context(&state);
+    TFileScanRangeParams params;
+    params.__set_file_type(TFileType::FILE_LOCAL);
+    auto file = make_iceberg_deletion_vector(
+            std::string(test::AVRO_ENCRYPTION_FIXTURES) + "data.avro", 4, 16);
+    file.__set_file_size(std::filesystem::file_size(file.path));
+    file.__set_encryption_info(TFileEncryptionInfo {});
+    auto options = delete_reader_options(&state, &profile, &params, &context, nullptr);
+    DeletionVector rows;
+    const auto status = read_iceberg_deletion_vector(file, options, &rows);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("INVALID_DESCRIPTOR"), std::string::npos) << status;
+}
+TEST(IcebergDeleteFileReaderHelperTest, EncryptedAvroRewriteUsesIndependentKeyAndTrustedLength) {
+    const std::string path = std::string(test::AVRO_ENCRYPTION_FIXTURES) + "position.avro";
+    for (const bool wrong_key : {false, true}) {
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        RuntimeProfile profile("encrypted_avro_rewrite");
+        IcebergDeleteFileIOContext context(&state);
+        TFileScanRangeParams params;
+        params.__set_file_type(TFileType::FILE_LOCAL);
+        TIcebergDeleteFileDesc file;
+        file.__set_path(path);
+        file.__set_file_format(TFileFormatType::FORMAT_AVRO);
+        file.__set_file_size(std::filesystem::file_size(path));
+        auto key = test::avro_encryption_key(24, 16, "avro-position");
+        if (wrong_key) {
+            key.key[0] ^= 1;
+        }
+        file.__set_encryption_info(key);
+        auto options = delete_reader_options(&state, &profile, &params, &context, nullptr);
+        options.batch_size = 1;
+        CollectPositionDeleteVisitor visitor;
+        const auto status = read_iceberg_position_delete_file(file, options, &visitor);
+        if (wrong_key) {
+            EXPECT_FALSE(status.ok());
+            EXPECT_EQ(visitor.total_rows, 0);
+        } else {
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(visitor.total_rows, 2);
+            EXPECT_EQ(visitor.delete_rows["data.avro"], (std::vector<int64_t> {1, 2}));
         }
     }
 }

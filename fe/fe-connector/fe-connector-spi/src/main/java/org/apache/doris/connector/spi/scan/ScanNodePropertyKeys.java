@@ -191,6 +191,12 @@ public final class ScanNodePropertyKeys {
      */
     public static final String SYNTHETIC_ALL_CONJUNCTS_PUSHED = "__all_conjuncts_pushed";
 
+    /**
+     * True for COUNT(*)/COUNT(1) with no remaining engine value predicates. Output tuple carriers
+     * need no value interpretation. This does not authorize metadata aggregation or alter columns.
+     */
+    public static final String SYNTHETIC_COUNT_STAR_ONLY = "__count_star_only";
+
     private ScanNodePropertyKeys() {
     }
 }

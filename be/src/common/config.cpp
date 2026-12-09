@@ -467,6 +467,7 @@ DEFINE_mBool(enable_low_cardinality_optimize, "true");
 DEFINE_Bool(enable_low_cardinality_cache_code, "true");
 
 DEFINE_mBool(enable_adaptive_batch_size, "true");
+DEFINE_mBool(enable_new_block_iterator, "true");
 
 // be policy
 // whether check compaction checksum
@@ -1486,6 +1487,9 @@ DEFINE_mInt32(snii_inline_read_max_segments, "16");
 // of a larger fetch+decompress unit per cold dict-block miss. Write side
 // only; the block size is self-described by the on-disk directory.
 DEFINE_mInt32(snii_target_dict_block_bytes, "0");
+// The DICT gram summary costs about one byte per key and skips about 99 of 100 blocks for a
+// word-sized literal on tokenized text; it is not written where it could not skip blocks.
+DEFINE_mBool(snii_dict_gram_summary, "true");
 // SNII's index-build share of the process memory limit, as a percent -- the
 // index-build analogue of load_process_max_memory_limit_percent. Once live SNII
 // index-build memory crosses this share, the largest reclaimable posting arenas
@@ -2775,6 +2779,8 @@ Status set_fuzzy_configs() {
     fuzzy_field_and_value["enable_query_segment_file_cache_prefetch"] =
             ((distribution(*generator) % 2) == 0) ? "true" : "false";
     fuzzy_field_and_value["enable_compaction_segment_file_cache_prefetch"] =
+            ((distribution(*generator) % 2) == 0) ? "true" : "false";
+    fuzzy_field_and_value["enable_new_block_iterator"] =
             ((distribution(*generator) % 2) == 0) ? "true" : "false";
 
     // external

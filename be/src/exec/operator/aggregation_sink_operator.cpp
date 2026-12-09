@@ -332,10 +332,9 @@ Status AggSinkLocalState::_merge_with_serialized_key_helper(Block* block) {
 
                 const auto* evaluator = Base::_shared_state->aggregate_evaluators[i];
                 AggregateDataPtr scratch = nullptr;
-                if (evaluator->needs_deserialize_and_merge_scratch()) {
+                if (const auto bytes = evaluator->deserialize_and_merge_scratch_size(rows)) {
                     _deserialize_arena.clear();
-                    scratch = _deserialize_arena.aligned_alloc(evaluator->size_of_data() * rows,
-                                                               evaluator->align_of_data());
+                    scratch = _deserialize_arena.aligned_alloc(bytes, evaluator->align_of_data());
                 }
 
                 {
@@ -392,10 +391,10 @@ Status AggSinkLocalState::_merge_with_serialized_key_helper(Block* block) {
 
                     const auto* evaluator = Base::_shared_state->aggregate_evaluators[i];
                     AggregateDataPtr scratch = nullptr;
-                    if (evaluator->needs_deserialize_and_merge_scratch()) {
+                    if (const auto bytes = evaluator->deserialize_and_merge_scratch_size(rows)) {
                         _deserialize_arena.clear();
-                        scratch = _deserialize_arena.aligned_alloc(evaluator->size_of_data() * rows,
-                                                                   evaluator->align_of_data());
+                        scratch =
+                                _deserialize_arena.aligned_alloc(bytes, evaluator->align_of_data());
                     }
 
                     {

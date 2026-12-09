@@ -31,6 +31,8 @@ import org.apache.thrift.protocol.TType;
 import org.apache.thrift.transport.TMemoryBuffer;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Arrays;
 import java.util.List;
@@ -40,26 +42,32 @@ class BackendCapabilityWireCompatibilityTest {
     void masterCapabilityFieldIdsKeepIndependentMeanings() {
         Assertions.assertEquals("supports_lance_approx_mode", TBackendInfo._Fields.findByThriftId(13).getFieldName());
         Assertions.assertEquals("native_file_encryption_version", TBackendInfo._Fields.findByThriftId(14).getFieldName());
+        Assertions.assertEquals("supports_native_avro_reader", TBackendInfo._Fields.findByThriftId(15).getFieldName());
+        Assertions.assertEquals(TType.BOOL,
+                TBackendInfo.metaDataMap.get(TBackendInfo._Fields.findByThriftId(15)).valueMetaData.type);
         Assertions.assertEquals(TType.BOOL,
                 TBackendInfo.metaDataMap.get(TBackendInfo._Fields.findByThriftId(13)).valueMetaData.type);
         Assertions.assertEquals(TType.I32,
                 TBackendInfo.metaDataMap.get(TBackendInfo._Fields.findByThriftId(14)).valueMetaData.type);
     }
 
-    @Test
-    void binaryAndCompactRoundTripsPreserveBothCapabilitiesIndependently() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void binaryAndCompactRoundTripsPreserveAllCapabilitiesIndependently(boolean avro) throws Exception {
         for (TProtocolFactory factory : protocols()) {
             for (boolean lance : new boolean[] {false, true}) {
                 for (int encryption : new int[] {0, 2}) {
                     TBackendInfo original = new TBackendInfo(1, 2)
                             .setSupportsLanceApproxMode(lance)
                             .setSupportsNativeFileEncryption(encryption > 0)
-                            .setNativeFileEncryptionVersion(encryption);
+                            .setNativeFileEncryptionVersion(encryption).setSupportsNativeAvroReader(avro);
                     TBackendInfo decoded = new TBackendInfo();
                     new TDeserializer(factory).deserialize(decoded, new TSerializer(factory).serialize(original));
                     Assertions.assertTrue(decoded.isSetSupportsLanceApproxMode());
                     Assertions.assertTrue(decoded.isSetNativeFileEncryptionVersion());
                     Assertions.assertEquals(lance, decoded.isSupportsLanceApproxMode());
+                    Assertions.assertTrue(decoded.isSetSupportsNativeAvroReader());
+                    Assertions.assertEquals(avro, decoded.isSupportsNativeAvroReader());
                     Assertions.assertEquals(encryption, decoded.getNativeFileEncryptionVersion());
                     Assertions.assertEquals(encryption > 0, decoded.isSupportsNativeFileEncryption());
                 }
@@ -94,6 +102,7 @@ class BackendCapabilityWireCompatibilityTest {
             Assertions.assertFalse(decoded.isSetSupportsLanceApproxMode());
             Assertions.assertFalse(decoded.isSupportsLanceApproxMode());
             Assertions.assertFalse(decoded.isSetNativeFileEncryptionVersion());
+            Assertions.assertFalse(decoded.isSetSupportsNativeAvroReader());
             Assertions.assertEquals(0, decoded.getNativeFileEncryptionVersion());
         }
     }
@@ -108,7 +117,33 @@ class BackendCapabilityWireCompatibilityTest {
             Assertions.assertTrue(decoded.isSupportsNativeFileEncryption());
             Assertions.assertTrue(decoded.isSupportsLanceApproxMode());
             Assertions.assertFalse(decoded.isSetNativeFileEncryptionVersion());
+            Assertions.assertFalse(decoded.isSetSupportsNativeAvroReader());
             Assertions.assertEquals(0, decoded.getNativeFileEncryptionVersion());
+        }
+    }
+
+    @Test
+    void oldAvroBooleanAtField14CannotAuthorizeTheRebasedCapabilities() throws Exception {
+        for (TProtocolFactory factory : protocols()) {
+            TMemoryBuffer bytes = new TMemoryBuffer(128);
+            TProtocol protocol = factory.getProtocol(bytes);
+            protocol.writeStructBegin(new TStruct("TBackendInfo"));
+            protocol.writeFieldBegin(new TField("be_port", TType.I32, (short) 1));
+            protocol.writeI32(1);
+            protocol.writeFieldEnd();
+            protocol.writeFieldBegin(new TField("http_port", TType.I32, (short) 2));
+            protocol.writeI32(2);
+            protocol.writeFieldEnd();
+            // Before rebase, the proposed Avro field collided with master's encryption version.
+            protocol.writeFieldBegin(new TField("supports_native_avro_reader", TType.BOOL, (short) 14));
+            protocol.writeBool(true);
+            protocol.writeFieldEnd();
+            protocol.writeFieldStop();
+            protocol.writeStructEnd();
+            TBackendInfo decoded = new TBackendInfo();
+            new TDeserializer(factory).deserialize(decoded, Arrays.copyOf(bytes.getArray(), bytes.length()));
+            Assertions.assertFalse(decoded.isSetNativeFileEncryptionVersion());
+            Assertions.assertFalse(decoded.isSetSupportsNativeAvroReader());
         }
     }
 

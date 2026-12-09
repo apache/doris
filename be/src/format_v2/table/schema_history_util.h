@@ -49,7 +49,7 @@ ColumnDefinition build_schema_identity_from_external_field(const schema::externa
 bool can_map_by_history_schema(const TFileScanRangeParams* params, int64_t split_schema_id);
 
 // Annotate a file-local schema with the field ids and name mappings from the historical table
-// schema that describes the current split. TableReader has already annotated projected table
+// schema that describes the current split. NativeTableReader has already annotated projected table
 // columns from current_schema_id; this function performs the symmetric annotation for the file
 // schema so TableColumnMapper can match evolved Hudi/Paimon files by field id.
 Status annotate_file_schema_from_history(const TFileScanRangeParams* params,

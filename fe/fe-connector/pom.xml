@@ -55,6 +55,7 @@ under the License.
           of the latter two means bumping this property as well (and fe-extension-spi means bumping
           all five families).
         -->
+        <!-- Combine retained metadata estimates with the count-only scan contract. -->
         <connector.plugin.api.version>47.0</connector.plugin.api.version>
     </properties>
 

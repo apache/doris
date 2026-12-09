@@ -336,7 +336,7 @@ PaimonRustTableReader::PaimonRustTableReader() = default;
 PaimonRustTableReader::~PaimonRustTableReader() = default;
 
 Status PaimonRustTableReader::init(format::TableReadOptions&& options) {
-    RETURN_IF_ERROR(format::TableReader::init(std::move(options)));
+    RETURN_IF_ERROR(format::TableReaderRuntime::init(std::move(options)));
     {
         // Base and derived scopes must not overlap on the same counter: RuntimeProfile timers
         // add deltas, so nested use would double-count instead of extending lifecycle coverage.
@@ -388,7 +388,7 @@ Status PaimonRustTableReader::prepare_split(const format::SplitReadOptions& opti
     _close_split_reader();
     _split_eof = false;
     _current_range = options.current_range;
-    RETURN_IF_ERROR(format::TableReader::prepare_split(options));
+    RETURN_IF_ERROR(format::TableReaderRuntime::prepare_split(options));
     if (current_split_pruned()) {
         return Status::OK();
     }
@@ -432,7 +432,7 @@ Status PaimonRustTableReader::get_block(Block* block, bool* eos) {
     }
 
     while (true) {
-        // Mirror the base TableReader cancellation contract so a cancelled query does not
+        // Mirror the base NativeTableReader cancellation contract so a cancelled query does not
         // drain the whole split.
         if (_io_ctx != nullptr && _io_ctx->should_stop) {
             _split_eof = true;
@@ -502,7 +502,7 @@ Status PaimonRustTableReader::abort_split() {
         _close_split_reader();
         _split_eof = false;
     }
-    return format::TableReader::abort_split();
+    return format::TableReaderRuntime::abort_split();
 }
 
 #ifdef BE_TEST
@@ -519,7 +519,7 @@ Status PaimonRustTableReader::close() {
         _close_split_reader();
         _close_table();
     }
-    return format::TableReader::close();
+    return format::TableReaderRuntime::close();
 }
 
 Status PaimonRustTableReader::_validate_rust_split(const TFileRangeDesc& range) const {
@@ -1116,7 +1116,7 @@ Status PaimonRustTableReader::_fill_block_from_record_batch(
     // Partition columns and other projected columns absent from the arrow batch
     // are back-filled from split metadata / defaults.
     RETURN_IF_ERROR(_fill_non_arrow_columns(block, rows, materialized_indices));
-    // This direct Arrow path bypasses TableReader::finalize_chunk, whose last
+    // This direct Arrow path bypasses NativeTableReader::finalize_chunk, whose last
     // step enforces truncate_char_or_varchar_columns — without it, a column
     // narrowed by schema evolution returns untruncated historical values.
     RETURN_IF_ERROR(_truncate_char_or_varchar_columns(block));
@@ -1207,7 +1207,7 @@ Status PaimonRustTableReader::_truncate_char_or_varchar_columns(Block* block) {
         if (target_len <= 0) {
             continue;
         }
-        // Reuses TableReader's vectorized truncation (substring(column, 1,
+        // Reuses NativeTableReader's vectorized truncation (substring(column, 1,
         // len)); the base variant maps through column_mapper metadata, which
         // the direct rust path does not populate, so iterate the block's own
         // slot-derived types here — the arrow side is always lengthless Utf8,

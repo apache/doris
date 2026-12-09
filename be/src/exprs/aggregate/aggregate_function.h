@@ -222,6 +222,12 @@ public:
     // for rhs and never access it. Generic readers require storage for temporary states.
     virtual bool needs_deserialize_and_merge_scratch() const { return true; }
 
+    // Storage required by both batch merge variants, aligned to align_of_data().
+    // Keep the full-batch contract for specialized readers that first decode all rows.
+    virtual size_t deserialize_and_merge_scratch_size(size_t num_rows) const {
+        return needs_deserialize_and_merge_scratch() ? num_rows * size_of_data() : 0;
+    }
+
     virtual void deserialize_and_merge_vec(const AggregateDataPtr* places, size_t offset,
                                            AggregateDataPtr rhs, const IColumn* column, Arena&,
                                            const size_t num_rows) const = 0;
@@ -638,6 +644,22 @@ public:
         }
     }
 
+    static constexpr bool uses_default_string_merge_reader() {
+        using Helper = IAggregateFunctionHelper<Derived>;
+        return std::is_same_v<decltype(&Derived::deserialize_and_merge_vec),
+                              decltype(&Helper::deserialize_and_merge_vec)> &&
+               std::is_same_v<decltype(&Derived::deserialize_and_merge_vec_selected),
+                              decltype(&Helper::deserialize_and_merge_vec_selected)>;
+    }
+
+    size_t deserialize_and_merge_scratch_size(size_t num_rows) const override {
+        // For example, 4096 String rows reuse one state; a specialized batch reader
+        // still needs 4096 states. The same storage must serve both merge variants.
+        const auto states =
+                uses_default_string_merge_reader() ? std::min(num_rows, size_t {1}) : num_rows;
+        return IAggregateFunction::deserialize_and_merge_scratch_size(states);
+    }
+
     void deserialize_and_merge_vec(const AggregateDataPtr* places, size_t offset,
                                    AggregateDataPtr rhs, const IColumn* column, Arena& arena,
                                    const size_t num_rows) const override {
@@ -661,8 +683,6 @@ public:
                                           const MarkValid& mark_valid) const {
         const auto* derived = assert_cast<const Derived*>(this);
         const auto& strings = assert_cast<const ColumnString&>(column);
-        // The state size is constant for the batch. Do not call this virtual method per row.
-        const auto state_size = derived->size_of_data();
         for (size_t i = 0; i < num_rows; ++i) {
             if constexpr (nullable) {
                 // A NULL partial has no readable payload. For example, its String can be empty.
@@ -678,7 +698,8 @@ public:
                 }
             }
             mark_valid(i);
-            auto* state = rhs + state_size * i;
+            // Destruction at iteration exit lets the next row reuse this aligned slot.
+            auto* state = rhs;
             derived->create(state);
             DEFER({ derived->destroy(state); });
             VectorBufferReader reader(strings.get_data_at(i));

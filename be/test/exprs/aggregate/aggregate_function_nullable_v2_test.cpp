@@ -21,6 +21,7 @@
 #include <array>
 #include <cstring>
 #include <string_view>
+#include <vector>
 
 #include "agent/be_exec_version_manager.h"
 #include "common/exception.h"
@@ -44,6 +45,7 @@
 #include "exprs/aggregate/aggregate_function_sum.h"
 #include "storage/storage_layout.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/column_helper.h"
 #include "util/slice.h"
 
 namespace doris {
@@ -111,9 +113,8 @@ void check_streaming(const AggregateFunctionPtr& function, const Columns& inputs
         }
         Arena scratch_arena;
         AggregateDataPtr scratch = nullptr;
-        if (function->needs_deserialize_and_merge_scratch()) {
-            scratch = scratch_arena.aligned_alloc(rows * function->size_of_data(),
-                                                  function->align_of_data());
+        if (const auto bytes = function->deserialize_and_merge_scratch_size(rows)) {
+            scratch = scratch_arena.aligned_alloc(bytes, function->align_of_data());
         }
         if (selected) {
             function->deserialize_and_merge_vec_selected(places.data(), 0, scratch,
@@ -216,6 +217,10 @@ public:
         max_arena_used = std::max(max_arena_used, arena.used_size());
     }
     void merge(AggregateDataPtr place, ConstAggregateDataPtr rhs, Arena&) const override {
+        ++merges;
+        if (merges == fail_on_merge) {
+            throw Exception(ErrorCode::INTERNAL_ERROR, "Test merge failure");
+        }
         data(place).value = data(rhs).value;
     }
     void serialize(ConstAggregateDataPtr place, BufferWritable& buf) const override {
@@ -223,8 +228,9 @@ public:
     }
     void deserialize(AggregateDataPtr place, BufferReadable& buf, Arena&) const override {
         ++reads;
+        decoded_places.push_back(place);
         // Inject a failure after construction to check temporary-state cleanup.
-        if (fail_deserialize) {
+        if (fail_deserialize || reads == fail_on_read) {
             throw Exception(ErrorCode::INTERNAL_ERROR, "Test deserialize failure");
         }
         buf.read_binary(data(place).value);
@@ -234,12 +240,124 @@ public:
         assert_cast<ColumnString&>(to).insert_data(value.data, value.size);
     }
 
+    void check_merge_scratch(size_t expected_reads, size_t creates_before, size_t destroys_before,
+                             ConstAggregateDataPtr scratch) const {
+        const std::array<size_t, 3> calls {reads, creates - creates_before,
+                                           destroys - destroys_before};
+        EXPECT_EQ(calls, (std::array<size_t, 3> {expected_reads, expected_reads, expected_reads}));
+        for (auto* decoded : decoded_places) {
+            EXPECT_EQ(decoded, scratch);
+        }
+    }
+
     mutable size_t creates = 0;
     mutable size_t destroys = 0;
     mutable size_t max_arena_used = 0;
     mutable size_t reads = 0;
+    mutable size_t merges = 0;
+    mutable std::vector<AggregateDataPtr> decoded_places;
     bool fail_deserialize = false;
+    size_t fail_on_read = 0;
+    size_t fail_on_merge = 0;
 };
+
+void check_generic_string_scratch_reuse(bool selected, int failure) {
+    SCOPED_TRACE(testing::Message() << "selected=" << selected << ", failure=" << failure);
+    StreamingArenaProbe function;
+    constexpr size_t offset = 64;
+    constexpr size_t rows = 4;
+    AlignedAggregateData first(offset + function.size_of_data(), function.align_of_data());
+    AlignedAggregateData second(offset + function.size_of_data(), function.align_of_data());
+    function.create(first.data() + offset);
+    DEFER({ function.destroy(first.data() + offset); });
+    function.create(second.data() + offset);
+    DEFER({ function.destroy(second.data() + offset); });
+    std::array<AggregateDataPtr, rows> places {first.data(), second.data(),
+                                               selected ? nullptr : first.data(), second.data()};
+    auto serialized = ColumnString::create();
+    VectorBufferWriter writer(*serialized);
+    for (const auto* value : {"a", "b", "c", "d"}) {
+        writer.write_binary(StringRef(value, 1));
+        writer.commit();
+    }
+    AlignedAggregateData scratch(function.deserialize_and_merge_scratch_size(rows),
+                                 function.align_of_data());
+    Arena arena;
+    const auto creates = function.creates;
+    const auto destroys = function.destroys;
+    // Fail on the second row, after the first row has used and released the slot.
+    function.fail_on_read = failure == 1 ? 2 : 0;
+    function.fail_on_merge = failure == 2 ? 2 : 0;
+    auto merge = [&] {
+        if (selected) {
+            function.deserialize_and_merge_vec_selected(places.data(), offset, scratch.data(),
+                                                        serialized.get(), arena, rows);
+        } else {
+            function.deserialize_and_merge_vec(places.data(), offset, scratch.data(),
+                                               serialized.get(), arena, rows);
+        }
+    };
+    if (failure != 0) {
+        EXPECT_THROW(merge(), Exception);
+    } else {
+        merge();
+        auto result = function.get_return_type()->create_column();
+        function.insert_result_into(first.data() + offset, *result);
+        function.insert_result_into(second.data() + offset, *result);
+        const std::array<String, 2> actual {result->get_data_at(0).to_string(),
+                                            result->get_data_at(1).to_string()};
+        const std::array<String, 2> expected {selected ? "a" : "c", "d"};
+        EXPECT_EQ(actual, expected);
+    }
+    const size_t valid_rows = selected ? rows - 1 : rows;
+    const size_t expected_reads = failure != 0 ? 2 : valid_rows;
+    function.check_merge_scratch(expected_reads, creates, destroys, scratch.data());
+}
+
+TEST(NullableAggregationV2Test, GenericStringMergeReusesOneAlignedScratchState) {
+    StreamingArenaProbe function;
+    EXPECT_EQ(function.deserialize_and_merge_scratch_size(0), 0);
+    ASSERT_EQ(function.deserialize_and_merge_scratch_size(4), sizeof(StreamingArenaProbeData));
+    EXPECT_EQ(function.deserialize_and_merge_scratch_size(4096), sizeof(StreamingArenaProbeData));
+    for (bool selected : {false, true}) {
+        for (int failure : {0, 1, 2}) {
+            check_generic_string_scratch_reuse(selected, failure);
+        }
+    }
+}
+
+TEST(NullableAggregationV2Test, BatchScratchRequirementsPreserveSpecializedReaders) {
+    constexpr size_t rows = 4096;
+    auto numeric = std::make_shared<DataTypeInt64>();
+    auto strings = std::make_shared<DataTypeString>();
+    auto weighted_type = std::make_shared<DataTypeFloat64>();
+    auto native = nullable_function("sum", {numeric}, false);
+    EXPECT_EQ(native->deserialize_and_merge_scratch_size(rows), 0);
+    auto nullable_native = nullable_function("sum", {make_nullable(numeric)});
+    EXPECT_EQ(nullable_native->deserialize_and_merge_scratch_size(rows), 0);
+    auto legacy = make_agg_state_compatible_function(nullable_native);
+    EXPECT_EQ(legacy->deserialize_and_merge_scratch_size(rows), legacy->size_of_data());
+
+    auto weighted = nullable_function("avg_weighted", {weighted_type, weighted_type}, false);
+    auto nullable_weighted =
+            nullable_function("avg_weighted", {make_nullable(weighted_type), weighted_type});
+    EXPECT_EQ(weighted->deserialize_and_merge_scratch_size(rows), weighted->size_of_data());
+    EXPECT_EQ(nullable_weighted->deserialize_and_merge_scratch_size(rows),
+              weighted->size_of_data());
+    EXPECT_EQ(nullable_weighted->deserialize_and_merge_scratch_size(0), 0);
+
+    for (const auto* name : {"min", "max"}) {
+        auto function = nullable_function(name, {strings}, false);
+        EXPECT_EQ(function->deserialize_and_merge_scratch_size(rows),
+                  rows * function->size_of_data());
+        check_streaming(function,
+                        {ColumnHelper::create_column<DataTypeString>({"c", "a", "b", "d"})});
+    }
+    auto distribute = nullable_function("multi_distinct_count_distribute_key", {numeric}, false);
+    EXPECT_EQ(distribute->deserialize_and_merge_scratch_size(rows),
+              rows * distribute->size_of_data());
+    // Its update and merge states differ. AggregateStateUnionTest compares its merge paths.
+}
 
 void check_streaming_arena_mode(int mode) {
     constexpr size_t rows = 64;
@@ -448,9 +566,10 @@ void check_generic_nullable_merge(bool selected, bool fail_deserialize) {
     auto* probe = new StreamingArenaProbe;
     auto function = std::make_shared<AggregateFunctionNullUnaryInlineV2<StreamingArenaProbe, true>>(
             probe, DataTypes {make_nullable(std::make_shared<DataTypeString>())}, false);
-    // Two rows cover a NULL partial and a valid partial. The selected reader needs
-    // one extra row with a skipped destination. Empty bytes in skipped rows cannot
-    // encode a String state. Reading either skipped row would fail this test.
+    // Three rows cover a NULL partial and two valid partials that reuse one slot.
+    // The selected reader needs one extra row with a skipped destination. Empty
+    // bytes in skipped rows cannot encode a String state. Reading either skipped
+    // row would fail this test.
     auto payload = ColumnString::create();
     payload->insert_default();
     if (selected) {
@@ -458,6 +577,8 @@ void check_generic_nullable_merge(bool selected, bool fail_deserialize) {
     }
     VectorBufferWriter writer(*payload);
     writer.write_binary(StringRef("a", 1));
+    writer.commit();
+    writer.write_binary(StringRef("b", 1));
     writer.commit();
     const auto rows = payload->size();
     auto nulls = ColumnUInt8::create(rows, 0);
@@ -475,7 +596,8 @@ void check_generic_nullable_merge(bool selected, bool fail_deserialize) {
     if (selected) {
         places[1] = nullptr;
     }
-    auto* scratch = arena.aligned_alloc(rows * function->size_of_data(), function->align_of_data());
+    auto* scratch = arena.aligned_alloc(function->deserialize_and_merge_scratch_size(rows),
+                                        function->align_of_data());
     const auto creates = probe->creates;
     const auto destroys = probe->destroys;
     probe->fail_deserialize = fail_deserialize;
@@ -495,13 +617,12 @@ void check_generic_nullable_merge(bool selected, bool fail_deserialize) {
         auto result = function->get_return_type()->create_column();
         function->insert_result_into(place, *result);
         // Compare the complete SQL value, including its NULL mark.
-        EXPECT_EQ((*result)[0], Field::create_field<TYPE_STRING>(String("a")));
+        EXPECT_EQ((*result)[0], Field::create_field<TYPE_STRING>(String("b")));
     }
-    // Only the valid row creates a state. Destruction is required even on failure.
+    // Only valid rows create a state. Destruction is required even on failure.
     // Check decode, construction, and destruction counts in that order.
-    const std::array<size_t, 3> calls {probe->reads, probe->creates - creates,
-                                       probe->destroys - destroys};
-    EXPECT_EQ(calls, (std::array<size_t, 3> {1, 1, 1}));
+    const size_t expected = fail_deserialize ? 1 : 2;
+    probe->check_merge_scratch(expected, creates, destroys, scratch);
 }
 
 TEST(NullableAggregationV2Test, GenericNullableMergeSkipsUnreadableStates) {

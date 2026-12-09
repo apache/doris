@@ -663,7 +663,7 @@ TEST_F(CsvV2ReaderTest, SchemaUsesSlotTypesAndColumnIdxs) {
 
 // Scenario: FE slot types for CSV are table target types. CHAR/VARCHAR length is not stored in the
 // CSV file, so the file schema must expose bounded strings as unbounded STRING. Otherwise
-// TableReader believes the file value already satisfies the table length and skips truncation.
+// NativeTableReader believes the file value already satisfies the table length and skips truncation.
 TEST_F(CsvV2ReaderTest, SchemaTreatsCharVarcharSlotsAsUnboundedFileStrings) {
     auto slots = build_char_varchar_slots(&_pool);
     auto reader = create_reader(_file_path, &_params, slots, &_state, &_profile);
@@ -967,7 +967,7 @@ TEST_F(CsvV2ReaderTest, LoadRejectsWrongFieldCountsWithoutShiftingFollowingRows)
     EXPECT_EQ(counter_value(&_profile, "CellsDeserialized"), 6);
 }
 
-// Scenario: CSV v2 honors FileScanRequest local positions, so TableReader can request a subset of
+// Scenario: CSV v2 honors FileScanRequest local positions, so NativeTableReader can request a subset of
 // CSV fields in an order different from the physical CSV field order.
 TEST_F(CsvV2ReaderTest, ReadsRequestedColumnsInFileLocalBlockOrder) {
     auto reader = create_reader(_file_path, &_params, _slots, &_state, &_profile);
@@ -1201,7 +1201,7 @@ TEST_F(CsvV2ReaderTest, UnknownFirstSplitSizeReadsUntilEof) {
     EXPECT_EQ(nullable_string_at(*block.get_by_position(1).column, 1), "bob");
 }
 
-// Scenario: stream load/http_stream CSV input is not backed by a filesystem. If TableReader fails
+// Scenario: stream load/http_stream CSV input is not backed by a filesystem. If NativeTableReader fails
 // to preserve the stream load id, the v2 reader should report that directly instead of calling the
 // generic FileFactory path and returning "unsupported file reader type: 2".
 TEST_F(CsvV2ReaderTest, StreamInputRequiresLoadIdBeforeOpeningPipe) {
@@ -1827,7 +1827,7 @@ TEST_F(CsvV2ReaderTest, NonFirstCompressedSplitReturnsError) {
     EXPECT_FALSE(reader->open(request).ok());
 }
 
-// Scenario: FileScanRequest is a TableReader-to-FileReader contract. Unknown CSV ordinals,
+// Scenario: FileScanRequest is a NativeTableReader-to-FileReader contract. Unknown CSV ordinals,
 // out-of-range block positions, and sparse block-position maps must fail during reader open.
 TEST_F(CsvV2ReaderTest, InvalidScanRequestReturnsError) {
     {
