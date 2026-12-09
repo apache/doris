@@ -32,3 +32,6 @@
 -- !sql_const6 --
 0.0
 
+-- !sql_merge_large_constant --
+0
+

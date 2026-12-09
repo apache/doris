@@ -89,4 +89,13 @@ suite("test_corr_welford") {
     qt_sql_const4 "select corr_welford(1,y) from test_corr_welford"
     qt_sql_const5 "select corr_welford(1e100,y) from test_corr_welford"
     qt_sql_const6 "select corr_welford(1e-100,y) from test_corr_welford"
+
+    // Merge singleton states with a constant x near the upper limit of DOUBLE.
+    sql "set agg_phase=1"
+    qt_sql_merge_large_constant """
+        select corr_welford_merge(s) from (
+            select corr_welford_combine(cast(1e308 as double), cast(y as double)) as s
+            from test_corr_welford where id <= 3 group by id
+        ) partial_states
+    """
 }

@@ -124,8 +124,14 @@ struct CorrMomentWelford {
         double deltaY = rhs.meanY - meanY;
         int64_t total_count = count + rhs.count;
 
-        meanX = (meanX * count + rhs.meanX * rhs.count) / total_count;
-        meanY = (meanY * count + rhs.meanY * rhs.count) / total_count;
+        // Interpolate without forming weighted sums: even 1e308 + 1e308 overflows.
+        // Use the smaller group's weight: the larger group's fraction can round to exactly 1.
+        const bool lhs_is_larger = count >= rhs.count;
+        const auto& larger = lhs_is_larger ? *this : rhs;
+        const auto& smaller = lhs_is_larger ? rhs : *this;
+        const double weight = static_cast<double>(smaller.count) / total_count;
+        meanX = std::lerp(larger.meanX, smaller.meanX, weight);
+        meanY = std::lerp(larger.meanY, smaller.meanY, weight);
 
         c2 += rhs.c2 + deltaX * deltaY * count * rhs.count / total_count;
         m2X += rhs.m2X + deltaX * deltaX * count * rhs.count / total_count;

@@ -125,6 +125,35 @@ TEST_F(AggregateFunctionCorrTest, test) {
     try_test_corr();
 }
 
+TEST_F(AggregateFunctionCorrTest, merge_large_constant_means) {
+    CorrWelford merged;
+    for (int i = 0; i < 3; ++i) {
+        CorrWelford single;
+        single.add(1e308, -1e308);
+        merged.merge(single);
+        EXPECT_EQ(merged.meanX, 1e308);
+        EXPECT_EQ(merged.meanY, -1e308);
+    }
+    EXPECT_EQ(merged.get(), 0);
+}
+
+TEST_F(AggregateFunctionCorrTest, merge_unequal_counts) {
+    // The larger group's weight would round to 1 if used as the interpolation weight.
+    constexpr int64_t large_count = int64_t {1} << 54;
+    CorrWelford many;
+    many.count = large_count;
+    CorrWelford one;
+    one.add(1, 2);
+
+    CorrWelford forward = one;
+    forward.merge(many);
+    many.merge(one);
+    EXPECT_DOUBLE_EQ(forward.meanX, 1.0 / large_count);
+    EXPECT_DOUBLE_EQ(forward.meanY, 2.0 / large_count);
+    EXPECT_EQ(forward.meanX, many.meanX);
+    EXPECT_EQ(forward.meanY, many.meanY);
+}
+
 TEST_F(AggregateFunctionCorrTest, test_corr) {
     create_agg("corr", false,
                {std::make_shared<DataTypeFloat64>(), std::make_shared<DataTypeFloat64>()},
