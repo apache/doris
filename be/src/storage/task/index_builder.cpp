@@ -441,26 +441,11 @@ Status IndexBuilder::update_inverted_index_info() {
         if (input_rowset_meta->has_commit_tso()) {
             rowset_meta->set_commit_tso(input_rowset_meta->commit_tso());
         }
-        std::vector<KeyBoundsPB> key_bounds;
-        RETURN_IF_ERROR(input_rowset->get_segments_key_bounds(&key_bounds));
-        rowset_meta->set_segments_key_bounds_truncated(
-                input_rowset_meta->is_segments_key_bounds_truncated());
-        // preserve aggregated layout via the setter so the aggregated flag is not
-        // clobbered by set_segments_key_bounds's default reset path.
-        rowset_meta->set_segments_key_bounds(
-                key_bounds, input_rowset_meta->is_segments_key_bounds_aggregated());
+        rowset_meta->set_tablet_schema(output_rs_writer->context().tablet_schema);
+        rowset_meta->copy_segments_key_bounds_from(*input_rowset_meta);
         std::vector<uint32_t> num_segment_rows;
         input_rowset_meta->get_num_segment_rows(&num_segment_rows);
         rowset_meta->set_num_segment_rows(num_segment_rows);
-        // Index rebuilding links the same data under a new id; it must not
-        // manufacture trustworthy bounds from an unknown historical source.
-        const auto bounds_schema = _tablet->tablet_schema();
-        if (input_rowset_meta->has_trusted_segments_key_bounds(
-                    *bounds_schema, _tablet->enable_unique_key_merge_on_write())) {
-            rowset_meta->set_rowset_id(output_rs_writer->rowset_id());
-            rowset_meta->mark_segments_key_bounds_trusted(
-                    *bounds_schema, _tablet->enable_unique_key_merge_on_write());
-        }
         auto output_rowset = output_rs_writer->manual_build(rowset_meta);
         if (input_rowset_meta->has_delete_predicate()) {
             output_rowset->rowset_meta()->set_delete_predicate(

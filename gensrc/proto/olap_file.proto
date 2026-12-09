@@ -63,13 +63,6 @@ message KeyBoundsPB {
     required bytes max_key = 2;
 }
 
-// Precise bounds for new readers when legacy byte ordering is not a logical ordering proof.
-message ReaderKeyBoundsPB {
-    repeated KeyBoundsPB bounds = 1;
-    optional bool truncated = 2;
-    optional bool aggregated = 3;
-}
-
 message SplitSchemaPB {
     repeated int64 split_field_ids = 1; // The split fields ids
     optional uint64 num_split_keys = 2; // The num of split keys, used to limit the scan range.
@@ -179,14 +172,9 @@ message RowsetMetaPB {
     // Each value is the number of consecutive output segments in one non-overlapping group.
     repeated int32 segment_group_sizes = 59;
 
-    // Versioned provenance of segments_key_bounds, bound to the rowset id, key
-    // layout, segment positions and bounds representation. Missing or unknown
-    // versions must not be used to exclude data. A schema/layout flag alone is
-    // insufficient: an older BE may preserve unknown fields while rewriting bounds.
-    optional bytes segments_key_bounds_fingerprint = 60;
-    // Legacy readers see unbounded truncated prefixes in segments_key_bounds.
-    // Restore these precise bounds only after verifying the fingerprint binding.
-    optional ReaderKeyBoundsPB reader_key_bounds = 61;
+    // Logical key prefix conservatively covered by these actual bounds, in this
+    // rowset's schema. Zero/missing supplies no logical comparison proof.
+    optional uint32 segments_key_bounds_ordered_prefix_columns = 62 [default = 0];
 
     // For cloud
     // for data recycling
@@ -319,11 +307,9 @@ message RowsetMetaCloudPB {
     // Each value is the number of consecutive output segments in one non-overlapping group.
     repeated int32 segment_group_sizes = 59;
 
-    // Same contract and field id as RowsetMetaPB.
-    optional bytes segments_key_bounds_fingerprint = 60;
-    // Legacy readers see unbounded truncated prefixes in segments_key_bounds.
-    // Restore these precise bounds only after verifying the fingerprint binding.
-    optional ReaderKeyBoundsPB reader_key_bounds = 61;
+    // Logical key prefix conservatively covered by these actual bounds, in this
+    // rowset's schema. Zero/missing supplies no logical comparison proof.
+    optional uint32 segments_key_bounds_ordered_prefix_columns = 62 [default = 0];
 
     // cloud
     // The field is a vector; if segment_ids is set, the i-th entry belongs to segment_ids[i].

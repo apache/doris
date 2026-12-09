@@ -486,8 +486,8 @@ protected:
                                UniqueId(1, 2), TTabletType::TABLET_TYPE_DISK,
                                TCompressionType::LZ4F, 0, enable_unique_key_merge_on_write));
 
-        // Use the writer's actual key layout, including VARCHAR, nullability and
-        // defaults. The minimal Thrift columns above omit these facts.
+        // Match the persisted tablet's key types, nullability and defaults to
+        // those of the rowset writers; the minimal Thrift columns omit them.
         TabletMetaPB meta_pb;
         tablet_meta->to_meta_pb(&meta_pb, false);
         meta_pb.clear_schema();
@@ -544,6 +544,7 @@ private:
 };
 
 DORIS_TEST_SUITE_CONFIG(OrderedDataCompactionTest) {
+    config::enable_ordered_prefix_key_bounds = true;
     config::enable_ordered_data_compaction = true;
     config::ordered_data_compaction_min_segment_size = 10;
     config::segments_key_bounds_truncation_threshold = -1;
@@ -680,7 +681,7 @@ TEST_F(OrderedDataCompactionTest, test_01) {
     //auto end_version = input_rowsets.back()->end_version();
     CumulativeCompaction cu_compaction(*engine_ref, tablet);
     cu_compaction._input_rowsets = std::move(input_rowsets);
-    EXPECT_EQ(cu_compaction.handle_ordered_data_compaction(), true);
+    ASSERT_TRUE(cu_compaction.handle_ordered_data_compaction());
 
     auto& out_rowset = cu_compaction._output_rowset;
 
@@ -796,9 +797,6 @@ TEST_F(OrderedDataCompactionTest, test_version_col_materialized_range_rowsets_ca
     EXPECT_EQ(read_versions(first.get(), tablet_schema), (std::vector<int64_t> {1001, 1001}));
     EXPECT_EQ(read_versions(second.get(), tablet_schema), (std::vector<int64_t> {1003, 1003}));
 
-    ASSERT_TRUE(first->rowset_meta()->has_trusted_segments_key_bounds(*tablet_schema, false));
-    ASSERT_TRUE(
-            first->rowset_meta()->has_trusted_segments_key_bounds(*tablet->tablet_schema(), false));
     CumulativeCompaction compaction(*engine_ref, tablet);
     compaction._input_rowsets = {first, second};
     ASSERT_TRUE(compaction.handle_ordered_data_compaction());
@@ -918,7 +916,7 @@ TEST_F(OrderedDataCompactionTest, test_index_disk_size) {
 
     CumulativeCompaction cu_compaction(*engine_ref, tablet);
     cu_compaction._input_rowsets = std::move(input_rowsets);
-    EXPECT_EQ(cu_compaction.handle_ordered_data_compaction(), true);
+    ASSERT_TRUE(cu_compaction.handle_ordered_data_compaction());
 
     auto& out_rowset = cu_compaction._output_rowset;
 

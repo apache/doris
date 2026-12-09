@@ -62,8 +62,8 @@ public:
     }
 
     Status add_rowset_for_linked_schema_change(
-            RowsetSharedPtr rowset,
-            const std::vector<KeyBoundsPB>* recomputed_key_bounds) override {
+            RowsetSharedPtr rowset, const std::vector<KeyBoundsPB>* recomputed_key_bounds,
+            uint32_t linked_prefix) override {
         return Status::Error<ErrorCode::NOT_IMPLEMENTED_ERROR>(
                 "add_rowset_for_linked_schema_change is not implemented");
     }

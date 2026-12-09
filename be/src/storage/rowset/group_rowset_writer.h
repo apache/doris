@@ -54,8 +54,8 @@ public:
 
     // Precondition: the input `rowset` should have the same type of the rowset we're building
     Status add_rowset_for_linked_schema_change(
-            RowsetSharedPtr rowset,
-            const std::vector<KeyBoundsPB>* recomputed_key_bounds) override {
+            RowsetSharedPtr rowset, const std::vector<KeyBoundsPB>* recomputed_key_bounds,
+            uint32_t linked_prefix) override {
         return Status::Error<ErrorCode::NOT_IMPLEMENTED_ERROR>(
                 "GroupRowsetWriter::add_rowset_for_linked_schema_change is not implemented");
     }

@@ -20,13 +20,11 @@
 
 #include <stddef.h>
 
-#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
 #include <string>
-#include <string_view>
 #include <vector>
 
 #include "common/status.h"
@@ -36,7 +34,6 @@
 #include "storage/rowset/rowset_reader.h"
 #include "storage/segment/segment.h"
 #include "storage/tablet/tablet_schema.h"
-#include "util/once.h"
 
 namespace doris {
 
@@ -88,12 +85,6 @@ public:
                         segment_v2::SegmentSharedPtr* segment,
                         const io::IOContext* io_ctx = nullptr);
 
-    // Revalidate old bounds against immutable files once, without changing published
-    // metadata. Unsupported layouts return the original, still-untrusted metadata.
-    Result<std::shared_ptr<const RowsetMeta>> verified_key_bounds(
-            std::string_view layout_digest, bool mow, OlapReaderStatistics* stats = nullptr,
-            const io::IOContext* io_ctx = nullptr);
-
     Status get_segments_size(std::vector<size_t>* segments_size);
 
     Status get_inverted_index_size(int64_t* index_size) override;
@@ -129,9 +120,6 @@ private:
     std::mutex _segment_rows_mutex;
     std::atomic<bool> _segment_rows_loaded {false};
     std::vector<uint32_t> _segments_rows;
-    // Separate modes prevent a non-MOW reader from interpreting PK footer encoding.
-    std::array<DorisCallOnce<Status>, 2> _legacy_key_bounds_once;
-    std::array<std::shared_ptr<const RowsetMeta>, 2> _legacy_key_bounds;
 };
 
 } // namespace doris

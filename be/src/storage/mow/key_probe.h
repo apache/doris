@@ -179,8 +179,6 @@ private:
     RowsetId _writing_rowset_id;
     uint32_t _writing_segment_id = 0;
     Policy _policy;
-    // This probe owns the immutable lookup schema's encoding fingerprint.
-    std::string _key_bounds_layout;
 };
 
 std::string encode_mow_key_invalidate_cache(const RowKeyEncoder& key_encoder,

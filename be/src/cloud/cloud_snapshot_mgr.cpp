@@ -278,32 +278,16 @@ Status CloudSnapshotMgr::_create_rowset_meta(
         new_rowset_meta_pb->set_segments_key_bounds_aggregated(
                 source_meta_pb.segments_key_bounds_aggregated());
     }
+    if (source_meta_pb.has_tablet_schema() &&
+        source_meta_pb.has_segments_key_bounds_ordered_prefix_columns()) {
+        // The embedded schema is retained and bounds are copied in the same
+        // position order as the segment files. A fallback schema is not proof.
+        new_rowset_meta_pb->set_segments_key_bounds_ordered_prefix_columns(
+                source_meta_pb.segments_key_bounds_ordered_prefix_columns());
+    }
     if (source_meta_pb.has_delete_predicate()) {
         DeletePredicatePB* new_delete_condition = new_rowset_meta_pb->mutable_delete_predicate();
         *new_delete_condition = source_meta_pb.delete_predicate();
-    }
-
-    // Remapping immutable segment files can inherit, but cannot establish, bounds
-    // provenance. Rebind a verified source to the destination incarnation only.
-    RowsetMeta source_meta;
-    source_meta.init_from_pb(source_meta_pb);
-    const bool mow = target_tablet->enable_unique_key_merge_on_write();
-    if (source_meta.has_trusted_segments_key_bounds(*context.tablet_schema, mow)) {
-        RowsetMeta output_meta;
-        output_meta.init_from_pb(*new_rowset_meta_pb);
-        output_meta.copy_segments_key_bounds_from(source_meta);
-        output_meta.mark_segments_key_bounds_trusted(*context.tablet_schema, mow);
-        const auto exported = output_meta.get_rowset_pb();
-        new_rowset_meta_pb->mutable_segments_key_bounds()->CopyFrom(exported.segments_key_bounds());
-        new_rowset_meta_pb->set_segments_key_bounds_truncated(
-                exported.segments_key_bounds_truncated());
-        new_rowset_meta_pb->set_segments_key_bounds_aggregated(
-                exported.segments_key_bounds_aggregated());
-        if (exported.has_reader_key_bounds()) {
-            new_rowset_meta_pb->mutable_reader_key_bounds()->CopyFrom(exported.reader_key_bounds());
-        }
-        new_rowset_meta_pb->set_segments_key_bounds_fingerprint(
-                exported.segments_key_bounds_fingerprint());
     }
 
     return Status::OK();

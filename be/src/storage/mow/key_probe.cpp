@@ -23,7 +23,6 @@
 #include "service/point_query_executor.h"
 #include "storage/key/row_key_encoder.h"
 #include "storage/partial_update_info.h"
-#include "storage/rowset/rowset_meta.h"
 #include "storage/tablet/base_tablet.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
@@ -41,8 +40,7 @@ MowKeyProbe::MowKeyProbe(BaseTablet* tablet, TabletSchema* lookup_schema, bool h
           _mow_context(std::move(mow_context)),
           _writing_rowset_id(writing_rowset_id),
           _writing_segment_id(writing_segment_id),
-          _policy(policy),
-          _key_bounds_layout(RowsetMeta::key_bounds_layout_digest(*lookup_schema, true)) {}
+          _policy(policy) {}
 
 Result<ProbeOutcome> MowKeyProbe::probe(
         const std::string& key, size_t segment_pos, bool key_has_seq_suffix, bool have_delete_sign,
@@ -54,8 +52,7 @@ Result<ProbeOutcome> MowKeyProbe::probe(
     RowsetSharedPtr rowset;
     auto st = _tablet->lookup_row_key(key, _lookup_schema, key_has_seq_suffix, specified_rowsets,
                                       &loc, _mow_context->max_version, segment_caches, &rowset,
-                                      /*with_rowid=*/false, nullptr, nullptr, nullptr, nullptr,
-                                      nullptr, _key_bounds_layout);
+                                      /*with_rowid=*/false);
     if (st.is<KEY_NOT_FOUND>()) {
         ++stats.num_rows_new_added;
         return ProbeOutcome {KeyProbeResult::NOT_FOUND, {}, nullptr, /*use_default_or_null=*/true};
@@ -122,8 +119,7 @@ Result<PrevSeqProbe> MowKeyProbe::probe_previous_seq_value(
     auto st =
             _tablet->lookup_row_key(key, _lookup_schema, /*with_seq_col=*/false, specified_rowsets,
                                     &loc, _mow_context->max_version, segment_caches, &rowset,
-                                    /*with_rowid=*/true, &result.encoded_seq_value, nullptr,
-                                    nullptr, nullptr, nullptr, _key_bounds_layout);
+                                    /*with_rowid=*/true, &result.encoded_seq_value);
     if (st.is<KEY_NOT_FOUND>()) {
         // lookup_row_key writes the sequence value before it checks the delete bitmap, so a key
         // whose only row is already marked deleted lands here with that row's value attached.

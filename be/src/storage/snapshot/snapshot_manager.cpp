@@ -342,7 +342,10 @@ Status SnapshotManager::_rename_rowset_id(const RowsetMetaPB& rs_meta_pb,
 
     auto rs_writer = DORIS_TRY(RowsetFactory::create_rowset_writer(_engine, context, false));
 
-    st = rs_writer->add_rowset(org_rowset);
+    // Snapshot rename keeps the schema, bounds and segment positions together.
+    st = rs_writer->add_rowset_for_linked_schema_change(
+            org_rowset, nullptr,
+            org_rowset_meta->ordered_key_bounds_prefix(*context.tablet_schema));
     if (!st.ok()) {
         LOG(WARNING) << "failed to add rowset "
                      << " id = " << org_rowset->rowset_id() << " to rowset " << rowset_id;

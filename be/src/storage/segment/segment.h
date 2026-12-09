@@ -201,8 +201,6 @@ public:
     // query. So we add a healthy status API, the caller should check the healhty status before using the segment.
     Status healthy_status();
 
-    bool has_primary_key_index() const { return _pk_index_meta != nullptr; }
-
     std::string min_key() {
         DCHECK(_tablet_schema->keys_type() == UNIQUE_KEYS && _pk_index_meta != nullptr);
         return _pk_index_meta->min_key();

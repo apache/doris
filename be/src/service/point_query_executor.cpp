@@ -53,7 +53,6 @@
 #include "storage/row_cursor.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset_fwd.h"
-#include "storage/rowset/rowset_meta.h"
 #include "storage/schema.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/segment.h"
@@ -533,8 +532,6 @@ Status PointQueryExecutor::_lookup_row_key() {
     // A cached partial row (e.g. only v) has no row location for reading k or the delete sign.
     const bool use_row_cache =
             !config::disable_storage_row_cache && _reusable->has_full_row_store();
-    const auto lookup_schema = _tablet->tablet_meta()->tablet_schema();
-    const auto key_bounds_layout = RowsetMeta::key_bounds_layout_digest(*lookup_schema, true);
     for (size_t i = 0; i < _row_read_ctxs.size(); ++i) {
         RowLocation location;
         if (use_row_cache) {
@@ -549,11 +546,10 @@ Status PointQueryExecutor::_lookup_row_key() {
         }
         // Get rowlocation and rowset, ctx._rowset_ptr will acquire wrap this ptr
         auto rowset_ptr = std::make_unique<RowsetSharedPtr>();
-        st = (_tablet->lookup_row_key(_row_read_ctxs[i]._primary_key, lookup_schema.get(), false,
-                                      specified_rowsets, &location, INT32_MAX /*rethink?*/,
-                                      segment_caches, rowset_ptr.get(), false, nullptr,
-                                      &_profile_metrics.read_stats, nullptr, &io_ctx,
-                                      &_row_read_ctxs[i]._segment, key_bounds_layout));
+        st = (_tablet->lookup_row_key(
+                _row_read_ctxs[i]._primary_key, nullptr, false, specified_rowsets, &location,
+                INT32_MAX /*rethink?*/, segment_caches, rowset_ptr.get(), false, nullptr,
+                &_profile_metrics.read_stats, nullptr, &io_ctx, &_row_read_ctxs[i]._segment));
         if (st.is<ErrorCode::KEY_NOT_FOUND>()) {
             continue;
         }
