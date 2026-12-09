@@ -802,16 +802,6 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         try {
             metadata.createTable(session, request);
         } catch (DorisConnectorException e) {
-            // The probe and create are not atomic. A successful re-probe turns a lost IF NOT EXISTS race into
-            // the same CTAS-short-circuit result as an initially existing table.
-            if (createTableInfo.isIfNotExists()
-                    && tableExistsForCreate(db.getRemoteName(), createTableInfo.getTableName())) {
-                LOG.info("create table[{}.{}.{}] lost the race to a concurrent creator; "
-                                + "treating as an IF NOT EXISTS no-op", getName(),
-                        createTableInfo.getDbName(), createTableInfo.getTableName());
-                invalidateCreatedTableCaches(db, createTableInfo.getTableName(), localTableName);
-                return true;
-            }
             throw new DdlException(e.getMessage(), e);
         }
         if (createTableInfo.getCtasCreationRegistrar() != null) {
@@ -856,8 +846,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     }
 
     private boolean tableExistsForCreate(String database, String table) {
-        // The CREATE preflight must not pin a negative handle in the CTAS INSERT scope. Its
-        // post-failure probe must independently observe a creation that raced the preflight.
+        // The CREATE preflight must not pin a negative handle in the CTAS INSERT scope.
         ConnectorSession probe = buildCrossStatementSession();
         try {
             return PluginDrivenMetadata.get(probe, connector).tableExists(probe, database, table);

@@ -70,6 +70,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -87,6 +88,7 @@ public class CreateTableCommandCtasIdentityTest extends TestWithFeService {
     private boolean replaceOnRetry;
     private boolean failIdentity;
     private boolean failAfterCreate;
+    private DorisConnectorException createFailure;
     private boolean nullIdentity;
     private boolean noReceiptProvider;
     private String identityStyle;
@@ -107,6 +109,7 @@ public class CreateTableCommandCtasIdentityTest extends TestWithFeService {
         replaceOnRetry = false;
         failIdentity = false;
         failAfterCreate = false;
+        createFailure = null;
         nullIdentity = false;
         noReceiptProvider = false;
         identityStyle = "recording";
@@ -203,6 +206,29 @@ public class CreateTableCommandCtasIdentityTest extends TestWithFeService {
         Assertions.assertEquals(0, writeBindings);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void ifNotExistsCannotHideAResponseLostAfterCreatingTheTarget(boolean unknown) throws Exception {
+        createFailure = unknown
+                ? new DorisConnectorException("CREATE outcome is unknown", new SQLException("commit unknown", "08007"))
+                : new DorisConnectorException("CREATE response was lost");
+        var failure = Assertions.assertThrows(AnalysisException.class, () -> runCtas(true));
+        Assertions.assertTrue(failure.getMessage().contains(createFailure.getMessage()), failure::getMessage);
+        Assertions.assertEquals("created", currentId);
+        Assertions.assertTrue(commits.isEmpty());
+        Assertions.assertTrue(rollbacks.isEmpty(), "No ownership receipt was returned; cleanup cannot be assumed safe");
+        Assertions.assertEquals(0, writeBindings);
+        Assertions.assertEquals(0, receiptIdentities);
+    }
+
+    @Test
+    void successfulIfNotExistsCreationStillInsertsOnce() throws Exception {
+        runCtas(true);
+        Assertions.assertEquals(List.of("created"), commits);
+        Assertions.assertEquals(1, writeBindings);
+        Assertions.assertTrue(rollbacks.isEmpty());
+    }
+
     private void runCtas() throws Exception {
         runCtas(false);
     }
@@ -252,6 +278,9 @@ public class CreateTableCommandCtasIdentityTest extends TestWithFeService {
             currentId = "created";
             receipt.set(new Handle(currentId));
             creationReceipt = receipt.get();
+            if (createFailure != null) {
+                throw createFailure;
+            }
             return null;
         }).when(metadata).createTable(Mockito.any(), Mockito.any());
         Mockito.doAnswer(call -> {
