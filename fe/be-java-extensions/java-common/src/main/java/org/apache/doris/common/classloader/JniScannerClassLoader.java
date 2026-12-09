@@ -28,6 +28,7 @@ public class JniScannerClassLoader extends URLClassLoader {
     public JniScannerClassLoader(String scannerName, List<URL> urls, ClassLoader parent) {
         super(urls.toArray(new URL[0]), parent);
         this.scannerName = scannerName;
+        TrustedClassLoaders.register(this);
     }
 
     public synchronized void addURLIfAbsent(URL url) {

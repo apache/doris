@@ -52,8 +52,8 @@ final class UserFunctionClassLoader extends URLClassLoader {
     }
 
     static UserFunctionClassLoader create(URL[] urls, ClassLoader contract) {
-        UdfSecurity.install();
-        PermissionCollection permissions = UdfSecurity.userPermissions();
+        UdfSecurity.initialize();
+        PermissionCollection permissions = UdfSecurity.functionPermissions(urls);
         return AccessController.doPrivileged(
                 (PrivilegedAction<UserFunctionClassLoader>) () ->
                         new UserFunctionClassLoader(urls, contract, permissions),
@@ -74,7 +74,7 @@ final class UserFunctionClassLoader extends URLClassLoader {
             throw new ClassNotFoundException("Cannot load Java UDF class or dependency [" + name + "] from "
                     + Arrays.toString(getURLs()) + ". Bundle this class into that jar. "
                     + "Include required third-party dependencies. Doris provides only the JDK, "
-                    + "shared Hive UDF APIs and Joda types.", e);
+                    + "shared Hive UDF APIs, Joda types and ReflectASM accessor bases.", e);
         }
     }
 }

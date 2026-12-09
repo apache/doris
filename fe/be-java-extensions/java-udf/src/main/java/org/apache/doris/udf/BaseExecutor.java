@@ -40,6 +40,7 @@ import org.apache.thrift.TException;
 import org.apache.thrift.protocol.TBinaryProtocol;
 
 import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.InvocationTargetException;
 import java.net.MalformedURLException;
@@ -104,6 +105,7 @@ public abstract class BaseExecutor {
 
     protected void init(TJavaUdfExecutorCtorParams request, String jarPath,
             Type funcRetType, Type... parameterTypes) throws UdfRuntimeException {
+        boolean initialized = false;
         try {
             isStaticLoad = request.getFn().isSetIsStaticLoad() && request.getFn().is_static_load;
             long expirationTime = 360L; // default is 6 hours
@@ -116,6 +118,7 @@ public abstract class BaseExecutor {
             try (ThreadClassLoaderContext ignored = new ThreadClassLoaderContext(udfClassLoader())) {
                 udf = ctor.newInstance();
             }
+            initialized = true;
         } catch (MalformedURLException e) {
             throw new UdfRuntimeException("Unable to load jar.", e);
         } catch (SecurityException e) {
@@ -136,6 +139,24 @@ public abstract class BaseExecutor {
                     "Unable to initialize Java UDF [" + className + "]: " + e.getMessage(), e);
         } catch (Exception e) {
             throw new UdfRuntimeException("Unable to call create UDF instance.", e);
+        } finally {
+            // A rejected constructor never returns an executor to JNI for normal close().
+            if (!initialized) {
+                closeOnInitializationFailure();
+            }
+        }
+    }
+
+    protected final void closeOnInitializationFailure() {
+        // Published static caches and preinstalled directories have shared ownership.
+        // Only the failed executor's per-JAR loader can be closed here.
+        if (!isStaticLoad && classLoader != null) {
+            try {
+                classLoader.close();
+            } catch (IOException e) {
+                LOG.warn("Failed to close Java UDF loader after initialization failure", e);
+            }
+            classLoader = null;
         }
     }
 
@@ -159,7 +180,7 @@ public abstract class BaseExecutor {
         if (cache == null) {
             ClassLoader loader;
             if (Strings.isNullOrEmpty(jarPath)) {
-                // Preinstalled user jars share a restricted loader owned by the BE JVM.
+                // Operator-preinstalled archives share a trusted loader owned by the BE JVM.
                 loader = UserFunctionLoaders.preinstalled();
             } else {
                 classLoader = UserFunctionLoaders.forJar(jarPath);
@@ -168,28 +189,28 @@ public abstract class BaseExecutor {
             cache = new UdfClassCache();
             cache.allMethods = new HashMap<>();
             cache.classLoader = classLoader;
+            boolean initialized = false;
             try {
                 try (ThreadClassLoaderContext ignored = new ThreadClassLoaderContext(loader)) {
                     cache.udfClass = Class.forName(className, true, loader);
                 }
                 cache.methodAccess = MethodAccess.get(cache.udfClass);
                 checkAndCacheUdfClass(cache, funcRetType, parameterTypes);
-            } catch (ClassNotFoundException | InternalException | UdfRuntimeException
-                    | RuntimeException | LinkageError e) {
-                // In particular, a denied static initializer must not leave an unpublished jar loader open.
-                // A preinstalled loader is shared and deliberately absent from cache.classLoader.
-                cache.close();
-                throw e;
-            }
-            if (isStaticLoad) {
-                UdfClassCache effective = ScannerLoader.cacheClassLoader(
-                        functionSignature, functionId, cache, expirationTime);
-                if (effective != cache) {
-                    // Another thread won the publish race. Our locally-built cache (and its
-                    // URLClassLoader) was already closed inside cacheClassLoader(); switch to
-                    // the published one so we share its live classLoader.
-                    cache = effective;
-                    classLoader = cache.classLoader;
+                if (isStaticLoad) {
+                    UdfClassCache effective = ScannerLoader.cacheClassLoader(
+                            functionSignature, functionId, cache, expirationTime);
+                    if (effective != cache) {
+                        // ScannerLoader closed the losing cache; retain the published winner.
+                        cache = effective;
+                        classLoader = cache.classLoader;
+                    }
+                }
+                initialized = true;
+            } finally {
+                // Static initializer AssertionError also leaves an unpublished loader owned here.
+                if (!initialized) {
+                    cache.close();
+                    classLoader = null;
                 }
             }
         }

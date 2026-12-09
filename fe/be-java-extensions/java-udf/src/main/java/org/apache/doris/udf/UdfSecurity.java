@@ -33,14 +33,20 @@ import java.util.Collections;
 import java.util.Enumeration;
 import java.util.List;
 import java.util.concurrent.ForkJoinPool;
+import java.util.function.Predicate;
 
 /**
- * JDK 17 resource permissions for CREATE FUNCTION's Java code, not for the Doris executor itself.
+ * JDK 17 resource permissions for downloaded CREATE FUNCTION archives in the BE function cache.
+ * Operator-preinstalled archives and the Java executor itself retain trusted permissions.
  *
- * <p>The security manager is JVM-wide. Only domains tagged by UserFunctionClassLoader are restricted;
- * the executor and scanner libraries retain their existing process privileges. Standard stack
- * inspection also checks an inherited AccessControlContext when user code starts another thread.
- * No thread-local flag or temporary installation is involved.
+ * <p>The security manager is JVM-wide. UserFunctionClassLoader tags its domains with user permissions;
+ * other domains must have a trusted system/scanner loader origin to retain process privileges.
+ * Default secondary-loader domains follow their creator/implementation origin. Advanced grants
+ * such as createClassLoader can let user code define explicit static permission domains and are
+ * not a hostile-code sandbox. Standard stack inspection also checks an inherited
+ * AccessControlContext when user code starts another thread. No thread-local flag or temporary
+ * installation is involved. Compatibility mode snapshots the configuration without installing
+ * a security manager or policy.
  */
 @SuppressWarnings("removal")
 final class UdfSecurity {
@@ -53,18 +59,25 @@ final class UdfSecurity {
     private UdfSecurity() {
     }
 
-    static synchronized void install() {
+    static synchronized void initialize() {
         SecurityManager current = System.getSecurityManager();
-        if (installedManager != null) {
-            if (current != installedManager) {
+        if (configuredPermissions != null) {
+            if (installedManager != null && current != installedManager) {
                 throw new IllegalStateException("The Java UDF security manager has been replaced");
             }
+            return;
+        }
+        // Both modes freeze a successfully parsed configuration. Full compatibility must not
+        // change the process policy or require a particular worker factory / JDK private metadata.
+        PermissionCollection loaded = new UserPermissions(UdfPermissionConfig.loadConfigured().permissions());
+        if (loaded.implies(new AllPermission())) {
+            configuredPermissions = loaded;
             return;
         }
         if (current != null) {
             throw new IllegalStateException("Java UDF permissions cannot replace an existing SecurityManager");
         }
-        // The factory must be the trusted implementation on the BE system classpath.
+        // The worker factory must come from the system-loaded java-common module.
         Class<?> factoryClass = ForkJoinPool.commonPool().getFactory().getClass();
         if (!COMMON_POOL_FACTORY.equals(factoryClass.getName())
                 || factoryClass.getClassLoader() != ClassLoader.getSystemClassLoader()) {
@@ -73,11 +86,9 @@ final class UdfSecurity {
                     + COMMON_POOL_FACTORY + " at JVM startup; restart BE "
                     + "with the updated start_be.sh to preserve JNI scanner permissions");
         }
-        // Construct the marker before installing the policy, so its class cannot be loaded
-        // recursively from a permission check. All functions share this immutable BE configuration.
-        PermissionCollection loaded = new UserPermissions(UdfPermissionConfig.loadConfigured().permissions());
+        Predicate<ProtectionDomain> trustedDomains = trustedDomains();
         Policy previous = Policy.getPolicy();
-        Policy.setPolicy(new UdfPolicy());
+        Policy.setPolicy(new UdfPolicy(trustedDomains, loaded));
         try {
             SecurityManager manager = new SecurityManager();
             System.setSecurityManager(manager);
@@ -107,8 +118,28 @@ final class UdfSecurity {
                 new ProtectionDomain(null, new UserPermissions(userPermissions, permissions))});
     }
 
-    static PermissionCollection userPermissions() {
-        return configuredPermissions;
+    static PermissionCollection functionPermissions(URL[] jars) {
+        Permissions archives = new Permissions();
+        for (URL jar : jars) {
+            // Resources inside the approved archives are part of the function's own deployment.
+            // Do not grant the surrounding cache directory or any unrelated data file.
+            archives.add(jarPermission(jar));
+        }
+        return new UserPermissions(configuredPermissions, archives);
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Predicate<ProtectionDomain> trustedDomains() {
+        try {
+            // Trust identities live in the system-loaded java-common module, outside user JARs.
+            // A JDK Predicate crosses this boundary without adding a frozen SPI method/type.
+            Class<?> bridge = Class.forName("org.apache.doris.common.classloader.TrustedClassLoaders", true,
+                    ClassLoader.getSystemClassLoader());
+            return (Predicate<ProtectionDomain>) bridge.getMethod("trustedDomains").invoke(null);
+        } catch (ReflectiveOperationException e) {
+            throw new IllegalStateException("Java UDF permissions require the matching java-common JAR"
+                    + " and the updated BE startup module opens", e);
+        }
     }
 
     static FilePermission jarPermission(URL jar) {
@@ -134,10 +165,21 @@ final class UdfSecurity {
     }
 
     private static final class UdfPolicy extends Policy {
+        private final Predicate<ProtectionDomain> trustedDomains;
+        private final PermissionCollection userPermissions;
+
+        private UdfPolicy(Predicate<ProtectionDomain> trustedDomains, PermissionCollection userPermissions) {
+            this.trustedDomains = trustedDomains;
+            this.userPermissions = userPermissions;
+        }
+
         @Override
         public PermissionCollection getPermissions(ProtectionDomain domain) {
             PermissionCollection permissions = domain.getPermissions();
-            return permissions instanceof UserPermissions ? permissions : TRUSTED_PERMISSIONS;
+            if (permissions instanceof UserPermissions) {
+                return permissions;
+            }
+            return trustedDomains.test(domain) ? TRUSTED_PERMISSIONS : userPermissions;
         }
 
         @Override
@@ -146,7 +188,7 @@ final class UdfSecurity {
         }
     }
 
-    /** The marker belongs to the framework loader; user jars cannot forge it by copying its name. */
+    /** The marker belongs to the executor's loader; a user cannot forge it by copying its name. */
     private static final class UserPermissions extends PermissionCollection {
         private static final long serialVersionUID = 1L;
         private final PermissionCollection permissions;

@@ -20,7 +20,7 @@ package org.apache.doris.udf;
 import java.util.Objects;
 
 /**
- * Exposes the JDK and the shared Hive/Joda API types to user functions.
+ * Exposes the JDK, shared Hive/Joda API types and ReflectASM accessor bases to user functions.
  *
  * <p>Each user jar must bundle its own third-party dependencies, such as Jackson, Gson and Hutool.
  * They must not resolve against unrelated Doris plugin or system libraries.
@@ -93,6 +93,15 @@ public final class UdfContractClassLoader extends ClassLoader {
     }
 
     static boolean isContractClass(String name) {
+        // ReflectASM may define its generated accessor directly in the user loader when BE's
+        // java.lang module opening is present. Its base must retain the executor's identity,
+        // even if a user fat JAR bundles another ReflectASM copy.
+        if (name.equals("com.esotericsoftware.reflectasm.MethodAccess")
+                || name.equals("com.esotericsoftware.reflectasm.FieldAccess")
+                || name.equals("com.esotericsoftware.reflectasm.ConstructorAccess")
+                || name.equals("com.esotericsoftware.reflectasm.PublicConstructorAccess")) {
+            return true;
+        }
         for (String prefix : CONTRACT_PREFIXES) {
             if (name.startsWith(prefix)) {
                 return true;

@@ -116,6 +116,7 @@ public class UdfExecutor extends BaseExecutor {
             try (ThreadClassLoaderContext ignored = new ThreadClassLoaderContext(udfClassLoader())) {
                 prepareMethod.invoke(udf);
             } catch (IllegalAccessException | IllegalArgumentException | InvocationTargetException e) {
+                closeOnInitializationFailure();
                 throw new UdfRuntimeException("Unable to call UDF prepare function.", e);
             }
         }

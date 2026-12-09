@@ -22,6 +22,7 @@
 #include <jni.h>
 #include <jni_md.h>
 
+#include <algorithm>
 #include <cstdlib>
 #include <filesystem>
 #include <iterator>
@@ -43,6 +44,27 @@ using std::string;
 namespace doris {
 #include "common/compile_check_begin.h"
 namespace Jni {
+namespace {
+
+void append_udf_startup_options(std::vector<std::string>* options) {
+    const std::string factory = "-Djava.util.concurrent.ForkJoinPool.common.threadFactory";
+    const std::string prefix = factory + "=";
+    if (std::none_of(options->begin(), options->end(), [&](const auto& option) {
+            return option == factory || option.starts_with(prefix);
+        })) {
+        options->push_back(prefix +
+                           "org.apache.doris.common.classloader.DorisForkJoinWorkerThreadFactory");
+    }
+    for (const auto* package : {"java.lang", "java.net", "java.util.concurrent"}) {
+        const auto open = fmt::format("--add-opens=java.base/{}=ALL-UNNAMED", package);
+        if (std::find(options->begin(), options->end(), open) == options->end()) {
+            options->push_back(open);
+        }
+    }
+}
+
+} // namespace
+
 JavaVM* g_vm;
 [[maybe_unused]] std::once_flag g_vm_once;
 [[maybe_unused]] std::once_flag g_jvm_conf_once;
@@ -57,22 +79,41 @@ const std::string GetDorisJNIDefaultClasspath() {
 
     std::ostringstream out;
 
+    // Empty user_function_dir is accepted by BE configuration. Normalize only configured paths;
+    // canonical directory identities also cover a symlinked DORIS_HOME and physical cache path.
+    std::filesystem::path user_cache;
+    if (!config::user_function_dir.empty()) {
+        user_cache = std::filesystem::weakly_canonical(config::user_function_dir);
+    }
+    const auto legacy_cache =
+            std::filesystem::weakly_canonical(std::filesystem::path(doris_home) / "lib" / "udf");
+
     auto add_jars_from_path = [&](const std::string& base_path) {
         if (!std::filesystem::exists(base_path)) {
             return;
         }
-        for (const auto& entry : std::filesystem::recursive_directory_iterator(base_path)) {
-            if (entry.path().extension() == ".jar") {
+        const auto root = std::filesystem::weakly_canonical(base_path);
+        // The configured cache can be the scan root itself, not only a descendant.
+        if (root == user_cache || root == legacy_cache) {
+            return;
+        }
+        for (std::filesystem::recursive_directory_iterator it(root), end; it != end; ++it) {
+            const auto path = it->path().lexically_normal();
+            if (path == user_cache || path == legacy_cache) {
+                it.disable_recursion_pending();
+                continue;
+            }
+            if (path.extension() == ".jar") {
                 if (!out.str().empty()) {
                     out << ":";
                 }
-                out << entry.path().string();
+                out << path.string();
             }
         }
     };
 
     add_jars_from_path(std::string(doris_home) + "/lib");
-    add_jars_from_path(std::string(doris_home) + "/custom_lib");
+    // Operator-preinstalled archives are loaded by UserFunctionLoaders, outside the system path.
 
     // Check and add HADOOP_CONF_DIR if it's set
     const auto* hadoop_conf_dir = getenv("HADOOP_CONF_DIR");
@@ -103,6 +144,13 @@ const std::string GetKerb5ConfPath() {
 [[maybe_unused]] void SetEnvIfNecessary() {
     std::string libhdfs_opts = getenv("LIBHDFS_OPTS") ? getenv("LIBHDFS_OPTS") : "";
     CHECK(libhdfs_opts != "") << "LIBHDFS_OPTS is not set";
+    std::istringstream stream(libhdfs_opts);
+    std::vector<std::string> options(std::istream_iterator<std::string> {stream}, {});
+    append_udf_startup_options(&options);
+    libhdfs_opts.clear();
+    for (const auto& option : options) {
+        libhdfs_opts += option + " ";
+    }
     libhdfs_opts += fmt::format(" {} ", GetKerb5ConfPath());
     libhdfs_opts += fmt::format(" -Djdk.lang.processReaperUseDefaultStackSize={}",
                                 config::jdk_process_reaper_use_default_stack_size);
@@ -139,6 +187,7 @@ const std::string GetKerb5ConfPath() {
                                                std::istream_iterator<std::string>());
             options.push_back(GetDorisJNIClasspathOption());
         }
+        append_udf_startup_options(&options);
         options.push_back(GetKerb5ConfPath());
         std::unique_ptr<JavaVMOption[]> jvm_options(new JavaVMOption[options.size()]);
         for (int i = 0; i < options.size(); ++i) {
