@@ -160,6 +160,7 @@ suite("test_olap_table_stream_snapshot", "nonConcurrent") {
         PROPERTIES ("replication_num" = "1")
     """
     sql "INSERT INTO snapshot_consume_dup_false SELECT id, v, jv FROM s_dup_np_false"
+    assertTrue((sql("SELECT count(*) FROM snapshot_consume_dup_false")[0][0] as long) > 0)
     assertEquals(sql("SELECT count(*) FROM snapshot_consume_dup_false")[0][0],
             sql("SELECT count(*) FROM snapshot_consume_dup_false WHERE CAST(jv['k'] AS INT) = id")[0][0])
     waitVisible()

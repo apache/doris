@@ -95,11 +95,12 @@ suite("test_cloud_changelog_publish_conflict", "nonConcurrent") {
 
         // Commit two partial-update transactions while Cloud commit is blocked.
         sql "SET enable_unique_key_partial_update = true"
+        // jv changes too, so the conflicting partial update txn2 must fill it from this one, not the old row
         sql """
-            INSERT INTO test_mow_publish_conflict_with_changelog(k1, k2, k3, v2, __DORIS_SEQUENCE_COL__)
+            INSERT INTO test_mow_publish_conflict_with_changelog(k1, k2, k3, v2, jv, __DORIS_SEQUENCE_COL__)
             VALUES
-                (2, 2, 2, '200', 2),
-                (3, 3, 3, '300', 2)
+                (2, 2, 2, '200', parse_to_variant('{"k": 2, "d": {"v": "200"}}'), 2),
+                (3, 3, 3, '300', parse_to_variant('{"k": 3, "d": {"v": "300"}}'), 2)
         """
 
         block_publish("txn1", "txn2")

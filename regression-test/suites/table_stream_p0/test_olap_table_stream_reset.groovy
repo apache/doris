@@ -99,6 +99,7 @@ suite("test_olap_table_stream_reset", "nonConcurrent") {
         PROPERTIES ("replication_num" = "1")
     """
     sql "INSERT INTO reset_sink_dup_true SELECT id, v, jv FROM s_dup_np_true@reset()"
+    assertTrue((sql("SELECT count(*) FROM reset_sink_dup_true")[0][0] as long) > 0)
     assertEquals(sql("SELECT count(*) FROM reset_sink_dup_true")[0][0],
             sql("SELECT count(*) FROM reset_sink_dup_true WHERE CAST(jv['k'] AS INT) = id")[0][0])
     waitVisible()
@@ -144,6 +145,7 @@ suite("test_olap_table_stream_reset", "nonConcurrent") {
         PROPERTIES ("replication_num" = "1")
     """
     sql "INSERT INTO reset_sink_dup_false SELECT id, v, jv FROM s_dup_np_false@reset()"
+    assertTrue((sql("SELECT count(*) FROM reset_sink_dup_false")[0][0] as long) > 0)
     assertEquals(sql("SELECT count(*) FROM reset_sink_dup_false")[0][0],
             sql("SELECT count(*) FROM reset_sink_dup_false WHERE CAST(jv['k'] AS INT) = id")[0][0])
     waitVisible()
@@ -196,6 +198,7 @@ suite("test_olap_table_stream_reset", "nonConcurrent") {
         PROPERTIES ("replication_num" = "1")
     """
     sql "INSERT INTO reset_sink_mow_md_true SELECT id, v, jv FROM s_mow_md_true@reset()"
+    assertTrue((sql("SELECT count(*) FROM reset_sink_mow_md_true")[0][0] as long) > 0)
     assertEquals(sql("SELECT count(*) FROM reset_sink_mow_md_true")[0][0],
             sql("SELECT count(*) FROM reset_sink_mow_md_true WHERE CAST(jv['k'] AS INT) = id")[0][0])
     waitVisible()
@@ -247,6 +250,7 @@ suite("test_olap_table_stream_reset", "nonConcurrent") {
         PROPERTIES ("replication_num" = "1")
     """
     sql "INSERT INTO reset_sink_mow_append_false SELECT id, v, jv FROM s_mow_append_false@reset()"
+    assertTrue((sql("SELECT count(*) FROM reset_sink_mow_append_false")[0][0] as long) > 0)
     assertEquals(sql("SELECT count(*) FROM reset_sink_mow_append_false")[0][0],
             sql("SELECT count(*) FROM reset_sink_mow_append_false WHERE CAST(jv['k'] AS INT) = id")[0][0])
     waitVisible()
@@ -296,6 +300,7 @@ suite("test_olap_table_stream_reset", "nonConcurrent") {
         PROPERTIES ("replication_num" = "1")
     """
     sql "INSERT INTO reset_sink_part_true SELECT id, v, jv FROM s_dup_part_true@reset()"
+    assertTrue((sql("SELECT count(*) FROM reset_sink_part_true")[0][0] as long) > 0)
     assertEquals(sql("SELECT count(*) FROM reset_sink_part_true")[0][0],
             sql("SELECT count(*) FROM reset_sink_part_true WHERE CAST(jv['k'] AS INT) = id")[0][0])
     waitVisible()

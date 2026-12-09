@@ -638,6 +638,10 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
                 + "'enable_unique_key_merge_on_write'='true','changelog.enable'='true');"));
         Assertions.assertTrue(nestedGroupError.getMessage().contains(
                 "nested group can't be created on table with changelog"), nestedGroupError.getMessage());
+        // ADD COLUMN rejects it too
+        expectException("ALTER TABLE test." + tableName2 + " ADD COLUMN v4 VARIANT<PROPERTIES("
+                + "\"variant_enable_nested_group\" = \"true\")>",
+                "can't add variant column with nested group on table with changelog");
 
         // 3) AUTO_INCREMENT not supported
         String createAutoinc = "CREATE TABLE test.changelog_autoinc (k1 BIGINT NOT NULL AUTO_INCREMENT, v1 INT) "

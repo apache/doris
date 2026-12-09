@@ -98,8 +98,10 @@ public class VariantSubPathPruning implements CustomRewriter {
         // its AFTER column by whole column, so a changelog scan reads Variant columns whole and sub-paths are taken
         // above it. Its plan may union the changelog scan with a base table scan, whose union pushdown needs every
         // child to supply the same sub-path slots, so the whole statement keeps whole-column reads, and SEARCH and
-        // MATCH on a Variant sub-path are not supported beside such a read. changelog() is still a TVF relation here:
-        // it only gets its changelog scan during physical translation.
+        // MATCH on a Variant sub-path are not supported beside such a read. A changelog relation still outputs every
+        // column of the changelog here, so this holds for any statement that reads the changelog of a table with a
+        // Variant column, even when the statement reads none of its Variant columns. changelog() is still a TVF
+        // relation here: it only gets its changelog scan during physical translation.
         if (plan.anyMatch(node -> ((node instanceof LogicalOlapScan
                 && ((LogicalOlapScan) node).getTable() instanceof OlapChangelogTableWrapper)
                 || (node instanceof LogicalTVFRelation

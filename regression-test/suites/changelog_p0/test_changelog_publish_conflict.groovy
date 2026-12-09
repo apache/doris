@@ -99,15 +99,16 @@ suite("test_changelog_publish_conflict", "nonConcurrent") {
     String txnId1
     streamLoad {
         table "test_mow_publish_conflict_with_changelog"
-        set 'column_separator', ','
+        set 'column_separator', '|'
         set 'format', 'csv'
         set 'strict_mode', 'false'
         set 'two_phase_commit', 'true'
         set 'partial_columns', 'true'
-        set 'columns', 'k1,k2,k3,v2,seq'
+        // jv changes too, so the conflicting partial update below must fill it from this load, not the old row
+        set 'columns', 'k1,k2,k3,v2,jv,seq'
         set 'function_column.sequence_col', 'seq'
 
-        String content = "2,2,2,200,2\n3,3,3,300,2\n"
+        String content = '2|2|2|200|{"k": 2, "d": {"v": "200"}}|2\n3|3|3|300|{"k": 3, "d": {"v": "300"}}|2\n'
         inputStream new ByteArrayInputStream(content.getBytes())
         time 60000
 

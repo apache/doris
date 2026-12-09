@@ -102,14 +102,17 @@ suite("test_changelog_variant", "nonConcurrent") {
         """
 
         // A source column laid out like its images needs no cast over the union, and a CTE used twice keeps the
-        // sub-paths above the union, where the changelog() child could not supply them.
+        // sub-paths above the union, where the changelog() child could not supply them. The layout is pinned
+        // against the fuzzy session defaults, which could otherwise turn on doc mode or a row threshold.
         sql "DROP TABLE IF EXISTS test_changelog_variant_same_layout FORCE"
         sql """
             CREATE TABLE test_changelog_variant_same_layout (
                 k INT,
                 v VARIANT<PROPERTIES(
                     "variant_max_subcolumns_count" = "0",
-                    "variant_enable_typed_paths_to_sparse" = "true"
+                    "variant_enable_typed_paths_to_sparse" = "true",
+                    "variant_enable_doc_mode" = "false",
+                    "variant_doc_materialization_min_rows" = "0"
                 )>
             )
             UNIQUE KEY(k)
@@ -132,10 +135,11 @@ suite("test_changelog_variant", "nonConcurrent") {
             SELECT l.k, l.v['a'], r.v['b'] FROM c l JOIN c r ON l.k = r.k
         """
 
-        // A statement that reads a Variant column from a changelog keeps every Variant column whole, so SEARCH and
-        // MATCH on a Variant sub-path of another table are not supported beside it. Without a Variant column in the
-        // changelog read, such a statement is planned as usual. SEARCH needs `a` as an indexed subcolumn, so the
-        // layout is pinned against the fuzzy session defaults.
+        // A statement that reads the changelog of a table with a Variant column keeps every Variant column whole,
+        // even when it reads none of that table's Variant columns, so SEARCH and MATCH on a Variant sub-path of
+        // another table are not supported beside it. The changelog of a table without a Variant column leaves such a
+        // statement planned as usual. SEARCH needs `a` as an indexed subcolumn, so the layout is pinned against the
+        // fuzzy session defaults.
         sql "DROP TABLE IF EXISTS test_changelog_variant_indexed FORCE"
         sql """
             CREATE TABLE test_changelog_variant_indexed (
@@ -183,6 +187,14 @@ suite("test_changelog_variant", "nonConcurrent") {
                 SELECT k, v FROM changelog("table" = "test_changelog_variant_same_layout")
             """
             exception "Only support match left operand is SlotRef"
+        }
+        test {
+            sql """
+                SELECT k FROM test_changelog_variant_indexed WHERE search('v.a:hello')
+                UNION ALL
+                SELECT k FROM changelog("table" = "test_changelog_variant_same_layout")
+            """
+            exception "SEARCH index unavailable"
         }
         order_qt_search_beside_scalar_changelog """
             SELECT k FROM test_changelog_variant_indexed WHERE search('v.a:hello')
@@ -368,6 +380,13 @@ suite("test_changelog_variant", "nonConcurrent") {
             FROM test_changelog_variant_mixed_stream
             WHERE CAST(v['a'] AS INT) < 12
         """
+
+        // a Variant with nested group can not be added to a table with changelog
+        test {
+            sql """ALTER TABLE test_changelog_variant ADD COLUMN bad VARIANT<PROPERTIES(
+                "variant_enable_nested_group" = "true")>"""
+            exception "can't add variant column with nested group on table with changelog"
+        }
 
         // ADD COLUMN mirrors a new Variant column into the changelog
         sql "ALTER TABLE test_changelog_variant ADD COLUMN added VARIANT"

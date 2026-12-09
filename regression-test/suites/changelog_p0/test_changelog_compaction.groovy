@@ -189,6 +189,19 @@ suite("test_changelog_compaction", "nonConcurrent") {
             VALUES
                 (1, 90, 'a0', 1, parse_to_variant('{"k": 1, "d": {"row": "1 90 a0 1"}}'))
         """
+        // A changelog compaction drops the rows its delete bitmap marks, here the lower-sequence row of k1 = 1, so
+        // it must not check the path stats of its Variant column against its inputs. A failed compaction leaves the
+        // changelog rows unchanged, so check that no compaction of the changelog tablet fails.
+        def seqChangelogTablets = sql_return_maparray(
+                "SHOW TABLETS FROM test_changelog_compaction_mow_seq_historical").findAll { it.IsChangelog == "true" }
+        assertEquals(1, seqChangelogTablets.size())
+        def seqChangelogCompaction = {
+            def (code, out, err) = curl("GET", seqChangelogTablets[0].CompactionStatus)
+            assertEquals(0, code)
+            return parseJson(out.trim())
+        }
+        def seqChangelogStatusBefore = seqChangelogCompaction()
+
         // Round 1: Level0 [0-1], [2-2], [3-3] -> Level1 [0-3].
         trigger_and_wait_compaction("test_changelog_compaction_mow_seq_historical", "cumulative")
 
@@ -202,6 +215,11 @@ suite("test_changelog_compaction", "nonConcurrent") {
         trigger_and_wait_compaction("test_changelog_compaction_mow_seq_historical", "cumulative")
         // Round 3: Level1 [0-3], [4-5] -> Level2 [0-5].
         trigger_and_wait_compaction("test_changelog_compaction_mow_seq_historical", "cumulative")
+        def seqChangelogStatusAfter = seqChangelogCompaction()
+        assertEquals(seqChangelogStatusBefore["last cumulative failure time"],
+                seqChangelogStatusAfter["last cumulative failure time"])
+        assertNotEquals(seqChangelogStatusBefore["last cumulative success time"],
+                seqChangelogStatusAfter["last cumulative success time"])
 
         qt_mow_seq_historical_changelog_compaction """
             SELECT __DORIS_CHANGELOG_OP__ AS op,
