@@ -175,8 +175,7 @@ WrapperType prepare_remove_nullable(FunctionContext* context, const DataTypePtr&
     if (result_is_nullable) {
         return [from_type, to_type](FunctionContext* context, Block& block,
                                     const ColumnNumbers& arguments, uint32_t result,
-                                    size_t input_rows_count,
-                                    const NullMap::value_type* null_map = nullptr) {
+                                    size_t input_rows_count, const NullMap::value_type* = nullptr) {
             auto from_type_not_nullable = remove_nullable(from_type);
             auto to_type_not_nullable = remove_nullable(to_type);
 
@@ -198,25 +197,12 @@ WrapperType prepare_remove_nullable(FunctionContext* context, const DataTypePtr&
                 block.insert(block.get_by_position(arguments[0]));
             }
 
-            // FILE validation must also skip values hidden by an enclosing NULL container.
-            const NullMap::value_type* arg_null_map = (contains_file_type(from_type_not_nullable) ||
-                                                       contains_file_type(to_type_not_nullable))
-                                                              ? null_map
-                                                              : nullptr;
-            NullMap combined_null_map;
+            const NullMap::value_type* arg_null_map = nullptr;
             if (source_info.is_nullable) {
                 arg_null_map = block.get_by_position(arguments[0])
                                        .get_nullable_null_map_column()
                                        ->get_data()
                                        .data();
-                if (null_map && (contains_file_type(from_type_not_nullable) ||
-                                 contains_file_type(to_type_not_nullable))) {
-                    combined_null_map.resize(input_rows_count);
-                    for (size_t row = 0; row < input_rows_count; ++row) {
-                        combined_null_map[row] = arg_null_map[row] | null_map[row];
-                    }
-                    arg_null_map = combined_null_map.data();
-                }
             }
             RETURN_IF_ERROR(prepare_impl(context, from_type_not_nullable, to_type_not_nullable)(
                     context, block, {nested_source_index}, nested_result_index, input_rows_count,
@@ -248,17 +234,7 @@ WrapperType prepare_impl(FunctionContext* context, const DataTypePtr& origin_fro
         return create_identity_wrapper(from_type);
     }
 
-    if (from_type->get_primitive_type() == TYPE_FILE ||
-        to_type->get_primitive_type() == TYPE_FILE) {
-        return create_file_wrapper(from_type, to_type);
-    }
-    if ((contains_file_type(from_type) || contains_file_type(to_type)) &&
-        (from_type->get_primitive_type() == TYPE_JSONB ||
-         to_type->get_primitive_type() == TYPE_JSONB ||
-         from_type->get_primitive_type() == TYPE_VARIANT ||
-         to_type->get_primitive_type() == TYPE_VARIANT ||
-         is_string_type(from_type->get_primitive_type()) ||
-         is_string_type(to_type->get_primitive_type()))) {
+    if (contains_file_type(from_type) || contains_file_type(to_type)) {
         return create_unsupport_wrapper(from_type->get_name(), to_type->get_name());
     }
 

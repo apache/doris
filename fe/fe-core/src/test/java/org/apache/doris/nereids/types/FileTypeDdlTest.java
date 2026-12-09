@@ -47,12 +47,14 @@ import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.thrift.TInvertedIndexFileStorageFormat;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Map;
 import java.util.Optional;
 
 public class FileTypeDdlTest extends TestWithFeService {
@@ -62,6 +64,15 @@ public class FileTypeDdlTest extends TestWithFeService {
         connectContext.setDatabase("file_agg_state_ddl");
         createTable("CREATE TABLE ddl_base (id INT) DUPLICATE KEY(id) "
                 + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        createTable("CREATE TABLE ddl_file_source (id INT, f STRING, files STRING, holder STRING, lookup STRING) "
+                + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        OlapTable source = (OlapTable) Env.getCurrentInternalCatalog().getDbOrAnalysisException("file_agg_state_ddl")
+                .getTableOrAnalysisException("ddl_file_source");
+        source.getColumn("f").setType(Type.FILE);
+        source.getColumn("files").setType(new org.apache.doris.catalog.ArrayType(Type.FILE));
+        source.getColumn("holder").setType(new org.apache.doris.catalog.StructType(
+                new org.apache.doris.catalog.StructField("f", Type.FILE)));
+        source.getColumn("lookup").setType(new org.apache.doris.catalog.MapType(Type.STRING, Type.FILE));
     }
 
     private ColumnDefinition column(String sql, boolean key, AggregateType agg, Optional<DefaultValue> value) {
@@ -91,13 +102,16 @@ public class FileTypeDdlTest extends TestWithFeService {
 
     @Test
     public void testCreateTableAndCtasRejectFileColumns() {
-        for (String sqlType : Arrays.asList("FILE", "ARRAY<FILE>", "STRUCT<f:FILE>", "MAP<STRING,FILE>")) {
+        for (Map.Entry<String, String> value : ImmutableMap.of(
+                "FILE", "f", "ARRAY<FILE>", "files",
+                "STRUCT<f:FILE>", "holder", "MAP<STRING,FILE>", "lookup").entrySet()) {
+            String sqlType = value.getKey();
             for (String ddl : Arrays.asList(
                     "CREATE TABLE ddl_file (id INT, f " + sqlType + ") DUPLICATE KEY(id) "
                             + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')",
                     "CREATE TABLE ddl_ctas DISTRIBUTED BY HASH(id) BUCKETS 1 "
-                            + "PROPERTIES('replication_num'='1') AS SELECT 1 AS id, CAST(NULL AS "
-                            + sqlType + ") AS f")) {
+                            + "PROPERTIES('replication_num'='1') AS SELECT id, " + value.getValue()
+                            + " AS f FROM ddl_file_source")) {
                 Exception error = Assertions.assertThrows(Exception.class, () -> createTable(ddl));
                 Assertions.assertTrue(error.getMessage().contains(
                         "FILE columns are not supported in internal tables"), error.getMessage());
