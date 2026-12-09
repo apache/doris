@@ -17,6 +17,8 @@
 
 #include "core/data_type/data_type_uuid.h"
 
+#include <gen_cpp/Exprs_types.h>
+
 #include "core/column/column_vector.h"
 
 namespace doris {
@@ -27,6 +29,11 @@ bool DataTypeUUID::equals(const IDataType& rhs) const {
 
 MutableColumnPtr DataTypeUUID::create_column() const {
     return ColumnUUID::create();
+}
+
+Field DataTypeUUID::get_field(const TExprNode& node) const {
+    return Field::create_field<TYPE_UUID>(
+            UUIDValue::from_parts(node.uuid_literal.hi, node.uuid_literal.lo));
 }
 
 } // namespace doris

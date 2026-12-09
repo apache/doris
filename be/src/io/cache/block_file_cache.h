@@ -19,6 +19,7 @@
 
 #include <bvar/bvar.h>
 #include <concurrentqueue.h>
+#include <gen_cpp/Types_types.h>
 
 #include <algorithm>
 #include <array>
@@ -37,6 +38,7 @@
 #include <vector>
 
 #include "io/cache/block_file_cache_ttl_mgr.h"
+#include "io/cache/cache_context.h"
 #include "io/cache/cache_lru_dumper.h"
 #include "io/cache/file_block.h"
 #include "io/cache/file_cache_common.h"

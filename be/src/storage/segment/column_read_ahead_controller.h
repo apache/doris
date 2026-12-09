@@ -20,6 +20,7 @@
 #include <functional>
 #include <memory>
 
+#include "io/fs/file_reader_writer_fwd.h"
 #include "io/fs/read_ahead_range_buffer.h"
 #include "storage/segment/column_read_ahead.h"
 

@@ -28,6 +28,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "core/data_type/primitive_type_thrift.h"
 #include "testutil/creators.h"
 #include "testutil/mock/mock_operators.h"
 
