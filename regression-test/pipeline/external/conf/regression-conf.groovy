@@ -167,6 +167,8 @@ iceberg_rest_hdfs_port=20020
 iceberg_minio_port=19001
 lance_rest_port=19102
 enableIcebergTest=true
+// Positive suites provision their own TLS-protected, encryption-enabled engines.
+enableIcebergEncryptionNativeRead=true
 
 // polaris rest catalog config
 polaris_rest_uri_port=20181
@@ -195,6 +197,14 @@ enableMaxComputeTest=true
 max_failure_num=50
 
 externalEnvIp="127.0.0.1"
+
+// External starts the standalone MinIO fixture with a writable test-bucket.
+// Keep its export writes separate from the regression input bucket.
+exportMinioPort = 19000
+exportMinioBucket = "test-bucket"
+exportMinioRegion = "us-east-1"
+exportMinioAccessKey = "minioadmin"
+exportMinioSecretKey = "minioadmin"
 
 enablePaimonTest=true
 

@@ -24,14 +24,17 @@
 #include <gtest/gtest.h>
 #include <parquet/arrow/writer.h>
 
+#include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <orc/OrcFile.hh>
 #include <orc/Vector.hh>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -39,8 +42,11 @@
 #include "cloud/config.h"
 #include "common/config.h"
 #include "exec/common/endian.h"
+#include "format/format_common.h"
 #include "format/table/deletion_vector_reader.h"
+#include "format_v2/avro/avro_encryption_test_util.h"
 #include "io/fs/file_meta_cache.h"
+#include "io/hdfs_util.h"
 #include "roaring/roaring64map.hh"
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
@@ -49,7 +55,13 @@
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
+#include "util/debug_points.h"
+#include "util/defer_op.h"
 #include "util/hash_util.hpp"
+
+#if __has_include(<parquet/encryption/encryption_internal.h>)
+#include <parquet/encryption/encryption_internal.h>
+#endif
 
 namespace doris {
 
@@ -89,6 +101,193 @@ TNetworkAddress make_fe_addr() {
     fe_addr.hostname = "127.0.0.1";
     fe_addr.port = 9030;
     return fe_addr;
+}
+
+struct DeleteLocationCase {
+    std::string path;
+    TFileType::type fallback;
+    TFileType::type type;
+    std::string fs_name;
+    std::string resolved_path;
+};
+
+std::vector<DeleteLocationCase> delete_location_cases() {
+    return {
+            {.path = "hdfs://delete-ns/deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_HDFS,
+             .fs_name = "hdfs://delete-ns",
+             .resolved_path = ""},
+            {.path = "s3://bucket/deletes/rows.puffin",
+             .fallback = TFileType::FILE_HDFS,
+             .type = TFileType::FILE_S3,
+             .fs_name = "",
+             .resolved_path = ""},
+            {.path = "jfs://delete-volume/deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_HDFS,
+             .fs_name = "jfs://delete-volume",
+             .resolved_path = ""},
+            {.path = "JFS://delete-volume/deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_HDFS,
+             .fs_name = "JFS://delete-volume",
+             .resolved_path = ""},
+            {.path = "abfs://workspace@onelake.dfs.fabric.microsoft.com/deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_HDFS,
+             .fs_name = "abfs://workspace@onelake.dfs.fabric.microsoft.com",
+             .resolved_path = ""},
+            {.path = "abfss://workspace@region.dfs.fabric.microsoft.com/deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_HDFS,
+             .fs_name = "abfss://workspace@region.dfs.fabric.microsoft.com",
+             .resolved_path = ""},
+            {.path = "ABFSS://workspace@REGION.DFS.FABRIC.MICROSOFT.COM/deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_HDFS,
+             .fs_name = "ABFSS://workspace@REGION.DFS.FABRIC.MICROSOFT.COM",
+             .resolved_path = ""},
+            {.path = "oss://bucket.cn-shanghai.oss-dls.aliyuncs.com/deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_HDFS,
+             .fs_name = "oss://bucket.cn-shanghai.oss-dls.aliyuncs.com",
+             .resolved_path = ""},
+            {.path = "viewfs:///deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_HDFS,
+             .fs_name = "viewfs:///",
+             .resolved_path = ""},
+            {.path = "viewfs:/deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_HDFS,
+             .fs_name = "viewfs:///",
+             .resolved_path = "viewfs:///deletes/rows.puffin"},
+            {.path = "file:/deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_LOCAL,
+             .fs_name = "",
+             .resolved_path = ""},
+            {.path = "file:///deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_LOCAL,
+             .fs_name = "",
+             .resolved_path = ""},
+            {.path = "file://localhost/deletes/rows.puffin",
+             .fallback = TFileType::FILE_S3,
+             .type = TFileType::FILE_LOCAL,
+             .fs_name = "",
+             .resolved_path = ""},
+    };
+}
+
+TEST(IcebergDeleteFileReaderHelperTest, RetainedResourceSchemesSelectFileSystems) {
+    for (const auto& location : delete_location_cases()) {
+        SCOPED_TRACE(location.path);
+        const auto range = build_iceberg_delete_file_range(location.path, 64, location.fallback,
+                                                           "hdfs://data-ns");
+        EXPECT_EQ(range.file_type, location.type);
+        EXPECT_EQ(range.fs_name, location.fs_name);
+        EXPECT_EQ(range.path,
+                  location.resolved_path.empty() ? location.path : location.resolved_path);
+        if (location.type == TFileType::FILE_HDFS) {
+            EXPECT_EQ(io::convert_path(range.path, range.fs_name), "/deletes/rows.puffin");
+        }
+    }
+}
+
+TEST(IcebergDeleteFileReaderHelperTest, DeleteRangeUsesItsOwnUriAndAuthority) {
+    const auto range = build_iceberg_delete_file_range("hdfs://delete-ns/deletes/rows.avro", 64);
+    EXPECT_TRUE(range.__isset.file_type);
+    EXPECT_EQ(range.file_type, TFileType::FILE_HDFS);
+    EXPECT_EQ(range.fs_name, "hdfs://delete-ns");
+    const auto root = build_iceberg_delete_file_range("hdfs://delete-ns", 64);
+    EXPECT_EQ(root.fs_name, "hdfs://delete-ns");
+}
+
+TEST(IcebergDeleteFileReaderHelperTest, DeleteLocationPreservesDelegatedAndAmbiguousFallbacks) {
+    const auto broker = build_iceberg_delete_file_range("hdfs://delete-ns/deletes/rows.avro", 64,
+                                                        TFileType::FILE_BROKER, "broker-routing");
+    EXPECT_EQ(broker.file_type, TFileType::FILE_BROKER);
+    EXPECT_EQ(broker.fs_name, "broker-routing");
+    for (const auto* path :
+         {"https://endpoint/bucket/rows.avro", "http://endpoint/bucket/rows.avro",
+          "deletes/rows.avro", "/warehouse/deletes/rows.avro",
+          "abfs://container@account.dfs.core.windows.net/deletes/rows.avro",
+          "oss://bucket/deletes/oss-dls.aliyuncs.com/rows.avro", "viewfs:relative.avro"}) {
+        for (const auto type : {TFileType::FILE_S3, TFileType::FILE_HDFS, TFileType::FILE_LOCAL}) {
+            const auto range = build_iceberg_delete_file_range(path, 64, type, "legacy-namespace");
+            EXPECT_EQ(range.file_type, type);
+            EXPECT_EQ(range.fs_name, "legacy-namespace");
+        }
+    }
+    const auto view = build_iceberg_delete_file_range("viewfs://view-ns/deletes/rows.avro", 64,
+                                                      TFileType::FILE_S3, "hdfs://data-ns");
+    EXPECT_EQ(view.file_type, TFileType::FILE_HDFS);
+    EXPECT_EQ(view.fs_name, "viewfs://view-ns");
+    const auto object = build_iceberg_delete_file_range("s3://bucket/deletes/rows.avro", 64,
+                                                        TFileType::FILE_HDFS, "hdfs://data-ns");
+    EXPECT_EQ(object.file_type, TFileType::FILE_S3);
+    EXPECT_TRUE(object.fs_name.empty());
+}
+
+TEST(IcebergDeleteFileReaderHelperTest, RewriteParamsRetainHdfsCredentialsWithS3Output) {
+    const auto params = build_iceberg_delete_scan_range_params(
+            {{"hadoop.setting", "hdfs"}, {"storage.setting", "object-store"}}, TFileType::FILE_S3,
+            {});
+    EXPECT_EQ(params.file_type, TFileType::FILE_S3);
+    EXPECT_EQ(params.properties.at("storage.setting"), "object-store");
+    ASSERT_TRUE(params.__isset.hdfs_params);
+    EXPECT_TRUE(std::ranges::any_of(params.hdfs_params.hdfs_conf, [](const auto& conf) {
+        return conf.key == "hadoop.setting" && conf.value == "hdfs";
+    }));
+}
+
+void check_deletion_vector_location(const DeleteLocationCase& location, bool from_range) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("deletion-vector");
+    TFileScanRangeParams params;
+    params.__set_file_type(location.fallback);
+    params.__set_properties({{"storage.setting", "object-store"}});
+    THdfsParams hadoop;
+    hadoop.__set_fs_name("hdfs://fallback-ns");
+    params.__set_hdfs_params(hadoop);
+    DeleteFileDesc desc;
+    desc.path = location.path;
+    desc.fs_name = "hdfs://data-ns";
+    desc.size = 64;
+    desc.file_size = 128;
+    desc.format = DeleteFileDesc::Format::ICEBERG;
+    TFileRangeDesc range;
+    range.__set_path(desc.path);
+    range.__set_fs_name(desc.fs_name);
+    range.__set_file_type(location.type);
+    range.__set_start_offset(0);
+    range.__set_size(desc.size);
+    range.__set_file_size(desc.file_size);
+    io::IOContext context;
+    context.should_stop = true;
+    auto reader = from_range ? std::make_unique<DeletionVectorReader>(&state, &profile, params,
+                                                                      range, &context)
+                             : std::make_unique<DeletionVectorReader>(&state, &profile, params,
+                                                                      desc, &context);
+    const auto status = reader->open();
+    ASSERT_TRUE(status.is<ErrorCode::END_OF_FILE>()) << status;
+    EXPECT_EQ(reader->_system_properties.system_type, location.type);
+    EXPECT_EQ(reader->_file_description.fs_name, location.fs_name);
+    EXPECT_EQ(reader->_file_description.path,
+              location.resolved_path.empty() ? location.path : location.resolved_path);
+    EXPECT_EQ(reader->_system_properties.properties.at("storage.setting"), "object-store");
+    EXPECT_EQ(params.hdfs_params.fs_name, "hdfs://fallback-ns");
+}
+
+TEST(IcebergDeleteFileReaderHelperTest, DeletionVectorConstructorsResolveTheirOwnTransport) {
+    for (const auto& location : delete_location_cases()) {
+        SCOPED_TRACE(location.path);
+        for (const bool from_range : {false, true}) {
+            check_deletion_vector_location(location, from_range);
+        }
+    }
 }
 
 class CollectPositionDeleteVisitor final : public IcebergPositionDeleteVisitor {
@@ -150,6 +349,298 @@ int64_t write_iceberg_deletion_vector_file(const std::string& file_path,
     EXPECT_TRUE(output.good());
     return static_cast<int64_t>(blob.size());
 }
+
+#if __has_include(<parquet/encryption/encryption_internal.h>)
+void write_encrypted_deletion_vector_file(const std::string& path, const std::string& plaintext,
+                                          const TFileEncryptionInfo& key) {
+    constexpr size_t block_size = 1U << 20;
+    std::ofstream output(path, std::ios::binary);
+    const char header[] = {'A', 'G', 'S', '1', 0, 0, 16, 0};
+    output.write(header, sizeof(header));
+    ::parquet::encryption::AesEncryptor encryptor(::parquet::ParquetCipher::AES_GCM_V1,
+                                                  static_cast<int32_t>(key.key.size()), true,
+                                                  false);
+    for (size_t offset = 0, index = 0; offset < plaintext.size(); offset += block_size, ++index) {
+        const size_t size = std::min(block_size, plaintext.size() - offset);
+        std::vector<uint8_t> encrypted(encryptor.CiphertextLength(size));
+        std::string aad = key.aad_prefix;
+        for (int byte = 0; byte < 4; ++byte) {
+            aad.push_back(static_cast<char>((index >> (byte * 8)) & 255));
+        }
+        const int32_t written = encryptor.Encrypt(
+                {reinterpret_cast<const uint8_t*>(plaintext.data() + offset), size},
+                {reinterpret_cast<const uint8_t*>(key.key.data()), key.key.size()},
+                {reinterpret_cast<const uint8_t*>(aad.data()), aad.size()}, encrypted);
+        EXPECT_EQ(written, encrypted.size());
+        output.write(reinterpret_cast<const char*>(encrypted.data()), written);
+    }
+    EXPECT_TRUE(output.good());
+}
+
+struct SdkAgsReference {
+    size_t key_bytes;
+    std::string_view ciphertext;
+    size_t plaintext_bytes;
+};
+
+void verify_sdk_ags_reference(const SdkAgsReference& reference, bool corrupt,
+                              const test::ScopedTempDirectory& directory) {
+    RuntimeProfile profile("sdk_ags");
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto params = make_local_parquet_scan_params();
+    SCOPED_TRACE(fmt::format("key bytes {}, plaintext bytes {}", reference.key_bytes,
+                             reference.plaintext_bytes));
+    TFileEncryptionInfo key;
+    key.__set_version(2);
+    key.__set_key(std::string(reference.key_bytes, '\0'));
+    for (size_t index = 0; index < reference.key_bytes; ++index) {
+        key.key[index] = static_cast<char>(index);
+    }
+    key.__set_aad_prefix(std::string("\x00\x01\x7f\x80\xff\x41\x47\x53\x00\x10", 10));
+    const auto path = (directory.path() / fmt::format("{}-{}-{}.ags", reference.key_bytes,
+                                                      reference.plaintext_bytes, corrupt))
+                              .string();
+    std::string ciphertext(reference.ciphertext);
+    if (corrupt) {
+        ciphertext.back() ^= 1;
+    }
+    {
+        std::ofstream output(path, std::ios::binary);
+        output.write(ciphertext.data(), static_cast<std::streamsize>(ciphertext.size()));
+        ASSERT_TRUE(output.good());
+    }
+    DeleteFileDesc descriptor;
+    descriptor.path = path;
+    descriptor.file_size = static_cast<int64_t>(ciphertext.size());
+    descriptor.start_offset = 0;
+    descriptor.size = static_cast<int64_t>(reference.plaintext_bytes);
+    descriptor.format = DeleteFileDesc::Format::ICEBERG;
+    descriptor.encryption_info = &key;
+    IcebergDeleteFileIOContext context(&state);
+    DeletionVectorReader reader(&state, &profile, params, descriptor, &context.io_ctx);
+    auto opened = reader.open();
+    if (corrupt && reference.plaintext_bytes == 0) {
+        EXPECT_FALSE(opened.ok());
+        return;
+    }
+    ASSERT_TRUE(opened.ok()) << opened;
+    std::string actual(reference.plaintext_bytes, '\0');
+    auto status = reader.read_at(0, {actual.data(), actual.size()});
+    if (corrupt) {
+        EXPECT_FALSE(status.ok());
+        EXPECT_EQ(actual, std::string(reference.plaintext_bytes, '\0'));
+        return;
+    }
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(actual, std::string(reference.plaintext_bytes, '\xa5'));
+    if (reference.plaintext_bytes != 0) {
+        context.io_ctx.should_stop = true;
+        EXPECT_FALSE(reader.read_at(0, {actual.data(), actual.size()}).ok());
+    }
+}
+
+TEST(IcebergDeleteFileReaderHelperTest, SdkAgsKeysAndEmptyStreamsAuthenticate) {
+    // Iceberg 1.12.0 AesGcmOutputFile references use public keys key[i]=i and binary AAD.
+    // Empty streams still carry a tag: a zero-byte range must not skip its authentication.
+    const SdkAgsReference references[] = {
+            {.key_bytes = 16,
+             .ciphertext = {"\x41\x47\x53\x31\x00\x00\x10\x00\xee\x2b\xc8\x4a\x97\xdb\x95\x90"
+                            "\x27\xcc\x03\xe2\x90\x0a\x38\x82\xaa\x1f\xb0\xc4\x4a\x41\x08\xf1"
+                            "\xef\xdb\xf3\xe7",
+                            36},
+             .plaintext_bytes = 0},
+            {.key_bytes = 24,
+             .ciphertext = {"\x41\x47\x53\x31\x00\x00\x10\x00\xd5\x0e\x97\x0d\x5f\x62\x83\x1e"
+                            "\xc0\xb1\x80\xc1\xec\x56\xbf\x6a\x6a\xad\x43\xb1\xd1\x04\x04\x7e"
+                            "\x91\x75\x2c\x5a",
+                            36},
+             .plaintext_bytes = 0},
+            {.key_bytes = 32,
+             .ciphertext = {"\x41\x47\x53\x31\x00\x00\x10\x00\x04\xf2\xcf\xd9\xc6\x78\xf0\x05"
+                            "\xcb\xe7\x91\x95\x95\x1a\xfb\xf8\x6e\x15\xb3\x8a\x79\x5b\x8a\xd7"
+                            "\x8e\x6c\x68\x3b",
+                            36},
+             .plaintext_bytes = 0},
+            {.key_bytes = 16,
+             .ciphertext = {"\x41\x47\x53\x31\x00\x00\x10\x00\x11\x8d\x4f\x35\x63\x25\x25\x47"
+                            "\x03\xb2\xf0\x03\xad\x5c\x44\x77\xfc\x9e\x8a\xe5\x47\xd3\x14\x73"
+                            "\xeb\x33\x45\x43\x78",
+                            37},
+             .plaintext_bytes = 1},
+            {.key_bytes = 24,
+             .ciphertext = {"\x41\x47\x53\x31\x00\x00\x10\x00\xfc\x14\x05\x27\x3a\x73\xc0\xbc"
+                            "\x09\x51\x16\xfa\xd1\x1a\xee\x4e\xa9\x2f\x39\xed\xb6\x19\x39\x29"
+                            "\x7f\xc1\x1d\xe4\x0a",
+                            37},
+             .plaintext_bytes = 1},
+            {.key_bytes = 32,
+             .ciphertext = {"\x41\x47\x53\x31\x00\x00\x10\x00\xed\x4a\xf9\x8e\x0d\xbc\x78\x94"
+                            "\xc8\x05\x12\xb7\xd2\x94\xd9\xfa\x3a\x3a\x1a\x04\xf1\xf8\x36\x8d"
+                            "\xfe\x4a\xd4\xc8\x31",
+                            37},
+             .plaintext_bytes = 1}};
+    const test::ScopedTempDirectory directory("sdk-ags-key-sizes");
+    for (const auto& reference : references) {
+        verify_sdk_ags_reference(reference, false, directory);
+        verify_sdk_ags_reference(reference, true, directory);
+    }
+}
+
+// Keep failure, recovery and eviction in one cache lifetime; assertion macros inflate complexity.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST(IcebergDeleteFileReaderHelperTest, EncryptedVectorsShareOnlyAuthenticatedQueryBlocks) {
+    const test::ScopedTempDirectory directory("encrypted-dv-query-blocks");
+    const std::string path = (directory.path() / "deletes.puffin").string();
+    std::string plaintext(1U << 20, 'x');
+    std::vector<std::pair<size_t, size_t>> vectors;
+    size_t offset = 32;
+    for (uint64_t vector = 0; vector < 1000; ++vector) {
+        auto blob = build_iceberg_deletion_vector_blob({vector, vector + 1000});
+        ASSERT_LE(offset + blob.size(), plaintext.size());
+        memcpy(plaintext.data() + offset, blob.data(), blob.size());
+        vectors.emplace_back(offset, blob.size());
+        offset += blob.size();
+    }
+    TFileEncryptionInfo key;
+    key.__set_version(2);
+    key.__set_key(std::string(16, 'k'));
+    key.__set_aad_prefix("query-block-fixture");
+    write_encrypted_deletion_vector_file(path, plaintext, key);
+    auto descriptor =
+            make_iceberg_deletion_vector(path, vectors.front().first, vectors.front().second);
+    descriptor.__set_file_size(std::filesystem::file_size(path));
+    descriptor.__set_encryption_info(key);
+    RuntimeProfile profile("query_blocks");
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto params = make_local_parquet_scan_params();
+    IcebergDeleteFileIOContext io_context(&state);
+    ShardedKVCache cache(1);
+    IcebergDeleteFileReaderOptions options;
+    options.state = &state;
+    options.profile = &profile;
+    options.scan_params = &params;
+    options.io_ctx = &io_context.io_ctx;
+    options.cache = &cache;
+    const bool previous_debug_points = config::enable_debug_points;
+    constexpr const char* index_failure =
+            "DeletionVectorReader.block_cache.index_allocation_failure";
+    Defer restore_debug_points {[&] {
+        DebugPoints::instance()->remove(index_failure);
+        test::set_config(config::enable_debug_points, previous_debug_points);
+    }};
+    test::set_config(config::enable_debug_points, true);
+    DebugPoints::instance()->add(index_failure);
+    DeletionVector allocation_failure;
+    EXPECT_FALSE(read_iceberg_deletion_vector(descriptor, options, &allocation_failure).ok());
+    EXPECT_EQ(allocation_failure.cardinality(), 0);
+    DebugPoints::instance()->remove(index_failure);
+    test::set_config(config::enable_debug_points, previous_debug_points);
+    for (int vector = 0; vector < 1000; ++vector) {
+        descriptor.__set_content_offset(vectors[vector].first);
+        descriptor.__set_content_size_in_bytes(vectors[vector].second);
+        DeletionVector rows;
+        ASSERT_TRUE(read_iceberg_deletion_vector(descriptor, options, &rows).ok());
+        ASSERT_EQ(rows.cardinality(), 2);
+        ASSERT_TRUE(rows.contains(static_cast<uint64_t>(vector)));
+        ASSERT_TRUE(rows.contains(static_cast<uint64_t>(vector + 1000)));
+    }
+    auto* reads = profile.get_counter("EncryptedDeletionVectorBlocksRead");
+    ASSERT_NE(reads, nullptr);
+    EXPECT_EQ(reads->value(), 2);
+    for (bool wrong_key : {false, true}) {
+        auto invalid = descriptor;
+        if (wrong_key) {
+            invalid.encryption_info.__set_key(std::string(16, 'z'));
+        } else {
+            invalid.encryption_info.__set_aad_prefix("different-object");
+        }
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            DeletionVector rejected;
+            EXPECT_FALSE(read_iceberg_deletion_vector(invalid, options, &rejected).ok());
+            EXPECT_EQ(rejected.cardinality(), 0);
+        }
+    }
+    EXPECT_EQ(reads->value(), 6);
+    DeletionVector retried;
+    ASSERT_TRUE(read_iceberg_deletion_vector(descriptor, options, &retried).ok());
+    EXPECT_EQ(reads->value(), 6);
+    // More than eight distinct objects evicts the first block instead of retaining one MB per file.
+    for (int file = 0; file < 8; ++file) {
+        std::string other =
+                (directory.path() / ("other-" + std::to_string(file) + ".puffin")).string();
+        std::filesystem::copy_file(path, other);
+        auto distinct = descriptor;
+        distinct.__set_path(other);
+        DeletionVector rows;
+        ASSERT_TRUE(read_iceberg_deletion_vector(distinct, options, &rows).ok());
+    }
+    EXPECT_EQ(reads->value(), 14);
+    auto first_other = descriptor;
+    first_other.__set_path((directory.path() / "other-0.puffin").string());
+    DeletionVector touched;
+    ASSERT_TRUE(read_iceberg_deletion_vector(first_other, options, &touched).ok());
+    EXPECT_EQ(reads->value(), 14);
+    DeletionVector evicted;
+    ASSERT_TRUE(read_iceberg_deletion_vector(descriptor, options, &evicted).ok());
+    EXPECT_EQ(reads->value(), 15);
+    auto least_recent = descriptor;
+    least_recent.__set_path((directory.path() / "other-1.puffin").string());
+    DeletionVector reloaded;
+    ASSERT_TRUE(read_iceberg_deletion_vector(least_recent, options, &reloaded).ok());
+    // An orphan from the injected allocation failure would bypass eviction and avoid this read.
+    EXPECT_EQ(reads->value(), 16);
+    // A fresh query's cache has no right to reuse another query's authenticated plaintext.
+    ShardedKVCache other_query(1);
+    options.cache = &other_query;
+    DeletionVector fresh;
+    ASSERT_TRUE(read_iceberg_deletion_vector(descriptor, options, &fresh).ok());
+    EXPECT_EQ(reads->value(), 17);
+}
+
+TEST(IcebergDeleteFileReaderHelperTest, EncryptedDeletionVectorUsesLogicalCrossBlockRange) {
+    const test::ScopedTempDirectory directory("encrypted-dv-logical-range");
+    const std::string path = (directory.path() / "deletes.puffin").string();
+    const auto blob = build_iceberg_deletion_vector_blob({1, 6});
+    // Puffin offsets address decrypted bytes; this bitmap crosses the AGS1 block boundary.
+    const size_t offset = (1U << 20) - 8;
+    std::string plaintext(offset, 'x');
+    plaintext.append(blob.data(), blob.size());
+    TFileEncryptionInfo key;
+    key.__set_version(2);
+    key.__set_key(std::string(16, 'k'));
+    key.__set_aad_prefix(std::string("fixture\0aad", 11));
+    write_encrypted_deletion_vector_file(path, plaintext, key);
+    auto descriptor = make_iceberg_deletion_vector(path, offset, blob.size());
+    descriptor.__set_file_size(std::filesystem::file_size(path));
+    descriptor.__set_encryption_info(key);
+    RuntimeProfile profile("encrypted_dv");
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto params = make_local_parquet_scan_params();
+    IcebergDeleteFileIOContext io_context(&state);
+    IcebergDeleteFileReaderOptions options;
+    options.state = &state;
+    options.profile = &profile;
+    options.scan_params = &params;
+    options.io_ctx = &io_context.io_ctx;
+    DeletionVector rows;
+    auto status = read_iceberg_deletion_vector(descriptor, options, &rows);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(rows.cardinality(), 2);
+    EXPECT_TRUE(rows.contains(uint64_t {1}));
+    EXPECT_TRUE(rows.contains(uint64_t {6}));
+    for (bool wrong_key : {false, true}) {
+        auto invalid = descriptor;
+        if (wrong_key) {
+            invalid.encryption_info.__set_key(std::string(16, 'z'));
+        } else {
+            invalid.encryption_info.__set_aad_prefix("other-file");
+        }
+        DeletionVector rejected;
+        EXPECT_FALSE(read_iceberg_deletion_vector(invalid, options, &rejected).ok());
+        EXPECT_EQ(rejected.cardinality(), 0);
+    }
+}
+#endif
 
 std::string temp_parquet_path(const std::string& filename) {
     static const doris::test::ScopedTempDirectory temp_dir("iceberg_delete_file_reader");
@@ -800,6 +1291,120 @@ TEST(IcebergDeleteFileReaderHelperTest, OrcPositionDeletesPreserveRowsAndRejectN
         } else {
             EXPECT_FALSE(status.ok());
             EXPECT_NE(status.to_string().find("contains null values"), std::string::npos) << status;
+        }
+    }
+}
+
+TEST(IcebergDeleteFileReaderHelperTest, LocalUriPositionDeletesOpenWithS3OutputParams) {
+    const auto path = std::filesystem::absolute(
+                              "./be/test/format_v2/avro/test_data/iceberg_timestamps/"
+                              "iceberg_position_deletes.avro")
+                              .string();
+    for (const auto* prefix : {"file:", "file://", "file://localhost"}) {
+        RuntimeProfile profile("local_uri_deletes");
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        IcebergDeleteFileIOContext context(&state);
+        TFileScanRangeParams params;
+        params.__set_file_type(TFileType::FILE_S3);
+        TIcebergDeleteFileDesc file;
+        file.__set_path(std::string(prefix) + path);
+        file.__set_file_format(TFileFormatType::FORMAT_AVRO);
+        auto options = delete_reader_options(&state, &profile, &params, &context, nullptr);
+        CollectPositionDeleteVisitor visitor;
+        const auto status = read_iceberg_position_delete_file(file, options, &visitor);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(visitor.total_rows, 2);
+        EXPECT_EQ(visitor.delete_rows["data.avro"], (std::vector<int64_t> {0, 2}));
+    }
+}
+
+TEST(IcebergDeleteFileReaderHelperTest, IcebergAvroUnprojectedCivilNanosRowPreservesPositions) {
+    RuntimeProfile profile("iceberg_avro_positions");
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    state.set_timezone("Asia/Shanghai");
+    IcebergDeleteFileIOContext io_context(&state);
+    TFileScanRangeParams params;
+    params.__set_file_type(TFileType::FILE_LOCAL);
+    params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+    TIcebergDeleteFileDesc file;
+    file.__set_path(
+            "./be/test/format_v2/avro/test_data/iceberg_timestamps/iceberg_position_deletes.avro");
+    file.__set_file_format(TFileFormatType::FORMAT_AVRO);
+    IcebergDeleteFileReaderOptions options;
+    options.state = &state;
+    options.profile = &profile;
+    options.scan_params = &params;
+    options.io_ctx = &io_context.io_ctx;
+    options.batch_size = 1;
+    CollectPositionDeleteVisitor visitor;
+    const auto status = read_iceberg_position_delete_file(file, options, &visitor);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(visitor.total_rows, 2);
+    EXPECT_EQ(visitor.delete_rows["data.avro"], (std::vector<int64_t> {0, 2}));
+}
+TEST(IcebergDeleteFileReaderHelperTest, EncryptedRewriteRejectsUnsupportedFormatBeforeIo) {
+    for (const auto format : {TFileFormatType::FORMAT_ORC}) {
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        RuntimeProfile profile("encrypted_rewrite");
+        IcebergDeleteFileIOContext context(&state);
+        TFileScanRangeParams params;
+        params.__set_file_type(TFileType::FILE_LOCAL);
+        TIcebergDeleteFileDesc file;
+        file.__set_path("missing-encrypted-delete");
+        file.__set_file_format(format);
+        file.__set_encryption_info(TFileEncryptionInfo {});
+        auto options = delete_reader_options(&state, &profile, &params, &context, nullptr);
+        CollectPositionDeleteVisitor visitor;
+        const auto status = read_iceberg_position_delete_file(file, options, &visitor);
+        EXPECT_FALSE(status.ok());
+        EXPECT_NE(status.to_string().find("UNSUPPORTED_FILE_FORMAT"), std::string::npos) << status;
+        EXPECT_EQ(visitor.total_rows, 0);
+    }
+}
+TEST(IcebergDeleteFileReaderHelperTest, EncryptedDeletionVectorRewriteRejectsMalformedDescriptor) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("encrypted_vector_rewrite");
+    IcebergDeleteFileIOContext context(&state);
+    TFileScanRangeParams params;
+    params.__set_file_type(TFileType::FILE_LOCAL);
+    auto file = make_iceberg_deletion_vector(
+            std::string(test::AVRO_ENCRYPTION_FIXTURES) + "data.avro", 4, 16);
+    file.__set_file_size(std::filesystem::file_size(file.path));
+    file.__set_encryption_info(TFileEncryptionInfo {});
+    auto options = delete_reader_options(&state, &profile, &params, &context, nullptr);
+    DeletionVector rows;
+    const auto status = read_iceberg_deletion_vector(file, options, &rows);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("INVALID_DESCRIPTOR"), std::string::npos) << status;
+}
+TEST(IcebergDeleteFileReaderHelperTest, EncryptedAvroRewriteUsesIndependentKeyAndTrustedLength) {
+    const std::string path = std::string(test::AVRO_ENCRYPTION_FIXTURES) + "position.avro";
+    for (const bool wrong_key : {false, true}) {
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        RuntimeProfile profile("encrypted_avro_rewrite");
+        IcebergDeleteFileIOContext context(&state);
+        TFileScanRangeParams params;
+        params.__set_file_type(TFileType::FILE_LOCAL);
+        TIcebergDeleteFileDesc file;
+        file.__set_path(path);
+        file.__set_file_format(TFileFormatType::FORMAT_AVRO);
+        file.__set_file_size(std::filesystem::file_size(path));
+        auto key = test::avro_encryption_key(24, 16, "avro-position");
+        if (wrong_key) {
+            key.key[0] ^= 1;
+        }
+        file.__set_encryption_info(key);
+        auto options = delete_reader_options(&state, &profile, &params, &context, nullptr);
+        options.batch_size = 1;
+        CollectPositionDeleteVisitor visitor;
+        const auto status = read_iceberg_position_delete_file(file, options, &visitor);
+        if (wrong_key) {
+            EXPECT_FALSE(status.ok());
+            EXPECT_EQ(visitor.total_rows, 0);
+        } else {
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(visitor.total_rows, 2);
+            EXPECT_EQ(visitor.delete_rows["data.avro"], (std::vector<int64_t> {1, 2}));
         }
     }
 }

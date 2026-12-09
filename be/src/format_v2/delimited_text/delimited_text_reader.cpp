@@ -76,7 +76,7 @@ DataTypePtr delimited_file_type_from_slot_type(const DataTypePtr& type) {
     case TYPE_VARCHAR:
         // Delimited text files do not carry CHAR/VARCHAR length metadata. FE slot types describe
         // the table target type, not a bounded physical file type. Expose bounded strings as
-        // unbounded STRING on the file side so TableReader can later enforce the table length.
+        // unbounded STRING on the file side so NativeTableReader can later enforce the table length.
         // Example: a TEXT field "hangzhou" mapped to table CHAR(3) must be read as STRING and
         // truncated to "han" during table materialization.
         file_type = std::make_shared<DataTypeString>();
@@ -400,7 +400,7 @@ Status DelimitedTextReader::get_block(Block* file_block, size_t* rows, bool* eof
         auto& columns = columns_guard.mutable_columns();
         _prepare_columns(columns, batch_size);
         // Delimited text readers are column-pruned but not lazy materialized: all file-local
-        // columns requested by TableReader are decoded before file-local conjuncts are evaluated.
+        // columns requested by NativeTableReader are decoded before file-local conjuncts are evaluated.
         while (*rows < batch_size && !_line_reader_eof &&
                Block::columns_byte_size(columns) < max_block_bytes) {
             Slice line;

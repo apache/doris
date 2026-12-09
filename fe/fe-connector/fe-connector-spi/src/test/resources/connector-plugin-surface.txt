@@ -319,6 +319,7 @@ org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#supportsSystemTabl
 org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#supportsSystemTableTimeTravel():boolean
 org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#supportsTableSample():boolean
 org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#usesHiveParquetInt96TimeZone():boolean
+org.apache.doris.connector.spi.scan.ConnectorScanRange#estimatedRetainedSizeInBytes():long
 org.apache.doris.connector.spi.scan.ConnectorScanRange#getFileFormat():java.lang.String
 org.apache.doris.connector.spi.scan.ConnectorScanRange#getFileSize():long
 org.apache.doris.connector.spi.scan.ConnectorScanRange#getHosts():java.util.List
@@ -351,6 +352,7 @@ org.apache.doris.connector.spi.scan.ConnectorScanRequest#getTableHandle():org.ap
 org.apache.doris.connector.spi.scan.ConnectorScanRequest#getVectorSearch():java.util.Optional
 org.apache.doris.connector.spi.scan.ConnectorScanRequest#isAggregatePushdown():boolean
 org.apache.doris.connector.spi.scan.ConnectorScanRequest#isCountPushdown():boolean
+org.apache.doris.connector.spi.scan.ConnectorScanRequest#isCountStarOnly():boolean
 org.apache.doris.connector.spi.scan.ConnectorScanRequest#isExplainOnly():boolean
 org.apache.doris.connector.spi.scan.ConnectorScanRequest#isPartitionsPrunedToEmpty():boolean
 org.apache.doris.connector.spi.scan.ConnectorScanRequest#withRequiredPartitions(java.util.List):org.apache.doris.connector.spi.scan.ConnectorScanRequest
@@ -359,6 +361,7 @@ org.apache.doris.connector.spi.scan.ConnectorScanRequest$Builder#backendCapabili
 org.apache.doris.connector.spi.scan.ConnectorScanRequest$Builder#build():org.apache.doris.connector.spi.scan.ConnectorScanRequest
 org.apache.doris.connector.spi.scan.ConnectorScanRequest$Builder#coarseSplitSize(long):org.apache.doris.connector.spi.scan.ConnectorScanRequest$Builder
 org.apache.doris.connector.spi.scan.ConnectorScanRequest$Builder#countPushdown(boolean):org.apache.doris.connector.spi.scan.ConnectorScanRequest$Builder
+org.apache.doris.connector.spi.scan.ConnectorScanRequest$Builder#countStarOnly(boolean):org.apache.doris.connector.spi.scan.ConnectorScanRequest$Builder
 org.apache.doris.connector.spi.scan.ConnectorScanRequest$Builder#explainOnly(boolean):org.apache.doris.connector.spi.scan.ConnectorScanRequest$Builder
 org.apache.doris.connector.spi.scan.ConnectorScanRequest$Builder#filter(java.util.Optional):org.apache.doris.connector.spi.scan.ConnectorScanRequest$Builder
 org.apache.doris.connector.spi.scan.ConnectorScanRequest$Builder#limit(long):org.apache.doris.connector.spi.scan.ConnectorScanRequest$Builder
@@ -383,6 +386,7 @@ org.apache.doris.connector.spi.scan.ScanNodePropertyKeys#field:PATH_PARTITION_KE
 org.apache.doris.connector.spi.scan.ScanNodePropertyKeys#field:REMOTE_QUERY:java.lang.String=query
 org.apache.doris.connector.spi.scan.ScanNodePropertyKeys#field:REQUIRED_CURRENT_BACKEND_SEMANTICS:java.lang.String=required_current_backend_semantics
 org.apache.doris.connector.spi.scan.ScanNodePropertyKeys#field:SYNTHETIC_ALL_CONJUNCTS_PUSHED:java.lang.String=__all_conjuncts_pushed
+org.apache.doris.connector.spi.scan.ScanNodePropertyKeys#field:SYNTHETIC_COUNT_STAR_ONLY:java.lang.String=__count_star_only
 org.apache.doris.connector.spi.scan.ScanNodePropertyKeys#field:SYNTHETIC_EXPLAIN_VERBOSE:java.lang.String=__explain_verbose
 org.apache.doris.connector.spi.scan.ScanNodePropertyKeys#field:SYNTHETIC_NATIVE_READ_SPLITS:java.lang.String=__native_read_splits
 org.apache.doris.connector.spi.scan.ScanNodePropertyKeys#field:SYNTHETIC_PUSHDOWN_LIMIT:java.lang.String=__pushdown_limit

@@ -776,6 +776,21 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         }
     }
 
+    private Table loadTableForWriteValidation(ConnectorSession session, IcebergTableHandle handle) {
+        try {
+            return executeAuthenticated(() -> {
+                Table table = resolveStatementTable(session, handle);
+                // Refused DML must not re-enter read admission and initialize a read-side KMS.
+                IcebergEncryptionRead.checkWrite(table);
+                IcebergEncryptionRead.checkRestWrite(table, catalogProps.getFlavor(), context);
+                return table;
+            });
+        } catch (Exception e) {
+            throw IcebergExceptionUtils.wrapTableLoadFailure(
+                    handle, e, "Failed to validate Iceberg write target:");
+        }
+    }
+
     /**
      * Resolves the statement-frozen iceberg {@link Table} for {@code handle}, WITHOUT opening an auth scope or wrapping
      * exceptions — callers own both. The per-statement scope ({@link IcebergStatementScope#sharedTable}) comes
@@ -783,10 +798,17 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      * on a scope miss the loader consults the cross-query {@link IcebergTableCache} when enabled (else a direct
      * remote load). The remote loader's exception propagates verbatim (the cache re-throws it unwrapped), so a
      * caller can preserve confirmed table absence for guarded engine cleanup. Callers
-     * needing the auth scope wrap the call in {@code executeAuthenticated} (see {@link #loadTable}). NOT used by
-     * the sys-table path ({@link #loadSysTable}), which builds its metadata view from this same scoped base.
+     * needing the auth scope wrap the call in {@code executeAuthenticated} (see {@link #loadTable}). The
+     * sys-table path ({@link #loadSysTable}) builds its metadata view from this same scoped base.
      */
     private Table resolveTableForRead(ConnectorSession session, IcebergTableHandle handle) {
+        Table table = resolveStatementTable(session, handle);
+        IcebergEncryptionRead.check(table, catalogProps, context);
+        return IcebergSnapshotTableOperations.v4ReadTable(table);
+    }
+
+    /** Shares metadata generation and ownership without assuming the caller will execute a read. */
+    private Table resolveStatementTable(ConnectorSession session, IcebergTableHandle handle) {
         Table table;
         if (tableCache != null) {
             table = IcebergStatementScope.sharedBorrowedTable(session, handle.getDbName(), handle.getTableName(),
@@ -801,8 +823,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                             resourceTracker, () -> catalogOps.loadTable(handle.getDbName(), handle.getTableName()),
                             value -> IcebergConnector.cachedTableCleanup(value, catalogProps.getFlavor()));
         }
-        IcebergEncryptionRead.check(table, catalogProps, context);
-        return IcebergSnapshotTableOperations.v4ReadTable(table);
+        return table;
     }
 
     /**
@@ -2120,8 +2141,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     /**
      * Rejects row-level DML on iceberg copy-on-write tables (Doris only supports merge-on-read deletes /
      * deletion vectors). Reads the per-operation write-mode property ({@code write.delete.mode} /
-     * {@code write.update.mode} / {@code write.merge.mode}, defaulting to {@code merge-on-read}) and throws if
-     * it resolves to {@code copy-on-write}. Mirrors the legacy fe-resident
+     * {@code write.update.mode} / {@code write.merge.mode}, using the SDK's {@code copy-on-write} defaults)
+     * and throws if it resolves to {@code copy-on-write}. Mirrors the legacy fe-resident
      * {@code IcebergDmlCommandUtils.checkNotCopyOnWrite}, but the message — and the iceberg property knowledge —
      * now lives in the connector. {@code op} values other than DELETE/UPDATE/MERGE are not row-level DML and
      * return without loading the table.
@@ -2150,7 +2171,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             default:
                 return;
         }
-        Table table = loadTable(session, (IcebergTableHandle) handle);
+        // The engine plans the read side before beginWrite or metadata DELETE; refuse before manifest planning.
+        Table table = loadTableForWriteValidation(session, (IcebergTableHandle) handle);
         IcebergWriterHelper.validateWriteFormat(table);
         String mode = table.properties().getOrDefault(modeProperty, defaultMode);
         if (RowLevelOperationMode.COPY_ON_WRITE.modeName().equalsIgnoreCase(mode)) {
@@ -2225,7 +2247,10 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             // "must have format version 2 or higher for position deletes"); keep that behavior.
             return OptionalLong.empty();
         }
+        // This fast path bypasses beginWrite; reject encrypted targets before planning IO or the REST policy.
+        IcebergEncryptionRead.checkWrite(table);
         IcebergWriterHelper.validateWriteFormat(table);
+        IcebergEncryptionRead.checkRestWrite(table, catalogProps.getFlavor(), context);
         validateBoundWriteGeneration(table, boundWriteMetadataIdentity);
         IcebergSchemaUtils.validateNoUnknownForWrite(table.schema());
         Expression deleteExpr = predicate.isPresent()

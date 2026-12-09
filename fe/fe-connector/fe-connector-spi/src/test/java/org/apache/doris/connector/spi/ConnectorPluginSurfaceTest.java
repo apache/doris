@@ -95,8 +95,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 46 adds the optional row count on a statement snapshot.
-        Assertions.assertEquals("46.0", version.getProperty("api.version"));
+        // Major 48 adds the optional snapshot row count and block aggregation capability.
+        Assertions.assertEquals("48.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */

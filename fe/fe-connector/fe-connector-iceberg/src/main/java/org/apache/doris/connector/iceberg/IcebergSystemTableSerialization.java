@@ -22,8 +22,12 @@ import org.apache.iceberg.ManifestReaderAccess;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.util.SerializationUtil;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.ObjectOutputStream;
 import java.io.ObjectStreamClass;
 import java.io.ObjectStreamConstants;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
@@ -50,6 +54,38 @@ final class IcebergSystemTableSerialization {
         byte[] bytes = SerializationUtil.serializeToBytes(task);
         rewriteSchemaUid(bytes, ICEBERG_1_11_0_SCHEMA_UID, ICEBERG_1_10_1_SCHEMA_UID);
         return new String(Base64.getMimeEncoder().encode(bytes), StandardCharsets.UTF_8);
+    }
+
+    static String serializeMetadataRows(Object task, int maxBytes) {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        OutputStream bounded = new OutputStream() {
+            @Override
+            public void write(int value) throws IOException {
+                checkSize(1);
+                bytes.write(value);
+            }
+
+            @Override
+            public void write(byte[] value, int offset, int length) throws IOException {
+                checkSize(length);
+                bytes.write(value, offset, length);
+            }
+
+            private void checkSize(int length) throws IOException {
+                // Enforce the cap while ObjectOutputStream writes, before its backing buffer can grow.
+                if (length > maxBytes - bytes.size()) {
+                    throw new IOException("Iceberg metadata batch exceeds the supported serialized limit");
+                }
+            }
+        };
+        try (ObjectOutputStream output = new ObjectOutputStream(bounded)) {
+            output.writeObject(task);
+        } catch (IOException failure) {
+            throw new IllegalArgumentException("Failed to serialize bounded Iceberg metadata rows", failure);
+        }
+        byte[] serialized = bytes.toByteArray();
+        rewriteSchemaUid(serialized, ICEBERG_1_11_0_SCHEMA_UID, ICEBERG_1_10_1_SCHEMA_UID);
+        return Base64.getMimeEncoder().encodeToString(serialized);
     }
 
     static <T> T deserializeFromBase64(String base64) {

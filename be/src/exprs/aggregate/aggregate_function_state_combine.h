@@ -143,6 +143,10 @@ public:
         return _function->needs_deserialize_and_merge_scratch();
     }
 
+    size_t deserialize_and_merge_scratch_size(size_t num_rows) const override {
+        return _function->deserialize_and_merge_scratch_size(num_rows);
+    }
+
     void deserialize_and_merge_vec(const AggregateDataPtr* places, size_t offset,
                                    AggregateDataPtr rhs, const IColumn* column, Arena& arena,
                                    const size_t num_rows) const override {
