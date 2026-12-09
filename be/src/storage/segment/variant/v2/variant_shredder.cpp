@@ -285,10 +285,8 @@ struct VariantShredder::Impl {
     }
 
     Status prepare_logical_candidates(DorisVector<VariantPathSelectionCandidate>* candidates,
-                                      DorisVector<VariantPathBuilder*>* candidate_builders,
                                       DorisVector<DataTypePtr>* storage_types) {
         candidates->reserve(paths.size());
-        candidate_builders->reserve(paths.size());
         storage_types->reserve(paths.size());
         for (PathState& path : paths) {
             if (!path.builder.has_value()) {
@@ -316,7 +314,6 @@ struct VariantShredder::Impl {
                 (storage_type == nullptr || variant_path_type_contains_nothing(storage_type))) {
                 continue;
             }
-            candidate_builders->push_back(builder);
             candidates->push_back(VariantPathSelectionCandidate {.builder = builder,
                                                                  .is_typed_path = is_typed_path});
             storage_types->push_back(storage_type);
@@ -325,22 +322,22 @@ struct VariantShredder::Impl {
     }
 
     Status convert_typed_candidates(std::span<const size_t> selected,
-                                    const DorisVector<VariantPathBuilder*>& candidate_builders,
+                                    std::span<const VariantPathSelectionCandidate> candidates,
                                     const DorisVector<DataTypePtr>& storage_types) const {
         for (size_t index : selected) {
             if (storage_types[index] != nullptr) {
-                RETURN_IF_ERROR(candidate_builders[index]->convert_to(storage_types[index]));
+                RETURN_IF_ERROR(candidates[index].builder->convert_to(storage_types[index]));
             }
         }
         return Status::OK();
     }
 
     Status publish_materialized(const VariantPathSelection& selection,
-                                const DorisVector<VariantPathBuilder*>& candidate_builders,
+                                std::span<const VariantPathSelectionCandidate> candidates,
                                 VariantShreddedColumns* result) const {
         result->materialized.reserve(selection.materialized.size());
         for (size_t selected : selection.materialized) {
-            VariantPathBuilder& builder = *candidate_builders[selected];
+            VariantPathBuilder& builder = *candidates[selected].builder;
             const PathInData& raw_path = builder.path();
             PathInData publication_path =
                     options.physical_layout == VariantShredderPhysicalLayout::DOC
@@ -363,11 +360,11 @@ struct VariantShredder::Impl {
 
     DorisVector<SparsePlan> build_sparse_plan(
             const VariantPathSelection& selection,
-            const DorisVector<VariantPathBuilder*>& candidate_builders) const {
+            std::span<const VariantPathSelectionCandidate> candidates) const {
         DorisVector<SparsePlan> sparse_plan;
         sparse_plan.reserve(selection.sparse.size());
         for (size_t selected : selection.sparse) {
-            VariantPathBuilder* builder = candidate_builders[selected];
+            VariantPathBuilder* builder = candidates[selected].builder;
             const std::string& path = builder->path().get_path();
             sparse_plan.push_back({.builder = builder,
                                    .bucket = variant_util::variant_binary_shard_of(
@@ -532,7 +529,7 @@ struct VariantShredder::Impl {
     }
 
     Status publish_sparse(const VariantPathSelection& selection,
-                          const DorisVector<VariantPathBuilder*>& candidate_builders,
+                          std::span<const VariantPathSelectionCandidate> candidates,
                           VariantShreddedColumns* result) const {
         DorisVector<MutableColumnPtr> sparse_owners;
         DorisVector<ColumnMap*> sparse_maps;
@@ -545,7 +542,7 @@ struct VariantShredder::Impl {
             sparse_owners.emplace_back(std::move(map));
         }
 
-        DorisVector<SparsePlan> sparse_plan = build_sparse_plan(selection, candidate_builders);
+        DorisVector<SparsePlan> sparse_plan = build_sparse_plan(selection, candidates);
         select_sparse_statistics(&sparse_plan);
         // Readers search full path bytes: a-b must precede a.c, unlike component order.
         // Select statistics first to retain the existing encounter-order budget tie-break.
@@ -562,11 +559,11 @@ struct VariantShredder::Impl {
         return Status::OK();
     }
 
-    Status build_doc_plan(const DorisVector<VariantPathBuilder*>& candidate_builders,
+    Status build_doc_plan(std::span<const VariantPathSelectionCandidate> candidates,
                           DorisVector<DocPlan>& plan) const {
-        plan.reserve(candidate_builders.size());
-        for (size_t index = 0; index < candidate_builders.size(); ++index) {
-            VariantPathBuilder* builder = candidate_builders[index];
+        plan.reserve(candidates.size());
+        for (size_t index = 0; index < candidates.size(); ++index) {
+            VariantPathBuilder* builder = candidates[index].builder;
             const PathInData publication_path = normalize_doc_publication_path(builder->path());
             if (publication_path.get_parts().empty()) {
                 return Status::Corruption("Variant doc path must not be empty");
@@ -622,21 +619,19 @@ struct VariantShredder::Impl {
     }
 
     Status finish_ordinary(const DorisVector<VariantPathSelectionCandidate>& candidates,
-                           const DorisVector<VariantPathBuilder*>& candidate_builders,
                            VariantShreddedColumns* result) {
         const VariantPathSelection selection = select_variant_paths(candidates, rows, options);
         publish_root(result);
-        RETURN_IF_ERROR(publish_materialized(selection, candidate_builders, result));
-        RETURN_IF_ERROR(publish_sparse(selection, candidate_builders, result));
+        RETURN_IF_ERROR(publish_materialized(selection, candidates, result));
+        RETURN_IF_ERROR(publish_sparse(selection, candidates, result));
         return Status::OK();
     }
 
     Status finish_doc(const DorisVector<VariantPathSelectionCandidate>& candidates,
-                      const DorisVector<VariantPathBuilder*>& candidate_builders,
                       const DorisVector<DataTypePtr>& storage_types,
                       VariantShreddedColumns* result) {
         DorisVector<DocPlan> doc_plan;
-        RETURN_IF_ERROR(build_doc_plan(candidate_builders, doc_plan));
+        RETURN_IF_ERROR(build_doc_plan(candidates, doc_plan));
         RETURN_IF_ERROR(publish_doc(doc_plan, result));
 
         VariantPathSelection selection;
@@ -656,24 +651,22 @@ struct VariantShredder::Impl {
                 selection.materialized =
                         select_variant_paths(candidates, rows, options).materialized;
             }
-            RETURN_IF_ERROR(convert_typed_candidates(selection.materialized, candidate_builders,
-                                                     storage_types));
+            RETURN_IF_ERROR(
+                    convert_typed_candidates(selection.materialized, candidates, storage_types));
         }
         publish_root(result);
-        return publish_materialized(selection, candidate_builders, result);
+        return publish_materialized(selection, candidates, result);
     }
 
     Status finish_impl(VariantShreddedColumns* result) {
         RETURN_IF_ERROR(complete_builder_rows(rows));
         DorisVector<VariantPathSelectionCandidate> candidates;
-        DorisVector<VariantPathBuilder*> candidate_builders;
         DorisVector<DataTypePtr> storage_types;
-        RETURN_IF_ERROR(
-                prepare_logical_candidates(&candidates, &candidate_builders, &storage_types));
+        RETURN_IF_ERROR(prepare_logical_candidates(&candidates, &storage_types));
         if (options.physical_layout == VariantShredderPhysicalLayout::DOC) {
-            RETURN_IF_ERROR(finish_doc(candidates, candidate_builders, storage_types, result));
+            RETURN_IF_ERROR(finish_doc(candidates, storage_types, result));
         } else {
-            RETURN_IF_ERROR(finish_ordinary(candidates, candidate_builders, result));
+            RETURN_IF_ERROR(finish_ordinary(candidates, result));
         }
         return Status::OK();
     }
