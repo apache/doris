@@ -32,6 +32,7 @@
 #include "core/data_type/data_type_ipv4.h"
 #include "core/data_type/data_type_jsonb.h"
 #include "core/data_type/data_type_nothing.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_time.h"
 #include "core/data_type/data_type_timestamp_ns.h"
@@ -1915,6 +1916,62 @@ TEST_F(SchemaUtilTest, get_compaction_subcolumns_from_data_types) {
     EXPECT_TRUE(relative_path.get_path().empty());
     ASSERT_EQ(relative_path.get_parts().size(), 1);
     EXPECT_TRUE(relative_path.get_parts()[0].key.empty());
+}
+
+TEST_F(SchemaUtilTest, compaction_decimal_subcolumns_preserve_range_and_scale) {
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(KeysType::DUP_KEYS);
+    construct_column(schema_pb.add_column(), schema_pb.add_index(), 20000, "v_index_alpha", 1,
+                     "VARIANT", "v1", IndexType::INVERTED);
+    auto target = std::make_shared<TabletSchema>();
+    target->init_from_pb(schema_pb);
+
+    const auto scale_two = create_decimal(9, 2, false);
+    const auto scale_four = create_decimal(9, 4, false);
+    const auto wide_scale_two = create_decimal(38, 2, false);
+    const auto wide_scale_four = create_decimal(38, 4, false);
+    const auto array_two = std::make_shared<DataTypeArray>(make_nullable(wide_scale_two));
+    const auto array_four =
+            make_nullable(std::make_shared<DataTypeArray>(make_nullable(wide_scale_four)));
+    const auto null_array =
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeNothing>()));
+    const variant_util::PathToDataTypes path_types {
+            {PathInData("decimal"), {scale_two, scale_four}},
+            {PathInData("decimal_reversed"), {scale_four, scale_two}},
+            {PathInData("same_type"), {scale_two, scale_two}},
+            {PathInData("wide"), {wide_scale_four, wide_scale_two}},
+            {PathInData("array"), {null_array, array_two, array_four}},
+    };
+    VariantCompactionPaths paths;
+    auto output = std::make_shared<TabletSchema>();
+    variant_util::VariantCompactionUtil::get_compaction_subcolumns_from_data_types(
+            paths, target->columns().front(), target, path_types, output);
+
+    for (const std::string name : {"v1.decimal", "v1.decimal_reversed"}) {
+        auto column = output->column(name);
+        ASSERT_TRUE(column.has_value()) << column.error();
+        EXPECT_EQ(column.value()->type(), FieldType::OLAP_FIELD_TYPE_DECIMAL64);
+        EXPECT_EQ(column.value()->precision(), 11);
+        EXPECT_EQ(column.value()->frac(), 4);
+    }
+    auto same_type = output->column("v1.same_type");
+    ASSERT_TRUE(same_type.has_value()) << same_type.error();
+    EXPECT_EQ(same_type.value()->type(), FieldType::OLAP_FIELD_TYPE_DECIMAL32);
+    EXPECT_EQ(same_type.value()->precision(), 9);
+    EXPECT_EQ(same_type.value()->frac(), 2);
+
+    auto wide = output->column("v1.wide");
+    ASSERT_TRUE(wide.has_value()) << wide.error();
+    EXPECT_EQ(wide.value()->type(), FieldType::OLAP_FIELD_TYPE_JSONB);
+
+    auto array = output->column("v1.array");
+    ASSERT_TRUE(array.has_value()) << array.error();
+    ASSERT_EQ(array.value()->type(), FieldType::OLAP_FIELD_TYPE_ARRAY);
+    EXPECT_TRUE(array.value()->is_nullable());
+    ASSERT_EQ(array.value()->get_subtype_count(), 1);
+    const auto& element = array.value()->get_sub_column(0);
+    EXPECT_EQ(element.type(), FieldType::OLAP_FIELD_TYPE_JSONB);
+    EXPECT_TRUE(element.is_nullable());
 }
 
 TEST_F(SchemaUtilTest, has_different_structure_in_same_path_indirect) {
