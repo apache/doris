@@ -134,6 +134,7 @@ class Fixture:
         self.root = Path(tempfile.mkdtemp(prefix="doris-private-rpc-tls-"))
         self.nodes = []
         self.clusters = {}
+        self._pids = {}
 
     def prepare(self):
         certificates = self.root / "certificates"
@@ -221,14 +222,25 @@ class Fixture:
                 # Register before launching so partial startup failures also clean up daemon PIDs.
                 self.nodes.append((name, role, node))
 
-    @staticmethod
-    def owned_pid(role, node):
+    def owned_pid(self, role, node):
+        candidates = []
         try:
-            pid = int((node / "bin" / (role + ".pid")).read_text().strip())
-            environment = (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\0")
-            return pid if ("DORIS_HOME=" + str(node)).encode() in environment else None
+            candidates.append(int((node / "bin" / (role + ".pid")).read_text().strip()))
         except (OSError, ValueError):
-            return None
+            pass
+        # FE truncates the launcher's PID file before rewriting it. Revalidate the last owned
+        # process through /proc so this window cannot look like an exit or hide a reused PID.
+        if node in self._pids and self._pids[node] not in candidates:
+            candidates.append(self._pids[node])
+        for pid in candidates:
+            try:
+                environment = (Path("/proc") / str(pid) / "environ").read_bytes().split(b"\0")
+                if ("DORIS_HOME=" + str(node)).encode() in environment:
+                    self._pids[node] = pid
+                    return pid
+            except OSError:
+                pass
+        return None
 
     def start(self):
         self.prepare()
