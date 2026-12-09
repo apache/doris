@@ -558,8 +558,41 @@ public class StatementContext implements Closeable {
             default:
                 throw new AnalysisException("Unknown table from " + tableFrom);
         }
-        return tables.computeIfAbsent(
-                tableQualifier, k -> RelationUtil.getTable(k, connectContext.getEnv(), unboundRelation));
+        return tables.computeIfAbsent(tableQualifier, k -> {
+            // Register exact metadata revision cells before resolving the table so concurrent
+            // invalidations (including cold external refreshes) hit an existing cell without
+            // needing any global counter or cross-table fence.
+            watchTableNameBeforeResolve(k);
+            TableIf table = RelationUtil.getTable(k, connectContext.getEnv(), unboundRelation);
+            watchResolvedTable(k, table);
+            return table;
+        });
+    }
+
+    /** Pre-watch a resolved table or candidate MTMV before acquiring table read locks. */
+    public void watchTableMetadata(TableIf table) {
+        if (sqlCacheContext != null && table != null) {
+            sqlCacheContext.watchTable(table);
+        }
+    }
+
+    private void watchResolvedTable(List<String> tableQualifier, TableIf table) {
+        if (sqlCacheContext == null || table == null) {
+            return;
+        }
+        if (tableQualifier != null && tableQualifier.size() == 3) {
+            sqlCacheContext.watchTable(table, tableQualifier.get(0), tableQualifier.get(1), tableQualifier.get(2));
+        } else {
+            sqlCacheContext.watchTable(table);
+        }
+    }
+
+    private void watchTableNameBeforeResolve(List<String> tableQualifier) {
+        if (sqlCacheContext == null || tableQualifier == null || tableQualifier.size() != 3) {
+            return;
+        }
+        sqlCacheContext.watchTableNameBeforeResolve(
+                tableQualifier.get(0), tableQualifier.get(1), tableQualifier.get(2));
     }
 
     public void setConnectContext(ConnectContext connectContext) {

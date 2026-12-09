@@ -361,11 +361,15 @@ public class Alter {
                     .alterTable(oldBaseTableInfo, newBaseTableInfo, currentAlterOps.hasReplaceTableOp());
         }
 
-        olapTable.writeLock();
-        try {
-            Env.getCurrentEnv().onTableChanged(olapTable);
-        } finally {
-            olapTable.writeUnlock();
+        boolean renamedTable = currentAlterOps.hasRenameOp()
+                && alterOps.stream().anyMatch(op -> op instanceof RenameTableOp);
+        if (!renamedTable) {
+            olapTable.writeLock();
+            try {
+                Env.getCurrentEnv().onTableChanged(olapTable);
+            } finally {
+                olapTable.writeUnlock();
+            }
         }
         return needProcessOutsideTableLock;
     }
