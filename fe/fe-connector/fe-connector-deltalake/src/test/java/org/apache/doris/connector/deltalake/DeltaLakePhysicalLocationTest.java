@@ -118,6 +118,143 @@ class DeltaLakePhysicalLocationTest {
         }
     }
 
+    private String s3Key(Map<String, String> properties) throws Exception {
+        try (var io = io(properties)) {
+            return DeltaLakePhysicalLocation.of("s3://bucket/A%2Fb/Case", io);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"", "s3.amazonaws.com", "s3-external-1.amazonaws.com",
+            "s3.us-east-1.amazonaws.com", "s3-us-west-2.amazonaws.com", "s3.dualstack.eu-west-1.amazonaws.com",
+            "s3-fips.us-east-1.amazonaws.com", "s3-fips.dualstack.us-east-1.amazonaws.com",
+            "s3-fips-us-east-1.amazonaws.com", "s3-accelerate.amazonaws.com", "s3-accelerate.dualstack.amazonaws.com",
+            "vpce-0123456789abcdef0-abc123.s3.us-east-1.vpce.amazonaws.com",
+            "bucket.vpce-0123456789abcdef0-abc123.s3.us-east-1.vpce.amazonaws.com"})
+    void officialCommercialEndpointsShareOneStorageRealm(String endpoint) throws Exception {
+        Assertions.assertEquals(s3Key(Map.of()), s3Key(Map.of("fs.s3a.endpoint", endpoint)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"cn-north-1", "us-gov-west-1"})
+    void regionalDefaultsAndOfficialEndpointsShareTheirOwnPartition(String region) throws Exception {
+        String suffix = region.startsWith("cn-") ? ".amazonaws.com.cn" : ".amazonaws.com";
+        String expected = s3Key(Map.of("fs.s3a.endpoint.region", region));
+        for (String service : new String[] {"s3.", "s3-", "s3.dualstack.", "s3-fips.", "s3-fips.dualstack."}) {
+            Assertions.assertEquals(expected, s3Key(Map.of("fs.s3a.endpoint", service + region + suffix)));
+        }
+        Assertions.assertNotEquals(s3Key(Map.of()), expected);
+    }
+
+    @Test
+    void unknownPartitionsAndNonServiceEndpointsNeverAliasAws() throws Exception {
+        String commercial = s3Key(Map.of());
+        for (String endpoint : new String[] {"ec2.us-east-1.amazonaws.com", "s3.made-up-1.amazonaws.com",
+                "s3.us-iso-east-1.amazonaws.com", "s3.cn-north-1.amazonaws.com", "proxy.example",
+                "https://s3.amazonaws.com:9443", "https://s3.amazonaws.com/proxy", "minio.example:9000"}) {
+            Assertions.assertNotEquals(commercial, s3Key(Map.of("fs.s3a.endpoint", endpoint)), endpoint);
+        }
+        Assertions.assertNotEquals(commercial, s3Key(Map.of("fs.s3a.endpoint.region", "future-unknown-1")));
+        Assertions.assertNotEquals(s3Key(Map.of("fs.s3a.endpoint.region", "cn-north-1")),
+                s3Key(Map.of("fs.s3a.endpoint.region", "us-gov-west-1")));
+        Assertions.assertEquals(commercial, s3Key(Map.of("fs.s3a.endpoint", "http://s3.amazonaws.com:80/")));
+        Assertions.assertEquals(commercial, s3Key(Map.of("fs.s3a.endpoint", "https://s3.amazonaws.com:443/")));
+    }
+
+    @Test
+    void bucketRegionSslAndEndpointOverrideTheirGlobalDefaults() throws Exception {
+        Assertions.assertEquals(s3Key(Map.of("fs.s3a.endpoint.region", "cn-north-1")), s3Key(Map.of(
+                "fs.s3a.endpoint.region", "us-east-1", "fs.s3a.bucket.bucket.endpoint.region", "cn-north-1")));
+        Assertions.assertEquals(s3Key(Map.of()), s3Key(Map.of("fs.s3a.endpoint", "minio.example:9000",
+                "fs.s3a.bucket.bucket.endpoint", "s3.us-east-1.amazonaws.com")));
+        Assertions.assertEquals(s3Key(Map.of("fs.s3a.endpoint", "http://proxy.example:80")), s3Key(Map.of(
+                "fs.s3a.endpoint", "proxy.example:80", "fs.s3a.connection.ssl.enabled", "true",
+                "fs.s3a.bucket.bucket.connection.ssl.enabled", "false")));
+    }
+
+    private Map<String, String> ha(String ns, String firstId, String first, String secondId, String second) {
+        return Map.of("dfs.nameservices", ns, "dfs.ha.namenodes." + ns, firstId + "," + secondId,
+                "dfs.client.failover.proxy.provider." + ns,
+                "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider",
+                "dfs.namenode.rpc-address." + ns + "." + firstId, first,
+                "dfs.namenode.rpc-address." + ns + "." + secondId, second);
+    }
+
+    private String hdfsKey(String ns, Map<String, String> properties) throws Exception {
+        try (var io = io(properties)) {
+            return DeltaLakePhysicalLocation.of("hdfs://" + ns + "/warehouse/t", io);
+        }
+    }
+
+    @Test
+    void haUsesRpcTargetsRatherThanLogicalNamesOrNamenodeAliases() throws Exception {
+        String first = hdfsKey("ns", ha("ns", "nn1", "HOST-A:9000", "nn2", "host-b:9000"));
+        Assertions.assertEquals(first, hdfsKey("OtherNS", ha("OtherNS", "b", "host-b:9000", "a", "host-a:9000")));
+        Assertions.assertNotEquals(first, hdfsKey("ns", ha("ns", "nn1", "other-a:9000", "nn2", "other-b:9000")));
+        Assertions.assertEquals(hdfsKey("host", Map.of()), hdfsKey("HOST:8020", Map.of()));
+        var duplicate = new java.util.HashMap<>(ha("ns", "nn1", "HOST-A:9000", "nn2", "host-b:9000"));
+        duplicate.put("dfs.ha.namenodes.ns", "nn3,nn2,nn1");
+        duplicate.put("dfs.namenode.rpc-address.ns.nn3", "host-b:9000");
+        duplicate.put("dfs.client.failover.proxy.provider.ns",
+                "org.apache.hadoop.hdfs.server.namenode.ha.RequestHedgingProxyProvider");
+        Assertions.assertEquals(first, hdfsKey("ns", duplicate));
+        Assertions.assertEquals(hdfsKey("host", Map.of()), hdfsKey("HOST", Map.of(
+                "fs.hdfs.impl", "org.apache.hadoop.hdfs.DistributedFileSystem",
+                "hadoop.rpc.socket.factory.class.default", "org.apache.hadoop.net.StandardSocketFactory")));
+
+    }
+
+    @Test
+    void incompleteStandardHaCannotInventAStorageRealm() throws Exception {
+        var conf = new java.util.HashMap<>(ha("NS", "a", "host-a:9000", "b", "host-b:9000"));
+        conf.remove("dfs.namenode.rpc-address.NS.a");
+        conf.put("dfs.namenode.servicerpc-address.NS.a", "host-a:9000");
+        Assertions.assertThrows(DorisConnectorException.class, () -> hdfsKey("NS", conf));
+        conf.put("dfs.namenode.rpc-address.NS.a", "host-a");
+        Assertions.assertThrows(DorisConnectorException.class, () -> hdfsKey("NS", conf));
+        // The suffix and nameservice list are case-sensitive, just like the Hadoop client.
+        Assertions.assertNotEquals(hdfsKey("NS", ha("NS", "a", "host-a:9000", "b", "host-b:9000")),
+                hdfsKey("ns", ha("NS", "a", "host-a:9000", "b", "host-b:9000")));
+        Assertions.assertEquals(hdfsKey("ns", Map.of()), hdfsKey("ns", Map.of("dfs.internal.nameservices", "ns")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fs.hdfs.impl", "dfs.client.failover.proxy.provider.ns",
+            "dfs.client.failover.resolver.impl.ns", "hadoop.rpc.socket.factory.class.default",
+            "hadoop.rpc.socket.factory.class.ClientProtocol", "hadoop.socks.server"})
+    void opaqueClientRoutingIsIsolatedWithoutInitializingIt(String key) throws Exception {
+        String route = key.equals("fs.hdfs.impl")
+                ? "org.apache.hadoop.hdfs.ViewDistributedFileSystem" : "private-route";
+        try (var first = io(Map.of(key, route)); var second = io(Map.of(key, route))) {
+            String expected = DeltaLakePhysicalLocation.of("hdfs://ns/warehouse/t", first);
+            Assertions.assertEquals(expected, DeltaLakePhysicalLocation.of("hdfs://ns/warehouse/t", first));
+            Assertions.assertNotEquals(expected, DeltaLakePhysicalLocation.of("hdfs://ns/warehouse/t", second));
+            Assertions.assertFalse(expected.contains("private-route"));
+        }
+    }
+
+    @Test
+    void auxiliaryHaPortsCannotBeMistakenForThePrimaryRpcRoute() throws Exception {
+        var settings = new java.util.HashMap<>(ha("ns", "a", "host-a:9000", "b", "host-b:9000"));
+        String primary = hdfsKey("ns", settings);
+        settings.put("dfs.namenode.rpc-address.auxiliary-ports.ns.a", "9010,9011");
+        try (var first = io(settings); var second = io(settings)) {
+            String key = DeltaLakePhysicalLocation.of("hdfs://ns/warehouse/t", first);
+            Assertions.assertNotEquals(primary, key);
+            Assertions.assertNotEquals(key, DeltaLakePhysicalLocation.of("hdfs://ns/warehouse/t", second));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"viewfs", "webhdfs", "swebhdfs"})
+    void virtualFilesystemsCannotShareAnUnqualifiedGlobalRealm(String scheme) throws Exception {
+        try (var first = io(Map.of()); var second = io(Map.of())) {
+            String path = scheme + "://ns/warehouse/t";
+            Assertions.assertNotEquals(DeltaLakePhysicalLocation.of(path, first),
+                    DeltaLakePhysicalLocation.of(path, second));
+        }
+    }
+
     @Test
     void vendedLocationUsesTheActualTransportConfigurationWithoutBorrowingCredentials() throws Exception {
         Map<String, String> transport = Map.of("fs.s3a.endpoint", "http://transport.example:9000",

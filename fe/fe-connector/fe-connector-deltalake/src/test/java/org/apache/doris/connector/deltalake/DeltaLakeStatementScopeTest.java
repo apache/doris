@@ -355,6 +355,64 @@ class DeltaLakeStatementScopeTest extends DeltaLakeWriteTestBase {
     }
 
     @Test
+    void identicalHdfsNameservicesOnIndependentClustersRemainIndependentInAJoin() throws Exception {
+        Snapshot first = create();
+        var secondPath = warehouse.resolve("other-cluster");
+        DeltaKernelCompat.createTable(runtime.engine, secondPath.toString(), DATA,
+                io.delta.kernel.transaction.DataLayoutSpec.noDataLayout(), Map.of(), null);
+        Snapshot second = TableManager.loadSnapshot(secondPath.toString()).build(runtime.engine);
+        Assertions.assertNotEquals(DeltaKernelCompat.tableId(first), DeltaKernelCompat.tableId(second));
+        var scope = new TestingConnectorSession(QUERY).getStatementScope();
+        try (var left = routedRuntime("hdfs", "left:9000"); var right = routedRuntime("hdfs", "right:9000")) {
+            String path = "hdfs://ns/warehouse/db/t";
+            var leftHandle = new DeltaLakeTableHandle("db", "t", DeltaLakeTableReference.filesystem(path), first);
+            var rightHandle = new DeltaLakeTableHandle("db", "t", DeltaLakeTableReference.filesystem(path), second);
+            var leftSession = session(QUERY, 1, scope);
+            var rightSession = session(QUERY, 2, scope);
+            Assertions.assertSame(first, DeltaLakeStatementScope.dataSnapshot(leftSession, leftHandle, left, () -> first));
+            Assertions.assertSame(second,
+                    DeltaLakeStatementScope.dataSnapshot(rightSession, rightHandle, right, () -> second));
+            DeltaLakeStatementScope.recordRead(leftSession, leftHandle, left);
+            DeltaLakeStatementScope.recordRead(rightSession, rightHandle, right);
+            Assertions.assertTrue(DeltaLakeStatementScope.readFence(leftSession, leftHandle, left).isSelfRead(0));
+            Assertions.assertTrue(DeltaLakeStatementScope.readFence(rightSession, rightHandle, right).isSelfRead(0));
+        } finally {
+            scope.closeAll();
+        }
+    }
+
+    @Test
+    void copiedUuidAtTheSameObjectPathOnIndependentEndpointsDoesNotMerge() throws Exception {
+        Snapshot stale = create();
+        append();
+        Snapshot current = latest();
+        var scope = new TestingConnectorSession(QUERY).getStatementScope();
+        try (var left = routedRuntime("s3", "http://first-minio:9000");
+                var right = routedRuntime("s3", "http://second-minio:9000")) {
+            String path = "s3://bucket/t";
+            var first = new DeltaLakeTableHandle("db", "t", DeltaLakeTableReference.filesystem(path), current);
+            var copy = new DeltaLakeTableHandle("db", "t", DeltaLakeTableReference.filesystem(path), stale);
+            Assertions.assertEquals(first.getTableId(), copy.getTableId());
+            Assertions.assertSame(current,
+                    DeltaLakeStatementScope.dataSnapshot(session(QUERY, 1, scope), first, left, () -> current));
+            Assertions.assertSame(stale,
+                    DeltaLakeStatementScope.dataSnapshot(session(QUERY, 2, scope), copy, right, () -> stale));
+        } finally {
+            scope.closeAll();
+        }
+    }
+
+    private DeltaLakeRuntime routedRuntime(String scheme, String route) {
+        Map<String, String> routing = "s3".equals(scheme)
+                ? Map.of("warehouse", warehouse.toString(), "fs.s3a.endpoint", route)
+                : Map.of("warehouse", warehouse.toString(), "dfs.nameservices", "ns", "dfs.ha.namenodes.ns", "nn",
+                        "dfs.client.failover.proxy.provider.ns",
+                        "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider",
+                        "dfs.namenode.rpc-address.ns.nn", route);
+        return new DeltaLakeRuntime(DeltaLakeCatalogProperties.of(routing), new RecordingConnectorContext());
+    }
+
+    @Test
     void rebuiltUuidFailsClosedAndInvalidatesTheStaleReadCache() throws Exception {
         table = warehouse.resolve("db/t");
         location = new org.apache.hadoop.fs.Path("file", null, table.toAbsolutePath().toString()).toString();

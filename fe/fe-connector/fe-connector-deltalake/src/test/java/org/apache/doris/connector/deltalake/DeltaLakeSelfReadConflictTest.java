@@ -33,7 +33,9 @@ import io.delta.kernel.Snapshot;
 import io.delta.kernel.TableManager;
 import io.delta.kernel.data.ColumnVector;
 import io.delta.kernel.data.FilteredColumnarBatch;
+import io.delta.kernel.defaults.engine.DefaultFileSystemClient;
 import io.delta.kernel.defaults.internal.data.DefaultColumnarBatch;
+import io.delta.kernel.engine.FileSystemClient;
 import io.delta.kernel.expressions.Column;
 import io.delta.kernel.internal.util.Utils;
 import io.delta.kernel.internal.util.VectorUtils;
@@ -48,6 +50,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
@@ -199,6 +202,89 @@ class DeltaLakeSelfReadConflictTest extends DeltaLakeWriteTestBase {
             source.getScanPlanProvider(aligned).planScan(session,
                     ConnectorScanRequest.builder(aligned, List.of()).build());
             return rows(aligned.snapshot(runtime), runtime.engine).get(partition);
+        }
+    }
+
+    private DeltaLakeRuntime endpointRuntime(String endpoint, AtomicInteger resolutions) {
+        return new DeltaLakeRuntime(DeltaLakeCatalogProperties.of(Map.of("warehouse", warehouse.toString(),
+                "fs.s3a.endpoint", endpoint)), new RecordingConnectorContext(), io -> new DeltaLakeEngine(io) {
+                    @Override
+                    public FileSystemClient getFileSystemClient() {
+                        return new DefaultFileSystemClient(io) {
+                            @Override
+                            public String resolvePath(String path) throws IOException {
+                                // Only the test transport maps S3 to real local logs/Parquet. Coordinates
+                                // still use the original S3 reference and each caller's effective endpoint.
+                                if (path.equals("s3://bucket/t")) {
+                                    resolutions.incrementAndGet();
+                                    return super.resolvePath(location);
+                                }
+                                return super.resolvePath(path);
+                            }
+                        };
+                    }
+                });
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false,s3.amazonaws.com", "true,s3.amazonaws.com", "false,''", "true,''"})
+    void awsEndpointAliasesAlignOverwriteAndItsLiveReadFence(boolean readFirst, String sourceEndpoint)
+            throws Exception {
+        seedValues(false);
+        Snapshot stale = latest(); // Source catalog cache contains only A at v1.
+        try (var external = txn(stale, "e-f")) {
+            value(external, "e-f", 2, "B", 2);
+            external.commit();
+        }
+        Snapshot current = latest();
+        var scope = new TestingConnectorSession(QUERY).getStatementScope();
+        var sourceResolutions = new AtomicInteger();
+        try (var source = endpointRuntime(sourceEndpoint, sourceResolutions);
+                var target = endpointRuntime("s3.us-east-1.amazonaws.com", new AtomicInteger());
+                var tx = new DeltaLakeConnectorTransaction(1, runtime, QUERY)) {
+            var readSession = session(QUERY, 1, scope, tx, "static");
+            var writeSession = session(QUERY, 2, scope, tx, "static");
+            var readHandle = new DeltaLakeTableHandle("db", "t",
+                    DeltaLakeTableReference.filesystem("s3://bucket/t"), stale);
+            var writeHandle = new DeltaLakeTableHandle("db", "t",
+                    DeltaLakeTableReference.filesystem("s3://bucket/t"), current);
+            Snapshot read = readFirst
+                    ? DeltaLakeStatementScope.dataSnapshot(readSession, readHandle, source, () -> stale) : null;
+            Snapshot base = DeltaLakeStatementScope.dataSnapshot(writeSession, writeHandle, target, () -> current);
+            if (!readFirst) {
+                read = DeltaLakeStatementScope.dataSnapshot(readSession, readHandle, source, () -> stale);
+            }
+            DeltaLakeStatementScope.recordRead(readSession, readHandle.withSnapshot(read), source);
+            var fence = DeltaLakeStatementScope.readFence(writeSession, writeHandle, target);
+            var overwrite = new DeltaLakeOverwrite(DeltaLakeOverwrite.Mode.WHOLE_TABLE, Map.of(),
+                    java.time.ZoneOffset.UTC);
+            tx.beginWrite(base, DeltaLakeWriteSchema.from(base), location, overwrite, null,
+                    new DeltaLakeUnityCatalog.WriteStorage(runtime.engine, runtime.fileIO(), Map.of()), fence, () -> { });
+            int sequence = 0;
+            for (var row : rows(read, source.engine).entrySet()) {
+                value(tx, QUERY, ++sequence, row.getKey(), row.getValue());
+            }
+            DorisConnectorException commitFailure = null;
+            try {
+                tx.commit();
+            } catch (DorisConnectorException failure) {
+                commitFailure = failure;
+            }
+            Assertions.assertEquals(Map.of("A", 1, "B", 2), coldRows(),
+                    "Self-overwrite lost B: source v" + read.getVersion() + ", target v" + base.getVersion());
+            if (readFirst) {
+                Assertions.assertNotNull(commitFailure, "A stale self-read must not rebase");
+                Assertions.assertTrue(commitFailure.getMessage().contains("self-read"), commitFailure.getMessage());
+                Assertions.assertEquals(1, base.getVersion());
+                Assertions.assertEquals(2, latest().getVersion());
+            } else {
+                Assertions.assertNull(commitFailure);
+                Assertions.assertEquals(2, read.getVersion());
+                Assertions.assertTrue(sourceResolutions.get() > 0, "Source must use its own engine to align v2");
+                Assertions.assertTrue(fence.isSelfRead(base.getVersion()));
+            }
+        } finally {
+            scope.closeAll();
         }
     }
 
