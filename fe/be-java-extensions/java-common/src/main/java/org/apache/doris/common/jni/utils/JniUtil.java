@@ -18,6 +18,7 @@
 package org.apache.doris.common.jni.utils;
 
 import org.apache.doris.common.exception.InternalException;
+import org.apache.doris.common.jni.DiagnosticException;
 import org.apache.doris.thrift.TGetJMXJsonResponse;
 import org.apache.doris.thrift.TGetJvmMemoryMetricsResponse;
 import org.apache.doris.thrift.TGetJvmThreadsInfoRequest;
@@ -66,6 +67,9 @@ public class JniUtil {
      * the chain of causes each in a separate line.
      */
     public static String throwableToString(Throwable t) {
+        if (t instanceof DiagnosticException) {
+            return t.getClass().getSimpleName() + ": " + t.getMessage();
+        }
         StringWriter output = new StringWriter();
         output.write(String.format("%s: %s", t.getClass().getSimpleName(),
                 t.getMessage()));
@@ -82,6 +86,9 @@ public class JniUtil {
      * Returns the stack trace of the Throwable object.
      */
     public static String throwableToStackTrace(Throwable t) {
+        if (t instanceof DiagnosticException) {
+            return ((DiagnosticException) t).getDiagnosticStackTrace();
+        }
         Writer output = new StringWriter();
         t.printStackTrace(new PrintWriter(output));
         return output.toString();
