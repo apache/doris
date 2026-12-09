@@ -24,7 +24,9 @@ import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.StructType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.nereids.util.MoreFieldsThread;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendServiceImpl;
@@ -70,11 +72,11 @@ import java.nio.channels.Channels;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
+import java.util.stream.Collectors;
 
 public class FlightSqlSchemaHelper {
     private static final Logger LOG = LogManager.getLogger(FlightSqlSchemaHelper.class);
@@ -455,18 +457,34 @@ public class FlightSqlSchemaHelper {
     public void getCatalogs(VectorSchemaRoot vectorSchemaRoot) throws TException {
         VarCharVector catalogNameVector = (VarCharVector) vectorSchemaRoot.getVector("catalog_name");
 
-        Set<String> catalogsSet = new LinkedHashSet<>();
-        catalogsSet.add("internal"); // An ordered Set with "internal" first.
-        for (CatalogIf catalog : Env.getCurrentEnv().getCatalogMgr().listCatalogs()) {
-            catalogsSet.add(catalog.getName());
+        // SHOW checks in 4.1 resolve authenticated roles from the calling thread's session.
+        List<String> catalogs;
+        ConnectContext previousContext = ConnectContext.get();
+        try {
+            ctx.setThreadLocalInfo();
+            catalogs = Env.getCurrentEnv().getCatalogMgr().listCatalogsWithCheckPriv(ctx.getCurrentUserIdentity())
+                    .stream().map(CatalogIf::getName).sorted().collect(Collectors.toList());
+        } finally {
+            MoreFieldsThread.setConnectContext(previousContext);
         }
 
         int catalogIndex = 0;
-        for (String catalog : catalogsSet) {
+        for (String catalog : catalogs) {
             catalogNameVector.setSafe(catalogIndex, new Text(catalog));
             catalogIndex++;
         }
         vectorSchemaRoot.setRowCount(catalogIndex);
+    }
+
+    private List<Pair<String, String>> getSortedDbs() throws TException {
+        TGetDbsResult result = getDbNames();
+        List<Pair<String, String>> databases = new ArrayList<>(result.getDbsSize());
+        for (int i = 0; i < result.getDbsSize(); i++) {
+            databases.add(Pair.of(result.isSetCatalogs() ? result.getCatalogs().get(i) : "", result.getDbs().get(i)));
+        }
+        // Keep catalog/schema pairs together: the service returns them as parallel lists.
+        databases.sort(Comparator.comparing((Pair<String, String> db) -> db.first).thenComparing(db -> db.second));
+        return databases;
     }
 
     /**
@@ -476,14 +494,13 @@ public class FlightSqlSchemaHelper {
         VarCharVector catalogNameVector = (VarCharVector) vectorSchemaRoot.getVector("catalog_name");
         VarCharVector schemaNameVector = (VarCharVector) vectorSchemaRoot.getVector("db_schema_name");
 
-        TGetDbsResult getDbsResult = getDbNames();
-        for (int dbIndex = 0; dbIndex < getDbsResult.getDbs().size(); dbIndex++) {
-            String dbName = getDbsResult.getDbs().get(dbIndex);
-            String catalogName = getDbsResult.isSetCatalogs() ? getDbsResult.getCatalogs().get(dbIndex) : "";
-            catalogNameVector.setSafe(dbIndex, new Text(catalogName));
-            schemaNameVector.setSafe(dbIndex, new Text(dbName));
+        List<Pair<String, String>> databases = getSortedDbs();
+        for (int dbIndex = 0; dbIndex < databases.size(); dbIndex++) {
+            Pair<String, String> database = databases.get(dbIndex);
+            catalogNameVector.setSafe(dbIndex, new Text(database.first));
+            schemaNameVector.setSafe(dbIndex, new Text(database.second));
         }
-        vectorSchemaRoot.setRowCount(getDbsResult.getDbs().size());
+        vectorSchemaRoot.setRowCount(databases.size());
     }
 
     /**
@@ -497,25 +514,26 @@ public class FlightSqlSchemaHelper {
         VarBinaryVector schemaVector = (VarBinaryVector) vectorSchemaRoot.getVector("table_schema");
 
         int tablesCount = 0;
-        TGetDbsResult getDbsResult = getDbNames();
-        for (int dbIndex = 0; dbIndex < getDbsResult.getDbs().size(); dbIndex++) {
-            String dbName = getDbsResult.getDbs().get(dbIndex);
-            String catalogName = getDbsResult.isSetCatalogs() ? getDbsResult.getCatalogs().get(dbIndex) : "";
-            TListTableStatusResult listTableStatusResult = listTableStatus(dbName, catalogName);
+        for (Pair<String, String> database : getSortedDbs()) {
+            String catalogName = database.first;
+            String dbName = database.second;
+            List<TTableStatus> tables = listTableStatus(dbName, catalogName).getTables().stream()
+                    .sorted(Comparator.comparing(TTableStatus::getName).thenComparing(TTableStatus::getType))
+                    .collect(Collectors.toList());
+            if (tables.isEmpty()) {
+                continue;
+            }
 
             Map<String, List<Field>> tableToFields;
             if (includeSchema) {
-                List<String> tablesName = new ArrayList<>();
-                for (TTableStatus tableStatus : listTableStatusResult.getTables()) {
-                    tablesName.add(tableStatus.getName());
-                }
+                List<String> tablesName = tables.stream().map(TTableStatus::getName).collect(Collectors.toList());
                 TDescribeTablesResult describeTablesResult = describeTables(dbName, catalogName, tablesName);
                 tableToFields = buildTableToFields(dbName, describeTablesResult, tablesName);
             } else {
                 tableToFields = null;
             }
 
-            for (TTableStatus tableStatus : listTableStatusResult.getTables()) {
+            for (TTableStatus tableStatus : tables) {
                 catalogNameVector.setSafe(tablesCount, new Text(catalogName));
                 schemaNameVector.setSafe(tablesCount, new Text(dbName));
                 tableNameVector.setSafe(tablesCount, new Text(tableStatus.getName()));
