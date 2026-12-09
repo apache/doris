@@ -22,6 +22,8 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Function;
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.catalog.FunctionVolatility;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.exceptions.NotSupportedException;
 import org.apache.doris.nereids.rules.analysis.CheckAnalysis;
@@ -80,6 +82,7 @@ import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TFunctionBinaryType;
 import org.apache.doris.thrift.TResultSinkType;
+import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -89,7 +92,26 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.Locale;
 
-public class FileTypeExpressionTest {
+public class FileTypeExpressionTest extends TestWithFeService {
+    private static final String FROM_FILE_SOURCE = " from file_expr_db.file_expr_source";
+
+    @Override
+    protected void runBeforeAll() throws Exception {
+        createDatabase("file_expr_db");
+        connectContext.setDatabase("file_expr_db");
+        createTable("CREATE TABLE file_expr_source (id INT, path STRING, size BIGINT, "
+                + "f STRING, files STRING, holder STRING, lookup STRING) "
+                + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        OlapTable source = (OlapTable) Env.getCurrentInternalCatalog().getDbOrAnalysisException("file_expr_db")
+                .getTableOrAnalysisException("file_expr_source");
+        // Install FILE types in the test catalog because CREATE TABLE rejects them.
+        source.getColumn("f").setType(Type.FILE);
+        source.getColumn("files").setType(new org.apache.doris.catalog.ArrayType(Type.FILE));
+        source.getColumn("holder").setType(new org.apache.doris.catalog.StructType(
+                new org.apache.doris.catalog.StructField("f", Type.FILE)));
+        source.getColumn("lookup").setType(new org.apache.doris.catalog.MapType(Type.STRING, Type.FILE));
+    }
+
     private DataType type(String sql) {
         return DataType.convertFromString(sql);
     }
@@ -111,11 +133,8 @@ public class FileTypeExpressionTest {
             flight.setRemoteIP("127.0.0.1");
             flight.setEnv(Env.getCurrentEnv());
             flight.setThreadLocalInfo();
-            String file = "cast(named_struct('uri', 'urn:x', 'offset', null, 'size', null, "
-                    + "'content_type', null, 'checksum', null, 'inline', null) as file)";
-            for (String value : Arrays.asList("cast(null as file)", file, "array(" + file + ")",
-                    "named_struct('f', " + file + ")", "map('key', " + file + ")")) {
-                String sql = "select " + value;
+            for (String value : Arrays.asList("f", "files", "holder", "lookup")) {
+                String sql = "select " + value + FROM_FILE_SOURCE;
                 assertAnalysisError("Arrow Flight does not support FILE result columns",
                         () -> PlanChecker.from(flight).analyze(sql), sql);
                 Assertions.assertDoesNotThrow(
@@ -123,8 +142,8 @@ public class FileTypeExpressionTest {
                 flight.setThreadLocalInfo();
             }
             for (String sql : Arrays.asList("select 1", "select named_struct('s', 'text')",
-                    "select element_at(" + file + ", 'uri')",
-                    "select to_json(" + file + ")")) {
+                    "select element_at(f, 'uri')" + FROM_FILE_SOURCE,
+                    "select to_json(f)" + FROM_FILE_SOURCE)) {
                 Assertions.assertDoesNotThrow(() -> PlanChecker.from(flight).analyze(sql), sql);
             }
         } finally {
@@ -181,14 +200,12 @@ public class FileTypeExpressionTest {
             }
             assertAnalysisError(expectedMessage,
                     () -> PlanChecker.from(MemoTestUtils.createConnectContext())
-                    .analyze("select " + expression + " from (select 1 id, cast(null as file) f, "
-                            + "cast(null as array<file>) files) t"), expression);
+                    .analyze("select " + expression + FROM_FILE_SOURCE), expression);
         }
         for (String expression : Arrays.asList("first_value(f) over(order by id)", "last_value(f) over(order by id)",
                 "nth_value(f, 1) over(order by id)", "array_sortby(files, array(id))")) {
             Assertions.assertDoesNotThrow(() -> PlanChecker.from(MemoTestUtils.createConnectContext())
-                    .analyze("select " + expression + " from (select 1 id, cast(null as file) f, "
-                            + "cast(null as array<file>) files) t"), expression);
+                    .analyze("select " + expression + FROM_FILE_SOURCE), expression);
         }
     }
 
@@ -200,10 +217,6 @@ public class FileTypeExpressionTest {
             for (BoundFunction function : Arrays.asList(new ArrayReverseSort(array), new ArrayCompact(array))) {
                 String expected = function.getName() + " does not support type";
                 assertAnalysisError(expected, () -> TypeCoercionUtils.processBoundFunction(function), sqlType);
-                String sql = "select " + function.getName() + "(files) from (select cast(null as "
-                        + sqlType + ") files) t";
-                assertAnalysisError(expected,
-                        () -> PlanChecker.from(MemoTestUtils.createConnectContext()).analyze(sql), sql);
             }
         }
         for (String sqlType : Arrays.asList("ARRAY<INT>", "ARRAY<ARRAY<INT>>")) {
@@ -217,18 +230,17 @@ public class FileTypeExpressionTest {
 
     @Test
     public void testHigherOrderFunctionsUseNativeSignatures() {
-        String from = " from (select 1 id, cast(null as file) f, cast(null as array<file>) files) t";
         for (String expression : Arrays.asList("array_map(x -> x, files)",
                 "array_map(x -> element_at(x,'size'), files)",
                 "array_filter(x -> element_at(x,'size') > 0, files)",
                 "array_map(x -> f, array(id))", "array_map((x,y) -> x, array(id), files)")) {
             Assertions.assertDoesNotThrow(() -> PlanChecker.from(MemoTestUtils.createConnectContext())
-                    .analyze("select " + expression + from), expression);
+                    .analyze("select " + expression + FROM_FILE_SOURCE), expression);
         }
         for (String expression : Arrays.asList("array_map(x -> x + 1, array(id))",
                 "array_map(x -> element_at(f,'size') + x, array(id))")) {
             Assertions.assertDoesNotThrow(() -> PlanChecker.from(MemoTestUtils.createConnectContext())
-                    .analyze("select " + expression + from), expression);
+                    .analyze("select " + expression + FROM_FILE_SOURCE), expression);
         }
     }
 
@@ -279,11 +291,10 @@ public class FileTypeExpressionTest {
 
     @Test
     public void testToJsonAcceptsFile() {
-        for (String value : Arrays.asList("cast(null as file)",
-                "cast(named_struct('uri', 'urn:x', 'offset', null, 'size', null, "
-                        + "'content_type', null, 'checksum', null, 'inline', null) as file)")) {
+        for (String value : Arrays.asList("f", "files", "holder", "lookup",
+                "array(f)", "named_struct('f', f)", "map('f', f)")) {
             Plan plan = PlanChecker.from(MemoTestUtils.createConnectContext())
-                    .analyze("select to_json(" + value + ")").getPlan();
+                    .analyze("select to_json(" + value + ")" + FROM_FILE_SOURCE).getPlan();
             Assertions.assertEquals(JsonType.INSTANCE, plan.getOutput().get(0).getDataType());
         }
     }
@@ -298,13 +309,13 @@ public class FileTypeExpressionTest {
                 JsonType.INSTANCE);
         Assertions.assertTrue(converted instanceof NullLiteral);
         Assertions.assertEquals(JsonType.INSTANCE, converted.getDataType());
-        Assertions.assertDoesNotThrow(() -> TypeCoercionUtils.castIfNotSameType(
+        assertAnalysisError("can not cast", () -> TypeCoercionUtils.castIfNotSameType(
                 new SlotReference("s", FileType.INSTANCE.publicStructType()), FileType.INSTANCE));
         Assertions.assertFalse(CheckCast.check(IntegerType.INSTANCE, FileType.INSTANCE, false));
     }
 
     @Test
-    public void testStructuredCastsAndNoStringParsing() {
+    public void testFileCastsAreUnsupported() {
         String metadata = "uri:STRING,offset:BIGINT,size:BIGINT,content_type:STRING,checksum:STRING";
         String fields = metadata + ",inline:VARBINARY";
         for (boolean strict : Arrays.asList(true, false)) {
@@ -312,10 +323,8 @@ public class FileTypeExpressionTest {
                     "STRUCT<inline:VARBINARY,checksum:VARCHAR(10),size:BIGINT,uri:CHAR(10),"
                             + "content_type:STRING,offset:BIGINT>")) {
                 DataType value = type(source);
-                Assertions.assertTrue(CheckCast.check(value, FileType.INSTANCE, strict), source);
+                Assertions.assertFalse(CheckCast.check(value, FileType.INSTANCE, strict), source);
                 Assertions.assertFalse(CheckCast.check(FileType.INSTANCE, value, strict), source);
-                Assertions.assertTrue(TypeCoercionUtils.implicitCast(value, FileType.INSTANCE).isPresent());
-                Assertions.assertTrue(TypeCoercionUtils.implicitCast(FileType.INSTANCE, value).isPresent());
             }
             for (String source : Arrays.asList("STRING", "JSON", "VARIANT", "INT", "STRUCT<uri:STRING>",
                     "STRUCT<" + metadata + ">",
@@ -326,13 +335,13 @@ public class FileTypeExpressionTest {
                 Assertions.assertFalse(CheckCast.check(type(source), FileType.INSTANCE, strict), source);
                 Assertions.assertFalse(CheckCast.check(FileType.INSTANCE, type(source), strict), source);
             }
-            Assertions.assertTrue(CheckCast.check(type("ARRAY<STRUCT<" + fields + ">>"),
+            Assertions.assertFalse(CheckCast.check(type("ARRAY<STRUCT<" + fields + ">>"),
                     type("ARRAY<FILE>"), strict));
             for (String wrapper : Arrays.asList("%s", "ARRAY<%s>", "MAP<STRING,%s>", "STRUCT<f:%s>",
                     "ARRAY<STRUCT<f:%s>>")) {
                 DataType source = type(String.format(wrapper, "STRUCT<" + fields + ">"));
                 DataType target = type(String.format(wrapper, "FILE"));
-                Assertions.assertTrue(CheckCast.check(source, target, strict), wrapper);
+                Assertions.assertFalse(CheckCast.check(source, target, strict), wrapper);
                 Assertions.assertFalse(CheckCast.check(target, source, strict), wrapper);
             }
             Assertions.assertTrue(CheckCast.check(StringType.INSTANCE, type("ARRAY<STRUCT<" + fields + ">>"), strict));
@@ -345,14 +354,14 @@ public class FileTypeExpressionTest {
                 new StructField("content_type", StringType.INSTANCE, true, ""),
                 new StructField("checksum", StringType.INSTANCE, true, ""),
                 new StructField("inline", NullType.INSTANCE, true, "")));
-        Assertions.assertTrue(CheckCast.check(nullableInline, FileType.INSTANCE, true));
-        Assertions.assertTrue(CheckCast.check(nullableInline, FileType.INSTANCE, false));
+        Assertions.assertFalse(CheckCast.check(nullableInline, FileType.INSTANCE, true));
+        Assertions.assertFalse(CheckCast.check(nullableInline, FileType.INSTANCE, false));
         Assertions.assertFalse(CheckCast.check(FileType.INSTANCE, nullableInline, true));
         StructType requiredInline = new StructType(FileType.INSTANCE.getFields().stream()
                 .map(field -> field.getName().equals("inline")
                         ? new StructField("inline", VarBinaryType.INSTANCE, false, "") : field)
                 .collect(java.util.stream.Collectors.toList()));
-        Assertions.assertTrue(CheckCast.check(requiredInline, FileType.INSTANCE, true));
+        Assertions.assertFalse(CheckCast.check(requiredInline, FileType.INSTANCE, true));
         Assertions.assertFalse(CheckCast.check(FileType.INSTANCE, requiredInline, true));
         Assertions.assertFalse(CheckCast.check(FileType.INSTANCE, requiredInline, false));
         Assertions.assertTrue(TypeCoercionUtils.implicitCast(NullType.INSTANCE, FileType.INSTANCE).isPresent());
@@ -360,9 +369,9 @@ public class FileTypeExpressionTest {
     }
 
     @Test
-    public void testNestedFileCastsRejectStringAndWholeVariantContainers() {
+    public void testFileCastsRejectNullIdentityAndWholeContainers() {
         for (boolean strict : Arrays.asList(true, false)) {
-            for (String container : Arrays.asList("ARRAY<FILE>", "MAP<STRING,FILE>", "STRUCT<f:FILE>",
+            for (String container : Arrays.asList("FILE", "ARRAY<FILE>", "MAP<STRING,FILE>", "STRUCT<f:FILE>",
                     "ARRAY<STRUCT<f:FILE>>", "STRUCT<f:ARRAY<FILE>>", "MAP<STRING,ARRAY<FILE>>")) {
                 DataType nested = type(container);
                 for (String source : Arrays.asList("STRING", "VARCHAR(20)", "CHAR(20)", "VARIANT")) {
@@ -372,8 +381,8 @@ public class FileTypeExpressionTest {
                         container + " -> VARIANT");
                 Assertions.assertFalse(CheckCast.check(nested, StringType.INSTANCE, strict),
                         container + " -> STRING");
-                Assertions.assertTrue(CheckCast.check(NullType.INSTANCE, nested, strict), "NULL -> " + container);
-                Assertions.assertTrue(CheckCast.check(nested, nested, strict), container);
+                Assertions.assertFalse(CheckCast.check(NullType.INSTANCE, nested, strict), "NULL -> " + container);
+                Assertions.assertFalse(CheckCast.check(nested, nested, strict), container);
             }
             for (String wrapper : Arrays.asList("ARRAY<%s>", "MAP<STRING,%s>", "STRUCT<f:%s>")) {
                 for (String leaf : Arrays.asList("STRING", "VARIANT")) {
@@ -386,6 +395,22 @@ public class FileTypeExpressionTest {
                         type(String.format(wrapper, "VARIANT")), strict), wrapper);
             }
             Assertions.assertTrue(CheckCast.check(VariantType.INSTANCE, type("ARRAY<INT>"), strict));
+        }
+    }
+
+    @Test
+    public void testSqlRejectsNullAndIdentityFileCasts() {
+        for (String cast : Arrays.asList("cast", "try_cast")) {
+            for (String[] value : Arrays.asList(
+                    new String[] {"FILE", "f"},
+                    new String[] {"ARRAY<FILE>", "files"},
+                    new String[] {"STRUCT<f:FILE>", "holder"},
+                    new String[] {"MAP<STRING,FILE>", "lookup"})) {
+                for (String input : Arrays.asList("null", value[1])) {
+                    String sql = "select " + cast + "(" + input + " as " + value[0] + ")" + FROM_FILE_SOURCE;
+                    assertAnalysisError("can not cast", () -> PlanChecker.from(connectContext).analyze(sql), sql);
+                }
+            }
         }
     }
 
@@ -415,8 +440,6 @@ public class FileTypeExpressionTest {
 
     @Test
     public void testSqlFileValuePropagationAndContainerConstruction() {
-        String from = " from (select 1 id, cast(null as file) f, cast(null as array<file>) files, "
-                + "cast(null as struct<f:file>) holder, cast(null as map<string,file>) lookup) t";
         for (String expression : Arrays.asList("array(f, null)", "struct(f)", "named_struct('asset', f)",
                 "map('asset', f)", "array(holder, null)", "map('asset', files)",
                 "reverse(files)", "array_slice(files, 1, 1)", "array_concat(files, files)",
@@ -424,7 +447,7 @@ public class FileTypeExpressionTest {
                 "cardinality(files)", "cardinality(lookup)",
                 "case when id > 0 then f else null end")) {
             Assertions.assertDoesNotThrow(() -> PlanChecker.from(MemoTestUtils.createConnectContext())
-                    .analyze("select " + expression + from), expression);
+                    .analyze("select " + expression + FROM_FILE_SOURCE), expression);
         }
         for (String expression : Arrays.asList("map('asset', f) = map('asset', f)",
                 "array_distinct(array(f))")) {
@@ -436,17 +459,14 @@ public class FileTypeExpressionTest {
             }
             assertAnalysisError(expectedMessage,
                     () -> PlanChecker.from(MemoTestUtils.createConnectContext())
-                    .analyze("select " + expression + from), expression);
+                    .analyze("select " + expression + FROM_FILE_SOURCE), expression);
         }
-        String inline = "cast(named_struct('uri', null, 'offset', null, 'size', null, "
-                + "'content_type', null, 'checksum', null, 'inline', X'00FF80') as file)";
-        for (String expression : Arrays.asList("coalesce(cast(null as file), " + inline + ")",
-                "if(true, " + inline + ", null)", "ifnull(null, " + inline + ")",
-                "fl_get_binary(element_at(array(" + inline + ", null), 1))",
-                "fl_get_binary(element_at(named_struct('asset', " + inline + "), 'asset'))",
-                "fl_get_binary(element_at(map('asset', " + inline + "), 'asset'))")) {
+        for (String expression : Arrays.asList("coalesce(f, f)", "if(true, f, null)", "ifnull(null, f)",
+                "fl_get_binary(element_at(array(f, null), 1))",
+                "fl_get_binary(element_at(named_struct('asset', f), 'asset'))",
+                "fl_get_binary(element_at(map('asset', f), 'asset'))")) {
             Assertions.assertDoesNotThrow(() -> PlanChecker.from(MemoTestUtils.createConnectContext())
-                    .analyze("select " + expression), expression);
+                    .analyze("select " + expression + FROM_FILE_SOURCE), expression);
         }
     }
 
@@ -624,12 +644,12 @@ public class FileTypeExpressionTest {
 
     @Test
     public void testGenericAggregateSqlAdmission() {
-        for (String sqlType : Arrays.asList("FILE", "ARRAY<FILE>", "STRUCT<f:FILE>", "MAP<STRING,FILE>")) {
-            String input = " from (select cast(null as " + sqlType + ") f) t";
+        for (String value : Arrays.asList("f", "files", "holder", "lookup")) {
+            String input = " from (select " + value + " as f" + FROM_FILE_SOURCE + ") t";
             for (String aggregate : Arrays.asList("count(f)", "count(*)", "any_value(f)", "array_agg(f)",
                     "collect_list(f)", "group_array(f)", "min_by(f, 1)", "max_by(f, 1)", "map_agg(1, f)")) {
                 Assertions.assertDoesNotThrow(() -> PlanChecker.from(MemoTestUtils.createConnectContext())
-                        .analyze("select " + aggregate + input), aggregate + " " + sqlType);
+                        .analyze("select " + aggregate + input), aggregate + " " + value);
             }
         }
     }
@@ -692,31 +712,18 @@ public class FileTypeExpressionTest {
     @Test
     public void testSqlValueTransportAndExplodeAliases() {
         for (String sql : Arrays.asList(
-                "select element_at(cast(null as file), 'uri')",
-                "select fl_get_binary(cast(null as file))",
+                "select element_at(f, 'uri')" + FROM_FILE_SOURCE,
+                "select fl_get_binary(f)" + FROM_FILE_SOURCE,
                 "select fl_get_binary(null)",
-                "select element_at(cast(null as file), 'SIZE')",
-                "select cast(null as file) union all select cast(named_struct('uri', 'urn:x', 'offset', cast(0 "
-                        + "as bigint), 'size', cast(0 as bigint), 'content_type', '', 'checksum', '', "
-                        + "'inline', null) as file)",
-                "select cast(named_struct('uri', 'urn:x', 'offset', cast(0 as bigint), 'size', cast(0 as "
-                        + "bigint), 'content_type', '', 'checksum', '', "
-                        + "'inline', null) as file) union all "
-                        + "select cast(named_struct('uri', 'urn:y', 'offset', null, 'size', null, "
-                        + "'content_type', null, 'checksum', null, 'inline', null) as file) "
-                        + "union all select cast(null as file)",
-                "select cast(null as array<file>) union all "
-                        + "select cast(array(named_struct('uri', 'urn:x', 'offset', cast(0 as bigint), 'size', "
-                        + "cast(0 as bigint), 'content_type', '', 'checksum', '', 'inline', null)) as array<file>)",
-                "select count(f), count(*) "
-                        + "from (select cast(null as file) f) t",
-                "select any_value(distinct f) from (select cast(null as file) f) t",
-                "select element_at(f, 'uri'), count(*) from (select cast(null as file) f) t "
-                        + "group by element_at(f, 'uri')",
-                "select u, o, s, c, h, b from (select cast(null as file) f) t "
-                        + "lateral view explode_file(f) e as u, o, s, c, h, b",
-                "select u, o, s, c, h, b from (select cast(null as file) f) t "
-                        + "lateral view explode_file_outer(f) e as u, o, s, c, h, b")) {
+                "select element_at(f, 'SIZE')" + FROM_FILE_SOURCE,
+                "select array(f)" + FROM_FILE_SOURCE + " union all select array(f)" + FROM_FILE_SOURCE,
+                "select count(f), count(*)" + FROM_FILE_SOURCE,
+                "select any_value(distinct f)" + FROM_FILE_SOURCE,
+                "select element_at(f, 'uri'), count(*)" + FROM_FILE_SOURCE + " group by element_at(f, 'uri')",
+                "select distinct element_at(f, 'uri')" + FROM_FILE_SOURCE,
+                "select u, o, s, c, h, b" + FROM_FILE_SOURCE + " lateral view explode_file(f) e as u, o, s, c, h, b",
+                "select u, o, s, c, h, b" + FROM_FILE_SOURCE
+                        + " lateral view explode_file_outer(f) e as u, o, s, c, h, b")) {
             Assertions.assertDoesNotThrow(
                     () -> PlanChecker.from(MemoTestUtils.createConnectContext()).analyze(sql), sql);
         }
@@ -725,8 +732,7 @@ public class FileTypeExpressionTest {
     @Test
     public void testInlineAndExplodeSqlOutputSchema() {
         Plan getters = PlanChecker.from(MemoTestUtils.createConnectContext()).analyze(
-                "select fl_get_binary(f), FL_GET_BINARY(f) "
-                        + "from (select cast(null as file) f) t").getPlan();
+                "select fl_get_binary(f), FL_GET_BINARY(f)" + FROM_FILE_SOURCE).getPlan();
         Assertions.assertEquals(2, getters.getOutput().size());
         getters.getOutput().forEach(output -> {
             Assertions.assertEquals(VarBinaryType.INSTANCE, output.getDataType());
@@ -734,8 +740,8 @@ public class FileTypeExpressionTest {
         });
         for (String function : Arrays.asList("explode_file", "explode_file_outer")) {
             Plan expanded = PlanChecker.from(MemoTestUtils.createConnectContext()).analyze(
-                    "select u, o, s, c, h, b from (select cast(null as file) f) t lateral view "
-                            + function + "(f) e as u, o, s, c, h, b").getPlan();
+                    "select u, o, s, c, h, b" + FROM_FILE_SOURCE
+                            + " lateral view " + function + "(f) e as u, o, s, c, h, b").getPlan();
             Assertions.assertEquals(6, expanded.getOutput().size());
             Assertions.assertEquals(VarBinaryType.INSTANCE, expanded.getOutput().get(5).getDataType());
             Assertions.assertTrue(expanded.getOutput().stream().allMatch(Expression::nullable));
@@ -743,25 +749,9 @@ public class FileTypeExpressionTest {
     }
 
     @Test
-    public void testUnionUsesExplicitFileTargets() {
-        for (String sql : Arrays.asList(
-                "select cast(named_struct('uri', 'urn:x', 'offset', cast(0 as bigint), 'size', cast(0 as "
-                        + "bigint), 'content_type', '', 'checksum', '', "
-                        + "'inline', null) as file) "
-                        + "union all select cast(null as file)",
-                "select cast(null as file) union all select cast(named_struct('uri', 'urn:x', 'offset', cast(0 "
-                        + "as bigint), 'size', cast(0 as bigint), 'content_type', '', 'checksum', '', "
-                        + "'inline', null) as file) "
-                        + "union all select cast(named_struct('uri', 'urn:z', 'offset', cast(0 as bigint), "
-                        + "'size', cast(0 as bigint), 'content_type', '', 'checksum', '', "
-                        + "'inline', null) as file)")) {
-            Plan plan = PlanChecker.from(MemoTestUtils.createConnectContext()).analyze(sql).getPlan();
-            Assertions.assertEquals(FileType.INSTANCE, plan.getOutput().get(0).getDataType());
-        }
-        Assertions.assertDoesNotThrow(() -> PlanChecker.from(MemoTestUtils.createConnectContext())
-                .analyze("select 1 union all select 2.5 union all select null union all select 3"));
+    public void testUnionRejectsFileAndStruct() {
         assertAnalysisError("Can not find compatible type", () -> PlanChecker.from(MemoTestUtils.createConnectContext())
-                .analyze("select cast(null as file) union all select named_struct('uri', 'urn:x', 'offset', "
+                .analyze("select f" + FROM_FILE_SOURCE + " union all select named_struct('uri', 'urn:x', 'offset', "
                         + "cast(0 as bigint), 'size', cast(0 as bigint), 'content_type', '', 'checksum', '', "
                         + "'inline', null)"));
     }
@@ -769,18 +759,17 @@ public class FileTypeExpressionTest {
     @Test
     public void testSqlOperatorRejections() {
         for (String sql : Arrays.asList(
-                "select cast(null as file) = cast(null as file)",
-                "select cast(null as struct<f:file>) in (cast(null as struct<f:file>))",
-                "select f from (select cast(null as file) f) t order by f",
-                "select f from (select cast(null as file) f) t group by f",
-                "select cast(null as file) union select cast(null as file)",
-                "select cast(null as file) intersect select cast(null as file)",
-                "select min(cast(null as file))",
-                "select element_at(cast(null as file), 'missing')",
-                "select u from (select cast(null as file) f) t lateral view explode_file(f) e as u",
-                "select u from (select cast(null as file) f) t lateral view explode_file(f) e as u, o, s, c, h",
-                "select u from (select cast(null as file) f) t "
-                        + "lateral view explode_file_outer(f) e as u, o, s, c, h")) {
+                "select f = f" + FROM_FILE_SOURCE,
+                "select holder in (holder)" + FROM_FILE_SOURCE,
+                "select f" + FROM_FILE_SOURCE + " order by f",
+                "select f" + FROM_FILE_SOURCE + " group by f",
+                "select f" + FROM_FILE_SOURCE + " union select f" + FROM_FILE_SOURCE,
+                "select f" + FROM_FILE_SOURCE + " intersect select f" + FROM_FILE_SOURCE,
+                "select min(f)" + FROM_FILE_SOURCE,
+                "select element_at(f, 'missing')" + FROM_FILE_SOURCE,
+                "select u" + FROM_FILE_SOURCE + " lateral view explode_file(f) e as u",
+                "select u" + FROM_FILE_SOURCE + " lateral view explode_file(f) e as u, o, s, c, h",
+                "select u" + FROM_FILE_SOURCE + " lateral view explode_file_outer(f) e as u, o, s, c, h")) {
             String expectedMessage = "does not support FILE";
             if (sql.contains("lateral view")) {
                 expectedMessage = "EXPLODE_FILE requires exactly six column aliases";
@@ -802,7 +791,7 @@ public class FileTypeExpressionTest {
                 "select sum(v) over(order by v rows between unbounded preceding and current row) "
                         + "from (select 1 v) t"));
         Assertions.assertDoesNotThrow(() -> PlanChecker.from(MemoTestUtils.createConnectContext()).analyze(
-                "select last_value(f) over(order by id rows between unbounded preceding and current row) "
-                        + "from (select 1 id, cast(null as file) f) t"));
+                "select last_value(f) over(order by id rows between unbounded preceding and current row)"
+                        + FROM_FILE_SOURCE));
     }
 }

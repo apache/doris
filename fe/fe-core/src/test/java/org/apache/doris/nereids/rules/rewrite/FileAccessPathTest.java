@@ -200,9 +200,6 @@ public class FileAccessPathTest {
         SlotReference file = slot("f", FileType.INSTANCE, true);
         Assertions.assertEquals(ImmutableList.of(data("f", "size")),
                 prune(file, field(new Cast(file, FileType.INSTANCE), "size")).getAllAccessPaths());
-        SlotReference struct = slot("s", FileType.INSTANCE.publicStructType(), true);
-        Assertions.assertEquals(ImmutableList.of(data("s")),
-                prune(struct, field(new Cast(struct, FileType.INSTANCE, true), "size")).getAllAccessPaths());
     }
 
     @Test

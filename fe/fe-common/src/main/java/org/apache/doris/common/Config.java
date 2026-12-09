@@ -191,6 +191,15 @@ public class Config extends ConfigBase {
                     + "are matched structurally, so path traversal and prefix confusion are rejected."})
     public static String jdbc_driver_secure_path = "*";
 
+    @ConfField(description = "Comma-separated, case-insensitive MySQL JDBC URL parameter "
+            + "names restricted during CREATE CATALOG and when ALTER CATALOG sets the effective URL. "
+            + "The list is loaded at FE startup, with fe_custom.conf overriding fe.conf. "
+            + "Changes require an FE restart. "
+            + "The two default LOCAL INFILE flags only allow disabled values, the directory option only allows "
+            + "an empty value, and other listed names are blocked.")
+    public static String[] jdbc_mysql_restricted_url_parameters = {
+            "allowLoadLocalInfile", "allowUrlInLocalInfile", "allowLoadLocalInfileInPath"};
+
     @ConfField(description = {"MySQL Jdbc Catalog mysql 不支持下推的函数",
             "MySQL Jdbc Catalog mysql does not support pushdown functions"})
     public static String[] jdbc_mysql_unsupported_pushdown_functions = {"date_trunc", "money_format", "negative"};
@@ -1878,11 +1887,11 @@ public class Config extends ConfigBase {
     public static boolean enable_restore_snapshot_rpc_compression = true;
 
     /**
-     * A internal config, to indicate whether to reset the index id when restore olap table.
-     *
-     * The inverted index saves the index id in the file path/header, so the index id between
-     * two clusters must be the same.
+     * @deprecated No-op: secondary table index IDs are table-scoped and embedded in inverted index
+     *     file names and compound headers, so restore never resets them. Retained so existing
+     *     fe.conf files and external callers (e.g. ccr-syncer) that set it do not fail.
      */
+    @Deprecated
     @ConfField(mutable = true, masterOnly = true)
     public static boolean restore_reset_index_id = false;
 
@@ -2293,8 +2302,11 @@ public class Config extends ConfigBase {
     /**
      * Max data version of backends serialize block.
      */
+    // Older backends serialize map_agg_v2 keys with the legacy padded frame format.
+    public static final int MAP_AGG_V2_EXACT_FRAME_MIN_BE_EXEC_VERSION = 17;
+
     @ConfField(mutable = false)
-    public static int max_be_exec_version = 13;
+    public static int max_be_exec_version = MAP_AGG_V2_EXACT_FRAME_MIN_BE_EXEC_VERSION;
 
     /**
      * Min data version of backends serialize block.

@@ -274,6 +274,130 @@ TEST_F(MultiSegmentCollectorTest, CollectDocSetWithSingleReaderBinding) {
     _CLDECDELETE(dir1);
 }
 
+// Counts how a collection moves through a scorer.
+class CountingScorer final : public Scorer {
+public:
+    CountingScorer(ScorerPtr inner, int* advances, int* seeks)
+            : _inner(std::move(inner)), _advances(advances), _seeks(seeks) {}
+    uint32_t advance() override {
+        ++*_advances;
+        return _inner->advance();
+    }
+    uint32_t seek(uint32_t target) override {
+        ++*_seeks;
+        return _inner->seek(target);
+    }
+    uint32_t doc() const override { return _inner->doc(); }
+    uint32_t size_hint() const override { return _inner->size_hint(); }
+    float score() override { return _inner->score(); }
+
+private:
+    ScorerPtr _inner;
+    int* _advances;
+    int* _seeks;
+};
+
+class CountingWeight final : public Weight {
+public:
+    CountingWeight(WeightPtr inner, int* advances, int* seeks)
+            : _inner(std::move(inner)), _advances(advances), _seeks(seeks) {}
+    ScorerPtr scorer(const QueryExecutionContext& context,
+                     const std::string& binding_key) override {
+        return std::make_shared<CountingScorer>(_inner->scorer(context, binding_key), _advances,
+                                                _seeks);
+    }
+
+private:
+    WeightPtr _inner;
+    int* _advances;
+    int* _seeks;
+};
+
+// An unscored collection given candidates keeps exactly its matches among them: a few
+// candidates are reached by seeking, many by reading the scorer through.
+TEST_F(MultiSegmentCollectorTest, CollectionWithinCandidatesKeepsTheirMatches) {
+    const uint32_t row_count = 4096;
+    auto rows = std::make_shared<roaring::Roaring>();
+    roaring::Roaring sparse;
+    roaring::Roaring dense;
+    for (uint32_t row = 0; row < row_count; ++row) {
+        if (row % 3 == 0) {
+            rows->add(row);
+        }
+        if (row % 97 == 0) {
+            sparse.add(row);
+        }
+        if (row % 2 == 0) {
+            dense.add(row);
+        }
+    }
+    QueryExecutionContext context;
+    context.segment_num_rows = row_count;
+    BitSetQuery query(rows);
+    for (const auto* candidates : {&sparse, &dense}) {
+        int advances = 0;
+        int seeks = 0;
+        auto weight = std::make_shared<CountingWeight>(query.weight(false), &advances, &seeks);
+        auto collected = std::make_shared<roaring::Roaring>();
+        collect_multi_segment_doc_set(weight, context, "", collected, nullptr, false, candidates);
+        EXPECT_EQ(*collected, *rows & *candidates);
+        if (candidates == &sparse) {
+            EXPECT_GT(seeks, 0);
+            EXPECT_LE(seeks, static_cast<int>(sparse.cardinality()));
+            EXPECT_EQ(advances, 0);
+        } else {
+            EXPECT_EQ(seeks, 0);
+        }
+    }
+}
+
+// Within an index of several CLucene segments, candidates are rows of the whole index: each
+// segment collects only its own candidates, shifted by where it starts.
+TEST_F(MultiSegmentCollectorTest, CollectionWithinCandidatesAcrossSegments) {
+    const std::string dir = kTestDir + "/candidates_segmented";
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(dir).ok());
+    std::vector<std::string> docs;
+    for (int row = 0; row < 400; ++row) {
+        docs.emplace_back(row % 2 == 0 ? "fleabag title" : "other title");
+    }
+    create_test_index(dir, docs, 100);
+    auto* directory = FSDirectory::getDirectory(dir.c_str());
+    auto reader = make_shared_reader(lucene::index::IndexReader::open(directory, true));
+    const auto* segments = sub_readers(reader.get());
+    ASSERT_NE(segments, nullptr);
+    ASSERT_GT(segments->length, 1);
+
+    auto index_query_context = std::make_shared<IndexQueryContext>();
+    auto field = StringHelper::to_wstring("title");
+    TermQuery query(index_query_context, field, StringHelper::to_wstring("fleabag"));
+    auto weight = query.weight(false);
+    QueryExecutionContext exec_ctx;
+    exec_ctx.segment_num_rows = reader->maxDoc();
+    exec_ctx.readers = {reader};
+    exec_ctx.field_reader_bindings.emplace(field, reader);
+
+    roaring::Roaring sparse;
+    roaring::Roaring dense;
+    roaring::Roaring expected_all;
+    for (uint32_t row = 0; row < 400; ++row) {
+        if (row % 37 == 0) {
+            sparse.add(row);
+        }
+        if (row % 3 != 0) {
+            dense.add(row);
+        }
+        if (row % 2 == 0) {
+            expected_all.add(row);
+        }
+    }
+    for (const auto* candidates : {&sparse, &dense}) {
+        auto collected = std::make_shared<roaring::Roaring>();
+        collect_multi_segment_doc_set(weight, exec_ctx, "", collected, nullptr, false, candidates);
+        EXPECT_EQ(*collected, expected_all & *candidates);
+    }
+    _CLDECDELETE(directory);
+}
+
 // An index of several CLucene segments opens as a reader of several segments. The BM25 statistics
 // read its norm length sums per segment, and they equal those of the reader's combined norms.
 TEST_F(MultiSegmentCollectorTest, NormLengthSumsReadEachSegment) {

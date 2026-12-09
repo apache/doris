@@ -33,7 +33,6 @@
 #include "core/custom_allocator.h"
 #include "core/data_type/data_type_file.h"
 #include "core/string_buffer.hpp"
-#include "core/value/file_value.h"
 #include "util/jsonb_writer.h"
 #include "util/mysql_row_buffer.h"
 #include "util/url_coding.h"
@@ -91,12 +90,6 @@ void write_base64(StringRef bytes, BufferWritable& bw) {
         bw.write(reinterpret_cast<const char*>(output.data()), written);
     }
     bw.write('"');
-}
-
-Status append_file(IColumn& column, File value) {
-    RETURN_IF_ERROR(validate_file(value));
-    column.insert(Field::create_field<TYPE_FILE>(std::move(value)));
-    return Status::OK();
 }
 
 Status check_pb_null_map(const PValues& value, int rows) {
@@ -191,11 +184,6 @@ Status DataTypeFileSerDe::serialize_column_to_json(const IColumn& column, int64_
     SERIALIZE_COLUMN_TO_JSON();
 }
 
-Status DataTypeFileSerDe::from_string(StringRef& str, IColumn& column,
-                                      const FormatOptions& options) const {
-    return _read_json(str, column);
-}
-
 Status DataTypeFileSerDe::_checked_inline_size(size_t encoded_size, size_t padding,
                                                uint32_t* decoded_size) {
     if (encoded_size % 4 != 0 || padding > 2 || (encoded_size == 0 && padding != 0)) {
@@ -278,7 +266,13 @@ Status DataTypeFileSerDe::_read_json(StringRef str, IColumn& column) const {
             }
         }
     }
-    return append_file(column, std::move(value));
+    for (size_t i = 0; i < FILE_FIELDS; ++i) {
+        if (!seen[i]) {
+            return Status::InvalidArgument("Missing FILE JSON field '{}'", _names[i]);
+        }
+    }
+    column.insert(Field::create_field<TYPE_FILE>(std::move(value)));
+    return Status::OK();
 }
 
 Status DataTypeFileSerDe::deserialize_one_cell_from_json(IColumn& column, Slice& slice,
@@ -331,55 +325,6 @@ Status DataTypeFileSerDe::serialize_column_to_jsonb(const IColumn& column, int64
         return Status::InternalError("Cannot end FILE JSON object");
     }
     return Status::OK();
-}
-
-Status DataTypeFileSerDe::deserialize_column_from_jsonb(IColumn& column, const JsonbValue* json,
-                                                        CastParameters& cast_parameters) const {
-    if (!json->isObject()) {
-        return Status::InvalidArgument("FILE requires a JSON object");
-    }
-    File value(FILE_FIELDS);
-    std::array<bool, FILE_FIELDS> seen {};
-    DorisVector<char> inline_bytes;
-    for (const auto& member : *json->unpack<ObjectVal>()) {
-        const std::string_view name(member.getKeyStr(), member.klen());
-        const auto it = std::ranges::find(_names, name);
-        if (it == _names.end()) {
-            return Status::InvalidArgument("Unknown FILE JSON field {}", name);
-        }
-        const auto index = cast_set<size_t>(it - _names.begin());
-        if (seen[index]) {
-            return Status::InvalidArgument("Duplicate FILE JSON field {}", name);
-        }
-        seen[index] = true;
-        const auto* field = member.value();
-        if (field->isNull()) {
-            continue;
-        }
-        if (index == 1 || index == 2) {
-            if (!field->isInt() || field->int_val() < std::numeric_limits<int64_t>::min() ||
-                field->int_val() > std::numeric_limits<int64_t>::max()) {
-                return Status::InvalidArgument("FILE {} must be a BIGINT JSON integer", name);
-            }
-            value[index] = Field::create_field<TYPE_BIGINT>(static_cast<int64_t>(field->int_val()));
-        } else {
-            if (!field->isString()) {
-                return Status::InvalidArgument("FILE {} must be a string", name);
-            }
-            const auto* bytes = field->unpack<JsonbStringVal>();
-            if (index == INLINE_FIELD_INDEX) {
-                RETURN_IF_ERROR(_decode_inline(StringRef(bytes->getBlob(), bytes->getBlobLen()),
-                                               inline_bytes, value[index]));
-            } else {
-                value[index] = Field::create_field<TYPE_STRING>(
-                        std::string(bytes->getBlob(), bytes->getBlobLen()));
-            }
-        }
-    }
-    if (std::ranges::any_of(seen, [](bool present) { return !present; })) {
-        return Status::InvalidArgument("FILE CAST requires exactly six fields");
-    }
-    return append_file(column, std::move(value));
 }
 
 Status DataTypeFileSerDe::write_column_to_pb(const IColumn& column, PValues& result, int64_t start,
