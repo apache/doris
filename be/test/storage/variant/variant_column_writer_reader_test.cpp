@@ -372,8 +372,9 @@ TEST(VariantPathBuilderTest, DeclaredNativeTimestampUsesStorageTimeZoneAndTarget
 
 TEST(VariantPathBuilderTest, DeclaredNativeValuesKeepStorageStringFormat) {
     const auto string = std::make_shared<DataTypeString>();
-    const std::array<std::string_view, 4> expected {"00:00:00.000001", R"("<BINARY>abc<BINARY>")",
-                                                    "2024-02-29 12:34:56.123456789+00:00", "null"};
+    const std::array<std::string_view, 5> expected {"00:00:00.000001", R"("<BINARY>abc<BINARY>")",
+                                                    "2024-02-29 12:34:56.123456789+00:00", "null",
+                                                    R"(["a\"b","c\\d"])"};
     const auto append = [](auto& row, size_t index) {
         switch (index) {
         case 0:
@@ -388,6 +389,13 @@ TEST(VariantPathBuilderTest, DeclaredNativeValuesKeepStorageStringFormat) {
         case 3:
             row.add_string(StringRef("null", 4));
             break;
+        case 4: {
+            auto array = row.start_array();
+            row.add_string(StringRef(R"(a"b)", 3));
+            row.add_string(StringRef(R"(c\d)", 3));
+            array.finish();
+            break;
+        }
         }
     };
     for (bool as_array : {false, true}) {

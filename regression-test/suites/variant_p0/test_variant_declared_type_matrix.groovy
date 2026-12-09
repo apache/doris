@@ -20,7 +20,10 @@ import com.google.gson.JsonParser
 
 suite("test_variant_declared_type_matrix", "p0,nonConcurrent") {
     sql "set group_commit = 'off_mode'"
-    sql "set debug_variant_enable_doc_mode = false"
+    def debugPointsEnabled = getFeConfig("enable_debug_points").toBoolean()
+    if (debugPointsEnabled) {
+        sql "set debug_variant_enable_doc_mode = false"
+    }
     sql "set time_zone = '+00:00'"
 
     // Each entry supplies the DDL type, a JSON source value, and the stored canonical value.
@@ -66,16 +69,21 @@ suite("test_variant_declared_type_matrix", "p0,nonConcurrent") {
         return scalar.isBoolean() ? scalar.getAsBoolean() : scalar.getAsString()
     }
     def table = "variant_declared_type_matrix"
-    [false, true].each { sparse ->
+    def layouts = debugPointsEnabled ? [false, true] : [false]
+    layouts.each { sparse ->
         sql "DROP TABLE IF EXISTS ${table}"
-        sql "SET debug_variant_enable_typed_paths_to_sparse = ${sparse}"
+        if (debugPointsEnabled) {
+            sql "SET debug_variant_enable_typed_paths_to_sparse = ${sparse}"
+        }
         sql """
             CREATE TABLE ${table} (
-                id INT, v VARIANT<${fields}, PROPERTIES("variant_max_subcolumns_count" = "1")>
+                id INT, v VARIANT<${fields}, PROPERTIES("variant_max_subcolumns_count" = "${sparse ? 0 : 1}")>
             ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES("replication_num" = "1", "disable_auto_compaction" = "true")
         """
-        sql "SET debug_variant_enable_typed_paths_to_sparse = false"
+        if (debugPointsEnabled) {
+            sql "SET debug_variant_enable_typed_paths_to_sparse = false"
+        }
         def good = JsonOutput.toJson(valid)
         def bad = JsonOutput.toJson(mixed)
         sql "INSERT INTO ${table} VALUES (1, parse_to_variant('${good}'))"
