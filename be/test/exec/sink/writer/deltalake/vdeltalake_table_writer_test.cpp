@@ -31,6 +31,7 @@
 #include <regex>
 #include <set>
 
+#include "common/config.h"
 #include "core/block/block.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
@@ -48,6 +49,7 @@
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 #include "testutil/mock/mock_slot_ref.h"
+#include "util/defer_op.h"
 #include "util/timezone_utils.h"
 #include "util/uid_util.h"
 
@@ -681,6 +683,55 @@ TEST_F(VDeltaLakeTableWriterTest, ShreddedVariantLayoutBelongsToEachRolledFile) 
         }
     }
     EXPECT_EQ(keys, (std::set<std::string> {"first", "padding", "second"}));
+}
+
+TEST_F(VDeltaLakeTableWriterTest, AllowsExactlyTheOpenPartitionLimitAndRepeatedRolls) {
+    const auto previous = config::table_sink_partition_write_max_partition_nums_per_writer;
+    Defer restore(
+            [&] { config::table_sink_partition_write_max_partition_nums_per_writer = previous; });
+    config::table_sink_partition_write_max_partition_nums_per_writer = 2;
+    auto target = sink();
+    target.deltalake_table_sink.__set_target_file_size_bytes(1);
+    VDeltaLakeTableWriter writer(target, exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    auto block = input({"A", "B"});
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(writer.write_prepared_block(block).ok());
+        ASSERT_EQ(2, writer._writers.size());
+        for (const auto& [key, partition] : writer._writers) {
+            EXPECT_NE(nullptr, partition);
+        }
+    }
+    ASSERT_TRUE(writer.close(Status::OK()).ok());
+    EXPECT_EQ(6, commits().size());
+}
+
+TEST_F(VDeltaLakeTableWriterTest, ExcessPartitionAbortsRolledAndOpenFilesAcrossBlocks) {
+    const auto previous = config::table_sink_partition_write_max_partition_nums_per_writer;
+    Defer restore(
+            [&] { config::table_sink_partition_write_max_partition_nums_per_writer = previous; });
+    config::table_sink_partition_write_max_partition_nums_per_writer = 2;
+    auto target = sink();
+    target.deltalake_table_sink.__set_target_file_size_bytes(1);
+    VDeltaLakeTableWriter writer(target, exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    auto both = input({"A", "B"});
+    ASSERT_TRUE(writer.write_prepared_block(both).ok());
+    auto repeat = input({"A"});
+    ASSERT_TRUE(writer.write_prepared_block(repeat).ok());
+    ASSERT_EQ(1, commits().size());
+    ASSERT_EQ(2, writer._writers.size());
+    auto third = input({"C"});
+    const auto status = writer.write_prepared_block(third);
+    EXPECT_EQ(ErrorCode::INVALID_ARGUMENT, status.code());
+    EXPECT_NE(std::string::npos,
+              status.to_string().find("open partitions=2, attempted partitions=3, limit=2"));
+    EXPECT_NE(std::string::npos,
+              status.to_string().find("table_sink_partition_write_max_partition_nums_per_writer"));
+    EXPECT_TRUE(writer._writers.empty());
+    for (const auto& entry : fs::recursive_directory_iterator(root)) {
+        EXPECT_FALSE(entry.is_regular_file());
+    }
 }
 
 TEST_F(VDeltaLakeTableWriterTest, EmptyInputOpensNoFile) {

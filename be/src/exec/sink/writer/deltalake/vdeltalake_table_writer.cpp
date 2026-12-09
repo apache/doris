@@ -23,6 +23,7 @@
 #include <atomic>
 #include <type_traits>
 
+#include "common/config.h"
 #include "common/exception.h"
 #include "core/block/block.h"
 #include "core/block/materialize_block.h"
@@ -105,14 +106,18 @@ Status normalize_partition_column(ColumnWithTypeAndName& column, const TField& f
         column.column = ColumnConst::create(constant, rows)->convert_to_full_column_if_const();
     } else if (empty_is_null) {
         // Avoid copying the string payload. Exchange just the null map when this block contains "".
-        ColumnPtr nested = remove_nullable(column.column);
+        // _write materializes Const columns before normalization. Decode nullable storage once per block.
+        const auto* nullable = check_and_get_column<ColumnNullable>(column.column.get());
+        ColumnPtr nested = nullable ? nullable->get_nested_column_ptr() : column.column;
+        const auto* previous_nulls = nullable ? nullable->get_null_map_data().data() : nullptr;
         auto nulls = ColumnUInt8::create();
         auto& mask = nulls->get_data();
         mask.resize(rows);
         bool changed = false;
         for (size_t row = 0; row < rows; ++row) {
-            bool empty = !column.column->is_null_at(row) && nested->get_data_at(row).size == 0;
-            mask[row] = column.column->is_null_at(row) || empty;
+            const bool was_null = previous_nulls != nullptr && previous_nulls[row];
+            const bool empty = !was_null && nested->get_data_at(row).size == 0;
+            mask[row] = was_null || empty;
             changed |= empty;
         }
         if (changed) {
@@ -383,16 +388,21 @@ Status VDeltaLakeTableWriter::_write(Block block) {
     }
     DorisMap<Key, IColumn::Permutation> groups;
     const size_t route_rows = all_static ? 1 : block.rows();
+    Key routing_key;
+    routing_key.reserve(indices.size());
     for (size_t row = 0; row < route_rows; ++row) {
-        Key key;
-        key.reserve(indices.size());
+        routing_key.clear();
         for (auto index : indices) {
             auto value =
                     DORIS_TRY(partition_text(block.get_by_position(index), row,
                                              *fields[index].field_ptr, _state->timezone_obj()));
-            key.push_back(std::move(value));
+            routing_key.push_back(std::move(value));
         }
-        groups[std::move(key)].push_back(row);
+        auto group = groups.find(routing_key);
+        if (group == groups.end()) {
+            group = groups.emplace(routing_key, IColumn::Permutation {}).first;
+        }
+        group->second.push_back(row);
     }
     if (!_sink.materialize_partition_columns) {
         block.erase(_partition_indices);
@@ -431,17 +441,32 @@ std::string VDeltaLakeTableWriter::_relative_path(const Key& key) {
 }
 
 Status VDeltaLakeTableWriter::_write_partition(const Key& key, Block& block) {
-    auto& writer = _writers[key];
-    if (writer && writer->should_roll(_target_size)) {
-        RETURN_IF_ERROR(_finish(key, writer.get()));
-        writer.reset();
+    auto it = _writers.find(key);
+    if (it == _writers.end()) {
+        // Each new partition retains a Parquet writer until close. Reject before opening another file.
+        if (_writers.size() + 1 >
+            config::table_sink_partition_write_max_partition_nums_per_writer) {
+            return Status::InvalidArgument(
+                    "Too many open partitions for Delta Lake writer: open partitions={}, "
+                    "attempted partitions={}, limit={}. This is a per-writer limit "
+                    "controlled by BE configuration "
+                    "'table_sink_partition_write_max_partition_nums_per_writer'. "
+                    "Split the write into multiple statements or increase this configuration.",
+                    _writers.size(), _writers.size() + 1,
+                    config::table_sink_partition_write_max_partition_nums_per_writer);
+        }
+    } else if (it->second->should_roll(_target_size)) {
+        RETURN_IF_ERROR(_finish(key, it->second.get()));
+        _writers.erase(it);
+        it = _writers.end();
     }
-    if (!writer) {
-        writer = std::make_unique<VDeltaLakePartitionWriter>();
+    if (it == _writers.end()) {
+        auto writer = std::make_unique<VDeltaLakePartitionWriter>();
         RETURN_IF_ERROR(
                 writer->open(_state, _sink, _file_schema, _file_exprs, _relative_path(key)));
+        it = _writers.emplace(key, std::move(writer)).first;
     }
-    RETURN_IF_ERROR(writer->write(block));
+    RETURN_IF_ERROR(it->second->write(block));
     COUNTER_UPDATE(_rows, block.rows());
     return Status::OK();
 }
