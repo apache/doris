@@ -19,6 +19,7 @@
 
 #include <gen_cpp/internal_service.pb.h>
 
+#include <mutex>
 #include <vector>
 
 #include "common/status.h"
@@ -39,8 +40,9 @@ public:
     Status init(const io::FileSystemSPtr& fs);
     size_t bytes_appended() const;
     Status sync();
-    size_t range_sync_slots() const { return _range_fds.size(); }
-    Status sync_range(size_t slot, size_t begin, size_t end);
+    bool supports_range_sync() const { return _local_range_sync; }
+    Status prepare_range_sync();
+    Status sync_range(size_t begin, size_t end);
     Status finalize();
 
     Status append_blocks(const PBlockArray& blocks);
@@ -55,6 +57,8 @@ public:
 
 private:
     void _close_range_fds();
+    bool _local_range_sync = false;
+    std::mutex _range_fd_mutex;
     std::vector<int> _range_fds;
     std::string _file_name;
     io::FileWriterPtr _file_writer;

@@ -234,155 +234,140 @@ Status LoadBlockQueue::finish_wal_load(const UniqueId& load_id, size_t target,
         wal_sync_acked_loads << 1;
         return Status::OK();
     }
-    _pending_wal_acks.push_back({target, waiter});
+    _pending_wal_acks.emplace(target, waiter);
     waiter->finish_dep->block();
-    if (!_wal_ranges.empty()) {
-        _wal_requested_offset = std::max(_wal_requested_offset, target);
-        return _submit_wal_range(mgr);
-    }
-    if (!_wal_sync_in_progress) {
-        _wal_sync_in_progress = true;
-        Status st;
-        ASSIGN_STATUS_IF_CATCH_EXCEPTION(
-                st = mgr.submit_wal_sync([queue = shared_from_this()] { queue->_run_wal_sync(); }),
-                st);
-        if (!st.ok()) {
-            _wal_sync_in_progress = false;
-            _complete_wal_acks(st);
-            _cancel_without_lock(st);
-            return st;
-        }
-    }
-    return Status::OK();
-}
-
-// Reserve in append order. The ring includes completed successors that must
-// wait for a gap. Its capacity comes from the shared BE sync pool size.
-std::optional<size_t> LoadBlockQueue::_reserve_wal_range() {
-    const size_t capacity = _wal_ranges.size();
-    if (_wal_range_failed || _wal_range_count == capacity) {
-        return std::nullopt;
-    }
-    const size_t slot = (_wal_range_head + _wal_range_count) % capacity;
-    const size_t begin = _wal_range_count == 0 ? _wal_synced_offset
-                                               : _wal_ranges[(slot + capacity - 1) % capacity].end;
-    if (_wal_requested_offset <= begin) {
-        return std::nullopt;
-    }
-    _wal_ranges[slot] = {begin, _wal_appended_offset, false};
-    ++_wal_range_count;
-    return slot;
-}
-
-Status LoadBlockQueue::_submit_wal_range(GroupCommitMgr& mgr) {
-    auto slot = _reserve_wal_range();
-    if (!slot) {
-        return Status::OK();
-    }
+    std::optional<WalSyncTask> task;
     Status st;
-    ASSIGN_STATUS_IF_CATCH_EXCEPTION(
-            st = mgr.submit_wal_sync(
-                    [queue = shared_from_this(), i = *slot] { queue->_run_wal_range(i); }),
-            st);
+    ASSIGN_STATUS_IF_CATCH_EXCEPTION(st = _plan_wal_sync(target, task), st);
+    if (st.ok() && task) {
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(
+                st = mgr.submit_wal_sync(
+                        [queue = shared_from_this(), work = *task] { queue->_run_wal_sync(work); }),
+                st);
+    }
     if (!st.ok()) {
-        _finish_wal_range(*slot, st);
+        if (task) {
+            _wal_syncs.erase(task->end);
+        }
+        _fail_wal_sync(st);
     }
     return st;
 }
 
-void LoadBlockQueue::_run_wal_range(size_t slot) {
+// Called under mutex. The shared pool alone limits running tasks; an uncovered
+// interval is submitted even when all its workers are busy.
+Status LoadBlockQueue::_plan_wal_sync(size_t target, std::optional<WalSyncTask>& task) {
+    const size_t begin = _wal_syncs.empty() ? _wal_synced_offset : _wal_syncs.rbegin()->first;
+    if (target <= begin) {
+        return Status::OK();
+    }
+    bool parallel = false;
+    if (_v_wal_writer && _v_wal_writer->supports_range_sync()) {
+        std::lock_guard config_lock(*config::get_mutable_string_config_lock());
+        parallel = config::group_commit_wal_parallel_range_sync;
+    }
+    if (!_wal_syncs.empty() && (!parallel || !_range_sync_prepared)) {
+        // Serial mode coalesces the unscheduled suffix. The last worker drains it.
+        return Status::OK();
+    }
+    if (parallel && !_range_sync_prepared) {
+        RETURN_IF_ERROR(_v_wal_writer->prepare_range_sync());
+        _range_sync_prepared = true;
+        parallel = false; // establish the initial durable prefix on the original fd
+    }
+    _wal_syncs.emplace(_wal_appended_offset, false);
+    task = WalSyncTask {begin, _wal_appended_offset, parallel};
+    return Status::OK();
+}
+
+void LoadBlockQueue::_run_wal_sync(WalSyncTask task) {
     std::unique_lock lock(mutex);
-    // A rejected submission can still be retained by the thread pool.
-    while (_wal_ranges[slot].end != 0) {
-        const auto range = _wal_ranges[slot];
+    // The pool may retain a rejected submission. Its reservation was removed.
+    if (_wal_syncs.find(task.end) == _wal_syncs.end()) {
+        return;
+    }
+    for (;;) {
+        if (_wal_sync_failed) {
+            _wal_syncs.erase(task.end);
+            _wal_sync_cv.notify_all();
+            return;
+        }
+        // Preserve serial batching up to worker start unless another range
+        // already owns the suffix. Re-key the reservation without allocating.
+        if (!task.parallel && _wal_syncs.size() == 1 && task.end < _wal_appended_offset) {
+            auto reservation = _wal_syncs.extract(task.end);
+            task.end = reservation.key() = _wal_appended_offset;
+            _wal_syncs.insert(std::move(reservation));
+        }
         lock.unlock();
         Status st;
         const int64_t start_us = MonotonicMicros();
         ASSIGN_STATUS_IF_CATCH_EXCEPTION(
-                st = _v_wal_writer->sync_range(slot, range.begin, range.end), st);
+                st = task.parallel ? _v_wal_writer->sync_range(task.begin, task.end)
+                                   : _v_wal_writer->sync(),
+                st);
         wal_sync_duration_us << (MonotonicMicros() - start_us);
         lock.lock();
-        if (st.ok()) {
-            wal_sync_successes << 1;
+        _finish_wal_sync(task.end, st);
+        if (!_wal_syncs.empty() || _pending_wal_acks.empty()) {
+            return;
         }
-        _finish_wal_range(slot, st);
-        auto next = _reserve_wal_range();
-        if (!next) {
-            break;
+        // A request that arrived in serial mode may still need a fresh snapshot.
+        std::optional<WalSyncTask> next;
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(
+                st = _plan_wal_sync(_pending_wal_acks.rbegin()->first, next), st);
+        if (!st.ok()) {
+            _fail_wal_sync(st);
+            return;
         }
-        slot = *next;
+        DCHECK(next.has_value());
+        task = *next;
     }
 }
 
-void LoadBlockQueue::_finish_wal_range(size_t slot, const Status& st) {
-    _wal_ranges[slot].done = true;
-    if (!st.ok()) {
-        _wal_range_failed = true;
-        _complete_wal_acks(st);
-        _cancel_without_lock(st);
-    }
-    if (_wal_range_failed) {
-        // Other workers may still hold file descriptors. They retire their
-        // own slots on return. A failed interval never advances the prefix.
-        for (auto& range : _wal_ranges) {
-            if (range.done) {
-                range = {};
-                --_wal_range_count;
-            }
-        }
-    } else if (slot == _wal_range_head) {
-        while (_wal_range_count > 0 && _wal_ranges[_wal_range_head].done) {
-            auto& range = _wal_ranges[_wal_range_head];
-            DCHECK_EQ(range.begin, _wal_synced_offset);
-            _wal_synced_offset = range.end;
-            range = {};
-            _wal_range_head = (_wal_range_head + 1) % _wal_ranges.size();
-            --_wal_range_count;
-        }
-        const size_t pending = _pending_wal_acks.size();
-        _complete_wal_acks(st);
-        wal_sync_acked_loads << (pending - _pending_wal_acks.size());
-    }
+void LoadBlockQueue::_fail_wal_sync(const Status& st) {
+    _wal_sync_failed = true;
+    std::erase_if(_wal_syncs, [](const auto& entry) { return entry.second; });
+    _complete_wal_acks(st);
+    _cancel_without_lock(st);
     _wal_sync_cv.notify_all();
 }
 
-void LoadBlockQueue::_run_wal_sync() {
-    std::unique_lock lock(mutex);
-    while (!_pending_wal_acks.empty()) {
-        // Appends after this snapshot can overlap the syscall, but are only
-        // credited by a later successful sync.
-        const size_t target = _wal_appended_offset;
-        lock.unlock();
-        Status st;
-        const int64_t start_us = MonotonicMicros();
-        ASSIGN_STATUS_IF_CATCH_EXCEPTION(st = _v_wal_writer->sync(), st);
-        wal_sync_duration_us << (MonotonicMicros() - start_us);
-        lock.lock();
-        if (!st.ok()) {
-            _complete_wal_acks(st);
-            _cancel_without_lock(st);
-            break;
-        }
-        wal_sync_successes << 1;
-        _wal_synced_offset = target;
-        const size_t pending = _pending_wal_acks.size();
-        _complete_wal_acks(st);
-        wal_sync_acked_loads << (pending - _pending_wal_acks.size());
+void LoadBlockQueue::_finish_wal_sync(size_t end, const Status& st) {
+    auto it = _wal_syncs.find(end);
+    DCHECK(it != _wal_syncs.end());
+    if (!st.ok()) {
+        _wal_syncs.erase(it);
+        _fail_wal_sync(st);
+        return;
     }
-    _wal_sync_in_progress = false;
+    wal_sync_successes << 1;
+    if (_wal_sync_failed) {
+        _wal_syncs.erase(it);
+    } else {
+        it->second = true;
+        if (it == _wal_syncs.begin()) {
+            while (!_wal_syncs.empty() && _wal_syncs.begin()->second) {
+                _wal_synced_offset = _wal_syncs.begin()->first;
+                _wal_syncs.erase(_wal_syncs.begin());
+            }
+            const size_t pending = _pending_wal_acks.size();
+            _complete_wal_acks(st);
+            wal_sync_acked_loads << (pending - _pending_wal_acks.size());
+        }
+    }
     _wal_sync_cv.notify_all();
 }
 
 void LoadBlockQueue::_complete_wal_acks(const Status& wal_status) {
     for (auto it = _pending_wal_acks.begin(); it != _pending_wal_acks.end();) {
-        if (wal_status.ok() && it->end_offset > _wal_synced_offset) {
-            ++it;
-            continue;
+        if (wal_status.ok() && it->first > _wal_synced_offset) {
+            break;
         }
-        it->waiter->result = wal_status;
+        it->second->result = wal_status;
         // In this mode the internal transaction owns the final wakeup.
         if (!wait_internal_group_commit_finish) {
-            it->waiter->finish_dep->set_ready();
+            it->second->finish_dep->set_ready();
         }
         it = _pending_wal_acks.erase(it);
     }
@@ -1151,7 +1136,6 @@ Status LoadBlockQueue::create_wal(int64_t db_id, int64_t tb_id, int64_t wal_id,
         wal_manager->discard_wal_path(wal_id);
         return st;
     }
-    _wal_ranges.resize(_v_wal_writer->range_sync_slots());
     _wal_header_end = _wal_appended_offset = _v_wal_writer->bytes_appended();
     return Status::OK();
 }
@@ -1162,7 +1146,7 @@ Status LoadBlockQueue::close_wal() {
         // register, but submitted workers may still be using the WAL.
         std::unique_lock lock(mutex);
         _wal_closing = true;
-        _wal_sync_cv.wait(lock, [&] { return !_wal_sync_in_progress && _wal_range_count == 0; });
+        _wal_sync_cv.wait(lock, [&] { return _wal_syncs.empty(); });
     }
     if (_v_wal_writer != nullptr) {
         RETURN_IF_ERROR(_v_wal_writer->close());

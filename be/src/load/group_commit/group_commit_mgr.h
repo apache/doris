@@ -25,6 +25,7 @@
 #include <functional>
 #include <future>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -148,32 +149,25 @@ private:
     std::string _wal_base_path;
     std::shared_ptr<VWalWriter> _v_wal_writer;
 
-    struct PendingWalAck {
-        size_t end_offset;
-        std::shared_ptr<WalSyncWaiter> waiter;
-    };
-    std::list<PendingWalAck> _pending_wal_acks;
+    std::multimap<size_t, std::shared_ptr<WalSyncWaiter>> _pending_wal_acks;
     size_t _wal_header_end = 0;
     size_t _wal_appended_offset = 0;
     size_t _wal_synced_offset = 0;
-    struct WalSyncRange {
-        size_t begin = 0;
-        size_t end = 0; // zero denotes a free slot
-        bool done = false;
+    struct WalSyncTask {
+        size_t begin;
+        size_t end;
+        bool parallel;
     };
-    std::vector<WalSyncRange> _wal_ranges;
-    size_t _wal_range_head = 0;
-    size_t _wal_range_count = 0;
-    size_t _wal_requested_offset = 0;
-    bool _wal_range_failed = false;
-    bool _wal_sync_in_progress = false;
+    // End offset -> sync completed. Entries are inserted in WAL append order.
+    std::map<size_t, bool> _wal_syncs;
+    bool _range_sync_prepared = false;
+    bool _wal_sync_failed = false;
     bool _wal_closing = false;
     std::condition_variable _wal_sync_cv;
-    void _run_wal_sync();
-    std::optional<size_t> _reserve_wal_range();
-    Status _submit_wal_range(GroupCommitMgr& mgr);
-    void _run_wal_range(size_t slot);
-    void _finish_wal_range(size_t slot, const Status& st);
+    Status _plan_wal_sync(size_t target, std::optional<WalSyncTask>& task);
+    void _run_wal_sync(WalSyncTask task);
+    void _finish_wal_sync(size_t end, const Status& st);
+    void _fail_wal_sync(const Status& st);
     void _complete_wal_acks(const Status& wal_status);
     Status _remove_load_id_without_lock(const UniqueId& load_id);
 

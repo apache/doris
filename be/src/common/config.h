@@ -1735,7 +1735,7 @@ DECLARE_mString(group_commit_wal_max_disk_limit);
 DECLARE_Bool(group_commit_wait_replay_wal_finish);
 // Require async group commit ACKs to wait for a shared WAL sync on this BE.
 DECLARE_mBool(group_commit_wal_sync_before_ack);
-// Benchmark-only parallel sync for new plaintext WALs on Linux. The contiguous
+// Benchmark-only parallel sync for plaintext WALs on Linux. The contiguous
 // sync boundary is kept in memory; crash replay does not consult that boundary.
 DECLARE_mBool(group_commit_wal_parallel_range_sync);
 // Maximum number of WAL sync workers per BE, configured at startup.

@@ -40,6 +40,7 @@
 #include "runtime/cluster_info.h"
 #include "storage/storage_engine.h"
 #include "util/debug_points.h"
+#include "util/defer_op.h"
 #include "util/thrift_rpc_helper.h"
 
 namespace doris {
@@ -111,20 +112,7 @@ Status WalWriter::init(const io::FileSystemSPtr& fs) {
     const io::FileWriterOptions opts {.sync_parent_on_create = true};
     RETURN_IF_ERROR(fs->create_file(_file_name, &_file_writer, &opts));
 #ifdef __linux__
-    // Open independent file descriptions before the first append so each lane
-    // observes writeback errors independently. Never bypass an encrypted writer.
-    if (config::group_commit_wal_parallel_range_sync && fs == io::global_local_filesystem()) {
-        _range_fds.reserve(config::group_commit_wal_sync_max_threads);
-        for (int i = 0; i < config::group_commit_wal_sync_max_threads; ++i) {
-            int fd;
-            RETRY_ON_EINTR(fd, ::open(_file_name.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW));
-            if (fd < 0) {
-                return io::localfs_error(errno,
-                                         fmt::format("open WAL for range sync: {}", _file_name));
-            }
-            _range_fds.push_back(fd);
-        }
-    }
+    _local_range_sync = fs == io::global_local_filesystem();
 #endif
     LOG(INFO) << "create wal " << _file_name;
     return Status::OK();
@@ -140,13 +128,39 @@ Status WalWriter::sync() {
     return _file_writer->sync();
 }
 
-Status WalWriter::sync_range(size_t slot, size_t begin, size_t end) {
+Status WalWriter::prepare_range_sync() {
+    // Called once under the queue mutex, before admitting range workers. Their
+    // first predecessor syncs the original writer to catch older writeback errors.
+    DCHECK(_range_fds.empty());
+    _range_fds.reserve(config::group_commit_wal_sync_max_threads);
+    for (int i = 0; i < config::group_commit_wal_sync_max_threads; ++i) {
+        int fd;
+        RETRY_ON_EINTR(fd, ::open(_file_name.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW));
+        if (fd < 0) {
+            return io::localfs_error(errno, fmt::format("open WAL for range sync: {}", _file_name));
+        }
+        _range_fds.push_back(fd);
+    }
+    return Status::OK();
+}
+
+Status WalWriter::sync_range(size_t begin, size_t end) {
 #ifdef __linux__
-    DCHECK_LT(slot, _range_fds.size());
     DCHECK_LT(begin, end);
     DBUG_EXECUTE_IF("WalWriter.sync.fail",
                     { return Status::IOError("injected WAL sync failure"); });
-    const int fd = _range_fds[slot];
+    int fd;
+    {
+        // Only running pool workers borrow descriptors. Queued tasks own none.
+        std::lock_guard lock(_range_fd_mutex);
+        DCHECK(!_range_fds.empty());
+        fd = _range_fds.back();
+        _range_fds.pop_back();
+    }
+    Defer release([&] {
+        std::lock_guard lock(_range_fd_mutex);
+        _range_fds.push_back(fd);
+    });
     static const size_t page_size = ::getpagesize();
     const size_t aligned = begin - begin % page_size;
     const size_t length = end - aligned;
