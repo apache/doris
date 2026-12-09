@@ -554,12 +554,21 @@ Status Segment::new_iterator(ReadSchemaSPtr schema, const StorageReadOptions& re
                 options_with_pruned_predicates.col_id_to_predicates[pred->column_id()]
                         ->add_column_predicate(SingleColumnBlockPredicate::create_unique(pred));
             }
+            // A virtual column is computed from its input columns in the block, and FE leaves those
+            // inputs out of output_column_unique_ids. Skipping their read would compute the virtual
+            // column from defaults, e.g. `SELECT c MATCH_ANY 'x' ... WHERE c IS NOT NULL` without
+            // an index on c.
+            std::set<int> virtual_column_inputs;
+            for (const auto& [_, expr_ctx] : read_options.virtual_column_exprs) {
+                expr_ctx->root()->collect_slot_column_ids(virtual_column_inputs);
+            }
             for (const auto& pred : read_options.column_predicates) {
                 const auto pred_cid = pred->column_id();
                 // Key columns may still be required by key range seeks even if the segment zone
                 // map proves their predicates always true. Only mark non-key columns as safe for
                 // the no-need-read path.
                 if (!schema->column(pred_cid)->is_key() &&
+                    !virtual_column_inputs.contains(cast_set<int>(pred_cid)) &&
                     !options_with_pruned_predicates.col_id_to_predicates.contains(pred_cid)) {
                     options_with_pruned_predicates.zonemap_always_true_pred_cols.insert(pred_cid);
                 }

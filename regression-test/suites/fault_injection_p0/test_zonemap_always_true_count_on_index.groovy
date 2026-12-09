@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.action.ProfileAction
+
 suite("test_zonemap_always_true_count_on_index", "p0, nonConcurrent") {
     sql "DROP TABLE IF EXISTS test_zonemap_always_true_count_on_index"
     sql "set enable_count_on_index_pushdown = true"
@@ -158,21 +160,19 @@ suite("test_zonemap_always_true_count_on_index", "p0, nonConcurrent") {
     // were dropped by the zone map first.
     sql """ set enable_profile = true; """
     def pageSkipQueryId = "test_zone_map_delete_page_skip_" + System.currentTimeMillis()
-    profile(pageSkipQueryId) {
-        run {
-            sql "/* ${pageSkipQueryId} */ select count(*) from ${pageSkipTable} where v1 >= 1"
-        }
-        check { profileString, exception ->
-            def matcher = java.util.regex.Pattern
-                    .compile("RowsDelFiltered:\\s*(?:[\\d.]+[KMB]?\\s*\\()?(\\d+)\\)?")
-                    .matcher(profileString)
-            assertTrue(matcher.find(), "RowsDelFiltered is missing from the profile")
-            def rowsDelFiltered = Integer.parseInt(matcher.group(1))
-            log.info("rows the delete condition filtered one by one: {}", rowsDelFiltered)
-            assertTrue(rowsDelFiltered < 50000,
-                       "expected whole pages to be skipped, RowsDelFiltered=" + rowsDelFiltered)
-        }
-    }
+    sql "/* ${pageSkipQueryId} */ select count(*) from ${pageSkipTable} where v1 >= 1"
+    // A profile can be fetched before the scan counters arrive, so wait until it is COMPLETE and
+    // carries the counter.
+    def profileString = new ProfileAction(context)
+            .getProfileBySql(pageSkipQueryId, ["RowsDelFiltered"])
+    def matcher = java.util.regex.Pattern
+            .compile("RowsDelFiltered:\\s*(?:[\\d.]+[KMB]?\\s*\\()?(\\d+)\\)?")
+            .matcher(profileString)
+    assertTrue(matcher.find(), "RowsDelFiltered is missing from the profile")
+    def rowsDelFiltered = Integer.parseInt(matcher.group(1))
+    log.info("rows the delete condition filtered one by one: {}", rowsDelFiltered)
+    assertTrue(rowsDelFiltered < 50000,
+               "expected whole pages to be skipped, RowsDelFiltered=" + rowsDelFiltered)
     sql """ set enable_profile = false; """
 
     sql """ DROP TABLE IF EXISTS ${pageSkipTable} """
@@ -219,4 +219,37 @@ suite("test_zonemap_always_true_count_on_index", "p0, nonConcurrent") {
 
     sql "SET show_hidden_columns = false;"
     sql "DROP TABLE IF EXISTS ${versionTable}"
+
+    // A predicate proved true still leaves its column readable when a virtual column reads it.
+    // FE turns the MATCH projection below into a scan virtual column and keeps `content` out of
+    // the output columns. With no index on `content` the virtual column is computed from the
+    // column data, so dropping `content IS NOT NULL` or `content != 'zz'` must not skip the read.
+    sql "DROP TABLE IF EXISTS test_zonemap_always_true_virtual_column_input"
+    sql """
+        CREATE TABLE test_zonemap_always_true_virtual_column_input (
+            k1 INT,
+            content TEXT
+        ) ENGINE=OLAP
+        DUPLICATE KEY(k1)
+        DISTRIBUTED BY HASH(k1) BUCKETS 1
+        PROPERTIES (
+            "replication_num" = "1",
+            "disable_auto_compaction" = "true"
+        );
+    """
+    sql """
+        INSERT INTO test_zonemap_always_true_virtual_column_input VALUES
+            (1, 'hello world'), (2, 'foo bar baz'), (3, 'hello doris');
+    """
+    sql "sync"
+    sql "set enable_match_without_inverted_index = true"
+
+    qt_virtual_column_input_is_not_null """
+        SELECT k1, content MATCH_ANY 'hello' FROM test_zonemap_always_true_virtual_column_input
+        WHERE content IS NOT NULL ORDER BY k1
+    """
+    qt_virtual_column_input_ne """
+        SELECT k1, content MATCH_ANY 'hello' FROM test_zonemap_always_true_virtual_column_input
+        WHERE content != 'zz' ORDER BY k1
+    """
 }

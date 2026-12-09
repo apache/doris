@@ -29,3 +29,14 @@
 
 -- !version_not_placeholder --
 3
+
+-- !virtual_column_input_is_not_null --
+1	true
+2	false
+3	true
+
+-- !virtual_column_input_ne --
+1	true
+2	false
+3	true
+
