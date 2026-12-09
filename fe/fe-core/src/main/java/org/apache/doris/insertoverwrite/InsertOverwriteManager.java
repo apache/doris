@@ -177,14 +177,37 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable, Ab
         }
     }
 
-    // this func should in lock scope of getLock(groupId)
-    public void recordPartitionPairs(long groupId, List<Long> oldIds, List<Long> newIds) {
-        Map<Long, Long> relations = partitionPairs.get(groupId);
+    // The caller holds getLock(groupId). Registration and ALTER serialize on the table write lock.
+    public void recordPartitionPairs(long groupId, OlapTable table, List<Long> oldIds, List<Long> newIds)
+            throws DdlException {
         Preconditions.checkArgument(oldIds.size() == newIds.size());
-        for (int i = 0; i < oldIds.size(); i++) {
-            relations.put(oldIds.get(i), newIds.get(i));
-            if (LOG.isDebugEnabled()) {
-                LOG.debug("recorded partition pairs: [" + oldIds.get(i) + ", " + newIds.get(i) + "]");
+        table.writeLockOrDdlException();
+        try {
+            // An ALTER may have completed while temporary tablets were being allocated.
+            checkMutablePartitions(table, oldIds);
+            Map<Long, Long> relations = partitionPairs.get(groupId);
+            for (int i = 0; i < oldIds.size(); i++) {
+                relations.put(oldIds.get(i), newIds.get(i));
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("recorded partition pairs: [{}, {}]", oldIds.get(i), newIds.get(i));
+                }
+            }
+        } finally {
+            table.writeUnlock();
+        }
+    }
+
+    /** Keep registered originals writable until their replacements are published or rolled back. */
+    public void checkNoPartitionOverwrite(OlapTable table, Set<Long> partitionIds) throws DdlException {
+        Preconditions.checkState(table.isWriteLockHeldByCurrentThread());
+        for (long partitionId : partitionIds) {
+            for (Entry<Long, Map<Long, Long>> group : partitionPairs.entrySet()) {
+                if (group.getValue().containsKey(partitionId)) {
+                    throw new DdlException("Cannot make partition " + table.getPartition(partitionId).getName()
+                            + " (id=" + partitionId + ") in table " + table.getName() + " (id=" + table.getId()
+                            + ") immutable while automatic overwrite task group " + group.getKey()
+                            + " is running; retry the ALTER");
+                }
             }
         }
     }
@@ -233,8 +256,8 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable, Ab
         targetTable.writeLockOrDdlException();
         try {
             Map<Long, Long> relations = partitionPairs.get(groupId);
-            // An ALTER can make an original immutable after its temporary replacement was created.
-            // Validate every original before any swap, under the same lock that excludes ALTER.
+            // Registered originals cannot become immutable through ALTER. Still validate the originals
+            // under the replacement lock, including whether another DDL removed them.
             checkMutablePartitions(targetTable, relations.keySet());
             ArrayList<String> oldNames = new ArrayList<>();
             ArrayList<String> newNames = new ArrayList<>();
@@ -314,6 +337,10 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable, Ab
         for (Entry<Long, InsertOverwriteTask> entry : copyTasks.entrySet()) {
             taskFail(entry.getKey());
         }
+        // No old group can publish after Master takeover. Do not retain its ALTER exclusions.
+        partitionPairs.clear();
+        taskLocks.clear();
+        taskGroups.clear();
     }
 
     // cancel it. should try to remove them after.

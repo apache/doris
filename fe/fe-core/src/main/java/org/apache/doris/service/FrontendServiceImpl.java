@@ -5135,7 +5135,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 for (String newPartName : newTempNames) {
                     newPartitionIds.add(olapTable.getPartition(newPartName).getId()); // put [7 8]
                 }
-                overwriteManager.recordPartitionPairs(taskGroupId, pendingPartitionIds, newPartitionIds);
+                overwriteManager.recordPartitionPairs(taskGroupId, olapTable, pendingPartitionIds, newPartitionIds);
 
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("partition replacement: ");

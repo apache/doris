@@ -855,7 +855,7 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void overwriteRejectsImmutablePartitionBeforePublication(boolean waitForTableLock) throws Exception {
+    void overwriteBlocksImmutableAlterBeforePublication(boolean waitForTableLock) throws Exception {
         String name = "overwrite_mutable_before_publish_" + waitForTableLock;
         OlapTable table = createOverwriteTable(name);
         InsertOverwriteManager manager = Env.getCurrentEnv().getInsertOverwriteManager();
@@ -867,38 +867,138 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
             TReplacePartitionResult result = replaceRequest(table, groupId, List.of(p3, p4));
             Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode(), result.toString());
             Assertions.assertEquals(2, table.getAllTempPartitions().size());
-            DdlException error;
             if (waitForTableLock) {
                 CountDownLatch publishing = new CountDownLatch(1);
-                Future<DdlException> publication;
+                Future<?> publication;
                 table.writeLock();
                 try {
                     publication = executor.submit(() -> {
                         publishing.countDown();
-                        return Assertions.assertThrows(DdlException.class,
-                                () -> manager.replacePartitionsOfTaskGroup(groupId, table, false));
+                        Assertions.assertDoesNotThrow(() -> manager.taskGroupSuccess(groupId, table, false));
                     });
                     Assertions.assertTrue(publishing.await(10, TimeUnit.SECONDS));
-                    // The publisher cannot acquire the table lock before this ALTER completes.
-                    alterTableSync("ALTER TABLE tz_auto." + name + " MODIFY PARTITION p4 SET ('mutable'='false')");
+                    assertImmutableAlterBlocked(table, "p4");
                 } finally {
                     table.writeUnlock();
                 }
-                error = publication.get(10, TimeUnit.SECONDS);
+                publication.get(10, TimeUnit.SECONDS);
             } else {
-                alterTableSync("ALTER TABLE tz_auto." + name + " MODIFY PARTITION p4 SET ('mutable'='false')");
-                error = Assertions.assertThrows(DdlException.class,
-                        () -> manager.replacePartitionsOfTaskGroup(groupId, table, false));
+                assertImmutableAlterBlocked(table, "p4");
+                manager.taskGroupSuccess(groupId, table, false);
             }
-            Assertions.assertTrue(error.getMessage().contains("immutable partition p4"), error.getMessage());
-            Assertions.assertEquals(p3, table.getPartition("p3").getId());
+            Assertions.assertNotEquals(p3, table.getPartition("p3").getId());
+            Assertions.assertNotEquals(p4, table.getPartition("p4").getId());
+            Assertions.assertTrue(table.getPartitionInfo().getIsMutable(table.getPartition("p4").getId()));
+            // Publication releases the exclusion, so the same ALTER can now complete.
+            alterTableSync("ALTER TABLE tz_auto." + name + " MODIFY PARTITION p4 SET ('mutable'='false')");
+            Assertions.assertFalse(table.getPartitionInfo().getIsMutable(table.getPartition("p4").getId()));
+        } finally {
+            executor.shutdownNow();
+            if (manager.getLock(groupId) != null) {
+                manager.taskGroupFail(groupId);
+            }
+        }
+        Assertions.assertTrue(table.getAllTempPartitions().isEmpty());
+    }
+
+    private void assertImmutableAlterBlocked(OlapTable table, String partitions) {
+        Exception error = Assertions.assertThrows(Exception.class, () -> alterTableSync("ALTER TABLE tz_auto."
+                + table.getName() + " MODIFY PARTITION " + partitions + " SET ('mutable'='false')"));
+        Assertions.assertTrue(error.getMessage().contains("immutable while automatic overwrite task group"),
+                error.getMessage());
+    }
+
+    @Test
+    void overwriteRejectsImmutableOriginalAfterTemporaryAllocation() throws Exception {
+        OlapTable table = createOverwriteTable("overwrite_mutable_during_allocation");
+        InsertOverwriteManager manager = Env.getCurrentEnv().getInsertOverwriteManager();
+        long groupId = manager.registerTaskGroup(table);
+        long p4 = table.getPartition("p4").getId();
+        Env env = Mockito.spy(Env.getCurrentEnv());
+        Mockito.doAnswer(invocation -> {
+            invocation.callRealMethod();
+            alterTableSync("ALTER TABLE tz_auto." + table.getName()
+                    + " MODIFY PARTITION p4 SET ('mutable'='false')");
+            return null;
+        }).when(env).addPartitionLike(Mockito.any(), Mockito.eq(table.getName()), Mockito.any());
+        try (MockedStatic<Env> mocked = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+            mocked.when(Env::getCurrentEnv).thenReturn(env);
+            TReplacePartitionResult result = replaceRequest(table, groupId, List.of(p4));
+            Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, result.getStatus().getStatusCode());
+            Assertions.assertTrue(result.getStatus().getErrorMsgs().toString().contains("immutable partition p4"));
             Assertions.assertEquals(p4, table.getPartition("p4").getId());
             Assertions.assertFalse(table.getPartitionInfo().getIsMutable(p4));
         } finally {
-            executor.shutdownNow();
             manager.taskGroupFail(groupId);
         }
         Assertions.assertTrue(table.getAllTempPartitions().isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void overwriteFailureReleasesMutableAlter(boolean masterTakeover) throws Exception {
+        OlapTable table = createOverwriteTable("overwrite_mutable_cleanup_" + masterTakeover);
+        InsertOverwriteManager manager = Env.getCurrentEnv().getInsertOverwriteManager();
+        long groupId = manager.registerTaskGroup(table);
+        long p3 = table.getPartition("p3").getId();
+        long p4 = table.getPartition("p4").getId();
+        try {
+            Assertions.assertEquals(TStatusCode.OK,
+                    replaceRequest(table, groupId, List.of(p4)).getStatus().getStatusCode());
+            // Reject the complete batch before changing p3, even though only p4 is registered.
+            assertImmutableAlterBlocked(table, "(p3, p4)");
+            Assertions.assertTrue(table.getPartitionInfo().getIsMutable(p3));
+            Assertions.assertTrue(table.getPartitionInfo().getIsMutable(p4));
+            // An unrelated partition and mutable=true remain available during the overwrite.
+            alterTableSync("ALTER TABLE tz_auto." + table.getName()
+                    + " MODIFY PARTITION p3 SET ('mutable'='false')");
+            alterTableSync("ALTER TABLE tz_auto." + table.getName()
+                    + " MODIFY PARTITION p4 SET ('mutable'='true')");
+            if (masterTakeover) {
+                manager.allTaskFail();
+            } else {
+                manager.taskGroupFail(groupId);
+            }
+            Assertions.assertNull(manager.getLock(groupId));
+            Assertions.assertTrue(table.getAllTempPartitions().isEmpty());
+            alterTableSync("ALTER TABLE tz_auto." + table.getName()
+                    + " MODIFY PARTITION p4 SET ('mutable'='false')");
+            Assertions.assertFalse(table.getPartitionInfo().getIsMutable(p4));
+        } finally {
+            if (manager.getLock(groupId) != null) {
+                manager.taskGroupFail(groupId);
+            }
+        }
+    }
+
+    @Test
+    void overwriteCleanupKeepsOtherGroupsProtected() throws Exception {
+        OlapTable table = createOverwriteTable("overwrite_mutable_two_groups");
+        InsertOverwriteManager manager = Env.getCurrentEnv().getInsertOverwriteManager();
+        long first = manager.registerTaskGroup(table);
+        long second = manager.registerTaskGroup(table);
+        long p3 = table.getPartition("p3").getId();
+        long p4 = table.getPartition("p4").getId();
+        try {
+            Assertions.assertEquals(TStatusCode.OK,
+                    replaceRequest(table, first, List.of(p3)).getStatus().getStatusCode());
+            Assertions.assertEquals(TStatusCode.OK,
+                    replaceRequest(table, second, List.of(p4)).getStatus().getStatusCode());
+            manager.taskGroupFail(first);
+            assertImmutableAlterBlocked(table, "p4");
+            manager.taskGroupFail(second);
+            alterTableSync("ALTER TABLE tz_auto." + table.getName()
+                    + " MODIFY PARTITION p4 SET ('mutable'='false')");
+            Assertions.assertFalse(table.getPartitionInfo().getIsMutable(p4));
+            Assertions.assertTrue(table.getAllTempPartitions().isEmpty());
+        } finally {
+            if (manager.getLock(first) != null) {
+                manager.taskGroupFail(first);
+            }
+            if (manager.getLock(second) != null) {
+                manager.taskGroupFail(second);
+            }
+        }
     }
 
     @Test
