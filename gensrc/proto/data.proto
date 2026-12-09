@@ -85,6 +85,5 @@ message PBlock {
     optional segment_v2.CompressionTypePB compression_type = 5 [default = SNAPPY];
     optional int32 be_exec_version = 6 [default = 0];
     // Exchange-only proof that every row has passed the given runtime filters.
-    optional fixed64 applied_runtime_filters_low = 7;
-    optional fixed64 applied_runtime_filters_high = 8;
+    optional fixed64 applied_runtime_filters = 7;
 }
