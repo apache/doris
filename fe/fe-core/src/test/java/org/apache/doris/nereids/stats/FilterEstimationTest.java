@@ -21,6 +21,7 @@ import org.apache.doris.analysis.IntLiteral;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
@@ -63,6 +64,84 @@ import java.util.List;
 import java.util.Map;
 
 class FilterEstimationTest {
+    @Test
+    public void testNestedOrEstimationWork() {
+        double rowCount = 1_000_000;
+        ColumnStatistic columnStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setAvgSizeByte(4).setNumNulls(0)
+                .setMinValue(0).setMaxValue(100).build();
+        StatisticsBuilder builder = new StatisticsBuilder().setRowCount(rowCount);
+        SlotReference leafSlot = new SlotReference("leaf", IntegerType.INSTANCE);
+        builder.putColumnStatistics(leafSlot, columnStats);
+        ComparisonPredicate leaf = new GreaterThan(leafSlot, new IntegerLiteral(50));
+        Expression firstBranch = leaf;
+        Expression laterBranch = leaf;
+        double selectivity = 0.5;
+        for (int i = 0; i < 5; i++) {
+            SlotReference a = new SlotReference("a" + i, IntegerType.INSTANCE);
+            SlotReference b = new SlotReference("b" + i, IntegerType.INSTANCE);
+            builder.putColumnStatistics(a, columnStats).putColumnStatistics(b, columnStats);
+            Expression aPredicate = new GreaterThan(a, new IntegerLiteral(50));
+            Expression bPredicate = new GreaterThan(b, new IntegerLiteral(50));
+            firstBranch = new Or(new And(bPredicate, firstBranch), aPredicate);
+            laterBranch = new Or(aPredicate, new And(bPredicate, laterBranch));
+            // P(A or (B and previous)) for independent predicates.
+            selectivity = 0.5 + 0.25 * selectivity;
+        }
+        SlotReference nullable = new SlotReference("nullable", IntegerType.INSTANCE);
+        builder.putColumnStatistics(nullable, new ColumnStatisticBuilder(columnStats).setNumNulls(10_000).build());
+
+        CountingFilterEstimation first = new CountingFilterEstimation(leaf);
+        Statistics firstResult = first.estimate(firstBranch, builder.build());
+        CountingFilterEstimation later = new CountingFilterEstimation(leaf);
+        Statistics laterResult = later.estimate(laterBranch, builder.build());
+
+        Assertions.assertEquals(rowCount * selectivity, firstResult.getRowCount(), 0.01);
+        Assertions.assertEquals(firstResult.getRowCount(), laterResult.getRowCount(), 0.01);
+        Assertions.assertEquals(10_000 * selectivity, laterResult.findColumnStatistics(nullable).numNulls, 0.01);
+        Assertions.assertEquals(100, laterResult.findColumnStatistics(nullable).ndv, 0.01);
+        Assertions.assertEquals(1, first.visits);
+        Assertions.assertTrue(later.visits <= 8, "Nested OR repeatedly estimated the same leaf: " + later.visits);
+
+        StatisticsBuilder emptyInput = new StatisticsBuilder().setRowCount(0);
+        for (Map.Entry<Expression, ColumnStatistic> entry : builder.getExpressionColumnStatsEntries()) {
+            emptyInput.putColumnStatistics(entry.getKey(), ColumnStatistic.UNKNOWN);
+        }
+        Statistics emptyResult = new FilterEstimation().estimate(laterBranch, emptyInput.build());
+        Assertions.assertEquals(0, emptyResult.getRowCount());
+    }
+
+    @Test
+    public void testShallowOrPreservesCorrelatedOverlap() {
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE);
+        ColumnStatistic columnStats = new ColumnStatisticBuilder(1000)
+                .setNdv(10).setNumNulls(0).setMinValue(1).setMaxValue(10).build();
+        Statistics input = new StatisticsBuilder().setRowCount(1000)
+                .putColumnStatistics(a, columnStats).putColumnStatistics(b, columnStats).build();
+        Expression aEquals = new EqualTo(a, new IntegerLiteral(1));
+        Expression predicate = new Or(aEquals, new And(aEquals, new EqualTo(b, new IntegerLiteral(1))));
+        // The right branch is a subset of the left branch, not an independent predicate.
+        Assertions.assertEquals(100, new FilterEstimation().estimate(predicate, input).getRowCount(), 0.01);
+    }
+
+    private static class CountingFilterEstimation extends FilterEstimation {
+        private final ComparisonPredicate target;
+        private int visits;
+
+        CountingFilterEstimation(ComparisonPredicate target) {
+            this.target = target;
+        }
+
+        @Override
+        public Statistics visitComparisonPredicate(ComparisonPredicate predicate, EstimationContext context) {
+            if (predicate == target) {
+                visits++;
+            }
+            return super.visitComparisonPredicate(predicate, context);
+        }
+    }
+
     // a > 500 or b < 100
     // b isNaN
     @Test

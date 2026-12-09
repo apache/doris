@@ -83,6 +83,10 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
     public static final double DEFAULT_LIKE_COMPARISON_SELECTIVITY = 0.2;
     public static final double DEFAULT_ISNULL_SELECTIVITY = 0.005;
 
+    // An exact OR overlap visits the right subtree twice. Limit the depth of subtrees containing
+    // another OR that can be re-estimated, so repeated visits cannot grow with the total tree depth.
+    private static final int MAX_OR_OVERLAP_DEPTH = 8;
+
     public FilterEstimation() {
     }
 
@@ -147,6 +151,9 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
     @Override
     public Statistics visitOr(Or or, EstimationContext context) {
         List<Expression> children = or.children();
+        if (children.size() <= 1) {
+            throw new IllegalArgumentException("or expression abnormal: " + or);
+        }
         Set<Slot> leftInputSlots = Sets.newHashSet(children.get(0).getInputSlots());
         Statistics leftStats = children.get(0).accept(this, context);
         // A predicate can return key column statistics whose ndv is larger than its output row count.
@@ -157,15 +164,26 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
         // overestimated.
         leftStats.enforceValid();
         Statistics outputStats = leftStats;
-        Preconditions.checkArgument(children.size() > 1, "and expression abnormal: " + or);
         for (int i = 1; i < children.size(); i++) {
             Expression child = children.get(i);
-            Statistics andStats = child.accept(this, new EstimationContext(leftStats));
-            // andStats.row should be less than leftStats.row.
-            // To avoid extreme values in the derivation of statistics, in some cases, we will set a lower limit
-            // for the results of derivation. The lower limit may cause andStats.row > leftStats.row.
-            double andStatsRowCount = Math.min(andStats.getRowCount(), leftStats.getRowCount());
-            Statistics rightStats = child.accept(this, context);
+            Statistics rightStats;
+            double andStatsRowCount;
+            if (child.getDepth() > MAX_OR_OVERLAP_DEPTH && child.anyMatch(Or.class::isInstance)) {
+                // Preserve the right branch's own column statistics, but avoid recursively estimating
+                // the entire subtree again just for the intersection. Assume independent selectivities
+                // for this overlap. Shallow branches and branches without nested ORs still use the
+                // input-dependent estimation below.
+                rightStats = child.accept(this, context);
+                double leftRows = leftStats.getRowCount();
+                double rightRows = rightStats.getRowCount();
+                andStatsRowCount = Math.min(leftRows, rightRows) * Math.min(1.0,
+                        StatsMathUtil.divide(Math.max(leftRows, rightRows), context.statistics.getRowCount()));
+            } else {
+                Statistics andStats = child.accept(this, new EstimationContext(leftStats));
+                // Some estimations have a lower limit, which can make andStats.row > leftStats.row.
+                andStatsRowCount = Math.min(andStats.getRowCount(), leftStats.getRowCount());
+                rightStats = child.accept(this, context);
+            }
             rightStats.enforceValid();
             double rowCount = leftStats.getRowCount() + rightStats.getRowCount() - andStatsRowCount;
             Statistics orStats = context.statistics.withRowCount(rowCount);
