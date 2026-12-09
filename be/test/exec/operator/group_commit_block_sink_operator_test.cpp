@@ -23,11 +23,16 @@
 #include "core/column/column_array.h"
 #include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
+#include "core/column/column_variant.h"
 #include "core/column/column_vector.h"
+#include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_variant.h"
+#include "core/data_type/data_type_variant_v2.h"
 #include "exec/sink/vtablet_block_convertor.h"
+#include "load/group_commit/group_commit_mgr.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/mock/mock_descriptors.h"
 #include "util/defer_op.h"
@@ -211,6 +216,96 @@ TEST_F(GroupCommitAnnValidationTest, ResolveIndexMetadataByName) {
     schema.indexes = {&index};
     column.set_unique_id(18);
     EXPECT_FALSE(sink._init_ann_validation().ok());
+}
+
+class GroupCommitVariantQueueTest : public testing::Test {
+protected:
+    std::shared_ptr<std::atomic_size_t> bytes = std::make_shared<std::atomic_size_t>(0);
+    DataTypes v1_types {make_nullable(std::make_shared<DataTypeVariant>(0, false))};
+    DataTypes v2_types {make_nullable(std::make_shared<DataTypeVariantV2>(0, false))};
+
+    std::shared_ptr<LoadBlockQueue> queue(int64_t id, DataTypes types) {
+        auto label = "variant_queue_" + std::to_string(id);
+        return std::make_shared<LoadBlockQueue>(UniqueId(0, id), label, id, 1, 1, bytes, false,
+                                                10000, 67108864, std::move(types));
+    }
+
+    void check_column_mismatch(const DataTypes& types, const DataTypes& wrong_types) {
+        RuntimeState state;
+        auto load_id = UniqueId(0, 3);
+        auto destination = queue(1, types);
+        auto wrong_column = wrong_types[0]->create_column();
+        wrong_column->insert_default();
+        // Even correctly labelled metadata must not hide the wrong physical column.
+        auto wrong = Block::create_shared(
+                ColumnsWithTypeAndName {{std::move(wrong_column), types[0], "v"}});
+        EXPECT_FALSE(destination->add_block(&state, wrong, false, load_id).ok());
+        EXPECT_TRUE(destination->_block_queue.empty());
+        EXPECT_EQ(bytes->load(), 0);
+        EXPECT_TRUE(destination->status.ok());
+
+        auto right_column = types[0]->create_column();
+        right_column->insert_default();
+        auto right = Block::create_shared(
+                ColumnsWithTypeAndName {{std::move(right_column), types[0], "v"}});
+        ASSERT_TRUE(destination->add_block(&state, right, false, load_id).ok());
+        EXPECT_EQ(destination->_block_queue.size(), 1);
+        const auto accepted_bytes = bytes->load();
+        EXPECT_FALSE(destination->add_block(&state, wrong, false, load_id).ok());
+        EXPECT_EQ(destination->_block_queue.size(), 1);
+        EXPECT_EQ(bytes->load(), accepted_bytes);
+        EXPECT_TRUE(destination->status.ok());
+        destination->cancel(Status::Cancelled("test finished"));
+        EXPECT_EQ(bytes->load(), 0);
+    }
+};
+
+TEST_F(GroupCommitVariantQueueTest, ReuseOnlyMatchingExecutionTypes) {
+    GroupCommitTable table(nullptr, nullptr, 1, 2, bytes, nullptr);
+    auto v1 = queue(1, v1_types);
+    auto v2 = queue(2, v2_types);
+    table._load_block_queues.emplace(v1->load_instance_id, v1);
+    table._load_block_queues.emplace(v2->load_instance_id, v2);
+    auto create_dep = Dependency::create_shared(0, 0, "create", true);
+    auto put_dep = Dependency::create_shared(0, 0, "put", true);
+    std::shared_ptr<LoadBlockQueue> result;
+    ASSERT_TRUE(table.get_first_block_load_queue(2, 1, 1, UniqueId(0, 3), result, 8,
+                                                 TGroupCommitMode::SYNC_MODE, create_dep, put_dep,
+                                                 v2_types)
+                        .ok());
+    EXPECT_EQ(result, v2);
+    ASSERT_TRUE(table.get_first_block_load_queue(2, 1, 1, UniqueId(0, 4), result, 8,
+                                                 TGroupCommitMode::SYNC_MODE, create_dep, put_dep,
+                                                 v1_types)
+                        .ok());
+    EXPECT_EQ(result, v1);
+    // TVF nullability must not force a new queue for a NOT NULL input column.
+    EXPECT_TRUE(v1->matches_data_types({remove_nullable(v1_types[0])}));
+    EXPECT_TRUE(v2->matches_data_types({remove_nullable(v2_types[0])}));
+    EXPECT_EQ(v1->group_commit_load_count.load(), 1);
+    EXPECT_EQ(v2->group_commit_load_count.load(), 1);
+}
+
+TEST_F(GroupCommitVariantQueueTest, RejectActualColumnMismatchBeforeEnqueue) {
+    check_column_mismatch(v1_types, v2_types);
+    check_column_mismatch(v2_types, v1_types);
+}
+
+TEST_F(GroupCommitVariantQueueTest, PlanSwitchFailureIsReportedAndCleanedUp) {
+    GroupCommitTable table(nullptr, nullptr, 1, 2, bytes, nullptr);
+    auto load_id = UniqueId(0, 3);
+    table._incompatible_load_ids.emplace(load_id);
+    auto create_dep = Dependency::create_shared(0, 0, "create", true);
+    auto put_dep = Dependency::create_shared(0, 0, "put", true);
+    std::shared_ptr<LoadBlockQueue> result;
+    auto status = table.get_first_block_load_queue(2, 1, 1, load_id, result, 8,
+                                                   TGroupCommitMode::SYNC_MODE, create_dep, put_dep,
+                                                   v1_types);
+    EXPECT_FALSE(status.ok());
+    EXPECT_EQ(result, nullptr);
+    EXPECT_TRUE(table._create_plan_deps.empty());
+    table.remove_load_id(load_id);
+    EXPECT_TRUE(table._incompatible_load_ids.empty());
 }
 
 } // namespace doris
