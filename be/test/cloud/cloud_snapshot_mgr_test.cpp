@@ -119,15 +119,6 @@ TEST_F(CloudSnapshotMgrTest, TestConvertRowsets) {
     auto tablet_meta = std::make_shared<TabletMeta>();
     tablet_meta->init_from_pb(input_meta_pb);
 
-    TabletSchemaSPtr local_tablet_schema = std::make_shared<TabletSchema>();
-    local_tablet_schema->init_from_pb(input_meta_pb.schema());
-
-    // reset the index id
-    input_schema->mutable_index(0)->set_index_id(2001);
-    input_schema->mutable_index(1)->set_index_id(2002);
-    rowset_meta->mutable_tablet_schema()->mutable_index(0)->set_index_id(2001);
-    rowset_meta->mutable_tablet_schema()->mutable_index(1)->set_index_id(2002);
-
     CloudTabletSPtr target_tablet = std::make_shared<CloudTablet>(*_engine, tablet_meta);
     StorageResource storage_resource {_fs};
     std::unordered_map<std::string, std::string> file_mapping;
@@ -167,55 +158,84 @@ TEST_F(CloudSnapshotMgrTest, TestConvertRowsets) {
     EXPECT_TRUE(status.ok());
 }
 
-TEST_F(CloudSnapshotMgrTest, TestRenameIndexIds) {
-    TabletSchemaPB source_schema_pb;
-    source_schema_pb.set_keys_type(KeysType::DUP_KEYS);
-    source_schema_pb.set_num_short_key_columns(1);
-    source_schema_pb.set_num_rows_per_row_block(1024);
-    source_schema_pb.set_compress_kind(COMPRESS_LZ4);
+TEST_F(CloudSnapshotMgrTest, ConvertRowsetsPreservesMultipleInvertedIndexesOnSameColumn) {
+    TabletMetaPB input_meta_pb;
+    input_meta_pb.set_tablet_id(1000);
+    input_meta_pb.set_schema_hash(123456);
+    *input_meta_pb.mutable_tablet_uid() = TabletUid::gen_uid().to_proto();
 
-    ColumnPB* col1 = source_schema_pb.add_column();
+    TabletSchemaPB* input_schema = input_meta_pb.mutable_schema();
+    input_schema->set_keys_type(KeysType::DUP_KEYS);
+    input_schema->set_num_short_key_columns(1);
+    input_schema->set_num_rows_per_row_block(1024);
+    input_schema->set_compress_kind(COMPRESS_LZ4);
+
+    ColumnPB* col1 = input_schema->add_column();
     col1->set_unique_id(1);
     col1->set_name("col1");
     col1->set_type("INT");
     col1->set_is_key(true);
     col1->set_aggregation("NONE");
 
-    ColumnPB* col2 = source_schema_pb.add_column();
+    ColumnPB* col2 = input_schema->add_column();
     col2->set_unique_id(2);
-    col2->set_name("col2");
+    col2->set_name("txt");
     col2->set_type("VARCHAR");
     col2->set_is_key(false);
-    col2->set_aggregation("REPLACE");
+    col2->set_aggregation("NONE");
 
-    doris::TabletIndexPB* index1 = source_schema_pb.add_index();
-    index1->set_index_id(1001);
-    index1->set_index_name("test_index1");
-    index1->set_index_type(IndexType::BITMAP);
-    index1->add_col_unique_id(2);
+    doris::TabletIndexPB* idx_icu = input_schema->add_index();
+    idx_icu->set_index_id(1001);
+    idx_icu->set_index_name("idx_icu");
+    idx_icu->set_index_type(IndexType::INVERTED);
+    idx_icu->add_col_unique_id(2);
+    (*idx_icu->mutable_properties())["analyzer"] = "icu";
 
-    doris::TabletIndexPB* index2 = source_schema_pb.add_index();
-    index2->set_index_id(1002);
-    index2->set_index_name("test_index2");
-    index2->set_index_type(IndexType::INVERTED);
-    index2->add_col_unique_id(2);
+    doris::TabletIndexPB* idx_bigram = input_schema->add_index();
+    idx_bigram->set_index_id(1002);
+    idx_bigram->set_index_name("idx_bigram");
+    idx_bigram->set_index_type(IndexType::INVERTED);
+    idx_bigram->add_col_unique_id(2);
+    (*idx_bigram->mutable_properties())["analyzer"] = "bigram";
 
-    TabletSchemaSPtr local_tablet_schema = std::make_shared<TabletSchema>();
-    local_tablet_schema->init_from_pb(source_schema_pb);
+    RowsetMetaPB* rowset_meta = input_meta_pb.add_rs_metas();
+    RowsetId rowset_id;
+    rowset_id.init(10000);
+    rowset_meta->set_rowset_id(0);
+    rowset_meta->set_rowset_id_v2(rowset_id.to_string());
+    rowset_meta->set_tablet_id(1000);
+    rowset_meta->set_txn_id(2000);
+    rowset_meta->set_num_segments(1);
+    rowset_meta->set_num_rows(10);
+    rowset_meta->set_start_version(2);
+    rowset_meta->set_end_version(2);
+    rowset_meta->set_rowset_state(RowsetStatePB::VISIBLE);
+    rowset_meta->set_newest_write_timestamp(1000);
+    rowset_meta->mutable_tablet_schema()->CopyFrom(*input_schema);
 
-    // reset the index id
-    source_schema_pb.mutable_index(0)->set_index_id(2001);
-    source_schema_pb.mutable_index(1)->set_index_id(2002);
+    auto tablet_meta = std::make_shared<TabletMeta>();
+    tablet_meta->init_from_pb(input_meta_pb);
+    CloudTabletSPtr target_tablet = std::make_shared<CloudTablet>(*_engine, tablet_meta);
+    StorageResource storage_resource {_fs};
+    std::unordered_map<std::string, std::string> file_mapping;
 
-    Status status = _snapshot_mgr->_rename_index_ids(source_schema_pb, local_tablet_schema);
-    EXPECT_TRUE(status.ok());
-    EXPECT_EQ(source_schema_pb.index_size(), 2);
-    EXPECT_EQ(source_schema_pb.index(0).index_id(), 1001);
-    EXPECT_EQ(source_schema_pb.index(0).index_name(), "test_index1");
-    EXPECT_EQ(source_schema_pb.index(0).index_type(), IndexType::BITMAP);
-    EXPECT_EQ(source_schema_pb.index(1).index_id(), 1002);
-    EXPECT_EQ(source_schema_pb.index(1).index_name(), "test_index2");
-    EXPECT_EQ(source_schema_pb.index(1).index_type(), IndexType::INVERTED);
+    TabletMetaPB output_meta_pb;
+    Status status = _snapshot_mgr->convert_rowsets(&output_meta_pb, input_meta_pb, 3000,
+                                                   target_tablet, storage_resource, file_mapping);
+    ASSERT_TRUE(status.ok()) << status;
+
+    ASSERT_EQ(output_meta_pb.schema().index_size(), 2);
+    EXPECT_EQ(output_meta_pb.schema().index(0).index_id(), 1001);
+    EXPECT_EQ(output_meta_pb.schema().index(0).index_name(), "idx_icu");
+    EXPECT_EQ(output_meta_pb.schema().index(1).index_id(), 1002);
+    EXPECT_EQ(output_meta_pb.schema().index(1).index_name(), "idx_bigram");
+
+    ASSERT_EQ(output_meta_pb.rs_metas_size(), 1);
+    ASSERT_EQ(output_meta_pb.rs_metas(0).tablet_schema().index_size(), 2);
+    EXPECT_EQ(output_meta_pb.rs_metas(0).tablet_schema().index(0).index_id(), 1001);
+    EXPECT_EQ(output_meta_pb.rs_metas(0).tablet_schema().index(0).index_name(), "idx_icu");
+    EXPECT_EQ(output_meta_pb.rs_metas(0).tablet_schema().index(1).index_id(), 1002);
+    EXPECT_EQ(output_meta_pb.rs_metas(0).tablet_schema().index(1).index_name(), "idx_bigram");
 }
 
 } // namespace doris

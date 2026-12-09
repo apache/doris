@@ -1914,11 +1914,11 @@ public class Config extends ConfigBase {
     public static boolean enable_restore_snapshot_rpc_compression = true;
 
     /**
-     * A internal config, to indicate whether to reset the index id when restore olap table.
-     *
-     * The inverted index saves the index id in the file path/header, so the index id between
-     * two clusters must be the same.
+     * @deprecated No-op: secondary table index IDs are table-scoped and embedded in inverted index
+     *     file names and compound headers, so restore never resets them. Retained so existing
+     *     fe.conf files and external callers (e.g. ccr-syncer) that set it do not fail.
      */
+    @Deprecated
     @ConfField(mutable = true, masterOnly = true)
     public static boolean restore_reset_index_id = false;
 

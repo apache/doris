@@ -404,4 +404,37 @@ public class RestoreJobTest {
         Assert.assertEquals(localPart.getVisibleVersion(), visibleVersion);
         Assert.assertEquals(localPart.getNextVersion(), visibleVersion + 1);
     }
+
+    @Test
+    public void testNonAtomicForceReplaceNormalizedOnReplay() throws Exception {
+        RestoreJob nonAtomicJob = new RestoreJob(label, "2018-01-01 01:01:01", db.getId(), db.getFullName(),
+                jobInfo, false, new ReplicaAllocation((short) 3), 100000, -1, false, false, false, false,
+                false, false, false /* isAtomicRestore */, true /* isForceReplace */, env, 20000L);
+        Assert.assertFalse(nonAtomicJob.isForceReplace);
+
+        Path path = Files.createTempFile("restoreJobForceReplace", "tmp");
+        try {
+            try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(path))) {
+                nonAtomicJob.write(out);
+            }
+            try (DataInputStream in = new DataInputStream(Files.newInputStream(path))) {
+                RestoreJob replayed = RestoreJob.read(in);
+                Assert.assertFalse(replayed.isAtomicRestore);
+                Assert.assertFalse(replayed.isForceReplace);
+            }
+
+            // Legacy job persisted before normalization with raw force_replace=true and atomic_restore=false.
+            nonAtomicJob.properties.put("force_replace", "true");
+            try (DataOutputStream out = new DataOutputStream(Files.newOutputStream(path))) {
+                nonAtomicJob.write(out);
+            }
+            try (DataInputStream in = new DataInputStream(Files.newInputStream(path))) {
+                RestoreJob replayedLegacy = RestoreJob.read(in);
+                Assert.assertFalse(replayedLegacy.isAtomicRestore);
+                Assert.assertFalse(replayedLegacy.isForceReplace);
+            }
+        } finally {
+            Files.deleteIfExists(path);
+        }
+    }
 }
