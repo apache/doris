@@ -182,6 +182,8 @@ public class SessionVariable implements Serializable, Writable {
     public static final String ENABLE_LOCAL_EXCHANGE_BEFORE_AGG = "enable_local_exchange_before_agg";
     public static final String ENABLE_LOCAL_EXCHANGE_BEFORE_STREAMING_AGG =
             "enable_local_exchange_before_streaming_agg";
+    public static final String STREAMING_AGG_PASSTHROUGH_NDV_THRESHOLD =
+            "streaming_agg_passthrough_ndv_threshold";
     public static final String DISABLE_COLOCATE_PLAN = "disable_colocate_plan";
     public static final String COLOCATE_MAX_PARALLEL_NUM = "colocate_max_parallel_num";
     public static final String ENABLE_BUCKET_SHUFFLE_JOIN = "enable_bucket_shuffle_join";
@@ -1476,6 +1478,9 @@ public class SessionVariable implements Serializable, Writable {
 
     @VarAttrDef.VarAttr(name = ENABLE_LOCAL_EXCHANGE_BEFORE_STREAMING_AGG, needForward = true, fuzzy = true)
     public boolean enableLocalExchangeBeforeStreamingAgg = false;
+
+    @VarAttrDef.VarAttr(name = STREAMING_AGG_PASSTHROUGH_NDV_THRESHOLD, needForward = true)
+    public long streamingAggPassthroughNdvThreshold = 1024L;
 
     @VarAttrDef.VarAttr(name = ENABLE_DISTINCT_STREAMING_AGG_FORCE_PASSTHROUGH, needForward = true, fuzzy = true)
     public boolean enableDistinctStreamingAggForcePassthrough = true;

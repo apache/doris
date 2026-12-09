@@ -1175,6 +1175,70 @@ public class LocalShuffleNodeCoverageTest {
     }
 
     @Test
+    public void testStreamingPreAggLowNdvPassthroughOverSerialChild() {
+        // 1. Known low NDV <= threshold over serial child -> single PASSTHROUGH (no HASH_SHUFFLE).
+        SessionVariable svLowNdv = new SessionVariable();
+        SerialTrackingPlanNode serialChild1 = createSerialTrackingChild();
+        AggregationNode aggLowNdv = buildStreamingPreAgg(serialChild1);
+        aggLowNdv.setEstimatedKnownGroupCount(4);
+        Pair<PlanNode, LocalExchangeType> output1 = aggLowNdv.enforceAndDeriveLocalExchange(
+                mockTranslatorContext(svLowNdv), null, LocalExchangeTypeRequire.noRequire());
+        Assertions.assertEquals(LocalExchangeType.PASSTHROUGH, output1.second);
+        assertChildLocalExchangeType(aggLowNdv, 0, LocalExchangeType.PASSTHROUGH);
+        Assertions.assertSame(serialChild1, aggLowNdv.getChild(0).getChild(0));
+
+        // 2. Known NDV > threshold over serial child -> keep HASH_SHUFFLE.
+        SessionVariable svHighNdv = new SessionVariable();
+        SerialTrackingPlanNode serialChild2 = createSerialTrackingChild();
+        AggregationNode aggHighNdv = buildStreamingPreAgg(serialChild2);
+        aggHighNdv.setEstimatedKnownGroupCount(svHighNdv.streamingAggPassthroughNdvThreshold + 1);
+        Pair<PlanNode, LocalExchangeType> output2 = aggHighNdv.enforceAndDeriveLocalExchange(
+                mockTranslatorContext(svHighNdv), null, LocalExchangeTypeRequire.noRequire());
+        Assertions.assertEquals(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE, output2.second);
+        assertChildLocalExchangeType(aggHighNdv, 0, LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+
+        // 3. Threshold <= 0 disables low-NDV passthrough -> keep HASH_SHUFFLE.
+        SessionVariable svDisabled = new SessionVariable();
+        svDisabled.streamingAggPassthroughNdvThreshold = 0L;
+        SerialTrackingPlanNode serialChild3 = createSerialTrackingChild();
+        AggregationNode aggDisabled = buildStreamingPreAgg(serialChild3);
+        aggDisabled.setEstimatedKnownGroupCount(4);
+        Pair<PlanNode, LocalExchangeType> output3 = aggDisabled.enforceAndDeriveLocalExchange(
+                mockTranslatorContext(svDisabled), null, LocalExchangeTypeRequire.noRequire());
+        Assertions.assertEquals(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE, output3.second);
+        assertChildLocalExchangeType(aggDisabled, 0, LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+
+        // 4. enable_local_exchange_before_streaming_agg=true overrides low-NDV passthrough -> keep HASH_SHUFFLE.
+        SessionVariable svForceHash = new SessionVariable();
+        svForceHash.enableLocalExchangeBeforeStreamingAgg = true;
+        SerialTrackingPlanNode serialChild4 = createSerialTrackingChild();
+        AggregationNode aggForceHash = buildStreamingPreAgg(serialChild4);
+        aggForceHash.setEstimatedKnownGroupCount(4);
+        Pair<PlanNode, LocalExchangeType> output4 = aggForceHash.enforceAndDeriveLocalExchange(
+                mockTranslatorContext(svForceHash), null, LocalExchangeTypeRequire.noRequire());
+        Assertions.assertEquals(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE, output4.second);
+        assertChildLocalExchangeType(aggForceHash, 0, LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+
+        // 5. multi_distinct aggregate keeps HASH_SHUFFLE even when NDV is low.
+        SessionVariable svDistinct = new SessionVariable();
+        SerialTrackingPlanNode serialChild5 = createSerialTrackingChild();
+        AggregationNode aggDistinct = buildLocalPhaseAgg(serialChild5,
+                Collections.singletonList(plainAggregateFunction("multi_distinct_count")), /* streaming */ true);
+        aggDistinct.setEstimatedKnownGroupCount(4);
+        Pair<PlanNode, LocalExchangeType> output5 = aggDistinct.enforceAndDeriveLocalExchange(
+                mockTranslatorContext(svDistinct), null, LocalExchangeTypeRequire.noRequire());
+        Assertions.assertEquals(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE, output5.second);
+        assertChildLocalExchangeType(aggDistinct, 0, LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE);
+    }
+
+    private static SerialTrackingPlanNode createSerialTrackingChild() {
+        SerialTrackingPlanNode serialChild = new SerialTrackingPlanNode(nextPlanNodeId(), LocalExchangeType.NOOP);
+        serialChild.fragment = Mockito.mock(PlanFragment.class);
+        Mockito.when(serialChild.fragment.useSerialSource(Mockito.any())).thenReturn(true);
+        return serialChild;
+    }
+
+    @Test
     public void testAggSinkLocalPhaseRequiresHashWhenChildBreaksKeyDistribution() {
         // Mirrors BE AggSinkOperatorX after #63766: with enable_local_exchange_before_agg=false the
         // LOCAL (non-merge, non-finalize) phase falls back to the base class only while the child
