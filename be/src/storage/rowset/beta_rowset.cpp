@@ -34,6 +34,8 @@
 #include "common/logging.h"
 #include "common/metrics/doris_metrics.h"
 #include "common/status.h"
+#include "core/column/column.h"
+#include "core/data_type/data_type.h"
 #include "cpp/sync_point.h"
 #include "io/fs/file_reader.h"
 #include "io/fs/file_system.h"
@@ -44,11 +46,15 @@
 #include "storage/index/index_file_reader.h"
 #include "storage/index/inverted/common/inverted_index_cache.h"
 #include "storage/index/inverted/common/inverted_index_desc.h"
+#include "storage/key/row_key_encoder.h"
 #include "storage/olap_common.h"
 #include "storage/olap_define.h"
+#include "storage/options.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/beta_rowset_reader.h"
 #include "storage/rowset/rowset.h"
+#include "storage/segment/column_iterator_options.h"
+#include "storage/segment/column_reader.h"
 #include "storage/segment/segment_loader.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
@@ -72,6 +78,139 @@ BetaRowset::~BetaRowset() = default;
 
 Status BetaRowset::init() {
     return Status::OK(); // no op
+}
+
+Result<std::shared_ptr<const RowsetMeta>> BetaRowset::verified_key_bounds(
+        std::string_view layout_digest, bool mow, OlapReaderStatistics* stats,
+        const io::IOContext* io_ctx) {
+    if (_rowset_meta->has_trusted_segments_key_bounds(layout_digest)) {
+        return _rowset_meta;
+    }
+    const size_t mode = mow ? 1 : 0;
+    RETURN_IF_ERROR_RESULT(_legacy_key_bounds_once[mode].call([&]() -> Status {
+        const auto& schema = *tablet_schema();
+        // Legacy non-MOW files with variable/cluster/Z-order keys need a full scan
+        // to prove extrema. Do not make an optional ordering shortcut do that work.
+        // Integer lexical layouts are sorted even after linked constant insertion
+        // or suffix removal; two actual endpoint rows suffice, unlike old metadata.
+        if (!mow) {
+            if (schema.sort_type() != SortType::LEXICAL || !schema.cluster_key_uids().empty()) {
+                return Status::OK();
+            }
+            for (size_t cid = 0; cid < schema.num_key_columns(); ++cid) {
+                switch (schema.column(cid).type()) {
+                case FieldType::OLAP_FIELD_TYPE_BOOL:
+                case FieldType::OLAP_FIELD_TYPE_TINYINT:
+                case FieldType::OLAP_FIELD_TYPE_SMALLINT:
+                case FieldType::OLAP_FIELD_TYPE_INT:
+                case FieldType::OLAP_FIELD_TYPE_BIGINT:
+                case FieldType::OLAP_FIELD_TYPE_LARGEINT:
+                    break;
+                default:
+                    return Status::OK();
+                }
+            }
+        }
+        TEST_SYNC_POINT_CALLBACK("BetaRowset::verify_legacy_key_bounds");
+        OlapReaderStatistics owned_stats;
+        auto* read_stats = stats == nullptr ? &owned_stats : stats;
+        std::vector<KeyBoundsPB> bounds;
+        bounds.reserve(num_segments());
+        const RowKeyEncoder encoder(schema, false);
+        for (auto seg : segments()) {
+            segment_v2::SegmentSharedPtr segment;
+            RETURN_IF_ERROR(load_segment(seg.ref(), read_stats, &segment, io_ctx));
+            if (segment->num_rows() == 0) {
+                return Status::Corruption("empty segment {} in legacy rowset {}", seg.id(),
+                                          rowset_id().to_string());
+            }
+            KeyBoundsPB bound;
+            if (mow) {
+                // PK footer extrema are unsuffixed, exact primary keys produced by
+                // the sorted PK builder, including before rowset provenance existed.
+                // Opening a footer does not initialize the PK reader or its Bloom filter.
+                if (!segment->has_primary_key_index()) {
+                    return Status::OK();
+                }
+                bound.set_min_key(segment->min_key());
+                bound.set_max_key(segment->max_key());
+                // These footer fields are optional in legacy protobufs. A nonempty
+                // primary key includes at least its null/normal marker; an absent
+                // (empty) extremum cannot certify any exclusion.
+                if (bound.min_key().empty() || bound.max_key().empty()) {
+                    return Status::OK();
+                }
+            } else {
+                StorageReadOptions read_options(*read_stats);
+                read_options.version = version();
+                read_options.commit_tso = commit_tso();
+                read_options.rowset_id = rowset_id();
+                read_options.tablet_id = _rowset_meta->tablet_id();
+                if (io_ctx != nullptr) {
+                    read_options.io_ctx = *io_ctx;
+                }
+                segment_v2::ColumnIteratorOptions options {
+                        .use_page_cache = !config::disable_storage_page_cache,
+                        .file_reader = segment->file_reader().get(),
+                        .stats = read_stats,
+                        .io_ctx = read_options.io_ctx,
+                };
+                const std::vector<segment_v2::rowid_t> rowids =
+                        segment->num_rows() == 1
+                                ? std::vector<segment_v2::rowid_t> {0}
+                                : std::vector<segment_v2::rowid_t> {0, segment->num_rows() - 1};
+                MutableColumns columns;
+                std::vector<const IColumn*> keys;
+                for (size_t cid = 0; cid < schema.num_key_columns(); ++cid) {
+                    const auto& column = schema.column(cid);
+                    std::unique_ptr<segment_v2::ColumnIterator> iterator;
+                    RETURN_IF_ERROR(segment->new_column_iterator(column, &iterator, &read_options));
+                    RETURN_IF_ERROR(iterator->init(options));
+                    columns.push_back(column.get_vec_type()->create_column());
+                    RETURN_IF_ERROR(
+                            iterator->read_by_rowids(rowids.data(), rowids.size(), columns.back()));
+                    DORIS_CHECK_EQ(columns.back()->size(), rowids.size());
+                    keys.push_back(columns.back().get());
+                }
+                bound.set_min_key(encoder.full_encode(keys, 0));
+                bound.set_max_key(encoder.full_encode(keys, rowids.size() - 1));
+            }
+            if (bound.min_key() > bound.max_key()) {
+                return Status::Corruption("reversed legacy key bounds in segment {}, rowset {}",
+                                          seg.id(), rowset_id().to_string());
+            }
+            TEST_SYNC_POINT_CALLBACK("BetaRowset::legacy_key_bounds_segment", segment.get());
+            bounds.push_back(std::move(bound));
+        }
+        auto verified = std::make_shared<RowsetMeta>();
+        DORIS_CHECK(verified->init(_rowset_meta.get()));
+        verified->set_segments_key_bounds_truncated(false);
+        verified->set_segments_key_bounds(bounds, false);
+        if (!mow && bounds.size() > 1) {
+            // Dropping a trailing key can make previously disjoint segments overlap.
+            // Rebuild the overlap proof too, rather than inheriting a legacy claim.
+            bool overlapping = false;
+            for (size_t pos = 1; pos < bounds.size(); ++pos) {
+                overlapping |= bounds[pos - 1].max_key() >= bounds[pos].min_key();
+            }
+            verified->set_segments_overlap(overlapping ? OVERLAPPING : NONOVERLAPPING);
+        }
+        verified->mark_segments_key_bounds_trusted(schema, mow);
+        _legacy_key_bounds[mode] = std::move(verified);
+        return Status::OK();
+    }));
+    const auto& verified = _legacy_key_bounds[mode];
+    // Partial-update publish can append transient segments to this same rowset.
+    // Its old view no longer describes the file set; keep the normal index/merge
+    // fallback rather than returning stale bounds or rebuilding inside each probe.
+    if (verified != nullptr && verified->rowset_id() == rowset_id() &&
+        verified->num_segments() == num_segments() &&
+        verified->has_trusted_segments_key_bounds(layout_digest)) {
+        return verified;
+    }
+    // A VARIANT physical layout may differ from the requested logical keys.
+    // Never label an independently rebuilt physical view as the requested layout.
+    return _rowset_meta;
 }
 
 namespace {

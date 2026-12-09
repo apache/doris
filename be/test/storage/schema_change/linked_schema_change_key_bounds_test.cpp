@@ -37,17 +37,21 @@
 #include "core/column/column.h"
 #include "core/data_type/data_type.h"
 #include "core/field.h"
+#include "cpp/sync_point.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 #include "storage/compaction/cumulative_compaction.h"
+#include "storage/data_dir.h"
 #include "storage/delete/delete_handler.h"
 #include "storage/iterator/block_reader.h"
 #include "storage/iterators.h"
 #include "storage/key/row_key_encoder.h"
+#include "storage/mow/key_probe.h"
 #include "storage/olap_common.h"
 #include "storage/options.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/beta_rowset_reader.h"
+#include "storage/rowset/beta_rowset_writer.h"
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_meta.h"
@@ -66,6 +70,7 @@
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
+#include "util/defer_op.h"
 
 namespace doris {
 
@@ -356,6 +361,24 @@ protected:
             result.push_back(Field::create_field<TYPE_INT>(value));
         }
         return result;
+    }
+
+    bool rowsets_need_merge(BlockReader& reader, const TabletReader::ReaderParams& params) {
+        auto result = reader._rowsets_not_mono_asc_disjoint(params);
+        EXPECT_TRUE(result.has_value()) << result.error();
+        return result.value_or(true);
+    }
+
+    TabletSharedPtr tablet_for(const TabletSchemaSPtr& target, bool mow = false) {
+        TabletMetaPB pb;
+        pb.set_tablet_id(823460);
+        pb.set_enable_unique_key_merge_on_write(mow);
+        target->to_schema_pb(pb.mutable_schema());
+        auto meta = std::make_shared<TabletMeta>();
+        meta->init_from_pb(pb);
+        auto tablet = std::make_shared<Tablet>(_engine, meta, nullptr);
+        tablet->_tablet_path = _directory.path().string();
+        return tablet;
     }
 
     TabletSchemaSPtr one_short_key(const TabletSchemaSPtr& source) {
@@ -653,6 +676,7 @@ TEST_F(LinkedSchemaChangeKeyBoundsTest, NonOrderPreservingBoundsRequireMerge) {
     ASSERT_LT(a.max_key(), b.min_key());
     TabletReader::ReaderParams params;
     params.tablet_schema = target;
+    params.tablet = tablet_for(target);
     for (auto rowset : {linked_a, linked_b}) {
         RowsetReaderSharedPtr reader;
         ASSERT_TRUE(rowset->create_reader(&reader).ok());
@@ -661,7 +685,7 @@ TEST_F(LinkedSchemaChangeKeyBoundsTest, NonOrderPreservingBoundsRequireMerge) {
         params.rs_splits.push_back(std::move(split));
     }
     BlockReader reader;
-    EXPECT_TRUE(reader._rowsets_not_mono_asc_disjoint(params));
+    EXPECT_TRUE(rowsets_need_merge(reader, params));
 
     TabletMetaPB tablet_pb;
     tablet_pb.set_tablet_id(823457);
@@ -685,12 +709,12 @@ TEST_F(LinkedSchemaChangeKeyBoundsTest, NonOrderPreservingBoundsRequireMerge) {
         split.rs_reader = std::move(rs_reader);
         params.rs_splits.push_back(std::move(split));
     }
-    EXPECT_TRUE(reader._rowsets_not_mono_asc_disjoint(params));
+    EXPECT_TRUE(rowsets_need_merge(reader, params));
     // Conversely an order-preserving read schema does not make unsafe stored bounds usable.
     params.tablet_schema = base;
     params.rs_splits.front().rs_reader = nullptr;
     ASSERT_TRUE(linked_a->create_reader(&params.rs_splits.front().rs_reader).ok());
-    EXPECT_TRUE(reader._rowsets_not_mono_asc_disjoint(params));
+    EXPECT_TRUE(rowsets_need_merge(reader, params));
 }
 
 TEST_F(LinkedSchemaChangeKeyBoundsTest, ValueOnlyChangePreservesAggregatedTruncatedBounds) {
@@ -1170,7 +1194,7 @@ TEST_F(LinkedSchemaChangeKeyBoundsTest, VariantPhysicalSchemaDoesNotSignLogicalB
     ASSERT_NO_FATAL_FAILURE(scan_bounds(rebuilt, next, {{absent, absent}}, 0, 1));
 }
 
-TEST_F(LinkedSchemaChangeKeyBoundsTest, MowLookupPrunesTrustedButReadsUnknownBounds) {
+TEST_F(LinkedSchemaChangeKeyBoundsTest, MowLookupRevalidatesLegacyOnceWithoutBloom) {
     TabletSchemaPB schema_pb;
     one_short_key(schema({1, 5}, true))->to_schema_pb(&schema_pb);
     schema_pb.set_keys_type(UNIQUE_KEYS);
@@ -1196,7 +1220,7 @@ TEST_F(LinkedSchemaChangeKeyBoundsTest, MowLookupPrunesTrustedButReadsUnknownBou
     tablet_meta->init_from_pb(tablet_pb);
     auto tablet = std::make_shared<Tablet>(_engine, tablet_meta, nullptr);
     const std::vector<RowsetSharedPtr> rowsets {rowset};
-    auto probe = [&](int32_t key, bool expect_found, bool expect_loaded) {
+    auto probe = [&](int32_t key, bool expect_found, bool expect_loaded, int expected_segment = 0) {
         RowCursor cursor;
         ASSERT_TRUE(cursor.init_scan_key(target, int_fields({key, 0})).ok());
         std::string encoded;
@@ -1212,17 +1236,62 @@ TEST_F(LinkedSchemaChangeKeyBoundsTest, MowLookupPrunesTrustedButReadsUnknownBou
         EXPECT_EQ(expect_loaded, caches[0] != nullptr);
         if (expect_found) {
             EXPECT_EQ(rowset, found);
-            EXPECT_EQ(0, location.segment_id);
+            EXPECT_EQ(expected_segment, location.segment_id);
         } else {
             EXPECT_TRUE(status.is<ErrorCode::KEY_NOT_FOUND>()) << status;
         }
     };
     // No cache handle means metadata excluded every segment before PK index loading.
     ASSERT_NO_FATAL_FAILURE(probe(100, false, false));
-    ASSERT_NO_FATAL_FAILURE(probe(10, true, true));
     rowset->rowset_meta()->_rowset_meta_pb.clear_segments_key_bounds_fingerprint();
-    ASSERT_NO_FATAL_FAILURE(probe(100, false, true));
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard verify_guard;
+    SyncPoint::CallbackGuard footer_guard;
+    int verifications = 0;
+    int footer_verifications = 0;
+    sync->set_call_back(
+            "BetaRowset::legacy_key_bounds_segment",
+            [&](auto&& args) {
+                auto* segment = try_any_cast<segment_v2::Segment*>(args[0]);
+                ++footer_verifications;
+                EXPECT_FALSE(segment->_load_index_once.has_called());
+                EXPECT_FALSE(segment->_load_pk_bf_once.has_called());
+            },
+            &footer_guard);
+    sync->set_call_back(
+            "BetaRowset::verify_legacy_key_bounds", [&](auto&&) { ++verifications; },
+            &verify_guard);
+    const bool was_enabled = sync->get_enable();
+    sync->enable_processing();
+    Defer restore_sync([&] {
+        if (!was_enabled) {
+            sync->disable_processing();
+        }
+    });
+    for (int iteration = 0; iteration < 4; ++iteration) {
+        // Both cold and warm out-of-range probes avoid PK-reader/Bloom initialization.
+        ASSERT_NO_FATAL_FAILURE(probe(100, false, false));
+    }
+    EXPECT_EQ(1, verifications);
+    EXPECT_EQ(2, footer_verifications);
     ASSERT_NO_FATAL_FAILURE(probe(10, true, true));
+    EXPECT_EQ(1, verifications);
+
+    auto extra_block = int_block(target, {{30, 0, 9}});
+    // The transient writer must use a fresh id before linking its one segment.
+    auto extra_ctx = context(target);
+    extra_ctx.enable_unique_key_merge_on_write = true;
+    auto extra_writer = RowsetFactory::create_rowset_writer(_engine, extra_ctx, false);
+    ASSERT_TRUE(extra_writer.has_value()) << extra_writer.error();
+    ASSERT_TRUE(extra_writer.value()->add_block(&extra_block).ok());
+    ASSERT_TRUE(extra_writer.value()->flush().ok());
+    RowsetSharedPtr extra;
+    ASSERT_TRUE(extra_writer.value()->build(extra).ok());
+    ASSERT_TRUE(extra->link_files_to(_directory.path().string(), rowset->rowset_id(), 2).ok());
+    rowset->merge_rowset_meta(*extra->rowset_meta());
+    ASSERT_EQ(3, rowset->num_segments());
+    ASSERT_NO_FATAL_FAILURE(probe(30, true, true, 2));
+    EXPECT_EQ(1, verifications);
 }
 
 TEST_F(LinkedSchemaChangeKeyBoundsTest, BoundsProvenanceInvalidationAndValueOnlyInheritance) {
@@ -1287,7 +1356,7 @@ TEST_F(LinkedSchemaChangeKeyBoundsTest, BoundsProvenanceInvalidationAndValueOnly
     EXPECT_EQ((Rows {{10, 0}}), retained);
 }
 
-TEST_F(LinkedSchemaChangeKeyBoundsTest, UnknownIntBoundsCannotSkipMergeOrOrderedCompaction) {
+TEST_F(LinkedSchemaChangeKeyBoundsTest, LegacyIntBoundsRecoverMergeAndOrderedCompaction) {
     test::set_config(config::enable_ordered_data_compaction, true);
     test::set_config(config::ordered_data_compaction_min_segment_size, 0);
     auto target = one_short_key(schema({1, 5}));
@@ -1295,28 +1364,165 @@ TEST_F(LinkedSchemaChangeKeyBoundsTest, UnknownIntBoundsCannotSkipMergeOrOrdered
     RowsetSharedPtr second;
     ASSERT_NO_FATAL_FAILURE(write_rows(target, {{{10, 0}}}, &first));
     ASSERT_NO_FATAL_FAILURE(write_rows(target, {{{20, 0}}}, &second));
+    first->rowset_meta()->set_version({2, 3});
+    second->rowset_meta()->set_version({4, 5});
     TabletReader::ReaderParams params;
     params.tablet_schema = target;
+    params.tablet = tablet_for(target);
     for (const auto& rowset : {first, second}) {
         RowSetSplits split;
         ASSERT_TRUE(rowset->create_reader(&split.rs_reader).ok());
         params.rs_splits.push_back(std::move(split));
     }
     BlockReader reader;
-    EXPECT_FALSE(reader._rowsets_not_mono_asc_disjoint(params));
+    EXPECT_FALSE(rowsets_need_merge(reader, params));
     first->rowset_meta()->_rowset_meta_pb.clear_segments_key_bounds_fingerprint();
-    EXPECT_TRUE(reader._rowsets_not_mono_asc_disjoint(params));
+    EXPECT_FALSE(rowsets_need_merge(reader, params));
+    EXPECT_FALSE(first->rowset_meta()->has_trusted_segments_key_bounds(*target, false));
     TabletMetaPB tablet_pb;
     tablet_pb.set_tablet_id(823458);
     target->to_schema_pb(tablet_pb.mutable_schema());
     auto tablet_meta = std::make_shared<TabletMeta>();
     tablet_meta->init_from_pb(tablet_pb);
-    auto tablet = std::make_shared<Tablet>(_engine, tablet_meta, nullptr);
+    DataDir data_dir(_engine, _directory.path().string());
+    ASSERT_TRUE(data_dir.update_capacity().ok());
+    auto tablet = std::make_shared<Tablet>(_engine, tablet_meta, &data_dir);
     tablet->_tablet_path = _directory.path().string();
     CumulativeCompaction compaction(_engine, tablet);
     compaction._input_rowsets = {first, second};
-    EXPECT_FALSE(compaction.handle_ordered_data_compaction());
-    EXPECT_EQ(nullptr, compaction._output_rowset);
+    EXPECT_TRUE(compaction.handle_ordered_data_compaction());
+    ASSERT_NE(nullptr, compaction._output_rowset);
+    EXPECT_TRUE(compaction._output_rowset->rowset_meta()->has_trusted_segments_key_bounds(*target,
+                                                                                          false));
+}
+
+TEST_F(LinkedSchemaChangeKeyBoundsTest, RemoteStatisticsCannotAcquireLocalProvenance) {
+    const auto target = varchar_unique_schema(true);
+    for (bool aggregate : {false, true}) {
+        test::set_config(config::enable_aggregate_non_mow_key_bounds, aggregate);
+        RowsetSharedPtr source;
+        ASSERT_NO_FATAL_FAILURE(write_blocks(
+                target, {varchar_block(target, "a", 1), varchar_block(target, "b", 2)}, &source));
+        ASSERT_TRUE(source->rowset_meta()->has_trusted_segments_key_bounds(*target, false));
+        auto ctx = context(target);
+        ctx.segments_overlap = OVERLAPPING;
+        auto receiver = RowsetFactory::create_rowset_writer(_engine, ctx, false);
+        ASSERT_TRUE(receiver.has_value()) << receiver.error();
+        ASSERT_TRUE(source->link_files_to(ctx.tablet_path, ctx.rowset_id).ok());
+        std::vector<size_t> sizes;
+        ASSERT_TRUE(std::static_pointer_cast<BetaRowset>(source)->get_segments_size(&sizes).ok());
+        // Correct statistics are still external evidence, not an algorithm capability.
+        // Their provenance must not depend on the receiver's binary version.
+        for (size_t pos = 0; pos < sizes.size(); ++pos) {
+            SegmentStatistics stat;
+            stat.row_num = 1;
+            stat.data_size = sizes[pos];
+            stat.index_size = 0;
+            const auto block = varchar_block(target, pos == 0 ? "a" : "b", 1);
+            std::vector<const IColumn*> keys;
+            for (size_t cid = 0; cid < target->num_key_columns(); ++cid) {
+                keys.push_back(block.get_by_position(cid).column.get());
+            }
+            const auto key = RowKeyEncoder(*target, false).full_encode(keys, 0);
+            stat.key_bounds.set_min_key(key);
+            stat.key_bounds.set_max_key(key);
+            ASSERT_TRUE(receiver.value()->add_remote_segment(cast_set<uint32_t>(pos), stat).ok());
+        }
+        RowsetSharedPtr received;
+        ASSERT_TRUE(receiver.value()->build(received).ok());
+        EXPECT_FALSE(received->rowset_meta()->has_trusted_segments_key_bounds(*target, false));
+        RowsetMetaPB persisted;
+        received->rowset_meta()->to_rowset_pb(&persisted);
+        EXPECT_FALSE(persisted.has_segments_key_bounds_fingerprint());
+        EXPECT_EQ(aggregate, received->rowset_meta()->is_segments_key_bounds_aggregated());
+    }
+}
+
+TEST_F(LinkedSchemaChangeKeyBoundsTest, PreparedMowLayoutIsReusedAcrossRowsAndRowsets) {
+    TabletSchemaPB pb;
+    one_short_key(schema({1, 5}, true))->to_schema_pb(&pb);
+    pb.set_keys_type(UNIQUE_KEYS);
+    pb.mutable_column(2)->set_aggregation("REPLACE");
+    const auto target = from_pb(pb);
+    const auto tablet = tablet_for(target, true);
+    auto ctx = context(target);
+    ctx.enable_unique_key_merge_on_write = true;
+    auto writer = RowsetFactory::create_rowset_writer(_engine, ctx, false);
+    ASSERT_TRUE(writer.has_value()) << writer.error();
+    auto block = int_block(target, {{10, 0, 7}});
+    ASSERT_TRUE(writer.value()->add_block(&block).ok());
+    ASSERT_TRUE(writer.value()->flush().ok());
+    RowsetSharedPtr source;
+    ASSERT_TRUE(writer.value()->build(source).ok());
+    auto mow = std::make_shared<MowContext>(2, 1, std::make_shared<RowsetIdUnorderedSet>(),
+                                            std::vector<RowsetSharedPtr> {},
+                                            std::make_shared<DeleteBitmap>(tablet->tablet_id()));
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard digest_guard;
+    int digests = 0;
+    sync->set_call_back(
+            "RowsetMeta::key_bounds_layout_digest", [&](auto&&) { ++digests; }, &digest_guard);
+    const bool was_enabled = sync->get_enable();
+    sync->enable_processing();
+    Defer restore_sync([&] {
+        if (!was_enabled) {
+            sync->disable_processing();
+        }
+    });
+    auto probe =
+            segment_v2::MowKeyProbe::for_changelog(tablet.get(), target.get(), false, mow, false);
+    EXPECT_EQ(1, digests);
+    RowCursor cursor;
+    ASSERT_TRUE(cursor.init_scan_key(target, int_fields({100, 0})).ok());
+    std::string key;
+    cursor.encode_key<true>(&key, 2);
+    const std::vector<RowsetSharedPtr> rowsets {source, source};
+    std::vector<std::unique_ptr<SegmentCacheHandle>> caches(rowsets.size());
+    for (int row = 0; row < 8; ++row) {
+        auto result = probe.probe_previous_seq_value(key, rowsets, caches);
+        ASSERT_TRUE(result.has_value()) << result.error();
+        EXPECT_EQ(segment_v2::KeyProbeResult::NOT_FOUND, result->outcome.result);
+    }
+    EXPECT_EQ(1, digests);
+    EXPECT_EQ(nullptr, caches[0]);
+    EXPECT_EQ(nullptr, caches[1]);
+}
+
+TEST_F(LinkedSchemaChangeKeyBoundsTest, LegacyIntVerificationUsesRowsAndKeepsPublishedMeta) {
+    const auto base = one_short_key(schema({1}));
+    const auto target = one_short_key(schema({1, 5}));
+    RowsetSharedPtr source;
+    ASSERT_NO_FATAL_FAILURE(write_rows(base, {{{10}}, {{20}}}, &source));
+    auto writer = RowsetFactory::create_rowset_writer(_engine, context(target), false);
+    ASSERT_TRUE(writer.has_value()) << writer.error();
+    ASSERT_TRUE(writer.value()->add_rowset(source).ok());
+    RowsetSharedPtr legacy;
+    ASSERT_TRUE(writer.value()->build(legacy).ok());
+    std::string original;
+    ASSERT_TRUE(legacy->rowset_meta()->serialize(&original));
+    const auto layout = RowsetMeta::key_bounds_layout_digest(*target, false);
+    const auto beta = std::static_pointer_cast<BetaRowset>(legacy);
+    auto first = beta->verified_key_bounds(layout, false);
+    ASSERT_TRUE(first.has_value()) << first.error();
+    ASSERT_NE(legacy->rowset_meta().get(), first->get());
+    EXPECT_TRUE((*first)->has_trusted_segments_key_bounds(layout));
+    EXPECT_EQ(NONOVERLAPPING, (*first)->segments_overlap());
+    const auto block = int_block(target, {{10, 0}, {20, 0}});
+    const std::vector<const IColumn*> columns {block.get_by_position(0).column.get(),
+                                               block.get_by_position(1).column.get()};
+    const RowKeyEncoder encoder(*target, false);
+    EXPECT_EQ(encoder.full_encode(columns, 0), (*first)->segment(0).key_bounds().min_key());
+    EXPECT_EQ(encoder.full_encode(columns, 1), (*first)->segment(1).key_bounds().max_key());
+    auto second = beta->verified_key_bounds(layout, false);
+    ASSERT_TRUE(second.has_value()) << second.error();
+    EXPECT_EQ(first->get(), second->get());
+    const auto other_layout = RowsetMeta::key_bounds_layout_digest(*schema({1, 5, 6}), false);
+    auto mismatch = beta->verified_key_bounds(other_layout, false);
+    ASSERT_TRUE(mismatch.has_value()) << mismatch.error();
+    EXPECT_FALSE((*mismatch)->has_trusted_segments_key_bounds(other_layout));
+    std::string after;
+    ASSERT_TRUE(legacy->rowset_meta()->serialize(&after));
+    EXPECT_EQ(original, after);
 }
 
 } // namespace doris

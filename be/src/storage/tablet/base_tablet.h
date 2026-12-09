@@ -23,6 +23,7 @@
 #include <mutex>
 #include <shared_mutex>
 #include <string>
+#include <string_view>
 
 #include "common/metrics/metrics.h"
 #include "common/status.h"
@@ -204,7 +205,8 @@ public:
                           OlapReaderStatistics* stats = nullptr,
                           DeleteBitmapPtr tablet_delete_bitmap = nullptr,
                           const io::IOContext* io_ctx = nullptr,
-                          segment_v2::SegmentSharedPtr* segment = nullptr);
+                          segment_v2::SegmentSharedPtr* segment = nullptr,
+                          std::string_view key_bounds_layout = {});
 
     // calc delete bitmap when flush memtable, use a fake version to calc
     // For example, cur max version is 5, and we use version 6 to calc but

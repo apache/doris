@@ -111,7 +111,7 @@ private:
                               size_t row_pos, changelog::StreamChangeOp output_op, bool use_before);
 
     // return false if keys of rowsets are mono ascending and disjoint
-    bool _rowsets_not_mono_asc_disjoint(const ReaderParams& read_params);
+    Result<bool> _rowsets_not_mono_asc_disjoint(const ReaderParams& read_params);
 
     VCollectIterator _vcollect_iter;
     IteratorRowRef _next_row {{}, -1, false};

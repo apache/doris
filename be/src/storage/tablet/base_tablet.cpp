@@ -552,15 +552,13 @@ Status BaseTablet::_lookup_row_data(const Slice& encoded_key, const RowLocation&
 }
 
 // NOLINTNEXTLINE(readability-function-size): Keep the existing rowset lookup flow together.
-Status BaseTablet::lookup_row_key(const Slice& encoded_key, TabletSchema* latest_schema,
-                                  bool with_seq_col,
-                                  const std::vector<RowsetSharedPtr>& specified_rowsets,
-                                  RowLocation* row_location, int64_t version,
-                                  std::vector<std::unique_ptr<SegmentCacheHandle>>& segment_caches,
-                                  RowsetSharedPtr* rowset, bool with_rowid,
-                                  std::string* encoded_seq_value, OlapReaderStatistics* stats,
-                                  DeleteBitmapPtr delete_bitmap, const io::IOContext* io_ctx,
-                                  segment_v2::SegmentSharedPtr* segment) {
+Status BaseTablet::lookup_row_key(
+        const Slice& encoded_key, TabletSchema* latest_schema, bool with_seq_col,
+        const std::vector<RowsetSharedPtr>& specified_rowsets, RowLocation* row_location,
+        int64_t version, std::vector<std::unique_ptr<SegmentCacheHandle>>& segment_caches,
+        RowsetSharedPtr* rowset, bool with_rowid, std::string* encoded_seq_value,
+        OlapReaderStatistics* stats, DeleteBitmapPtr delete_bitmap, const io::IOContext* io_ctx,
+        segment_v2::SegmentSharedPtr* segment, std::string_view key_bounds_layout) {
     SCOPED_BVAR_LATENCY(g_tablet_lookup_rowkey_latency);
     size_t seq_col_length = 0;
     // use the latest tablet schema to decide if the tablet has sequence column currently
@@ -573,6 +571,14 @@ Status BaseTablet::lookup_row_key(const Slice& encoded_key, TabletSchema* latest
     if (with_rowid && !schema->cluster_key_uids().empty()) {
         rowid_length = PrimaryKeyIndexReader::ROW_ID_LENGTH;
     }
+    // Production row loops supply the digest prepared for their immutable schema.
+    // Standalone callers can prepare it here, once rather than once per rowset.
+    const auto owned_layout = key_bounds_layout.empty()
+                                      ? RowsetMeta::key_bounds_layout_digest(*schema, true)
+                                      : std::string {};
+    if (key_bounds_layout.empty()) {
+        key_bounds_layout = owned_layout;
+    }
     Slice key_without_seq =
             Slice(encoded_key.get_data(), encoded_key.get_size() - seq_col_length - rowid_length);
     RowLocation loc;
@@ -581,29 +587,29 @@ Status BaseTablet::lookup_row_key(const Slice& encoded_key, TabletSchema* latest
             delete_bitmap == nullptr ? _tablet_meta->delete_bitmap_ptr() : delete_bitmap;
     for (size_t i = 0; i < specified_rowsets.size(); i++) {
         const auto& rs = specified_rowsets[i];
-        const auto& segments_key_bounds = rs->rowset_meta()->get_segments_key_bounds();
+        auto bounds_meta = DORIS_TRY(std::static_pointer_cast<BetaRowset>(rs)->verified_key_bounds(
+                key_bounds_layout, true, stats, io_ctx));
+        const auto& segments_key_bounds = bounds_meta->get_segments_key_bounds();
         int num_segments = cast_set<int>(rs->num_segments());
         // MOW lookup requires per-segment bounds. Aggregation must be disabled
         // for MOW writers, but enforce at runtime too — indexing segments_key_bounds[j]
         // below would be out-of-bounds otherwise.
-        if (UNLIKELY(rs->rowset_meta()->is_segments_key_bounds_aggregated() ||
+        if (UNLIKELY(bounds_meta->is_segments_key_bounds_aggregated() ||
                      static_cast<int>(segments_key_bounds.size()) != num_segments)) {
             return Status::InternalError(
                     "MOW lookup got rowset with inconsistent segments_key_bounds, rowset_id={}, "
                     "aggregated={}, bounds_size={}, num_segments={}",
-                    rs->rowset_id().to_string(),
-                    rs->rowset_meta()->is_segments_key_bounds_aggregated(),
+                    rs->rowset_id().to_string(), bounds_meta->is_segments_key_bounds_aggregated(),
                     segments_key_bounds.size(), num_segments);
         }
         std::vector<uint32_t> picked_segments;
-        const bool trusted_bounds =
-                rs->rowset_meta()->has_trusted_segments_key_bounds(*schema, true);
+        const bool trusted_bounds = bounds_meta->has_trusted_segments_key_bounds(key_bounds_layout);
         for (int j = num_segments - 1; j >= 0; j--) {
             // Old metadata may have been copied by linked schema change. An
             // unverified bound cannot reject a PK probe; let the index answer it.
             if (trusted_bounds &&
                 _key_is_not_in_segment(key_without_seq, segments_key_bounds[j],
-                                       rs->rowset_meta()->is_segments_key_bounds_truncated())) {
+                                       bounds_meta->is_segments_key_bounds_truncated())) {
                 continue;
             }
             picked_segments.emplace_back(j);
@@ -771,6 +777,7 @@ Status BaseTablet::calc_segment_delete_bitmap(RowsetSharedPtr rowset,
     // will update the lru cache, and there will be obvious lock competition in multithreading
     // scenarios, so using a segment_caches to cache SegmentCacheHandle.
     std::vector<std::unique_ptr<SegmentCacheHandle>> segment_caches(specified_rowsets.size());
+    const auto key_bounds_layout = RowsetMeta::key_bounds_layout_digest(*rowset_schema, true);
     while (remaining > 0) {
         std::unique_ptr<segment_v2::IndexedColumnIterator> iter;
         RETURN_IF_ERROR(pk_idx->new_iterator(&iter, nullptr));
@@ -840,11 +847,13 @@ Status BaseTablet::calc_segment_delete_bitmap(RowsetSharedPtr rowset,
             Status st = Status::OK();
             if (tablet_delete_bitmap == nullptr) {
                 st = lookup_row_key(key, rowset_schema.get(), true, specified_rowsets, &loc,
-                                    dummy_version.first - 1, segment_caches, &rowset_find);
+                                    dummy_version.first - 1, segment_caches, &rowset_find, true,
+                                    nullptr, nullptr, nullptr, nullptr, nullptr, key_bounds_layout);
             } else {
                 st = lookup_row_key(key, rowset_schema.get(), true, specified_rowsets, &loc,
                                     dummy_version.first - 1, segment_caches, &rowset_find, true,
-                                    nullptr, nullptr, tablet_delete_bitmap);
+                                    nullptr, nullptr, tablet_delete_bitmap, nullptr, nullptr,
+                                    key_bounds_layout);
             }
             bool expected_st = st.ok() || st.is<KEY_NOT_FOUND>() || st.is<KEY_ALREADY_EXISTS>();
             // It's a defensive DCHECK, we need to exclude some common errors to avoid core-dump

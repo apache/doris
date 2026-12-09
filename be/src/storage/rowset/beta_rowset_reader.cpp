@@ -139,20 +139,17 @@ bool BetaRowsetReader::is_merge_iterator() const {
     if (!_read_context->need_ordered_result || _get_segment_num() <= 1) {
         return false;
     }
-    if (_rowset->rowset_meta()->is_segments_overlapping()) {
-        return true;
-    }
     // MOW's segment ordering uses its existing overlap/cluster-key contract, not
     // logical primary-key bounds. Keep that decision separate from PK pruning.
     if (_read_context->enable_unique_key_merge_on_write) {
-        return false;
+        return _rowset->rowset_meta()->is_segments_overlapping();
     }
     // An old ordered compactor may have linked byte-disjoint (VARCHAR, INT)
     // segments in the wrong logical order and declared NONOVERLAPPING. A range
     // rowset also bypasses is_segments_overlapping(), so it needs this check too.
     const auto* schema = _read_context->key_bounds_schema;
     return schema == nullptr || !RowKeyEncoder::full_key_is_order_preserving(*schema) ||
-           !_rowset->rowset_meta()->has_trusted_segments_key_bounds(*schema, false);
+           _key_bounds_meta == nullptr || _key_bounds_meta->segments_overlap() == OVERLAPPING;
 }
 
 void BetaRowsetReader::update_profile(RuntimeProfile* profile) {
@@ -352,8 +349,20 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
     }
 
     std::vector<EncodedBoundsRange> bounds_ranges;
-    const auto& meta = *_rowset->rowset_meta();
     const auto* bounds_schema = _read_context->key_bounds_schema;
+    _key_bounds_meta = _rowset->rowset_meta();
+    if (bounds_schema != nullptr && _read_context->need_ordered_result &&
+        !_read_context->enable_unique_key_merge_on_write) {
+        // Unknown fixed-integer metadata can recover its ordering shortcut after
+        // one bounded endpoint verification; unsafe physical layouts stay unknown.
+        const auto layout = RowsetMeta::key_bounds_layout_digest(*bounds_schema, false);
+        _key_bounds_meta = DORIS_TRY(
+                _rowset->verified_key_bounds(layout, false, _stats, &_read_options.io_ctx));
+        if (!_key_bounds_meta->has_trusted_segments_key_bounds(layout)) {
+            _key_bounds_meta.reset();
+        }
+    }
+    const auto& meta = *(_key_bounds_meta != nullptr ? _key_bounds_meta : _rowset->rowset_meta());
     // Provenance must match the query's layout. Testing that both layouts preserve
     // order does not detect a historical (INT) bound used to read (INT, INT DEFAULT 0).
     if (_read_context->reader_type == ReaderType::READER_QUERY && bounds_schema != nullptr &&

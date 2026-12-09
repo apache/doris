@@ -157,6 +157,11 @@ public:
         return Status::NotSupported("RowsetWriter does not support add_segment");
     }
 
+    // Incoming stream statistics have no proof of the producer's extrema algorithm.
+    virtual Status add_remote_segment(uint32_t segment_id, const SegmentStatistics& segstat) {
+        return Status::NotSupported("RowsetWriter does not support add_remote_segment");
+    }
+
     // finish building and set rowset pointer to the built rowset (guaranteed to be inited).
     // rowset is invalid if returned Status is not OK
     virtual Status build(RowsetSharedPtr& rowset) = 0;

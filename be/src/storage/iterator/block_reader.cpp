@@ -48,6 +48,7 @@
 #include "storage/olap_common.h"
 #include "storage/olap_define.h"
 #include "storage/row_ttl.h"
+#include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_reader_context.h"
 #include "storage/tablet/tablet.h"
@@ -428,7 +429,7 @@ Status BlockReader::_detail_change_next_block(Block* block, bool* eof) {
     return Status::OK();
 }
 
-bool BlockReader::_rowsets_not_mono_asc_disjoint(const ReaderParams& read_params) {
+Result<bool> BlockReader::_rowsets_not_mono_asc_disjoint(const ReaderParams& read_params) {
     // Appending a key after VARCHAR can reverse encoded order without changing row
     // order. Union would then break MOR deduplication, including during compaction.
     if (!RowKeyEncoder::full_key_is_order_preserving(*read_params.tablet_schema)) {
@@ -437,17 +438,17 @@ bool BlockReader::_rowsets_not_mono_asc_disjoint(const ReaderParams& read_params
     std::string pre_rs_last_key;
     bool pre_rs_key_bounds_truncated {false};
     const std::vector<RowSetSplits>& rs_splits = read_params.rs_splits;
+    const bool mow = read_params.tablet->enable_unique_key_merge_on_write();
+    const auto layout = RowsetMeta::key_bounds_layout_digest(*read_params.tablet_schema, mow);
     for (const auto& rs_split : rs_splits) {
         if (rs_split.rs_reader->rowset()->num_rows() == 0) {
             continue;
         }
         // Historical linked rowsets may advertise the new schema but retain old
         // bounds, e.g. (10) after adding a default key to read (10, 0).
-        const auto& meta = *rs_split.rs_reader->rowset()->rowset_meta();
-        // Both modes store unsuffixed primary keys when there is no cluster key;
-        // the order-preserving check above has already ruled out cluster keys.
-        if (!meta.has_trusted_segments_key_bounds(*read_params.tablet_schema, false) &&
-            !meta.has_trusted_segments_key_bounds(*read_params.tablet_schema, true)) {
+        auto bounds = DORIS_TRY(std::static_pointer_cast<BetaRowset>(rs_split.rs_reader->rowset())
+                                        ->verified_key_bounds(layout, mow, &_stats));
+        if (!bounds->has_trusted_segments_key_bounds(layout)) {
             return true;
         }
         // The read schema can differ from a historical rowset's physical key layout.
@@ -455,22 +456,24 @@ bool BlockReader::_rowsets_not_mono_asc_disjoint(const ReaderParams& read_params
                     *rs_split.rs_reader->rowset()->tablet_schema())) {
             return true;
         }
-        if (rs_split.rs_reader->rowset()->is_segments_overlapping()) {
+        if (bounds->segments_overlap() == OVERLAPPING) {
             return true;
         }
-        std::string rs_first_key;
-        bool has_first_key = rs_split.rs_reader->rowset()->first_key(&rs_first_key);
+        KeyBoundsPB first_bound;
+        bool has_first_key = bounds->get_first_segment_key_bound(&first_bound);
+        const auto& rs_first_key = first_bound.min_key();
         if (!has_first_key) {
             return true;
         }
-        bool cur_rs_key_bounds_truncated {
-                rs_split.rs_reader->rowset()->is_segments_key_bounds_truncated()};
+        bool cur_rs_key_bounds_truncated {bounds->is_segments_key_bounds_truncated()};
         if (!Slice::lhs_is_strictly_less_than_rhs(Slice {pre_rs_last_key},
                                                   pre_rs_key_bounds_truncated, Slice {rs_first_key},
                                                   cur_rs_key_bounds_truncated)) {
             return true;
         }
-        bool has_last_key = rs_split.rs_reader->rowset()->last_key(&pre_rs_last_key);
+        KeyBoundsPB last_bound;
+        bool has_last_key = bounds->get_last_segment_key_bound(&last_bound);
+        pre_rs_last_key = last_bound.max_key();
         pre_rs_key_bounds_truncated = cur_rs_key_bounds_truncated;
         CHECK(has_last_key);
     }
@@ -490,7 +493,7 @@ Status BlockReader::_init_collect_iter(const ReaderParams& read_params) {
     // check if rowsets are noneoverlapping
     {
         SCOPED_RAW_TIMER(&_stats.block_reader_vcollect_iter_init_timer_ns);
-        _is_rowsets_overlapping = _rowsets_not_mono_asc_disjoint(read_params);
+        _is_rowsets_overlapping = DORIS_TRY(_rowsets_not_mono_asc_disjoint(read_params));
         const bool is_min_delta_stream =
                 read_params.changelog_scan_type == TChangelogScanType::MIN_DELTA;
         const bool force_merge = read_params.read_orderby_key || is_min_delta_stream;

@@ -136,6 +136,7 @@ public:
     Status create_index_file_writer(uint32_t segment_id, IndexFileWriterPtr* writer) override;
 
     Status add_segment(uint32_t segment_id, const SegmentStatistics& segstat) override;
+    Status add_remote_segment(uint32_t segment_id, const SegmentStatistics& segstat) override;
 
     Status flush() override;
 
@@ -267,7 +268,7 @@ protected:
     // for unique key table with merge-on-write
     std::vector<KeyBoundsPB> _segments_encoded_key_bounds;
     std::optional<bool> _segments_key_bounds_truncated;
-    bool _all_added_key_bounds_trusted = true;
+    std::atomic<bool> _all_added_key_bounds_trusted {true};
 
     // counters and statistics maintained during add_rowset
     std::atomic<int64_t> _num_rows_written;

@@ -140,6 +140,7 @@ private:
 
     RowsetReaderContext* _read_context = nullptr;
     BetaRowsetSharedPtr _rowset;
+    std::shared_ptr<const RowsetMeta> _key_bounds_meta;
 
     OlapReaderStatistics _owned_stats;
     OlapReaderStatistics* _stats = nullptr;

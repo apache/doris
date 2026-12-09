@@ -440,6 +440,9 @@ public:
     // Call only for bounds generated from rows, or inherited from verified inputs.
     void mark_segments_key_bounds_trusted(const TabletSchema& schema, bool mow);
     bool has_trusted_segments_key_bounds(const TabletSchema& schema, bool mow) const;
+    // Prepare once for an immutable lookup schema, outside per-row/per-rowset loops.
+    static std::string key_bounds_layout_digest(const TabletSchema& schema, bool mow);
+    bool has_trusted_segments_key_bounds(std::string_view layout_digest) const;
 
     bool is_segments_key_bounds_truncated() const {
         return _rowset_meta_pb.has_segments_key_bounds_truncated() &&
@@ -463,7 +466,7 @@ public:
         _rowset_meta_pb.set_segments_key_bounds_aggregated(aggregated);
     }
 
-    bool get_first_segment_key_bound(KeyBoundsPB* key_bounds) {
+    bool get_first_segment_key_bound(KeyBoundsPB* key_bounds) const {
         // for compatibility, old version has not segment key bounds
         if (_rowset_meta_pb.segments_key_bounds_size() == 0) {
             return false;
@@ -472,7 +475,7 @@ public:
         return true;
     }
 
-    bool get_last_segment_key_bound(KeyBoundsPB* key_bounds) {
+    bool get_last_segment_key_bound(KeyBoundsPB* key_bounds) const {
         if (_rowset_meta_pb.segments_key_bounds_size() == 0) {
             return false;
         }

@@ -415,7 +415,10 @@ std::string key_bounds_digest(const RowsetMetaPB& meta) {
     return std::string(digest.digest());
 }
 
-std::string key_layout_digest(const TabletSchema& schema, bool mow) {
+} // namespace
+
+std::string RowsetMeta::key_bounds_layout_digest(const TabletSchema& schema, bool mow) {
+    TEST_SYNC_POINT_CALLBACK("RowsetMeta::key_bounds_layout_digest");
     // Value-only ALTER may inherit bounds, but defaults belong to the key layout:
     // a missing physical key column is read using its default.
     TabletSchemaPB keys;
@@ -434,8 +437,6 @@ std::string key_layout_digest(const TabletSchema& schema, bool mow) {
     return std::string(digest.digest());
 }
 
-} // namespace
-
 void RowsetMeta::mark_segments_key_bounds_trusted(const TabletSchema& schema, bool mow) {
     // An empty envelope is an in-memory marker. Export supplies the precise
     // payload and replaces legacy bounds with unbounded truncated prefixes.
@@ -444,7 +445,7 @@ void RowsetMeta::mark_segments_key_bounds_trusted(const TabletSchema& schema, bo
         _rowset_meta_pb.mutable_reader_key_bounds();
     }
     _verified_key_bounds_fingerprint =
-            "1:" + key_bounds_digest(_rowset_meta_pb) + ":" + key_layout_digest(schema, mow);
+            "1:" + key_bounds_digest(_rowset_meta_pb) + ":" + key_bounds_layout_digest(schema, mow);
     _rowset_meta_pb.set_segments_key_bounds_fingerprint(_verified_key_bounds_fingerprint);
 }
 
@@ -495,6 +496,10 @@ void RowsetMeta::_encode_legacy_key_bounds(RowsetMetaPB* output) const {
 }
 
 bool RowsetMeta::has_trusted_segments_key_bounds(const TabletSchema& schema, bool mow) const {
+    return has_trusted_segments_key_bounds(key_bounds_layout_digest(schema, mow));
+}
+
+bool RowsetMeta::has_trusted_segments_key_bounds(std::string_view layout_digest) const {
     const auto& fingerprint = _rowset_meta_pb.segments_key_bounds_fingerprint();
     // Older readers may forward the unknown field while changing id, layout or
     // bounds. Such bindings fail verification on load. Setters also invalidate
@@ -508,7 +513,7 @@ bool RowsetMeta::has_trusted_segments_key_bounds(const TabletSchema& schema, boo
         (has_segment_ids() && segment_ids().size() != num_segments())) {
         return false;
     }
-    return fingerprint.compare(67, 64, key_layout_digest(schema, mow)) == 0;
+    return std::string_view(fingerprint).substr(67) == layout_digest;
 }
 
 void RowsetMeta::copy_segments_key_bounds_from(const RowsetMeta& source) {

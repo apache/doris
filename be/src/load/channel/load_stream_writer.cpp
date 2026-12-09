@@ -207,7 +207,7 @@ Status LoadStreamWriter::add_segment(uint32_t segid, const SegmentStatistics& st
                 segid, segment_file_size, inverted_file_size, stat.data_size, _req.tablet_id);
     }
 
-    return _rowset_writer->add_segment(segid, stat);
+    return _rowset_writer->add_remote_segment(segid, stat);
 }
 
 Status LoadStreamWriter::_calc_file_size(uint32_t segid, FileType file_type, size_t* file_size) {

@@ -882,10 +882,11 @@ Status BaseBetaRowsetWriter::_add_rowset(RowsetSharedPtr rowset,
     const auto& rowset_meta = rowset->rowset_meta();
     // A copy cannot upgrade historical/unknown bounds. This is an AND across all
     // linked inputs, including value-only and consecutive linked schema changes.
-    _all_added_key_bounds_trusted &=
-            recomputed_key_bounds != nullptr ||
-            rowset_meta->has_trusted_segments_key_bounds(*_rowset_meta->tablet_schema(),
-                                                         _context.enable_unique_key_merge_on_write);
+    if (recomputed_key_bounds == nullptr &&
+        !rowset_meta->has_trusted_segments_key_bounds(*_rowset_meta->tablet_schema(),
+                                                      _context.enable_unique_key_merge_on_write)) {
+        _all_added_key_bounds_trusted = false;
+    }
     auto index_size = rowset_meta->index_disk_size();
     auto total_size = rowset_meta->total_disk_size();
     auto data_size = rowset_meta->data_disk_size();
@@ -1439,6 +1440,15 @@ Status BaseBetaRowsetWriter::add_segment(uint32_t segment_id, const SegmentStati
         RETURN_IF_ERROR(_generate_delete_bitmap(segment_id));
     }
     return Status::OK();
+}
+
+Status BaseBetaRowsetWriter::add_remote_segment(uint32_t segment_id,
+                                                const SegmentStatistics& segstat) {
+    // Old stream producers recorded logical endpoints rather than byte extrema
+    // for (VARCHAR, INT) keys. File-size validation cannot certify that algorithm.
+    // Keep the local collector's add_segment entry separate from this boundary.
+    _all_added_key_bounds_trusted = false;
+    return add_segment(segment_id, segstat);
 }
 
 Status BetaRowsetWriter::add_segment(uint32_t segment_id, const SegmentStatistics& segstat) {

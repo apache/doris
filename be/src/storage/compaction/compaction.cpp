@@ -140,7 +140,7 @@ namespace {
 constexpr size_t kSniiCompactionReadAheadBudgetBytes = 64ULL << 20;
 
 bool is_rowset_tidy(std::string& pre_max_key, bool& pre_rs_key_bounds_truncated,
-                    const RowsetSharedPtr& rhs) {
+                    const RowsetSharedPtr& rhs, const RowsetMeta& bounds) {
     size_t min_tidy_size = config::ordered_data_compaction_min_segment_size;
     if (rhs->num_segments() == 0) {
         return true;
@@ -150,7 +150,7 @@ bool is_rowset_tidy(std::string& pre_max_key, bool& pre_rs_key_bounds_truncated,
     if (!RowKeyEncoder::full_key_is_order_preserving(*rhs->tablet_schema())) {
         return false;
     }
-    if (rhs->is_segments_overlapping()) {
+    if (bounds.segments_overlap() == OVERLAPPING) {
         return false;
     }
     // check segment size
@@ -163,17 +163,20 @@ bool is_rowset_tidy(std::string& pre_max_key, bool& pre_rs_key_bounds_truncated,
             return false;
         }
     }
-    std::string min_key;
-    auto ret = rhs->first_key(&min_key);
+    KeyBoundsPB first_bound;
+    auto ret = bounds.get_first_segment_key_bound(&first_bound);
+    const auto& min_key = first_bound.min_key();
     if (!ret) {
         return false;
     }
-    bool cur_rs_key_bounds_truncated {rhs->is_segments_key_bounds_truncated()};
+    bool cur_rs_key_bounds_truncated {bounds.is_segments_key_bounds_truncated()};
     if (!Slice::lhs_is_strictly_less_than_rhs(Slice {pre_max_key}, pre_rs_key_bounds_truncated,
                                               Slice {min_key}, cur_rs_key_bounds_truncated)) {
         return false;
     }
-    CHECK(rhs->last_key(&pre_max_key));
+    KeyBoundsPB last_bound;
+    CHECK(bounds.get_last_segment_key_bound(&last_bound));
+    pre_max_key = last_bound.max_key();
     pre_rs_key_bounds_truncated = cur_rs_key_bounds_truncated;
     return true;
 }
@@ -707,16 +710,19 @@ Status CompactionMixin::do_compact_ordered_rowsets() {
     bool all_input_bounds_trusted {true};
     std::vector<KeyBoundsPB> segment_key_bounds;
     std::vector<uint32_t> num_segment_rows;
+    const bool mow = _tablet->enable_unique_key_merge_on_write();
+    const auto layout = RowsetMeta::key_bounds_layout_digest(*_tablet->tablet_schema(), mow);
     for (auto rowset : _input_rowsets) {
-        all_input_bounds_trusted &= rowset->rowset_meta()->has_trusted_segments_key_bounds(
-                *_tablet->tablet_schema(), _tablet->enable_unique_key_merge_on_write());
+        auto bounds = DORIS_TRY(
+                std::static_pointer_cast<BetaRowset>(rowset)->verified_key_bounds(layout, mow));
+        all_input_bounds_trusted &= bounds->has_trusted_segments_key_bounds(layout);
         RETURN_IF_ERROR(
                 rowset->link_files_to(output_rowset_dir, _output_rs_writer->rowset_id(), seg_id));
         seg_id += rowset->num_segments();
-        segments_key_bounds_truncated |= rowset->is_segments_key_bounds_truncated();
-        any_input_aggregated |= rowset->rowset_meta()->is_segments_key_bounds_aggregated();
+        segments_key_bounds_truncated |= bounds->is_segments_key_bounds_truncated();
+        any_input_aggregated |= bounds->is_segments_key_bounds_aggregated();
         std::vector<KeyBoundsPB> key_bounds;
-        RETURN_IF_ERROR(rowset->get_segments_key_bounds(&key_bounds));
+        bounds->get_segments_key_bounds(&key_bounds);
         segment_key_bounds.insert(segment_key_bounds.end(), key_bounds.begin(), key_bounds.end());
         std::vector<uint32_t> input_segment_rows;
         rowset->get_num_segment_rows(&input_segment_rows);
@@ -954,15 +960,25 @@ bool CompactionMixin::handle_ordered_data_compaction() {
             return false;
         }
         auto input_size = _input_rowsets.size();
+        const bool mow = _tablet->enable_unique_key_merge_on_write();
+        const auto layout = RowsetMeta::key_bounds_layout_digest(*_tablet->tablet_schema(), mow);
         std::string pre_max_key;
         bool pre_rs_key_bounds_truncated {false};
         for (auto i = 0; i < input_size; ++i) {
             // Individually order-preserving schemas do not prove that historical
             // bounds use the target layout. Unknown bounds must take the merge path.
-            const bool trusted = _input_rowsets[i]->rowset_meta()->has_trusted_segments_key_bounds(
-                    *_tablet->tablet_schema(), _tablet->enable_unique_key_merge_on_write());
-            if (!trusted ||
-                !is_rowset_tidy(pre_max_key, pre_rs_key_bounds_truncated, _input_rowsets[i])) {
+            auto bounds_result = std::static_pointer_cast<BetaRowset>(_input_rowsets[i])
+                                         ->verified_key_bounds(layout, mow);
+            if (!bounds_result.has_value()) {
+                // A failed optional verification must not make ordered linking eligible.
+                LOG(WARNING) << "cannot verify ordered-compaction bounds: "
+                             << bounds_result.error();
+                return false;
+            }
+            const auto& bounds = *bounds_result;
+            const bool trusted = bounds->has_trusted_segments_key_bounds(layout);
+            if (!trusted || !is_rowset_tidy(pre_max_key, pre_rs_key_bounds_truncated,
+                                            _input_rowsets[i], *bounds)) {
                 if (i <= input_size / 2) {
                     return false;
                 } else {
