@@ -747,10 +747,14 @@ class DeltaLakeOverwriteConflictTest extends DeltaLakeWriteTestBase {
                     batches.map(batch -> new FilteredColumnarBatch(batch, Optional.empty())));
         }
         Files.writeString(table.resolve("_delta_log/_last_checkpoint"), "{\"version\":1,\"size\":3}");
+        ObjectNode evolved = (ObjectNode) actions(0, "metaData").get(0);
+        evolved.put("schemaString", new StructType().add("renamed", StringType.STRING)
+                .add("p", StringType.STRING).toJson());
         Files.delete(version(0));
+        log(2, Map.of("metaData", evolved));
         if (laterAdd) {
             add.remove("stats_parsed");
-            log(2, Map.of("add", add));
+            log(3, Map.of("add", add));
         }
         Snapshot snapshot = latest();
         overwrite(snapshot, DeltaLakeOverwrite.Mode.WHOLE_TABLE, Map.of()).commit();

@@ -637,11 +637,11 @@ final class DeltaKernelCompat {
                 throws IOException {
             LogSegment segment = snapshot.getLogSegment();
             long version = segment.getCheckpointVersionOpt().get();
-            Snapshot checkpoint = version == snapshot.getVersion() ? snapshot
-                    : TableManager.loadSnapshot(snapshot.getPath()).atVersion(version).build(engine);
+            StructType schema = version == snapshot.getVersion() ? snapshot.getSchema()
+                    : checkpointSchema(engine, segment);
             StructType file = new StructType().add("path", StringType.STRING)
                     .add("deletionVector", DeletionVectorDescriptor.READ_SCHEMA);
-            StructType parsed = checkpointStatsSchema(checkpoint.getSchema());
+            StructType parsed = checkpointStatsSchema(schema);
             StructType projection = new StructType().add("add", file.add("stats_parsed", parsed));
             // Kernel 4.4.1 uses the delta projection for multipart checkpoint and V2 sidecar
             // Parquet files. Use one projection so the stats field is present in every batch.
@@ -665,6 +665,31 @@ final class DeltaKernelCompat {
                     }
                 }
             }
+        }
+
+        private static StructType checkpointSchema(Engine engine, LogSegment segment) throws IOException {
+            StructType projection = new StructType().add("metaData", Metadata.FULL_SCHEMA);
+            // The segment already identifies the ratified checkpoint. Loading a new snapshot here loses
+            // UC's maxCatalogVersion. Metadata-only reads also avoid opening V2 data sidecars.
+            try (ActionsIterator batches = new ActionsIterator(engine, segment.getCheckpoints(),
+                    projection, Optional.empty())) {
+                while (batches.hasNext()) {
+                    ActionWrapper batch = batches.next();
+                    if (!batch.isFromCheckpoint()) {
+                        continue;
+                    }
+                    try (CloseableIterator<Row> rows = batch.getColumnarBatch().getRows()) {
+                        while (rows.hasNext()) {
+                            Row row = rows.next();
+                            if (!row.isNullAt(0)) {
+                                return Metadata.fromRow(row.getStruct(0)).getSchema();
+                            }
+                        }
+                    }
+                }
+            }
+            throw new DorisConnectorException("Delta checkpoint " + segment.getCheckpointVersionOpt().orElse(-1L)
+                    + " has no metadata schema");
         }
 
         boolean isEmpty() {
