@@ -2504,7 +2504,10 @@ void MetaServiceImpl::create_instance_impl(google::protobuf::RpcController* cont
         return;
     }
 
-    auto refresh_lock = resource_mgr_->lock_instance_refresh();
+    std::unique_lock<bthread::Mutex> refresh_lock;
+    if (initial_fe_cluster != nullptr) {
+        refresh_lock = resource_mgr_->lock_instance_refresh();
+    }
     TxnErrorCode err = txn_kv_->create_txn(&txn);
     if (err != TxnErrorCode::TXN_OK) {
         code = cast_as<ErrCategory::CREATE>(err);
@@ -2582,7 +2585,9 @@ void MetaServiceImpl::create_instance_impl(google::protobuf::RpcController* cont
     } else if (initial_fe_cluster != nullptr) {
         resource_mgr_->refresh_instance(instance_id, instance);
     }
-    refresh_lock.unlock();
+    if (refresh_lock.owns_lock()) {
+        refresh_lock.unlock();
+    }
 
     const bool include_self = err != TxnErrorCode::TXN_OK || initial_fe_cluster == nullptr;
     async_notify_refresh_instance(

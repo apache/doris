@@ -1443,6 +1443,7 @@ std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance(
 
     auto refresh_lock = lock_instance_refresh();
 
+    TEST_SYNC_POINT("ResourceManager::refresh_instance:before_read");
     std::unique_ptr<Transaction> txn0;
     TxnErrorCode err = txn_kv_->create_txn(&txn0);
     if (err != TxnErrorCode::TXN_OK) {

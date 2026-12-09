@@ -1594,40 +1594,24 @@ TEST(ResourceManagerTest, ConcurrentCacheRefreshSerializedWithoutRegression) {
             FAIL() << "T3 did not pause before publish, err=" << t3_err;
         }
 
-        // Simulate remote MS2 committing opaque_node_4 directly to KV.
-        {
-            std::unique_ptr<Transaction> txn;
-            ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
-            std::string val;
-            ASSERT_EQ(txn->get(instance_key({inst_id}), &val), TxnErrorCode::TXN_OK);
-            InstanceInfoPB remote_pb;
-            ASSERT_TRUE(remote_pb.ParseFromString(val));
-            *remote_pb.mutable_clusters(0)->add_nodes() =
-                    make_node_pb("opaque_node_4", "10.0.0.5", 9050);
-            txn->put(instance_key({inst_id}), remote_pb.SerializeAsString());
-            ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
-        }
-
         std::atomic<bool> r1_at_lock {false};
         std::atomic<bool> r1_done {false};
         std::atomic<bool> r1_saw_t3_published {false};
         std::atomic<bool> r1_read_before_release {false};
         sp->set_call_back("ResourceManager::lock_instance_refresh:before_lock",
                           [&](auto&&) { r1_at_lock.store(true); });
-        sp->set_call_back("ResourceManager::refresh_instance:after_read_before_publish",
-                          [&](auto&&) {
-                              if (!release_t3.load()) {
-                                  r1_read_before_release.store(true);
-                              }
-                              std::vector<NodeInfo> probe;
-                              if (resource_mgr->get_node("opaque_node_3", &probe).empty() &&
-                                  probe.size() == 1) {
-                                  r1_saw_t3_published.store(true);
-                              }
-                          });
+        sp->set_call_back("ResourceManager::refresh_instance:before_read", [&](auto&&) {
+            if (!release_t3.load()) {
+                r1_read_before_release.store(true);
+            }
+            std::vector<NodeInfo> probe;
+            if (resource_mgr->get_node("opaque_node_3", &probe).empty() && probe.size() == 1) {
+                r1_saw_t3_published.store(true);
+            }
+        });
         DORIS_CLOUD_DEFER {
             sp->clear_call_back("ResourceManager::lock_instance_refresh:before_lock");
-            sp->clear_call_back("ResourceManager::refresh_instance:after_read_before_publish");
+            sp->clear_call_back("ResourceManager::refresh_instance:before_read");
         };
 
         std::pair<MetaServiceCode, std::string> r1_ret {MetaServiceCode::OK, ""};
@@ -1653,6 +1637,22 @@ TEST(ResourceManagerTest, ConcurrentCacheRefreshSerializedWithoutRegression) {
         }
         EXPECT_FALSE(r1_done.load());
         EXPECT_FALSE(r1_read_before_release.load());
+
+        // Simulate remote MS2 committing opaque_node_4 AFTER R1 is already queued on
+        // refresh_mtx_, so R1 can only observe opaque_node_4 if it opens its KV txn after
+        // acquiring refresh_mtx_ (i.e., after T3 finishes publishing opaque_node_3).
+        {
+            std::unique_ptr<Transaction> txn;
+            ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+            std::string val;
+            ASSERT_EQ(txn->get(instance_key({inst_id}), &val), TxnErrorCode::TXN_OK);
+            InstanceInfoPB remote_pb;
+            ASSERT_TRUE(remote_pb.ParseFromString(val));
+            *remote_pb.mutable_clusters(0)->add_nodes() =
+                    make_node_pb("opaque_node_4", "10.0.0.5", 9050);
+            txn->put(instance_key({inst_id}), remote_pb.SerializeAsString());
+            ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+        }
 
         release_t3.store(true);
         t3.join();
