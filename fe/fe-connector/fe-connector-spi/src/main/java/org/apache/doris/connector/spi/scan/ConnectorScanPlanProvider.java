@@ -21,8 +21,10 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.thrift.TBlobReadResource;
 import org.apache.doris.thrift.TExpr;
 import org.apache.doris.thrift.TFileCompressType;
+import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
@@ -554,6 +556,17 @@ public interface ConnectorScanPlanProvider {
     default void populateScanLevelParams(TFileScanRangeParams params,
             Map<String, String> nodeProperties) {
         // Default: no scan-level params needed
+    }
+
+    /**
+     * Binds a range to query-wide FILE resource IDs after FE has assigned them.
+     * Called before dispatch for both initially planned ranges and lazily fetched batches.
+     * The range already carries its final file-cache admission policy. Resource definitions
+     * are shared across dispatch threads and must not be modified here.
+     */
+    default void bindBlobReadResources(TFileRangeDesc range,
+            Map<String, TBlobReadResource> resources) {
+        // Most connectors do not bind FILE content resources per range.
     }
 
     /**

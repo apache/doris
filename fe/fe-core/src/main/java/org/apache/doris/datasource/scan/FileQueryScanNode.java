@@ -354,6 +354,10 @@ public abstract class FileQueryScanNode extends FileScanNode {
         return params;
     }
 
+    /** Finalizes connector bindings after query-wide FILE resource IDs have been assigned. */
+    public void prepareBlobReadResources() {
+    }
+
     // Set some parameters of scan to support different types of file data sources
     protected void setScanParams(TFileRangeDesc rangeDesc, Split split) {
     }

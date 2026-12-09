@@ -96,6 +96,7 @@ import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.rpc.FileScanEncryption;
 import org.apache.doris.spi.Split;
 import org.apache.doris.system.Backend;
+import org.apache.doris.thrift.TBlobReadResource;
 import org.apache.doris.thrift.TColumnCategory;
 import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TFileAttributes;
@@ -104,6 +105,7 @@ import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileTextScanRangeParams;
 import org.apache.doris.thrift.TPushAggOp;
+import org.apache.doris.thrift.TScanRangeLocations;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 import org.apache.doris.thrift.TUnit;
 import org.apache.doris.thrift.TVectorSearchParams;
@@ -215,6 +217,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     // Memoized resolveScanProvider() result, keyed on currentHandle identity. See resolveScanProvider().
     // Volatile so the concurrent partition-batch appendBatch threads read a self-consistent (handle, provider).
     private volatile ResolvedScanProvider resolvedScanProvider;
+
+    // Publish frozen IDs to lazy split-dispatch threads, including ranges queued before planning.
+    private volatile Map<String, TBlobReadResource> blobReadResources = Collections.emptyMap();
 
     // This node's per-statement ConnectorMetadata. The funnel already memoizes it in the statement scope
     // (keyed by catalogId); cached here as well so the per-method resolvers don't re-hit the scope map.
@@ -2693,6 +2698,36 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         ConnectorScanRange range = ((PluginDrivenSplit) split).getConnectorScanRange();
         return range.supportsBeSplitRefinement() && range.getPushDownRowCount() < 0
                 && ("parquet".equals(range.getFileFormat()) || "orc".equals(range.getFileFormat()));
+    }
+
+    @Override
+    public void prepareBlobReadResources() {
+        if (!params.isSetBlobReadResources() || params.getBlobReadResources().isEmpty()) {
+            return;
+        }
+        blobReadResources = Collections.unmodifiableMap(new HashMap<>(params.getBlobReadResources()));
+        bindBlobReadResources(scanRangeLocations);
+    }
+
+    @Override
+    public void bindBlobReadResources(List<TScanRangeLocations> ranges) {
+        Map<String, TBlobReadResource> resources = blobReadResources;
+        if (resources.isEmpty() || ranges.isEmpty()) {
+            return;
+        }
+        ConnectorScanPlanProvider scanProvider = resolveScanProvider();
+        onPluginClassLoader(scanProvider, () -> {
+            for (TScanRangeLocations locations : ranges) {
+                // Batch-mode initial dispatch carries a split-source ID, not physical file ranges.
+                if (locations.getScanRange().getExtScanRange().getFileScanRange().isSetRanges()) {
+                    for (TFileRangeDesc range : locations.getScanRange().getExtScanRange()
+                            .getFileScanRange().getRanges()) {
+                        scanProvider.bindBlobReadResources(range, resources);
+                    }
+                }
+            }
+            return null;
+        });
     }
 
     @Override

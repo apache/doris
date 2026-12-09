@@ -117,7 +117,10 @@ void expect_opaque_file_bytes(const Field& value, const Field& expected) {
 
 } // namespace
 
-TEST(FileAggregateTest, CollectListPartialStatesPreserveOpaqueBytes) {
+class FileCollectListTest : public testing::TestWithParam<int> {};
+
+TEST_P(FileCollectListTest, PartialStatesPreserveOpaqueBytes) {
+    const int version = GetParam();
     const auto file_type = std::make_shared<DataTypeFile>();
     const auto nullable_file = make_nullable(file_type);
     const auto file = Field::create_field<TYPE_FILE>(
@@ -148,9 +151,9 @@ TEST(FileAggregateTest, CollectListPartialStatesPreserveOpaqueBytes) {
                 argument_types.push_back(std::make_shared<DataTypeInt32>());
             }
             auto function = AggregateFunctionSimpleFactory::instance().get(
-                    "collect_list", argument_types, nullptr, false,
-                    BeExecVersionManager::get_newest_version());
+                    "collect_list", argument_types, nullptr, false, version);
             ASSERT_NE(function, nullptr);
+            function->set_version(version);
             AggregateFunctionGuard partial(function.get());
             AggregateFunctionGuard restored(function.get());
             AggregateFunctionGuard global(function.get());
@@ -201,6 +204,131 @@ TEST(FileAggregateTest, CollectListPartialStatesPreserveOpaqueBytes) {
                 ASSERT_FALSE(item.is_null());
                 expect_opaque_file_bytes(item, value);
             }
+        }
+    }
+}
+
+TEST_P(FileCollectListTest, CompressedPartialStatesUseExactFrames) {
+    constexpr size_t row_count = 33;
+    const int version = GetParam();
+    const auto file_type = std::make_shared<DataTypeFile>();
+    const DataTypes types {file_type, std::make_shared<DataTypeArray>(make_nullable(file_type))};
+    for (const auto& type : types) {
+        SCOPED_TRACE(type->get_name());
+        auto source = type->create_column();
+        for (size_t row = 0; row < row_count; ++row) {
+            File file(DataTypeFile::FIELD_COUNT);
+            file[0] = Field::create_field<TYPE_STRING>("s3://bucket/blob");
+            file[1] = Field::create_field<TYPE_BIGINT>(static_cast<Int64>(row));
+            file[2] = Field::create_field<TYPE_BIGINT>(Int64 {1});
+            file.blob_source_id = 7;
+            file.blob_row_id = row;
+            auto value = Field::create_field<TYPE_FILE>(std::move(file));
+            source->insert(type->get_primitive_type() == TYPE_FILE
+                                   ? value
+                                   : Field::create_field<TYPE_ARRAY>(Array {value, Field()}));
+        }
+        // 33 BIGINT values exceed the 256-byte threshold and have a shorter encoding.
+        const auto bound = type->get_uncompressed_serialized_bytes(*source, version);
+        std::vector<char> encoded(bound);
+        const auto* end = type->serialize(*source, encoded.data(), version);
+        const auto actual_bytes = static_cast<UInt64>(end - encoded.data());
+        ASSERT_LT(actual_bytes, bound);
+
+        for (bool has_limit : {false, true}) {
+            SCOPED_TRACE(has_limit);
+            DataTypes argument_types {type};
+            if (has_limit) {
+                argument_types.push_back(std::make_shared<DataTypeInt32>());
+            }
+            auto function = AggregateFunctionSimpleFactory::instance().get(
+                    "collect_list", argument_types, nullptr, false, version);
+            ASSERT_NE(function, nullptr);
+            function->set_version(version);
+            AggregateFunctionGuard partial(function.get());
+            AggregateFunctionGuard restored(function.get());
+            Arena arena;
+            auto limits = ColumnInt32::create();
+            limits->get_data().resize_fill(row_count, row_count);
+            const IColumn* columns[] = {source.get(), limits.get()};
+            function->add_batch_single_place(row_count, partial.data(), columns, arena);
+
+            ColumnString wire;
+            VectorBufferWriter writer(wire);
+            function->serialize(partial.data(), writer);
+            writer.commit();
+            VectorBufferReader frame_reader(wire.get_data_at(0));
+            UInt64 frame_bytes = 0;
+            frame_reader.read_binary(frame_bytes);
+            EXPECT_EQ(actual_bytes, frame_bytes);
+
+            VectorBufferReader reader(wire.get_data_at(0));
+            ASSERT_NO_THROW(function->deserialize(restored.data(), reader, arena));
+            EXPECT_FALSE(reader.has_remaining());
+            auto result = function->get_return_type()->create_column();
+            function->insert_result_into(restored.data(), *result);
+            const auto result_value = (*result)[0];
+            const auto& collected = result_value.get<TYPE_ARRAY>();
+            ASSERT_EQ(row_count, collected.size());
+            for (size_t row = 0; row < row_count; ++row) {
+                const auto leaf = type->get_primitive_type() == TYPE_FILE
+                                          ? collected[row]
+                                          : collected[row].get<TYPE_ARRAY>()[0];
+                const auto& file = leaf.get<TYPE_FILE>();
+                EXPECT_EQ(7, file.blob_source_id);
+                EXPECT_EQ(row, file.blob_row_id);
+                EXPECT_EQ(static_cast<Int64>(row), file[1].get<TYPE_BIGINT>());
+                EXPECT_EQ(1, file[2].get<TYPE_BIGINT>());
+            }
+        }
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(ExecutionVersions, FileCollectListTest,
+                         testing::Values(BeExecVersionManager::get_newest_version() - 1,
+                                         BeExecVersionManager::get_newest_version()));
+
+TEST(FileAggregateTest, CollectListPartialStatesPreserveBlobIds) {
+    const auto file = std::make_shared<DataTypeFile>();
+    const auto array = std::make_shared<DataTypeArray>(make_nullable(file));
+    for (int version : {BeExecVersionManager::get_newest_version() - 1,
+                        BeExecVersionManager::get_newest_version()}) {
+        File value(6);
+        value[0] = Field::create_field<TYPE_STRING>("lance-blob://91");
+        value.blob_source_id = 7;
+        value.blob_row_id = value.blob_source_id == 0 ? 0 : 91;
+        const auto field = Field::create_field<TYPE_FILE>(value);
+        for (const auto& [type, input] : std::vector<std::pair<DataTypePtr, Field>> {
+                     {file, field},
+                     {array, Field::create_field<TYPE_ARRAY>(Array {field, Field()})}}) {
+            auto function = AggregateFunctionSimpleFactory::instance().get("collect_list", {type},
+                                                                           nullptr, false, version);
+            ASSERT_NE(function, nullptr);
+            function->set_version(version);
+            AggregateFunctionGuard partial(function.get());
+            AggregateFunctionGuard restored(function.get());
+            Arena arena;
+            auto source = type->create_column();
+            source->insert(input);
+            const IColumn* columns[] = {source.get()};
+            function->add_batch_single_place(1, partial.data(), columns, arena);
+            ColumnString wire;
+            VectorBufferWriter writer(wire);
+            function->serialize(partial.data(), writer);
+            writer.commit();
+            source->clear();
+            function->reset(partial.data());
+            VectorBufferReader reader(wire.get_data_at(0));
+            function->deserialize(restored.data(), reader, arena);
+            EXPECT_FALSE(reader.has_remaining());
+            auto result = function->get_return_type()->create_column();
+            function->insert_result_into(restored.data(), *result);
+            auto collected = (*result)[0].get<TYPE_ARRAY>()[0];
+            const auto leaf = type->get_primitive_type() == TYPE_ARRAY
+                                      ? collected.get<TYPE_ARRAY>()[0]
+                                      : collected;
+            EXPECT_EQ(leaf.get<TYPE_FILE>().blob_source_id, value.blob_source_id);
+            EXPECT_EQ(leaf.get<TYPE_FILE>().blob_row_id, value.blob_row_id);
         }
     }
 }

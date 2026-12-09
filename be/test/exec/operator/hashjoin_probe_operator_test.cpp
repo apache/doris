@@ -41,13 +41,27 @@
 #include "exec/operator/hash_join_test_helper.h"
 #include "exec/operator/hashjoin_build_sink.h"
 #include "exec/operator/operator.h"
+#include "exec/operator/partitioned_hash_join_probe_operator.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/sort/sort_block.h"
+#include "exprs/vslot_ref.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_operators.h"
 #include "testutil/mock/mock_runtime_state.h"
 
 namespace doris {
+
+// Mirror functions whose blocking policy is resolved during expression preparation.
+class PreparedBlockableHashJoinExpr final : public VSlotRef {
+public:
+    explicit PreparedBlockableHashJoinExpr(bool blockable)
+            : VSlotRef(0, 0, 0, std::make_shared<DataTypeInt32>(), "value"), _blocks(blockable) {}
+
+    bool is_blockable() const override { return _blocks && _prepare_finished; }
+
+private:
+    bool _blocks;
+};
 
 class HashJoinProbeOperatorTest : public testing::Test {
 public:
@@ -313,6 +327,36 @@ public:
 protected:
     HashJoinTestHelper _helper;
 };
+
+TEST_F(HashJoinProbeOperatorTest, ClassifiesPreparedResidualAndMarkPredicates) {
+    DummySinkOperatorX sink(0, 0, 0);
+    auto* state = _helper.runtime_state.get();
+    state->emplace_sink_local_state(0, DummySinkLocalState::create_unique(&sink, state));
+    ASSERT_FALSE(state->get_sink_local_state()->is_blockable());
+    for (bool residual_blocks : {false, true}) {
+        for (bool mark_blocks : {false, true}) {
+            SCOPED_TRACE(testing::Message()
+                         << "residual=" << residual_blocks << ", mark=" << mark_blocks);
+            const auto node =
+                    _helper.create_test_plan_node(TJoinOp::LEFT_SEMI_JOIN, {TPrimitiveType::INT},
+                                                  {false}, {false}, true, 1, false, true);
+            auto [probe, build] = _helper.create_operators(node);
+            ASSERT_TRUE(probe->init(node, state).ok());
+            PartitionedHashJoinProbeOperatorX partitioned_probe(_helper.obj_pool.get(), node, 0,
+                                                                *_helper.desc_tbl);
+            partitioned_probe.set_inner_operators(build, probe);
+            probe->_other_join_conjuncts = {VExprContext::create_shared(
+                    std::make_shared<PreparedBlockableHashJoinExpr>(residual_blocks))};
+            probe->_mark_join_conjuncts = {VExprContext::create_shared(
+                    std::make_shared<PreparedBlockableHashJoinExpr>(mark_blocks))};
+            ASSERT_FALSE(probe->is_blockable(state));
+            ASSERT_FALSE(partitioned_probe.is_blockable(state));
+            ASSERT_TRUE(probe->prepare(state).ok());
+            EXPECT_EQ(residual_blocks || mark_blocks, probe->is_blockable(state));
+            EXPECT_EQ(residual_blocks || mark_blocks, partitioned_probe.is_blockable(state));
+        }
+    }
+}
 
 TEST_F(HashJoinProbeOperatorTest, InnerJoin) {
     auto sink_block = ColumnHelper::create_block<DataTypeInt32>({1, 2, 3, 4, 5});

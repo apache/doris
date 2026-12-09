@@ -19,6 +19,9 @@
 
 #include <string_view>
 
+#include "core/block/block.h"
+#include "core/data_type/data_type_file.h"
+#include "format_v2/paimon/paimon_file_column_builder.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 #include "util/string_util.h"
@@ -102,6 +105,9 @@ Status PaimonJniReader::build_scanner_params(std::map<std::string, std::string>*
                             !_scan_params->serialized_table_cache_key.empty()
                     ? _scan_params->serialized_table_cache_key
                     : generate_uuid_string();
+    (*params)["paimon_blob_max_size"] = std::to_string(
+            _runtime_state != nullptr ? _runtime_state->query_options().paimon_blob_max_size
+                                      : TQueryOptions().paimon_blob_max_size);
 
     if (_scan_params->__isset.paimon_options && !_scan_params->paimon_options.empty()) {
         for (const auto& kv : _scan_params->paimon_options) {
@@ -147,6 +153,25 @@ Status PaimonJniReader::build_scanner_params(std::map<std::string, std::string>*
     // TODO: Remove legacy split-level paimon_predicate, paimon_options and hadoop_conf from thrift
     // after the minimum supported FE always sends their scan-level replacements.
     return Status::OK();
+}
+
+Status PaimonJniReader::finalize_jni_block(Block* jni_block, Block* output_block, size_t* rows) {
+    const auto& split = _current_range.table_format_params.paimon_params;
+    if (split.__isset.blob_read_source_id) {
+        if (split.blob_read_source_id <= 0) {
+            return Status::InvalidArgument("Invalid Paimon FILE read source ID");
+        }
+        // This Java batch belongs to _current_range. Bind before base finalization evaluates
+        // FL_GET_BINARY conjuncts or moves the values into a block shared with other splits.
+        for (size_t i = 0; i < jni_columns().size(); ++i) {
+            if (contains_file_type(jni_columns()[i].output_type)) {
+                RETURN_IF_ERROR(bind_paimon_file_references(
+                        &jni_block->get_by_position(i).column,
+                        static_cast<uint32_t>(split.blob_read_source_id)));
+            }
+        }
+    }
+    return JniTableReader::finalize_jni_block(jni_block, output_block, rows);
 }
 
 std::string PaimonJniReader::build_default_io_manager_tmp_dirs(
