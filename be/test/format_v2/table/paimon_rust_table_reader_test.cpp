@@ -652,7 +652,7 @@ TEST_F(PaimonRustTableReaderTest, TableLevelCountEmitsSyntheticRows) {
     options.all_runtime_filters_applied = true;
     options.current_range.table_format_params.__set_table_level_row_count(5);
     ASSERT_TRUE(reader.prepare_split(options).ok());
-    EXPECT_TRUE(reader.current_split_uses_metadata_count());
+    EXPECT_TRUE(reader.current_split_uses_aggregate_pushdown());
 
     Block block = Block({ColumnWithTypeAndName(_projected_column.type->create_column(),
                                                _projected_column.type, _projected_column.name)});
@@ -690,7 +690,7 @@ TEST_F(PaimonRustTableReaderTest, TableLevelCountDisabledByConjuncts) {
 
     const auto status = reader.prepare_split(options);
     EXPECT_FALSE(status.ok());
-    EXPECT_FALSE(reader.current_split_uses_metadata_count());
+    EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
 
     Block block = Block({ColumnWithTypeAndName(_projected_column.type->create_column(),
                                                _projected_column.type, _projected_column.name)});

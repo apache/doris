@@ -1009,9 +1009,9 @@ bool FlussUnionLakeReader::current_split_pruned() const {
     return _lake_reader->current_split_pruned();
 }
 
-bool FlussUnionLakeReader::current_split_uses_metadata_count() const {
+bool FlussUnionLakeReader::current_split_uses_aggregate_pushdown() const {
     DORIS_CHECK(_lake_reader != nullptr);
-    return _lake_reader->current_split_uses_metadata_count();
+    return _lake_reader->current_split_uses_aggregate_pushdown();
 }
 
 Status FlussUnionLakeReader::abort_split() {

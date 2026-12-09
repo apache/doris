@@ -138,8 +138,8 @@ public:
 
     // Expose shared pruning state through the native execution model.
     bool current_split_pruned() const override;
-    // Expose the table-level metadata shortcut selected for this split.
-    bool current_split_uses_metadata_count() const override;
+    // Report shared COUNT, a retained planning aggregate, or successfully materialized COUNT/MINMAX.
+    bool current_split_uses_aggregate_pushdown() const override;
 
     // Refine a prepared source using physical reader capabilities. A planning reader is closed
     // on failure; when refinement is unavailable, the original split remains readable.

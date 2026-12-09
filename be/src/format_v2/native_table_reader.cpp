@@ -1653,7 +1653,7 @@ Status TableReaderRuntime::prepare_split(const SplitReadOptions& options) {
     _global_rowid_context = options.global_rowid_context;
     _row_ids = options.row_ids;
     _remaining_table_level_count = -1;
-    _current_split_uses_metadata_count = false;
+    _current_split_uses_aggregate_pushdown = false;
     RETURN_IF_ERROR(_evaluate_partition_prune_conjuncts(options.partition_prune_conjuncts,
                                                         &_current_split_pruned));
     if (_current_split_pruned) {
@@ -1676,7 +1676,7 @@ Status TableReaderRuntime::prepare_split(const SplitReadOptions& options) {
         DORIS_CHECK(options.current_range.table_format_params.table_level_row_count >= -1);
         _remaining_table_level_count =
                 options.current_range.table_format_params.table_level_row_count;
-        _current_split_uses_metadata_count = _is_table_level_count_active();
+        _current_split_uses_aggregate_pushdown = _is_table_level_count_active();
     }
     return Status::OK();
 }
@@ -1756,7 +1756,7 @@ Status NativeTableReader::build_physical_splits(const FileScanSplit& source_spli
     splits->clear();
     *was_split = false;
     if (!FileReaderFactory::capabilities(_format).physical_splits || _current_split_pruned ||
-        _current_split_uses_metadata_count || _current_task == nullptr) {
+        _current_split_uses_aggregate_pushdown || _current_task == nullptr) {
         return Status::OK();
     }
     SCOPED_TIMER(_profile.create_reader_timer);
@@ -2140,7 +2140,7 @@ Status TableReaderRuntime::abort_split() {
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.close_timer);
     _remaining_table_level_count = -1;
-    _current_split_uses_metadata_count = false;
+    _current_split_uses_aggregate_pushdown = false;
     _current_split_pruned = false;
     return Status::OK();
 }
@@ -2171,8 +2171,8 @@ bool NativeTableReader::current_split_pruned() const {
     return _current_split_pruned;
 }
 
-bool NativeTableReader::current_split_uses_metadata_count() const {
-    return _current_split_uses_metadata_count;
+bool NativeTableReader::current_split_uses_aggregate_pushdown() const {
+    return _current_split_uses_aggregate_pushdown || _metadata_aggregate_result.has_value();
 }
 
 Status NativeTableReader::abort_split() {
@@ -2189,7 +2189,7 @@ Status NativeTableReader::abort_split() {
     _delete_rows = nullptr;
     _remaining_table_level_count = -1;
     _remaining_file_level_count = -1;
-    _current_split_uses_metadata_count = false;
+    _current_split_uses_aggregate_pushdown = false;
     _current_split_pruned = false;
     return Status::OK();
 }
@@ -2304,7 +2304,7 @@ Status NativeTableReader::close() {
     _current_file_encryption.reset();
     _remaining_table_level_count = -1;
     _remaining_file_level_count = -1;
-    _current_split_uses_metadata_count = false;
+    _current_split_uses_aggregate_pushdown = false;
     return Status::OK();
 }
 
@@ -2658,6 +2658,8 @@ Status NativeTableReader::close_current_reader() {
     _data_reader.file_block_layout.clear();
     _data_reader.block_template.clear();
     _file_scan_request.reset();
+    // A retained footer aggregate belongs to this file session, including its execution mode.
+    _metadata_aggregate_result.reset();
     _current_task.reset();
     _current_file_encryption.reset();
     _current_reader_reached_eof = false;
@@ -2909,7 +2911,6 @@ Status NativeTableReader::_try_materialize_aggregate_pushdown_rows(Block* block,
         // count in one block bypasses the runtime batch contract and can allocate by file size.
         // Keep the remaining cardinality as split state and expose at most one batch per call.
         _remaining_file_level_count = file_result.count;
-        _current_split_uses_metadata_count = true;
         if (_remaining_file_level_count > 0) {
             RETURN_IF_ERROR(_materialize_next_count_batch(&_remaining_file_level_count, block));
         }
@@ -2917,6 +2918,9 @@ Status NativeTableReader::_try_materialize_aggregate_pushdown_rows(Block* block,
         RETURN_IF_ERROR(
                 _materialize_aggregate_pushdown_rows(_push_down_agg_type, file_result, block));
     }
+    // COUNT carriers and MIN/MAX candidates do not represent physical row widths. Publish the
+    // execution mode only after success, so unsupported aggregates keep adaptive row sampling.
+    _current_split_uses_aggregate_pushdown = true;
     *pushed_down = true;
     RETURN_IF_ERROR(close_current_reader());
     return Status::OK();
