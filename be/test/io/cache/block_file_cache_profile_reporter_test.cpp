@@ -91,6 +91,8 @@ io::FileCacheStatistics make_file_cache_stats(int64_t multiplier) {
     stats.inverted_index_read_bytes = multiplier * 42;
     stats.inverted_index_range_read_count = multiplier * 43;
     stats.inverted_index_serial_read_rounds = multiplier * 44;
+    stats.async_copy_to_user_timer = multiplier * 56;
+    stats.async_submit_write_timer = multiplier * 57;
     return stats;
 }
 
@@ -170,6 +172,8 @@ void expect_file_cache_stats_eq(const io::FileCacheStatistics& actual,
     EXPECT_EQ(actual.inverted_index_read_bytes, expected.inverted_index_read_bytes);
     EXPECT_EQ(actual.inverted_index_range_read_count, expected.inverted_index_range_read_count);
     EXPECT_EQ(actual.inverted_index_serial_read_rounds, expected.inverted_index_serial_read_rounds);
+    EXPECT_EQ(actual.async_copy_to_user_timer, expected.async_copy_to_user_timer);
+    EXPECT_EQ(actual.async_submit_write_timer, expected.async_submit_write_timer);
 }
 
 } // namespace
@@ -258,6 +262,10 @@ TEST(FileCacheProfileReporterTest, ReporterAggregatesDeltaReportsToExactFinalTot
               after_second_report.async_cache_write_buffer_alloc_fail);
     EXPECT_EQ(profile->get_counter("AsyncCacheWriteDropStaleEpochCount")->value(),
               after_second_report.async_cache_write_drop_stale_epoch);
+    EXPECT_EQ(profile->get_counter("AsyncCopyToUserTimer")->value(),
+              after_second_report.async_copy_to_user_timer);
+    EXPECT_EQ(profile->get_counter("AsyncSubmitWriteTimer")->value(),
+              after_second_report.async_submit_write_timer);
     EXPECT_EQ(profile->get_counter("InflightWriteBufferIndexHitCount")->value(),
               after_second_report.inflight_write_buffer_index_hit);
     EXPECT_EQ(profile->get_counter("InflightWriteBufferIndexMissCount")->value(),
