@@ -376,7 +376,7 @@ DataTypePtr path_least_common_type(const DataTypePtr& left, const DataTypePtr& r
         return left;
     }
     // Chunk builders expose Nullable(Array(...)). Unwrap before dispatching so decimal array
-    // elements use the scale-aware rules below instead of the generic first-primitive match.
+    // elements use the same promotion rules as scalar decimals.
     if (left->is_nullable() || right->is_nullable()) {
         return make_nullable(path_least_common_type(remove_nullable(left), remove_nullable(right)));
     }
@@ -400,10 +400,8 @@ DataTypePtr path_least_common_type(const DataTypePtr& left, const DataTypePtr& r
     }
     const bool left_decimal = left_primitive == TYPE_DECIMAL128I;
     const bool right_decimal = right_primitive == TYPE_DECIMAL128I;
-    // get_least_supertype_jsonb() treats equal primitive ids as the same type. Decimal128(38, 2)
-    // and Decimal128(38, 4) therefore make its result depend on input order, even though the scale
-    // 4 representation is the lossless common type. Resolve Decimal and ARRAY metadata here, then
-    // delegate ordinary scalar promotion to the shared helper below.
+    // The generic supertype must cover the input types' full ranges. Here promotion can try the
+    // greater scale against the actual values and fall back to JSONB if rescaling overflows.
     if (left_decimal && right_decimal) {
         return left->get_scale() >= right->get_scale() ? left : right;
     }

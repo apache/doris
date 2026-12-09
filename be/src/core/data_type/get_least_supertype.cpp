@@ -247,7 +247,32 @@ void get_least_supertype_jsonb(const DataTypes& types, DataTypePtr* type) {
         type_ids.insert(nested_type->get_primitive_type());
     }
     if (type_ids.size() == 1) {
-        *type = types[0];
+        const auto& first = types.front();
+        const auto primitive = first->get_primitive_type();
+        // Inferred VARIANT paths use Decimal128. Matching primitive IDs can hide different
+        // scales, e.g. DECIMAL(38, 2) and DECIMAL(38, 4).
+        if (is_decimalv3(primitive) && primitive != TYPE_DECIMAL256) {
+            UInt32 scale = 0;
+            UInt32 integer_digits = 0;
+            for (const auto& decimal : types) {
+                const UInt32 decimal_scale = decimal->get_scale();
+                scale = std::max(scale, decimal_scale);
+                integer_digits = std::max(integer_digits, decimal->get_precision() - decimal_scale);
+            }
+            const UInt32 precision = integer_digits + scale;
+            // The example above needs 40 digits to preserve the full range. VARIANT's
+            // Decimal128 limit requires JSONB to carry each value with its own scale.
+            if (precision > max_decimal_precision<TYPE_DECIMAL128I>()) {
+                *type = std::make_shared<DataTypeJsonb>();
+                return;
+            }
+            // Reuse the original type when it already represents the union of both ranges.
+            if (precision != first->get_precision() || scale != first->get_scale()) {
+                *type = create_decimal(precision, scale, false);
+                return;
+            }
+        }
+        *type = first;
         return;
     }
     get_least_supertype_jsonb(type_ids, type);
