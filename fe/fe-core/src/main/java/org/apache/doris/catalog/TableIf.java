@@ -550,6 +550,8 @@ public interface TableIf {
                     return "paimon";
                 case LANCE_EXTERNAL_TABLE:
                     return "lance";
+                case MATERIALIZED_VIEW:
+                    return "MaterializedView";
                 case DICTIONARY:
                     return "dictionary";
                 case DORIS_EXTERNAL_TABLE:
