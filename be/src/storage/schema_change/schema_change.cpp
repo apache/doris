@@ -591,43 +591,36 @@ Status BlockChanger::check_string_length_within_schema(const ColumnPtr& column,
 
 namespace {
 
-// Keep layout proof, physical endpoint validation, and all-or-nothing publication together.
-// NOLINTNEXTLINE(readability-function-size)
-Status rebuild_linked_key_bounds(const RowsetSharedPtr& rowset, const TabletSchema& base,
-                                 const TabletSchema& target, std::vector<KeyBoundsPB>& bounds) {
+bool can_certify_linked_bounds(const TabletSchema& target, bool mow) {
+    return config::enable_trusted_segment_key_bounds &&
+           !config::enable_aggregate_non_mow_key_bounds && !mow &&
+           RowKeyEncoder::supports_key_bounds(target);
+}
+
+bool exposes_nonterminal_string_key(const TabletSchema& source, const TabletSchema& target) {
+    DCHECK_GT(target.num_key_columns(), 0);
+    const auto& tail = target.column(target.num_key_columns() - 1);
+    if (tail.type() != FieldType::OLAP_FIELD_TYPE_VARCHAR &&
+        tail.type() != FieldType::OLAP_FIELD_TYPE_STRING) {
+        return false;
+    }
+    const auto pos = source.field_index(tail.unique_id());
+    return pos >= 0 && cast_set<size_t>(pos) + 1 < source.num_key_columns();
+}
+
+// Prove the existing bytes without changing what legacy consumers compare.
+Status verify_linked_key_bounds(const RowsetSharedPtr& rowset, const TabletSchema& base,
+                                const TabletSchema& target, bool& verified) {
     const auto& meta = *rowset->rowset_meta();
     const auto& source = meta.tablet_schema();
-    // The existing hard-link writer only handles local contiguous segment IDs.
-    if (!meta.is_local() || meta.has_segment_ids() || !source ||
-        !RowKeyEncoder::same_key_layout(*source, base) || base.sort_type() != SortType::LEXICAL ||
-        !base.cluster_key_uids().empty() ||
-        (target.num_variant_columns() > 0 && !RowKeyEncoder::same_key_layout(*source, target))) {
-        // A linked VARIANT rowset can keep its old physical schema.
+    if (!meta.is_local() || meta.has_segment_ids() || !meta.has_complete_segment_key_bounds() ||
+        !source || !RowKeyEncoder::same_key_layout(*source, base) ||
+        !RowKeyEncoder::same_key_layout(*source, target)) {
         return Status::OK();
     }
-
-    uint32_t retained_keys = 0;
-    std::vector<bool> is_new_key;
-    is_new_key.reserve(target.num_key_columns());
-    for (size_t pos = 0; pos < target.num_key_columns(); ++pos) {
-        const auto& column = target.column(pos);
-        const auto base_pos = base.field_index(column.unique_id());
-        is_new_key.push_back(base_pos < 0);
-        if (base_pos >= 0) {
-            if (retained_keys >= base.num_key_columns() || base_pos != retained_keys ||
-                !RowKeyEncoder::same_key_column(base.column(retained_keys), column)) {
-                // Only inserting constants and dropping a trailing suffix are order-preserving.
-                return Status::OK();
-            }
-            ++retained_keys;
-        }
-    }
-
-    // There is no durable row-order proof for general append: a short-key index
-    // and even correct bounds do not distinguish [1,10,2] from sorted data.
-    // At most two rows are fully covered by the two endpoints. Alternatively,
-    // a target made entirely of new constant keys is monotonic by construction.
-    if (retained_keys != 0 && rowset->num_rows() > 2 &&
+    // There is no durable row-order proof for general append. Two endpoints
+    // cover every row only when the segment contains at most two rows.
+    if (rowset->num_rows() > 2 &&
         (meta.get_num_segment_rows().size() != meta.num_segments() ||
          std::ranges::any_of(meta.get_num_segment_rows(), [](auto rows) { return rows > 2; }))) {
         return Status::OK();
@@ -635,8 +628,6 @@ Status rebuild_linked_key_bounds(const RowsetSharedPtr& rowset, const TabletSche
 
     const auto beta = std::static_pointer_cast<BetaRowset>(rowset);
     const RowKeyEncoder encoder(target, false);
-    std::vector<KeyBoundsPB> rebuilt;
-    rebuilt.reserve(meta.num_segments());
     for (auto seg : meta.segments()) {
         OlapReaderStatistics stats;
         StorageReadOptions opts(stats);
@@ -654,7 +645,7 @@ Status rebuild_linked_key_bounds(const RowsetSharedPtr& rowset, const TabletSche
             return Status::Corruption("invalid row count in segment {} of linked rowset {}",
                                       seg.id(), rowset->rowset_id().to_string());
         }
-        if (retained_keys != 0 && rows > 2) {
+        if (rows > 2) {
             return Status::OK();
         }
 
@@ -671,28 +662,22 @@ Status rebuild_linked_key_bounds(const RowsetSharedPtr& rowset, const TabletSche
         for (size_t pos = 0; pos < target.num_key_columns(); ++pos) {
             const auto& column = target.column(pos);
             std::unique_ptr<segment_v2::ColumnIterator> iter;
-            // The target column resolves by UID. A genuinely absent key uses
-            // the same typed default as normal reads of the linked segment.
+            // Resolve by UID with the same semantics as a read of the linked segment.
             RETURN_IF_ERROR(segment->new_column_iterator(column, &iter, &opts));
-            if (is_new_key[pos] &&
-                dynamic_cast<const segment_v2::ConstantColumnIterator*>(iter.get()) == nullptr) {
-                return Status::OK();
-            }
             RETURN_IF_ERROR(iter->init(column_opts));
             columns.push_back(column.get_vec_type()->create_column());
             RETURN_IF_ERROR(iter->read_by_rowids(rowids.data(), count, columns.back()));
             DORIS_CHECK_EQ(columns.back()->size(), count);
             key_columns.push_back(columns.back().get());
         }
-        auto& extrema = rebuilt.emplace_back();
-        extrema.set_min_key(encoder.full_encode(key_columns, 0));
-        extrema.set_max_key(count == 1 ? extrema.min_key() : encoder.full_encode(key_columns, 1));
-        if (extrema.min_key() > extrema.max_key()) {
-            // The two actual rows are not monotonic under the target layout.
+        const auto min = encoder.full_encode(key_columns, 0);
+        const auto max = count == 1 ? min : encoder.full_encode(key_columns, 1);
+        const auto& stored = seg.key_bounds();
+        if (min > max || min != stored.min_key() || max != stored.max_key()) {
             return Status::OK();
         }
     }
-    bounds = std::move(rebuilt);
+    verified = true;
     return Status::OK();
 }
 
@@ -702,20 +687,19 @@ Status LinkedSchemaChange::process(RowsetReaderSharedPtr rowset_reader, RowsetWr
                                    BaseTabletSPtr new_tablet, BaseTabletSPtr base_tablet,
                                    TabletSchemaSPtr base_tablet_schema,
                                    TabletSchemaSPtr new_tablet_schema) {
-    std::vector<KeyBoundsPB> rebuilt;
-    if (config::enable_trusted_segment_key_bounds && !config::enable_aggregate_non_mow_key_bounds &&
-        !new_tablet->enable_unique_key_merge_on_write() &&
-        RowKeyEncoder::supports_key_bounds(*new_tablet_schema)) {
-        const auto& source = *rowset_reader->rowset()->rowset_meta();
-        if (!source.segments_key_bounds_trusted() ||
-            !RowKeyEncoder::same_key_layout(*source.tablet_schema(), *new_tablet_schema)) {
-            // Finish all optional reads before linking files or copying delete bitmaps.
-            RETURN_IF_ERROR_OR_CATCH_EXCEPTION(rebuild_linked_key_bounds(
-                    rowset_reader->rowset(), *base_tablet_schema, *new_tablet_schema, rebuilt));
+    const auto rowset = rowset_reader->rowset();
+    LinkedRowsetOptions options;
+    if (can_certify_linked_bounds(*new_tablet_schema,
+                                  new_tablet->enable_unique_key_merge_on_write())) {
+        options.force_segment_merge =
+                rowset->num_segments() > 1 &&
+                exposes_nonterminal_string_key(*base_tablet_schema, *new_tablet_schema);
+        if (!rowset->rowset_meta()->segments_key_bounds_trusted()) {
+            RETURN_IF_ERROR_OR_CATCH_EXCEPTION(verify_linked_key_bounds(
+                    rowset, *base_tablet_schema, *new_tablet_schema, options.verified_key_bounds));
         }
     }
-    Status status = rowset_writer->add_rowset_for_linked_schema_change(rowset_reader->rowset(),
-                                                                       std::move(rebuilt));
+    Status status = rowset_writer->add_rowset_for_linked_schema_change(rowset, options);
     if (!status) {
         LOG(WARNING) << "fail to convert rowset."
                      << ", new_tablet=" << new_tablet->tablet_id()
@@ -1698,8 +1682,19 @@ Status SchemaChangeJob::parse_request(const SchemaChangeParams& sc_params,
         for (const auto& rs_reader : sc_params.ref_rowset_readers) {
             if (!rs_reader->rowset()->is_local()) {
                 *sc_directly = true;
-                break;
+                return Status::OK();
             }
+        }
+        if (can_certify_linked_bounds(*new_tablet_schema,
+                                      sc_params.enable_unique_key_merge_on_write) &&
+            exposes_nonterminal_string_key(*base_tablet_schema, *new_tablet_schema) &&
+            std::ranges::any_of(sc_params.ref_rowset_readers, [](const auto& reader) {
+                const auto& meta = *reader->rowset()->rowset_meta();
+                return meta.num_segments() > 1 && !meta.is_singleton_delta();
+            })) {
+            // Legacy readers ignore OVERLAPPING for ordinary multi-version rowsets.
+            // Rewrite instead of linking a rowset whose segment order is unproven.
+            *sc_sorting = true;
         }
     }
 

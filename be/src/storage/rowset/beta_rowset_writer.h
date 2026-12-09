@@ -127,8 +127,8 @@ public:
     // Declare these interface in `BaseBetaRowsetWriter`
     // add rowset by create hard link
     Status add_rowset(RowsetSharedPtr rowset) override;
-    Status add_rowset_for_linked_schema_change(
-            RowsetSharedPtr rowset, std::vector<KeyBoundsPB> rebuilt_key_bounds) override;
+    Status add_rowset_for_linked_schema_change(RowsetSharedPtr rowset,
+                                               LinkedRowsetOptions options) override;
 
     Status create_file_writer(uint32_t segment_id, io::FileWriterPtr& writer,
                               FileType file_type = FileType::SEGMENT_FILE) override;
@@ -259,8 +259,7 @@ protected:
 
     // for unique key table with merge-on-write
     std::vector<KeyBoundsPB> _segments_encoded_key_bounds;
-    std::vector<KeyBoundsPB> _linked_rebuilt_key_bounds;
-    bool _linked_copied_trusted_bounds = false;
+    LinkedRowsetOptions _linked_options;
     int64_t _linked_bounds_segment_count = 0;
     std::optional<bool> _segments_key_bounds_truncated;
 

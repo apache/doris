@@ -910,23 +910,22 @@ Status BaseBetaRowsetWriter::add_rowset(RowsetSharedPtr rowset) {
     return Status::OK();
 }
 
-Status BaseBetaRowsetWriter::add_rowset_for_linked_schema_change(
-        RowsetSharedPtr rowset, std::vector<KeyBoundsPB> rebuilt_key_bounds) {
+Status BaseBetaRowsetWriter::add_rowset_for_linked_schema_change(RowsetSharedPtr rowset,
+                                                                 LinkedRowsetOptions options) {
     DORIS_CHECK_EQ(_num_segment.load(), 0);
     const auto target_schema = _context.tablet_schema;
     const auto& source = *rowset->rowset_meta();
-    const auto source_segments = source.num_segments();
-    const bool can_copy = source.is_local() && !source.has_segment_ids() &&
-                          source.segments_key_bounds_trusted() &&
-                          RowKeyEncoder::same_key_layout(*source.tablet_schema(), *target_schema);
+    _linked_bounds_segment_count = source.num_segments();
+    const bool can_use_stored_bounds =
+            source.is_local() && !source.has_segment_ids() && source.tablet_schema() &&
+            RowKeyEncoder::same_key_layout(*source.tablet_schema(), *target_schema) &&
+            (source.segments_key_bounds_trusted() || options.verified_key_bounds);
     RETURN_IF_ERROR(add_rowset(std::move(rowset)));
-    // Linked VARIANT can keep the source schema. Never sign target-encoded bytes
-    // in a rowset that will actually retain a different key layout.
-    if (RowKeyEncoder::same_key_layout(*target_schema, *_context.tablet_schema)) {
-        _linked_copied_trusted_bounds = can_copy;
-        _linked_rebuilt_key_bounds = std::move(rebuilt_key_bounds);
-        _linked_bounds_segment_count = source_segments;
-    }
+    // Linked VARIANT can retain the source schema.
+    _linked_options.verified_key_bounds =
+            can_use_stored_bounds &&
+            RowKeyEncoder::same_key_layout(*target_schema, *_context.tablet_schema);
+    _linked_options.force_segment_merge = options.force_segment_merge;
     return Status::OK();
 }
 
@@ -1167,11 +1166,13 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
                                       !_rowset_meta->is_changelog();
     const bool linked_bounds_cover_output =
             segment_num > 0 && _linked_bounds_segment_count == segment_num;
-    const bool rebuilt = linked_bounds_cover_output && !aggregate_key_bounds &&
-                         !_linked_rebuilt_key_bounds.empty();
+    if (linked_bounds_cover_output && segment_num > 1 && _linked_options.force_segment_merge) {
+        // The old bounds are not an order proof when a non-terminal string
+        // becomes the final key. Keep the bytes, but do not allow ordered unions.
+        rowset_meta->set_segments_overlap(OVERLAPPING);
+    }
     if (check_segment_num && config::check_segment_when_build_rowset_meta) {
-        const auto segments_encoded_key_bounds_size =
-                rebuilt ? _linked_rebuilt_key_bounds.size() : segments_encoded_key_bounds.size();
+        const auto segments_encoded_key_bounds_size = segments_encoded_key_bounds.size();
         if (segments_encoded_key_bounds_size != segment_num) {
             return Status::InternalError(
                     "segments_encoded_key_bounds_size should  equal to _num_seg, "
@@ -1198,20 +1199,14 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
                                      _total_index_size);
     rowset_meta->set_data_disk_size(total_data_size + _total_data_size);
     rowset_meta->set_index_disk_size(total_index_size + _total_index_size);
-    if (rebuilt) {
-        // The existing overlap strategy above still uses the inherited bytes.
-        // The replacement bytes certify the range of each segment, not their order.
-        DORIS_CHECK_EQ(_linked_rebuilt_key_bounds.size(), segment_num);
-        rowset_meta->set_segments_key_bounds_truncated(false);
-        rowset_meta->set_segments_key_bounds(_linked_rebuilt_key_bounds);
-    } else {
-        rowset_meta->set_segments_key_bounds(segments_encoded_key_bounds, aggregate_key_bounds);
-    }
+    // Legacy merge and ordered compaction compare these bytes without consulting
+    // the certificate. Do not publish a different encoding during linked ALTER.
+    rowset_meta->set_segments_key_bounds(segments_encoded_key_bounds, aggregate_key_bounds);
     rowset_meta->set_segments_key_bounds_trusted(
             config::enable_trusted_segment_key_bounds &&
             !_context.enable_unique_key_merge_on_write && !_rowset_meta->is_changelog() &&
-            (only_ordered_memtable_bounds || rebuilt ||
-             (linked_bounds_cover_output && _linked_copied_trusted_bounds)) &&
+            (only_ordered_memtable_bounds ||
+             (linked_bounds_cover_output && _linked_options.verified_key_bounds)) &&
             RowKeyEncoder::supports_key_bounds(*_context.tablet_schema));
     // TODO write zonemap to meta
     rowset_meta->set_empty((num_rows_written + _num_rows_written) == 0);

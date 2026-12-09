@@ -81,7 +81,7 @@ public:
 
     Status add_rowset(RowsetSharedPtr) override { return Status::OK(); }
 
-    Status add_rowset_for_linked_schema_change(RowsetSharedPtr, std::vector<KeyBoundsPB>) override {
+    Status add_rowset_for_linked_schema_change(RowsetSharedPtr, LinkedRowsetOptions) override {
         return Status::OK();
     }
 

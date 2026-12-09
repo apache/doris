@@ -1403,7 +1403,7 @@ public:
     // Required overrides for abstract base class but not used in our tests
     Status add_rowset(RowsetSharedPtr rowset) override { return Status::OK(); }
     Status add_rowset_for_linked_schema_change(RowsetSharedPtr rowset,
-                                               std::vector<KeyBoundsPB>) override {
+                                               LinkedRowsetOptions) override {
         return Status::OK();
     }
     Status flush() override { return Status::OK(); }

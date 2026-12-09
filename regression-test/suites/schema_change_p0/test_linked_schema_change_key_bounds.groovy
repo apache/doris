@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Check that linked ALTER preserves the rows while key bounds may be rebuilt.
+// Check the two key-layout transitions that must not publish replacement bounds.
 suite("test_linked_schema_change_key_bounds", "nonConcurrent,p0") {
     if (isCloudMode()) {
         return
@@ -38,8 +38,7 @@ suite("test_linked_schema_change_key_bounds", "nonConcurrent,p0") {
             )
         """
         sql "INSERT INTO trusted_segment_key_bounds_int VALUES (1,0,0,100,10)"
-        sql "INSERT INTO trusted_segment_key_bounds_int VALUES (2,0,0,200,20),(2,0,0,201,21)"
-        sql "INSERT INTO trusted_segment_key_bounds_int VALUES (3,0,0,300,30)"
+        sql "INSERT INTO trusted_segment_key_bounds_int VALUES (1,0,0,49,20),(1,0,0,50,21),(1,0,0,51,22)"
 
         // Leave the three short-key columns unchanged so ALTER uses the linked path.
         sql 'ALTER TABLE trusted_segment_key_bounds_int ADD COLUMN region_id INT KEY NOT NULL DEFAULT "0" AFTER k3'
@@ -59,24 +58,21 @@ suite("test_linked_schema_change_key_bounds", "nonConcurrent,p0") {
         sql """
             CREATE TABLE trusted_segment_key_bounds_varchar (
                 tenant_id INT NOT NULL, k2 INT NOT NULL, k3 INT NOT NULL,
-                code VARCHAR(32) NOT NULL, v INT NOT NULL
-            ) DUPLICATE KEY(tenant_id, k2, k3, code)
+                code VARCHAR(32) NOT NULL, tail INT NOT NULL, v INT NOT NULL
+            ) DUPLICATE KEY(tenant_id, k2, k3, code, tail)
             DISTRIBUTED BY HASH(tenant_id) BUCKETS 1
             PROPERTIES (
                 "replication_num"="1", "short_key"="3", "disable_auto_compaction"="true",
                 "light_schema_change"="false"
             )
         """
-        sql "INSERT INTO trusted_segment_key_bounds_varchar VALUES (1,0,0,'a',10)"
-        sql "INSERT INTO trusted_segment_key_bounds_varchar VALUES (1,0,0,'abc',20)"
-        setBeConfigTemporary([segments_key_bounds_truncation_threshold: 6]) {
-            sql "INSERT INTO trusted_segment_key_bounds_varchar VALUES (2,0,0,'abcd',30)"
-        }
-        sql 'ALTER TABLE trusted_segment_key_bounds_varchar ADD COLUMN tail INT KEY NOT NULL DEFAULT "0" AFTER code'
+        sql "INSERT INTO trusted_segment_key_bounds_varchar VALUES (1,0,0,UNHEX('61017A'),0,10)"
+        sql "INSERT INTO trusted_segment_key_bounds_varchar VALUES (1,0,0,'a',0,20)"
+        sql "ALTER TABLE trusted_segment_key_bounds_varchar DROP COLUMN tail"
         waitForSchemaChangeDone {
             sql "SHOW ALTER TABLE COLUMN WHERE TableName='trusted_segment_key_bounds_varchar' ORDER BY createtime DESC LIMIT 1"
             time 600
         }
-        order_qt_nonterminal_varchar "SELECT tenant_id,code,tail,v FROM trusted_segment_key_bounds_varchar"
+        order_qt_terminal_varchar "SELECT tenant_id,hex(code),v FROM trusted_segment_key_bounds_varchar"
     }
 }

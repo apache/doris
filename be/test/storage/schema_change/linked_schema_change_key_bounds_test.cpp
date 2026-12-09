@@ -36,11 +36,14 @@
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 #include "storage/delete/delete_handler.h"
+#include "storage/iterator/block_reader.h"
 #include "storage/row_cursor.h"
 #include "storage/rowset/beta_rowset.h"
+#include "storage/rowset/beta_rowset_reader.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/rowset/rowset_reader.h"
+#include "storage/rowset/rowset_reader_context.h"
 #include "storage/rowset/rowset_writer.h"
 #include "storage/schema_change/schema_change.h"
 #include "storage/storage_engine.h"
@@ -137,6 +140,9 @@ protected:
             auto& columns = guard.mutable_columns();
             columns[0]->insert(Field::create_field<TYPE_INT>(a));
             columns[1]->insert_data(text.data(), text.size());
+            if (schema->num_key_columns() == 3) {
+                columns[2]->insert(Field::create_field<TYPE_INT>(0));
+            }
         }
         return block;
     }
@@ -236,6 +242,28 @@ protected:
         ASSERT_TRUE(source->rowset_meta()->serialize(&after));
         EXPECT_EQ(before, after);
     }
+
+    void expect_block_reader_merge(std::initializer_list<RowsetSharedPtr> rowsets, bool merge) {
+        TabletReader::ReaderParams params;
+        for (const auto& rowset : rowsets) {
+            RowSetSplits split;
+            ASSERT_TRUE(rowset->create_reader(&split.rs_reader).ok());
+            params.rs_splits.push_back(std::move(split));
+        }
+        BlockReader reader;
+        EXPECT_EQ(merge, reader._rowsets_not_mono_asc_disjoint(params));
+    }
+
+    void expect_same_bounds(const RowsetSharedPtr& source, const RowsetSharedPtr& linked) {
+        const auto& before = source->rowset_meta()->get_segments_key_bounds();
+        const auto& after = linked->rowset_meta()->get_segments_key_bounds();
+        ASSERT_EQ(before.size(), after.size());
+        for (int i = 0; i < before.size(); ++i) {
+            EXPECT_EQ(before.Get(i).min_key(), after.Get(i).min_key());
+            EXPECT_EQ(before.Get(i).max_key(), after.Get(i).max_key());
+        }
+    }
+
     std::vector<Field> int_fields(std::initializer_list<int32_t> values) {
         std::vector<Field> result;
         for (auto value : values) {
@@ -293,47 +321,141 @@ TEST_F(TrustedSegmentKeyBoundsTest, WriterSwitchOnlySignsExistingBounds) {
     ASSERT_NO_FATAL_FAILURE(expect_bounds(legacy, 1, int_fields({2, 200}), int_fields({2, 200})));
 }
 
-TEST_F(TrustedSegmentKeyBoundsTest, LinkedRebuildsTargetBoundsFromUnknownSource) {
-    test::set_config(config::enable_trusted_segment_key_bounds, false);
+TEST_F(TrustedSegmentKeyBoundsTest, CompatibleLinkedAlterKeepsCertifiedOrVerifiedBounds) {
     auto base = schema({1, 2});
-    RowsetSharedPtr source;
-    ASSERT_NO_FATAL_FAILURE(write_rows(base, {{{1, 100}}, {{2, 200}, {2, 201}}}, &source));
-    ASSERT_FALSE(source->get_rowset_pb().has_segments_key_bounds_trusted());
+    auto target = schema({1, 2}, /*add_value=*/true);
+    RowsetSharedPtr certified;
+    ASSERT_NO_FATAL_FAILURE(write_rows(base, {{{1, 100}, {1, 101}, {1, 102}}}, &certified));
+    ASSERT_TRUE(certified->rowset_meta()->segments_key_bounds_trusted());
+
+    test::set_config(config::enable_trusted_segment_key_bounds, false);
+    RowsetSharedPtr legacy;
+    ASSERT_NO_FATAL_FAILURE(write_rows(base, {{{1, 100}}, {{2, 200}, {2, 201}}}, &legacy));
+    ASSERT_FALSE(legacy->get_rowset_pb().has_segments_key_bounds_trusted());
+    RowsetSharedPtr disabled;
+    ASSERT_NO_FATAL_FAILURE(link(certified, base, target, &disabled));
+    EXPECT_FALSE(disabled->rowset_meta()->segments_key_bounds_trusted());
+    ASSERT_NO_FATAL_FAILURE(expect_same_bounds(certified, disabled));
 
     test::set_config(config::enable_trusted_segment_key_bounds, true);
-    auto added = schema({1, 5, 2});
-    RowsetSharedPtr linked;
-    ASSERT_NO_FATAL_FAILURE(link(source, base, added, &linked));
-    ASSERT_TRUE(linked->rowset_meta()->segments_key_bounds_trusted());
-    ASSERT_NO_FATAL_FAILURE(
-            expect_bounds(linked, 0, int_fields({1, 0, 100}), int_fields({1, 0, 100})));
-    ASSERT_NO_FATAL_FAILURE(
-            expect_bounds(linked, 1, int_fields({2, 0, 200}), int_fields({2, 0, 201})));
-    EXPECT_NE(source->rowset_meta()->segment(0).key_bounds().min_key(),
-              linked->rowset_meta()->segment(0).key_bounds().min_key());
+    RowsetSharedPtr reused;
+    ASSERT_NO_FATAL_FAILURE(link(certified, base, target, &reused));
+    EXPECT_TRUE(reused->rowset_meta()->segments_key_bounds_trusted());
+    ASSERT_NO_FATAL_FAILURE(expect_same_bounds(certified, reused));
+    RowsetSharedPtr verified;
+    ASSERT_NO_FATAL_FAILURE(link(legacy, base, target, &verified));
+    EXPECT_TRUE(verified->rowset_meta()->segments_key_bounds_trusted());
+    ASSERT_NO_FATAL_FAILURE(expect_same_bounds(legacy, verified));
 
-    // Dropping the old tail must also use the new schema, not retain the suffix.
-    auto dropped = schema({1, 5});
-    RowsetSharedPtr projected;
-    ASSERT_NO_FATAL_FAILURE(link(linked, added, dropped, &projected));
-    ASSERT_TRUE(projected->rowset_meta()->segments_key_bounds_trusted());
-    ASSERT_NO_FATAL_FAILURE(expect_bounds(projected, 0, int_fields({1, 0}), int_fields({1, 0})));
-    ASSERT_NO_FATAL_FAILURE(expect_bounds(projected, 1, int_fields({2, 0}), int_fields({2, 0})));
+    // Endpoint verification must not replace a stale bound, even on the same layout.
+    auto pb = legacy->get_rowset_pb();
+    pb.mutable_segments_key_bounds(0)->set_max_key("stale");
+    RowsetSharedPtr stale;
+    ASSERT_NO_FATAL_FAILURE(reopen(legacy, pb, &stale));
+    RowsetSharedPtr rejected;
+    ASSERT_NO_FATAL_FAILURE(link(stale, base, target, &rejected));
+    EXPECT_FALSE(rejected->rowset_meta()->segments_key_bounds_trusted());
+    ASSERT_NO_FATAL_FAILURE(expect_same_bounds(stale, rejected));
 }
 
-TEST_F(TrustedSegmentKeyBoundsTest, BoundsDoNotChangeTheOverlapPolicy) {
+TEST_F(TrustedSegmentKeyBoundsTest, IntegerKeyRemovalKeepsLegacyBoundsAndOverlap) {
     auto base = schema({1, 2});
     RowsetSharedPtr source;
     ASSERT_NO_FATAL_FAILURE(write_rows(base, {{{1, 100}}, {{1, 101}}}, &source));
     auto target = schema({1});
     RowsetSharedPtr linked;
     ASSERT_NO_FATAL_FAILURE(link(source, base, target, &linked));
-    ASSERT_TRUE(linked->rowset_meta()->segments_key_bounds_trusted());
+    EXPECT_FALSE(linked->rowset_meta()->segments_key_bounds_trusted());
     EXPECT_EQ(source->rowset_meta()->segments_overlap(), linked->rowset_meta()->segments_overlap());
+    ASSERT_NO_FATAL_FAILURE(expect_same_bounds(source, linked));
+}
 
-    const auto one = int_fields({1});
-    ASSERT_NO_FATAL_FAILURE(expect_bounds(linked, 0, one, one));
-    ASSERT_NO_FATAL_FAILURE(expect_bounds(linked, 1, one, one));
+TEST_F(TrustedSegmentKeyBoundsTest, LinkedLayoutChangeDoesNotMixSingleSegmentBounds) {
+    auto base = schema({1, 2});
+    auto target = schema({1, 5, 2});
+    RowsetSharedPtr a;
+    RowsetSharedPtr b;
+    ASSERT_NO_FATAL_FAILURE(write_rows(base, {{{1, 100}}}, &a));
+    ASSERT_NO_FATAL_FAILURE(write_rows(base, {{{1, 49}, {1, 50}, {1, 51}}}, &b));
+    b->rowset_meta()->set_version({3, 3});
+    ASSERT_NO_FATAL_FAILURE(expect_block_reader_merge({a, b}, true));
+
+    RowsetSharedPtr linked_a;
+    RowsetSharedPtr linked_b;
+    ASSERT_NO_FATAL_FAILURE(link(a, base, target, &linked_a));
+    ASSERT_NO_FATAL_FAILURE(link(b, base, target, &linked_b));
+    ASSERT_EQ(1, linked_a->num_segments());
+    ASSERT_EQ(1, linked_b->num_segments());
+    EXPECT_FALSE(linked_a->rowset_meta()->segments_key_bounds_trusted());
+    EXPECT_FALSE(linked_b->rowset_meta()->segments_key_bounds_trusted());
+    ASSERT_NO_FATAL_FAILURE(expect_same_bounds(a, linked_a));
+    ASSERT_NO_FATAL_FAILURE(expect_same_bounds(b, linked_b));
+    ASSERT_NO_FATAL_FAILURE(expect_block_reader_merge({linked_a, linked_b}, true));
+}
+
+TEST_F(TrustedSegmentKeyBoundsTest, LinkedLayoutChangeDoesNotReuseUnsafeSegmentOrder) {
+    auto base = varchar_schema({1, 2, 3}, 1);
+    auto target = varchar_schema({1, 2}, 1);
+    RowsetSharedPtr source;
+    const std::string long_key("a\x01z", 3);
+    ASSERT_NO_FATAL_FAILURE(write_blocks(
+            base, {varchar_block(base, 1, long_key), varchar_block(base, 1, "a")}, &source, true));
+    ASSERT_EQ(NONOVERLAPPING, source->rowset_meta()->segments_overlap());
+
+    test::set_config(config::enable_trusted_segment_key_bounds, false);
+    RowsetSharedPtr legacy;
+    ASSERT_NO_FATAL_FAILURE(link(source, base, target, &legacy));
+    EXPECT_EQ(NONOVERLAPPING, legacy->rowset_meta()->segments_overlap());
+    ASSERT_NO_FATAL_FAILURE(expect_block_reader_merge({legacy}, false));
+    ASSERT_NO_FATAL_FAILURE(expect_same_bounds(source, legacy));
+
+    test::set_config(config::enable_trusted_segment_key_bounds, true);
+    RowsetSharedPtr linked;
+    ASSERT_NO_FATAL_FAILURE(link(source, base, target, &linked));
+    ASSERT_EQ(2, linked->num_segments());
+    EXPECT_FALSE(linked->rowset_meta()->segments_key_bounds_trusted());
+    EXPECT_EQ(OVERLAPPING, linked->rowset_meta()->segments_overlap());
+    ASSERT_NO_FATAL_FAILURE(expect_same_bounds(source, linked));
+    ASSERT_NO_FATAL_FAILURE(expect_block_reader_merge({linked}, true));
+
+    // Even after the writer switch is disabled, the existing segment reader
+    // honors the persisted overlap flag and merges instead of concatenating.
+    test::set_config(config::enable_trusted_segment_key_bounds, false);
+    RowsetReaderSharedPtr reader;
+    ASSERT_TRUE(linked->create_reader(&reader).ok());
+    RowsetReaderContext context;
+    context.need_ordered_result = true;
+    ASSERT_TRUE(reader->init(&context, {}).ok());
+    EXPECT_TRUE(reader->is_merge_iterator());
+}
+
+TEST_F(TrustedSegmentKeyBoundsTest, CompactedRowsetWithUnsafeSegmentOrderCannotBeLinked) {
+    auto base = varchar_schema({1, 2, 3}, 1);
+    auto target = varchar_schema({1, 2}, 1);
+    RowsetSharedPtr source;
+    ASSERT_NO_FATAL_FAILURE(write_blocks(
+            base, {varchar_block(base, 1, "a\x01z"), varchar_block(base, 1, "a")}, &source, true));
+    source->rowset_meta()->set_version({2, 3});
+    RowsetReaderSharedPtr reader;
+    ASSERT_TRUE(source->create_reader(&reader).ok());
+    DescriptorTbl descriptors;
+    DeleteHandler deletes;
+    BlockChanger changer(target, descriptors, std::make_shared<RuntimeState>());
+    SchemaChangeParams params {};
+    params.alter_tablet_type = SCHEMA_CHANGE;
+    params.desc_tbl = &descriptors;
+    params.delete_handler = &deletes;
+    params.ref_rowset_readers = {reader};
+    for (bool enabled : {false, true}) {
+        test::set_config(config::enable_trusted_segment_key_bounds, enabled);
+        bool sorting = false;
+        bool directly = false;
+        ASSERT_TRUE(SchemaChangeJob::parse_request(params, base.get(), target.get(), &changer,
+                                                   &sorting, &directly)
+                            .ok());
+        EXPECT_EQ(enabled, sorting);
+        EXPECT_FALSE(directly);
+    }
 }
 
 TEST_F(TrustedSegmentKeyBoundsTest, LinkedEndpointReadErrorsAreNotAnUnknownProof) {
@@ -341,15 +463,16 @@ TEST_F(TrustedSegmentKeyBoundsTest, LinkedEndpointReadErrorsAreNotAnUnknownProof
     test::set_config(config::enable_file_cache, false);
     auto base = schema({1, 2});
     RowsetSharedPtr source;
+    test::set_config(config::enable_trusted_segment_key_bounds, false);
     ASSERT_NO_FATAL_FAILURE(write_rows(base, {{{1, 100}}}, &source));
+    test::set_config(config::enable_trusted_segment_key_bounds, true);
     const auto path = source->segment_path(0);
     ASSERT_TRUE(path.has_value());
     // The hard link itself would still succeed. It is the opted-in footer
     // read that must fail instead of publishing an uncertified linked file.
     std::filesystem::resize_file(*path, 1);
     RowsetSharedPtr linked;
-    ASSERT_NO_FATAL_FAILURE(link(source, base, schema({1, 5, 2}), &linked,
-                                 /*expect_corruption=*/true));
+    ASSERT_NO_FATAL_FAILURE(link(source, base, base, &linked, /*expect_corruption=*/true));
 }
 
 TEST_F(TrustedSegmentKeyBoundsTest, NonTerminalVarcharSkipsLinkedReads) {
@@ -376,13 +499,16 @@ TEST_F(TrustedSegmentKeyBoundsTest, NonTerminalVarcharSkipsLinkedReads) {
     EXPECT_EQ(0, loads);
     EXPECT_FALSE(linked->rowset_meta()->segments_key_bounds_trusted());
 
-    // Positive control for the hook: inserting the default before the string
-    // keeps the string terminal and rebuilds this one-row segment.
-    auto supported = varchar_schema({1, 5, 2}, 2);
-    RowsetSharedPtr rebuilt;
-    ASSERT_NO_FATAL_FAILURE(link(source, base, supported, &rebuilt));
+    // Positive control: a compatible unmarked, one-row segment can verify its bytes.
+    auto pb = source->get_rowset_pb();
+    pb.clear_segments_key_bounds_trusted();
+    RowsetSharedPtr legacy;
+    ASSERT_NO_FATAL_FAILURE(reopen(source, pb, &legacy));
+    RowsetSharedPtr verified;
+    ASSERT_NO_FATAL_FAILURE(link(legacy, base, base, &verified));
     EXPECT_EQ(1, loads);
-    EXPECT_TRUE(rebuilt->rowset_meta()->segments_key_bounds_trusted());
+    EXPECT_TRUE(verified->rowset_meta()->segments_key_bounds_trusted());
+    ASSERT_NO_FATAL_FAILURE(expect_same_bounds(source, verified));
 }
 
 TEST_F(TrustedSegmentKeyBoundsTest, TerminalVarcharUsesFullBytesUnlessTruncated) {

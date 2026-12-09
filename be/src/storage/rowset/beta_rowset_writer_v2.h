@@ -62,7 +62,7 @@ public:
     }
 
     Status add_rowset_for_linked_schema_change(RowsetSharedPtr rowset,
-                                               std::vector<KeyBoundsPB>) override {
+                                               LinkedRowsetOptions) override {
         return Status::Error<ErrorCode::NOT_IMPLEMENTED_ERROR>(
                 "add_rowset_for_linked_schema_change is not implemented");
     }

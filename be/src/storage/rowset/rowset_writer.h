@@ -70,6 +70,13 @@ struct SegmentStatistics {
 };
 using SegmentStatisticsSharedPtr = std::shared_ptr<SegmentStatistics>;
 
+struct LinkedRowsetOptions {
+    // Endpoint verification checked the actual stored bytes, not replacement bounds.
+    bool verified_key_bounds = false;
+    // The old key encoding did not prove the physical segment order after ALTER.
+    bool force_segment_merge = false;
+};
+
 class RowsetWriter {
 public:
     static constexpr int32_t MAX_SEGMENT_NUM = std::numeric_limits<int32_t>::max();
@@ -96,8 +103,8 @@ public:
     virtual Status add_rowset(RowsetSharedPtr rowset) = 0;
 
     // Precondition: the input `rowset` should have the same type of the rowset we're building
-    virtual Status add_rowset_for_linked_schema_change(
-            RowsetSharedPtr rowset, std::vector<KeyBoundsPB> rebuilt_key_bounds) = 0;
+    virtual Status add_rowset_for_linked_schema_change(RowsetSharedPtr rowset,
+                                                       LinkedRowsetOptions options) = 0;
 
     virtual Status create_file_writer(uint32_t segment_id, io::FileWriterPtr& writer,
                                       FileType file_type = FileType::SEGMENT_FILE) {
