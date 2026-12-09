@@ -771,9 +771,13 @@ void SegmentIterator::_prepare_scan_read_ahead() {
     const bool need_predicate_eval = _is_need_vec_eval || _is_need_short_eval;
     if (need_predicate_eval) {
         prepare_columns(_predicate_ordinals, ColumnReadAheadRole::EAGER);
-        // Deferred short-circuit columns are fetched after vectorized filtering, so prefetch
-        // them lazily like the expression and output columns.
-        prepare_columns(_short_circuit_ordinals, ColumnReadAheadRole::LAZY);
+        // Deferred short-circuit columns are decoded after vectorized filtering, but their window
+        // is still planned from the pre-filter candidate rows, so a narrower window saves no I/O.
+        // It only turns one contiguous cold range into several submissions, and each submission is
+        // its own remote request: three adjacent 600 KiB pages coalesce into one 1.8 MiB range
+        // under the 4 MiB eager window, while the 1 MiB lazy window plans two pages and leaves the
+        // third to the trigger page. Only the decode is deferred; keep the eager window.
+        prepare_columns(_short_circuit_ordinals, ColumnReadAheadRole::EAGER);
         prepare_columns(_common_expr_ordinals, ColumnReadAheadRole::LAZY);
     } else if (_is_need_expr_eval) {
         prepare_columns(_common_expr_ordinals, ColumnReadAheadRole::EAGER);

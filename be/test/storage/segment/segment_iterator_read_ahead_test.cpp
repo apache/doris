@@ -207,6 +207,30 @@ TEST_F(SegmentIteratorReadAheadTest, SubmitsAllPlannableRolesBeforeDecoding) {
     EXPECT_EQ(output->calls[0].phase, ColumnIterator::ReadPhase::NORMAL);
 }
 
+TEST_F(SegmentIteratorReadAheadTest, DeferredShortCircuitColumnsKeepTheEagerWindow) {
+    auto iterator = make_iterator();
+    auto* vectorized = set_column(iterator.get(), 0);
+    auto* deferred = set_column(iterator.get(), 1);
+    set_column(iterator.get(), 2);
+    iterator->_is_need_vec_eval = true;
+    iterator->_is_need_short_eval = true;
+    iterator->_predicate_ordinals = {0};
+    iterator->_short_circuit_ordinals = {1};
+
+    iterator->_prepare_scan_read_ahead();
+
+    // The deferred column is decoded after vectorized filtering, but its window is still planned
+    // from the pre-filter candidate rows. A narrower window therefore saves no I/O; it only splits
+    // one contiguous cold range into separate submissions (three adjacent 600 KiB pages: one 4 MiB
+    // eager window plans all three in one submission, a 1 MiB lazy window plans two and leaves the
+    // third to the trigger page).
+    ASSERT_EQ(deferred->calls.size(), 1);
+    EXPECT_EQ(deferred->calls[0].role, ColumnReadAheadRole::EAGER);
+    EXPECT_EQ(deferred->calls[0].rowids, iterator->_row_bitmap);
+    ASSERT_EQ(vectorized->calls.size(), 1);
+    EXPECT_EQ(vectorized->calls[0].role, ColumnReadAheadRole::EAGER);
+}
+
 TEST_F(SegmentIteratorReadAheadTest, LeavesPrefetchMechanismSelectionToColumns) {
     const auto old_cloud_unique_id = config::cloud_unique_id;
     const auto old_enable_prefetch = config::enable_query_segment_file_cache_prefetch;
