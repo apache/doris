@@ -36,8 +36,7 @@ namespace doris {
 
 class WalManagerTest : public testing::Test {
 public:
-    WalManagerTest() { init(); }
-    void init();
+    void SetUp() override;
 
     void TearDown() override {
         Status st = io::global_local_filesystem()->delete_directory(_wal_dir);
@@ -49,14 +48,16 @@ public:
         WARN_IF_ERROR(io::global_local_filesystem()->delete_directory(_wal_dir),
                       fmt::format("fail to delete dir={}", _wal_dir));
         SAFE_STOP(_env->_wal_manager);
-        delete _env->cluster_info();
         _env->clear_wal_mgr();
+        _env->set_cluster_info(_previous_cluster_info);
     }
 
 private:
     void _prepare();
 
     ExecEnv* _env = nullptr;
+    ClusterInfo _cluster_info {};
+    ClusterInfo* _previous_cluster_info = nullptr;
     std::string _wal_dir = std::string(getenv("DORIS_HOME")) + "/wal_test";
     int64_t _db_id = 1;
     int64_t _tb_id = 2;
@@ -75,19 +76,21 @@ void WalManagerTest::_prepare() {
         LOG(WARNING) << "fail to create dir  " << _wal_dir;
     }
 }
-void WalManagerTest::init() {
+void WalManagerTest::SetUp() {
+    _env = ExecEnv::GetInstance();
+    _previous_cluster_info = _env->cluster_info();
+    _cluster_info.master_fe_addr.hostname = "host name";
+    _cluster_info.master_fe_addr.port = _backend_id;
+    _cluster_info.backend_id = 1001;
+    _env->set_cluster_info(&_cluster_info);
+    _env->set_wal_mgr(WalManager::create_unique(_env, _wal_dir));
+
     test::set_config(config::group_commit_wal_max_disk_limit, "100M");
     _prepare();
     WARN_IF_ERROR(io::global_local_filesystem()->create_directory(
                           _wal_dir + "/" + std::to_string(_db_id) + "/" + std::to_string(_tb_id)),
                   "fail to creat directory");
 
-    _env = ExecEnv::GetInstance();
-    _env->set_cluster_info(new ClusterInfo());
-    _env->_cluster_info->master_fe_addr.hostname = "host name";
-    _env->_cluster_info->master_fe_addr.port = _backend_id;
-    _env->_cluster_info->backend_id = 1001;
-    _env->set_wal_mgr(WalManager::create_unique(_env, _wal_dir));
     std::string base_path;
     auto st = _env->_wal_manager->_init_wal_dirs_info();
     st = _env->_wal_manager->create_wal_path(_db_id, _tb_id, _txn_id_1, _label_1, base_path,
