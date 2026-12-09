@@ -48,6 +48,8 @@ import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TStatusCode;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Futures;
 import doris.segment_v2.SegmentV2.ColumnPathInfo;
 import org.junit.jupiter.api.Assertions;
@@ -59,13 +61,13 @@ import org.mockito.Mockito;
 
 import java.util.List;
 import java.util.Optional;
-import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.stream.Collectors;
 import java.util.stream.LongStream;
 
 class FetchRemoteTabletSchemaUtilTest {
@@ -95,7 +97,7 @@ class FetchRemoteTabletSchemaUtilTest {
                 () -> withBackends(proxy, true, true, () -> {
                     ConnectContext.get().getSessionVariable().fetchRemoteSchemaTimeoutSeconds = 0;
                     return new FetchRemoteTabletSchemaUtil(
-                            List.of(new VersionedTablet(tablet, 2L)), Optional.empty()).fetch();
+                            ImmutableList.of(new VersionedTablet(tablet, 2L)), Optional.empty()).fetch();
                 }));
         Assertions.assertTrue(error.getMessage().contains("Remote schema RPC timed out"));
         Assertions.assertTrue(pending.isCancelled());
@@ -151,7 +153,7 @@ class FetchRemoteTabletSchemaUtilTest {
                 .build();
         Mockito.when(proxy.fetchRemoteTabletSchemaAsync(Mockito.any(), Mockito.any())).thenReturn(
                 Futures.immediateFuture(FAILED), Futures.immediateFuture(recovered));
-        Assertions.assertEquals(List.of("v.key"), fetch(proxy, true, true).stream().map(Column::getName).toList());
+        Assertions.assertEquals(ImmutableList.of("v.key"), fetch(proxy, true, true).stream().map(Column::getName).collect(Collectors.toList()));
         Mockito.verify(proxy, Mockito.times(2)).fetchRemoteTabletSchemaAsync(Mockito.any(), Mockito.any());
     }
 
@@ -167,8 +169,8 @@ class FetchRemoteTabletSchemaUtilTest {
         }
         Mockito.when(proxy.fetchRemoteTabletSchemaAsync(Mockito.any(), Mockito.any()))
                 .thenReturn(Futures.immediateFuture(compatibleReply.build()));
-        Assertions.assertEquals(List.of("v.legacy"),
-                fetch(proxy, true, false).stream().map(Column::getName).toList());
+        Assertions.assertEquals(ImmutableList.of("v.legacy"),
+                fetch(proxy, true, false).stream().map(Column::getName).collect(Collectors.toList()));
     }
 
     @Test
@@ -183,8 +185,8 @@ class FetchRemoteTabletSchemaUtilTest {
                         ColumnPB.newBuilder().setUniqueId(-1).setName("v.verified").setType("INT"))).build();
         Mockito.when(proxy.fetchRemoteTabletSchemaAsync(Mockito.any(), Mockito.any())).thenReturn(
                 Futures.immediateFuture(legacyReply), Futures.immediateFuture(verifiedReply));
-        Assertions.assertEquals(List.of("v.verified"),
-                fetch(proxy, true, true).stream().map(Column::getName).toList());
+        Assertions.assertEquals(ImmutableList.of("v.verified"),
+                fetch(proxy, true, true).stream().map(Column::getName).collect(Collectors.toList()));
         Mockito.verify(proxy, Mockito.times(2)).fetchRemoteTabletSchemaAsync(Mockito.any(), Mockito.any());
     }
 
@@ -208,20 +210,21 @@ class FetchRemoteTabletSchemaUtilTest {
 
     @Test
     void emptyTabletListIsValid() throws Exception {
-        Assertions.assertEquals(List.of(), new FetchRemoteTabletSchemaUtil(List.of(), Optional.empty()).fetch());
+        Assertions.assertEquals(ImmutableList.of(), new FetchRemoteTabletSchemaUtil(ImmutableList.of(), Optional.empty()).fetch());
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void samplesUnevenPartitionsWithLegacyBudgets(boolean sampleByPartition) throws Exception {
-        List<Tablet> wide = LongStream.rangeClosed(1, 500).mapToObj(id -> (Tablet) new LocalTablet(id)).toList();
+        List<Tablet> wide = LongStream.rangeClosed(1, 500).mapToObj(id -> (Tablet) new LocalTablet(id))
+                .collect(Collectors.toList());
         Tablet narrow = new LocalTablet(501);
         Partition widePartition = Mockito.mock(Partition.class);
         Partition narrowPartition = Mockito.mock(Partition.class);
         Mockito.when(widePartition.getId()).thenReturn(10L);
         Mockito.when(narrowPartition.getId()).thenReturn(20L);
-        List<PartitionTablets> partitions = List.of(new PartitionTablets(widePartition, wide, 2L),
-                new PartitionTablets(narrowPartition, List.of(narrow), 3L));
+        List<PartitionTablets> partitions = ImmutableList.of(new PartitionTablets(widePartition, wide, 2L),
+                new PartitionTablets(narrowPartition, ImmutableList.of(narrow), 3L));
 
         ConnectContext context = Mockito.mock(ConnectContext.class);
         SessionVariable session = new SessionVariable();
@@ -251,8 +254,8 @@ class FetchRemoteTabletSchemaUtilTest {
     @ValueSource(booleans = {true, false})
     void skipsCloudVersionLookupWhenSamplingIsDisabled(boolean sampleByPartition) throws Exception {
         CloudPartition partition = Mockito.mock(CloudPartition.class);
-        List<PartitionTablets> partitions = List.of(
-                new PartitionTablets(partition, List.of(tabletWithReplicas(101)), -1L));
+        List<PartitionTablets> partitions = ImmutableList.of(
+                new PartitionTablets(partition, ImmutableList.of(tabletWithReplicas(101)), -1L));
         ConnectContext context = Mockito.mock(ConnectContext.class);
         SessionVariable session = new SessionVariable();
         session.maxFetchRemoteTabletCount = 0;
@@ -269,13 +272,13 @@ class FetchRemoteTabletSchemaUtilTest {
 
     @Test
     void collectsCloudTabletsUsingOneVersionLookup() throws Exception {
-        List<CloudPartition> cloudPartitions = List.of(Mockito.mock(CloudPartition.class),
+        List<CloudPartition> cloudPartitions = ImmutableList.of(Mockito.mock(CloudPartition.class),
                 Mockito.mock(CloudPartition.class), Mockito.mock(CloudPartition.class));
         Tablet first = tabletWithReplicas(101);
         Tablet last = tabletWithReplicas(303);
-        List<PartitionTablets> partitions = List.of(new PartitionTablets(cloudPartitions.get(0), List.of(first), -1L),
-                new PartitionTablets(cloudPartitions.get(1), List.of(tabletWithReplicas(202)), -1L),
-                new PartitionTablets(cloudPartitions.get(2), List.of(last), -1L));
+        List<PartitionTablets> partitions = ImmutableList.of(new PartitionTablets(cloudPartitions.get(0), ImmutableList.of(first), -1L),
+                new PartitionTablets(cloudPartitions.get(1), ImmutableList.of(tabletWithReplicas(202)), -1L),
+                new PartitionTablets(cloudPartitions.get(2), ImmutableList.of(last), -1L));
         ConnectContext context = Mockito.mock(ConnectContext.class);
         Mockito.when(context.getSessionVariable()).thenReturn(new SessionVariable());
         long initVersion = Partition.PARTITION_INIT_VERSION;
@@ -285,8 +288,8 @@ class FetchRemoteTabletSchemaUtilTest {
             contextStatic.when(ConnectContext::get).thenReturn(context);
             configStatic.when(Config::isCloudMode).thenReturn(true);
             cloudStatic.when(() -> CloudPartition.getSnapshotVisibleVersionFromMs(cloudPartitions, false))
-                    .thenReturn(List.of(initVersion + 1, initVersion, initVersion + 2));
-            Assertions.assertEquals(List.of(new VersionedTablet(first, initVersion + 1),
+                    .thenReturn(ImmutableList.of(initVersion + 1, initVersion, initVersion + 2));
+            Assertions.assertEquals(ImmutableList.of(new VersionedTablet(first, initVersion + 1),
                     new VersionedTablet(last, initVersion + 2)),
                     FetchRemoteTabletSchemaUtil.sampleTablets(partitions, false));
             cloudStatic.verify(() -> CloudPartition.getSnapshotVisibleVersionFromMs(cloudPartitions, false));
@@ -306,10 +309,10 @@ class FetchRemoteTabletSchemaUtilTest {
                 MockedStatic<CloudPartition> cloudStatic = Mockito.mockStatic(CloudPartition.class)) {
             contextStatic.when(ConnectContext::get).thenReturn(context);
             configStatic.when(Config::isCloudMode).thenReturn(true);
-            cloudStatic.when(() -> CloudPartition.getSnapshotVisibleVersionFromMs(List.of(partition), false))
-                    .thenReturn(List.of(Partition.PARTITION_INIT_VERSION + 1L));
-            List<PartitionTablets> partitions = List.of(new PartitionTablets(partition, List.of(tablet), -1L));
-            Assertions.assertEquals(List.of(new VersionedTablet(tablet, Partition.PARTITION_INIT_VERSION + 1)),
+            cloudStatic.when(() -> CloudPartition.getSnapshotVisibleVersionFromMs(ImmutableList.of(partition), false))
+                    .thenReturn(ImmutableList.of(Partition.PARTITION_INIT_VERSION + 1L));
+            List<PartitionTablets> partitions = ImmutableList.of(new PartitionTablets(partition, ImmutableList.of(tablet), -1L));
+            Assertions.assertEquals(ImmutableList.of(new VersionedTablet(tablet, Partition.PARTITION_INIT_VERSION + 1)),
                     FetchRemoteTabletSchemaUtil.sampleTablets(partitions, false));
         }
     }
@@ -336,10 +339,10 @@ class FetchRemoteTabletSchemaUtilTest {
                 .thenReturn(Futures.immediateFuture(reply.build()));
 
         List<Column> columns = withBackends(proxy, true, false,
-                () -> new FetchRemoteTabletSchemaUtil(List.of(new VersionedTablet(tabletWithReplicas(101), 2L)),
-                        Optional.of(Set.of(18))).fetch());
-        Assertions.assertEquals(List.of("extra.new_key", "v.legacy"),
-                columns.stream().map(Column::getName).toList());
+                () -> new FetchRemoteTabletSchemaUtil(ImmutableList.of(new VersionedTablet(tabletWithReplicas(101), 2L)),
+                        Optional.of(ImmutableSet.of(18))).fetch());
+        Assertions.assertEquals(ImmutableList.of("extra.new_key", "v.legacy"),
+                columns.stream().map(Column::getName).collect(Collectors.toList()));
     }
 
     @Test
@@ -350,28 +353,28 @@ class FetchRemoteTabletSchemaUtilTest {
         Mockito.when(table.getBaseIndexId()).thenReturn(1L);
         Mockito.when(table.getIndexMetaByIndexId(1L)).thenReturn(baseMeta);
         Mockito.when(table.getIndexMetaByIndexId(2L)).thenReturn(rollupMeta);
-        Mockito.when(table.requiresColumnUniqueIds()).thenReturn(true);
+        Mockito.when(table.getEnableLightSchemaChange()).thenReturn(true);
         Column rollupRoot = new Column("v", Type.VARIANT);
         rollupRoot.setUniqueId(1);
-        Mockito.when(table.getSchemaByIndexId(2L)).thenReturn(List.of(rollupRoot));
+        Mockito.when(table.getSchemaByIndexId(2L)).thenReturn(ImmutableList.of(rollupRoot));
 
         Partition partition = Mockito.mock(Partition.class);
         Mockito.when(partition.getVisibleVersion()).thenReturn(3L);
         Tablet baseTablet = tabletWithReplicas(101);
         Tablet rollupTablet = tabletWithReplicas(202);
         MaterializedIndex base = Mockito.mock(MaterializedIndex.class);
-        Mockito.when(base.getTablets()).thenReturn(List.of(baseTablet));
+        Mockito.when(base.getTablets()).thenReturn(ImmutableList.of(baseTablet));
         Mockito.when(partition.getBaseIndex()).thenReturn(base);
         MaterializedIndex rollup = Mockito.mock(MaterializedIndex.class);
-        Mockito.when(rollup.getTablets()).thenReturn(List.of(rollupTablet));
+        Mockito.when(rollup.getTablets()).thenReturn(ImmutableList.of(rollupTablet));
         Mockito.when(partition.getIndex(2L)).thenReturn(rollup);
-        Mockito.when(table.getPartitions()).thenReturn(List.of(partition));
+        Mockito.when(table.getPartitions()).thenReturn(ImmutableList.of(partition));
 
         BackendServiceProxy proxy = Mockito.mock(BackendServiceProxy.class);
         Mockito.when(proxy.fetchRemoteTabletSchemaAsync(Mockito.any(), Mockito.any())).thenAnswer(invocation -> {
             PFetchRemoteSchemaRequest request = invocation.getArgument(1);
-            Assertions.assertEquals(List.of(202L), request.getTabletLocation(0).getTabletIdList());
-            Assertions.assertEquals(List.of(3L), request.getTabletLocation(0).getTabletVisibleVersionList());
+            Assertions.assertEquals(ImmutableList.of(202L), request.getTabletLocation(0).getTabletIdList());
+            Assertions.assertEquals(ImmutableList.of(3L), request.getTabletLocation(0).getTabletVisibleVersionList());
             return Futures.immediateFuture(PFetchRemoteSchemaResponse.newBuilder()
                     .setStatus(OK).setTabletVersionsVerified(true)
                     .setMergedSchema(TabletSchemaPB.newBuilder().addColumn(
@@ -383,7 +386,7 @@ class FetchRemoteTabletSchemaUtilTest {
             configStatic.when(Config::isCloudMode).thenReturn(false);
             ProcResult result = withBackends(proxy, true, false,
                     () -> new RemoteIndexSchemaProcDir(table, 2L).fetchResult());
-            Assertions.assertEquals(List.of("v", "v.key"), result.getRows().stream().map(row -> row.get(0)).toList());
+            Assertions.assertEquals(ImmutableList.of("v", "v.key"), result.getRows().stream().map(row -> row.get(0)).collect(Collectors.toList()));
         }
     }
 
@@ -395,9 +398,9 @@ class FetchRemoteTabletSchemaUtilTest {
         Mockito.when(table.getBaseIndexId()).thenReturn(1L);
         Mockito.when(table.getIndexMetaByIndexId(1L)).thenReturn(baseMeta);
         Mockito.when(table.getIndexMetaByIndexId(2L)).thenReturn(rollupMeta);
-        Mockito.when(table.getSchemaByIndexId(2L)).thenReturn(List.of(new Column("id", Type.INT)));
+        Mockito.when(table.getSchemaByIndexId(2L)).thenReturn(ImmutableList.of(new Column("id", Type.INT)));
         Partition partition = Mockito.mock(Partition.class);
-        Mockito.when(table.getPartitions()).thenReturn(List.of(partition));
+        Mockito.when(table.getPartitions()).thenReturn(ImmutableList.of(partition));
         Mockito.when(table.getPartition("p1")).thenReturn(partition);
 
         BackendServiceProxy proxy = Mockito.mock(BackendServiceProxy.class);
@@ -405,10 +408,10 @@ class FetchRemoteTabletSchemaUtilTest {
             configStatic.when(Config::isCloudMode).thenReturn(true);
             withBackends(proxy, true, false, () -> {
                 RemoteIndexSchemaProcDir dir = new RemoteIndexSchemaProcDir(table, 2L);
-                Assertions.assertEquals(List.of("id"),
-                        dir.fetchResult().getRows().stream().map(row -> row.get(0)).toList());
-                Assertions.assertEquals(List.of("id"),
-                        dir.lookup("p1").fetchResult().getRows().stream().map(row -> row.get(0)).toList());
+                Assertions.assertEquals(ImmutableList.of("id"),
+                        dir.fetchResult().getRows().stream().map(row -> row.get(0)).collect(Collectors.toList()));
+                Assertions.assertEquals(ImmutableList.of("id"),
+                        dir.lookup("p1").fetchResult().getRows().stream().map(row -> row.get(0)).collect(Collectors.toList()));
                 Assertions.assertThrows(AnalysisException.class, () -> dir.lookup("missing"));
                 return null;
             });
@@ -425,14 +428,14 @@ class FetchRemoteTabletSchemaUtilTest {
         Mockito.when(indexMeta.getSchemaVersion()).thenAnswer(invocation -> schemaVersion.get());
         Mockito.when(table.getIndexMetaByIndexId(1L)).thenReturn(indexMeta);
         Mockito.when(table.getBaseIndexId()).thenReturn(1L);
-        Mockito.when(table.getSchemaByIndexId(1L)).thenReturn(List.of(new Column("old_root", Type.VARIANT)));
+        Mockito.when(table.getSchemaByIndexId(1L)).thenReturn(ImmutableList.of(new Column("old_root", Type.VARIANT)));
         Partition partition = Mockito.mock(Partition.class);
         MaterializedIndex index = Mockito.mock(MaterializedIndex.class);
         Mockito.when(partition.getVisibleVersion()).thenReturn(2L);
         Mockito.when(partition.getIndex(1L)).thenReturn(index);
         Tablet tablet = tabletWithReplicas(101);
-        Mockito.when(index.getTablets()).thenReturn(List.of(tablet));
-        Mockito.when(table.getPartitions()).thenReturn(List.of(partition));
+        Mockito.when(index.getTablets()).thenReturn(ImmutableList.of(tablet));
+        Mockito.when(table.getPartitions()).thenReturn(ImmutableList.of(partition));
         BackendServiceProxy proxy = Mockito.mock(BackendServiceProxy.class);
         Mockito.when(proxy.fetchRemoteTabletSchemaAsync(Mockito.any(), Mockito.any())).thenAnswer(invocation -> {
             schemaVersion.incrementAndGet();
@@ -454,11 +457,11 @@ class FetchRemoteTabletSchemaUtilTest {
 
     @Test
     void propagatesCloudBatchVersionLookupFailure() {
-        List<CloudPartition> cloudPartitions = List.of(Mockito.mock(CloudPartition.class),
+        List<CloudPartition> cloudPartitions = ImmutableList.of(Mockito.mock(CloudPartition.class),
                 Mockito.mock(CloudPartition.class));
-        List<PartitionTablets> partitions = List.of(
-                new PartitionTablets(cloudPartitions.get(0), List.of(tabletWithReplicas(101)), -1L),
-                new PartitionTablets(cloudPartitions.get(1), List.of(tabletWithReplicas(202)), -1L));
+        List<PartitionTablets> partitions = ImmutableList.of(
+                new PartitionTablets(cloudPartitions.get(0), ImmutableList.of(tabletWithReplicas(101)), -1L),
+                new PartitionTablets(cloudPartitions.get(1), ImmutableList.of(tabletWithReplicas(202)), -1L));
         RpcException unavailable = new RpcException("meta-service", "injected batch version failure");
         ConnectContext context = Mockito.mock(ConnectContext.class);
         Mockito.when(context.getSessionVariable()).thenReturn(new SessionVariable());
@@ -493,21 +496,21 @@ class FetchRemoteTabletSchemaUtilTest {
         MaterializedIndexMeta indexMeta = Mockito.mock(MaterializedIndexMeta.class);
         Mockito.when(table.getIndexMetaByIndexId(indexId)).thenReturn(indexMeta);
         Mockito.when(table.getBaseIndexId()).thenReturn(indexId);
-        AtomicReference<List<Column>> schema = new AtomicReference<>(List.of(new Column("before", Type.VARIANT)));
+        AtomicReference<List<Column>> schema = new AtomicReference<>(ImmutableList.of(new Column("before", Type.VARIANT)));
         Mockito.when(table.getSchemaByIndexId(indexId)).thenAnswer(invocation -> {
             Assertions.assertTrue(lock.getReadHoldCount() > 0);
             return schema.get();
         });
 
         CloudPartition partition = Mockito.mock(CloudPartition.class);
-        Mockito.when(table.getPartitions()).thenReturn(List.of(partition));
+        Mockito.when(table.getPartitions()).thenReturn(ImmutableList.of(partition));
         Mockito.when(table.getPartition("p1")).thenReturn(partition);
         Tablet originalTablet = tabletWithReplicas(101);
         Tablet replacementTablet = tabletWithReplicas(202);
         MaterializedIndex original = Mockito.mock(MaterializedIndex.class);
-        Mockito.when(original.getTablets()).thenReturn(List.of(originalTablet));
+        Mockito.when(original.getTablets()).thenReturn(ImmutableList.of(originalTablet));
         MaterializedIndex replacement = Mockito.mock(MaterializedIndex.class);
-        Mockito.when(replacement.getTablets()).thenReturn(List.of(replacementTablet));
+        Mockito.when(replacement.getTablets()).thenReturn(ImmutableList.of(replacementTablet));
         AtomicReference<MaterializedIndex> baseIndex = new AtomicReference<>(original);
         Mockito.when(partition.getIndex(indexId)).thenAnswer(invocation -> {
             Assertions.assertTrue(lock.getReadHoldCount() > 0);
@@ -517,8 +520,8 @@ class FetchRemoteTabletSchemaUtilTest {
         Mockito.when(proxy.fetchRemoteTabletSchemaAsync(Mockito.any(), Mockito.any())).thenAnswer(invocation -> {
             Assertions.assertEquals(0, lock.getReadHoldCount());
             PFetchRemoteSchemaRequest request = invocation.getArgument(1);
-            Assertions.assertEquals(List.of(101L), request.getTabletLocation(0).getTabletIdList());
-            Assertions.assertEquals(List.of(2L), request.getTabletLocation(0).getTabletVisibleVersionList());
+            Assertions.assertEquals(ImmutableList.of(101L), request.getTabletLocation(0).getTabletIdList());
+            Assertions.assertEquals(ImmutableList.of(2L), request.getTabletLocation(0).getTabletVisibleVersionList());
             return Futures.immediateFuture(PFetchRemoteSchemaResponse.newBuilder()
                     .setStatus(OK).setTabletVersionsVerified(true)
                     .setMergedSchema(TabletSchemaPB.getDefaultInstance()).build());
@@ -527,26 +530,26 @@ class FetchRemoteTabletSchemaUtilTest {
         try (MockedStatic<Config> configStatic = Mockito.mockStatic(Config.class);
                 MockedStatic<CloudPartition> cloudStatic = Mockito.mockStatic(CloudPartition.class)) {
             configStatic.when(Config::isCloudMode).thenReturn(true);
-            cloudStatic.when(() -> CloudPartition.getSnapshotVisibleVersionFromMs(List.of(partition), false))
+            cloudStatic.when(() -> CloudPartition.getSnapshotVisibleVersionFromMs(ImmutableList.of(partition), false))
                     .thenAnswer(invocation -> {
                         Assertions.assertEquals(0, lock.getReadHoldCount());
                         CompletableFuture.runAsync(() -> {
                             lock.writeLock().lock();
                             try {
-                                schema.set(List.of(new Column("after", Type.VARIANT)));
+                                schema.set(ImmutableList.of(new Column("after", Type.VARIANT)));
                                 baseIndex.set(replacement);
                             } finally {
                                 lock.writeLock().unlock();
                             }
                         }).get(5, TimeUnit.SECONDS);
-                        return List.of(Partition.PARTITION_INIT_VERSION + 1L);
+                        return ImmutableList.of(Partition.PARTITION_INIT_VERSION + 1L);
                     });
             ProcResult result = withBackends(proxy, true, false, () -> {
                 RemoteIndexSchemaProcDir dir = new RemoteIndexSchemaProcDir(table, indexId);
                 ProcNodeInterface node = namedPartition ? dir.lookup("p1") : dir;
                 return node.fetchResult();
             });
-            Assertions.assertEquals(List.of("before"), result.getRows().stream().map(row -> row.get(0)).toList());
+            Assertions.assertEquals(ImmutableList.of("before"), result.getRows().stream().map(row -> row.get(0)).collect(Collectors.toList()));
             Mockito.verify(proxy).fetchRemoteTabletSchemaAsync(Mockito.any(), Mockito.any());
         }
     }
@@ -555,7 +558,7 @@ class FetchRemoteTabletSchemaUtilTest {
         Tablet tablet = tabletWithReplicas(101);
         return withBackends(proxy, firstAlive, secondAlive,
                 () -> new FetchRemoteTabletSchemaUtil(
-                        List.of(new VersionedTablet(tablet, 2L)), Optional.empty()).fetch());
+                        ImmutableList.of(new VersionedTablet(tablet, 2L)), Optional.empty()).fetch());
     }
 
     private Tablet tabletWithReplicas(long tabletId) {
@@ -567,7 +570,7 @@ class FetchRemoteTabletSchemaUtilTest {
         Mockito.when(second.isAlive()).thenReturn(true);
         Mockito.when(first.getBackendIdWithoutException()).thenReturn(1L);
         Mockito.when(second.getBackendIdWithoutException()).thenReturn(2L);
-        Mockito.when(tablet.getReplicas()).thenReturn(List.of(first, second));
+        Mockito.when(tablet.getReplicas()).thenReturn(ImmutableList.of(first, second));
         return tablet;
     }
 

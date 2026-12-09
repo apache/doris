@@ -27,12 +27,11 @@ import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ShowResultSet;
 
+import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
-
-import java.util.List;
 
 class ShowProcCommandTest {
     @Test
@@ -46,7 +45,7 @@ class ShowProcCommandTest {
         ProcService service = Mockito.mock(ProcService.class);
         ProcNodeInterface node = Mockito.mock(ProcNodeInterface.class);
         Mockito.when(service.open(path)).thenReturn(node);
-        BaseProcResult proc = new BaseProcResult(List.of("Field"), List.of(List.of("payload.key")));
+        BaseProcResult proc = new BaseProcResult(ImmutableList.of("Field"), ImmutableList.of(ImmutableList.of("payload.key")));
         Mockito.when(node.fetchResult()).thenReturn(proc).thenThrow(new AnalysisException("second fetch failed"));
         try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class);
                 MockedStatic<ProcService> procStatic = Mockito.mockStatic(ProcService.class)) {
@@ -55,7 +54,7 @@ class ShowProcCommandTest {
             ShowResultSet result = new ShowProcCommand(path).doRun(context, null);
             Assertions.assertEquals(1, result.getMetaData().getColumnCount());
             Assertions.assertEquals("Field", result.getMetaData().getColumn(0).getName());
-            Assertions.assertEquals(List.of(List.of("payload.key")), result.getResultRows());
+            Assertions.assertEquals(ImmutableList.of(ImmutableList.of("payload.key")), result.getResultRows());
             Mockito.verify(node).fetchResult();
         }
     }

@@ -23,6 +23,7 @@ import org.apache.doris.common.AnalysisException;
 import com.google.common.collect.ImmutableList;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 
@@ -54,7 +55,7 @@ public class RemoteIndexSchemaProcNode implements ProcNodeInterface {
     @Override
     public ProcResult fetchResult() throws AnalysisException {
         List<Column> remoteSchema = remoteSchemaFetcher.fetch();
-        ProcResult remoteResult = IndexSchemaProcNode.createResult(remoteSchema, bfColumns, List.of());
+        ProcResult remoteResult = IndexSchemaProcNode.createResult(remoteSchema, bfColumns, Collections.emptyList());
         BaseProcResult result = new BaseProcResult(baseSchema.getColumnNames(), new ArrayList<>(baseSchema.getRows()));
         result.addRows(remoteResult.getRows());
         return result;

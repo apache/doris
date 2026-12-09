@@ -58,12 +58,14 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.stream.Collectors;
 
 // This class is used to pull the specified tablets' columns existing on the Backend (BE)
 // including regular columns and columns decomposed by variants
@@ -73,10 +75,46 @@ public class FetchRemoteTabletSchemaUtil {
     private final Map<Long, TabletReplicas> tabletReplicas = Maps.newLinkedHashMap();
     private final Optional<Set<Integer>> variantRootIds;
 
-    private record TabletReplicas(List<Replica> replicas, long visibleVersion) {
+    private static final class TabletReplicas {
+        private final List<Replica> replicas;
+        private final long visibleVersion;
+
+        private TabletReplicas(List<Replica> replicas, long visibleVersion) {
+            this.replicas = replicas;
+            this.visibleVersion = visibleVersion;
+        }
     }
 
-    public record VersionedTablet(Tablet tablet, long visibleVersion) {
+    public static final class VersionedTablet {
+        private final Tablet tablet;
+        private final long visibleVersion;
+
+        public VersionedTablet(Tablet tablet, long visibleVersion) {
+            this.tablet = tablet;
+            this.visibleVersion = visibleVersion;
+        }
+
+        public Tablet tablet() {
+            return tablet;
+        }
+
+        public long visibleVersion() {
+            return visibleVersion;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (!(other instanceof VersionedTablet)) {
+                return false;
+            }
+            VersionedTablet that = (VersionedTablet) other;
+            return visibleVersion == that.visibleVersion && Objects.equals(tablet, that.tablet);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(tablet, visibleVersion);
+        }
     }
 
     /** Capture the candidate replica lists under the table lock and resolve Cloud routes during fetch. */
@@ -89,7 +127,28 @@ public class FetchRemoteTabletSchemaUtil {
         }
     }
 
-    public record PartitionTablets(Partition partition, List<Tablet> tablets, long visibleVersion) {
+    public static final class PartitionTablets {
+        private final Partition partition;
+        private final List<Tablet> tablets;
+        private final long visibleVersion;
+
+        public PartitionTablets(Partition partition, List<Tablet> tablets, long visibleVersion) {
+            this.partition = partition;
+            this.tablets = tablets;
+            this.visibleVersion = visibleVersion;
+        }
+
+        public Partition partition() {
+            return partition;
+        }
+
+        public List<Tablet> tablets() {
+            return tablets;
+        }
+
+        public long visibleVersion() {
+            return visibleVersion;
+        }
     }
 
     /** Capture tablet lists under the table lock. Cloud visibility can require a separate RPC. */
@@ -125,7 +184,7 @@ public class FetchRemoteTabletSchemaUtil {
         }
 
         boolean cloudMode = Config.isCloudMode();
-        List<Long> cloudVersions = cloudMode ? getCloudVisibleVersions(partitions) : List.of();
+        List<Long> cloudVersions = cloudMode ? getCloudVisibleVersions(partitions) : Collections.emptyList();
         List<PartitionTablets> visiblePartitions = Lists.newArrayList();
         for (int i = 0; i < partitions.size(); ++i) {
             PartitionTablets partition = partitions.get(i);
@@ -178,7 +237,7 @@ public class FetchRemoteTabletSchemaUtil {
         try {
             // Obtain the authoritative versions in one RPC. A cached empty partition might have been written to.
             return CloudPartition.getSnapshotVisibleVersionFromMs(
-                    partitions.stream().map(p -> (CloudPartition) p.partition()).toList(), false);
+                    partitions.stream().map(p -> (CloudPartition) p.partition()).collect(Collectors.toList()), false);
         } catch (RpcException e) {
             throw new AnalysisException("Extended DESCRIBE could not fetch partition versions", e);
         }
@@ -245,7 +304,7 @@ public class FetchRemoteTabletSchemaUtil {
         Map<Long, Backend> liveBackends = Maps.newHashMap();
         for (Map.Entry<Long, TabletReplicas> tablet : tabletReplicas.entrySet()) {
             boolean hasLiveBackend = false;
-            for (Replica replica : tablet.getValue().replicas()) {
+            for (Replica replica : tablet.getValue().replicas) {
                 if (!replica.isAlive()) {
                     continue;
                 }
@@ -291,7 +350,7 @@ public class FetchRemoteTabletSchemaUtil {
                     .setHost(backend.getHost()).setBrpcPort(backend.getBrpcPort());
             for (long tabletId : entry.getValue()) {
                 location.addTabletId(tabletId);
-                location.addTabletVisibleVersion(tabletReplicas.get(tabletId).visibleVersion());
+                location.addTabletVisibleVersion(tabletReplicas.get(tabletId).visibleVersion);
             }
             locations.add(location.build());
         }
@@ -386,9 +445,9 @@ public class FetchRemoteTabletSchemaUtil {
         for (ColumnPB columnPB : schemaPB.getColumnList()) {
             // The FE catalog may have dropped or replaced the root before any rowset used the new schema.
             if (variantRootIds.isPresent() && columnPB.hasColumnPathInfo()) {
-                var path = columnPB.getColumnPathInfo();
-                if (path.hasParrentColumnUniqueId() && path.getParrentColumnUniqueId() >= 0
-                        && !variantRootIds.get().contains(path.getParrentColumnUniqueId())) {
+                int parentId = columnPB.getColumnPathInfo().getParrentColumnUniqueId();
+                if (columnPB.getColumnPathInfo().hasParrentColumnUniqueId() && parentId >= 0
+                        && !variantRootIds.get().contains(parentId)) {
                     continue;
                 }
             }

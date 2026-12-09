@@ -27,15 +27,16 @@ import org.apache.doris.common.util.FetchRemoteTabletSchemaUtil.PartitionTablets
 import org.apache.doris.common.util.FetchRemoteTabletSchemaUtil.VersionedTablet;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
-import java.util.stream.Collectors;
 
 /*
  * SHOW PROC /dbs/dbId/tableId/index_schema/indexId"
@@ -50,7 +51,21 @@ public class RemoteIndexSchemaProcDir implements ProcDirInterface {
     private final OlapTable table;
     private final long indexId;
 
-    private record SchemaGeneration(long baseIndexId, int baseSchemaVersion, int indexSchemaVersion) {
+    private static final class SchemaGeneration {
+        private final long baseIndexId;
+        private final int baseSchemaVersion;
+        private final int indexSchemaVersion;
+
+        private SchemaGeneration(long baseIndexId, int baseSchemaVersion, int indexSchemaVersion) {
+            this.baseIndexId = baseIndexId;
+            this.baseSchemaVersion = baseSchemaVersion;
+            this.indexSchemaVersion = indexSchemaVersion;
+        }
+
+        private boolean matches(SchemaGeneration other) {
+            return baseIndexId == other.baseIndexId && baseSchemaVersion == other.baseSchemaVersion
+                    && indexSchemaVersion == other.indexSchemaVersion;
+        }
     }
 
     public RemoteIndexSchemaProcDir(OlapTable table, long indexId) {
@@ -78,7 +93,7 @@ public class RemoteIndexSchemaProcDir implements ProcDirInterface {
     }
 
     public RemoteIndexSchemaProcNode snapshot() throws AnalysisException {
-        return snapshot(List.of());
+        return snapshot(Collections.emptyList());
     }
 
     private RemoteIndexSchemaProcNode snapshot(List<String> partitionNames) throws AnalysisException {
@@ -90,15 +105,15 @@ public class RemoteIndexSchemaProcDir implements ProcDirInterface {
                     ? table.getPartitions() : getNamedPartitions(partitionNames);
             List<Column> schema = table.getSchemaByIndexId(indexId);
             Set<String> bfColumns = table.getCopiedBfColumns();
-            ProcResult baseSchema = IndexSchemaProcNode.createResult(schema, bfColumns, List.of());
+            ProcResult baseSchema = IndexSchemaProcNode.createResult(schema, bfColumns, Collections.emptyList());
             if (schema.stream().noneMatch(column -> column.getType().isVariantType())) {
-                return new RemoteIndexSchemaProcNode(baseSchema, bfColumns, List::of);
+                return new RemoteIndexSchemaProcNode(baseSchema, bfColumns, Collections::emptyList);
             }
 
             Optional<Set<Integer>> variantRootIds = Optional.empty();
-            if (table.requiresColumnUniqueIds()) {
+            if (table.getEnableLightSchemaChange()) {
                 Set<Integer> ids = schema.stream().filter(column -> column.getType().isVariantType())
-                        .map(Column::getUniqueId).collect(Collectors.toUnmodifiableSet());
+                        .map(Column::getUniqueId).collect(ImmutableSet.toImmutableSet());
                 if (!ids.contains(Column.COLUMN_UNIQUE_ID_INIT_VALUE)) {
                     variantRootIds = Optional.of(ids);
                 }
@@ -116,7 +131,7 @@ public class RemoteIndexSchemaProcDir implements ProcDirInterface {
     private List<Column> fetchRemoteSchema(List<PartitionTablets> partitions, SchemaGeneration generation,
             boolean sampleByPartition, Optional<Set<Integer>> variantRootIds) throws AnalysisException {
         if (partitions.isEmpty()) {
-            return List.of();
+            return Collections.emptyList();
         }
         // Cloud partition visibility may require a Meta Service RPC.
         List<VersionedTablet> tablets = FetchRemoteTabletSchemaUtil.sampleTablets(partitions, sampleByPartition);
@@ -125,7 +140,7 @@ public class RemoteIndexSchemaProcDir implements ProcDirInterface {
         try {
             checkSchemaGeneration(generation);
             if (tablets.isEmpty()) {
-                return List.of();
+                return Collections.emptyList();
             }
             fetcher = new FetchRemoteTabletSchemaUtil(tablets, variantRootIds);
         } finally {
@@ -153,7 +168,7 @@ public class RemoteIndexSchemaProcDir implements ProcDirInterface {
     }
 
     private void checkSchemaGeneration(SchemaGeneration generation) throws AnalysisException {
-        if (!generation.equals(getSchemaGeneration())) {
+        if (!generation.matches(getSchemaGeneration())) {
             throw new AnalysisException("Table schema changed during extended DESCRIBE. Retry the statement.");
         }
     }
