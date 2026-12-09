@@ -134,12 +134,17 @@ suite("test_changelog_variant", "nonConcurrent") {
 
         // A statement that reads a Variant column from a changelog keeps every Variant column whole, so SEARCH and
         // MATCH on a Variant sub-path of another table are not supported beside it. Without a Variant column in the
-        // changelog read, such a statement is planned as usual.
+        // changelog read, such a statement is planned as usual. SEARCH needs `a` as an indexed subcolumn, so the
+        // layout is pinned against the fuzzy session defaults.
         sql "DROP TABLE IF EXISTS test_changelog_variant_indexed FORCE"
         sql """
             CREATE TABLE test_changelog_variant_indexed (
                 k INT,
-                v VARIANT<PROPERTIES("variant_max_subcolumns_count" = "2048")>,
+                v VARIANT<PROPERTIES(
+                    "variant_max_subcolumns_count" = "2048",
+                    "variant_enable_doc_mode" = "false",
+                    "variant_doc_materialization_min_rows" = "0"
+                )>,
                 INDEX idx_v (v) USING INVERTED PROPERTIES("parser" = "unicode")
             )
             DUPLICATE KEY(k)

@@ -69,6 +69,8 @@ suite("test_time_travel_mow", "nonConcurrent") {
 
     def snapStar = sql("""SELECT test_time_travel_mow.*
             FROM test_time_travel_mow FOR VERSION AS OF ${t1} ORDER BY k""")
+    // t.* expands to k, v and jv
+    assertEquals(3, snapStar[0].size())
     assertEquals([[1, 10], [2, 20], [3, 30]], snapStar.collect { it[0..1] })
 
     // the variant column of the latest rows and of the t1 snapshot, where k2 and k3 have their old value

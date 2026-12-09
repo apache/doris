@@ -30,7 +30,8 @@ suite("test_changelog_publish_conflict", "nonConcurrent") {
             k2 INT,
             k3 INT,
             v1 INT,
-            v2 STRING
+            v2 STRING,
+            jv VARIANT NULL
         )
         UNIQUE KEY(k1, k2, k3)
         DISTRIBUTED BY HASH(k1) BUCKETS 1
@@ -49,11 +50,11 @@ suite("test_changelog_publish_conflict", "nonConcurrent") {
              WITH PROPERTIES (\"function_column.sequence_type\" = \"int\")"""
 
     sql """
-        INSERT INTO test_mow_publish_conflict_with_changelog(k1, k2, k3, v1, v2, __DORIS_SEQUENCE_COL__)
+        INSERT INTO test_mow_publish_conflict_with_changelog(k1, k2, k3, v1, v2, jv, __DORIS_SEQUENCE_COL__)
         VALUES
-            (1, 1, 1, 10, '10', 1),
-            (2, 2, 2, 20, '20', 1),
-            (3, 3, 3, 30, '30', 1)
+            (1, 1, 1, 10, '10', parse_to_variant('{"k": 1, "d": {"v": "10"}}'), 1),
+            (2, 2, 2, 20, '20', parse_to_variant('{"k": 2, "d": {"v": "20"}}'), 1),
+            (3, 3, 3, 30, '30', parse_to_variant('{"k": 3, "d": {"v": "30"}}'), 1)
     """
     sql "sync"
 
@@ -172,8 +173,10 @@ suite("test_changelog_publish_conflict", "nonConcurrent") {
                    k3,
                    v1,
                    v2,
+                   jv,
                    __DORIS_CHANGELOG_BEFORE_v1__,
-                   __DORIS_CHANGELOG_BEFORE_v2__
+                   __DORIS_CHANGELOG_BEFORE_v2__,
+                   __DORIS_CHANGELOG_BEFORE_jv__
             FROM changelog("table" = "test_mow_publish_conflict_with_changelog")
             WHERE k1 IN (1, 2, 3)
             ORDER BY __DORIS_CHANGELOG_TSO__, __DORIS_CHANGELOG_LSN__
@@ -187,8 +190,10 @@ suite("test_changelog_publish_conflict", "nonConcurrent") {
                    k3,
                    v1,
                    v2,
+                   jv,
                    __DORIS_CHANGELOG_BEFORE_v1__,
-                   __DORIS_CHANGELOG_BEFORE_v2__
+                   __DORIS_CHANGELOG_BEFORE_v2__,
+                   __DORIS_CHANGELOG_BEFORE_jv__
             FROM changelog("table" = "test_mow_publish_conflict_with_changelog")
             WHERE k1 IN (1, 2, 3)
             ORDER BY __DORIS_CHANGELOG_TSO__, __DORIS_CHANGELOG_LSN__
@@ -273,8 +278,10 @@ suite("test_changelog_publish_conflict", "nonConcurrent") {
                    k3,
                    v1,
                    v2,
+                   jv,
                    __DORIS_CHANGELOG_BEFORE_v1__,
-                   __DORIS_CHANGELOG_BEFORE_v2__
+                   __DORIS_CHANGELOG_BEFORE_v2__,
+                   __DORIS_CHANGELOG_BEFORE_jv__
             FROM changelog("table" = "test_mow_publish_conflict_with_changelog")
             WHERE k1 IN (2, 3)
             ORDER BY __DORIS_CHANGELOG_TSO__, __DORIS_CHANGELOG_LSN__
@@ -288,8 +295,10 @@ suite("test_changelog_publish_conflict", "nonConcurrent") {
                    k3,
                    v1,
                    v2,
+                   jv,
                    __DORIS_CHANGELOG_BEFORE_v1__,
-                   __DORIS_CHANGELOG_BEFORE_v2__
+                   __DORIS_CHANGELOG_BEFORE_v2__,
+                   __DORIS_CHANGELOG_BEFORE_jv__
             FROM changelog("table" = "test_mow_publish_conflict_with_changelog")
             WHERE k1 IN (2, 3)
             ORDER BY __DORIS_CHANGELOG_TSO__, __DORIS_CHANGELOG_LSN__
