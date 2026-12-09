@@ -453,43 +453,61 @@ public class RuntimeFilterTranslator {
         return isLocal;
     }
 
-    // Trace a probe through a single input with unchanged values. The final scan and
-    // slot identify its probe, even when one legacy RF ID serves several scan targets.
+    // Trace a probe through a single input. For example, x above a project becomes
+    // k + 1 below it when the project defines x as k + 1.
     private static boolean hasEquivalentScanProbe(Plan plan, Expression probe, RuntimeFilter filter) {
-        if (!(probe instanceof Slot) || !(filter.getTargetExpression() instanceof Slot)) {
-            return false;
-        }
-        Slot slot = (Slot) probe;
         while (true) {
             if (plan instanceof PhysicalDistribute || plan instanceof PhysicalFilter) {
                 plan = plan.child(0);
             } else if (plan instanceof PhysicalProject) {
-                Slot childSlot = null;
-                for (NamedExpression project : ((PhysicalProject<?>) plan).getProjects()) {
-                    if (project.getExprId().equals(slot.getExprId())) {
-                        Expression value = project instanceof Alias ? ((Alias) project).child() : project;
-                        if (value instanceof Slot && value.getDataType().equals(slot.getDataType())
-                                && value.nullable() == slot.nullable()) {
-                            childSlot = (Slot) value;
-                        }
-                        break;
+                Map<Slot, Expression> replacements = new HashMap<>();
+                for (NamedExpression output : ((PhysicalProject<?>) plan).getProjects()) {
+                    replacements.putIfAbsent(output.toSlot(), output instanceof Alias ? output.child(0) : output);
+                }
+                for (Slot slot : probe.getInputSlots()) {
+                    Expression value = replacements.get(slot);
+                    if (value == null || !sameTypeAndNullability(slot, value)) {
+                        return false;
                     }
                 }
-                if (childSlot == null) {
+                Expression rewritten = ExpressionUtils.replace(probe, replacements);
+                if (!sameTypeAndNullability(probe, rewritten)) {
                     return false;
                 }
-                slot = childSlot;
+                probe = rewritten;
                 plan = plan.child(0);
             } else {
-                Slot scanProbe = (Slot) filter.getTargetExpression();
-                return (plan instanceof PhysicalOlapScan || plan instanceof PhysicalFileScan)
-                        && ((PhysicalRelation) plan).getId() == filter.getTargetScan().getId()
-                        && slot.getExprId().equals(filter.getTargetSlot().getExprId())
-                        && slot.getExprId().equals(scanProbe.getExprId())
-                        && probe.getDataType().equals(scanProbe.getDataType())
-                        && probe.nullable() == scanProbe.nullable();
+                break;
             }
         }
+        Expression scanProbe = filter.getTargetExpression();
+        return (plan instanceof PhysicalOlapScan || plan instanceof PhysicalFileScan)
+                && ((PhysicalRelation) plan).getId() == filter.getTargetScan().getId()
+                && probe.getInputSlots().size() == 1
+                && probe.getInputSlots().contains(filter.getTargetSlot())
+                && probe.equals(scanProbe)
+                && !ExpressionUtils.containsNonCacheableExpression(ImmutableList.of(probe, scanProbe))
+                && !probe.containsVolatileOrNoneMovableExpression()
+                && !scanProbe.containsVolatileOrNoneMovableExpression()
+                && sameProbeTypesAndNullability(probe, scanProbe);
+    }
+
+    private static boolean sameTypeAndNullability(Expression left, Expression right) {
+        return left.getDataType().equals(right.getDataType()) && left.nullable() == right.nullable();
+    }
+
+    // Slot equality uses ExprId. The same ID also needs the same type and NULL semantics
+    // at both evaluation sites, including when the slot is nested in a computed probe.
+    private static boolean sameProbeTypesAndNullability(Expression left, Expression right) {
+        if (!sameTypeAndNullability(left, right)) {
+            return false;
+        }
+        for (int i = 0; i < left.arity(); i++) {
+            if (!sameProbeTypesAndNullability(left.child(i), right.child(i))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private org.apache.doris.planner.RuntimeFilter finalize(org.apache.doris.planner.RuntimeFilter origFilter) {
