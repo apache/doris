@@ -622,6 +622,13 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
                 }
                 RETURN_IF_ERROR(create_and_open_writer(partition_name, i, nullptr, 0, writer));
             } else {
+                // Row positions are written after dispatch. Even an empty Parquet file has a
+                // header, so a 1-byte target must not roll a writer with rows pending in this block.
+                auto pending = writer_positions.find(writer_iter->second);
+                if (pending != writer_positions.end()) {
+                    pending->second.push_back(static_cast<size_t>(i));
+                    continue;
+                }
                 if (writer_iter->second->written_len() > _target_file_size_bytes) {
                     std::string file_name(writer_iter->second->file_name());
                     int file_name_index = writer_iter->second->file_name_index();
@@ -629,7 +636,6 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
                         SCOPED_RAW_TIMER(&_close_ns);
                         RETURN_IF_ERROR(writer_iter->second->close(Status::OK()));
                     }
-                    writer_positions.erase(writer_iter->second);
                     _partitions_to_writers.erase(writer_iter);
                     _publish_active_writers();
                     RETURN_IF_ERROR(create_and_open_writer(partition_name, i, &file_name,
@@ -638,13 +644,7 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
                     writer = writer_iter->second;
                 }
             }
-            auto writer_pos_iter = writer_positions.find(writer);
-            if (writer_pos_iter == writer_positions.end()) {
-                IColumn::Permutation rows {static_cast<size_t>(i)};
-                writer_positions.insert({writer, std::move(rows)});
-            } else {
-                writer_pos_iter->second.push_back(static_cast<size_t>(i));
-            }
+            writer_positions.emplace(writer, IColumn::Permutation {static_cast<size_t>(i)});
         }
     }
     SCOPED_RAW_TIMER(&_partition_writers_write_ns);

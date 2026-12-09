@@ -15,19 +15,32 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <arrow/memory_pool.h>
 #include <gtest/gtest.h>
+#include <parquet/api/reader.h>
 
+#include <algorithm>
 #include <atomic>
+#include <filesystem>
 #include <future>
+#include <map>
+#include <set>
 
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "exec/operator/iceberg_sorter_reserve_memory.h"
+#include "exec/operator/spill_sort_test_helper.h"
+#include "exec/sink/writer/iceberg/viceberg_sort_writer.h"
 #include "exec/sink/writer/iceberg/viceberg_table_writer.h"
 #include "exec/sink/writer/iceberg/vpartition_writer_base.h"
+#include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
+#include "testutil/column_helper.h"
+#include "testutil/mock/mock_slot_ref.h"
+#include "testutil/scoped_temp_dir.h"
+#include "util/timezone_utils.h"
 
 namespace doris {
 
@@ -175,6 +188,143 @@ TEST_F(VIcebergTableWriterLifecycleTest, LoadedSnapshotRetainsWritersDuringConcu
     replacement_published.set_value();
     reader.get();
     EXPECT_EQ(1, destroyed.load());
+}
+
+class IcebergParquetRolloverTest : public testing::Test {
+protected:
+    void SetUp() override {
+        _helper.SetUp();
+        TimezoneUtils::load_timezones_to_cache();
+        _helper.runtime_state->set_timezone("UTC");
+        _previous_pool = ExecEnv::GetInstance()->_arrow_memory_pool;
+        ExecEnv::GetInstance()->_arrow_memory_pool = arrow::default_memory_pool();
+    }
+
+    void TearDown() override {
+        ExecEnv::GetInstance()->_arrow_memory_pool = _previous_pool;
+        _helper.TearDown();
+    }
+
+    static Block make_block(const std::vector<int32_t>& partitions,
+                            const std::vector<int64_t>& ids) {
+        Block block;
+        block.insert({ColumnHelper::create_column<DataTypeInt32>(partitions),
+                      std::make_shared<DataTypeInt32>(), "p"});
+        block.insert({ColumnHelper::create_column<DataTypeInt64>(ids),
+                      std::make_shared<DataTypeInt64>(), "id"});
+        return block;
+    }
+
+    void check_output(bool sorted, size_t expected_files) {
+        std::vector<TIcebergCommitData> files;
+        _helper.runtime_state->append_iceberg_commit_datas(&files);
+        ASSERT_EQ(expected_files, files.size());
+        std::map<std::string, std::multiset<int64_t>> ids_by_partition;
+        for (const auto& file : files) {
+            ASSERT_EQ(1, file.partition_values.size());
+            ASSERT_GT(file.row_count, 0);
+            const auto reader = ::parquet::ParquetFileReader::OpenFile(file.file_path);
+            ASSERT_EQ(file.row_count, reader->metadata()->num_rows());
+            std::vector<int64_t> file_ids;
+            for (int i = 0; i < reader->metadata()->num_row_groups(); ++i) {
+                const auto group = reader->RowGroup(i);
+                const auto column =
+                        std::static_pointer_cast<::parquet::Int64Reader>(group->Column(1));
+                const auto rows = group->metadata()->num_rows();
+                std::vector<int64_t> ids(rows);
+                int64_t read = 0;
+                ASSERT_EQ(rows, column->ReadBatch(rows, nullptr, nullptr, ids.data(), &read));
+                ASSERT_EQ(rows, read);
+                file_ids.insert(file_ids.end(), ids.begin(), ids.end());
+            }
+            if (sorted) {
+                EXPECT_TRUE(std::is_sorted(file_ids.begin(), file_ids.end()));
+            }
+            ids_by_partition[file.partition_values.front()].insert(file_ids.begin(),
+                                                                   file_ids.end());
+        }
+        const std::map<std::string, std::multiset<int64_t>> expected {{"1", {10, 11, 12, 13, 14}},
+                                                                      {"2", {20, 21, 22, 23}}};
+        EXPECT_EQ(expected, ids_by_partition);
+    }
+
+    void write_blocks(int64_t target, bool sorted, bool spill, TIcebergWriteType::type write_type) {
+        std::filesystem::create_directory(_temp.path() / "p=1");
+        std::filesystem::create_directory(_temp.path() / "p=2");
+
+        auto* state = _helper.runtime_state.get();
+        auto options = state->query_options();
+        options.__set_supports_external_file_report_ack(true);
+        options.__set_iceberg_write_target_file_size_bytes(target);
+        state->set_query_options(options);
+        const auto sort_plan = _helper.create_test_plan_node();
+        RowDescriptor row_desc(*_helper.desc_tbl, sort_plan.row_tuples);
+        auto sink = make_sink();
+        auto& iceberg = sink.iceberg_table_sink;
+        iceberg.__set_schema_json(
+                R"({"type":"struct","fields":[{"id":1,"name":"p","required":true,"type":"int"},)"
+                R"({"id":2,"name":"id","required":true,"type":"long"}]})");
+        iceberg.__set_partition_spec_id(0);
+        iceberg.__set_partition_specs_json(
+                {{0,
+                  R"({"spec-id":0,"fields":[{"name":"p","transform":"identity","source-id":1,"field-id":1000}]})"}});
+        iceberg.__set_file_type(TFileType::FILE_LOCAL);
+        iceberg.__set_file_format(TFileFormatType::FORMAT_PARQUET);
+        iceberg.__set_compression_type(TFileCompressType::SNAPPYBLOCK);
+        iceberg.__set_output_path(_temp.path().string());
+        iceberg.__set_original_output_path(_temp.path().string());
+        iceberg.__set_write_type(write_type);
+        if (sorted) {
+            iceberg.__set_sort_info(sort_plan.sort_node.sort_info);
+        }
+        auto exprs = MockSlotRef::create_mock_contexts(
+                DataTypes {std::make_shared<DataTypeInt32>(), std::make_shared<DataTypeInt64>()});
+        VIcebergTableWriter writer(sink, exprs);
+        ASSERT_TRUE(writer.init_properties(_helper.obj_pool.get(), row_desc).ok());
+        ASSERT_TRUE(writer.open(state, _helper.operator_profile.get()).ok());
+
+        auto first = make_block({1, 2, 1, 1, 2}, {13, 22, 10, 14, 21});
+        ASSERT_TRUE(writer.write_prepared_block(first).ok());
+        if (spill) {
+            auto writers = writer.active_writers();
+            ASSERT_EQ(2, writers->size());
+            for (const auto& active : *writers) {
+                auto sort_writer = std::dynamic_pointer_cast<VIcebergSortWriter>(active);
+                ASSERT_NE(nullptr, sort_writer);
+                ASSERT_GT(sort_writer->data_size(), 0);
+                ASSERT_TRUE(sort_writer->trigger_spill().ok());
+            }
+        }
+        auto second = make_block({2, 1, 2, 1}, {23, 12, 20, 11});
+        ASSERT_TRUE(writer.write_prepared_block(second).ok());
+        ASSERT_TRUE(writer.close(Status::OK()).ok());
+    }
+
+    test::ScopedTempDirectory _temp {"iceberg_parquet_rollover"};
+    SpillSortTestHelper _helper;
+    arrow::MemoryPool* _previous_pool = nullptr;
+};
+
+TEST_F(IcebergParquetRolloverTest, UnsortedRewritePreservesPendingRowsAtOneByte) {
+    ASSERT_NO_FATAL_FAILURE(write_blocks(1, false, false, TIcebergWriteType::REWRITE));
+    check_output(false, 4);
+}
+
+TEST_F(IcebergParquetRolloverTest, SortedRewritePreservesPendingRowsAtOneByte) {
+    ASSERT_NO_FATAL_FAILURE(write_blocks(1, true, false, TIcebergWriteType::REWRITE));
+    check_output(true, 4);
+}
+
+TEST_F(IcebergParquetRolloverTest, FinalSpillMergeDoesNotOpenAnEmptySuccessor) {
+    // The first block fits below 62 bytes per partition. After merging, p=1 has five
+    // 12-byte rows and a four-byte Parquet header, exceeding the target on its last row.
+    ASSERT_NO_FATAL_FAILURE(write_blocks(62, true, true, TIcebergWriteType::REWRITE));
+    check_output(true, 2);
+}
+
+TEST_F(IcebergParquetRolloverTest, InsertWithDefaultTargetKeepsOneFilePerPartition) {
+    ASSERT_NO_FATAL_FAILURE(write_blocks(0, false, false, TIcebergWriteType::INSERT));
+    check_output(false, 2);
 }
 
 } // namespace doris
