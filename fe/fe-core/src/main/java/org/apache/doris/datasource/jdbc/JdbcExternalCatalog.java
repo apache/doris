@@ -26,6 +26,7 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.security.JdbcCatalogUrlSecurity;
 import org.apache.doris.datasource.CatalogProperty;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
@@ -61,6 +62,7 @@ import org.apache.thrift.TException;
 import org.apache.thrift.TSerializer;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
@@ -68,6 +70,7 @@ import java.util.concurrent.Future;
 
 public class JdbcExternalCatalog extends ExternalCatalog {
     private static final Logger LOG = LogManager.getLogger(JdbcExternalCatalog.class);
+    private static final String JDBC_URL_ALIAS = JdbcResource.JDBC_PROPERTIES_PREFIX + JdbcResource.JDBC_URL;
 
     private static final List<String> REQUIRED_PROPERTIES = ImmutableList.of(
             JdbcResource.JDBC_URL,
@@ -183,6 +186,39 @@ public class JdbcExternalCatalog extends ExternalCatalog {
         if (jdbcClient != null) {
             jdbcClient.closeClient();
             jdbcClient = null;
+        }
+    }
+
+    public static Map<String, String> prepareCreateProperties(Map<String, String> properties) throws DdlException {
+        Map<String, String> prepared = prepareAlterProperties(Collections.emptyMap(), properties);
+        if (prepared.containsKey(JdbcResource.JDBC_URL) && prepared.containsKey(JDBC_URL_ALIAS)) {
+            // The legacy prefix stripper collapses both names. Keep the same URL that passed validation.
+            prepared = Maps.newHashMap(prepared);
+            prepared.remove(JDBC_URL_ALIAS);
+        }
+        return prepared;
+    }
+
+    public static Map<String, String> prepareAlterProperties(Map<String, String> currentProperties,
+            Map<String, String> updates) throws DdlException {
+        // The canonical key wins even if it is already stored and only the alias was submitted.
+        String key = updates.containsKey(JdbcResource.JDBC_URL) || currentProperties.containsKey(JdbcResource.JDBC_URL)
+                ? JdbcResource.JDBC_URL : JDBC_URL_ALIAS;
+        String url = updates.get(key);
+        if (url == null) {
+            return updates;
+        }
+        try {
+            String preparedUrl = JdbcCatalogUrlSecurity.prepareMySqlJdbcUrl(url);
+            if (JdbcResource.JDBC_URL.equals(key) && url.equals(preparedUrl)) {
+                return updates;
+            }
+            Map<String, String> prepared = Maps.newHashMap(updates);
+            prepared.remove(key);
+            prepared.put(JdbcResource.JDBC_URL, preparedUrl);
+            return prepared;
+        } catch (IllegalArgumentException e) {
+            throw new DdlException(e.getMessage());
         }
     }
 
