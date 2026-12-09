@@ -25,11 +25,19 @@ import com.github.benmanes.caffeine.cache.Caffeine;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicLongArray;
 
 /** Process-local metadata revisions shared by SQL cache dependencies, independent of data versions. */
 public final class SqlCacheMetadataVersions {
+    private static final int STRIPE_COUNT = 4096;
+    private static final int STRIPE_MASK = STRIPE_COUNT - 1;
+
     private final AtomicLong changes = new AtomicLong();
     private final AtomicLong all = new AtomicLong();
+    // Bounded per-scope watermark stripes detect cold-table invalidations between snapshot() and addTable()
+    // without rejecting queries on unrelated concurrent DDL or retaining per-table tombstones.
+    private final AtomicLongArray tableIdStripes = new AtomicLongArray(STRIPE_COUNT);
+    private final AtomicLongArray nameStripes = new AtomicLongArray(STRIPE_COUNT);
     // A dependency snapshot retains its revision cells. Unused scopes can be collected without tombstones.
     private final Cache<Long, AtomicLong> tableIds = Caffeine.newBuilder().weakValues().build();
     private final Cache<FullTableName, AtomicLong> names = Caffeine.newBuilder().weakValues().build();
@@ -41,20 +49,35 @@ public final class SqlCacheMetadataVersions {
     public void invalidateTable(long tableId, FullTableName name) {
         long revision = changes.incrementAndGet();
         if (tableId != -1L) {
+            // Update the stripe before the weak-value cell so addTable() (cell registration then stripe read)
+            // cannot miss an invalidation that happened while no cell existed.
+            advanceStripe(tableIdStripes, stripeIndex(Long.hashCode(tableId)), revision);
             advance(tableIds.getIfPresent(tableId), revision);
         }
         if (name != null) {
+            advanceStripe(nameStripes, stripeIndex(name.hashCode()), revision);
             advance(names.getIfPresent(name), revision);
         }
     }
 
     public void invalidateNamespace(String catalog, String database) {
         long revision = changes.incrementAndGet();
-        advance(names.getIfPresent(new FullTableName(catalog, database, null)), revision);
+        FullTableName scope = new FullTableName(catalog, database, null);
+        advanceStripe(nameStripes, stripeIndex(scope.hashCode()), revision);
+        advance(names.getIfPresent(scope), revision);
     }
 
     public void invalidateAll() {
         all.accumulateAndGet(changes.incrementAndGet(), Math::max);
+    }
+
+    private static int stripeIndex(int hash) {
+        int mixed = hash ^ (hash >>> 16);
+        return mixed & STRIPE_MASK;
+    }
+
+    private static void advanceStripe(AtomicLongArray stripes, int index, long revision) {
+        stripes.accumulateAndGet(index, revision, Math::max);
     }
 
     private static void advance(AtomicLong version, long revision) {
@@ -72,14 +95,18 @@ public final class SqlCacheMetadataVersions {
         private boolean capturedBeforeChange = true;
 
         public void addTable(long tableId, FullTableName name) {
-            // A refresh may retire an object before binding records its first dependency. Do not attach
-            // a new revision to metadata the statement could have resolved before that refresh.
-            capturedBeforeChange &= start == changes.get();
+            FullTableName dbScope = new FullTableName(name.catalog, name.db, null);
+            FullTableName catalogScope = new FullTableName(name.catalog, null, null);
             capture(tableIds.get(tableId, ignored -> new AtomicLong()));
             capture(names.get(name, ignored -> new AtomicLong()));
-            capture(names.get(new FullTableName(name.catalog, name.db, null), ignored -> new AtomicLong()));
-            capture(names.get(new FullTableName(name.catalog, null, null), ignored -> new AtomicLong()));
-            capturedBeforeChange &= start == changes.get();
+            capture(names.get(dbScope, ignored -> new AtomicLong()));
+            capture(names.get(catalogScope, ignored -> new AtomicLong()));
+            // Check only the stripes for this table's own scopes after registering weak-value cells.
+            // Any matching invalidation either updated a registered cell or raised its stripe above start.
+            capturedBeforeChange &= tableIdStripes.get(stripeIndex(Long.hashCode(tableId))) <= start;
+            capturedBeforeChange &= nameStripes.get(stripeIndex(name.hashCode())) <= start;
+            capturedBeforeChange &= nameStripes.get(stripeIndex(dbScope.hashCode())) <= start;
+            capturedBeforeChange &= nameStripes.get(stripeIndex(catalogScope.hashCode())) <= start;
         }
 
         private void capture(AtomicLong version) {

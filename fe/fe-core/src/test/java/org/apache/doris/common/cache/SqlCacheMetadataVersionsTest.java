@@ -96,4 +96,49 @@ class SqlCacheMetadataVersionsTest {
         Assertions.assertFalse(constant.isCurrent());
         Assertions.assertTrue(versions.snapshot().isCurrent());
     }
+
+    @Test
+    void unrelatedTableChangeBeforeAddTableDoesNotInvalidateSnapshot() {
+        SqlCacheMetadataVersions.Snapshot query = versions.snapshot();
+        versions.invalidateTable(999L, new FullTableName("catalog", "other_db", "unrelated"));
+        versions.invalidateNamespace("catalog", "other_db");
+        versions.invalidateNamespace("other_catalog", null);
+        query.addTable(1L, table);
+        Assertions.assertTrue(query.isCurrent());
+    }
+
+    @Test
+    void unrelatedTableChangeBeforeLateDependencyAddDoesNotInvalidateSnapshot() {
+        SqlCacheMetadataVersions.Snapshot query = versions.snapshot();
+        query.addTable(1L, table);
+        Assertions.assertTrue(query.isCurrent());
+        versions.invalidateTable(999L, new FullTableName("catalog", "other_db", "unrelated"));
+        query.addTable(2L, new FullTableName("catalog", "db", "mtmv1"));
+        Assertions.assertTrue(query.isCurrent());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"id", "name", "database", "catalog"})
+    void matchingScopeChangeBeforeAddTableStillInvalidatesSnapshot(String scope) {
+        SqlCacheMetadataVersions.Snapshot oldQuery = versions.snapshot();
+        switch (scope) {
+            case "id":
+                versions.invalidateTable(1L, null);
+                break;
+            case "name":
+                versions.invalidateTable(-1L, table);
+                break;
+            case "database":
+                versions.invalidateNamespace("catalog", "db");
+                break;
+            case "catalog":
+                versions.invalidateNamespace("catalog", null);
+                break;
+            default:
+                throw new AssertionError(scope);
+        }
+        oldQuery.addTable(1L, table);
+        Assertions.assertFalse(oldQuery.isCurrent());
+        Assertions.assertTrue(snapshot(1L, table).isCurrent());
+    }
 }
