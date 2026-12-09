@@ -27,8 +27,8 @@ production code with a stricter bar than the code they guard.
   deliberate change is a one-line reviewed diff in the same commit. Do not
   add bypass environment variables or config files.
 - **Rebaselining budgets**: forward closure budgets carry zero slack (bump =
-  explicit, justified edit); reverse reach baselines carry +10% and are
-  re-measured on the audit cadence with `check-header-deps.py --budget`.
+  explicit, justified edit); Code Style enforces per-PR spread limits on
+  existing TUs with `check-header-deps.py --spread-since BASE`.
 
 ## Changing a gate script
 

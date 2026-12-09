@@ -36,8 +36,8 @@ only with itself):
                            of line.
   FORWARD/REVERSE budgets  the two-axis safety net for edges no rule names:
                            light hubs must stay light (closure budget, zero
-                           slack), heavy payloads must not spread (reach
-                           baseline +10%).
+                           slack), Code Style checks how many existing TUs
+                           inherit a heavy header through a newly changed chain.
   PCH whitelist            pch/pch.h's quoted project includes are pinned
                            exactly; the PCH is the single most leveraged
                            regression surface in the repo.
@@ -46,18 +46,23 @@ only with itself):
                            CLucene through any chain, nor name its symbols.
 
 Usage:
-    build-support/check-header-deps.py                  # enforce everything
+    build-support/check-header-deps.py                  # enforce configure-time checks
+    build-support/check-header-deps.py --spread-since BASE # compare BASE to the working tree
     build-support/check-header-deps.py --report         # rank headers by rebuild cost
-    build-support/check-header-deps.py --budget         # budgets only (rebaselining)
+    build-support/check-header-deps.py --budget         # configure-time budgets only
     build-support/check-header-deps.py --closure HEADER # list a hub's closure, with chains
     build-support/check-header-deps.py --reach HEADER   # rank an includer's edge weights
 """
 
 import argparse
 import collections
+import io
 import os
 import re
+import subprocess
 import sys
+import tarfile
+import tempfile
 
 INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"]+)"')
 # Generated headers are conventionally angle-included; they never include project
@@ -66,6 +71,8 @@ INCLUDE = re.compile(r'^\s*#\s*include\s+"([^"]+)"')
 GEN_INCLUDE = re.compile(r"^\s*#\s*include\s+<(gen_cpp/[^>]+)>")
 SOURCE_ROOTS = ("be/src", "be/test")
 INCLUDE_ROOT = "be/src"
+TU_SUFFIXES = (".cpp", ".cc")
+SOURCE_SUFFIXES = (".h", ".hpp") + TU_SUFFIXES
 
 # (hub header, forbidden prefix, allowed exceptions, why).
 # A hub must not reach the forbidden subtree through ANY chain of includes, except
@@ -548,38 +555,28 @@ FORWARD_CLOSURE_BUDGETS = {
     "pch/pch.h": 8,
 }
 
-# Reverse axis, "this heavy payload must not spread": how many TUs (src + test)
-# transitively include the header. New TUs legitimately reference these, so the
-# limit is baseline +10% (rounded up); rebaseline when the audit cadence
-# re-measures, or in the same PR with justification when a real growth burst is
-# intended.
-# Baselines: master 9a48f8120c0, 2026-08-18.
-REVERSE_REACH_BASELINES = {
-    # Locked down by the common/status.h decouple (P35): Status_types must not
-    # creep back toward its old everything-line reach of 2453 TUs.
-    "gen_cpp/Status_types.h": 37,
-    # Still carried legitimately by util/uid_util.h (PUniqueId by value) and
-    # the profile family; the status.h cut brought these down from 2458/2091.
-    "gen_cpp/types.pb.h": 1250,
-    "gen_cpp/Types_types.h": 1993,
-    "gen_cpp/segment_v2.pb.h": 1200,
-    "gen_cpp/PaloInternalService_types.h": 1150,
-    "util/threadpool.h": 600,
-    # parsed_page.h holds RleDecoder<bool> by value and constructs it in the
-    # header, so the whole storage read stack sees the RLE machinery; a live
-    # dependency, budgeted as-is (trimming it is a refactor, not a gate).
-    "util/rle_encoding.h": 250,
-    "gen_cpp/internal_service.pb.h": 600,
-    "gen_cpp/FrontendService_types.h": 350,
-    "storage/options.h": 350,
-    "gen_cpp/cloud.pb.h": 50,
-    "gen_cpp/BackendService_types.h": 150,
-    "gen_cpp/data.pb.h": 120,
-    "io/fs/obj_storage_file_system.h": 50,  # object storage configuration
-    "util/brpc_closure.h": 50,
-    "runtime/workload_group/workload_group.h": 42,  # thrift type universe carrier
+# Per-PR maximum number of existing TUs newly inheriting a watched header.
+# New TUs and TUs gaining only a direct include of the payload consume no budget.
+SPREAD_LIMITS = {
+    # Keep thrift status types out of the common/status.h include chain.
+    "gen_cpp/Status_types.h": 20,
+    "gen_cpp/types.pb.h": 20,
+    "gen_cpp/Types_types.h": 20,
+    "gen_cpp/segment_v2.pb.h": 20,
+    "gen_cpp/PaloInternalService_types.h": 20,
+    "util/threadpool.h": 20,
+    # parsed_page.h already needs RleDecoder by value in the storage read stack.
+    "util/rle_encoding.h": 20,
+    "gen_cpp/internal_service.pb.h": 20,
+    "gen_cpp/FrontendService_types.h": 20,
+    "storage/options.h": 20,
+    "gen_cpp/cloud.pb.h": 20,
+    "gen_cpp/BackendService_types.h": 20,
+    "gen_cpp/data.pb.h": 20,
+    "io/fs/obj_storage_file_system.h": 20,
+    "util/brpc_closure.h": 20,
+    "runtime/workload_group/workload_group.h": 20,
 }
-REVERSE_SLACK = 0.10
 
 # The PCH is the single most leveraged file in the repo: every header on it is
 # on the everything-rebuilds line (touch one and the whole backend plus the
@@ -632,24 +629,41 @@ CLUCENE_WHY = (
 )
 
 
-def load_includes():
-    """Maps each repo file to the list of project headers it includes."""
+def parse_includes(lines):
+    headers = []
+    for line in lines:
+        match = INCLUDE.match(line) or GEN_INCLUDE.match(line)
+        if match:
+            headers.append(match.group(1))
+    return headers
+
+
+def load_includes(revision=None):
+    """Map repo-relative source paths to include spellings in either snapshot."""
     includes = {}
+    if revision is not None:
+        # Read regular members directly. No checkout or extraction over the working tree.
+        with tempfile.TemporaryFile() as archive:
+            subprocess.run(
+                ["git", "archive", "--format=tar", "--", revision, *SOURCE_ROOTS],
+                stdout=archive, check=True,
+            )
+            archive.seek(0)
+            with tarfile.open(fileobj=archive, mode="r:") as tree:
+                for member in tree:
+                    if member.isfile() and member.name.endswith(SOURCE_SUFFIXES):
+                        with io.TextIOWrapper(tree.extractfile(member), encoding="utf-8",
+                                              errors="ignore") as source:
+                            includes[member.name] = parse_includes(source)
+        return includes
+
     for root in SOURCE_ROOTS:
         for directory, _, names in os.walk(root):
             for name in names:
-                if not name.endswith((".h", ".hpp", ".cpp", ".cc")):
-                    continue
-                path = os.path.join(directory, name)
-                with open(path, encoding="utf-8", errors="ignore") as handle:
-                    includes[path] = [
-                        match.group(1)
-                        for match in (
-                            INCLUDE.match(line) or GEN_INCLUDE.match(line)
-                            for line in handle
-                        )
-                        if match
-                    ]
+                if name.endswith(SOURCE_SUFFIXES):
+                    path = os.path.join(directory, name)
+                    with open(path, encoding="utf-8", errors="ignore") as handle:
+                        includes[path] = parse_includes(handle)
     return includes
 
 
@@ -712,25 +726,32 @@ def reachable(start, includes):
     return chains
 
 
-def translation_units_affected(includes):
-    """How many translation units each header can force a rebuild of."""
+def reverse_includes(includes):
     users = collections.defaultdict(set)
     for path, headers in includes.items():
         for header in headers:
             users[header].add(path)
-    counts = {}
-    for header in users:
-        seen, frontier = set(), [header]
-        while frontier:
-            current = frontier.pop()
-            for user in users.get(current, ()):
-                if user in seen:
-                    continue
-                seen.add(user)
-                if user.startswith(INCLUDE_ROOT + "/"):
-                    frontier.append(user[len(INCLUDE_ROOT) + 1:])
-        counts[header] = sum(1 for f in seen if f.endswith((".cpp", ".cc")))
-    return counts
+    return {header: sorted(paths) for header, paths in users.items()}
+
+
+def includer_paths(header, users, banned_edge=None):
+    """Map each reachable includer to its next hop on a shortest chain to header."""
+    via = {}
+    frontier = collections.deque([header])
+    while frontier:
+        current = frontier.popleft()
+        for path in users.get(current, ()):
+            if path in via or (banned_edge is not None and (path, current) == banned_edge):
+                continue
+            via[path] = current
+            if path.startswith(INCLUDE_ROOT + "/"):
+                frontier.append(path[len(INCLUDE_ROOT) + 1:])
+    return via
+
+
+def translation_units_affected(includes):
+    users = reverse_includes(includes)
+    return {h: sum(p.endswith(TU_SUFFIXES) for p in includer_paths(h, users)) for h in users}
 
 
 def enforce(includes):
@@ -901,55 +922,53 @@ def enforce_budgets(includes):
                 "commit message",
                 file=sys.stderr,
             )
-    counts = translation_units_affected(includes)
-    for header, baseline in REVERSE_REACH_BASELINES.items():
-        limit = -(-baseline * (100 + int(REVERSE_SLACK * 100)) // 100)
-        actual = counts.get(header, 0)
-        is_project = resolve(header, includes) is not None
-        if not is_project and not header.startswith("gen_cpp/"):
-            print(
-                f"error: reverse budget names a missing header: {header} "
-                "(renamed or moved? update REVERSE_REACH_BASELINES)",
-                file=sys.stderr,
-            )
+    return failures
+
+
+def enforce_spread(includes, base=None):
+    users = reverse_includes(includes)
+    if base is not None:
+        base_users = reverse_includes(base)
+    failures = 0
+    for header, limit in SPREAD_LIMITS.items():
+        after = includer_paths(header, users)
+        if resolve(header, includes) is None and not header.startswith("gen_cpp/"):
+            print(f"error: spread watchlist names a missing header: {header}; "
+                  "update SPREAD_LIMITS if it moved", file=sys.stderr)
             failures += 1
             continue
-        if actual == 0:
-            # A watched header nobody includes any more is either renamed
-            # (the budget is watching nothing) or genuinely dead -- both mean
-            # the table must be updated, loudly.
-            print(
-                f"error: reverse budget sentinel is no longer referenced: "
-                f"{header} (renamed, or truly unused? update "
-                "REVERSE_REACH_BASELINES)",
-                file=sys.stderr,
-            )
+        if not any(path.endswith(TU_SUFFIXES) for path in after):
+            print(f"error: no translation units reference {header}; "
+                  "update the stale SPREAD_LIMITS entry", file=sys.stderr)
             failures += 1
             continue
-        if actual > limit:
+        if base is None:
+            continue
+
+        before = includer_paths(header, base_users)
+        spread = {}
+        for path in after.keys() - before.keys():
+            if path not in base or not path.endswith(TU_SUFFIXES):
+                continue
+            # A TU can include the payload both directly and through a header.
+            # Keep the indirect chain even if the direct edge is the shortest.
+            for include in includes[path]:
+                if include != header and resolve(include, after) is not None:
+                    spread[path] = include
+                    break
+        if len(spread) > limit:
             failures += 1
-            print(
-                f"error: {header} now reaches {actual} TUs "
-                f"(baseline {baseline} +{int(REVERSE_SLACK * 100)}% = {limit})",
-                file=sys.stderr,
-            )
-            print(
-                "  reason: this is a heavy payload (generated code / SDK "
-                "surface / template machinery); some header on a popular path "
-                "gained an include of it, taxing every TU downstream",
-                file=sys.stderr,
-            )
-            print(
-                f"  list:   build-support/check-header-deps.py --reach {header}",
-                file=sys.stderr,
-            )
-            print(
-                "  fix:    cut the spreading edge (forward-declare, or move "
-                "the include into the .cpp), or rebaseline in "
-                "REVERSE_REACH_BASELINES in the same PR and justify it in the "
-                "commit message",
-                file=sys.stderr,
-            )
+            path = min(spread)
+            chain = [path, spread[path]]
+            while chain[-1] != header:
+                chain.append(after[os.path.join(INCLUDE_ROOT, chain[-1])])
+            print(f"error: {header} spread to {len(spread)} existing TUs (limit {limit})",
+                  file=sys.stderr)
+            print("  reason: a shared include now makes these TUs parse the heavy header",
+                  file=sys.stderr)
+            print("  chain:  " + " -> ".join(chain), file=sys.stderr)
+            print("  fix:    forward-declare the type or move the include into the .cpp; "
+                  "justify any deliberate limit change in SPREAD_LIMITS", file=sys.stderr)
     return failures
 
 
@@ -999,27 +1018,13 @@ def closure_listing(hub, includes):
 
 def reach_listing(header, includes):
     """Direct includers of `header` ranked by how many TUs each edge carries."""
-    users = collections.defaultdict(set)
-    for path, headers in includes.items():
-        for h in headers:
-            users[h].add(path)
+    users = reverse_includes(includes)
     if not users.get(header):
         print(f"error: nothing includes {header}", file=sys.stderr)
         return 1
 
     def tus(banned_edge=None):
-        seen, frontier = set(), [header]
-        while frontier:
-            current = frontier.pop()
-            for user in users.get(current, ()):
-                if banned_edge and (user, current) == banned_edge:
-                    continue
-                if user in seen:
-                    continue
-                seen.add(user)
-                if user.startswith(INCLUDE_ROOT + "/"):
-                    frontier.append(user[len(INCLUDE_ROOT) + 1:])
-        return sum(1 for f in seen if f.endswith((".cpp", ".cc")))
+        return sum(path.endswith(TU_SUFFIXES) for path in includer_paths(header, users, banned_edge))
 
     total = tus()
     print(f"{header}: reaches {total} TU(s); direct includers by edge weight")
@@ -1042,6 +1047,8 @@ def report(includes):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--spread-since", metavar="BASE",
+                        help="check inherited header spread from BASE to the working tree")
     parser.add_argument(
         "--report",
         action="store_true",
@@ -1050,7 +1057,7 @@ def main():
     parser.add_argument(
         "--budget",
         action="store_true",
-        help="run only the closure/reach budget checks (used when rebaselining)",
+        help="run only the forward budgets and watchlist integrity checks",
     )
     parser.add_argument(
         "--closure",
@@ -1068,6 +1075,18 @@ def main():
     os.chdir(root)
     includes = load_includes()
 
+    if args.spread_since is not None:
+        try:
+            base = load_includes(args.spread_since)
+        except (OSError, subprocess.CalledProcessError, tarfile.TarError) as exc:
+            print(f"error: cannot read BE sources at {args.spread_since}: {exc}; "
+                  "fetch the base commit and retry", file=sys.stderr)
+            return 1
+        if enforce_spread(includes, base):
+            return 1
+        print(f"header spread since {args.spread_since}: within limits")
+        return 0
+
     if args.report:
         report(includes)
         return 0
@@ -1077,12 +1096,13 @@ def main():
         return reach_listing(args.reach, includes)
 
     if args.budget:
-        failures = enforce_budgets(includes)
+        failures = enforce_budgets(includes) + enforce_spread(includes)
     else:
         failures = (
             enforce(includes)
             + enforce_angle_bans(includes)
             + enforce_budgets(includes)
+            + enforce_spread(includes)
             + enforce_pch(includes)
             + enforce_clucene_closure(includes, load_clucene_includes(includes))
             + enforce_clucene_symbols(includes)
@@ -1093,14 +1113,14 @@ def main():
     if args.budget:
         print(
             f"header budgets: {len(FORWARD_CLOSURE_BUDGETS)} forward + "
-            f"{len(REVERSE_REACH_BASELINES)} reverse within budget"
+            f"{len(SPREAD_LIMITS)} watched headers checked"
         )
     else:
         print(
             f"header hygiene: {len(RULES)} layering rule(s), "
             f"{len(ANGLE_BANS)} third-party ban(s), "
-            f"{len(FORWARD_CLOSURE_BUDGETS)}+{len(REVERSE_REACH_BASELINES)} "
-            f"budget(s), pch whitelist, {len(CLUCENE_FREE_ROOTS)} CLucene-free root(s): "
+            f"{len(FORWARD_CLOSURE_BUDGETS)} forward budgets, {len(SPREAD_LIMITS)} "
+            f"watched headers, pch whitelist, {len(CLUCENE_FREE_ROOTS)} CLucene-free root(s): "
             "all satisfied"
         )
     return 0

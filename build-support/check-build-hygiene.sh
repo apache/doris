@@ -22,7 +22,7 @@
 # invariants:
 #
 #   check-header-deps.py             header layering rules, third-party bans,
-#                                    the two-axis closure/reach budgets and the
+#                                    forward budgets, watchlist integrity and the
 #                                    pch include lock
 #   check-extern-template-pairing.py extern template declarations and explicit
 #                                    instantiation definitions stay paired in

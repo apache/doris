@@ -18,7 +18,7 @@
 # under the License.
 #
 # Self-test for the check-header-deps.py gate families: layering rules,
-# third-party bans, forward/reverse budgets, pch whitelist, CLucene-free roots.
+# third-party bans, forward budgets, PR header spread, pch whitelist, CLucene-free roots.
 #
 # The gate runs against the real tree (its rule and budget tables name real
 # headers), so RED cases are proven by injecting one violation per family into
@@ -40,6 +40,7 @@ PYTHON="${BUILD_HYGIENE_PYTHON:-python3}"
 BACKUP="$(mktemp -d)"
 TARGETS=(
     "be/src/core/types.h"
+    "be/src/common/config.h"
     "be/src/core/uint24.h"
     "be/src/common/logging.h"
     "be/src/util/pretty_printer.h"
@@ -69,7 +70,7 @@ trap restore EXIT
 FAILED=0
 fail() { echo "FAIL: $1"; FAILED=1; }
 
-run_gate() { "${PYTHON}" "${GATE}" 2>&1; }
+run_gate() { "${PYTHON}" "${GATE}" "$@" 2>&1; }
 
 # ---- baseline: the clean tree is green ----
 OUT="$(run_gate)"; EC=$?
@@ -199,26 +200,61 @@ echo "${OUT}" | grep -q -- "--closure common/logging.h" \
     || fail "forward budget failure lacks the --closure fix pointer"
 cp "${BACKUP}/be/src/common/logging.h" "${ROOT}/be/src/common/logging.h"
 
-# ---- RED: reverse reach budget (workload_group.h must not spread) ----
-printf '#include "runtime/workload_group/workload_group.h"\n' \
-    >> "${ROOT}/be/src/util/pretty_printer.h"
-OUT="$(run_gate)"; EC=$?
-[ "${EC}" -eq 1 ] || fail "reverse-budget injection expected exit 1, got ${EC}"
-echo "${OUT}" | grep -q "runtime/workload_group/workload_group.h now reaches" \
-    || fail "reverse budget breach not reported"
-echo "${OUT}" | grep -q -- "--reach runtime/workload_group/workload_group.h" \
-    || fail "reverse budget failure lacks the --reach fix pointer"
-cp "${BACKUP}/be/src/util/pretty_printer.h" "${ROOT}/be/src/util/pretty_printer.h"
+# ---- RED/GREEN: an existing include of config.h starts carrying a heavy payload ----
+printf '\n#include <gen_cpp/Types_types.h>\n' >> "${ROOT}/be/src/common/config.h"
+OUT="$(run_gate --spread-since HEAD)"; EC=$?
+[ "${EC}" -eq 1 ] || fail "header spread injection expected exit 1, got ${EC}"
+echo "${OUT}" | grep -Eq 'gen_cpp/Types_types.h spread to [0-9]+ existing TUs \(limit 20\)' \
+    || fail "inherited TU count or spread limit missing: ${OUT}"
+echo "${OUT}" | grep -Eq 'chain: +be/.*\.(cpp|cc) -> .*common/config.h -> gen_cpp/Types_types.h' \
+    || fail "missing include chain through config.h"
+echo "${OUT}" | grep -q 'fix:.*forward-declare' || fail "missing remediation"
+cp "${BACKUP}/be/src/common/config.h" "${ROOT}/be/src/common/config.h"
+OUT="$(run_gate --spread-since HEAD)"; EC=$?
+[ "${EC}" -eq 0 ] || fail "restoring config.h expected green: ${OUT}"
 
-# ---- RED: threadpool reach remains bounded after its baseline increase ----
-printf '#include "util/threadpool.h"\n' >> "${ROOT}/be/src/common/logging.h"
-OUT="$(run_gate)"; EC=$?
-[ "${EC}" -eq 1 ] || fail "threadpool reach injection expected exit 1, got ${EC}"
-echo "${OUT}" | grep -q "util/threadpool.h now reaches" \
-    || fail "threadpool reverse budget breach not reported"
-echo "${OUT}" | grep -q -- "--reach util/threadpool.h" \
-    || fail "threadpool reach failure lacks the --reach fix pointer"
+# The watched project headers also participate in the per-PR gate.
+printf '\n#include "runtime/workload_group/workload_group.h"\n' >> "${ROOT}/be/src/util/pretty_printer.h"
+printf '\n#include "util/threadpool.h"\n' >> "${ROOT}/be/src/common/logging.h"
+OUT="$(run_gate --spread-since HEAD)"; EC=$?
+[ "${EC}" -eq 1 ] || fail "project header spread expected exit 1, got ${EC}"
+for header in runtime/workload_group/workload_group.h util/threadpool.h; do
+    echo "${OUT}" | grep -Fq "${header} spread to" || fail "missing spread for ${header}"
+done
+cp "${BACKUP}/be/src/util/pretty_printer.h" "${ROOT}/be/src/util/pretty_printer.h"
 cp "${BACKUP}/be/src/common/logging.h" "${ROOT}/be/src/common/logging.h"
+
+# Exercise the exact boundary on the real include graph with controlled callers.
+"${PYTHON}" - "${GATE}" "${ROOT}" <<'PYTEST' || fail "spread boundary or exclusions failed"
+import contextlib
+import io
+import os
+import runpy
+import sys
+
+os.chdir(sys.argv[2])
+gate = runpy.run_path(sys.argv[1])
+base = gate["load_includes"]()
+heavy = "gen_cpp/Types_types.h"
+hub = "header_spread_probe.h"
+src = "be/src/"
+base.update({src + hub: [], "be/test/lost.cc": [heavy],
+             "be/test/opt_in.cc": [], "be/test/direct.cpp": []})
+for n in range(20):
+    base[f"be/test/spread_{n}.cc"] = [hub]
+head = dict(base)
+head.update({src + hub: [heavy], "be/test/new.cpp": [hub], "be/test/direct.cpp": [heavy],
+             "be/test/spread_0.cc": [heavy, hub], "be/test/lost.cc": []})
+assert gate["enforce_spread"](head, base) == 0, "20 inherited users should pass"
+head["be/test/opt_in.cc"] = [hub]
+with contextlib.redirect_stderr(io.StringIO()) as output:
+    assert gate["enforce_spread"](head, base) == 1, "21 inherited users should fail"
+assert f"{heavy} spread to 21 existing TUs (limit 20)" in output.getvalue(), output.getvalue()
+PYTEST
+
+OUT="$(run_gate --spread-since missing-header-spread-base)"; EC=$?
+[ "${EC}" -ne 0 ] || fail "unavailable base must fail"
+echo "${OUT}" | grep -q "fetch the base commit" || fail "missing base recovery message"
 
 # ---- RED: pch whitelist (quoted include added to pch.h) ----
 printf '#include "common/logging.h"\n' >> "${ROOT}/be/src/pch/pch.h"

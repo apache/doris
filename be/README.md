@@ -42,12 +42,14 @@ What each gate guards, and what to do when it fires:
   `<ranges>`-using bodies out of line; the ban keeps the template machinery
   from coming back. Fix: put the code that needs the library into the matching
   `.cpp`.
-* **Closure / reach budgets**. The safety net for edges no rule names: light
-  hubs must stay light (`--closure <header>` lists what grew), heavy payloads
-  must not spread (`--reach <header>` ranks the spreading edges). Fix: cut the
-  new edge, or -- when the growth is intended -- bump the number in the budget
-  table in the same PR and say why in the commit message. The diff of the
-  budget table is the review signal; the gate is never a dead end.
+* **Header closure and spread**. Configure enforces forward closure budgets
+  (`--closure <header>` lists the included headers). On PRs targeting master,
+  Code Style compares the merge result with its first parent. A watched header
+  may spread to at most 20 existing translation units through intermediate
+  headers. New source files and direct-only includes of the watched header are exempt.
+  Run `build-support/check-header-deps.py --spread-since origin/master` against
+  the working tree to see a failing chain. Move the include into the source
+  file that needs it or forward-declare the type in the shared header.
 * **PCH whitelist**. `pch/pch.h`'s quoted includes are pinned exactly: every
   header on the PCH rebuilds the whole backend when touched. Adding one is
   almost never right; if it is, change the whitelist in the same PR.

@@ -16,6 +16,9 @@ a second — **run it directly after any change touching BE headers, includes,
 template instantiations, unity skip lists, or test files that include src
 sources**; do not wait for configure or CI to tell you.
 
+Code Style also checks inherited header spread on PRs targeting master. Run
+`build-support/check-header-deps.py --spread-since origin/master` locally.
+
 Every failure message carries the mechanism and the fix path. The legal way
 past a gate is never to bypass it, but one of:
 
@@ -23,7 +26,7 @@ past a gate is never to bypass it, but one of:
   or route declarations through a `*_fwd.h`);
 - when the change is deliberate, edit the corresponding table
   (rule exception set / `ANGLE_BANS` / `FORWARD_CLOSURE_BUDGETS` /
-  `REVERSE_REACH_BASELINES` / `PCH_QUOTED_WHITELIST` / `ALLOW`) **in the same
+  `SPREAD_LIMITS` / `PCH_QUOTED_WHITELIST` / `ALLOW`) **in the same
   commit** and justify it in the commit message — the table diff is the
   review signal.
 
