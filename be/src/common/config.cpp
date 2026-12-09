@@ -1857,6 +1857,8 @@ DEFINE_mInt32(thrift_client_open_num_tries, "1");
 
 DEFINE_Bool(enable_index_compaction, "false");
 
+DEFINE_Bool(s3_client_follow_redirects, "false");
+
 // Default HTTP scheme used by S3Client when the endpoint has no scheme.
 DEFINE_String(s3_client_http_scheme, "https");
 DEFINE_Validator(s3_client_http_scheme, [](const std::string& config) -> bool {

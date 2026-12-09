@@ -177,7 +177,9 @@ public:
 private:
 #ifdef BE_TEST
     FRIEND_TEST(S3ClientFactoryTest, RefreshCaCertForCredentialsProvider);
+    FRIEND_TEST(S3ClientFactoryTest, BeS3HttpRedirectPolicy);
 #endif
+    static void _set_s3_redirect_policy(Aws::Client::ClientConfiguration& config);
     Result<std::shared_ptr<io::ObjStorageClient>> _create_s3_client(const S3ClientConf& s3_conf);
     Result<std::shared_ptr<io::ObjStorageClient>> _create_azure_client(const S3ClientConf& s3_conf);
     std::string _get_ca_cert_file_path();

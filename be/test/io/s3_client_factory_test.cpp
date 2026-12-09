@@ -579,6 +579,19 @@ TEST_F(S3ClientFactoryTest, SetS3ClientDefaultHttpScheme) {
     EXPECT_EQ(client_config.scheme, Aws::Http::Scheme::HTTPS);
 }
 
+TEST_F(S3ClientFactoryTest, BeS3HttpRedirectPolicy) {
+    Aws::Client::ClientConfiguration disabled;
+    Aws::Client::ClientConfiguration enabled;
+    const bool saved = std::exchange(config::s3_client_follow_redirects, false);
+    S3ClientFactory::_set_s3_redirect_policy(disabled);
+    config::s3_client_follow_redirects = true;
+    S3ClientFactory::_set_s3_redirect_policy(enabled);
+    config::s3_client_follow_redirects = saved;
+
+    EXPECT_EQ(disabled.followRedirects, Aws::Client::FollowRedirectsPolicy::NEVER);
+    EXPECT_EQ(enabled.followRedirects, Aws::Client::FollowRedirectsPolicy::DEFAULT);
+}
+
 TEST_F(S3ClientFactoryTest, ConvertPropertiesToS3ConfRoleArnProviderType) {
     std::map<std::string, std::string> properties {
             {"AWS_ENDPOINT", "s3.us-west-2.amazonaws.com"},

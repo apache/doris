@@ -392,6 +392,13 @@ AwsCredentialResult S3ClientFactory::create_aws_credentials_provider(const S3Cli
     });
 }
 
+void S3ClientFactory::_set_s3_redirect_policy(Aws::Client::ClientConfiguration& aws_config) {
+    // Preserve the SDK's aws-global behavior when operators opt in.
+    aws_config.followRedirects = config::s3_client_follow_redirects
+                                         ? Aws::Client::FollowRedirectsPolicy::DEFAULT
+                                         : Aws::Client::FollowRedirectsPolicy::NEVER;
+}
+
 Result<std::shared_ptr<io::ObjStorageClient>> S3ClientFactory::_create_s3_client(
         const S3ClientConf& s3_conf) {
     TEST_SYNC_POINT_RETURN_WITH_VALUE(
@@ -425,6 +432,7 @@ Result<std::shared_ptr<io::ObjStorageClient>> S3ClientFactory::_create_s3_client
     }
 
     set_s3_client_default_http_scheme(aws_config, config::s3_client_http_scheme);
+    _set_s3_redirect_policy(aws_config);
 
     aws_config.retryStrategy = std::make_shared<S3CustomRetryStrategy>(
             config::max_s3_client_retry /*scaleFactor = 25*/, /*retry_slow_down=*/true);
