@@ -23,6 +23,7 @@ import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.CompoundPredicate;
 import org.apache.doris.analysis.CompoundPredicate.Operator;
 import org.apache.doris.analysis.DateLiteral;
+import org.apache.doris.analysis.DescriptorTable;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.ExprSubstitutionMap;
 import org.apache.doris.analysis.FunctionCallExpr;
@@ -79,11 +80,10 @@ public class JdbcScanNode extends ExternalScanNode {
     private JdbcTable tbl;
     private long catalogId;
 
-    public JdbcScanNode(PlanNodeId id, TupleDescriptor desc, boolean isJdbcExternalTable, ScanContext scanContext) {
+    public JdbcScanNode(PlanNodeId id, TupleDescriptor desc, DescriptorTable descriptorTable, ScanContext scanContext) {
         super(id, desc, "JdbcScanNode", StatisticalType.JDBC_SCAN_NODE, scanContext, false);
-        if (isJdbcExternalTable) {
-            JdbcExternalTable jdbcExternalTable = (JdbcExternalTable) (desc.getTable());
-            tbl = jdbcExternalTable.getJdbcTable();
+        if (desc.getTable() instanceof JdbcExternalTable) {
+            tbl = descriptorTable.bindJdbcScanTable((JdbcExternalTable) desc.getTable());
         } else {
             tbl = (JdbcTable) (desc.getTable());
         }

@@ -20,8 +20,10 @@
 
 package org.apache.doris.analysis;
 
+import org.apache.doris.catalog.JdbcTable;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.IdGenerator;
+import org.apache.doris.datasource.jdbc.JdbcExternalTable;
 import org.apache.doris.thrift.TDescriptorTable;
 
 import com.google.common.collect.Maps;
@@ -39,6 +41,7 @@ public class DescriptorTable {
     private final IdGenerator<TupleId> tupleIdGenerator = TupleId.createGenerator();
     private final IdGenerator<SlotId> slotIdGenerator = SlotId.createGenerator();
     private final HashMap<SlotId, SlotDescriptor> slotDescs = Maps.newHashMap();
+    private final Map<Long, JdbcTable> jdbcScanTables = Maps.newHashMap();
     private TDescriptorTable thriftDescTable = null; // serialized version of this
 
     public DescriptorTable() {
@@ -77,6 +80,11 @@ public class DescriptorTable {
         return tupleDescs.get(id);
     }
 
+    public JdbcTable bindJdbcScanTable(JdbcExternalTable table) {
+        // All scans for a table ID and its shared execution descriptor must use the same connection.
+        return jdbcScanTables.computeIfAbsent(table.getId(), ignored -> table.getJdbcTable());
+    }
+
     public TDescriptorTable toThrift() {
         if (thriftDescTable != null) {
             return thriftDescTable;
@@ -100,7 +108,9 @@ public class DescriptorTable {
         }
 
         for (TableIf tbl : referencedTbls.values()) {
-            result.addToTableDescriptors(tbl.toThrift());
+            // A catalog refresh can rebuild the external table after a scan has generated its SQL.
+            JdbcTable boundTable = jdbcScanTables.get(tbl.getId());
+            result.addToTableDescriptors((boundTable == null ? tbl : boundTable).toThrift());
         }
         thriftDescTable = result;
         return result;

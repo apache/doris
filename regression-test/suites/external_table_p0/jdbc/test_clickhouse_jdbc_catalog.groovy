@@ -111,6 +111,18 @@ suite("test_clickhouse_jdbc_catalog", "p0,external,clickhouse,external_docker,ex
             notContains "getSetting("
         }
         qt_timestamp_range timestampRange
+        def repeatedTimestampScans = """select 1 as branch, id from dt_with_tz
+            where dt1 >= '2022-01-02 00:00:00' and dt1 < '2022-01-02 00:01:00'
+            union all select 2 as branch, id from dt_with_tz
+            where dt1 >= '2022-01-01 23:59:00' and dt1 < '2022-01-02 00:00:01'
+            order by 1, 2"""
+        explain {
+            sql(repeatedTimestampScans)
+            check { plan -> plan.count('FROM "doris_test"."dt_with_tz" WHERE') == 2 }
+        }
+        assertEquals(["1:1", "2:1"], sql(repeatedTimestampScans).collect {
+            it[0].toString() + ":" + it[1].toString()
+        })
         qt_timestamp_microsecond_range """select id, dt2 from dt_with_tz
             where dt2 >= '2022-01-02 00:00:00.000000'
                 and dt2 < '2022-01-02 00:00:00.000001' order by id"""

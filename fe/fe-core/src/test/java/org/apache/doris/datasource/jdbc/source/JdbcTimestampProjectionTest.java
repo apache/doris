@@ -21,6 +21,7 @@ package org.apache.doris.datasource.jdbc.source;
 import org.apache.doris.analysis.BinaryPredicate;
 import org.apache.doris.analysis.BinaryPredicate.Operator;
 import org.apache.doris.analysis.DateLiteral;
+import org.apache.doris.analysis.DescriptorTable;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotId;
@@ -28,16 +29,28 @@ import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.JdbcResource;
 import org.apache.doris.catalog.JdbcTable;
+import org.apache.doris.catalog.RefreshManager;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.datasource.CatalogProperty;
+import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
+import org.apache.doris.datasource.jdbc.JdbcExternalDatabase;
 import org.apache.doris.datasource.jdbc.JdbcExternalTable;
+import org.apache.doris.datasource.jdbc.JdbcSchemaCacheValue;
+import org.apache.doris.planner.PlanNodeId;
+import org.apache.doris.planner.ScanContext;
+import org.apache.doris.thrift.TDescriptorTable;
+import org.apache.doris.thrift.TJdbcScanNode;
 import org.apache.doris.thrift.TOdbcTableType;
+import org.apache.doris.thrift.TPlanNode;
 
 import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.lang.reflect.Field;
@@ -46,7 +59,10 @@ import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Optional;
+import java.util.function.Supplier;
 
 class JdbcTimestampProjectionTest {
     @Test
@@ -226,6 +242,98 @@ class JdbcTimestampProjectionTest {
                 Collections.singletonList("event_time"), timestampBounds("event_time"), 1);
         Assertions.assertFalse(query.contains("WHERE"), query);
         Assertions.assertFalse(query.contains(" LIMIT "), query);
+    }
+
+    @Test
+    void testClickHouseScansKeepThePlannedConnectionAcrossRefreshAndCatalogChange() throws Exception {
+        String firstUrl = "jdbc:clickhouse://first:8123";
+        String secondUrl = "jdbc:clickhouse://second:8123";
+        String optIn = "clickhouse_timestamp_range_pushdown_tables";
+        CatalogProperty properties = new CatalogProperty(null, new HashMap<>(ImmutableMap.of(
+                optIn, "doris_test.event_stream", JdbcResource.JDBC_URL, firstUrl)));
+        JdbcExternalCatalog catalog = Mockito.mock(JdbcExternalCatalog.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.doReturn(properties).when(catalog).getCatalogProperty();
+        JdbcExternalDatabase db = Mockito.mock(JdbcExternalDatabase.class);
+        Mockito.when(db.getFullName()).thenReturn("doris_test");
+        Mockito.when(db.getRemoteName()).thenReturn("doris_test");
+        Mockito.when(db.getCatalog()).thenReturn(catalog);
+        Mockito.doReturn(db).when(catalog).getDbOrAnalysisException("doris_test");
+        // Simulate the two connection targets without loading a driver or connecting to a database.
+        Mockito.doAnswer(call -> {
+            JdbcTable table = call.getArgument(0);
+            table.setJdbcTypeName("clickhouse");
+            table.setExternalTableName(call.getArgument(1));
+            table.setJdbcUrl(properties.getOrDefault(JdbcResource.JDBC_URL, ""));
+            table.setJdbcUser("");
+            table.setJdbcPasswd("");
+            table.setDriverClass("");
+            table.setDriverUrl("");
+            table.setCheckSum("");
+            return null;
+        }).when(catalog).configureJdbcTable(Mockito.any(JdbcTable.class), Mockito.anyString());
+        Column instant = new Column("event_time", ScalarType.createTimeStampTzType(6));
+        List<Column> schema = Collections.singletonList(instant);
+        JdbcExternalTable external = Mockito.spy(new JdbcExternalTable(101, "event_stream", "event_stream",
+                catalog, db));
+        Mockito.doReturn(Optional.of(new JdbcSchemaCacheValue(schema, ImmutableMap.of("event_time", "time_a"))))
+                .when(external).getSchemaCacheValue();
+
+        Env env = Mockito.mock(Env.class);
+        ExternalMetaCacheMgr cache = Mockito.mock(ExternalMetaCacheMgr.class);
+        Mockito.when(env.getExtMetaCacheMgr()).thenReturn(cache);
+        Mockito.when(cache.withCatalogLifecycleLock(Mockito.anyLong(), Mockito.any()))
+                .thenAnswer(call -> call.<Supplier<?>>getArgument(1).get());
+        try (MockedStatic<Env> staticEnv = Mockito.mockStatic(Env.class)) {
+            staticEnv.when(Env::getCurrentEnv).thenReturn(env);
+            DescriptorTable descriptors = new DescriptorTable();
+            TJdbcScanNode first = createTimestampScan(descriptors, external, instant, 0);
+            Assertions.assertTrue(first.getQueryString().contains(
+                    "\"event_stream\".\"time_a\" >= fromUnixTimestamp64Micro"), first.getQueryString());
+
+            new RefreshManager().refreshTableInternal(db, external, 0);
+            Assertions.assertFalse(external.isObjectCreated());
+            // Publish the replacement settings and mapping as ALTER would after validation.
+            properties.modifyCatalogProps(ImmutableMap.of(JdbcResource.JDBC_URL, secondUrl, optIn, ""));
+            Mockito.doReturn(Optional.of(new JdbcSchemaCacheValue(schema, ImmutableMap.of("event_time", "time_b"))))
+                    .when(external).getSchemaCacheValue();
+            // The unbound serialization path would now send the replacement connection.
+            Assertions.assertEquals(secondUrl, external.toThrift().getJdbcTable().getJdbcUrl());
+
+            TJdbcScanNode second = createTimestampScan(descriptors, external, instant, 1);
+            Assertions.assertTrue(second.getQueryString().contains("toDateTime64(\"time_a\", 6)"), second.getQueryString());
+            Assertions.assertFalse(second.getQueryString().contains(" WHERE "), second.getQueryString());
+            TDescriptorTable thrift = descriptors.toThrift();
+            Assertions.assertEquals(1, thrift.getTableDescriptorsSize());
+            Assertions.assertEquals(firstUrl, thrift.getTableDescriptors().get(0).getJdbcTable().getJdbcUrl());
+            Assertions.assertEquals(2, thrift.getTupleDescriptorsSize());
+            Assertions.assertNotEquals(first.getTupleId(), second.getTupleId());
+            Assertions.assertTrue(thrift.getTupleDescriptors().stream().allMatch(tuple -> tuple.getTableId() == 101));
+
+            DescriptorTable nextQuery = new DescriptorTable();
+            TJdbcScanNode next = createTimestampScan(nextQuery, external, instant, 0);
+            Assertions.assertTrue(next.getQueryString().contains("toDateTime64(\"time_b\", 6)"), next.getQueryString());
+            Assertions.assertFalse(next.getQueryString().contains(" WHERE "), next.getQueryString());
+            Assertions.assertEquals(secondUrl,
+                    nextQuery.toThrift().getTableDescriptors().get(0).getJdbcTable().getJdbcUrl());
+        }
+    }
+
+    private static TJdbcScanNode createTimestampScan(DescriptorTable descriptors, JdbcExternalTable table,
+            Column column, int nodeId) throws Exception {
+        TupleDescriptor tuple = descriptors.createTupleDescriptor();
+        tuple.setTable(table);
+        descriptors.addSlotDescriptor(tuple).setColumn(column);
+        JdbcScanNode scan = new JdbcScanNode(new PlanNodeId(nodeId), tuple, descriptors, ScanContext.EMPTY);
+        scan.addConjuncts(timestampBounds(column.getName()));
+        // Exercise the real SQL preparation without starting a backend scheduler.
+        for (String method : Arrays.asList("createJdbcColumns", "createJdbcFilters")) {
+            Method create = JdbcScanNode.class.getDeclaredMethod(method);
+            create.setAccessible(true);
+            create.invoke(scan);
+        }
+        TPlanNode thrift = new TPlanNode();
+        scan.toThrift(thrift);
+        return thrift.getJdbcScanNode();
     }
 
     private static SlotRef timestampSlot(String name) {
