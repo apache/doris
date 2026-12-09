@@ -231,6 +231,9 @@ public:
 
     uint64_t num_rows() const { return _num_rows; }
 
+    // Physical metadata hint, set before cache publication; synthetic/default readers keep zero.
+    uint64_t raw_data_bytes() const { return _raw_data_bytes; }
+
     void set_dict_encoding_type(DictEncodingType type) {
         static_cast<void>(_set_dict_encoding_type_once.call([&] {
             _dict_encoding_type = type;
@@ -317,6 +320,7 @@ private:
     ColumnReaderOptions _opts;
     AtomicStatus _healthy_status;
     uint64_t _num_rows;
+    uint64_t _raw_data_bytes {0};
 
     io::FileReaderSPtr _file_reader;
 

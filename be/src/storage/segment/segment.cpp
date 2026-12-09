@@ -840,34 +840,14 @@ Status Segment::_create_column_meta_once(OlapReaderStatistics* stats,
     return _create_column_meta_once_call.call([this, stats, source_io_ctx] {
         std::shared_ptr<SegmentFooterPB> footer_pb_shared;
         RETURN_IF_ERROR(_get_segment_footer(footer_pb_shared, stats, source_io_ctx));
-        return _create_column_meta(*footer_pb_shared, stats, source_io_ctx);
+        return _create_column_meta(*footer_pb_shared);
     });
 }
 
-Status Segment::_create_column_meta(const SegmentFooterPB& footer, OlapReaderStatistics* stats,
-                                    const io::IOContext* source_io_ctx) {
+Status Segment::_create_column_meta(const SegmentFooterPB& footer) {
     // Initialize column meta accessor which internally maintains uid -> column_ordinal mapping.
     _column_meta_accessor = std::make_unique<ColumnMetaAccessor>();
     RETURN_IF_ERROR(_column_meta_accessor->init(footer, _file_reader));
-
-    if (config::enable_adaptive_batch_size) {
-        // Cache raw_data_bytes per column uid for adaptive batch size prediction.
-        // This runs under call_once, so no thread-safety concerns.
-        auto st = _column_meta_accessor->traverse_metas(
-                footer,
-                [this](const ColumnMetaPB& meta) {
-                    if (meta.has_unique_id() && meta.unique_id() != -1 &&
-                        meta.has_raw_data_bytes()) {
-                        _column_uid_to_raw_bytes[meta.unique_id()] = meta.raw_data_bytes();
-                    }
-                },
-                stats, source_io_ctx);
-
-        if (!st.ok()) {
-            LOG(WARNING) << "Failed to traverse column metas to cache raw_data_bytes, error: "
-                         << st.to_string();
-        }
-    }
 
     _column_reader_cache = std::make_unique<ColumnReaderCache>(
             _column_meta_accessor.get(), _tablet_schema, _file_reader, _num_rows,
@@ -905,11 +885,11 @@ Status Segment::new_default_iterator(const TabletColumn& tablet_column,
 // in the new schema column c's cid == 2
 // but in the old schema column b's cid == 2
 // but they are not the same column
-Status Segment::new_column_iterator(const TabletColumn& tablet_column,
-                                    std::unique_ptr<ColumnIterator>* iter,
-                                    const StorageReadOptions* opt,
-                                    const std::unordered_map<int32_t, PathToBinaryColumnCacheUPtr>*
-                                            variant_sparse_column_cache) {
+Status Segment::new_column_iterator(
+        const TabletColumn& tablet_column, std::unique_ptr<ColumnIterator>* iter,
+        const StorageReadOptions* opt,
+        const std::unordered_map<int32_t, PathToBinaryColumnCacheUPtr>* variant_sparse_column_cache,
+        uint64_t* column_raw_data_bytes) {
     if (opt->runtime_state != nullptr) {
         _be_exec_version = opt->runtime_state->be_exec_version();
     }
@@ -922,6 +902,9 @@ Status Segment::new_column_iterator(const TabletColumn& tablet_column,
     // If column meta for this uid is not found in this segment, use default iterator.
     if (!_column_meta_accessor->has_column_uid(unique_id)) {
         RETURN_IF_ERROR(new_default_iterator(tablet_column, iter));
+        if (column_raw_data_bytes != nullptr) {
+            *column_raw_data_bytes = 0;
+        }
         return Status::OK();
     }
 
@@ -973,6 +956,12 @@ Status Segment::new_column_iterator(const TabletColumn& tablet_column,
                      << " column reader meta type: " << int(reader->get_meta_type());
         return Status::InternalError("different type between schema and column reader");
     }
+    // Dynamic paths such as v.a and v.b both resolve through the root reader, but must
+    // not each count the root's bytes. Only columns with their own physical uid contribute.
+    if (column_raw_data_bytes != nullptr) {
+        *column_raw_data_bytes = tablet_column.unique_id() >= 0 ? reader->raw_data_bytes() : 0;
+    }
+
     return Status::OK();
 }
 

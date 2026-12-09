@@ -1,0 +1,777 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+#include <gen_cpp/segment_v2.pb.h>
+#include <gmock/gmock.h>
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <barrier>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "common/check.h"
+#include "common/config.h"
+#include "core/data_type/data_type_factory.hpp"
+#include "core/field.h"
+#include "io/fs/file_reader.h"
+#include "io/fs/file_writer.h"
+#include "io/fs/local_file_system.h"
+#include "runtime/thread_context.h"
+#include "storage/iterators.h"
+#include "storage/olap_common.h"
+#include "storage/predicate/block_column_predicate.h"
+#include "storage/predicate/predicate_creator.h"
+#include "storage/row_cursor.h"
+#include "storage/schema.h"
+#include "storage/segment/adaptive_block_size_predictor.h"
+#include "storage/segment/column_meta_accessor.h"
+#include "storage/segment/column_reader.h"
+#include "storage/segment/column_reader_cache.h"
+#include "storage/segment/empty_segment_iterator.h"
+#include "storage/segment/mock/mock_segment.h"
+#include "storage/segment/segment_iterator.h"
+#include "storage/segment/test_segment_writer.h"
+#include "storage/segment/variant/variant_column_reader.h"
+#include "storage/tablet/tablet_schema.h"
+#include "storage/tablet/tablet_schema_helper.h"
+#include "util/json/path_in_data.h"
+#include "util/slice.h"
+
+namespace doris::segment_v2 {
+namespace {
+
+class CountingMetaFileReader final : public io::FileReader {
+public:
+    explicit CountingMetaFileReader(std::string data) : _data(std::move(data)) {}
+
+    Status close() override { return Status::OK(); }
+    const io::Path& path() const override { return _delegate ? _delegate->path() : _path; }
+    size_t size() const override { return _delegate ? _delegate->size() : _data.size(); }
+    bool closed() const override { return false; }
+    int64_t mtime() const override { return 0; }
+
+    explicit CountingMetaFileReader(io::FileReaderSPtr delegate) : _delegate(std::move(delegate)) {}
+
+    std::vector<std::pair<size_t, size_t>> reads() const {
+        std::lock_guard lock(_mutex);
+        return _reads;
+    }
+    void clear_reads() {
+        std::lock_guard lock(_mutex);
+        _reads.clear();
+    }
+
+protected:
+    Status read_at_impl(size_t offset, Slice result, size_t* bytes_read,
+                        const io::IOContext* ctx) override {
+        {
+            std::lock_guard lock(_mutex);
+            _reads.emplace_back(offset, result.size);
+        }
+        if (_delegate) {
+            return _delegate->read_at(offset, result, bytes_read, ctx);
+        }
+        DORIS_CHECK(offset <= _data.size());
+        DORIS_CHECK(result.size <= _data.size() - offset);
+        std::memcpy(result.data, _data.data() + offset, result.size);
+        *bytes_read = result.size;
+        return Status::OK();
+    }
+
+private:
+    const io::Path _path {"adaptive-meta-read"};
+    const std::string _data;
+    io::FileReaderSPtr _delegate;
+    mutable std::mutex _mutex;
+    std::vector<std::pair<size_t, size_t>> _reads;
+};
+
+class SegmentAdaptiveMetaReadTest : public testing::Test {
+protected:
+    void SetUp() override {
+        _saved_adaptive_enabled = config::enable_adaptive_batch_size;
+        _saved_cache_size = config::max_segment_partial_column_cache_size;
+        config::enable_adaptive_batch_size = true;
+        config::max_segment_partial_column_cache_size = 100;
+    }
+
+    void TearDown() override {
+        config::enable_adaptive_batch_size = _saved_adaptive_enabled;
+        config::max_segment_partial_column_cache_size = _saved_cache_size;
+    }
+
+    void check_initialization(bool adaptive_enabled, bool external) {
+        constexpr int kColumns = 1024;
+        constexpr uint64_t kRegionStart = 128;
+        config::enable_adaptive_batch_size = adaptive_enabled;
+
+        SegmentFooterPB footer;
+        footer.set_version(external ? SEGMENT_FOOTER_VERSION_V3_EXT_COL_META
+                                    : SEGMENT_FOOTER_VERSION_V2_BASELINE);
+        footer.set_num_rows(100);
+        std::string file_data(kRegionStart, 'x');
+        if (external) {
+            footer.set_col_meta_region_start(kRegionStart);
+        }
+        for (int uid = 0; uid < kColumns; ++uid) {
+            ColumnMetaPB meta;
+            meta.set_column_id(uid);
+            meta.set_unique_id(uid);
+            meta.set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_INT));
+            meta.set_length(4);
+            meta.set_raw_data_bytes(400);
+            if (external) {
+                std::string bytes;
+                ASSERT_TRUE(meta.SerializeToString(&bytes));
+                auto* entry = footer.add_column_meta_entries();
+                entry->set_unique_id(uid);
+                entry->set_length(bytes.size());
+                file_data.append(bytes);
+            } else {
+                footer.add_columns()->CopyFrom(meta);
+            }
+        }
+        const size_t region_bytes = file_data.size() - kRegionStart;
+        auto reader = std::make_shared<CountingMetaFileReader>(std::move(file_data));
+        MockSegment segment;
+        segment.set_file_reader_for_test(reader);
+        segment._num_rows = footer.num_rows();
+        OlapReaderStatistics stats;
+        ASSERT_TRUE(segment._create_column_meta(footer).ok());
+
+        std::cout << "external=" << external << " adaptive=" << adaptive_enabled
+                  << " columns=" << kColumns << " region_bytes=" << region_bytes
+                  << " init_reads=" << reader->reads().size() << std::endl;
+        for (const auto& [offset, bytes] : reader->reads()) {
+            std::cout << "init_read offset=" << offset << " bytes=" << bytes << std::endl;
+        }
+        // Segment::new_iterator calls this initialization before any zonemap pruning.
+        // A 1024-column V3 segment should not be read before a predicate requests a column.
+        EXPECT_TRUE(reader->reads().empty()) << "metadata initialization eagerly reads all columns";
+
+        reader->clear_reads();
+        ColumnMetaPB selected;
+        ASSERT_TRUE(segment._column_meta_accessor
+                            ->get_column_meta_by_uid(footer, 1, &selected, &stats, nullptr)
+                            .ok());
+        EXPECT_EQ(selected.unique_id(), 1);
+        EXPECT_EQ(selected.raw_data_bytes(), 400);
+        ASSERT_EQ(reader->reads().size(), external ? 1 : 0);
+        if (external) {
+            const auto [offset, bytes] = reader->reads().front();
+            std::cout << "selected_read offset=" << offset << " bytes=" << bytes << std::endl;
+            EXPECT_LT(bytes, region_bytes);
+        }
+    }
+
+    static constexpr uint32_t kRows = 8192;
+
+    static ColumnMetaPB int_meta(int uid, uint64_t raw_bytes = 0) {
+        ColumnMetaPB meta;
+        meta.set_column_id(uid);
+        meta.set_unique_id(uid);
+        meta.set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_INT));
+        meta.set_length(4);
+        meta.set_encoding(PLAIN_ENCODING);
+        meta.set_compression(NO_COMPRESSION);
+        meta.set_num_rows(kRows);
+        meta.set_raw_data_bytes(raw_bytes);
+        auto* ordinal = meta.add_indexes();
+        ordinal->set_type(ORDINAL_INDEX);
+        ordinal->mutable_ordinal_index()->mutable_root_page()->set_is_root_data_page(true);
+        return meta;
+    }
+
+    // Real PBs/accessor/cache/readers; only the footer source and absent data pages are mocked.
+    // These fixtures may initialize iterators, but must not read data with next_batch().
+    void synthetic_segment(std::vector<ColumnMetaPB> metas, bool external = true,
+                           uint32_t rows = kRows) {
+        _footer = std::make_shared<SegmentFooterPB>();
+        _footer->set_num_rows(rows);
+        _footer->set_version(external ? SEGMENT_FOOTER_VERSION_V3_EXT_COL_META
+                                      : SEGMENT_FOOTER_VERSION_V2_BASELINE);
+        _tablet = std::make_shared<TabletSchema>();
+        std::string bytes(128, 'x');
+        if (external) {
+            _footer->set_col_meta_region_start(bytes.size());
+        }
+        _ranges.clear();
+        for (const auto& meta : metas) {
+            auto col = create_int_value(meta.unique_id(),
+                                        FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE, false);
+            col->set_type(static_cast<FieldType>(meta.type()));
+            _tablet->append_column(*col);
+            if (external) {
+                std::string serialized;
+                ASSERT_TRUE(meta.SerializeToString(&serialized));
+                _ranges.emplace_back(bytes.size(), serialized.size());
+                auto* entry = _footer->add_column_meta_entries();
+                entry->set_unique_id(meta.unique_id());
+                entry->set_length(serialized.size());
+                bytes += serialized;
+            } else {
+                _footer->add_columns()->CopyFrom(meta);
+            }
+        }
+        _counter = std::make_shared<CountingMetaFileReader>(std::move(bytes));
+        auto segment = std::make_shared<testing::NiceMock<MockSegment>>();
+        segment->_tablet_schema = _tablet;
+        segment->set_file_reader_for_test(_counter);
+        segment->_num_rows = rows;
+        ON_CALL(*segment, num_rows()).WillByDefault(testing::Return(rows));
+        ON_CALL(*segment, _get_segment_footer(testing::_, testing::_, testing::_))
+                .WillByDefault([footer = _footer](std::shared_ptr<SegmentFooterPB>& out,
+                                                  OlapReaderStatistics*, const io::IOContext*) {
+                    out = footer;
+                    return Status::OK();
+                });
+        _segment = segment;
+    }
+
+    SchemaSPtr projection(std::initializer_list<int> ordinals) {
+        std::vector<ColumnId> cids(ordinals.begin(), ordinals.end());
+        return std::make_shared<Schema>(_tablet->columns(), cids);
+    }
+
+    std::unique_ptr<SegmentIterator> init_scan(SchemaSPtr schema, StorageReadOptions& opts) {
+        opts.tablet_schema = _tablet;
+        auto iter = std::make_unique<SegmentIterator>(_segment, std::move(schema));
+        auto status = iter->init(opts);
+        EXPECT_TRUE(status.ok()) << status;
+        return iter;
+    }
+
+    void expect_prediction(SchemaSPtr schema, size_t expected) {
+        OlapReaderStatistics stats;
+        StorageReadOptions opts;
+        opts.stats = &stats;
+        opts.block_row_max = kRows;
+        opts.preferred_block_size_bytes = 65536;
+        auto iter = init_scan(std::move(schema), opts);
+        ASSERT_NE(iter->_block_size_predictor, nullptr);
+        EXPECT_EQ(expected, iter->_block_size_predictor->predict_next_rows());
+    }
+
+    bool _saved_adaptive_enabled = false;
+    decltype(config::max_segment_partial_column_cache_size) _saved_cache_size = 0;
+    std::shared_ptr<SegmentFooterPB> _footer;
+    TabletSchemaSPtr _tablet;
+    std::shared_ptr<Segment> _segment;
+    std::shared_ptr<CountingMetaFileReader> _counter;
+    std::vector<std::pair<size_t, size_t>> _ranges;
+};
+
+TEST_F(SegmentAdaptiveMetaReadTest, V3AdaptiveInitializationDoesNotReadAllColumns) {
+    check_initialization(true, true);
+}
+
+TEST_F(SegmentAdaptiveMetaReadTest, V3DisabledInitializationDoesNotReadAllColumns) {
+    check_initialization(false, true);
+}
+
+TEST_F(SegmentAdaptiveMetaReadTest, V2InitializationDoesNotIssueExternalReads) {
+    check_initialization(true, false);
+}
+
+TEST_F(SegmentAdaptiveMetaReadTest, SegmentZonemapPrunesBeforeUnneededMetadata) {
+    std::vector<ColumnMetaPB> metas;
+    for (int uid = 0; uid < 1024; ++uid) {
+        metas.push_back(int_meta(uid, 4 * kRows));
+    }
+    auto* index = metas[1].add_indexes();
+    index->set_type(ZONE_MAP_INDEX);
+    auto* zone = index->mutable_zone_map_index()->mutable_segment_zone_map();
+    zone->set_min("1");
+    zone->set_max("10");
+    zone->set_has_null(false);
+    zone->set_has_not_null(true);
+    ASSERT_NO_FATAL_FAILURE(synthetic_segment(std::move(metas)));
+    auto schema = projection({1, 900});
+    OlapReaderStatistics stats;
+    StorageReadOptions opts;
+    opts.stats = &stats;
+    auto pred = create_comparison_predicate<PredicateType::GE>(
+            1, schema->column(1)->name(), Schema::get_data_type_ptr(*schema->column(1)),
+            Field::create_field<TYPE_INT>(20), false);
+    auto block_pred = AndBlockColumnPredicate::create_shared();
+    block_pred->add_column_predicate(SingleColumnBlockPredicate::create_unique(pred));
+    opts.col_id_to_predicates.emplace(1, std::move(block_pred));
+    opts.tablet_schema = _tablet;
+    std::unique_ptr<RowwiseIterator> iter;
+    ASSERT_TRUE(_segment->new_iterator(schema, opts, &iter).ok());
+    EXPECT_NE(dynamic_cast<EmptySegmentIterator*>(iter.get()), nullptr);
+    EXPECT_EQ(stats.filtered_segment_number, 1);
+    EXPECT_EQ(stats.rows_stats_filtered, kRows);
+    EXPECT_EQ(_counter->reads(), (std::vector {_ranges[1]}));
+}
+
+TEST_F(SegmentAdaptiveMetaReadTest, PhysicalHintsFollowProjectionAndCache) {
+    for (bool external : {false, true}) {
+        SCOPED_TRACE(external);
+        ASSERT_NO_FATAL_FAILURE(
+                synthetic_segment({int_meta(0, 1024ULL * kRows), int_meta(1, 2048ULL * kRows),
+                                   int_meta(2, 1ULL << 40)},
+                                  external));
+        ASSERT_NO_FATAL_FAILURE(expect_prediction(projection({0}), 64));
+        EXPECT_EQ(_counter->reads(), (external ? std::vector {_ranges[0]}
+                                               : std::vector<std::pair<size_t, size_t>> {}));
+        _counter->clear_reads();
+        ASSERT_NO_FATAL_FAILURE(expect_prediction(projection({0}), 64));
+        EXPECT_TRUE(_counter->reads().empty());
+        ASSERT_NO_FATAL_FAILURE(expect_prediction(projection({1}), 32));
+        EXPECT_EQ(_counter->reads(), (external ? std::vector {_ranges[1]}
+                                               : std::vector<std::pair<size_t, size_t>> {}));
+        ASSERT_NO_FATAL_FAILURE(expect_prediction(projection({0, 1}), 21));
+        ASSERT_NO_FATAL_FAILURE(expect_prediction(projection({2}), 1));
+    }
+}
+
+TEST_F(SegmentAdaptiveMetaReadTest, AdaptiveHintsPreserveIndexIteratorInitialization) {
+    ASSERT_NO_FATAL_FAILURE(synthetic_segment({int_meta(0, 1024ULL * kRows)}));
+    OlapReaderStatistics stats;
+    StorageReadOptions opts;
+    opts.stats = &stats;
+    opts.block_row_max = kRows;
+    opts.preferred_block_size_bytes = 65536;
+    auto iter = init_scan(projection({0}), opts);
+    ASSERT_NE(iter->_column_iterators[0], nullptr);
+    EXPECT_NE(iter->_index_query_context, nullptr);
+    ASSERT_NE(iter->_block_size_predictor, nullptr);
+    EXPECT_EQ(iter->_block_size_predictor->predict_next_rows(), 64);
+}
+
+TEST_F(SegmentAdaptiveMetaReadTest, MissingHintsDefaultsAndDeleteSuffix) {
+    auto missing = int_meta(1);
+    missing.clear_raw_data_bytes();
+    ASSERT_NO_FATAL_FAILURE(
+            synthetic_segment({int_meta(0, 1024ULL * kRows), missing, int_meta(2, 1ULL << 40)}));
+    auto added =
+            create_int_value(3, FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE, false, "7");
+    _tablet->append_column(*added);
+    ASSERT_NO_FATAL_FAILURE(expect_prediction(projection({1}), 4096));
+    ASSERT_NO_FATAL_FAILURE(expect_prediction(projection({3}), 4096));
+    ASSERT_NO_FATAL_FAILURE(expect_prediction(projection({0, 1, 3}), 64));
+    auto schema = projection({0, 2});
+    OlapReaderStatistics stats;
+    StorageReadOptions opts;
+    opts.stats = &stats;
+    opts.block_row_max = kRows;
+    opts.preferred_block_size_bytes = 65536;
+    auto pred = create_comparison_predicate<PredicateType::GE>(
+            2, schema->column(2)->name(), Schema::get_data_type_ptr(*schema->column(2)),
+            Field::create_field<TYPE_INT>(0), false);
+    opts.delete_condition_predicates->add_column_predicate(
+            SingleColumnBlockPredicate::create_unique(pred));
+    opts.num_block_columns = 1;
+    auto iter = init_scan(schema, opts);
+    ASSERT_NE(iter->_column_iterators[2], nullptr);
+    ASSERT_NE(iter->_block_size_predictor, nullptr);
+    EXPECT_EQ(iter->_block_size_predictor->predict_next_rows(), 64);
+}
+
+TEST_F(SegmentAdaptiveMetaReadTest, BlockPrefixUsesProjectionOrdinals) {
+    for (bool external : {false, true}) {
+        ASSERT_NO_FATAL_FAILURE(synthetic_segment(
+                {int_meta(0, 1024ULL * kRows), int_meta(1, 2048ULL * kRows)}, external));
+        OlapReaderStatistics stats;
+        StorageReadOptions opts;
+        opts.stats = &stats;
+        opts.block_row_max = kRows;
+        opts.preferred_block_size_bytes = 65536;
+        opts.num_block_columns = 1;
+        auto iter = init_scan(projection({1, 0}), opts);
+        ASSERT_NE(iter->_column_iterators[0], nullptr);
+        ASSERT_NE(iter->_column_iterators[1], nullptr);
+        ASSERT_NE(iter->_block_size_predictor, nullptr);
+        EXPECT_EQ(iter->_block_size_predictor->predict_next_rows(), 32);
+    }
+}
+
+TEST_F(SegmentAdaptiveMetaReadTest, DefaultIteratorReturnsZeroHint) {
+    ASSERT_NO_FATAL_FAILURE(synthetic_segment({int_meta(0, 1024ULL * kRows)}));
+    auto added =
+            create_int_value(1, FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE, false, "7");
+    OlapReaderStatistics stats;
+    StorageReadOptions opts;
+    opts.stats = &stats;
+    ColumnIteratorUPtr iter;
+    uint64_t hint = 99;
+    ASSERT_TRUE(_segment->new_column_iterator(*added, &iter, &opts, nullptr, &hint).ok());
+    EXPECT_EQ(hint, 0);
+    EXPECT_TRUE(_counter->reads().empty());
+}
+
+TEST_F(SegmentAdaptiveMetaReadTest, DisabledAndEmptySegments) {
+    ASSERT_NO_FATAL_FAILURE(synthetic_segment({int_meta(0, 1024ULL * kRows)}));
+    for (bool enabled : {false, true}) {
+        config::enable_adaptive_batch_size = enabled;
+        OlapReaderStatistics stats;
+        StorageReadOptions opts;
+        opts.stats = &stats;
+        opts.block_row_max = kRows;
+        opts.preferred_block_size_bytes = enabled ? 0 : 65536;
+        auto iter = init_scan(projection({0}), opts);
+        EXPECT_EQ(iter->_block_size_predictor, nullptr);
+        EXPECT_EQ(iter->_opts.block_row_max, kRows);
+    }
+    config::enable_adaptive_batch_size = true;
+    ASSERT_NO_FATAL_FAILURE(synthetic_segment({int_meta(0)}, true, 0));
+    ASSERT_NO_FATAL_FAILURE(expect_prediction(projection({0}), 4096));
+    EXPECT_TRUE(_counter->reads().empty());
+}
+
+TEST_F(SegmentAdaptiveMetaReadTest, ExplicitTraversalStillVisitsAllColumns) {
+    ASSERT_NO_FATAL_FAILURE(synthetic_segment({int_meta(0, 1), int_meta(1, 2), int_meta(2, 3)}));
+    std::vector<int> uids;
+    ASSERT_TRUE(_segment->traverse_column_meta_pbs(
+                                [&](const ColumnMetaPB& meta) { uids.push_back(meta.unique_id()); })
+                        .ok());
+    EXPECT_EQ(uids, (std::vector<int> {0, 1, 2}));
+    EXPECT_EQ(_counter->reads(),
+              (std::vector<std::pair<size_t, size_t>> {{128, _counter->size() - 128}}));
+}
+
+TEST_F(SegmentAdaptiveMetaReadTest, ConcurrentProjectionsKeepIndependentHints) {
+    ASSERT_NO_FATAL_FAILURE(
+            synthetic_segment({int_meta(0, 1024ULL * kRows), int_meta(1, 2048ULL * kRows)}));
+    // Preinitialize the shared accessor/cache, not the readers. Different UIDs miss concurrently.
+    OlapReaderStatistics stats;
+    ASSERT_TRUE(_segment->_create_column_meta_once(&stats, nullptr).ok());
+    auto a = projection({0});
+    auto b = projection({1});
+    std::barrier start(2);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 2; ++i) {
+        threads.emplace_back([&, i] {
+            SCOPED_INIT_THREAD_CONTEXT();
+            start.arrive_and_wait();
+            for (int repeat = 0; repeat < 16; ++repeat) {
+                expect_prediction(i == 0 ? a : b, i == 0 ? 64 : 32);
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    auto reads = _counter->reads();
+    std::sort(reads.begin(), reads.end());
+    EXPECT_EQ(reads, _ranges);
+}
+
+TEST_F(SegmentAdaptiveMetaReadTest, ComplexReaderUsesOuterBytesOnly) {
+    auto meta = int_meta(0, 1024ULL * kRows);
+    meta.set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_ARRAY));
+    meta.clear_indexes();
+    meta.add_children_columns()->CopyFrom(int_meta(10, 1ULL << 40));
+    auto* offsets = meta.add_children_columns();
+    offsets->CopyFrom(int_meta(11, 1ULL << 40));
+    offsets->set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_UNSIGNED_BIGINT));
+    offsets->set_length(8);
+    offsets->set_encoding(BIT_SHUFFLE);
+    std::shared_ptr<ColumnReader> reader;
+    ASSERT_TRUE(ColumnReader::create({}, meta, kRows, nullptr, &reader).ok());
+    EXPECT_EQ(reader->raw_data_bytes(), 1024ULL * kRows);
+    meta.clear_unique_id();
+    ASSERT_TRUE(ColumnReader::create({}, meta, kRows, nullptr, &reader).ok());
+    EXPECT_EQ(reader->raw_data_bytes(), 0);
+}
+
+TEST_F(SegmentAdaptiveMetaReadTest, PhysicalReaderUidBoundaries) {
+    constexpr uint64_t kRawBytes = 1ULL << 40;
+    auto meta = int_meta(0, kRawBytes);
+    std::shared_ptr<ColumnReader> reader;
+    ASSERT_TRUE(ColumnReader::create({}, meta, kRows, nullptr, &reader).ok());
+    EXPECT_EQ(reader->raw_data_bytes(), kRawBytes);
+
+    meta.set_unique_id(UINT32_MAX - 1);
+    ASSERT_TRUE(ColumnReader::create({}, meta, kRows, nullptr, &reader).ok());
+    EXPECT_EQ(reader->raw_data_bytes(), kRawBytes);
+
+    meta.set_unique_id(UINT32_MAX);
+    ASSERT_TRUE(ColumnReader::create({}, meta, kRows, nullptr, &reader).ok());
+    EXPECT_EQ(reader->raw_data_bytes(), 0);
+
+    meta.clear_unique_id();
+    ASSERT_TRUE(ColumnReader::create({}, meta, kRows, nullptr, &reader).ok());
+    EXPECT_EQ(reader->raw_data_bytes(), 0);
+
+    meta.set_unique_id(0);
+    meta.clear_raw_data_bytes();
+    ASSERT_TRUE(ColumnReader::create({}, meta, kRows, nullptr, &reader).ok());
+    EXPECT_EQ(reader->raw_data_bytes(), 0);
+}
+
+TEST_F(SegmentAdaptiveMetaReadTest, VariantRootHintAndDynamicPaths) {
+    for (bool external : {false, true}) {
+        auto root = int_meta(0, 1024ULL * kRows);
+        root.set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_VARIANT));
+        ASSERT_NO_FATAL_FAILURE(synthetic_segment({root, int_meta(1, 2048ULL * kRows)}, external));
+        OlapReaderStatistics stats;
+        StorageReadOptions opts;
+        opts.stats = &stats;
+        opts.tablet_schema = _tablet;
+        std::shared_ptr<ColumnReader> base_reader;
+        ASSERT_TRUE(_segment->get_column_reader(_tablet->column(0), &base_reader, &stats).ok());
+        auto reader = std::dynamic_pointer_cast<VariantColumnReader>(base_reader);
+        ASSERT_NE(reader, nullptr);
+        EXPECT_EQ(reader->raw_data_bytes(), root.raw_data_bytes());
+        EXPECT_EQ(reader->_root_column_reader->raw_data_bytes(), root.raw_data_bytes());
+        ColumnIteratorUPtr iter;
+        uint64_t hint = 99;
+        ASSERT_TRUE(_segment->new_column_iterator(_tablet->column(0), &iter, &opts, nullptr, &hint)
+                            .ok());
+        EXPECT_EQ(hint, root.raw_data_bytes());
+        TabletColumn physical = _tablet->column(1);
+        physical.set_parent_unique_id(0);
+        physical.set_path_info(PathInData("v.i"));
+        ASSERT_TRUE(_segment->new_column_iterator(physical, &iter, &opts, nullptr, &hint).ok());
+        EXPECT_EQ(hint, 2048ULL * kRows);
+        for (const auto* path : {"a", "b"}) {
+            TabletColumn dynamic = _tablet->column(0);
+            dynamic.set_unique_id(-1);
+            dynamic.set_parent_unique_id(0);
+            dynamic.set_is_nullable(true);
+            dynamic.set_path_info(PathInData(std::string("v.") + path));
+            const auto status =
+                    _segment->new_column_iterator(dynamic, &iter, &opts, nullptr, &hint);
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(hint, 0);
+        }
+    }
+}
+
+TEST_F(SegmentAdaptiveMetaReadTest, VersionColumnKeepsPhysicalReaderHint) {
+    auto meta = int_meta(0, 1024ULL * kRows);
+    meta.set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_BIGINT));
+    meta.set_length(8);
+    ASSERT_NO_FATAL_FAILURE(synthetic_segment({meta}));
+    OlapReaderStatistics stats;
+    StorageReadOptions opts;
+    opts.stats = &stats;
+    TabletColumn version = _tablet->column(0);
+    version.set_name(VERSION_COL);
+    // This branch replaces single-version values in SegmentIterator, after physical reads.
+    for (const auto range : {Version(7, 7), Version(6, 7)}) {
+        opts.version = range;
+        ColumnIteratorUPtr iter;
+        uint64_t hint = 0;
+        ASSERT_TRUE(_segment->new_column_iterator(version, &iter, &opts, nullptr, &hint).ok());
+        EXPECT_EQ(hint, meta.raw_data_bytes());
+    }
+    EXPECT_EQ(_counter->reads(), (std::vector {_ranges[0]}));
+}
+
+TEST_F(SegmentAdaptiveMetaReadTest, InvalidRequestedMetadataStillFails) {
+    auto invalid = int_meta(1, 1024ULL * kRows);
+    invalid.clear_indexes();
+    ASSERT_NO_FATAL_FAILURE(synthetic_segment({int_meta(0, 1024ULL * kRows), invalid}));
+    ASSERT_NO_FATAL_FAILURE(expect_prediction(projection({0}), 64));
+    OlapReaderStatistics stats;
+    StorageReadOptions opts;
+    opts.stats = &stats;
+    ColumnIteratorUPtr iter;
+    uint64_t hint = 99;
+    const auto status =
+            _segment->new_column_iterator(_tablet->column(1), &iter, &opts, nullptr, &hint);
+    EXPECT_FALSE(status.ok());
+    EXPECT_EQ(hint, 99);
+}
+
+class SegmentAdaptiveDiskReadTest : public SegmentAdaptiveMetaReadTest {
+protected:
+    void SetUp() override {
+        SegmentAdaptiveMetaReadTest::SetUp();
+        auto fs = io::global_local_filesystem();
+        ASSERT_TRUE(fs->delete_directory(kDir).ok());
+        ASSERT_TRUE(fs->create_directory(kDir).ok());
+        _tablet = std::make_shared<TabletSchema>();
+        _tablet->append_column(*create_int_key(0, false));
+        for (int uid = 1; uid <= 3; ++uid) {
+            auto col = create_string_key(uid, false);
+            col->set_is_key(false);
+            _tablet->append_column(*col);
+        }
+        _tablet->set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3);
+        const std::string path = std::string(kDir) + "/segment_7.dat";
+        io::FileWriterPtr file;
+        ASSERT_TRUE(fs->create_file(path, &file).ok());
+        TestSegmentWriter writer(file.get(), 7, _tablet, nullptr, nullptr, {}, nullptr);
+        ASSERT_TRUE(writer.init().ok());
+        RowCursor row;
+        ASSERT_TRUE(row.init_scan_key(_tablet, {Field::create_field<TYPE_INT>(0),
+                                                Field::create_field<TYPE_STRING>(std::string()),
+                                                Field::create_field<TYPE_STRING>(std::string()),
+                                                Field::create_field<TYPE_STRING>(std::string())})
+                            .ok());
+        for (uint32_t rid = 0; rid < kRows; ++rid) {
+            row.mutable_field(0) = Field::create_field<TYPE_INT>(rid);
+            for (int cid = 1; cid <= 3; ++cid) {
+                row.mutable_field(cid) = Field::create_field<TYPE_STRING>(payload(rid, cid));
+            }
+            ASSERT_TRUE(writer.append_row(row).ok());
+        }
+        uint64_t index_size = 0;
+        uint64_t file_size = 0;
+        ASSERT_TRUE(writer.finalize(&file_size, &index_size).ok());
+        ASSERT_TRUE(file->close().ok());
+        ASSERT_TRUE(Segment::open(fs, path, 100, 7, RowsetId {.version = 1}, _tablet,
+                                  io::FileReaderOptions {}, &_segment)
+                            .ok());
+        ASSERT_TRUE(_segment->_get_segment_footer(_footer, nullptr, nullptr).ok());
+        _meta.clear();
+        ColumnMetaAccessor accessor;
+        ASSERT_TRUE(accessor.init(*_footer, _segment->_file_reader).ok());
+        ASSERT_TRUE(
+                accessor.traverse_metas(*_footer,
+                                        [&](const ColumnMetaPB& meta) { _meta.push_back(meta); })
+                        .ok());
+        _ranges.clear();
+        size_t offset = _footer->col_meta_region_start();
+        for (const auto& entry : _footer->column_meta_entries()) {
+            _ranges.emplace_back(offset, entry.length());
+            offset += entry.length();
+        }
+        _counter = std::make_shared<CountingMetaFileReader>(_segment->_file_reader);
+        _segment->_file_reader = _counter;
+    }
+
+    void TearDown() override {
+        _segment.reset();
+        _counter.reset();
+        EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kDir).ok());
+        SegmentAdaptiveMetaReadTest::TearDown();
+    }
+
+    static std::string payload(uint32_t rid, int cid) {
+        return std::string(1024 * cid, static_cast<char>('a' + rid % 26)) + std::to_string(rid);
+    }
+
+    std::vector<std::pair<size_t, size_t>> meta_reads() {
+        std::vector<std::pair<size_t, size_t>> result;
+        size_t end = _ranges.back().first + _ranges.back().second;
+        for (auto range : _counter->reads()) {
+            if (range.first < end && range.first + range.second > _ranges.front().first) {
+                result.push_back(range);
+            }
+        }
+        return result;
+    }
+
+    void scan(std::initializer_list<int> cids) {
+        auto schema = projection(cids);
+        OlapReaderStatistics stats;
+        StorageReadOptions opts;
+        opts.stats = &stats;
+        opts.tablet_schema = _tablet;
+        opts.block_row_max = kRows;
+        opts.preferred_block_size_bytes = 65536;
+        opts.io_ctx.reader_type = ReaderType::READER_QUERY;
+        std::unique_ptr<RowwiseIterator> iter;
+        ASSERT_TRUE(_segment->new_iterator(schema, opts, &iter).ok());
+        auto* segment_iter = dynamic_cast<SegmentIterator*>(iter.get());
+        ASSERT_NE(segment_iter, nullptr);
+        ASSERT_NE(segment_iter->_block_size_predictor, nullptr);
+        uint64_t bytes = 0;
+        for (int cid : cids) {
+            bytes += _meta[cid].raw_data_bytes();
+        }
+        const size_t first_rows = static_cast<size_t>(65536.0 / (bytes / double(kRows)));
+        EXPECT_EQ(first_rows, segment_iter->_block_size_predictor->predict_next_rows());
+        uint32_t rid = 0;
+        Block block;
+        for (const auto cid : schema->column_ids()) {
+            const auto* col = schema->column(cid);
+            auto type = Schema::get_data_type_ptr(*col);
+            block.insert({type->create_column(), type, col->name()});
+        }
+        while (true) {
+            block.clear_column_data();
+            auto status = iter->next_batch(&block);
+            ASSERT_TRUE(status.ok() || status.is<ErrorCode::END_OF_FILE>()) << status;
+            if (rid == 0) {
+                EXPECT_EQ(block.rows(), first_rows);
+            }
+            for (size_t row = 0; row < block.rows(); ++row, ++rid) {
+                size_t pos = 0;
+                for (int cid : cids) {
+                    const auto& column = block.get_by_position(pos++).column;
+                    if (cid == 0) {
+                        EXPECT_EQ(column->get_int(row), rid);
+                    } else {
+                        EXPECT_EQ(column->get_data_at(row).to_string(), payload(rid, cid));
+                    }
+                }
+            }
+            if (status.is<ErrorCode::END_OF_FILE>()) {
+                break;
+            }
+        }
+        EXPECT_EQ(rid, kRows);
+    }
+
+    static constexpr auto kDir = "./ut_dir/adaptive_segment_metadata";
+    std::vector<ColumnMetaPB> _meta;
+};
+
+TEST_F(SegmentAdaptiveDiskReadTest, ColdWarmAndDifferentProjectionPreserveFirstBatchAndData) {
+    ASSERT_NO_FATAL_FAILURE(scan({0, 1}));
+    EXPECT_EQ(meta_reads(), (std::vector {_ranges[0], _ranges[1]}));
+    _counter->clear_reads();
+    ASSERT_NO_FATAL_FAILURE(scan({0, 1}));
+    EXPECT_TRUE(meta_reads().empty());
+    _counter->clear_reads();
+    ASSERT_NO_FATAL_FAILURE(scan({0, 2}));
+    EXPECT_EQ(meta_reads(), (std::vector {_ranges[2]}));
+    _counter->clear_reads();
+    ASSERT_NO_FATAL_FAILURE(scan({0, 1, 2, 3}));
+    EXPECT_EQ(meta_reads(), (std::vector {_ranges[3]}));
+}
+
+TEST_F(SegmentAdaptiveDiskReadTest, ConcurrentProjectionsPreserveFirstBatchAndData) {
+    std::barrier start(2);
+    std::thread first([&] {
+        SCOPED_INIT_THREAD_CONTEXT();
+        start.arrive_and_wait();
+        scan({0, 1});
+    });
+    std::thread second([&] {
+        SCOPED_INIT_THREAD_CONTEXT();
+        start.arrive_and_wait();
+        scan({0, 2});
+    });
+    first.join();
+    second.join();
+    // Concurrent misses of uid=0 need not be single-flight. No other column is requested.
+    const auto reads = meta_reads();
+    EXPECT_FALSE(reads.empty());
+    for (const auto& range : reads) {
+        EXPECT_NE(std::find(_ranges.begin(), _ranges.begin() + 3, range), _ranges.begin() + 3);
+    }
+}
+
+} // namespace
+} // namespace doris::segment_v2
