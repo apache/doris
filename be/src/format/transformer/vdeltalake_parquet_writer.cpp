@@ -87,6 +87,10 @@ bool delta_contains_nan(const Block& block, const DorisVector<size_t>& ordinals)
 // A truncated lower bound is a prefix. A truncated upper bound must exceed the whole input:
 // "ab<U+10FFFF>x" at three characters becomes "ac", not "ab<U+10FFFF>".
 std::optional<std::string> delta_string_bound(std::string_view bytes, int limit, bool lower) {
+    // A zero prefix cannot bound a nonempty value; Spark omits both bounds in this case.
+    if (limit == 0 && !bytes.empty()) {
+        return std::nullopt;
+    }
     const auto size = static_cast<int64_t>(bytes.size());
     int64_t end = 0;
     int64_t carry_pos = 0;

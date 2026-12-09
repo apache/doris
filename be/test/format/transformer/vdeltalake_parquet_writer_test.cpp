@@ -274,7 +274,8 @@ TEST_F(VDeltaLakeParquetWriterTest, MergesNullableRowGroupsAndOmitsIncompleteRan
 
 TEST_F(VDeltaLakeParquetWriterTest, UTF8PrefixBoundsRoundUpByUnicodeScalarValue) {
     auto str = std::make_shared<DataTypeString>();
-    auto run = [&](std::string input, int limit, std::string min, std::optional<std::string> max) {
+    auto run = [&](std::string input, int limit, std::optional<std::string> min,
+                   std::optional<std::string> max) {
         TDeltaLakeTableSink sink;
         sink.__set_write_schema(dt::schema({dt::field("s", TPrimitiveType::STRING, false)}));
         sink.__set_collect_column_stats(true);
@@ -287,13 +288,20 @@ TEST_F(VDeltaLakeParquetWriterTest, UTF8PrefixBoundsRoundUpByUnicodeScalarValue)
         TDeltaLakeColumnStats stats;
         int64_t rows = 0;
         ASSERT_NO_FATAL_FAILURE(write_file(sink, {block}, &stats, &rows));
-        ASSERT_EQ(stats.min_values.at("s"), min);
+        if (min) {
+            ASSERT_EQ(stats.min_values.at("s"), *min);
+        } else {
+            EXPECT_FALSE(stats.min_values.contains("s"));
+        }
         if (max) {
             EXPECT_EQ(stats.max_values.at("s"), *max);
         } else {
             EXPECT_FALSE(stats.max_values.contains("s"));
         }
     };
+    run("", 0, "", "");
+    run("abc", 0, std::nullopt, std::nullopt);
+    run("中😀", 0, std::nullopt, std::nullopt);
     run("中😀文", 2, "中😀", "中😁");
     run("\uD7FFx", 1, "\uD7FF", "\uE000");
     run("A\U0010FFFFx", 2, "A\U0010FFFF", "B");

@@ -76,7 +76,7 @@ class DeltaLakeWriteSchemaTest {
     private static final TDeltaLakeColumnMappingMode NONE = TDeltaLakeColumnMappingMode.NONE;
     private static final String SELECTED = "delta.dataSkippingStatsColumns";
     private static final String LIMIT = "delta.dataSkippingNumIndexedCols";
-    private static final String PREFIX = "delta.dataSkippingStringPrefixLen";
+    private static final String PREFIX = "delta.dataSkippingStringPrefixLength";
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private static TDeltaLakeTableSink configure(DeltaLakeWriteSchema schema) {
@@ -336,6 +336,44 @@ class DeltaLakeWriteSchemaTest {
         } else {
             Assertions.assertThrows(DorisConnectorException.class, () -> schema.partitionValues(file));
         }
+    }
+
+    @Test
+    void readsCanonicalStatisticsPropertiesWithoutCaseSensitivityAndRejectsAmbiguity() {
+        StructType schema = new StructType().add("s", StringType.STRING);
+        for (String key : List.of(PREFIX, PREFIX.toUpperCase(java.util.Locale.ROOT),
+                PREFIX.toLowerCase(java.util.Locale.ROOT))) {
+            var sink = configure(new DeltaLakeWriteSchema(schema, NONE, List.of(), false,
+                    Map.of(key, "0", LIMIT.toLowerCase(java.util.Locale.ROOT), "0",
+                            SELECTED.toUpperCase(java.util.Locale.ROOT), "s")));
+            Assertions.assertEquals(0, sink.getStatsStringPrefixLength());
+            Assertions.assertEquals(List.of("s"), sink.getStatsMinMaxPaths());
+        }
+        for (String key : List.of(PREFIX, LIMIT, SELECTED)) {
+            var failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> new DeltaLakeWriteSchema(schema, NONE, List.of(), false,
+                            Map.of(key, "1", key.toUpperCase(java.util.Locale.ROOT), "2")));
+            Assertions.assertTrue(failure.getMessage().contains("Duplicate Delta statistics property"));
+        }
+        Assertions.assertThrows(DorisConnectorException.class, () -> new DeltaLakeWriteSchema(
+                schema, NONE, List.of(), false,
+                Map.of(SELECTED, "s", LIMIT, "1", "DELTA.DATASKIPPINGNUMINDEXEDCOLS", "2")));
+        for (String invalid : List.of("-1", "bad", "2147483648")) {
+            Assertions.assertThrows(DorisConnectorException.class, () -> new DeltaLakeWriteSchema(
+                    schema, NONE, List.of(), false, Map.of(PREFIX, invalid)));
+        }
+        Assertions.assertEquals(32, configure(new DeltaLakeWriteSchema(schema, NONE, List.of(), false, Map.of()))
+                .getStatsStringPrefixLength());
+    }
+
+    @Test
+    void preservesAValidLowerBoundWhenThereIsNoSafeUpperBound() {
+        var schema = new DeltaLakeWriteSchema(new StructType().add("s", StringType.STRING), NONE,
+                List.of(), false, Map.of(PREFIX, "1"));
+        String lower = new String(Character.toChars(Character.MAX_CODE_POINT));
+        var stats = schema.statistics(report(1, Map.of("s", lower), Map.of(), Map.of("s", 0L)));
+        Assertions.assertEquals(lower, stats.getMinValues().get(new Column("s")).getValue());
+        Assertions.assertFalse(stats.getMaxValues().containsKey(new Column("s")));
     }
 
     private static TDeltaLakeCommitData report(long rows, Map<String, String> min, Map<String, String> max,

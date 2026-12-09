@@ -72,7 +72,7 @@ import java.util.regex.Pattern;
 final class DeltaLakeWriteSchema {
     private static final String NUM_INDEXED = "delta.dataSkippingNumIndexedCols";
     private static final String STATS_COLUMNS = "delta.dataSkippingStatsColumns";
-    private static final String PREFIX_LENGTH = "delta.dataSkippingStringPrefixLen";
+    private static final String PREFIX_LENGTH = "delta.dataSkippingStringPrefixLength";
     private static final Pattern COLUMN_PART = Pattern.compile(
             "\\s*+(`(?:[^`]|``)*+`|[\\p{L}\\p{N}_]+)\\s*+([.,]|$)");
     private static final Column ROOT = new Column(new String[0]);
@@ -115,13 +115,14 @@ final class DeltaLakeWriteSchema {
         this.physicalPartitions = partitionIndices.stream()
                 .map(i -> fileSchema.getRootField().getFields().get(i).getFieldPtr().getName()).toList();
         this.materialized = materialized;
-        this.prefixLength = intProperty(properties, PREFIX_LENGTH, 32);
+        this.prefixLength = intProperty(property(properties, PREFIX_LENGTH), PREFIX_LENGTH, 32);
         if (prefixLength < 0) {
             throw new DorisConnectorException(PREFIX_LENGTH + " must be non-negative");
         }
 
-        String explicit = properties.get(STATS_COLUMNS);
-        int limit = explicit == null ? intProperty(properties, NUM_INDEXED, 32) : -1;
+        String explicit = property(properties, STATS_COLUMNS);
+        String indexedLimit = property(properties, NUM_INDEXED);
+        int limit = explicit == null ? intProperty(indexedLimit, NUM_INDEXED, 32) : -1;
         collect = explicit != null || limit != 0;
         List<Leaf> leaves = new ArrayList<>();
         collectLeaves(logicalSchema, fileSchema.getRootField(), ROOT, ROOT,
@@ -185,8 +186,22 @@ final class DeltaLakeWriteSchema {
         }
     }
 
-    private static int intProperty(Map<String, String> properties, String key, int defaultValue) {
-        String text = properties.get(key);
+    private static String property(Map<String, String> properties, String key) {
+        String value = null;
+        boolean found = false;
+        for (Map.Entry<String, String> entry : properties.entrySet()) {
+            if (key.equalsIgnoreCase(entry.getKey())) {
+                if (found) {
+                    throw new DorisConnectorException("Duplicate Delta statistics property: " + key);
+                }
+                found = true;
+                value = entry.getValue();
+            }
+        }
+        return value;
+    }
+
+    private static int intProperty(String text, String key, int defaultValue) {
         try {
             return text == null ? defaultValue : Integer.parseInt(text.trim());
         } catch (NumberFormatException e) {
