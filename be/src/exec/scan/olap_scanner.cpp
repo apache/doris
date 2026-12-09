@@ -42,6 +42,7 @@
 #include "core/data_type/data_type_number.h"
 #include "exec/common/variant_util.h"
 #include "exec/operator/olap_scan_operator.h"
+#include "exec/scan/scan_key_memory.h"
 #include "exec/scan/scan_node.h"
 #include "exprs/function/search/search_predicate_collector.h"
 #include "exprs/vexpr.h"
@@ -64,6 +65,7 @@
 #include "storage/olap_tuple.h"
 #include "storage/olap_utils.h"
 #include "storage/predicate/predicate_creator.h"
+#include "storage/row_cursor.h"
 #include "storage/schema.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
@@ -390,6 +392,36 @@ Status OlapScanner::_init_tso_predicates() {
     return Status::OK();
 }
 
+Status OlapScanner::_reserve_scan_key_memory(const std::vector<OlapScanRange*>& key_ranges) {
+    // ReaderParams and TabletReader::_init_keys each own a full set of key Fields.
+    // Reserve cumulatively across scanners before either set is materialized. The
+    // local-state charge covers the shared input ranges, not these private copies.
+    if (static_cast<OlapScanLocalState*>(_local_state)->_has_string_prefix_range) {
+        int64_t bytes = 0;
+        for (const auto* range : key_ranges) {
+            if (range->has_lower_bound) {
+                bytes += 2 * (ScanKeyMemory::tuple_copy_bytes(range->begin_scan_range) +
+                              ScanKeyMemory::tuple_copy_bytes(range->end_scan_range) +
+                              2 * sizeof(RowCursor));
+                // Each RowCursor also owns a ReadSchema: column/type vectors,
+                // uid-map nodes/buckets and before-column ordinals. Budget capacity
+                // and rehash headroom along with the two cursor objects per pair.
+                bytes += 4 * sizeof(ReadSchema) +
+                         2 *
+                                 cast_set<int64_t>(range->begin_scan_range.size() +
+                                                   range->end_scan_range.size()) *
+                                 (2 * sizeof(TabletColumnPtr) + 2 * sizeof(DataTypePtr) +
+                                  2 * sizeof(ColumnId) + 16 * sizeof(void*));
+            }
+        }
+        if (_scan_key_memory == nullptr) {
+            _scan_key_memory = std::make_shared<ScanKeyMemory>(_state->query_mem_tracker());
+        }
+        RETURN_IF_ERROR(_scan_key_memory->grow_to(bytes));
+    }
+    return Status::OK();
+}
+
 // it will be called under tablet read lock because capture rs readers need
 Status OlapScanner::_init_tablet_reader_params(
         const std::vector<OlapScanRange*>& key_ranges,
@@ -442,6 +474,7 @@ Status OlapScanner::_init_tablet_reader_params(
             _tablet_reader_params.predicates.push_back(predicate->clone(predicate->column_id()));
         }
     }
+    RETURN_IF_ERROR(_reserve_scan_key_memory(key_ranges));
     // Push key ranges to the tablet reader.
     // Skip the "full scan" placeholder (has_lower_bound == false) — when no key
     // predicates exist, start_key/end_key remain empty and the reader does a full scan.

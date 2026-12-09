@@ -41,6 +41,7 @@
 #include "exec/scan/olap_scanner.h"
 #include "exec/scan/parallel_scanner_builder.h"
 #include "exec/scan/scan_key_bucket_pruner.h"
+#include "exec/scan/scan_key_memory.h"
 #include "exprs/function/in.h"
 #include "exprs/function/like.h"
 #include "exprs/hybrid_set.h"
@@ -1481,6 +1482,12 @@ inline std::string push_down_agg_to_string(const TPushAggOp::type& op) {
 /// At the end, _scan_keys.get_key_range() converts these into OlapScanRange objects.
 Status OlapScanLocalState::_build_key_ranges_and_filters() {
     auto& p = _parent->cast<OlapScanOperatorX>();
+    // Optional prefix inference must not cancel an existing long leading-key seek.
+    // Account its native copies instead of imposing the prefix literal's length cap.
+    if (_has_string_prefix_range) {
+        _scan_key_memory = std::make_shared<ScanKeyMemory>(_state->query_mem_tracker());
+    }
+    int64_t tuple_copy_bytes = sizeof(OlapTuple);
     if (p._push_down_agg_type == TPushAggOp::NONE ||
         p._push_down_agg_type == TPushAggOp::COUNT_ON_INDEX) {
         const std::vector<std::string>& column_names = p._olap_scan_node.key_column_name;
@@ -1518,24 +1525,56 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
 
             RETURN_IF_ERROR(std::visit(
                     [&](auto&& range) {
-                        if constexpr (std::is_same_v<
-                                              typename std::decay_t<decltype(range)>::CppType,
-                                              std::string>) {
-                            // A small prefix can shrink an IN set into budget or unlock a later
-                            // key with large bounds. Stop before copying those native owners too.
-                            // Use pointer getters: the value getters themselves copy the strings.
-                            if (_has_string_prefix_range &&
-                                (range.get_range_min_value_ptr()->size() >
-                                         MAX_STRING_PREFIX_RANGE_LENGTH ||
-                                 range.get_range_max_value_ptr()->size() >
-                                         MAX_STRING_PREFIX_RANGE_LENGTH ||
-                                 std::any_of(range.get_fixed_value_set().begin(),
-                                             range.get_fixed_value_set().end(), [](const auto& v) {
-                                                 return v.size() > MAX_STRING_PREFIX_RANGE_LENGTH;
-                                             }))) {
-                                should_break = true;
-                                return Status::OK();
+                        // Reserve before temp_range or scan keys acquire native owners. A
+                        // prefix can both shrink IN(cap+1) into cap and unlock later keys.
+                        std::optional<ScanKeyMemory> temporary_memory;
+                        if (_has_string_prefix_range) {
+                            temporary_memory.emplace(_state->query_mem_tracker());
+                            int64_t value_bytes =
+                                    sizeof(typename std::decay_t<decltype(range)>::CppType);
+                            int64_t range_bytes = sizeof(range);
+                            if constexpr (std::is_same_v<
+                                                  typename std::decay_t<decltype(range)>::CppType,
+                                                  std::string>) {
+                                value_bytes +=
+                                        2 *
+                                        cast_set<int64_t>(
+                                                std::max(range.get_range_min_value_ptr()->size(),
+                                                         range.get_range_max_value_ptr()->size()) +
+                                                1);
+                                range_bytes += value_bytes * 2;
+                                for (const auto& value : range.get_fixed_value_set()) {
+                                    const auto bytes = 2 * cast_set<int64_t>(value.size() + 1);
+                                    value_bytes = std::max(
+                                            value_bytes,
+                                            bytes + cast_set<int64_t>(sizeof(std::string)));
+                                    range_bytes += bytes;
+                                }
                             }
+                            // A tree node owns the value, parent/child links and color/padding.
+                            range_bytes +=
+                                    cast_set<int64_t>(range.get_fixed_value_size()) *
+                                    (sizeof(typename std::decay_t<decltype(range)>::CppType) +
+                                     5 * sizeof(void*));
+                            RETURN_IF_ERROR(temporary_memory->grow_to(range_bytes));
+                            tuple_copy_bytes += 2 * sizeof(Field) + value_bytes;
+                            size_t key_count = std::max<size_t>(_scan_keys.size(), 1);
+                            const auto fixed_count = range.get_fixed_value_size();
+                            if (range.is_fixed_value_range() &&
+                                fixed_count <= p._max_pushdown_conditions_per_column &&
+                                fixed_count <= p._max_scan_key_num / key_count) {
+                                key_count *= fixed_count + range.contain_null();
+                            } else if (_scan_keys.size() == 0 &&
+                                       range.is_fixed_value_convertible() && p.limit() == -1 &&
+                                       !range.is_reject_split_type()) {
+                                // First integer scopes can split into max_scan_key_num pairs
+                                // even when a later prefix never becomes part of the seek.
+                                key_count = std::max<size_t>(p._max_scan_key_num, 1);
+                            }
+                            // Two bounds, builder + cond_ranges, plus extension/reallocation
+                            // temporaries. Per-scanner copies are charged by each scanner.
+                            RETURN_IF_ERROR(_scan_key_memory->grow_for_copies(
+                                    8 * key_count, tuple_copy_bytes + sizeof(OlapScanRange)));
                         }
                         // make a copy or range and pass to extend_scan_key, keep the range unchanged
                         // because extend_scan_key method may change the first parameter.

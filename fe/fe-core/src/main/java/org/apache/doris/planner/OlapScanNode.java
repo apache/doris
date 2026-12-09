@@ -1445,8 +1445,10 @@ public class OlapScanNode extends ScanNode {
 
         // ZORDER readers skip lexical key seeks. Publishing keys could discard an IN filter
         // after prefix intersection, e.g. IN ('abc1', 'zzz') AND starts_with(k, 'abc').
-        // Keep row predicates on these tables, as on cluster-key tables.
-        if (olapTable.isZOrderSort()
+        // Only the base index inherits the table's data sort layout. Rollup replica
+        // creation omits DataSortInfo, so even a ZORDER parent has lexical rollups.
+        // Keep their valid seek keys, including when explicitly selecting INDEX mv.
+        if ((selectedIndexId == olapTable.getBaseIndexId() && olapTable.isZOrderSort())
                 || olapTable.getBaseSchema().stream().anyMatch(Column::isClusterKey)) {
             schema.keyColumnNames.clear();
             schema.keyColumnTypes.clear();

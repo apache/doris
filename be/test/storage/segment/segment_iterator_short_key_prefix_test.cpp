@@ -265,6 +265,7 @@ void SegmentIteratorShortKeyPrefixLegacyPlanTest::check_plan(bool split_scanners
     ASSERT_TRUE(DescriptorTbl::create(&pool, thrift_descs, &descs).ok());
     auto* tuple = descs->get_tuple_descriptor(0);
     MockRuntimeState state;
+    state.init_mem_trackers("LegacyPrefixPlan", TUniqueId {});
     state.set_desc_tbl(descs);
     TQueryOptions query_options;
     query_options.__set_enable_function_pushdown(function_pushdown);

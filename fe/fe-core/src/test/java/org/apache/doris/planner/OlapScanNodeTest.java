@@ -91,39 +91,42 @@ import java.util.stream.Collectors;
 
 public class OlapScanNodeTest {
     @Test
-    public void testRestoredZOrderDoesNotPublishLexicalScanKeys() {
-        for (KeysType keysType : List.of(KeysType.DUP_KEYS, KeysType.AGG_KEYS, KeysType.UNIQUE_KEYS)) {
-            for (TSortType sortType : List.of(TSortType.LEXICAL, TSortType.ZORDER)) {
-                Column key = new Column("k", Type.VARCHAR, true, null, false, null, "");
-                List<Column> columns = Lists.newArrayList(key);
-                OlapTable table = new OlapTable(1L, "prefix_keys", columns, keysType,
-                        new SinglePartitionInfo(), new HashDistributionInfo(1, columns));
-                table.setBaseIndexId(10L);
-                table.setIndexMeta(10L, "prefix_keys", columns, 0, 0, (short) 1,
-                        TStorageType.COLUMN, keysType);
-                // Old images can restore ZORDER even though CREATE TABLE no longer accepts it.
-                TableProperty properties = new TableProperty(Maps.newHashMap(ImmutableMap.of(
-                        DataSortInfo.DATA_SORT_TYPE, sortType.name(), DataSortInfo.DATA_SORT_COL_NUM, "1")));
-                table.setTableProperty(GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(properties),
-                        TableProperty.class));
-                Assertions.assertEquals(sortType, table.getDataSortInfo().getSortType());
-
+    public void testRestoredZOrderBaseAndLexicalRollupScanKeys() {
+        for (TSortType sortType : List.of(TSortType.LEXICAL, TSortType.ZORDER)) {
+            Column k1 = new Column("k1", Type.INT, true, null, false, null, "");
+            Column k2 = new Column("k2", Type.INT, true, null, false, null, "");
+            List<Column> base = Lists.newArrayList(k1, k2);
+            List<Column> rollup = Lists.newArrayList(k2, k1);
+            OlapTable table = new OlapTable(1L, "prefix_keys", base, KeysType.DUP_KEYS,
+                    new SinglePartitionInfo(), new HashDistributionInfo(1, base));
+            table.setBaseIndexId(10L);
+            table.setIndexMeta(10L, "prefix_keys", base, 0, 0, (short) 2,
+                    TStorageType.COLUMN, KeysType.DUP_KEYS);
+            // RollupJobV2 omits DataSortInfo for replica creation: this is lexical,
+            // independently of the base layout. Both integer keys are valid for old ZORDER.
+            table.setIndexMeta(20L, "lexical_rollup", rollup, 0, 0, (short) 2,
+                    TStorageType.COLUMN, KeysType.DUP_KEYS);
+            TableProperty properties = new TableProperty(Maps.newHashMap(ImmutableMap.of(
+                    DataSortInfo.DATA_SORT_TYPE, sortType.name(), DataSortInfo.DATA_SORT_COL_NUM, "2")));
+            table.setTableProperty(GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(properties),
+                    TableProperty.class));
+            Assertions.assertEquals(sortType, table.getDataSortInfo().getSortType());
+            for (long selectedIndex : List.of(10L, 20L)) {
                 TupleDescriptor tuple = new TupleDescriptor(new TupleId(1));
                 tuple.setTable(table);
                 OlapScanNode scan = new OlapScanNode(new PlanNodeId(1), tuple, "prefixScan", ScanContext.EMPTY);
-                scan.setSelectedIndexInfo(10L, true, "");
+                scan.setSelectedIndexInfo(selectedIndex, true, "");
                 TPlanNode plan = new TPlanNode();
                 scan.toThrift(plan);
                 TOlapScanNode node = plan.getOlapScanNode();
-                Assertions.assertEquals(1, node.getColumnsDescSize());
-                Assertions.assertEquals("k", node.getColumnsDesc().get(0).getColumnName());
-                if (sortType == TSortType.ZORDER) {
-                    Assertions.assertTrue(node.getKeyColumnName().isEmpty(), keysType.name());
-                    Assertions.assertTrue(node.getKeyColumnType().isEmpty(), keysType.name());
+                Assertions.assertEquals(2, node.getColumnsDescSize());
+                if (sortType == TSortType.ZORDER && selectedIndex == 10L) {
+                    Assertions.assertTrue(node.getKeyColumnName().isEmpty());
+                    Assertions.assertTrue(node.getKeyColumnType().isEmpty());
                 } else {
-                    Assertions.assertEquals(List.of("k"), node.getKeyColumnName(), keysType.name());
-                    Assertions.assertEquals(List.of(TPrimitiveType.VARCHAR),
-                            node.getKeyColumnType(), keysType.name());
+                    Assertions.assertEquals(selectedIndex == 10L ? List.of("k1", "k2") : List.of("k2", "k1"),
+                            node.getKeyColumnName());
+                    Assertions.assertEquals(List.of(TPrimitiveType.INT, TPrimitiveType.INT), node.getKeyColumnType());
                 }
             }
         }

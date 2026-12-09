@@ -294,6 +294,24 @@
 -- !compound_left_range --
 2048	32504832
 
+-- !long_leading_false --
+342	1225557	3072	4095
+
+-- !long_leading_reversed_false --
+342	1225557	3072	4095
+
+-- !long_leading_reference_false --
+342	1225557	3072	4095
+
+-- !long_leading_true --
+342	1225557	3072	4095
+
+-- !long_leading_reversed_true --
+342	1225557	3072	4095
+
+-- !long_leading_reference_true --
+342	1225557	3072	4095
+
 -- !budget_starts_at --
 1
 2

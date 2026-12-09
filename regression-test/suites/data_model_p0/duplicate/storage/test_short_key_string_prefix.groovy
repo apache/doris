@@ -128,6 +128,28 @@ suite("test_short_key_string_prefix", "p0") {
     qt_compound_left_range """SELECT COUNT(*),SUM(id) FROM short_key_prefix_compound
         WHERE tenant>=2 AND tenant<4 AND starts_with(k,'abc')"""
 
+    sql "DROP TABLE IF EXISTS short_key_prefix_long_leading"
+    sql """CREATE TABLE short_key_prefix_long_leading(tenant VARCHAR(1024),k VARCHAR(32),id INT)
+        DUPLICATE KEY(tenant,k) DISTRIBUTED BY HASH(tenant) BUCKETS 1
+        PROPERTIES('replication_num'='1','short_key'='1','disable_auto_compaction'='true')"""
+    sql """INSERT INTO short_key_prefix_long_leading SELECT
+        concat(repeat('a',590),lpad(cast(number DIV 1024 AS STRING),10,'0')),
+        if(number%3=0,'abc-tail','zzz'),number FROM numbers('number'='8192')"""
+    sql "sync"
+    for (boolean pushdown : [false, true]) {
+        sql "SET enable_function_pushdown = ${pushdown}"
+        String longToken = "prefix_long_${UUID.randomUUID()}"
+        "qt_long_leading_${pushdown}"("""/* ${longToken} */ SELECT COUNT(*),SUM(id),MIN(id),MAX(id)
+            FROM short_key_prefix_long_leading
+            WHERE tenant=concat(repeat('a',590),'0000000003') AND k LIKE 'abc%'""")
+        checkProfileCounters(longToken,['RowsKeyRangeFiltered'],[])
+        "qt_long_leading_reversed_${pushdown}"("""SELECT COUNT(*),SUM(id),MIN(id),MAX(id)
+            FROM short_key_prefix_long_leading WHERE starts_with(k,'abc')
+              AND tenant=concat(repeat('a',590),'0000000003')""")
+        "qt_long_leading_reference_${pushdown}"("""SELECT COUNT(*),SUM(id),MIN(id),MAX(id)
+            FROM short_key_prefix_long_leading WHERE id>=3072 AND id<4096 AND id%3=0""")
+    }
+
     sql "DROP TABLE IF EXISTS short_key_prefix_budget"
     sql """CREATE TABLE short_key_prefix_budget(k VARCHAR(256),id INT)
         DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1

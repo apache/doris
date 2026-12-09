@@ -35,6 +35,7 @@
 
 namespace doris {
 class OlapScanner;
+class ScanKeyMemory;
 class QueryCacheRuntime;
 struct QueryCacheInstanceDecision;
 } // namespace doris
@@ -159,6 +160,8 @@ private:
     bool _prepared = false;
     std::future<Status> _cloud_tablet_future;
     std::atomic_bool _sync_tablet = false;
+    // Declared before native key owners so its charge is released after they die.
+    std::shared_ptr<ScanKeyMemory> _scan_key_memory;
     std::vector<std::unique_ptr<doris::OlapScanRange>> _cond_ranges;
     OlapScanKeys _scan_keys;
     // Prefix intersections may make previously inexact scan keys exact. Keep independent row
