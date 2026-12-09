@@ -48,11 +48,11 @@ TOP_TEMPLATES = 20
 TOP_TAIL = 10
 WIDTH = 78
 
-# be/<build dir>/<mirrored source dir>/CMakeFiles/<target>.dir/Unity/unity_<n>_cxx.cxx
+# be/<build dir>/<mirrored source dir>/CMakeFiles/<target>.dir/Unity/unity_<group>_cxx.cxx
 # The build dir is be/build_<type>[_compile_bench] or, for the unit tests,
 # be/ut_build_<type>[_compile_bench].
 UNITY_SOURCE_RE = re.compile(
-    r"^be/(?:ut_)?build[^/]*/(.+?)/CMakeFiles/[^/]+\.dir/Unity/unity_\d+_c(?:xx)?\.c(?:xx)?$")
+    r"^be/(?:ut_)?build[^/]*/(.+?)/CMakeFiles/[^/]+\.dir/Unity/unity_[^/]+_c(?:xx)?\.c(?:xx)?$")
 
 # Source roots whose sub-directories are the interesting grouping level.
 SOURCE_ROOTS = ("be/src", "be/test")
@@ -357,7 +357,8 @@ def build_report(run_dir, build_dir, top_n, build_status):
     out(" build status : {}".format(build_status))
     for key in ("flavor", "date_utc", "git_branch", "git_commit", "uname", "ncpu", "parallel",
                 "build_type", "generator", "toolchain", "cxx_version", "enable_pch",
-                "enable_unity_build", "dev_debug_info", "time_trace", "build_dir"):
+                "enable_be_ut_pch", "enable_be_ut_unity", "enable_unity_build",
+                "dev_debug_info", "time_trace", "build_dir"):
         if key in meta:
             out(" {:<13}: {}".format(key, meta[key]))
 

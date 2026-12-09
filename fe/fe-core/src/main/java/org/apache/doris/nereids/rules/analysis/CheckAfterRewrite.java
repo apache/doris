@@ -43,6 +43,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
+import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTopN;
 import org.apache.doris.nereids.trees.plans.logical.LogicalWindow;
 
@@ -108,7 +109,9 @@ public class CheckAfterRewrite extends OneAnalysisRuleFactory {
 
     private void checkAllSlotReferenceFromChildren(Plan plan) {
         Set<Slot> inputSlots = plan.getInputSlots();
-        RoaringBitmap childrenOutput = plan.getChildrenOutputExprIdBitSet();
+        // A TVF candidate prefilter reads columns owned by the scan itself, which has no child.
+        RoaringBitmap childrenOutput = plan instanceof LogicalTVFRelation
+                ? plan.getOutputExprIdBitSet() : plan.getChildrenOutputExprIdBitSet();
 
         Set<Slot> notFromChildren = Sets.newHashSet();
         for (Slot inputSlot : inputSlots) {

@@ -50,13 +50,16 @@ public final class ScanNodePropertyKeys {
     // ------------------------------------------------------------------------
 
     /**
-     * Selects the BE file reader. Recognized values: {@code parquet}, {@code orc}, {@code text},
+     * Selects the BE file reader. Recognized values: {@code parquet}, {@code parquet_pme}, {@code orc}, {@code text},
      * {@code csv}, {@code json}, {@code avro}, {@code es_http}. Any other value — including the key being
      * absent — selects the JNI reader.
      *
      * <p>This is a SCAN-level decision (BE picks the scanner implementation before it looks at any single
      * range), so a connector that reads some ranges natively and some through JNI must not emit
      * {@code jni} here; see {@link ConnectorScanRange#isNativeReadRange()}.</p>
+     *
+     * <p>{@code parquet_pme} protects the entire scan from metadata aggregate pushdown, including when
+     * lazy planning dispatches plaintext ranges first. Individual ranges still select their physical format.</p>
      */
     public static final String FILE_FORMAT_TYPE = "file_format_type";
 

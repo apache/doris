@@ -28,6 +28,7 @@
 
 #include "gtest/gtest.h"
 #include "gtest/gtest_pred_impl.h"
+#include "testutil/test_config.h"
 #include "util/bitmap_intersect.h"
 #include "util/coding.h"
 #include "util/url_coding.h"
@@ -276,9 +277,11 @@ TEST(BitmapValueTest, Roaring64Map_iterators) {
     }
 }
 
-TEST(BitmapValueTest, set) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
+DORIS_TEST_CONFIG(BitmapValueTest, set) {
     config::enable_set_in_bitmap_value = false;
+}
+
+TEST(BitmapValueTest, set) {
     BitmapValue bitmap_value;
 
     bitmap_value.add(4294967297);
@@ -288,7 +291,7 @@ TEST(BitmapValueTest, set) {
     bitmap_value.add(10);
     EXPECT_EQ(bitmap_value.get_type_code(), BitmapTypeCode::SINGLE32);
 
-    config::enable_set_in_bitmap_value = true;
+    test::set_config(config::enable_set_in_bitmap_value, true);
     bitmap_value.add(11);
 
     BitmapValue bitmap_value2(bitmap_value);
@@ -319,14 +322,13 @@ TEST(BitmapValueTest, set) {
 
     bitmap_value6.add(4294967297);
     EXPECT_EQ(bitmap_value6.get_type_code(), BitmapTypeCode::BITMAP64);
+}
 
-    config::enable_set_in_bitmap_value = old_enable_set;
+DORIS_TEST_CONFIG(BitmapValueTest, add) {
+    config::enable_set_in_bitmap_value = true;
 }
 
 TEST(BitmapValueTest, add) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
-    config::enable_set_in_bitmap_value = true;
-
     std::vector<uint64_t> values(1);
     std::iota(values.begin(), values.end(), 0);
     BitmapValue bitmap_value(values);
@@ -369,7 +371,6 @@ TEST(BitmapValueTest, add) {
     std::iota(values.begin(), values.end(), 32);
     bitmap_value.add_many(values.data(), values.size());
     EXPECT_EQ(bitmap_value.get_type_code(), BitmapTypeCode::BITMAP32);
-    config::enable_set_in_bitmap_value = old_enable_set;
 }
 
 TEST(BitmapValueTest, small_set_try_insert_many_over_capacity) {
@@ -387,10 +388,11 @@ TEST(BitmapValueTest, small_set_try_insert_many_over_capacity) {
     EXPECT_EQ(3, set.size());
 }
 
-TEST(BitmapValueTest, add_many_all_representations) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
+DORIS_TEST_CONFIG(BitmapValueTest, add_many_all_representations) {
     config::enable_set_in_bitmap_value = true;
+}
 
+TEST(BitmapValueTest, add_many_all_representations) {
     const uint64_t one_value[] = {1};
     const uint64_t small_values[] = {1, 2, 2, 3};
     std::vector<uint64_t> bitmap_values(33);
@@ -435,15 +437,13 @@ TEST(BitmapValueTest, add_many_all_representations) {
     EXPECT_EQ(BitmapValue::BITMAP, set_to_bitmap._type);
     EXPECT_EQ(33, set_to_bitmap.cardinality());
 
-    config::enable_set_in_bitmap_value = false;
+    test::set_config(config::enable_set_in_bitmap_value, false);
     BitmapValue no_set_empty;
     no_set_empty.add_many(small_values, std::size(small_values));
     EXPECT_EQ(BitmapValue::BITMAP, no_set_empty._type);
     BitmapValue no_set_single(uint64_t {0});
     no_set_single.add_many(one_value, std::size(one_value));
     EXPECT_EQ(BitmapValue::BITMAP, no_set_single._type);
-
-    config::enable_set_in_bitmap_value = old_enable_set;
 }
 
 void check_bitmap_value_operator(const BitmapValue& left, const BitmapValue& right) {
@@ -517,9 +517,11 @@ TEST(BitmapValueTest, copy_operator) {
 }
 
 // '-=', '|=', '&=', '^='
-TEST(BitmapValueTest, operators) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
+DORIS_TEST_CONFIG(BitmapValueTest, operators) {
     config::enable_set_in_bitmap_value = true;
+}
+
+TEST(BitmapValueTest, operators) {
     BitmapValue left_empty;
     BitmapValue right_emtpy;
 
@@ -579,14 +581,13 @@ TEST(BitmapValueTest, operators) {
     check_bitmap_value_operator(left_bitmap, right_single);
     check_bitmap_value_operator(left_bitmap, right_set);
     check_bitmap_value_operator(left_bitmap, right_bitmap);
+}
 
-    config::enable_set_in_bitmap_value = old_enable_set;
+DORIS_TEST_CONFIG(BitmapValueTest, bitmap_operator_cow_with_set_rhs) {
+    config::enable_set_in_bitmap_value = true;
 }
 
 TEST(BitmapValueTest, bitmap_operator_cow_with_set_rhs) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
-    config::enable_set_in_bitmap_value = true;
-
     std::vector<uint64_t> values(128);
     std::iota(values.begin(), values.end(), 0);
 
@@ -614,14 +615,13 @@ TEST(BitmapValueTest, bitmap_operator_cow_with_set_rhs) {
     bitmap ^= BitmapValue(1);
     EXPECT_FALSE(bitmap.contains(1));
     EXPECT_TRUE(copied.contains(1));
+}
 
-    config::enable_set_in_bitmap_value = old_enable_set;
+DORIS_TEST_CONFIG(BitmapValueTest, bitmap_xor_single_and_set) {
+    config::enable_set_in_bitmap_value = true;
 }
 
 TEST(BitmapValueTest, bitmap_xor_single_and_set) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
-    config::enable_set_in_bitmap_value = true;
-
     BitmapValue lhs_single(1);
     lhs_single ^= BitmapValue(2);
     EXPECT_STREQ("1,2", lhs_single.to_string().c_str());
@@ -633,27 +633,25 @@ TEST(BitmapValueTest, bitmap_xor_single_and_set) {
     lhs_single = BitmapValue(1);
     lhs_single ^= BitmapValue({1, 2});
     EXPECT_STREQ("2", lhs_single.to_string().c_str());
+}
 
-    config::enable_set_in_bitmap_value = old_enable_set;
+DORIS_TEST_CONFIG(BitmapValueTest, bitmap_xor_same_set_returns_empty) {
+    config::enable_set_in_bitmap_value = true;
 }
 
 TEST(BitmapValueTest, bitmap_xor_same_set_returns_empty) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
-    config::enable_set_in_bitmap_value = true;
-
     BitmapValue lhs({1, 2});
     lhs ^= BitmapValue({1, 2});
 
     EXPECT_EQ(0, lhs.cardinality());
     EXPECT_EQ(BitmapTypeCode::EMPTY, lhs.get_type_code());
+}
 
-    config::enable_set_in_bitmap_value = old_enable_set;
+DORIS_TEST_CONFIG(BitmapValueTest, bitmap_xor_set_bitmap_clear_stale_set) {
+    config::enable_set_in_bitmap_value = true;
 }
 
 TEST(BitmapValueTest, bitmap_xor_set_bitmap_clear_stale_set) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
-    config::enable_set_in_bitmap_value = true;
-
     BitmapValue lhs({1, 2});
     std::vector<uint64_t> rhs_values(33);
     std::iota(rhs_values.begin(), rhs_values.end(), 1);
@@ -665,8 +663,6 @@ TEST(BitmapValueTest, bitmap_xor_set_bitmap_clear_stale_set) {
     }
 
     EXPECT_STREQ("33", lhs.to_string().c_str());
-
-    config::enable_set_in_bitmap_value = old_enable_set;
 }
 
 void check_bitmap_equal(const BitmapValue& left, const BitmapValue& right) {
@@ -697,9 +693,11 @@ void check_bitmap_values(const BitmapValue& bitmap, std::vector<uint64_t> expect
     EXPECT_EQ(sorted_bitmap_values(bitmap), expected);
 }
 
-TEST(BitmapValueTest, write_read) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
+DORIS_TEST_CONFIG(BitmapValueTest, write_read) {
     config::enable_set_in_bitmap_value = true;
+}
+
+TEST(BitmapValueTest, write_read) {
     BitmapValue bitmap_empty;
     BitmapValue bitmap_single(1);
     BitmapValue bitmap_set;
@@ -754,13 +752,13 @@ TEST(BitmapValueTest, write_read) {
     deserialized.deserialize(buffer.get());
 
     check_bitmap_equal(deserialized, bitmap);
+}
 
-    config::enable_set_in_bitmap_value = old_enable_set;
+DORIS_TEST_CONFIG(BitmapValueTest, set_to_string) {
+    config::enable_set_in_bitmap_value = true;
 }
 
 TEST(BitmapValueTest, set_to_string) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
-    config::enable_set_in_bitmap_value = true;
     BitmapValue bitmap;
     bitmap.add(1);
     bitmap.add(2);
@@ -769,12 +767,13 @@ TEST(BitmapValueTest, set_to_string) {
     EXPECT_EQ(bitmap.get_type_code(), BitmapTypeCode::SET);
 
     EXPECT_EQ(bitmap.to_string(), "1,2,3");
-    config::enable_set_in_bitmap_value = old_enable_set;
+}
+
+DORIS_TEST_CONFIG(BitmapValueTest, min_max) {
+    config::enable_set_in_bitmap_value = true;
 }
 
 TEST(BitmapValueTest, min_max) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
-    config::enable_set_in_bitmap_value = true;
     BitmapValue bitmap;
 
     bool empty {false};
@@ -817,13 +816,13 @@ TEST(BitmapValueTest, min_max) {
     EXPECT_EQ(min, 0);
     EXPECT_EQ(max, bitmap.maximum());
     EXPECT_EQ(max, 42949672970 + 63);
+}
 
-    config::enable_set_in_bitmap_value = old_enable_set;
+DORIS_TEST_CONFIG(BitmapValueTest, sub_range_limit) {
+    config::enable_set_in_bitmap_value = true;
 }
 
 TEST(BitmapValueTest, sub_range_limit) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
-    config::enable_set_in_bitmap_value = true;
     BitmapValue bitmap;
 
     BitmapValue out;
@@ -899,7 +898,6 @@ TEST(BitmapValueTest, sub_range_limit) {
     EXPECT_EQ(ret, 10);
     ret = bitmap.offset_limit(100, 10, &out);
     EXPECT_EQ(ret, 10);
-    config::enable_set_in_bitmap_value = old_enable_set;
 }
 
 TEST(BitmapValueTest, offset_limit_singleton) {
@@ -917,17 +915,16 @@ TEST(BitmapValueTest, offset_limit_singleton) {
     }
 }
 
-TEST(BitmapValueTest, offset_limit_negative_cardinality_for_set) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
+DORIS_TEST_CONFIG(BitmapValueTest, offset_limit_negative_cardinality_for_set) {
     config::enable_set_in_bitmap_value = true;
+}
 
+TEST(BitmapValueTest, offset_limit_negative_cardinality_for_set) {
     BitmapValue bitmap({1, 2, 3});
     BitmapValue out;
     auto ret = bitmap.offset_limit(-3, 2, &out);
     EXPECT_EQ(ret, 2);
     EXPECT_STREQ("1,2", out.to_string().c_str());
-
-    config::enable_set_in_bitmap_value = old_enable_set;
 }
 
 void bitmap_checker_for_all_type(const std::function<void(const BitmapValue&)>& checker) {
@@ -957,9 +954,11 @@ void bitmap_checker_for_all_type(const std::function<void(const BitmapValue&)>& 
     checker(bitmap);
 }
 
-TEST(BitmapValueTest, to_array) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
+DORIS_TEST_CONFIG(BitmapValueTest, to_array) {
     config::enable_set_in_bitmap_value = true;
+}
+
+TEST(BitmapValueTest, to_array) {
     auto checker = [](const BitmapValue& bitmap) {
         auto size = bitmap.cardinality();
         if (size == 0) {
@@ -976,12 +975,13 @@ TEST(BitmapValueTest, to_array) {
     };
 
     bitmap_checker_for_all_type(checker);
-    config::enable_set_in_bitmap_value = old_enable_set;
+}
+
+DORIS_TEST_CONFIG(BitmapValueTest, BitmapValueIterator) {
+    config::enable_set_in_bitmap_value = true;
 }
 
 TEST(BitmapValueTest, BitmapValueIterator) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
-    config::enable_set_in_bitmap_value = true;
     auto checker = [](const BitmapValue& bitmap) {
         auto begin = bitmap.begin();
         const auto end = bitmap.end();
@@ -1002,13 +1002,11 @@ TEST(BitmapValueTest, BitmapValueIterator) {
     };
 
     bitmap_checker_for_all_type(checker);
-    config::enable_set_in_bitmap_value = old_enable_set;
 }
 
 TEST(BitmapValueTest, copy) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
     for (bool enable_set : {false, true}) {
-        config::enable_set_in_bitmap_value = enable_set;
+        test::set_config(config::enable_set_in_bitmap_value, enable_set);
 
         BitmapValue empty;
         BitmapValue single(1024);
@@ -1031,7 +1029,6 @@ TEST(BitmapValueTest, copy) {
         EXPECT_TRUE(bitmap.contains(1025));
         EXPECT_TRUE(bitmap.contains(1026));
     }
-    config::enable_set_in_bitmap_value = old_enable_set;
 }
 
 TEST(BitmapValueTest, bitmap_union) {
@@ -1107,8 +1104,7 @@ TEST(BitmapValueTest, bitmap_union) {
     bitmap3.fastunion({&bitmap});
     EXPECT_EQ(5, bitmap3.cardinality());
 
-    const auto old_config = config::enable_set_in_bitmap_value;
-    config::enable_set_in_bitmap_value = true;
+    test::set_config(config::enable_set_in_bitmap_value, true);
     BitmapValue bitmap4; // empty
 
     BitmapValue bitmap_set1;
@@ -1128,13 +1124,13 @@ TEST(BitmapValueTest, bitmap_union) {
 
     EXPECT_EQ(bitmap4.cardinality(), 45);
     EXPECT_EQ(bitmap4.get_type_code(), BitmapTypeCode::BITMAP32);
-    config::enable_set_in_bitmap_value = old_config;
+}
+
+DORIS_TEST_CONFIG(BitmapValueTest, fastunion_set_with_bitmap) {
+    config::enable_set_in_bitmap_value = true;
 }
 
 TEST(BitmapValueTest, fastunion_set_with_bitmap) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
-    config::enable_set_in_bitmap_value = true;
-
     std::vector<uint64_t> bitmap_values(33);
     std::iota(bitmap_values.begin(), bitmap_values.end(), 3);
     BitmapValue bitmap(bitmap_values);
@@ -1145,8 +1141,6 @@ TEST(BitmapValueTest, fastunion_set_with_bitmap) {
     EXPECT_EQ(35, set.cardinality());
     EXPECT_TRUE(set.contains(1));
     EXPECT_TRUE(set.contains(35));
-
-    config::enable_set_in_bitmap_value = old_enable_set;
 }
 
 TEST(BitmapValueTest, bitmap_intersect) {
@@ -1213,9 +1207,7 @@ TEST(BitmapValueTest, bitmap_intersect) {
 }
 
 TEST(BitmapValueTest, bitmap_intersects_all_representations) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
-
-    config::enable_set_in_bitmap_value = false;
+    test::set_config(config::enable_set_in_bitmap_value, false);
     std::vector<uint64_t> bitmap_values(33);
     std::iota(bitmap_values.begin(), bitmap_values.end(), 0);
     std::vector<uint64_t> bitmap_overlap_values(33);
@@ -1229,7 +1221,7 @@ TEST(BitmapValueTest, bitmap_intersects_all_representations) {
     BitmapValue single_absent(200);
     BitmapValue empty;
 
-    config::enable_set_in_bitmap_value = true;
+    test::set_config(config::enable_set_in_bitmap_value, true);
     BitmapValue set({1, 2, 3});
     BitmapValue set_disjoint({4, 5});
 
@@ -1253,8 +1245,6 @@ TEST(BitmapValueTest, bitmap_intersects_all_representations) {
     EXPECT_FALSE(bitmap_disjoint.intersects(set));
     EXPECT_TRUE(set.intersects(BitmapValue({2, 4})));
     EXPECT_FALSE(set.intersects(set_disjoint));
-
-    config::enable_set_in_bitmap_value = old_enable_set;
 }
 
 std::string convert_bitmap_to_string(BitmapValue& bitmap) {
@@ -1276,10 +1266,11 @@ BitmapValue deserialize_bitmap_from_string(const std::string& buffer) {
     return bitmap;
 }
 
-TEST(BitmapValueTest, deserialize_reused_bitmap_to_set_then_promote) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
+DORIS_TEST_CONFIG(BitmapValueTest, deserialize_reused_bitmap_to_set_then_promote) {
     config::enable_set_in_bitmap_value = true;
+}
 
+TEST(BitmapValueTest, deserialize_reused_bitmap_to_set_then_promote) {
     std::vector<uint64_t> stale_values(41);
     std::iota(stale_values.begin(), stale_values.end(), 0);
     BitmapValue reused(stale_values);
@@ -1302,16 +1293,14 @@ TEST(BitmapValueTest, deserialize_reused_bitmap_to_set_then_promote) {
     expected.insert(expected.end(), promote_values.begin(), promote_values.end());
     EXPECT_EQ(BitmapValue::BITMAP, reused._type);
     check_bitmap_values(reused, expected);
+}
 
-    config::enable_set_in_bitmap_value = old_enable_set;
+DORIS_TEST_CONFIG(BitmapValueTest, bitmap_serde) {
+    config::enable_set_in_bitmap_value = false;
+    config::bitmap_serialize_version = 1;
 }
 
 TEST(BitmapValueTest, bitmap_serde) {
-    auto old_enable_set = config::enable_set_in_bitmap_value;
-    auto old_serialize_version = config::bitmap_serialize_version;
-    config::enable_set_in_bitmap_value = false;
-    config::bitmap_serialize_version = 1;
-
     { // EMPTY
         BitmapValue empty;
         std::string buffer = convert_bitmap_to_string(empty);
@@ -1368,7 +1357,7 @@ TEST(BitmapValueTest, bitmap_serde) {
         EXPECT_TRUE(out.contains(static_cast<uint64_t>(UINT32_MAX) + 1));
     }
     { // BITMAP32_V2
-        config::bitmap_serialize_version = 2;
+        test::set_config(config::bitmap_serialize_version, 2);
         std::vector<uint64_t> bits32 {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10,
                                       11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
                                       22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
@@ -1393,8 +1382,8 @@ TEST(BitmapValueTest, bitmap_serde) {
         check_bitmap_values(out, bits64);
     }
     { // SET serialization is semantic-only because hash-set iteration order is not stable.
-        config::enable_set_in_bitmap_value = true;
-        config::bitmap_serialize_version = 1;
+        test::set_config(config::enable_set_in_bitmap_value, true);
+        test::set_config(config::bitmap_serialize_version, 1);
         std::vector<uint64_t> values {UINT64_MAX, 0, static_cast<uint64_t>(UINT32_MAX) + 1, 7, 1};
         BitmapValue set_bitmap;
         for (auto value : values) {
@@ -1407,7 +1396,7 @@ TEST(BitmapValueTest, bitmap_serde) {
         check_bitmap_values(out, values);
     }
     { // Deserializing historical SET bytes must not depend on their serialized payload order.
-        config::enable_set_in_bitmap_value = true;
+        test::set_config(config::enable_set_in_bitmap_value, true);
         std::vector<uint64_t> values {1, 9999999};
         std::string set_v1_insert_order = decode_base64_to_string("BQIBAAAAAAAAAH+WmAAAAAAA");
         std::string set_v1_reverse_order = decode_base64_to_string("BQJ/lpgAAAAAAAEAAAAAAAAA");
@@ -1422,7 +1411,7 @@ TEST(BitmapValueTest, bitmap_serde) {
         check_bitmap_values(set_v2_in_reverse_order, values);
     }
     { // Historical SET bytes with mixed 32-bit and 64-bit values must remain readable.
-        config::enable_set_in_bitmap_value = true;
+        test::set_config(config::enable_set_in_bitmap_value, true);
         std::vector<uint64_t> values {UINT64_MAX, 0, static_cast<uint64_t>(UINT32_MAX) + 1, 7, 1};
         std::string set_v1_mixed =
                 decode_base64_to_string("BQX//////////wAAAAAAAAAAAAAAAAEAAAAHAAAAAAAAAAEAAAAAAAAA");
@@ -1430,9 +1419,6 @@ TEST(BitmapValueTest, bitmap_serde) {
         BitmapValue out = deserialize_bitmap_from_string(set_v1_mixed);
         check_bitmap_values(out, values);
     }
-
-    config::enable_set_in_bitmap_value = old_enable_set;
-    config::bitmap_serialize_version = old_serialize_version;
 }
 
 // Forked from CRoaring's UT of Roaring64Map
@@ -1524,9 +1510,8 @@ TEST(BitmapValueTest, bitmap_to_string) {
 }
 
 TEST(BitmapValueTest, sub_limit) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
     for (bool enable_set : {false, true}) {
-        config::enable_set_in_bitmap_value = enable_set;
+        test::set_config(config::enable_set_in_bitmap_value, enable_set);
 
         BitmapValue bitmap({1, 2, 3, 10, 11, 5, 6, 7, 8, 9});
         EXPECT_EQ(enable_set ? BitmapValue::SET : BitmapValue::BITMAP, bitmap._type);
@@ -1547,13 +1532,14 @@ TEST(BitmapValueTest, sub_limit) {
         EXPECT_EQ(5, bitmap.sub_limit(2, 5, &ret_bitmap4));
         EXPECT_STREQ("2,3,5,6,7", ret_bitmap4.to_string().c_str());
     }
-    config::enable_set_in_bitmap_value = old_enable_set;
+}
+
+// The SINGLE -> BITMAP conversions it checks are those without the SET representation.
+DORIS_TEST_CONFIG(BitmapValueTest, bitmap_single_convert) {
+    config::enable_set_in_bitmap_value = false;
 }
 
 TEST(BitmapValueTest, bitmap_single_convert) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
-    config::enable_set_in_bitmap_value = false;
-
     BitmapValue bitmap;
     EXPECT_STREQ("", bitmap.to_string().c_str());
     bitmap.add(1);
@@ -1572,14 +1558,11 @@ TEST(BitmapValueTest, bitmap_single_convert) {
 
     bitmap |= bitmap_u;
     EXPECT_EQ(BitmapValue::BITMAP, bitmap._type);
-
-    config::enable_set_in_bitmap_value = old_enable_set;
 }
 
 TEST(BitmapValueTest, bitmap_value_iterator_test) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
     for (bool enable_set : {false, true}) {
-        config::enable_set_in_bitmap_value = enable_set;
+        test::set_config(config::enable_set_in_bitmap_value, enable_set);
 
         BitmapValue empty;
         for (auto iter = empty.begin(); iter != empty.end(); ++iter) {
@@ -1621,19 +1604,16 @@ TEST(BitmapValueTest, bitmap_value_iterator_test) {
             }
         }
     }
-    config::enable_set_in_bitmap_value = old_enable_set;
 }
 
 TEST(BitmapValueTest, contains_all_ignore_internal_representation) {
-    bool old_enable_set = config::enable_set_in_bitmap_value;
-
-    config::enable_set_in_bitmap_value = false;
+    test::set_config(config::enable_set_in_bitmap_value, false);
     BitmapValue lhs_bitmap({1, 2, 3});
     BitmapValue rhs_bitmap({1, 2});
     EXPECT_EQ(BitmapValue::BITMAP, lhs_bitmap._type);
     EXPECT_EQ(BitmapValue::BITMAP, rhs_bitmap._type);
 
-    config::enable_set_in_bitmap_value = true;
+    test::set_config(config::enable_set_in_bitmap_value, true);
     BitmapValue lhs_set({1, 2, 3});
     BitmapValue rhs_set({1, 2});
     EXPECT_EQ(BitmapValue::SET, lhs_set._type);
@@ -1649,14 +1629,10 @@ TEST(BitmapValueTest, contains_all_ignore_internal_representation) {
     EXPECT_EQ(0, empty_set_rhs.cardinality());
     EXPECT_TRUE(lhs_set.contains_all(empty_set_rhs));
     EXPECT_TRUE(BitmapValue().contains_all(empty_set_rhs));
-
-    config::enable_set_in_bitmap_value = old_enable_set;
 }
 
 TEST(BitmapValueTest, contains_all_representation_branches) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
-
-    config::enable_set_in_bitmap_value = false;
+    test::set_config(config::enable_set_in_bitmap_value, false);
     BitmapValue bitmap({1, 2, 3});
     const uint64_t duplicated_one[] = {1, 1};
     BitmapValue bitmap_one;
@@ -1665,7 +1641,7 @@ TEST(BitmapValueTest, contains_all_representation_branches) {
     BitmapValue bitmap_missing({1, 4});
     BitmapValue single(1);
 
-    config::enable_set_in_bitmap_value = true;
+    test::set_config(config::enable_set_in_bitmap_value, true);
     BitmapValue set({1, 2, 3});
     BitmapValue set_one;
     set_one.add(1);
@@ -1682,14 +1658,13 @@ TEST(BitmapValueTest, contains_all_representation_branches) {
     EXPECT_FALSE(bitmap.contains_all(set_missing));
     EXPECT_TRUE(single.contains_all(set_one));
     EXPECT_FALSE(single.contains_all(set_missing));
+}
 
-    config::enable_set_in_bitmap_value = old_enable_set;
+DORIS_TEST_CONFIG(BitmapValueTest, deserialize_set_duplicate_values) {
+    config::enable_set_in_bitmap_value = true;
 }
 
 TEST(BitmapValueTest, deserialize_set_duplicate_values) {
-    bool old_enable_set = config::enable_set_in_bitmap_value;
-    config::enable_set_in_bitmap_value = true;
-
     {
         char data[] = {static_cast<char>(BitmapTypeCode::SET),
                        2,
@@ -1741,14 +1716,13 @@ TEST(BitmapValueTest, deserialize_set_duplicate_values) {
         EXPECT_EQ(1, bitmap.cardinality());
         EXPECT_TRUE(bitmap.contains(7));
     }
+}
 
-    config::enable_set_in_bitmap_value = old_enable_set;
+DORIS_TEST_CONFIG(BitmapValueTest, deserialize_set_v2_to_bitmap) {
+    config::enable_set_in_bitmap_value = false;
 }
 
 TEST(BitmapValueTest, deserialize_set_v2_to_bitmap) {
-    const auto old_enable_set = config::enable_set_in_bitmap_value;
-    config::enable_set_in_bitmap_value = false;
-
     char data[] = {static_cast<char>(BitmapTypeCode::SET_V2),
                    2,
                    0,
@@ -1776,8 +1750,6 @@ TEST(BitmapValueTest, deserialize_set_v2_to_bitmap) {
     EXPECT_EQ(2, bitmap.cardinality());
     EXPECT_TRUE(bitmap.contains(7));
     EXPECT_TRUE(bitmap.contains(9));
-
-    config::enable_set_in_bitmap_value = old_enable_set;
 }
 
 TEST(BitmapValueTest, invalid_data) {
@@ -1994,8 +1966,7 @@ TEST(BitmapValueTest, deserialize_consumes_actual_input_size) {
 
     // Case 4: Non-roaring BitmapTypeCode variants (EMPTY, SINGLE32, SINGLE64, SET, SET_V2).
     {
-        const bool old_enable_set = config::enable_set_in_bitmap_value;
-        config::enable_set_in_bitmap_value = true;
+        test::set_config(config::enable_set_in_bitmap_value, true);
 
         std::vector<std::string> encoded_values;
         auto push_bm = [&](const BitmapValue& bm) {
@@ -2046,8 +2017,6 @@ TEST(BitmapValueTest, deserialize_consumes_actual_input_size) {
             cursor += consumed;
         }
         EXPECT_EQ(cursor, concatenated.size());
-
-        config::enable_set_in_bitmap_value = old_enable_set;
     }
 }
 } // namespace doris

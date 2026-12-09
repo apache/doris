@@ -350,12 +350,22 @@ bool PipelineTask::_is_blocked() {
            });
 }
 
-void PipelineTask::unblock_all_dependencies() {
+void PipelineTask::unblock_all_dependencies(std::optional<PipelineId> downstream_pipeline) {
     // Keep dependency pointers and task-owned operator/shared state stable because set_ready() may
     // synchronously call wake_up() and submit this task.
     std::unique_lock<std::mutex> lock(_dependency_lifecycle_lock);
     auto fragment = _fragment_context.lock();
     if (!is_finalized() && fragment) {
+        if (downstream_pipeline) {
+            // A hash join can finish probing an empty partition while its build task is still
+            // synchronizing RF sizes. Keep the build's normal close and publication path alive.
+            if (std::ranges::any_of(_finish_dependencies, [](const Dependency* dep) {
+                    return dep->must_finish_after_downstream_closes();
+                })) {
+                return;
+            }
+            set_wake_up_early(*downstream_pipeline);
+        }
         try {
             DCHECK(_wake_up_early || fragment->is_canceled());
             DBUG_EXECUTE_IF("PipelineTask::unblock_all_dependencies.before_set_ready", {

@@ -7,10 +7,21 @@ channels are required before secret-bearing ranges can leave FE.
 ## File payload
 
 `PlanNodes.thrift:TFileEncryptionInfo` is a query-scoped secret carrier.
-Its optional fields are `1: version`, `2: binary key`, and `3: binary aad_prefix`.
-Version 1 means Parquet AES_GCM_V1 with the SDK-unwrapped file key and exact AAD
-prefix bytes. AAD is binary; do not convert it to text or reconstruct it from the
-file path. Each native reader owns independent decryption state.
+Its optional fields are `1: version`, `2: binary key`, `3: binary aad_prefix`,
+and `4: map<i32,binary> column_keys`. Legacy version 1 remains accepted by BE.
+FE emits version 2 for expanded Parquet PME and authenticated Puffin AGS1 streams.
+The authenticated Parquet footer declares GCM or CTR; metadata always uses GCM,
+and signed plaintext footers are verified before metadata or pruning is used.
+AAD is binary; do not convert it to text or reconstruct it from the file path.
+Each native reader owns independent decryption state.
+
+The optional column map is version-2-only, contains at most 65,536 entries and
+uses `(row_group_ordinal << 16) | physical_leaf_ordinal`; each ordinal is in
+`[0, 32767]`. Keys contain 16/24/32 bytes and AAD is limited to 64 KiB. Absent
+maps retain footer-key encryption. Independent columns require their own key;
+missing, extra or malformed entries cannot silently use the footer key.
+Puffin descriptors reject nonempty column maps and use logical plaintext blob ranges
+alongside the physical encrypted file size.
 
 Each `TIcebergFileDesc` has optional field **14** for the data-file payload.
 Each `TIcebergDeleteFileDesc` has optional field **12** for its own payload.
@@ -35,12 +46,15 @@ Never put them in durable plan dumps, persistent caches or audit records.
 
 `TBackendInfo` optional boolean field **12**, `supports_native_file_encryption`,
 reports whether the BE has the native reader and protected private RPC support.
-FE retains only a fresh runtime heartbeat, with no image-persisted proof.
-FE, BE and connector plugins are deployed together; no reader-version negotiation
-or per-request caller capability is added to `TFetchSplitBatchRequest`.
+Optional heartbeat field **13**, `native_file_encryption_version`, advertises
+the expanded reader version. FE requires version 2 and the existing boolean
+within a fresh runtime heartbeat, with no image-persisted proof. Boolean-only
+or downgraded heartbeats revoke authorization. FE, BE and connector plugins
+are deployed together; no caller capability is added to `TFetchSplitBatchRequest`.
 
-Keyed ranges and shared scan parameters use `FORMAT_PARQUET_PME = 22` to select
-the native encrypted reader and exclude ordinary Parquet/COUNT shortcuts. Native
+Keyed Parquet ranges and shared scan parameters use `FORMAT_PARQUET_PME = 22`.
+Plaintext ORC data with encrypted deletes uses `FORMAT_ORC_ENCRYPTED_DELETES = 23`;
+a direct encrypted ORC data descriptor is rejected. Both markers exclude COUNT shortcuts. Native
 readers validate both marker and descriptor before I/O or COUNT shortcuts.
 Plaintext wire values and absent descriptors retain their existing behavior.
 

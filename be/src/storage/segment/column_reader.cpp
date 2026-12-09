@@ -24,6 +24,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -539,11 +540,18 @@ Status ColumnReader::create(const ColumnReaderOptions& opts, const ColumnMetaPB&
 
 ColumnReader::ColumnReader() = default;
 
+ColumnReader::ColumnReader(FieldType type, FieldType item_type)
+        : _meta_type(type), _meta_children_column_type(item_type), _type(type) {}
+
 ColumnReader::ColumnReader(const ColumnReaderOptions& opts, const ColumnMetaPB& meta,
                            uint64_t num_rows, io::FileReaderSPtr file_reader)
         : _use_index_page_cache(!config::disable_storage_page_cache),
           _opts(opts),
           _num_rows(num_rows),
+          // The protobuf UID is unsigned and represents the invalid -1 UID as UINT32_MAX.
+          _raw_data_bytes(meta.has_unique_id() && meta.unique_id() != static_cast<uint32_t>(-1)
+                                  ? meta.raw_data_bytes()
+                                  : 0),
           _file_reader(std::move(file_reader)),
           _dict_encoding_type(DictEncodingType::UNKNOWN_DICT_ENCODING) {
     _meta_length = meta.length();
@@ -695,6 +703,34 @@ Status ColumnReader::new_index_iterator(const std::shared_ptr<IndexFileReader>& 
         }
     }
     return Status::OK();
+}
+
+Status ConstantColumnReader::new_index_iterator(
+        const std::shared_ptr<IndexFileReader>& index_file_reader, const TabletIndex* index_meta,
+        const std::string& rowset_id, uint32_t segment_id, size_t rows_of_segment,
+        std::unique_ptr<IndexIterator>* iterator) {
+    // BUILD INDEX can write an inverted index for a default column without writing column pages.
+    // A call without an index meta, e.g. new_index_iterator(nullptr, nullptr, ...), asks for no
+    // index and gets no iterator.
+    if (index_meta == nullptr || !index_meta->is_inverted_index()) {
+        return Status::OK();
+    }
+    // Before BUILD INDEX, the segment may have no index container at all.
+    auto status = index_file_reader->init(config::inverted_index_read_buffer_size);
+    if (status.is<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>() ||
+        status.is<ErrorCode::INVERTED_INDEX_BYPASS>()) {
+        return Status::OK();
+    }
+    RETURN_IF_ERROR(status);
+
+    // A container created for another column can exist before this index is built.
+    bool exists = false;
+    RETURN_IF_ERROR(index_file_reader->index_file_exist(index_meta, &exists));
+    if (!exists) {
+        return Status::OK();
+    }
+    return ColumnReader::new_index_iterator(index_file_reader, index_meta, rowset_id, segment_id,
+                                            rows_of_segment, iterator);
 }
 
 Status ColumnReader::read_page(const ColumnIteratorOptions& iter_opts, const PagePointer& pp,

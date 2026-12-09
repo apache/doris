@@ -58,6 +58,8 @@ jobs:
       cancel-in-progress: false
       queue: max
     timeout-minutes: 10
+    outputs:
+      superseded: ${{ steps.submit.outputs.superseded }}
     permissions:
       actions: read
       contents: read
@@ -71,6 +73,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github/scripts
       - name: Submit the review to FC
+        id: submit
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.issue.number }}
@@ -80,7 +83,9 @@ jobs:
 
   aggregate-review:
     needs: [review-inputs, cloud-review]
-    if: always() && needs.review-inputs.outputs.head != '' && needs.cloud-review.result != 'skipped'
+    if: >-
+      always() && needs.review-inputs.outputs.head != '' &&
+      needs.cloud-review.result != 'skipped' && needs.cloud-review.outputs.superseded != 'true'
     uses: ./.github/workflows/code-review-aggregate-status.yml
     with:
       head_sha: ${{ needs.review-inputs.outputs.head }}

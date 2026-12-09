@@ -28,6 +28,7 @@
 #include <unordered_map>
 #include <unordered_set>
 
+#include "common/exception.h"
 #include "common/status.h"
 #include "cpp/sync_point.h"
 #include "exec/common/variant_util.h"
@@ -227,16 +228,12 @@ void set_rowset_desc_fingerprint(RowsetMeta& rowset,
     fingerprint->set_segment_set_digest(segment_set_digest.data(), segment_set_digest.size());
 }
 
-static Result<bool> read_rowset_desc_schemas(const RowsetSharedPtr& rs,
-                                             std::vector<TabletSchemaSPtr>& schemas) {
+static Status read_rowset_desc_schemas(const RowsetSharedPtr& rs,
+                                       std::vector<TabletSchemaSPtr>& schemas, bool& complete) {
     const auto& tablet_schema = rs->tablet_schema();
-    bool complete = true;
     SegmentCacheHandle segment_cache;
-    auto st = SegmentLoader::instance()->load_segments(std::static_pointer_cast<BetaRowset>(rs),
-                                                       &segment_cache);
-    if (!st.ok()) {
-        return ResultError(std::move(st));
-    }
+    RETURN_IF_ERROR(SegmentLoader::instance()->load_segments(
+            std::static_pointer_cast<BetaRowset>(rs), &segment_cache));
     for (const auto& segment : segment_cache.get_segments()) {
         TabletSchemaSPtr schema = tablet_schema->copy_without_variant_extracted_columns();
         for (const auto& column : tablet_schema->columns()) {
@@ -246,7 +243,8 @@ static Result<bool> read_rowset_desc_schemas(const RowsetSharedPtr& rs,
             std::shared_ptr<segment_v2::VariantColumnReader> variant_column_reader;
             OlapReaderStatistics stats;
             StorageReadOptions read_options(stats);
-            st = segment->get_variant_root_reader(*column, read_options, &variant_column_reader);
+            auto st =
+                    segment->get_variant_root_reader(*column, read_options, &variant_column_reader);
             TEST_SYNC_POINT_CALLBACK("VariantDescFingerprint::root_reader_status", &st);
             if (st.is<ErrorCode::NOT_FOUND>()) {
                 // Old segments predating an ALTER-added VARIANT have no physical subcolumn
@@ -254,24 +252,13 @@ static Result<bool> read_rowset_desc_schemas(const RowsetSharedPtr& rs,
                 complete = false;
                 continue;
             }
-            if (!st.ok()) {
-                LOG(WARNING) << "Failed to get VARIANT root reader for column: " << column->name()
-                             << " error: " << st.to_string();
-                // Extended-schema collection is best-effort per segment. Skip this column but
-                // preserve metadata already collected from the remaining readable segments.
-                complete = false;
-                continue;
-            }
+            RETURN_IF_ERROR(st);
             DORIS_CHECK(variant_column_reader != nullptr);
-            // load external meta before getting subcolumn meta info
             st = variant_column_reader->load_external_meta_once();
-            TEST_SYNC_POINT_CALLBACK("VariantDescFingerprint::external_meta_status", &st);
-            if (!st.ok()) {
-                LOG(WARNING) << "Failed to load external meta for column: " << column->name()
-                             << " error: " << st.to_string();
-                complete = false;
-                continue;
-            }
+            TEST_SYNC_POINT_CALLBACK(
+                    "VariantCompactionUtil::calculate_variant_extended_schema.external_meta_status",
+                    &st, rs.get());
+            RETURN_IF_ERROR(st);
             const auto* subcolumn_meta_info = variant_column_reader->get_subcolumns_meta_info();
             for (const auto& entry : *subcolumn_meta_info) {
                 if (entry->path.empty()) {
@@ -294,22 +281,24 @@ static Result<bool> read_rowset_desc_schemas(const RowsetSharedPtr& rs,
         }
         schemas.emplace_back(schema);
     }
-    return complete;
+    return Status::OK();
 }
 
-TabletSchemaSPtr VariantCompactionUtil::calculate_variant_extended_schema(
+Result<TabletSchemaSPtr> VariantCompactionUtil::calculate_variant_extended_schema(
         const std::vector<RowsetSharedPtr>& rowsets, const TabletSchemaSPtr& base_schema) {
-    if (rowsets.empty()) {
-        return nullptr;
-    }
-
     std::vector<TabletSchemaSPtr> schemas;
+    TabletSchemaSPtr latest_schema = base_schema;
     std::unordered_map<const TabletSchema*, std::unordered_set<std::string_view>> seen;
     for (const auto& rs : rowsets) {
+        // A Cloud reader can capture a rowset written after a light schema change
+        // while its tablet still holds the earlier schema.
+        const auto& tablet_schema = rs->tablet_schema();
+        if (tablet_schema && tablet_schema->schema_version() > latest_schema->schema_version()) {
+            latest_schema = tablet_schema;
+        }
         if (rs->num_segments() == 0) {
             continue;
         }
-        const auto& tablet_schema = rs->tablet_schema();
         const auto digest = validated_rowset_digest(*rs->rowset_meta());
         if (!digest.empty() && seen[tablet_schema.get()].contains(digest)) {
             desc_rowsets_skipped << 1;
@@ -317,19 +306,21 @@ TabletSchemaSPtr VariantCompactionUtil::calculate_variant_extended_schema(
         }
 
         desc_rowsets_read << 1;
-        const auto complete = read_rowset_desc_schemas(rs, schemas);
-        if (!complete.has_value()) {
-            return base_schema;
+        bool complete = true;
+        Status st;
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(st = read_rowset_desc_schemas(rs, schemas, complete), st);
+        if (!st.ok()) {
+            st.prepend(fmt::format("Extended DESCRIBE could not read rowset {}. ",
+                                   rs->rowset_id().to_string()));
+            return ResultError(std::move(st));
         }
-        if (complete.value() && !digest.empty()) {
+        if (complete && !digest.empty()) {
             seen[tablet_schema.get()].insert(digest);
         }
     }
     TabletSchemaSPtr least_common_schema;
-    auto st = get_least_common_schema(schemas, base_schema, least_common_schema, false);
-    if (!st.ok()) {
-        return base_schema;
-    }
+    RETURN_IF_ERROR_RESULT(
+            get_least_common_schema(schemas, latest_schema, least_common_schema, false));
     return least_common_schema;
 }
 

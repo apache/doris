@@ -49,6 +49,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/transform/block_transform.h"
 #include "storage/transform/partial_update_fill.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -92,10 +93,10 @@ protected:
     // requires real visible rowsets), restoring the config afterwards.
     static Status run_stage(TransformExecContext& ctx, Block* block) {
         auto saved = config::enable_merge_on_write_correctness_check;
-        config::enable_merge_on_write_correctness_check = false;
+        test::set_config(config::enable_merge_on_write_correctness_check, false);
         FixedPartialUpdateFillStage stage;
         auto st = stage.apply(ctx, block);
-        config::enable_merge_on_write_correctness_check = saved;
+        test::set_config(config::enable_merge_on_write_correctness_check, saved);
         return st;
     }
 
@@ -121,8 +122,7 @@ TEST_F(FixedPartialUpdateTest, FixedFillFromHistoryAndDefault) {
                           PartialUpdateNewRowPolicyPB::APPEND, {"k"}, false, 0, 0, "UTC", "")
                         .ok());
 
-    RowsetId new_rsid;
-    new_rsid.init(3002);
+    const auto new_rsid = fixture_rowset_id(3002);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -175,8 +175,7 @@ TEST_F(FixedPartialUpdateTest, FixedSeqColumnHigherSeqWins) {
                           PartialUpdateNewRowPolicyPB::APPEND, {"k", SEQUENCE_COL}, false, 0, 0,
                           "UTC", "")
                         .ok());
-    RowsetId new_rsid;
-    new_rsid.init(3202);
+    const auto new_rsid = fixture_rowset_id(3202);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -221,8 +220,7 @@ TEST_F(FixedPartialUpdateTest, FixedSeqColumnEqualSeqNewWins) {
                           PartialUpdateNewRowPolicyPB::APPEND, {"k", SEQUENCE_COL}, false, 0, 0,
                           "UTC", "")
                         .ok());
-    RowsetId new_rsid;
-    new_rsid.init(3272);
+    const auto new_rsid = fixture_rowset_id(3272);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -263,8 +261,7 @@ TEST_F(FixedPartialUpdateTest, FixedSeqColumnLowerSeqLoses) {
                           PartialUpdateNewRowPolicyPB::APPEND, {"k", SEQUENCE_COL}, false, 0, 0,
                           "UTC", "")
                         .ok());
-    RowsetId new_rsid;
-    new_rsid.init(3212);
+    const auto new_rsid = fixture_rowset_id(3212);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -312,8 +309,7 @@ TEST_F(FixedPartialUpdateTest, SelfMarkUsesSegmentIdAndRowPosition) {
                           PartialUpdateNewRowPolicyPB::APPEND, {"k", SEQUENCE_COL}, false, 0, 0,
                           "UTC", "")
                         .ok());
-    RowsetId new_rsid;
-    new_rsid.init(3252);
+    const auto new_rsid = fixture_rowset_id(3252);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -356,8 +352,7 @@ TEST_F(FixedPartialUpdateTest, SentinelMarkAddedWhenCorrectnessCheckOn) {
     ASSERT_TRUE(pui->init(kTabletId, 1, *schema, UniqueKeyUpdateModePB::UPDATE_FIXED_COLUMNS,
                           PartialUpdateNewRowPolicyPB::APPEND, {"k"}, false, 0, 0, "UTC", "")
                         .ok());
-    RowsetId new_rsid;
-    new_rsid.init(3262);
+    const auto new_rsid = fixture_rowset_id(3262);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -370,10 +365,10 @@ TEST_F(FixedPartialUpdateTest, SentinelMarkAddedWhenCorrectnessCheckOn) {
     // run WITH the correctness check on -- the sentinel only needs the snapshot's
     // rowset ids, which the fixture populates
     auto saved = config::enable_merge_on_write_correctness_check;
-    config::enable_merge_on_write_correctness_check = true;
+    test::set_config(config::enable_merge_on_write_correctness_check, true);
     FixedPartialUpdateFillStage stage;
     auto st = stage.apply(ctx, &block);
-    config::enable_merge_on_write_correctness_check = saved;
+    test::set_config(config::enable_merge_on_write_correctness_check, saved);
     ASSERT_TRUE(st.ok()) << st;
 
     EXPECT_TRUE(mow->delete_bitmap->contains({rowset->rowset_id(), DeleteBitmap::INVALID_SEGMENT_ID,
@@ -394,8 +389,7 @@ TEST_F(FixedPartialUpdateTest, FixedDeleteSignExistingKey) {
                           PartialUpdateNewRowPolicyPB::APPEND, {"k", DELETE_SIGN}, false, 0, 0,
                           "UTC", "")
                         .ok());
-    RowsetId new_rsid;
-    new_rsid.init(3222);
+    const auto new_rsid = fixture_rowset_id(3222);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -442,8 +436,7 @@ TEST_F(FixedPartialUpdateTest, FixedDeleteSignSeqTableReadsOldRow) {
                           PartialUpdateNewRowPolicyPB::APPEND, {"k", SEQUENCE_COL, DELETE_SIGN},
                           false, 0, 0, "UTC", "")
                         .ok());
-    RowsetId new_rsid;
-    new_rsid.init(3282);
+    const auto new_rsid = fixture_rowset_id(3282);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -492,8 +485,7 @@ TEST_F(FixedPartialUpdateTest, FixedDeleteSignNewKey) {
                           PartialUpdateNewRowPolicyPB::ERROR, {"k", DELETE_SIGN}, false, 0, 0,
                           "UTC", "")
                         .ok());
-    RowsetId new_rsid;
-    new_rsid.init(3232);
+    const auto new_rsid = fixture_rowset_id(3232);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -536,8 +528,7 @@ TEST_F(FixedPartialUpdateTest, FixedProvidedValueKept) {
     ASSERT_TRUE(pui->init(kTabletId, 1, *schema, UniqueKeyUpdateModePB::UPDATE_FIXED_COLUMNS,
                           PartialUpdateNewRowPolicyPB::APPEND, {"k", "v"}, false, 0, 0, "UTC", "")
                         .ok());
-    RowsetId new_rsid;
-    new_rsid.init(3242);
+    const auto new_rsid = fixture_rowset_id(3242);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -575,8 +566,7 @@ TEST_F(FixedPartialUpdateTest, FixedNewKeyErrorPolicyRejected) {
     ASSERT_TRUE(pui->init(kTabletId, 1, *schema, UniqueKeyUpdateModePB::UPDATE_FIXED_COLUMNS,
                           PartialUpdateNewRowPolicyPB::ERROR, {"k"}, false, 0, 0, "UTC", "")
                         .ok());
-    RowsetId new_rsid;
-    new_rsid.init(3252);
+    const auto new_rsid = fixture_rowset_id(3252);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -604,8 +594,7 @@ TEST_F(FixedPartialUpdateTest, FixedNewKeyAppendRequiredColumnMissing) {
     ASSERT_TRUE(pui->init(kTabletId, 1, *schema, UniqueKeyUpdateModePB::UPDATE_FIXED_COLUMNS,
                           PartialUpdateNewRowPolicyPB::APPEND, {"k"}, false, 0, 0, "UTC", "")
                         .ok());
-    RowsetId new_rsid;
-    new_rsid.init(3262);
+    const auto new_rsid = fixture_rowset_id(3262);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -636,8 +625,7 @@ TEST_F(FixedPartialUpdateTest, FixedRowStoreReadPath) {
     ASSERT_TRUE(pui->init(kTabletId, 1, *schema, UniqueKeyUpdateModePB::UPDATE_FIXED_COLUMNS,
                           PartialUpdateNewRowPolicyPB::APPEND, {"k"}, false, 0, 0, "UTC", "")
                         .ok());
-    RowsetId new_rsid;
-    new_rsid.init(3292);
+    const auto new_rsid = fixture_rowset_id(3292);
     RowsetWriterContext rwc;
     fill_rowset_ctx(&rwc, schema, tablet, pui, new_rsid);
     TransformExecContext ctx = make_exec_ctx(schema, tablet, mow, pui, &rwc, new_rsid);
@@ -685,8 +673,7 @@ TEST_F(FixedPartialUpdateTest, FixedRowStoreReadPath) {
                                  UniqueKeyUpdateModePB::UPDATE_FIXED_COLUMNS,
                                  PartialUpdateNewRowPolicyPB::APPEND, {"k"}, false, 0, 0, "UTC", "")
                             .ok());
-        RowsetId cs_new_rsid;
-        cs_new_rsid.init(3294);
+        const auto cs_new_rsid = fixture_rowset_id(3294);
         RowsetWriterContext cs_rwc;
         fill_rowset_ctx(&cs_rwc, cs_schema, cs_tablet, cs_pui, cs_new_rsid);
         TransformExecContext cs_ctx =
@@ -731,12 +718,12 @@ TEST_F(FixedPartialUpdateTest, VerticalWriterPersistsFilledRows) {
     }
 
     const bool saved_correctness_check = config::enable_merge_on_write_correctness_check;
-    config::enable_merge_on_write_correctness_check = false;
+    test::set_config(config::enable_merge_on_write_correctness_check, false);
     RowsetSharedPtr output;
     PartialUpdateStats flushed_stats;
     const auto flush_status = flush_partial_rowset(schema, 3702, 3, tablet, mow, pui, &block,
                                                    &output, &flushed_stats);
-    config::enable_merge_on_write_correctness_check = saved_correctness_check;
+    test::set_config(config::enable_merge_on_write_correctness_check, saved_correctness_check);
     ASSERT_TRUE(flush_status.ok()) << flush_status;
     ASSERT_NE(output, nullptr);
     ASSERT_EQ(output->rowset_meta()->num_rows(), 2);
@@ -797,11 +784,11 @@ TEST_F(FixedPartialUpdateTest, VerticalWriterPersistsRebuiltRowStore) {
     }
 
     const bool saved_correctness_check = config::enable_merge_on_write_correctness_check;
-    config::enable_merge_on_write_correctness_check = false;
+    test::set_config(config::enable_merge_on_write_correctness_check, false);
     RowsetSharedPtr output;
     const auto flush_status =
             flush_partial_rowset(schema, 3732, 3, tablet, mow, pui, &block, &output);
-    config::enable_merge_on_write_correctness_check = saved_correctness_check;
+    test::set_config(config::enable_merge_on_write_correctness_check, saved_correctness_check);
     ASSERT_TRUE(flush_status.ok()) << flush_status;
     ASSERT_NE(output, nullptr);
 

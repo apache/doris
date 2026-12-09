@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "common/config.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris::Jni {
@@ -130,25 +131,19 @@ TEST_F(JvmLauncherOptionsTest, JavaOptsWinsOverLibhdfsOpts) {
 // the class path is now built once: a path with two sources is a path that disagrees with
 // itself.
 TEST_F(JvmLauncherOptionsTest, PluginDirectoryReachesTheJvmFromBeConfig) {
-    const std::string saved = config::jni_plugin_dir;
-    config::jni_plugin_dir = "/opt/be/plugins/jni";
+    test::set_config(config::jni_plugin_dir, "/opt/be/plugins/jni");
 
     EXPECT_TRUE(has(options(), "-Ddoris.jni.plugin.dir=/opt/be/plugins/jni"));
     EXPECT_EQ(1, count_prefixed(options(), "-Ddoris.jni.plugin.dir="));
-
-    config::jni_plugin_dir = saved;
 }
 
 // Same again for the directory a plugin reads hadoop's *-site.xml from. A plugin cannot see
 // BE's classpath, so this property is the only way one of them finds a core-site.xml at all.
 TEST_F(JvmLauncherOptionsTest, HadoopConfDirectoryReachesTheJvmFromBeConfig) {
-    const std::string saved = config::jni_plugin_hadoop_conf_dir;
-    config::jni_plugin_hadoop_conf_dir = "/opt/be/plugins/hadoop_conf";
+    test::set_config(config::jni_plugin_hadoop_conf_dir, "/opt/be/plugins/hadoop_conf");
 
     EXPECT_TRUE(has(options(), "-Ddoris.jni.hadoop.conf.dir=/opt/be/plugins/hadoop_conf"));
     EXPECT_EQ(1, count_prefixed(options(), "-Ddoris.jni.hadoop.conf.dir="));
-
-    config::jni_plugin_hadoop_conf_dir = saved;
 }
 
 // -Xrs is what keeps the JVM from installing handlers for SIGINT and SIGTERM. Without it the

@@ -60,7 +60,9 @@
 #include "format_v2/predicate_snapshot.h"
 #include "format_v2/table/fluss_hybrid_reader.h"
 #include "storage/id_manager.h"
+#include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/test_config.h"
 #include "util/timezone_utils.h"
 
 namespace doris {
@@ -451,8 +453,8 @@ public:
               _enable_file_cache(config::enable_file_cache) {}
 
     ~CloudFileCacheConfigGuard() {
-        config::cloud_unique_id = _cloud_unique_id;
-        config::enable_file_cache = _enable_file_cache;
+        test::set_config(config::cloud_unique_id, _cloud_unique_id);
+        test::set_config(config::enable_file_cache, _enable_file_cache);
     }
 
 private:
@@ -750,8 +752,8 @@ TEST(FileScannerV2Test, PartitionPruningRemainsEnabledWhenSessionSwitchIsFalse) 
 // gate can apply the query-level remote scan write limiter.
 TEST(FileScannerV2Test, FileScanIoContextPropagatesQueryLimiterForSelect) {
     CloudFileCacheConfigGuard config_guard;
-    config::cloud_unique_id = "file_scanner_io_context_ut";
-    config::enable_file_cache = true;
+    test::set_config(config::cloud_unique_id, "file_scanner_io_context_ut");
+    test::set_config(config::enable_file_cache, true);
 
     TQueryOptions query_options;
     query_options.__set_query_type(TQueryType::SELECT);

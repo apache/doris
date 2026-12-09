@@ -40,7 +40,7 @@
 #include "io/fs/file_reader.h"
 #include "runtime/exec_env.h"
 #include "runtime/thread_context.h"
-#include "util/defer_op.h"
+#include "testutil/test_config.h"
 #include "util/slice.h"
 
 namespace doris::io {
@@ -347,14 +347,8 @@ TEST_F(CachedRemoteFileReaderLockWaitTest,
        HighConcurrencyReadViaCachedRemoteFileReaderLockWaitManyFilesMemoryCache) {
     constexpr size_t kOpsPerThread = 20000;
 
-    const bool original_direct_read = config::enable_read_cache_file_directly;
-    const bool original_async_touch = config::enable_file_cache_async_touch_on_get_or_set;
-    Defer defer {[original_direct_read, original_async_touch] {
-        config::enable_read_cache_file_directly = original_direct_read;
-        config::enable_file_cache_async_touch_on_get_or_set = original_async_touch;
-    }};
-    config::enable_read_cache_file_directly = false;
-    config::enable_file_cache_async_touch_on_get_or_set = false;
+    test::set_config(config::enable_read_cache_file_directly, false);
+    test::set_config(config::enable_file_cache_async_touch_on_get_or_set, false);
 
     LockWaitWorkloadConfig workload;
     workload.ops_per_thread = kOpsPerThread;
@@ -379,25 +373,15 @@ TEST_F(CachedRemoteFileReaderLockWaitTest,
 }
 
 TEST_F(CachedRemoteFileReaderLockWaitTest, AsyncTouchOnGetOrSetDefersLruUpdate) {
-    const bool original_direct_read = config::enable_read_cache_file_directly;
-    const bool original_async_touch = config::enable_file_cache_async_touch_on_get_or_set;
-    const auto original_update_interval_ms =
-            config::file_cache_background_block_lru_update_interval_ms;
-    Defer defer {[original_direct_read, original_async_touch, original_update_interval_ms] {
-        config::enable_read_cache_file_directly = original_direct_read;
-        config::enable_file_cache_async_touch_on_get_or_set = original_async_touch;
-        config::file_cache_background_block_lru_update_interval_ms = original_update_interval_ms;
-    }};
-
-    config::enable_read_cache_file_directly = false;
-    config::file_cache_background_block_lru_update_interval_ms = 60 * 60 * 1000;
+    test::set_config(config::enable_read_cache_file_directly, false);
+    test::set_config(config::file_cache_background_block_lru_update_interval_ms, 60 * 60 * 1000);
 
     LockWaitWorkloadConfig workload;
     workload.file_count = 1536;
     workload.ops_per_thread = 12000;
     workload.thread_count = calc_thread_count();
 
-    config::enable_file_cache_async_touch_on_get_or_set = false;
+    test::set_config(config::enable_file_cache_async_touch_on_get_or_set, false);
     workload.file_prefix = "sync_touch";
     LockWaitWorkloadResult sync_result = run_lock_wait_workload(workload);
 
@@ -408,7 +392,7 @@ TEST_F(CachedRemoteFileReaderLockWaitTest, AsyncTouchOnGetOrSetDefersLruUpdate) 
 
     recreate_memory_cache();
 
-    config::enable_file_cache_async_touch_on_get_or_set = true;
+    test::set_config(config::enable_file_cache_async_touch_on_get_or_set, true);
     workload.file_prefix = "async_touch";
     LockWaitWorkloadResult async_result = run_lock_wait_workload(workload);
 

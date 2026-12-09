@@ -26,6 +26,7 @@
 #include <gen_cpp/Status_types.h>
 #include <gen_cpp/Types_types.h>
 #include <glog/logging.h>
+#include <parallel_hashmap/phmap.h>
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
@@ -47,6 +48,7 @@
 #include <vector>
 
 #include "common/config.h"
+#include "common/exception.h"
 #include "common/status.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
@@ -390,55 +392,22 @@ TabletColumn get_column_by_type(const DataTypePtr& data_type, const std::string&
     return result;
 }
 
-// check if two paths which same prefix have different structure
-static bool has_different_structure_in_same_path(const PathInData::Parts& lhs,
-                                                 const PathInData::Parts& rhs) {
-    if (lhs.size() != rhs.size()) {
-        return false; // different size means different structure
-    }
-    // Since we group by path string, lhs and rhs must have the same size and keys
-    // We only need to check if they have different nested structure
-    for (size_t i = 0; i < lhs.size(); ++i) {
-        if (lhs[i] != rhs[i]) {
-            VLOG_DEBUG << fmt::format(
-                    "Check different structure: {} vs {}, lhs[i].is_nested: {}, rhs[i].is_nested: "
-                    "{}",
-                    lhs[i].key, rhs[i].key, lhs[i].is_nested, rhs[i].is_nested);
-            return true;
-        }
-    }
-    return false;
-}
-
 Status check_variant_has_no_ambiguous_paths(const PathsInData& tuple_paths) {
-    // Group paths by their string representation to reduce comparisons
-    std::unordered_map<std::string, std::vector<size_t>> path_groups;
-
-    for (size_t i = 0; i < tuple_paths.size(); ++i) {
-        // same path should have same structure, so we group them by path
-        path_groups[tuple_paths[i].get_path()].push_back(i);
-        // print part of tuple_paths[i]
-        VLOG_DEBUG << "tuple_paths[i]: " << tuple_paths[i].get_path();
+    if (tuple_paths.size() < 2) {
+        return Status::OK();
     }
-
-    // Only compare paths within the same group
-    for (const auto& [path_str, indices] : path_groups) {
-        if (indices.size() <= 1) {
-            continue; // No conflicts possible
-        }
-
-        // Compare all pairs within this group
-        for (size_t i = 0; i < indices.size(); ++i) {
-            for (size_t j = 0; j < i; ++j) {
-                if (has_different_structure_in_same_path(tuple_paths[indices[i]].get_parts(),
-                                                         tuple_paths[indices[j]].get_parts())) {
-                    return Status::DataQualityError(
-                            "Ambiguous paths: {} vs {} with different nested part {} vs {}",
-                            tuple_paths[indices[i]].get_path(), tuple_paths[indices[j]].get_path(),
-                            tuple_paths[indices[i]].has_nested_part(),
-                            tuple_paths[indices[j]].has_nested_part());
-                }
-            }
+    // A dotted key and a nested key can share the same text with different part counts.
+    // For the same text and part count, comparing with the first path is sufficient.
+    phmap::flat_hash_map<std::pair<std::string_view, size_t>, const PathInData*> first_paths;
+    for (const auto& path : tuple_paths) {
+        const auto& parts = path.get_parts();
+        auto [first, inserted] = first_paths.try_emplace(
+                std::pair<std::string_view, size_t> {path.get_path(), parts.size()}, &path);
+        if (!inserted && first->second->get_parts() != parts) {
+            return Status::DataQualityError(
+                    "Ambiguous paths: {} vs {} with different nested part {} vs {}",
+                    path.get_path(), first->second->get_path(), path.has_nested_part(),
+                    first->second->has_nested_part());
         }
     }
     return Status::OK();
@@ -706,7 +675,13 @@ bool has_schema_index_diff(const TabletSchema* new_schema, const TabletSchema* o
         }
     }
 
-    return false;
+    // A linked schema change keeps the old segments, which have no file for a newly added ANN index.
+    const TabletIndex* new_ann_index = new_schema->ann_index(column_new);
+    const TabletIndex* old_ann_index = old_schema->ann_index(column_old);
+    if ((new_ann_index == nullptr) != (old_ann_index == nullptr)) {
+        return true;
+    }
+    return new_ann_index != nullptr && !new_ann_index->is_same_except_id(old_ann_index);
 }
 
 MutableColumnPtr create_variant_binary_column() {

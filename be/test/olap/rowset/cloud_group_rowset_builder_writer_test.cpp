@@ -49,6 +49,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/creators.h"
+#include "testutil/test_config.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -162,9 +163,6 @@ void add_initial_rowset(const CloudTabletSPtr& tablet, int64_t version) {
 class CloudGroupRowsetBuilderWriterTest : public testing::Test {
 protected:
     void SetUp() override {
-        _saved_sync_rowsets = config::cloud_mow_sync_rowsets_when_load_txn_begin;
-        config::cloud_mow_sync_rowsets_when_load_txn_begin = false;
-
         char buffer[MAX_PATH_LEN];
         ASSERT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
         _storage_root_path = std::string(buffer) + std::string(kStorageRootDir);
@@ -207,7 +205,6 @@ protected:
         _changelog_tablet.reset();
         _engine.reset();
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_storage_root_path).ok());
-        config::cloud_mow_sync_rowsets_when_load_txn_begin = _saved_sync_rowsets;
     }
 
     void create_remote_tablet_dir(int64_t tablet_id) {
@@ -339,7 +336,6 @@ protected:
                   0);
     }
 
-    bool _saved_sync_rowsets = false;
     std::unique_ptr<CloudStorageEngine> _engine;
     CloudTabletSPtr _tablet;
     CloudTabletSPtr _changelog_tablet;
@@ -347,6 +343,10 @@ protected:
     TCreateTabletReq _changelog_request;
     std::string _storage_root_path;
 };
+
+DORIS_TEST_SUITE_CONFIG(CloudGroupRowsetBuilderWriterTest) {
+    config::cloud_mow_sync_rowsets_when_load_txn_begin = false;
+}
 
 TEST_F(CloudGroupRowsetBuilderWriterTest, builderBuildsChangelogMeta) {
     WriteRequest data_req;

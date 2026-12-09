@@ -35,6 +35,7 @@
 #include "io/fs/file_reader_writer_fwd.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
+#include "testutil/test_config.h"
 #include "util/countdown_latch.h"
 #include "util/defer_op.h"
 #include "util/stopwatch.hpp"
@@ -360,9 +361,7 @@ TEST_F(BufferedReaderTest, test_miss) {
 
 // A read timeout must not let close/destruction release the scanner's borrowed state.
 TEST_F(BufferedReaderTest, prefetch_close_drains_timed_out_reads) {
-    const auto saved_timeout_ms = config::buffered_reader_read_timeout_ms;
-    Defer restore([&] { config::buffered_reader_read_timeout_ms = saved_timeout_ms; });
-    config::buffered_reader_read_timeout_ms = 20;
+    test::set_config(config::buffered_reader_read_timeout_ms, 20);
 
     for (bool explicit_close : {false, true}) {
         SCOPED_TRACE(explicit_close);
@@ -487,11 +486,9 @@ TEST_F(BufferedReaderTest, prefetch_normalizes_ring_capacity) {
     for (size_t i = 0; i < file_size; ++i) {
         expected[i] = i % UCHAR_MAX;
     }
-    const auto saved_buffer_mb = config::remote_storage_read_buffer_mb;
-    Defer restore([&] { config::remote_storage_read_buffer_mb = saved_buffer_mb; });
     // Includes less than one buffer, a non-multiple of 4 MiB, and a multi-slot ring.
     for (int capacity_mb : {0, 1, 6, 10, 16}) {
-        config::remote_storage_read_buffer_mb = capacity_mb;
+        test::set_config(config::remote_storage_read_buffer_mb, capacity_mb);
         for (size_t start : {size_t {0}, 4 * mb + 7}) {
             SCOPED_TRACE(capacity_mb);
             SCOPED_TRACE(start);

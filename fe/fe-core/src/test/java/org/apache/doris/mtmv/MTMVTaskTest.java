@@ -1857,6 +1857,65 @@ public class MTMVTaskTest {
                 Deencapsulation.getField(task, "ivmFallbackReason"));
     }
 
+    @Test
+    public void testMinMaxAndBitmapDeleteFallbackAllowsPartitionRefresh() throws Exception {
+        Mockito.when(mtmv.isIvm()).thenReturn(true);
+        Mockito.when(mtmv.getName()).thenReturn("test_mv");
+        MTMVRefreshContext refreshContext = mockIvmIncrRefreshContext();
+
+        for (IvmFailureReason reason : Lists.newArrayList(
+                IvmFailureReason.MIN_MAX_BOUNDARY_HIT, IvmFailureReason.BITMAP_AGG_DELETE)) {
+            MTMVTask task = new MTMVTask(mtmv, relation, MTMVTaskContext.of(MTMVTaskTriggerMode.MANUAL, null,
+                    RefreshMode.INCREMENTAL, true, null));
+            try (MockedConstruction<IvmIncrRefreshManager> ignored = Mockito.mockConstruction(
+                    IvmIncrRefreshManager.class,
+                    (mock, context) -> Mockito.when(mock.doRefresh(Mockito.any()))
+                            .thenReturn(IvmIncrRefreshResult.fallback(reason, "boundary delete")))) {
+                Object request = Deencapsulation.invoke(task, "resolveRefreshRequest");
+                Object result = Deencapsulation.invoke(task, "executeIvmAttempt", refreshContext, request,
+                        new ConnectContext(), Lists.newArrayList());
+                Assertions.assertEquals("FALLBACK_ALLOWED", result.toString(),
+                        reason + " should allow PARTITIONS fallback before COMPLETE");
+                Assertions.assertEquals(reason.name(), Deencapsulation.getField(task, "ivmFallbackReason"));
+            }
+        }
+    }
+
+    @Test
+    public void testCanUsePartialPartitionFallbackRequiresMultiPartitionPctSubset() {
+        MTMVTask task = new MTMVTask(mtmv, relation, MTMVTaskContext.of(MTMVTaskTriggerMode.MANUAL, null,
+                RefreshMode.INCREMENTAL, true, null));
+        MTMVPartitionInfo followInfo = new MTMVPartitionInfo(MTMVPartitionType.FOLLOW_BASE_TABLE);
+        Mockito.when(mtmv.getMvPartitionInfo()).thenReturn(followInfo);
+        Mockito.when(mtmv.getPartitionNames()).thenReturn(Sets.newHashSet("p1", "p2", "p3"));
+
+        // Strict subset on multi-partition FOLLOW_BASE_TABLE MV -> allowed.
+        Assertions.assertTrue((boolean) Deencapsulation.invoke(task, "canUsePartialPartitionFallback",
+                Lists.newArrayList("p2")));
+        // Duplicate base table scan (e.g. UNION ALL of the same PCT table) -> escalate to COMPLETE.
+        Deencapsulation.setField(task, "hasDuplicateBaseTable", true);
+        Assertions.assertFalse((boolean) Deencapsulation.invoke(task, "canUsePartialPartitionFallback",
+                Lists.newArrayList("p2")));
+        Deencapsulation.setField(task, "hasDuplicateBaseTable", false);
+        // All partitions (e.g. non-PCT base table changed) -> escalate to COMPLETE.
+        Assertions.assertFalse((boolean) Deencapsulation.invoke(task, "canUsePartialPartitionFallback",
+                Lists.newArrayList("p1", "p2", "p3")));
+        // Empty (NOT_REFRESH) -> escalate to COMPLETE.
+        Assertions.assertFalse((boolean) Deencapsulation.invoke(task, "canUsePartialPartitionFallback",
+                Lists.newArrayList()));
+
+        // Single-partition FOLLOW_BASE_TABLE MV -> escalate to COMPLETE.
+        Mockito.when(mtmv.getPartitionNames()).thenReturn(Sets.newHashSet("p1"));
+        Assertions.assertFalse((boolean) Deencapsulation.invoke(task, "canUsePartialPartitionFallback",
+                Lists.newArrayList("p1")));
+
+        // SELF_MANAGE MV -> escalate to COMPLETE.
+        Mockito.when(mtmv.getMvPartitionInfo()).thenReturn(new MTMVPartitionInfo(MTMVPartitionType.SELF_MANAGE));
+        Mockito.when(mtmv.getPartitionNames()).thenReturn(Sets.newHashSet("p1", "p2"));
+        Assertions.assertFalse((boolean) Deencapsulation.invoke(task, "canUsePartialPartitionFallback",
+                Lists.newArrayList("p1")));
+    }
+
     /** A request that may not fall back fails instead, with the reason it would have fallen back for. */
     @Test
     public void testExpiredOffsetInTheRebuildBeforeTheDeltaFailsAStrictRequest() {

@@ -74,6 +74,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.DistributionDescriptor;
 import org.apache.doris.nereids.trees.plans.commands.info.MTMVPartitionDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.SimpleColumnDefinition;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
@@ -326,12 +327,19 @@ public class MTMVPlanUtil {
         private final Set<TableIf> allLevelTables;
         private final Set<TableIf> oneLevelTables;
         private final boolean containsOneRowRelation;
+        private final boolean hasDuplicateBaseTable;
 
         public QueryAnalysisResult(Set<TableIf> allLevelTables, Set<TableIf> oneLevelTables,
                 boolean containsOneRowRelation) {
+            this(allLevelTables, oneLevelTables, containsOneRowRelation, false);
+        }
+
+        public QueryAnalysisResult(Set<TableIf> allLevelTables, Set<TableIf> oneLevelTables,
+                boolean containsOneRowRelation, boolean hasDuplicateBaseTable) {
             this.allLevelTables = allLevelTables;
             this.oneLevelTables = oneLevelTables;
             this.containsOneRowRelation = containsOneRowRelation;
+            this.hasDuplicateBaseTable = hasDuplicateBaseTable;
         }
 
         public Set<TableIf> getAllLevelTables() {
@@ -344,6 +352,10 @@ public class MTMVPlanUtil {
 
         public boolean containsOneRowRelation() {
             return containsOneRowRelation;
+        }
+
+        public boolean hasDuplicateBaseTable() {
+            return hasDuplicateBaseTable;
         }
     }
 
@@ -362,9 +374,20 @@ public class MTMVPlanUtil {
             try {
                 NereidsPlanner planner = new NereidsPlanner(ctx.getStatementContext());
                 planner.planWithLock(logicalPlan, PhysicalProperties.ANY, ExplainLevel.ANALYZED_PLAN);
+                Set<Long> seenTableIds = Sets.newHashSet();
+                boolean[] hasDuplicateBaseTable = {false};
+                planner.getAnalyzedPlan().foreach(node -> {
+                    if (node instanceof LogicalCatalogRelation) {
+                        long tableId = ((LogicalCatalogRelation) node).getTable().getId();
+                        if (!seenTableIds.add(tableId)) {
+                            hasDuplicateBaseTable[0] = true;
+                        }
+                    }
+                });
                 return new QueryAnalysisResult(Sets.newHashSet(ctx.getStatementContext().getTables().values()),
                         Sets.newHashSet(ctx.getStatementContext().getOneLevelTables().values()),
-                        planner.getAnalyzedPlan().containsType(LogicalOneRowRelation.class));
+                        planner.getAnalyzedPlan().containsType(LogicalOneRowRelation.class),
+                        hasDuplicateBaseTable[0]);
             } finally {
                 ctx.setStatementContext(original);
             }

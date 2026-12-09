@@ -468,6 +468,8 @@ public class HeartbeatMgr extends MasterDaemon {
                             && tBackendInfo.isSupportsNativeFileEncryption());
                     response.setLanceApproxModeSupported(tBackendInfo.isSetSupportsLanceApproxMode()
                             && tBackendInfo.isSupportsLanceApproxMode());
+                    response.setNativeFileEncryptionVersion(tBackendInfo.isSetNativeFileEncryptionVersion()
+                            ? tBackendInfo.getNativeFileEncryptionVersion() : 0);
                     ok = true;
                     return response;
                 } else {

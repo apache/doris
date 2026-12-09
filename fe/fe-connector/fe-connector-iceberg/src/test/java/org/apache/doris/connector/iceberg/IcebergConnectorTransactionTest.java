@@ -1764,8 +1764,11 @@ public class IcebergConnectorTransactionTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"before_commit,4", "staging,4", "cas,4", "before_commit,3", "staging,3", "cas,3"})
-    void distributedRewriteFencesFormatChangesThroughCommitReplay(String phase, int targetVersion) throws Exception {
+    @CsvSource({"before_commit,4,false", "staging,4,false", "cas,4,false",
+            "before_commit,3,false", "staging,3,false", "cas,3,false",
+            "before_commit,3,true", "staging,3,true", "cas,3,true"})
+    void distributedRewriteFencesFormatOrEncryptionChangesThroughCommitReplay(
+            String phase, int targetVersion, boolean encryptionChange) throws Exception {
         InMemoryCatalog catalog = freshCatalog();
         TableIdentifier id = TableIdentifier.of("db1", "format%race");
         Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(),
@@ -1778,8 +1781,14 @@ public class IcebergConnectorTransactionTest {
         AtomicBoolean changed = new AtomicBoolean();
         Runnable change = () -> {
             Assertions.assertFalse(changed.getAndSet(true));
-            concurrent.updateProperties().set(TableProperties.FORMAT_VERSION, Integer.toString(targetVersion))
-                    .set("test.concurrent-commit", "true").commit();
+            org.apache.iceberg.UpdateProperties update = concurrent.updateProperties()
+                    .set("test.concurrent-commit", "true");
+            if (encryptionChange) {
+                update.set(TableProperties.ENCRYPTION_TABLE_KEY, "fixture-master-key");
+            } else {
+                update.set(TableProperties.FORMAT_VERSION, Integer.toString(targetVersion));
+            }
+            update.commit();
         };
         TableOperations realOps = ((HasTableOperations) table).operations();
         Set<String> originalManifests = table.currentSnapshot().allManifests(table.io()).stream()
@@ -1811,9 +1820,10 @@ public class IcebergConnectorTransactionTest {
         if ("before_commit".equals(phase)) {
             change.run();
         }
-        if (targetVersion == 4) {
+        if (targetVersion == 4 || encryptionChange) {
             DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
-            Assertions.assertTrue(failure.getMessage().contains("format"), failure.getMessage());
+            Assertions.assertTrue(failure.getMessage().contains(encryptionChange ? "WRITE_UNAVAILABLE" : "format"),
+                    failure.getMessage());
             Assertions.assertEquals(snapshot, reloadCurrentSnapshot(catalog, id).snapshotId());
             Assertions.assertEquals(Collections.singleton(original), currentDataFiles(catalog.loadTable(id)).stream()
                     .map(DataFile::location).collect(java.util.stream.Collectors.toSet()));
@@ -1821,7 +1831,7 @@ public class IcebergConnectorTransactionTest {
                 Assertions.assertTrue(stagedMetadata.size() >= 2, "A real staged manifest and list must be checked");
                 for (String path : stagedMetadata) {
                     Assertions.assertFalse(((org.apache.iceberg.inmemory.InMemoryFileIO) realOps.io()).fileExists(path),
-                            "Definite precommit format rejection must clean staged metadata: " + path);
+                            "Definite precommit rejection must clean staged metadata: " + path);
                 }
                 for (String path : originalManifests) {
                     Assertions.assertTrue(realOps.io().newInputFile(path).exists());

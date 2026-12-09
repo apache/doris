@@ -42,6 +42,7 @@
 #include "service/http/http_headers.h"
 #include "service/http/http_request.h"
 #include "service/http/utils.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -162,12 +163,11 @@ TEST_F(StreamLoadTest, TestHeader) {
     }
 }
 
-TEST_F(StreamLoadTest, JsonBodySizeLimitPlusOneErrorIncludesExactBytes) {
-    const auto original_json_max_mb = config::streaming_load_json_max_mb;
-    Defer restore_json_max_mb {
-            [original_json_max_mb] { config::streaming_load_json_max_mb = original_json_max_mb; }};
+DORIS_TEST_CONFIG(StreamLoadTest, JsonBodySizeLimitPlusOneErrorIncludesExactBytes) {
     config::streaming_load_json_max_mb = 100;
+}
 
+TEST_F(StreamLoadTest, JsonBodySizeLimitPlusOneErrorIncludesExactBytes) {
     auto* evhttp_req = evhttp_request_new(nullptr, nullptr);
     HttpRequest req(evhttp_req);
     req.set_header(HttpHeaders::AUTHORIZATION, "Basic cm9vdDo=");
@@ -186,11 +186,11 @@ TEST_F(StreamLoadTest, JsonBodySizeLimitPlusOneErrorIncludesExactBytes) {
     evhttp_request_free(evhttp_req);
 }
 
-TEST_F(StreamLoadTest, CsvBodySizeLimitPlusOneErrorIncludesExactBytes) {
-    const auto original_max_mb = config::streaming_load_max_mb;
-    Defer restore_max_mb {[original_max_mb] { config::streaming_load_max_mb = original_max_mb; }};
+DORIS_TEST_CONFIG(StreamLoadTest, CsvBodySizeLimitPlusOneErrorIncludesExactBytes) {
     config::streaming_load_max_mb = 100;
+}
 
+TEST_F(StreamLoadTest, CsvBodySizeLimitPlusOneErrorIncludesExactBytes) {
     auto* evhttp_req = evhttp_request_new(nullptr, nullptr);
     HttpRequest req(evhttp_req);
     req.set_header(HttpHeaders::AUTHORIZATION, "Basic cm9vdDo=");
@@ -209,11 +209,11 @@ TEST_F(StreamLoadTest, CsvBodySizeLimitPlusOneErrorIncludesExactBytes) {
     evhttp_request_free(evhttp_req);
 }
 
-TEST_F(StreamLoadTest, HttpStreamBodySizeLimitPlusOneErrorIncludesExactBytes) {
-    const auto original_max_mb = config::streaming_load_max_mb;
-    Defer restore_max_mb {[original_max_mb] { config::streaming_load_max_mb = original_max_mb; }};
+DORIS_TEST_CONFIG(StreamLoadTest, HttpStreamBodySizeLimitPlusOneErrorIncludesExactBytes) {
     config::streaming_load_max_mb = 100;
+}
 
+TEST_F(StreamLoadTest, HttpStreamBodySizeLimitPlusOneErrorIncludesExactBytes) {
     auto* evhttp_req = evhttp_request_new(nullptr, nullptr);
     HttpRequest req(evhttp_req);
     req.set_header(HttpHeaders::AUTHORIZATION, "Basic cm9vdDo=");

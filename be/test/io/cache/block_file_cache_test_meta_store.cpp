@@ -26,6 +26,7 @@
 #include <tuple>
 
 #include "io/cache/block_file_cache_test_common.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 #if defined(__clang__)
@@ -53,31 +54,17 @@ void verify_meta_key(CacheBlockMetaStore& meta_store, int64_t tablet_id,
 
 } // namespace
 
-TEST_F(BlockFileCacheTest, version3_add_remove_restart) {
-    const auto old_enable_evict = config::enable_evict_file_cache_in_advance;
-    const auto old_disk_limit_percent = config::file_cache_enter_disk_resource_limit_mode_percent;
-    const auto old_dump_interval_ms = config::file_cache_background_lru_dump_interval_ms;
-    const auto old_dump_update_cnt_threshold =
-            config::file_cache_background_lru_dump_update_cnt_threshold;
-    const auto old_dump_tail_record_num = config::file_cache_background_lru_dump_tail_record_num;
-    const auto old_replay_interval_ms = config::file_cache_background_lru_log_replay_interval_ms;
-    Defer defer {[old_enable_evict, old_disk_limit_percent, old_dump_interval_ms,
-                  old_dump_update_cnt_threshold, old_dump_tail_record_num, old_replay_interval_ms] {
-        config::enable_evict_file_cache_in_advance = old_enable_evict;
-        config::file_cache_enter_disk_resource_limit_mode_percent = old_disk_limit_percent;
-        config::file_cache_background_lru_dump_interval_ms = old_dump_interval_ms;
-        config::file_cache_background_lru_dump_update_cnt_threshold = old_dump_update_cnt_threshold;
-        config::file_cache_background_lru_dump_tail_record_num = old_dump_tail_record_num;
-        config::file_cache_background_lru_log_replay_interval_ms = old_replay_interval_ms;
-    }};
-
+DORIS_TEST_CONFIG(BlockFileCacheTest, version3_add_remove_restart) {
     config::enable_evict_file_cache_in_advance = false;
     config::file_cache_enter_disk_resource_limit_mode_percent = 99;
     config::file_cache_background_lru_dump_interval_ms = 3000;
     config::file_cache_background_lru_dump_update_cnt_threshold = 0;
-    config::file_cache_background_lru_dump_tail_record_num =
-            2; // only dump last 2, to check dump works with meta store
+    // only dump last 2, to check dump works with meta store
+    config::file_cache_background_lru_dump_tail_record_num = 2;
     config::file_cache_background_lru_log_replay_interval_ms = 60 * 60 * 1000;
+}
+
+TEST_F(BlockFileCacheTest, version3_add_remove_restart) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -585,8 +572,11 @@ TEST_F(BlockFileCacheTest, version3_write_version_when_cache_dir_empty) {
     ASSERT_EQ(std::string(buf, static_cast<size_t>(ifs.gcount())), "3.0");
 }
 
-TEST_F(BlockFileCacheTest, clear_retains_meta_directory_and_clears_meta_entries) {
+DORIS_TEST_CONFIG(BlockFileCacheTest, clear_retains_meta_directory_and_clears_meta_entries) {
     config::enable_evict_file_cache_in_advance = false;
+}
+
+TEST_F(BlockFileCacheTest, clear_retains_meta_directory_and_clears_meta_entries) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -670,8 +660,11 @@ TEST_F(BlockFileCacheTest, clear_retains_meta_directory_and_clears_meta_entries)
     }
 }
 
-TEST_F(BlockFileCacheTest, handle_already_loaded_block_updates_size_and_tablet) {
+DORIS_TEST_CONFIG(BlockFileCacheTest, handle_already_loaded_block_updates_size_and_tablet) {
     config::enable_evict_file_cache_in_advance = false;
+}
+
+TEST_F(BlockFileCacheTest, handle_already_loaded_block_updates_size_and_tablet) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -849,6 +842,10 @@ protected:
     SyncPoint::CallbackGuard guard;
     std::unique_ptr<BlockFileCache> cache;
 };
+
+DORIS_TEST_SUITE_CONFIG(FileCacheLazyRestoreTest) {
+    declare_block_file_cache_test_config();
+}
 
 TEST_P(FileCacheLazyRestoreTest, RestoreAllFileBlocksBeforeBackgroundLoad) {
     const auto [lookup, unaligned] = GetParam();

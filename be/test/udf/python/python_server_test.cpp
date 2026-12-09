@@ -33,6 +33,7 @@
 #include "common/config.h"
 #include "common/status.h"
 #include "cpp/sync_point.h"
+#include "testutil/test_config.h"
 #include "udf/python/python_env.h"
 #include "udf/python/python_udf_client.h"
 #include "udf/python/python_udf_meta.h"
@@ -47,7 +48,6 @@ class PythonServerTest : public ::testing::Test {
 protected:
     std::string test_dir_;
     std::optional<std::string> original_doris_home_;
-    int original_max_python_process_num_ = 0;
 
     void SetUp() override {
         test_dir_ = fs::temp_directory_path().string() + "/python_server_test_" +
@@ -57,12 +57,10 @@ protected:
         if (const char* doris_home = std::getenv("DORIS_HOME")) {
             original_doris_home_ = doris_home;
         }
-        original_max_python_process_num_ = config::max_python_process_num;
     }
 
     void TearDown() override {
         // Restore configuration
-        config::max_python_process_num = original_max_python_process_num_;
 
         if (!test_dir_.empty() && fs::exists(test_dir_)) {
             fs::remove_all(test_dir_);
@@ -285,7 +283,7 @@ TEST_F(PythonServerTest, ForkEnqueuesBackgroundReapWhenKilledStartFailureIsNotRe
 
 TEST_F(PythonServerTest, EnsurePoolInitializedWithInvalidVersionFails) {
     PythonServerManager mgr;
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     PythonVersion invalid_version("3.99.99", "/non/existent/path", "/non/existent/python");
 
@@ -301,7 +299,7 @@ TEST_F(PythonServerTest, EnsurePoolInitializedWithInvalidVersionFails) {
 
 TEST_F(PythonServerTest, EnsurePoolInitializedRetriesAfterRuntimeIsRepaired) {
     setup_doris_home();
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     // The first executable starts but never publishes its Flight socket. This reproduces a real
     // worker-start failure and verifies that the pool does not remain stuck in INITIALIZING.
@@ -412,7 +410,7 @@ TEST_F(PythonServerTest, ShutdownCalledMultipleTimesDoesNotCrash) {
 
 TEST_F(PythonServerTest, ShutdownAfterFailedInitializationDoesNotCrash) {
     PythonServerManager mgr;
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     // Try initialization first (expected to fail)
     PythonVersion invalid_version("3.99.99", "/bad/path", "/bad/python");
@@ -427,7 +425,7 @@ TEST_F(PythonServerTest, GetProcessFromStoppedPoolReturnsUnavailable) {
     setup_doris_home();
     std::string python_path = create_fake_python_with_socket_creation();
 
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -483,7 +481,7 @@ TEST_F(PythonServerTest, BroadcastActionWithInvalidProcessUriReturnsError) {
 
 TEST_F(PythonServerTest, GetClientWithInvalidVersionFails) {
     PythonServerManager mgr;
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     PythonVersion invalid_version("3.9.16", "/invalid/path", "/invalid/python");
     PythonUDFMeta meta;
@@ -508,7 +506,7 @@ TEST_F(PythonServerTest, GetClientWithInvalidVersionFails) {
 TEST_F(PythonServerTest, DestructorCleansUpResources) {
     setup_doris_home();
     std::string python_path = create_fake_python_with_socket_creation();
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     ProcessPtr process;
     std::string socket_path;
@@ -563,7 +561,7 @@ TEST_F(PythonServerTest, EnsurePoolInitializedSuccess) {
     std::string python_path = create_fake_python_with_socket_creation();
 
     // Limit process pool to 1 to speed up the test
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -581,7 +579,7 @@ TEST_F(PythonServerTest, EnsurePoolInitializedSucceedsWithOneStuckWorkerAndOneUs
     setup_doris_home();
     std::string python_path = create_fake_python_with_one_stuck_and_others_socket("python3.mixed");
 
-    config::max_python_process_num = 2;
+    test::set_config(config::max_python_process_num, 2);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -608,7 +606,7 @@ TEST_F(PythonServerTest, EnsurePoolInitializedIdempotent) {
     setup_doris_home();
     std::string python_path = create_fake_python_with_socket_creation();
 
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -637,7 +635,7 @@ TEST_F(PythonServerTest, GetProcessFromInitializedPool) {
     setup_doris_home();
     std::string python_path = create_fake_python_with_socket_creation();
 
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -661,7 +659,7 @@ TEST_F(PythonServerTest, GetProcessRecreatesDeadProcessWhenNoAliveProcess) {
     setup_doris_home();
     std::string python_path = create_fake_python_with_socket_creation();
 
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -693,7 +691,7 @@ TEST_F(PythonServerTest, GetProcessSkipsDeadProcessWhenAliveProcessExists) {
     setup_doris_home();
     std::string python_path = create_fake_python_with_socket_creation();
 
-    config::max_python_process_num = 3;
+    test::set_config(config::max_python_process_num, 3);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -751,7 +749,7 @@ TEST_F(PythonServerTest, ShutdownWithRunningProcesses) {
     setup_doris_home();
     std::string python_path = create_fake_python_with_socket_creation();
 
-    config::max_python_process_num = 2;
+    test::set_config(config::max_python_process_num, 2);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -779,7 +777,7 @@ TEST_F(PythonServerTest, MultipleVersionPools) {
     std::string python39_path = create_fake_python_with_socket_creation("python3.9");
     std::string python310_path = install_fake_python("python3.10");
 
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     PythonServerManager mgr;
     PythonVersion version39("3.9.16", test_dir_, python39_path);
@@ -805,7 +803,7 @@ TEST_F(PythonServerTest, MultipleVersionPools) {
 TEST_F(PythonServerTest, EnsurePoolInitializedForDifferentVersionsDoesNotShareVersionLock) {
     setup_doris_home();
 
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     std::string python39_path = create_fake_python_with_socket_creation();
     std::string python310_path = install_fake_python("python3.10");
@@ -891,7 +889,7 @@ TEST_F(PythonServerTest, CheckAndRecreateProcessesRecreatesDeadProcess) {
     setup_doris_home();
     std::string python_path = create_fake_python_with_socket_creation();
 
-    config::max_python_process_num = 3;
+    test::set_config(config::max_python_process_num, 3);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -930,7 +928,7 @@ TEST_F(PythonServerTest, CheckAndRecreateProcessesSkipsRepairingPool) {
     setup_doris_home();
     std::string python_path = create_fake_python_with_socket_creation();
 
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -969,7 +967,7 @@ TEST_F(PythonServerTest, CheckAndRecreateProcessesSkipsUninitializedPool) {
     setup_doris_home();
     std::string python_path = create_fake_python_with_socket_creation();
 
-    config::max_python_process_num = 1;
+    test::set_config(config::max_python_process_num, 1);
 
     PythonServerManager mgr;
     PythonVersion version("3.9.16", test_dir_, python_path);
@@ -998,7 +996,7 @@ TEST_F(PythonServerTest, CheckAndRecreateProcessesKeepsDeadSlotsWhenRecreateFail
     setup_doris_home();
     std::string python_path = create_fake_python_with_socket_creation();
 
-    config::max_python_process_num = 2;
+    test::set_config(config::max_python_process_num, 2);
 
     PythonServerManager mgr;
     PythonVersion live_version("3.9.16", test_dir_, python_path);

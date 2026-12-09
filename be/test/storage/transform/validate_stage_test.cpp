@@ -32,6 +32,7 @@
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/rowset/segment_creator.h"
 #include "storage/transform/block_transform.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -320,8 +321,7 @@ TEST_F(ValidateStageTest, V5_FixedPartialUpdateAcceptsNarrowWidth) {
     ASSERT_TRUE(pui->init(kTabletId, 1, *schema, UniqueKeyUpdateModePB::UPDATE_FIXED_COLUMNS,
                           PartialUpdateNewRowPolicyPB::APPEND, {"k"}, false, 0, 0, "UTC", "")
                         .ok());
-    RowsetId new_rsid;
-    new_rsid.init(8302);
+    const auto new_rsid = fixture_rowset_id(8302);
 
     RowsetWriterContext rwc = direct_rwc(schema);
     rwc.tablet_id = kTabletId;
@@ -349,9 +349,9 @@ TEST_F(ValidateStageTest, V5_FixedPartialUpdateAcceptsNarrowWidth) {
     }
 
     auto saved = config::enable_merge_on_write_correctness_check;
-    config::enable_merge_on_write_correctness_check = false;
+    test::set_config(config::enable_merge_on_write_correctness_check, false);
     auto st = chain.apply(ctx, &block);
-    config::enable_merge_on_write_correctness_check = saved;
+    test::set_config(config::enable_merge_on_write_correctness_check, saved);
     ASSERT_TRUE(st.ok()) << st;
 
     ASSERT_EQ(block.columns(), schema->num_columns());
@@ -373,8 +373,7 @@ TEST_F(ValidateStageTest, V6V7_FixedPartialUpdateRejectsBadWidth) {
     ASSERT_TRUE(pui->init(kTabletId, 1, *schema, UniqueKeyUpdateModePB::UPDATE_FIXED_COLUMNS,
                           PartialUpdateNewRowPolicyPB::APPEND, {"k"}, false, 0, 0, "UTC", "")
                         .ok());
-    RowsetId new_rsid;
-    new_rsid.init(8402);
+    const auto new_rsid = fixture_rowset_id(8402);
     RowsetWriterContext rwc = direct_rwc(schema);
     rwc.tablet_id = kTabletId;
     rwc.tablet = tablet;

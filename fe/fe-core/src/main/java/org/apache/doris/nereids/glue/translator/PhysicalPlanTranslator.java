@@ -853,6 +853,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 pluginScanNode.setTopnLazyMaterializedColumns(
                         lazyColumnNames(((PhysicalLazyMaterializeFileScan) fileScan).getLazySlots()));
             }
+            fileScan.getVectorSearch().ifPresent(pluginScanNode::setVectorSearch);
             // Forward TABLESAMPLE (mirrors the legacy Hive branch below). Whether it is actually applied
             // is decided in PluginDrivenScanNode by the connector's supportsTableSample() capability: a
             // connector whose split ranges carry byte lengths (Hive) samples; the others no-op with a
@@ -1160,14 +1161,23 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         return exprs;
     }
 
+    static void populateSearchPrefilter(PhysicalTVFRelation relation, ScanNode node,
+            PlanTranslatorContext context) {
+        if (!relation.getSearchPrefilter().isEmpty()) {
+            ((PluginDrivenScanNode) node).setVectorPrefilter(relation.getSearchPrefilter().stream()
+                    .map(expression -> ExpressionTranslator.translate(expression, context))
+                    .collect(Collectors.toList()));
+        }
+    }
+
     @Override
     public PlanFragment visitPhysicalTVFRelation(PhysicalTVFRelation tvfRelation, PlanTranslatorContext context) {
+        TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
         List<Slot> slots = tvfRelation.getOutput();
         TupleDescriptor tupleDescriptor = generateTupleDesc(slots, tvfRelation.getFunction().getTable(), context);
-
-        TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
         SessionVariable sv = ConnectContext.get().getSessionVariable();
         ScanNode scanNode = catalogFunction.getScanNode(context.nextPlanNodeId(), tupleDescriptor, sv);
+        populateSearchPrefilter(tvfRelation, scanNode, context);
         if (context.getRelationPushAggOp(tvfRelation.getRelationId()) == TPushAggOp.COUNT) {
             scanNode.setPushDownAggNoGrouping(TPushAggOp.COUNT);
             scanNode.setPushDownCountSlotIds(ImmutableList.of());
@@ -2919,12 +2929,12 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     @Override
     public PlanFragment visitPhysicalLazyMaterializeTVFScan(PhysicalLazyMaterializeTVFScan tvfRelation,
             PlanTranslatorContext context) {
+        TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
         List<Slot> slots = tvfRelation.getOutput();
         TupleDescriptor tupleDescriptor = generateTupleDesc(slots, tvfRelation.getFunction().getTable(), context);
-
-        TableValuedFunctionIf catalogFunction = tvfRelation.getFunction().getCatalogFunction();
         SessionVariable sv = ConnectContext.get().getSessionVariable();
         ScanNode scanNode = catalogFunction.getScanNode(context.nextPlanNodeId(), tupleDescriptor, sv);
+        populateSearchPrefilter(tvfRelation, scanNode, context);
         if (scanNode instanceof PluginDrivenScanNode) {
             ((PluginDrivenScanNode) scanNode).setTopnLazyMaterializedColumns(
                     lazyColumnNames(tvfRelation.getLazySlots()));

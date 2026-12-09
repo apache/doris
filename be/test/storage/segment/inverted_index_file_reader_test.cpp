@@ -42,6 +42,7 @@
 #include "storage/options.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "util/debug_points.h"
 
@@ -317,13 +318,13 @@ TEST_F(InvertedIndexFileReaderTest, TestV2ReadNotFoundReturnsFileNotFound) {
                            InvertedIndexStorageFormatPB::V2, file_info);
 
     const auto old_enable = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     const std::string point = "LocalFileReader::read_at_impl.io_error";
     DebugPoints::instance()->add_with_params(
             point, {{"errno", std::to_string(ENOENT)}, {"sub_path", "read_not_found"}});
     Status status = reader.init(4096);
     DebugPoints::instance()->remove(point);
-    config::enable_debug_points = old_enable;
+    test::set_config(config::enable_debug_points, old_enable);
 
     EXPECT_FALSE(status.ok());
     EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND);
