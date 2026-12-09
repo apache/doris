@@ -85,6 +85,38 @@ struct ScanResult {
     int64_t pages = 0;
     int64_t range_filtered = 0;
 };
+
+class CountingNotNullPredicate final : public ColumnPredicate {
+public:
+    CountingNotNullPredicate(uint32_t column_id, std::string column_name)
+            : ColumnPredicate(column_id, std::move(column_name), PrimitiveType::TYPE_INT) {}
+
+    PredicateType type() const override { return PredicateType::IS_NOT_NULL; }
+
+    std::shared_ptr<ColumnPredicate> clone(uint32_t column_id) const override {
+        return std::make_shared<CountingNotNullPredicate>(column_id, _col_name);
+    }
+
+    int evaluate_calls() const { return _evaluate_calls; }
+
+private:
+    uint16_t _evaluate_inner(const IColumn& column, uint16_t* sel, uint16_t size) const override {
+        ++_evaluate_calls;
+        const auto* nullable = check_and_get_column<ColumnNullable>(column);
+        if (nullable == nullptr || !nullable->has_null()) {
+            return size;
+        }
+        uint16_t new_size = 0;
+        for (uint16_t i = 0; i < size; ++i) {
+            if (!nullable->is_null_at(sel[i])) {
+                sel[new_size++] = sel[i];
+            }
+        }
+        return new_size;
+    }
+
+    mutable int _evaluate_calls = 0;
+};
 } // namespace
 
 class SegmentIteratorTopNRuntimeFilterTest : public testing::Test {
@@ -943,7 +975,7 @@ TEST_F(SegmentIteratorDenseSelectorIntegrationTest, DenseShortCircuitStopsAtEmpt
     options.block_row_max = kDenseSelectorBlockRows;
 
     auto is_null = NullPredicate::create_shared(1, "c1", true, TYPE_INT);
-    auto is_not_null = NullPredicate::create_shared(2, "c2", false, TYPE_INT);
+    auto is_not_null = std::make_shared<CountingNotNullPredicate>(2, "c2");
     options.column_predicates = {
             ComparisonPredicateBase<TYPE_INT, PredicateType::GT>::create_shared(
                     0, "c0", Field::create_field<TYPE_INT>(0)),
@@ -958,6 +990,7 @@ TEST_F(SegmentIteratorDenseSelectorIntegrationTest, DenseShortCircuitStopsAtEmpt
     // IDs 1–7 all have a non-NULL c1, so the first deferred predicate exhausts the selector.
     EXPECT_EQ(is_null->_predicate_input_rows_counter->value(), 7);
     EXPECT_EQ(is_not_null->_predicate_input_rows_counter->value(), 0);
+    EXPECT_EQ(is_not_null->evaluate_calls(), 0);
     EXPECT_EQ(_stats.rows_short_circuit_cond_filtered, 7);
 }
 
