@@ -58,7 +58,7 @@ suite("test_hudi_uuid", "p0,external,hudi,external_docker,external_docker_hudi")
     try {
         String output = executeCommand("${dockerCommand} exec ${container} bash -lc " +
                 "'${javaCommand} env ${database} register'")
-        assertEquals(6, output.readLines().count { it.startsWith("HUDI_UUID_VERIFIED ") })
+        assertEquals(8, output.readLines().count { it.startsWith("HUDI_UUID_VERIFIED ") })
         String ip = context.config.otherConfigs.get("externalEnvIp")
         String hmsPort = context.config.otherConfigs.get("hudiHmsPort")
         String minioPort = context.config.otherConfigs.get("hudiMinioPort")
@@ -69,8 +69,8 @@ suite("test_hudi_uuid", "p0,external,hudi,external_docker,external_docker_hudi")
             's3.endpoint'='http://${ip}:${minioPort}', 's3.access_key'='${accessKey}',
             's3.secret_key'='${secretKey}', 's3.region'='us-east-1', 'use_path_style'='true')"""
         sql "SET batch_size = 2"
-        for (String encoding : ["string", "fixed"]) {
-            for (String mode : ["cow", "mor", "orc_cow"]) {
+        for (String encoding : ["string", "fixed", "annotated"]) {
+            for (String mode : encoding == "annotated" ? ["cow"] : ["cow", "mor", "orc_cow"]) {
                 String table = "${catalog}.${database}.uuid_${encoding}_${mode}"
                 "qt_${encoding}_${mode}_schema" "DESCRIBE ${table}"
                 // Hudi ORC COW uses the native reader; the Hudi JNI bridge handles Parquet records.
@@ -92,6 +92,14 @@ suite("test_hudi_uuid", "p0,external,hudi,external_docker,external_docker_hudi")
                     "qt_${tag}_nested_null" """SELECT COUNT(*) FROM ${table}
                         WHERE element_at(ids, 2) IS NOT NULL OR element_at(by_name, 'absent') IS NOT NULL"""
                 }
+            }
+        }
+        sql "SET force_jni_scanner = false"
+        // A file-local predicate must not hide physical NULLs from the required table-root check.
+        for (String predicate : ["id = 2", "2 = id", "id IN (2)", "id NOT IN (1)"]) {
+            test {
+                sql "SELECT id FROM ${catalog}.${database}.uuid_required_null_cow WHERE ${predicate}"
+                exception "Default expression produced NULL for non-nullable table column"
             }
         }
     } finally {

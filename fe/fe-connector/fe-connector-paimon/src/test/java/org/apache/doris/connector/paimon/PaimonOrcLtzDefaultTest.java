@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.paimon;
 
+import com.sun.net.httpserver.HttpServer;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
@@ -35,6 +36,7 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.FileRecordIterator;
 import org.apache.paimon.reader.FileRecordReader;
 import org.apache.paimon.reader.ReadBatchSizer;
+import org.apache.paimon.rest.RESTCatalog;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
@@ -46,6 +48,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
@@ -55,6 +59,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 class PaimonOrcLtzDefaultTest {
     private static final String LEGACY = OrcOptions.ORC_TIMESTAMP_LTZ_LEGACY_TYPE.key();
@@ -116,6 +121,59 @@ class PaimonOrcLtzDefaultTest {
                 adapter.alterTable(id, Collections.singletonList(SchemaChange.setOption("snapshot.num-retained.max", "100")));
                 Assertions.assertEquals(oldOption, ((FileStoreTable) catalog.getTable(id)).schema().options().get(LEGACY));
             }
+        }
+    }
+
+    @Test
+    void registerExistingStorageWithoutChangingEncoding(@TempDir Path warehouse) throws Exception {
+        AtomicReference<String> requestBody = new AtomicReference<>();
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            requestBody.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+            byte[] response = "{}".getBytes(StandardCharsets.UTF_8);
+            exchange.sendResponseHeaders(200, response.length);
+            try (java.io.OutputStream output = exchange.getResponseBody()) {
+                output.write(response);
+            }
+        });
+        server.start();
+        try {
+            Options options = new Options();
+            options.set("uri", "http://127.0.0.1:" + server.getAddress().getPort());
+            options.set("prefix", "test-prefix");
+            options.set("token.provider", "bear");
+            options.set("token", "test-token");
+            try (RESTCatalog catalog = new RESTCatalog(CatalogContext.create(options), false)) {
+                PaimonCatalogOps adapter = new PaimonCatalogOps.CatalogBackedPaimonCatalogOps(catalog);
+                for (String format : Arrays.asList("orc", "parquet")) {
+                    for (String legacy : Arrays.asList(null, "true", "false")) {
+                        Path location = warehouse.resolve(format + "_" + legacy);
+                        org.apache.paimon.fs.Path path = new org.apache.paimon.fs.Path(location.toUri());
+                        FileSystemSchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), path);
+                        Schema.Builder stored = Schema.newBuilder().column("id", DataTypes.INT())
+                                .option("file.format", format);
+                        if (legacy != null) {
+                            stored.option(LEGACY, legacy);
+                        }
+                        long schemaId = manager.createTable(stored.build()).id();
+                        Schema supplied = Schema.newBuilder().column("id", DataTypes.INT())
+                                .option("path", path.toString()).option("file.format", format).build();
+                        // Exercise RESTCatalog's real existing-location validation before its HTTP request.
+                        adapter.createTable(Identifier.create("db", format + "_" + legacy), supplied, false);
+                        Assertions.assertNotNull(requestBody.get());
+                        Assertions.assertEquals(schemaId, manager.latest().get().id());
+                        Assertions.assertEquals(legacy, manager.latest().get().options().get(LEGACY));
+                    }
+                }
+                Path location = warehouse.resolve("new_external_storage");
+                adapter.createTable(Identifier.create("db", "new_external_storage"),
+                        Schema.newBuilder().column("id", DataTypes.INT())
+                                .option("path", location.toUri().toString()).build(), false);
+                Assertions.assertTrue(requestBody.get().contains(LEGACY));
+                Assertions.assertTrue(requestBody.get().contains("false"));
+            }
+        } finally {
+            server.stop(0);
         }
     }
 

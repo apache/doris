@@ -65,10 +65,27 @@ public class HudiUuidMappingTest {
 
     @Test
     public void testNamedUuidBytesCarrier() {
-        // Avro's built-in UUID validator accepts STRING/FIXED; retain named BYTES compatibility too.
+        // This compatibility mapping is in-memory only; Avro ignores this nonstandard type on parse.
         Schema bytes = new LogicalType("uuid").addToSchema(Schema.create(Schema.Type.BYTES));
         Assertions.assertEquals(ConnectorType.of("UUID"), HudiTypeMapping.fromAvroSchema(bytes));
         Assertions.assertEquals("binary", HudiTypeMapping.toHiveTypeString(bytes));
+    }
+
+    @Test
+    public void testPersistedUuidLogicalTypesRespectAvroValidation() {
+        for (Schema schema : Arrays.asList(Schema.create(Schema.Type.STRING),
+                Schema.createFixed("uuid_fixed", null, null, 16))) {
+            Schema stored = LogicalTypes.uuid().addToSchema(schema);
+            Schema restored = new Schema.Parser().parse(stored.toString());
+            Assertions.assertEquals(ConnectorType.of("UUID"), HudiTypeMapping.fromAvroSchema(restored));
+        }
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> LogicalTypes.uuid().addToSchema(Schema.create(Schema.Type.BYTES)));
+        Schema bytes = new LogicalType("uuid").addToSchema(Schema.create(Schema.Type.BYTES));
+        Schema restored = new Schema.Parser().parse(bytes.toString());
+        Assertions.assertNull(restored.getLogicalType());
+        Assertions.assertEquals(ConnectorType.of("STRING"), HudiTypeMapping.fromAvroSchema(restored));
+        Assertions.assertEquals("string", HudiTypeMapping.toHiveTypeString(restored));
     }
 
     @Test

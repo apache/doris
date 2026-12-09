@@ -168,6 +168,19 @@ public class CreateHudiUuidFixtures {
             }
             System.out.println("HUDI_UUID_VERIFIED " + name + " 3");
         }
+        for (boolean nullableId : new boolean[] {false, true}) {
+            String name = nullableId ? "uuid_required_null_cow" : "uuid_annotated_cow";
+            Schema schema = schema(name, false);
+            Path tablePath = new Path(databasePath, name);
+            Configuration writerConf = new Configuration(conf);
+            writerConf.setBoolean("parquet.avro.write-parquet-uuid", !nullableId);
+            createTable(writerConf, tablePath, name, schema, false, false, nullableId);
+            verify(writerConf, tablePath, false, false, nullableId);
+            if ("register".equals(args[2])) {
+                register(conf, args[1], databasePath, name, tablePath, false, false, false);
+            }
+            System.out.println("HUDI_UUID_VERIFIED " + name + " 3");
+        }
     }
 
     private static Schema schema(String name, boolean fixed) {
@@ -239,6 +252,11 @@ public class CreateHudiUuidFixtures {
 
     private static void createTable(Configuration conf, Path path, String name, Schema schema, boolean mor, boolean orc)
             throws Exception {
+        createTable(conf, path, name, schema, mor, orc, false);
+    }
+
+    private static void createTable(Configuration conf, Path path, String name, Schema schema, boolean mor, boolean orc,
+            boolean nullableId) throws Exception {
         HoodieTableMetaClient meta = HoodieTableMetaClient.newTableBuilder()
                 .setTableType(mor ? HoodieTableType.MERGE_ON_READ : HoodieTableType.COPY_ON_WRITE)
                 .setTableName(name).setRecordKeyFields("id").setPopulateMetaFields(true).setPartitionFields("")
@@ -256,11 +274,27 @@ public class CreateHudiUuidFixtures {
                 writer.writeAvro("3", row(schema, 3, null, FIRST, baseName));
             }
         } else {
+            Schema fileSchema = schema;
+            if (nullableId) {
+                // Model an older optional file followed by a required table-schema evolution.
+                fileSchema = Schema.createRecord(name, null, null, false);
+                List<Schema.Field> fields = new ArrayList<>();
+                for (Schema.Field field : schema.getFields()) {
+                    fields.add(new Schema.Field(field.name(), field.name().equals("id")
+                            ? Schema.createUnion(Schema.create(Schema.Type.NULL), field.schema())
+                            : field.schema()));
+                }
+                fileSchema.setFields(fields);
+            }
             try (ParquetWriter<GenericRecord> writer = AvroParquetWriter.<GenericRecord>builder(new Path(path, baseName))
-                    .withSchema(schema).withConf(conf).build()) {
-                writer.write(row(schema, 1, NORMAL, FIRST, baseName));
-                writer.write(row(schema, 2, HIGH, FIRST, baseName));
-                writer.write(row(schema, 3, null, FIRST, baseName));
+                    .withSchema(fileSchema).withConf(conf).build()) {
+                writer.write(row(fileSchema, 1, NORMAL, FIRST, baseName));
+                writer.write(row(fileSchema, 2, HIGH, FIRST, baseName));
+                GenericRecord last = row(fileSchema, 3, null, FIRST, baseName);
+                if (nullableId) {
+                    last.put("id", null);
+                }
+                writer.write(last);
             }
         }
         HoodieWriteStat stat = new HoodieWriteStat();
@@ -312,6 +346,11 @@ public class CreateHudiUuidFixtures {
     }
 
     private static void verify(Configuration conf, Path path, boolean fixed, boolean mor) throws Exception {
+        verify(conf, path, fixed, mor, false);
+    }
+
+    private static void verify(Configuration conf, Path path, boolean fixed, boolean mor, boolean nullableId)
+            throws Exception {
         String baseName = FSUtils.makeBaseFileName(FIRST, "0-0-0", FILE_ID, ".parquet");
         Path base = new Path(path, baseName);
         FileSplit baseSplit = new FileSplit(base, 0, base.getFileSystem(conf).getFileStatus(base).getLen(),
@@ -351,7 +390,8 @@ public class CreateHudiUuidFixtures {
             ArrayWritable value = reader.createValue();
             while (reader.next(reader.createKey(), value)) {
                 Writable[] fields = value.get();
-                int id = ((IntWritable) fields[5]).get();
+                Integer id = fields[5] == null || fields[5] instanceof NullWritable
+                        ? null : ((IntWritable) fields[5]).get();
                 Writable uuid = fields[6];
                 String text = null;
                 if (uuid instanceof Text) {
@@ -376,7 +416,7 @@ public class CreateHudiUuidFixtures {
         Map<Integer, String> expected = new HashMap<>();
         expected.put(1, mor ? MAXIMUM : NORMAL);
         expected.put(2, HIGH);
-        expected.put(3, null);
+        expected.put(nullableId ? null : 3, null);
         if (mor) {
             expected.put(4, ZERO);
         }

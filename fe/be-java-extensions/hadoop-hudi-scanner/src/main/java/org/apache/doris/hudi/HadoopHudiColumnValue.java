@@ -30,6 +30,7 @@ import org.apache.hadoop.hive.serde2.objectinspector.StructField;
 import org.apache.hadoop.hive.serde2.objectinspector.StructObjectInspector;
 import org.apache.hadoop.hive.serde2.objectinspector.primitive.DateObjectInspector;
 import org.apache.hadoop.hive.serde2.objectinspector.primitive.TimestampObjectInspector;
+import org.apache.hadoop.io.BytesWritable;
 import org.apache.hadoop.io.LongWritable;
 import org.apache.hadoop.io.Text;
 
@@ -115,18 +116,28 @@ public class HadoopHudiColumnValue implements ColumnValue {
         if (fieldData instanceof Text) {
             return UUID.fromString(fieldData.toString());
         }
+        // A Hive string inspector decodes UUID-annotated FIXED bytes as UTF-8 and loses their identity.
+        // The writable's capacity may exceed its logical length, so inspect only the valid bytes.
+        if (fieldData instanceof BytesWritable) {
+            BytesWritable writable = (BytesWritable) fieldData;
+            return uuidFromBytes(writable.getBytes(), writable.getLength());
+        }
         Object value = inspectObject();
         if (value instanceof byte[]) {
             byte[] bytes = (byte[]) value;
-            if (bytes.length == 16) {
-                // Avro FIXED uses network byte order, independently of the JNI vector's native layout.
-                ByteBuffer buffer = ByteBuffer.wrap(bytes);
-                return new UUID(buffer.getLong(), buffer.getLong());
-            }
-            // A binary Hive inspector may expose an original Parquet STRING as UTF-8 bytes.
-            return UUID.fromString(new String(bytes, StandardCharsets.UTF_8));
+            return uuidFromBytes(bytes, bytes.length);
         }
         return UUID.fromString(value.toString());
+    }
+
+    private static UUID uuidFromBytes(byte[] bytes, int length) {
+        if (length == 16) {
+            // Avro FIXED uses network byte order, independently of the JNI vector's native layout.
+            ByteBuffer buffer = ByteBuffer.wrap(bytes, 0, length);
+            return new UUID(buffer.getLong(), buffer.getLong());
+        }
+        // A binary Hive inspector may expose an original Parquet STRING as UTF-8 bytes.
+        return UUID.fromString(new String(bytes, 0, length, StandardCharsets.UTF_8));
     }
 
 

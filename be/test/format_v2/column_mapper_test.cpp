@@ -707,14 +707,14 @@ private:
     const std::string _expr_name = "Int64BinaryPredicateExpr";
 };
 
-VExprSPtr create_in_predicate() {
+VExprSPtr create_in_predicate(bool is_not_in = false) {
     TExprNode node;
     node.__set_node_type(TExprNodeType::IN_PRED);
     node.__set_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
     node.__set_is_nullable(false);
     node.__set_num_children(0);
     TInPredicate in_predicate;
-    in_predicate.__set_is_not_in(false);
+    in_predicate.__set_is_not_in(is_not_in);
     node.__set_in_predicate(in_predicate);
     return VInPredicate::create_shared(node);
 }
@@ -2297,6 +2297,45 @@ TEST_F(ColumnMapperCastTest, NullableFileRootsKeepRequiredPredicatesAboveReader)
             ASSERT_TRUE(status.ok()) << status;
             EXPECT_EQ(request.conjuncts.empty(), !table_nullable);
             EXPECT_EQ(request.predicate_columns.size() + request.non_predicate_columns.size(), 1);
+        }
+    }
+}
+
+TEST_F(ColumnMapperCastTest, NullableFileRootsKeepComparisonAndInAboveReader) {
+    for (bool table_nullable : {false, true}) {
+        for (bool with_global_indices : {false, true}) {
+            for (int predicate_kind = 0; predicate_kind < 4; ++predicate_kind) {
+                const auto table_type = table_nullable ? make_nullable(i64()) : i64();
+                const auto table_column = name_col("value", table_type);
+                const auto file_column = name_col("value", make_nullable(i32()), 5);
+                const auto slot = table_slot(0, 0, table_type, "value");
+                const auto boundary = literal(table_type, Field::create_field<TYPE_BIGINT>(20));
+                VExprSPtr predicate;
+                if (predicate_kind < 2) {
+                    predicate =
+                            binary_predicate(TExprOpcode::EQ, predicate_kind == 0 ? slot : boundary,
+                                             predicate_kind == 0 ? boundary : slot);
+                } else {
+                    predicate = create_in_predicate(predicate_kind == 3);
+                    predicate->add_child(slot);
+                    predicate->add_child(boundary);
+                }
+                TableFilter filter {.conjunct = VExprContext::create_shared(predicate),
+                                    .global_indices = {GlobalIndex(0)}};
+                if (!with_global_indices) {
+                    filter.global_indices.clear();
+                }
+                TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
+                ASSERT_TRUE(mapper.create_mapping({table_column}, {}, {file_column}).ok());
+                FileScanRequest request;
+                auto status =
+                        mapper.create_scan_request({filter}, {table_column}, &request, &state);
+                ASSERT_TRUE(status.ok()) << status;
+                // Filtering [NULL, 20] first would hide a violation of a required table root.
+                EXPECT_EQ(request.conjuncts.empty(), !table_nullable)
+                        << "predicate_kind=" << predicate_kind
+                        << ", with_global_indices=" << with_global_indices;
+            }
         }
     }
 }

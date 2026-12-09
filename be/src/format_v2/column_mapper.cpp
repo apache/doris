@@ -979,6 +979,24 @@ static bool can_filter_before_table_nullability_alignment(const DataTypePtr& fil
     return !file_type->is_nullable() || table_type->is_nullable();
 }
 
+static bool can_filter_before_root_nullability_alignment(
+        const VExprSPtr& expr,
+        const std::map<GlobalIndex, FileSlotRewriteInfo>& global_to_file_slot) {
+    if (const auto impl = expr->get_impl(); impl != nullptr) {
+        return can_filter_before_root_nullability_alignment(impl, global_to_file_slot);
+    }
+    if (expr->is_slot_ref()) {
+        const auto* slot = assert_cast<const VSlotRef*>(expr.get());
+        const auto it = global_to_file_slot.find(slot_ref_global_index(*slot));
+        return it == global_to_file_slot.end() ||
+               can_filter_before_table_nullability_alignment(it->second.file_type,
+                                                             it->second.table_type);
+    }
+    return std::ranges::all_of(expr->children(), [&](const auto& child) {
+        return can_filter_before_root_nullability_alignment(child, global_to_file_slot);
+    });
+}
+
 static const ColumnMapping* find_projected_child_mapping(const ColumnMapping& mapping,
                                                          int32_t file_local_id) {
     const auto child_it = std::ranges::find_if(
@@ -1318,13 +1336,6 @@ static VExprSPtr rewrite_struct_or_slot_expr_to_file_expr(
         // unmapped, so the file slot carries only a partial value: any file-local evaluation under
         // this slot (whole-root casts included) would use a different value than the user sees.
         // Keep such predicates above NativeTableReader instead of filtering on the physical row.
-        *can_localize = false;
-        return expr;
-    }
-    // Required roots must pass table nullability validation before a predicate can discard NULL
-    // rows or cast away the file's Nullable wrapper, just like required nested leaves.
-    if (!can_filter_before_table_nullability_alignment(rewrite_info.file_type,
-                                                       rewrite_info.table_type)) {
         *can_localize = false;
         return expr;
     }
@@ -2957,6 +2968,11 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
             const auto predicate = impl != nullptr ? impl : root;
             if (!predicate->is_deterministic() ||
                 !table_filter_has_only_local_entries(table_filter, _filter_entries)) {
+                continue;
+            }
+            // Every rewrite, including comparison/IN fast paths, must retain physical NULLs until
+            // TableReader validates required roots. Filter metadata can omit the referenced slots.
+            if (!can_filter_before_root_nullability_alignment(predicate, global_to_file_slot)) {
                 continue;
             }
             // Scanner evaluates the original conjunct after final materialization. Only predicates
