@@ -35,6 +35,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalProject;
 import org.apache.doris.nereids.trees.plans.physical.RuntimeFilter;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.planner.ExchangeNode;
+import org.apache.doris.planner.HashJoinNode;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.PlanNode;
 import org.apache.doris.qe.SessionVariable;
@@ -131,13 +132,32 @@ public class RuntimeFilterExchangeTest extends SSBTestBase {
     }
 
     @Test
-    void testBlockDedupDoesNotCertifyComputedProbeBelowExchange() {
+    void testBlockDedupCertifiesComputedProbeBelowExchange() {
         connectContext.getSessionVariable().enableRuntimeFilterDedupOnExchange = true;
         TranslatedPlan plan = translate("select x from (select lo_custkey + 1 as x from lineorder) t"
                 + " join [shuffle] customer on x = c_custkey");
-        Assertions.assertFalse(plan.exchangeTargets().isEmpty());
-        Assertions.assertTrue(plan.filters.getLegacyFilters().stream()
-                .noneMatch(filter -> filter.toThrift().isSetBlockDedupTargetIds()));
+        Assertions.assertEquals(1, plan.exchangeTargets().size());
+        ExchangeTarget receiver = plan.exchangeTargets().get(0);
+        Assertions.assertTrue(receiver.filter.isSetBlockDedupTargetIds());
+        Assertions.assertEquals(2, receiver.filter.getBlockDedupTargetIds().size());
+        Assertions.assertTrue(receiver.filter.getBlockDedupTargetIds().contains(receiver.exchange.getId().asInt()));
+        Assertions.assertEquals(receiver.filter.getPlanIdToTargetExpr().keySet(),
+                receiver.filter.getBlockDedupTargetIds());
+        plan.checkExchangeBindings();
+    }
+
+    @Test
+    void testBlockDedupDoesNotCertifyComputedProbeAcrossJoin() {
+        connectContext.getSessionVariable().enableRuntimeFilterDedupOnExchange = true;
+        TranslatedPlan plan = translate("select x from (select lo_custkey + 1 as x from lineorder"
+                + " join [broadcast] part on lo_partkey = p_partkey) t"
+                + " join [shuffle] customer on x = c_custkey");
+        ExchangeTarget receiver = plan.exchangeTargets().stream()
+                .filter(target -> target.filter.getPlanIdToTargetExpr().size() > 1
+                        && target.exchange.getChild(0) instanceof HashJoinNode)
+                .findFirst().orElseThrow();
+        Assertions.assertFalse(receiver.filter.isSetBlockDedupTargetIds());
+        plan.checkExchangeBindings();
     }
 
     @Test
