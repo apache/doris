@@ -25,6 +25,8 @@
 #include <optional>
 #include <set>
 #include <shared_mutex>
+#include <string_view>
+#include <type_traits>
 #include <variant>
 
 #include "cloud/cloud_meta_mgr.h"
@@ -55,6 +57,8 @@
 #include "runtime/runtime_state.h"
 #include "service/backend_options.h"
 #include "storage/index/ann/ann_topn_runtime.h"
+#include "storage/rowset/rowset.h"
+#include "storage/rowset/rowset_reader.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_manager.h"
@@ -63,6 +67,10 @@
 #include "util/to_string.h"
 
 namespace doris {
+namespace {
+// Bound native string payloads introduced by prefix inference, including later scan-key copies.
+constexpr size_t MAX_STRING_PREFIX_RANGE_LENGTH = 128;
+} // namespace
 
 Status OlapScanLocalState::init(RuntimeState* state, LocalStateInfo& info) {
     const TOlapScanNode& olap_scan_node = _parent->cast<OlapScanOperatorX>()._olap_scan_node;
@@ -630,14 +638,21 @@ Status OlapScanLocalState::_normalize_string_prefix_range(VExprContext* context,
     if (value.empty()) {
         return Status::OK();
     }
-    std::string prefix = value.to_string();
+    // These native string bounds are also copied into scan keys. Do not let a generated
+    // constant (e.g. repeat('a', 64 * 1024 * 1024)) create equally large untracked owners.
+    // This is only an optimization budget: longer prefixes keep the original filtering path.
+    std::optional<std::string> prefix;
     if (is_like) {
+        std::string_view pattern(value.data, value.size);
         // Keep NUL-containing patterns on the existing LIKE execution path even with ESCAPE.
-        if (prefix.find('\0') != std::string::npos) {
+        if (pattern.find('\0') != std::string_view::npos) {
             return Status::OK();
         }
+        std::string normalized_pattern;
         if (children.size() == 3) {
-            if (!children[2]->is_constant() ||
+            // The existing escape normalizer copies the whole pattern (and can expand it).
+            // A long suffix is not worth materializing just to infer a small seek bound.
+            if (value.size > MAX_STRING_PREFIX_RANGE_LENGTH || !children[2]->is_constant() ||
                 !is_string_type(children[2]->data_type()->get_primitive_type())) {
                 return Status::OK();
             }
@@ -650,15 +665,17 @@ Status OlapScanLocalState::_normalize_string_prefix_range(VExprContext* context,
             if (escape_value.size != 1 || static_cast<unsigned char>(escape_value.data[0]) > 0x7f) {
                 return Status::OK();
             }
-            prefix = replace_pattern_by_escape(value, escape_value.data[0]);
+            normalized_pattern = replace_pattern_by_escape(value, escape_value.data[0]);
+            pattern = normalized_pattern;
         }
-        auto literal_prefix = extract_like_literal_prefix(prefix);
-        if (!literal_prefix) {
-            return Status::OK();
-        }
-        prefix = std::move(*literal_prefix);
+        prefix = extract_like_literal_prefix(pattern, MAX_STRING_PREFIX_RANGE_LENGTH);
+    } else if (value.size <= MAX_STRING_PREFIX_RANGE_LENGTH) {
+        prefix = value.to_string();
     }
-    auto upper = next_lexicographic_prefix(prefix);
+    if (!prefix) {
+        return Status::OK();
+    }
+    auto upper = next_lexicographic_prefix(*prefix);
     // ColumnValueRange's string maximum is the single byte 0xff, not mathematical infinity.
     // For example, 0xff 0x61 -> 0xff 0x62 cannot be represented; do not even add its lower bound.
     // An upper bound equal to 0xff is safe because it is exclusive (e.g. prefix 0xfe).
@@ -666,7 +683,8 @@ Status OlapScanLocalState::_normalize_string_prefix_range(VExprContext* context,
         return Status::OK();
     }
     auto& string_range = std::get<ColumnValueRange<TYPE_VARCHAR>>(range);
-    RETURN_IF_ERROR(string_range.add_range(SQLFilterOp::FILTER_LARGER_OR_EQUAL, std::move(prefix)));
+    RETURN_IF_ERROR(
+            string_range.add_range(SQLFilterOp::FILTER_LARGER_OR_EQUAL, std::move(*prefix)));
     RETURN_IF_ERROR(string_range.add_range(SQLFilterOp::FILTER_LESS, std::move(*upper)));
     _has_string_prefix_range = true;
     return Status::OK();
@@ -1033,16 +1051,31 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
                     std::max(1, (int)(_tablets[scan_range_idx].tablet->tablet_footprint() /
                                       (config::doris_scan_range_max_mb << 20)));
         }
-        int ranges_per_scanner =
-                std::max(1, (int)ranges->size() /
-                                    std::min(scanners_per_tablet, size_based_scanners_per_tablet));
+        // A prefix intersection can reduce an over-budget IN set to multiple exact keys.
+        // ZORDER rowsets ignore lexical seek bounds, so splitting those keys would give
+        // each scanner the same full source (e.g. abc1/abc2 would each be returned twice).
+        // Check captured rowset schemas, not just the tablet's latest schema. Rowid-based
+        // parallel scanners above already own disjoint physical ranges.
+        const bool split_by_key =
+                !_has_string_prefix_range ||
+                std::all_of(_read_sources[scan_range_idx].rs_splits.begin(),
+                            _read_sources[scan_range_idx].rs_splits.end(), [](const auto& split) {
+                                return split.rs_reader->rowset()->tablet_schema()->sort_type() ==
+                                       SortType::LEXICAL;
+                            });
+        int64_t ranges_per_scanner =
+                split_by_key ? std::max(1, (int)ranges->size() /
+                                                   std::min(scanners_per_tablet,
+                                                            size_based_scanners_per_tablet))
+                             : static_cast<int64_t>(ranges->size());
         int64_t num_ranges = ranges->size();
         for (int64_t i = 0; i < num_ranges;) {
             std::vector<doris::OlapScanRange*> scanner_ranges;
             scanner_ranges.push_back((*ranges)[i]);
             ++i;
-            for (int64_t j = 1; i < num_ranges && j < ranges_per_scanner &&
-                                (*ranges)[i]->end_include == (*ranges)[i - 1]->end_include;
+            for (int64_t j = 1;
+                 i < num_ranges && j < ranges_per_scanner &&
+                 (!split_by_key || (*ranges)[i]->end_include == (*ranges)[i - 1]->end_include);
                  ++j, ++i) {
                 scanner_ranges.push_back((*ranges)[i]);
             }
@@ -1485,6 +1518,25 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
 
             RETURN_IF_ERROR(std::visit(
                     [&](auto&& range) {
+                        if constexpr (std::is_same_v<
+                                              typename std::decay_t<decltype(range)>::CppType,
+                                              std::string>) {
+                            // A small prefix can shrink an IN set into budget or unlock a later
+                            // key with large bounds. Stop before copying those native owners too.
+                            // Use pointer getters: the value getters themselves copy the strings.
+                            if (_has_string_prefix_range &&
+                                (range.get_range_min_value_ptr()->size() >
+                                         MAX_STRING_PREFIX_RANGE_LENGTH ||
+                                 range.get_range_max_value_ptr()->size() >
+                                         MAX_STRING_PREFIX_RANGE_LENGTH ||
+                                 std::any_of(range.get_fixed_value_set().begin(),
+                                             range.get_fixed_value_set().end(), [](const auto& v) {
+                                                 return v.size() > MAX_STRING_PREFIX_RANGE_LENGTH;
+                                             }))) {
+                                should_break = true;
+                                return Status::OK();
+                            }
+                        }
                         // make a copy or range and pass to extend_scan_key, keep the range unchanged
                         // because extend_scan_key method may change the first parameter.
                         // but the original range may be converted to olap filters, if it's not a exact_range.

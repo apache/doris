@@ -168,6 +168,22 @@ void check_constant_pattern_batch(const std::vector<std::string>& values,
     }
 }
 
+TEST(FunctionLikeTest, LiteralPrefixRespectsMemoryBudget) {
+    EXPECT_EQ(extract_like_literal_prefix("abc%tail", 3), std::make_optional<std::string>("abc"));
+    EXPECT_EQ(extract_like_literal_prefix("abc%tail", 2), std::nullopt);
+    EXPECT_EQ(extract_like_literal_prefix("a%", 0), std::nullopt);
+    // Count decoded bytes, not escape syntax or the unconstrained suffix.
+    EXPECT_EQ(extract_like_literal_prefix(R"(ab\%c%)", 4), std::make_optional<std::string>("ab%c"));
+    EXPECT_EQ(extract_like_literal_prefix(R"(ab\%c%)", 3), std::nullopt);
+    const std::string large(65536, 'a');
+    EXPECT_EQ(extract_like_literal_prefix(large + "%", 128), std::nullopt);
+    EXPECT_EQ(extract_like_literal_prefix(large, 128), std::nullopt);
+    EXPECT_EQ(extract_like_literal_prefix("abc%" + large, 128),
+              std::make_optional<std::string>("abc"));
+    EXPECT_EQ(extract_like_literal_prefix(std::string(128, 'a') + "%", 128),
+              std::make_optional<std::string>(128, 'a'));
+}
+
 TEST(FunctionLikeTest, LiteralPrefixForScanRange) {
     const std::vector<std::pair<std::string, std::optional<std::string>>> cases {
             {"abc%", "abc"},
@@ -191,10 +207,10 @@ TEST(FunctionLikeTest, LiteralPrefixForScanRange) {
             {std::string("ab\0%", 4), std::nullopt},
             {std::string("abc%\0tail", 9), std::nullopt}};
     for (const auto& [pattern, expected] : cases) {
-        EXPECT_EQ(extract_like_literal_prefix(pattern), expected) << pattern;
+        EXPECT_EQ(extract_like_literal_prefix(pattern, 128), expected) << pattern;
     }
     std::string custom = "ab^_c%";
-    EXPECT_EQ(extract_like_literal_prefix(replace_pattern_by_escape(StringRef(custom), '^')),
+    EXPECT_EQ(extract_like_literal_prefix(replace_pattern_by_escape(StringRef(custom), '^'), 128),
               std::make_optional<std::string>("ab_c"));
     // The necessary prefix is not sufficient: the suffix still decides the final match.
     for (auto mode :

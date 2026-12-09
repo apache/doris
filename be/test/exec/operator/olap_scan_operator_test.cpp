@@ -24,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -638,6 +639,121 @@ TEST_F(OlapScanPrefixRangeTest, NormalizeAndBuildTypedScanKeys) {
         ASSERT_EQ(keys[0]->begin_scan_range.size(), 1);
         EXPECT_EQ(keys[0]->begin_scan_range.get_field(0).as_string_view(), "abc");
         EXPECT_EQ(keys[0]->end_scan_range.get_field(0).as_string_view(), "abd");
+    }
+}
+
+TEST_F(OlapScanPrefixRangeTest, LargeConstantsKeepNativeRangeAndKeyOwnersBounded) {
+    // Test the actual range/key owners, not merely the (already tracked) constant column.
+    // Closing the scan does not clear its range map, so fallback must never populate it.
+    auto options = _state->query_options();
+    options.__set_enable_reserve_memory(false);
+    _state->set_query_options(options);
+    for (size_t size : {size_t(129), size_t(65536)}) {
+        for (const auto& name : {"starts_with", "like"}) {
+            for (bool custom_escape : {false, true}) {
+                if (custom_escape && std::string_view(name) != "like") {
+                    continue;
+                }
+                reset();
+                auto root = function(name, std::string(size, 'a') +
+                                                   (std::string_view(name) == "like" ? "%" : ""));
+                if (custom_escape) {
+                    root->add_child(constant("^"));
+                }
+                ASSERT_TRUE(normalize(root).ok());
+                EXPECT_TRUE(range().is_whole_value_range());
+                EXPECT_LE(range().get_range_min_value().size(), 1);
+                EXPECT_LE(range().get_range_max_value().size(), 1);
+                EXPECT_FALSE(_local->_has_string_prefix_range);
+                ASSERT_TRUE(_local->_build_key_ranges_and_filters().ok());
+                // The unchanged whole range produces a NULL/0xff sentinel key, not a
+                // user-sized prefix bound. Inspect its payload instead of assuming no key.
+                std::vector<std::unique_ptr<OlapScanRange>> keys;
+                ASSERT_TRUE(_local->_scan_keys.get_key_range(&keys).ok());
+                ASSERT_EQ(keys.size(), 1);
+                EXPECT_TRUE(keys.front()->begin_scan_range.get_field(0).is_null());
+                EXPECT_LE(keys.front()->end_scan_range.get_field(0).as_string_view().size(), 1);
+            }
+        }
+    }
+    // The exact budget remains eligible and all native key payloads have that bound.
+    for (const auto& name : {"starts_with", "like"}) {
+        reset();
+        const std::string prefix(128, 'a');
+        ASSERT_TRUE(
+                normalize(function(name, prefix + (std::string_view(name) == "like" ? "%" : "")))
+                        .ok());
+        expect_bounds(prefix, std::string(127, 'a') + "b");
+        ASSERT_TRUE(_local->_build_key_ranges_and_filters().ok());
+        std::vector<std::unique_ptr<OlapScanRange>> keys;
+        ASSERT_TRUE(_local->_scan_keys.get_key_range(&keys).ok());
+        ASSERT_EQ(keys.size(), 1);
+        EXPECT_EQ(keys.front()->begin_scan_range.get_field(0).as_string_view().size(), 128);
+        EXPECT_EQ(keys.front()->end_scan_range.get_field(0).as_string_view().size(), 128);
+    }
+    // Default LIKE parses the existing constant view; a large suffix is never copied.
+    reset();
+    ASSERT_TRUE(normalize(function("like", "abc%" + std::string(65536, 'z'))).ok());
+    expect_bounds("abc", "abd");
+    reset();
+    auto custom = function("like", "abc%" + std::string(65536, 'z'));
+    custom->add_child(constant("^"));
+    ASSERT_TRUE(normalize(custom).ok());
+    EXPECT_TRUE(range().is_whole_value_range());
+    EXPECT_FALSE(_local->_has_string_prefix_range);
+}
+
+TEST_F(OlapScanPrefixRangeTest, PrefixBudgetAlsoBoundsExistingLargeKeyValues) {
+    const std::string large(129, 'x');
+    _parent->_max_scan_key_num = 2;
+    for (bool prefix_first : {false, true}) {
+        SCOPED_TRACE(prefix_first);
+        reset();
+        ColumnValueRange<TYPE_VARCHAR> in("k", true, 0, 0);
+        ASSERT_TRUE(in.add_fixed_value("abc1" + large).ok());
+        ASSERT_TRUE(in.add_fixed_value("abc2" + large).ok());
+        ASSERT_TRUE(in.add_fixed_value("zzz").ok());
+        if (prefix_first) {
+            ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
+            range().intersection(in);
+        } else {
+            range().intersection(in);
+            ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
+        }
+        ASSERT_TRUE(_local->_has_string_prefix_range);
+        ASSERT_EQ(range().get_fixed_value_size(), 2);
+        ASSERT_TRUE(_local->_build_key_ranges_and_filters().ok());
+        // Inference makes two large IN elements fit budget 2. Do not create native
+        // range/Field/tuple copies even though the inferred prefix itself is only 3 bytes.
+        EXPECT_EQ(_local->_scan_keys.size(), 0);
+        EXPECT_EQ(_local->_slot_id_to_value_range.count(_slot->id()), 1);
+    }
+    _parent->_olap_scan_node.__set_key_column_name({"k", "v"});
+    _parent->_olap_scan_node.__set_key_column_type(
+            {TPrimitiveType::VARCHAR, TPrimitiveType::VARCHAR});
+    auto* later_slot = _parent->_output_tuple_desc->slots()[2];
+    for (bool fixed : {false, true}) {
+        SCOPED_TRACE(fixed);
+        reset();
+        ASSERT_TRUE(range().add_fixed_value("abc1").ok());
+        ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
+        auto& later = std::get<ColumnValueRange<TYPE_VARCHAR>>(
+                _local->_slot_id_to_value_range.at(later_slot->id()));
+        if (fixed) {
+            ASSERT_TRUE(later.add_fixed_value(large).ok());
+        } else {
+            ASSERT_TRUE(later.add_range(SQLFilterOp::FILTER_LESS, large).ok());
+        }
+        ASSERT_TRUE(_local->_build_key_ranges_and_filters().ok());
+        std::vector<std::unique_ptr<OlapScanRange>> keys;
+        ASSERT_TRUE(_local->_scan_keys.get_key_range(&keys).ok());
+        ASSERT_EQ(keys.size(), 1);
+        ASSERT_EQ(keys.front()->begin_scan_range.size(), 1);
+        ASSERT_EQ(keys.front()->end_scan_range.size(), 1);
+        EXPECT_EQ(keys.front()->begin_scan_range.get_field(0).as_string_view(), "abc1");
+        EXPECT_EQ(keys.front()->end_scan_range.get_field(0).as_string_view(), "abc1");
+        // Keep the bounded left-key seek and the original later-key filter/range.
+        EXPECT_EQ(_local->_slot_id_to_value_range.count(later_slot->id()), 1);
     }
 }
 

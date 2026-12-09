@@ -50,7 +50,9 @@ class Block;
 // Extract a necessary nonempty literal prefix before the first unescaped wildcard.
 // The pattern uses LIKE's normalized backslash escaping. This does not replace matching:
 // e.g. "abc%tail" yields "abc", but still needs the original LIKE predicate.
-std::optional<std::string> extract_like_literal_prefix(std::string_view normalized_pattern);
+// Return no range before copying more than max_prefix_length literal bytes.
+std::optional<std::string> extract_like_literal_prefix(std::string_view normalized_pattern,
+                                                       size_t max_prefix_length);
 
 // FastPath types for LIKE pattern matching optimization
 // This allows per-row pattern analysis to avoid regex when possible

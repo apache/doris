@@ -294,3 +294,29 @@
 -- !compound_left_range --
 2048	32504832
 
+-- !budget_starts_at --
+1
+2
+
+-- !budget_starts_over --
+2
+
+-- !budget_like_at --
+1
+2
+
+-- !budget_like_over --
+2
+
+-- !budget_custom_over --
+2
+
+-- !budget_like_suffix --
+0
+
+-- !budget_custom_suffix --
+3
+
+-- !budget_generated --
+0
+

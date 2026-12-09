@@ -44,7 +44,8 @@
 
 namespace doris {
 
-std::optional<std::string> extract_like_literal_prefix(std::string_view normalized_pattern) {
+std::optional<std::string> extract_like_literal_prefix(std::string_view normalized_pattern,
+                                                       size_t max_prefix_length) {
     // Embedded NUL has different handling in the regex backends; do not infer a range for it.
     if (normalized_pattern.find('\0') != std::string_view::npos) {
         return std::nullopt;
@@ -64,6 +65,11 @@ std::optional<std::string> extract_like_literal_prefix(std::string_view normaliz
             if (c != '%' && c != '_' && c != '\\') {
                 return std::nullopt;
             }
+        }
+        // The inferred prefix is copied into native range/key owners. Fall back before
+        // retaining a large literal prefix, even when the constant itself is query-tracked.
+        if (prefix.size() == max_prefix_length) {
+            return std::nullopt;
         }
         prefix.push_back(c);
     }

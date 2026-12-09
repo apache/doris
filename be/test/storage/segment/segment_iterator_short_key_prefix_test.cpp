@@ -21,9 +21,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
+#include <list>
 #include <memory>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #include "common/object_pool.h"
@@ -40,6 +42,7 @@
 #include "core/string_ref.h"
 #include "exec/operator/olap_scan_operator.h"
 #include "exec/pipeline/dependency.h"
+#include "exec/scan/olap_scanner.h"
 #include "exprs/hybrid_set.h"
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr_context.h"
@@ -60,11 +63,15 @@
 #include "storage/predicate/column_predicate.h"
 #include "storage/predicate/predicate_creator.h"
 #include "storage/row_cursor.h"
+#include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/unique_rowset_id_generator.h"
 #include "storage/schema.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/test_segment_writer.h"
+#include "storage/storage_engine.h"
+#include "storage/tablet/tablet.h"
+#include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/scoped_temp_dir.h"
@@ -171,6 +178,8 @@ class SegmentIteratorShortKeyPrefixLegacyPlanTest
         : public SegmentIteratorShortKeyPrefixTest,
           public testing::WithParamInterface<std::tuple<SortType, bool, bool, bool, bool>> {
 protected:
+    void check_plan(bool split_scanners);
+
     Status build_legacy_segment(SortType sort_type) {
         TabletSchemaPB pb;
         pb.set_keys_type(DUP_KEYS);
@@ -225,7 +234,7 @@ protected:
     }
 };
 
-TEST_P(SegmentIteratorShortKeyPrefixLegacyPlanTest, NormalizeBuildAndReadWithOriginalRowFilters) {
+void SegmentIteratorShortKeyPrefixLegacyPlanTest::check_plan(bool split_scanners) {
     const auto [sort_type, empty_keys, like, prefix_first, function_pushdown] = GetParam();
     ASSERT_TRUE(build_legacy_segment(sort_type).ok());
     ASSERT_EQ(_schema->sort_type(), sort_type);
@@ -259,6 +268,7 @@ TEST_P(SegmentIteratorShortKeyPrefixLegacyPlanTest, NormalizeBuildAndReadWithOri
     state.set_desc_tbl(descs);
     TQueryOptions query_options;
     query_options.__set_enable_function_pushdown(function_pushdown);
+    query_options.__set_enable_parallel_scan(false);
     state.set_query_options(query_options);
     TOlapScanNode scan_node;
     scan_node.__set_tuple_id(0);
@@ -283,7 +293,7 @@ TEST_P(SegmentIteratorShortKeyPrefixLegacyPlanTest, NormalizeBuildAndReadWithOri
     auto parent =
             std::make_shared<OlapScanOperatorX>(&pool, plan, 0, *descs, 1, TQueryCacheParam {});
     parent->_push_down_agg_type = TPushAggOp::NONE;
-    parent->_max_scan_key_num = 1;
+    parent->_max_scan_key_num = split_scanners ? 2 : 1;
     parent->_max_pushdown_conditions_per_column = 1024;
     parent->_output_tuple_desc = tuple;
     for (auto* slot : tuple->slots()) {
@@ -321,69 +331,145 @@ TEST_P(SegmentIteratorShortKeyPrefixLegacyPlanTest, NormalizeBuildAndReadWithOri
     prefix->add_child(std::make_shared<VLiteral>(
             varchar_type, Field::create_field<TYPE_VARCHAR>(like ? "abc%" : "abc")));
     auto prefix_context = VExprContext::create_shared(prefix);
-    auto in = make_in(0, {Field::create_field<TYPE_VARCHAR>("abc1"),
-                          Field::create_field<TYPE_VARCHAR>("zzz")});
+    std::vector<Field> in_values {Field::create_field<TYPE_VARCHAR>("abc1"),
+                                  Field::create_field<TYPE_VARCHAR>("zzz")};
+    if (split_scanners) {
+        in_values.push_back(Field::create_field<TYPE_VARCHAR>("abc2"));
+    }
+    auto in = make_in(0, std::move(in_values));
     auto k2 = make_in(1, {Field::create_field<TYPE_INT>(0)});
     auto id = make_in(2, {Field::create_field<TYPE_INT>(0)});
-    const VExprContextSPtrs contexts {in, prefix_context, k2, id};
+    VExprContextSPtrs contexts {in, k2};
+    if (!split_scanners) {
+        contexts.push_back(id);
+    }
+    contexts.insert(prefix_first ? contexts.begin() : contexts.end(), prefix_context);
     for (const auto& ctx : contexts) {
         auto status = ctx->prepare(&state, row_desc);
         ASSERT_TRUE(status.ok()) << status;
         status = ctx->open(&state);
         ASSERT_TRUE(status.ok()) << status;
     }
-    local->_conjuncts = prefix_first ? VExprContextSPtrs {prefix_context, in, k2, id}
-                                     : VExprContextSPtrs {in, k2, id, prefix_context};
+    local->_conjuncts = contexts;
     ASSERT_TRUE(local->_normalize_conjuncts(&state).ok());
     ASSERT_FALSE(local->_eos);
     ASSERT_TRUE(local->_build_key_ranges_and_filters().ok());
-    std::vector<std::unique_ptr<OlapScanRange>> keys;
-    ASSERT_TRUE(local->_scan_keys.get_key_range(&keys).ok());
-    std::vector<std::unique_ptr<RowCursor>> cursors;
-    OlapReaderStatistics stats;
-    StorageReadOptions options(stats);
-    for (const auto& key : keys) {
-        auto lower = std::make_unique<RowCursor>();
-        auto upper = std::make_unique<RowCursor>();
-        std::vector<Field> lower_fields, upper_fields;
-        for (int i = 0; i < key->begin_scan_range.size(); ++i) {
-            lower_fields.push_back(key->begin_scan_range.get_field(i));
-            upper_fields.push_back(key->end_scan_range.get_field(i));
-        }
-        ASSERT_TRUE(lower->init_scan_key(_schema, lower_fields).ok());
-        ASSERT_TRUE(upper->init_scan_key(_schema, upper_fields).ok());
-        options.key_ranges.emplace_back(lower.get(), key->begin_include, upper.get(),
-                                        key->end_include);
-        cursors.push_back(std::move(lower));
-        cursors.push_back(std::move(upper));
-    }
-    for (const auto& [slot_id, predicates] : local->_slot_id_to_predicates) {
-        auto conjunction = AndBlockColumnPredicate::create_shared();
-        for (const auto& pred : predicates) {
-            options.column_predicates.push_back(pred);
-            conjunction->add_column_predicate(SingleColumnBlockPredicate::create_unique(pred));
-        }
-        options.col_id_to_predicates.emplace(slot_id, std::move(conjunction));
-    }
     VExprContextSPtrs residuals = local->_conjuncts;
     residuals.insert(residuals.end(), local->_common_expr_ctxs_push_down.begin(),
                      local->_common_expr_ctxs_push_down.end());
     std::vector<int32_t> selected;
-    ASSERT_TRUE(scan(options, selected, residuals).ok());
-    // abc2 passes the prefix but not the first IN; the other abc1 fails the third-key IN.
-    EXPECT_EQ(selected, (std::vector<int32_t> {0}));
-    if (sort_type == SortType::ZORDER || empty_keys) {
-        EXPECT_EQ(stats.rows_key_range_filtered, 0);
+    int64_t filtered_rows = 0;
+    auto read_scanner_keys = [&](const std::vector<OlapScanRange*>& keys) {
+        std::vector<std::unique_ptr<RowCursor>> cursors;
+        OlapReaderStatistics stats;
+        StorageReadOptions options(stats);
+        for (const auto* key : keys) {
+            if (!key->has_lower_bound) {
+                continue;
+            }
+            auto lower = std::make_unique<RowCursor>();
+            auto upper = std::make_unique<RowCursor>();
+            std::vector<Field> lower_fields, upper_fields;
+            for (int i = 0; i < key->begin_scan_range.size(); ++i) {
+                lower_fields.push_back(key->begin_scan_range.get_field(i));
+                upper_fields.push_back(key->end_scan_range.get_field(i));
+            }
+            ASSERT_TRUE(lower->init_scan_key(_schema, lower_fields).ok());
+            ASSERT_TRUE(upper->init_scan_key(_schema, upper_fields).ok());
+            options.key_ranges.emplace_back(lower.get(), key->begin_include, upper.get(),
+                                            key->end_include);
+            cursors.push_back(std::move(lower));
+            cursors.push_back(std::move(upper));
+        }
+        for (const auto& [slot_id, predicates] : local->_slot_id_to_predicates) {
+            auto conjunction = AndBlockColumnPredicate::create_shared();
+            for (const auto& pred : predicates) {
+                options.column_predicates.push_back(pred);
+                conjunction->add_column_predicate(SingleColumnBlockPredicate::create_unique(pred));
+            }
+            options.col_id_to_predicates.emplace(slot_id, std::move(conjunction));
+        }
+        ASSERT_TRUE(scan(options, selected, residuals).ok());
+        filtered_rows += stats.rows_key_range_filtered;
+    };
+    if (split_scanners) {
+        // Three IN values exceed budget 2 before intersection; two survive the prefix.
+        // A 2 GiB footprint crosses the real default key-partitioning threshold without
+        // allocating a large segment. Each scanner gets the same captured read source.
+        StorageEngine engine(EngineOptions {});
+        auto meta = std::make_shared<RowsetMeta>();
+        meta->set_version(Version(1, 1));
+        meta->set_num_rows(4);
+        meta->set_num_segments(1);
+        meta->set_total_disk_size(int64_t(2) << 30);
+        // The latest tablet schema alone is not proof about every captured rowset.
+        TabletSchemaPB latest_pb;
+        _schema->to_schema_pb(&latest_pb);
+        latest_pb.set_sort_type(SortType::LEXICAL);
+        auto latest_schema = std::make_shared<TabletSchema>();
+        latest_schema->init_from_pb(latest_pb);
+        auto tablet_meta = std::make_shared<TabletMeta>(latest_schema);
+        ASSERT_TRUE(tablet_meta->add_rs_meta(meta).ok());
+        auto tablet = std::make_shared<Tablet>(engine, tablet_meta, nullptr);
+        UniqueRowsetIdGenerator ids(UniqueId::gen_uid());
+        meta->set_rowset_id(ids.next_id());
+        auto rowset = std::make_shared<BetaRowset>(_schema, meta, _dir.path().string());
+        RowsetReaderSharedPtr reader;
+        ASSERT_TRUE(rowset->create_reader(&reader).ok());
+        local->_tablets.push_back({tablet, 1});
+        local->_read_sources.resize(1);
+        local->_read_sources[0].rs_splits.emplace_back(std::move(reader));
+        auto range = std::make_unique<TPaloScanRange>();
+        range->__set_tablet_id(tablet->tablet_id());
+        range->__set_version("1");
+        local->_scan_ranges.push_back(std::move(range));
+        local->_scanner_profile = std::make_unique<RuntimeProfile>("PrefixScanners");
+        local->_scanner_init_timer = ADD_TIMER(local->_custom_profile, "ScannerInit");
+        local->_key_range_counter = ADD_COUNTER(local->_custom_profile, "KeyRanges", TUnit::UNIT);
+        std::list<ScannerSPtr> scanners;
+        auto status = local->_init_scanners(&scanners);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(scanners.size(), !empty_keys && sort_type == SortType::LEXICAL ? 2 : 1);
+        for (const auto& scanner : scanners) {
+            auto* olap = assert_cast<OlapScanner*>(scanner.get());
+            ASSERT_EQ(olap->_tablet_reader_params.rs_splits.size(), 1);
+            EXPECT_EQ(olap->_tablet_reader_params.rs_splits.front().rs_reader->rowset(), rowset);
+            ASSERT_NO_FATAL_FAILURE(read_scanner_keys(olap->_key_ranges));
+        }
+        // Exact multiplicity matters: residual filtering cannot remove duplicated scans.
+        std::sort(selected.begin(), selected.end());
+        EXPECT_EQ(selected, (std::vector<int32_t> {0, 1, 2}));
     } else {
-        EXPECT_GT(stats.rows_key_range_filtered, 0);
+        std::vector<std::unique_ptr<OlapScanRange>> keys;
+        ASSERT_TRUE(local->_scan_keys.get_key_range(&keys).ok());
+        std::vector<OlapScanRange*> key_ptrs;
+        for (const auto& key : keys) {
+            key_ptrs.push_back(key.get());
+        }
+        ASSERT_NO_FATAL_FAILURE(read_scanner_keys(key_ptrs));
+        // abc2 passes the prefix but not the first IN; the other abc1 fails the third-key IN.
+        EXPECT_EQ(selected, (std::vector<int32_t> {0}));
     }
-    for (int slot_index : {0, 2}) {
+    if (sort_type == SortType::ZORDER || empty_keys) {
+        EXPECT_EQ(filtered_rows, 0);
+    } else {
+        EXPECT_GT(filtered_rows, 0);
+    }
+    for (int slot_index : split_scanners ? std::vector<int> {0} : std::vector<int> {0, 2}) {
         auto found = local->_slot_id_to_predicates.find(tuple->slots()[slot_index]->id());
         ASSERT_NE(found, local->_slot_id_to_predicates.end());
         EXPECT_TRUE(std::any_of(found->second.begin(), found->second.end(), [](const auto& pred) {
             return pred->type() == PredicateType::IN_LIST;
         }));
     }
+}
+
+TEST_P(SegmentIteratorShortKeyPrefixLegacyPlanTest, NormalizeBuildAndReadWithOriginalRowFilters) {
+    ASSERT_NO_FATAL_FAILURE(check_plan(false));
+}
+
+TEST_P(SegmentIteratorShortKeyPrefixLegacyPlanTest, ScannerPartitionsReturnEachRowOnce) {
+    ASSERT_NO_FATAL_FAILURE(check_plan(true));
 }
 
 INSTANTIATE_TEST_SUITE_P(LayoutAndPlan, SegmentIteratorShortKeyPrefixLegacyPlanTest,

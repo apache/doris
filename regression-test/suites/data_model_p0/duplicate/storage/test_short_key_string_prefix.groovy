@@ -127,4 +127,37 @@ suite("test_short_key_string_prefix", "p0") {
     qt_compound_missing_left """SELECT COUNT(*),SUM(id) FROM short_key_prefix_compound WHERE k LIKE 'abc%'"""
     qt_compound_left_range """SELECT COUNT(*),SUM(id) FROM short_key_prefix_compound
         WHERE tenant>=2 AND tenant<4 AND starts_with(k,'abc')"""
+
+    sql "DROP TABLE IF EXISTS short_key_prefix_budget"
+    sql """CREATE TABLE short_key_prefix_budget(k VARCHAR(256),id INT)
+        DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+        PROPERTIES('replication_num'='1','short_key'='1')"""
+    sql """INSERT INTO short_key_prefix_budget VALUES
+        ('abc-tail',0),(concat(repeat('a',128),'tail'),1),
+        (concat(repeat('a',129),'tail'),2),('ab_c-tail',3),('zzz',4),(NULL,5)"""
+    sql "SET enable_reserve_memory = false"
+    sql "SET enable_fold_constant_by_be = false"
+    try {
+        order_qt_budget_starts_at """SELECT id FROM short_key_prefix_budget
+            WHERE starts_with(k,repeat('a',128))"""
+        order_qt_budget_starts_over """SELECT id FROM short_key_prefix_budget
+            WHERE starts_with(k,repeat('a',129))"""
+        order_qt_budget_like_at """SELECT id FROM short_key_prefix_budget
+            WHERE k LIKE concat(repeat('a',128),'%tail')"""
+        order_qt_budget_like_over """SELECT id FROM short_key_prefix_budget
+            WHERE k LIKE concat(repeat('a',129),'%tail')"""
+        order_qt_budget_custom_over """SELECT id FROM short_key_prefix_budget
+            WHERE k LIKE concat(repeat('a',129),'%tail') ESCAPE '^'"""
+        order_qt_budget_like_suffix """SELECT id FROM short_key_prefix_budget
+            WHERE k LIKE concat('abc%',repeat('%',2048))"""
+        order_qt_budget_custom_suffix """SELECT id FROM short_key_prefix_budget
+            WHERE k LIKE concat('ab^_c%',repeat('%',2048)) ESCAPE '^'"""
+        // Above FE's repeat-folding threshold: the BE evaluates the generated constant.
+        qt_budget_generated """SELECT COUNT(*) FROM short_key_prefix_budget
+            WHERE starts_with(k,repeat('a',1048577))"""
+    } finally {
+        sql "SET enable_reserve_memory = default"
+        sql "SET enable_fold_constant_by_be = default"
+    }
+
 }
