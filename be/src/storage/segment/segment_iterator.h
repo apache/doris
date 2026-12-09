@@ -121,7 +121,7 @@ private:
     [[nodiscard]] Status _lazy_init(Block* block);
     [[nodiscard]] Status _init_impl(const StorageReadOptions& opts);
     // Bind shared query services before initializing the per-column read-ahead controllers.
-    [[nodiscard]] Status _init_column_iterators();
+    [[nodiscard]] Status _init_column_iterators(uint64_t* total_raw_bytes);
     [[nodiscard]] Status _init_index_iterators();
     // Pass the pruned row selection and dependency role to every independently planned column.
     void _prepare_scan_read_ahead();
@@ -431,10 +431,6 @@ private:
     StorageReadOptions _opts;
     // Adaptive batch size predictor; null when the feature is disabled.
     std::unique_ptr<AdaptiveBlockSizePredictor> _block_size_predictor;
-    // Build the AdaptiveBlockSizePredictor for this segment based on segment footer
-    // metadata for the projected output columns. Returns nullptr if the feature is
-    // disabled or the byte budget is non-positive.
-    std::unique_ptr<AdaptiveBlockSizePredictor> _make_block_size_predictor() const;
     // Snapshot of _opts.block_row_max at init time; used as the hard upper bound so that
     // dynamic adjustments never exceed the capacity of pre-allocated buffers.
     uint32_t _initial_block_row_max = 0;

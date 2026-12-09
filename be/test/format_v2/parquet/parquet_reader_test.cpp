@@ -63,6 +63,7 @@
 #include "core/data_type/primitive_type.h"
 #include "core/field.h"
 #include "core/string_buffer.hpp"
+#include "core/value/variant/variant_scalar.h"
 #include "exprs/vcompound_pred.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
@@ -72,12 +73,12 @@
 #include "format_v2/expr/delete_predicate.h"
 #include "format_v2/file_reader.h"
 #include "format_v2/file_scan_context.h"
+#include "format_v2/native_table_reader.h"
 #include "format_v2/parquet/parquet_column_schema.h"
 #include "format_v2/parquet/parquet_scan.h"
 #include "format_v2/parquet/reader/column_reader.h"
 #include "format_v2/schema_projection.h"
 #include "format_v2/schema_reader.h"
-#include "format_v2/table_reader.h"
 #include "gen_cpp/Types_types.h"
 #include "io/fs/buffered_reader.h"
 #include "io/fs/file_meta_cache.h"
@@ -2036,6 +2037,9 @@ TEST(FileReaderTest, CloseReleasesSharedIOContext) {
 class NewParquetReaderTest : public testing::Test {
 protected:
     doris::test::ScopedTempDirectory scoped_temp_dir_ {"parquet_reader_test"};
+    void check_variant_date_case(bool annotated, bool projected,
+                                 const std::vector<std::optional<int32_t>>& days,
+                                 const std::vector<std::string>& json);
 
     void SetUp() override {
         _test_dir = scoped_temp_dir_.path() / "doris_format_v2_parquet_reader_test";
@@ -2660,7 +2664,7 @@ TEST_F(NewParquetReaderTest, RootOnlyPartitionProjectionSurvivesFeSubdivision) {
             {0, file_size}, {0, half}, {half, file_size - half}};
     for (const auto& [start, length] : ranges) {
         SCOPED_TRACE(testing::Message() << "range [" << start << ", " << start + length << ")");
-        format::TableReader reader;
+        format::NativeTableReader reader;
         ASSERT_TRUE(reader.init({.projected_columns = projected_columns,
                                  .conjuncts = {},
                                  .format = format::FileFormat::PARQUET,
@@ -3325,6 +3329,136 @@ TEST_F(NewParquetReaderTest, ReadsAnnotatedVariantFallbackArrayLayouts) {
     }
 }
 
+void append_variant_date(arrow::StructBuilder& physical,
+                         const std::shared_ptr<arrow::BinaryBuilder>& metadata,
+                         const std::shared_ptr<arrow::BinaryBuilder>& residual,
+                         const std::shared_ptr<arrow::Date32Builder>& typed,
+                         std::optional<int32_t> day, bool shredded) {
+    ASSERT_TRUE(physical.Append().ok());
+    ASSERT_TRUE(metadata->Append(std::string("\x01\x00\x00", 3)).ok());
+    if (shredded && day.has_value()) {
+        ASSERT_TRUE(residual->AppendNull().ok());
+        ASSERT_TRUE(typed->Append(*day).ok());
+    } else {
+        const auto value = day ? VariantScalarRef::date(*day) : VariantScalarRef::null_value();
+        std::string bytes(value.encoded_size(), '\0');
+        value.write_physical(bytes.data(), bytes.size());
+        ASSERT_TRUE(residual->Append(bytes).ok());
+        ASSERT_TRUE(typed->AppendNull().ok());
+    }
+}
+
+void write_variant_date_fixture(const std::string& file_path, bool dictionary, bool annotated,
+                                const std::vector<std::optional<int32_t>>& days) {
+    auto metadata = std::make_shared<arrow::BinaryBuilder>();
+    auto residual = std::make_shared<arrow::BinaryBuilder>();
+    auto typed = std::make_shared<arrow::Date32Builder>();
+    const auto physical_type = arrow::struct_({arrow::field("metadata", arrow::binary(), false),
+                                               arrow::field("value", arrow::binary()),
+                                               arrow::field("typed_value", arrow::date32())});
+    arrow::StructBuilder physical(physical_type, arrow::default_memory_pool(),
+                                  {metadata, residual, typed});
+    for (const bool shredded : {true, false}) {
+        for (const auto day : days) {
+            ASSERT_NO_FATAL_FAILURE(
+                    append_variant_date(physical, metadata, residual, typed, day, shredded));
+        }
+    }
+    const auto table = arrow::Table::Make(arrow::schema({arrow::field("v", physical_type, false)}),
+                                          {physical.Finish().ValueOrDie()});
+    auto output = arrow::io::FileOutputStream::Open(file_path).ValueOrDie();
+    ::parquet::WriterProperties::Builder properties;
+    if (!dictionary) {
+        properties.disable_dictionary();
+    }
+    ASSERT_TRUE(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output,
+                                             days.size(), properties.build())
+                        .ok());
+    ASSERT_TRUE(output->Close().ok());
+    if (annotated) {
+        annotate_variant_schema(file_path);
+    }
+}
+
+void check_variant_date_batch(const Block& block, const format::ColumnDefinition& definition,
+                              const std::vector<std::optional<int32_t>>& days,
+                              const std::vector<std::string>& json, size_t* total_rows) {
+    const auto& variants =
+            assert_cast<const ColumnVariantV2&>(*remove_nullable(block.get_by_position(0).column));
+    auto rendered = ColumnString::create();
+    BufferWritable buffer(*rendered);
+    const auto serde = definition.type->get_serde();
+    auto options = DataTypeSerDe::get_default_format_options();
+    for (size_t row = 0; row < block.rows(); ++row, ++(*total_rows)) {
+        const auto expected = days[*total_rows % days.size()];
+        const auto value = variants.get_value_ref(row);
+        if (!expected) {
+            EXPECT_TRUE(value.is_null());
+        } else {
+            ASSERT_EQ(value.primitive_id(), VariantPrimitiveId::DATE);
+            EXPECT_EQ(value.get_date(), *expected);
+        }
+        ASSERT_TRUE(serde->serialize_one_cell_to_json(*block.get_by_position(0).column, row, buffer,
+                                                      options)
+                            .ok());
+        buffer.commit();
+        EXPECT_EQ(rendered->get_data_at(row).to_string(), json[*total_rows % days.size()]);
+    }
+}
+
+void NewParquetReaderTest::check_variant_date_case(bool annotated, bool projected,
+                                                   const std::vector<std::optional<int32_t>>& days,
+                                                   const std::vector<std::string>& json) {
+    auto reader = create_reader();
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    if (!annotated) {
+        request->variant_schema_overrides.push_back(
+                format::LocalColumnIndex::top_level(format::LocalColumnId(0)));
+    }
+    auto projection = format::LocalColumnIndex::top_level(format::LocalColumnId(0));
+    if (projected) {
+        projection = format::LocalColumnIndex::partial_local(0);
+        projection.children.push_back(format::LocalColumnIndex::local(2));
+    }
+    request->non_predicate_columns.push_back(std::move(projection));
+    request->local_positions.emplace(format::LocalColumnId(0), format::LocalIndex(0));
+    ASSERT_TRUE(reader->open(request).ok());
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto block = build_file_block(schema);
+    size_t total_rows = 0;
+    bool eof = false;
+    while (!eof) {
+        block.clear_column_data();
+        size_t rows = 0;
+        ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+        ASSERT_NO_FATAL_FAILURE(
+                check_variant_date_batch(block, schema[0], days, json, &total_rows));
+    }
+    EXPECT_EQ(total_rows, 2 * days.size());
+}
+
+TEST_F(NewParquetReaderTest, GregorianVariantDatesMatchAcrossPhysicalRepresentations) {
+    const std::vector<std::optional<int32_t>> days {-719528, -719470, -719469,
+                                                    -719468, 0,       std::nullopt};
+    const std::vector<std::string> json {R"("0000-01-01")", R"("0000-02-28")", R"("0000-02-29")",
+                                         R"("0000-03-01")", R"("1970-01-01")", "null"};
+    for (const bool dictionary : {false, true}) {
+        for (const bool annotated : {false, true}) {
+            ASSERT_NO_FATAL_FAILURE(
+                    write_variant_date_fixture(_file_path, dictionary, annotated, days));
+            for (const bool projected : {false, true}) {
+                SCOPED_TRACE(::testing::Message()
+                             << dictionary << " " << annotated << " " << projected);
+                ASSERT_NO_FATAL_FAILURE(check_variant_date_case(annotated, projected, days, json));
+            }
+        }
+    }
+}
+
 TEST_F(NewParquetReaderTest, ReadsFullyShreddedVariantTypedLeafProjection) {
     const char* source_root = std::getenv("ROOT");
     ASSERT_NE(source_root, nullptr);
@@ -3426,7 +3560,7 @@ TEST_F(NewParquetReaderTest, ReadsFullyShreddedVariantTypedLeafProjection) {
     EXPECT_EQ(mutable_filtered->filter(keep), 1);
     EXPECT_TRUE(assert_cast<const ColumnVariantV2&>(*mutable_filtered).is_shredded());
 
-    // TableReader detaches mapped output columns before upper expressions run. Detachment must
+    // NativeTableReader detaches mapped output columns before upper expressions run. Detachment must
     // preserve an incomplete leaf projection because it has no canonical Variant to materialize.
     auto detached = IColumn::mutate(block.get_by_position(0).column);
     const auto& detached_variants = assert_cast<const ColumnVariantV2&>(
@@ -6385,6 +6519,314 @@ TEST_F(NewParquetReaderTest, RowPositionReaderUsesFileLocalPositionsForScanRange
 
         EXPECT_EQ(ids, expected_ids[row_group_idx]);
         EXPECT_EQ(row_positions, expected_row_positions[row_group_idx]);
+    }
+}
+
+class YearZeroDatePredicate final : public VExpr {
+public:
+    explicit YearZeroDatePredicate(bool is_null)
+            : VExpr(std::make_shared<DataTypeUInt8>(), false), _is_null(is_null) {}
+    const std::string& expr_name() const override { return _name; }
+    void collect_slot_column_ids(std::set<int>& ids) const override { ids.insert(0); }
+    bool can_evaluate_zonemap_filter() const override { return true; }
+    ZoneMapFilterResult evaluate_zonemap_filter(const ZoneMapEvalContext& ctx) const override {
+        auto map = ctx.zone_map(0);
+        if (map == nullptr) {
+            return ZoneMapFilterResult::kMayMatch;
+        }
+        if (_is_null) {
+            return map->has_null ? ZoneMapFilterResult::kMayMatch : ZoneMapFilterResult::kNoMatch;
+        }
+        DateV2Value<DateV2ValueType> bound;
+        bound.unchecked_set_time(1, 1, 1, 0, 0, 0, 0);
+        return map->has_not_null && map->max_value >= Field::create_field<TYPE_DATEV2>(bound)
+                       ? ZoneMapFilterResult::kMayMatch
+                       : ZoneMapFilterResult::kNoMatch;
+    }
+    Status execute_column_impl(VExprContext*, const Block* block, const Selector* selector,
+                               size_t count, ColumnPtr& result) const override {
+        const auto& column = assert_cast<const ColumnNullable&>(*block->get_by_position(0).column);
+        const auto& dates = assert_cast<const ColumnDateV2&>(column.get_nested_column());
+        auto out = ColumnUInt8::create();
+        for (size_t i = 0; i < count; ++i) {
+            const auto row = selector == nullptr ? i : (*selector)[i];
+            out->insert_value(_is_null ? column.is_null_at(row)
+                                       : !column.is_null_at(row) &&
+                                                 dates.get_data()[row].year() >= 1);
+        }
+        result = std::move(out);
+        return Status::OK();
+    }
+
+private:
+    bool _is_null;
+    const std::string _name = "YearZeroDatePredicate";
+};
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Preserve the source PR test matrix.
+TEST_F(NewParquetReaderTest, DateInteriorLeapDayRequiresMaterializedAggregates) {
+    arrow::Date32Builder dates;
+    ASSERT_TRUE(dates.AppendValues({-719528, -719469, -719468}).ok());
+    std::shared_ptr<arrow::Array> array;
+    ASSERT_TRUE(dates.Finish(&array).ok());
+    const auto table =
+            arrow::Table::Make(arrow::schema({arrow::field("d", arrow::date32())}), {array});
+    auto output = arrow::io::FileOutputStream::Open(_file_path).ValueOrDie();
+    ::parquet::WriterProperties::Builder properties;
+    properties.disable_dictionary();
+    ASSERT_TRUE(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, 3,
+                                             properties.build())
+                        .ok());
+    ASSERT_TRUE(output->Close().ok());
+
+    for (bool strict : {false, true}) {
+        for (bool pruning : {false, true}) {
+            auto filtered_reader = create_reader();
+            TQueryOptions options;
+            options.__set_enable_strict_cast(strict);
+            RuntimeState filtered_state {options, TQueryGlobals()};
+            ASSERT_TRUE(filtered_reader->init(&filtered_state).ok());
+            std::vector<format::ColumnDefinition> filtered_schema;
+            ASSERT_TRUE(filtered_reader->get_schema(&filtered_schema).ok());
+            auto filtered_request = std::make_shared<format::FileScanRequest>();
+            filtered_request->predicate_columns = {
+                    format::LocalColumnIndex::top_level(format::LocalColumnId(0))};
+            filtered_request->conjuncts = {
+                    VExprContext::create_shared(std::make_shared<YearZeroDatePredicate>(!strict))};
+            filtered_request->metadata_pruning_safe_conjunct_count = pruning ? 1 : 0;
+            ASSERT_TRUE(filtered_reader->open(filtered_request).ok());
+            auto filtered_block = build_file_block(filtered_schema);
+            size_t filtered_rows = 0;
+            bool filtered_eof = false;
+            const auto status =
+                    filtered_reader->get_block(&filtered_block, &filtered_rows, &filtered_eof);
+            if (strict) {
+                EXPECT_FALSE(status.ok()) << "pruning=" << pruning;
+                EXPECT_NE(status.to_string().find("-719469"), std::string::npos);
+            } else {
+                ASSERT_TRUE(status.ok()) << status;
+                EXPECT_EQ(filtered_rows, 1) << "pruning=" << pruning;
+                if (filtered_rows == 1) {
+                    EXPECT_TRUE(filtered_block.get_by_position(0).column->is_null_at(0));
+                }
+            }
+        }
+    }
+    auto reader = create_reader();
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> schema;
+    ASSERT_TRUE(reader->get_schema(&schema).ok());
+    auto request = std::make_shared<format::FileScanRequest>();
+    request->non_predicate_columns = {
+            format::LocalColumnIndex::top_level(format::LocalColumnId(0))};
+    ASSERT_TRUE(reader->open(request).ok());
+    for (auto operation : {TPushAggOp::type::COUNT, TPushAggOp::type::MINMAX}) {
+        format::FileAggregateRequest aggregate;
+        aggregate.agg_type = operation;
+        aggregate.columns.push_back({.projection = request->non_predicate_columns[0]});
+        format::FileAggregateResult result;
+        EXPECT_TRUE(reader->get_aggregate_result(aggregate, &result)
+                            .is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+    }
+    auto block = build_file_block(schema);
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, 3);
+    const auto& values = assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+    EXPECT_FALSE(values.is_null_at(0));
+    EXPECT_TRUE(values.is_null_at(1));
+    EXPECT_FALSE(values.is_null_at(2));
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Preserve the source PR test matrix.
+TEST_F(NewParquetReaderTest, DateCountDoesNotTrustLegacyWriterNullCounts) {
+    arrow::Date32Builder dates;
+    ASSERT_TRUE(dates.Append(-719469).ok());
+    std::shared_ptr<arrow::Array> array;
+    ASSERT_TRUE(dates.Finish(&array).ok());
+    const auto table =
+            arrow::Table::Make(arrow::schema({arrow::field("d", arrow::date32())}), {array});
+    auto output = arrow::io::FileOutputStream::Open(_file_path).ValueOrDie();
+    ::parquet::WriterProperties::Builder properties;
+    properties.disable_dictionary();
+    ASSERT_TRUE(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, 1,
+                                             properties.build())
+                        .ok());
+    ASSERT_TRUE(output->Close().ok());
+    rewrite_parquet_metadata(_file_path, [](tparquet::FileMetaData* metadata) {
+        metadata->__set_created_by("parquet-cpp version 1.5.1-SNAPSHOT");
+        auto& chunk = metadata->row_groups[0].columns[0].meta_data;
+        chunk.statistics.__set_null_count(chunk.num_values);
+        chunk.statistics.__isset.min = false;
+        chunk.statistics.__isset.max = false;
+        chunk.statistics.__isset.min_value = false;
+        chunk.statistics.__isset.max_value = false;
+    });
+    for (bool strict : {false, true}) {
+        auto reader = create_reader();
+        TQueryOptions options;
+        options.__set_enable_strict_cast(strict);
+        RuntimeState state {options, TQueryGlobals()};
+        ASSERT_TRUE(reader->init(&state).ok());
+        std::vector<format::ColumnDefinition> schema;
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        auto request = std::make_shared<format::FileScanRequest>();
+        request->non_predicate_columns = {
+                format::LocalColumnIndex::top_level(format::LocalColumnId(0))};
+        ASSERT_TRUE(reader->open(request).ok());
+        format::FileAggregateRequest aggregate;
+        aggregate.agg_type = TPushAggOp::COUNT;
+        aggregate.columns.push_back({.projection = request->non_predicate_columns[0]});
+        format::FileAggregateResult result;
+        EXPECT_TRUE(reader->get_aggregate_result(aggregate, &result)
+                            .is<ErrorCode::NOT_IMPLEMENTED_ERROR>());
+        auto block = build_file_block(schema);
+        size_t rows = 0;
+        bool eof = false;
+        auto status = reader->get_block(&block, &rows, &eof);
+        if (strict) {
+            EXPECT_FALSE(status.ok());
+            EXPECT_NE(status.to_string().find("-719469"), std::string::npos);
+        } else {
+            ASSERT_TRUE(status.ok()) << status;
+            ASSERT_EQ(1, rows);
+            EXPECT_TRUE(block.get_by_position(0).column->is_null_at(0));
+        }
+    }
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Preserve the source PR test matrix.
+TEST_F(NewParquetReaderTest, DateCountKeepsSafeMetadataShortcut) {
+    const std::vector<std::vector<std::optional<int32_t>>> cases = {
+            {-719528, -719470}, {-719468, 19723}, {std::nullopt, std::nullopt}};
+    for (const auto& values : cases) {
+        for (bool nullable : {false, true}) {
+            if (!nullable && !values[0].has_value()) {
+                continue;
+            }
+            arrow::Date32Builder dates;
+            for (auto value : values) {
+                ASSERT_TRUE((value.has_value() ? dates.Append(*value) : dates.AppendNull()).ok());
+            }
+            std::shared_ptr<arrow::Array> array;
+            ASSERT_TRUE(dates.Finish(&array).ok());
+            auto table = arrow::Table::Make(
+                    arrow::schema({arrow::field("d", arrow::date32(), nullable)}), {array});
+            auto output = arrow::io::FileOutputStream::Open(_file_path).ValueOrDie();
+            ASSERT_TRUE(
+                    ::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, 2)
+                            .ok());
+            ASSERT_TRUE(output->Close().ok());
+            auto reader = create_reader();
+            RuntimeState state {TQueryOptions(), TQueryGlobals()};
+            ASSERT_TRUE(reader->init(&state).ok());
+            ASSERT_TRUE(reader->open(std::make_shared<format::FileScanRequest>()).ok());
+            format::FileAggregateRequest request;
+            request.agg_type = TPushAggOp::type::COUNT;
+            request.columns.push_back(
+                    {.projection = format::LocalColumnIndex::top_level(format::LocalColumnId(0))});
+            format::FileAggregateResult result;
+            ASSERT_TRUE(reader->get_aggregate_result(request, &result).ok());
+            EXPECT_EQ(result.count, values[0].has_value() ? 2 : 0);
+        }
+    }
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Preserve the source PR test matrix.
+TEST_F(NewParquetReaderTest, NestedDateCountPreservesStrictConversionErrors) {
+    for (bool invalid : {false, true}) {
+        for (bool all_null : {false, true}) {
+            if (invalid && all_null) {
+                continue;
+            }
+            auto dates = std::make_shared<arrow::Date32Builder>();
+            arrow::ListBuilder lists(arrow::default_memory_pool(), dates);
+            for (int32_t day : {-719528, invalid ? -719469 : -719470, -719470}) {
+                ASSERT_TRUE(lists.Append().ok());
+                ASSERT_TRUE((all_null ? dates->AppendNull() : dates->Append(day)).ok());
+            }
+            const auto list = finish_array(&lists);
+            const auto values = std::static_pointer_cast<arrow::ListArray>(list)->values();
+            const auto record = arrow::StructArray::Make({values, build_int32_array({0, 1, 2})},
+                                                         {arrow::field("d", arrow::date32()),
+                                                          arrow::field("n", arrow::int32())})
+                                        .ValueOrDie();
+            const auto offsets = build_int32_array({0, 1, 2, 3});
+            const auto map =
+                    arrow::MapArray::FromArrays(offsets, build_int32_array({0, 1, 2}), values)
+                            .ValueOrDie();
+            const auto table = arrow::Table::Make(arrow::schema({arrow::field("a", list->type()),
+                                                                 arrow::field("s", record->type()),
+                                                                 arrow::field("m", map->type())}),
+                                                  {list, record, map});
+            auto output = arrow::io::FileOutputStream::Open(_file_path).ValueOrDie();
+            ::parquet::WriterProperties::Builder properties;
+            properties.disable_dictionary();
+            ASSERT_TRUE(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output,
+                                                     3, properties.build())
+                                .ok());
+            ASSERT_TRUE(output->Close().ok());
+            for (bool strict : {false, true}) {
+                for (int column_id = 0; column_id < 3; ++column_id) {
+                    SCOPED_TRACE(testing::Message()
+                                 << "invalid=" << invalid << " all_null=" << all_null
+                                 << " strict=" << strict << " column=" << column_id);
+                    auto reader = create_reader();
+                    TQueryOptions options;
+                    options.__set_enable_strict_cast(strict);
+                    RuntimeState state {options, TQueryGlobals()};
+                    ASSERT_TRUE(reader->init(&state).ok());
+                    std::vector<format::ColumnDefinition> schema;
+                    ASSERT_TRUE(reader->get_schema(&schema).ok());
+                    const auto projection =
+                            format::LocalColumnIndex::top_level(format::LocalColumnId(column_id));
+                    auto request = std::make_shared<format::FileScanRequest>();
+                    request->non_predicate_columns = {projection};
+                    ASSERT_TRUE(reader->open(request).ok());
+                    format::FileAggregateRequest aggregate;
+                    aggregate.agg_type = TPushAggOp::type::COUNT;
+                    aggregate.columns.push_back({.projection = projection});
+                    format::FileAggregateResult result;
+                    const auto status = reader->get_aggregate_result(aggregate, &result);
+                    if (invalid && strict) {
+                        EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
+                    } else {
+                        ASSERT_TRUE(status.ok()) << status;
+                        EXPECT_EQ(result.count, 3);
+                    }
+                    auto block = build_file_block(schema);
+                    size_t rows = 0;
+                    bool eof = false;
+                    const auto scan_status = reader->get_block(&block, &rows, &eof);
+                    if (invalid && strict) {
+                        EXPECT_TRUE(scan_status.is<ErrorCode::DATA_QUALITY_ERROR>()) << scan_status;
+                        EXPECT_NE(scan_status.to_string().find("-719469"), std::string::npos);
+                    } else {
+                        ASSERT_TRUE(scan_status.ok()) << scan_status;
+                        EXPECT_EQ(rows, 3);
+                    }
+                }
+            }
+            // An unprojected DATE sibling must not disable a safe shape-only COUNT.
+            auto reader = create_reader();
+            TQueryOptions options;
+            options.__set_enable_strict_cast(true);
+            RuntimeState state {options, TQueryGlobals()};
+            ASSERT_TRUE(reader->init(&state).ok());
+            auto projection = format::LocalColumnIndex::partial_local(1);
+            projection.children.push_back(format::LocalColumnIndex::local(1));
+            auto request = std::make_shared<format::FileScanRequest>();
+            request->non_predicate_columns = {projection};
+            ASSERT_TRUE(reader->open(request).ok());
+            format::FileAggregateRequest aggregate;
+            aggregate.agg_type = TPushAggOp::type::COUNT;
+            aggregate.columns.push_back({.projection = projection});
+            format::FileAggregateResult result;
+            ASSERT_TRUE(reader->get_aggregate_result(aggregate, &result).ok());
+            EXPECT_EQ(result.count, 3);
+        }
     }
 }
 

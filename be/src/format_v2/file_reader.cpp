@@ -27,6 +27,11 @@
 #include "runtime/runtime_state.h"
 
 namespace doris::format {
+Status FileReader::infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema) {
+    RETURN_IF_ERROR(init(state));
+    return get_schema(schema);
+}
+
 namespace {
 
 template <typename T, typename Formatter>

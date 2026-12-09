@@ -719,6 +719,39 @@ void ColumnReader::_generate_read_ranges(RowRange page_row_range, RowRanges* res
 }
 
 template <bool IN_COLLECTION, bool OFFSET_INDEX>
+Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::_get_page_read_ranges(
+        int64_t* right_row, RowRanges* read_ranges, bool reconcile_selected_header) {
+    RETURN_IF_ERROR(_chunk_reader->ensure_first_data_page_parsed());
+    *right_row = _chunk_reader->page_end_row();
+    _generate_read_ranges(RowRange {_current_row_index, *right_row}, read_ranges);
+    // Ordinary output reads can reject a whole indexed page through their runtime filter before
+    // needing its header. Direct predicate paths reconcile before evaluating values.
+    if (!reconcile_selected_header) {
+        return Status::OK();
+    }
+    return _reconcile_page_read_ranges(right_row, read_ranges);
+}
+
+template <bool IN_COLLECTION, bool OFFSET_INDEX>
+Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::_reconcile_page_read_ranges(
+        int64_t* right_row, RowRanges* read_ranges) {
+    // Unselected later pages must remain header- and payload-free.
+    if (read_ranges->count() == 0) {
+        return Status::OK();
+    }
+    RETURN_IF_ERROR(_chunk_reader->parse_page_header());
+    const auto parsed_end = _chunk_reader->page_end_row();
+    if (*right_row != parsed_end) {
+        // Parsing a selected later page can discard its OffsetIndex. Both the selection and the
+        // page-advance decision must use the reconciled bound, or unread values shift into the next page.
+        *right_row = parsed_end;
+        read_ranges->clear();
+        _generate_read_ranges(RowRange {_current_row_index, *right_row}, read_ranges);
+    }
+    return Status::OK();
+}
+
+template <bool IN_COLLECTION, bool OFFSET_INDEX>
 Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::init(
         io::FileReaderSPtr file, NativeFieldSchema* field, const ColumnReaderOptions& options,
         std::shared_ptr<ParquetColumnCrypto> crypto) {
@@ -1318,18 +1351,11 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::read_fixed_width_filter(
     }
 
     int64_t right_row = 0;
-    if constexpr (OFFSET_INDEX == false) {
-        RETURN_IF_ERROR(_chunk_reader->parse_page_header());
-    } else {
-        RETURN_IF_ERROR(_chunk_reader->ensure_first_data_page_parsed());
-    }
-    right_row = _chunk_reader->page_end_row();
     RowRanges read_ranges;
-    _generate_read_ranges(RowRange {_current_row_index, right_row}, &read_ranges);
+    RETURN_IF_ERROR(_get_page_read_ranges(&right_row, &read_ranges));
     if (read_ranges.count() == 0) {
         _current_row_index = right_row;
     } else {
-        RETURN_IF_ERROR(_chunk_reader->parse_page_header());
         RETURN_IF_ERROR(_chunk_reader->load_page_data_idempotent());
         if (!_chunk_reader->can_filter_fixed_width_values(conjuncts, column_id, _serde.get(),
                                                           &_decode_context)) {
@@ -1455,18 +1481,11 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::read_dictionary_filter(
     }
 
     int64_t right_row = 0;
-    if constexpr (OFFSET_INDEX == false) {
-        RETURN_IF_ERROR(_chunk_reader->parse_page_header());
-        right_row = _chunk_reader->page_end_row();
-    } else {
-        right_row = _chunk_reader->page_end_row();
-    }
     RowRanges read_ranges;
-    _generate_read_ranges(RowRange {_current_row_index, right_row}, &read_ranges);
+    RETURN_IF_ERROR(_get_page_read_ranges(&right_row, &read_ranges));
     if (read_ranges.count() == 0) {
         _current_row_index = right_row;
     } else {
-        RETURN_IF_ERROR(_chunk_reader->parse_page_header());
         RETURN_IF_ERROR(_chunk_reader->load_page_data_idempotent());
         if (_chunk_reader->current_encoding() != tparquet::Encoding::RLE_DICTIONARY) {
             return Status::OK();
@@ -1751,25 +1770,20 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::read_column_data(
     }
 
     int64_t right_row = 0;
-    if constexpr (OFFSET_INDEX == false) {
-        RETURN_IF_ERROR(_chunk_reader->parse_page_header());
-    } else {
-        RETURN_IF_ERROR(_chunk_reader->ensure_first_data_page_parsed());
-    }
-    right_row = _chunk_reader->page_end_row();
+    RowRanges read_ranges;
+    RETURN_IF_ERROR(_get_page_read_ranges(&right_row, &read_ranges,
+                                          /*reconcile_selected_header=*/false));
 
     do {
-        // generate the row ranges that should be read
-        RowRanges read_ranges;
-        _generate_read_ranges(RowRange {_current_row_index, right_row}, &read_ranges);
         if (read_ranges.count() == 0) {
             // skip the whole page
             _current_row_index = right_row;
         } else {
-            bool skip_whole_batch = false;
-            // Determining whether to skip page or batch will increase the calculation time.
-            // When the filtering effect is greater than 60%, it is possible to skip the page or batch.
-            if (filter_map.has_filter() && filter_map.filter_ratio() > 0.6) {
+            // A runtime filter can reject a page that still intersects the planned RowRanges.
+            // Skip it before header reconciliation; a later fallback still checks the unverified
+            // prefix. Without an active index, range discovery already parsed this page's header.
+            const bool lazy_filter = filter_map.has_filter() && filter_map.filter_ratio() > 0.6;
+            if (lazy_filter) {
                 // lazy read
                 size_t remaining_num_values = read_ranges.count();
                 if (batch_size >= remaining_num_values &&
@@ -1780,14 +1794,19 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::read_column_data(
                     *read_rows = remaining_num_values;
                     break;
                 }
-                skip_whole_batch = batch_size <= remaining_num_values &&
-                                   filter_map.can_filter_all(batch_size, _filter_map_index);
-                if (skip_whole_batch) {
-                    _filter_map_index += batch_size;
-                }
+            }
+            RETURN_IF_ERROR(_reconcile_page_read_ranges(&right_row, &read_ranges));
+            // A selected header can discard the index and remove this page's candidate range.
+            if (read_ranges.count() == 0) {
+                _current_row_index = right_row;
+                break;
+            }
+            const bool skip_whole_batch = lazy_filter && batch_size <= read_ranges.count() &&
+                                          filter_map.can_filter_all(batch_size, _filter_map_index);
+            if (skip_whole_batch) {
+                _filter_map_index += batch_size;
             }
             // load page data to decode or skip values
-            RETURN_IF_ERROR(_chunk_reader->parse_page_header());
             RETURN_IF_ERROR(_chunk_reader->load_page_data_idempotent());
             size_t has_read = 0;
             for (size_t idx = 0; idx < read_ranges.range_size(); idx++) {

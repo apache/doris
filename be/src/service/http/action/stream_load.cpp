@@ -49,6 +49,7 @@
 #include "common/metrics/metrics.h"
 #include "common/status.h"
 #include "common/utils.h"
+#include "cpp/sync_point.h"
 #include "io/fs/stream_load_pipe.h"
 #include "load/group_commit/group_commit_mgr.h"
 #include "load/load_path_mgr.h"
@@ -518,7 +519,9 @@ Status StreamLoadAction::_process_put(HttpRequest* http_req,
         RETURN_IF_ERROR(file_sink->open());
         request.__isset.path = true;
         request.fileType = TFileType::FILE_LOCAL;
-        request.__set_file_size(ctx->body_bytes);
+        // Chunked uploads have no final length while planning. Both the file and scan range
+        // must remain unknown until the seekable reader opens the completed local spool.
+        request.__set_file_size(ctx->is_chunked_transfer ? -1 : ctx->body_bytes);
         ctx->body_sink = file_sink;
         ctx->data_saved_path = request.path;
     }
@@ -844,6 +847,7 @@ Status StreamLoadAction::_process_put(HttpRequest* http_req,
         }
     }
 
+    TEST_SYNC_POINT_CALLBACK("StreamLoadAction::_process_put::request", &request);
 #ifndef BE_TEST
     // plan this load
     int64_t stream_load_put_start_time = MonotonicNanos();

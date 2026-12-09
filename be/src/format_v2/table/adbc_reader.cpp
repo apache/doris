@@ -642,7 +642,7 @@ Status AdbcFileReader::get_schema(std::vector<ColumnDefinition>* file_schema) co
 
 std::unique_ptr<TableColumnMapper> AdbcFileReader::create_column_mapper(
         TableColumnMapperOptions options) const {
-    // ADBC streams return complete Arrow roots, so TableReader must own every nested projection and
+    // ADBC streams return complete Arrow roots, so NativeTableReader must own every nested projection and
     // reorder after the full source shape has been materialized.
     return std::make_unique<MaterializedColumnMapper>(std::move(options));
 }
@@ -869,17 +869,17 @@ Status AdbcReader::init(TableReadOptions&& options) {
     if (options.file_slot_descs == nullptr) {
         return Status::InvalidArgument("ADBC reader requires file slot descriptors");
     }
-    return TableReader::init(std::move(options));
+    return NativeTableReader::init(std::move(options));
 }
 
 Status AdbcReader::prepare_split(const SplitReadOptions& options) {
     {
-        // Keep protocol validation visible while avoiding overlap with TableReader's own scopes.
+        // Keep protocol validation visible while avoiding overlap with NativeTableReader's own scopes.
         SCOPED_TIMER(_profile.total_timer);
         SCOPED_TIMER(_profile.prepare_split_timer);
         RETURN_IF_ERROR(validate_adbc_range(options.current_range));
     }
-    return TableReader::prepare_split(options);
+    return NativeTableReader::prepare_split(options);
 }
 
 Status AdbcReader::create_file_reader(std::unique_ptr<FileReader>* reader) {

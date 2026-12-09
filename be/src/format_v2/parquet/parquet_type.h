@@ -69,6 +69,8 @@ struct ParquetTypeDescriptor {
     bool is_string_like = false;               // binary type that is neither decimal nor FLOAT16
     bool is_string_annotation = false;         // STRING logical type, distinct from raw BINARY
     bool is_uuid = false;                      // UUID logical type over FIXED_LEN_BYTE_ARRAY(16)
+    // Variant DATE retains raw Gregorian INT32 days, including 0000-02-29, outside DATEV2.
+    bool is_variant_date = false;
     std::string unsupported_reason; // non-empty when this Parquet logical type is unsupported
 };
 

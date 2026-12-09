@@ -1414,7 +1414,7 @@ std::vector<RowsetSharedPtr> Tablet::pick_candidate_rowsets_to_changelog_compact
     return candidate_rowsets;
 }
 
-std::vector<RowsetSharedPtr> Tablet::pick_candidate_rowsets_to_build_inverted_index(
+Result<std::vector<RowsetSharedPtr>> Tablet::pick_candidate_rowsets_to_build_inverted_index(
         const std::set<int64_t>& alter_index_uids, bool is_drop_op) {
     std::vector<RowsetSharedPtr> candidate_rowsets;
     {
@@ -1438,6 +1438,16 @@ std::vector<RowsetSharedPtr> Tablet::pick_candidate_rowsets_to_build_inverted_in
 
             if (rs->is_local()) {
                 candidate_rowsets.push_back(rs);
+                continue;
+            }
+            // IndexBuilder cannot write index files for a rowset cooled down to remote storage.
+            // Fail the build instead of skipping such a rowset with data and reporting success;
+            // a cooled rowset without segments, such as [0-1], has nothing to index.
+            if (!is_drop_op && rs->num_segments() > 0) {
+                return ResultError(Status::Error<INVERTED_INDEX_NOT_SUPPORTED>(
+                        "BUILD INDEX does not support rowsets cooled down to remote storage. "
+                        "tablet_id={} rowset_id={} version={}",
+                        tablet_id(), rs->rowset_id().to_string(), version.to_string()));
             }
         }
     }

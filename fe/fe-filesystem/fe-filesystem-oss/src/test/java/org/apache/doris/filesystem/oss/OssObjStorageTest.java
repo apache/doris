@@ -22,9 +22,11 @@ import org.apache.doris.filesystem.Location;
 import org.apache.doris.filesystem.spi.RemoteObject;
 import org.apache.doris.filesystem.spi.RemoteObjects;
 import org.apache.doris.filesystem.spi.RequestBody;
+import org.apache.doris.foundation.fs.ObjectStorageEndpoint;
 
 import com.aliyun.oss.ClientBuilderConfiguration;
 import com.aliyun.oss.OSS;
+import com.aliyun.oss.OSSClient;
 import com.aliyun.oss.common.comm.RequestMessage;
 import com.aliyun.oss.common.utils.HttpHeaders;
 import com.aliyun.oss.internal.OSSHeaders;
@@ -39,6 +41,10 @@ import com.aliyun.oss.model.ObjectMetadata;
 import com.aliyun.oss.model.PutObjectRequest;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
@@ -171,6 +177,37 @@ class OssObjStorageTest {
         OssObjStorage storage = new TestableOssObjStorage(buildBasicProps(), mockOss);
 
         Assertions.assertSame(mockOss, storage.getClient());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            ", oss-cn-hangzhou.aliyuncs.com, http://oss-cn-hangzhou.aliyuncs.com",
+            "https, oss-cn-hangzhou.aliyuncs.com, https://oss-cn-hangzhou.aliyuncs.com",
+            "https, http://oss-cn-hangzhou.aliyuncs.com, http://oss-cn-hangzhou.aliyuncs.com"
+    })
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    void getClient_resolvesEndpoint(String publishedScheme, String endpoint, String expected) throws Exception {
+        String key = ObjectStorageEndpoint.DEFAULT_SCHEME_PROPERTY;
+        String previous = System.getProperty(key);
+        try {
+            if (publishedScheme == null) {
+                System.clearProperty(key);
+            } else {
+                System.setProperty(key, publishedScheme);
+            }
+            Map<String, String> props = buildBasicProps();
+            props.put("OSS_ENDPOINT", endpoint);
+            try (OssObjStorage storage = new OssObjStorage(props)) {
+                OSSClient client = (OSSClient) storage.getClient();
+                Assertions.assertEquals(expected, client.getEndpoint().toString());
+            }
+        } finally {
+            if (previous == null) {
+                System.clearProperty(key);
+            } else {
+                System.setProperty(key, previous);
+            }
+        }
     }
 
     @Test

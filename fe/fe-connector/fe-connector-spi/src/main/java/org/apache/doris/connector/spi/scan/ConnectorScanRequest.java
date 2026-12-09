@@ -53,6 +53,7 @@ public final class ConnectorScanRequest {
     private final List<String> requiredPartitions;
     private final boolean partitionsPrunedToEmpty;
     private final boolean countPushdown;
+    private final boolean countStarOnly;
     private final boolean aggregatePushdown;
     private final boolean explainOnly;
     private final Set<String> backendCapabilities;
@@ -60,7 +61,8 @@ public final class ConnectorScanRequest {
 
     private ConnectorScanRequest(ConnectorTableHandle tableHandle, List<ConnectorColumnHandle> columns,
             Optional<ConnectorExpression> filter, long limit, long coarseSplitSize, List<String> requiredPartitions,
-            boolean partitionsPrunedToEmpty, boolean countPushdown, boolean aggregatePushdown, boolean explainOnly,
+            boolean partitionsPrunedToEmpty, boolean countPushdown, boolean countStarOnly,
+            boolean aggregatePushdown, boolean explainOnly,
             Set<String> backendCapabilities, ConnectorScanContext scanContext,
             Optional<ConnectorVectorSearch> vectorSearch) {
         this.tableHandle = tableHandle;
@@ -72,6 +74,7 @@ public final class ConnectorScanRequest {
         this.requiredPartitions = requiredPartitions;
         this.partitionsPrunedToEmpty = partitionsPrunedToEmpty;
         this.countPushdown = countPushdown;
+        this.countStarOnly = countStarOnly;
         this.aggregatePushdown = aggregatePushdown;
         this.explainOnly = explainOnly;
         this.backendCapabilities = backendCapabilities;
@@ -157,6 +160,15 @@ public final class ConnectorScanRequest {
         return countPushdown;
     }
 
+    /**
+     * Whether this scan needs only row cardinality, with no value predicates left in the engine.
+     * Unlike metadata count pushdown, this fact also applies to batched and sampled scans. Tuple
+     * carrier columns remain in {@link #getColumns()}; they do not require value interpretation.
+     */
+    public boolean isCountStarOnly() {
+        return countStarOnly;
+    }
+
     /** Whether BE expects a no-grouping aggregate, including COUNT(column) or MIN/MAX. */
     public boolean isAggregatePushdown() {
         return aggregatePushdown;
@@ -195,7 +207,8 @@ public final class ConnectorScanRequest {
     /** This request with the partition set replaced — the batched scan's per-batch request. */
     public ConnectorScanRequest withRequiredPartitions(List<String> partitions) {
         return new ConnectorScanRequest(tableHandle, columns, filter, limit, coarseSplitSize,
-                normalizePartitions(partitions), partitionsPrunedToEmpty, countPushdown, aggregatePushdown, explainOnly,
+                normalizePartitions(partitions), partitionsPrunedToEmpty, countPushdown, countStarOnly,
+                aggregatePushdown, explainOnly,
                 backendCapabilities, scanContext, vectorSearch);
     }
 
@@ -215,6 +228,7 @@ public final class ConnectorScanRequest {
         private List<String> requiredPartitions = Collections.emptyList();
         private boolean partitionsPrunedToEmpty;
         private boolean countPushdown;
+        private boolean countStarOnly;
         private boolean aggregatePushdown;
         private boolean explainOnly;
         private Set<String> backendCapabilities = Collections.emptySet();
@@ -262,6 +276,12 @@ public final class ConnectorScanRequest {
             return this;
         }
 
+        /** Records count-only carrier semantics without enabling metadata aggregation. */
+        public Builder countStarOnly(boolean countStarOnly) {
+            this.countStarOnly = countStarOnly;
+            return this;
+        }
+
         /** Records a no-grouping aggregate that the backend will execute in this scan. */
         public Builder aggregatePushdown(boolean aggregatePushdown) {
             this.aggregatePushdown = aggregatePushdown;
@@ -288,7 +308,8 @@ public final class ConnectorScanRequest {
 
         public ConnectorScanRequest build() {
             return new ConnectorScanRequest(tableHandle, columns, filter, limit, coarseSplitSize,
-                    requiredPartitions, partitionsPrunedToEmpty, countPushdown, aggregatePushdown, explainOnly,
+                    requiredPartitions, partitionsPrunedToEmpty, countPushdown, countStarOnly,
+                    aggregatePushdown, explainOnly,
                     backendCapabilities, scanContext, vectorSearch);
         }
     }

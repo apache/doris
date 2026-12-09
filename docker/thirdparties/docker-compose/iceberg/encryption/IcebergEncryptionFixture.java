@@ -280,6 +280,25 @@ public final class IcebergEncryptionFixture {
                 reply(request, 500, "{\"error\":\"Encrypted DV fixture verification failed\"}");
             }
         });
+        server.createContext("/encrypted-avro/reset", request -> {
+            try (HiveCatalog catalog = fixture.catalog(fixture.properties()); S3FileIO cleanup = new S3FileIO()) {
+                check("POST".equals(request.getRequestMethod()), "POST required");
+                cleanup.initialize(fixture.properties());
+                EncryptedAvroFixture.reset(catalog, cleanup, fixture.keyId);
+                reply(request, 200, "{\"created\":true}");
+            } catch (Exception | LinkageError e) {
+                e.printStackTrace(System.err);
+                reply(request, 500, "{\"error\":\"Encrypted Avro fixture creation failed\"}");
+            }
+        });
+        server.createContext("/encrypted-avro/verify", request -> {
+            try (HiveCatalog catalog = fixture.catalog(fixture.properties())) {
+                reply(request, 200, EncryptedAvroFixture.verify(catalog));
+            } catch (Exception | LinkageError e) {
+                e.printStackTrace(System.err);
+                reply(request, 500, "{\"error\":\"Encrypted Avro fixture verification failed\"}");
+            }
+        });
         server.createContext("/native-deletes/reset", request -> {
             try (HiveCatalog catalog = fixture.catalog(fixture.properties()); S3FileIO cleanup = new S3FileIO()) {
                 check("POST".equals(request.getRequestMethod()), "POST required");
@@ -771,12 +790,12 @@ public final class IcebergEncryptionFixture {
             if (path.equals("/rest/v1/namespaces")) {
                 reply(request, 200, JsonUtil.mapper().writeValueAsString(Map.of("namespaces",
                         List.of(List.of(REST_DB), List.of(DB), List.of(NativeDeleteFixture.DB),
-                                List.of(EncryptedDvFixture.DB), List.of(PmeVariantsFixture.DB),
+                                List.of(EncryptedDvFixture.DB), List.of(EncryptedAvroFixture.DB), List.of(PmeVariantsFixture.DB),
                                 List.of(PmeEvolutionFixture.DB), List.of(KmsRotationFixture.DB)))));
                 return;
             }
             // Both catalog entry points must read the same physical data/delete files and independent keys.
-            for (String database : List.of(REST_DB, DB, NativeDeleteFixture.DB, EncryptedDvFixture.DB,
+            for (String database : List.of(REST_DB, DB, NativeDeleteFixture.DB, EncryptedDvFixture.DB, EncryptedAvroFixture.DB,
                     PmeVariantsFixture.DB, PmeEvolutionFixture.DB, KmsRotationFixture.DB)) {
                 String namespace = "/rest/v1/namespaces/" + database;
                 if (path.equals(namespace)) {

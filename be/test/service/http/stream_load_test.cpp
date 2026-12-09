@@ -20,6 +20,10 @@
 #include <gtest/gtest.h>
 #include <rapidjson/document.h>
 
+#include <avro/Compiler.hh>
+#include <avro/DataFile.hh>
+#include <avro/Generic.hh>
+#include <fstream>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -29,18 +33,23 @@
 #include "cloud/config.h"
 #include "common/config.h"
 #include "common/utils.h"
+#include "core/block/block.h"
 #include "cpp/sync_point.h"
 #include "event2/buffer.h"
 #include "event2/event.h"
 #include "event2/http.h"
 #include "event2/http_struct.h"
 #include "evhttp.h"
+#include "format_v2/avro/avro_reader.h"
+#include "io/io_common.h"
 #include "load/group_commit/wal/wal_manager.h"
+#include "load/load_path_mgr.h"
 #include "load/message_body_sink.h"
 #include "load/stream_load/stream_load_context.h"
 #include "load/stream_load/stream_load_executor.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
+#include "runtime/runtime_state.h"
 #include "service/http/action/http_stream.h"
 #include "service/http/ev_http_server.h"
 #include "service/http/http_channel.h"
@@ -50,10 +59,14 @@
 #include "service/http/http_headers.h"
 #include "service/http/http_request.h"
 #include "service/http/utils.h"
+#include "storage/options.h"
+#include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris {
+
+extern TStreamLoadPutResult k_stream_load_put_result;
 
 class StreamLoadTest : public testing::Test {
 public:
@@ -61,10 +74,137 @@ public:
     virtual ~StreamLoadTest() = default;
     void SetUp() override {}
     void TearDown() override { ExecEnv::GetInstance()->clear_wal_mgr(); }
+
+    void verify_known_length_upload(StreamLoadAction& action, HttpRequest& request,
+                                    const std::shared_ptr<StreamLoadContext>& ctx,
+                                    const std::string& bytes,
+                                    const TStreamLoadPutRequest& captured) {
+        // Known-length uploads must still publish the length supplied by Content-Length.
+        ctx->is_chunked_transfer = false;
+        ctx->body_bytes = bytes.size();
+        request.set_header(HttpHeaders::TRANSFER_ENCODING, "");
+        request.set_header(HttpHeaders::CONTENT_LENGTH, std::to_string(bytes.size()));
+        const auto known_length = action._process_put(&request, ctx);
+        ASSERT_TRUE(known_length.ok()) << known_length;
+        EXPECT_EQ(captured.file_size, bytes.size());
+        ASSERT_TRUE(ctx->body_sink->append(bytes.data(), bytes.size()).ok());
+        EXPECT_TRUE(ctx->body_sink->finish().ok());
+        ctx->body_sink.reset();
+    }
+
+    void verify_staged_avro_file(const TStreamLoadPutRequest& captured) {
+        EXPECT_EQ(captured.fileType, TFileType::FILE_LOCAL);
+        EXPECT_TRUE(captured.__isset.file_size);
+        EXPECT_EQ(captured.file_size, -1);
+        auto properties = std::make_shared<io::FileSystemProperties>();
+        properties->system_type = TFileType::FILE_LOCAL;
+        auto file = std::make_unique<io::FileDescription>();
+        file->path = captured.path;
+        // The FE planner copies this same sentinel into the file size AND the range size.
+        file->file_size = captured.file_size;
+        file->range_size = captured.file_size;
+        file->range_start_offset = 0;
+        RuntimeState state(TQueryOptions(), [] {
+            TQueryGlobals globals;
+            globals.__set_time_zone("UTC");
+            return globals;
+        }());
+        RuntimeProfile profile("chunked_avro_load");
+        io::FileReaderStats stats;
+        auto io_context = std::make_shared<io::IOContext>();
+        io_context->file_reader_stats = &stats;
+        format::avro::AvroReader reader(properties, file, io_context, &profile, false, false);
+        const auto initialized = reader.init(&state);
+        ASSERT_TRUE(initialized.ok()) << initialized;
+        std::vector<format::ColumnDefinition> columns;
+        ASSERT_TRUE(reader.get_schema(&columns).ok());
+        ASSERT_EQ(columns.size(), 1);
+        auto scan = std::make_shared<format::FileScanRequest>();
+        scan->local_positions.emplace(format::LocalColumnId(0), format::LocalIndex(0));
+        scan->non_predicate_columns.push_back(format::LocalColumnIndex {.index = 0});
+        ASSERT_TRUE(reader.open(scan).ok());
+        Block block {{columns[0].type->create_column(), columns[0].type, columns[0].name}};
+        size_t rows = 0;
+        bool eof = false;
+        const auto read = reader.get_block(&block, &rows, &eof);
+        ASSERT_TRUE(read.ok()) << read;
+        ASSERT_EQ(rows, 1);
+        EXPECT_EQ(columns[0].type->to_string(*block.get_by_position(0).column, 0), "42");
+        EXPECT_TRUE(reader.close().ok());
+    }
 };
 
 void http_request_done_cb(struct evhttp_request* req, void* arg) {
     event_base_loopbreak((struct event_base*)arg);
+}
+
+TEST_F(StreamLoadTest, ChunkedAvroUploadResolvesItsCompletedSpoolSize) {
+    test::ScopedTempDirectory temp("chunked_avro_load");
+    auto* env = ExecEnv::GetInstance();
+    auto* original_paths = env->_load_path_mgr;
+    auto* original_cluster = env->cluster_info();
+    auto original_stores = env->store_paths();
+    auto original_result = k_stream_load_put_result;
+    LoadPathMgr paths(env);
+    ClusterInfo cluster;
+    cluster.backend_id = 1;
+    env->_load_path_mgr = &paths;
+    env->set_cluster_info(&cluster);
+    auto& stores = const_cast<std::vector<StorePath>&>(env->store_paths());
+    stores = {StorePath(temp.path().string(), 1024)};
+    Defer restore([&] {
+        env->_load_path_mgr = original_paths;
+        env->set_cluster_info(original_cluster);
+        stores = std::move(original_stores);
+        k_stream_load_put_result = std::move(original_result);
+    });
+    k_stream_load_put_result = TStreamLoadPutResult();
+    k_stream_load_put_result.__isset.pipeline_params = true;
+    auto* raw = evhttp_request_new(nullptr, nullptr);
+    Defer free_request([&] { evhttp_request_free(raw); });
+    HttpRequest request(raw);
+    (*request.params())[HTTP_DB_KEY] = "test_db";
+    (*request.params())[HTTP_TABLE_KEY] = "test_table";
+    request.set_header(HttpHeaders::TRANSFER_ENCODING, "chunked");
+    auto ctx = std::make_shared<StreamLoadContext>(env);
+    ctx->format = TFileFormatType::FORMAT_AVRO;
+    ctx->is_chunked_transfer = true;
+    ctx->body_bytes = 0;
+    TStreamLoadPutRequest captured;
+    bool planned = false;
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    sync->set_call_back(
+            "StreamLoadAction::_process_put::request",
+            [&](auto&& args) {
+                captured = *try_any_cast<TStreamLoadPutRequest*>(args[0]);
+                planned = true;
+            },
+            &guard);
+    sync->enable_processing();
+    Defer disable([&] { sync->disable_processing(); });
+    StreamLoadAction action(env);
+    const auto planned_status = action._process_put(&request, ctx);
+    ASSERT_TRUE(planned_status.ok()) << planned_status;
+    ASSERT_TRUE(planned);
+    const auto source = (temp.path() / "input.avro").string();
+    const auto schema = ::avro::compileJsonSchemaFromString(
+            R"({"type":"record","name":"r","fields":[{"name":"v","type":"long"}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(source.c_str(), schema);
+        ::avro::GenericDatum datum(schema);
+        datum.value<::avro::GenericRecord>().fieldAt(0).value<int64_t>() = 42;
+        writer.write(datum);
+        writer.close();
+    }
+    std::ifstream input(source, std::ios::binary);
+    const std::string bytes((std::istreambuf_iterator<char>(input)), {});
+    ASSERT_FALSE(bytes.empty());
+    ASSERT_TRUE(ctx->body_sink->append(bytes.data(), bytes.size()).ok());
+    ASSERT_TRUE(ctx->body_sink->finish().ok());
+    ctx->body_sink.reset();
+    ASSERT_NO_FATAL_FAILURE(verify_staged_avro_file(captured));
+    ASSERT_NO_FATAL_FAILURE(verify_known_length_upload(action, request, ctx, bytes, captured));
 }
 
 TEST_F(StreamLoadTest, WalPlanningFailurePreservesTokenForRetryAndRollback) {
@@ -418,8 +558,10 @@ TEST_F(CloudStreamLoadStatusTest, HttpCompletionReportsFinalCommitFailure) {
 
         EXPECT_EQ(_attempts, 2);
         const auto status = _ctx->status.status();
+        // FE results include the Thrift message decoration before they reach ctx->status.
+        const auto expected_status = Status::create<false>(_results.back().to_thrift());
         EXPECT_EQ(status.code(), _results.back().code());
-        EXPECT_EQ(status.msg(), "final commit failure");
+        EXPECT_EQ(status.msg(), expected_status.msg());
         rapidjson::Document document;
         document.Parse(_ctx->to_json().c_str());
         ASSERT_FALSE(document.HasParseError());
@@ -439,8 +581,10 @@ TEST_F(CloudStreamLoadStatusTest, ExhaustedRetriesKeepFinalLockError) {
     EXPECT_EQ(_attempts, 2);
     EXPECT_TRUE(result.is<ErrorCode::DELETE_BITMAP_LOCK_ERROR>());
     EXPECT_TRUE(_ctx->need_rollback);
+    const auto expected_status = Status::create<false>(_results.back().to_thrift());
+    EXPECT_EQ(result.msg(), expected_status.msg());
     EXPECT_EQ(_ctx->status.status().code(), result.code());
-    EXPECT_EQ(_ctx->status.status().msg(), "final lock error");
+    EXPECT_EQ(_ctx->status.status().msg(), expected_status.msg());
 }
 
 TEST_F(CloudStreamLoadStatusTest, CommitRetryPreservesUnrelatedTerminalFailure) {

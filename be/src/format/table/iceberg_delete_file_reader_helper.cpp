@@ -39,7 +39,8 @@
 #include "exec/common/endian.h"
 #include "exec/scan/file_scan_io_context.h"
 #include "format/table/deletion_vector_reader.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
+#include "io/file_factory.h"
 #include "io/hdfs_builder.h"
 #include "runtime/runtime_state.h"
 #include "util/debug_points.h"
@@ -53,21 +54,37 @@ constexpr const char* ICEBERG_FILE_PATH = "file_path";
 constexpr const char* ICEBERG_ROW_POS = "pos";
 constexpr size_t ICEBERG_DELETION_VECTOR_MIN_BYTES = 12;
 
-Status validate_position_delete_file_format(const TIcebergDeleteFileDesc& delete_file,
-                                            TFileFormatType::type* file_format) {
+// The unprojected deleted row still belongs to Iceberg's writer schema. Civil nanos must
+// survive schema admission even when the visitor reads only file_path and pos.
+class IcebergPositionDeleteTableReader final : public format::NativeTableReader {
+public:
+    IcebergPositionDeleteTableReader() : NativeTableReader(format::FileReadSemantics::iceberg()) {}
+};
+
+Status get_position_delete_file_format(const TIcebergDeleteFileDesc& delete_file,
+                                       format::FileFormat* file_format) {
     if (file_format == nullptr) {
         return Status::InvalidArgument("position delete file format output is null");
     }
     if (!delete_file.__isset.file_format) {
         return Status::InternalError("Iceberg position delete file is missing file format");
     }
-    if (delete_file.file_format != TFileFormatType::FORMAT_PARQUET &&
-        delete_file.file_format != TFileFormatType::FORMAT_ORC) {
+    // A v3 DELETE/MERGE may rewrite old Avro position deletes into Puffin. The input format
+    // remains Avro even when the new deletion vector uses a different output format.
+    switch (delete_file.file_format) {
+    case TFileFormatType::FORMAT_PARQUET:
+        *file_format = format::FileFormat::PARQUET;
+        return Status::OK();
+    case TFileFormatType::FORMAT_ORC:
+        *file_format = format::FileFormat::ORC;
+        return Status::OK();
+    case TFileFormatType::FORMAT_AVRO:
+        *file_format = format::FileFormat::AVRO;
+        return Status::OK();
+    default:
         return Status::NotSupported("Unsupported Iceberg delete file format {}",
                                     delete_file.file_format);
     }
-    *file_format = delete_file.file_format;
-    return Status::OK();
 }
 
 Status visit_position_delete_block(const Block& block, size_t read_rows,
@@ -182,21 +199,25 @@ TFileScanRangeParams build_iceberg_delete_scan_range_params(
     TFileScanRangeParams params;
     params.__set_file_type(file_type);
     params.__set_properties(hadoop_conf);
-    if (file_type == TFileType::FILE_HDFS) {
-        params.__set_hdfs_params(parse_properties(hadoop_conf));
-    }
+    // Rewrites can read older HDFS deletes while their output goes to object storage.
+    params.__set_hdfs_params(parse_properties(hadoop_conf));
     if (!broker_addresses.empty()) {
         params.__set_broker_addresses(broker_addresses);
     }
     return params;
 }
 
-TFileRangeDesc build_iceberg_delete_file_range(const std::string& path, int64_t file_size) {
+TFileRangeDesc build_iceberg_delete_file_range(const std::string& path, int64_t file_size,
+                                               TFileType::type fallback_type,
+                                               const std::string& fallback_fs_name) {
     TFileRangeDesc range;
     range.path = path;
     range.start_offset = 0;
     range.size = -1;
     range.file_size = file_size;
+    range.__set_file_type(fallback_type);
+    range.__set_fs_name(fallback_fs_name);
+    FileFactory::resolve_file_location(range.path, range.file_type, range.fs_name);
     return range;
 }
 
@@ -232,19 +253,15 @@ Status read_iceberg_position_delete_file(const TIcebergDeleteFileDesc& delete_fi
     }
 
     TFileRangeDesc delete_range = build_iceberg_delete_file_range(
-            delete_file.path, delete_file.__isset.file_size ? delete_file.file_size : -1);
-    if (options.fs_name != nullptr && !options.fs_name->empty()) {
-        delete_range.__set_fs_name(*options.fs_name);
-    }
+            delete_file.path, delete_file.__isset.file_size ? delete_file.file_size : -1,
+            options.scan_params->__isset.file_type ? options.scan_params->file_type
+                                                   : TFileType::FILE_LOCAL,
+            options.fs_name != nullptr ? *options.fs_name : std::string());
 
-    TFileFormatType::type file_format;
-    RETURN_IF_ERROR(validate_position_delete_file_format(delete_file, &file_format));
-
-    const auto physical_format = file_format == TFileFormatType::FORMAT_PARQUET
-                                         ? format::FileFormat::PARQUET
-                                         : format::FileFormat::ORC;
+    format::FileFormat physical_format;
+    RETURN_IF_ERROR(get_position_delete_file_format(delete_file, &physical_format));
     auto params = *options.scan_params;
-    params.__set_format_type(file_format);
+    params.__set_format_type(delete_file.file_format);
     // Delete files have their own schema and row numbering; data-file predicates and table
     // wrappers must not filter delete records before the visitor resolves their target files.
     std::vector<format::ColumnDefinition> columns(2);
@@ -255,7 +272,7 @@ Status read_iceberg_position_delete_file(const TIcebergDeleteFileDesc& delete_fi
     columns[1].name = ICEBERG_ROW_POS;
     columns[1].type = make_nullable(std::make_shared<DataTypeInt64>());
     auto io_ctx = std::shared_ptr<io::IOContext>(options.io_ctx, [](io::IOContext*) {});
-    format::TableReader reader;
+    IcebergPositionDeleteTableReader reader;
     RETURN_IF_ERROR(reader.init({.projected_columns = columns,
                                  .conjuncts = {},
                                  .format = physical_format,
@@ -270,6 +287,10 @@ Status read_iceberg_position_delete_file(const TIcebergDeleteFileDesc& delete_fi
     format::SplitReadOptions split;
     split.current_range = std::move(delete_range);
     split.current_split_format = physical_format;
+    // A rewrite reads the old delete resource, whose key is independent of the data files.
+    split.file_encryption = delete_file.__isset.encryption_info
+                                    ? std::optional(delete_file.encryption_info)
+                                    : std::nullopt;
     RETURN_IF_ERROR(reader.prepare_split(split));
     bool eof = false;
     while (!eof) {

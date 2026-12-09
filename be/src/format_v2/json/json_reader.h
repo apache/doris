@@ -98,7 +98,7 @@ public:
 
     // Initializes scan attributes and builds the synthetic schema from FE slots.
     Status init(RuntimeState* state) override;
-    Status infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema);
+    Status infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema) override;
     Status get_schema(std::vector<ColumnDefinition>* file_schema) const override;
     std::unique_ptr<TableColumnMapper> create_column_mapper(
             TableColumnMapperOptions options) const override;
@@ -132,7 +132,7 @@ private:
 
     Status _build_requested_columns(const FileScanRequest& request,
                                     std::vector<RequestedColumn>* columns) const;
-    // Reconciles TableReader's split/range descriptor with FileReader's concrete file description.
+    // Reconciles NativeTableReader's split/range descriptor with FileReader's concrete file description.
     TFileRangeDesc _json_range() const;
     Status _open_file_reader(bool need_schema = false);
     Status _create_decompressor();
