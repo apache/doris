@@ -223,7 +223,7 @@ public class UdfSecurityTest {
     }
 
     @Test
-    public void preinstalledOrderPreservesExistingBePrecedence() throws Exception {
+    public void preinstalledOrderMatchesFeValidation() throws Exception {
         runProbe("allow_all_permissions=false\n", "precedence", true, "custom_lib");
     }
 
@@ -465,7 +465,7 @@ public class UdfSecurityTest {
                     }
                     if ("precedence".equals(mode)) {
                         Assertions.assertTrue(executor.objCache.udfClass.getProtectionDomain().getCodeSource()
-                                .getLocation().toString().contains("/plugins/java_extensions/"));
+                                .getLocation().toString().contains("/custom_lib/"));
                     }
                     if ("threadlocals".equals(mode)) {
                         Assertions.assertNull(evaluate(executor, "inheritedOnFirstTask"));
