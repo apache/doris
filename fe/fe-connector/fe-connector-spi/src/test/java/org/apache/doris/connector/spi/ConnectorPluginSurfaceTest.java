@@ -95,8 +95,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 52 adds the view dialect write API (ALTER VIEW ... ADD/MODIFY DIALECT).
-        Assertions.assertEquals("52.0", version.getProperty("api.version"));
+        // Major 53 adds query-wide BLOB resource binding on top of the view dialect write API.
+        Assertions.assertEquals("53.0", version.getProperty("api.version"));
     }
 
     @Test
