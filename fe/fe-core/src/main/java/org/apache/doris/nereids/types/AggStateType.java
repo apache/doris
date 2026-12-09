@@ -49,8 +49,7 @@ import java.util.stream.Collectors;
 public class AggStateType extends DataType {
 
     public static final int WIDTH = 16;
-    // Budget per state descriptor, including container, argument and serialized result nodes.
-    static final int MAX_SIGNATURE_NODES = 8192;
+    private static final int MAX_AGG_STATE_OCCURRENCES = 4096;
 
     private static final Map<String, String> aliasToName = ImmutableMap.<String, String>builder()
             .put("substr", "substring")
@@ -82,8 +81,8 @@ public class AggStateType extends DataType {
     private final DataType resultType;
     // Legacy columns omit the result type in their catalog and wire representations.
     private final boolean resultTypeInferredFromLegacy;
-    // Shared argument and result types occupy separate nodes in the serialized descriptor.
-    private final int expandedNodeCount;
+    // A shared state counts once for each occurrence in the serialized arguments and result.
+    private final int expandedAggStateCount;
 
     /**
      * Constructor for AggStateType
@@ -118,21 +117,21 @@ public class AggStateType extends DataType {
         Preconditions.checkState(subTypes.size() == subTypeNullables.size(),
                 "AggStateType' subTypes.size()!=subTypeNullables.size()");
         this.returnNullable = returnNullable;
-        this.expandedNodeCount = countSignatureNodes();
-        if (expandedNodeCount > MAX_SIGNATURE_NODES) {
-            throw new AnalysisException("AGG_STATE signature for " + functionName + " exceeds the limit of "
-                    + MAX_SIGNATURE_NODES + " type nodes");
+        this.expandedAggStateCount = countExpandedAggStates();
+        if (expandedAggStateCount > MAX_AGG_STATE_OCCURRENCES) {
+            throw new AnalysisException("AGG_STATE signature for " + this.functionName + " exceeds the limit of "
+                    + MAX_AGG_STATE_OCCURRENCES + " AGG_STATE occurrences");
         }
     }
 
-    private int countSignatureNodes() {
-        int nodes = 1; // The AGG_STATE node itself.
+    private int countExpandedAggStates() {
+        int count = 1; // Include this state.
         Deque<Iterator<DataType>> pending = new ArrayDeque<>();
         pending.push(subTypes.iterator());
         if (resultType != null && !resultTypeInferredFromLegacy) {
             pending.push(Iterators.singletonIterator(resultType));
         }
-        while (!pending.isEmpty() && nodes <= MAX_SIGNATURE_NODES) {
+        while (!pending.isEmpty() && count <= MAX_AGG_STATE_OCCURRENCES) {
             Iterator<DataType> children = pending.peek();
             if (!children.hasNext()) {
                 pending.pop();
@@ -140,11 +139,8 @@ public class AggStateType extends DataType {
             }
             DataType type = children.next();
             if (type instanceof AggStateType) {
-                nodes += ((AggStateType) type).expandedNodeCount;
-                continue;
-            }
-            nodes++;
-            if (type instanceof ArrayType) {
+                count += ((AggStateType) type).expandedAggStateCount;
+            } else if (type instanceof ArrayType) {
                 pending.push(Iterators.singletonIterator(((ArrayType) type).getItemType()));
             } else if (type instanceof MapType) {
                 MapType map = (MapType) type;
@@ -153,7 +149,7 @@ public class AggStateType extends DataType {
                 pending.push(Iterators.transform(((StructType) type).getFields().iterator(), StructField::getDataType));
             }
         }
-        return Math.min(nodes, MAX_SIGNATURE_NODES + 1);
+        return count;
     }
 
     /** Record a declaration without binding functions or consulting the session in the parser. */

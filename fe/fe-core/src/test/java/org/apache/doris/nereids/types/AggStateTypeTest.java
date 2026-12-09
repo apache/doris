@@ -25,9 +25,10 @@ import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
-import org.apache.doris.nereids.trees.expressions.functions.agg.ArrayAgg;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.CombineCombinator;
 import org.apache.doris.nereids.trees.expressions.functions.combinator.StateCombinator;
+import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.qe.ConnectContext;
@@ -36,13 +37,23 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.List;
 
 class AggStateTypeTest {
-    private static AggStateType countState(int arguments) {
-        return new AggStateType("count", Collections.nCopies(arguments, IntegerType.INSTANCE),
-                Collections.nCopies(arguments, false), false, BigIntType.INSTANCE);
+    private static StructType intStruct(int fieldCount) {
+        List<StructField> fields = new ArrayList<>(fieldCount);
+        for (int i = 0; i < fieldCount; i++) {
+            fields.add(new StructField("f" + i, IntegerType.INSTANCE, true, ""));
+        }
+        return new StructType(fields);
+    }
+
+    private static AggStateType nestedAnyValueState(int wrappers) {
+        AggStateType state = AggStateType.fromAggregateFunction(new Count());
+        for (int i = 0; i < wrappers; i++) {
+            state = AggStateType.fromAggregateFunction(new AnyValue(new SlotReference("s", state)));
+        }
+        return state;
     }
 
     @Test
@@ -58,12 +69,7 @@ class AggStateTypeTest {
     void testGroupConcatChecksSignatureAfterInputCast() {
         ConnectContext context = MemoTestUtils.createConnectContext();
         context.getSessionVariable().enableAggState = true;
-        // Counting the raw STRUCT, its fields, the state root and the result would exceed the limit by one.
-        List<StructField> fields = new ArrayList<>();
-        for (int i = 0; i < AggStateType.MAX_SIGNATURE_NODES - 2; i++) {
-            fields.add(new StructField("f" + i, IntegerType.INSTANCE, true, ""));
-        }
-        SlotReference input = new SlotReference("s", new StructType(fields));
+        SlotReference input = new SlotReference("s", intStruct(8190));
         for (String name : List.of("group_concat_state", "group_concat_combine")) {
             Expression producer = ExpressionAnalyzer.analyzeFunction(null, null,
                     new UnboundFunction(name, List.of(input)));
@@ -76,54 +82,60 @@ class AggStateTypeTest {
     }
 
     @Test
-    void testNestedProducerCountsTheInputAndResultSeparately() {
+    void testExpandedStateOccurrencesThroughContainers() {
         MemoTestUtils.createConnectContext();
-        // COUNT has one state node, one node per argument and one result node.
-        AggStateType inner = countState(AggStateType.MAX_SIGNATURE_NODES / 2 - 3);
-        SlotReference input = new SlotReference("s", inner);
-        ArrayType array = ArrayType.of(inner);
-        // ARRAY_AGG(s) uses 1 + size(s) + (1 + size(s)) nodes, exactly the limit.
-        AggStateType atLimit = (AggStateType) StateCombinator.create(new ArrayAgg(input)).getDataType();
-        Assertions.assertEquals(List.of(inner), atLimit.getSubTypes());
-        Assertions.assertEquals(array, atLimit.getResultType());
+        // Each ANY_VALUE counts its argument and its result: 11 wrappers expand to 4095 states.
+        AggStateType nested = nestedAnyValueState(11);
+        StructType payload = new StructType(List.of(
+                new StructField("states", MapType.of(IntegerType.INSTANCE, ArrayType.of(nested)), true, ""),
+                new StructField("file", FileType.INSTANCE, true, "")));
+        Count count = new Count(new SlotReference("p", payload));
+        AggStateType atLimit = (AggStateType) StateCombinator.create(count).getDataType();
+        Assertions.assertEquals(List.of(payload), atLimit.getSubTypes());
+        Assertions.assertEquals(BigIntType.INSTANCE, atLimit.getResultType());
+        Assertions.assertEquals(atLimit,
+                AggStateType.declaration("count", List.of(payload), List.of(count.child(0).nullable()), false)
+                        .resolveDeclaration());
 
-        // ANY_VALUE(array) has the extra ARRAY node on its input as well.
-        AnyValue anyValue = new AnyValue(new SlotReference("a", array));
-        String expected = "AGG_STATE signature for any_value exceeds the limit of "
-                + AggStateType.MAX_SIGNATURE_NODES + " type nodes";
+        // COUNT adds one state, so wrapping the 4096-state signature once more must fail.
+        Count overLimit = new Count(new SlotReference("s", atLimit));
+        String expected = "AGG_STATE signature for count exceeds the limit of 4096 AGG_STATE occurrences";
         Assertions.assertEquals(expected, Assertions.assertThrows(AnalysisException.class,
-                () -> StateCombinator.create(anyValue).getDataType()).getMessage());
+                () -> StateCombinator.create(overLimit).getDataType()).getMessage());
         Assertions.assertEquals(expected, Assertions.assertThrows(AnalysisException.class,
-                () -> new CombineCombinator(anyValue.children(), anyValue).getDataType()).getMessage());
+                () -> new CombineCombinator(overLimit.children(), overLimit).getDataType()).getMessage());
+        Assertions.assertThrows(AnalysisException.class,
+                () -> AggStateType.declaration("count", List.of(atLimit), List.of(true), false));
     }
 
     @Test
-    void testResolvedDeclarationCountsMapAndStructFields() {
+    void testStoredSignatureCountsOnlySerializedStates() {
         MemoTestUtils.createConnectContext();
-        // State root, struct, map, map key, array and COUNT result add six nodes to the inner state.
-        AggStateType inner = countState(AggStateType.MAX_SIGNATURE_NODES - 8);
-        StructField field = new StructField("m", MapType.of(IntegerType.INSTANCE, ArrayType.of(inner)), true, "");
-        StructType atLimit = new StructType(List.of(field));
-        Assertions.assertEquals(BigIntType.INSTANCE,
-                AggStateType.declaration("count", List.of(atLimit), List.of(true), false)
-                        .resolveDeclaration().getResultType());
-        StructType overLimit = new StructType(List.of(field, new StructField("i", IntegerType.INSTANCE, true, "")));
-        AggStateType declaration = AggStateType.declaration("count", List.of(overLimit), List.of(true), false);
-        Assertions.assertThrows(AnalysisException.class, declaration::resolveDeclaration);
+        AggStateType nested = nestedAnyValueState(11);
+        Type argument = nested.toCatalogDataType();
+        org.apache.doris.catalog.AggStateType legacy = new org.apache.doris.catalog.AggStateType(
+                "any_value", true, List.of(argument), List.of(true));
+        AggStateType loaded = (AggStateType) DataType.fromCatalogType(legacy);
+        Assertions.assertEquals(nested, loaded.getResultType());
+        Assertions.assertEquals(legacy, loaded.toCatalogDataType());
+
+        org.apache.doris.catalog.AggStateType explicit = new org.apache.doris.catalog.AggStateType(
+                "any_value", true, List.of(argument), List.of(true), argument);
+        Assertions.assertThrows(AnalysisException.class, () -> DataType.fromCatalogType(explicit));
     }
 
     @Test
-    void testStoredSignatureNodeLimit() {
-        AggStateType atLimit = countState(AggStateType.MAX_SIGNATURE_NODES - 2);
-        Assertions.assertEquals(atLimit, DataType.fromCatalogType(atLimit.toCatalogDataType()));
-
-        int arity = AggStateType.MAX_SIGNATURE_NODES - 1;
-        org.apache.doris.catalog.AggStateType stored = new org.apache.doris.catalog.AggStateType("count", false,
-                Collections.nCopies(arity, Type.INT), Collections.nCopies(arity, false), Type.BIGINT);
-        Assertions.assertThrows(AnalysisException.class, () -> DataType.fromCatalogType(stored));
-
-        int limit = AggStateType.MAX_SIGNATURE_NODES;
-        Assertions.assertThrows(AnalysisException.class, () -> AggStateType.declaration("count",
-                Collections.nCopies(limit, IntegerType.INSTANCE), Collections.nCopies(limit, false), false));
+    void testCopyLegacyStateWithWideStructResult() {
+        MemoTestUtils.createConnectContext();
+        Type argument = intStruct(4095).toCatalogDataType();
+        org.apache.doris.catalog.AggStateType source = new org.apache.doris.catalog.AggStateType(
+                "any_value", true, List.of(argument), List.of(true));
+        ColumnDefinition copy = new ColumnDefinition("s", DataType.fromCatalogType(source), true);
+        copy.copyAggStateType(source);
+        org.apache.doris.catalog.AggStateType copied = (org.apache.doris.catalog.AggStateType)
+                copy.getType().toCatalogDataType();
+        Assertions.assertNull(source.getResultType());
+        Assertions.assertEquals(List.of(argument), copied.getSubTypes());
+        Assertions.assertEquals(argument, copied.getResultType());
     }
 }
