@@ -36,6 +36,7 @@ import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregatePhase;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.FixedLengthAggregateState;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
@@ -467,6 +468,11 @@ public class DecomposeRepeatWithPreAggregation extends DefaultPlanRewriter<Disti
         Set<AggregateFunction> aggFunctions = aggregate.getAggregateFunctions();
         for (AggregateFunction aggFunction : aggFunctions) {
             if (aggFunction.isDistinct()) {
+                return -1;
+            }
+            // DecimalV2 AVG saturates its running sum. A subgroup can saturate before values
+            // of the opposite sign are merged, changing an otherwise representable subtotal.
+            if (aggFunction instanceof Avg && aggFunction.child(0).getDataType().isDecimalV2Type()) {
                 return -1;
             }
             if (!RESULT_ROLLUP_FUNCTIONS.contains(aggFunction.getClass())
