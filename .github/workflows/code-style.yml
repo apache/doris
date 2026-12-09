@@ -46,7 +46,7 @@ jobs:
             exit 1
           fi
 
-      - name: Select Clang Formatter for the PR snapshot
+      - name: Select checks for the PR snapshot
         id: paths
         env:
           GH_TOKEN: ${{ github.token }}
@@ -54,7 +54,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         shell: bash
         run: |
-          # The first compare page lists at most 300 files. At the limit, run Clang Formatter.
+          # The first compare page lists at most 300 files. At the limit, run all path-selected checks.
           files="$RUNNER_TEMP/code-style-files.json"
           if ! gh api "repos/$GITHUB_REPOSITORY/compare/$BASE_SHA...$HEAD_SHA?per_page=1" \
               --jq '{merge_base: .merge_base_commit.sha, files: (.files | map({filename, previous_filename, status, sha}))}' > "$files" ||
@@ -63,9 +63,12 @@ jobs:
               | [.[] | .filename, (.previous_filename // empty)]
               | any(.[]; . == ".github/workflows/code-style.yml") as $workflow
               | ($workflow or any(.[]; test("^(be|cloud)/(src|test)/"))) as $cpp
-              | "cpp=\($cpp)"' "$files"); then
-            echo "::warning::Changed paths unavailable or incomplete; running Clang Formatter"
-            selection='cpp=true'
+              | any(.[]; . == "build-support/check-header-deps.py" or
+                         . == "build-support/tests/test-build-hygiene-header-deps.sh") as $spread_tests
+              | ($workflow or $spread_tests or any(.[]; test("^be/(src|test)/"))) as $spread
+              | "cpp=\($cpp)\nspread=\($spread)\nspread_tests=\($spread_tests)"' "$files"); then
+            echo "::warning::Changed paths unavailable or incomplete; running all path-selected checks"
+            selection=$'cpp=true\nspread=true\nspread_tests=true'
           fi
           printf '%s\n' "$selection" >> "$GITHUB_OUTPUT"
 
@@ -155,6 +158,15 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 2
+
+      - name: Check inherited BE header dependencies
+        if: steps.paths.outputs.spread == 'true'
+        run: python3 build-support/check-header-deps.py --spread-since HEAD^1
+
+      - name: Test BE header dependency checks
+        if: steps.paths.outputs.spread_tests == 'true'
+        run: bash build-support/tests/test-build-hygiene-header-deps.sh
 
       - name: Check for secrets
         if: "!cancelled() && steps.source.outcome == 'success'"
