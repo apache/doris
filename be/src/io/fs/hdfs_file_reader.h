@@ -67,14 +67,22 @@ protected:
                            const IOContext* io_ctx);
 
 private:
+    void _end_read();
+
+    // A failed read sets kReadFailed, and each read adds kOneRead while it runs. Both live in one
+    // atomic so that a read sees a failure in the same step that starts or ends it.
+    static constexpr uint32_t kReadFailed = 1;
+    static constexpr uint32_t kOneRead = 2;
+
     Path _path;
     std::string _fs_name;
     FileHandleCache::Accessor _accessor;
-    CachedHdfsFileHandle* _handle = nullptr; // owned by _accessor until the reader is destroyed
+    CachedHdfsFileHandle* _handle = nullptr; // owned by _accessor
     size_t _file_size = 0;
     std::atomic<bool> _closed = false;
-    // Set by a failed read. Later reads fail, and the handle does not go back to the cache.
-    std::atomic<bool> _handle_broken = false;
+    std::atomic<uint32_t> _read_state = 0;
+    // Set by the read that destroys the broken handle, so that it is destroyed only once.
+    std::atomic<bool> _handle_destroyed = false;
     int64_t _mtime;
 };
 } // namespace doris::io

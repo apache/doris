@@ -34,6 +34,7 @@
 #include "runtime/workload_management/resource_context.h"
 #include "service/backend_options.h"
 #include "util/bvar_helper.h"
+#include "util/defer_op.h"
 
 namespace doris::io {
 
@@ -54,6 +55,11 @@ Result<FileHandleCache::Accessor> get_file(const hdfsFS& fs, const Path& file, i
     RETURN_IF_ERROR_RESULT(cache.get_file_handle(fs, file.native(), mtime, file_size, false,
                                                  &accessor, &cache_hit));
     return accessor;
+}
+
+Status unusable_reader_error(const Path& path) {
+    return Status::InternalError("hdfs file reader is unusable after a failed read: {}",
+                                 path.native());
 }
 
 } // namespace
@@ -80,11 +86,6 @@ HdfsFileReader::HdfsFileReader(Path path, std::string fs_name, FileHandleCache::
 
 HdfsFileReader::~HdfsFileReader() {
     static_cast<void>(close());
-    // A handle that failed a read may be broken: remove it from the cache and close it instead of
-    // handing it to the next reader. ~Accessor returns a healthy handle to the cache.
-    if (_handle_broken) {
-        _accessor.destroy();
-    }
 }
 
 Status HdfsFileReader::close() {
@@ -97,18 +98,33 @@ Status HdfsFileReader::read_at_impl(size_t offset, Slice result, size_t* bytes_r
     if (closed()) [[unlikely]] {
         return Status::InternalError("read closed file: {}", _path.native());
     }
-    // After a failed read the handle may be broken, so later reads fail here. The handle is closed
-    // only when the reader is released, because another read may still be in hdfsPread on it.
-    if (_handle_broken) [[unlikely]] {
-        return Status::InternalError("hdfs file reader is unusable after a failed read: {}",
-                                     _path.native());
+    // After a failed read the handle may be broken, so later reads fail without using it.
+    if (_read_state.load() & kReadFailed) [[unlikely]] {
+        return unusable_reader_error(_path);
+    }
+    TEST_SYNC_POINT("HdfsFileReader::read_at_impl::before_count_read");
+    // Count this read and check for a failure in the same atomic step. The handle is destroyed
+    // only when no counted read remains, so a counted read that sees no failure can use it.
+    const uint32_t state = _read_state.fetch_add(kOneRead);
+    Defer end_read {[this]() { _end_read(); }};
+    if (state & kReadFailed) [[unlikely]] {
+        return unusable_reader_error(_path);
     }
     RETURN_IF_ERROR(_handle->ensure_open());
     auto st = do_read_at_impl(offset, result, bytes_read, io_ctx);
     if (!st.ok()) {
-        _handle_broken = true;
+        _read_state.fetch_or(kReadFailed);
     }
     return st;
+}
+
+void HdfsFileReader::_end_read() {
+    // After a failure, the read that ends last removes the broken handle from the cache and closes
+    // it, so a long-lived reader does not keep it open. Reads counted later only fail.
+    if (_read_state.fetch_sub(kOneRead) == (kReadFailed | kOneRead) &&
+        !_handle_destroyed.exchange(true)) {
+        _accessor.destroy();
+    }
 }
 
 Status HdfsFileReader::do_read_at_impl(size_t offset, Slice result, size_t* bytes_read,
