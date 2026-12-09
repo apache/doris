@@ -65,7 +65,6 @@ public:
     void set_batch_size(size_t batch_size) override;
 
     Status get_schema(std::vector<format::ColumnDefinition>* file_schema) const override;
-    Status apply_spatial_binary_types(format::ColumnDefinition* file_column) override;
 
     std::unique_ptr<format::TableColumnMapper> create_column_mapper(
             format::TableColumnMapperOptions options) const override;
@@ -97,6 +96,7 @@ protected:
 private:
     void _sync_page_cache_profile();
     void _clear_decryption_parameters();
+    static void _wipe_decryption_keys(TFileEncryptionInfo& info);
     bool _should_stop() const;
     Status _stop_status_if_requested(const Status& status) const;
 

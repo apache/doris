@@ -17,10 +17,15 @@
 
 package org.apache.doris.datasource.scan;
 
+import org.apache.doris.analysis.BoolLiteral;
+import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.SlotDescriptor;
+import org.apache.doris.analysis.SlotId;
 import org.apache.doris.analysis.TableSample;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.jmockit.Deencapsulation;
@@ -30,6 +35,7 @@ import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
+import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.scan.ConnectorScanContext;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
@@ -47,6 +53,7 @@ import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.resource.computegroup.ComputeGroup;
 import org.apache.doris.spi.Split;
 import org.apache.doris.system.Backend;
+import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRangeParams;
@@ -66,6 +73,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
@@ -109,6 +117,21 @@ public class PluginDrivenScanNodeBeSplitTest {
             Deencapsulation.setField(node, "params", new TFileScanRangeParams());
             Deencapsulation.setField(node, "cachedPropertiesResult",
                     ScanNodePropertiesResult.of(Map.of(ScanNodePropertyKeys.FILE_FORMAT_TYPE, "parquet")));
+        }
+
+        private ConnectorColumnHandle retainCharCarrier() {
+            TupleDescriptor descriptor = node.getTupleDesc();
+            Column column = new Column("v", ScalarType.createCharType(8));
+            SlotDescriptor slot = new SlotDescriptor(new SlotId(0), descriptor.getId());
+            slot.setColumn(column);
+            slot.setType(column.getType());
+            descriptor.addSlot(slot);
+            Mockito.when(descriptor.getTable().getFullSchema()).thenReturn(List.of(column));
+            ConnectorColumnHandle carrier = Mockito.mock(ConnectorColumnHandle.class);
+            ConnectorMetadata metadata = Deencapsulation.getField(node, "cachedMetadata");
+            ConnectorTableHandle handle = Deencapsulation.getField(node, "currentHandle");
+            Mockito.doReturn(Map.of("v", carrier)).when(metadata).getColumnHandles(session, handle);
+            return carrier;
         }
 
         private ConnectorScanRequest batchRequest() {
@@ -344,6 +367,63 @@ public class PluginDrivenScanNodeBeSplitTest {
             fixture.node.getSplits(1);
             Assertions.assertEquals(-1, fixture.planned.get().getCoarseSplitSize());
             Assertions.assertEquals(-1, fixture.batchRequest().getCoarseSplitSize());
+        }
+    }
+
+    @Test
+    public void countOnlyCarrierSemanticsReachRealEagerAndBatchRequests() throws Exception {
+        for (boolean sampled : List.of(false, true)) {
+            try (Fixture fixture = new Fixture(new SessionVariable())) {
+                ConnectorColumnHandle carrier = fixture.retainCharCarrier();
+                fixture.node.setPushDownAggNoGrouping(TPushAggOp.COUNT);
+                fixture.node.setPushDownCountSlotIds(List.of());
+                if (sampled) {
+                    Mockito.when(fixture.provider.supportsTableSample()).thenReturn(true);
+                    fixture.node.setTableSample(new TableSample(true, 4L, 7L));
+                }
+                fixture.node.getSplits(1);
+                ConnectorScanRequest eager = fixture.planned.get();
+                Assertions.assertEquals(List.of(carrier), eager.getColumns());
+                Assertions.assertTrue(eager.isCountStarOnly());
+                Assertions.assertEquals(!sampled, eager.isCountPushdown());
+                ConnectorScanRequest batch = fixture.batchRequest();
+                Assertions.assertEquals(List.of(carrier), batch.getColumns());
+                Assertions.assertTrue(batch.isCountStarOnly());
+                Assertions.assertFalse(batch.isCountPushdown());
+
+                fixture.node.setPushDownCountSlotIds(List.of(new SlotId(0)));
+                fixture.node.getSplits(1);
+                Assertions.assertFalse(fixture.planned.get().isCountStarOnly());
+                Assertions.assertFalse(fixture.batchRequest().isCountStarOnly());
+                fixture.node.setPushDownCountSlotIds(List.of());
+                fixture.node.getConjuncts().add(new BoolLiteral(true));
+                fixture.node.getSplits(1);
+                Assertions.assertFalse(fixture.planned.get().isCountStarOnly());
+                Assertions.assertFalse(fixture.batchRequest().isCountStarOnly());
+            }
+        }
+    }
+
+    @Test
+    public void explainUsesResidualStateAfterPredicatePruning() throws Exception {
+        try (Fixture fixture = new Fixture(new SessionVariable())) {
+            fixture.node.setLimit(5);
+            List<Expr> predicates = new ArrayList<>(List.of(new BoolLiteral(true), new BoolLiteral(false)));
+            Deencapsulation.setField(fixture.node, "conjuncts", predicates);
+            Deencapsulation.setField(fixture.node, "cachedPropertiesResult",
+                    ScanNodePropertiesResult.withPushdownTracking(
+                            Map.of(ScanNodePropertyKeys.FILE_FORMAT_TYPE, "parquet"), Set.of(1)));
+            Deencapsulation.invoke(fixture.node, "pruneConjunctsFromNodeProperties");
+            Assertions.assertEquals(1, predicates.size());
+            AtomicReference<Map<String, String>> explained = new AtomicReference<>();
+            Mockito.doAnswer(invocation -> {
+                explained.set(invocation.getArgument(2));
+                return null;
+            }).when(fixture.provider).appendExplainInfo(Mockito.any(), Mockito.any(), Mockito.any());
+            fixture.node.getNodeExplainString("", TExplainLevel.NORMAL);
+            Assertions.assertNotNull(explained.get());
+            Assertions.assertEquals("false", explained.get().get(ScanNodePropertyKeys.SYNTHETIC_ALL_CONJUNCTS_PUSHED));
+            Assertions.assertEquals(1, predicates.size());
         }
     }
 

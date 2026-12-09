@@ -124,7 +124,7 @@ enum TFileFormatType {
     FORMAT_JSON = 9,
     FORMAT_PROTO = 10,
     FORMAT_JNI = 11,
-    FORMAT_AVRO = 12, // Deprecated: reading this format is no longer supported.
+    FORMAT_AVRO = 12,
     FORMAT_CSV_LZ4BLOCK = 13,
     FORMAT_CSV_SNAPPYBLOCK = 14,
     FORMAT_WAL = 15,
@@ -135,7 +135,11 @@ enum TFileFormatType {
     FORMAT_ES_HTTP = 20,
     FORMAT_MONGODB = 21,
     // Older readers must reject this format instead of ignoring optional file or delete keys.
-    FORMAT_PARQUET_PME = 22
+    FORMAT_PARQUET_PME = 22,
+    // Plaintext ORC data with independently encrypted delete resources.
+    FORMAT_ORC_ENCRYPTED_DELETES = 23,
+    // AGS1 Avro data, or plaintext Avro data with independently encrypted delete resources.
+    FORMAT_AVRO_ENCRYPTED = 24
 }
 
 // In previous versions, the data compression format and file format were stored together, as TFileFormatType,
@@ -330,12 +334,17 @@ struct TFileAttributes {
 // redact_file_encryption.py runs after code generation to hide these fields in diagnostics.
 // Only binary/compact RPC preserves this payload; diagnostic JSON is deliberately lossy.
 struct TFileEncryptionInfo {
-    // Version 1: Parquet AES_GCM_V1, with an unwrapped file key and the exact SDK AAD prefix.
+    // Version 1: Parquet AES_GCM_V1. Version 2: GCM/CTR and signed plaintext footers, independent
+    // column keys, or AGS1 for Puffin deletion vectors. The physical descriptor selects the reader.
     1: optional i32 version;
     // Unwrapped file data-encryption key for the BE reader; never a KMS master key.
     2: optional binary key;
-    // Presence is required by version 1, including when the prefix is empty.
+    // Presence is required, including when the prefix is empty.
     3: optional binary aad_prefix;
+    // Version 2 only: independent Parquet column keys. Index = (row-group ordinal << 16) | leaf ordinal;
+    // each ordinal is 0..32767. AGS1 deletion-vector descriptors never carry column keys.
+    // Kept inside this redacted carrier so diagnostics and JSON cannot expose map values.
+    4: optional map<i32, binary> column_keys;
 }
 
 struct TIcebergDeleteFileDesc {

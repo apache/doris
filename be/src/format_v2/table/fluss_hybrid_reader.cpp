@@ -31,7 +31,7 @@
 namespace doris::format::fluss {
 namespace {
 
-// This reader's own profile lines, all under the shared TableReader layer. A side's timer is the
+// This reader's own profile lines, all under the shared NativeTableReader layer. A side's timer is the
 // display parent of everything belonging to that side, so a profile reader sees which half of the
 // scan the time went to before seeing anything finer.
 constexpr const char* METRIC_LOG_READ_TIME = "FlussLogReadTime";
@@ -64,7 +64,7 @@ bool FlussHybridReader::is_lake_range(const TFileRangeDesc& range) {
 }
 
 Status FlussHybridReader::init(format::TableReadOptions&& options) {
-    return format::TableReader::init(std::move(options));
+    return format::TableReaderRuntime::init(std::move(options));
 }
 
 Status FlussHybridReader::prepare_split(const format::SplitReadOptions& options) {
@@ -85,7 +85,7 @@ Status FlussHybridReader::refresh_conjuncts(
         VExprContextSPtrs conjuncts, std::optional<uint64_t> condition_cache_digest,
         bool all_runtime_filters_applied,
         std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot) {
-    RETURN_IF_ERROR(format::TableReader::refresh_conjuncts(
+    RETURN_IF_ERROR(format::TableReaderRuntime::refresh_conjuncts(
             std::move(conjuncts), condition_cache_digest, all_runtime_filters_applied,
             predicate_snapshot));
     if (_current_split_reader == nullptr) {
@@ -157,7 +157,7 @@ Status FlussHybridReader::close() {
 }
 
 void FlussHybridReader::set_batch_size(size_t batch_size) {
-    format::TableReader::set_batch_size(batch_size);
+    format::TableReaderRuntime::set_batch_size(batch_size);
     if (_log_reader != nullptr) {
         _log_reader->set_batch_size(_batch_size);
     }
@@ -271,7 +271,7 @@ FlussHybridReader::RangeTypeMetrics* FlussHybridReader::_count_range_of_type(
     return &it->second;
 }
 
-Status FlussHybridReader::_init_child_reader(format::TableReader* reader,
+Status FlussHybridReader::_init_child_reader(format::ITableReader* reader,
                                              format::FileFormat file_format) {
     DORIS_CHECK(reader != nullptr);
     VExprContextSPtrs conjuncts;
@@ -284,7 +284,7 @@ Status FlussHybridReader::_init_child_reader(format::TableReader* reader,
             .io_ctx = _io_ctx,
             .runtime_state = _runtime_state,
             .scanner_profile = _scanner_profile,
-            .parquet_profile_cache = _parquet_profile_cache,
+            .file_reader_services = _file_reader_services,
             .file_slot_descs = _file_slot_descs,
             .push_down_agg_type = _push_down_agg_type,
             .push_down_count_columns = _push_down_count_columns,

@@ -29,7 +29,11 @@ import org.apache.doris.utframe.TestWithFeService;
 import com.google.common.collect.Lists;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.List;
 import java.util.Optional;
 
@@ -48,7 +52,9 @@ public class GrantResourcePrivilegeCommandTest extends TestWithFeService {
     }
 
     @Test
-    public void testResource() {
+    public void testResource(@TempDir Path tempDir) throws IOException {
+        // Resource creation only checksums these bytes; command tests must not depend on remote artifacts.
+        String driverUrl = Files.write(tempDir.resolve("jdbc-driver.jar"), new byte[] {1, 2, 3}).toUri().toString();
         String createUserSql = "CREATE USER 'jack'";
         String createRoleSql = "CREATE ROLE role1";
         String resourceSql = "GRANT USAGE_PRIV ON RESOURCE 'jdbc_resource' TO 'jack'@'%';";
@@ -59,7 +65,7 @@ public class GrantResourcePrivilegeCommandTest extends TestWithFeService {
                 + " \"user\" = \"jdbc_user\",\n"
                 + " \"password\" = \"jdbc_passwd\",\n"
                 + " \"jdbc_url\" = \"jdbc:mysql://127.0.0.1:3316/doris_test?useSSL=false\",\n"
-                + " \"driver_url\" = \"https://doris-regression-hk.oss-cn-hongkong.aliyuncs.com/regression/jdbc_driver/mysql-connector-java-8.0.25.jar\",\n"
+                + " \"driver_url\" = \"" + driverUrl + "\",\n"
                 + " \"driver_class\" = \"com.mysql.cj.jdbc.Driver\"\n"
                 + ");";
 

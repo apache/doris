@@ -1182,6 +1182,7 @@ if(NOT BUILD_BENCHMARK)
 
     install(FILES
         ${BASE_DIR}/../conf/be.conf
+        ${BASE_DIR}/../conf/java_udf_security.properties
         ${BASE_DIR}/../conf/odbcinst.ini
         ${BASE_DIR}/../conf/asan_suppr.conf
         ${BASE_DIR}/../conf/lsan_suppr.conf
