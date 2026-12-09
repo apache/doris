@@ -37,6 +37,7 @@ export TP_INCLUDE_DIR="${DORIS_THIRDPARTY}/installed/include"
 export TP_LIB_DIR="${DORIS_THIRDPARTY}/installed/lib"
 HADOOP_DEPS_NAME="hadoop-deps"
 . "${DORIS_HOME}/env.sh"
+. "${DORIS_HOME}/build-support/python3.sh"
 
 # ===== Build Profile =====
 if [[ "${DORIS_BUILD_PROFILE}" == "1" ]]; then
@@ -1443,7 +1444,6 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
     fi
     unset ICEBERG_CONN_LIB
 
-    . "${DORIS_HOME}/build-support/python3.sh"
     # Audit ordinary FE dependencies. SDK-embedded copies are outside this upgrade.
     zstd_jni_jars=()
     for zstd_jni_dir in "${zstd_jni_dirs[@]}"; do
@@ -1751,7 +1751,11 @@ if [[ "${OUTPUT_BE_BINARY}" -eq 1 ]]; then
     if [[ -d "${FLUSS_BE_PLUGIN}" ]]; then
         . "${DORIS_HOME}/docker/thirdparties/rocksdb-jni-helpers.sh"
         require_zstd_provenance "${DORIS_THIRDPARTY}/installed"
-        rocksdb_jni_replace "${FLUSS_BE_PLUGIN}" "${DORIS_THIRDPARTY}" "${TARGET_SYSTEM}" "${TARGET_ARCH}"
+        if [[ "${BUILD_BE_JAVA_EXTENSIONS}" -eq 1 ]]; then
+            rocksdb_jni_replace "${FLUSS_BE_PLUGIN}" "${DORIS_THIRDPARTY}" "${TARGET_SYSTEM}" "${TARGET_ARCH}"
+        else
+            rocksdb_jni_verify "${FLUSS_BE_PLUGIN}" "${TARGET_SYSTEM}" "${TARGET_ARCH}"
+        fi
     fi
     unset FLUSS_BE_PLUGIN
 
@@ -1818,7 +1822,6 @@ fi
 
 # Audit artifacts loaded by the BE JVM. CDC runs in a separate process.
 if [[ "${OUTPUT_BE_BINARY}" -eq 1 ]]; then
-    . "${DORIS_HOME}/build-support/python3.sh"
     # Native-only builds retain managed Java artifacts. Explicit module exclusions
     # can leave a valid package with no zstd consumers.
     zstd_jni_paths=()

@@ -86,7 +86,7 @@ rocksdb_jni_prepare_linux_toolchain() {
     if [[ "${arch}" == aarch64 ]]; then
         installer=ldb_toolchain_gen_aarch64.sh
     fi
-    # Copying an installed SDK also copies this cache, but LDB embeds its prefix.
+    # Copied build caches need a fresh toolchain because LDB embeds its prefix.
     if [[ ! -f "${toolchain}/.complete" ]] || [[ "$(cat "${toolchain}/.complete")" != "${toolchain}" ]]; then
         archive=$(lance_native_download "${cache_dir}" "${installer}" \
             "https://github.com/amosbird/ldb_toolchain_gen/releases/download/v0.25/${installer}" "${hash}") || return 1
@@ -116,18 +116,20 @@ rocksdb_jni_entry() {
 }
 
 rocksdb_jni_build() (
-    local cache_dir="$1/installed/rocksdb-jni"
+    # An SDK can be shared read-only. Keep downloads, the toolchain and the lock
+    # in the writable Doris checkout, beside its other build caches.
+    local cache_dir
+    cache_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)/.cache/rocksdb-jni"
     mkdir -p "${cache_dir}"
-    rocksdb_jni_build_with_lock "${cache_dir}/build.lock" "${BASH_SOURCE[0]}" rocksdb_jni_build_locked "$@" "${PARALLEL:-8}"
+    rocksdb_jni_build_with_lock "${cache_dir}/build.lock" "${BASH_SOURCE[0]}" rocksdb_jni_build_locked "$@" "${PARALLEL:-8}" "${cache_dir}"
 )
 
 rocksdb_jni_build_locked() (
     set -eo pipefail
-    local thirdparty_dir="$1" target_system="$2" target_arch="$3" jobs="${4:-8}"
-    local doris_home install_dir cache_dir patch_file entry fingerprint build_dir archive library
+    local thirdparty_dir="$1" target_system="$2" target_arch="$3" jobs="$4" cache_dir="$5"
+    local doris_home install_dir patch_file entry fingerprint build_dir archive library
     doris_home="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
     install_dir="${thirdparty_dir}/installed"
-    cache_dir="${install_dir}/rocksdb-jni"
     patch_file="${doris_home}/thirdparty/patches/frocksdb-jni-production.patch"
     entry=$(rocksdb_jni_entry "${target_system}" "${target_arch}")
     local -a compressions=()
@@ -189,7 +191,15 @@ rocksdb_jni_build_locked() (
                 exit 1
             fi
         fi
-        doris_python3 - "${library}" <<'PYTHON'
+        rocksdb_jni_check_library "${library}"
+        # The build lock protects this directory. Publish only a complete checksum.
+        (cd "${build_dir}" && sha256sum "${entry}" >complete.tmp && mv -f complete.tmp complete)
+    fi
+    printf '%s\n' "${library}"
+)
+
+rocksdb_jni_check_library() {
+    doris_python3 - "$1" <<'PYTHON'
 import ctypes
 import sys
 library = ctypes.CDLL(sys.argv[1])
@@ -198,10 +208,37 @@ version = library.ZSTD_versionString()
 if version != b"1.6.0":
     sys.exit("RocksDB JNI contains unexpected zstd: " + repr(version))
 PYTHON
-        # The build lock protects this directory. Publish only a complete checksum.
-        (cd "${build_dir}" && sha256sum "${entry}" >complete.tmp && mv -f complete.tmp complete)
+}
+
+# A native-only build retains the deployed plugin. Validate that copy without
+# consulting a build cache, downloading sources, or changing the JAR bytes.
+rocksdb_jni_verify() (
+    set -eo pipefail
+    local plugin_dir="$1" target_system="$2" target_arch="$3"
+    local entry jar entries natives work_dir found=0
+    entry=$(rocksdb_jni_entry "${target_system}" "${target_arch}")
+    work_dir=$(mktemp -d)
+    trap 'rm -rf -- "${work_dir}"' EXIT
+    while IFS= read -r jar; do
+        entries=$(unzip -Z1 "${jar}") || exit 1
+        natives=$(printf '%s\n' "${entries}" | grep '^librocksdbjni' || true)
+        if [[ -n "${natives}" ]]; then
+            found=1
+            if [[ "${natives}" != "${entry}" ]]; then
+                echo "Unexpected RocksDB JNI entries in ${jar}; expected only ${entry}. Rebuild BE Java extensions." >&2
+                exit 1
+            fi
+            unzip -p "${jar}" "${entry}" >"${work_dir}/${entry}" || exit 1
+            if ! rocksdb_jni_check_library "${work_dir}/${entry}"; then
+                echo "Invalid retained RocksDB JNI in ${jar}. Rebuild BE Java extensions." >&2
+                exit 1
+            fi
+        fi
+    done < <(find "${plugin_dir}" -name '*.jar' -type f)
+    if [[ "${found}" -eq 0 ]]; then
+        echo "No RocksDB JNI found in ${plugin_dir}. Rebuild BE Java extensions." >&2
+        exit 1
     fi
-    printf '%s\n' "${library}"
 )
 
 # Both the client and server repacks can carry this native library. Replace every

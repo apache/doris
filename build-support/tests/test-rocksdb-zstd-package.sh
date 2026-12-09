@@ -88,7 +88,7 @@ INSTALLER
 # native loading; keep the archive fingerprint and completion checks real.
 (
     native="${fixture}/native"
-    mkdir -p "${native}/installed/lib64" "${native}/source/java/target"
+    mkdir -p "${native}/installed/lib64" "${native}/source/java/target" "${native}/cache"
     for compression in z bz2 snappy lz4 zstd; do
         echo fixture >"${native}/installed/lib64/lib${compression}.a"
     done
@@ -107,13 +107,13 @@ INSTALLER
     export JAVA_HOME="${native}/jdk"
     cold=$(
         set -e
-        rocksdb_jni_build_locked "${native}" Linux x86_64
+        rocksdb_jni_build_locked "${native}" Linux x86_64 8 "${native}/cache"
     )
     test -s "${cold}"
     test "$(wc -l <"${native}/build.log")" -eq 2
     warm=$(
         set -e
-        rocksdb_jni_build_locked "${native}" Linux x86_64
+        rocksdb_jni_build_locked "${native}" Linux x86_64 8 "${native}/cache"
     )
     test "${warm}" = "${cold}"
     test "$(wc -l <"${native}/toolchain.log")" -eq 1
@@ -132,7 +132,7 @@ INSTALLER
         esac
         recovered=$(
             set -e
-            rocksdb_jni_build_locked "${native}" Linux x86_64
+            rocksdb_jni_build_locked "${native}" Linux x86_64 8 "${native}/cache"
         )
         test "${recovered}" = "${cold}"
         builds=$((builds + 2))
@@ -153,7 +153,7 @@ INSTALLER
     set +e
     (
         set -e
-        rocksdb_jni_build_locked "${native}" Linux x86_64
+        rocksdb_jni_build_locked "${native}" Linux x86_64 8 "${native}/cache"
     ) >"${native}/interrupted.log" 2>&1
     status=$?
     set -e
@@ -162,7 +162,7 @@ INSTALLER
     unset -f sha256sum
     recovered=$(
         set -e
-        rocksdb_jni_build_locked "${native}" Linux x86_64
+        rocksdb_jni_build_locked "${native}" Linux x86_64 8 "${native}/cache"
     )
     test "${recovered}" = "${cold}"
     (cd "$(dirname "${cold}")" && sha256sum --check --status complete)

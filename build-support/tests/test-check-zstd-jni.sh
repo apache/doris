@@ -102,7 +102,8 @@ with tempfile.TemporaryDirectory() as directory:
     env = dict(os.environ, DORIS_HOME=str(source_root), DORIS_OUTPUT=str(output),
                BUILD_BE_JAVA_EXTENSIONS="0", OUTPUT_BE_BINARY="1", BUILD_BE_CDC_CLIENT="0")
     def audit():
-        return subprocess.run(["bash", "-ec", build[start:end]], env=env,
+        prefix = '. "$DORIS_HOME/build-support/python3.sh"\n'
+        return subprocess.run(["bash", "-ec", prefix + build[start:end]], env=env,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert audit().returncode == 0, "Operator-owned jars must not fail a native-only build"
     managed = output / "be/plugins/jni/hudi"

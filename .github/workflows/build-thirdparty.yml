@@ -74,6 +74,7 @@ jobs:
           bash build-support/tests/test-zstd-build-tools.sh
           bash build-support/tests/test-rust-zstd.sh
           bash build-support/tests/test-rocksdb-zstd-package.sh
+          bash build-support/tests/test-rocksdb-zstd-reuse.sh
 
       - name: Test thirdparty configuration
         run: |

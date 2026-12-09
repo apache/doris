@@ -18,6 +18,12 @@
 
 # Build helpers need Python >= 3.6. PYTHON can still name Python 2 in env.sh.
 # AlmaLinux 8 provides platform-python even when python3 is absent from PATH.
+# Resolve explicit relative paths before callers change directories. Do not
+# resolve the executable's symlink: virtualenvs depend on that invocation path.
+if [[ "${DORIS_BUILD_PYTHON3:-}" == */* && "${DORIS_BUILD_PYTHON3}" != /* ]]; then
+    export DORIS_BUILD_PYTHON3="${PWD}/${DORIS_BUILD_PYTHON3}"
+fi
+
 doris_python3() {
     local candidate
     local -a candidates=(python3 python /usr/libexec/platform-python)

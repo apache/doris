@@ -46,7 +46,11 @@ RocksDB natives with the current platform's library. The build uses the installe
 JDK. Linux cache misses download the verified LDB 0.25 compiler and sysroot
 into the RocksDB cache; the final library must meet the glibc 2.17 floor. macOS
 uses the configured C++ compiler. Sources and verified binaries are cached under
-thirdparty/installed/rocksdb-jni. Populate this cache before an offline build.
+${DORIS_HOME}/.cache/rocksdb-jni, outside the potentially read-only SDK.
+Populate this cache before an offline build that deploys Java extensions.
+A native-only rebuild verifies retained Fluss natives in place. It does not
+rewrite valid JARs or require the JNI build cache. Invalid retained natives
+require rebuilding BE Java extensions.
 
 Prebuilt third-party directories must contain lib64/libzstd.a and its
 libzstd.a.zstd-1.6.0.sha256 checksum, written by thirdparty/build-thirdparty.sh.
@@ -62,3 +66,5 @@ The standalone CDC client retains its existing zstd dependencies.
 
 Build helpers require Python 3.6 or newer. They also accept AlmaLinux 8's
 /usr/libexec/platform-python. Set DORIS_BUILD_PYTHON3 for a nonstandard interpreter.
+Explicit relative paths are resolved when the build helper is first sourced,
+before build.sh changes directories, and are preserved in child processes.
