@@ -25,9 +25,7 @@
 #include <roaring/roaring.hh>
 #include <set>
 #include <string>
-#include <string_view>
 #include <utility>
-#include <vector>
 
 #include "common/logging.h"
 #include "common/status.h"
@@ -39,7 +37,6 @@
 #include "storage/changelog.h"
 #include "storage/delete/delete_handler.h"
 #include "storage/iterator/vgeneric_iterators.h"
-#include "storage/key/row_key_encoder.h"
 #include "storage/olap_define.h"
 #include "storage/predicate/block_column_predicate.h"
 #include "storage/predicate/column_predicate.h"
@@ -54,72 +51,6 @@
 
 namespace doris {
 using namespace ErrorCode;
-
-namespace {
-
-struct EncodedRangeEndpoint {
-    std::string key;
-    bool is_prefix = false;
-
-    int compare_with_bound(std::string_view bound) const {
-        // Every leading column of a supported layout has a self-delimiting
-        // encoding. A bound starting with the query bytes (e.g. (1,100) vs
-        // (1)) ties, rather than sorting after the shorter query key.
-        return (is_prefix ? bound.substr(0, key.size()) : bound).compare(key);
-    }
-};
-
-struct EncodedKeyRange {
-    EncodedRangeEndpoint lower;
-    EncodedRangeEndpoint upper;
-};
-
-std::vector<EncodedKeyRange> encode_ranges(const std::vector<StorageReadOptions::KeyRange>& ranges,
-                                           const TabletSchema& schema) {
-    const auto encode_endpoint = [&](const RowCursor* cursor, EncodedRangeEndpoint& endpoint) {
-        if (cursor == nullptr || cursor->field_count() == 0) {
-            return true;
-        }
-        const auto columns = cursor->field_count();
-        if (columns > schema.num_key_columns()) {
-            return false;
-        }
-        for (uint32_t pos = 0; pos < columns; ++pos) {
-            if (!RowKeyEncoder::same_key_column(schema.column(pos), *cursor->column(pos))) {
-                return false;
-            }
-        }
-        cursor->encode_key<true>(&endpoint.key, columns);
-        endpoint.is_prefix = columns < schema.num_key_columns();
-        return true;
-    };
-
-    std::vector<EncodedKeyRange> encoded;
-    encoded.reserve(ranges.size());
-    for (const auto& range : ranges) {
-        auto& result = encoded.emplace_back();
-        if (!encode_endpoint(range.lower_key, result.lower) ||
-            !encode_endpoint(range.upper_key, result.upper)) {
-            return {};
-        }
-    }
-    return encoded;
-}
-
-bool excludes_all_ranges(const KeyBoundsPB& bounds, const std::vector<EncodedKeyRange>& ranges) {
-    if (bounds.min_key().empty() || bounds.max_key().empty() ||
-        bounds.min_key() > bounds.max_key()) {
-        return false;
-    }
-    // The ranges form a union. Treat even exclusive endpoints as closed here;
-    // equality is not by itself a disjointness proof, particularly for prefixes.
-    return std::ranges::all_of(ranges, [&](const auto& range) {
-        return (!range.lower.key.empty() && range.lower.compare_with_bound(bounds.max_key()) < 0) ||
-               (!range.upper.key.empty() && range.upper.compare_with_bound(bounds.min_key()) > 0);
-    });
-}
-
-} // namespace
 
 BetaRowsetReader::BetaRowsetReader(BetaRowsetSharedPtr rowset)
         : _read_context(nullptr),
@@ -337,24 +268,8 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
                 rowset()->rowset_id(), segment_ids, segment_rows));
     }
 
-    std::vector<EncodedKeyRange> bounds_ranges;
-    const auto& meta = *_rowset->rowset_meta();
-    const auto* schema = read_context->key_bounds_schema;
-    if (read_context->reader_type == ReaderType::READER_QUERY &&
-        !read_context->enable_unique_key_merge_on_write && !read_context->read_changelog &&
-        !_read_options.key_ranges.empty() && schema != nullptr &&
-        meta.segments_key_bounds_trusted() && RowKeyEncoder::supports_key_bounds(*schema) &&
-        RowKeyEncoder::same_key_layout(*schema, *meta.tablet_schema())) {
-        bounds_ranges = encode_ranges(_read_options.key_ranges, *schema);
-    }
     for (int64_t i = seg_start; i < seg_end; i++) {
         const auto pos = cast_set<size_t>(i);
-        if (!bounds_ranges.empty() &&
-            excludes_all_ranges(meta.segment(pos).key_bounds(), bounds_ranges)) {
-            ++_stats->total_segment_number;
-            ++_stats->filtered_segment_number;
-            continue;
-        }
         const auto seg = _rowset->segment(pos).ref();
         SCOPED_RAW_TIMER(&_stats->rowset_reader_create_iterators_timer_ns);
         std::unique_ptr<RowwiseIterator> iter;

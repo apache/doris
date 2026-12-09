@@ -1200,7 +1200,7 @@ Status BaseBetaRowsetWriter::_build_rowset_meta(RowsetMeta* rowset_meta, bool ch
     rowset_meta->set_index_disk_size(total_index_size + _total_index_size);
     if (rebuilt) {
         // The existing overlap strategy above still uses the inherited bytes.
-        // These new bounds are only for the query's per-segment range guarantee.
+        // The replacement bytes certify the range of each segment, not their order.
         DORIS_CHECK_EQ(_linked_rebuilt_key_bounds.size(), segment_num);
         rowset_meta->set_segments_key_bounds_truncated(false);
         rowset_meta->set_segments_key_bounds(_linked_rebuilt_key_bounds);
