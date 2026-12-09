@@ -1858,6 +1858,16 @@ TEST_F(ColumnZoneMapTest, FromProtoGivesUpTheRangeForAMaxThatCarriedPastItsEnd) 
     std::string short_ff = "abc";
     short_ff.push_back(static_cast<char>(0xff));
     EXPECT_FALSE(reads_back_as_pass_all("abc", short_ff));
+
+    // A writer before the carry fix stored rows `prefix || 0x00` and `prefix || 0xff` as the
+    // single-value zone `prefix || 0x00`, since its raise wrapped the 0xff. A raised max never
+    // equals the min, so equal bounds of the cut length mean exactly that.
+    std::string wrapped(MAX_ZONE_MAP_INDEX_SIZE - 1, 'a');
+    wrapped.push_back('\0');
+    EXPECT_TRUE(reads_back_as_pass_all(wrapped, wrapped));
+
+    // Equal bounds below the cut length are an exact single value.
+    EXPECT_FALSE(reads_back_as_pass_all("abc", "abc"));
 }
 
 } // namespace segment_v2

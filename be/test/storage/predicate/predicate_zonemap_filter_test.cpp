@@ -316,6 +316,21 @@ TEST(PredicateZoneMapFilterTest, InListAnswersBothEnds) {
                       int_zone(6, 10, true)));
 }
 
+// A zone in the gap between two listed values: [11, 29] against (10, 30). IN can rule it out,
+// and a delete NOT IN can prove the whole zone deleted, but a query NOT IN would only learn that
+// every row matches, which drops nothing, so it skips the probe and keeps the zone undecided.
+TEST(PredicateZoneMapFilterTest, InListRangeProbeRunsOnlyWhereItCanDropTheZone) {
+    const auto gap = int_zone(11, 29);
+    EXPECT_EQ(ZoneMapFilterResult::kNoMatch,
+              int_list_pred<PredicateType::IN_LIST>({10, 30})->evaluate_zonemap_filter(gap));
+    EXPECT_EQ(ZoneMapFilterResult::kMayMatch,
+              int_list_pred<PredicateType::NOT_IN_LIST>({10, 30})->evaluate_zonemap_filter(gap));
+    // `delete where c not in (10, 30)` removes every row of the zone.
+    EXPECT_EQ(ZoneMapFilterResult::kNoMatch,
+              int_list_pred<PredicateType::NOT_IN_LIST>({10, 30}, true)
+                      ->evaluate_zonemap_filter(gap));
+}
+
 TEST(PredicateZoneMapFilterTest, NullPredicateReadsTheNullFlags) {
     auto is_null = NullPredicate::create_shared(0, "c", true, PrimitiveType::TYPE_INT);
     EXPECT_EQ(ZoneMapFilterResult::kNoMatch,
@@ -365,10 +380,12 @@ TEST(PredicateZoneMapFilterTest, AndGroupFoldsItsChildren) {
     unreadable_and_no_match.add_column_predicate(wrap(int_pred<PredicateType::GT>(20)));
     EXPECT_EQ(ZoneMapFilterResult::kNoMatch, unreadable_and_no_match.evaluate_zonemap_filter(zone));
 
-    // No child can be read, so there is nothing to ask.
+    // No child can be read, so there is nothing to ask. The page walk still asks when a delete
+    // condition on the column may drop pages, and then the group has to stay undecided.
     AndBlockColumnPredicate all_unreadable;
     all_unreadable.add_column_predicate(wrap(std::make_shared<NoZoneMapPredicate>()));
     EXPECT_FALSE(all_unreadable.support_zonemap());
+    EXPECT_EQ(ZoneMapFilterResult::kMayMatch, all_unreadable.evaluate_zonemap_filter(zone));
 }
 
 TEST(PredicateZoneMapFilterTest, PredicatesThatCannotReadZoneMaps) {

@@ -250,7 +250,13 @@ public:
         // so nothing in this zone can be one of them.
         bool no_row_is_listed =
                 Compare::greater(min_value, _max_value) || Compare::less(max_value, _min_value);
-        if (!no_row_is_listed && _values->size() <= config::in_zonemap_point_check_threshold &&
+        // The probe below can walk the whole list when the zone falls in a gap between listed
+        // values. For IN it may rule the zone out. For NOT IN it can only prove every row matches,
+        // which drops a zone only under a delete condition, where `opposite` turns it into
+        // kNoMatch. A query NOT IN would just keep a zone it reads anyway, so skip it there.
+        const bool probe_can_drop_zone = PT == PredicateType::IN_LIST || _opposite;
+        if (!no_row_is_listed && probe_can_drop_zone &&
+            _values->size() <= config::in_zonemap_point_check_threshold &&
             _values->supports_fast_range_lookup()) {
             bool has_nan_bound = false;
             if constexpr (Type == TYPE_FLOAT || Type == TYPE_DOUBLE) {

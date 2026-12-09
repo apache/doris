@@ -1249,6 +1249,7 @@ bool check_native_statistics(const tparquet::FileMetaData& metadata,
                         ? resolve_metadata_leaf_schema(file_schema, *file_column_id, *probe)
                         : nullptr;
         ZoneMapEvalContext nested_ctx;
+        nested_ctx.prune_only = true;
         if (column_schema != nullptr &&
             expr_zonemap::data_types_compatible(column_schema->type, probe->value_type)) {
             add_column_zonemap(&nested_ctx, probe->slot_index, column_schema);
@@ -1266,6 +1267,7 @@ bool check_native_statistics(const tparquet::FileMetaData& metadata,
         return false;
     }
     ZoneMapEvalContext ctx;
+    ctx.prune_only = true;
     for (const int slot_index : slot_indexes) {
         const auto file_column_id = file_column_id_by_block_position(request, slot_index);
         if (!file_column_id.has_value()) {
@@ -2128,6 +2130,7 @@ private:
         std::vector<RowRange> ranges;
         for (size_t page_idx = 0; page_idx < pages->ranges.size(); ++page_idx) {
             ZoneMapEvalContext ctx;
+            ctx.prune_only = true;
             add_slot_zonemap(&ctx, slot_index, pages->data_type, pages->zone_maps[page_idx],
                              pages->has_zero_nan_count);
             if (expr->evaluate_zonemap_filter(ctx) != ZoneMapFilterResult::kNoMatch) {
@@ -2275,6 +2278,7 @@ Status select_row_group_ranges_by_native_page_index(
                 break;
             }
             ZoneMapEvalContext ctx;
+            ctx.prune_only = true;
             add_slot_zonemap(&ctx, slot_index, column_schema->type,
                              ParquetStatisticsUtils::MakeZoneMap(statistics), has_zero_nan_count);
             if (VExprContext::evaluate_zonemap_filter(conjuncts, ctx, &ignored_always_true) !=

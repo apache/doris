@@ -146,9 +146,13 @@ TEST_F(InListPredicateZoneMapTest, NegativePredicatesRemainConservative) {
             0, "c", std::make_shared<DataTypeInt32>(), set, false);
     auto opposite_in = create_in_list_predicate<PredicateType::IN_LIST>(
             0, "c", std::make_shared<DataTypeInt32>(), set, true);
+    // A zone in the gap between the listed values: the delete form probes the list and keeps the
+    // zone whole, while a query NOT IN skips the probe because kAllMatch would drop nothing.
+    EXPECT_EQ(ZoneMapFilterResult::kMayMatch,
+              not_in->evaluate_zonemap_filter(make_zone_map<TYPE_INT>(11, 29)));
+    EXPECT_EQ(ZoneMapFilterResult::kAllMatch,
+              opposite_in->evaluate_zonemap_filter(make_zone_map<TYPE_INT>(11, 29)));
     for (const auto& predicate : {not_in, opposite_in}) {
-        EXPECT_EQ(ZoneMapFilterResult::kAllMatch,
-                  predicate->evaluate_zonemap_filter(make_zone_map<TYPE_INT>(11, 29)));
         EXPECT_EQ(ZoneMapFilterResult::kAllMatch,
                   predicate->evaluate_zonemap_filter(make_zone_map<TYPE_INT>(31, 40)));
         EXPECT_EQ(ZoneMapFilterResult::kNoMatch,

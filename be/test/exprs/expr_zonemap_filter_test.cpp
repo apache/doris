@@ -2016,6 +2016,64 @@ TEST(ExprZonemapFilterTest, CompoundPredicateEvaluatesChildrenForZonemap) {
     EXPECT_EQ(1, ctx.stats.unusable_zonemap_eval_count);
 }
 
+// `(assert_true(k > 0, 'boom') AND x > 0) OR v < 100`: the AND passes the OR gate through
+// `x > 0`, but the leaf it cannot read must keep the OR from claiming every row matches.
+TEST(ExprZonemapFilterTest, OrOverAnUnreadNestedLeafNeverReportsAllMatch) {
+    ZoneMapEvalContext ctx;
+    auto type = int_type();
+    auto slot = make_slot(0, type);
+
+    auto make_and_with_unread_leaf = [&](ZoneMapFilterResult readable_result) {
+        auto and_pred =
+                std::make_shared<VCompoundPred>(make_compound_node(TExprOpcode::COMPOUND_AND, 2));
+        and_pred->add_child(std::make_shared<UnsupportedSingleSlotExpr>(slot));
+        and_pred->add_child(make_fixed_zonemap_expr(readable_result));
+        return and_pred;
+    };
+
+    VCompoundPred or_pred(make_compound_node(TExprOpcode::COMPOUND_OR, 2));
+    or_pred.add_child(make_and_with_unread_leaf(ZoneMapFilterResult::kMayMatch));
+    or_pred.add_child(make_fixed_zonemap_expr(ZoneMapFilterResult::kAllMatch));
+    EXPECT_TRUE(or_pred.can_evaluate_zonemap_filter());
+    EXPECT_EQ(ZoneMapFilterResult::kMayMatch, or_pred.evaluate_zonemap_filter(ctx));
+
+    // Ruling the zone out is still allowed: every branch matches nothing.
+    VCompoundPred or_no_match(make_compound_node(TExprOpcode::COMPOUND_OR, 2));
+    or_no_match.add_child(make_and_with_unread_leaf(ZoneMapFilterResult::kNoMatch));
+    or_no_match.add_child(make_fixed_zonemap_expr(ZoneMapFilterResult::kNoMatch));
+    EXPECT_EQ(ZoneMapFilterResult::kNoMatch, or_no_match.evaluate_zonemap_filter(ctx));
+
+    // With every nested leaf readable the OR may report kAllMatch again.
+    auto readable_and =
+            std::make_shared<VCompoundPred>(make_compound_node(TExprOpcode::COMPOUND_AND, 2));
+    readable_and->add_child(make_fixed_zonemap_expr(ZoneMapFilterResult::kMayMatch));
+    readable_and->add_child(make_fixed_zonemap_expr(ZoneMapFilterResult::kMayMatch));
+    VCompoundPred or_all_match(make_compound_node(TExprOpcode::COMPOUND_OR, 2));
+    or_all_match.add_child(readable_and);
+    or_all_match.add_child(make_fixed_zonemap_expr(ZoneMapFilterResult::kAllMatch));
+    EXPECT_EQ(ZoneMapFilterResult::kAllMatch, or_all_match.evaluate_zonemap_filter(ctx));
+}
+
+// A caller that only acts on kNoMatch gets kMayMatch as soon as one OR branch keeps the zone.
+TEST(ExprZonemapFilterTest, PruneOnlyOrStopsAtTheFirstBranchThatKeepsTheZone) {
+    VCompoundPred or_pred(make_compound_node(TExprOpcode::COMPOUND_OR, 3));
+    or_pred.add_child(make_fixed_zonemap_expr(ZoneMapFilterResult::kNoMatch));
+    or_pred.add_child(make_fixed_zonemap_expr(ZoneMapFilterResult::kMayMatch));
+    or_pred.add_child(make_fixed_zonemap_expr(ZoneMapFilterResult::kAllMatch));
+
+    ZoneMapEvalContext full_ctx;
+    EXPECT_EQ(ZoneMapFilterResult::kAllMatch, or_pred.evaluate_zonemap_filter(full_ctx));
+
+    ZoneMapEvalContext prune_ctx;
+    prune_ctx.prune_only = true;
+    EXPECT_EQ(ZoneMapFilterResult::kMayMatch, or_pred.evaluate_zonemap_filter(prune_ctx));
+
+    VCompoundPred or_no_match(make_compound_node(TExprOpcode::COMPOUND_OR, 2));
+    or_no_match.add_child(make_fixed_zonemap_expr(ZoneMapFilterResult::kNoMatch));
+    or_no_match.add_child(make_fixed_zonemap_expr(ZoneMapFilterResult::kNoMatch));
+    EXPECT_EQ(ZoneMapFilterResult::kNoMatch, or_no_match.evaluate_zonemap_filter(prune_ctx));
+}
+
 TEST(ExprZonemapFilterTest, ExprContextZonemapEvaluationShortCircuitsOnNoMatch) {
     auto may_match =
             VExprContext::create_shared(make_fixed_zonemap_expr(ZoneMapFilterResult::kMayMatch));

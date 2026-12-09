@@ -179,6 +179,11 @@ ZoneMapFilterResult AndBlockColumnPredicate::evaluate_zonemap_filter(
     // when every child does.
     auto result = ZoneMapFilterResult::kAllMatch;
     for (auto& block_column_predicate : _block_column_predicate_vec) {
+        // A child that cannot read zone maps says nothing, which holds the group at kMayMatch.
+        if (!block_column_predicate->support_zonemap()) {
+            result = ZoneMapFilterResult::kMayMatch;
+            continue;
+        }
         const auto child_result = block_column_predicate->evaluate_zonemap_filter(zone_map);
         if (child_result == ZoneMapFilterResult::kNoMatch) {
             return ZoneMapFilterResult::kNoMatch;

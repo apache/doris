@@ -188,11 +188,16 @@ public:
             for (const auto& child : _children) {
                 DORIS_CHECK(child->can_evaluate_zonemap_filter());
                 const auto child_result = child->evaluate_zonemap_filter(ctx);
-                if (child_result == ZoneMapFilterResult::kAllMatch) {
-                    return ZoneMapFilterResult::kAllMatch;
+                if (child_result == ZoneMapFilterResult::kNoMatch) {
+                    continue;
                 }
-                if (child_result != ZoneMapFilterResult::kNoMatch) {
-                    result = ZoneMapFilterResult::kMayMatch;
+                // The group can no longer be kNoMatch, which is all a prune-only caller asks.
+                if (ctx.prune_only) {
+                    return ZoneMapFilterResult::kMayMatch;
+                }
+                result = ZoneMapFilterResult::kMayMatch;
+                if (child_result == ZoneMapFilterResult::kAllMatch && _zonemap_reads_every_leaf()) {
+                    return ZoneMapFilterResult::kAllMatch;
                 }
             }
             return result;
@@ -611,6 +616,21 @@ public:
     }
 
 private:
+    // True when the zone map reads every leaf below this node. An AND branch still advertises
+    // zone map support through one readable child, so the OR gate alone lets a leaf it cannot
+    // read sit under it, e.g. `(assert_true(k > 0, 'boom') AND x > 0) OR v < 100`. Such a leaf
+    // only runs at row level, so an OR over it must not claim every row matches: the caller
+    // would drop the whole conjunct and the leaf would never run.
+    bool _zonemap_reads_every_leaf() const {
+        return std::ranges::all_of(_children, [](const VExprSPtr& child) {
+            if (!child->can_evaluate_zonemap_filter()) {
+                return false;
+            }
+            const auto* compound = dynamic_cast<const VCompoundPred*>(child.get());
+            return compound == nullptr || compound->_zonemap_reads_every_leaf();
+        });
+    }
+
     template <typename ExecuteChild>
     Status _execute_raw_compound(size_t num_values, uint8_t* matches,
                                  ExecuteChild&& execute_child) const {

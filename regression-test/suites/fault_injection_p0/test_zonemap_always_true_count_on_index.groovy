@@ -102,7 +102,8 @@ suite("test_zonemap_always_true_count_on_index", "p0, nonConcurrent") {
         );
     """
 
-    // Every row carries the same `tag`, so a list holding that one value covers the whole zone.
+    // Every row carries the same `tag`, so a list holding that value covers the whole zone. The
+    // list names a second, absent value so it stays an IN instead of being rewritten to `=`.
     // No row has a NULL `v`.
     sql """
         INSERT INTO ${moreTable} VALUES
@@ -114,7 +115,7 @@ suite("test_zonemap_always_true_count_on_index", "p0, nonConcurrent") {
 
     def alwaysTrueSql = """
         SELECT COUNT(1) FROM ${moreTable}
-        WHERE tag IN (5) AND v IS NOT NULL AND app_id = 'app_a'
+        WHERE tag IN (5, 6) AND v IS NOT NULL AND app_id = 'app_a'
     """
 
     try {
@@ -146,8 +147,9 @@ suite("test_zonemap_always_true_count_on_index", "p0, nonConcurrent") {
     sql """insert into ${pageSkipTable} select number, number div 50000 from numbers("number" = "150000");"""
 
     // Delete one whole run. The pages inside it hold that value only, so the delete condition
-    // covers them completely and they can be dropped without being read.
-    sql """delete from ${pageSkipTable} where v1 in (1);"""
+    // covers them completely and they can be dropped without being read. The absent second value
+    // keeps the condition an IN; a single-value list is turned into `=`.
+    sql """delete from ${pageSkipTable} where v1 in (1, 100);"""
     qt_whole_page_delete """select v1, count(*) from ${pageSkipTable} group by v1 order by v1;"""
 
     // The page skip only runs for columns that also carry a query predicate, so query on v1.

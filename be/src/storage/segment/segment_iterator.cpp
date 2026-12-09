@@ -130,7 +130,8 @@ namespace {
 // `min_rowid` are never kept. Column predicates and pushed-down expressions both come through
 // here; they differ only in what `judge` does with a zone map.
 // Leaves `row_ranges` untouched when the column has no zone map, so callers seed it with the
-// rows they would read otherwise.
+// rows they would read otherwise. `judge` gets each decoded zone map as an rvalue, so a consumer
+// that keeps it can take it without copying the bounds.
 template <typename Judge>
 Status prune_pages_by_zone_map(ColumnIterator* column_iterator, rowid_t min_rowid, Judge&& judge,
                                RowRanges* row_ranges) {
@@ -149,7 +150,7 @@ Status prune_pages_by_zone_map(ColumnIterator* column_iterator, rowid_t min_rowi
         if (!page_range.is_valid() || page_range.to() <= min_rowid) {
             continue;
         }
-        if (judge(zone_map) == ZoneMapFilterResult::kNoMatch) {
+        if (judge(std::move(zone_map)) == ZoneMapFilterResult::kNoMatch) {
             continue;
         }
         kept.add(RowRange(std::max<int64_t>(page_range.from(), min_rowid), page_range.to()));
@@ -1440,8 +1441,10 @@ Status SegmentIterator::_get_row_ranges_from_conditions(RowRanges* condition_row
                                                       _opts.target_cast_type_for_variants, _opts)) {
                 continue;
             }
-            // do not check zonemap if predicate does not support zonemap
-            if (!_opts.col_id_to_predicates.at(cid)->support_zonemap()) {
+            // A query side the zone map cannot read (LIKE, bloom filter) answers kMayMatch, but a
+            // delete condition on the same column can still prove a whole page deleted.
+            if (!_opts.col_id_to_predicates.at(cid)->support_zonemap() &&
+                _opts.del_predicates_for_zone_map.count(cid) == 0) {
                 VLOG_DEBUG << "skip zonemap for column " << cid;
                 continue;
             }
@@ -3762,11 +3765,12 @@ Status SegmentIterator::_apply_expr_zonemap_to_row_ranges(const VExprContextSPtr
         RowRanges column_ranges = RowRanges::create_single(num_rows());
         RETURN_IF_ERROR(prune_pages_by_zone_map(
                 _column_iterators[cid].get(), min_rowid,
-                [&](const ZoneMap& zone_map) {
+                [&](ZoneMap&& zone_map) {
                     ZoneMapEvalContext ctx;
+                    ctx.prune_only = true;
                     ZoneMapEvalContext::SlotZoneMap slot_zone_map;
                     slot_zone_map.data_type = data_type;
-                    slot_zone_map.zone_map = std::make_shared<ZoneMap>(zone_map);
+                    slot_zone_map.zone_map = std::make_shared<ZoneMap>(std::move(zone_map));
                     ctx.slots.emplace(slot_index, std::move(slot_zone_map));
                     const auto result = VExprContext::evaluate_zonemap_filter(slot_conjuncts, ctx,
                                                                               &ignored_always_true);
