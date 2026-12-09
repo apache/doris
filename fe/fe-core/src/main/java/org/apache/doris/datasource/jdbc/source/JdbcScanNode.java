@@ -149,10 +149,11 @@ public class JdbcScanNode extends ExternalScanNode {
             String filter = conjunctExprToString(jdbcType, individualConjunct, tbl);
             if (jdbcType == TOdbcTableType.CLICKHOUSE && isClickHouseTimestampRange(individualConjunct)) {
                 clickHouseTimestampRangeFilters.add(filter);
+                // FINAL can bypass native bounds, so they cannot qualify a remote LIMIT.
             } else {
                 filters.add(filter);
+                pushedDownConjuncts.add(individualConjunct);
             }
-            pushedDownConjuncts.add(individualConjunct);
         }
     }
 
@@ -440,9 +441,10 @@ public class JdbcScanNode extends ExternalScanNode {
                     .collect(Collectors.toList());
             // A wildcard excludes ALIAS/MATERIALIZED columns and can require unrelated column privileges.
             sql.append(" FROM (SELECT ").append(Joiner.on(", ").join(sourceColumns));
-            sql.append(" FROM ").append(tableName).append(" WHERE (");
+            // FINAL may come from the remote profile; these bounds must then stay in Doris.
+            sql.append(" FROM ").append(tableName).append(" WHERE getSetting('final') OR ((");
             sql.append(Joiner.on(") AND (").join(clickHouseTimestampRangeFilters));
-            sql.append(")) doris_jdbc_source");
+            sql.append("))) doris_jdbc_source");
         } else {
             sql.append(" FROM ").append(tableName);
         }

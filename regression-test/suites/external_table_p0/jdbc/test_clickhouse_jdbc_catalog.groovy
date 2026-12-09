@@ -137,6 +137,13 @@ suite("test_clickhouse_jdbc_catalog", "p0,external,clickhouse,external_docker,ex
         executeClickHouse("CREATE TABLE doris_test.jdbc_timestamp_text (ts String) ENGINE = Memory")
         executeClickHouse("""INSERT INTO doris_test.jdbc_timestamp_text VALUES
             ('2022-01-01 23:59:59.999999'), ('2022-01-02 00:00:00.000001'), ('2022-01-02 00:02:00')""")
+        executeClickHouse("DROP TABLE IF EXISTS doris_test.jdbc_timestamp_final")
+        executeClickHouse("""CREATE TABLE doris_test.jdbc_timestamp_final (
+            id UInt8, ts DateTime64(6, 'UTC'), ver UInt64)
+            ENGINE = ReplacingMergeTree(ver) PARTITION BY toYYYYMM(ts) ORDER BY id""")
+        executeClickHouse("""INSERT INTO doris_test.jdbc_timestamp_final VALUES
+            (1, '2022-01-15 00:00:00', 1), (2, '2022-01-20 00:00:00', 1)""")
+        executeClickHouse("""INSERT INTO doris_test.jdbc_timestamp_final VALUES (1, '2022-02-15 00:00:00', 2)""")
         sql """REFRESH CATALOG ${catalog_name}"""
 
         order_qt_timestamp_generated """select id, materialized_ts, alias_ts
@@ -159,6 +166,28 @@ suite("test_clickhouse_jdbc_catalog", "p0,external,clickhouse,external_docker,ex
             "resource"="clickhouse_timestamp_text_resource", "table"="jdbc_timestamp_text", "table_type"="clickhouse")"""
         qt_timestamp_manual_mapping """select ts from internal.${internal_db_name}.jdbc_timestamp_text
             where ts >= '2022-01-02 00:00:00+00:00' and ts < '2022-01-02 00:01:00+00:00' limit 1"""
+
+        // FINAL must merge both months before a non-key time predicate and its LIMIT are applied.
+        sql "set jdbc_clickhouse_query_final = true"
+        try {
+            order_qt_timestamp_final_latest """select id, ts from ${catalog_name}.doris_test.jdbc_timestamp_final"""
+            order_qt_timestamp_final_range """select id, ts from ${catalog_name}.doris_test.jdbc_timestamp_final
+                where ts < '2022-02-01 00:00:00+00:00' limit 1"""
+        } finally {
+            sql "set jdbc_clickhouse_query_final = false"
+        }
+
+        // The effective remote setting can also come from the JDBC connection, without the Doris flag.
+        def remoteFinalCatalog = "${catalog_name}_remote_final"
+        sql """drop catalog if exists ${remoteFinalCatalog}"""
+        sql """create catalog ${remoteFinalCatalog} properties(
+            "type"="jdbc", "user"="default", "password"="123456",
+            "jdbc_url"="jdbc:clickhouse://${externalEnvIp}:${clickhouse_port}/doris_test?databaseTerm=schema&custom_http_params=final%3D1",
+            "driver_url"="${driver_url}", "driver_class"="com.clickhouse.jdbc.ClickHouseDriver")"""
+        order_qt_timestamp_remote_final_range """select id, ts
+            from ${remoteFinalCatalog}.doris_test.jdbc_timestamp_final
+            where ts < '2022-02-01 00:00:00+00:00'"""
+        sql """drop catalog ${remoteFinalCatalog}"""
 
         sql """ drop catalog if exists ${catalog_name} """
 

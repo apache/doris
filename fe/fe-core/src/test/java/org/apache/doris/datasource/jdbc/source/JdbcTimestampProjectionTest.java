@@ -182,8 +182,9 @@ class JdbcTimestampProjectionTest {
         Assertions.assertTrue(query.contains(
                 "FROM (SELECT \"materialized_ts\", \"alias_ts\" FROM \"event_stream\""), query);
         Assertions.assertFalse(query.contains("SELECT *"), query);
-        Assertions.assertTrue(query.contains("WHERE (\"materialized_ts\" >= fromUnixTimestamp64Micro"), query);
-        Assertions.assertTrue(query.endsWith(" LIMIT 1"), query);
+        Assertions.assertTrue(query.contains("WHERE getSetting('final') OR (("), query);
+        Assertions.assertTrue(query.contains("(\"materialized_ts\" >= fromUnixTimestamp64Micro"), query);
+        Assertions.assertFalse(query.contains(" LIMIT "), query);
     }
 
     @Test
@@ -192,6 +193,7 @@ class JdbcTimestampProjectionTest {
         String plain = clickHouseQuery(true, Arrays.asList("a", "b"), Collections.singletonList(equality), 1);
         Assertions.assertFalse(plain.contains("doris_jdbc_source"), plain);
         Assertions.assertTrue(plain.contains("\"a\" = \"b\""), plain);
+        Assertions.assertTrue(plain.endsWith(" LIMIT 1"), plain);
 
         List<Expr> predicates = new ArrayList<>(timestampBounds("a"));
         predicates.add(equality);
@@ -200,7 +202,8 @@ class JdbcTimestampProjectionTest {
         Assertions.assertTrue(sourceEnd > 0, bounded);
         Assertions.assertTrue(bounded.indexOf("fromUnixTimestamp64Micro") < sourceEnd, bounded);
         Assertions.assertTrue(bounded.indexOf("\"a\" = \"b\"") > sourceEnd, bounded);
-        Assertions.assertTrue(bounded.endsWith(" LIMIT 1"), bounded);
+        Assertions.assertTrue(bounded.contains("WHERE getSetting('final') OR (("), bounded);
+        Assertions.assertFalse(bounded.contains(" LIMIT "), bounded);
     }
 
     @Test
