@@ -49,6 +49,7 @@ import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStatusCode;
 
+import com.google.common.base.Splitter;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
@@ -68,6 +69,8 @@ import java.util.concurrent.Future;
 
 public class JdbcExternalCatalog extends ExternalCatalog {
     private static final Logger LOG = LogManager.getLogger(JdbcExternalCatalog.class);
+    private static final String CLICKHOUSE_TIMESTAMP_RANGE_PUSHDOWN_TABLES =
+            "clickhouse_timestamp_range_pushdown_tables";
 
     private static final List<String> REQUIRED_PROPERTIES = ImmutableList.of(
             JdbcResource.JDBC_URL,
@@ -94,6 +97,25 @@ public class JdbcExternalCatalog extends ExternalCatalog {
 
     public JdbcClient getJdbcClient() {
         return jdbcClient;
+    }
+
+    /**
+     * The list is an opt-in for exact remote database.table names. Enable only for tables whose
+     * underlying storage on every shard permits time filtering before row selection, such as
+     * Distributed over plain MergeTree. Do not list views or tables using version replacement.
+     */
+    public boolean allowClickHouseTimestampRangePushdown(String database, String table) {
+        if (database == null || table == null || database.contains(".") || table.contains(".")) {
+            return false;
+        }
+        String qualifiedName = database + "." + table;
+        String tables = getCatalogProperty().getOrDefault(CLICKHOUSE_TIMESTAMP_RANGE_PUSHDOWN_TABLES, "");
+        for (String entry : Splitter.on(',').trimResults().split(tables)) {
+            if (qualifiedName.equals(entry)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override

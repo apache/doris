@@ -22,9 +22,8 @@ import org.apache.doris.analysis.BinaryPredicate.Operator;
 import org.apache.doris.analysis.DateLiteral;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.SlotRef;
+import org.apache.doris.catalog.JdbcTable;
 import org.apache.doris.catalog.ScalarType;
-import org.apache.doris.catalog.TableIf;
-import org.apache.doris.thrift.TOdbcTableType;
 
 import org.junit.Assert;
 import org.junit.Test;
@@ -36,43 +35,36 @@ import java.util.Arrays;
 public class JdbcClickHouseTimestampRangeTest {
     @Test
     public void testHalfOpenRangesAndFallbacks() throws Exception {
-        Method push = JdbcScanNode.class.getDeclaredMethod("shouldPushDownConjunct",
-                TOdbcTableType.class, Expr.class);
-        push.setAccessible(true);
+        Method eligible = JdbcScanNode.class.getDeclaredMethod("isClickHouseTimestampRange", Expr.class);
+        eligible.setAccessible(true);
         SlotRef slot = new SlotRef(null, "log_time");
         slot.setType(ScalarType.createTimeStampTzType(6));
         DateLiteral literal = new DateLiteral(LocalDateTime.parse("2026-12-04T03:21:00"), slot.getType());
         for (Operator op : Arrays.asList(Operator.GE, Operator.LT)) {
-            Assert.assertEquals(true, push.invoke(null, TOdbcTableType.CLICKHOUSE,
-                    new BinaryPredicate(op, slot, literal)));
-            Assert.assertEquals(false, push.invoke(null, TOdbcTableType.MYSQL,
-                    new BinaryPredicate(op, slot, literal)));
+            Assert.assertEquals(true, eligible.invoke(null, new BinaryPredicate(op, slot, literal)));
         }
         for (Operator op : Arrays.asList(Operator.LE, Operator.GT)) {
-            Assert.assertEquals(true, push.invoke(null, TOdbcTableType.CLICKHOUSE,
-                    new BinaryPredicate(op, literal, slot)));
-            Assert.assertEquals(false, push.invoke(null, TOdbcTableType.CLICKHOUSE,
-                    new BinaryPredicate(op, slot, literal)));
+            Assert.assertEquals(true, eligible.invoke(null, new BinaryPredicate(op, literal, slot)));
+            Assert.assertEquals(false, eligible.invoke(null, new BinaryPredicate(op, slot, literal)));
         }
         for (Operator op : Arrays.asList(Operator.EQ, Operator.NE, Operator.EQ_FOR_NULL)) {
-            Assert.assertEquals(false, push.invoke(null, TOdbcTableType.CLICKHOUSE,
-                    new BinaryPredicate(op, slot, literal)));
+            Assert.assertEquals(false, eligible.invoke(null, new BinaryPredicate(op, slot, literal)));
         }
         for (String boundary : Arrays.asList("1969-12-31T23:59:59.999999", "1970-01-01T00:00:00",
                 "2106-02-07T06:28:16")) {
             DateLiteral outside = new DateLiteral(LocalDateTime.parse(boundary), slot.getType());
-            Assert.assertEquals(false, push.invoke(null, TOdbcTableType.CLICKHOUSE,
-                    new BinaryPredicate(Operator.GE, slot, outside)));
+            Assert.assertEquals(false, eligible.invoke(null, new BinaryPredicate(Operator.GE, slot, outside)));
         }
     }
 
     @Test
     public void testUtcMicrosecondSerialization() throws Exception {
-        Method render = JdbcScanNode.class.getDeclaredMethod("clickHouseTimestampOperand", Expr.class, TableIf.class);
+        Method render = JdbcScanNode.class.getDeclaredMethod("clickHouseTimestampOperand",
+                Expr.class, JdbcTable.class, String.class);
         render.setAccessible(true);
         DateLiteral literal = new DateLiteral(LocalDateTime.parse("2026-12-04T03:21:00.123456"),
                 ScalarType.createTimeStampTzType(6));
         Assert.assertEquals("fromUnixTimestamp64Micro(toInt64(1796354460123456), 'UTC')",
-                render.invoke(null, literal, null));
+                render.invoke(null, literal, null, null));
     }
 }

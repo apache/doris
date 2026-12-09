@@ -30,6 +30,8 @@ import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.JdbcTable;
 import org.apache.doris.catalog.ScalarType;
+import org.apache.doris.datasource.CatalogProperty;
+import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
 import org.apache.doris.datasource.jdbc.JdbcExternalTable;
 import org.apache.doris.thrift.TOdbcTableType;
 
@@ -139,7 +141,6 @@ class JdbcTimestampProjectionTest {
         limitField.setLong(node, -1);
         setField(node, "tableName", "`event_stream`");
         setField(node, "filters", Collections.emptyList());
-        setField(node, "clickHouseTimestampRangeFilters", Collections.emptyList());
         Method jdbcQuery = JdbcScanNode.class.getDeclaredMethod("getJdbcQueryStr");
         jdbcQuery.setAccessible(true);
         // Without a new native bound, keep the original explicit projection and query scope.
@@ -176,43 +177,46 @@ class JdbcTimestampProjectionTest {
     }
 
     @Test
-    void testClickHouseGeneratedColumnsUseExplicitSourceProjection() throws Exception {
-        String query = clickHouseQuery(true, Arrays.asList("materialized_ts", "alias_ts"),
+    void testClickHouseGeneratedColumnsAndBoundsUseTheSameSource() throws Exception {
+        String query = clickHouseQuery("doris_test.event_stream", Arrays.asList("materialized_ts", "alias_ts"),
                 timestampBounds("materialized_ts"), 1);
         Assertions.assertTrue(query.contains(
-                "FROM (SELECT \"materialized_ts\", \"alias_ts\" FROM \"event_stream\""), query);
+                "FROM \"doris_test\".\"event_stream\" WHERE (\"doris_test\".\"event_stream\".\"materialized_ts\""
+                        + " >= fromUnixTimestamp64Micro"), query);
+        Assertions.assertTrue(query.contains("AS \"alias_ts\""), query);
         Assertions.assertFalse(query.contains("SELECT *"), query);
-        Assertions.assertTrue(query.contains("WHERE getSetting('final') OR (("), query);
-        Assertions.assertTrue(query.contains("(\"materialized_ts\" >= fromUnixTimestamp64Micro"), query);
+        Assertions.assertFalse(query.contains("FROM (SELECT"), query);
         Assertions.assertFalse(query.contains(" LIMIT "), query);
     }
 
     @Test
     void testClickHouseColumnComparisonsRetainMicrosecondAliasScope() throws Exception {
         Expr equality = new BinaryPredicate(Operator.EQ, timestampSlot("a"), timestampSlot("b"));
-        String plain = clickHouseQuery(true, Arrays.asList("a", "b"), Collections.singletonList(equality), 1);
-        Assertions.assertFalse(plain.contains("doris_jdbc_source"), plain);
+        String tables = "doris_test.other, doris_test.event_stream";
+        String plain = clickHouseQuery(tables, Arrays.asList("a", "b"), Collections.singletonList(equality), 1);
         Assertions.assertTrue(plain.contains("\"a\" = \"b\""), plain);
         Assertions.assertTrue(plain.endsWith(" LIMIT 1"), plain);
 
         List<Expr> predicates = new ArrayList<>(timestampBounds("a"));
         predicates.add(equality);
-        String bounded = clickHouseQuery(true, Arrays.asList("a", "b"), predicates, 1);
-        int sourceEnd = bounded.indexOf(") doris_jdbc_source");
-        Assertions.assertTrue(sourceEnd > 0, bounded);
-        Assertions.assertTrue(bounded.indexOf("fromUnixTimestamp64Micro") < sourceEnd, bounded);
-        Assertions.assertTrue(bounded.indexOf("\"a\" = \"b\"") > sourceEnd, bounded);
-        Assertions.assertTrue(bounded.contains("WHERE getSetting('final') OR (("), bounded);
+        String bounded = clickHouseQuery(tables, Arrays.asList("a", "b"), predicates, 1);
+        Assertions.assertTrue(bounded.contains("\"doris_test\".\"event_stream\".\"a\" >= fromUnixTimestamp64Micro"),
+                bounded);
+        Assertions.assertTrue(bounded.contains("\"a\" = \"b\""), bounded);
+        Assertions.assertFalse(bounded.contains("FROM (SELECT"), bounded);
         Assertions.assertFalse(bounded.contains(" LIMIT "), bounded);
     }
 
     @Test
-    void testClickHouseManualTimestampMappingKeepsBoundsAndLimitLocal() throws Exception {
-        String query = clickHouseQuery(false, Collections.singletonList("event_time"),
-                timestampBounds("event_time"), 1);
-        Assertions.assertTrue(query.contains("toUnixTimestamp64Micro(toDateTime64(\"event_time\", 6))"), query);
-        Assertions.assertFalse(query.contains("WHERE"), query);
-        Assertions.assertFalse(query.contains(" LIMIT "), query);
+    void testClickHouseUnlistedAndManualMappingsKeepBoundsAndLimitLocal() throws Exception {
+        // Empty is the default for existing Catalogs; null exercises a manual ENGINE=JDBC descriptor.
+        for (String tables : Arrays.asList("", "other_db.event_stream,doris_test.event_stream_old", null)) {
+            String query = clickHouseQuery(tables, Collections.singletonList("event_time"),
+                    timestampBounds("event_time"), 1);
+            Assertions.assertTrue(query.contains("toUnixTimestamp64Micro(toDateTime64(\"event_time\", 6))"), query);
+            Assertions.assertFalse(query.contains("WHERE"), query);
+            Assertions.assertFalse(query.contains(" LIMIT "), query);
+        }
     }
 
     private static SlotRef timestampSlot(String name) {
@@ -233,7 +237,7 @@ class JdbcTimestampProjectionTest {
                         LocalDateTime.parse("2026-12-04T03:22:00"), ScalarType.createTimeStampTzType(6))));
     }
 
-    private static String clickHouseQuery(boolean catalogMapping, List<String> names, List<Expr> predicates,
+    private static String clickHouseQuery(String configuredTables, List<String> names, List<Expr> predicates,
             long limit) throws Exception {
         JdbcScanNode node = Mockito.mock(JdbcScanNode.class, Mockito.CALLS_REAL_METHODS);
         for (Field field : JdbcScanNode.class.getDeclaredFields()) {
@@ -254,15 +258,23 @@ class JdbcTimestampProjectionTest {
             slots.add(slot);
         }
         Mockito.when(descriptor.getSlots()).thenReturn(slots);
-        if (catalogMapping) {
-            Mockito.when(descriptor.getTable()).thenReturn(Mockito.mock(JdbcExternalTable.class));
+        if (configuredTables != null) {
+            JdbcExternalTable externalTable = Mockito.mock(JdbcExternalTable.class);
+            JdbcExternalCatalog catalog = Mockito.mock(JdbcExternalCatalog.class, Mockito.CALLS_REAL_METHODS);
+            CatalogProperty properties = new CatalogProperty(null,
+                    Collections.singletonMap("clickhouse_timestamp_range_pushdown_tables", configuredTables));
+            Mockito.doReturn(properties).when(catalog).getCatalogProperty();
+            Mockito.when(externalTable.getCatalog()).thenReturn(catalog);
+            Mockito.when(descriptor.getTable()).thenReturn(externalTable);
+            Mockito.when(table.getRemoteDatabaseName()).thenReturn("doris_test");
+            Mockito.when(table.getRemoteTableName()).thenReturn("event_stream");
         } else {
             Mockito.when(descriptor.getTable()).thenReturn(table);
         }
         node.setDesc(descriptor);
         setField(node, "tbl", table);
         setField(node, "jdbcType", TOdbcTableType.CLICKHOUSE);
-        setField(node, "tableName", "\"event_stream\"");
+        setField(node, "tableName", "\"doris_test\".\"event_stream\"");
         Field conjuncts = org.apache.doris.planner.PlanNode.class.getDeclaredField("conjuncts");
         conjuncts.setAccessible(true);
         conjuncts.set(node, new ArrayList<>(predicates));
