@@ -84,8 +84,11 @@ public class RangerHiveAccessController extends RangerAccessController {
     @Override
     protected RangerAccessRequestImpl createRequest(UserIdentity currentUser) {
         RangerAccessRequestImpl request = new RangerAccessRequestImpl();
-        String user = currentUser.getQualifiedUser();
-        request.setUser(ClusterNamespace.getNameFromFullName(user));
+        String user = ClusterNamespace.getNameFromFullName(currentUser.getQualifiedUser());
+        request.setUser(user);
+        // Ranger's groups for the user, out of the user store this service's plugin downloads; a Hive
+        // service's policies are usually kept by group, and Doris has no groups of its own to send.
+        request.setUserGroups(groupsOf(user));
         Set<String> roles = Env.getCurrentEnv().getAuth().getRolesByUser(currentUser, false);
         request.setUserRoles(roles.stream().map(role -> ClusterNamespace.getNameFromFullName(role)).collect(
                 Collectors.toSet()));
