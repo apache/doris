@@ -97,14 +97,14 @@ record DeltaLakeOverwrite(Mode mode, Map<String, String> staticValues, ZoneId zo
     }
 
     Predicate<Map<String, String>> targets(Snapshot base, Collection<TDeltaLakeCommitData> files) {
+        List<StructField> partitions = DeltaLakePartitionValues.fields(base);
         if (mode == Mode.WHOLE_TABLE) {
             return values -> true;
         }
         List<Part> columns = new ArrayList<>();
-        List<String> partitions = base.getPartitionColumnNames();
         boolean mapped = DeltaKernelCompat.hasColumnMapping(base);
         for (int i = 0; i < partitions.size(); i++) {
-            StructField field = base.getSchema().get(partitions.get(i));
+            StructField field = partitions.get(i);
             if (mode == Mode.DYNAMIC_PARTITION || staticValues.containsKey(field.getName())) {
                 columns.add(new Part(i, field, DeltaLakePartitionValues.logKey(field, mapped)));
             }

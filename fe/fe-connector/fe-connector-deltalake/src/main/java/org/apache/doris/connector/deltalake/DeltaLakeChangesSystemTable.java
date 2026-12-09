@@ -171,12 +171,14 @@ final class DeltaLakeChangesSystemTable implements DeltaLakeSystemTable {
             window = range.scanWindow(session, runtime, handle, snapshot);
             commits = request.isPartitionsPrunedToEmpty() ? Collections.emptyIterator() : window.commits().iterator();
             binaryPartitions = runtime.properties.isMapVarbinary() ? window.partitionColumns().stream()
-                    .filter(name -> snapshot.getSchema().get(name).getDataType() instanceof BinaryType)
+                    .filter(name -> DeltaLakePartitionValues.field(snapshot.getSchema(), name)
+                            .getDataType() instanceof BinaryType)
                     .collect(Collectors.toUnmodifiableSet()) : Set.of();
         }
 
         private Predicate<Map<String, String>> filterFor(Set<String> partitionNames) {
-            StructType constants = new StructType(partitionNames.stream().map(snapshot.getSchema()::get)
+            StructType constants = new StructType(partitionNames.stream()
+                    .map(name -> DeltaLakePartitionValues.field(snapshot.getSchema(), name))
                     .map(field -> field.withTypeChanges(List.of())).toList())
                     .add(CHANGE, StringType.STRING).add(VERSION, LongType.LONG).add(TIMESTAMP, TimestampType.TIMESTAMP);
             DeltaLakePredicateConverter converter = new DeltaLakePredicateConverter(constants, zone,

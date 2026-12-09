@@ -179,6 +179,8 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
         private static final Layout UNPARTITIONED = new Layout(Map.of(), new StructType(), List.of(), false, false);
 
         static Layout of(Snapshot owner, Snapshot output) {
+            DeltaLakePartitionValues.fields(owner);
+            DeltaLakePartitionValues.fields(output);
             if (owner.getPartitionColumnNames().isEmpty()) {
                 return UNPARTITIONED;
             }
@@ -190,7 +192,7 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
             Map<String, String> keys = new LinkedHashMap<>();
             List<StructField> visible = new ArrayList<>();
             for (String name : owner.getPartitionColumnNames()) {
-                StructField field = owner.getSchema().get(name);
+                StructField field = DeltaLakePartitionValues.field(owner.getSchema(), name);
                 String key = DeltaLakePartitionValues.logKey(field, ownerMapped);
                 keys.put(name, key);
                 // A historical partition may have been renamed or dropped at the start boundary.
@@ -204,6 +206,7 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
         }
 
         static Layout fromRemoveKeys(Snapshot output, Set<String> keys) {
+            DeltaLakePartitionValues.fields(output);
             boolean mapped = DeltaLakeSchemaBuilder.hasColumnMapping(output);
             List<String> visible = output.getSchema().fields().stream()
                     .filter(field -> keys.contains(DeltaLakePartitionValues.logKey(field, mapped)))
@@ -215,7 +218,8 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
             if (fromRemoveKeys) {
                 // The window advertises the union. Only keys present on this file are partition constants.
                 List<String> present = columns.stream()
-                        .filter(name -> raw.containsKey(DeltaLakePartitionValues.logKey(schema.get(name), mapped)))
+                        .filter(name -> raw.containsKey(DeltaLakePartitionValues.logKey(
+                                DeltaLakePartitionValues.field(schema, name), mapped)))
                         .toList();
                 return DeltaLakePartitionValues.normalize(schema, present, mapped, raw, zone, ignored -> { });
             }

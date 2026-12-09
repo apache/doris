@@ -45,7 +45,6 @@ import org.apache.doris.thrift.TTableType;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.types.DoubleType;
 import io.delta.kernel.types.FloatType;
-import io.delta.kernel.types.StructType;
 
 import java.io.IOException;
 import java.time.ZoneId;
@@ -457,11 +456,10 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
         }
         return runtime.execute(() -> {
             Snapshot snapshot = delta.snapshot(runtime);
-            StructType schema = snapshot.getSchema();
             // FE LIST keys distinguish signed zeros and can narrow DOUBLE to FLOAT. Other types
             // can expose their normal LIST view to consumers such as partitioned materialized views.
-            boolean hasFloatingPartition = snapshot.getPartitionColumnNames().stream()
-                    .map(name -> schema.get(name).getDataType())
+            boolean hasFloatingPartition = DeltaLakePartitionValues.fields(snapshot).stream()
+                    .map(field -> field.getDataType())
                     .anyMatch(type -> type instanceof FloatType || type instanceof DoubleType);
             return hasFloatingPartition ? Optional.of(ConnectorMvccPartitionView.unpartitioned()) : Optional.empty();
         });

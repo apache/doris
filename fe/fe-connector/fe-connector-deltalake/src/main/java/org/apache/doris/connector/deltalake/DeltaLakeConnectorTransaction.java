@@ -172,7 +172,8 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         }
         String relative = path.substring(root.length());
         String[] parts = relative.split("/", -1);
-        List<String> partitions = base.getPartitionColumnNames();
+        List<String> partitions = DeltaLakePartitionValues.fields(base).stream()
+                .map(field -> field.getName()).toList();
         if (!file.isSetPartitionValues() || !file.isSetPartitionNullMask()
                 || file.getPartitionValuesSize() != partitions.size()
                 || file.getPartitionNullMaskSize() != partitions.size()

@@ -41,7 +41,6 @@ import io.delta.kernel.data.Row;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.expressions.Predicate;
 import io.delta.kernel.types.BinaryType;
-import io.delta.kernel.types.StructType;
 import io.delta.kernel.utils.CloseableIterator;
 import io.delta.kernel.utils.FileStatus;
 
@@ -103,9 +102,9 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     private FileSchema fileSchema(Snapshot snapshot) {
-        StructType schema = snapshot.getSchema();
-        Set<String> varbinaryPartitions = mapVarbinary ? snapshot.getPartitionColumnNames().stream()
-                .filter(name -> schema.get(name).getDataType() instanceof BinaryType)
+        var fields = DeltaLakePartitionValues.fields(snapshot);
+        Set<String> varbinaryPartitions = mapVarbinary ? fields.stream()
+                .filter(field -> field.getDataType() instanceof BinaryType).map(field -> field.getName())
                 .collect(Collectors.toUnmodifiableSet()) : Set.of();
         return new FileSchema(DeltaLakeSchemaBuilder.hasColumnMapping(snapshot), varbinaryPartitions);
     }
@@ -516,7 +515,7 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
             properties.put(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS, "Native Delta Lake reads");
             List<String> pathKeys = delta.kind() == DeltaLakeTableKind.CHANGES
                     ? delta.cdf().scanWindow(session, runtime, delta, snapshot).partitionColumns()
-                    : snapshot.getPartitionColumnNames();
+                    : DeltaLakePartitionValues.fields(snapshot).stream().map(field -> field.getName()).toList();
             properties.put(ScanNodePropertyKeys.PATH_PARTITION_KEYS, String.join(",", pathKeys));
             runtime.backendProperties(delta.reference())
                     .forEach((key, value) -> properties.put(ScanNodePropertyKeys.LOCATION_PREFIX + key, value));

@@ -254,6 +254,8 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
                     .put("table_type", "EXTERNAL").put("data_source_format", "DELTA").put("storage_location", path);
             body.put("comment", request.getComment());
             body.set("properties", JSON.valueToTree(spec.properties()));
+            List<String> partitionNames = DeltaLakePartitionValues.fields(snapshot).stream()
+                    .map(field -> field.getName()).toList();
             var columns = body.putArray("columns");
             int pos = 0;
             for (JsonNode field : JSON.readTree(snapshot.getSchema().toJson()).path("fields")) {
@@ -267,7 +269,7 @@ final class DeltaLakeUnityCatalog implements DeltaLakeTableResolver {
                 ObjectNode column = columns.addObject().put("name", name).put("position", pos++)
                         .put("type_name", typeName).put("type_text", text)
                         .put("type_json", field.toString()).put("nullable", field.path("nullable").asBoolean());
-                int index = snapshot.getPartitionColumnNames().indexOf(name);
+                int index = partitionNames.indexOf(name);
                 if (index >= 0) {
                     column.put("partition_index", index);
                 }

@@ -109,8 +109,9 @@ final class DeltaLakeWriteSchema {
         this.logicalSchema = logicalSchema;
         this.mode = mode;
         this.fileSchema = DeltaLakeSchemaBuilder.writeSchema(logicalSchema, mode);
-        this.partitions = List.copyOf(partitions);
-        this.partitionIndices = partitions.stream().map(logicalSchema::indexOf).toList();
+        this.partitions = DeltaLakePartitionValues.fields(logicalSchema, partitions).stream()
+                .map(StructField::getName).toList();
+        this.partitionIndices = this.partitions.stream().map(logicalSchema::indexOf).toList();
         this.physicalPartitions = partitionIndices.stream()
                 .map(i -> fileSchema.getRootField().getFields().get(i).getFieldPtr().getName()).toList();
         this.materialized = materialized;
@@ -124,7 +125,7 @@ final class DeltaLakeWriteSchema {
         collect = explicit != null || limit != 0;
         List<Leaf> leaves = new ArrayList<>();
         collectLeaves(logicalSchema, fileSchema.getRootField(), ROOT, ROOT,
-                materialized ? Set.of() : Set.copyOf(partitions), leaves);
+                materialized ? Set.of() : Set.copyOf(this.partitions), leaves);
         indexed = new LinkedHashMap<>();
         Set<String> ambiguous = new HashSet<>();
         Set<String> seen = new HashSet<>();

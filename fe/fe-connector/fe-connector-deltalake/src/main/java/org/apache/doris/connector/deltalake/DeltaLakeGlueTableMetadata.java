@@ -93,13 +93,14 @@ final class DeltaLakeGlueTableMetadata {
     }
 
     private static List<Column> dataColumns(Snapshot snapshot) {
-        List<String> partitions = snapshot.getPartitionColumnNames();
+        List<String> partitions = DeltaLakePartitionValues.fields(snapshot).stream()
+                .map(StructField::getName).toList();
         return snapshot.getSchema().fields().stream().filter(field -> !partitions.contains(field.getName()))
                 .map(DeltaLakeGlueTableMetadata::column).toList();
     }
 
     private static List<Column> partitionKeys(Snapshot snapshot) {
-        return snapshot.getPartitionColumnNames().stream().map(name -> snapshot.getSchema().get(name))
+        return DeltaLakePartitionValues.fields(snapshot).stream()
                 .map(DeltaLakeGlueTableMetadata::column).toList();
     }
 

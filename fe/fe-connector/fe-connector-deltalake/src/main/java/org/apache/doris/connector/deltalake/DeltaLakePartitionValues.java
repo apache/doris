@@ -84,6 +84,28 @@ final class DeltaLakePartitionValues {
         return session == null ? ZoneOffset.UTC : ZoneId.of(session.getTimeZone());
     }
 
+    static StructField field(StructType schema, String declaredName) {
+        int index = schema.indexOf(declaredName);
+        if (index >= 0) {
+            return schema.at(index);
+        }
+        for (StructField field : schema.fields()) {
+            if (field.getName().equalsIgnoreCase(declaredName)) {
+                throw new DorisConnectorException("Delta partition column " + declaredName
+                        + " does not match schema field " + field.getName() + " in case");
+            }
+        }
+        throw new DorisConnectorException("Delta partition column " + declaredName + " is missing from schema");
+    }
+
+    static List<StructField> fields(StructType schema, List<String> declaredNames) {
+        return declaredNames.stream().map(name -> field(schema, name)).toList();
+    }
+
+    static List<StructField> fields(Snapshot snapshot) {
+        return fields(snapshot.getSchema(), snapshot.getPartitionColumnNames());
+    }
+
     static Map<String, String> normalize(Snapshot snapshot, Map<String, String> rawValues, ZoneId zone) {
         boolean mapped = DeltaLakeSchemaBuilder.hasColumnMapping(snapshot);
         return normalize(snapshot.getSchema(), snapshot.getPartitionColumnNames(), mapped, rawValues, zone,
@@ -94,7 +116,7 @@ final class DeltaLakePartitionValues {
             boolean mapped, Map<String, String> rawValues, ZoneId zone, Consumer<String> requireNormalizedFilter) {
         Map<String, String> result = new LinkedHashMap<>();
         for (String name : partitions) {
-            StructField field = schema.get(name);
+            StructField field = field(schema, name);
             String key = logKey(field, mapped);
             if (!rawValues.containsKey(key)) {
                 throw new DorisConnectorException("Delta file has no partition value for column " + name);
