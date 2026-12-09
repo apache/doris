@@ -228,6 +228,11 @@ public:
     Status pull(doris::RuntimeState* state, Block* output_block, bool* eos) const override;
 
     bool need_more_input_data(RuntimeState* state) const override;
+    bool is_blockable(RuntimeState* state) const override {
+        // Before spilling, the inner probe still evaluates remote FILE reads synchronously.
+        return JoinProbeOperatorX::is_blockable(state) ||
+               _inner_probe_operator->is_blockable(state);
+    }
     DataDistribution required_data_distribution(RuntimeState* state) const override {
         return _inner_probe_operator->required_data_distribution(state);
     }

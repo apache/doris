@@ -163,6 +163,9 @@ header:
     # MinIO by the Iceberg third-party initializer and cannot carry source comments.
     - "docker/thirdparties/docker-compose/iceberg/scripts/preinstalled_data/paimon/**/schema/**"
     - "docker/thirdparties/docker-compose/iceberg/scripts/preinstalled_data/paimon/**/snapshot/**"
+    # Generated Lance datasets and payload fixtures must retain their original bytes;
+    # adding a source header would corrupt their formats or recorded payload offsets.
+    - "docker/thirdparties/docker-compose/iceberg/scripts/preinstalled_data/lance/**"
     - "docker/thirdparties/docker-compose/postgresql/certs/**"
     - "docker/thirdparties/docker-compose/mysql/certs/**"
     - "conf/mysql_ssl_default_certificate/*"
