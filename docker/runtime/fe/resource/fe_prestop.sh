@@ -54,4 +54,9 @@ kill_time=$(date  "+%Y-%m-%d %H:%M:%S")
 eval echo "[fe_prestop.sh] ${kill_time} kubelet kill call the fe_prestop.sh to stop fe service." >> "$log_replace_var_dir/fe.log"
 #eval echo "[fe_prestop.sh] ${kill_time} kubelet kill call the fe_prestop.sh to stop fe service." 2>&1
 eval echo "[fe_prestop.sh] ${kill_time} kubelet kill call the fe_prestop.sh to stop fe service ." >> "/proc/1/fd/1"
+# Mark the hook as running so the entrypoint (PID 1) waits for us once the main
+# process exits, instead of the container going away and SIGKILLing this hook.
+PRESTOP_MARKER=${DORIS_PRESTOP_MARKER:-/tmp/.doris_prestop_running}
+touch "$PRESTOP_MARKER" 2>/dev/null
+trap 'rm -f "$PRESTOP_MARKER"' EXIT
 $DORIS_HOME/bin/stop_fe.sh --grace
