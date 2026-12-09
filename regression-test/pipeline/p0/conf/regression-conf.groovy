@@ -297,9 +297,6 @@ if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
     ].join(",")
 
     // Temporary environment exclusions using the existing suite-name filter.
-    // Name-only filtering also excludes the three same-named export outfile suites.
-    // Collateral sources: export_p0/test_outfile.groovy, export_p0/test_outfile_expr.groovy,
-    // and export_p0/outfile/parquet/test_outfile_parquet.groovy. No whole directory is excluded.
     // Master classifies the two independent-provider credential cases as p2.
     // These release branches still classify them as p0; preserve the same CI coverage boundary.
     excludeSuites += "," + [
@@ -309,8 +306,6 @@ if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
         "test_nestedtypes_csv_insert_into_with_s3",
         // shared parent database prerequisite
         "test_nestedtypes_json_insert_into_with_s3",
-        // root SSH/SCP or remote filesystem prerequisite
-        "test_export_view",
         // sudo/Docker fixture; requires case changes for rootless CI
         "test_single_hive_kerberos",
         // sudo/Docker fixture; requires case changes for rootless CI
@@ -319,12 +314,6 @@ if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
         "test_parquet_meta_tvf",
         // mysqldump column-statistics compatibility
         "test_mysqldump",
-        // root SSH/SCP or remote filesystem prerequisite
-        "test_outfile",
-        // root SSH/SCP or remote filesystem prerequisite
-        "test_outfile_expr",
-        // root SSH/SCP or remote filesystem prerequisite
-        "test_outfile_parquet",
         // root SSH/SCP or remote filesystem prerequisite
         "test_install_plugin_command"
     ].join(",")
