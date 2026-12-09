@@ -235,6 +235,9 @@ void IndexStorageVariantSparseStatsTest::run_sparse_stats_limit_boundary_case(
     v2_schema = build_schema_with_variant_path_column(*v2_schema, 2, "v.b.missing",
                                                       FieldType::OLAP_FIELD_TYPE_VARIANT);
     ASSERT_NE(v2_schema, nullptr);
+    v2_schema = build_schema_with_variant_path_column(*v2_schema, 2, "v.a",
+                                                      FieldType::OLAP_FIELD_TYPE_VARIANT);
+    ASSERT_NE(v2_schema, nullptr);
 
     auto readable = inject_reader_schema_for_rowsets(reloaded.value(), std::move(v2_schema));
     ASSERT_TRUE(readable.has_value()) << readable.error();
@@ -260,13 +263,31 @@ void IndexStorageVariantSparseStatsTest::run_sparse_stats_limit_boundary_case(
         return read_rowsets(readable.value(), std::move(read_options));
     };
 
-    const bool stats_below_limit =
-            expected_sparse_stat_entries < static_cast<size_t>(sparse_stats_limit);
+    // When b.c is recorded, all three sparse paths in this fixture are counted.
+    const bool stats_complete = expect_b_c_sparse_stat;
+    const int32_t leaf_column_id = column_id_by_path("v.a");
+    ASSERT_GE(leaf_column_id, 0) << dump_schema_paths(*tablet_schema());
+    const auto expected_leaf_values = canonical_variant_values(
+            {R"("hot-0")", R"("hot-1")", R"("hot-2")", R"("hot-3")", R"("hot-4")"});
     const auto expected_child_values = canonical_variant_values(
             {std::nullopt, std::nullopt, std::nullopt, std::nullopt, R"("child-0")"});
     const auto expected_missing_values = canonical_variant_values(
             {std::nullopt, std::nullopt, std::nullopt, std::nullopt, std::nullopt});
     for (const bool use_v2 : {false, true}) {
+        auto leaf = read_path(leaf_column_id, use_v2);
+        ASSERT_TRUE(leaf.has_value()) << "use_v2=" << use_v2 << ": " << leaf.error();
+        ASSERT_EQ(leaf->rows_read, 5);
+        ASSERT_TRUE(leaf->variant_values_by_uid.contains(-1));
+        EXPECT_EQ(canonical_variant_values(leaf->variant_values_by_uid.at(-1)),
+                  expected_leaf_values)
+                << "use_v2=" << use_v2;
+        if (stats_complete) {
+            EXPECT_GT(leaf->stats.variant_subtree_leaf_iter_count, 0) << "use_v2=" << use_v2;
+        } else {
+            EXPECT_GT(leaf->stats.variant_subtree_hierarchical_iter_count, 0)
+                    << "use_v2=" << use_v2;
+        }
+
         auto child = read_path(child_column_id, use_v2);
         ASSERT_TRUE(child.has_value()) << "use_v2=" << use_v2 << ": " << child.error();
         ASSERT_EQ(child->rows_read, 5);
@@ -278,7 +299,7 @@ void IndexStorageVariantSparseStatsTest::run_sparse_stats_limit_boundary_case(
         EXPECT_EQ(logical_child_values, expected_child_values)
                 << "use_v2=" << use_v2 << '\n'
                 << describe_optional_string_values(child_values);
-        if (stats_below_limit) {
+        if (stats_complete) {
             EXPECT_GT(child->stats.variant_subtree_sparse_iter_count, 0) << "use_v2=" << use_v2;
         } else {
             EXPECT_GT(child->stats.variant_subtree_hierarchical_iter_count, 0)
@@ -295,7 +316,7 @@ void IndexStorageVariantSparseStatsTest::run_sparse_stats_limit_boundary_case(
         EXPECT_EQ(canonical_variant_values(missing_values), expected_missing_values)
                 << "use_v2=" << use_v2 << '\n'
                 << describe_optional_string_values(missing_values);
-        if (stats_below_limit) {
+        if (stats_complete) {
             EXPECT_GT(missing->stats.variant_subtree_default_iter_count, 0) << "use_v2=" << use_v2;
         } else {
             EXPECT_GT(missing->stats.variant_subtree_hierarchical_iter_count, 0)
