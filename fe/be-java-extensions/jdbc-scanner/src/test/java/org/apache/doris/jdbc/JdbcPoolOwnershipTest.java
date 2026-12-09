@@ -558,6 +558,14 @@ class JdbcPoolOwnershipTest {
         });
         private final Connection connection = proxy(Connection.class, (object, method, args) -> {
             switch (method.getName()) {
+                case "getMetaData":
+                    checkOpen();
+                    return proxy(java.sql.DatabaseMetaData.class, (metadata, operation, values) -> {
+                        if (operation.getName().equals("getDriverName")) {
+                            return "MySQL Connector/J";
+                        }
+                        throw new UnsupportedOperationException(operation.getName());
+                    });
                 case "prepareStatement":
                     checkOpen();
                     if (fixture.failPrepare) {

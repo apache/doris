@@ -63,7 +63,11 @@ final class MongoSchema {
             this.type = type;
             this.bsonTypes = List.copyOf(bsonTypes);
             this.children = List.copyOf(children);
-            this.subtype = subtype;
+            // Legacy subtype 3 has driver-dependent byte order; only standard subtype 4 is a UUID.
+            if ("UUID".equals(type.getTypeName()) && subtype != -1 && subtype != 4) {
+                throw new IllegalArgumentException("MongoDB UUID requires standard binary subtype 4");
+            }
+            this.subtype = "UUID".equals(type.getTypeName()) ? 4 : subtype;
             this.special = special;
         }
 
@@ -493,7 +497,7 @@ final class MongoSchema {
                 return ConnectorType.of(name, precision, -1);
             }
             if (precision != -1 || scale != -1 || !Set.of("BOOLEAN", "TINYINT", "SMALLINT", "INT", "BIGINT",
-                    "LARGEINT", "FLOAT", "DOUBLE", "STRING", "JSON", "JSONB").contains(name)) {
+                    "LARGEINT", "FLOAT", "DOUBLE", "STRING", "JSON", "JSONB", "UUID").contains(name)) {
                 throw new IllegalArgumentException("Unsupported explicit MongoDB Doris type");
             }
             return ConnectorType.of("JSON".equals(name) ? "JSONB" : name);

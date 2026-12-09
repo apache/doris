@@ -21,6 +21,7 @@
 #include <arrow-adbc/adbc_driver_manager.h>
 #include <arrow/array/array_base.h>
 #include <arrow/c/bridge.h>
+#include <arrow/extension/uuid.h>
 #include <arrow/record_batch.h>
 
 #include <cstdint>
@@ -143,6 +144,15 @@ Status validate_arrow_type(const arrow::DataType& arrow_type, const DataTypePtr&
     // The FE maps the Variant extension to the V2 carrier, not to its binary storage fields.
     if (primitive_type == TYPE_VARIANT) {
         return DataTypeVariantV2SerDe::is_native_arrow_type(arrow_type) ? Status::OK() : mismatch();
+    }
+
+    // Drivers may preserve the registered UUID extension or expose its fixed16 storage.
+    // The cached logical UUID target must reject other binary widths before materializing values.
+    if (primitive_type == TYPE_UUID) {
+        return arrow_type.Equals(arrow::extension::uuid()) ||
+                               arrow_type.Equals(arrow::fixed_size_binary(16))
+                       ? Status::OK()
+                       : mismatch();
     }
 
     switch (arrow_type.id()) {

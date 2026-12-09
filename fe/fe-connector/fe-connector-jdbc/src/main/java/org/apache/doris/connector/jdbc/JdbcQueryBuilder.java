@@ -612,9 +612,9 @@ public final class JdbcQueryBuilder {
     }
 
     private String comparisonToSql(ConnectorComparison comp, Map<String, String> colMapping) {
-        // ClickHouse and SQL Server UUID ordering differs from Doris unsigned 128-bit order.
+        // MariaDB UUIDv1, ClickHouse and SQL Server ordering differs from Doris unsigned UUID order.
         // Equality remains pushable, but remote range filtering would discard valid rows.
-        if ((dbType == JdbcDbType.CLICKHOUSE || dbType == JdbcDbType.SQLSERVER)
+        if ((dbType == JdbcDbType.CLICKHOUSE || dbType == JdbcDbType.SQLSERVER || dbType == JdbcDbType.MYSQL)
                 && (isUuidValue(comp.getLeft()) || isUuidValue(comp.getRight()))) {
             switch (comp.getOperator()) {
                 case LT:
@@ -721,8 +721,9 @@ public final class JdbcQueryBuilder {
     }
 
     private String betweenToSql(ConnectorBetween between, Map<String, String> colMapping) {
-        // BETWEEN also depends on UUID ordering (including its bounds).
-        if ((dbType == JdbcDbType.CLICKHOUSE || dbType == JdbcDbType.SQLSERVER) && (isUuidValue(between.getValue())
+        // BETWEEN also needs local UUID ordering on MariaDB, ClickHouse and SQL Server.
+        if ((dbType == JdbcDbType.CLICKHOUSE || dbType == JdbcDbType.SQLSERVER || dbType == JdbcDbType.MYSQL)
+                && (isUuidValue(between.getValue())
                 || isUuidValue(between.getLower()) || isUuidValue(between.getUpper()))) {
             return null;
         }

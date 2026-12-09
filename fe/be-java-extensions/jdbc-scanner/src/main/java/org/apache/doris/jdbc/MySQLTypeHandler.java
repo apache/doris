@@ -40,6 +40,7 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.temporal.ChronoField;
 import java.util.List;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 /**
@@ -112,6 +113,10 @@ public class MySQLTypeHandler extends DefaultTypeHandler {
             case VARCHAR:
             case ARRAY:
                 return rs.getObject(columnIndex, String.class);
+            case UUID:
+                // Both MariaDB and remote Doris expose canonical text through the MySQL protocol.
+                String uuid = rs.getString(columnIndex);
+                return uuid == null ? null : UUID.fromString(uuid);
             case STRING: {
                 int jdbcType = metadata.getColumnType(columnIndex);
                 // MySQL TIME type needs getString() to handle >24h values.
@@ -208,14 +213,28 @@ public class MySQLTypeHandler extends DefaultTypeHandler {
     }
 
     @Override
+    public void setUuid(PreparedStatement statement, int index, UUID value) throws SQLException {
+        // MySQL drivers do not share a native UUID bind type; canonical text works for both sources.
+        statement.setString(index, value.toString());
+    }
+
+    @Override
+    public void setUuidNull(PreparedStatement statement, int index) throws SQLException {
+        statement.setNull(index, Types.VARCHAR);
+    }
+
+    @Override
     public PreparedStatement initializeStatement(Connection conn, String sql,
                                                  int fetchSize) throws SQLException {
         initializeWriteConnection(conn);
         conn.setAutoCommit(false);
+        // MariaDB rejects MySQL's negative streaming sentinel; a positive batch size streams its rows.
+        // Resolve the driver before allocating a statement so metadata failure cannot leak it.
+        int streamingFetchSize = "MariaDB Connector/J".equals(conn.getMetaData().getDriverName())
+                ? fetchSize : Integer.MIN_VALUE;
         PreparedStatement stmt = conn.prepareStatement(sql,
                 ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
-        // MySQL: Integer.MIN_VALUE signals streaming results to avoid OOM
-        return JdbcCleanup.setFetchSizeOrClose(stmt, Integer.MIN_VALUE);
+        return JdbcCleanup.setFetchSizeOrClose(stmt, streamingFetchSize);
     }
 
     @Override
@@ -298,6 +317,10 @@ public class MySQLTypeHandler extends DefaultTypeHandler {
         } else if (childTypeEnum == ColumnType.Type.ARRAY) {
             ColumnType nestedChildType = columnType.getChildTypes().get(0);
             List<?> rawList = gson.fromJson(jsonStr, List.class);
+            // A nested SQL NULL is JSON null, not a list to enumerate during recursive decoding.
+            if (rawList == null) {
+                return null;
+            }
             return rawList.stream()
                     .map(element -> {
                         String elementJson = gson.toJson(element);
@@ -342,6 +365,8 @@ public class MySQLTypeHandler extends DefaultTypeHandler {
             case DATETIME:
             case DATETIMEV2:
                 return new TypeToken<List<LocalDateTime>>() { }.getType();
+            case UUID:
+                return new TypeToken<List<UUID>>() { }.getType();
             case CHAR:
             case VARCHAR:
             case STRING:

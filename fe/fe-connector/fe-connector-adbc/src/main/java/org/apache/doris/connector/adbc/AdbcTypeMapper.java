@@ -64,6 +64,26 @@ public final class AdbcTypeMapper {
     }
 
     private static ConnectorType toDorisType(String columnName, Field field, ArrowType arrowType) {
+        String extensionName = field.getMetadata() == null ? null
+                : field.getMetadata().get("ARROW:extension:name");
+        ArrowType storageType = arrowType;
+        if (arrowType instanceof ArrowType.ExtensionType) {
+            ArrowType.ExtensionType extension = (ArrowType.ExtensionType) arrowType;
+            if (extensionName != null && !extensionName.isEmpty()
+                    && !extensionName.equals(extension.extensionName())) {
+                throw unsupported(columnName, arrowType);
+            }
+            extensionName = extension.extensionName();
+            storageType = extension.storageType();
+        }
+        if ("arrow.uuid".equals(extensionName)) {
+            // Only the canonical extension establishes UUID semantics; bare fixed16 remains binary storage.
+            if (!(storageType instanceof ArrowType.FixedSizeBinary)
+                    || ((ArrowType.FixedSizeBinary) storageType).getByteWidth() != 16) {
+                throw unsupported(columnName, arrowType);
+            }
+            return ConnectorType.of("UUID");
+        }
         if (field.getMetadata() != null
                 && "arrow.parquet.variant".equals(field.getMetadata().get("ARROW:extension:name"))) {
             // Flight carries Variant as binary storage; treating it as an ordinary struct loses
