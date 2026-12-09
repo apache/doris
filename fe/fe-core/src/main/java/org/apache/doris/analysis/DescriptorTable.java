@@ -25,11 +25,19 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.IdGenerator;
 import org.apache.doris.datasource.jdbc.JdbcExternalTable;
 import org.apache.doris.thrift.TDescriptorTable;
+import org.apache.doris.thrift.TTableDescriptor;
+import org.apache.doris.thrift.TTupleDescriptor;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Maps;
 
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.IdentityHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Repository for tuple (and slot) descriptors.
@@ -41,7 +49,7 @@ public class DescriptorTable {
     private final IdGenerator<TupleId> tupleIdGenerator = TupleId.createGenerator();
     private final IdGenerator<SlotId> slotIdGenerator = SlotId.createGenerator();
     private final HashMap<SlotId, SlotDescriptor> slotDescs = Maps.newHashMap();
-    private final Map<Long, JdbcTable> jdbcScanTables = Maps.newHashMap();
+    private final Map<List<String>, JdbcTable> jdbcScanTables = Maps.newHashMap();
     private TDescriptorTable thriftDescTable = null; // serialized version of this
 
     public DescriptorTable() {
@@ -81,8 +89,8 @@ public class DescriptorTable {
     }
 
     public JdbcTable bindJdbcScanTable(JdbcExternalTable table) {
-        // All scans for a table ID and its shared execution descriptor must use the same connection.
-        return jdbcScanTables.computeIfAbsent(table.getId(), ignored -> table.getJdbcTable());
+        // A table ID can collide when a database or table name contains a dot.
+        return jdbcScanTables.computeIfAbsent(jdbcScanTableKey(table), ignored -> table.getJdbcTable());
     }
 
     public TDescriptorTable toThrift() {
@@ -92,15 +100,19 @@ public class DescriptorTable {
 
         TDescriptorTable result = new TDescriptorTable();
         Map<Long, TableIf> referencedTbls = Maps.newHashMap();
+        Map<JdbcTable, List<TTupleDescriptor>> jdbcTuples = new IdentityHashMap<>();
         for (TupleDescriptor tupleD : tupleDescs.values()) {
-            // inline view of a non-constant select has a non-materialized tuple descriptor
-            // in the descriptor table just for type checking, which we need to skip
-            result.addToTupleDescriptors(tupleD.toThrift());
-            // an inline view of a constant select has a materialized tuple
-            // but its table has no id
-            if (tupleD.getTable() != null
-                    && tupleD.getTable().getId() >= 0) {
-                referencedTbls.put(tupleD.getTable().getId(), tupleD.getTable());
+            TTupleDescriptor tuple = tupleD.toThrift();
+            result.addToTupleDescriptors(tuple);
+            TableIf table = tupleD.getTable();
+            if (table != null && table.getId() >= 0) {
+                JdbcTable boundTable = table instanceof JdbcExternalTable
+                        ? jdbcScanTables.get(jdbcScanTableKey((JdbcExternalTable) table)) : null;
+                if (boundTable != null) {
+                    jdbcTuples.computeIfAbsent(boundTable, ignored -> new ArrayList<>()).add(tuple);
+                } else {
+                    referencedTbls.put(table.getId(), table);
+                }
             }
             for (SlotDescriptor slotD : tupleD.getSlots()) {
                 result.addToSlotDescriptors(slotD.toThrift());
@@ -108,12 +120,49 @@ public class DescriptorTable {
         }
 
         for (TableIf tbl : referencedTbls.values()) {
-            // A catalog refresh can rebuild the external table after a scan has generated its SQL.
-            JdbcTable boundTable = jdbcScanTables.get(tbl.getId());
-            result.addToTableDescriptors((boundTable == null ? tbl : boundTable).toThrift());
+            result.addToTableDescriptors(tbl.toThrift());
+        }
+        if (!jdbcTuples.isEmpty()) {
+            addJdbcScanDescriptors(result, jdbcTuples);
         }
         thriftDescTable = result;
         return result;
+    }
+
+    private static void addJdbcScanDescriptors(TDescriptorTable result,
+            Map<JdbcTable, List<TTupleDescriptor>> jdbcTuples) {
+        // The BE indexes table descriptors by the low 32 bits of their ID.
+        Set<Integer> usedTableIds = new HashSet<>();
+        if (result.isSetTableDescriptors()) {
+            for (TTableDescriptor table : result.getTableDescriptors()) {
+                usedTableIds.add((int) table.getId());
+            }
+        }
+        Set<Integer> reservedTableIds = new HashSet<>(usedTableIds);
+        for (JdbcTable table : jdbcTuples.keySet()) {
+            reservedTableIds.add((int) table.getId());
+        }
+        int nextId = Integer.MAX_VALUE;
+        for (Map.Entry<JdbcTable, List<TTupleDescriptor>> entry : jdbcTuples.entrySet()) {
+            // Serialize the connection used to generate the scan SQL, even after a refresh.
+            TTableDescriptor table = entry.getKey().toThrift();
+            int executionId = (int) table.getId();
+            if (!usedTableIds.add(executionId)) {
+                while (reservedTableIds.contains(nextId)) {
+                    nextId--;
+                }
+                executionId = nextId--;
+                table.setId(executionId);
+            }
+            for (TTupleDescriptor tuple : entry.getValue()) {
+                tuple.setTableId(executionId);
+            }
+            result.addToTableDescriptors(table);
+        }
+    }
+
+    private static List<String> jdbcScanTableKey(JdbcExternalTable table) {
+        return ImmutableList.of(Long.toString(table.getCatalog().getId()), table.getDbName(), table.getName());
     }
 
     public String getExplainString() {

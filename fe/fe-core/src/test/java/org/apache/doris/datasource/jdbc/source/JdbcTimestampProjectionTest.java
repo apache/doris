@@ -34,6 +34,8 @@ import org.apache.doris.catalog.JdbcResource;
 import org.apache.doris.catalog.JdbcTable;
 import org.apache.doris.catalog.RefreshManager;
 import org.apache.doris.catalog.ScalarType;
+import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.CatalogProperty;
 import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
@@ -46,6 +48,7 @@ import org.apache.doris.thrift.TDescriptorTable;
 import org.apache.doris.thrift.TJdbcScanNode;
 import org.apache.doris.thrift.TOdbcTableType;
 import org.apache.doris.thrift.TPlanNode;
+import org.apache.doris.thrift.TTupleDescriptor;
 
 import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
@@ -61,8 +64,10 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 class JdbcTimestampProjectionTest {
     @Test
@@ -316,6 +321,55 @@ class JdbcTimestampProjectionTest {
             Assertions.assertEquals(secondUrl,
                     nextQuery.toThrift().getTableDescriptors().get(0).getJdbcTable().getJdbcUrl());
         }
+    }
+
+    @Test
+    void testJdbcScansKeepDistinctQualifiedNamesWithTheSameTableId() throws Exception {
+        Column instant = new Column("event_time", ScalarType.createTimeStampTzType(6));
+        JdbcExternalCatalog catalog = Mockito.mock(JdbcExternalCatalog.class);
+        String firstUrl = "jdbc:postgresql://first:5432/postgres";
+        String secondUrl = "jdbc:postgresql://second:5432/postgres";
+        JdbcExternalTable first = postgresTable(catalog, "sales.west", "events", firstUrl, instant);
+        JdbcExternalTable second = postgresTable(catalog, "sales", "west.events", secondUrl, instant);
+        Assertions.assertEquals(first.getId(), second.getId());
+
+        DescriptorTable descriptors = new DescriptorTable();
+        TJdbcScanNode left = createTimestampScan(descriptors, first, instant, 0);
+        TJdbcScanNode right = createTimestampScan(descriptors, second, instant, 1);
+        TJdbcScanNode repeat = createTimestampScan(descriptors, second, instant, 2);
+        Assertions.assertTrue(left.getQueryString().contains("FROM \"sales.west\".\"events\""), left.getQueryString());
+        Assertions.assertTrue(right.getQueryString().contains("FROM \"sales\".\"west.events\""),
+                right.getQueryString());
+        Assertions.assertEquals(right.getQueryString(), repeat.getQueryString());
+
+        TDescriptorTable thrift = descriptors.toThrift();
+        // Use the same ID width as the BE when checking the tuple-to-table links.
+        Map<Long, String> connectionByTableId = thrift.getTableDescriptors().stream()
+                .collect(Collectors.toMap(table -> (long) (int) table.getId(),
+                        table -> table.getJdbcTable().getJdbcUrl()));
+        Map<Integer, Long> tableIdByTupleId = thrift.getTupleDescriptors().stream()
+                .collect(Collectors.toMap(TTupleDescriptor::getId, TTupleDescriptor::getTableId));
+        Assertions.assertEquals(2, connectionByTableId.size());
+        Assertions.assertEquals(firstUrl, connectionByTableId.get(tableIdByTupleId.get(left.getTupleId())));
+        Assertions.assertEquals(secondUrl, connectionByTableId.get(tableIdByTupleId.get(right.getTupleId())));
+        Assertions.assertEquals(tableIdByTupleId.get(right.getTupleId()), tableIdByTupleId.get(repeat.getTupleId()));
+    }
+
+    private static JdbcExternalTable postgresTable(JdbcExternalCatalog catalog, String database, String name,
+            String url, Column column) {
+        long id = Util.genIdByName("pg_demo", database, name);
+        JdbcExternalDatabase db = Mockito.mock(JdbcExternalDatabase.class);
+        Mockito.when(db.getFullName()).thenReturn(database);
+        JdbcTable jdbc = new JdbcTable(id, database + "." + name, Collections.singletonList(column),
+                TableType.JDBC_EXTERNAL_TABLE);
+        jdbc.setExternalTableName(database + "." + name);
+        jdbc.setJdbcTypeName("postgresql");
+        jdbc.setRemoteDatabaseName(database);
+        jdbc.setRemoteTableName(name);
+        jdbc.setJdbcUrl(url);
+        JdbcExternalTable result = Mockito.spy(new JdbcExternalTable(id, name, name, catalog, db));
+        Mockito.doReturn(jdbc).when(result).getJdbcTable();
+        return result;
     }
 
     private static TJdbcScanNode createTimestampScan(DescriptorTable descriptors, JdbcExternalTable table,
