@@ -170,7 +170,11 @@ struct FileCacheSettings {
     size_t ttl_queue_elements {0};
     size_t max_file_block_size {0};
     size_t max_query_cache_size {0};
-    std::string storage;
+    size_t normal_percent {DEFAULT_NORMAL_PERCENT};
+    size_t disposable_percent {DEFAULT_DISPOSABLE_PERCENT};
+    size_t index_percent {DEFAULT_INDEX_PERCENT};
+    size_t ttl_percent {DEFAULT_TTL_PERCENT};
+    std::string storage {"disk"};
 
     // to string
     std::string to_string() const;

@@ -1943,6 +1943,150 @@ TEST_F(BlockFileCacheTest, init) {
         )");
     cache_paths.clear();
     EXPECT_FALSE(parse_conf_cache_paths(err_string, cache_paths));
+
+    {
+        std::string percent_string = std::string(R"(
+        [
+        {
+            "path" : "/mnt/ssd01/clickbench/hot/be/file_cache",
+            "total_size" : 100000,
+            "ttl_percent" : 75,
+            "normal_percent" : 15,
+            "disposable_percent" : 5,
+            "index_percent" : 5
+        }
+        ]
+        )");
+        cache_paths.clear();
+        ASSERT_TRUE(parse_conf_cache_paths(percent_string, cache_paths).ok());
+        ASSERT_EQ(cache_paths.size(), 1);
+        auto settings = cache_paths[0].init_settings();
+        EXPECT_EQ(settings.capacity, 100000);
+        EXPECT_EQ(settings.ttl_percent, 75);
+        EXPECT_EQ(settings.normal_percent, 15);
+        EXPECT_EQ(settings.disposable_percent, 5);
+        EXPECT_EQ(settings.index_percent, 5);
+        EXPECT_EQ(settings.ttl_queue_size, 75000);
+        EXPECT_EQ(settings.disposable_queue_size, 5000);
+        EXPECT_EQ(settings.index_queue_size, 5000);
+        EXPECT_EQ(settings.query_queue_size, 15000);
+        EXPECT_EQ(settings.storage, "disk");
+    }
+
+    {
+        std::string no_total_size_string = std::string(R"(
+        [
+        {
+            "path" : "/mnt/ssd01/clickbench/hot/be/file_cache",
+            "ttl_percent" : 75,
+            "normal_percent" : 15,
+            "disposable_percent" : 5,
+            "index_percent" : 5
+        }
+        ]
+        )");
+        cache_paths.clear();
+        ASSERT_TRUE(parse_conf_cache_paths(no_total_size_string, cache_paths).ok());
+        ASSERT_EQ(cache_paths.size(), 1);
+        auto settings = cache_paths[0].init_settings();
+        EXPECT_EQ(settings.capacity, 0);
+        EXPECT_EQ(settings.ttl_queue_size, 0);
+        EXPECT_EQ(settings.ttl_percent, 75);
+        EXPECT_EQ(settings.normal_percent, 15);
+        EXPECT_EQ(settings.disposable_percent, 5);
+        EXPECT_EQ(settings.index_percent, 5);
+    }
+
+    {
+        std::string default_percent_string = std::string(R"(
+        [
+        {
+            "path" : "/mnt/ssd01/clickbench/hot/be/file_cache",
+            "total_size" : 100000
+        }
+        ]
+        )");
+        cache_paths.clear();
+        ASSERT_TRUE(parse_conf_cache_paths(default_percent_string, cache_paths).ok());
+        ASSERT_EQ(cache_paths.size(), 1);
+        auto settings = cache_paths[0].init_settings();
+        EXPECT_EQ(settings.capacity, 100000);
+        EXPECT_EQ(settings.ttl_percent, io::DEFAULT_TTL_PERCENT);
+        EXPECT_EQ(settings.normal_percent, io::DEFAULT_NORMAL_PERCENT);
+        EXPECT_EQ(settings.disposable_percent, io::DEFAULT_DISPOSABLE_PERCENT);
+        EXPECT_EQ(settings.index_percent, io::DEFAULT_INDEX_PERCENT);
+        EXPECT_EQ(settings.ttl_queue_size, 100000 / 100 * io::DEFAULT_TTL_PERCENT);
+    }
+
+    {
+        std::string float_total_size_string = std::string(R"(
+        [
+        {
+            "path" : "/mnt/ssd01/clickbench/hot/be/file_cache",
+            "total_size" : 100000.0,
+            "ttl_percent" : 75,
+            "normal_percent" : 15,
+            "disposable_percent" : 5,
+            "index_percent" : 5
+        }
+        ]
+        )");
+        cache_paths.clear();
+        ASSERT_TRUE(parse_conf_cache_paths(float_total_size_string, cache_paths).ok());
+        ASSERT_EQ(cache_paths.size(), 1);
+        auto settings = cache_paths[0].init_settings();
+        EXPECT_EQ(settings.capacity, 0);
+        EXPECT_EQ(settings.ttl_percent, 75);
+        EXPECT_EQ(settings.normal_percent, 15);
+    }
+
+    {
+        std::string partial_percent_string = std::string(R"(
+        [
+        {
+            "path" : "/mnt/ssd01/clickbench/hot/be/file_cache",
+            "total_size" : 100000,
+            "ttl_percent" : 75
+        }
+        ]
+        )");
+        cache_paths.clear();
+        EXPECT_FALSE(parse_conf_cache_paths(partial_percent_string, cache_paths).ok());
+    }
+
+    {
+        std::string bad_sum_percent_string = std::string(R"(
+        [
+        {
+            "path" : "/mnt/ssd01/clickbench/hot/be/file_cache",
+            "total_size" : 100000,
+            "ttl_percent" : 70,
+            "normal_percent" : 15,
+            "disposable_percent" : 5,
+            "index_percent" : 5
+        }
+        ]
+        )");
+        cache_paths.clear();
+        EXPECT_FALSE(parse_conf_cache_paths(bad_sum_percent_string, cache_paths).ok());
+    }
+
+    {
+        std::string non_uint_percent_string = std::string(R"(
+        [
+        {
+            "path" : "/mnt/ssd01/clickbench/hot/be/file_cache",
+            "total_size" : 100000,
+            "ttl_percent" : -75,
+            "normal_percent" : 15,
+            "disposable_percent" : 5,
+            "index_percent" : 5
+        }
+        ]
+        )");
+        cache_paths.clear();
+        EXPECT_FALSE(parse_conf_cache_paths(non_uint_percent_string, cache_paths).ok());
+    }
 }
 
 TEST_F(BlockFileCacheTest, normal) {
