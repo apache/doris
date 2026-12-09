@@ -24,11 +24,13 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.trees.plans.distribute.PipelineDistributedPlan;
 import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.planner.BlackholeSink;
+import org.apache.doris.planner.DataSink;
 import org.apache.doris.planner.OlapTableSink;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.ScanNode;
@@ -361,7 +363,7 @@ public class CoordinatorTest extends TestWithFeService {
             // WARM UP SELECT differs from a plain query only by its terminal sink, so patching the
             // sink here reproduces exactly the plan an insert executor hands to the coordinator.
             PlanFragment rootFragment = topFragment(planner);
-            rootFragment.setSink(new BlackholeSink(rootFragment.getPlanRoot().getId()));
+            replaceSink(rootFragment, new BlackholeSink(rootFragment.getPlanRoot().getId()));
 
             Coordinator coordinator = createInsertCoordinator(planner);
 
@@ -380,8 +382,7 @@ public class CoordinatorTest extends TestWithFeService {
         NereidsPlanner planner = plan("select * from test.tbl where id = 1");
         PlanFragment rootFragment = topFragment(planner);
         // Any non-blackhole sink takes the load path, which must keep evicting hot blocks.
-        rootFragment.setSink(Mockito.mock(OlapTableSink.class));
-
+        replaceSink(rootFragment, Mockito.mock(OlapTableSink.class));
         Coordinator coordinator = createInsertCoordinator(planner);
 
         assertCoordinatorUsesSinkOf(coordinator, rootFragment);
@@ -409,6 +410,11 @@ public class CoordinatorTest extends TestWithFeService {
     private Coordinator createInsertCoordinator(NereidsPlanner planner) {
         return EnvFactory.getInstance().createCoordinator(
                 connectContext, planner, connectContext.getStatsErrorEstimator(), 1L);
+    }
+
+    private void replaceSink(PlanFragment fragment, DataSink sink) {
+        Deencapsulation.setField(fragment, "sink", null);
+        fragment.setSink(sink);
     }
 
     private NereidsPlanner plan(String sql) throws IOException {
