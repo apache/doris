@@ -22,6 +22,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
 import org.apache.doris.nereids.trees.expressions.Add;
+import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.BinaryArithmetic;
 import org.apache.doris.nereids.trees.expressions.CaseWhen;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -1148,7 +1149,7 @@ public class TypeCoercionUtilsTest {
     }
 
     @Test
-    public void testVariantComparisonRequiresExplicitCast() {
+    public void testVariantComparisonCoercion() {
         boolean originalEnableVariantV2 = Config.enable_variant_v2;
         Config.enable_variant_v2 = true;
         try {
@@ -1179,24 +1180,21 @@ public class TypeCoercionUtilsTest {
                     () -> TypeCoercionUtils.processComparisonPredicate(
                             new GreaterThan(variant, NullLiteral.INSTANCE)));
 
-            AnalysisException mixedType = Assertions.assertThrows(AnalysisException.class,
-                    () -> TypeCoercionUtils.processComparisonPredicate(new GreaterThan(variant, integer)));
-            Assertions.assertTrue(mixedType.getMessage().contains("could not used in ComparisonPredicate"));
-            Assertions.assertTrue(mixedType.getMessage().contains("CAST to a concrete type first"));
+            AnalysisException ordering = Assertions.assertThrows(AnalysisException.class,
+                    () -> TypeCoercionUtils.processComparisonPredicate(new GreaterThan(variant, anotherVariant)));
+            Assertions.assertTrue(ordering.getMessage().contains("CAST to a concrete type first"));
 
-            Assertions.assertThrows(AnalysisException.class,
-                    () -> TypeCoercionUtils.processComparisonPredicate(
-                            new GreaterThan(variant, anotherVariant)));
-            Assertions.assertThrows(AnalysisException.class,
-                    () -> TypeCoercionUtils.processComparisonPredicate(new EqualTo(variant, integer)));
-
-            Expression subpathComparison = TypeCoercionUtils.processComparisonPredicate(
-                    new EqualTo(variantSubpath, integer));
-            Assertions.assertTrue(subpathComparison instanceof EqualTo);
-            Assertions.assertTrue(subpathComparison.child(0) instanceof Cast);
-            Assertions.assertFalse(subpathComparison.child(0).getDataType().isVariantType());
-            Assertions.assertEquals(subpathComparison.child(0).getDataType(),
-                    subpathComparison.child(1).getDataType());
+            for (Expression operand : ImmutableList.of(
+                    variant, variantSubpath, new Alias(variantSubpath, "x").toSlot())) {
+                for (ComparisonPredicate comparison : ImmutableList.of(
+                        new EqualTo(operand, integer), new GreaterThan(operand, integer))) {
+                    Expression coerced = TypeCoercionUtils.processComparisonPredicate(comparison);
+                    Assertions.assertEquals(comparison.getClass(), coerced.getClass());
+                    Assertions.assertTrue(coerced.child(0) instanceof Cast);
+                    Assertions.assertFalse(coerced.child(0).getDataType().isVariantType());
+                    Assertions.assertEquals(coerced.child(0).getDataType(), coerced.child(1).getDataType());
+                }
+            }
 
             EqualTo subpathEquality = new EqualTo(variantSubpath, anotherVariantSubpath);
             Assertions.assertSame(subpathEquality, TypeCoercionUtils.processComparisonPredicate(subpathEquality));
