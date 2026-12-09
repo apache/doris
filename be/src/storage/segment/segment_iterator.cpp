@@ -389,32 +389,6 @@ Status SegmentIterator::init(const StorageReadOptions& opts) {
     return status;
 }
 
-std::unique_ptr<AdaptiveBlockSizePredictor> SegmentIterator::_make_block_size_predictor() const {
-    if (!config::enable_adaptive_batch_size || _opts.preferred_block_size_bytes == 0) {
-        return nullptr;
-    }
-
-    // Collect per-column raw byte metadata from the segment footer for the visible Block
-    // columns. Delete-predicate suffix columns do not contribute to the output byte budget.
-    uint32_t seg_rows = _segment->num_rows();
-    uint64_t total_raw_bytes = 0;
-    double metadata_hint_bytes_per_row = 0.0;
-    if (seg_rows > 0) {
-        for (size_t ordinal = 0; ordinal < _schema->num_block_columns(); ++ordinal) {
-            const auto& col = _schema->columns()[ordinal];
-            int32_t uid = col->unique_id();
-            if (uid >= 0) {
-                total_raw_bytes += _segment->column_raw_data_bytes(uid);
-            }
-        }
-        metadata_hint_bytes_per_row = total_raw_bytes / static_cast<double>(seg_rows);
-    }
-
-    return std::make_unique<AdaptiveBlockSizePredictor>(
-            _opts.preferred_block_size_bytes, metadata_hint_bytes_per_row,
-            AdaptiveBlockSizePredictor::kDefaultProbeRows, _opts.block_row_max);
-}
-
 Status SegmentIterator::_init_impl(const StorageReadOptions& opts) {
     // get file handle from file descriptor of segment
     if (_inited) {
@@ -453,9 +427,8 @@ Status SegmentIterator::_init_impl(const StorageReadOptions& opts) {
     // Read options will not change, so that just resize here
     _block_rowids.resize(_opts.block_row_max);
 
-    // Adaptive batch size: snapshot the initial row limit and create predictor if enabled.
+    // Snapshot the row limit before the predictor adjusts it on the first batch.
     _initial_block_row_max = _opts.block_row_max;
-    _block_size_predictor = _make_block_size_predictor();
 
     _virtual_column_exprs = _opts.virtual_column_exprs;
     _score_runtime = _opts.score_runtime;
@@ -578,10 +551,22 @@ void SegmentIterator::_initialize_predicate_results() {
 }
 
 Status SegmentIterator::init_iterators() {
-    RETURN_IF_ERROR(_init_column_iterators());
+    const bool collect_hint =
+            config::enable_adaptive_batch_size && _opts.preferred_block_size_bytes != 0;
+    uint64_t total_raw_bytes = 0;
+    RETURN_IF_ERROR(_init_column_iterators(collect_hint ? &total_raw_bytes : nullptr));
     // BUILD INDEX reads column values while the new index container is still being written.
     if (!_opts.skip_index_iterators) {
         RETURN_IF_ERROR(_init_index_iterators());
+    }
+    // Build the predictor after the required readers exist, but before next_batch predicts
+    // its first row limit. A zero-row segment has no per-row metadata hint.
+    if (collect_hint) {
+        const auto rows = _segment->num_rows();
+        const double hint = rows > 0 ? total_raw_bytes / static_cast<double>(rows) : 0.0;
+        _block_size_predictor = std::make_unique<AdaptiveBlockSizePredictor>(
+                _opts.preferred_block_size_bytes, hint,
+                AdaptiveBlockSizePredictor::kDefaultProbeRows, _initial_block_row_max);
     }
     return Status::OK();
 }
@@ -2076,7 +2061,7 @@ bool SegmentIterator::_check_all_conditions_passed_inverted_index_for_column(Col
     return default_return;
 }
 
-Status SegmentIterator::_init_column_iterators() {
+Status SegmentIterator::_init_column_iterators(uint64_t* total_raw_bytes) {
     SCOPED_RAW_TIMER(&_opts.stats->segment_iterator_init_column_iterators_timer_ns);
     if (_cur_rowid >= num_rows()) {
         return Status::OK();
@@ -2108,9 +2093,14 @@ Status SegmentIterator::_init_column_iterators() {
         }
 
         if (_column_iterators[cid] == nullptr) {
+            uint64_t raw_bytes = 0;
+            // Delete-predicate suffix columns are read, but are not part of the Block byte budget.
+            uint64_t* hint = total_raw_bytes != nullptr && cid < _schema->num_block_columns()
+                                     ? &raw_bytes
+                                     : nullptr;
             RETURN_IF_ERROR(_segment->new_column_iterator(*_schema->column(cid),
                                                           &_column_iterators[cid], &_opts,
-                                                          &_variant_sparse_column_cache));
+                                                          &_variant_sparse_column_cache, hint));
             ColumnIteratorOptions iter_opts {
                     .use_page_cache = _opts.use_page_cache,
                     // If the col is predicate column, then should read the last page to check
@@ -2122,6 +2112,9 @@ Status SegmentIterator::_init_column_iterators() {
                     .file_read_ahead = _opts.file_read_ahead,
             };
             RETURN_IF_ERROR(_column_iterators[cid]->init(iter_opts));
+            if (hint != nullptr) {
+                *total_raw_bytes += raw_bytes;
+            }
         }
     }
 
