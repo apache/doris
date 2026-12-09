@@ -81,7 +81,6 @@
 #include "core/field.h"
 #include "core/typeid_cast.h"
 #include "core/types.h"
-#include "cpp/sync_point.h"
 #include "exec/common/field_visitors.h"
 #include "exec/common/sip_hash.h"
 #include "exprs/function/function.h"
@@ -1607,91 +1606,6 @@ bool generate_sub_column_info(const TabletSchema& schema, int32_t col_unique_id,
         }
     }
     return false;
-}
-
-static Status collect_rowset_variant_schemas(const RowsetSharedPtr& rs,
-                                             std::vector<TabletSchemaSPtr>& schemas) {
-    const auto& tablet_schema = rs->tablet_schema();
-    SegmentCacheHandle segment_cache;
-    RETURN_IF_ERROR(SegmentLoader::instance()->load_segments(
-            std::static_pointer_cast<BetaRowset>(rs), &segment_cache));
-    for (const auto& segment : segment_cache.get_segments()) {
-        TabletSchemaSPtr schema = tablet_schema->copy_without_variant_extracted_columns();
-        for (const auto& column : tablet_schema->columns()) {
-            if (!column->is_variant_type()) {
-                continue;
-            }
-            std::shared_ptr<ColumnReader> column_reader;
-            OlapReaderStatistics stats;
-            auto st = segment->get_column_reader(column->unique_id(), &column_reader, &stats);
-            if (st.is<ErrorCode::NOT_FOUND>()) {
-                // Old segments predating an ALTER-added VARIANT have no physical subcolumn
-                // metadata, so only newer segments contribute to the calculated schema.
-                continue;
-            }
-            RETURN_IF_ERROR(st);
-            if (column_reader->get_meta_type() != FieldType::OLAP_FIELD_TYPE_VARIANT) {
-                return Status::Corruption("Column {} does not resolve to a VARIANT root",
-                                          column->name());
-            }
-            auto* variant_column_reader =
-                    assert_cast<segment_v2::VariantColumnReader*>(column_reader.get());
-            st = variant_column_reader->load_external_meta_once();
-            TEST_SYNC_POINT_CALLBACK(
-                    "VariantCompactionUtil::calculate_variant_extended_schema.external_meta_status",
-                    &st, rs.get());
-            RETURN_IF_ERROR(st);
-            const auto* subcolumn_meta_info = variant_column_reader->get_subcolumns_meta_info();
-            for (const auto& entry : *subcolumn_meta_info) {
-                if (entry->path.empty()) {
-                    continue;
-                }
-                const std::string& column_name =
-                        column->name_lower_case() + "." + entry->path.get_path();
-                const DataTypePtr& data_type = entry->data.file_column_type;
-                PathInDataBuilder full_path_builder;
-                auto full_path = full_path_builder.append(column->name_lower_case(), false)
-                                         .append(entry->path.get_parts(), false)
-                                         .build();
-                TabletColumn subcolumn =
-                        get_column_by_type(data_type, column_name,
-                                           ExtraInfo {.unique_id = -1,
-                                                      .parent_unique_id = column->unique_id(),
-                                                      .path_info = full_path});
-                schema->append_column(subcolumn);
-            }
-        }
-        schemas.emplace_back(schema);
-    }
-    return Status::OK();
-}
-
-Result<TabletSchemaSPtr> VariantCompactionUtil::calculate_variant_extended_schema(
-        const std::vector<RowsetSharedPtr>& rowsets, const TabletSchemaSPtr& base_schema) {
-    std::vector<TabletSchemaSPtr> schemas;
-    TabletSchemaSPtr latest_schema = base_schema;
-    for (const auto& rs : rowsets) {
-        // A Cloud reader can capture a rowset written after a light schema change
-        // while its tablet still holds the earlier schema.
-        const auto& rowset_schema = rs->tablet_schema();
-        if (rowset_schema && rowset_schema->schema_version() > latest_schema->schema_version()) {
-            latest_schema = rowset_schema;
-        }
-        if (rs->num_segments() == 0) {
-            continue;
-        }
-        Status st;
-        ASSIGN_STATUS_IF_CATCH_EXCEPTION(st = collect_rowset_variant_schemas(rs, schemas), st);
-        if (!st.ok()) {
-            st.prepend(fmt::format("Extended DESCRIBE could not read rowset {}. ",
-                                   rs->rowset_id().to_string()));
-            return ResultError(std::move(st));
-        }
-    }
-    TabletSchemaSPtr least_common_schema;
-    RETURN_IF_ERROR_RESULT(
-            get_least_common_schema(schemas, latest_schema, least_common_schema, false));
-    return least_common_schema;
 }
 
 bool inherit_index(const std::vector<const TabletIndex*>& parent_indexes,

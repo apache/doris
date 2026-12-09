@@ -181,6 +181,7 @@ message RowsetMetaPB {
     // Actual inverted-index format used by this rowset's files. It is independent
     // from the shared (index_id, schema_version) schema key.
     optional InvertedIndexStorageFormatPB inverted_index_storage_format = 1018;
+    optional RowsetVariantDescFingerprintPB variant_desc_fingerprint = 202;
 }
 
 message SchemaDictKeyList {
@@ -299,6 +300,14 @@ message RowsetMetaCloudPB {
     // Actual inverted-index format used by this rowset's files. It is independent
     // from the shared (index_id, schema_version) schema key.
     optional InvertedIndexStorageFormatPB inverted_index_storage_format = 117;
+    optional RowsetVariantDescFingerprintPB variant_desc_fingerprint = 202;
+}
+
+message RowsetVariantDescFingerprintPB {
+    // Each digest contains the 32 raw SHA-256 bytes. Use new field numbers
+    // if the fingerprint algorithm changes.
+    optional bytes layout_digest = 1;
+    optional bytes segment_set_digest = 2;
 }
 
 message SegmentStatisticsPB {
@@ -306,6 +315,7 @@ message SegmentStatisticsPB {
     optional int64 data_size = 2;
     optional int64 index_size = 3;
     optional KeyBoundsPB key_bounds = 4;
+    optional string variant_desc_fingerprint = 6;
 }
 
 // kv value for reclaiming remote rowset
