@@ -35,6 +35,7 @@ import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
 import org.apache.doris.datasource.jdbc.JdbcExternalTable;
 import org.apache.doris.thrift.TOdbcTableType;
 
+import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
@@ -219,6 +220,14 @@ class JdbcTimestampProjectionTest {
         }
     }
 
+    @Test
+    void testClickHouseDoesNotUseNewCatalogOptInOnAnOldConnection() throws Exception {
+        String query = clickHouseQuery("doris_test.event_stream", "jdbc:clickhouse://old:8123",
+                Collections.singletonList("event_time"), timestampBounds("event_time"), 1);
+        Assertions.assertFalse(query.contains("WHERE"), query);
+        Assertions.assertFalse(query.contains(" LIMIT "), query);
+    }
+
     private static SlotRef timestampSlot(String name) {
         SlotDescriptor descriptor = Mockito.mock(SlotDescriptor.class);
         ScalarType type = ScalarType.createTimeStampTzType(6);
@@ -239,6 +248,11 @@ class JdbcTimestampProjectionTest {
 
     private static String clickHouseQuery(String configuredTables, List<String> names, List<Expr> predicates,
             long limit) throws Exception {
+        return clickHouseQuery(configuredTables, "jdbc:clickhouse://current:8123", names, predicates, limit);
+    }
+
+    private static String clickHouseQuery(String configuredTables, String scanJdbcUrl, List<String> names,
+            List<Expr> predicates, long limit) throws Exception {
         JdbcScanNode node = Mockito.mock(JdbcScanNode.class, Mockito.CALLS_REAL_METHODS);
         for (Field field : JdbcScanNode.class.getDeclaredFields()) {
             if (List.class.isAssignableFrom(field.getType())) {
@@ -261,8 +275,15 @@ class JdbcTimestampProjectionTest {
         if (configuredTables != null) {
             JdbcExternalTable externalTable = Mockito.mock(JdbcExternalTable.class);
             JdbcExternalCatalog catalog = Mockito.mock(JdbcExternalCatalog.class, Mockito.CALLS_REAL_METHODS);
-            CatalogProperty properties = new CatalogProperty(null,
-                    Collections.singletonMap("clickhouse_timestamp_range_pushdown_tables", configuredTables));
+            CatalogProperty properties = new CatalogProperty(null, ImmutableMap.of(
+                    "clickhouse_timestamp_range_pushdown_tables", configuredTables,
+                    "jdbc_url", "jdbc:clickhouse://current:8123"));
+            Mockito.when(table.getJdbcUrl()).thenReturn(scanJdbcUrl);
+            Mockito.when(table.getJdbcUser()).thenReturn("");
+            Mockito.when(table.getJdbcPasswd()).thenReturn("");
+            Mockito.when(table.getDriverClass()).thenReturn("");
+            Mockito.when(table.getDriverUrl()).thenReturn("");
+            Mockito.when(table.getCheckSum()).thenReturn("");
             Mockito.doReturn(properties).when(catalog).getCatalogProperty();
             Mockito.when(externalTable.getCatalog()).thenReturn(catalog);
             Mockito.when(descriptor.getTable()).thenReturn(externalTable);

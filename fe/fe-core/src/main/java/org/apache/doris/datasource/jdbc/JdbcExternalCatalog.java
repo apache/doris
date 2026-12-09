@@ -64,6 +64,7 @@ import org.apache.thrift.TSerializer;
 import java.io.IOException;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 
@@ -104,18 +105,27 @@ public class JdbcExternalCatalog extends ExternalCatalog {
      * underlying storage on every shard permits time filtering before row selection, such as
      * Distributed over plain MergeTree. Do not list views or tables using version replacement.
      */
-    public boolean allowClickHouseTimestampRangePushdown(String database, String table) {
-        if (database == null || table == null || database.contains(".") || table.contains(".")) {
+    public boolean allowClickHouseTimestampRangePushdown(JdbcTable table) {
+        String databaseName = table.getRemoteDatabaseName();
+        String tableName = table.getRemoteTableName();
+        if (databaseName == null || tableName == null || databaseName.contains(".") || tableName.contains(".")) {
             return false;
         }
-        String qualifiedName = database + "." + table;
-        String tables = getCatalogProperty().getOrDefault(CLICKHOUSE_TIMESTAMP_RANGE_PUSHDOWN_TABLES, "");
-        for (String entry : Splitter.on(',').trimResults().split(tables)) {
-            if (qualifiedName.equals(entry)) {
-                return true;
+        String qualifiedName = databaseName + "." + tableName;
+        // ALTER validates tentative properties under this lock. A scan may still hold the previous connection.
+        return Env.getCurrentEnv().getExtMetaCacheMgr().withCatalogLifecycleLock(getId(), () -> {
+            CatalogProperty properties = getCatalogProperty();
+            String tables = properties.getOrDefault(CLICKHOUSE_TIMESTAMP_RANGE_PUSHDOWN_TABLES, "");
+            if (!Splitter.on(',').trimResults().splitToList(tables).contains(qualifiedName)) {
+                return false;
             }
-        }
-        return false;
+            return Objects.equals(table.getJdbcUrl(), properties.getOrDefault(JdbcResource.JDBC_URL, ""))
+                    && Objects.equals(table.getJdbcUser(), properties.getOrDefault(JdbcResource.USER, ""))
+                    && Objects.equals(table.getJdbcPasswd(), properties.getOrDefault(JdbcResource.PASSWORD, ""))
+                    && Objects.equals(table.getDriverClass(), properties.getOrDefault(JdbcResource.DRIVER_CLASS, ""))
+                    && Objects.equals(table.getDriverUrl(), properties.getOrDefault(JdbcResource.DRIVER_URL, ""))
+                    && Objects.equals(table.getCheckSum(), properties.getOrDefault(JdbcResource.CHECK_SUM, ""));
+        });
     }
 
     @Override

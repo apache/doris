@@ -167,8 +167,7 @@ public class JdbcScanNode extends ExternalScanNode {
                 if (desc.getTable() instanceof JdbcExternalTable) {
                     JdbcExternalTable externalTable = (JdbcExternalTable) desc.getTable();
                     JdbcExternalCatalog catalog = (JdbcExternalCatalog) externalTable.getCatalog();
-                    if (catalog.allowClickHouseTimestampRangePushdown(
-                            tbl.getRemoteDatabaseName(), tbl.getRemoteTableName())) {
+                    if (catalog.allowClickHouseTimestampRangePushdown(tbl)) {
                         pushDownConjuncts.add(p);
                     }
                 }
