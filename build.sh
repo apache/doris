@@ -500,8 +500,7 @@ if [[ ! -f "${DORIS_THIRDPARTY}/installed/lib/${LAST_THIRDPARTY_LIB}" ||
       ! -f "${DORIS_THIRDPARTY}/installed/include/paimon_rust/paimon.h" ||
       ! -s "${DORIS_THIRDPARTY}/installed/lib64/libpaimon_c.a" ||
       ! -s "${DORIS_THIRDPARTY}/installed/include/paimon_rust/paimon.h" ||
-      -e "${DORIS_THIRDPARTY}/installed/lib64/.paimon-installing" ]] ||
-      { [[ "${BUILD_BE}" -eq 1 || "${COMPILE_BENCH}" -eq 1 ]] && ! check_zstd_provenance "${DORIS_THIRDPARTY}/installed" --rust; }; then
+      -e "${DORIS_THIRDPARTY}/installed/lib64/.paimon-installing" ]]; then
     # Compilation images may contain only installed artifacts; never erase them without a rebuild source.
     if [[ ! -f "${DORIS_THIRDPARTY}/build-thirdparty.sh" ]]; then
         echo "Third-party dependencies require a rebuild, but build-thirdparty.sh is missing." >&2
@@ -517,9 +516,12 @@ if [[ ! -f "${DORIS_THIRDPARTY}/installed/lib/${LAST_THIRDPARTY_LIB}" ||
     else
         bash "${DORIS_THIRDPARTY}/build-thirdparty.sh" -j "${PARALLEL}" --clean
     fi
-    if [[ "${BUILD_BE}" -eq 1 || "${COMPILE_BENCH}" -eq 1 ]]; then
-        require_zstd_provenance "${DORIS_THIRDPARTY}/installed" --rust
-    fi
+fi
+
+# A complete SDK can belong to another Doris revision. Reject incompatible
+# archives without deleting them or invoking that revision's builder.
+if [[ "${BUILD_BE}" -eq 1 || "${COMPILE_BENCH}" -eq 1 ]]; then
+    require_zstd_provenance "${DORIS_THIRDPARTY}/installed" --rust
 fi
 
 update_submodule() {

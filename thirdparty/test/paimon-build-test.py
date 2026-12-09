@@ -55,7 +55,8 @@ class PaimonBuildTest(unittest.TestCase):
                               cwd=self.work, text=True, capture_output=True)
 
     def check_install(self, system, missing, clean=0, empty=None, expect_rebuild=False, installed_only=False,
-                      build_be=1, compile_bench=0, expect_reuse=False, stale=None, rebuild_stale=None, cloud=False):
+                      build_be=1, compile_bench=0, expect_reuse=False, stale=None, rebuild_stale=None, cloud=False,
+                      expect_rejected=False, corrupt=None):
         # Subtests share the fixture directory; a prior rebuild must not mask a later skipped gate.
         (self.work / "build.log").unlink(missing_ok=True)
         if missing is not None:
@@ -73,13 +74,19 @@ class PaimonBuildTest(unittest.TestCase):
             if name != missing:
                 self.write("installed/" + name, "" if name == empty else "complete")
         for archive in ("libzstd.a", "liblance_c.a", "libpaimon_c.a"):
+            build_id = "zstd-1.6.0" if archive == "libzstd.a" else "zstd-1.6.0-external"
+            stamp = self.work / "installed/lib64" / (archive + "." + build_id + ".sha256")
+            stamp.unlink(missing_ok=True)
             if archive != stale and (self.work / "installed/lib64" / archive).exists():
                 entries = []
                 for name in (archive,):
                     contents = (self.work / "installed/lib64" / name).read_bytes()
                     entries.append(hashlib.sha256(contents).hexdigest() + "  " + name)
-                build_id = "zstd-1.6.0" if archive == "libzstd.a" else "zstd-1.6.0-external"
-                self.write("installed/lib64/" + archive + "." + build_id + ".sha256", "\n".join(entries) + "\n")
+                stamp.write_text("\n".join(entries) + "\n")
+        if corrupt:
+            self.write("installed/lib64/" + corrupt, "replaced archive")
+        before = {path.relative_to(self.work): path.read_bytes()
+                  for path in (self.work / "installed").rglob("*") if path.is_file()}
         # Execute the real installation gate, replacing only the expensive build.
         if not installed_only:
             self.executable("build-thirdparty.sh", '''
@@ -102,6 +109,14 @@ done
                         BUILD_BE=str(build_be), COMPILE_BENCH=str(compile_bench),
                         REBUILD_STALE=rebuild_stale or "", BUILD_CLOUD="1" if cloud else "0")
         result = self.run_bash(gate)
+        if expect_rejected:
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("matching this Doris revision", result.stderr)
+            self.assertFalse((self.work / "build.log").exists(), "Do not invoke the external builder")
+            after = {path.relative_to(self.work): path.read_bytes()
+                     for path in (self.work / "installed").rglob("*") if path.is_file()}
+            self.assertEqual(after, before, "Reject an incompatible SDK without changing its files")
+            return
         rebuild = (missing is not None or expect_rebuild) and not expect_reuse
         if installed_only and rebuild:
             self.assertNotEqual(result.returncode, 0)
@@ -126,20 +141,29 @@ done
     def test_successful_stale_rebuild_is_rejected(self):
         for stale in ("all", "libzstd.a", "liblance_c.a", "libpaimon_c.a"):
             with self.subTest(stale=stale):
-                self.check_install("Linux", None, expect_rebuild=True, stale="libzstd.a",
+                self.check_install("Linux", "lib64/libpaimon_c.a",
                                    rebuild_stale=stale)
 
-    def test_stale_zstd_archive_rebuilds(self):
+    def test_stale_source_sdk_preserves_dependencies(self):
         for archive in ("libzstd.a", "liblance_c.a", "libpaimon_c.a"):
             with self.subTest(archive=archive):
-                self.check_install("Linux", None, expect_rebuild=True, stale=archive)
+                self.check_install("Linux", None, stale=archive, rebuild_stale="all",
+                                   expect_rejected=True)
+
+    def test_replaced_source_sdk_preserves_dependencies(self):
+        for archive in ("libzstd.a", "liblance_c.a", "libpaimon_c.a"):
+            with self.subTest(archive=archive):
+                self.check_install("Linux", None, corrupt=archive, expect_rejected=True)
+
+    def test_compile_bench_preserves_stale_sdk(self):
+        self.check_install("Linux", None, build_be=0, compile_bench=1,
+                           stale="libzstd.a", expect_rejected=True)
 
     def test_stale_installed_only_image_preserves_dependencies(self):
         for archive in ("libzstd.a", "liblance_c.a", "libpaimon_c.a"):
             with self.subTest(archive=archive):
-                self.check_install("Linux", None, expect_rebuild=True, installed_only=True, stale=archive)
-                for stamp in (self.work / "installed/lib64").glob("*.sha256"):
-                    stamp.unlink()
+                self.check_install("Linux", None, installed_only=True, stale=archive,
+                                   expect_rejected=True)
 
     def test_java_targets_reuse_sdk_without_zstd_provenance(self):
         self.check_install("Linux", None, installed_only=True, stale="libzstd.a", build_be=0)

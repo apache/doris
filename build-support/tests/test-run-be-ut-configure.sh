@@ -28,6 +28,19 @@ export PATH="${fixture}/bin:${PATH}"
 unset USE_AVX2 ENABLE_BE_UT_PCH ENABLE_BE_UT_UNITY
 mkdir -p "${fixture}/bin" "${fixture}/repo/build-support"
 cp "${root}/run-be-ut.sh" "${fixture}/repo/"
+export DORIS_THIRDPARTY="${fixture}/repo/thirdparty"
+mkdir -p "${DORIS_THIRDPARTY}/installed/lib64"
+cp "${root}/thirdparty/zstd-provenance.sh" "${DORIS_THIRDPARTY}/"
+(
+    . "${DORIS_THIRDPARTY}/zstd-provenance.sh"
+    for archive in libzstd.a liblance_c.a libpaimon_c.a; do
+        echo current >"${DORIS_THIRDPARTY}/installed/lib64/${archive}"
+    done
+    record_zstd_provenance "${DORIS_THIRDPARTY}/installed" libzstd.a
+    for archive in liblance_c.a libpaimon_c.a; do
+        record_zstd_provenance "${DORIS_THIRDPARTY}/installed" "${archive}" zstd-1.6.0-external
+    done
+)
 
 cat >"${fixture}/repo/env.sh" <<'EOF'
 TARGET_SYSTEM=Linux
