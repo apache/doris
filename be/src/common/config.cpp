@@ -1706,6 +1706,8 @@ DEFINE_String(group_commit_wal_max_disk_limit, "10%");
 DEFINE_Bool(group_commit_wait_replay_wal_finish, "false");
 // Require async group commit ACKs to wait for a shared WAL sync on this BE.
 DEFINE_mBool(group_commit_wal_sync_before_ack, "false");
+// Experimental Linux WAL range sync. Sampled when creating a plaintext WAL.
+DEFINE_mBool(group_commit_wal_parallel_range_sync, "false");
 DEFINE_Int32(group_commit_wal_sync_max_threads, "2");
 DEFINE_Validator(group_commit_wal_sync_max_threads, [](int32_t value) { return value > 0; });
 

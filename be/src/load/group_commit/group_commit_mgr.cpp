@@ -236,6 +236,10 @@ Status LoadBlockQueue::finish_wal_load(const UniqueId& load_id, size_t target,
     }
     _pending_wal_acks.push_back({target, waiter});
     waiter->finish_dep->block();
+    if (_use_range_sync) {
+        _wal_requested_offset = std::max(_wal_requested_offset, target);
+        return _submit_wal_range(mgr);
+    }
     if (!_wal_sync_in_progress) {
         _wal_sync_in_progress = true;
         Status st;
@@ -250,6 +254,92 @@ Status LoadBlockQueue::finish_wal_load(const UniqueId& load_id, size_t target,
         }
     }
     return Status::OK();
+}
+
+// Called under mutex. Keep at most two intervals, including a completed
+// successor waiting for its predecessor to close the gap.
+std::optional<size_t> LoadBlockQueue::_reserve_wal_range() {
+    const size_t begin = std::max({_wal_synced_offset, _wal_ranges[0].end, _wal_ranges[1].end});
+    if (_wal_range_failed || _wal_requested_offset <= begin) {
+        return std::nullopt;
+    }
+    for (size_t i = 0; i < _wal_ranges.size(); ++i) {
+        if (_wal_ranges[i].end == 0) {
+            _wal_ranges[i] = {begin, _wal_appended_offset, false};
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
+Status LoadBlockQueue::_submit_wal_range(GroupCommitMgr& mgr) {
+    auto slot = _reserve_wal_range();
+    if (!slot) {
+        return Status::OK();
+    }
+    Status st;
+    ASSIGN_STATUS_IF_CATCH_EXCEPTION(
+            st = mgr.submit_wal_sync(
+                    [queue = shared_from_this(), i = *slot] { queue->_run_wal_range(i); }),
+            st);
+    if (!st.ok()) {
+        _finish_wal_range(*slot, st);
+    }
+    return st;
+}
+
+void LoadBlockQueue::_run_wal_range(size_t slot) {
+    std::unique_lock lock(mutex);
+    // A rejected submission can still be retained by the thread pool.
+    while (_wal_ranges[slot].end != 0) {
+        const auto range = _wal_ranges[slot];
+        lock.unlock();
+        Status st;
+        const int64_t start_us = MonotonicMicros();
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(
+                st = _v_wal_writer->sync_range(slot, range.begin, range.end), st);
+        wal_sync_duration_us << (MonotonicMicros() - start_us);
+        lock.lock();
+        if (st.ok()) {
+            wal_sync_successes << 1;
+        }
+        _finish_wal_range(slot, st);
+        auto next = _reserve_wal_range();
+        if (!next) {
+            break;
+        }
+        slot = *next;
+    }
+}
+
+void LoadBlockQueue::_finish_wal_range(size_t slot, const Status& st) {
+    _wal_ranges[slot].done = true;
+    if (!st.ok()) {
+        _wal_range_failed = true;
+        _complete_wal_acks(st);
+        _cancel_without_lock(st);
+    }
+    if (_wal_range_failed) {
+        // Other workers may still hold file descriptors. They retire their
+        // own slots on return. A failed interval never advances the prefix.
+        for (auto& range : _wal_ranges) {
+            if (range.done) {
+                range = {};
+            }
+        }
+    } else {
+        for (size_t i = 0; i < _wal_ranges.size(); ++i) {
+            auto& range = _wal_ranges[(slot + i) % _wal_ranges.size()];
+            if (range.done && range.begin == _wal_synced_offset) {
+                _wal_synced_offset = range.end;
+                range = {};
+            }
+        }
+        const size_t pending = _pending_wal_acks.size();
+        _complete_wal_acks(st);
+        wal_sync_acked_loads << (pending - _pending_wal_acks.size());
+    }
+    _wal_sync_cv.notify_all();
 }
 
 void LoadBlockQueue::_run_wal_sync() {
@@ -1057,6 +1147,7 @@ Status LoadBlockQueue::create_wal(int64_t db_id, int64_t tb_id, int64_t wal_id,
         wal_manager->discard_wal_path(wal_id);
         return st;
     }
+    _use_range_sync = _v_wal_writer->supports_range_sync();
     _wal_header_end = _wal_appended_offset = _v_wal_writer->bytes_appended();
     return Status::OK();
 }
@@ -1064,10 +1155,12 @@ Status LoadBlockQueue::create_wal(int64_t db_id, int64_t tb_id, int64_t wal_id,
 Status LoadBlockQueue::close_wal() {
     {
         // Normal EOS has released every producer. On cancellation no new sync can
-        // start, but the current leader may still be using the file descriptor.
+        // register, but submitted workers may still be using the WAL.
         std::unique_lock lock(mutex);
         _wal_closing = true;
-        _wal_sync_cv.wait(lock, [&] { return !_wal_sync_in_progress; });
+        _wal_sync_cv.wait(lock, [&] {
+            return !_wal_sync_in_progress && _wal_ranges[0].end == 0 && _wal_ranges[1].end == 0;
+        });
     }
     if (_v_wal_writer != nullptr) {
         RETURN_IF_ERROR(_v_wal_writer->close());

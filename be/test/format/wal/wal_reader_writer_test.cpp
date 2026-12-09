@@ -25,6 +25,7 @@
 #include <memory>
 
 #include "agent/be_exec_version_manager.h"
+#include "common/config.h"
 #include "common/object_pool.h"
 #include "core/data_type/data_type_number.h"
 #include "exec/exchange/vdata_stream_mgr.h"
@@ -40,6 +41,7 @@
 #include "runtime/runtime_state.h"
 #include "service/brpc.h"
 #include "testutil/test_util.h"
+#include "util/defer_op.h"
 #include "util/proto_util.h"
 
 using ::testing::_;
@@ -369,6 +371,57 @@ TEST_F(WalReaderWriterTest, CancelledProducerAckCannotRemoveReusedLoadId) {
     queue._wal_sync_in_progress = false;
     mgr.stop();
 }
+
+TEST_F(WalReaderWriterTest, WalRangeAcksRequireAContinuousPrefix) {
+    for (bool fail_first : {false, true}) {
+        std::string label = "parallel_range_ack";
+        LoadBlockQueue queue(UniqueId(), label, 1, 0, 1, std::make_shared<std::atomic_size_t>(0),
+                             false, 60000, 1);
+        auto waiter = std::make_shared<WalSyncWaiter>();
+        waiter->finish_dep = std::make_shared<Dependency>(0, 0, label);
+        queue._wal_synced_offset = 100;
+        queue._wal_requested_offset = queue._wal_appended_offset = 140;
+        auto first = queue._reserve_wal_range();
+        ASSERT_TRUE(first.has_value());
+        queue._wal_requested_offset = queue._wal_appended_offset = 180;
+        auto second = queue._reserve_wal_range();
+        ASSERT_TRUE(second.has_value());
+        EXPECT_NE(*first, *second);
+        EXPECT_EQ(140, queue._wal_ranges[*second].begin);
+        queue._pending_wal_acks.push_back({180, waiter});
+        queue._wal_requested_offset = queue._wal_appended_offset = 240;
+        queue._finish_wal_range(*second, Status::OK());
+        EXPECT_FALSE(waiter->result.has_value());
+        EXPECT_EQ(100, queue._wal_synced_offset);
+        EXPECT_FALSE(queue._reserve_wal_range().has_value());
+        queue._finish_wal_range(*first,
+                                fail_first ? Status::IOError("first range failed") : Status::OK());
+        ASSERT_TRUE(waiter->result.has_value());
+        EXPECT_EQ(!fail_first, waiter->result->ok());
+        EXPECT_EQ(fail_first ? 100 : 180, queue._wal_synced_offset);
+        EXPECT_EQ(!fail_first, queue._reserve_wal_range().has_value());
+    }
+}
+
+#ifdef __linux__
+TEST_F(WalReaderWriterTest, SyncUnalignedWalRanges) {
+    const bool original = config::group_commit_wal_parallel_range_sync;
+    Defer restore([&] { config::group_commit_wal_parallel_range_sync = original; });
+    config::group_commit_wal_parallel_range_sync = true;
+    WalWriter writer(_s_test_data_path + "/parallel_ranges");
+    ASSERT_TRUE(writer.init(io::global_local_filesystem()).ok());
+    ASSERT_TRUE(writer.supports_range_sync());
+    ASSERT_TRUE(writer.append_header("1").ok());
+    const size_t header_end = writer.bytes_appended();
+    PBlock block;
+    generate_block(block, 0);
+    ASSERT_TRUE(writer.append_blocks({&block}).ok());
+    ASSERT_TRUE(writer.sync_range(1, header_end, writer.bytes_appended()).ok());
+    ASSERT_TRUE(writer.sync_range(0, 0, header_end).ok());
+    ASSERT_TRUE(writer.finalize().ok());
+    EXPECT_FALSE(writer.supports_range_sync());
+}
+#endif
 
 TEST_F(WalReaderWriterTest, StoppedWalSyncPoolReleasesPendingLoad) {
     std::string label = "stopped_wal_sync";

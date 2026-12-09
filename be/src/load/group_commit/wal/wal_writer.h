@@ -19,6 +19,8 @@
 
 #include <gen_cpp/internal_service.pb.h>
 
+#include <array>
+
 #include "common/status.h"
 #include "io/fs/file_reader_writer_fwd.h"
 #include "io/fs/file_system.h"
@@ -37,6 +39,8 @@ public:
     Status init(const io::FileSystemSPtr& fs);
     size_t bytes_appended() const;
     Status sync();
+    bool supports_range_sync() const { return _range_fds.back() >= 0; }
+    Status sync_range(size_t slot, size_t begin, size_t end);
     Status finalize();
 
     Status append_blocks(const PBlockArray& blocks);
@@ -50,6 +54,8 @@ public:
     static const int64_t VERSION_SIZE = 4;
 
 private:
+    void _close_range_fds();
+    std::array<int, 2> _range_fds {-1, -1};
     std::string _file_name;
     io::FileWriterPtr _file_writer;
 };

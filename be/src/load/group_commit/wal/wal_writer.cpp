@@ -17,13 +17,21 @@
 
 #include "load/group_commit/wal/wal_writer.h"
 
+#include <fcntl.h>
+#include <unistd.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
+
 #include <crc32c/crc32c.h>
 #include <gen_cpp/AgentService_types.h>
 #include <gen_cpp/FrontendService_types.h>
 
 #include "common/config.h"
+#include "common/macros.h"
 #include "common/status.h"
 #include "io/fs/encrypted_fs_factory.h"
+#include "io/fs/err_utils.h"
 #include "io/fs/file_system.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
@@ -41,7 +49,18 @@ const uint32_t k_wal_magic_length = 4;
 
 WalWriter::WalWriter(const std::string& file_name) : _file_name(file_name) {}
 
-WalWriter::~WalWriter() {}
+WalWriter::~WalWriter() {
+    _close_range_fds();
+}
+
+void WalWriter::_close_range_fds() {
+    for (int& fd : _range_fds) {
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+    }
+}
 
 Status determine_wal_fs(int64_t db_id, int64_t tb_id, io::FileSystemSPtr& fs) {
     if (!config::enable_wal_tde) {
@@ -93,6 +112,19 @@ Status WalWriter::init(const io::FileSystemSPtr& fs) {
     }
     const io::FileWriterOptions opts {.sync_parent_on_create = true};
     RETURN_IF_ERROR(fs->create_file(_file_name, &_file_writer, &opts));
+#ifdef __linux__
+    // Open independent file descriptions before the first append so each lane
+    // observes writeback errors independently. Never bypass an encrypted writer.
+    if (config::group_commit_wal_parallel_range_sync && fs == io::global_local_filesystem()) {
+        for (int& fd : _range_fds) {
+            RETRY_ON_EINTR(fd, ::open(_file_name.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW));
+            if (fd < 0) {
+                return io::localfs_error(errno,
+                                         fmt::format("open WAL for range sync: {}", _file_name));
+            }
+        }
+    }
+#endif
     LOG(INFO) << "create wal " << _file_name;
     return Status::OK();
 }
@@ -107,7 +139,42 @@ Status WalWriter::sync() {
     return _file_writer->sync();
 }
 
+Status WalWriter::sync_range(size_t slot, size_t begin, size_t end) {
+#ifdef __linux__
+    DCHECK_LT(slot, _range_fds.size());
+    DCHECK_LT(begin, end);
+    DBUG_EXECUTE_IF("WalWriter.sync.fail",
+                    { return Status::IOError("injected WAL sync failure"); });
+    const int fd = _range_fds[slot];
+    static const size_t page_size = ::getpagesize();
+    const size_t aligned = begin - begin % page_size;
+    const size_t length = end - aligned;
+    // Linux MS_SYNC on a shared file mapping calls vfs_fsync_range with
+    // datasync=1. Adjacent ranges can share a page. Credit only [begin,end).
+    void* mapping = ::mmap(nullptr, length, PROT_READ, MAP_SHARED, fd, aligned);
+    int rc;
+    if (mapping == MAP_FAILED) {
+        RETRY_ON_EINTR(rc, ::fdatasync(fd));
+    } else {
+        RETRY_ON_EINTR(rc, ::msync(mapping, length, MS_SYNC));
+        int sync_errno = errno;
+        ::munmap(mapping, length);
+        if (rc < 0) {
+            return io::localfs_error(sync_errno, fmt::format("sync WAL range [{}, {}) in {}", begin,
+                                                             end, _file_name));
+        }
+    }
+    if (rc < 0) {
+        return io::localfs_error(errno, fmt::format("sync WAL {}", _file_name));
+    }
+    return Status::OK();
+#else
+    return Status::NotSupported("WAL range sync requires Linux");
+#endif
+}
+
 Status WalWriter::finalize() {
+    _close_range_fds();
     if (!_file_writer) {
         return Status::InternalError("wal writer is null,fail to close file={}", _file_name);
     }

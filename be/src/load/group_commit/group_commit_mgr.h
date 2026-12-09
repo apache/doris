@@ -19,6 +19,7 @@
 
 #include <gen_cpp/PaloInternalService_types.h>
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
@@ -155,10 +156,23 @@ private:
     size_t _wal_header_end = 0;
     size_t _wal_appended_offset = 0;
     size_t _wal_synced_offset = 0;
+    struct WalSyncRange {
+        size_t begin = 0;
+        size_t end = 0; // zero denotes a free slot
+        bool done = false;
+    };
+    std::array<WalSyncRange, 2> _wal_ranges {};
+    size_t _wal_requested_offset = 0;
+    bool _use_range_sync = false;
+    bool _wal_range_failed = false;
     bool _wal_sync_in_progress = false;
     bool _wal_closing = false;
     std::condition_variable _wal_sync_cv;
     void _run_wal_sync();
+    std::optional<size_t> _reserve_wal_range();
+    Status _submit_wal_range(GroupCommitMgr& mgr);
+    void _run_wal_range(size_t slot);
+    void _finish_wal_range(size_t slot, const Status& st);
     void _complete_wal_acks(const Status& wal_status);
     Status _remove_load_id_without_lock(const UniqueId& load_id);
 
