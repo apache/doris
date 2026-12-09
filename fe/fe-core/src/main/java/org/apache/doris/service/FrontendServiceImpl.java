@@ -5106,7 +5106,10 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                 return result;
             }
 
-            // we dont lock the table. other thread in this txn will be controled by taskLock.
+            // Reject a stale sink request before registering tasks or allocating temporary tablets.
+            // Release the metadata read lock before those operations; publication rechecks under a write lock.
+            overwriteManager.checkMutablePartitions(olapTable, reqPartitionIds);
+            // Other threads in this transaction are controlled by taskLock.
             // if we have already replaced, dont do it again, but acquire the recorded new partition directly.
             // if not by this txn, just let it fail naturally is ok.
             needReplace = overwriteManager.tryReplacePartitionIds(taskGroupId, reqPartitionIds, resultPartitionIds);

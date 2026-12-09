@@ -21,6 +21,7 @@ import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
@@ -42,6 +43,7 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -153,6 +155,28 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable, Ab
         return needReplace;
     }
 
+    /** Check current metadata because the BE's mutability flags were captured when its sink was planned. */
+    public void checkMutablePartitions(OlapTable table, Collection<Long> partitionIds) throws DdlException {
+        table.readLock();
+        try {
+            for (long partitionId : partitionIds) {
+                Partition partition = table.getPartition(partitionId);
+                if (partition == null) {
+                    throw new DdlException("Cannot automatically overwrite partition " + partitionId
+                            + " in table " + table.getName() + " (id=" + table.getId()
+                            + "): partition no longer exists");
+                }
+                if (!table.getPartitionInfo().getIsMutable(partitionId)) {
+                    throw new DdlException("Cannot automatically overwrite immutable partition " + partition.getName()
+                            + " (id=" + partitionId + ") in table " + table.getName() + " (id=" + table.getId()
+                            + "); retry the load");
+                }
+            }
+        } finally {
+            table.readUnlock();
+        }
+    }
+
     // this func should in lock scope of getLock(groupId)
     public void recordPartitionPairs(long groupId, List<Long> oldIds, List<Long> newIds) {
         Map<Long, Long> relations = partitionPairs.get(groupId);
@@ -206,8 +230,12 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable, Ab
     @Override
     public void replacePartitionsOfTaskGroup(long groupId, OlapTable targetTable, boolean forceDropPartition)
             throws DdlException {
+        targetTable.writeLockOrDdlException();
         try {
             Map<Long, Long> relations = partitionPairs.get(groupId);
+            // An ALTER can make an original immutable after its temporary replacement was created.
+            // Validate every original before any swap, under the same lock that excludes ALTER.
+            checkMutablePartitions(targetTable, relations.keySet());
             ArrayList<String> oldNames = new ArrayList<>();
             ArrayList<String> newNames = new ArrayList<>();
             for (Entry<Long, Long> partitionPair : relations.entrySet()) {
@@ -219,6 +247,8 @@ public class InsertOverwriteManager extends MasterDaemon implements Writable, Ab
             LOG.warn("insert overwrite task making replacement failed because " + e.getMessage()
                     + "all new partition will not be visible and will be recycled by partition GC.");
             throw e;
+        } finally {
+            targetTable.writeUnlock();
         }
     }
 

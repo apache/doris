@@ -32,6 +32,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.util.AutoBucketCalculator;
+import org.apache.doris.insertoverwrite.InsertOverwriteManager;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionOp;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.service.ExecuteEnv;
@@ -39,6 +40,8 @@ import org.apache.doris.service.FrontendServiceImpl;
 import org.apache.doris.thrift.TCreatePartitionRequest;
 import org.apache.doris.thrift.TCreatePartitionResult;
 import org.apache.doris.thrift.TNullableStringLiteral;
+import org.apache.doris.thrift.TReplacePartitionRequest;
+import org.apache.doris.thrift.TReplacePartitionResult;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -803,8 +806,126 @@ class TimestampTzAutoPartitionTest extends TestWithFeService {
         ArrayList<List<TNullableStringLiteral>> values = new ArrayList<>();
         values.add(List.of(new TNullableStringLiteral().setValue("2024-01-04 00:00:00+00:00")));
         try (MockedStatic<AutoBucketCalculator> calculator = Mockito.mockStatic(AutoBucketCalculator.class)) {
-            PartitionExprUtil.planAutomaticPartitions(table, values, table.getPartitionInfo());
+            PartitionExprUtil.AutoPartitionPlan plan = PartitionExprUtil.planAutomaticPartitions(
+                    table, values, table.getPartitionInfo());
+            Assertions.assertTrue(plan.buildAddPartitionOps(table).isEmpty());
             calculator.verifyNoInteractions();
+        }
+    }
+
+    private OlapTable createOverwriteTable(String name) throws Exception {
+        return create(name, "RANGE (date_trunc(ts, 'day')) (PARTITION p3 VALUES "
+                + "[('2024-01-03 00:00:00+00:00'), ('2024-01-04 00:00:00+00:00')), "
+                + "PARTITION p4 VALUES [('2024-01-04 00:00:00+00:00'), ('2024-01-05 00:00:00+00:00')))");
+    }
+
+    private TReplacePartitionResult replaceRequest(OlapTable table, long groupId, List<Long> partitionIds)
+            throws Exception {
+        TReplacePartitionRequest request = new TReplacePartitionRequest();
+        request.setDbId(table.getDatabase().getId());
+        request.setTableId(table.getId());
+        request.setOverwriteGroupId(groupId);
+        request.setPartitionIds(partitionIds);
+        return new FrontendServiceImpl(ExecuteEnv.getInstance()).replacePartition(request);
+    }
+
+    @Test
+    void overwriteRejectsImmutablePartitionBeforeReplacement() throws Exception {
+        OlapTable table = createOverwriteTable("overwrite_mutable_before_replace");
+        InsertOverwriteManager manager = Env.getCurrentEnv().getInsertOverwriteManager();
+        long groupId = manager.registerTaskGroup(table);
+        long p3 = table.getPartition("p3").getId();
+        long p4 = table.getPartition("p4").getId();
+        try {
+            // A sink planned now captures true. Its request still names p4 after the ALTER.
+            Assertions.assertTrue(table.getPartitionInfo().getIsMutable(p4));
+            alterTableSync("ALTER TABLE tz_auto.overwrite_mutable_before_replace "
+                    + "MODIFY PARTITION p4 SET ('mutable'='false')");
+            TReplacePartitionResult result = replaceRequest(table, groupId, List.of(p3, p4));
+            Assertions.assertEquals(TStatusCode.RUNTIME_ERROR, result.getStatus().getStatusCode());
+            Assertions.assertTrue(result.getStatus().getErrorMsgs().toString().contains("immutable partition p4"));
+            Assertions.assertTrue(table.getAllTempPartitions().isEmpty());
+            Assertions.assertEquals(p3, table.getPartition("p3").getId());
+            Assertions.assertEquals(p4, table.getPartition("p4").getId());
+            Assertions.assertFalse(table.getPartitionInfo().getIsMutable(p4));
+        } finally {
+            manager.taskGroupFail(groupId);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void overwriteRejectsImmutablePartitionBeforePublication(boolean waitForTableLock) throws Exception {
+        String name = "overwrite_mutable_before_publish_" + waitForTableLock;
+        OlapTable table = createOverwriteTable(name);
+        InsertOverwriteManager manager = Env.getCurrentEnv().getInsertOverwriteManager();
+        long groupId = manager.registerTaskGroup(table);
+        long p3 = table.getPartition("p3").getId();
+        long p4 = table.getPartition("p4").getId();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            TReplacePartitionResult result = replaceRequest(table, groupId, List.of(p3, p4));
+            Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode(), result.toString());
+            Assertions.assertEquals(2, table.getAllTempPartitions().size());
+            DdlException error;
+            if (waitForTableLock) {
+                CountDownLatch publishing = new CountDownLatch(1);
+                Future<DdlException> publication;
+                table.writeLock();
+                try {
+                    publication = executor.submit(() -> {
+                        publishing.countDown();
+                        return Assertions.assertThrows(DdlException.class,
+                                () -> manager.replacePartitionsOfTaskGroup(groupId, table, false));
+                    });
+                    Assertions.assertTrue(publishing.await(10, TimeUnit.SECONDS));
+                    // The publisher cannot acquire the table lock before this ALTER completes.
+                    alterTableSync("ALTER TABLE tz_auto." + name + " MODIFY PARTITION p4 SET ('mutable'='false')");
+                } finally {
+                    table.writeUnlock();
+                }
+                error = publication.get(10, TimeUnit.SECONDS);
+            } else {
+                alterTableSync("ALTER TABLE tz_auto." + name + " MODIFY PARTITION p4 SET ('mutable'='false')");
+                error = Assertions.assertThrows(DdlException.class,
+                        () -> manager.replacePartitionsOfTaskGroup(groupId, table, false));
+            }
+            Assertions.assertTrue(error.getMessage().contains("immutable partition p4"), error.getMessage());
+            Assertions.assertEquals(p3, table.getPartition("p3").getId());
+            Assertions.assertEquals(p4, table.getPartition("p4").getId());
+            Assertions.assertFalse(table.getPartitionInfo().getIsMutable(p4));
+        } finally {
+            executor.shutdownNow();
+            manager.taskGroupFail(groupId);
+        }
+        Assertions.assertTrue(table.getAllTempPartitions().isEmpty());
+    }
+
+    @Test
+    void overwritePublishesMutablePartitions() throws Exception {
+        OlapTable table = createOverwriteTable("overwrite_mutable_publish");
+        InsertOverwriteManager manager = Env.getCurrentEnv().getInsertOverwriteManager();
+        long groupId = manager.registerTaskGroup(table);
+        long p3 = table.getPartition("p3").getId();
+        long p4 = table.getPartition("p4").getId();
+        try {
+            TReplacePartitionResult result = replaceRequest(table, groupId, List.of(p3, p4));
+            Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode(), result.toString());
+            InsertOverwriteManager publisher = Mockito.spy(manager);
+            Mockito.doAnswer(invocation -> {
+                Assertions.assertTrue(table.isWriteLockHeldByCurrentThread());
+                return invocation.callRealMethod();
+            }).when(publisher).checkMutablePartitions(Mockito.same(table), Mockito.anyCollection());
+            publisher.taskGroupSuccess(groupId, table, false);
+            Mockito.verify(publisher).checkMutablePartitions(Mockito.same(table), Mockito.anyCollection());
+            Assertions.assertNotEquals(p3, table.getPartition("p3").getId());
+            Assertions.assertNotEquals(p4, table.getPartition("p4").getId());
+            Assertions.assertTrue(table.getPartitionInfo().getIsMutable(table.getPartition("p4").getId()));
+            Assertions.assertTrue(table.getAllTempPartitions().isEmpty());
+        } finally {
+            if (manager.getLock(groupId) != null) {
+                manager.taskGroupFail(groupId);
+            }
         }
     }
 
