@@ -521,6 +521,8 @@ std::pair<MetaServiceCode, std::string> ResourceManager::add_cluster(const std::
         }
     }
 
+    auto refresh_lock = lock_instance_refresh();
+
     std::unique_ptr<Transaction> txn0;
     TxnErrorCode err = txn_kv_->create_txn(&txn0);
     if (err != TxnErrorCode::TXN_OK) {
@@ -629,17 +631,14 @@ std::pair<MetaServiceCode, std::string> ResourceManager::add_cluster(const std::
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instance_key=" << hex(key) << " instance_id=" << instance_id;
-    {
-        auto refresh_lock = lock_instance_refresh();
-        err = txn->commit();
-        if (err != TxnErrorCode::TXN_OK) {
-            msg = "failed to commit kv txn";
-            LOG(WARNING) << msg << " err=" << err;
-            return std::make_pair(cast_as<ErrCategory::COMMIT>(err), msg);
-        }
-
-        refresh_instance(instance_id, instance);
+    err = txn->commit();
+    if (err != TxnErrorCode::TXN_OK) {
+        msg = "failed to commit kv txn";
+        LOG(WARNING) << msg << " err=" << err;
+        return std::make_pair(cast_as<ErrCategory::COMMIT>(err), msg);
     }
+
+    refresh_instance(instance_id, instance);
 
     return std::make_pair(MetaServiceCode::OK, "");
 }
@@ -677,6 +676,8 @@ std::pair<MetaServiceCode, std::string> ResourceManager::drop_cluster(
         LOG(INFO) << msg;
         return std::make_pair(MetaServiceCode::INVALID_ARGUMENT, msg);
     }
+
+    auto refresh_lock = lock_instance_refresh();
 
     std::unique_ptr<Transaction> txn0;
     TxnErrorCode err = txn_kv_->create_txn(&txn0);
@@ -783,17 +784,14 @@ std::pair<MetaServiceCode, std::string> ResourceManager::drop_cluster(
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instance_key=" << hex(key) << " instance_id=" << instance_id;
-    {
-        auto refresh_lock = lock_instance_refresh();
-        err = txn->commit();
-        if (err != TxnErrorCode::TXN_OK) {
-            msg = "failed to commit kv txn";
-            LOG(WARNING) << msg << " err=" << err;
-            return std::make_pair(cast_as<ErrCategory::COMMIT>(err), msg);
-        }
-
-        refresh_instance(instance_id, new_instance);
+    err = txn->commit();
+    if (err != TxnErrorCode::TXN_OK) {
+        msg = "failed to commit kv txn";
+        LOG(WARNING) << msg << " err=" << err;
+        return std::make_pair(cast_as<ErrCategory::COMMIT>(err), msg);
     }
+
+    refresh_instance(instance_id, new_instance);
 
     return std::make_pair(MetaServiceCode::OK, "");
 }
@@ -816,6 +814,8 @@ std::string ResourceManager::update_cluster(
         LOG(INFO) << msg;
         return msg;
     }
+
+    auto refresh_lock = lock_instance_refresh();
 
     std::unique_ptr<Transaction> txn0;
     TxnErrorCode err = txn_kv_->create_txn(&txn0);
@@ -931,19 +931,17 @@ std::string ResourceManager::update_cluster(
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instanace_key=" << hex(key) << " instance_id=" << instance_id;
-    {
-        auto refresh_lock = lock_instance_refresh();
-        TxnErrorCode err_code = txn->commit();
-        if (err_code != TxnErrorCode::TXN_OK) {
-            msg = "failed to commit kv txn";
-            LOG(WARNING) << msg << " err=" << msg;
-            return msg;
-        }
-
-        LOG(INFO) << "update cluster instance_id=" << instance_id;
-
-        refresh_instance(instance_id, instance);
+    TxnErrorCode err_code = txn->commit();
+    if (err_code != TxnErrorCode::TXN_OK) {
+        msg = "failed to commit kv txn";
+        LOG(WARNING) << msg << " err=" << msg;
+        return msg;
     }
+
+    LOG(INFO) << "update cluster instance_id=" << instance_id;
+
+    refresh_instance(instance_id, instance);
+    refresh_lock.unlock();
     TEST_INJECTION_POINT("ResourceManager::node_update:after_refresh");
 
     return msg;
@@ -1061,6 +1059,8 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
         LOG(WARNING) << msg;
         return msg;
     }
+
+    auto refresh_lock = lock_instance_refresh();
 
     std::unique_ptr<Transaction> txn0;
     TxnErrorCode err = txn_kv_->create_txn(&txn0);
@@ -1410,21 +1410,24 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instance_key=" << hex(key) << " instance_id=" << instance_id;
-    {
-        auto refresh_lock = lock_instance_refresh();
-        TxnErrorCode err_code = txn->commit();
-        if (err_code != TxnErrorCode::TXN_OK) {
-            msg = "failed to commit kv txn";
-            LOG(WARNING) << msg << " err=" << err_code;
-            return msg;
-        }
-
-        TEST_SYNC_POINT("ResourceManager::modify_nodes:after_commit_before_publish");
-        refresh_instance(instance_id, instance);
+    TxnErrorCode err_code = txn->commit();
+    if (err_code != TxnErrorCode::TXN_OK) {
+        msg = "failed to commit kv txn";
+        LOG(WARNING) << msg << " err=" << err_code;
+        return msg;
     }
+
+    TEST_SYNC_POINT("ResourceManager::modify_nodes:after_commit_before_publish");
+    refresh_instance(instance_id, instance);
+    refresh_lock.unlock();
     TEST_INJECTION_POINT("ResourceManager::node_update:after_refresh");
 
     return "";
+}
+
+std::unique_lock<bthread::Mutex> ResourceManager::lock_instance_refresh() {
+    TEST_SYNC_POINT("ResourceManager::lock_instance_refresh:before_lock");
+    return std::unique_lock<bthread::Mutex>(refresh_mtx_);
 }
 
 std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance(

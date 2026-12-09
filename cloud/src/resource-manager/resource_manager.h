@@ -227,9 +227,7 @@ public:
      * publication across writers and refresh_instance(instance_id) without blocking
      * hot-path readers on mtx_. Lock order: refresh_mtx_ -> mtx_.
      */
-    [[nodiscard]] std::unique_lock<bthread::Mutex> lock_instance_refresh() {
-        return std::unique_lock<bthread::Mutex>(refresh_mtx_);
-    }
+    [[nodiscard]] std::unique_lock<bthread::Mutex> lock_instance_refresh();
 
     virtual bool is_version_read_enabled(std::string_view instance_id) const;
 
