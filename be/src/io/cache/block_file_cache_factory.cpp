@@ -90,6 +90,11 @@ Status build_file_cache(const std::string& cache_base_path, FileCacheSettings fi
             LOG(WARNING) << "memory storage must use memory path";
             return Status::InvalidArgument("memory storage must use memory path");
         }
+        if (file_cache_settings.capacity == 0) {
+            LOG(WARNING) << "memory file cache requires a positive total_size, path: "
+                         << cache_base_path;
+            return Status::InvalidArgument("memory file cache requires a positive total_size");
+        }
     } else {
         const auto& fs = global_local_filesystem();
         bool exists = false;

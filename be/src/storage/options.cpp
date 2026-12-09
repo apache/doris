@@ -262,6 +262,10 @@ Status parse_conf_cache_paths(const std::string& config_path, std::vector<CacheP
         if (total_size < 0 || (config::enable_file_cache_query_limit && query_limit_bytes < 0)) {
             return Status::InvalidArgument("total_size or query_limit should not less than zero");
         }
+        if (storage == CACHE_STORAGE_MEMORY && total_size == 0) {
+            return Status::InvalidArgument(
+                    "memory file cache requires a positive total_size, but it is missing or zero");
+        }
 
         // percent
         auto get_percent_value = [&](const std::string& key, size_t& percent) {

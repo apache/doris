@@ -110,11 +110,11 @@ FileCacheSettings get_file_cache_settings(size_t capacity, size_t max_query_cach
     settings.ttl_percent = ttl_percent;
     settings.max_query_cache_size = max_query_cache_size;
     settings.storage = storage;
+    settings.max_file_block_size = config::file_cache_each_block_size;
     if (capacity == 0) {
         return settings;
     }
     settings.capacity = capacity;
-    settings.max_file_block_size = config::file_cache_each_block_size;
     size_t per_size = settings.capacity / 100;
     settings.disposable_queue_size = per_size * disposable_percent;
     settings.disposable_queue_elements =
