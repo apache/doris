@@ -963,6 +963,10 @@ if [[ "${BUILD_BE}" -eq 1 ]]; then
     update_submodule "contrib/openblas" "openblas" "https://github.com/apache/doris-thirdparty/archive/refs/heads/openblas.tar.gz"
     update_submodule "contrib/faiss" "faiss" "https://github.com/apache/doris-thirdparty/archive/refs/heads/faiss.tar.gz"
     update_submodule "contrib/h3" "h3" "https://github.com/uber/h3/archive/refs/tags/v4.5.0.tar.gz"
+    . "${DORIS_HOME}/build-support/prepare-regexp-jit.sh"
+    if [[ -n "${regexp_jit_llvm_archive:-}" ]]; then
+        update_submodule "contrib/llvm-project" "llvm-project" "${regexp_jit_llvm_archive}"
+    fi
     if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
         compile_bench_phase_end
     fi
@@ -1042,6 +1046,7 @@ if [[ "${BUILD_BE}" -eq 1 ]]; then
         -DFAISS_ENABLE_GPU="${FAISS_ENABLE_GPU:-OFF}" \
         "${BE_EXTRA_CMAKE_ARGS[@]}" \
         "${COMPILE_BENCH_CMAKE_ARGS[@]}" \
+        ${DORIS_RE2_AST_SOURCE:+"-DDORIS_RE2_AST_SOURCE:PATH=${DORIS_RE2_AST_SOURCE}"} \
         "${DORIS_HOME}/be"
 
     if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
