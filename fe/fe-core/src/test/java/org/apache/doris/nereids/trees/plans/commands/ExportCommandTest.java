@@ -17,18 +17,131 @@
 
 package org.apache.doris.nereids.trees.plans.commands;
 
+import org.apache.doris.analysis.BrokerDesc;
+import org.apache.doris.analysis.StorageBackend.StorageType;
+import org.apache.doris.analysis.TableName;
+import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
+import org.apache.doris.load.ExportJob;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.lang.reflect.Method;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 
-public class ExportCommandTest {
+public class ExportCommandTest extends TestWithFeService {
+    @Override
+    protected void runBeforeAll() throws Exception {
+        createDatabase("export_test");
+        connectContext.setDatabase("export_test");
+        createTable("CREATE TABLE T1 (id bigint) DUPLICATE KEY(id) "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES (\"replication_num\" = \"1\")");
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "http, false", "https, false", "http, true", "https, true",
+            "HTTP, false", "HTTPS, false"
+    })
+    public void testHttpExportPreservesPath(String scheme, boolean usePathStyle) throws Exception {
+        Map<String, String> properties = s3Properties("https://s3.us-east-1.amazonaws.com", "us-east-1");
+        properties.put("use_path_style", Boolean.toString(usePathStyle));
+        String path = scheme + "://s3.us-east-1.amazonaws.com/export-bucket/nested/result_";
+        Assertions.assertEquals(path, generateExportJob(path, new BrokerDesc(null, properties)).getExportPath());
+    }
+
+    @Test
+    public void testNonS3ExportPreservesPath() throws Exception {
+        String hdfsPath = "hdfs:/tmp/export_test_";
+        Assertions.assertEquals(hdfsPath, generateExportJob(hdfsPath,
+                new BrokerDesc(null, ImmutableMap.of("hadoop.username", "doris"))).getExportPath());
+        String brokerPath = "oss://export-bucket/nested/result_";
+        Assertions.assertEquals(brokerPath, generateExportJob(brokerPath,
+                new BrokerDesc("broker", StorageType.BROKER, ImmutableMap.of())).getExportPath());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "webhdfs://127.0.0.1:9870", "swebhdfs://127.0.0.1:9871", "abfss://exports@account.dfs.core.windows.net",
+            "wasbs://exports@account.blob.core.windows.net", "gs://export-bucket", "obs://export-bucket",
+            "s3a://export-bucket", "ftp://127.0.0.1:21"
+    })
+    public void testHadoopExportPreservesPathAndDefaultFs(String defaultFs) throws Exception {
+        String path = defaultFs + "/tmp/export_test_";
+        String sql = "export table T1 to '" + path + "' with hdfs"
+                + " ('fs.defaultFS'='" + defaultFs + "', 'hadoop.username'='doris')";
+        ExportCommand command = (ExportCommand) new NereidsParser().parseSingle(sql);
+        ExportJob job = generateExportJob(command);
+        Assertions.assertEquals(path, job.getExportPath());
+        Assertions.assertEquals(StorageType.HDFS, job.getBrokerDesc().getStorageType());
+        Assertions.assertEquals(defaultFs, job.getBrokerDesc().getBackendConfigProperties().get("fs.defaultFS"));
+    }
+
+    @Test
+    public void rejectsLocalExportWithLegacyOptionEnabled() {
+        boolean previous = Config.enable_outfile_to_local;
+        try {
+            Config.enable_outfile_to_local = true;
+            ExportCommand command = new ExportCommand(ImmutableList.of("T1"), ImmutableList.of(), Optional.empty(),
+                    "file:///tmp/export_", ImmutableMap.of(), Optional.empty());
+            Exception error = Assertions.assertThrows(Exception.class, () -> command.run(connectContext, null));
+            Assertions.assertTrue(error.getMessage().contains("requires a remote storage destination"),
+                    error.getMessage());
+            BrokerDesc local = new BrokerDesc("local", StorageType.LOCAL, null);
+            AnalysisException explicit = Assertions.assertThrows(AnalysisException.class,
+                    () -> local.getFileLocationForExport("results"));
+            Assertions.assertTrue(explicit.getMessage().contains("local disk"), explicit.getMessage());
+        } finally {
+            Config.enable_outfile_to_local = previous;
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"/results/output_", "/results:/output_", "hdfs:results/output_"})
+    public void rejectsUnqualifiedHadoopPathBeforeExport(String path) {
+        BrokerDesc hdfs = new BrokerDesc(null, ImmutableMap.of("hadoop.username", "doris"));
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> hdfs.getFileLocationForExport(path));
+        Assertions.assertTrue(error.getMessage().contains("remote Hadoop filesystem URI"));
+    }
+
+    private Map<String, String> s3Properties(String endpoint, String region) {
+        Map<String, String> properties = new HashMap<>();
+        properties.put("s3.endpoint", endpoint);
+        properties.put("s3.region", region);
+        properties.put("s3.access_key", "test-ak");
+        properties.put("s3.secret_key", "test-sk");
+        return properties;
+    }
+
+    private ExportJob generateExportJob(String path, BrokerDesc broker) throws Exception {
+        ExportCommand command = new ExportCommand(ImmutableList.of("T1"), ImmutableList.of(), Optional.empty(),
+                path, ImmutableMap.of(), Optional.of(broker));
+        return generateExportJob(command);
+    }
+
+    private ExportJob generateExportJob(ExportCommand command) throws Exception {
+        // Inspect the job before registration so the test never starts an export task.
+        Method method = ExportCommand.class.getDeclaredMethod("generateExportJob",
+                ConnectContext.class, Map.class, TableName.class);
+        method.setAccessible(true);
+        return (ExportJob) method.invoke(command, connectContext, ImmutableMap.of(),
+                new TableName("internal", "export_test", "T1"));
+    }
 
     @Test
     void testEnableInt96TimestampsProperty() {
