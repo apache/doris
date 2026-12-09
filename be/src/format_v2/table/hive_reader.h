@@ -33,8 +33,10 @@ public:
     Status annotate_projected_column(const TFileScanSlotInfo& slot_info,
                                      format::ProjectedColumnBuildContext* context,
                                      format::ColumnDefinition* column) const override;
-    Status validate_projected_columns(
+#ifndef NDEBUG
+    void validate_projected_columns(
             const format::ProjectedColumnBuildContext& context) const override;
+#endif
 #ifdef BE_TEST
     Status TEST_annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema) {
         return annotate_file_schema(file_schema);

@@ -1058,7 +1058,9 @@ Status FileScannerV2::_build_projected_columns(const format::ITableReader& table
         _slot_id_to_global_index.emplace(slot_info.slot_id, global_index);
         _projected_columns.push_back(std::move(column));
     }
-    RETURN_IF_ERROR(table_reader.validate_projected_columns(build_context));
+#ifndef NDEBUG
+    table_reader.validate_projected_columns(build_context);
+#endif
     return Status::OK();
 }
 

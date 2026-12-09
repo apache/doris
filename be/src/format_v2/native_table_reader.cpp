@@ -2312,12 +2312,6 @@ int64_t NativeTableReader::condition_cache_hit_count() const {
     return _condition_cache_hit_count;
 }
 
-Status NativeTableReader::validate_projected_columns(
-        const ProjectedColumnBuildContext& context) const {
-    (void)context;
-    return Status::OK();
-}
-
 void NativeTableReader::mark_current_data_file_immutable() {
     DORIS_CHECK(_current_task != nullptr);
     DORIS_CHECK(_current_task->data_file != nullptr);

@@ -92,10 +92,10 @@ public:
     // Supply common table-global identities/default metadata using the pre-init build context.
     Status annotate_projected_column(const TFileScanSlotInfo&, ProjectedColumnBuildContext*,
                                      ColumnDefinition*) const override;
-    // Shared annotation imposes no additional whole-projection restriction.
-    Status validate_projected_columns(const ProjectedColumnBuildContext&) const override {
-        return Status::OK();
-    }
+#ifndef NDEBUG
+    // Shared annotation imposes no additional whole-projection invariant.
+    void validate_projected_columns(const ProjectedColumnBuildContext&) const override {}
+#endif
 #ifdef BE_TEST
     void TEST_set_condition_cache_hit_count(int64_t hits) { _condition_cache_hit_count = hits; }
     size_t TEST_batch_size() const { return _batch_size; }

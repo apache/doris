@@ -165,9 +165,6 @@ public:
     // Describe native task, mapping and physical-reader state without changing execution.
     std::string debug_string() const override;
 
-    // Accept the common pre-init projection contract; table-specific validation may refine it.
-    Status validate_projected_columns(const ProjectedColumnBuildContext& context) const override;
-
 protected:
     // The prepared resource remains owned by the scan task. Table-format readers mark it when their
     // snapshot protocol guarantees that a file path is never overwritten with different bytes.

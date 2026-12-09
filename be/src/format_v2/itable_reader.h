@@ -184,9 +184,11 @@ public:
                                              ProjectedColumnBuildContext* context,
                                              ColumnDefinition* column) const = 0;
 
-    // Finish validation after all projection annotations, also before init(). The context carries
-    // per-build bookkeeping so this phase does not depend on an initialized or open reader.
-    virtual Status validate_projected_columns(const ProjectedColumnBuildContext& context) const = 0;
+#ifndef NDEBUG
+    // Assert pre-init projection invariants after annotation. FE builds positional indexes from
+    // the same file slots, so unused entries indicate an internal contract violation, not bad data.
+    virtual void validate_projected_columns(const ProjectedColumnBuildContext& context) const = 0;
+#endif
 };
 } // namespace format
 } // namespace doris
