@@ -366,6 +366,15 @@ public:
         return Status::NotSupported("read_by_rowids not implement");
     }
 
+    enum class RowidSeekStats { NONE, COUNT, COUNT_AND_TIME };
+
+    // Scalar file readers account for seeks made during deferred predicate reads.
+    virtual Status read_by_rowids_with_seek_stats(const rowid_t* rowids, size_t count,
+                                                  MutableColumnPtr& dst,
+                                                  RowidSeekStats seek_stats) {
+        return read_by_rowids(rowids, count, dst);
+    }
+
     // Allow seek + next_batch for contiguous rowids when it returns the same values
     // without opening streams that read_by_rowids would skip.
     virtual bool supports_sequential_read_for_rowids() const { return false; }
@@ -594,6 +603,10 @@ public:
     Status read_by_rowids(const rowid_t* rowids, const size_t count,
                           MutableColumnPtr& dst) override;
 
+    Status read_by_rowids_with_seek_stats(const rowid_t* rowids, size_t count,
+                                          MutableColumnPtr& dst,
+                                          RowidSeekStats seek_stats) override;
+
     Status set_access_paths(const TColumnAccessPaths& all_access_paths,
                             const TColumnAccessPaths& predicate_access_paths) override;
 
@@ -642,6 +655,7 @@ protected:
 
 private:
     Status _seek_to_pos_in_page(ParsedPage* page, ordinal_t offset_in_page) const;
+    Status _seek_for_rowid_read(rowid_t rowid, RowidSeekStats seek_stats);
     Status _load_next_page(bool* eos);
     Status _read_data_page(const OrdinalPageIndexIterator& iter);
     Status _read_dict_data();

@@ -230,7 +230,8 @@ private:
                                                  uint16_t* sel_rowid_idx, size_t select_size,
                                                  MutableColumns* mutable_columns,
                                                  bool init_condition_cache = false,
-                                                 bool read_for_predicate = false);
+                                                 bool read_for_predicate = false,
+                                                 bool track_deferred_predicate_seeks = false);
     [[nodiscard]] Status _read_lazy_pruned_columns(Block* block);
 
     Status copy_column_data_by_selector(IColumn* input_col_ptr, MutableColumnPtr& output_col,

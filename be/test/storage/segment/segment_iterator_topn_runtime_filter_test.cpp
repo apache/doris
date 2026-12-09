@@ -523,6 +523,8 @@ TEST_F(SegmentIteratorLegacyPrefetchTest, FilteredLimitKeepsInitialPrefetchWindo
     EXPECT_EQ(_stats.block_lazy_read_seek_num, 0);
 }
 
+// The fixture intentionally exercises cache setup, score filtering, and ordinal-index state.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
 TEST_F(SegmentIteratorLegacyPrefetchTest, ScoreFilterRejectingAllRowsSkipsOrdinalIndex) {
     ASSERT_NO_FATAL_FAILURE(with_cached_segment([&](auto&, const auto&) {
         StorageReadOptions options(_stats);
@@ -546,7 +548,7 @@ TEST_F(SegmentIteratorLegacyPrefetchTest, ScoreFilterRejectingAllRowsSkipsOrdina
         ASSERT_TRUE(_segment->_create_column_meta_once(&_stats, &options.io_ctx).ok());
         std::shared_ptr<ColumnReader> value_reader;
         ASSERT_TRUE(_segment->get_column_reader_for_pruning(_tablet_schema->column(1), options,
-                                                           &value_reader)
+                                                            &value_reader)
                             .ok());
         const auto& ordinal_index = value_reader->_ordinal_index;
         ASSERT_NE(ordinal_index, nullptr);
@@ -688,6 +690,46 @@ protected:
                               8, schema, segment);
     }
 
+    void check_fragmented_deferred_predicate_seeks(bool enable_profile) {
+        SCOPED_TRACE(enable_profile);
+        _reader.reset();
+        _stats = OlapReaderStatistics {};
+        auto query_options = _state.query_options();
+        query_options.__set_enable_profile(enable_profile);
+        _state.set_query_options(query_options);
+        StorageReadOptions options(_stats);
+        options.runtime_state = &_state;
+        options.io_ctx.reader_type = ReaderType::READER_QUERY;
+        options.block_row_max = 8;
+        auto deferred = NullPredicate::create_shared(1, "c1", false, TYPE_INT);
+        options.column_predicates = {
+                ComparisonPredicateBase<TYPE_INT, PredicateType::NE>::create_shared(
+                        0, "c0", Field::create_field<TYPE_INT>(3)),
+                deferred};
+        ASSERT_TRUE(_segment->new_iterator(_schema, options, &_reader).ok());
+
+        auto block = _schema->create_read_block();
+        ASSERT_TRUE(_reader->next_batch(&block).ok());
+        const auto& scan = assert_cast<const SegmentIterator&>(*_reader);
+        ASSERT_EQ(scan._dense_short_circuit_predicates.size(), 1);
+        EXPECT_EQ(scan._dense_short_circuit_predicates.front(), deferred);
+        EXPECT_EQ(_stats.rows_vec_cond_filtered, 1);
+        EXPECT_EQ(deferred->_predicate_input_rows_counter->value(), 7);
+        const std::vector<int32_t> expected_ids {1, 2, 4, 5, 6, 7};
+        const auto& ids = assert_cast<const ColumnInt32&>(*block.get_by_position(0).column);
+        const auto& values = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+        EXPECT_TRUE(std::ranges::equal(ids.get_data(), expected_ids));
+        EXPECT_FALSE(values.has_null());
+        EXPECT_TRUE(std::ranges::equal(
+                assert_cast<const ColumnInt32&>(values.get_nested_column()).get_data(),
+                expected_ids, [](int32_t value, int32_t id) { return value == id * 10; }));
+
+        // The selected rowids are fragmented but all fit on the same predicate page.
+        EXPECT_EQ(_stats.predicate_column_read_seek_num, 1);
+        EXPECT_EQ(_stats.block_lazy_read_seek_num, 1);
+        EXPECT_EQ(_stats.block_lazy_read_seek_ns > 0, enable_profile);
+    }
+
     TabletSchemaSPtr _tablet_schema;
     ReadSchemaSPtr _schema;
     std::shared_ptr<Segment> _segment;
@@ -730,6 +772,14 @@ TEST_F(SegmentIteratorDenseSelectorIntegrationTest, DenseSelectorSurvivesReverse
         EXPECT_EQ(c1.get_data()[i], id * 10);
         EXPECT_EQ(c2.get_data()[i], id + 1000);
     }
+}
+
+TEST_F(SegmentIteratorDenseSelectorIntegrationTest, FragmentedDeferredPredicateCountsSeeks) {
+    _schema = std::make_shared<ReadSchema>(std::vector<TabletColumnPtr> {
+            _tablet_schema->columns()[0], _tablet_schema->columns()[1]});
+
+    ASSERT_NO_FATAL_FAILURE(check_fragmented_deferred_predicate_seeks(false));
+    ASSERT_NO_FATAL_FAILURE(check_fragmented_deferred_predicate_seeks(true));
 }
 
 TEST_F(SegmentIteratorDenseSelectorIntegrationTest, DenseShortCircuitSurvivesDeleteFiltering) {

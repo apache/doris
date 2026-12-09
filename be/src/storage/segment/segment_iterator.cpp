@@ -3084,8 +3084,8 @@ Status SegmentIterator::_read_columns_by_rowids(const std::vector<ColumnId>& rea
                                                 std::vector<rowid_t>& rowid_vector,
                                                 uint16_t* sel_rowid_idx, size_t select_size,
                                                 MutableColumns* mutable_columns,
-                                                bool init_condition_cache,
-                                                bool read_for_predicate) {
+                                                bool init_condition_cache, bool read_for_predicate,
+                                                bool track_deferred_predicate_seeks) {
     SCOPED_RAW_TIMER(&_opts.stats->lazy_read_ns);
     std::vector<rowid_t> rowids(select_size);
 
@@ -3158,6 +3158,12 @@ Status SegmentIterator::_read_columns_by_rowids(const std::vector<ColumnId>& rea
                 return Status::Error<ErrorCode::INTERNAL_ERROR>("nrows({}) != rows_read({})",
                                                                 select_size, rows_read);
             }
+        } else if (track_deferred_predicate_seeks) {
+            const auto seek_stats = _opts.runtime_state && _opts.runtime_state->enable_profile()
+                                            ? ColumnIterator::RowidSeekStats::COUNT_AND_TIME
+                                            : ColumnIterator::RowidSeekStats::COUNT;
+            RETURN_IF_ERROR(column_iter->read_by_rowids_with_seek_stats(
+                    rowids.data(), select_size, _current_columns[cid], seek_stats));
         } else {
             RETURN_IF_ERROR(
                     column_iter->read_by_rowids(rowids.data(), select_size, _current_columns[cid]));
@@ -3417,7 +3423,8 @@ Status SegmentIterator::_next_batch_internal(Block* block) {
                 // on dense, batch-local columns instead of the batch-indexed first read.
                 RETURN_IF_ERROR(_read_columns_by_rowids(_short_circuit_ordinals, _block_rowids,
                                                         _sel_rowid_idx.data(), _selected_size,
-                                                        &_current_columns, false, true));
+                                                        &_current_columns, false, true,
+                                                        /*track_deferred_predicate_seeks=*/true));
             }
 
             if (_selected_size > 0 && !_dense_short_circuit_predicates.empty()) {

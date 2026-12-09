@@ -119,6 +119,12 @@ public:
         return _inner->read_by_rowids(rowids, count, dst);
     }
 
+    Status read_by_rowids_with_seek_stats(const rowid_t* rowids, size_t count,
+                                          MutableColumnPtr& dst,
+                                          RowidSeekStats seek_stats) override {
+        return _inner->read_by_rowids_with_seek_stats(rowids, count, dst, seek_stats);
+    }
+
     ordinal_t get_current_ordinal() const override { return _inner->get_current_ordinal(); }
 
     Status get_row_ranges_by_zone_map(
