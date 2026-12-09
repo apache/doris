@@ -281,6 +281,103 @@ TEST_F(VDeltaLakeTableWriterTest, PreservesValidUtf8PartitionBytesAndNormalizesE
     }
 }
 
+TEST_F(VDeltaLakeTableWriterTest, NormalizesEmptyBinaryBeforeRoutingAndMaterialization) {
+    types[1] = make_nullable(std::make_shared<DataTypeVarbinary>());
+    exprs = MockSlotRef::create_mock_contexts(types);
+    for (auto mode : {TDeltaLakeColumnMappingMode::NONE, TDeltaLakeColumnMappingMode::NAME,
+                      TDeltaLakeColumnMappingMode::ID}) {
+        for (bool materialized : {false, true}) {
+            for (bool is_static : {false, true}) {
+                SCOPED_TRACE(testing::Message() << mode << ":" << materialized << ":" << is_static);
+                auto target = sink(true, materialized, mode);
+                auto& spec = target.deltalake_table_sink;
+                spec.write_schema.root_field.fields[1].field_ptr->type.__set_type(
+                        TPrimitiveType::VARBINARY);
+                if (is_static) {
+                    spec.__set_static_partition_values(
+                            {{spec.partition_column_logical_names[0], ""}});
+                }
+                const auto before = commits().size();
+                VDeltaLakeTableWriter writer(target, exprs);
+                ASSERT_TRUE(writer.open(&state, &profile).ok());
+                auto block = input({"", std::nullopt, "中"});
+                ASSERT_TRUE(writer.write_prepared_block(block).ok());
+                ASSERT_TRUE(writer.close(Status::OK()).ok());
+                const auto files = commits();
+                ASSERT_EQ(before + (is_static ? 1 : 2), files.size());
+                for (size_t i = before; i < files.size(); ++i) {
+                    const auto& file = files[i];
+                    const bool null = file.partition_null_mask[0];
+                    EXPECT_EQ(null ? "" : "中", file.partition_values[0]);
+                    EXPECT_EQ(null ? (is_static ? 3 : 2) : 1, file.row_count);
+                    check_file(file, materialized ? 2 : 1,
+                               materialized && null ? file.row_count : 0);
+                }
+            }
+        }
+    }
+}
+
+TEST_F(VDeltaLakeTableWriterTest, RejectsEmptyBinaryForRequiredPartitionsBeforeOpeningFiles) {
+    types[1] = make_nullable(std::make_shared<DataTypeVarbinary>());
+    exprs = MockSlotRef::create_mock_contexts(types);
+    for (auto mode : {TDeltaLakeColumnMappingMode::NONE, TDeltaLakeColumnMappingMode::NAME,
+                      TDeltaLakeColumnMappingMode::ID}) {
+        for (bool materialized : {false, true}) {
+            for (bool is_static : {false, true}) {
+                auto target = sink(true, materialized, mode);
+                auto& spec = target.deltalake_table_sink;
+                auto& field = *spec.write_schema.root_field.fields[1].field_ptr;
+                field.type.__set_type(TPrimitiveType::VARBINARY);
+                field.__set_is_optional(false);
+                if (is_static) {
+                    spec.__set_static_partition_values(
+                            {{spec.partition_column_logical_names[0], ""}});
+                }
+                VDeltaLakeTableWriter writer(target, exprs);
+                ASSERT_TRUE(writer.open(&state, &profile).ok());
+                auto block = input({""});
+                EXPECT_EQ(ErrorCode::DATA_QUALITY_ERROR, writer.write_prepared_block(block).code());
+                EXPECT_TRUE(fs::is_empty(root));
+            }
+        }
+    }
+}
+
+TEST_F(VDeltaLakeTableWriterTest, NormalizesBinaryInMixedStaticAndDynamicPartitions) {
+    types[1] = make_nullable(std::make_shared<DataTypeVarbinary>());
+    types.push_back(types[1]);
+    exprs = MockSlotRef::create_mock_contexts(types);
+    for (auto mode : {TDeltaLakeColumnMappingMode::NONE, TDeltaLakeColumnMappingMode::NAME,
+                      TDeltaLakeColumnMappingMode::ID}) {
+        for (bool materialized : {false, true}) {
+            auto target = sink(true, materialized, mode);
+            auto& spec = target.deltalake_table_sink;
+            spec.write_schema.root_field.fields[1].field_ptr->type.__set_type(
+                    TPrimitiveType::VARBINARY);
+            spec.write_schema.root_field.fields.push_back(
+                    deltalake::test::field("q", TPrimitiveType::VARBINARY, true, 3));
+            spec.partition_column_indices.push_back(2);
+            spec.partition_column_physical_names.push_back("q");
+            spec.partition_column_logical_names.push_back("q");
+            spec.__set_static_partition_values({{"q", ""}});
+            const auto before = commits().size();
+            VDeltaLakeTableWriter writer(target, exprs);
+            ASSERT_TRUE(writer.open(&state, &profile).ok());
+            auto block = input({"", "中"});
+            block.insert({block.get_by_position(1).column, types[2], "q"});
+            ASSERT_TRUE(writer.write_prepared_block(block).ok());
+            ASSERT_TRUE(writer.close(Status::OK()).ok());
+            const auto files = commits();
+            ASSERT_EQ(before + 2, files.size());
+            for (size_t i = before; i < files.size(); ++i) {
+                EXPECT_TRUE(files[i].partition_null_mask[1]);
+                EXPECT_EQ("", files[i].partition_values[1]);
+            }
+        }
+    }
+}
+
 TEST_F(VDeltaLakeTableWriterTest, StaticPartitionsReplaceUnusedMalformedInput) {
     auto target = sink();
     target.deltalake_table_sink.__set_static_partition_values({{"p", "😀"}});

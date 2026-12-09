@@ -63,6 +63,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 
 import java.math.BigDecimal;
@@ -313,6 +314,28 @@ class DeltaLakeWriteSchemaTest {
         Assertions.assertThrows(DorisConnectorException.class, () -> schema.partitionValues(file));
         file.setPartitionNullMask(List.of(true));
         Assertions.assertThrows(DorisConnectorException.class, () -> schema.partitionValues(file));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"string,false,true", "binary,false,true", "string,true,true", "binary,true,true",
+            "string,false,false", "binary,false,false", "string,true,false", "binary,true,false"})
+    void normalizesOnlyConsistentEmptyPartitionReports(String kind, boolean materialized, boolean nullable) {
+        DataType type = "binary".equals(kind) ? BinaryType.BINARY : StringType.STRING;
+        var schema = new DeltaLakeWriteSchema(new StructType().add("p", type, nullable), NONE,
+                List.of("p"), materialized, Map.of());
+        var file = new TDeltaLakeCommitData().setPartitionValues(List.of(""))
+                .setPartitionNullMask(List.of(false));
+        if (materialized || !nullable) {
+            Assertions.assertThrows(DorisConnectorException.class, () -> schema.partitionValues(file));
+        } else {
+            Assertions.assertNull(schema.partitionValues(file).get("p").getValue());
+        }
+        file.setPartitionNullMask(List.of(true));
+        if (nullable) {
+            Assertions.assertNull(schema.partitionValues(file).get("p").getValue());
+        } else {
+            Assertions.assertThrows(DorisConnectorException.class, () -> schema.partitionValues(file));
+        }
     }
 
     private static TDeltaLakeCommitData report(long rows, Map<String, String> min, Map<String, String> max,

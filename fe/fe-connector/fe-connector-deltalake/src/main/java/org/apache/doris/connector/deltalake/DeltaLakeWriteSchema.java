@@ -247,7 +247,12 @@ final class DeltaLakeWriteSchema {
             StructField partition = logicalSchema.at(partitionIndices.get(i));
             String text = values.get(i);
             DataType type = partition.getDataType();
-            boolean isNull = nulls.get(i) || (type instanceof StringType && text.isEmpty());
+            boolean empty = text.isEmpty() && (type instanceof StringType || type instanceof BinaryType);
+            if (materialized && !nulls.get(i) && empty) {
+                throw new DorisConnectorException("Unnormalized empty materialized Delta partition column "
+                        + partition.getName());
+            }
+            boolean isNull = nulls.get(i) || empty;
             if (isNull && !partition.isNullable()) {
                 throw new DorisConnectorException("NULL for NOT NULL Delta partition column " + partition.getName());
             }

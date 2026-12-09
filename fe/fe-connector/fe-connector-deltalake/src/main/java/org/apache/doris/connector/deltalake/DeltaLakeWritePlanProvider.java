@@ -288,15 +288,17 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
                 throw new DorisConnectorException("Duplicate Delta Lake partition column: " + name);
             }
             String value = entry.getValue();
-            if (value == null || (value.isEmpty() && field.getDataType() instanceof StringType)) {
+            if (value != null && field.getDataType() instanceof BinaryType) {
+                value = binaryPartition(value);
+            }
+            if (value == null || (value.isEmpty() && (field.getDataType() instanceof StringType
+                    || field.getDataType() instanceof BinaryType))) {
                 if (!field.isNullable()) {
                     throw new DorisConnectorException("NULL static value for required Delta Lake partition " + name);
                 }
                 nulls.add(name);
             } else {
-                if (field.getDataType() instanceof BinaryType) {
-                    value = binaryPartition(value);
-                } else if (field.getDataType() instanceof StringType) {
+                if (field.getDataType() instanceof StringType) {
                     // Thrift would replace an unpaired UTF-16 surrogate with '?' in the partition key.
                     try {
                         StandardCharsets.UTF_8.newEncoder().onMalformedInput(CodingErrorAction.REPORT)

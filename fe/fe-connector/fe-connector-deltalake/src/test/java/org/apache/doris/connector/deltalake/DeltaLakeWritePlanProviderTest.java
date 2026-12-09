@@ -272,6 +272,23 @@ class DeltaLakeWritePlanProviderTest {
         Assertions.assertEquals(value.isEmpty() ? Set.of("P") : Set.of(), sink.getStaticPartitionNullKeys());
     }
 
+    @ParameterizedTest
+    @CsvSource({"true,0x", "false,0x", "true,0xE4B8AD", "false,0xE4B8AD"})
+    void decodesBinaryBeforeCheckingStaticPartitionNullability(boolean nullable, String hex) throws Exception {
+        version(0, new StructType().add("ID", IntegerType.INTEGER).add("P", BinaryType.BINARY, nullable),
+                LEGACY, Map.of());
+        var writes = connector.getWritePlanProvider();
+        if (!nullable && "0x".equals(hex)) {
+            var failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> writes.planWrite(session, bind(Map.of("p", hex))));
+            Assertions.assertTrue(failure.getMessage().contains("NULL static value"));
+            return;
+        }
+        var sink = writes.planWrite(session, bind(Map.of("p", hex))).getDataSink().getDeltalakeTableSink();
+        Assertions.assertEquals("0x".equals(hex) ? Set.of("P") : Set.of(), sink.getStaticPartitionNullKeys());
+        Assertions.assertEquals("0x".equals(hex) ? Map.of() : Map.of("P", "中"), sink.getStaticPartitionValues());
+    }
+
     @Test
     void defaultsAndStaticPartitionValidation() throws Exception {
         version(0, new StructType().add("ID", IntegerType.INTEGER).add("P", StringType.STRING, false),

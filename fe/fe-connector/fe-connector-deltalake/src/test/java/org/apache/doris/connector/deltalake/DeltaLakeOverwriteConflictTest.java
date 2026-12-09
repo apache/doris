@@ -42,6 +42,7 @@ import io.delta.kernel.internal.actions.AddFile;
 import io.delta.kernel.internal.actions.Metadata;
 import io.delta.kernel.internal.actions.Protocol;
 import io.delta.kernel.transaction.DataLayoutSpec;
+import io.delta.kernel.types.BinaryType;
 import io.delta.kernel.types.BooleanType;
 import io.delta.kernel.types.DataType;
 import io.delta.kernel.types.DateType;
@@ -414,6 +415,22 @@ class DeltaLakeOverwriteConflictTest extends DeltaLakeWriteTestBase {
             }
         }
         Assertions.assertTrue(actions(2, "add").get(0).path("partitionValues").path("p").isNull());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"STATIC_PARTITION", "DYNAMIC_PARTITION", "WHOLE_TABLE"})
+    void emptyBinaryWriteTargetsNullButPreservesHistoricalEmptyBinary(String mode) throws Exception {
+        Snapshot base = seedEmptyAndNullPartitions(BinaryType.BINARY);
+        var tx = overwrite(base, DeltaLakeOverwrite.Mode.valueOf(mode), Map.of("p", ""));
+        tx.addCommitData(serialize(data("p=__HIVE_DEFAULT_PARTITION__/" + name(QUERY, 1), List.of(""))
+                .setPartitionNullMask(List.of(false))));
+        tx.commit();
+        Set<String> removed = new HashSet<>();
+        actions(2, "remove").forEach(remove -> removed.add(remove.path("path").asText()));
+        Assertions.assertEquals("WHOLE_TABLE".equals(mode) ? Set.of(name(SEED, 1), name(SEED, 2))
+                : Set.of(name(SEED, 2)), removed);
+        Assertions.assertTrue(actions(2, "add").get(0).path("partitionValues").path("p").isNull());
+        Assertions.assertEquals(!"WHOLE_TABLE".equals(mode), activeNames().contains(name(SEED, 1)));
     }
 
     @ParameterizedTest

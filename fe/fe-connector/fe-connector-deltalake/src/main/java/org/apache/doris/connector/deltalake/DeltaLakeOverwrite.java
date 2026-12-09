@@ -23,8 +23,10 @@ import org.apache.doris.thrift.TDeltaLakeCommitData;
 import org.apache.doris.thrift.TDeltaLakeTableSink;
 
 import io.delta.kernel.Snapshot;
+import io.delta.kernel.types.BinaryType;
 import io.delta.kernel.types.DoubleType;
 import io.delta.kernel.types.FloatType;
+import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructField;
 
 import java.time.ZoneId;
@@ -78,6 +80,14 @@ record DeltaLakeOverwrite(Mode mode, Map<String, String> staticValues, ZoneId zo
             return value;
         }
 
+        String written(String text, ZoneId zone) {
+            if ("".equals(text) && (field.getDataType() instanceof StringType
+                    || field.getDataType() instanceof BinaryType)) {
+                return null;
+            }
+            return canonical(text, zone);
+        }
+
         String logged(Map<String, String> values, ZoneId zone) {
             if (!values.containsKey(physicalName)) {
                 throw new DorisConnectorException("Missing Delta partition column " + physicalName);
@@ -101,10 +111,10 @@ record DeltaLakeOverwrite(Mode mode, Map<String, String> staticValues, ZoneId zo
         }
         Set<List<String>> keys = new HashSet<>();
         if (mode == Mode.STATIC_PARTITION) {
-            keys.add(columns.stream().map(c -> c.canonical(staticValues.get(c.field.getName()), zone)).toList());
+            keys.add(columns.stream().map(c -> c.written(staticValues.get(c.field.getName()), zone)).toList());
         }
         for (TDeltaLakeCommitData file : files) {
-            List<String> key = columns.stream().map(c -> c.canonical(file.getPartitionNullMask().get(c.index)
+            List<String> key = columns.stream().map(c -> c.written(file.getPartitionNullMask().get(c.index)
                     ? null : file.getPartitionValues().get(c.index), zone)).toList();
             if (mode == Mode.DYNAMIC_PARTITION) {
                 keys.add(key);

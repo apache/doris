@@ -79,9 +79,11 @@ Status normalize_partition_column(ColumnWithTypeAndName& column, const TField& f
                                   const cctz::time_zone& zone) {
     size_t rows = column.column->size();
     auto type = remove_nullable(column.type);
-    const bool string_type = is_string_type(type->get_primitive_type());
+    // New empty text/binary partition input denotes NULL, including materialized columns.
+    const bool empty_is_null = is_string_type(type->get_primitive_type()) ||
+                               type->get_primitive_type() == TYPE_VARBINARY;
     if (literal != nullptr || static_null) {
-        bool is_null = static_null || (string_type && literal->empty());
+        bool is_null = static_null || (empty_is_null && literal->empty());
         // Preserve the instant supplied by a static offset, including the second occurrence of a
         // repeated local hour. Re-encoding it as a DATETIMEV2 wall time would lose the offset.
         if (type->get_primitive_type() == TYPE_DATETIMEV2 && field.timestamp_is_adjusted_to_utc) {
@@ -101,7 +103,7 @@ Status normalize_partition_column(ColumnWithTypeAndName& column, const TField& f
             column.type = make_nullable(type);
         }
         column.column = ColumnConst::create(constant, rows)->convert_to_full_column_if_const();
-    } else if (string_type) {
+    } else if (empty_is_null) {
         // Avoid copying the string payload. Exchange just the null map when this block contains "".
         ColumnPtr nested = remove_nullable(column.column);
         auto nulls = ColumnUInt8::create();
