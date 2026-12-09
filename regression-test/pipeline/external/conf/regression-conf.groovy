@@ -198,6 +198,14 @@ max_failure_num=50
 
 externalEnvIp="127.0.0.1"
 
+// External starts the standalone MinIO fixture with a writable test-bucket.
+// Keep its export writes separate from the regression input bucket.
+exportMinioPort = 19000
+exportMinioBucket = "test-bucket"
+exportMinioRegion = "us-east-1"
+exportMinioAccessKey = "minioadmin"
+exportMinioSecretKey = "minioadmin"
+
 enablePaimonTest=true
 
 hdfs_port=8020

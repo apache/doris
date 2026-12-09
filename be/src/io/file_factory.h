@@ -121,10 +121,8 @@ public:
     static Status create_pipe_reader(const TUniqueId& load_id, io::FileReaderSPtr* file_reader,
                                      RuntimeState* runtime_state, bool need_schema);
 
-    static Result<TFileType::type> convert_storage_type(TStorageBackendType::type type) {
+    static Result<TFileType::type> outfile_file_type(TStorageBackendType::type type) {
         switch (type) {
-        case TStorageBackendType::LOCAL:
-            return TFileType::FILE_LOCAL;
         case TStorageBackendType::S3:
             return TFileType::FILE_S3;
         case TStorageBackendType::AZURE:
@@ -135,7 +133,8 @@ public:
         case TStorageBackendType::JFS:
             return TFileType::FILE_HDFS;
         default:
-            return ResultError(Status::FatalError("not match type to convert, from type:{}", type));
+            return ResultError(
+                    Status::NotSupported("Unsupported storage type for OUTFILE: {}", type));
         }
     }
 
