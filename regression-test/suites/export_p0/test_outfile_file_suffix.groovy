@@ -40,7 +40,8 @@ suite("test_outfile_file_suffix", "p0") {
     def table_name = "test_outfile_file_suffix"
     create_table(table_name)
 
-    def outFilePath = """s3://${bucket}/outfile_"""
+    String outputPrefix = "outfile/${table_name}/${UUID.randomUUID()}/"
+    String outFilePath = "s3://${bucket}/${outputPrefix}outfile_"
     def csv_suffix_result = { file_suffix, file_format ->
         def result = sql """
                 select * from ${table_name}
@@ -57,17 +58,28 @@ suite("test_outfile_file_suffix", "p0") {
         return result[0][3]
     }
 
-    def file_suffix = "txt";
-    def file_format = "csv";
-    def outfile_url = csv_suffix_result(file_suffix, file_format);
-    print("http://${bucket}.${s3_endpoint}${outfile_url.substring(5 + bucket.length(), outfile_url.length() - 1)}0.${file_suffix}")
-    qt_select """ select * from s3(
-                "uri" = "http://${bucket}.${s3_endpoint}${outfile_url.substring(5 + bucket.length(), outfile_url.length() - 1)}0.${file_suffix}",
-                "ACCESS_KEY"= "${ak}",
-                "SECRET_KEY" = "${sk}",
-                "format" = "${file_format}",
-                "provider" = "${getS3Provider()}",
-                "region" = "${region}"
-            );
-            """
+    try {
+        def file_suffix = "txt";
+        def file_format = "csv";
+        def outfile_url = csv_suffix_result(file_suffix, file_format);
+        print("http://${bucket}.${s3_endpoint}${outfile_url.substring(5 + bucket.length(), outfile_url.length() - 1)}0.${file_suffix}")
+        qt_select """ select * from s3(
+                    "uri" = "http://${bucket}.${s3_endpoint}${outfile_url.substring(5 + bucket.length(), outfile_url.length() - 1)}0.${file_suffix}",
+                    "ACCESS_KEY"= "${ak}",
+                    "SECRET_KEY" = "${sk}",
+                    "format" = "${file_format}",
+                    "provider" = "${getS3Provider()}",
+                    "region" = "${region}"
+                );
+                """
+    } finally {
+        def client = getS3Client()
+        def listing = client.listObjects(bucket, outputPrefix)
+        def keys = listing.objectSummaries.collect { it.key }
+        while (listing.isTruncated()) {
+            listing = client.listNextBatchOfObjects(listing)
+            keys.addAll(listing.objectSummaries.collect { it.key })
+        }
+        keys.each { client.deleteObject(bucket, it) }
+    }
 }
