@@ -19,15 +19,16 @@ suite("test_variant_desc_completeness", "nonConcurrent") {
     if (isCloudMode()) {
         return
     }
+    sql "SET debug_variant_enable_doc_mode = false"
+    def variantV2Function = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant" : ""
     sql "DROP TABLE IF EXISTS variant_desc_completeness"
     sql """CREATE TABLE variant_desc_completeness (id INT, payload VARIANT<PROPERTIES(
-            "variant_enable_doc_mode" = "false",
             "variant_doc_materialization_min_rows" = "0",
             "variant_max_subcolumns_count" = "8")>)
         DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES ("replication_num" = "1", "disable_auto_compaction" = "true",
                     "storage_format" = "V3")"""
-    sql """INSERT INTO variant_desc_completeness VALUES (1, PARSE_TO_VARIANT('{"expected_key":10}'))"""
+    sql """INSERT INTO variant_desc_completeness VALUES (1, ${variantV2Function}('{"expected_key":10}'))"""
     sql "SET describe_extend_variant_column = true"
     def tablet = sql_return_maparray("SHOW TABLETS FROM variant_desc_completeness")[0].TabletId
     def point = "LocalFileReader::read_at_impl.io_error"

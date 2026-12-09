@@ -25,10 +25,11 @@ suite("test_cloud_variant_desc_rowset_schema", "cloud_p0,multi_cluster,docker") 
         assertNotEquals(writer, reader)
         sql "USE @${writer}"
         sql "SET describe_extend_variant_column = true"
+        sql "SET debug_variant_enable_doc_mode = false"
+        def variantV2Function = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant" : ""
         sql "DROP TABLE IF EXISTS cloud_variant_desc_rowset_schema"
 
         def variantType = """VARIANT<PROPERTIES(
-            "variant_enable_doc_mode" = "false",
             "variant_enable_nested_group" = "false",
             "variant_doc_materialization_min_rows" = "0",
             "variant_max_subcolumns_count" = "8")>"""
@@ -38,7 +39,7 @@ suite("test_cloud_variant_desc_rowset_schema", "cloud_p0,multi_cluster,docker") 
             PROPERTIES ("replication_num" = "1", "light_schema_change" = "true",
                         "disable_auto_compaction" = "true", "storage_format" = "V3")
         """
-        sql """INSERT INTO cloud_variant_desc_rowset_schema VALUES (1, parse_to_variant('{"initial_key":1}'))"""
+        sql """INSERT INTO cloud_variant_desc_rowset_schema VALUES (1, ${variantV2Function}('{"initial_key":1}'))"""
 
         // Warm the reader's tablet before changing its schema from the writer.
         sql "USE @${reader}"
@@ -47,7 +48,7 @@ suite("test_cloud_variant_desc_rowset_schema", "cloud_p0,multi_cluster,docker") 
         sql "ALTER TABLE cloud_variant_desc_rowset_schema ADD COLUMN extra ${variantType}"
         sql """
             INSERT INTO cloud_variant_desc_rowset_schema
-            VALUES (2, parse_to_variant('{}'), parse_to_variant('{"old_key":7}'))
+            VALUES (2, ${variantV2Function}('{}'), ${variantV2Function}('{"old_key":7}'))
         """
         sql "USE @${reader}"
         checkFields("after_add")
@@ -67,7 +68,7 @@ suite("test_cloud_variant_desc_rowset_schema", "cloud_p0,multi_cluster,docker") 
         sql "USE @${writer}"
         sql """
             INSERT INTO cloud_variant_desc_rowset_schema
-            VALUES (3, parse_to_variant('{}'), parse_to_variant('{"new_key":8}'))
+            VALUES (3, ${variantV2Function}('{}'), ${variantV2Function}('{"new_key":8}'))
         """
         sql "USE @${reader}"
         checkFields("after_readd_write")

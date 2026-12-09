@@ -16,11 +16,12 @@
 // under the License.
 
 suite("test_variant_desc_rollup", "p0") {
+    sql "SET debug_variant_enable_doc_mode = false"
+    def variantV2Function = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant" : ""
     sql "DROP TABLE IF EXISTS variant_desc_rollup"
     sql """
         CREATE TABLE variant_desc_rollup (
             id INT, pad INT, v VARIANT<PROPERTIES(
-                "variant_enable_doc_mode" = "false",
                 "variant_enable_nested_group" = "false",
                 "variant_doc_materialization_min_rows" = "0",
                 "variant_max_subcolumns_count" = "8")>
@@ -29,13 +30,13 @@ suite("test_variant_desc_rollup", "p0") {
         PROPERTIES ("replication_num" = "1", "light_schema_change" = "true",
                     "disable_auto_compaction" = "true")
     """
-    sql """INSERT INTO variant_desc_rollup VALUES (1, 10, PARSE_TO_VARIANT('{"key":1}'))"""
+    sql """INSERT INTO variant_desc_rollup VALUES (1, 10, ${variantV2Function}('{"key":1}'))"""
     sql "ALTER TABLE variant_desc_rollup ADD ROLLUP variant_desc_rollup_idx(id, v)"
     waitForSchemaChangeDone {
         sql "SHOW ALTER TABLE ROLLUP WHERE TableName='variant_desc_rollup' ORDER BY CreateTime DESC LIMIT 1"
         time 120
     }
-    sql """INSERT INTO variant_desc_rollup VALUES (2, 20, PARSE_TO_VARIANT('{"key":2}'))"""
+    sql """INSERT INTO variant_desc_rollup VALUES (2, 20, ${variantV2Function}('{"key":2}'))"""
 
     def dbName = sql("SELECT DATABASE()")[0][0]
     def dbId = get_database_id("internal", dbName)

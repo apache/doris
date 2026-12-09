@@ -35,10 +35,11 @@ suite("test_cloud_variant_desc_rpc_lock", "p0") {
     def masterUrl = context.config.jdbcUrl.replaceFirst("(?<=//)[^/]+", "${master.Host}:${master.QueryPort}")
     connect(context.config.jdbcUser, context.config.jdbcPassword, masterUrl) {
         sql "USE `${dbName}`"
+        sql "SET debug_variant_enable_doc_mode = false"
+        def variantV2Function = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant" : ""
         sql "DROP TABLE IF EXISTS cloud_variant_desc_rpc_lock"
         sql """
             CREATE TABLE cloud_variant_desc_rpc_lock (id INT, payload VARIANT<PROPERTIES(
-                    "variant_enable_doc_mode" = "false",
                     "variant_doc_materialization_min_rows" = "0",
                     "variant_max_subcolumns_count" = "8")>)
             DUPLICATE KEY(id)
@@ -46,7 +47,7 @@ suite("test_cloud_variant_desc_rpc_lock", "p0") {
             DISTRIBUTED BY HASH(id) BUCKETS 1
             PROPERTIES ("light_schema_change" = "true")
         """
-        sql """INSERT INTO cloud_variant_desc_rpc_lock VALUES (0, PARSE_TO_VARIANT('{"detail":1}'))"""
+        sql """INSERT INTO cloud_variant_desc_rpc_lock VALUES (0, ${variantV2Function}('{"detail":1}'))"""
         sql "SELECT * FROM cloud_variant_desc_rpc_lock LIMIT 1"
 
         def dbId = get_database_id("internal", dbName)
@@ -114,13 +115,12 @@ suite("test_cloud_variant_desc_rpc_lock", "p0") {
             sql """
                 ALTER TABLE cloud_variant_desc_rpc_lock ADD COLUMN extra_payload
                 VARIANT<PROPERTIES(
-                        "variant_enable_doc_mode" = "false",
                         "variant_doc_materialization_min_rows" = "0",
                         "variant_max_subcolumns_count" = "8")>
             """
             sql """
                 INSERT INTO cloud_variant_desc_rpc_lock (id, payload, extra_payload)
-                VALUES (1, PARSE_TO_VARIANT('{"detail":2}'), PARSE_TO_VARIANT('{"new_key":3}'))
+                VALUES (1, ${variantV2Function}('{"detail":2}'), ${variantV2Function}('{"new_key":3}'))
             """
             sql "SELECT CAST(extra_payload AS STRING) FROM cloud_variant_desc_rpc_lock WHERE id = 1"
         }

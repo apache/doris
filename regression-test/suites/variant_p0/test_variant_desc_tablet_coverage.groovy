@@ -16,11 +16,12 @@
 // under the License.
 
 suite("test_variant_desc_tablet_coverage", "p0") {
+    sql "SET debug_variant_enable_doc_mode = false"
+    def variantV2Function = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant" : ""
     sql "DROP TABLE IF EXISTS variant_desc_tablet_coverage"
     sql """
         CREATE TABLE variant_desc_tablet_coverage (
             id INT, payload VARIANT<PROPERTIES(
-                "variant_enable_doc_mode" = "false",
                 "variant_doc_materialization_min_rows" = "0",
                 "variant_max_subcolumns_count" = "8")>
         ) DUPLICATE KEY(id)
@@ -35,9 +36,9 @@ suite("test_variant_desc_tablet_coverage", "p0") {
     sql "ALTER TABLE variant_desc_tablet_coverage ADD PARTITION p_empty VALUES LESS THAN (30)"
     sql """
         INSERT INTO variant_desc_tablet_coverage VALUES
-            (0, PARSE_TO_VARIANT('{"k0":1}')), (1, PARSE_TO_VARIANT('{"k1":1}')),
-            (2, PARSE_TO_VARIANT('{"k2":1}')), (3, PARSE_TO_VARIANT('{"k3":1}')),
-            (10, PARSE_TO_VARIANT('{"narrow":1}'))
+            (0, ${variantV2Function}('{"k0":1}')), (1, ${variantV2Function}('{"k1":1}')),
+            (2, ${variantV2Function}('{"k2":1}')), (3, ${variantV2Function}('{"k3":1}')),
+            (10, ${variantV2Function}('{"narrow":1}'))
     """
 
     // Give every wide tablet its own path so the result reveals the sample size.
@@ -93,7 +94,7 @@ suite("test_variant_desc_tablet_coverage", "p0") {
     assertTrue(variantPaths("DESC variant_desc_tablet_coverage PARTITION (p_narrow)").isEmpty())
     assertTrue(variantPaths("DESC variant_desc_tablet_coverage PARTITION (p_empty)").isEmpty())
 
-    sql """INSERT INTO variant_desc_tablet_coverage VALUES (11, PARSE_TO_VARIANT('{"later":1}'))"""
+    sql """INSERT INTO variant_desc_tablet_coverage VALUES (11, ${variantV2Function}('{"later":1}'))"""
     sql "SET max_fetch_remote_schema_tablet_count = 8"
     def updatedPaths = allPaths + ["payload.later"]
     assertEquals(updatedPaths.sort(), variantPaths("DESC variant_desc_tablet_coverage"))

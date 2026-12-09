@@ -23,10 +23,11 @@ suite("test_variant_desc_rpc_lock", "nonConcurrent") {
         return
     }
 
+    sql "SET debug_variant_enable_doc_mode = false"
+    def variantV2Function = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant" : ""
     sql "DROP TABLE IF EXISTS variant_desc_rpc_lock"
     sql """
         CREATE TABLE variant_desc_rpc_lock (id INT, payload VARIANT<PROPERTIES(
-                "variant_enable_doc_mode" = "false",
                 "variant_doc_materialization_min_rows" = "0",
                 "variant_max_subcolumns_count" = "8")>)
         DUPLICATE KEY(id)
@@ -34,7 +35,7 @@ suite("test_variant_desc_rpc_lock", "nonConcurrent") {
         DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES ("replication_num" = "1")
     """
-    sql """INSERT INTO variant_desc_rpc_lock VALUES (0, PARSE_TO_VARIANT('{"detail":1}'))"""
+    sql """INSERT INTO variant_desc_rpc_lock VALUES (0, ${variantV2Function}('{"detail":1}'))"""
     sql "SELECT * FROM variant_desc_rpc_lock LIMIT 1"
 
     def waitForResponse = "FetchRemoteTabletSchemaUtil.fetch.waitForResponse"
