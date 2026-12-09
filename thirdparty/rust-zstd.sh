@@ -27,7 +27,7 @@ write_rust_zstd_config() {
     prefix="${prefix//\"/\\\"}"
     : >"${config}"
     for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
-            x86_64-apple-darwin aarch64-apple-darwin; do
+        x86_64-apple-darwin aarch64-apple-darwin; do
         cat >>"${config}" <<EOF
 [target.${target}.zstd]
 rustc-link-lib = ["static:-bundle=zstd"]

@@ -787,6 +787,13 @@ under the License.
              needs parquet-hadoop (ParquetFileReader / ParquetReadOptions) + parquet-column
              (column / schema / example.data / io record readers). Replaces the old parquet-avro
              declaration, whose only extra was the unused avro bridge. -->
+        <!-- Pin the FE host codec without changing connector or BE JVM plugin dependencies. -->
+        <dependency>
+            <groupId>com.github.luben</groupId>
+            <artifactId>zstd-jni</artifactId>
+            <version>1.6.0-1</version>
+            <scope>runtime</scope>
+        </dependency>
         <dependency>
             <groupId>org.apache.parquet</groupId>
             <artifactId>parquet-hadoop</artifactId>
@@ -1036,6 +1043,22 @@ under the License.
                 </configuration>
             </plugin>
             <plugin>
+                <artifactId>maven-dependency-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <id>host-runtime-classpath</id>
+                        <phase>generate-test-resources</phase>
+                        <goals>
+                            <goal>build-classpath</goal>
+                        </goals>
+                        <configuration>
+                            <includeScope>runtime</includeScope>
+                            <outputFile>${project.build.directory}/host-runtime-classpath.txt</outputFile>
+                        </configuration>
+                    </execution>
+                </executions>
+            </plugin>
+            <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-surefire-plugin</artifactId>
                 <configuration>
@@ -1044,6 +1067,9 @@ under the License.
                     <!-->not reuse forked jvm, so that each unit test will run in separate jvm. to avoid singleton conflict<-->
                     <reuseForks>false</reuseForks>
                     <useFile>false</useFile>
+                    <systemPropertyVariables>
+                        <fe.host.runtime.classpath>${project.build.directory}/host-runtime-classpath.txt</fe.host.runtime.classpath>
+                    </systemPropertyVariables>
                     <argLine>
                         -Xmx1024m ${fe.ut.jvm.args} --add-reads=org.apache.arrow.flight.core=ALL-UNNAMED --add-opens=java.base/java.nio=org.apache.arrow.memory.core,ALL-UNNAMED @{argLine}
                     </argLine>

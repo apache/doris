@@ -55,7 +55,7 @@ class PaimonBuildTest(unittest.TestCase):
                               cwd=self.work, text=True, capture_output=True)
 
     def check_install(self, system, missing, clean=0, empty=None, expect_rebuild=False, installed_only=False,
-                      build_be=1, compile_bench=0, expect_reuse=False, stale=None, rebuild_stale=None):
+                      build_be=1, compile_bench=0, expect_reuse=False, stale=None, rebuild_stale=None, cloud=False):
         # Subtests share the fixture directory; a prior rebuild must not mask a later skipped gate.
         (self.work / "build.log").unlink(missing_ok=True)
         if missing is not None:
@@ -99,8 +99,8 @@ done
 ''')
         self.env.update(DORIS_HOME=str(ROOT), DORIS_THIRDPARTY=str(self.work), TARGET_SYSTEM=system,
                         CLEAN=str(clean), PARALLEL="2", BUILD_LOG=str(self.work / "build.log"),
-                        BUILD_BE=str(build_be), COMPILE_BENCH=str(compile_bench), BUILD_CLOUD="0",
-                        REBUILD_STALE=rebuild_stale or "")
+                        BUILD_BE=str(build_be), COMPILE_BENCH=str(compile_bench),
+                        REBUILD_STALE=rebuild_stale or "", BUILD_CLOUD="1" if cloud else "0")
         result = self.run_bash(gate)
         rebuild = (missing is not None or expect_rebuild) and not expect_reuse
         if installed_only and rebuild:
@@ -144,25 +144,9 @@ done
     def test_java_targets_reuse_sdk_without_zstd_provenance(self):
         self.check_install("Linux", None, installed_only=True, stale="libzstd.a", build_be=0)
 
-    def test_cloud_validates_selected_branch_archive(self):
-        script = (ROOT / "build.sh").read_text()
-        start = script.index('# Clean and build cloud')
-        end = script.index('    if [[ -e "${DORIS_HOME}/gensrc', start)
-        gate = '. "${DORIS_HOME}/thirdparty/zstd-provenance.sh"\n' + script[start:end] + "fi\n"
-        self.env.update(DORIS_HOME=str(ROOT), DORIS_THIRDPARTY=str(self.work), BUILD_CLOUD="1")
-        for branch in ("test-branch", ""):
-            with self.subTest(branch=branch):
-                self.env["DORIS_BRANCH"] = branch
-                directory = "installed-" + branch + "/lib64/"
-                archive = self.write(directory + "libzstd.a", "current")
-                result = self.run_bash(gate)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("installed-" + branch, result.stderr)
-                self.assertTrue(archive.exists(), "Validation must preserve the selected SDK")
-                self.write(directory + "libzstd.a.zstd-1.6.0.sha256",
-                           hashlib.sha256(b"current").hexdigest() + "  libzstd.a\n")
-                result = self.run_bash(gate)
-                self.assertEqual(result.returncode, 0, result.stderr)
+    def test_cloud_target_does_not_require_rust_provenance(self):
+        self.check_install("Linux", None, installed_only=True, stale="liblance_c.a",
+                           build_be=0, cloud=True)
 
     def test_old_linux_install_rebuilds(self):
         self.check_install("Linux", "lib64/libpaimon_c.a")

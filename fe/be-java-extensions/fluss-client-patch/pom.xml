@@ -59,8 +59,9 @@ under the License.
           and fluss-client's own slf4j-api declaration excluded, as in fluss-scanner.
         -->
         <dependency>
-            <groupId>org.apache.doris</groupId>
-            <artifactId>fluss-client-repack</artifactId>
+            <groupId>org.apache.fluss</groupId>
+            <artifactId>fluss-client</artifactId>
+            <version>${fluss.version}</version>
             <scope>provided</scope>
             <exclusions>
                 <exclusion>

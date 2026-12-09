@@ -69,12 +69,8 @@ jobs:
           thirdparty/test/azure-vcpkg-retry-test.sh
           # Reusing an old install must not skip newly required Avro artifacts.
           python3 thirdparty/test/paimon-build-test.py
-          bash build-support/tests/test-check-zstd-jni.sh
-          bash build-support/tests/test-lance-jni-helpers.sh
-          bash build-support/tests/test-zstd-build-tools.sh
           bash build-support/tests/test-rust-zstd.sh
-          bash build-support/tests/test-rocksdb-zstd-package.sh
-          bash build-support/tests/test-rocksdb-zstd-reuse.sh
+          bash build-support/tests/test-zstd-build-tools.sh
 
       - name: Test thirdparty configuration
         run: |

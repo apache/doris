@@ -493,11 +493,6 @@ if [[ " ${TP_ARCHIVES[*]} " =~ " ARROW " ]]; then
             patch -p1 <"${TP_PATCH_DIR}/apache-arrow-24.0.0-brotli-1.0.10.patch"
             touch "${PATCHED_MARK}_brotli_1_0_10"
         fi
-        # Match the archive supplied by ARROW_ZSTD_URL, including cached Arrow sources.
-        if [[ ! -f "${PATCHED_MARK}_zstd_1_6_0" ]]; then
-            patch -p1 <"${TP_PATCH_DIR}/apache-arrow-24.0.0-zstd-1.6.0.patch"
-            touch "${PATCHED_MARK}_zstd_1_6_0"
-        fi
         cd -
     fi
     echo "Finished patching ${ARROW_SOURCE}"

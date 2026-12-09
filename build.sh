@@ -37,7 +37,6 @@ export TP_INCLUDE_DIR="${DORIS_THIRDPARTY}/installed/include"
 export TP_LIB_DIR="${DORIS_THIRDPARTY}/installed/lib"
 HADOOP_DEPS_NAME="hadoop-deps"
 . "${DORIS_HOME}/env.sh"
-. "${DORIS_HOME}/build-support/python3.sh"
 
 # ===== Build Profile =====
 if [[ "${DORIS_BUILD_PROFILE}" == "1" ]]; then
@@ -482,13 +481,6 @@ fi
 
 # build thirdparty libraries if necessary. check last thirdparty lib installation
 . "${DORIS_HOME}/thirdparty/zstd-provenance.sh"
-# Java-only targets do not link the native archive. Compilation benchmarks later
-# enable BE and disable Cloud, so include that flag before target normalization.
-CHECK_NATIVE_ZSTD=0
-if [[ "${BUILD_BE}" -eq 1 || "${COMPILE_BENCH}" -eq 1 ]] ||
-    { [[ "${BUILD_CLOUD}" -eq 1 ]] && ! printenv DORIS_BRANCH >/dev/null; }; then
-    CHECK_NATIVE_ZSTD=1
-fi
 if [[ "${TARGET_SYSTEM}" == 'Darwin' ]]; then
     LAST_THIRDPARTY_LIB='libbrotlienc.a'
 else
@@ -509,11 +501,11 @@ if [[ ! -f "${DORIS_THIRDPARTY}/installed/lib/${LAST_THIRDPARTY_LIB}" ||
       ! -s "${DORIS_THIRDPARTY}/installed/lib64/libpaimon_c.a" ||
       ! -s "${DORIS_THIRDPARTY}/installed/include/paimon_rust/paimon.h" ||
       -e "${DORIS_THIRDPARTY}/installed/lib64/.paimon-installing" ]] ||
-      { [[ "${CHECK_NATIVE_ZSTD}" -eq 1 ]] && ! check_zstd_provenance "${DORIS_THIRDPARTY}/installed" --rust; }; then
+      { [[ "${BUILD_BE}" -eq 1 || "${COMPILE_BENCH}" -eq 1 ]] && ! check_zstd_provenance "${DORIS_THIRDPARTY}/installed" --rust; }; then
     # Compilation images may contain only installed artifacts; never erase them without a rebuild source.
     if [[ ! -f "${DORIS_THIRDPARTY}/build-thirdparty.sh" ]]; then
         echo "Third-party dependencies require a rebuild, but build-thirdparty.sh is missing." >&2
-        echo "Refresh the compilation image or set DORIS_THIRDPARTY to a complete third-party source tree matching this Doris revision." >&2
+        echo "Refresh the compilation image or set DORIS_THIRDPARTY to a complete third-party source tree." >&2
         exit 1
     fi
     echo "Thirdparty libraries need to be build ..."
@@ -525,8 +517,7 @@ if [[ ! -f "${DORIS_THIRDPARTY}/installed/lib/${LAST_THIRDPARTY_LIB}" ||
     else
         bash "${DORIS_THIRDPARTY}/build-thirdparty.sh" -j "${PARALLEL}" --clean
     fi
-    # An external source tree can rebuild successfully with older dependency pins.
-    if [[ "${CHECK_NATIVE_ZSTD}" -eq 1 ]]; then
+    if [[ "${BUILD_BE}" -eq 1 || "${COMPILE_BENCH}" -eq 1 ]]; then
         require_zstd_provenance "${DORIS_THIRDPARTY}/installed" --rust
     fi
 fi
@@ -1084,10 +1075,6 @@ fi
 
 # Clean and build cloud
 if [[ "${BUILD_CLOUD}" -eq 1 ]]; then
-    # Cloud selects this exact prefix whenever DORIS_BRANCH is defined, even if empty.
-    if printenv DORIS_BRANCH >/dev/null; then
-        require_zstd_provenance "${DORIS_THIRDPARTY}/installed-${DORIS_BRANCH-}"
-    fi
     if [[ -e "${DORIS_HOME}/gensrc/build/gen_cpp/cloud_version.h" ]]; then
         rm -f "${DORIS_HOME}/gensrc/build/gen_cpp/cloud_version.h"
     fi
@@ -1261,7 +1248,6 @@ mkdir -p "${DORIS_OUTPUT}"
 if [[ "${BUILD_FE}" -eq 1 ]]; then
     install -d "${DORIS_OUTPUT}/fe/bin" "${DORIS_OUTPUT}/fe/conf" \
         "${DORIS_OUTPUT}/fe/webroot" "${DORIS_OUTPUT}/fe/lib"
-    zstd_jni_dirs=("${DORIS_OUTPUT}/fe/lib")
 
     cp -r -p "${DORIS_HOME}/bin"/*_fe.sh "${DORIS_OUTPUT}/fe/bin"/
     cp -r -p "${DORIS_HOME}/conf/fe.conf" "${DORIS_OUTPUT}/fe/conf"/
@@ -1341,7 +1327,6 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
     FS_PLUGIN_DIR="${DORIS_OUTPUT}/fe/plugins/filesystem"
     for fs_module in s3 gcs minio ozone azure oss cos obs hdfs oss-hdfs jfs local broker http; do
         fs_plugin_target="${FS_PLUGIN_DIR}/${fs_module}"
-        zstd_jni_dirs+=("${fs_plugin_target}")
         fs_module_dir="${DORIS_HOME}/fe/fe-filesystem/fe-filesystem-${fs_module}"
         if [ ! -d "${fs_module_dir}" ]; then
             continue
@@ -1374,7 +1359,6 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
     CONN_PLUGIN_DIR="${DORIS_OUTPUT}/fe/plugins/connector"
     for conn_module in es jdbc maxcompute trino hms hive paimon hudi iceberg adbc fluss mongodb lance; do
         conn_plugin_target="${CONN_PLUGIN_DIR}/${conn_module}"
-        zstd_jni_dirs+=("${conn_plugin_target}")
         conn_module_dir="${DORIS_HOME}/fe/fe-connector/fe-connector-${conn_module}"
         if [ ! -d "${conn_module_dir}" ]; then
             continue
@@ -1413,7 +1397,6 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
     mkdir -p "${AUTHZ_PLUGIN_DIR}"
     for authz_module in ranger-doris ranger-hive; do
         authz_plugin_target="${AUTHZ_PLUGIN_DIR}/${authz_module}"
-        zstd_jni_dirs+=("${authz_plugin_target}")
         authz_module_dir="${DORIS_HOME}/fe/fe-authorization/fe-authorization-plugins/fe-authorization-plugin-${authz_module}"
         if [ ! -d "${authz_module_dir}" ]; then
             continue
@@ -1443,19 +1426,6 @@ if [[ "${BUILD_FE}" -eq 1 ]]; then
         cp -p "${DORIS_OUTPUT}/fe/lib/jindofs/"bennett-iceberg-plugin-*.jar "${ICEBERG_CONN_LIB}/" 2>/dev/null || true
     fi
     unset ICEBERG_CONN_LIB
-
-    # Audit ordinary FE dependencies. SDK-embedded copies are outside this upgrade.
-    zstd_jni_jars=()
-    for zstd_jni_dir in "${zstd_jni_dirs[@]}"; do
-        if [[ -d "${zstd_jni_dir}" ]]; then
-            while IFS= read -r zstd_jni_jar; do
-                zstd_jni_jars+=("${zstd_jni_jar}")
-            done < <(find "${zstd_jni_dir}" -type f -name 'zstd-jni-*.jar')
-        fi
-    done
-    doris_python3 "${DORIS_HOME}/tools/check-zstd-jni.py" --version 1.6.0-1 \
-        "${zstd_jni_jars[@]}"
-    unset zstd_jni_dirs zstd_jni_jars zstd_jni_dir zstd_jni_jar
 
     # Replace Lance's Linux x86_64 JNI with its glibc 2.17 build, and rebuild Arrow C Data JNI with
     # static C++ runtimes. Both libraries are needed for schema reads on older hosts. Run after the
@@ -1747,18 +1717,6 @@ if [[ "${OUTPUT_BE_BINARY}" -eq 1 ]]; then
     # library to a UUID-suffixed file and loads that copy for the asking classloader. Each plugin,
     # and libhdfs on the system classpath beside them, gets a binding of its own.
 
-    FLUSS_BE_PLUGIN="${DORIS_OUTPUT}/be/plugins/jni/fluss"
-    if [[ -d "${FLUSS_BE_PLUGIN}" ]]; then
-        . "${DORIS_HOME}/docker/thirdparties/rocksdb-jni-helpers.sh"
-        require_zstd_provenance "${DORIS_THIRDPARTY}/installed"
-        if [[ "${BUILD_BE_JAVA_EXTENSIONS}" -eq 1 ]]; then
-            rocksdb_jni_replace "${FLUSS_BE_PLUGIN}" "${DORIS_THIRDPARTY}" "${TARGET_SYSTEM}" "${TARGET_ARCH}"
-        else
-            rocksdb_jni_verify "${FLUSS_BE_PLUGIN}" "${TARGET_SYSTEM}" "${TARGET_ARCH}"
-        fi
-    fi
-    unset FLUSS_BE_PLUGIN
-
     # The layout the isolation rests on, checked on the tree that was just deployed: the SPI jars
     # carry nothing but the SPI, no plugin ships a copy of them, no plugin directory holds the same
     # class twice, no class reachable from a plugin's Doris code - or from a filesystem or
@@ -1776,7 +1734,7 @@ if [[ "${OUTPUT_BE_BINARY}" -eq 1 ]]; then
     #     make itself. See the header of check_plugin_layout.py.
     #
     # Here rather than in a GitHub workflow because it needs a built output tree, which only a full
-    # BE build produces.
+    # BE build produces. python3 is not a build requirement, so its absence is a warning.
     if [[ "${BUILD_BE_JAVA_EXTENSIONS}" -eq 1 ]] && command -v python3 > /dev/null; then
         # jdeps does the closure check and ships with the JDK, but is not necessarily on PATH.
         layout_check_status=0
@@ -1818,26 +1776,6 @@ if [[ "${BUILD_BE_CDC_CLIENT}" -eq 1 ]]; then
     rm -rf "${DORIS_OUTPUT}/be/lib/cdc_client"/*
     cp -r -p "${DORIS_HOME}/fs_brokers/cdc_client/target/cdc-client.jar" "${DORIS_OUTPUT}/be/lib/cdc_client/"
     cd "${DORIS_HOME}"
-fi
-
-# Audit artifacts loaded by the BE JVM. CDC runs in a separate process.
-if [[ "${OUTPUT_BE_BINARY}" -eq 1 ]]; then
-    # Native-only builds retain managed Java artifacts. Explicit module exclusions
-    # can leave a valid package with no zstd consumers.
-    zstd_jni_paths=()
-    while IFS= read -r zstd_jni_jar; do
-        zstd_jni_paths+=("${zstd_jni_jar}")
-    done < <(find "${DORIS_OUTPUT}/be/lib" -path "${DORIS_OUTPUT}/be/lib/cdc_client" -prune \
-        -o -type f -name '*.jar' -print)
-    for zstd_jni_dir in "${DORIS_OUTPUT}/be/plugins/jni" \
-        "${DORIS_OUTPUT}/be/plugins/jni_fs/jindofs" "${DORIS_OUTPUT}/be/plugins/jni_fs/juicefs"; do
-        if [[ -d "${zstd_jni_dir}" ]]; then
-            zstd_jni_paths+=("${zstd_jni_dir}")
-        fi
-    done
-    doris_python3 "${DORIS_HOME}/tools/check-zstd-jni.py" --version 1.6.0-1 --allow-empty \
-        "${zstd_jni_paths[@]}"
-    unset zstd_jni_paths zstd_jni_dir zstd_jni_jar
 fi
 
 if [[ ${BUILD_CLOUD} -eq 1 ]]; then

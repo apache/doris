@@ -42,9 +42,11 @@ class RustZstdTest(unittest.TestCase):
                        CARGO_TARGET_DIR=str(work / "target"))
 
             def run(*args, **kwargs):
-                return subprocess.run(args, cwd=work, env=env, check=True,
-                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                      universal_newlines=True, **kwargs)
+                result = subprocess.run(args, cwd=work, env=env,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        universal_newlines=True, **kwargs)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                return result
 
             run("bash", "-ec", '. "$HELPER"; write_rust_zstd_config "$PREFIX" "$CONFIG"')
             (work / "zstd.c").write_text("unsigned ZSTD_versionNumber(void) { return 10600; }\n")

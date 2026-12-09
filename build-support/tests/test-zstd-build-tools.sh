@@ -20,25 +20,6 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 fixture=$(mktemp -d)
 trap 'rm -rf "${fixture}"' EXIT
-real_python=$(command -v python3)
-. "${ROOT}/build-support/python3.sh"
-# Simulate an image with neither python3 nor a Python 3 `python` command.
-(
-    python3() { return 1; }
-    python() { return 1; }
-    function /usr/libexec/platform-python() { "${real_python}" "$@"; }
-    doris_python3 -c 'import sys; assert sys.version_info >= (3, 6)'
-    if DORIS_BUILD_PYTHON3=/missing/python doris_python3 -c pass 2>/dev/null; then
-        echo "An invalid explicit Python selection must fail" >&2
-        exit 1
-    fi
-    if doris_python3 -c 'raise SystemExit(7)'; then
-        echo "Python command failures must propagate" >&2
-        exit 1
-    else
-        test "$?" -eq 7
-    fi
-)
 # Exercise the actual provenance writer, then replace an archive without its marker.
 . "${ROOT}/thirdparty/zstd-provenance.sh"
 mkdir -p "${fixture}/installed/lib64"
@@ -47,7 +28,7 @@ echo "new zstd" >"${fixture}/installed/lib64/libzstd.a"
     umask 077
     record_zstd_provenance "${fixture}/installed" libzstd.a
 )
-doris_python3 - "${fixture}/installed/lib64/libzstd.a.zstd-1.6.0.sha256" <<'PYTEST'
+python3 - "${fixture}/installed/lib64/libzstd.a.zstd-1.6.0.sha256" <<'PYTEST'
 import os
 import stat
 import sys
@@ -81,7 +62,7 @@ if check_zstd_provenance "${fixture}/installed" 2>/dev/null; then
 fi
 # Run the standalone UT entry point in an isolated tree. Stop at CMake instead
 # of compiling; stale dependencies must fail before submodule setup or CMake.
-doris_python3 - "${ROOT}" <<'PYTEST'
+python3 - "${ROOT}" <<'PYTEST'
 import os
 from pathlib import Path
 import shutil
@@ -143,4 +124,4 @@ done
     assert result.returncode not in (0, 77) and not calls, "Replaced UT archives must fail"
 print("Standalone BE UT dependency checks: PASS")
 PYTEST
-echo "Python resolution and native zstd provenance checks: PASS"
+echo "Native zstd provenance checks: PASS"

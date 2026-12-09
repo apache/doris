@@ -1355,7 +1355,7 @@ The 2-Clause BSD License
     * xmlenc Library -- licenses/LICENSE-xmlenc.txt
         - xmlenc:xmlenc:0.52 (http://xmlenc.sourceforge.net)
     * zstd-jni -- licenses/LICENSE-zstd-jni.txt
-        - com.github.luben:zstd-jni:1.6.0-1 (https://github.com/luben/zstd-jni)
+        - com.github.luben:zstd-jni:1.6.0-1 (FE host) (https://github.com/luben/zstd-jni)
     * Protocol Buffer Java API -- licenses/LICENSE-protobuf.txt
         - com.google.protobuf:protobuf-java:2.5.0 (http://code.google.com/p/protobuf)
 
@@ -1502,8 +1502,6 @@ Other dependencies:
     * librdkafka: 2.11.0 -- licenses/LICENSE-librdkafka.txt
     * zstd: 1.6.0 -- licenses/LICENSE-zstd.txt
     * Rust zstd bindings (Lance/Paimon) -- licenses/LICENSE-rust-zstd.txt
-        - zstd: 0.13.6, 0.14.5; zstd-safe: 7.4.2, 8.4.0 (BSD-3-Clause)
-        - zstd-sys: 2.2.0+zstd.1.6.0 (BSD-3-Clause AND BSD-2-Clause)
     * brotli: 1.0.9 -- licenses/LICENSE-brotli.txt
     * bitshuffle: 0.5.1 -- licenses/LICENSE-bigshuffle.txt
     * fmt: 7.1.3 -- licenses/LICENSE-fmt.txt
@@ -1526,4 +1524,4 @@ Other dependencies:
     * MongoDB C Driver (libmongoc/libbson): 2.5.8 -- Apache License 2.0; bundled notices in licenses/LICENSE-mongo-c-driver.txt
     * MongoDB Java Sync Driver (sync/core/bson/bson-record-codec): 5.14.0 -- Apache License 2.0
     * snappy-java (MongoDB bundle): 1.1.10.10 -- Apache License 2.0
-    * zstd-jni (MongoDB bundle): 1.6.0-1 -- licenses/LICENSE-zstd-jni.txt
+    * zstd-jni (MongoDB bundle): 1.5.7-25 -- licenses/LICENSE-zstd-jni.txt
