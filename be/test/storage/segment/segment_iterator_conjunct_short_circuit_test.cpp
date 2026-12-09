@@ -25,6 +25,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -33,6 +34,8 @@
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/runtime_state.h"
+#include "storage/index/ann/ann_index_iterator.h"
+#include "storage/index/ann/ann_index_reader.h"
 #include "storage/index/ann/ann_topn_runtime.h"
 #include "storage/index/inverted/inverted_index_reader.h"
 #include "storage/olap_common.h"
@@ -344,6 +347,43 @@ TEST_F(SegmentIteratorConjunctShortCircuitTest,
     EXPECT_TRUE(_iter->_column_states[0].need_read_data);
     EXPECT_EQ(_iter->_row_bitmap.cardinality(), 100);
     EXPECT_EQ(_stats.ann_fall_back_brute_force_cnt, 1);
+}
+
+TEST_F(SegmentIteratorConjunctShortCircuitTest,
+       oversized_ann_k_preserves_candidates_for_scalar_topn) {
+    class UnloadedAnnIterator : public AnnIndexIterator {
+    public:
+        explicit UnloadedAnnIterator(const IndexReaderPtr& reader) : AnnIndexIterator(reader) {}
+        Status load_index() override {
+            ADD_FAILURE() << "Oversized k must fall back before loading the index";
+            return Status::InternalError("Unexpected ANN index load");
+        }
+    };
+    TabletIndex meta;
+    meta._properties = {{"index_type", "hnsw"}, {"metric_type", "l2_distance"}, {"dim", "1"}};
+    auto reader = std::make_shared<AnnIndexReader>(&meta, nullptr);
+    _iter->_index_iterators.resize(1);
+    _iter->_index_iterators[0] = std::make_unique<UnloadedAnnIterator>(reader);
+    const size_t candidate_rows = size_t {std::numeric_limits<int>::max()} + 1;
+    _segment->_num_rows = candidate_rows;
+    // A run-compressed bitmap models a large segment without billions of vectors.
+    _iter->_row_bitmap.addRange(0, candidate_rows);
+    for (size_t limit : {candidate_rows, size_t {1} << 32, (size_t {1} << 32) + 1}) {
+        auto order_expr = std::make_shared<BitmapEvalExpr>(std::vector<uint32_t> {});
+        auto runtime = std::make_shared<AnnTopNRuntime>(true, limit, make_bitmap_ctx(order_expr));
+        runtime->_src_column_idx = 0;
+        runtime->_dest_column_idx = 0;
+        runtime->_metric_type = AnnIndexMetric::L2;
+        runtime->_query_array = ColumnFloat32::create(1);
+        _iter->_ann_topn_runtime = std::move(runtime);
+        _iter->_column_states[0].need_read_data = false;
+        const auto fallbacks = _stats.ann_fall_back_brute_force_cnt;
+
+        ASSERT_TRUE(_iter->_apply_ann_topn_predicate().ok());
+        EXPECT_TRUE(_iter->_column_states[0].need_read_data);
+        EXPECT_EQ(_iter->_row_bitmap.cardinality(), candidate_rows);
+        EXPECT_EQ(_stats.ann_fall_back_brute_force_cnt, fallbacks + 1);
+    }
 }
 
 // A conjunct whose index result does not empty the bitmap must not stop
