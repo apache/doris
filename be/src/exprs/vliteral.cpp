@@ -36,6 +36,7 @@
 #include "core/field.h"
 #include "core/types.h"
 #include "exprs/aggregate/aggregate_function.h"
+#include "util/hash_util.hpp"
 
 namespace doris {
 #include "common/compile_check_begin.h"
@@ -142,6 +143,11 @@ uint64_t VLiteral::get_digest(uint64_t seed) const {
     // digest disables the condition cache without changing the column hash contract.
     if (!_supports_digest) {
         return 0;
+    }
+    if (_column_ptr->is_null_at(0)) {
+        // Column hashing encodes NULL as four zero bytes, just like INT 0. Hash an
+        // empty payload with a typed seed so an empty string stays distinct as well.
+        return HashUtil::xxHash64WithSeed("", 0, seed ^ _data_type->get_primitive_type());
     }
     _column_ptr->update_xxHash_with_value(0, 1, seed, nullptr);
     return seed;
