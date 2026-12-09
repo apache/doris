@@ -77,6 +77,7 @@ import org.apache.doris.nereids.trees.plans.logical.UnboundLogicalSink;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.ShowResultSetMetaData;
 import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.VariableMgr;
@@ -147,7 +148,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
     protected long autoResumeCount;
     @Getter
     @SerializedName("props")
-    private Map<String, String> properties;
+    private volatile Map<String, String> properties;
     private StreamingJobProperties jobProperties;
     // Soft cap on produced-but-unconsumed splits buffered on FE; checked before each round,
     // so the actual backlog may overshoot by up to one fetch batch.
@@ -1316,8 +1317,11 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
             this.cloudCluster = inputProperties.get(StreamingJobProperties.COMPUTE_GROUP_PROPERTY);
             offsetProvider.setCloudCluster(this.cloudCluster);
         }
-        this.properties.putAll(inputProperties);
-        this.jobProperties = new StreamingJobProperties(this.properties);
+        // Metadata readers may still be using the previous property map.
+        Map<String, String> mergedProperties = new LinkedHashMap<>(properties);
+        mergedProperties.putAll(inputProperties);
+        this.jobProperties = new StreamingJobProperties(mergedProperties);
+        this.properties = mergedProperties;
         recomputeDerivedFields();
     }
 
@@ -1478,11 +1482,14 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
 
     /** Return the SQL mode applied before a streaming task parses its INSERT. */
     public long getSqlMode() throws AnalysisException {
+        String sqlMode = getProperties().get(StreamingJobProperties.SESSION_VAR_PREFIX + SessionVariable.SQL_MODE);
+        if (sqlMode == null) {
+            return VariableMgr.getDefaultSqlMode();
+        }
         try {
-            return new StreamingJobProperties(getProperties()).getSessionVariable(VariableMgr.newSessionVariable())
-                    .getSqlMode();
-        } catch (JobException e) {
-            throw new AnalysisException("Invalid streaming job session variables", e);
+            return Long.parseLong(sqlMode);
+        } catch (NumberFormatException e) {
+            throw new AnalysisException("Invalid streaming job session.sql_mode", e);
         }
     }
 

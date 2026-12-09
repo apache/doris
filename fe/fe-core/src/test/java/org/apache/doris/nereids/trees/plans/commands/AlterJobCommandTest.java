@@ -250,6 +250,9 @@ public class AlterJobCommandTest extends TestWithFeService {
             assertAlter(original, original.replace("'" + key + "'='", "'" + key + "'='changed-"),
                     "alter_job_editor", Collections.emptySet(), "property cannot be modified");
         }
+        String withSlot = original.replace("'offset'='initial'", "'offset'='initial', 'slot_name'='reader_slot'");
+        assertAlter(withSlot, withSlot.replace("'slot_name'", "'SLOT_NAME'"),
+                "alter_job_editor", Collections.emptySet(), "The 'slot_name' property cannot be modified");
         for (String key : new String[] {"driver_url", "driver_class"}) {
             assertAlter(original, original.replace("'" + key + "'='", "'" + key + "'='changed-"),
                     "alter_job_editor", Collections.emptySet(), null);
@@ -360,9 +363,12 @@ public class AlterJobCommandTest extends TestWithFeService {
     }
 
     @Test
-    public void testAlterRejectsSqlModeChanges() throws Exception {
-        assertAlter(ORIGINAL, null, "alter_job_editor", Collections.emptySet(),
-                "session.sql_mode cannot be modified", Collections.singletonMap("session.sql_mode", "2097152"));
+    public void testOnlyTvfJobRejectsSqlModeChanges() throws Exception {
+        long changedMode = VariableMgr.getDefaultSqlMode() ^ SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES;
+        Map<String, String> change = Collections.singletonMap("session.sql_mode", Long.toString(changedMode));
+        assertAlter(ORIGINAL, null, "alter_job_editor", Collections.emptySet(), "session.sql_mode cannot be modified",
+                change);
+        assertAlter("", null, "root", Collections.emptySet(), null, change);
     }
 
     private void assertAlter(String original, String changed, String user, Set<String> roles,
@@ -381,6 +387,9 @@ public class AlterJobCommandTest extends TestWithFeService {
         Mockito.when(job.getJobStatus()).thenReturn(JobStatus.PAUSED);
         Mockito.when(job.getJobConfig()).thenReturn(config);
         Mockito.when(job.getExecuteSql()).thenReturn(original);
+        Mockito.when(job.isTvfJob()).thenReturn(!original.isEmpty());
+        Deencapsulation.setField(job, "targetDb", "alter_job_priv");
+        Mockito.when(job.getTargetDb()).thenCallRealMethod();
         Mockito.when(job.getCurrentDbName()).thenReturn("alter_job_priv");
         Mockito.when(job.getProperties()).thenReturn(Collections.emptyMap());
         Mockito.when(job.checkPrivilege(Mockito.any())).thenCallRealMethod();

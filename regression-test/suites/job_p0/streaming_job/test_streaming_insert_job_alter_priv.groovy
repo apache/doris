@@ -20,7 +20,7 @@ import org.awaitility.Awaitility
 import static java.util.concurrent.TimeUnit.SECONDS
 
 suite("test_streaming_insert_job_alter_priv") {
-    def db = context.dbName
+    def db = "${context.dbName}_alter_priv"
     def owner = "streaming_alter_sql_owner"
     def editor = "streaming_alter_sql_editor"
     def password = "StreamAlter_123"
@@ -28,6 +28,8 @@ suite("test_streaming_insert_job_alter_priv") {
     def tokens = context.config.jdbcUrl.split('/')
     def url = tokens[0] + "//" + tokens[2] + "/" + db + "?"
 
+    sql "CREATE DATABASE IF NOT EXISTS ${db}"
+    sql "USE ${db}"
     sql "DROP JOB IF EXISTS WHERE jobname = '${jobName}'"
     sql "DROP USER IF EXISTS '${owner}'"
     sql "DROP USER IF EXISTS '${editor}'"
@@ -86,7 +88,8 @@ suite("test_streaming_insert_job_alter_priv") {
         Awaitility.await().atMost(30, SECONDS).pollInterval(1, SECONDS).until {
             sql("SELECT Status FROM jobs('type'='insert') WHERE Name='${jobName}'")[0][0] == "PAUSED"
         }
-        def pendingBefore = (sql "SHOW LOAD FROM ${db} WHERE State = 'PENDING'").size()
+        def pendingLoadIds = { (sql_return_maparray "SHOW LOAD FROM ${db} WHERE State = 'PENDING'")*.JobId }
+        def pendingBefore = pendingLoadIds()
         def before = sql """SELECT md5(ExecuteSql), md5(IFNULL(CurrentOffset, ''))
                            FROM jobs('type'='insert') WHERE Name='${jobName}'"""
         connectToDoris(editor, password, url) {
@@ -140,15 +143,14 @@ suite("test_streaming_insert_job_alter_priv") {
         qt_restored """SELECT Status, Properties, ExecuteSql LIKE '%streaming_alter_sql_private%'
             FROM jobs('type'='insert') WHERE Name='${jobName}'"""
         // Credential rotation must not register an INSERT load that will never execute.
-        def pendingAfter = (sql "SHOW LOAD FROM ${db} WHERE State = 'PENDING'").size()
-        qt_no_pending_loads "SELECT ${pendingAfter - pendingBefore} AS new_pending_loads"
+        qt_no_pending_loads "SELECT ${(pendingLoadIds() - pendingBefore).size()} AS new_pending_loads"
         connectToDoris(owner, password, url) {
             sql "RESUME JOB WHERE jobname = '${jobName}'"
         }
         Awaitility.await().atMost(120, SECONDS).pollInterval(1, SECONDS).until {
             String.valueOf(sql("SELECT CurrentOffset FROM jobs('type'='insert') WHERE Name='${jobName}'")[0][0])
                     .contains("example_1.csv") &&
-                    (sql("SELECT count(*) FROM streaming_alter_sql_target")[0][0] as long) == 20L
+                    (sql("SELECT count(*) FROM ${db}.streaming_alter_sql_target")[0][0] as long) == 20L
         }
         order_qt_loaded "SELECT * FROM streaming_alter_sql_target"
     } finally {

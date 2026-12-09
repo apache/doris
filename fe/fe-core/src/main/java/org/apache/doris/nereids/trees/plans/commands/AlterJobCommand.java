@@ -300,8 +300,9 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
         mergedProperties.putAll(properties);
         StreamingJobProperties updatedJobProperties = new StreamingJobProperties(mergedProperties);
         updatedJobProperties.validate();
-        if (sourceType == null && originJobProperties.getSessionVariable(VariableMgr.newSessionVariable()).getSqlMode()
-                != updatedJobProperties.getSessionVariable(VariableMgr.newSessionVariable()).getSqlMode()) {
+        if (streamingJob.isTvfJob()
+                && originJobProperties.getSessionVariable(VariableMgr.newSessionVariable()).getSqlMode()
+                        != updatedJobProperties.getSessionVariable(VariableMgr.newSessionVariable()).getSqlMode()) {
             throw new AnalysisException("session.sql_mode cannot be modified in ALTER JOB");
         }
         if (!originJobProperties.getS3IngestionMode().equals(updatedJobProperties.getS3IngestionMode())
@@ -330,16 +331,18 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
         Preconditions.checkArgument(origin.first.equals(input.first),
                 "The query outside TVF properties cannot be modified in ALTER JOB");
 
-        Map<String, String> originProperties = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-        originProperties.putAll(origin.second.getProperties().getMap());
-        Map<String, String> inputProperties = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-        inputProperties.putAll(input.second.getProperties().getMap());
-        Preconditions.checkArgument(originProperties.size() == origin.second.getProperties().getMap().size()
-                        && inputProperties.size() == input.second.getProperties().getMap().size(),
+        Map<String, String> originProperties = origin.second.getProperties().getMap();
+        Map<String, String> inputProperties = input.second.getProperties().getMap();
+        Map<String, String> originIgnoreCase = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        originIgnoreCase.putAll(originProperties);
+        Map<String, String> inputIgnoreCase = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        inputIgnoreCase.putAll(inputProperties);
+        Preconditions.checkArgument(originIgnoreCase.size() == originProperties.size()
+                        && inputIgnoreCase.size() == inputProperties.size(),
                 "Duplicate TVF property names differing only in case are not supported in ALTER JOB");
         switch (origin.second.getFunctionName().toLowerCase(Locale.ROOT)) {
             case "s3":
-                Preconditions.checkArgument(Objects.equals(originProperties.get("uri"), inputProperties.get("uri")),
+                Preconditions.checkArgument(Objects.equals(originIgnoreCase.get("uri"), inputIgnoreCase.get("uri")),
                         "The uri property cannot be modified in ALTER JOB");
                 break;
             case "cdc_stream":
@@ -361,7 +364,7 @@ public class AlterJobCommand extends AlterCommand implements ForwardWithSync, Ne
                             "The '%s' property cannot be modified in ALTER JOB for cdc_stream", unmodifiable);
                 }
                 // Validate merged resource properties as the ALTER caller, before schema discovery.
-                new CdcStreamTableValuedFunction(input.second.getProperties().getMap()).checkAuth(ConnectContext.get());
+                new CdcStreamTableValuedFunction(inputProperties).checkAuth(ConnectContext.get());
                 break;
             default:
                 throw new IllegalArgumentException("Unsupported tvf type:" + origin.second.getFunctionName());
