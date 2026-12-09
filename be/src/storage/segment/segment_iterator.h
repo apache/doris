@@ -153,6 +153,9 @@ private:
             std::vector<std::shared_ptr<ColumnPredicate>>& remaining_predicates,
             bool* continue_apply);
     [[nodiscard]] Status _apply_ann_topn_predicate();
+    // True when the only scan predicates are on __DORIS_DELETE_SIGN__ and this segment's zone map
+    // proves they keep every row, so they cannot change which rows ANN top-N may select.
+    [[nodiscard]] Status _only_always_true_delete_sign_predicates(bool* result);
 
     Status _update_topn_runtime_filter_ranges();
     void _reset_range_iterator();

@@ -1080,6 +1080,42 @@ bool SegmentIterator::_column_has_ann_index(int32_t cid) {
     return has_ann_index;
 }
 
+Status SegmentIterator::_only_always_true_delete_sign_predicates(bool* result) {
+    *result = false;
+    const int32_t sign_ordinal = _schema->delete_sign_ordinal();
+    if (sign_ordinal < 0 || _col_predicates.empty() ||
+        _opts.delete_condition_predicates->num_of_column_predicate() > 0) {
+        return Status::OK();
+    }
+    for (size_t cid = 0; cid < _column_states.size(); ++cid) {
+        if (cast_set<int32_t>(cid) != sign_ordinal && _column_states[cid].has_predicate()) {
+            return Status::OK();
+        }
+    }
+    const auto sign_cid = cast_set<ColumnId>(sign_ordinal);
+    std::shared_ptr<ColumnReader> reader;
+    Status st = _segment->get_column_reader_for_pruning(*_schema->column(sign_cid), _opts, &reader);
+    if (st.is<ErrorCode::NOT_FOUND>()) {
+        return Status::OK();
+    }
+    RETURN_IF_ERROR(st);
+    if (reader == nullptr || !reader->has_zone_map()) {
+        return Status::OK();
+    }
+    segment_v2::ZoneMap zone_map;
+    RETURN_IF_ERROR(reader->get_segment_zone_map(&zone_map));
+    if (zone_map.pass_all) {
+        return Status::OK();
+    }
+    for (const auto& predicate : _col_predicates) {
+        if (predicate->column_id() != sign_cid || !predicate->is_always_true(zone_map)) {
+            return Status::OK();
+        }
+    }
+    *result = true;
+    return Status::OK();
+}
+
 Status SegmentIterator::_apply_ann_topn_predicate() {
     if (_ann_topn_runtime == nullptr) {
         return Status::OK();
@@ -1120,6 +1156,14 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
     bool has_common_expr_push_down = !_common_expr_ctxs_push_down.empty();
     bool has_predicate_column = std::ranges::any_of(
             _column_states, [](const auto& state) { return state.has_predicate(); });
+    if (has_predicate_column) {
+        // Merge-on-write tables get a hidden `__DORIS_DELETE_SIGN__ = 0` filter from the planner.
+        // If this segment holds no delete-signed row it keeps every row, so ANN top-N is still
+        // exact and must not fall back to brute force because of it.
+        bool only_always_true_delete_sign = false;
+        RETURN_IF_ERROR(_only_always_true_delete_sign_predicates(&only_always_true_delete_sign));
+        has_predicate_column = !only_always_true_delete_sign;
+    }
     if (!has_ann_index || has_common_expr_push_down || has_predicate_column) {
         VLOG_DEBUG << fmt::format(
                 "Ann topn can not be evaluated by ann index, has_ann_index: {}, "
