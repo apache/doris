@@ -2117,6 +2117,66 @@ TEST(ParquetV2NativeDecoderTest, ByteArrayDictionaryReferencesOwnedPageAndValida
     EXPECT_TRUE(decoder.set_data(&oversized_bit_width_slice).is<ErrorCode::CORRUPTION>());
 }
 
+std::vector<uint8_t> make_sparse_dictionary_ids(size_t count, bool corrupt) {
+    faststring ids;
+    RleEncoder<uint32_t> encoder(&ids, 2);
+    for (size_t row = 0; row < count; ++row) {
+        encoder.Put(corrupt && row == 20 ? 3 : row % 2);
+    }
+    // Parquet bit-packed literal runs contain complete groups of eight values.
+    for (size_t padding = count; padding % 8 != 0; ++padding) {
+        encoder.Put(0);
+    }
+    encoder.Flush();
+    std::vector<uint8_t> payload(ids.size() + 1);
+    payload[0] = 2;
+    memcpy(payload.data() + 1, ids.data(), ids.size());
+    return payload;
+}
+
+void check_sparse_dictionary_selection(size_t count, bool corrupt) {
+    int32_t length = 0;
+    auto dictionary = make_byte_array_dictionary({"a", "b"}, &length);
+    ByteArrayDictDecoder decoder;
+    ASSERT_TRUE(decoder.set_dict(dictionary, length, 2).ok());
+
+    ParquetSelection selection {.total_values = count, .selected_values = 0, .ranges = {}};
+    std::vector<uint32_t> expected;
+    for (size_t row = 1; row < count; row += 21) {
+        selection.ranges.push_back({.first = row, .count = 1});
+        expected.push_back(row % 2);
+    }
+    selection.selected_values = expected.size();
+
+    auto payload = make_sparse_dictionary_ids(count, corrupt);
+    Slice data(payload.data(), payload.size());
+    ASSERT_TRUE(decoder.set_data(&data).ok());
+    CaptureDictionaryConsumer consumer;
+    auto status = decoder.decode_selected_dictionary_values(selection, consumer);
+    Slice replay(payload.data(), payload.size());
+    ASSERT_TRUE(decoder.set_data(&replay).ok());
+    std::vector<uint32_t> indices;
+    auto index_status = decoder.decode_selected_dictionary_indices(selection, &indices);
+    if (corrupt) {
+        EXPECT_TRUE(status.is<ErrorCode::CORRUPTION>());
+        EXPECT_TRUE(index_status.is<ErrorCode::CORRUPTION>());
+        return;
+    }
+    ASSERT_TRUE(status.ok()) << status.to_string();
+    ASSERT_TRUE(index_status.ok()) << index_status.to_string();
+    EXPECT_EQ(consumer.consume_calls, count <= 8192 ? 1 : expected.size());
+    EXPECT_EQ(consumer.indices, expected);
+    EXPECT_EQ(indices, expected);
+}
+
+TEST(ParquetV2NativeDecoderTest, SparseShortGapsBatchAndValidateUnselectedIds) {
+    for (size_t count : {192, 8192, 8193}) {
+        SCOPED_TRACE(count);
+        check_sparse_dictionary_selection(count, false);
+        check_sparse_dictionary_selection(count, true);
+    }
+}
+
 TEST(ParquetV2NativeDecoderTest, ByteArrayDictionaryBoundsEntryCountBeforeReserve) {
     auto dictionary = make_unique_buffer<uint8_t>(1);
     dictionary.get()[0] = 0;
