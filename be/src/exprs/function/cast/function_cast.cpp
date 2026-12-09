@@ -302,9 +302,7 @@ WrapperType prepare_impl(FunctionContext* context, const DataTypePtr& origin_fro
     }
 
     if (from_type->get_primitive_type() == PrimitiveType::TYPE_JSONB) {
-        return create_cast_from_jsonb_wrapper(static_cast<const DataTypeJsonb&>(*from_type),
-                                              to_type,
-                                              context ? context->jsonb_string_as_string() : false);
+        return create_cast_from_jsonb_wrapper(context ? context->jsonb_string_as_string() : false);
     }
 
     switch (to_type->get_primitive_type()) {

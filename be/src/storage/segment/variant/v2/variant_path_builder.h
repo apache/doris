@@ -31,6 +31,10 @@
 #include "core/value/variant/variant_value.h"
 #include "util/json/path_in_data.h"
 
+namespace doris {
+class RuntimeState;
+}
+
 namespace doris::segment_v2 {
 
 struct VariantPathColumn {
@@ -74,7 +78,8 @@ public:
     Status flush_declared();
     void discard_declared();
     Status complete_rows(size_t rows);
-    Status bind_declared_type(const DataTypePtr& storage_type);
+    Status bind_declared_type(const DataTypePtr& storage_type,
+                              std::unique_ptr<RuntimeState>* cast_state = nullptr);
     bool is_declared() const;
     // Inferred conversions preserve values through JSONB fallback; explicit storage coercion
     // retains the default cast-null filtering.

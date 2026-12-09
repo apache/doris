@@ -22,7 +22,6 @@
 #include <algorithm>
 #include <array>
 #include <limits>
-#include <map>
 #include <ranges>
 #include <string>
 #include <string_view>
@@ -30,7 +29,6 @@
 
 #include "common/exception.h"
 #include "core/assert_cast.h"
-#include "core/block/block.h"
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column_array.h"
 #include "core/column/column_decimal.h"
@@ -50,7 +48,6 @@
 #include "core/data_type/data_type_timestamp_ns.h"
 #include "core/data_type/data_type_timestamptz.h"
 #include "core/data_type/data_type_uuid.h"
-#include "core/data_type/data_type_variant_v2.h"
 #include "core/data_type/get_least_supertype.h"
 #include "core/data_type/primitive_type.h"
 #include "core/typeid_cast.h"
@@ -60,7 +57,6 @@
 #include "core/value/variant/variant_batch_builder.h"
 #include "core/value/vdatetime_value.h"
 #include "exec/common/variant_util.h"
-#include "exprs/function/cast/cast_base.h"
 #include "exprs/function/cast/variant_v2/cast_variant_v2_internal.h"
 #include "exprs/function/parse/variant_jsonb_parse.h"
 #include "exprs/function_context.h"
@@ -137,33 +133,10 @@ bool date_fits_doris_range(int32_t days) {
     return civil.year() >= 1 && civil.year() <= 9999;
 }
 
-std::pair<int64_t, uint32_t> split_epoch_micros(int64_t micros) {
-    constexpr int64_t MICROS_PER_SECOND = 1'000'000;
-    int64_t seconds = micros / MICROS_PER_SECOND;
-    int64_t fraction = micros % MICROS_PER_SECOND;
-    if (fraction < 0) {
-        --seconds;
-        fraction += MICROS_PER_SECOND;
-    }
-    return {seconds, static_cast<uint32_t>(fraction)};
-}
-
-bool epoch_micros_to_civil(int64_t micros, cctz::civil_second* civil, uint32_t* fraction) {
-    const auto [seconds, micros_fraction] = split_epoch_micros(micros);
-    const auto lookup =
-            cctz::utc_time_zone().lookup(cctz::time_point<cctz::seconds>(cctz::seconds(seconds)));
-    if (lookup.cs.year() < 1 || lookup.cs.year() > 9999) {
-        return false;
-    }
-    *civil = lookup.cs;
-    *fraction = micros_fraction;
-    return true;
-}
-
 bool timestamp_fits_doris_range(int64_t micros) {
     cctz::civil_second civil;
     uint32_t fraction = 0;
-    return epoch_micros_to_civil(micros, &civil, &fraction);
+    return epoch_micros_to_utc_civil(micros, &civil, &fraction);
 }
 
 // Keep the exhaustive primitive-id mapping in one switch so newly added ids cannot bypass the
@@ -605,7 +578,7 @@ void write_path_jsonb(VariantRef value, JsonbWriter* writer) {
     }
 }
 
-void append_jsonb(VariantRef value, ColumnString* column) {
+void append_jsonb(VariantRef value, IColumn* column) {
     JsonbWriter writer;
     switch (value_kind(value)) {
     case ValueKind::NULL_VALUE:
@@ -631,7 +604,8 @@ void append_jsonb(VariantRef value, ColumnString* column) {
         write_path_jsonb(value, &writer);
         break;
     }
-    column->insert_data(writer.getOutput()->getBuffer(), writer.getOutput()->getSize());
+    assert_cast<ColumnString&>(*column).insert_data(writer.getOutput()->getBuffer(),
+                                                    writer.getOutput()->getSize());
 }
 
 void append_integer(VariantRef value, PrimitiveType target_type, IColumn* target) {
@@ -751,9 +725,8 @@ void append_timestamp(VariantRef value, PrimitiveType target_type, IColumn* targ
     DORIS_CHECK(kind != ValueKind::TIMESTAMP_NTZ_NANOS);
     const int64_t micros = kind == ValueKind::TIMESTAMP_NTZ ? value.get_timestamp_ntz_micros()
                                                             : value.get_timestamp_micros();
-    cctz::civil_second civil;
-    uint32_t fraction = 0;
-    if (!epoch_micros_to_civil(micros, &civil, &fraction)) {
+    DateV2Value<DateTimeV2ValueType> converted;
+    if (!datetime_v2_from_epoch_micros(micros, &converted)) {
         throw Exception(ErrorCode::INVALID_ARGUMENT,
                         "Variant timestamp is outside the Doris datetime range");
     }
@@ -763,12 +736,6 @@ void append_timestamp(VariantRef value, PrimitiveType target_type, IColumn* targ
                             "Cannot append timezone-adjusted Variant timestamp to DATETIMEV2 "
                             "path builder");
         }
-        DateV2Value<DateTimeV2ValueType> converted;
-        converted.unchecked_set_time(
-                static_cast<uint16_t>(civil.year()), static_cast<uint8_t>(civil.month()),
-                static_cast<uint8_t>(civil.day()), static_cast<uint8_t>(civil.hour()),
-                static_cast<uint8_t>(civil.minute()), static_cast<uint8_t>(civil.second()),
-                fraction);
         assert_cast<ColumnDateTimeV2&>(*target).insert_value(converted);
         return;
     }
@@ -776,12 +743,7 @@ void append_timestamp(VariantRef value, PrimitiveType target_type, IColumn* targ
         throw Exception(ErrorCode::INVALID_ARGUMENT,
                         "Cannot append Variant timestamp to TIMESTAMPTZ path builder");
     }
-    TimestampTzValue converted;
-    converted.unchecked_set_time(
-            static_cast<uint16_t>(civil.year()), static_cast<uint8_t>(civil.month()),
-            static_cast<uint8_t>(civil.day()), static_cast<uint8_t>(civil.hour()),
-            static_cast<uint8_t>(civil.minute()), static_cast<uint8_t>(civil.second()), fraction);
-    assert_cast<ColumnTimeStampTz&>(*target).insert_value(converted);
+    assert_cast<ColumnTimeStampTz&>(*target).insert_value(TimestampTzValue(converted));
 }
 
 template <typename Value>
@@ -927,7 +889,7 @@ void append_value(VariantRef value, const DataTypePtr& target_type, IColumn* tar
         return;
     }
     case TYPE_JSONB:
-        append_jsonb(value, &assert_cast<ColumnString&>(*target));
+        append_jsonb(value, target);
         return;
     case TYPE_ARRAY:
         append_array(value, target_type, target);
@@ -1061,201 +1023,14 @@ bool cast_introduced_null(const IColumn& source, const IColumn& target) {
 
 namespace variant_cast = CastWrapper::variant_v2_internal;
 
-bool missing_cast_kernel(const Status& status, const IDataType& source, const IDataType& target) {
-    // The existing CAST wrappers report missing kernels through two generic status codes.
-    // Match those diagnostics at the single-group boundary and propagate actual execution errors.
-    if (status.is<ErrorCode::RUNTIME_ERROR>()) {
-        // The VARIANT timestamp group can dispatch to either of two concrete timestamp kernels.
-        return status.msg().starts_with("not support  NonStrictMode: from ") &&
-               status.msg().ends_with(fmt::format(" cast to {} ", target.get_name()));
-    }
-    if (status.is<ErrorCode::INVALID_ARGUMENT>()) {
-        const auto& message = status.msg();
-        return (message.starts_with("CAST AS ") &&
-                message.ends_with(fmt::format(" not supported {}", source.get_name()))) ||
-               message == fmt::format("Conversion from {} to {} is not supported",
-                                      source.get_name(), target.get_name());
-    }
-    return false;
-}
-
-Status cast_declared_group(FunctionContext* context, const DataTypePtr& source,
-                           const IColumn& values, const DataTypePtr& target,
-                           const DataTypePtr& nullable_target, ColumnPtr* output) {
-    Block temporary {{values.get_ptr(), source, "variant-path-source"},
-                     {nullable_target->create_column(), nullable_target, "variant-path-result"}};
-    const auto wrapper = CastWrapper::prepare_unpack_dictionaries(context, source, nullable_target);
-    auto status = wrapper(context, temporary, {0}, 1, values.size(), nullptr);
-    if (!status.ok()) {
-        if (!missing_cast_kernel(status, *source, *target)) {
-            return status;
-        }
-        *output = variant_cast::make_all_null_column(target, values.size());
-        return Status::OK();
-    }
-    *output = make_nullable(std::move(temporary.get_by_position(1).column));
-    return Status::OK();
-}
-
 Status cast_declared_scalar(FunctionContext* context, std::span<const VariantRef> values,
                             const DataTypePtr& target, ColumnPtr* output) {
-    struct SourceGroup {
-        MutableColumnPtr column;
-        DorisVector<size_t> rows;
-    };
-    std::map<DataTypePtr, SourceGroup> groups;
-    static const DataTypePtr variant_source = std::make_shared<DataTypeVariantV2>();
-    DorisVector<VariantRef> utc_timestamps;
-    const auto primitive = target->get_primitive_type();
-    const bool ip = primitive == TYPE_IPV4 || primitive == TYPE_IPV6;
-    const bool accepts_jsonb = is_string_type(primitive) || primitive == TYPE_JSONB;
-    for (size_t row = 0; row < values.size(); ++row) {
-        const auto value = values[row];
-        const auto kind = value_kind(value);
-        const bool utc_nanos = kind == ValueKind::JSONB_REF &&
-                               value.basic_type() == VariantBasicType::PRIMITIVE &&
-                               value.primitive_id() == VariantPrimitiveId::TIMESTAMP_NANOS;
-        // Binary, TIME and complex values have no concrete scalar CAST input. For example,
-        // the TIMESTAMP_NS JSONB reader expects a string and cannot consume native Binary.
-        const bool opaque_or_complex =
-                kind == ValueKind::ARRAY || (kind == ValueKind::JSONB_REF && !utc_nanos);
-        // Native IPs are encoded as strings. A non-string cannot be stored as IP, and invoking
-        // the missing numeric-to-IP kernel would construct a RuntimeError for every batch.
-        if (kind == ValueKind::NULL_VALUE || (ip && kind != ValueKind::STRING) ||
-            (!accepts_jsonb && opaque_or_complex)) {
-            static_cast<void>(value.value_size());
-            groups[nullptr].rows.push_back(row);
-            continue;
-        }
-        // Doris has no nanosecond WITH TIME ZONE column. Keep the native reference for the
-        // existing timestamp CAST so e.g. TIMESTAMP_NS still applies the zone before writing all
-        // nine digits. STRING and JSONB use the storage representation with the original offset.
-        if (utc_nanos && !accepts_jsonb) {
-            utc_timestamps.push_back(value);
-            groups[variant_source].rows.push_back(row);
-            continue;
-        }
-        // Reuse the inferred writer's source representation without combining different values
-        // into a common type. E.g. TIMESTAMP_NS retains all nine digits and TIME materializes as
-        // the original JSONB string before the concrete CAST is selected.
-        const auto& source = primitive == TYPE_JSONB || kind == ValueKind::ARRAY
-                                     ? jsonb_type()
-                                     : infer_scalar_type(value, kind);
-        auto& group = groups[source];
-        if (!group.column) {
-            group.column = source->create_column();
-        }
-        append_value(value, source, group.column.get());
-        group.rows.push_back(row);
-    }
-
-    if (groups.empty() || (groups.size() == 1 && !groups.begin()->first)) {
-        *output = variant_cast::make_all_null_column(target, values.size());
-        return Status::OK();
-    }
-    const auto nullable_target = make_nullable(target);
-    const auto cast_group = [&](const DataTypePtr& source, const SourceGroup& group,
-                                ColumnPtr* converted) {
-        if (source != variant_source) {
-            return cast_declared_group(context, source, *group.column, target, nullable_target,
-                                       converted);
-        }
-        auto status = variant_cast::cast_variant_refs_to_scalar(context, utc_timestamps, target, {},
-                                                                converted);
-        if (!missing_cast_kernel(status, *source, *target)) {
-            return status;
-        }
-        *converted = variant_cast::make_all_null_column(target, group.rows.size());
-        return Status::OK();
-    };
-    if (groups.size() == 1) {
-        const auto& [source, group] = *groups.begin();
-        return cast_group(source, group, output);
-    }
-
-    auto result = nullable_target->create_column();
-    result->reserve(values.size());
-    IColumn::Permutation permutation(values.size());
-    for (const auto& [source, group] : groups) {
-        const size_t offset = result->size();
-        if (source) {
-            ColumnPtr converted;
-            RETURN_IF_ERROR(cast_group(source, group, &converted));
-            result->insert_range_from(*converted, 0, group.rows.size());
-        } else {
-            result->insert_many_defaults(group.rows.size());
-        }
-        for (size_t index = 0; index < group.rows.size(); ++index) {
-            permutation[group.rows[index]] = offset + index;
-        }
-    }
-    *output = result->permute(permutation, values.size());
-    return Status::OK();
+    return variant_cast::cast_declared_scalar(context, values, target, append_jsonb, output);
 }
 
-Status cast_declared_values(FunctionContext* context, std::span<const VariantRef> values,
-                            const DataTypePtr& type, bool array_element, ColumnPtr* output);
-
-Status cast_declared_array(FunctionContext* context, std::span<const VariantRef> values,
-                           const DataTypePtr& type, bool root, ColumnPtr* output) {
-    const auto& element_type = array_element_type(assert_cast<const DataTypeArray&>(*type));
-    auto offsets = ColumnArray::ColumnOffsets::create();
-    offsets->reserve(values.size());
-    auto nulls = ColumnUInt8::create(values.size(), 0);
-    DorisVector<VariantRef> elements;
-    DorisVector<VariantRef> strings;
-    DorisVector<size_t> string_rows;
-    for (size_t row = 0; row < values.size(); ++row) {
-        const auto value = values[row];
-        if (value.basic_type() == VariantBasicType::ARRAY) {
-            // Convert each child independently so an incompatible child keeps its position
-            // and does not discard the other elements.
-            const auto count = value.num_elements();
-            for (uint32_t index = 0; index < count; ++index) {
-                elements.push_back(value.array_at(index));
-            }
-        } else {
-            nulls->get_data()[row] = 1;
-            if (root && value_kind(value) == ValueKind::STRING) {
-                strings.push_back(value);
-                string_rows.push_back(row);
-            }
-        }
-        offsets->get_data().push_back(elements.size());
-    }
-
-    ColumnPtr converted;
-    RETURN_IF_ERROR(cast_declared_values(context, elements, element_type, true, &converted));
-    auto array = ColumnArray::create(IColumn::mutate(std::move(converted)), std::move(offsets));
-    auto native = ColumnNullable::create(std::move(array), std::move(nulls));
-    if (strings.empty()) {
-        *output = std::move(native);
-        return Status::OK();
-    }
-
-    ColumnPtr parsed;
-    RETURN_IF_ERROR(cast_declared_scalar(context, strings, type, &parsed));
-    auto result = make_nullable(type)->create_column();
-    result->reserve(values.size());
-    size_t string_index = 0;
-    for (size_t row = 0; row < values.size(); ++row) {
-        if (string_index < string_rows.size() && string_rows[string_index] == row) {
-            result->insert_from(*parsed, string_index++);
-        } else {
-            result->insert_from(*native, row);
-        }
-    }
-    *output = std::move(result);
-    return Status::OK();
-}
-
-Status cast_declared_values(FunctionContext* context, std::span<const VariantRef> values,
-                            const DataTypePtr& type, bool array_element, ColumnPtr* output) {
-    const auto primitive = type->get_primitive_type();
-    if (primitive == TYPE_ARRAY) {
-        return cast_declared_array(context, values, type, !array_element, output);
-    }
-    if (array_element && primitive == TYPE_VARIANT) {
+Status cast_declared_array_leaf(FunctionContext* context, std::span<const VariantRef> values,
+                                const DataTypePtr& type, ColumnPtr* output) {
+    if (type->get_primitive_type() == TYPE_VARIANT) {
         VariantBatchBuilder builder(VariantBatchBuilder::ReserveHint {.rows = values.size()});
         for (const auto value : values) {
             auto row = builder.begin_row();
@@ -1411,7 +1186,12 @@ struct VariantPathBuilder::Impl {
         uint32_t row;
         bool direct;
     };
-    std::unique_ptr<DorisVector<PendingValue>> declared;
+    struct DeclaredPath {
+        DorisVector<PendingValue> pending;
+        std::unique_ptr<RuntimeState> local_state;
+        std::unique_ptr<RuntimeState>* shared_state = nullptr;
+    };
+    std::unique_ptr<DeclaredPath> declared;
 #ifdef BE_TEST
     size_t promotions = 0;
 #endif
@@ -1443,7 +1223,7 @@ Status VariantPathBuilder::append(VariantRef value, size_t row,
                                            _impl->path.get_path(), row);
         }
         if (_impl->declared) {
-            auto& pending = *_impl->declared;
+            auto& pending = _impl->declared->pending;
             const bool direct = value_is_representable<true>(value, _impl->type);
             _impl->logical_rows = row + 1;
             const auto rowid = static_cast<uint32_t>(row);
@@ -1530,10 +1310,10 @@ Status VariantPathBuilder::complete_rows(size_t rows) {
 
 Status VariantPathBuilder::flush_declared() {
     auto& path = *_impl;
-    if (!path.declared || path.declared->empty()) {
+    if (!path.declared || path.declared->pending.empty()) {
         return Status::OK();
     }
-    auto pending = std::exchange(*path.declared, {});
+    auto pending = std::exchange(path.declared->pending, {});
     try {
         DorisVector<VariantRef> needs_cast;
         for (const auto& entry : pending) {
@@ -1542,12 +1322,22 @@ Status VariantPathBuilder::flush_declared() {
             }
         }
         ColumnPtr converted;
-        RuntimeState state;
-        auto context = FunctionContext::create_context(&state, {}, {});
+        // A pending batch starts with a value that needs CAST. Initialize lazily so
+        // same-type writes never register a conversion memory tracker.
+        auto& state = path.declared->shared_state ? *path.declared->shared_state
+                                                  : path.declared->local_state;
+        if (!state) {
+            state = RuntimeState::create_unique();
+        }
+        auto context = FunctionContext::create_context(state.get(), {}, {});
         context->set_string_as_jsonb_string(true);
         context->set_jsonb_string_as_string(true);
-        RETURN_IF_ERROR(
-                cast_declared_values(context.get(), needs_cast, path.type, false, &converted));
+        if (path.type->get_primitive_type() == TYPE_ARRAY) {
+            RETURN_IF_ERROR(variant_cast::cast_variant_array_refs(
+                    context.get(), needs_cast, path.type, cast_declared_array_leaf, &converted));
+        } else {
+            RETURN_IF_ERROR(cast_declared_scalar(context.get(), needs_cast, path.type, &converted));
+        }
         DORIS_CHECK_EQ(converted->size(), needs_cast.size());
         const auto& nullable = assert_cast<const ColumnNullable&>(*converted);
         size_t converted_row = 0;
@@ -1570,13 +1360,15 @@ Status VariantPathBuilder::flush_declared() {
 
 void VariantPathBuilder::discard_declared() {
     if (_impl->declared) {
-        *_impl->declared = {};
+        _impl->declared->pending = {};
     }
 }
 
-Status VariantPathBuilder::bind_declared_type(const DataTypePtr& storage_type) {
+Status VariantPathBuilder::bind_declared_type(const DataTypePtr& storage_type,
+                                              std::unique_ptr<RuntimeState>* cast_state) {
     DORIS_CHECK(!_impl->column);
-    _impl->declared = std::make_unique<DorisVector<Impl::PendingValue>>();
+    _impl->declared = std::make_unique<Impl::DeclaredPath>();
+    _impl->declared->shared_state = cast_state;
     return _impl->initialize(storage_type);
 }
 
@@ -1646,8 +1438,8 @@ size_t VariantPathBuilder::byte_size() const {
     return sizeof(Impl) + path_allocated_bytes(_impl->path) +
            _impl->rowids.capacity() * sizeof(uint32_t) +
            (_impl->column ? _impl->column->allocated_bytes() : 0) +
-           (_impl->declared ? sizeof(*_impl->declared) +
-                                      _impl->declared->capacity() * sizeof(Impl::PendingValue)
+           (_impl->declared ? sizeof(*_impl->declared) + _impl->declared->pending.capacity() *
+                                                                 sizeof(Impl::PendingValue)
                             : 0);
 }
 

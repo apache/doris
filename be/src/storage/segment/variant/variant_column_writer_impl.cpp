@@ -2061,7 +2061,8 @@ Status VariantSubcolumnWriter::_initialize_v2_builder() {
     const PathInData relative_path = get_column()->path_info_ptr()->copy_pop_front();
     _v2_builder = std::make_unique<VariantPathBuilder>(relative_path);
     if (!_chunks.empty() && _chunks.back().builder->is_declared()) {
-        return _v2_builder->bind_declared_type(_chunks.back().builder->type());
+        return _v2_builder->bind_declared_type(_chunks.back().builder->type(),
+                                               &_declared_cast_state);
     }
     if (_input_format == VariantWriterInputFormat::UNSET) {
         TabletSchema::SubColumnInfo info;
@@ -2069,7 +2070,8 @@ Status VariantSubcolumnWriter::_initialize_v2_builder() {
                                                    parent_column.unique_id(),
                                                    relative_path.get_path(), &info)) {
             return _v2_builder->bind_declared_type(
-                    DataTypeFactory::instance().create_data_type(info.column));
+                    DataTypeFactory::instance().create_data_type(info.column),
+                    &_declared_cast_state);
         }
     }
     return Status::OK();

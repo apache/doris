@@ -15,8 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include <algorithm>
-#include <memory>
 #include <utility>
 
 #include "core/assert_cast.h"
@@ -24,9 +22,7 @@
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/custom_allocator.h"
 #include "core/data_type/data_type_array.h"
-#include "core/data_type/data_type_jsonb.h"
 #include "core/data_type/data_type_nullable.h"
-#include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/value/variant/variant_batch_builder.h"
 #include "exprs/function/cast/variant_v2/cast_variant_v2_internal.h"
@@ -34,123 +30,161 @@
 namespace doris::CastWrapper::variant_v2_internal {
 namespace {
 
-struct CollectedArrayNode {
-    DataTypePtr type;
-    DorisVector<NullMap::value_type> nulls;
-    DorisVector<ColumnArray::Offset64> offsets;
-    DorisVector<VariantRef> values;
-    std::unique_ptr<CollectedArrayNode> child;
-
-    size_t size() const noexcept { return nulls.size(); }
-};
-
-std::unique_ptr<CollectedArrayNode> make_collected_node(const DataTypePtr& type) {
-    auto result = std::make_unique<CollectedArrayNode>();
-    result->type = remove_nullable(type);
-    if (result->type->get_primitive_type() == TYPE_ARRAY) {
-        const auto& array_type = assert_cast<const DataTypeArray&>(*result->type);
-        result->child = make_collected_node(array_type.get_nested_type());
-    }
-    return result;
+const DataTypePtr& array_element_type(const IDataType& type) {
+    const auto& array = assert_cast<const DataTypeArray&>(type);
+    return assert_cast<const DataTypeNullable&>(*array.get_nested_type()).get_nested_type();
 }
 
-void append_collected_value(CollectedArrayNode* node, VariantRef value, bool forced_null) {
-    if (node->child == nullptr) {
-        node->values.push_back(value);
-        node->nulls.push_back(forced_null);
-        return;
-    }
-    if (forced_null || value.is_null() || value.basic_type() != VariantBasicType::ARRAY) {
-        node->nulls.push_back(1);
-        node->offsets.push_back(node->child->size());
-        return;
-    }
-    node->nulls.push_back(0);
-    const uint32_t elements = value.num_elements();
-    for (uint32_t element = 0; element < elements; ++element) {
-        append_collected_value(node->child.get(), value.array_at(element), false);
-    }
-    node->offsets.push_back(node->child->size());
-}
-
-bool array_dimensions_match(VariantRef value, const CollectedArrayNode& target) {
+bool array_dimensions_match(VariantRef value, const IDataType& target) {
     if (value.is_null()) {
-        // Doris permits null-literal ARRAY leaves to adapt to a deeper target dimension.
+        // A null literal can adapt to a deeper target dimension.
         return true;
     }
-    if (target.child == nullptr) {
-        // ARRAY<VariantV2> deliberately keeps arbitrary Variant values as leaves.
-        return target.type->get_primitive_type() == TYPE_VARIANT ||
-               value.basic_type() != VariantBasicType::ARRAY;
+    const auto primitive = target.get_primitive_type();
+    if (primitive != TYPE_ARRAY) {
+        return primitive == TYPE_VARIANT || value.basic_type() != VariantBasicType::ARRAY;
     }
     if (value.basic_type() != VariantBasicType::ARRAY) {
         return false;
     }
-    for (uint32_t element = 0; element < value.num_elements(); ++element) {
-        if (!array_dimensions_match(value.array_at(element), *target.child)) {
+    const auto& element_type = array_element_type(target);
+    const uint32_t count = value.num_elements();
+    for (uint32_t element = 0; element < count; ++element) {
+        if (!array_dimensions_match(value.array_at(element), *element_type)) {
             return false;
         }
     }
     return true;
 }
 
-ColumnPtr variant_column_from_refs(std::span<const VariantRef> values, ForcedNulls nulls) {
-    VariantBatchBuilder builder(VariantBatchBuilder::ReserveHint {.rows = values.size()});
-    for (size_t row_index = 0; row_index < values.size(); ++row_index) {
-        auto row = builder.begin_row();
-        if (!nulls.empty() && nulls[row_index] != 0) {
-            row.add_null();
-        } else {
-            row.add_value(values[row_index]);
-        }
-        row.finish();
-    }
-    VariantBatchBuilder block = builder.finish_batch();
-    auto result = ColumnVariantV2::create();
-    result->insert_encoded_batch(block);
-    return result;
-}
-
-Status finalize_collected_node(FunctionContext* context, const CollectedArrayNode& node,
-                               ColumnPtr* output) {
-    const ForcedNulls nulls {node.nulls.data(), node.nulls.size()};
-    if (node.child != nullptr) {
-        ColumnPtr child;
-        RETURN_IF_ERROR(finalize_collected_node(context, *node.child, &child));
-        auto offsets = ColumnArray::ColumnOffsets::create();
-        offsets->get_data().insert(node.offsets.begin(), node.offsets.end());
-        MutableColumnPtr mutable_child = IColumn::mutate(std::move(child));
-        auto array = ColumnArray::create(std::move(mutable_child), std::move(offsets));
-        auto outer_nulls = ColumnUInt8::create();
-        outer_nulls->get_data().insert(node.nulls.begin(), node.nulls.end());
-        *output = ColumnNullable::create(std::move(array), std::move(outer_nulls));
-        return Status::OK();
-    }
-
-    const PrimitiveType primitive = node.type->get_primitive_type();
-    if (primitive == TYPE_VARIANT) {
-        if (dynamic_cast<const DataTypeVariantV2*>(node.type.get()) == nullptr) {
+Status cast_array_leaf(FunctionContext* context, std::span<const VariantRef> values,
+                       const DataTypePtr& type, ColumnPtr* output) {
+    switch (type->get_primitive_type()) {
+    case TYPE_VARIANT: {
+        if (dynamic_cast<const DataTypeVariantV2*>(type.get()) == nullptr) {
             return Status::InvalidArgument(
                     "Variant V2 ARRAY CAST does not support legacy Variant targets");
         }
-        ColumnPtr encoded = variant_column_from_refs(node.values, nulls);
-        return apply_forced_nulls(std::move(encoded), nulls, output);
-    }
-    if (primitive == TYPE_STRING || primitive == TYPE_CHAR || primitive == TYPE_VARCHAR ||
-        primitive == TYPE_JSONB) {
-        if (primitive == TYPE_JSONB) {
-            return cast_variant_refs_to_jsonb(context, node.values, nulls, output);
+        VariantBatchBuilder builder(VariantBatchBuilder::ReserveHint {.rows = values.size()});
+        for (const auto value : values) {
+            auto row = builder.begin_row();
+            row.add_value(value);
+            row.finish();
         }
-        return cast_variant_refs_to_string(context, node.values, nulls, output);
+        auto result = ColumnVariantV2::create();
+        result->insert_encoded_batch(builder.finish_batch());
+        *output = make_nullable(std::move(result));
+        return Status::OK();
     }
-    if (is_supported_scalar_target(node.type)) {
-        return cast_variant_refs_to_scalar(context, node.values, node.type, nulls, output);
+    case TYPE_JSONB:
+        return cast_variant_refs_to_jsonb(context, values, {}, output);
+    case TYPE_STRING:
+    case TYPE_CHAR:
+    case TYPE_VARCHAR:
+        return cast_variant_refs_to_string(context, values, {}, output);
+    default:
+        if (is_supported_scalar_target(type)) {
+            return cast_variant_refs_to_scalar(context, values, type, {}, output);
+        }
+        *output = make_all_null_column(type, values.size());
+        return Status::OK();
     }
-    *output = make_all_null_column(node.type, node.values.size());
+}
+
+Status cast_text_array(FunctionContext* context, std::span<const VariantRef> values,
+                       const DataTypePtr& type, ColumnPtr* output) {
+    return cast_variant_refs_to_scalar(context, values, type, {}, output);
+}
+
+auto read_refs(std::span<const VariantRef> values) {
+    return [values](size_t row) { return values[row]; };
+}
+
+template <bool SqlRoot = false, typename ValueAt>
+Status cast_array_rows(FunctionContext* context, ValueAt value_at, size_t rows,
+                       const DataTypePtr& type, ForcedNulls forced_nulls,
+                       VariantArrayScalarCast cast_leaf, VariantArrayScalarCast cast_text,
+                       ColumnPtr* output) {
+    const auto& element_type = array_element_type(*type);
+    auto offsets = ColumnArray::ColumnOffsets::create();
+    offsets->reserve(rows);
+    auto nulls = ColumnUInt8::create(rows, 0);
+    DorisVector<VariantRef> elements;
+    DorisVector<size_t> string_rows;
+    DorisVector<VariantRef> strings;
+    for (size_t row = 0; row < rows; ++row) {
+        if constexpr (SqlRoot) {
+            if (!forced_nulls.empty() && forced_nulls[row] != 0) {
+                nulls->get_data()[row] = 1;
+                offsets->get_data().push_back(elements.size());
+                continue;
+            }
+        }
+        const auto value = value_at(row);
+        const auto basic = value.basic_type();
+        if (basic == VariantBasicType::ARRAY) {
+            if constexpr (SqlRoot) {
+                if (!array_dimensions_match(value, *type)) {
+                    nulls->get_data()[row] = 1;
+                    offsets->get_data().push_back(elements.size());
+                    continue;
+                }
+            }
+            const auto count = value.num_elements();
+            for (uint32_t element = 0; element < count; ++element) {
+                elements.push_back(value.array_at(element));
+            }
+        } else {
+            nulls->get_data()[row] = 1;
+            if (cast_text != nullptr && (basic == VariantBasicType::SHORT_STRING ||
+                                         (basic == VariantBasicType::PRIMITIVE &&
+                                          value.primitive_id() == VariantPrimitiveId::STRING))) {
+                string_rows.push_back(row);
+                strings.push_back(value);
+            }
+        }
+        offsets->get_data().push_back(elements.size());
+    }
+
+    ColumnPtr converted;
+    if (element_type->get_primitive_type() == TYPE_ARRAY) {
+        RETURN_IF_ERROR(cast_array_rows(context, read_refs(elements), elements.size(), element_type,
+                                        {}, cast_leaf, nullptr, &converted));
+    } else {
+        RETURN_IF_ERROR(cast_leaf(context, elements, element_type, &converted));
+    }
+    auto array = ColumnArray::create(IColumn::mutate(std::move(converted)), std::move(offsets));
+    auto direct = ColumnNullable::create(std::move(array), std::move(nulls));
+    if (strings.empty()) {
+        *output = std::move(direct);
+        return Status::OK();
+    }
+
+    ColumnPtr parsed;
+    RETURN_IF_ERROR(cast_text(context, strings, type, &parsed));
+    auto merged = make_nullable(type)->create_column();
+    merged->reserve(rows);
+    size_t string_index = 0;
+    for (size_t row = 0; row < rows; ++row) {
+        if (string_index < string_rows.size() && string_rows[string_index] == row) {
+            merged->insert_from(*parsed, string_index++);
+        } else {
+            merged->insert_from(*direct, row);
+        }
+    }
+    DCHECK_EQ(string_index, string_rows.size());
+    *output = std::move(merged);
     return Status::OK();
 }
 
 } // namespace
+
+Status cast_variant_array_refs(FunctionContext* context, std::span<const VariantRef> values,
+                               const DataTypePtr& type, VariantArrayScalarCast cast_scalar,
+                               ColumnPtr* output) {
+    return cast_array_rows(context, read_refs(values), values.size(), type, {}, cast_scalar,
+                           cast_scalar, output);
+}
 
 Status cast_variant_to_array(FunctionContext* context, const ColumnVariantV2& source,
                              const DataTypePtr& target_type, size_t rows, ForcedNulls forced_nulls,
@@ -172,60 +206,9 @@ Status cast_variant_to_array(FunctionContext* context, const ColumnVariantV2& so
         return cast_typed_variant_to_scalar(context, source, target_type, rows, forced_nulls,
                                             output);
     }
-    std::unique_ptr<CollectedArrayNode> root = make_collected_node(target_type);
-    for (size_t row_index = 0; row_index < rows; ++row_index) {
-        const VariantRef value = source.get_value_ref(row_index);
-        const bool row_is_null = (!forced_nulls.empty() && forced_nulls[row_index] != 0) ||
-                                 !array_dimensions_match(value, *root);
-        append_collected_value(root.get(), value, row_is_null);
-    }
-    ColumnPtr direct;
-    RETURN_IF_ERROR(finalize_collected_node(context, *root, &direct));
-
-    // An encoded Variant string is allowed to contain the textual representation of an array.
-    // V1 delegates that case to the ordinary non-strict String->Array CAST. Parse only those
-    // rows through the shared executor; native Variant arrays keep the direct recursive path
-    // above, which is also required for ARRAY<VariantV2>.
-    if (context == nullptr) {
-        *output = std::move(direct);
-        return Status::OK();
-    }
-    DorisVector<size_t> string_rows;
-    DorisVector<VariantRef> string_values;
-    for (size_t row_index = 0; row_index < rows; ++row_index) {
-        if (!forced_nulls.empty() && forced_nulls[row_index] != 0) {
-            continue;
-        }
-        const VariantRef value = source.get_value_ref(row_index);
-        const VariantBasicType basic_type = value.basic_type();
-        if (basic_type == VariantBasicType::SHORT_STRING ||
-            (basic_type == VariantBasicType::PRIMITIVE &&
-             value.primitive_id() == VariantPrimitiveId::STRING)) {
-            string_rows.push_back(row_index);
-            string_values.push_back(value);
-        }
-    }
-    if (string_rows.empty()) {
-        *output = std::move(direct);
-        return Status::OK();
-    }
-
-    ColumnPtr parsed_strings;
-    RETURN_IF_ERROR(
-            cast_variant_refs_to_scalar(context, string_values, target_type, {}, &parsed_strings));
-    MutableColumnPtr merged = make_nullable(target_type)->create_column();
-    merged->reserve(rows);
-    size_t string_index = 0;
-    for (size_t row_index = 0; row_index < rows; ++row_index) {
-        if (string_index < string_rows.size() && string_rows[string_index] == row_index) {
-            merged->insert_from(*parsed_strings, string_index++);
-        } else {
-            merged->insert_from(*direct, row_index);
-        }
-    }
-    DCHECK_EQ(string_index, string_rows.size());
-    *output = std::move(merged);
-    return Status::OK();
+    return cast_array_rows<true>(
+            context, [&](size_t row) { return source.get_value_ref(row); }, rows, target_type,
+            forced_nulls, cast_array_leaf, context == nullptr ? nullptr : cast_text_array, output);
 }
 
 } // namespace doris::CastWrapper::variant_v2_internal
