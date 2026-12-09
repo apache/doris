@@ -162,6 +162,8 @@ suite("test_backup_restore_reset_index_id", "backup_restore,nonConcurrent") {
         assertEquals(indexExtraNgram, newIndexExtraNgram.toLong(), "tablet index id ${indexExtraNgram}, new index id ${newIndexExtraNgram}")
         assertEquals(indexExtraInverted, newIndexExtraInverted.toLong(), "tablet index id ${indexExtraInverted}, new index id ${newIndexExtraInverted}")
 
+        // MATCH must be pushed down to the inverted index; enable_common_expr_pushdown is fuzzed in branch-4.1.
+        sql """ set enable_common_expr_pushdown = true """
         sql """ set enable_match_without_inverted_index = false """
         sql """ set enable_fallback_on_missing_inverted_index = false """
         def matchRes = sql """ SELECT * FROM ${dbName}.${tableName} WHERE extra MATCH_ANY "index_test" """

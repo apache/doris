@@ -184,6 +184,8 @@ suite("test_multi_inverted_index_clone", "p0,nonConcurrent") {
     }
 
     sql """ SET use_fix_replica = ${targetReplicaIdx} """
+    // MATCH must be pushed down to the inverted index; enable_common_expr_pushdown is fuzzed in branch-4.1.
+    sql """ SET enable_common_expr_pushdown = true """
     sql """ SET enable_match_without_inverted_index = false """
     sql """ SET enable_fallback_on_missing_inverted_index = false """
     order_qt_icu """

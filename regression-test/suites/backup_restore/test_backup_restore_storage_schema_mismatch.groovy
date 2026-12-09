@@ -104,6 +104,8 @@ suite("test_backup_restore_storage_schema_mismatch", "backup_restore") {
     syncer.waitAllRestoreFinish(dbName)
     restoreRows = sql_return_maparray "SHOW RESTORE FROM ${dbName}"
     assertEquals("FINISHED", restoreRows.last().State)
+    // MATCH must be pushed down to the inverted index; enable_common_expr_pushdown is fuzzed in branch-4.1.
+    sql "SET enable_common_expr_pushdown = true"
     sql "SET enable_match_without_inverted_index = false"
     sql "SET enable_fallback_on_missing_inverted_index = false"
     order_qt_idx "SELECT * FROM br_storage_schema_idx WHERE v MATCH_ANY 'hello doris'"
