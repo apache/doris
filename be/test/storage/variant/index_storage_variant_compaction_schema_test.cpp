@@ -213,7 +213,7 @@ TEST_F(IndexStorageVariantCompactionSchemaTest, DescFailsWhenSegmentCannotBeOpen
     const auto status = write_desc_rowsets(rowsets);
     ASSERT_TRUE(status.ok()) << status;
     const auto& rowset = rowsets.back();
-    SegmentLoader::instance()->erase_segments(*rowset->rowset_meta());
+    SegmentLoader::instance()->erase_segments(rowset->rowset_id(), rowset->num_segments());
     const auto path = local_segment_path(rowset->tablet_path(), rowset->rowset_id().to_string(), 0);
     const auto deleted = io::global_local_filesystem()->delete_file(path);
     ASSERT_TRUE(deleted.ok()) << deleted;
