@@ -3880,7 +3880,7 @@ public class SessionVariable implements Serializable, Writable {
     })
     public boolean enableAddIndexForNewData = false;
 
-    @VariableMgr.VarAttr(name = HNSW_EF_SEARCH, needForward = true,
+    @VariableMgr.VarAttr(name = HNSW_EF_SEARCH, needForward = true, checker = "checkHnswEfSearch",
             description = {"HNSW 索引的 EF 搜索参数，控制搜索的精度和速度",
                     "HNSW index EF search parameter, controls the precision and speed of the search"})
     public int hnswEFSearch = 32;
