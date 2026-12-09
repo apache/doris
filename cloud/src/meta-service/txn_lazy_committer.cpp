@@ -393,7 +393,7 @@ void convert_tmp_rowsets(
         tmp_rowset_pb.set_visible_ts_ms(rowsets_visible_ts_ms);
 
         rowset_val.clear();
-        if (!tmp_rowset_pb.SerializeToString(&rowset_val)) {
+        if (!serialize_rowset_meta_for_storage(tmp_rowset_pb, &rowset_val)) {
             code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
             ss << "failed to serialize rowset_meta, txn_id=" << txn_id
                << " key=" << hex(rowset_key);

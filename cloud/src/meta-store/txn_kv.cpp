@@ -263,9 +263,6 @@ TxnErrorCode Transaction::batch_scan(
 
 namespace doris::cloud::fdb {
 
-// https://apple.github.io/foundationdb/known-limitations.html#design-limitations
-constexpr size_t FDB_VALUE_BYTES_LIMIT = 100'000; // 100 KB
-
 // FDB internal structure sizes for approximate size calculation
 // See fdbclient/ReadYourWrites.actor.cpp for details
 constexpr size_t FDB_SIZEOF_KEYRANGEREF = 32; // sizeof(KeyRangeRef)
