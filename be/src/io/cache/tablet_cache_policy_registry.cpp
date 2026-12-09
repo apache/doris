@@ -406,7 +406,9 @@ void TabletCachePolicyRegistry::stop_refresh() {
         _stop_refresh = true;
     }
     _stop_cv.notify_all();
-    _refresh_thread.join();
+    if (_refresh_thread.joinable()) {
+        _refresh_thread.join();
+    }
 }
 
 void TabletCachePolicyRegistry::_refresh_loop() {
