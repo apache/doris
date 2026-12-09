@@ -26,20 +26,12 @@ import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.ToSqlParams;
 import org.apache.doris.analysis.TupleId;
 import org.apache.doris.nereids.processor.post.RuntimeFilterContext;
-import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
-import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalDistribute;
-import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
-import org.apache.doris.nereids.trees.plans.physical.PhysicalFilter;
-import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
-import org.apache.doris.nereids.trees.plans.physical.PhysicalProject;
-import org.apache.doris.nereids.trees.plans.physical.PhysicalRelation;
 import org.apache.doris.nereids.trees.plans.physical.RuntimeFilter;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.util.ExpressionUtils;
@@ -79,7 +71,6 @@ public class RuntimeFilterTranslator {
 
     private final RuntimeFilterContext context;
     private final Map<Integer, ExchangeNode> exchangeNodes = new HashMap<>();
-    private final Map<Integer, Plan> exchangeInputs = new HashMap<>();
 
     private static final class RuntimeFilterGroupKey {
         private final Expression srcExpr;
@@ -140,13 +131,10 @@ public class RuntimeFilterTranslator {
         context.getScanNodeOfLegacyRuntimeFilterTarget().put(slot, node);
     }
 
-    /** Registers the translated receiver and its physical input for runtime filter placement. */
+    /** Registers the translated receiver for runtime filter placement. */
     public void registerExchangeNode(PhysicalDistribute<?> distribute, ExchangeNode node) {
         if (context.getSessionVariable().enableRuntimeFilterOnExchange) {
             exchangeNodes.put(distribute.getId(), node);
-            if (context.getSessionVariable().enableRuntimeFilterDedupOnExchange) {
-                exchangeInputs.put(distribute.getId(), distribute.child());
-            }
         }
     }
 
@@ -394,7 +382,6 @@ public class RuntimeFilterTranslator {
             filters.get(i).getExchangeTargets().forEach(exchangeExpressions::putIfAbsent);
         }
         Map<ExchangeNode, Expr> exchangeTargets = new LinkedHashMap<>();
-        Map<ExchangeNode, ScanNode> dedupSources = new HashMap<>();
         exchangeExpressions.forEach((planId, expression) -> {
             ExchangeNode exchange = exchangeNodes.get(planId);
             if (exchange == null) {
@@ -418,19 +405,6 @@ public class RuntimeFilterTranslator {
             };
             Expr target = expression.accept(translator, ctx);
             exchangeTargets.put(exchange, castTargetToSourceTypeIfNeeded(source, target));
-            Plan input = exchangeInputs.get(planId);
-            if (input != null && legacyFilter.getFilterId().asInt() < Long.SIZE) {
-                for (int i = 0; i < filters.size(); i++) {
-                    ScanNode scan = scans.get(i);
-                    // Thrift carries one probe per node. A repeated scan target can overwrite
-                    // the probe this path was matched against.
-                    if (hasEquivalentScanProbe(input, expression, filters.get(i))
-                            && scans.stream().filter(other -> other.getId().equals(scan.getId())).count() == 1) {
-                        dedupSources.put(exchange, scan);
-                        break;
-                    }
-                }
-            }
         });
         PlanNode builder = legacyFilter.getBuilderNode();
         // BE merges/routes an entire filter as local or remote. Keep every target remote when
@@ -444,70 +418,7 @@ public class RuntimeFilterTranslator {
         }
         exchangeTargets.forEach((exchange, expression) -> legacyFilter.addTarget(
                 new RuntimeFilterTarget(exchange, expression, false, isLocal)));
-        if (!isLocal) {
-            dedupSources.forEach((exchange, scan) -> {
-                legacyFilter.markBlockDedupTarget(scan.getId());
-                legacyFilter.markBlockDedupTarget(exchange.getId());
-            });
-        }
         return isLocal;
-    }
-
-    // Trace a probe through a single input. For example, x above a project becomes
-    // k + 1 below it when the project defines x as k + 1.
-    private static boolean hasEquivalentScanProbe(Plan plan, Expression probe, RuntimeFilter filter) {
-        while (true) {
-            if (plan instanceof PhysicalDistribute || plan instanceof PhysicalFilter) {
-                plan = plan.child(0);
-            } else if (plan instanceof PhysicalProject) {
-                Map<Slot, Expression> replacements = new HashMap<>();
-                for (NamedExpression output : ((PhysicalProject<?>) plan).getProjects()) {
-                    replacements.putIfAbsent(output.toSlot(), output instanceof Alias ? output.child(0) : output);
-                }
-                for (Slot slot : probe.getInputSlots()) {
-                    Expression value = replacements.get(slot);
-                    if (value == null || !sameTypeAndNullability(slot, value)) {
-                        return false;
-                    }
-                }
-                Expression rewritten = ExpressionUtils.replace(probe, replacements);
-                if (!sameTypeAndNullability(probe, rewritten)) {
-                    return false;
-                }
-                probe = rewritten;
-                plan = plan.child(0);
-            } else {
-                break;
-            }
-        }
-        Expression scanProbe = filter.getTargetExpression();
-        return (plan instanceof PhysicalOlapScan || plan instanceof PhysicalFileScan)
-                && ((PhysicalRelation) plan).getId() == filter.getTargetScan().getId()
-                && probe.getInputSlots().size() == 1
-                && probe.getInputSlots().contains(filter.getTargetSlot())
-                && probe.equals(scanProbe)
-                && !ExpressionUtils.containsNonCacheableExpression(ImmutableList.of(probe, scanProbe))
-                && !probe.containsVolatileOrNoneMovableExpression()
-                && !scanProbe.containsVolatileOrNoneMovableExpression()
-                && sameProbeTypesAndNullability(probe, scanProbe);
-    }
-
-    private static boolean sameTypeAndNullability(Expression left, Expression right) {
-        return left.getDataType().equals(right.getDataType()) && left.nullable() == right.nullable();
-    }
-
-    // Slot equality uses ExprId. The same ID also needs the same type and NULL semantics
-    // at both evaluation sites, including when the slot is nested in a computed probe.
-    private static boolean sameProbeTypesAndNullability(Expression left, Expression right) {
-        if (!sameTypeAndNullability(left, right)) {
-            return false;
-        }
-        for (int i = 0; i < left.arity(); i++) {
-            if (!sameProbeTypesAndNullability(left.child(i), right.child(i))) {
-                return false;
-            }
-        }
-        return true;
     }
 
     private org.apache.doris.planner.RuntimeFilter finalize(org.apache.doris.planner.RuntimeFilter origFilter) {

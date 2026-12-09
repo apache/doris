@@ -39,18 +39,19 @@ Status RuntimeFilterConsumer::_apply_ready_expr(std::vector<RuntimeFilterExprPtr
     auto origin_size = push_exprs.size();
     RETURN_IF_ERROR(_get_push_exprs(push_exprs, _probe_expr));
 
-    if (_track_block_dedup && has_remote_target() && stage() == 0 &&
+    if (has_remote_target() && stage() == 0 &&
         RuntimeFilterBitmap::supports(_wrapper->filter_id())) {
         _dedup_skipped_rows = std::make_shared<RuntimeProfile::Counter>(TUnit::UNIT, 0, 1);
         using DedupComponent = RuntimeFilterExpr::DedupComponent;
         if (_wrapper->get_real_type() == RuntimeFilterType::MINMAX_FILTER) {
             DCHECK_EQ(push_exprs.size(), origin_size + 2);
-            push_exprs[origin_size]->enable_block_dedup(_dedup_skipped_rows, DedupComponent::MAX);
-            push_exprs[origin_size + 1]->enable_block_dedup(_dedup_skipped_rows,
-                                                            DedupComponent::MIN);
+            push_exprs[origin_size]->track_block_evaluation(DedupComponent::MAX,
+                                                            _dedup_skipped_rows);
+            push_exprs[origin_size + 1]->track_block_evaluation(DedupComponent::MIN,
+                                                                _dedup_skipped_rows);
         } else {
             DCHECK_EQ(push_exprs.size(), origin_size + 1);
-            push_exprs.back()->enable_block_dedup(_dedup_skipped_rows, DedupComponent::SINGLE);
+            push_exprs.back()->track_block_evaluation(DedupComponent::SINGLE, _dedup_skipped_rows);
         }
     }
 
