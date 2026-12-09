@@ -24,11 +24,13 @@
 
 #include <array>
 #include <memory>
+#include <vector>
 
 #include "common/exception.h"
 #include "common/logging.h"
 #include "common/status.h"
 #include "core/assert_cast.h"
+#include "core/column/column.h"
 #include "core/column/column_nullable.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/string_buffer.hpp"
@@ -573,6 +575,7 @@ public:
 
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
              Arena& arena) const override {
+        check_nullable_input_columns(columns);
         /// This container stores the columns we really pass to the nested function.
         std::vector<const IColumn*> nested_columns(number_of_arguments);
 
@@ -617,9 +620,14 @@ public:
 
     void streaming_agg_serialize_to_column(const IColumn** columns, MutableColumnPtr& dst,
                                            size_t num_rows, Arena& arena) const override {
-        if constexpr (!requires(const NestFuction& function) {
-                          function.requires_batch_add_for_streaming();
-                      }) {
+        check_nullable_input_columns(columns);
+        if constexpr (
+                !requires(const NestFuction& function) {
+                    function.requires_batch_add_for_streaming();
+                } &&
+                !requires(const NestFuction& function, const IColumn** input_columns) {
+                    function.check_nullable_input_columns(input_columns);
+                }) {
             AggregateFunctionNullBaseInline<
                     NestFuction, result_is_nullable,
                     AggregateFunctionNullVariadicInline<NestFuction, result_is_nullable>>::
@@ -646,11 +654,16 @@ public:
                 }
                 return true;
             };
-            auto prepared_columns = this->nested_function->prepare_batch_columns_for_streaming(
-                    num_rows, nested_columns.data(), is_selected);
-            if (!prepared_columns.empty()) {
-                for (size_t i = 0; i < number_of_arguments; ++i) {
-                    nested_columns[i] = prepared_columns[i].get();
+            Columns prepared_columns;
+            if constexpr (requires(const NestFuction& function) {
+                              function.requires_batch_add_for_streaming();
+                          }) {
+                prepared_columns = this->nested_function->prepare_batch_columns_for_streaming(
+                        num_rows, nested_columns.data(), is_selected);
+                if (!prepared_columns.empty()) {
+                    for (size_t i = 0; i < number_of_arguments; ++i) {
+                        nested_columns[i] = prepared_columns[i].get();
+                    }
                 }
             }
 
@@ -677,9 +690,18 @@ public:
     }
 
 private:
+    void check_nullable_input_columns(const IColumn** columns) const {
+        if constexpr (requires(const NestFuction& function, const IColumn** input_columns) {
+                          function.check_nullable_input_columns(input_columns);
+                      }) {
+            this->nested_function->check_nullable_input_columns(columns);
+        }
+    }
+
     template <typename GetPlace>
     void add_batch_selected_impl(size_t batch_size, const IColumn** columns, Arena& arena,
                                  GetPlace&& get_place) const {
+        check_nullable_input_columns(columns);
         std::vector<const IColumn*> nested_columns(number_of_arguments);
         std::array<const ColumnNullable*, MAX_ARGS> nullable_columns {};
         for (size_t i = 0; i < number_of_arguments; ++i) {

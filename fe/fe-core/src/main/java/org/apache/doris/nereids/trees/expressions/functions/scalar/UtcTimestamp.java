@@ -22,11 +22,12 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNotNullable;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
-import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.shape.LeafExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.util.ExpressionUtils;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -64,14 +65,20 @@ public class UtcTimestamp extends ScalarFunction
     }
 
     @Override
+    public Expression prepareBeforeTypeCoercion() {
+        // The scale determines the return type, so evaluate it before computing the signature.
+        return withChildren(ExpressionUtils::foldConstantArgument);
+    }
+
+    @Override
     public FunctionSignature computeSignature(FunctionSignature signature) {
         signature = super.computeSignature(signature);
-        if (arity() == 1 && getArgument(0) instanceof IntegerLiteral) {
-            int scale = ((IntegerLiteral) getArgument(0)).getValue();
+        if (arity() == 1 && getArgument(0) instanceof IntegerLikeLiteral) {
+            long scale = ((IntegerLikeLiteral) getArgument(0)).getLongValue();
             if (scale < 0 || scale > 6) {
                 throw new AnalysisException("scale must be between 0 and 6");
             }
-            return signature.withReturnType(DateTimeV2Type.of(scale));
+            return signature.withReturnType(DateTimeV2Type.of((int) scale));
         }
 
         return signature;
