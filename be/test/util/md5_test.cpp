@@ -103,6 +103,28 @@ TEST_F(Md5Test, normal) {
     EXPECT_STREQ("7ac66c0f148de9519b8bd264312c4d64", digest.hex().c_str());
 }
 
+TEST_F(Md5Test, move_semantics) {
+    Md5Digest src;
+    src.update("abc", 3);
+    Md5Digest moved_ctor(std::move(src));
+    moved_ctor.update("defg", 4);
+    moved_ctor.digest();
+    EXPECT_STREQ("7ac66c0f148de9519b8bd264312c4d64", moved_ctor.hex().c_str());
+
+    // Overwrite an active Md5Digest via move assignment (e.g. SmallFileMgr).
+    Md5Digest dst;
+    dst.update("stale", 5);
+    dst = Md5Digest();
+    dst.update("abcdefg", 7);
+    dst.digest();
+    EXPECT_STREQ("7ac66c0f148de9519b8bd264312c4d64", dst.hex().c_str());
+
+    // Self move assignment must remain safe.
+    Md5Digest& self_ref = dst;
+    dst = std::move(self_ref);
+    EXPECT_STREQ("7ac66c0f148de9519b8bd264312c4d64", dst.hex().c_str());
+}
+
 TEST_F(Md5Test, batch_known_vectors) {
     const std::vector<std::pair<std::string, std::string>> cases = {
             {"", "d41d8cd98f00b204e9800998ecf8427e"},
