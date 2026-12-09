@@ -51,6 +51,9 @@
 #include "format_v2/column_mapper_nested.h"
 #include "format_v2/expr/cast.h"
 #include "format_v2/native_table_reader.h"
+#include "format_v2/parquet/native_schema_desc.h"
+#include "format_v2/parquet/parquet_column_schema.h"
+#include "format_v2/parquet/parquet_reader.h"
 #include "format_v2/schema_projection.h"
 #include "gen_cpp/Exprs_types.h"
 #include "runtime/descriptors.h"
@@ -2298,6 +2301,125 @@ TEST_F(ColumnMapperCastTest, NullableFileRootsKeepRequiredPredicatesAboveReader)
             EXPECT_EQ(request.conjuncts.empty(), !table_nullable);
             EXPECT_EQ(request.predicate_columns.size() + request.non_predicate_columns.size(), 1);
         }
+    }
+}
+
+TEST_F(ColumnMapperCastTest, ParquetPhysicalNullabilityControlsRequiredRootLocalization) {
+    for (bool physical_optional : {false, true}) {
+        tparquet::SchemaElement root;
+        root.__set_name("schema");
+        root.__set_num_children(1);
+        tparquet::SchemaElement leaf;
+        leaf.__set_name("value");
+        leaf.__set_type(tparquet::Type::INT32);
+        leaf.__set_repetition_type(physical_optional ? tparquet::FieldRepetitionType::OPTIONAL
+                                                     : tparquet::FieldRepetitionType::REQUIRED);
+        parquet::NativeFieldDescriptor native;
+        ASSERT_TRUE(native.parse_from_thrift({root, leaf}).ok());
+        std::vector<std::unique_ptr<parquet::ParquetColumnSchema>> schema;
+        ASSERT_TRUE(parquet::build_parquet_column_schema(native, &schema).ok());
+        ASSERT_EQ(1, schema.size());
+        EXPECT_EQ(physical_optional, schema[0]->type->is_nullable());
+        std::shared_ptr<io::FileSystemProperties> properties;
+        std::unique_ptr<io::FileDescription> description;
+        parquet::ParquetReader reader(properties, description, nullptr, nullptr);
+        ColumnDefinition file;
+        reader._fill_column_definition(*schema[0], &file);
+        ASSERT_TRUE(file.type->is_nullable());
+        const auto table = name_col("value", i32());
+        for (int kind = 0; kind < 3; ++kind) {
+            const auto slot = table_slot(0, 0, table.type, "value");
+            const auto boundary = literal(table.type, Field::create_field<TYPE_INT>(20));
+            VExprSPtr predicate;
+            if (kind == 0) {
+                predicate = binary_predicate(TExprOpcode::EQ, slot, boundary);
+            } else if (kind == 1) {
+                predicate = create_in_predicate();
+                predicate->add_child(slot);
+                predicate->add_child(boundary);
+            } else {
+                predicate = null_predicate(slot, false);
+            }
+            TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
+            ASSERT_TRUE(mapper.create_mapping({table}, {}, {file}).ok());
+            TableFilter filter {.conjunct = VExprContext::create_shared(predicate),
+                                .global_indices = {GlobalIndex(0)}};
+            FileScanRequest request;
+            ASSERT_TRUE(mapper.create_scan_request({filter}, {table}, &request, &state).ok());
+            EXPECT_EQ(physical_optional, request.conjuncts.empty()) << kind;
+        }
+    }
+}
+
+TEST_F(ColumnMapperCastTest, PhysicalRequiredCarriersRetainRuntimeNullabilityInLocalizedCasts) {
+    const auto uuid = make_nullable(std::make_shared<DataTypeUUID>());
+    for (auto kind : {TYPE_ARRAY, TYPE_MAP, TYPE_BIGINT}) {
+        SCOPED_TRACE(kind);
+        auto table = kind == TYPE_ARRAY ? array_col("value", -1, name_col("element", uuid))
+                     : kind == TYPE_MAP ? map_col("value", -1,
+                                                  {name_col("key", str()), name_col("value", uuid)},
+                                                  str(), uuid)
+                                        : name_col("value", i64());
+        set_name_identifiers(&table, -1);
+        auto file = table;
+        file.type = make_nullable(kind == TYPE_BIGINT ? i32() : table.type);
+        file.physical_nullable = false;
+        set_name_identifiers(&file, 0);
+        TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
+        ASSERT_TRUE(mapper.create_mapping({table}, {}, {file}).ok());
+        TableFilter filter {.conjunct = VExprContext::create_shared(
+                                    null_predicate(table_slot(0, 0, table.type, "value"), false)),
+                            .global_indices = {GlobalIndex(0)}};
+        FileScanRequest request;
+        ASSERT_TRUE(mapper.create_scan_request({filter}, {table}, &request, &state).ok());
+        ASSERT_EQ(1, request.conjuncts.size());
+        auto column = file.type->create_column();
+        auto& nullable = assert_cast<ColumnNullable&>(*column);
+        nullable.get_nested_column().insert_default();
+        nullable.get_null_map_data().push_back(0);
+        Block block {{std::move(column), file.type, "value"}};
+        VExprSPtr value;
+        ASSERT_TRUE(request.conjuncts[0]->root()->children()[0]->deep_clone(&value).ok());
+        auto context = VExprContext::create_shared(std::move(value));
+        int result = -1;
+        const auto status = prepare_open_execute(context.get(), &block, &result);
+        EXPECT_TRUE(status.ok()) << status;
+        if (status.ok()) {
+            EXPECT_EQ(1, block.get_by_position(result).column->size());
+            EXPECT_FALSE(block.get_by_position(result).column->is_null_at(0));
+            EXPECT_TRUE(remove_nullable(block.get_by_position(result).type)->equals(*table.type));
+        }
+        context->close();
+
+        // A rewritten filter may be supplied again for another split; keep its cast depth stable.
+        TableFilter previous {.conjunct = request.conjuncts[0], .global_indices = {GlobalIndex(0)}};
+        FileScanRequest repeated;
+        ASSERT_TRUE(mapper.create_scan_request({previous}, {table}, &repeated, &state).ok());
+        ASSERT_EQ(1, repeated.conjuncts.size());
+        const auto& repeated_value = repeated.conjuncts[0]->root()->children()[0];
+        if (kind == TYPE_BIGINT) {
+            ASSERT_TRUE(is_cast_expr(repeated_value));
+            EXPECT_TRUE(repeated_value->children()[0]->is_slot_ref());
+        } else {
+            EXPECT_TRUE(repeated_value->is_slot_ref());
+        }
+    }
+}
+
+TEST_F(ColumnMapperCastTest, RequiredNullableCarriersKeepLossyConversionsAboveReader) {
+    for (bool floating : {false, true}) {
+        const auto table = name_col("value", floating ? i64() : i32());
+        auto file = name_col("value", make_nullable(floating ? f64() : i64()), 0);
+        file.physical_nullable = false;
+        TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
+        ASSERT_TRUE(mapper.create_mapping({table}, {}, {file}).ok());
+        TableFilter filter {.conjunct = VExprContext::create_shared(
+                                    null_predicate(table_slot(0, 0, table.type, "value"), false)),
+                            .global_indices = {GlobalIndex(0)}};
+        FileScanRequest request;
+        ASSERT_TRUE(mapper.create_scan_request({filter}, {table}, &request, &state).ok());
+        // A physically present value can overflow to NULL during conversion to the required type.
+        EXPECT_TRUE(request.conjuncts.empty());
     }
 }
 

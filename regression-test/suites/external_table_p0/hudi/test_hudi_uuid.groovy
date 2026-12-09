@@ -58,7 +58,7 @@ suite("test_hudi_uuid", "p0,external,hudi,external_docker,external_docker_hudi")
     try {
         String output = executeCommand("${dockerCommand} exec ${container} bash -lc " +
                 "'${javaCommand} env ${database} register'")
-        assertEquals(8, output.readLines().count { it.startsWith("HUDI_UUID_VERIFIED ") })
+        assertEquals(9, output.readLines().count { it.startsWith("HUDI_UUID_VERIFIED ") })
         String ip = context.config.otherConfigs.get("externalEnvIp")
         String hmsPort = context.config.otherConfigs.get("hudiHmsPort")
         String minioPort = context.config.otherConfigs.get("hudiMinioPort")
@@ -94,12 +94,24 @@ suite("test_hudi_uuid", "p0,external,hudi,external_docker,external_docker_hudi")
                 }
             }
         }
-        sql "SET force_jni_scanner = false"
-        // A file-local predicate must not hide physical NULLs from the required table-root check.
-        for (String predicate : ["id = 2", "2 = id", "id IN (2)", "id NOT IN (1)"]) {
-            test {
-                sql "SELECT id FROM ${catalog}.${database}.uuid_required_null_cow WHERE ${predicate}"
-                exception "Default expression produced NULL for non-nullable table column"
+        qt_required_uuid_schema "DESCRIBE ${catalog}.${database}.uuid_required_uuid_null_cow"
+        // A physical NULL must fail before a native or JNI predicate can hide the required value.
+        for (boolean jni : [false, true]) {
+            sql "SET force_jni_scanner = ${jni}"
+            for (String predicate : ["id = 2", "2 = id", "id IN (2)", "id NOT IN (1)"]) {
+                test {
+                    sql "SELECT id FROM ${catalog}.${database}.uuid_required_null_cow WHERE ${predicate}"
+                    exception "Default expression produced NULL for non-nullable table column"
+                }
+            }
+            for (String predicate : [
+                    "u = CAST('fedcba98-7654-3210-8123-456789abcdef' AS UUID)",
+                    "CAST('fedcba98-7654-3210-8123-456789abcdef' AS UUID) = u",
+                    "u IN (CAST('fedcba98-7654-3210-8123-456789abcdef' AS UUID))", "u IS NOT NULL"]) {
+                test {
+                    sql "SELECT id,u FROM ${catalog}.${database}.uuid_required_uuid_null_cow WHERE ${predicate}"
+                    exception "Default expression produced NULL for non-nullable table column"
+                }
             }
         }
     } finally {

@@ -255,6 +255,9 @@ struct ColumnDefinition {
     // not fall back to the current name when matching fields in legacy files.
     bool has_name_mapping = false;
     DataTypePtr type;
+    // Runtime types may be Nullable even for physical REQUIRED fields. Preserve that distinction
+    // so safe filtering is not disabled by the reader's public column representation.
+    std::optional<bool> physical_nullable = std::nullopt;
     // Semantic nested children for this schema node.
     //
     // Table/global columns carry projected table children. File-local schemas returned by

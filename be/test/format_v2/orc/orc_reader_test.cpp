@@ -4980,6 +4980,24 @@ TEST_F(NewOrcReaderTest, TableUuidOverrideIsBinaryOnlyAndReaderLocal) {
     EXPECT_FALSE(type->getSubtype(0)->hasAttributeKey("doris.logical_type"));
 }
 
+TEST_F(NewOrcReaderTest, UuidOverrideRetainsUnchangedNestedSiblingTypes) {
+    auto reader = create_reader();
+    auto type = ::orc::Type::buildTypeFromString(
+            "struct<uuid:binary,ordinary:struct<a:array<struct<b:array<bigint>>>>>");
+    format::ColumnDefinition column;
+    ASSERT_TRUE(reader->_fill_schema_field(*type, 0, "root", &column).ok());
+    const auto ordinary_type = column.children[1].type;
+    const auto nested_type = column.children[1].children[0].type;
+    column.children[0].type = make_nullable(std::make_shared<DataTypeUUID>());
+    reader->_apply_uuid_types(*type, &column);
+    EXPECT_EQ(ordinary_type.get(), column.children[1].type.get());
+    EXPECT_EQ(nested_type.get(), column.children[1].children[0].type.get());
+    const auto& structure = assert_cast<const DataTypeStruct&>(*remove_nullable(column.type));
+    EXPECT_EQ(TYPE_UUID, remove_nullable(structure.get_element(0))->get_primitive_type());
+    EXPECT_EQ(ordinary_type.get(), structure.get_element(1).get());
+    EXPECT_EQ(1, reader->_uuid_column_ids.size());
+}
+
 TEST_F(NewOrcReaderTest, UuidAnnotationOverridesBinaryMapping) {
     auto reader = create_reader(nullptr, std::nullopt);
     auto binary = ::orc::createPrimitiveType(::orc::BINARY);

@@ -59,6 +59,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 class PaimonOrcLtzDefaultTest {
@@ -173,6 +174,119 @@ class PaimonOrcLtzDefaultTest {
                 Assertions.assertTrue(requestBody.get().contains("false"));
             }
         } finally {
+            server.stop(0);
+        }
+    }
+
+    @Test
+    void registerInheritedPathAndHonorStatementPathPrecedence(@TempDir Path warehouse) throws Exception {
+        try (RestProbe probe = new RestProbe()) {
+            for (String format : Arrays.asList("orc", "parquet")) {
+                Path location = warehouse.resolve("inherited_" + format);
+                org.apache.paimon.fs.Path path = new org.apache.paimon.fs.Path(location.toUri());
+                FileSystemSchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(), path);
+                long schemaId = manager.createTable(Schema.newBuilder().column("id", DataTypes.INT())
+                        .option("file.format", format).build()).id();
+                try (RESTCatalog catalog = probe.catalog(Collections.singletonMap("table-default.path", path.toString()))) {
+                    PaimonCatalogOps adapter = new PaimonCatalogOps.CatalogBackedPaimonCatalogOps(catalog);
+                    probe.reset();
+                    adapter.createTable(TABLE, Schema.newBuilder().column("id", DataTypes.INT())
+                            .option("file.format", format).build(), false);
+                    Assertions.assertEquals(1, probe.posts.get());
+                    Assertions.assertFalse(probe.body.get().contains(LEGACY));
+                    Assertions.assertEquals(schemaId, manager.latest().get().id());
+                    Assertions.assertNull(manager.latest().get().options().get(LEGACY));
+
+                    probe.reset();
+                    adapter.createTable(TABLE, Schema.newBuilder().column("id", DataTypes.INT())
+                            .option("file.format", format)
+                            .option("path", warehouse.resolve("new_" + format).toUri().toString()).build(), false);
+                    Assertions.assertEquals(1, probe.posts.get());
+                    Assertions.assertTrue(probe.body.get().contains(LEGACY));
+                    Assertions.assertTrue(probe.body.get().contains("false"));
+                    Assertions.assertEquals(schemaId, manager.latest().get().id());
+                }
+            }
+        }
+    }
+
+    @Test
+    void schemaProbeFollowsTheEffectiveTableType(@TempDir Path warehouse) throws Exception {
+        try (RestProbe probe = new RestProbe()) {
+            int index = 0;
+            for (String catalogType : Arrays.asList("table", "format-table")) {
+                for (String statementType : Arrays.asList(null, "table", "format-table")) {
+                    Path location = warehouse.resolve("type_" + index++);
+                    String effectiveType = statementType == null ? catalogType : statementType;
+                    Path sidecar = location.resolve("schema/schema-0");
+                    if (effectiveType.equals("format-table")) {
+                        Files.createDirectories(sidecar.getParent());
+                        Files.writeString(sidecar, "unrelated format table sidecar");
+                    } else {
+                        FileSystemSchemaManager manager = new FileSystemSchemaManager(LocalFileIO.create(),
+                                new org.apache.paimon.fs.Path(location.toUri()));
+                        manager.createTable(Schema.newBuilder().column("id", DataTypes.INT())
+                                .option("type", "table").option("file.format", "orc").build());
+                    }
+                    try (RESTCatalog catalog = probe.catalog(Collections.singletonMap("table-default.type", catalogType))) {
+                        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT())
+                                .option("path", location.toUri().toString()).option("file.format", "orc");
+                        if (statementType != null) {
+                            schema.option("type", statementType);
+                        }
+                        probe.reset();
+                        new PaimonCatalogOps.CatalogBackedPaimonCatalogOps(catalog)
+                                .createTable(TABLE, schema.build(), false);
+                        Assertions.assertEquals(1, probe.posts.get());
+                        if (effectiveType.equals("format-table")) {
+                            Assertions.assertEquals("unrelated format table sidecar", Files.readString(sidecar));
+                            Assertions.assertTrue(probe.body.get().contains(LEGACY));
+                        } else {
+                            Assertions.assertFalse(probe.body.get().contains(LEGACY));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static final class RestProbe implements AutoCloseable {
+        private final AtomicReference<String> body = new AtomicReference<>();
+        private final AtomicInteger posts = new AtomicInteger();
+        private final HttpServer server;
+
+        private RestProbe() throws Exception {
+            server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+            server.createContext("/", exchange -> {
+                if (exchange.getRequestMethod().equals("POST")) {
+                    body.set(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                    posts.incrementAndGet();
+                }
+                byte[] response = "{}".getBytes(StandardCharsets.UTF_8);
+                exchange.sendResponseHeaders(200, response.length);
+                try (java.io.OutputStream output = exchange.getResponseBody()) {
+                    output.write(response);
+                }
+            });
+            server.start();
+        }
+
+        private RESTCatalog catalog(Map<String, String> defaults) {
+            Options options = Options.fromMap(new HashMap<>(defaults));
+            options.set("uri", "http://127.0.0.1:" + server.getAddress().getPort());
+            options.set("prefix", "test-prefix");
+            options.set("token.provider", "bear");
+            options.set("token", "test-token");
+            return new RESTCatalog(CatalogContext.create(options), false);
+        }
+
+        private void reset() {
+            body.set(null);
+            posts.set(0);
+        }
+
+        @Override
+        public void close() {
             server.stop(0);
         }
     }

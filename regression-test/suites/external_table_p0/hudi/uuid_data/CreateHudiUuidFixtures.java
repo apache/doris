@@ -181,6 +181,23 @@ public class CreateHudiUuidFixtures {
             }
             System.out.println("HUDI_UUID_VERIFIED " + name + " 3");
         }
+        String name = "uuid_required_uuid_null_cow";
+        Schema original = schema(name, true);
+        Schema required = Schema.createRecord(name, null, null, false);
+        List<Schema.Field> fields = new ArrayList<>();
+        for (Schema.Field field : original.getFields()) {
+            fields.add(new Schema.Field(field.name(), field.name().equals("u")
+                    ? field.schema().getTypes().get(1) : field.schema()));
+        }
+        required.setFields(fields);
+        Path tablePath = new Path(databasePath, name);
+        // A required table UUID over an older optional physical field must reject its NULL row.
+        createTable(conf, tablePath, name, required, false, false, "u");
+        verify(conf, tablePath, true, false);
+        if ("register".equals(args[2])) {
+            register(conf, args[1], databasePath, name, tablePath, true, false, false);
+        }
+        System.out.println("HUDI_UUID_VERIFIED " + name + " 3");
     }
 
     private static Schema schema(String name, boolean fixed) {
@@ -257,6 +274,11 @@ public class CreateHudiUuidFixtures {
 
     private static void createTable(Configuration conf, Path path, String name, Schema schema, boolean mor, boolean orc,
             boolean nullableId) throws Exception {
+        createTable(conf, path, name, schema, mor, orc, nullableId ? "id" : null);
+    }
+
+    private static void createTable(Configuration conf, Path path, String name, Schema schema, boolean mor, boolean orc,
+            String nullableRoot) throws Exception {
         HoodieTableMetaClient meta = HoodieTableMetaClient.newTableBuilder()
                 .setTableType(mor ? HoodieTableType.MERGE_ON_READ : HoodieTableType.COPY_ON_WRITE)
                 .setTableName(name).setRecordKeyFields("id").setPopulateMetaFields(true).setPartitionFields("")
@@ -275,12 +297,12 @@ public class CreateHudiUuidFixtures {
             }
         } else {
             Schema fileSchema = schema;
-            if (nullableId) {
+            if (nullableRoot != null) {
                 // Model an older optional file followed by a required table-schema evolution.
                 fileSchema = Schema.createRecord(name, null, null, false);
                 List<Schema.Field> fields = new ArrayList<>();
                 for (Schema.Field field : schema.getFields()) {
-                    fields.add(new Schema.Field(field.name(), field.name().equals("id")
+                    fields.add(new Schema.Field(field.name(), field.name().equals(nullableRoot)
                             ? Schema.createUnion(Schema.create(Schema.Type.NULL), field.schema())
                             : field.schema()));
                 }
@@ -291,8 +313,8 @@ public class CreateHudiUuidFixtures {
                 writer.write(row(fileSchema, 1, NORMAL, FIRST, baseName));
                 writer.write(row(fileSchema, 2, HIGH, FIRST, baseName));
                 GenericRecord last = row(fileSchema, 3, null, FIRST, baseName);
-                if (nullableId) {
-                    last.put("id", null);
+                if (nullableRoot != null) {
+                    last.put(nullableRoot, null);
                 }
                 writer.write(last);
             }

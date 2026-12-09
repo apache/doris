@@ -369,3 +369,17 @@ fedcba98-7654-3210-8123-456789abcdef	fedcba98-7654-3210-8123-456789abcdef	2
 -- !annotated_cow_jni_true_nested_null --
 0
 
+-- !required_uuid_schema --
+_hoodie_commit_time	text	Yes	false	\N	
+_hoodie_commit_seqno	text	Yes	false	\N	
+_hoodie_record_key	text	Yes	false	\N	
+_hoodie_partition_path	text	Yes	false	\N	
+_hoodie_file_name	text	Yes	false	\N	
+id	int	No	false	\N	
+u	uuid	No	false	\N	
+ids	array<uuid>	No	false	\N	
+by_name	map<text,uuid>	No	false	\N	
+payload	struct<u:uuid>	Yes	false	\N	
+plain	text	No	false	\N	
+ts	bigint	No	false	\N	
+

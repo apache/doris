@@ -19,6 +19,7 @@ package org.apache.doris.connector.paimon;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.TableType;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogUtils;
@@ -378,8 +379,16 @@ public interface PaimonCatalogOps {
         }
 
         private boolean registersExistingStorage(Schema schema) {
-            String location = schema.options().get(CoreOptions.PATH.key());
-            if (restCatalog(catalog) == null || location == null) {
+            if (restCatalog(catalog) == null) {
+                return false;
+            }
+            // The SDK merges catalog defaults before inference, with statement options winning.
+            Map<String, String> effective = new HashMap<>(CatalogUtils.tableDefaultOptions(catalog.options()));
+            effective.putAll(schema.options());
+            Options effectiveOptions = Options.fromMap(effective);
+            String location = effectiveOptions.get(CoreOptions.PATH);
+            // Format Tables can contain unrelated schema sidecars; the SDK never probes those as Paimon storage.
+            if (effectiveOptions.get(CoreOptions.TYPE) != TableType.TABLE || location == null) {
                 return false;
             }
             // REST validates supplied options against the stored schema during registration. An

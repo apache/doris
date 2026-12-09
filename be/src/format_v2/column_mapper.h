@@ -131,6 +131,8 @@ struct ColumnMapping {
     // Full file type/children before nested projection pruning. Used to rebuild projected types
     // and to localize nested filters that reference children not present in the output projection.
     DataTypePtr original_file_type;
+    // Physical requiredness survives runtime Nullable wrappers and nested projection pruning.
+    std::optional<bool> physical_nullable = std::nullopt;
     std::vector<ColumnDefinition> original_file_children;
     // File children after applying the scan projection. The order follows the file-local semantic
     // schema, not table child order. NativeTableReader uses this to map table-output children back to the

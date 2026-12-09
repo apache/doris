@@ -143,7 +143,7 @@ private:
     void _collect_profile() const;
 
     DataTypePtr _convert_to_doris_type(const ::orc::Type& type) const;
-    void _apply_uuid_types(const ::orc::Type& type, format::ColumnDefinition* column);
+    bool _apply_uuid_types(const ::orc::Type& type, format::ColumnDefinition* column);
     DataTypePtr _convert_list_to_doris_type(const ::orc::Type& type) const;
     DataTypePtr _convert_map_to_doris_type(const ::orc::Type& type) const;
     DataTypePtr _convert_struct_to_doris_type(const ::orc::Type& type) const;

@@ -666,6 +666,9 @@ void ParquetReader::_fill_column_definition(const ParquetColumnSchema& column_sc
     }
     field->local_id = column_schema.local_id;
     field->name = column_schema.name;
+    field->physical_nullable = column_schema.type != nullptr
+                                       ? std::optional<bool>(column_schema.type->is_nullable())
+                                       : std::nullopt;
     field->type = column_schema.type != nullptr && !column_schema.type->is_nullable()
                           ? make_nullable(column_schema.type)
                           : column_schema.type;
