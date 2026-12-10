@@ -168,7 +168,12 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             Expression child = children.get(i);
             Statistics rightStats;
             double andStatsRowCount;
-            if (context.orEvaluationMultiplier >= MAX_OR_EVALUATION_MULTIPLIER) {
+            if (leftStats.getRowCount() == 0) {
+                // The conditioned overlap is already known to be zero. Do not replay the branch
+                // or consume the repeated-evaluation budget for its normal estimate.
+                andStatsRowCount = 0;
+                rightStats = child.accept(this, context);
+            } else if (context.orEvaluationMultiplier >= MAX_OR_EVALUATION_MULTIPLIER) {
                 // This path has exhausted the repeated-evaluation budget. Estimate the branch once
                 // and use independent selectivities only for its overlap.
                 rightStats = child.accept(this, context);
