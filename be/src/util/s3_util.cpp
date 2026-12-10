@@ -84,6 +84,15 @@ bvar::LatencyRecorder s3_copy_object_latency("s3_copy_object");
 namespace {
 
 doris::Status is_s3_conf_valid(const S3ClientConf& conf) {
+#ifndef USE_AZURE
+    // Without the Azure SDK there is no client for this provider. Reject it here, so the
+    // caller gets an error instead of a crash in _create_azure_client.
+    if (conf.provider == io::ObjStorageType::AZURE) {
+        return Status::NotSupported<false>(
+                "BE is not compiled with azure support; use a BE built with Azure (build.sh: "
+                "DISABLE_BUILD_AZURE=OFF)");
+    }
+#endif
     if (conf.endpoint.empty()) {
         return Status::InvalidArgument<false>("Invalid s3 conf, empty endpoint");
     }
@@ -296,7 +305,11 @@ std::shared_ptr<io::ObjStorageClient> S3ClientFactory::_create_azure_client(
     return std::make_shared<io::AzureObjStorageClient>(std::move(containerClient),
                                                        std::move(tls_debug_context));
 #else
-    LOG_FATAL("BE is not compiled with azure support, export BUILD_AZURE=ON before building");
+    // Not reachable through create(): is_s3_conf_valid() rejects the Azure provider in this
+    // build. Return nullptr so a caller sees a client initialization error, never a crash.
+    LOG_WARNING(
+            "BE is not compiled with azure support; use a BE built with Azure (build.sh: "
+            "DISABLE_BUILD_AZURE=OFF)");
     return nullptr;
 #endif
 }
