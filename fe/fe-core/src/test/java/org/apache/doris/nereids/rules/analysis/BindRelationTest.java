@@ -127,6 +127,30 @@ class BindRelationTest extends TestWithFeService implements GeneratedPlanPattern
     }
 
     @Test
+    void catalogMappingAppliesToThisCatalogsOwnName() {
+        // WHY (review r4867019452): another engine's catalog can share the name of the Doris catalog that reads the
+        // view, so a mapping for that name, or for the backend catalog's, decides what it means, in a qualified name
+        // and as the view's default catalog alike; only an unmapped one means this catalog. MUTATION: compare with
+        // this catalog before the mapping -> "current" -> red.
+        ConnectorViewMetadata mapped = new ConnectorViewMetadata(ConnectorViewMetadata.Kind.ICEBERG_VIEW, "v",
+                List.of("lake_db"), List.of(), List.of(), null, "current", List.of("db"), "backend",
+                Map.of("current", "internal", "backend", "other"), List.of("spark"), null, false);
+        Assertions.assertEquals(List.of("internal", "db", "t"),
+                BindRelation.qualifyConnectorView(mapped, "v", "current", List.of("t")));
+        Assertions.assertEquals(List.of("internal", "db2", "t"),
+                BindRelation.qualifyConnectorView(mapped, "v", "current", List.of("current", "db2", "t")));
+        Assertions.assertEquals(List.of("other", "db2", "t"),
+                BindRelation.qualifyConnectorView(mapped, "v", "current", List.of("backend", "db2", "t")));
+        ConnectorViewMetadata unmapped = new ConnectorViewMetadata(ConnectorViewMetadata.Kind.ICEBERG_VIEW, "v",
+                List.of("lake_db"), List.of(), List.of(), null, "current", List.of("db"), "backend", Map.of(),
+                List.of("spark"), null, false);
+        Assertions.assertEquals(List.of("current", "db", "t"),
+                BindRelation.qualifyConnectorView(unmapped, "v", "current", List.of("t")));
+        Assertions.assertEquals(List.of("current", "db2", "t"),
+                BindRelation.qualifyConnectorView(unmapped, "v", "current", List.of("backend", "db2", "t")));
+    }
+
+    @Test
     void connectorViewBodyIsCollectedBeforeTheLocks() throws Exception {
         // WHY: StatementContext.lock() read-locks only the tables collected before it, so the tables a view read
         // through view metadata reads, among them internal tables reached through iceberg.view.catalog-mapping,
@@ -398,6 +422,36 @@ class BindRelationTest extends TestWithFeService implements GeneratedPlanPattern
     }
 
     @Test
+    void cyclesThroughViewsOutsideDialectModeInsideAnExternalViewAreReported() {
+        // WHY (review r4817368589, promised in its reply): binding joins a view of a catalog without dialect mode
+        // that it meets inside an external view expansion to the expansion path, as the table collection does, so
+        // the cycle vb -> vc -> vb under a dialect-mode view fails with the cycle error instead of recursing until
+        // the stack overflows; read on its own, such a view keeps the original path and reads no view metadata.
+        // MUTATION: skip the registration -> StackOverflowError -> red; register outside an expansion too ->
+        // getViewMetadata() asked -> red; never leave the path -> the leaf is still on it -> red.
+        PluginDrivenExternalTable vb = storedDefinitionView("vb", "SELECT * FROM internal.db1.vc");
+        PluginDrivenExternalTable vc = storedDefinitionView("vc", "SELECT * FROM internal.db1.vb");
+        StatementContext statement = createStatementCtx("SELECT 1");
+        statement.getTables().put(List.of("internal", DB1, "vb"), vb);
+        statement.getTables().put(List.of("internal", DB1, "vc"), vc);
+        Assertions.assertTrue(statement.enterExternalView("the dialect-mode view that reads vb"));
+        AnalysisException cycle = Assertions.assertThrows(AnalysisException.class, () -> bindView(vb, statement));
+        Assertions.assertTrue(cycle.getMessage().contains("Circular external view reference: `internal`.`db1`.`vb`"),
+                cycle.getMessage());
+
+        PluginDrivenExternalTable leaf = storedDefinitionView("vleaf", "SELECT a FROM internal.db1.t");
+        Plan alone = bindView(leaf, createStatementCtx("SELECT 1"));
+        Assertions.assertTrue(alone.anyMatch(LogicalOlapScan.class::isInstance));
+        Mockito.verify(leaf, Mockito.never()).getViewMetadata();
+
+        StatementContext inside = createStatementCtx("SELECT 1");
+        Assertions.assertTrue(inside.enterExternalView("the dialect-mode view that reads vleaf"));
+        Assertions.assertTrue(bindView(leaf, inside).anyMatch(LogicalOlapScan.class::isInstance));
+        Assertions.assertTrue(inside.enterExternalView(BindRelation.qualifiedConnectorViewName(leaf)),
+                "the view leaves the expansion path after its body");
+    }
+
+    @Test
     void bindingFollowsTheViewDecisionsOfTheCollection() {
         // WHY (review F-02, shapes b and c): an ALTER CATALOG or a REFRESH between the collection and binding must
         // not make binding expand a view body the collection did not read, so both phases take the first answer.
@@ -532,6 +586,32 @@ class BindRelationTest extends TestWithFeService implements GeneratedPlanPattern
         Mockito.when(table.getRemoteName()).thenReturn("v");
         Mockito.when(table.getViewMetadata()).thenReturn(view);
         return table;
+    }
+
+    /** A view of a catalog without view metadata, whose stored definition binds in the internal catalog's db1. */
+    private static PluginDrivenExternalTable storedDefinitionView(String name, String sql) {
+        PluginDrivenExternalTable table = pluginView(false);
+        PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
+        Mockito.when(catalog.getName()).thenReturn("internal");
+        Mockito.when(table.getCatalog()).thenReturn(catalog);
+        PluginDrivenExternalDatabase database = Mockito.mock(PluginDrivenExternalDatabase.class);
+        Mockito.when(database.getFullName()).thenReturn(DB1);
+        Mockito.when(table.getDatabase()).thenReturn(database);
+        Mockito.when(table.getRemoteDbName()).thenReturn(DB1);
+        Mockito.when(table.getRemoteName()).thenReturn(name);
+        Mockito.when(table.getName()).thenReturn(name);
+        Mockito.when(table.getViewText()).thenReturn(sql);
+        Mockito.when(table.getViewMetadata()).thenReturn(ConnectorViewMetadata.unversioned(
+                ConnectorViewMetadata.Kind.LEGACY, DB1, name, new ConnectorViewDefinition(sql, "doris", List.of())));
+        return table;
+    }
+
+    /** Binds {@code SELECT * FROM internal.db1.<view>} the way BindRelation binds a relation it resolved to it. */
+    private static Plan bindView(PluginDrivenExternalTable view, StatementContext statement) {
+        LogicalPlan query = new NereidsParser().parseSingle("SELECT * FROM internal.db1." + view.getName());
+        UnboundRelation relation = query.<UnboundRelation>collectFirst(UnboundRelation.class::isInstance).get();
+        return Deencapsulation.invoke(new BindRelation(), "getLogicalPlan", view, relation,
+                List.of("internal", DB1, view.getName()), cascadesContextOf(statement));
     }
 
     private static CascadesContext cascadesContextOf(StatementContext statement) {

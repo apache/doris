@@ -368,7 +368,9 @@ public class CollectRelation implements AnalysisRuleFactory {
      * resolution; a stored definition (a Hive view, or a view of a catalog without SUPPORTS_VIEW_METADATA) is
      * converted by the session dialect and resolved in the view's own catalog and database, as
      * BindRelation.parseAndAnalyzeExternalView does. A view that binding rejects (no Doris SQL, definer rights, a
-     * cycle, a body that is not a query) is skipped; binding reports it.
+     * body that is not a query) is skipped, and binding reports it. So is a view already on the expansion path:
+     * binding enters the same identities, a stored definition met inside an expansion included
+     * (BindRelation.analyzeStoredDefinitionView), and reports the cycle.
      */
     protected void parseAndCollectFromConnectorView(PluginDrivenExternalTable table, CascadesContext parentContext) {
         ConnectorViewMetadata view = table.getViewMetadata();

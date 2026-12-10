@@ -83,6 +83,14 @@ public final class IcebergViewProperties {
         if (compatibleDialects(properties).stream().anyMatch(dialect -> !DEFAULT_COMPATIBLE_DIALECTS.equals(dialect))) {
             throw new IllegalArgumentException(COMPATIBLE_DIALECTS + " currently accepts only spark");
         }
+        // A mapping without a source name is never looked up, and one without a Doris catalog would send the view's
+        // tables to catalog "". Whether the target catalog exists is not checked: it can be created later.
+        catalogMapping(properties).forEach((source, target) -> {
+            if (source.isBlank() || target.isBlank()) {
+                throw new IllegalArgumentException(CATALOG_MAPPING_PREFIX + source
+                        + " needs a catalog name after the prefix and a Doris catalog name as its value");
+            }
+        });
         if (dialectModeEnabled(properties) && !dialectModeSupported) {
             throw new IllegalArgumentException(DIALECT_MODE + "=true is supported only by Iceberg REST and HMS "
                     + "catalogs and by Hive catalogs on a Hive Metastore");

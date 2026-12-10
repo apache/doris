@@ -238,6 +238,23 @@ public class IcebergCatalogPropertiesTest {
                 Collections.singletonMap("iceberg.hms.hive-view.enabled", "yes")));
     }
 
+    @Test
+    public void catalogMappingsNeedACatalogNameOnBothSides() {
+        // WHY (review r4867019466): a mapping without a source name is never looked up, and one without a Doris
+        // catalog resolves the view's tables in catalog "", so CREATE and ALTER must reject both rather than ignore
+        // the first and let the second fail only when a view is read. MUTATION: drop the check -> accepted -> red.
+        IcebergConnectorProvider provider = new IcebergConnectorProvider();
+        assertRejected(provider, "iceberg.view.catalog-mapping. needs a catalog name", "iceberg.catalog.type",
+                "rest", "uri", "http://localhost:8181", "iceberg.view.catalog-mapping.", "internal");
+        assertRejected(provider, "iceberg.view.catalog-mapping.src needs a catalog name", "iceberg.catalog.type",
+                "rest", "uri", "http://localhost:8181", "iceberg.view.catalog-mapping.src", " ");
+        IllegalArgumentException alter = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> provider.validatePropertiesForUpdate(
+                        props("iceberg.catalog.type", "rest", "uri", "http://localhost:8181"),
+                        Collections.singletonMap("iceberg.view.catalog-mapping.src", "")));
+        Assertions.assertTrue(alter.getMessage().contains("needs a catalog name"), alter.getMessage());
+    }
+
     private static void assertRejected(IcebergConnectorProvider provider, String message, String... kv) {
         IllegalArgumentException e = Assertions.assertThrows(IllegalArgumentException.class,
                 () -> provider.validateProperties(props(kv)));

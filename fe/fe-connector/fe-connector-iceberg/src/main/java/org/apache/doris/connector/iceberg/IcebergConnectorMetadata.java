@@ -563,6 +563,9 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                         catalogOps.viewBackendCatalog(), catalogProps.viewCatalogMapping(),
                         catalogProps.compatibleViewDialects(), null, "definer".equalsIgnoreCase(security));
             });
+        } catch (DorisConnectorException e) {
+            // Already names the object, such as why a Hive view or a table in the metastore cannot be read here.
+            throw e;
         } catch (Exception e) {
             throw new DorisConnectorException("Failed to load Iceberg view " + dbName + "." + viewName
                     + ": " + e.getMessage(), e);

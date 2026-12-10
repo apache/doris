@@ -921,11 +921,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
                         if (pluginViewTable.usesViewMetadata()) {
                             pluginViewPlan = analyzeConnectorView(pluginViewTable, cascadesContext);
                         } else {
-                            String pluginCatalog = pluginViewTable.getCatalog().getName();
-                            String pluginDb = pluginViewTable.getDatabase().getFullName();
-                            String ddlSql = pluginViewTable.getViewText();
-                            pluginViewPlan = parseAndAnalyzeExternalView(pluginViewTable,
-                                    pluginCatalog, pluginDb, ddlSql, cascadesContext);
+                            pluginViewPlan = analyzeStoredDefinitionView(pluginViewTable, cascadesContext);
                         }
                         return new LogicalSubQueryAlias<>(qualifiedTableName, pluginViewPlan);
                     }
@@ -1081,6 +1077,31 @@ public class BindRelation extends OneAnalysisRuleFactory {
     }
 
     /**
+     * Analyzes a view of a catalog without view metadata from its stored definition, in the catalog and database
+     * that hold it. Met inside an external view expansion, it joins the expansion path under the identity the table
+     * collection gives it ({@link CollectRelation#parseAndCollectFromConnectorView}), so that a cycle through such
+     * views fails as a cycle instead of recursing. Read on its own, it keeps the original path, which has no cycle
+     * check and reads no view metadata for an identity.
+     */
+    private Plan analyzeStoredDefinitionView(PluginDrivenExternalTable table, CascadesContext context) {
+        String catalog = table.getCatalog().getName();
+        String database = table.getDatabase().getFullName();
+        StatementContext statement = context.getStatementContext();
+        if (!statement.inExternalViewExpansion()) {
+            return parseAndAnalyzeExternalView(table, catalog, database, table.getViewText(), context);
+        }
+        String identity = connectorViewIdentity(table, table.getViewMetadata());
+        if (!statement.enterExternalView(identity)) {
+            throw new AnalysisException("Circular external view reference: " + qualifiedConnectorViewName(table));
+        }
+        try {
+            return parseAndAnalyzeExternalView(table, catalog, database, table.getViewText(), context);
+        } finally {
+            statement.leaveExternalView(identity);
+        }
+    }
+
+    /**
      * Names a view body's output by the view's declared columns. An output whose type widens to the declared type
      * ({@link ExternalViewTypes#widens}), such as a string literal to STRING or an integer literal to INT, is cast to
      * it; any other difference fails, so that the view returns what it declares.
@@ -1136,15 +1157,23 @@ public class BindRelation extends OneAnalysisRuleFactory {
                 List.of(table.getCatalog().getName(), table.getRemoteDbName(), table.getRemoteName()));
     }
 
+    /**
+     * Qualifies a table name in the body of a view read through view metadata. Its catalog is the name's first part
+     * when it has more than two, else the view's default catalog; a name without either is this catalog's. That
+     * catalog means what {@code iceberg.view.catalog-mapping} maps it to, also when it is this catalog's own name or
+     * its backend's, since another engine's catalog can share that name; unmapped, those two mean this catalog, and
+     * any other name fails.
+     */
     static List<String> qualifyConnectorView(ConnectorViewMetadata view, String viewName, String currentCatalog,
             List<String> name) {
         int last = name.size() - 1;
         String sourceCatalog = name.size() > 2 ? name.get(0) : view.defaultCatalog();
         String catalog = currentCatalog;
-        if (sourceCatalog != null && !sourceCatalog.isEmpty()
-                && !sourceCatalog.equals(view.backendCatalog()) && !sourceCatalog.equals(currentCatalog)) {
-            catalog = view.catalogMapping().get(sourceCatalog);
-            if (catalog == null) {
+        if (sourceCatalog != null && !sourceCatalog.isEmpty()) {
+            String mapped = view.catalogMapping().get(sourceCatalog);
+            if (mapped != null) {
+                catalog = mapped;
+            } else if (!sourceCatalog.equals(view.backendCatalog()) && !sourceCatalog.equals(currentCatalog)) {
                 throw new AnalysisException("Missing catalog mapping for " + sourceCatalog + " in view " + viewName);
             }
         }

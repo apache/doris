@@ -338,5 +338,12 @@ class HiveCatalogPropertiesTest {
                         "true"))).getMessage().contains("Iceberg HMS catalogs"));
         Assertions.assertThrows(IllegalArgumentException.class, () -> provider.validatePropertiesForUpdate(
                 HiveTestProperties.minimalMap(), Map.of("iceberg.view.dialect-mode", "on")));
+        // A catalog mapping needs a name on both sides here too (review r4867019466).
+        Assertions.assertTrue(Assertions.assertThrows(IllegalArgumentException.class,
+                () -> provider.validateProperties(HiveTestProperties.mapWith("iceberg.view.catalog-mapping.src", "")))
+                .getMessage().contains("iceberg.view.catalog-mapping.src needs a catalog name"));
+        Assertions.assertTrue(Assertions.assertThrows(IllegalArgumentException.class,
+                () -> provider.validateProperties(HiveTestProperties.mapWith("iceberg.view.catalog-mapping.",
+                        "internal"))).getMessage().contains("iceberg.view.catalog-mapping. needs a catalog name"));
     }
 }

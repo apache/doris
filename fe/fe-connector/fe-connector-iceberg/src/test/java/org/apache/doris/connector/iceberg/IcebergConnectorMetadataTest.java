@@ -956,9 +956,11 @@ public class IcebergConnectorMetadataTest {
     @Test
     public void hmsViewReadLoadsTheViewFirstAndClassifiesOnlyWhatIcebergRefuses() {
         // WHY (review F-10, F-15): an Iceberg view read costs one metastore read; the HMS entry is classified only
-        // when Iceberg refuses the name, to read a Hive view or to say why it cannot be read. MUTATION: classify
-        // before loading -> hmsRelation logged for the Iceberg view -> red; drop a classification branch -> the
-        // Hive view, hint or "is not a view" is lost -> red.
+        // when Iceberg refuses the name, to read a Hive view or to say why it cannot be read. The reason names the
+        // HMS object itself, so it is not reported as a failed Iceberg view load (review r4867019477).
+        // MUTATION: classify before loading -> hmsRelation logged for the Iceberg view -> red; drop a
+        // classification branch -> the Hive view, hint or "is not a view" is lost -> red; wrap the reason ->
+        // "Failed to load Iceberg view ..." -> red.
         RecordingIcebergCatalogOps ops = hmsOps();
         ConnectorViewMetadata iceberg = metadataWith(ops, HMS_DIALECT).getViewMetadata(null, "db1", "iv");
         Assertions.assertEquals(ConnectorViewMetadata.Kind.ICEBERG_VIEW, iceberg.kind());
@@ -972,11 +974,15 @@ public class IcebergConnectorMetadataTest {
 
         DorisConnectorException hidden = Assertions.assertThrows(DorisConnectorException.class,
                 () -> metadataWith(refusing(hmsOps()), HMS_DIALECT).getViewMetadata(null, "db1", "hv"));
-        Assertions.assertTrue(hidden.getMessage().contains("requires iceberg.hms.hive-view.enabled=true"),
-                hidden.getMessage());
+        Assertions.assertEquals("Traditional Hive view db1.hv requires iceberg.hms.hive-view.enabled=true or a Hive "
+                + "catalog", hidden.getMessage());
         DorisConnectorException table = Assertions.assertThrows(DorisConnectorException.class,
                 () -> metadataWith(refusing(hmsOps()), HMS_DIALECT).getViewMetadata(null, "db1", "t"));
-        Assertions.assertTrue(table.getMessage().contains("db1.t is not a view"), table.getMessage());
+        Assertions.assertEquals("db1.t is not a view", table.getMessage());
+        DorisConnectorException materialized = Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadataWith(refusing(hmsOps()), HMS_DIALECT_HIVE_VIEWS).getViewMetadata(null, "db1", "mv"));
+        Assertions.assertEquals("Hive object db1.mv of type MATERIALIZED_VIEW can only be read through a Hive "
+                + "catalog", materialized.getMessage());
         Assertions.assertThrows(ConnectorTableNotFoundException.class,
                 () -> metadataWith(refusing(hmsOps()), HMS_DIALECT).getViewMetadata(null, "db1", "missing"));
 
