@@ -1867,8 +1867,8 @@ TEST_F(SniiBkdAdapterTest, QueryCancelledDuringTheLastCheckReadReturnsItsCancelR
                 &guard);
         const QueryOutcome outcome = query_snii_bkd(reader, &cancelled, type, 0);
         EXPECT_TRUE(outcome.status.is<ErrorCode::INTERNAL_ERROR>()) << outcome.status.to_string();
-        const std::string message = outcome.status.to_string();
-        EXPECT_NE(message.find("query cancelled by the test"), std::string::npos) << message;
+        EXPECT_EQ(outcome.status.msg(), "query cancelled by the test")
+                << outcome.status.to_string();
     }
 
     QueryContextFixture fixture;
@@ -1879,9 +1879,10 @@ TEST_F(SniiBkdAdapterTest, QueryCancelledDuringTheLastCheckReadReturnsItsCancelR
 }
 
 // A cancelled query stops the check at open before its next read and gets the cancel reason back
-// with its own code, here INTERNAL_ERROR, which a failed read would turn into
-// INVERTED_INDEX_FILE_CORRUPTED. Nothing is cached and the check does not count as passed, so the
-// next query checks bkd_data and answers.
+// as it is: with its own code, here INTERNAL_ERROR, which a failed read would turn into
+// INVERTED_INDEX_FILE_CORRUPTED, and without the index and file that the errors of this index name.
+// Nothing is cached and the check does not count as passed, so the next query checks bkd_data and
+// answers.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
 TEST_F(SniiBkdAdapterTest, CancelledQueryStopsTheCheckAtOpen) {
     ScopedSearcherCache searcher_cache;
@@ -1900,8 +1901,8 @@ TEST_F(SniiBkdAdapterTest, CancelledQueryStopsTheCheckAtOpen) {
         SniiReadRecorder recorder;
         const QueryOutcome outcome = query_snii_bkd(reader, &cancelled, type, 0);
         EXPECT_TRUE(outcome.status.is<ErrorCode::INTERNAL_ERROR>()) << outcome.status.to_string();
-        const std::string message = outcome.status.to_string();
-        EXPECT_NE(message.find("query cancelled by the test"), std::string::npos) << message;
+        EXPECT_EQ(outcome.status.msg(), "query cancelled by the test")
+                << outcome.status.to_string();
         EXPECT_TRUE(recorder.reads_inside(data).empty());
         EXPECT_FALSE(outcome.cached);
         EXPECT_FALSE(searcher_cached(reader));
@@ -1943,8 +1944,8 @@ TEST_F(SniiBkdAdapterTest, CancelledQueryStopsTheCheckOfACachedSearcher) {
         SniiReadRecorder recorder;
         const QueryOutcome outcome = query_snii_bkd(reader, &cancelled, type, 0);
         EXPECT_TRUE(outcome.status.is<ErrorCode::INTERNAL_ERROR>()) << outcome.status.to_string();
-        const std::string message = outcome.status.to_string();
-        EXPECT_NE(message.find("query cancelled by the test"), std::string::npos) << message;
+        EXPECT_EQ(outcome.status.msg(), "query cancelled by the test")
+                << outcome.status.to_string();
         EXPECT_TRUE(recorder.reads_inside(data).empty());
         EXPECT_FALSE(outcome.cached);
         EXPECT_EQ(cancelled.stats().inverted_index_searcher_cache_hit, 1);
@@ -2273,9 +2274,8 @@ TEST_F(SniiBkdAdapterTest, CancelledFirstCheckLeavesTheNextOpenToCheck) {
         EXPECT_TRUE(probe.wait_until_reached(3));
         const std::vector<Status> statuses = queries.finish();
 
-        const std::string message = statuses[0].to_string();
-        EXPECT_EQ(statuses[0].code(), reasons[i].code()) << message;
-        EXPECT_NE(message.find("query cancelled by the test"), std::string::npos) << message;
+        EXPECT_EQ(statuses[0].code(), reasons[i].code()) << statuses[0].to_string();
+        EXPECT_EQ(statuses[0].msg(), reasons[i].msg()) << statuses[0].to_string();
         EXPECT_TRUE(statuses[1].ok()) << statuses[1].to_string();
         EXPECT_TRUE(statuses[2].ok()) << statuses[2].to_string();
         // The cancelled check read nothing, and one later check read all of bkd_data.
@@ -2313,9 +2313,8 @@ TEST_F(SniiBkdAdapterTest, CancelledQueryStopsWaitingForAnotherCheck) {
     const std::vector<Status> statuses = queries.finish();
 
     EXPECT_TRUE(statuses[0].ok()) << statuses[0].to_string();
-    const std::string message = statuses[1].to_string();
-    EXPECT_TRUE(statuses[1].is<ErrorCode::INTERNAL_ERROR>()) << message;
-    EXPECT_NE(message.find("query cancelled by the test"), std::string::npos) << message;
+    EXPECT_TRUE(statuses[1].is<ErrorCode::INTERNAL_ERROR>()) << statuses[1].to_string();
+    EXPECT_EQ(statuses[1].msg(), "query cancelled by the test") << statuses[1].to_string();
     EXPECT_EQ(probe.data_bytes_read(), data.length);
 }
 

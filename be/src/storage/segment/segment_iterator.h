@@ -196,7 +196,7 @@ private:
     // The cancel reason of the scan's query, or OK while it runs. A null runtime_state is never
     // cancelled.
     Status _query_cancel_reason() const;
-    // Whether `status` has the code of the cancel reason of the scan's query.
+    // Whether `status` is the cancel reason of the scan's query, with its code and message.
     bool _is_query_cancel_reason(const Status& status) const;
     inline bool _inverted_index_not_support_pred_type(const PredicateType& type);
 

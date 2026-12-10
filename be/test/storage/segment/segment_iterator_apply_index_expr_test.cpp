@@ -39,6 +39,7 @@
 #include "storage/index/inverted/inverted_index_reader.h"
 #include "storage/index/inverted/query/scoring/collection_similarity.h"
 #include "storage/olap_common.h"
+#include "storage/predicate/predicate_creator.h"
 #include "storage/schema.h"
 #include "storage/segment/column_reader.h"
 #include "storage/tablet/tablet_schema.h"
@@ -98,6 +99,20 @@ private:
     int _evaluate_count = 0;
 };
 
+// A MATCH whose index result is row 0, which it scores into the query's BM25 scores.
+class ScoredMatchExpr final : public MockEvalExpr {
+public:
+    Status evaluate_inverted_index(VExprContext* context, uint32_t /*segment_num_rows*/) override {
+        const auto& index_context = context->get_index_context();
+        index_context->get_index_query_context()->collection_similarity->collect(0, 1.0F);
+        auto rows = std::make_shared<roaring::Roaring>();
+        rows->add(0);
+        index_context->set_index_result_for_expr(
+                this, InvertedIndexResultBitmap(rows, std::make_shared<roaring::Roaring>()));
+        return Status::OK();
+    }
+};
+
 TabletSchemaSPtr make_tablet_schema() {
     TabletSchemaPB schema_pb;
     schema_pb.set_keys_type(KeysType::DUP_KEYS);
@@ -142,22 +157,45 @@ VExprContextSPtr make_mock_ctx(Status eval_status, bool with_index_context = tru
     return ctx;
 }
 
-// Helper to create a VExprContext whose root is an AND or OR of two MockEvalExprs.
-VExprContextSPtr make_compound_ctx(TExprOpcode::type op, Status left_status, Status right_status) {
+// Helper to create a VExprContext whose root is an AND or OR of `children`.
+VExprContextSPtr make_compound_ctx(TExprOpcode::type op, const VExprSPtrs& children) {
     TExprNode node;
     node.__set_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
     node.__set_node_type(TExprNodeType::COMPOUND_PRED);
     node.__set_opcode(op);
-    node.__set_num_children(2);
+    node.__set_num_children(static_cast<int>(children.size()));
     node.__set_is_nullable(false);
     auto compound = VCompoundPred::create_shared(node);
-    for (Status* status : {&left_status, &right_status}) {
-        auto child = std::make_shared<MockEvalExpr>();
-        child->set_evaluate_status(std::move(*status));
+    for (const auto& child : children) {
         compound->add_child(child);
     }
     auto ctx = std::make_shared<VExprContext>(compound);
     ctx->set_index_context(make_index_context());
+    return ctx;
+}
+
+// Helper to create a VExprContext whose root is an AND or OR of two MockEvalExprs.
+VExprContextSPtr make_compound_ctx(TExprOpcode::type op, Status left_status, Status right_status) {
+    VExprSPtrs children;
+    for (Status* status : {&left_status, &right_status}) {
+        auto child = std::make_shared<MockEvalExpr>();
+        child->set_evaluate_status(std::move(*status));
+        children.push_back(child);
+    }
+    return make_compound_ctx(op, children);
+}
+
+// Helper to create a VExprContext whose root is an OR that a query ordering by score() evaluates:
+// its first child scores row 0, and the index read of its second child returns `second_status`.
+VExprContextSPtr make_scored_or_ctx(Status second_status, RuntimeState* runtime_state) {
+    auto second = std::make_shared<MockEvalExpr>();
+    second->set_evaluate_status(std::move(second_status));
+    auto ctx = make_compound_ctx(TExprOpcode::COMPOUND_OR,
+                                 VExprSPtrs {std::make_shared<ScoredMatchExpr>(), second});
+    auto query_context = std::make_shared<IndexQueryContext>();
+    query_context->runtime_state = runtime_state;
+    query_context->collection_similarity = std::make_shared<CollectionSimilarity>();
+    ctx->get_index_context()->set_index_query_context(query_context);
     return ctx;
 }
 
@@ -191,11 +229,11 @@ private:
     const Status _status;
 };
 
-// The SEARCH conjunct `k0:5` over a BKD index on k0 whose read returns `read_status`. Its index
-// query context carries the query's runtime state, as SegmentIterator sets it up.
-class SearchOverBkd {
+// A BKD index on k0 whose read returns `read_status`. The index query context of its iterators
+// carries the query's runtime state, as SegmentIterator sets it up.
+class StatusBkdIndex {
 public:
-    SearchOverBkd(Status read_status, RuntimeState* runtime_state) {
+    StatusBkdIndex(Status read_status, RuntimeState* runtime_state) {
         TabletIndexPB index_pb;
         index_pb.set_index_type(IndexType::INVERTED);
         index_pb.set_index_id(1);
@@ -204,13 +242,30 @@ public:
         _index_meta.init_from_pb(index_pb);
         _query_context->runtime_state = runtime_state;
         _query_context->stats = &_stats;
+        _reader = std::make_shared<StatusBkdIndexReader>(&_index_meta, std::move(read_status));
+    }
 
+    std::unique_ptr<IndexIterator> new_iterator() const {
         auto iterator = std::make_unique<InvertedIndexIterator>();
-        iterator->add_reader(
-                InvertedIndexReaderType::BKD,
-                std::make_shared<StatusBkdIndexReader>(&_index_meta, std::move(read_status)));
+        iterator->add_reader(InvertedIndexReaderType::BKD, _reader);
         iterator->set_context(_query_context);
-        _iterators.push_back(std::move(iterator));
+        return iterator;
+    }
+    const IndexQueryContextPtr& query_context() const { return _query_context; }
+
+private:
+    TabletIndex _index_meta;
+    OlapReaderStatistics _stats;
+    IndexQueryContextPtr _query_context = std::make_shared<IndexQueryContext>();
+    std::shared_ptr<StatusBkdIndexReader> _reader;
+};
+
+// The SEARCH conjunct `k0:5` over a BKD index on k0 whose read returns `read_status`.
+class SearchOverBkd {
+public:
+    SearchOverBkd(Status read_status, RuntimeState* runtime_state)
+            : _index(std::move(read_status), runtime_state) {
+        _iterators.push_back(_index.new_iterator());
         _storage_types.emplace_back("k0", std::make_shared<DataTypeInt32>());
 
         TSearchParam param;
@@ -237,7 +292,7 @@ public:
         auto index_context = std::make_shared<IndexExecContext>(
                 _iterators, _storage_types, _status_map, nullptr, nullptr, _column_iter_opts,
                 std::make_shared<ReadSchema>(std::vector<TabletColumnPtr> {}));
-        index_context->set_index_query_context(_query_context);
+        index_context->set_index_query_context(_index.query_context());
         _ctx = std::make_shared<VExprContext>(search);
         _ctx->set_index_context(index_context);
     }
@@ -245,9 +300,7 @@ public:
     const VExprContextSPtr& ctx() const { return _ctx; }
 
 private:
-    TabletIndex _index_meta;
-    OlapReaderStatistics _stats;
-    IndexQueryContextPtr _query_context = std::make_shared<IndexQueryContext>();
+    StatusBkdIndex _index;
     std::vector<std::unique_ptr<IndexIterator>> _iterators;
     std::vector<IndexFieldNameAndTypePair> _storage_types;
     std::unordered_map<ColumnId, std::unordered_map<const VExpr*, bool>> _status_map;
@@ -275,6 +328,20 @@ protected:
         _runtime_state.set_query_options(query_options);
 
         _iter->_opts.runtime_state = &_runtime_state;
+    }
+
+    // Applies the column predicate `k0 > 5` through `index` and returns its status.
+    Status apply_k0_greater_than_5(const StatusBkdIndex& index,
+                                   std::vector<std::shared_ptr<ColumnPredicate>>* remaining) {
+        _iter->_index_iterators.resize(1);
+        _iter->_index_iterators[0] = index.new_iterator();
+        _iter->_storage_name_and_type.resize(1);
+        _iter->_storage_name_and_type[0] = {"k0", std::make_shared<DataTypeInt32>()};
+        auto pred = create_comparison_predicate<PredicateType::GT>(
+                0, "k0", std::make_shared<DataTypeInt32>(), Field::create_field<TYPE_INT>(5),
+                false);
+        bool continue_apply = true;
+        return _iter->_apply_inverted_index_on_column_predicate(pred, *remaining, &continue_apply);
     }
 
     std::shared_ptr<Segment> _segment;
@@ -491,6 +558,78 @@ TEST_F(SegmentIteratorApplyIndexExprTest,
             Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>("bkd_data does not match"),
             &_runtime_state);
     _iter->_common_expr_ctxs_push_down.push_back(search.ctx());
+    Block block = _read_schema->create_read_block();
+    Status st = _iter->next_batch(&block);
+    EXPECT_EQ(st.code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED) << st.to_string();
+    EXPECT_EQ(_segment->healthy_status().code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED);
+}
+
+// The query was cancelled with the error of another index, and the BKD index of this segment fails
+// with its own error of the same code. That error is not the cancel reason, so SEARCH fails with
+// INVERTED_INDEX_NOT_SUPPORTED and marks the segment unhealthy.
+TEST_F(SegmentIteratorApplyIndexExprTest,
+       search_tells_its_own_error_from_a_cancel_reason_with_the_same_code) {
+    _runtime_state.cancel(Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>(
+            "SNII BKD index 1 in other.idx: bkd_data does not match"));
+    SearchOverBkd search(Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>(
+                                 "SNII BKD index 1 in this.idx: bkd_data does not match"),
+                         &_runtime_state);
+    _iter->_common_expr_ctxs_push_down.push_back(search.ctx());
+    Block block = _read_schema->create_read_block();
+    Status st = _iter->next_batch(&block);
+    EXPECT_EQ(st.code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED) << st.to_string();
+    EXPECT_EQ(_segment->healthy_status().code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED);
+}
+
+// A column predicate whose BKD index fails with its own INVERTED_INDEX_FILE_CORRUPTED is evaluated
+// row by row, also when the error of another index with that code cancelled the query.
+TEST_F(SegmentIteratorApplyIndexExprTest,
+       column_predicate_tells_its_own_error_from_a_cancel_reason_with_the_same_code) {
+    _runtime_state.cancel(Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>("other index"));
+    StatusBkdIndex index(Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>("this index"),
+                         &_runtime_state);
+    std::vector<std::shared_ptr<ColumnPredicate>> remaining;
+    Status st = apply_k0_greater_than_5(index, &remaining);
+    EXPECT_TRUE(st.ok()) << st.to_string();
+    EXPECT_EQ(remaining.size(), 1);
+    EXPECT_EQ(_stats.inverted_index_downgrade_count, 1);
+}
+
+// The cancel reason itself stops the scan instead of having the column predicate evaluated row by
+// row.
+TEST_F(SegmentIteratorApplyIndexExprTest, column_predicate_cancel_reason_is_not_downgraded) {
+    const Status reason = Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>("other index");
+    _runtime_state.cancel(reason);
+    StatusBkdIndex index(reason, &_runtime_state);
+    std::vector<std::shared_ptr<ColumnPredicate>> remaining;
+    Status st = apply_k0_greater_than_5(index, &remaining);
+    EXPECT_EQ(st.code(), ErrorCode::INVERTED_INDEX_FILE_CORRUPTED) << st.to_string();
+    EXPECT_EQ(st.msg(), reason.msg());
+    EXPECT_TRUE(remaining.empty());
+    EXPECT_EQ(_stats.inverted_index_downgrade_count, 0);
+}
+
+// A query that orders by score() evaluates an OR with scores. When a child of the OR gets the cancel
+// reason of the query, the OR returns it, so the scan stops with it and the segment stays healthy.
+TEST_F(SegmentIteratorApplyIndexExprTest, scored_or_cancel_reason_keeps_the_segment_healthy) {
+    const Status reason =
+            Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>("another index is corrupted");
+    _runtime_state.cancel(reason);
+    _iter->_common_expr_ctxs_push_down.push_back(make_scored_or_ctx(reason, &_runtime_state));
+    Block block = _read_schema->create_read_block();
+    Status st = _iter->next_batch(&block);
+    EXPECT_EQ(st.code(), ErrorCode::INVERTED_INDEX_FILE_CORRUPTED) << st.to_string();
+    EXPECT_TRUE(_segment->healthy_status().ok()) << _segment->healthy_status().to_string();
+}
+
+// A child's own error with the code of the cancel reason still leaves the scored OR incomplete, so it
+// fails with INVERTED_INDEX_NOT_SUPPORTED and marks the segment unhealthy.
+TEST_F(SegmentIteratorApplyIndexExprTest,
+       scored_or_tells_a_child_error_from_a_cancel_reason_with_the_same_code) {
+    _runtime_state.cancel(Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>("other index"));
+    _iter->_common_expr_ctxs_push_down.push_back(make_scored_or_ctx(
+            Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>("this index"),
+            &_runtime_state));
     Block block = _read_schema->create_read_block();
     Status st = _iter->next_batch(&block);
     EXPECT_EQ(st.code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED) << st.to_string();

@@ -29,6 +29,7 @@ using CollectionStatisticsPtr = std::shared_ptr<CollectionStatistics>;
 class CollectionSimilarity;
 using CollectionSimilarityPtr = std::shared_ptr<CollectionSimilarity>;
 class RuntimeState;
+class Status;
 struct OlapReaderStatistics;
 namespace io {
 struct IOContext;
@@ -103,5 +104,10 @@ struct IndexQueryContext {
     bool candidate_rows_consumed = false;
 };
 using IndexQueryContextPtr = std::shared_ptr<IndexQueryContext>;
+
+// Whether `status` is the cancel reason of the cancelled query of `runtime_state`, with the same code
+// and message. An index read of a cancelled query can return that reason, which is no error of the
+// index, while another error with its code is. A null `runtime_state` is never cancelled.
+bool is_query_cancel_reason(const RuntimeState* runtime_state, const Status& status);
 
 } // namespace doris::segment_v2

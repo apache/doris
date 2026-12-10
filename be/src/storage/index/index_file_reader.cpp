@@ -32,6 +32,7 @@
 #include "storage/index/ann/ann_index_storage.h"
 #include "storage/index/index_compound_reader.h"
 #include "storage/index/index_fs_directory.h"
+#include "storage/index/index_query_context.h"
 #include "storage/index/inverted/clucene/lucene_ann_store.h"
 #include "storage/index/inverted/snii/snii_ann_store.h"
 #include "storage/tablet/tablet_schema.h"
@@ -596,11 +597,15 @@ Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> IndexFileReader::open_sni
         searcher->data_crc32c = data->crc32c;
     }
     // The segment iterator only logs this status before it evaluates the predicate row by row, so
-    // the status names the file to rebuild.
+    // the status names the file to rebuild. The query's cancel reason is no error of this file and
+    // goes back as it is, so the scan still tells it from one.
     if (Status status =
                 open_bkd_reader(file, sections, rows_of_segment, searcher->data_crc32c, io_ctx,
                                 runtime_state, bkd_data_check, bkd_data_checked, &searcher->reader);
         !status.ok()) {
+        if (is_query_cancel_reason(runtime_state, status)) {
+            return ResultError(std::move(status));
+        }
         return ResultError(std::move(status.prepend(
                 fmt::format("SNII BKD index {} in {}: ", index_meta->index_id(),
                             InvertedIndexDescriptor::get_index_file_path_v2(_index_path_prefix)))));

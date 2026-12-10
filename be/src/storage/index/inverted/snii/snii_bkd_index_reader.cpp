@@ -24,6 +24,7 @@
 #include "runtime/runtime_state.h"
 #include "storage/index/bkd_field_encoding.h"
 #include "storage/index/index_file_reader.h"
+#include "storage/index/index_query_context.h"
 #include "storage/index/inverted/inverted_index_iterator.h"
 #include "storage/index/inverted/snii/format/null_bitmap.h"
 #include "storage/index/inverted/snii/searcher_cache_value.h"
@@ -85,6 +86,10 @@ Status SniiBkdIndexReader::_get_searcher(const IndexQueryContextPtr& context,
         if (Status status = IndexFileReader::check_cached_snii_bkd_data(
                     cached, context->io_ctx, context->runtime_state, bkd_data_checked);
             !status.ok()) {
+            // The query's cancel reason is no error of this file and goes back as it is.
+            if (is_query_cancel_reason(context->runtime_state, status)) {
+                return status;
+            }
             return status.prepend(
                     fmt::format("SNII BKD index {} in {}: ", _index_meta.index_id(),
                                 _index_file_reader->get_index_file_path(&_index_meta)));

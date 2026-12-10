@@ -1870,8 +1870,7 @@ Status SegmentIterator::_query_cancel_reason() const {
 }
 
 bool SegmentIterator::_is_query_cancel_reason(const Status& status) const {
-    const Status reason = _query_cancel_reason();
-    return !reason.ok() && reason.code() == status.code();
+    return is_query_cancel_reason(_opts.runtime_state, status);
 }
 
 bool SegmentIterator::_downgrade_without_index(Status res, bool need_remaining) {
