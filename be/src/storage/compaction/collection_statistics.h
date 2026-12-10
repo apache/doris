@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <span>
 #include <string>
@@ -60,6 +61,7 @@ class TabletSchema;
 using TabletSchemaSPtr = std::shared_ptr<TabletSchema>;
 
 namespace segment_v2 {
+class NormLengthSums;
 class TermIterator;
 } // namespace segment_v2
 
@@ -110,7 +112,8 @@ private:
                                 CollectInfoMap* collect_infos);
     Status process_segment(const RowsetSharedPtr& rowset, int32_t seg_id,
                            const TabletSchema* tablet_schema, const CollectInfoMap& collect_infos,
-                           const MowHiddenRows* hidden_rows, io::IOContext* io_ctx);
+                           const MowHiddenRows* hidden_rows, io::IOContext* io_ctx,
+                           bool use_searcher_cache);
 
     uint64_t get_term_doc_freq_by_col(const std::wstring& lucene_col_name,
                                       const std::wstring& term);
@@ -195,14 +198,25 @@ struct SegmentScoringStats {
 // Sums the lengths the norms of ascending rows of a segment's index stand for.
 using SumNormLengthsOf = std::function<Status(std::span<const uint32_t> docs, uint64_t* out)>;
 
+// Sums the lengths the norms of a segment's documents other than its ascending NULL rows
+// `null_docs` stand for, as sum_non_null_norm_lengths() does.
+using SumNonNullNormLengths =
+        std::function<Status(std::span<const uint32_t> null_docs, uint64_t* out)>;
+
+// Reads a segment's NULL rows.
+using ReadNullDocs = std::function<Status(std::shared_ptr<const roaring::Roaring>* out)>;
+
 // Turns a segment's scoring statistics into those of its documents other than the ascending
 // `hidden_docs`: their count, and the sum of the lengths the norms of the non-NULL ones stand
-// for, or their count when the index has no norms. `non_null_length_sum` is the segment's
-// sum_non_null_norm_lengths(), and `null_docs` its NULL rows; both are unused without norms. The
-// lengths of the hidden non-NULL rows are summed by `sum_norm_lengths_of`.
-Status exclude_hidden_docs(std::span<const uint32_t> hidden_docs, const roaring::Roaring& null_docs,
-                           uint64_t non_null_length_sum,
-                           const SumNormLengthsOf& sum_norm_lengths_of, SegmentScoringStats* stats);
+// for, or their count when the index has no norms. The norm length sums of `field` are taken from
+// `sums`, kept with the segment's index, and computed by `sum_non_null_norm_lengths` and
+// `sum_norm_lengths_of` when not kept yet; `read_null_docs` reads the NULL rows only then. Without
+// norms neither norms nor NULL rows are read.
+Status exclude_hidden_docs(const std::wstring& field, std::span<const uint32_t> hidden_docs,
+                           const ReadNullDocs& read_null_docs,
+                           const SumNonNullNormLengths& sum_non_null_norm_lengths,
+                           const SumNormLengthsOf& sum_norm_lengths_of,
+                           segment_v2::NormLengthSums* sums, SegmentScoringStats* stats);
 
 // Takes from a term's document frequency the documents of `hidden_docs` its postings list.
 Status exclude_hidden_term_docs(const segment_v2::TermIterator& postings,
