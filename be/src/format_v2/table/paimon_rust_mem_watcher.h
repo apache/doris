@@ -59,23 +59,42 @@ struct PaimonRustMemEntry {
     // claim_paimon_mem_delta() hands a delta out only by moving `reserved`
     // from the last-published value to the freshly observed one under a CAS,
     // so every byte is published exactly once whichever publisher wins.
+    // A value of zero therefore means "claimed down to zero": the owning
+    // publisher's tracker update follows immediately after its claim, and a
+    // reader of this field must not treat zero alone as "the tracker was
+    // already updated" -- that distinction is what the late `draining` arming
+    // in unregister_reader (publish first, arm the drain only afterwards)
+    // exists to enforce.
     std::atomic<int64_t> reserved {0};
     // Whether the entry is currently in the watcher's registry; guarded by
     // _mutex, but atomic because claim_paimon_mem_delta() re-checks it AFTER
-    // winning the CAS without holding the registry lock: a reader teardown
-    // can erase the entry while a tick's claim holds a pre-teardown rust
-    // sample, and that stale sample must not be published (see the claim
-    // comment for the interleave). Idempotent unregister is against both the
-    // last-reader removal and the tick's stale purge.
+    // winning the CAS without holding the registry lock: the tick's
+    // retirement can erase the entry while a claim holds a pre-retirement
+    // rust sample, and that stale sample must not be published (see the
+    // claim comment in the .cpp for the interleave). With the drain protocol
+    // below, a live query's entry is never retired while a final publish is
+    // still in flight, so the reachable guard trip is the tick's query-gone
+    // purge, whose tracker publish would drop the delta anyway. Idempotent
+    // unregister is against the tick's retirements.
     std::atomic<bool> registered {false};
-    // Set when the query's LAST reader unregistered: the entry stays in the
-    // registry so the tick can publish the asynchronous reservation RELEASES
-    // that paimon-rust performs after the C++ reader is gone (v0.5.0 keeps
-    // row-group ReadPermits in detached tokio producer tasks, so dropping the
-    // record-batch reader does not synchronously return their reservations).
-    // The tick drains such entries (publishing each release delta) and erases
-    // them once nothing is reserved; the query-gone purge is the backstop.
-    // A late reader registering onto a draining entry revives it.
+    // Armed, under the watcher's mutex, when the query's LAST reader
+    // unregistered AND that unregister's final claim+publish COMPLETED --
+    // strictly in that order. The late arming is load-bearing: while a final
+    // publish is in flight the entry must not look retire-able, or a tick
+    // could observe the publish's zero baseline, retire the entry, and the
+    // claim's registered-guard would drop the in-flight negative correction,
+    // leaving a phantom +R on the query tracker for the rest of the query.
+    // Once armed, the entry stays in the registry so the tick can publish
+    // the asynchronous reservation RELEASES that paimon-rust performs after
+    // the C++ reader is gone (v0.5.0 keeps row-group ReadPermits in detached
+    // tokio producer tasks, so dropping the record-batch reader does not
+    // synchronously return their reservations); the tick drains such entries
+    // (publishing each release delta) and retires them once nothing is
+    // reserved, re-validating the drain decision under the registry lock so
+    // a reader that revived the entry in between keeps it. The query-gone
+    // purge is the backstop if a release never lands. A late reader
+    // registering onto a draining entry revives it (clearing draining, under
+    // the mutex), and its own cohort's last unregister re-arms the drain.
     std::atomic<bool> draining {false};
     // Identity for logging and registry dedup. Keyed by UniqueId rather
     // than QueryContext* so a recycled address cannot alias a live query's
@@ -151,14 +170,20 @@ public:
     // reader then runs without admission control rather than failing).
     std::shared_ptr<PaimonRustMemEntry> register_reader(std::weak_ptr<QueryContext> query_ctx);
 
-    // Called from the reader close path: drops this reader's reference and,
-    // for the last one, publishes a final delta and removes the entry.
-    // Idempotent against the tick's stale purge.
+    // Called from the reader destructor (its single unregister site): drops
+    // this reader's reference. The last reader publishes the final claimed
+    // delta and only then arms the entry's drain (see `draining` for why the
+    // order matters); the tick retires the entry once nothing is reserved
+    // anymore. Idempotent against the tick's retirements and against a
+    // duplicate call: an entry that already left the registry, or whose
+    // cohort already ended (no reader reference left), takes the no-op path.
     void unregister_reader(const std::shared_ptr<PaimonRustMemEntry>& entry);
 
     // One periodic pass over all registered queries, from the daemon's
-    // memory maintenance thread: publish claimed deltas and drop entries
-    // whose query is gone.
+    // memory maintenance thread: publish claimed deltas, retire entries
+    // whose query is gone, and retire drained entries -- the drained
+    // retirement re-validates its decision under the registry lock, so a
+    // reader that revived the entry after the decision keeps it.
     void tick();
 
     // Number of live entries. For tests and diagnostics; not used in the

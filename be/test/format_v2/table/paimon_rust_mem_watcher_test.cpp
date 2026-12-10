@@ -21,6 +21,8 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <thread>
+#include <vector>
 
 #include "runtime/exec_env.h"
 #include "runtime/query_context.h"
@@ -149,9 +151,11 @@ protected:
 };
 
 // All readers of one query share a single registry entry (and through it a
-// single resource context carrying the query's limit); the entry leaves the
-// registry with the last reader's unregister, and unregister is idempotent
-// against both double drops and the tick's stale purge.
+// single resource context carrying the query's limit); the entry STAYS
+// registered with the last reader's unregister -- it drains, so the tick can
+// publish paimon-rust's asynchronous releases and then retire it -- and
+// unregister is idempotent against duplicate calls and the tick's
+// retirements.
 TEST_F(PaimonRustMemWatcherQueryTest, ReadersShareEntryPerQuery) {
     auto* watcher = PaimonRustMemWatcher::instance();
     const size_t before = watcher->entry_count();
@@ -253,6 +257,113 @@ TEST_F(PaimonRustMemWatcherQueryTest, LateReaderRevivesADrainingEntry) {
 
     watcher->unregister_reader(entry_b);
     watcher->tick();
+    EXPECT_EQ(watcher->entry_count(), before);
+}
+
+// The F-06 protocol guard from the follow-up review: once the cohort's last
+// unregister completed its final claim+publish and armed the drain, a
+// duplicate unregister (the reader is trusted to unregister exactly once --
+// its dtor is the single site -- but the watcher must not corrupt state if
+// a duplicate happens anyway) takes the strict no-op path. Re-running the
+// final accounting would put a second claim+publish in flight on an
+// already-drainable entry, reopening the retirement race that the
+// publish-before-arm ordering exists to prevent, and would drive
+// reader_refs negative.
+TEST_F(PaimonRustMemWatcherQueryTest, DuplicateUnregisterAfterTheCohortEndedIsANoOp) {
+    auto* watcher = PaimonRustMemWatcher::instance();
+    const size_t before = watcher->entry_count();
+
+    auto entry = watcher->register_reader(_query_ctx);
+    watcher->unregister_reader(entry);
+    // The cohort ended: the final publish ran (nothing reserved on a fresh
+    // context) and only then the drain was armed.
+    EXPECT_EQ(entry->reader_refs, 0);
+    EXPECT_TRUE(entry->draining.load());
+
+    // The duplicate call: no second final accounting, no negative refs, the
+    // drain state untouched.
+    watcher->unregister_reader(entry);
+    EXPECT_EQ(entry->reader_refs, 0) << "a duplicate unregister must not drive refs negative";
+    EXPECT_TRUE(entry->draining.load());
+    EXPECT_TRUE(entry->registered.load());
+    EXPECT_EQ(watcher->entry_count(), before + 1);
+
+    // The drain lifecycle is unaffected: the tick still retires the entry.
+    watcher->tick();
+    EXPECT_EQ(watcher->entry_count(), before);
+}
+
+// The F-05 regression from the follow-up review: a reader registering while
+// the tick is between its drain classification and the registry-locked
+// retirement must not lose its entry. The classification runs outside the
+// lock, so the removal must re-validate under it -- a revival (register)
+// takes the same mutex and clears `draining`, and retiring by the stale
+// classification would detach a live reader's accounting: its reservations
+// would never be observed again, and later readers of the query would get
+// a fresh context with a separate admission budget.
+//
+// The window cannot be scheduled deterministically from a test, so this
+// drives many draining entries against one tick and asserts the invariant
+// that holds for EVERY schedule once the removal re-validates: an entry
+// whose register FOUND the draining entry in the registry (the same
+// shared_ptr came back) is still registered when the tick returns. A
+// register that missed (a fresh entry came back) raced the tick's removal
+// instead -- the legitimate outcome for a fully drained entry -- and
+// asserts nothing. On the pre-fix code, any revival landing inside the
+// window turns this red.
+TEST_F(PaimonRustMemWatcherQueryTest, TickDoesNotRetireAnEntryRevivedMidTick) {
+    auto* watcher = PaimonRustMemWatcher::instance();
+    const size_t before = watcher->entry_count();
+    constexpr int kQueries = 32;
+    constexpr int kRounds = 3;
+
+    // Held alive for the whole test: a query that dies mid-race would make
+    // the tick's stale purge (a different, unconditional retirement) the
+    // actor instead of the drain path under test.
+    std::vector<std::shared_ptr<QueryContext>> queries;
+    for (int i = 0; i < kQueries; ++i) {
+        queries.push_back(make_query_ctx(test_tuid(700 + i, 800 + i)));
+    }
+
+    for (int round = 0; round < kRounds; ++round) {
+        std::vector<std::shared_ptr<PaimonRustMemEntry>> draining;
+        for (int i = 0; i < kQueries; ++i) {
+            auto entry = watcher->register_reader(queries[i]);
+            watcher->unregister_reader(entry);
+            draining.push_back(entry);
+        }
+
+        std::thread ticker([&] { watcher->tick(); });
+        // Race a revival of every query against the tick's pass: some of
+        // these registers land inside the tick's classification->removal
+        // window, some before its snapshot, some after its removal.
+        std::vector<std::shared_ptr<PaimonRustMemEntry>> revived;
+        for (int i = 0; i < kQueries; ++i) {
+            revived.push_back(watcher->register_reader(queries[i]));
+        }
+        ticker.join();
+
+        for (int i = 0; i < kQueries; ++i) {
+            if (revived[i] == draining[i]) {
+                EXPECT_TRUE(draining[i]->registered.load())
+                        << "round " << round << " query " << i
+                        << ": the tick retired an entry a concurrent reader revived";
+                EXPECT_FALSE(draining[i]->draining.load());
+            }
+            // else: the register lost the race to the tick's removal and a
+            // fresh entry (with a fresh budget) came back -- legitimate for
+            // a fully drained entry, nothing to assert.
+        }
+
+        // Tear the revivals down and retire everything before the next round.
+        for (auto& entry : revived) {
+            watcher->unregister_reader(entry);
+        }
+        watcher->tick();
+        for (int i = 0; i < kQueries; ++i) {
+            EXPECT_FALSE(revived[i]->registered.load());
+        }
+    }
     EXPECT_EQ(watcher->entry_count(), before);
 }
 

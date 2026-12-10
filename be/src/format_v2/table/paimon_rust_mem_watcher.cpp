@@ -84,24 +84,28 @@ int64_t claim_paimon_mem_delta(const std::shared_ptr<PaimonRustMemEntry>& entry)
         if (entry->reserved.compare_exchange_weak(last_published, net)) {
             // Teardown-validation: the CAS only proves `reserved` still
             // equals OUR baseline; it never re-checks the rust side, and a
-            // torn-down entry can no longer be corrected by a later
-            // publisher. The corrupting interleave (a tick's stale sample
-            // beating the last reader's final publish):
-            //   1. tick samples net=R>0 from rust, stalls before the CAS;
-            //   2. rust releases (R->0); the last reader unregisters; its
-            //      final publish sees 0 == baseline 0 and returns WITHOUT
-            //      touching `reserved`, so nothing invalidates the sample;
-            //   3. the tick resumes, the CAS still succeeds (baseline is
-            //      the same 0), and +R would be charged to the query while
-            //      the entry is already out of the registry -- the -R
-            //      correction has no publisher left.
-            // Re-checking `registered` after winning the CAS closes it: any
-            // teardown that ran before this check left registered=false
-            // (and its final publish already accounted for the baseline it
-            // saw), so this claim drops its stale sample and restores the
-            // baseline for nobody -- the entry is dead. A teardown racing
-            // AFTER this check publishes its own correction through the
-            // final publish (which always runs), so both orders are safe.
+            // retired entry can no longer be corrected by a later publisher.
+            // The reachable interleave (a claim racing the tick's query-gone
+            // purge of a finished query):
+            //   1. this claim samples net = N from rust, then stalls before
+            //      the CAS;
+            //   2. the query finishes; the tick's stale pass retires the
+            //      entry (registered = false) before this claim resumes;
+            //   3. the CAS still succeeds (the baseline did not move), and
+            //      the delta would be handed to a publisher whose tracker is
+            //      already gone.
+            // Re-checking `registered` after winning the CAS closes it: the
+            // retirement ran before this check, so this claim drops its
+            // sample and restores the baseline it moved (the dead entry's
+            // last observed value stays on it, not a claimed-but-never-
+            // published state). The publish side would drop the delta for a
+            // gone query anyway; the guard keeps the claim itself from
+            // handing out deltas on entries nobody owns. A retirement of a
+            // LIVE query's entry cannot meet a pending publish here:
+            // unregister_reader arms `draining` -- the tick's drain-retirement
+            // condition -- only AFTER its final claim+publish completed, so
+            // the only in-flight claims a retirement can interleave with
+            // belong to an already-finished query.
             if (UNLIKELY(!entry->registered.load(std::memory_order_acquire))) {
                 entry->reserved.store(last_published, std::memory_order_release);
                 return 0;
@@ -216,9 +220,9 @@ std::shared_ptr<PaimonRustMemEntry> PaimonRustMemWatcher::register_reader(
 }
 
 // Publish whatever the context still holds into the query tracker, from a
-// thread that may not be the scanner thread (close / tick). The tracker's
-// consume is an atomic add, so this is attribution-exact; a delta claimed
-// here was by construction not claimed by another publisher.
+// thread that may not be the scanner thread (reader dtor / tick). The
+// tracker's consume is an atomic add, so this is attribution-exact; a delta
+// claimed here was by construction not claimed by another publisher.
 static void publish_remaining_delta(const std::shared_ptr<PaimonRustMemEntry>& entry) {
     const int64_t delta = claim_paimon_mem_delta(entry);
     if (delta == 0) {
@@ -238,41 +242,70 @@ void PaimonRustMemWatcher::unregister_reader(const std::shared_ptr<PaimonRustMem
     // lock is released (see below), keeping every FFI metrics read and tracker
     // charge out of the registry mutex -- the same discipline the tick's
     // snapshot pattern follows.
-    bool last_reader = false;
     {
         std::lock_guard<std::mutex> lock(_mutex);
-        // Idempotent: the tick may have purged the entry (query gone), or a
-        // duplicate unregister ran already.
+        // Idempotent: an entry not in the registry accepts no further
+        // accounting -- the tick retired it (its query is gone: a reader
+        // outliving its query) or it never registered (the standalone
+        // dead-query entry). No live tracker is left to publish into either
+        // way.
         if (!entry->registered) {
+            return;
+        }
+        // Idempotent against a duplicate call arriving after this cohort
+        // already ended: refs at zero can only mean the previous call took
+        // the last-reader path below and completed it (it is the only path
+        // that both reaches zero and returns), so this call is spurious.
+        // The watcher cannot identify callers -- a duplicate that consumes
+        // a LIVE sibling's reference is the reader's bug, pinned by a unit
+        // test -- but this one it can and must filter: re-running the final
+        // accounting here would put a second claim+publish in flight on an
+        // already-drainable entry, reopening the retirement race the late
+        // `draining` arming below exists to prevent.
+        if (entry->reader_refs <= 0) {
             return;
         }
         if (--entry->reader_refs > 0) {
             return;
         }
-        // Last reader of the query. The entry does NOT leave the registry
-        // here: paimon-rust returns row-group reservations from detached
-        // tokio producer tasks (parquet.rs:1162 producer, :1202
-        // read_row_group each hold a ReadPermit; paimon_record_batch_reader_
-        // free drops the stream without joining them), so the rust reserved
-        // count can still be positive at this moment and reach zero only
-        // after the reader is gone. Publishing the current residual now and
-        // keeping the entry lets the tick publish that release (-R) when it
-        // lands, so the query tracker is not left with a stale positive
-        // charge; the tick erases the entry once nothing is reserved, and
-        // the query-gone purge is the backstop if the release never lands.
-        // The context itself stays alive until the last shared_ptr and is
-        // freed by its deleter then -- safe for any read built from it (the
-        // bindings clone it).
-        entry->draining = true;
-        last_reader = true;
     }
-    // Publish the current residual so the tracker reflects what is still
-    // reserved at this instant; the release correction follows through the
-    // tick. This reads the FFI metrics and charges the query tracker;
-    // neither needs the registry lock, and the entry stays alive through
-    // this shared_ptr.
-    if (last_reader) {
-        publish_remaining_delta(entry);
+    // Last reader of the query. The entry does NOT leave the registry here
+    // and `draining` is NOT armed yet: paimon-rust returns row-group
+    // reservations from detached tokio producer tasks (parquet.rs:1162
+    // producer, :1202 read_row_group each hold a ReadPermit;
+    // paimon_record_batch_reader_free drops the stream without joining
+    // them), so the rust reserved count can still be positive at this
+    // moment and can reach zero only after the reader is gone. The tick
+    // publishes those releases while the entry drains and retires it once
+    // nothing is reserved; the query-gone purge is the backstop if a
+    // release never lands.
+    //
+    // The final residual is published BEFORE `draining` is armed, and that
+    // order is load-bearing (the interleave found in the follow-up review):
+    // the tick retires a draining entry at a zero published baseline, but a
+    // zero baseline only means "a claim has been taken down to zero", not
+    // "the tracker was updated". If draining were armed first, a tick
+    // landing between this claim and its tracker publish would see
+    // baseline == 0, retire the entry (registered = false), and the claim's
+    // guard above would then drop the already-owned -R correction -- the
+    // query's tracker would keep a phantom +R for the rest of the query
+    // and could refuse work that actually fits. With draining still false
+    // the tick keeps the entry as an ordinary live one: the -R always
+    // reaches the tracker (or is dropped only because the query itself is
+    // gone), and only then does the entry become retire-able.
+    publish_remaining_delta(entry);
+    {
+        std::lock_guard<std::mutex> lock(_mutex);
+        // Arm the drain only if nothing changed while the final publish
+        // ran: the tick may have retired the entry (the query finished --
+        // its weak ref expired, nothing left to observe or publish into),
+        // and a reader that registered in that window revived the entry
+        // (its register took refs back above zero under this same mutex)
+        // and now owns the next cohort's final accounting -- that cohort's
+        // own unregister arms the drain.
+        if (entry->registered && entry->reader_refs == 0) {
+            entry->draining = true;
+        }
     }
 }
 
@@ -300,7 +333,9 @@ void PaimonRustMemWatcher::tick() {
     // Drained entries: their query's last reader is gone AND nothing is
     // reserved anymore (paimon-rust returned every async producer
     // reservation), so nothing is left to publish -- they leave the
-    // registry now instead of lingering as reader-less bookkeeping.
+    // registry now instead of lingering as reader-less bookkeeping. The
+    // decision is made here, outside the registry lock; the removal below
+    // re-validates it under the lock.
     std::vector<UniqueId> drained;
 
     for (const auto& entry : snapshot) {
@@ -342,8 +377,26 @@ void PaimonRustMemWatcher::tick() {
     }
     for (const auto& query_id : drained) {
         if (auto it = _entries_by_query.find(query_id); it != _entries_by_query.end()) {
-            it->second->registered = false;
-            _entries_by_query.erase(it);
+            // Re-validate the drain decision under this lock: it was made
+            // outside it, from the snapshot, and a reader of this query may
+            // have registered since -- register_reader revives the entry
+            // (refs > 0, draining = false) under this same mutex, so if the
+            // revival won the lock first, the flags here say so. Retiring
+            // by the stale decision would detach a live reader's entry
+            // from the registry: its reservations would never be observed
+            // again and later readers of the query would admit against a
+            // fresh context, splitting the query's shared budget. (The map
+            // still holds the same entry: only this tick retires, and a
+            // finished query's id cannot be re-inserted.) `draining` implies
+            // reader_refs == 0 (refs only reach zero with every reader
+            // gone, and any register clears draining under this mutex), and
+            // `reserved` may have moved since the decision (a revived
+            // reader admitting row groups), so re-read both.
+            if (it->second->draining.load(std::memory_order_acquire) &&
+                it->second->reserved.load(std::memory_order_relaxed) == 0) {
+                it->second->registered = false;
+                _entries_by_query.erase(it);
+            }
         }
     }
 }
