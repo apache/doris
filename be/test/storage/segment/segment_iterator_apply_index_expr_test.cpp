@@ -233,6 +233,29 @@ TEST_F(SegmentIteratorApplyIndexExprTest, virtual_column_downgrade_evaluate_skip
     EXPECT_EQ(_stats.inverted_index_downgrade_count, 1);
 }
 
+// An index read of a cancelled query can return the cancel reason, such as
+// INVERTED_INDEX_FILE_CORRUPTED after another index of the query failed. That reason is not an
+// error of this index, so _apply_index_expr returns it instead of reading the column.
+TEST_F(SegmentIteratorApplyIndexExprTest, virtual_column_cancel_reason_is_not_downgraded) {
+    const Status reason = Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>("other index");
+    _runtime_state.cancel(reason);
+    _iter->_virtual_column_exprs[0] = make_mock_ctx(reason);
+    Status st = _iter->_apply_index_expr();
+    EXPECT_EQ(st.code(), ErrorCode::INVERTED_INDEX_FILE_CORRUPTED) << st.to_string();
+    EXPECT_EQ(_stats.inverted_index_downgrade_count, 0);
+}
+
+// A LIMIT query cancels itself once it has its rows. An index result of another code still
+// downgrades, as before the query was cancelled.
+TEST_F(SegmentIteratorApplyIndexExprTest, virtual_column_cancelled_query_downgrades_other_codes) {
+    _runtime_state.cancel(Status::Error<ErrorCode::LIMIT_REACH>("limit reached"));
+    _iter->_virtual_column_exprs[0] =
+            make_mock_ctx(Status::Error<ErrorCode::INVERTED_INDEX_BYPASS>("bypass"));
+    Status st = _iter->_apply_index_expr();
+    EXPECT_TRUE(st.ok()) << st.to_string();
+    EXPECT_EQ(_stats.inverted_index_downgrade_count, 1);
+}
+
 // When evaluate_inverted_index returns INVERTED_INDEX_FILE_CORRUPTED,
 // _apply_index_expr should downgrade and continue.
 TEST_F(SegmentIteratorApplyIndexExprTest, virtual_column_downgrade_file_corrupted_continues) {

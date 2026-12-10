@@ -1847,6 +1847,14 @@ Status SegmentIterator::_emit_count_shortcut_batch(Block* block) {
 }
 
 bool SegmentIterator::_downgrade_without_index(Status res, bool need_remaining) {
+    // An index read of a cancelled query can return the cancel reason, such as
+    // INVERTED_INDEX_FILE_CORRUPTED after another index of the query failed; the scan stops with it
+    // instead of reading the column. Other results still downgrade, such as BYPASS in a LIMIT query
+    // that LIMIT_REACH cancelled once it had its rows.
+    if (_opts.runtime_state->is_cancelled() &&
+        _opts.runtime_state->cancel_reason().code() == res.code()) {
+        return false;
+    }
     bool is_fallback =
             _opts.runtime_state->query_options().enable_fallback_on_missing_inverted_index;
     if ((res.code() == ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND && is_fallback) ||
