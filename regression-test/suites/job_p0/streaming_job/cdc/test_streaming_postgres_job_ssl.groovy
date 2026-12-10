@@ -62,9 +62,7 @@ suite("test_streaming_postgres_job_ssl", "p0,external,pg,external_docker,externa
             // ignore
         }
 
-        String caBucket = requireConf("ossBucket")
-        String caEndpoint = requireConf("ossEndpoint")
-        withOssCertificateUrl(caBucket, caEndpoint, "jianxu/root.crt") { certificateUrl ->
+        withCdcCertificateUrl("postgresql") { certificateUrl ->
             sql """CREATE FILE "ca.pem"
                 IN ${currentDb}
                 PROPERTIES

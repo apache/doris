@@ -1187,9 +1187,7 @@ maybe_restore_baseline_to_volumes() {
 
     HIVE_BASELINE_RESTORE_RESULT="missing"
 
-    if [[ -n "${s3BucketName:-}" && -n "${s3Endpoint:-}" ]]; then
-        fixture_url="https://${s3BucketName}.${s3Endpoint}"
-    fi
+    fixture_url="$(hive_fixture_base_url)"
 
     # Nothing to do if the named volumes already hold a populated baseline.
     if hive_volume_is_populated "${prefix}"; then
@@ -1839,7 +1837,8 @@ start_iceberg_rest() {
     if [[ "${STOP}" -ne 1 && "${RUN_ICEBERG_REST}" -eq 1 ]]; then
         require_fixture_buckets
     fi
-    if [[ "${STOP}" -ne 1 && "${RUN_ICEBERG_REST}" -eq 1 && "${enableGCS:-false}" == "true" ]]; then
+    local gcs_enabled="${enableGCS:-false}"
+    if [[ "${STOP}" -ne 1 && "${RUN_ICEBERG_REST}" -eq 1 && "${gcs_enabled,,}" == "true" ]]; then
         : "${gcsBucket:?Set gcsBucket when enableGCS is true}"
         : "${gcsEndpoint:?Set gcsEndpoint when enableGCS is true}"
         : "${gcsAccessKey:?Set gcsAccessKey when enableGCS is true}"

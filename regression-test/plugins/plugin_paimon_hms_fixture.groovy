@@ -34,31 +34,65 @@ private static void createCatalog(Suite suite, String name, String properties) {
     """
 }
 
-private static void createFixture(Suite suite, String writer, String properties, String dbName, int count, String label) {
-    createCatalog(suite, writer, properties)
+Suite.metaClass.checkPaimonHmsFixture = { String writer, String writerProperties, String dbName,
+                                        String runId, int count, String label, Map<String, String> readers ->
+    Suite suite = delegate as Suite
+    List<String> catalogs = []
+    Map<String, List> warmRows = [:]
+    String writerTable = "${writer}.${dbName}.external_test_table"
+
     try {
+        createCatalog(suite, writer, writerProperties)
+        catalogs.add(writer)
         suite.sql "CREATE DATABASE ${writer}.${dbName}"
         suite.sql """
-            CREATE TABLE ${writer}.${dbName}.external_test_table (a INT, b STRING) ENGINE=paimon
+            CREATE TABLE ${writerTable} (a INT, b STRING) ENGINE=paimon
             PROPERTIES ("bucket" = "-1")
         """
         String rows = Collections.nCopies(count, "(11111111, '${label}')".toString()).join(", ")
-        suite.sql "INSERT INTO ${writer}.${dbName}.external_test_table VALUES ${rows}"
-    } finally {
-        suite.sql "DROP CATALOG ${writer}"
-    }
-}
+        suite.sql "INSERT INTO ${writerTable} VALUES ${rows}"
 
-Suite.metaClass.checkPaimonHmsReaders = { String catalogName, String properties, String dbName, String tag ->
-    Suite suite = delegate as Suite
-    createCatalog(suite, catalogName, properties)
-    try {
-        suite.sql "SET force_jni_scanner=false"
-        suite."order_qt_${tag}" "SELECT * FROM ${catalogName}.${dbName}.external_test_table"
-        suite.sql "SET force_jni_scanner=true"
-        suite."order_qt_${tag}" "SELECT * FROM ${catalogName}.${dbName}.external_test_table"
+        readers.each { String tag, String properties ->
+            String catalog = "ph_${tag}_${runId}"
+            createCatalog(suite, catalog, properties + ", 'meta.cache.paimon.table.ttl-second' = '3600'")
+            catalogs.add(catalog)
+            String selectRows = "SELECT a, b FROM ${catalog}.${dbName}.external_test_table"
+            suite.sql "SET force_jni_scanner=false"
+            suite."order_qt_${tag}"(selectRows)
+            warmRows[catalog] = suite.sql "${selectRows} ORDER BY a, b"
+            suite.sql "SET force_jni_scanner=true"
+            suite."order_qt_${tag}"(selectRows)
+        }
+
+        // A separate catalog commits snapshot 2 while each reader still has snapshot 1 cached.
+        suite.sql "INSERT INTO ${writerTable} VALUES (22222222, 'appended')"
+        readers.keySet().each { String tag ->
+            String catalog = "ph_${tag}_${runId}"
+            String table = "${catalog}.${dbName}.external_test_table"
+            def original = warmRows[catalog]
+            String selectRows = "SELECT a, b FROM ${table} ORDER BY a, b"
+            suite.sql "SET force_jni_scanner=false"
+            suite.assertEquals(original, suite.sql(selectRows))
+            suite.sql "REFRESH TABLE ${table}"
+            def latest = suite.sql selectRows
+            def originalVersion = suite.sql "SELECT a, b FROM ${table} FOR VERSION AS OF 1 ORDER BY a, b"
+            def delta = suite.sql """
+                SELECT a, b FROM ${table}
+                @incr('startSnapshotId'='1', 'endSnapshotId'='2', 'incrementalBetweenScanMode'='delta')
+                ORDER BY a, b
+            """
+            def snapshots = suite.sql """
+                SELECT snapshot_id, total_record_count FROM ${table}\$snapshots ORDER BY snapshot_id
+            """
+
+            // Compare the snapshots with the rows already checked on this reader against its golden output.
+            suite.assertEquals(original, originalVersion)
+            suite.assertEquals(original.size() + 1, latest.size())
+            suite.assertEquals(original + delta, latest)
+            suite.assertEquals([[1L, (long) original.size()], [2L, (long) latest.size()]], snapshots)
+        }
     } finally {
-        suite.sql "DROP CATALOG ${catalogName}"
+        catalogs.reverseEach { String catalog -> suite.sql "DROP CATALOG ${catalog}" }
     }
 }
 
@@ -81,10 +115,11 @@ Suite.metaClass.testPaimonHmsProvider = { String provider ->
             'warehouse' = '${hdfs}/user/hive/warehouse/${fixturePrefix}',
             'fs.defaultFS' = '${hdfs}'
         """
-        createFixture(suite, "ph_hdfs_writer_${runId}", hiveCatalog + properties, dbName, 1, "hdfs_db_test")
-        suite.checkPaimonHmsReaders("ph_hdfs_${runId}", hiveCatalog + properties, dbName, "hdfs")
-        suite.checkPaimonHmsReaders("ph_support_hdfs_${runId}",
-                hiveCatalog + "'fs.hdfs.support' = 'true'," + properties, dbName, "support_hdfs")
+        suite.checkPaimonHmsFixture("ph_hdfs_writer_${runId}", hiveCatalog + properties, dbName, runId,
+                1, "hdfs_db_test", [
+                    hdfs: hiveCatalog + properties,
+                    support_hdfs: hiveCatalog + "'fs.hdfs.support' = 'true'," + properties
+                ])
         return
     }
 
@@ -150,16 +185,15 @@ Suite.metaClass.testPaimonHmsProvider = { String provider ->
         region = region.replaceFirst(/^oss-/, "")
     }
     String writerProperties = cloudProperties(writerPrefix) + ", '${writerPrefix}.region' = '${region}'"
-    createFixture(suite, "ph_${provider}_writer_${runId}", hiveCatalog + writerProperties,
-            dbName, fixture.count as int, fixture.label as String)
-
+    Map<String, String> readers = [:]
     ["", "support_"].each { support ->
         // The switch uses the provider name, including for the GCS variant with s3.* properties.
         String fsSupport = support ? "'fs.${provider}.support' = 'true'," : ""
         fixture.properties.each { propertyPrefix ->
             String tag = provider == "gcs" && propertyPrefix == "s3" ? "gcs_s3" : provider
-            suite.checkPaimonHmsReaders("ph_${support}${tag}_${runId}",
-                    hiveCatalog + fsSupport + cloudProperties(propertyPrefix), dbName, "${support}${tag}")
+            readers["${support}${tag}".toString()] = hiveCatalog + fsSupport + cloudProperties(propertyPrefix)
         }
     }
+    suite.checkPaimonHmsFixture("ph_${provider}_writer_${runId}", hiveCatalog + writerProperties,
+            dbName, runId, fixture.count as int, fixture.label as String, readers)
 }

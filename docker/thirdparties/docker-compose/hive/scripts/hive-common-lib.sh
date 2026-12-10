@@ -56,7 +56,8 @@ prepare_hive_aux_lib() {
 }
 
 configure_hive_gcs() {
-    if [[ "${enableGCS:-false}" != "true" ]]; then
+    local gcs_enabled="${enableGCS:-false}"
+    if [[ "${gcs_enabled,,}" != "true" ]]; then
         return 0
     fi
 

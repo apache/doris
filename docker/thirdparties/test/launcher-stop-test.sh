@@ -102,3 +102,11 @@ if grep -q '/iceberg-rest/docker-compose.yaml .*down' "${STOP_TEST_DOCKER_LOG}";
     exit 1
 fi
 echo "Iceberg REST HDFS starts and stops without cloud bucket settings"
+
+enableGCS=TRUE gcsBucket=gcs-fixtures gcsEndpoint=gcs.example.test \
+    gcsAccessKey=synthetic-access gcsSecretKey=synthetic-secret \
+    awsBucket=aws-fixtures ossBucket=oss-fixtures obsBucket=obs-fixtures cosBucket=cos-fixtures \
+    bash "${fixture}/run-thirdparties-docker.sh" -c iceberg-rest \
+    >"${test_dir}/iceberg-rest-gcs-start.log" 2>&1
+grep -q '/iceberg-rest/docker-compose.yaml --profile gcs up -d --remove-orphans --wait$' "${STOP_TEST_DOCKER_LOG}"
+echo "Iceberg REST starts the GCS profile with enableGCS=TRUE"

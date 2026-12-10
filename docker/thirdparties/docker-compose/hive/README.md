@@ -147,7 +147,8 @@ To publish a new baseline, update `HIVE_BASELINE_VERSION` once in `docker/thirdp
 ### Start / Stop
 
 ```bash
-# Start Hive3 (default: refresh mode)
+# Cold Hive3 startup downloads fixtures in refresh mode by default.
+export ossBucket="<fixture-bucket>" ossEndpoint="<oss-endpoint-host>"
 ./docker/thirdparties/run-thirdparties-docker.sh -c hive3
 
 # Start Hive2

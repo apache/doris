@@ -22,7 +22,7 @@ CUR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 . "${CUR_DIR}/bootstrap/hive-fixture-artifacts.sh"
 
 BOOTSTRAP_GROUPS="$(bootstrap_normalize_groups "${HIVE_BOOTSTRAP_GROUPS:-}")"
-HIVE_FIXTURE_URL="https://${s3BucketName}.${s3Endpoint}"
+HIVE_FIXTURE_URL="$(hive_fixture_base_url)"
 echo "Prepare hive data with bootstrap groups: ${BOOTSTRAP_GROUPS}"
 
 extract_archives=()
@@ -90,7 +90,7 @@ download_specs=(
 download_spec=""
 for download_spec in "${download_specs[@]}"; do
     IFS='|' read -r relative_dir workdir remote_path <<<"${download_spec}"
-    download_archive_if_missing "${relative_dir}" "${workdir}" "${remote_path}"
+    download_archive_if_missing "${relative_dir}" "${workdir}" "${remote_path}" || exit 1
 done
 
 # download auxiliary jars
@@ -116,5 +116,5 @@ for jar in "${jars[@]}"; do
         echo "Reuse cached hive aux jar ${jar}"
         continue
     fi
-    install_hive_aux_jar "${HIVE_FIXTURE_URL}" "${jar}" "${CUR_DIR}/auxlib/${jar}"
+    install_hive_aux_jar "${HIVE_FIXTURE_URL}" "${jar}" "${CUR_DIR}/auxlib/${jar}" || exit 1
 done
