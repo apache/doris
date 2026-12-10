@@ -76,8 +76,11 @@ public:
     // Reads all of bkd_data, at most 1 MiB at a time, and compares it with `expected`, the container
     // directory's crc32c, because a flipped leaf byte can still decode to wrong rows. A mismatch
     // returns INVERTED_INDEX_FILE_CORRUPTED, and a failed read or a status other than OK from
-    // `before_read`, called before each read, is returned as it is.
-    Status check_data_crc32c(uint32_t expected, const std::function<Status()>& before_read) const;
+    // `before_read`, called before each read, is returned as it is. A nonzero `cache_block_size`
+    // keeps every read inside one block of that size, counted from the start of the file, so each
+    // file cache block is read from the copy that a leaf read inside it would use.
+    Status check_data_crc32c(uint32_t expected, const std::function<Status()>& before_read,
+                             uint64_t cache_block_size) const;
 
     ~BkdReader() = default;
 

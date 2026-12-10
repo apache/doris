@@ -1030,6 +1030,46 @@ TEST_F(SniiBkdAdapterTest, FirstOpenUsesTheDefaultChecksumLimitOfTheDeploymentMo
     EXPECT_TRUE(first_open_checks_bkd_data());
 }
 
+// With the file cache on, the check reads bkd_data one file cache block at a time, so no read of it
+// crosses a block boundary. With the file cache off, it reads up to 1 MiB at a time.
+TEST_F(SniiBkdAdapterTest, CheckReadsBkdDataOneFileCacheBlockAtATime) {
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_cache_blocks");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 8U);
+    ASSERT_LT(data.length, 1024U * 1024U);
+
+    QueryContextFixture fixture(/*enable_searcher_cache=*/false);
+    // A new reader has not checked bkd_data yet. try_query reads no leaf, so its bkd_data reads are
+    // the check.
+    const auto check_reads = [&] {
+        auto reader =
+                SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+        SniiReadRecorder recorder;
+        size_t count = 0;
+        assert_ok(reader->try_query(fixture.context(), "c1", int64_field(0),
+                                    InvertedIndexQueryType::GREATER_EQUAL_QUERY, &count));
+        return recorder.reads_inside(data);
+    };
+    const uint64_t block_size = std::bit_floor(data.length - 1) / 4;
+    test::set_config(config::file_cache_each_block_size, static_cast<int64_t>(block_size));
+    test::set_config(config::enable_file_cache, true);
+    const std::vector<SniiRead> reads = check_reads();
+    EXPECT_GT(reads.size(), 4U);
+    uint64_t bytes_read = 0;
+    for (const SniiRead& read : reads) {
+        EXPECT_EQ(read.offset / block_size, (read.offset + read.length - 1) / block_size)
+                << "read at " << read.offset << " of " << read.length << " bytes";
+        bytes_read += read.length;
+    }
+    EXPECT_EQ(bytes_read, data.length);
+
+    test::set_config(config::enable_file_cache, false);
+    EXPECT_EQ(check_reads().size(), 1U);
+}
+
 // The checksum check reads leaf payload, so it runs under a payload IO context and a cold bkd_data
 // does not fill the file cache's index metadata queue. bkd_index stays metadata.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.

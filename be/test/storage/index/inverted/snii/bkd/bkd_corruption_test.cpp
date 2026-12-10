@@ -24,6 +24,7 @@
 #include <memory>
 #include <optional>
 #include <roaring/roaring.hh>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -125,6 +126,51 @@ private:
 Status keep_reading() {
     return Status::OK();
 }
+
+// The cache block size of a check whose reads do not go through a file cache.
+constexpr uint64_t kNoCacheBlocks = 0;
+
+// Serves a read from `cached`, a copy of the file, when every cache block of `block_size` bytes it
+// touches is in `cached_blocks`, and from `remote` otherwise, as a file cache read that does not
+// write the cache serves a miss.
+class PartlyCachedFileReader final : public io::FileReader {
+public:
+    PartlyCachedFileReader(std::vector<uint8_t> remote, std::vector<uint8_t> cached,
+                           uint64_t block_size, std::set<uint64_t> cached_blocks)
+            : remote_(std::move(remote)),
+              cached_(std::move(cached)),
+              block_size_(block_size),
+              cached_blocks_(std::move(cached_blocks)) {}
+
+    Status read_at(uint64_t offset, size_t len, std::vector<uint8_t>* out) override {
+        out->resize(len);
+        return read_into(offset, out->data(), len);
+    }
+
+    Status read_into(uint64_t offset, uint8_t* out, size_t out_len) override {
+        if (out_len == 0) {
+            return Status::OK();
+        }
+        if (offset > remote_.size() || out_len > remote_.size() - offset) {
+            return Status::Error<ErrorCode::CORRUPTION, false>("read past EOF");
+        }
+        bool all_cached = true;
+        for (uint64_t block = offset / block_size_; block <= (offset + out_len - 1) / block_size_;
+             ++block) {
+            all_cached = all_cached && cached_blocks_.contains(block);
+        }
+        std::memcpy(out, (all_cached ? cached_ : remote_).data() + offset, out_len);
+        return Status::OK();
+    }
+
+    uint64_t size() const override { return remote_.size(); }
+
+private:
+    std::vector<uint8_t> remote_;
+    std::vector<uint8_t> cached_;
+    uint64_t block_size_;
+    std::set<uint64_t> cached_blocks_;
+};
 
 // ---------------------------------------------------------------------------
 // A container image, and where each sub-file sits inside it
@@ -240,7 +286,8 @@ Outcome probe(const Image& image) {
     }
     EXPECT_NE(reader, nullptr);
     if (image.data_crc32c.has_value()) {
-        outcome.open_status = reader->check_data_crc32c(*image.data_crc32c, keep_reading);
+        outcome.open_status =
+                reader->check_data_crc32c(*image.data_crc32c, keep_reading, kNoCacheBlocks);
         if (!outcome.open_status.ok()) {
             return outcome;
         }
@@ -519,7 +566,7 @@ TEST(BkdCorruptionTest, BkdDataLongerThanOneCheckReadIsCheckedToItsLastByte) {
         MemoryFileReader file(original.bytes);
         std::unique_ptr<BkdReader> reader;
         ASSERT_TRUE(BkdReader::open(&file, original.sections, kLongDataRows, &reader).ok());
-        const Status status = reader->check_data_crc32c(expected, keep_reading);
+        const Status status = reader->check_data_crc32c(expected, keep_reading, kNoCacheBlocks);
         ASSERT_TRUE(status.ok()) << status;
     }
 
@@ -531,7 +578,7 @@ TEST(BkdCorruptionTest, BkdDataLongerThanOneCheckReadIsCheckedToItsLastByte) {
         std::unique_ptr<BkdReader> reader;
         // open() reads only bkd_index, so the flip is left to the checksum.
         ASSERT_TRUE(BkdReader::open(&file, original.sections, kLongDataRows, &reader).ok());
-        EXPECT_TRUE(is_rejected(reader->check_data_crc32c(expected, keep_reading),
+        EXPECT_TRUE(is_rejected(reader->check_data_crc32c(expected, keep_reading, kNoCacheBlocks),
                                 "flip at data byte " + std::to_string(offset)));
     }
 }
@@ -548,13 +595,39 @@ TEST(BkdCorruptionTest, CheckStopsBeforeTheNextReadWhenAskedTo) {
     const size_t reads_at_open = file.reads();
 
     int asked = 0;
-    const Status status = reader->check_data_crc32c(data_crc32c_of(original), [&asked] {
-        return ++asked == 1 ? Status::OK() : Status::Cancelled("stopped by the test");
-    });
+    const Status status = reader->check_data_crc32c(
+            data_crc32c_of(original),
+            [&asked] {
+                return ++asked == 1 ? Status::OK() : Status::Cancelled("stopped by the test");
+            },
+            kNoCacheBlocks);
     EXPECT_TRUE(status.is<ErrorCode::CANCELLED>()) << status;
     EXPECT_NE(status.to_string().find("stopped by the test"), std::string::npos) << status;
     EXPECT_EQ(asked, 2);
     EXPECT_EQ(file.reads() - reads_at_open, 1U);
+}
+
+// A damaged cached copy of one cache block is caught even when the rest of bkd_data is not cached:
+// the check reads that block on its own, from the cached copy, which a leaf read inside the block
+// uses too. Read in one piece, as without a file cache, bkd_data comes from the intact remote copy.
+TEST(BkdCorruptionTest, CheckReadsACachedBlockFromItsCachedCopy) {
+    Image original;
+    ASSERT_TRUE(build_image(sweep_points(), 16, &original).ok());
+    constexpr uint64_t kBlockSize = 64;
+    ASSERT_GT(original.data_size, 4 * kBlockSize);
+    const uint64_t damaged_at = original.data_begin + original.data_size / 2;
+    std::vector<uint8_t> cached = original.bytes;
+    cached[damaged_at] ^= 0x01;
+    PartlyCachedFileReader file(original.bytes, std::move(cached), kBlockSize,
+                                {damaged_at / kBlockSize});
+    std::unique_ptr<BkdReader> reader;
+    ASSERT_TRUE(BkdReader::open(&file, original.sections, kSweepRows, &reader).ok());
+
+    const uint32_t expected = data_crc32c_of(original);
+    EXPECT_TRUE(is_rejected(reader->check_data_crc32c(expected, keep_reading, kBlockSize),
+                            "damaged cached block"));
+    const Status status = reader->check_data_crc32c(expected, keep_reading, kNoCacheBlocks);
+    EXPECT_TRUE(status.ok()) << status;
 }
 
 TEST(BkdCorruptionTest, EveryReframedPayloadFlipIsAStatusNeverACrash) {

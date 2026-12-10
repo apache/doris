@@ -437,21 +437,30 @@ Status query_cancel_reason(RuntimeState* runtime_state) {
 }
 
 // Checks bkd_data against its crc32c under a payload IO context, as the ANN reader does, so a cold
-// check does not fill the file cache's index queue. A cancelled query stops the check before its
-// next read and gets the cancel reason back unconverted, whatever its code.
+// check does not fill the file cache's index queue. It reads one file cache block at a time, so each
+// block comes from the copy a leaf read inside it would use: the cached copy, or the remote copy
+// when the block is not cached and the query does not write the cache. A cancelled query stops the
+// check before its next read and gets the cancel reason back unconverted, whatever its code.
 Status check_bkd_data(const doris::snii::bkd::BkdReader& reader, uint32_t crc32c,
                       const io::IOContext* io_ctx, RuntimeState* runtime_state) {
     io::IOContext data_io_ctx = io_ctx != nullptr ? *io_ctx : io::IOContext {};
     data_io_ctx.is_inverted_index = true;
     data_io_ctx.is_index_data = false;
     snii_doris::DorisSniiFileReader::ScopedIOContext io_context_scope(&data_io_ctx);
+    // Remote index files are read through the file cache only when it is enabled.
+    const uint64_t cache_block_size =
+            config::enable_file_cache ? static_cast<uint64_t>(config::file_cache_each_block_size)
+                                      : 0;
     bool cancelled = false;
-    Status status = reader.check_data_crc32c(crc32c, [runtime_state, &cancelled]() {
-        TEST_SYNC_POINT("IndexFileReader::check_bkd_data::before_read");
-        Status reason = query_cancel_reason(runtime_state);
-        cancelled = !reason.ok();
-        return reason;
-    });
+    Status status = reader.check_data_crc32c(
+            crc32c,
+            [runtime_state, &cancelled]() {
+                TEST_SYNC_POINT("IndexFileReader::check_bkd_data::before_read");
+                Status reason = query_cancel_reason(runtime_state);
+                cancelled = !reason.ok();
+                return reason;
+            },
+            cache_block_size);
     if (cancelled) {
         return status;
     }
