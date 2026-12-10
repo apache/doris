@@ -56,6 +56,7 @@
 #include "storage/segment/segment.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
+#include "storage/types.h"
 
 namespace doris {
 using namespace ErrorCode;
@@ -76,27 +77,20 @@ size_t first_key_width(const TabletColumn& column) {
     switch (column.type()) {
     case FieldType::OLAP_FIELD_TYPE_BOOL:
     case FieldType::OLAP_FIELD_TYPE_TINYINT:
-        return sizeof(int8_t);
     case FieldType::OLAP_FIELD_TYPE_SMALLINT:
-        return sizeof(int16_t);
-    case FieldType::OLAP_FIELD_TYPE_DATE:
-        return 3; // Legacy DATE encodes a packed uint24_t.
-    case FieldType::OLAP_FIELD_TYPE_DATEV2:
-    case FieldType::OLAP_FIELD_TYPE_DECIMAL32:
     case FieldType::OLAP_FIELD_TYPE_INT:
-        return sizeof(int32_t);
+    case FieldType::OLAP_FIELD_TYPE_BIGINT:
+    case FieldType::OLAP_FIELD_TYPE_LARGEINT:
+    case FieldType::OLAP_FIELD_TYPE_DATE:
+    case FieldType::OLAP_FIELD_TYPE_DATEV2:
     case FieldType::OLAP_FIELD_TYPE_DATETIME:
     case FieldType::OLAP_FIELD_TYPE_DATETIMEV2:
-    case FieldType::OLAP_FIELD_TYPE_DECIMAL64:
-    case FieldType::OLAP_FIELD_TYPE_BIGINT:
-        return sizeof(int64_t);
     case FieldType::OLAP_FIELD_TYPE_DECIMAL:
-        return 12; // Legacy DECIMAL encodes an int64_t and an int32_t.
+    case FieldType::OLAP_FIELD_TYPE_DECIMAL32:
+    case FieldType::OLAP_FIELD_TYPE_DECIMAL64:
     case FieldType::OLAP_FIELD_TYPE_DECIMAL128I:
-    case FieldType::OLAP_FIELD_TYPE_LARGEINT:
-        return sizeof(__int128);
     case FieldType::OLAP_FIELD_TYPE_DECIMAL256:
-        return 32;
+        return field_type_size(column.type());
     case FieldType::OLAP_FIELD_TYPE_CHAR:
         return std::max(column.length(), 0);
     default:
@@ -114,10 +108,9 @@ const TabletColumn* pruning_column(const RowsetMeta& meta, const RowsetReaderCon
     const auto& schema = meta.tablet_schema();
     const auto bounds_count = meta.get_segments_key_bounds().size();
     if (context.reader_type != ReaderType::READER_QUERY || context.read_changelog ||
-        context.rowid_conversion != nullptr || context.ann_topn_runtime || context.score_runtime ||
-        context.collection_statistics || !schema || schema->sort_type() != SortType::LEXICAL ||
-        !schema->cluster_key_uids().empty() || schema->num_short_key_columns() == 0 ||
-        bounds_count == 0 ||
+        context.ann_topn_runtime || context.score_runtime || !schema ||
+        schema->sort_type() != SortType::LEXICAL || !schema->cluster_key_uids().empty() ||
+        schema->num_short_key_columns() == 0 || bounds_count == 0 ||
         bounds_count != (meta.is_segments_key_bounds_aggregated() ? 1 : meta.num_segments())) {
         return nullptr;
     }
@@ -138,7 +131,9 @@ DorisVector<FirstKeyRange> project_first_key_ranges(const TabletColumn& first,
         return {};
     }
     const auto type = first.type();
-    const bool is_decimal = field_is_decimal_type(type);
+    const bool is_char = type == FieldType::OLAP_FIELD_TYPE_CHAR;
+    const bool is_decimal_v3 =
+            field_is_decimal_type(type) && type != FieldType::OLAP_FIELD_TYPE_DECIMAL;
     auto project = [&](const RowCursor* key, std::string& bytes, bool& inclusive) {
         if (key == nullptr) {
             return true;
@@ -148,21 +143,17 @@ DorisVector<FirstKeyRange> project_first_key_ranges(const TabletColumn& first,
             return false;
         }
         const auto& column = *key->column(0);
+        // DECIMALV3 uses scaled integers: 1.23 encodes 123 at scale 2 and 1230 at scale 3.
+        // DECIMALV2 always has a nine-digit encoded fraction.
         if (!column.is_key() || column.unique_id() != first.unique_id() || column.type() != type ||
-            column.length() != first.length() || column.is_nullable() != first.is_nullable()) {
-            return false;
-        }
-        // The same-width decimal can encode different bytes for the same value after a
-        // scale change (e.g. 1.23 encodes 123 at scale 2 and 1230 at scale 3).
-        if ((is_decimal && column.precision() != first.precision()) ||
-            ((is_decimal || type == FieldType::OLAP_FIELD_TYPE_DATETIMEV2) &&
-             column.frac() != first.frac())) {
+            (is_char && column.length() != first.length()) ||
+            (is_decimal_v3 && column.frac() != first.frac())) {
             return false;
         }
         // (k, b) > (10, 5) can still match k = 10, and likewise for an exclusive upper bound.
         inclusive |= width > 1;
         key->encode_key<true>(&bytes, 1);
-        if (type == FieldType::OLAP_FIELD_TYPE_CHAR) {
+        if (is_char) {
             bytes.resize(char_key_prefix(bytes).size());
             // A strict bound cannot exclude a tie after the lossy CHAR projection.
             inclusive = true;
@@ -178,8 +169,7 @@ DorisVector<FirstKeyRange> project_first_key_ranges(const TabletColumn& first,
         first_range.include_upper = range.include_upper;
         // Ranges form a union; an unprojectable range must not be dropped from the union.
         if (!project(range.lower_key, first_range.lower, first_range.include_lower) ||
-            !project(range.upper_key, first_range.upper, first_range.include_upper) ||
-            (first_range.lower.empty() && first_range.upper.empty())) {
+            !project(range.upper_key, first_range.upper, first_range.include_upper)) {
             return {};
         }
     }
@@ -210,10 +200,10 @@ bool first_key_disjoint(const KeyBoundsPB& bounds, const TabletColumn& first,
         return false;
     }
     return std::ranges::all_of(ranges, [&](const FirstKeyRange& range) {
-        const int lower = !max || range.lower.empty() ? 1 : max->compare(range.lower);
-        const int upper = range.upper.empty() ? -1 : min->compare(range.upper);
-        return lower < 0 || (lower == 0 && !range.include_lower) || upper > 0 ||
-               (upper == 0 && !range.include_upper);
+        const std::string_view lower = range.lower;
+        const std::string_view upper = range.upper;
+        return (max && !lower.empty() && (range.include_lower ? *max < lower : *max <= lower)) ||
+               (!upper.empty() && (range.include_upper ? *min > upper : *min >= upper));
     });
 }
 

@@ -1010,7 +1010,7 @@ TEST_F(BetaRowsetTest, FirstKeyPruningKeepsSegmentPositions) {
     expect_ids({{-2}}, {{}}, {false}, {false}, {30});
     expect_ids({{-2, 5}}, {{}}, {false}, {false}, {20, 30});
     expect_ids({{}}, {{-2, 5}}, {false}, {false}, {10, 20});
-    expect_ids({{}}, {{}}, {false}, {false}, {10, 20, 30});
+    expect_ids({}, {}, {}, {}, {10, 20, 30});
 
     TabletSchemaPB incompatible;
     schema->to_schema_pb(&incompatible);
@@ -1081,10 +1081,11 @@ struct FirstKeyPruningProbe {
             column.get(*row, field);
             return result[0].emplace().init_scan_key(scan_schema, {std::move(field)});
         };
-        std::vector<std::optional<RowCursor>> lower_keys(1), upper_keys(1);
+        const size_t range_count = lower || upper ? 1 : 0;
+        std::vector<std::optional<RowCursor>> lower_keys(range_count), upper_keys(range_count);
         ASSERT_TRUE(endpoint(lower, lower_keys).ok());
         ASSERT_TRUE(endpoint(upper, upper_keys).ok());
-        const std::vector<bool> included {inclusive};
+        const std::vector<bool> included(range_count, inclusive);
         RowsetReaderContext context;
         context.read_schema = std::make_shared<ReadSchema>(schema->columns());
         context.lower_bound_keys = &lower_keys;
@@ -1235,10 +1236,22 @@ TEST_F(BetaRowsetTest, FirstKeyPruningWithTypedBounds) {
         test::set_config(config::segments_key_bounds_truncation_threshold, -1);
         meta->set_segments_key_bounds(bounds, false);
         if (spec.scale > 0) {
-            auto changed_scale = std::make_shared<TabletSchema>();
-            pb.mutable_column(0)->set_frac(spec.scale - 1);
-            changed_scale->init_from_pb(pb);
-            probe.expect_ids(2, 2, true, {10, 20, 30}, changed_scale);
+            auto scan_schema = std::make_shared<TabletSchema>();
+            const std::string_view type = spec.type;
+            const bool scaled_integer = type.starts_with("DECIMAL") && type != "DECIMAL";
+            auto* column_pb = pb.mutable_column(0);
+            column_pb->set_frac(spec.scale - 1);
+            scan_schema->init_from_pb(pb);
+            probe.expect_ids(2, 2, true,
+                             scaled_integer ? std::vector<uint64_t> {10, 20, 30}
+                                            : std::vector<uint64_t> {30},
+                             scan_schema);
+            if (scaled_integer) {
+                column_pb->set_frac(spec.scale);
+                column_pb->set_precision(spec.precision - 1);
+                scan_schema->init_from_pb(pb);
+                probe.expect_ids(2, 2, true, {30}, scan_schema);
+            }
         }
         if (is_char) {
             // A page that strips at the first NUL can return "a" for the stored "a\0b".
