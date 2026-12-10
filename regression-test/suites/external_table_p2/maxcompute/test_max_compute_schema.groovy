@@ -107,6 +107,7 @@ suite("test_max_compute_schema", "p2,external") {
                 "mc.access_key" = "${ak}",
                 "mc.secret_key" = "${sk}",
                 "mc.endpoint" = "${endpoint}",
+                "mc.quota" = "${requireConf("mcStorageQuota")}",
                 "mc.enable.namespace.schema" = "true",
                 "test_connection" = "true"
             );

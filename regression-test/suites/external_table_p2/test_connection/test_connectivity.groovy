@@ -61,18 +61,18 @@ suite("test_connectivity", "p2,external") {
         String externalEnvIp = requireConf("externalEnvIp")
         String hmsUri = "thrift://${externalEnvIp}:${requireConf("hive2HmsPort")}"
         String restUri = "http://${externalEnvIp}:${requireConf("iceberg_rest_uri_port_s3")}"
-        String s3_endpoint = requireConf("AWSEndpoint")
+        String s3_endpoint = requireConf("awsEndpoint")
         if (!s3_endpoint.contains("://")) {
             s3_endpoint = "http://${s3_endpoint}"
         }
-        String s3_region = requireConf("AWSRegion")
+        String s3_region = requireConf("awsRegion")
         String s3_storage_properties = """
-            's3.access_key' = '${requireConf("AWSAK")}',
-            's3.secret_key' = '${requireConf("AWSSK")}',
+            's3.access_key' = '${requireConf("awsAccessKey")}',
+            's3.secret_key' = '${requireConf("awsSecretKey")}',
             's3.endpoint' = '${s3_endpoint}',
             's3.region' = '${s3_region}'
         """
-        String s3_bucket = requireConf("AWSS3Bucket")
+        String s3_bucket = requireConf("awsBucket")
         // ========== Test 2: Iceberg HMS + S3 Connectivity ==========
         logger.info("========== Testing Iceberg HMS + S3 Connectivity ==========")
 

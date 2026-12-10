@@ -25,11 +25,11 @@ suite("refactor_storage_param_s3_load", "p2,external") {
         return
     }
 
-    String ak = context.config.otherConfigs.get("AWSAK")
-    String sk = context.config.otherConfigs.get("AWSSK")
-    String endpoint =requireConf("AWSEndpoint")
-    String region = requireConf("AWSRegion")
-    String bucket = requireConf("AWSS3Bucket")
+    String ak = context.config.otherConfigs.get("awsAccessKey")
+    String sk = context.config.otherConfigs.get("awsSecretKey")
+    String endpoint =requireConf("awsEndpoint")
+    String region = requireConf("awsRegion")
+    String bucket = requireConf("awsBucket")
 
     def s3table = "test_s3load";
     sql """
@@ -146,11 +146,11 @@ suite("refactor_storage_param_s3_load", "p2,external") {
         s3Load("s3://${endpoint}/${bucket}${filePath}", bucket, "s3.endpoint", endpoint, "s3.region", region, "s3.access_key", ak, "s3.secret_key", sk, "false")
     }
     /*----------obs---------------*/
-    ak = context.config.otherConfigs.get("hwYunAk")
-    sk = context.config.otherConfigs.get("hwYunSk")
-    endpoint = requireConf("hwYunEndpoint")
-    region = requireConf("hwYunRegion")
-    bucket = requireConf("hwYunBucket");
+    ak = context.config.otherConfigs.get("obsAccessKey")
+    sk = context.config.otherConfigs.get("obsSecretKey")
+    endpoint = requireConf("obsEndpoint")
+    region = requireConf("obsRegion")
+    bucket = requireConf("obsBucket");
     outfile_path = outfile_to_S3(bucket, endpoint, region, ak, sk);
     filePath = outfile_path.replace("s3://${bucket}", "")
     s3Load("s3://${bucket}${filePath}", bucket, "s3.endpoint", endpoint, "s3.region", region, "s3.access_key", ak, "s3.secret_key", sk, "true")
@@ -187,11 +187,11 @@ suite("refactor_storage_param_s3_load", "p2,external") {
     }
 
     /*-------------Tencent COS ----------*/
-    ak = context.config.otherConfigs.get("txYunAk")
-    sk = context.config.otherConfigs.get("txYunSk")
-    endpoint = requireConf("txYunEndpoint")
-    region = requireConf("txYunRegion")
-    bucket = requireConf("txYunBucket")
+    ak = context.config.otherConfigs.get("cosAccessKey")
+    sk = context.config.otherConfigs.get("cosSecretKey")
+    endpoint = requireConf("cosEndpoint")
+    region = requireConf("cosRegion")
+    bucket = requireConf("cosBucket")
 
     outfile_path = outfile_to_S3(bucket, endpoint, region, ak, sk);
     filePath = outfile_path.replace("s3://${bucket}", "")
@@ -231,11 +231,11 @@ suite("refactor_storage_param_s3_load", "p2,external") {
     }
     /************ Aliyun OSS ************/
     /*-----------------Aliyun OSS----------------*/
-/*    ak = context.config.otherConfigs.get("aliYunAk")
-    sk = context.config.otherConfigs.get("aliYunSk")
-    endpoint = requireConf("aliYunEndpoint")
-    region = requireConf("aliYunRegion")
-    bucket = requireConf("aliYunBucket");
+/*    ak = context.config.otherConfigs.get("ossAccessKey")
+    sk = context.config.otherConfigs.get("ossSecretKey")
+    endpoint = requireConf("ossEndpoint")
+    region = requireConf("ossRegion")
+    bucket = requireConf("ossBucket");
 
     outfile_path = outfile_to_S3(bucket, endpoint, region, ak, sk);
     filePath = outfile_path.replace("s3://${bucket}", "")

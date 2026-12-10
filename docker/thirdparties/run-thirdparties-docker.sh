@@ -51,6 +51,7 @@ Usage: $0 <options>
      --help,-h          show this usage
      -c mysql           start MySQL
      -c mysql,hive3     start MySQL and Hive3
+     -c iceberg-rest-hdfs   start only the local Iceberg REST HDFS catalog
      --stop             stop the specified components
      --reserve-ports    unsupported; configure host port reservations separately
      --no-load-data     do not load data into the components
@@ -232,6 +233,7 @@ RUN_HIVE3=0
 RUN_ES=0
 RUN_ICEBERG=0
 RUN_ICEBERG_REST=0
+RUN_ICEBERG_REST_HDFS=0
 RUN_HUDI=0
 RUN_KAFKA=0
 RUN_MARIADB=0
@@ -273,6 +275,8 @@ for element in "${COMPONENTS_ARR[@]}"; do
         RUN_ICEBERG=1
     elif [[ "${element}"x == "iceberg-rest"x ]]; then
         RUN_ICEBERG_REST=1
+    elif [[ "${element}"x == "iceberg-rest-hdfs"x ]]; then
+        RUN_ICEBERG_REST_HDFS=1
     elif [[ "${element}"x == "hudi"x ]]; then
         RUN_HUDI=1
         RESERVED_PORTS="${RESERVED_PORTS},19083,19100,19101,18080"
@@ -1389,11 +1393,17 @@ maybe_refresh_hive_data() {
     fi
 }
 
+require_fixture_download_coordinates() {
+    local component="$1"
+    : "${s3BucketName:?Set s3BucketName or ossBucket before downloading ${component} fixtures}"
+    : "${s3Endpoint:?Set s3Endpoint or ossEndpoint before downloading ${component} fixtures}"
+}
+
 require_fixture_buckets() {
-    : "${AWSS3Bucket:?Set AWSS3Bucket for the AWS fixture}"
-    : "${aliYunBucket:?Set aliYunBucket for the OSS fixture}"
-    : "${hwYunBucket:?Set hwYunBucket for the OBS fixture}"
-    : "${COSS3Bucket:?Set COSS3Bucket or txYunBucket for the COS fixture}"
+    : "${awsBucket:?Set awsBucket for the AWS fixture}"
+    : "${ossBucket:?Set ossBucket for the OSS fixture}"
+    : "${obsBucket:?Set obsBucket for the OBS fixture}"
+    : "${cosBucket:?Set cosBucket for the COS fixture}"
 }
 
 start_hive_stack() {
@@ -1479,6 +1489,7 @@ start_iceberg() {
     fi
 
     if [[ ! -d "${iceberg_dir}/data" ]]; then
+        require_fixture_download_coordinates Iceberg
         (
             archive_dir="$(mktemp -d "${iceberg_dir}/.fixture.XXXXXX")"
             trap 'rm -rf "${archive_dir}"' EXIT
@@ -1775,6 +1786,11 @@ download_ranger_artifacts() {
             echo "ranger artifact cached: ${name}"
             continue
         fi
+        if [[ ( -z "${s3BucketName}" || -z "${s3Endpoint}" ) && -s "${dest}/${name}" ]]; then
+            echo "WARNING: fixture coordinates are missing; using cached Ranger artifact ${name}" >&2
+            continue
+        fi
+        require_fixture_download_coordinates Ranger
         echo "downloading ${url_prefix}/${name}"
         if ! curl -fsSL --retry 10 "${retry_all_errors[@]}" --retry-delay 5 \
             --connect-timeout 30 --speed-limit 1024 --speed-time 120 \
@@ -1820,14 +1836,14 @@ start_iceberg_rest() {
     # generate iceberg-rest.yaml
     export CONTAINER_UID=${CONTAINER_UID}
     . "${ROOT}"/docker-compose/iceberg-rest/iceberg-rest_settings.env
-    if [[ "${STOP}" -ne 1 ]]; then
+    if [[ "${STOP}" -ne 1 && "${RUN_ICEBERG_REST}" -eq 1 ]]; then
         require_fixture_buckets
     fi
-    if [[ "${STOP}" -ne 1 && "${enableGCS:-false}" == "true" ]]; then
-        : "${GCSS3Bucket:?Set GCSS3Bucket when enableGCS is true}"
-        : "${GCSEndpoint:?Set GCSEndpoint when enableGCS is true}"
-        : "${GCSAk:?Set GCSAk when enableGCS is true}"
-        : "${GCSSk:?Set GCSSk when enableGCS is true}"
+    if [[ "${STOP}" -ne 1 && "${RUN_ICEBERG_REST}" -eq 1 && "${enableGCS:-false}" == "true" ]]; then
+        : "${gcsBucket:?Set gcsBucket when enableGCS is true}"
+        : "${gcsEndpoint:?Set gcsEndpoint when enableGCS is true}"
+        : "${gcsAccessKey:?Set gcsAccessKey when enableGCS is true}"
+        : "${gcsSecretKey:?Set gcsSecretKey when enableGCS is true}"
         compose_profiles=(--profile gcs)
     fi
     envsubst <"${ICEBERG_REST_DIR}/docker-compose.yaml.tpl" >"${ICEBERG_REST_DIR}/docker-compose.yaml"
@@ -1844,6 +1860,15 @@ start_iceberg_rest() {
         mv "${ICEBERG_REST_DIR}/docker-compose.rootless.yaml" "${ICEBERG_REST_DIR}/docker-compose.yaml"
     fi
     register_stack_metadata "iceberg-rest" "${ICEBERG_REST_DIR}/docker-compose.yaml" ""
+    if [[ "${RUN_ICEBERG_REST}" -eq 0 ]]; then
+        if [[ "${STOP}" -eq 1 ]]; then
+            compose_cmd "${ICEBERG_REST_DIR}/docker-compose.yaml" "" \
+                rm -s -f iceberg-rest-hdfs hdfs-datanode hdfs-namenode
+        else
+            compose_cmd "${ICEBERG_REST_DIR}/docker-compose.yaml" "" up -d --wait iceberg-rest-hdfs
+        fi
+        return
+    fi
     compose_cmd "${ICEBERG_REST_DIR}/docker-compose.yaml" "" --profile gcs down --remove-orphans
     if [[ "${STOP}" -ne 1 ]]; then
         # Start the REST catalogs and their built-in HDFS.
@@ -1938,7 +1963,7 @@ if [[ "${RUN_ICEBERG}" -eq 1 ]]; then
     launch_component "iceberg" "${LOG_ROOT}/start_iceberg.log" start_iceberg
 fi
 
-if [[ "${RUN_ICEBERG_REST}" -eq 1 ]]; then
+if [[ "${RUN_ICEBERG_REST}" -eq 1 || "${RUN_ICEBERG_REST_HDFS}" -eq 1 ]]; then
     launch_component "iceberg-rest" "${LOG_ROOT}/start_iceberg_rest.log" start_iceberg_rest
 fi
 

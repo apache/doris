@@ -25,17 +25,17 @@ services:
     ports:
       - "${ICEBERG_REST_S3_PORT}:8181"
     environment:
-      - AWS_ACCESS_KEY_ID=${AWSAk}
-      - AWS_SECRET_ACCESS_KEY=${AWSSk}
-      - AWS_REGION=${AWSRegion}
+      - AWS_ACCESS_KEY_ID=${awsAccessKey}
+      - AWS_SECRET_ACCESS_KEY=${awsSecretKey}
+      - AWS_REGION=${awsRegion}
       - CATALOG_CATALOG__IMPL=org.apache.iceberg.jdbc.JdbcCatalog
       - CATALOG_URI=jdbc:sqlite:/tmp/s3_catalog.db
       - CATALOG_JDBC_USER=user
       - CATALOG_JDBC_PASSWORD=password
-      - CATALOG_WAREHOUSE=s3://${AWSS3Bucket}/iceberg_rest_warehouse/
+      - CATALOG_WAREHOUSE=s3://${awsBucket}/iceberg_rest_warehouse/
       - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
-      - CATALOG_S3_ENDPOINT=https://${AWSEndpoint}
-      - CATALOG_S3_REGION=${AWSRegion}
+      - CATALOG_S3_ENDPOINT=https://${awsEndpoint}
+      - CATALOG_S3_REGION=${awsRegion}
       - CATALOG_S3_PATH__STYLE__ACCESS=false
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8181/v1/config"]
@@ -52,17 +52,17 @@ services:
     ports:
       - "${ICEBERG_REST_OSS_PORT}:8181"
     environment:
-      - AWS_ACCESS_KEY_ID=${OSSAk}
-      - AWS_SECRET_ACCESS_KEY=${OSSSk}
-      - AWS_REGION=${OSSRegion}
+      - AWS_ACCESS_KEY_ID=${ossAccessKey}
+      - AWS_SECRET_ACCESS_KEY=${ossSecretKey}
+      - AWS_REGION=${ossRegion}
       - CATALOG_CATALOG__IMPL=org.apache.iceberg.jdbc.JdbcCatalog
       - CATALOG_URI=jdbc:sqlite:/tmp/oss_catalog.db
       - CATALOG_JDBC_USER=user
       - CATALOG_JDBC_PASSWORD=password
-      - CATALOG_WAREHOUSE=s3://${aliYunBucket}/iceberg_rest_warehouse/
+      - CATALOG_WAREHOUSE=s3://${ossBucket}/iceberg_rest_warehouse/
       - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
-      - CATALOG_S3_ENDPOINT=https://${OSSEndpoint}
-      - CATALOG_S3_REGION=${OSSRegion}
+      - CATALOG_S3_ENDPOINT=https://${ossEndpoint}
+      - CATALOG_S3_REGION=${ossRegion}
       - CATALOG_S3_PATH__STYLE__ACCESS=false
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8181/v1/config"]
@@ -79,17 +79,17 @@ services:
     ports:
       - "${ICEBERG_REST_COS_PORT}:8181"
     environment:
-      - AWS_ACCESS_KEY_ID=${COSAk}
-      - AWS_SECRET_ACCESS_KEY=${COSSk}
-      - AWS_REGION=${COSRegion}
+      - AWS_ACCESS_KEY_ID=${cosAccessKey}
+      - AWS_SECRET_ACCESS_KEY=${cosSecretKey}
+      - AWS_REGION=${cosRegion}
       - CATALOG_CATALOG__IMPL=org.apache.iceberg.jdbc.JdbcCatalog
       - CATALOG_URI=jdbc:sqlite:/tmp/cos_catalog.db
       - CATALOG_JDBC_USER=user
       - CATALOG_JDBC_PASSWORD=password
-      - CATALOG_WAREHOUSE=s3://${COSS3Bucket}/iceberg_rest_warehouse/
+      - CATALOG_WAREHOUSE=s3://${cosBucket}/iceberg_rest_warehouse/
       - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
-      - CATALOG_S3_ENDPOINT=https://${COSEndpoint}
-      - CATALOG_S3_REGION=${COSRegion}
+      - CATALOG_S3_ENDPOINT=https://${cosEndpoint}
+      - CATALOG_S3_REGION=${cosRegion}
       - CATALOG_S3_PATH__STYLE__ACCESS=false
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8181/v1/config"]
@@ -106,17 +106,17 @@ services:
     ports:
       - "${ICEBERG_REST_OBS_PORT}:8181"
     environment:
-      - AWS_ACCESS_KEY_ID=${OBSAk}
-      - AWS_SECRET_ACCESS_KEY=${OBSSk}
-      - AWS_REGION=${OBSRegion}
+      - AWS_ACCESS_KEY_ID=${obsAccessKey}
+      - AWS_SECRET_ACCESS_KEY=${obsSecretKey}
+      - AWS_REGION=${obsRegion}
       - CATALOG_CATALOG__IMPL=org.apache.iceberg.jdbc.JdbcCatalog
       - CATALOG_URI=jdbc:sqlite:/tmp/obs_catalog.db
       - CATALOG_JDBC_USER=user
       - CATALOG_JDBC_PASSWORD=password
-      - CATALOG_WAREHOUSE=s3://${hwYunBucket}/iceberg_rest_warehouse/
+      - CATALOG_WAREHOUSE=s3://${obsBucket}/iceberg_rest_warehouse/
       - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
-      - CATALOG_S3_ENDPOINT=https://${OBSEndpoint}
-      - CATALOG_S3_REGION=${OBSRegion}
+      - CATALOG_S3_ENDPOINT=https://${obsEndpoint}
+      - CATALOG_S3_REGION=${obsRegion}
       - CATALOG_S3_PATH__STYLE__ACCESS=false
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8181/v1/config"]
@@ -134,16 +134,16 @@ services:
     ports:
       - "${ICEBERG_REST_GCS_PORT}:8181"
     environment:
-      - AWS_ACCESS_KEY_ID=${GCSAk}
-      - AWS_SECRET_ACCESS_KEY=${GCSSk}
+      - AWS_ACCESS_KEY_ID=${gcsAccessKey}
+      - AWS_SECRET_ACCESS_KEY=${gcsSecretKey}
       - AWS_REGION=auto
       - CATALOG_CATALOG__IMPL=org.apache.iceberg.jdbc.JdbcCatalog
       - CATALOG_URI=jdbc:sqlite:/tmp/gcs_catalog.db
       - CATALOG_JDBC_USER=user
       - CATALOG_JDBC_PASSWORD=password
-      - CATALOG_WAREHOUSE=s3://${GCSS3Bucket}/iceberg_rest_warehouse/
+      - CATALOG_WAREHOUSE=s3://${gcsBucket}/iceberg_rest_warehouse/
       - CATALOG_IO__IMPL=org.apache.iceberg.aws.s3.S3FileIO
-      - CATALOG_S3_ENDPOINT=https://${GCSEndpoint}
+      - CATALOG_S3_ENDPOINT=https://${gcsEndpoint}
       - CATALOG_S3_REGION=auto
       - CATALOG_S3_PATH__STYLE__ACCESS=true
     healthcheck:

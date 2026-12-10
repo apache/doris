@@ -22,16 +22,16 @@ suite("paimon_base_filesystem", "p2,external") {
 
     String runId = UUID.randomUUID().toString().replace("-", "")
     String prefix = "ci/paimon-filesystem/${runId}"
-    String cosBucket = requireConf("COSS3Bucket")
+    String cosBucket = requireConf("cosBucket")
     def providers = [
-        oss: [warehouse: "oss://${requireConf('aliYunBucket')}/${prefix}", property: "oss",
-              ak: "aliYunAk", sk: "aliYunSk", endpoint: "aliYunEndpoint", region: "aliYunRegion"],
-        obs: [warehouse: "obs://${requireConf('hwYunBucket')}/${prefix}", property: "obs",
-              ak: "hwYunAk", sk: "hwYunSk", endpoint: "hwYunEndpoint", region: "hwYunRegion"],
+        oss: [warehouse: "oss://${requireConf('ossBucket')}/${prefix}", property: "oss",
+              ak: "ossAccessKey", sk: "ossSecretKey", endpoint: "ossEndpoint", region: "ossRegion"],
+        obs: [warehouse: "obs://${requireConf('obsBucket')}/${prefix}", property: "obs",
+              ak: "obsAccessKey", sk: "obsSecretKey", endpoint: "obsEndpoint", region: "obsRegion"],
         cos: [warehouse: "s3://${cosBucket}/${prefix}", property: "s3",
-              ak: "txYunAk", sk: "txYunSk", endpoint: "txYunEndpoint", region: "txYunRegion"],
+              ak: "cosAccessKey", sk: "cosSecretKey", endpoint: "cosEndpoint", region: "cosRegion"],
         cosn: [warehouse: "cosn://${cosBucket}/${prefix}", property: "cos",
-               ak: "txYunAk", sk: "txYunSk", endpoint: "txYunEndpoint"],
+               ak: "cosAccessKey", sk: "cosSecretKey", endpoint: "cosEndpoint"],
     ]
     def createCatalog = { String catalog, Map provider, String region = null ->
         String property = provider.property

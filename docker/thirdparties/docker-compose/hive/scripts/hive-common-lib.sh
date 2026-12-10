@@ -60,11 +60,11 @@ configure_hive_gcs() {
         return 0
     fi
 
-    local bucket="${GCSS3Bucket:-}"
+    local bucket="${gcsBucket:-}"
     local dns_label='[a-z0-9]([a-z0-9-]*[a-z0-9])?'
     if [[ ! "${bucket}" =~ ^${dns_label}(\.${dns_label})*$ ]] ||
             [[ "${bucket}" == *.* && ! "${bucket##*.}" =~ ^[a-z] ]]; then
-        echo "Set a DNS-compatible GCSS3Bucket when enableGCS is true" >&2
+        echo "Set a DNS-compatible gcsBucket when enableGCS is true" >&2
         return 1
     fi
 
@@ -75,9 +75,9 @@ configure_hive_gcs() {
     local gcs_xml
     gcs_xml=$(cat <<EOF
   <property><name>fs.gs.impl</name><value>org.apache.hadoop.fs.s3a.S3AFileSystem</value></property>
-  <property><name>${prefix}.endpoint</name><value>\${env.GCSEndpoint}</value></property>
-  <property><name>${prefix}.access.key</name><value>\${env.GCSAk}</value></property>
-  <property><name>${prefix}.secret.key</name><value>\${env.GCSSk}</value></property>
+  <property><name>${prefix}.endpoint</name><value>\${env.gcsEndpoint}</value></property>
+  <property><name>${prefix}.access.key</name><value>\${env.gcsAccessKey}</value></property>
+  <property><name>${prefix}.secret.key</name><value>\${env.gcsSecretKey}</value></property>
   <property><name>${prefix}.aws.credentials.provider</name><value>org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider</value></property>
   <property><name>${prefix}.signing-algorithm</name><value>AWSS3V4SignerType</value></property>
   <property><name>${prefix}.path.style.access</name><value>true</value></property>
@@ -89,7 +89,7 @@ EOF
     # Replace our block on restart. Hadoop resolves the credential variables.
     HIVE_GCS_XML="${gcs_xml}" perl -0pi -e '
         BEGIN {
-            for my $key (qw(GCSEndpoint GCSAk GCSSk)) {
+            for my $key (qw(gcsEndpoint gcsAccessKey gcsSecretKey)) {
                 die "Set $key when enableGCS is true\n" unless length($ENV{$key} // "");
             }
         }

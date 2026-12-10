@@ -131,11 +131,11 @@ suite("test_outfile_with_different_s3", "p2") {
 
     // 2. test cos & cosn
     try {
-        String ak = context.config.otherConfigs.get("txYunAk")
-        String sk = context.config.otherConfigs.get("txYunSk")
-        String s3_endpoint = requireConf("txYunEndpoint")
-        String region = requireConf("txYunRegion")
-        String bucket = requireConf("txYunBucket");
+        String ak = context.config.otherConfigs.get("cosAccessKey")
+        String sk = context.config.otherConfigs.get("cosSecretKey")
+        String s3_endpoint = requireConf("cosEndpoint")
+        String region = requireConf("cosRegion")
+        String bucket = requireConf("cosBucket");
 
         def outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
 
@@ -186,11 +186,11 @@ suite("test_outfile_with_different_s3", "p2") {
 
     // 3. test obs
     try {
-        String ak = context.config.otherConfigs.get("hwYunAk")
-        String sk = context.config.otherConfigs.get("hwYunSk")
-        String s3_endpoint = requireConf("hwYunEndpoint")
-        String region = requireConf("hwYunRegion")
-        String bucket = requireConf("hwYunBucket");
+        String ak = context.config.otherConfigs.get("obsAccessKey")
+        String sk = context.config.otherConfigs.get("obsSecretKey")
+        String s3_endpoint = requireConf("obsEndpoint")
+        String region = requireConf("obsRegion")
+        String bucket = requireConf("obsBucket");
         
         def outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
 

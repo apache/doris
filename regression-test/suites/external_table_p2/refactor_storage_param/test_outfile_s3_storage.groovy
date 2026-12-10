@@ -70,11 +70,11 @@ suite("test_outfile_s3_storage", "p2,external") {
      *****************************      TEST AWS      *****************************************************
      *******************************************************************************************************/
     try {
-        ak = context.config.otherConfigs.get("AWSAK")
-        sk = context.config.otherConfigs.get("AWSSK")
-        s3_endpoint = requireConf("AWSEndpoint")
-        region = requireConf("AWSRegion")
-        bucket = requireConf("AWSS3Bucket")
+        ak = context.config.otherConfigs.get("awsAccessKey")
+        sk = context.config.otherConfigs.get("awsSecretKey")
+        s3_endpoint = requireConf("awsEndpoint")
+        region = requireConf("awsRegion")
+        bucket = requireConf("awsBucket")
 
         // 1. test s3 schema
         def outFilePath = "${bucket}/test_outfile_s3_storage/exp_"
@@ -115,11 +115,11 @@ suite("test_outfile_s3_storage", "p2,external") {
      *****************************      TEST COS & COSN    *************************************************
      *******************************************************************************************************/
     try {
-        ak = context.config.otherConfigs.get("txYunAk")
-        sk = context.config.otherConfigs.get("txYunSk")
-        s3_endpoint = requireConf("txYunEndpoint")
-        region = requireConf("txYunRegion");
-        bucket = requireConf("txYunBucket")
+        ak = context.config.otherConfigs.get("cosAccessKey")
+        sk = context.config.otherConfigs.get("cosSecretKey")
+        s3_endpoint = requireConf("cosEndpoint")
+        region = requireConf("cosRegion");
+        bucket = requireConf("cosBucket")
 
         // 1. test s3 schema
         def outFilePath = "${bucket}/test_outfile_s3_storage/exp_"
@@ -160,11 +160,11 @@ suite("test_outfile_s3_storage", "p2,external") {
      *****************************      TEST OSS    ********************************************************
      *******************************************************************************************************/
     try {
-        ak = context.config.otherConfigs.get("aliYunAk")
-        sk = context.config.otherConfigs.get("aliYunSk")
-        s3_endpoint = requireConf("aliYunEndpoint")
-        region = requireConf("aliYunRegion")
-        bucket = requireConf("aliYunBucket");
+        ak = context.config.otherConfigs.get("ossAccessKey")
+        sk = context.config.otherConfigs.get("ossSecretKey")
+        s3_endpoint = requireConf("ossEndpoint")
+        region = requireConf("ossRegion")
+        bucket = requireConf("ossBucket");
 
         // 1. test s3 schema
         def outFilePath = "${bucket}/test_outfile_s3_storage/exp_"

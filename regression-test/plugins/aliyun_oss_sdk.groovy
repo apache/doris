@@ -47,8 +47,8 @@ Suite.metaClass.initOssClient = { String accessKeyId, String accessKeySecret, St
 }
 
 Suite.metaClass.readOssFixture = { String bucket, String endpoint, String key, Closure read ->
-    OSS client = delegate.initOssClient(delegate.requireConf("aliYunAk"),
-            delegate.requireConf("aliYunSk"), "https://${endpoint}")
+    OSS client = delegate.initOssClient(delegate.requireConf("ossAccessKey"),
+            delegate.requireConf("ossSecretKey"), "https://${endpoint}")
     try {
         return client.getObject(bucket, key).objectContent.withCloseable(read)
     } finally {

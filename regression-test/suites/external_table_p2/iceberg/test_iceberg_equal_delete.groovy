@@ -22,12 +22,12 @@ suite("test_iceberg_equal_delete", "p2,external") {
     }
 
     String catalog = "test_iceberg_equal_delete"
-    String access_key = requireConf("aliYunAk")
-    String secret_key = requireConf("aliYunSk")
+    String access_key = requireConf("ossAccessKey")
+    String secret_key = requireConf("ossSecretKey")
 
 
     String warehouse = requireConf("icebergEqualDeleteWarehouse")
-    String endpoint = requireConf("aliYunEndpoint")
+    String endpoint = requireConf("ossEndpoint")
     sql """drop catalog if exists ${catalog};"""
     sql  """
         create catalog if not exists ${catalog} properties (

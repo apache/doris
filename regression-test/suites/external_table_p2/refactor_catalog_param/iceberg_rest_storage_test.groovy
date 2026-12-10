@@ -301,11 +301,11 @@ suite("iceberg_rest_storage_test", "p2,external") {
         """
 
         /*-----S3------*/
-        String s3_ak = context.config.otherConfigs.get("AWSAk")
-        String s3_sk = context.config.otherConfigs.get("AWSSk")
-        String s3_parent_path = requireConf("AWSS3Bucket")
-        String s3_endpoint = "https://${requireConf("AWSEndpoint")}"
-        String s3_region = requireConf("AWSRegion")
+        String s3_ak = context.config.otherConfigs.get("awsAccessKey")
+        String s3_sk = context.config.otherConfigs.get("awsSecretKey")
+        String s3_parent_path = requireConf("awsBucket")
+        String s3_endpoint = "https://${requireConf("awsEndpoint")}"
+        String s3_region = requireConf("awsRegion")
         String s3_storage_properties = """
           's3.access_key' = '${s3_ak}',
           's3.secret_key' = '${s3_sk}',
@@ -315,12 +315,12 @@ suite("iceberg_rest_storage_test", "p2,external") {
          's3.region' = '${s3_region}',
         """
         /****************OSS*******************/
-        String oss_ak = context.config.otherConfigs.get("aliYunAk")
-        String oss_sk = context.config.otherConfigs.get("aliYunSk")
-        String endpoint = context.config.otherConfigs.get("aliYunEndpoint")
+        String oss_ak = context.config.otherConfigs.get("ossAccessKey")
+        String oss_sk = context.config.otherConfigs.get("ossSecretKey")
+        String endpoint = context.config.otherConfigs.get("ossEndpoint")
         String oss_endpoint = "https://${endpoint}"
-        String oss_parent_path = context.config.otherConfigs.get("aliYunBucket")
-        String oss_region = context.config.otherConfigs.get("aliYunRegion")
+        String oss_parent_path = context.config.otherConfigs.get("ossBucket")
+        String oss_region = context.config.otherConfigs.get("ossRegion")
 
         String oss_region_param = """
          'oss.region' = '${oss_region}',
@@ -331,11 +331,11 @@ suite("iceberg_rest_storage_test", "p2,external") {
           'oss.endpoint' = '${oss_endpoint}'
         """
         /****************COS*******************/
-        String cos_ak = context.config.otherConfigs.get("txYunAk")
-        String cos_sk = context.config.otherConfigs.get("txYunSk")
-        String cos_parent_path = requireConf("COSS3Bucket");
-        String cos_endpoint = "https://${requireConf("txYunEndpoint")}"
-        String cos_region = requireConf("txYunRegion")
+        String cos_ak = context.config.otherConfigs.get("cosAccessKey")
+        String cos_sk = context.config.otherConfigs.get("cosSecretKey")
+        String cos_parent_path = requireConf("cosBucket");
+        String cos_endpoint = "https://${requireConf("cosEndpoint")}"
+        String cos_region = requireConf("cosRegion")
         String cos_region_param = """
          'cos.region' = '${cos_region}',
         """
@@ -348,11 +348,11 @@ suite("iceberg_rest_storage_test", "p2,external") {
         """
 
         /****************OBS*******************/
-        String obs_ak = context.config.otherConfigs.get("hwYunAk")
-        String obs_sk = context.config.otherConfigs.get("hwYunSk")
-        String obs_parent_path = requireConf("hwYunBucket")
-        String obs_endpoint = "https://${requireConf("hwYunEndpoint")}"
-        String obs_region = requireConf("hwYunRegion")
+        String obs_ak = context.config.otherConfigs.get("obsAccessKey")
+        String obs_sk = context.config.otherConfigs.get("obsSecretKey")
+        String obs_parent_path = requireConf("obsBucket")
+        String obs_endpoint = "https://${requireConf("obsEndpoint")}"
+        String obs_region = requireConf("obsRegion")
         String obs_region_param = """
          'obs.region' = '${obs_region}',
         """
@@ -411,10 +411,10 @@ suite("iceberg_rest_storage_test", "p2,external") {
                 'iceberg.rest.uri' = 'http://${externalEnvIp}:${rest_port_gcs}',
             """
 
-            String gcs_ak = requireConf("GCSAk")
-            String gcs_sk = requireConf("GCSSk")
-            String gcs_parent_path = requireConf("GCSS3Bucket")
-            String gcs_endpoint = "https://${requireConf("GCSEndpoint")}"
+            String gcs_ak = requireConf("gcsAccessKey")
+            String gcs_sk = requireConf("gcsSecretKey")
+            String gcs_parent_path = requireConf("gcsBucket")
+            String gcs_endpoint = "https://${requireConf("gcsEndpoint")}"
             String gcs_storage_properties = """
               'gs.access_key' = '${gcs_ak}',
               'gs.secret_key' = '${gcs_sk}',

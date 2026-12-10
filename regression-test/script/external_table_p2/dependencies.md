@@ -54,12 +54,20 @@ also import the listed keys from the CI job environment into the conf. Set the
 keys needed by the selected suites. A missing or blank required value raises an
 error naming the key. Keep AK/SK and account keys in the CI secret store.
 
+For OSS, COS, OBS, AWS, and GCS, prefix `Bucket`, `Endpoint`, `Region`,
+`AccessKey` and `SecretKey` with `oss`, `cos`, `obs`, `aws` or `gcs`. For
+example, set `ossBucket`, `ossEndpoint`, `ossRegion`, `ossAccessKey`, and
+`ossSecretKey`. External accepts the same names from the job environment.
+Hive and Iceberg REST also accept these environment names when the
+third-party launcher starts them. Configure the same names for the
+regression and Docker steps when rolling out this revision.
+
 | When running | Configuration |
 | --- | --- |
-| Generic object storage suites | Set `s3Provider`, `s3BucketName`, `s3Endpoint`, `s3Region`, `ak` and `sk`. Alternatively, select `s3Source` and set its provider-specific bucket, endpoint and region. Provide the generic credentials explicitly in either case. |
-| Azure P2 | Set `abfsAccountName`, `abfsAccountKey`, `abfsContainer`, `abfsEndpoint` (the Blob HTTPS endpoint) and `abfsDfsEndpoint` (the DFS host for `abfs://` and `abfss://`). Use an HNS-enabled account with write and delete permissions on the test container. Set `abfsRegion` as well if Azure is also the generic object-storage source. |
-| GCS P2 | Set `enableGCS`, `GCSS3Bucket`, `GCSEndpoint`, `GCSRegion`, `GCSAk`, and `GCSSk` for the selected suites. The access and secret keys are GCS HMAC credentials. |
-| AWS Glue | Set `AWSGlueEndpoint` along with `AWSS3Bucket`, `AWSEndpoint`, `AWSAK` and `AWSSK`. |
+| Generic object storage suites | Set `fixtureStorageProvider` to `oss`, `cos`, `obs`, `aws`, `gcs`, or `azure` and supply that provider's full configuration. Existing jobs can still supply their own `s3Provider`, `s3BucketName`, `s3Endpoint`, `s3Region`, `ak`, and `sk` without the selector. |
+| Azure P2 | Set `azureAccountName`, `azureAccountKey`, `azureContainer`, `azureBlobEndpoint` (the Blob HTTPS endpoint) and `azureDfsEndpoint` (the DFS host for `abfs://` and `abfss://`). Use an HNS-enabled account with write and delete permissions on the test container. Set `azureRegion` as well if Azure is also the generic object-storage source. |
+| GCS P2 | Set `enableGCS`, `gcsBucket`, `gcsEndpoint`, `gcsRegion`, `gcsAccessKey`, and `gcsSecretKey` for the selected suites. The access and secret keys are GCS HMAC credentials. |
+| AWS Glue | Set `awsGlueEndpoint` alongside the AWS bucket and credentials. |
 | MaxCompute P2 | Set `enableMaxComputeTest`, `mcEndpoint`, `mcAccessKey`, `mcSecretKey`, `mcStorageQuota`, and each project used by the selected suites (`mcDefaultProject`, `mcCrossProject`, `mcSchemaProject`, `mcWriteProject`). The write project needs schema, table and data-write permissions. |
 | Iceberg legacy DLF | Set `dlf_uid`, `dlf_catalog_id`, `dlf_region`, `dlf_endpoint`, `dlf_access_key`, `dlf_secret_key` and `icebergDlfWarehouse`. The metadata-only read variants use the registered table described in the DLF fixture instructions. |
 | Non-default Hive and Kerberos deployments | Override `externalEnvIp`, `hive2HmsPort`, `hive3HmsPort`, `hive3HdfsPort`, `kerberosPrimaryHmsPort`, `kerberosPrimaryHdfsPort` and `kerberosPrimaryKeytabDir` as needed. The primary settings refer to the first Kerberos Docker stack. |

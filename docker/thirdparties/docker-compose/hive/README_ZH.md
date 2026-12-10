@@ -64,12 +64,12 @@ Hive 启动被拆分为三层互相独立的抽象：
 每个 Paimon HMS provider 对应独立的 P2 用例 `test_paimon_hms_catalog_<provider>`。
 External 回归通过 `PAIMON_HMS_PROVIDERS` 选择用例，默认选择 `hdfs,oss,obs,cos,s3,gcs`。
 加入 `kerberos` 后，对应的用例通过独立的 Kerberos HMS 和 HDFS 环境建表写入。
-在 Doris 节点上将 keytab 放在 `/keytabs`，也可以用回归配置 `paimonHmsKerberosKeytabDir` 指定目录。
+在 Doris 节点上将 keytab 放在 `/keytabs`，也可以用回归配置 `kerberosPrimaryKeytabDir` 指定目录。
 普通 HDFS 和对象存储测试表由 Doris 在 `ci/paimon-hms/` 的本轮独立目录创建。
-可用现有的 `-s` 选项指定单个 provider 的 suite 名。
+使用 External 配置点跑时，传入 `-g p2 -xg p1 -s test_paimon_hms_catalog_<provider>`。
 `test_paimon_hms_catalog_semantics` 通过 Hive3 和本地 Iceberg MinIO 验证快照、刷新和读取路径。
 
-启用 Hive 和 Iceberg HMS 的 GCS 用例时，设置 `enableGCS=true`，把 `GCSS3Bucket`、`GCSEndpoint`、`GCSAk` 和 `GCSSk` 同时传给 Hive3 和回归任务。Hive3 通过 Hadoop S3A 访问该桶的 GCS XML API，表位置继续使用 `gs://`。HMAC 模式要求使用兼容 DNS 的桶名。
+启用 Hive 和 Iceberg HMS 的 GCS 用例时，设置 `enableGCS=true`，把 `gcsBucket`、`gcsEndpoint`、`gcsAccessKey` 和 `gcsSecretKey` 同时传给 Hive3 和回归任务。Hive3 通过 Hadoop S3A 访问该桶的 GCS XML API，表位置继续使用 `gs://`。HMAC 模式要求使用兼容 DNS 的桶名。
 
 使用私有 fixture 存储时，CI 可先带鉴权下载到 `HIVE_FIXTURE_ARTIFACT_DIR`，文件保留对象键的目录结构。数据和 baseline 在 `regression/datalake/pipeline_data/` 下，辅助 JAR 在 `regression/docker/hive3/` 下。Hive 优先使用预取文件，缺失时从已配置的 endpoint 下载。
 

@@ -121,7 +121,8 @@ suite("test_max_compute_partition_prune", "p2,external") {
                 "mc.default.project" = "${mc_db}",
                 "mc.access_key" = "${ak}",
                 "mc.secret_key" = "${sk}",
-                "mc.endpoint" = "${endpoint}"
+                "mc.endpoint" = "${endpoint}",
+                "mc.quota" = "${requireConf("mcStorageQuota")}"
             );
         """
         sql """ switch ${mc_catalog_name} """

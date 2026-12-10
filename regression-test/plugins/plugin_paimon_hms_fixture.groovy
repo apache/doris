@@ -89,16 +89,16 @@ Suite.metaClass.testPaimonHmsProvider = { String provider ->
     }
 
     Map cloudFixtures = [
-        oss: [bucket: "aliYunBucket", scheme: "oss", ak: "aliYunAk", sk: "aliYunSk", endpoint: "aliYunEndpoint",
-              region: "aliYunRegion", properties: ["oss"], count: 5, label: "ali_db_test"],
-        obs: [bucket: "hwYunBucket", scheme: "obs", ak: "hwYunAk", sk: "hwYunSk", endpoint: "hwYunEndpoint",
-              region: "hwYunRegion", properties: ["obs"], count: 5, label: "hw_db_test"],
-        cos: [bucket: "COSS3Bucket", scheme: "cosn", ak: "txYunAk", sk: "txYunSk", endpoint: "txYunEndpoint",
-              region: "txYunRegion", properties: ["cos"], count: 5, label: "tx_db_test"],
-        s3:  [bucket: "AWSS3Bucket", scheme: "s3", ak: "AWSAK", sk: "AWSSK", endpoint: "AWSEndpoint",
-              region: "AWSRegion", properties: ["s3"], count: 5, label: "aws_db_test"],
-        gcs: [bucket: "GCSS3Bucket", scheme: "gs", ak: "GCSAk", sk: "GCSSk", endpoint: "GCSEndpoint",
-              region: "GCSRegion", properties: ["gs", "s3"], count: 6, label: "gcs_db_test"],
+        oss: [bucket: "ossBucket", scheme: "oss", ak: "ossAccessKey", sk: "ossSecretKey", endpoint: "ossEndpoint",
+              region: "ossRegion", properties: ["oss"], count: 5, label: "ali_db_test"],
+        obs: [bucket: "obsBucket", scheme: "obs", ak: "obsAccessKey", sk: "obsSecretKey", endpoint: "obsEndpoint",
+              region: "obsRegion", properties: ["obs"], count: 5, label: "hw_db_test"],
+        cos: [bucket: "cosBucket", scheme: "cosn", ak: "cosAccessKey", sk: "cosSecretKey", endpoint: "cosEndpoint",
+              region: "cosRegion", properties: ["cos"], count: 5, label: "tx_db_test"],
+        s3:  [bucket: "awsBucket", scheme: "s3", ak: "awsAccessKey", sk: "awsSecretKey", endpoint: "awsEndpoint",
+              region: "awsRegion", properties: ["s3"], count: 5, label: "aws_db_test"],
+        gcs: [bucket: "gcsBucket", scheme: "gs", ak: "gcsAccessKey", sk: "gcsSecretKey", endpoint: "gcsEndpoint",
+              region: "gcsRegion", properties: ["gs", "s3"], count: 6, label: "gcs_db_test"],
     ]
 
     Map fixture = cloudFixtures[provider]
@@ -112,11 +112,11 @@ Suite.metaClass.testPaimonHmsProvider = { String provider ->
         """
     }
     if (provider == "gcs") {
-        String bucket = suite.requireConf("GCSS3Bucket")
-        String endpoint = suite.requireConf("GCSEndpoint")
-        String region = suite.requireConf("GCSRegion")
-        String ak = suite.requireConf("GCSAk")
-        String sk = suite.requireConf("GCSSk")
+        String bucket = suite.requireConf("gcsBucket")
+        String endpoint = suite.requireConf("gcsEndpoint")
+        String region = suite.requireConf("gcsRegion")
+        String ak = suite.requireConf("gcsAccessKey")
+        String sk = suite.requireConf("gcsSecretKey")
         String probeKey = "${fixturePrefix}/probe"
         suite.logger.info("GCS HMS fixture run=${runId}, endpoint=${endpoint}, prefix=${fixturePrefix}")
 

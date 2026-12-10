@@ -2,16 +2,64 @@
 -- !gs_without_region --
 1	one
 2	two
+3	three
+
+-- !gs_without_region_snapshot_1 --
+1	one
+2	two
+
+-- !gs_without_region_increment --
+3	three
+
+-- !gs_without_region_snapshots --
+1	2
+2	3
 
 -- !gs_with_region --
 1	one
 2	two
+3	three
+
+-- !gs_with_region_snapshot_1 --
+1	one
+2	two
+
+-- !gs_with_region_increment --
+3	three
+
+-- !gs_with_region_snapshots --
+1	2
+2	3
 
 -- !s3_without_region --
 1	one
 2	two
+3	three
+
+-- !s3_without_region_snapshot_1 --
+1	one
+2	two
+
+-- !s3_without_region_increment --
+3	three
+
+-- !s3_without_region_snapshots --
+1	2
+2	3
 
 -- !s3_with_region --
 1	one
 2	two
+3	three
+
+-- !s3_with_region_snapshot_1 --
+1	one
+2	two
+
+-- !s3_with_region_increment --
+3	three
+
+-- !s3_with_region_snapshots --
+1	2
+2	3
 

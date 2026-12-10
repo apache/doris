@@ -107,7 +107,7 @@ suite("test_max_compute_in_predicate_pushdown", "p2,external,maxcompute,external
             """
         } finally {
             try {
-                sql """DROP DATABASE IF EXISTS ${mcCatalogName}.${db}"""
+                sql """DROP DATABASE IF EXISTS ${mcCatalogName}.${db} FORCE"""
             } finally {
                 sql """DROP CATALOG IF EXISTS ${mcCatalogName}"""
             }
