@@ -529,7 +529,9 @@ Status CloudTabletMgr::get_topn_tablets_to_compact(
 
         // Compaction read-write separation: skip tablets that should be compacted by other clusters.
         // Placed after standby check so standby invariants (version count threshold) are preserved.
-        if (cloud_cluster_info->should_skip_compaction(t)) {
+        // A tablet whose cached owner is too old is not skipped: prepare_compact syncs it first.
+        if (!CloudClusterInfo::owner_cache_expired(t) &&
+            cloud_cluster_info->should_skip_compaction(t)) {
             return true;
         }
 

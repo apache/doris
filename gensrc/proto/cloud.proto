@@ -238,6 +238,9 @@ message ClusterPB {
     repeated string cluster_names = 12; // clusters in virtual cluster
     optional ClusterPolicy cluster_policy = 13; // virtual cluster policy
     map<string, string> properties = 14; // clsuter additional properties
+    // Timestamp in seconds of the latest cluster status transition. Unlike mtime, this is not
+    // changed by cluster metadata updates such as rename, endpoint, or properties changes.
+    optional int64 cluster_status_mtime = 15;
 }
 
 message NodeInfoPB {
@@ -566,8 +569,8 @@ message TxnInfoPB {
     // This is used for lazy commit to reduce contention during transaction commit.
     // The delete bitmap locks will be extended and removed during lazy commit phase.
     optional bool defer_deleting_pending_delete_bitmaps = 21;
-    // The cluster_id of the compute cluster that performed the load
-    // Set by FE during begin_txn, used by commit_txn for compaction read-write separation
+    // Deprecated: no longer used. The tablet owner for compaction read-write separation is
+    // resolved by meta-service from the writer recorded in each tmp rowset.
     optional string load_cluster_id = 22;
     optional int64 commit_tso = 23;
 }
@@ -815,6 +818,11 @@ message TabletCompactionJobPB {
     optional int64 segment_size_output_rowsets = 30;
     // ATTN(changelog-rename): formerly "row_binlog_ttl_seconds"
     optional int64 changelog_ttl_seconds = 31;
+    // Compaction read-write separation: exempt this job from meta-service's owner check. Set when
+    // the BE disables read-write separation, for an emergency compaction near the version-count
+    // limit, and for index change compaction, which is an explicit DDL routed to the submitting
+    // compute group.
+    optional bool skip_owner_check = 32;
 }
 
 message TabletSchemaChangeJobPB {

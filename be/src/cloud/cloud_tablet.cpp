@@ -2196,25 +2196,30 @@ void CloudTablet::clear_unused_visible_pending_rowsets() {
     }
 }
 
-void CloudTablet::try_make_committed_rs_visible(int64_t txn_id, int64_t visible_version,
+static bool rowset_has_data_change(const RowsetMeta& rowset_meta) {
+    return rowset_meta.num_segments() > 0 || rowset_meta.has_delete_predicate();
+}
+
+bool CloudTablet::try_make_committed_rs_visible(int64_t txn_id, int64_t visible_version,
                                                 int64_t version_update_time_ms) {
     if (tablet_schema()->is_tso_enabled()) {
-        return;
+        return false;
     }
 
     if (enable_unique_key_merge_on_write()) {
         // for mow tablet, we get committed rowset from `CloudTxnDeleteBitmapCache` rather than `CommittedRowsetManager`
-        try_make_committed_rs_visible_for_mow(txn_id, visible_version, version_update_time_ms);
-        return;
+        return try_make_committed_rs_visible_for_mow(txn_id, visible_version,
+                                                     version_update_time_ms);
     }
 
     auto& committed_rs_mgr = _engine.committed_rs_mgr();
     auto res = committed_rs_mgr.get_committed_rowset(txn_id, tablet_id());
     if (!res.has_value()) {
-        return;
+        return false;
     }
     auto [rowset_meta, expiration_time] = res.value();
     bool is_empty_rowset = (rowset_meta == nullptr);
+    const bool has_data_change = !is_empty_rowset && rowset_has_data_change(*rowset_meta);
     if (!is_empty_rowset) {
         rowset_meta->set_cloud_fields_after_visible(visible_version, version_update_time_ms);
     }
@@ -2226,24 +2231,26 @@ void CloudTablet::try_make_committed_rs_visible(int64_t txn_id, int64_t visible_
     }
     apply_visible_pending_rowsets();
     committed_rs_mgr.remove_committed_rowset(txn_id, tablet_id());
+    return has_data_change;
 }
 
-void CloudTablet::try_make_committed_rs_visible_for_mow(int64_t txn_id, int64_t visible_version,
+bool CloudTablet::try_make_committed_rs_visible_for_mow(int64_t txn_id, int64_t visible_version,
                                                         int64_t version_update_time_ms) {
     Defer defer {[&] {
         _engine.txn_delete_bitmap_cache().remove_unused_tablet_txn_info(txn_id, tablet_id());
     }};
     auto res = _engine.txn_delete_bitmap_cache().get_rowset_and_delete_bitmap(txn_id, tablet_id());
     if (!res.has_value()) {
-        return;
+        return false;
     }
     auto [rowset, delete_bitmap] = res.value();
     bool is_empty_rowset = (rowset == nullptr);
+    const bool has_data_change = !is_empty_rowset && rowset_has_data_change(*rowset->rowset_meta());
     {
         std::unique_lock lock {_sync_meta_lock};
         std::unique_lock meta_wlock {_meta_lock};
         if (_max_version + 1 != visible_version) {
-            return;
+            return has_data_change;
         }
         if (is_empty_rowset) {
             Versions existing_versions;
@@ -2251,14 +2258,14 @@ void CloudTablet::try_make_committed_rs_visible_for_mow(int64_t txn_id, int64_t 
                 existing_versions.emplace_back(rs->version());
             }
             if (existing_versions.empty()) {
-                return;
+                return has_data_change;
             }
             auto max_version = std::ranges::max(existing_versions, {}, &Version::first);
             auto prev_rowset = get_rowset_by_version(max_version);
             auto st = _engine.meta_mgr().create_empty_rowset_for_hole(
                     this, visible_version, prev_rowset->rowset_meta(), &rowset);
             if (!st.ok()) {
-                return;
+                return has_data_change;
             }
         } else {
             for (const auto& [delete_bitmap_key, bitmap_value] : delete_bitmap->delete_bitmap) {
@@ -2278,6 +2285,7 @@ void CloudTablet::try_make_committed_rs_visible_for_mow(int64_t txn_id, int64_t 
     LOG(INFO) << "mow added visible pending rowset, txn_id=" << txn_id
               << ", tablet_id=" << tablet_id() << ", version=" << visible_version
               << ", rowset_id=" << rowset->rowset_id().to_string();
+    return has_data_change;
 }
 
 void CloudTablet::apply_visible_pending_rowsets() {

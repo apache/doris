@@ -134,6 +134,9 @@ void doris_rowset_meta_to_cloud(RowsetMetaCloudPB* out, const RowsetMetaPB& in) 
     if (in.has_table_id()) {
         out->set_table_id(in.table_id());
     }
+    if (in.has_load_writer_cloud_unique_id()) {
+        out->set_load_writer_cloud_unique_id(in.load_writer_cloud_unique_id());
+    }
 }
 
 void doris_rowset_meta_to_cloud(RowsetMetaCloudPB* out, RowsetMetaPB&& in) {
@@ -234,6 +237,9 @@ void doris_rowset_meta_to_cloud(RowsetMetaCloudPB* out, RowsetMetaPB&& in) {
     }
     if (in.has_table_id()) {
         out->set_table_id(in.table_id());
+    }
+    if (in.has_load_writer_cloud_unique_id()) {
+        out->set_load_writer_cloud_unique_id(in.load_writer_cloud_unique_id());
     }
 }
 
@@ -346,6 +352,9 @@ void cloud_rowset_meta_to_doris(RowsetMetaPB* out, const RowsetMetaCloudPB& in) 
     if (in.has_table_id()) {
         out->set_table_id(in.table_id());
     }
+    if (in.has_load_writer_cloud_unique_id()) {
+        out->set_load_writer_cloud_unique_id(in.load_writer_cloud_unique_id());
+    }
 }
 
 void cloud_rowset_meta_to_doris(RowsetMetaPB* out, RowsetMetaCloudPB&& in) {
@@ -445,6 +454,9 @@ void cloud_rowset_meta_to_doris(RowsetMetaPB* out, RowsetMetaCloudPB&& in) {
     }
     if (in.has_table_id()) {
         out->set_table_id(in.table_id());
+    }
+    if (in.has_load_writer_cloud_unique_id()) {
+        out->set_load_writer_cloud_unique_id(in.load_writer_cloud_unique_id());
     }
 }
 

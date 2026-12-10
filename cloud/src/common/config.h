@@ -312,6 +312,12 @@ CONF_mBool(enable_load_txn_status_check, "true");
 
 CONF_mBool(enable_tablet_job_check, "true");
 
+// Compaction read-write separation: only the compute cluster that most recently loaded into a
+// tablet (its owner) may compact it. Another cluster may compact it only when the owner is not
+// NORMAL for longer than the takeover timeout, or when the owner has been dropped.
+CONF_mBool(enable_compaction_rw_separation, "true");
+CONF_mInt64(compaction_cluster_takeover_timeout_ms, "300000");
+
 CONF_mBool(enable_recycle_delete_rowset_key_check, "true");
 CONF_mBool(enable_mark_delete_rowset_before_recycle, "false");
 CONF_mBool(enable_abort_txn_and_job_for_delete_rowset_before_recycle, "false");

@@ -47,6 +47,7 @@
 #include <vector>
 
 #include "agent/utils.h"
+#include "cloud/cloud_cluster_info.h"
 #include "cloud/cloud_delete_task.h"
 #include "cloud/cloud_engine_calc_delete_bitmap_task.h"
 #include "cloud/cloud_schema_change_job.h"
@@ -2643,8 +2644,19 @@ void make_cloud_committed_rs_visible_callback(CloudStorageEngine& engine,
                 DBUG_BLOCK
             }
         });
-        cloud_tablet->try_make_committed_rs_visible(txn_id, visible_version,
-                                                    version_update_time_ms);
+        bool has_data_change = cloud_tablet->try_make_committed_rs_visible(txn_id, visible_version,
+                                                                           version_update_time_ms);
+        // Meta-service has made the compute group of the BE that wrote the data the owner of the
+        // tablet for compaction. Mark it locally, so that this BE need not wait for a sync to
+        // compact the tablet.
+        if (has_data_change && config::enable_compaction_rw_separation) {
+            const std::string my_cluster_id =
+                    static_cast<CloudClusterInfo*>(ExecEnv::GetInstance()->cluster_info())
+                            ->my_cluster_id();
+            if (!my_cluster_id.empty()) {
+                cloud_tablet->set_last_active_cluster_info(my_cluster_id, version_update_time_ms);
+            }
+        }
     }
     LOG(INFO) << "make cloud tmp rs visible finished, txn_id=" << txn_id
               << ", processed_tablets=" << make_visible_req.tablet_ids.size();

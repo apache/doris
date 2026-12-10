@@ -11294,12 +11294,15 @@ TEST(MetaServiceTest, GetClusterStatusTest) {
     c1.set_cluster_id(mock_cluster_id);
     c1.add_mysql_user_name()->append("m1");
     c1.set_cluster_status(ClusterStatus::NORMAL);
+    c1.set_mtime(11);
+    c1.set_cluster_status_mtime(111);
     ClusterPB c2;
     c2.set_type(ClusterPB::COMPUTE);
     c2.set_cluster_name(mock_cluster_name + "2");
     c2.set_cluster_id(mock_cluster_id + "2");
     c2.add_mysql_user_name()->append("m2");
     c2.set_cluster_status(ClusterStatus::SUSPENDED);
+    c2.set_mtime(22);
     ClusterPB c3;
     c3.set_type(ClusterPB::COMPUTE);
     c3.set_cluster_name(mock_cluster_name + "3");
@@ -11328,6 +11331,13 @@ TEST(MetaServiceTest, GetClusterStatusTest) {
                 reinterpret_cast<::google::protobuf::RpcController*>(&cntl), &req, &res, nullptr);
         ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
         ASSERT_EQ(res.details().at(0).clusters().size(), 3);
+        const auto& clusters = res.details().at(0).clusters();
+        EXPECT_EQ(clusters.at(0).mtime(), 11);
+        ASSERT_TRUE(clusters.at(0).has_cluster_status_mtime());
+        EXPECT_EQ(clusters.at(0).cluster_status_mtime(), 111);
+        EXPECT_EQ(clusters.at(1).mtime(), 22);
+        EXPECT_FALSE(clusters.at(1).has_cluster_status_mtime());
+        EXPECT_FALSE(clusters.at(2).has_cluster_status_mtime());
     }
 
     // get normal cluster
@@ -11341,6 +11351,8 @@ TEST(MetaServiceTest, GetClusterStatusTest) {
                 reinterpret_cast<::google::protobuf::RpcController*>(&cntl), &req, &res, nullptr);
         ASSERT_EQ(res.status().code(), MetaServiceCode::OK);
         ASSERT_EQ(res.details().at(0).clusters().size(), 1);
+        ASSERT_TRUE(res.details().at(0).clusters().at(0).has_cluster_status_mtime());
+        EXPECT_EQ(res.details().at(0).clusters().at(0).cluster_status_mtime(), 111);
     }
 }
 
