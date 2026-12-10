@@ -17,26 +17,34 @@
 
 #include "storage/rowset/beta_rowset_reader.h"
 
+#include <gen_cpp/olap_file.pb.h>
 #include <stddef.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <ostream>
 #include <roaring/roaring.hh>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 
+#include "common/consts.h"
 #include "common/logging.h"
 #include "common/status.h"
 #include "core/block/block.h"
+#include "core/custom_allocator.h"
 #include "io/io_common.h"
 #include "runtime/descriptors.h"
 #include "runtime/query_context.h"
 #include "runtime/runtime_profile.h"
 #include "storage/changelog.h"
 #include "storage/delete/delete_handler.h"
+#include "storage/field_type.h"
 #include "storage/iterator/vgeneric_iterators.h"
+#include "storage/iterators.h"
 #include "storage/olap_define.h"
 #include "storage/predicate/block_column_predicate.h"
 #include "storage/predicate/column_predicate.h"
@@ -51,6 +59,131 @@
 
 namespace doris {
 using namespace ErrorCode;
+
+namespace {
+
+// Bound the cost for a large IN list, for which we would compare every segment with every range.
+constexpr size_t MAX_FIRST_KEY_RANGES = 64;
+
+struct FirstKeyRange {
+    std::string lower;
+    std::string upper;
+    bool include_lower = false;
+    bool include_upper = false;
+};
+
+size_t signed_integer_key_width(FieldType type) {
+    switch (type) {
+    case FieldType::OLAP_FIELD_TYPE_TINYINT:
+        return sizeof(int8_t);
+    case FieldType::OLAP_FIELD_TYPE_SMALLINT:
+        return sizeof(int16_t);
+    case FieldType::OLAP_FIELD_TYPE_INT:
+        return sizeof(int32_t);
+    case FieldType::OLAP_FIELD_TYPE_BIGINT:
+        return sizeof(int64_t);
+    case FieldType::OLAP_FIELD_TYPE_LARGEINT:
+        return sizeof(__int128);
+    default:
+        return 0;
+    }
+}
+
+const TabletColumn* pruning_column(const RowsetMeta& meta, const RowsetReaderContext& context) {
+    const auto& schema = meta.tablet_schema();
+    const auto bounds_count = meta.get_segments_key_bounds().size();
+    // In particular, merging truncated, aggregated bounds can hide a larger maximum whose
+    // encoding was shortened. Do not use truncated metadata for rejection.
+    if (context.reader_type != ReaderType::READER_QUERY || context.read_changelog ||
+        context.rowid_conversion != nullptr || context.ann_topn_runtime || context.score_runtime ||
+        context.collection_statistics || !schema || schema->sort_type() != SortType::LEXICAL ||
+        !schema->cluster_key_uids().empty() || schema->num_short_key_columns() == 0 ||
+        meta.is_segments_key_bounds_truncated() || bounds_count == 0 ||
+        bounds_count != (meta.is_segments_key_bounds_aggregated() ? 1 : meta.num_segments())) {
+        return nullptr;
+    }
+    // Linked schema change preserves the first short key: an added leading short key forces
+    // a rewrite, and a moved/replaced leading key requires conversion or sorting. Suffix
+    // changes may keep old bounds, but do not change the encoded first integer (e.g. (k, b) -> k).
+    const auto& first = schema->column(0);
+    const size_t width = signed_integer_key_width(first.type());
+    // A width larger than the actual encoding would consume suffix bytes even for equal keys.
+    return first.is_key() && first.unique_id() >= 0 && width != 0 && width == first.length()
+                   ? &first
+                   : nullptr;
+}
+
+DorisVector<FirstKeyRange> project_first_key_ranges(const TabletColumn& first,
+                                                    const StorageReadOptions& options) {
+    if (options.key_ranges.size() > MAX_FIRST_KEY_RANGES) {
+        return {};
+    }
+    auto project = [&](const RowCursor* key, std::string& bytes, bool& inclusive) {
+        if (key == nullptr) {
+            return true;
+        }
+        const auto width = key->schema()->num_read_columns();
+        if (width == 0) {
+            return false;
+        }
+        const auto& column = *key->column(0);
+        if (!column.is_key() || column.unique_id() != first.unique_id() ||
+            column.type() != first.type() || column.length() != first.length() ||
+            column.is_nullable() != first.is_nullable()) {
+            return false;
+        }
+        // (k, b) > (10, 5) can still match k = 10, and likewise for an exclusive upper bound.
+        inclusive |= width > 1;
+        key->encode_key<true>(&bytes, 1);
+        return true;
+    };
+
+    DorisVector<FirstKeyRange> ranges;
+    ranges.reserve(options.key_ranges.size());
+    for (const auto& range : options.key_ranges) {
+        auto& first_range = ranges.emplace_back();
+        first_range.include_lower = range.include_lower;
+        first_range.include_upper = range.include_upper;
+        // Ranges form a union; an unprojectable range must not be dropped from the union.
+        if (!project(range.lower_key, first_range.lower, first_range.include_lower) ||
+            !project(range.upper_key, first_range.upper, first_range.include_upper) ||
+            (first_range.lower.empty() && first_range.upper.empty())) {
+            return {};
+        }
+    }
+    return ranges;
+}
+
+std::optional<std::string_view> first_key_prefix(std::string_view key, const TabletColumn& first) {
+    if (key.empty()) {
+        return std::nullopt;
+    }
+    if (key.front() == KeyConsts::KEY_NULL_FIRST_MARKER && first.is_nullable()) {
+        return key.substr(0, 1);
+    }
+    const size_t length = 1 + static_cast<size_t>(first.length());
+    if (key.front() != KeyConsts::KEY_NORMAL_MARKER || key.size() < length) {
+        return std::nullopt;
+    }
+    return key.substr(0, length);
+}
+
+bool first_key_disjoint(const KeyBoundsPB& bounds, const TabletColumn& first,
+                        const DorisVector<FirstKeyRange>& ranges) {
+    const auto min = first_key_prefix(bounds.min_key(), first);
+    const auto max = first_key_prefix(bounds.max_key(), first);
+    if (!min || !max || *min > *max) {
+        return false;
+    }
+    return std::ranges::all_of(ranges, [&](const FirstKeyRange& range) {
+        const int lower = range.lower.empty() ? 1 : max->compare(range.lower);
+        const int upper = range.upper.empty() ? -1 : min->compare(range.upper);
+        return lower < 0 || (lower == 0 && !range.include_lower) || upper > 0 ||
+               (upper == 0 && !range.include_upper);
+    });
+}
+
+} // namespace
 
 BetaRowsetReader::BetaRowsetReader(BetaRowsetSharedPtr rowset)
         : _read_context(nullptr),
@@ -268,9 +401,25 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
                 rowset()->rowset_id(), segment_ids, segment_rows));
     }
 
+    const auto& meta = *_rowset->rowset_meta();
+    const auto* first =
+            _read_options.key_ranges.empty() ? nullptr : pruning_column(meta, *read_context);
+    const auto ranges =
+            first ? project_first_key_ranges(*first, _read_options) : DorisVector<FirstKeyRange> {};
+    const bool aggregated = meta.is_segments_key_bounds_aggregated();
+    if (aggregated && !ranges.empty() &&
+        first_key_disjoint(meta.get_segments_key_bounds().Get(0), *first, ranges)) {
+        return Status::OK();
+    }
+
     for (int64_t i = seg_start; i < seg_end; i++) {
         const auto pos = cast_set<size_t>(i);
-        const auto seg = _rowset->segment(pos).ref();
+        const auto segment = _rowset->segment(pos);
+        if (!aggregated && !ranges.empty() &&
+            first_key_disjoint(segment.key_bounds(), *first, ranges)) {
+            continue;
+        }
+        const auto seg = segment.ref();
         SCOPED_RAW_TIMER(&_stats->rowset_reader_create_iterators_timer_ns);
         std::unique_ptr<RowwiseIterator> iter;
 

@@ -35,7 +35,9 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <initializer_list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -44,6 +46,7 @@
 #include "common/config.h"
 #include "common/status.h"
 #include "core/block/block.h"
+#include "core/field.h"
 #include "cpp/obj-storage/client/s3_obj_storage_client.h"
 #include "cpp/obj-storage/parser/obj_storage_config.h"
 #include "cpp/sync_point.h"
@@ -56,6 +59,7 @@
 #include "storage/data_dir.h"
 #include "storage/olap_common.h"
 #include "storage/options.h"
+#include "storage/row_cursor.h"
 #include "storage/rowset/beta_rowset_writer.h"
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_factory.h"
@@ -916,6 +920,110 @@ TEST_F(BetaRowsetTest, WholeKeyMergeKeepsOneRowPerKey) {
 
     auto context = unique_merge_context(*tablet_schema, nullptr);
     EXPECT_EQ(read_keys(rowset.get(), context), expected_keys);
+}
+
+DORIS_TEST_CONFIG(BetaRowsetTest, FirstKeyPruningKeepsSegmentPositions) {
+    config::segments_key_bounds_truncation_threshold = -1;
+    config::random_segments_key_bounds_truncation = false;
+}
+
+TEST_F(BetaRowsetTest, FirstKeyPruningKeepsSegmentPositions) {
+    auto schema = std::make_shared<TabletSchema>();
+    create_tablet_schema(schema);
+    using KeyValues = std::initializer_list<std::optional<int32_t>>;
+    auto make_key = [&](KeyValues values) {
+        OlapTuple tuple;
+        for (auto value : values) {
+            if (value) {
+                tuple.add_field(Field::create_field<TYPE_INT>(*value));
+            } else {
+                tuple.add_null();
+            }
+        }
+        RowCursor key;
+        EXPECT_TRUE(key.init(schema, tuple).ok());
+        return key;
+    };
+    auto segment_bounds = [&](std::optional<int32_t> first) {
+        KeyBoundsPB bounds;
+        make_key({first, 0}).encode_key<true>(bounds.mutable_min_key(), 2);
+        make_key({first, 9}).encode_key<true>(bounds.mutable_max_key(), 2);
+        return bounds;
+    };
+    auto meta = std::make_shared<RowsetMeta>();
+    init_rs_meta(meta, 2, 2);
+    meta->set_tablet_schema(schema);
+    meta->set_num_segments(3);
+    meta->set_segment_ids({10, 20, 30});
+    const std::vector<KeyBoundsPB> bounds {segment_bounds(std::nullopt), segment_bounds(-2),
+                                           segment_bounds(5)};
+
+    auto make_keys = [&](std::initializer_list<KeyValues> keys) {
+        std::vector<std::optional<RowCursor>> result;
+        for (auto key : keys) {
+            if (key.size() == 0) {
+                result.emplace_back();
+            } else {
+                result.emplace_back(make_key(key));
+            }
+        }
+        return result;
+    };
+    auto expect_ids = [&](std::initializer_list<KeyValues> lower_values,
+                          std::initializer_list<KeyValues> upper_values,
+                          const std::vector<bool>& include_lower,
+                          const std::vector<bool>& include_upper,
+                          const std::vector<uint64_t>& expected) {
+        auto lower = make_keys(lower_values);
+        auto upper = make_keys(upper_values);
+        RowsetReaderContext context;
+        context.read_schema = std::make_shared<ReadSchema>(schema->columns());
+        context.lower_bound_keys = &lower;
+        context.upper_bound_keys = &upper;
+        context.is_lower_keys_included = &include_lower;
+        context.is_upper_keys_included = &include_upper;
+        auto rowset = std::make_shared<BetaRowset>(schema, meta, "");
+        RowsetReaderSharedPtr reader;
+        ASSERT_TRUE(rowset->create_reader(&reader).ok());
+        std::vector<RowwiseIteratorUPtr> iterators;
+        ASSERT_TRUE(reader->get_segment_iterators(&context, &iterators).ok());
+        std::vector<uint64_t> ids;
+        for (const auto& iter : iterators) {
+            ids.push_back(iter->data_id());
+        }
+        EXPECT_EQ(ids, expected);
+    };
+
+    // Same non-MoW query: three candidates without pruning, one with complete per-segment bounds.
+    meta->set_segments_key_bounds({}, false);
+    expect_ids({{-2}}, {{-2}}, {true}, {true}, {10, 20, 30});
+    meta->set_segments_key_bounds(bounds, false);
+    expect_ids({{-2}}, {{-2}}, {true}, {true}, {20});
+    expect_ids({{-2}, {std::nullopt}}, {{-2}, {std::nullopt}}, {true, true}, {true, true},
+               {10, 20});
+    expect_ids({{-2}}, {{}}, {false}, {false}, {30});
+    expect_ids({{-2, 5}}, {{}}, {false}, {false}, {20, 30});
+    expect_ids({{}}, {{-2, 5}}, {false}, {false}, {10, 20});
+    expect_ids({{}}, {{}}, {false}, {false}, {10, 20, 30});
+
+    TabletSchemaPB incompatible;
+    schema->to_schema_pb(&incompatible);
+    incompatible.mutable_column(0)->set_unique_id(9);
+    meta->set_tablet_schema(incompatible);
+    expect_ids({{-2}}, {{-2}}, {true}, {true}, {10, 20, 30});
+    meta->set_tablet_schema(schema);
+
+    auto short_prefix = bounds;
+    short_prefix[1].mutable_max_key()->resize(2);
+    meta->set_segments_key_bounds(short_prefix, false);
+    expect_ids({{5}}, {{5}}, {true}, {true}, {20, 30});
+
+    // Aggregate bounds can reject the rowset, but cannot eliminate positions within it.
+    meta->set_segments_key_bounds(bounds, true);
+    expect_ids({{-2}}, {{-2}}, {true}, {true}, {10, 20, 30});
+    expect_ids({{6}}, {{}}, {true}, {false}, {});
+    meta->set_segments_key_bounds_truncated(true);
+    expect_ids({{6}}, {{}}, {true}, {false}, {10, 20, 30});
 }
 
 } // namespace doris
