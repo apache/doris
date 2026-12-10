@@ -608,7 +608,8 @@ bool exposes_nonterminal_string_key(const TabletSchema& source, const TabletSche
     return pos >= 0 && cast_set<size_t>(pos) + 1 < source.num_key_columns();
 }
 
-// Prove the existing bytes without changing what legacy consumers compare.
+// Use the within-segment key-order contract to verify the stored bounds from
+// the physical endpoints, without changing what legacy consumers compare.
 Status verify_linked_key_bounds(const RowsetSharedPtr& rowset, const TabletSchema& base,
                                 const TabletSchema& target, bool& verified) {
     const auto& meta = *rowset->rowset_meta();
@@ -618,14 +619,6 @@ Status verify_linked_key_bounds(const RowsetSharedPtr& rowset, const TabletSchem
         !RowKeyEncoder::same_key_layout(*source, target)) {
         return Status::OK();
     }
-    // There is no durable row-order proof for general append. Two endpoints
-    // cover every row only when the segment contains at most two rows.
-    if (rowset->num_rows() > 2 &&
-        (meta.get_num_segment_rows().size() != meta.num_segments() ||
-         std::ranges::any_of(meta.get_num_segment_rows(), [](auto rows) { return rows > 2; }))) {
-        return Status::OK();
-    }
-
     const auto beta = std::static_pointer_cast<BetaRowset>(rowset);
     const RowKeyEncoder encoder(target, false);
     for (auto seg : meta.segments()) {
@@ -645,10 +638,6 @@ Status verify_linked_key_bounds(const RowsetSharedPtr& rowset, const TabletSchem
             return Status::Corruption("invalid row count in segment {} of linked rowset {}",
                                       seg.id(), rowset->rowset_id().to_string());
         }
-        if (rows > 2) {
-            return Status::OK();
-        }
-
         const segment_v2::ColumnIteratorOptions column_opts {
                 .use_page_cache = !config::disable_storage_page_cache,
                 .file_reader = segment->file_reader().get(),

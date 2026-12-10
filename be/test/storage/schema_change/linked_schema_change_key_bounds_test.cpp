@@ -330,7 +330,8 @@ TEST_F(TrustedSegmentKeyBoundsTest, CompatibleLinkedAlterKeepsCertifiedOrVerifie
 
     test::set_config(config::enable_trusted_segment_key_bounds, false);
     RowsetSharedPtr legacy;
-    ASSERT_NO_FATAL_FAILURE(write_rows(base, {{{1, 100}}, {{2, 200}, {2, 201}}}, &legacy));
+    ASSERT_NO_FATAL_FAILURE(
+            write_rows(base, {{{1, 100}, {1, 101}, {1, 102}}, {{2, 200}, {2, 201}}}, &legacy));
     ASSERT_FALSE(legacy->get_rowset_pb().has_segments_key_bounds_trusted());
     RowsetSharedPtr disabled;
     ASSERT_NO_FATAL_FAILURE(link(certified, base, target, &disabled));
