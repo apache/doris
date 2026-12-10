@@ -19,6 +19,8 @@
 
 #include <butil/macros.h>
 
+#include <algorithm>
+
 #include "common/cast_set.h"
 #include "core/assert_cast.h"
 #include "core/column/column_vector.h"
@@ -76,24 +78,15 @@ public:
     ~RlePageBuilder() { delete _rle_encoder; }
 
     bool is_page_full() override {
-        if constexpr (Type == FieldType::OLAP_FIELD_TYPE_BOOL) {
-            // Bound the seek distance even when RLE compresses the values into a few bytes.
-            if (_count == _options.data_page_size) {
-                return true;
-            }
-        }
-        return _rle_encoder->len() >= _options.data_page_size;
+        return _count == _max_values || _rle_encoder->len() >= _data_page_size;
     }
 
     Status add(const uint8_t* vals, size_t* count) override {
         DCHECK(!_finished);
-        if constexpr (Type == FieldType::OLAP_FIELD_TYPE_BOOL) {
-            DCHECK_GT(_options.data_page_size, 0);
-            DCHECK_LE(_count, _options.data_page_size);
-            *count = std::min(*count, _options.data_page_size - _count);
-        }
+        DCHECK_LE(_count, _max_values);
+        *count = std::min(*count, _max_values - _count);
         auto new_vals = reinterpret_cast<const CppType*>(vals);
-        for (int i = 0; i < *count; ++i) {
+        for (size_t i = 0; i < *count; ++i) {
             // note: vals is not guaranteed to be aligned for now, thus memcpy here
             CppType value;
             memcpy(&value, &new_vals[i], SIZE_OF_TYPE);
@@ -101,7 +94,6 @@ public:
         }
 
         _count += *count;
-        _raw_data_size += *count * SIZE_OF_TYPE;
         return Status::OK();
     }
 
@@ -120,7 +112,6 @@ public:
         RETURN_IF_CATCH_EXCEPTION({
             _count = 0;
             _finished = false;
-            _raw_data_size = 0;
             _rle_encoder->Clear();
             _rle_encoder->Reserve(RLE_PAGE_HEADER_SIZE, 0);
         });
@@ -131,21 +122,23 @@ public:
 
     uint64_t size() const override { return _rle_encoder->len(); }
 
-    uint64_t get_raw_data_size() const override { return _raw_data_size; }
+    uint64_t get_raw_data_size() const override { return _count * SIZE_OF_TYPE; }
 
 private:
-    RlePageBuilder(const PageBuilderOptions& options)
-            : _options(options), _count(0), _finished(false), _rle_encoder(nullptr) {}
+    explicit RlePageBuilder(const PageBuilderOptions& options)
+            : _data_page_size(options.data_page_size),
+              _max_values(std::max<size_t>(1, _data_page_size / SIZE_OF_TYPE)) {}
 
     typedef typename TypeTraits<Type>::CppType CppType;
     static constexpr size_t SIZE_OF_TYPE = TypeTraits<Type>::size;
 
-    PageBuilderOptions _options;
-    size_t _count;
-    bool _finished;
+    const size_t _data_page_size;
+    // Limit the number of values even if a single RLE run compresses the whole page.
+    const size_t _max_values;
+    size_t _count = 0;
+    bool _finished = false;
     RleEncoder<CppType>* _rle_encoder = nullptr;
     faststring _buf;
-    uint64_t _raw_data_size = 0;
 };
 
 template <FieldType Type>
