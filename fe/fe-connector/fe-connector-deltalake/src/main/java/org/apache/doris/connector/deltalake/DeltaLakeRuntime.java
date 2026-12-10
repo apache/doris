@@ -27,7 +27,6 @@ import org.apache.doris.kerberos.HadoopAuthenticator;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 import io.delta.kernel.Snapshot;
-import io.delta.kernel.defaults.engine.DefaultEngine;
 import io.delta.kernel.engine.Engine;
 import org.apache.hadoop.conf.Configuration;
 
@@ -52,7 +51,7 @@ final class DeltaLakeRuntime implements AutoCloseable {
     private final Cache<Snapshot, Set<String>> normalizedPartitionColumns = Caffeine.newBuilder().weakKeys().build();
 
     DeltaLakeRuntime(DeltaLakeCatalogProperties properties, ConnectorContext context) {
-        this(properties, context, DefaultEngine::create);
+        this(properties, context, DeltaLakeEngine::create);
     }
 
     DeltaLakeRuntime(DeltaLakeCatalogProperties properties, ConnectorContext context,
@@ -92,6 +91,10 @@ final class DeltaLakeRuntime implements AutoCloseable {
         return kerberos || explicitUser ? HadoopAuthenticator.getHadoopAuthenticator(configuration) : null;
     }
 
+    DeltaLakeFileIO fileIO() {
+        return fileIO;
+    }
+
     Engine engine(DeltaLakeTableReference reference) {
         return resolver.engine(reference, engine);
     }
@@ -103,6 +106,15 @@ final class DeltaLakeRuntime implements AutoCloseable {
     Collection<String> partitionColumnsToNormalize(Snapshot snapshot) {
         Set<String> observed = normalizedPartitionColumns.getIfPresent(snapshot);
         return observed != null ? observed : snapshot.getPartitionColumnNames();
+    }
+
+    DeltaLakeUnityCatalog.WriteStorage writeStorage(DeltaLakeTableReference reference) throws IOException {
+        Map<String, String> configured = storageContext.getStorageContext().getBackendStorageProperties();
+        if (resolver instanceof DeltaLakeUnityCatalog uc) {
+            return uc.writeStorage(reference, engine, fileIO, configured);
+        }
+        return new DeltaLakeUnityCatalog.WriteStorage(engine, fileIO,
+                resolver.backendProperties(reference, configured));
     }
 
     Map<String, String> backendProperties(DeltaLakeTableReference reference) throws IOException {

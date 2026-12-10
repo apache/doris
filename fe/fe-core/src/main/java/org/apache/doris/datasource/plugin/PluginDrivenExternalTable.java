@@ -314,7 +314,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
                 .map(handle -> writePlanProvider(connector, handle));
     }
 
-    private static <T> T withPluginContextClassLoader(Object plugin, Supplier<T> callback) {
+    static <T> T withPluginContextClassLoader(Object plugin, Supplier<T> callback) {
         ClassLoader previous = Thread.currentThread().getContextClassLoader();
         try {
             Thread.currentThread().setContextClassLoader(plugin.getClass().getClassLoader());

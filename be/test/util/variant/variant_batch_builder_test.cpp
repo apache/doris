@@ -1205,6 +1205,66 @@ TEST(VariantBatchBuilderTest, OldFinishedAndAbortedRowsCannotCrossGenerations) {
     EXPECT_EQ(block.value_at(1).get_string(), string_ref("current"));
 }
 
+TEST(VariantBatchBuilderTest, SealsRegisteredMetadataKeysWithoutRows) {
+    VariantBatchBuilder builder;
+    builder.register_metadata_key(StringRef("z"));
+    builder.register_metadata_key(StringRef("a"));
+    builder.register_metadata_key(StringRef("z"));
+
+    auto batch = builder.finish_batch();
+    EXPECT_EQ(batch.num_rows(), 0);
+    ASSERT_EQ(batch.value_offsets().size(), 1);
+    EXPECT_EQ(batch.value_offsets()[0], 0);
+    const auto metadata = batch.metadata_ref();
+    EXPECT_TRUE(metadata.sorted_strings());
+    ASSERT_EQ(metadata.dict_size(), 2);
+    EXPECT_EQ(metadata.key_at(0), StringRef("a"));
+    EXPECT_EQ(metadata.key_at(1), StringRef("z"));
+    EXPECT_THROW(builder.register_metadata_key(StringRef("late")), Exception);
+    EXPECT_THROW(batch.register_metadata_key(StringRef("late")), Exception);
+}
+
+TEST(VariantBatchBuilderTest, MetadataOnlyKeysParticipateInFragmentRemapping) {
+    VariantBatchBuilder builder;
+    builder.register_metadata_key(StringRef("middle"));
+    {
+        auto row = builder.begin_row();
+        EXPECT_THROW(builder.register_metadata_key(StringRef("active")), Exception);
+        auto object = row.start_object();
+        object.add_key(StringRef("z"));
+        row.add_int(7);
+        object.finish();
+        row.finish();
+    }
+    {
+        auto row = builder.begin_row();
+        auto object = row.start_object();
+        object.add_key(StringRef("b"));
+        row.add_int(8);
+        object.finish();
+        row.finish();
+    }
+    builder.register_metadata_key(StringRef("a"));
+    builder.register_metadata_key(StringRef("b"));
+    builder.register_metadata_key(StringRef("a"));
+
+    auto batch = builder.finish_batch();
+    ASSERT_EQ(batch.num_rows(), 2);
+    const auto metadata = batch.metadata_ref();
+    EXPECT_TRUE(metadata.sorted_strings());
+    ASSERT_EQ(metadata.dict_size(), 4);
+    EXPECT_EQ(metadata.key_at(0), StringRef("a"));
+    EXPECT_EQ(metadata.key_at(1), StringRef("b"));
+    EXPECT_EQ(metadata.key_at(2), StringRef("middle"));
+    EXPECT_EQ(metadata.key_at(3), StringRef("z"));
+
+    uint32_t field_id = 0;
+    EXPECT_EQ(batch.value_at(0).object_view().value_at(0, &field_id).get_int(), 7);
+    EXPECT_EQ(field_id, 3);
+    EXPECT_EQ(batch.value_at(1).object_view().value_at(0, &field_id).get_int(), 8);
+    EXPECT_EQ(field_id, 1);
+}
+
 TEST(VariantBatchBuilderTest, EmptyBatchHasMinimalMetadataAndOnlyZeroOffset) {
     VariantBatchBuilder builder;
     VariantBatchBuilder block = builder.finish_batch();

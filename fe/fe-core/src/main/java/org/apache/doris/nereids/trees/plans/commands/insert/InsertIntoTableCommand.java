@@ -459,6 +459,7 @@ public class InsertIntoTableCommand extends Command
             StmtExecutor stmtExecutor, TableIf targetTableIf) throws Throwable {
         InsertUtils.pinConnectorWriteSchema(
                 ctx.getStatementContext(), targetTableIf, originLogicalQuery, branchName);
+        InsertUtils.checkExpectedWriteMetadataIdentity(ctx.getStatementContext(), targetTableIf, insertCtx);
         InsertUtils.checkNormalizedWriteGeneration(ctx.getStatementContext(), targetTableIf, insertCtx);
         List<Column> normalizedTargetSchema;
         targetTableIf.readLock();

@@ -5072,18 +5072,24 @@ public class Env {
                         sb.append("\n").append(partitionClause);
                     }
                 }
-                sb.append("\nLOCATION '").append(pluginExternalTable.getShowLocation()).append("'");
-                sb.append("\nPROPERTIES (");
-                Map<String, String> properties = pluginExternalTable.getTableProperties();
-                Iterator<Entry<String, String>> iterator = properties.entrySet().iterator();
-                while (iterator.hasNext()) {
-                    Entry<String, String> prop = iterator.next();
-                    sb.append("\n  \"").append(prop.getKey()).append("\" = \"").append(prop.getValue()).append("\"");
-                    if (iterator.hasNext()) {
-                        sb.append(",");
-                    }
+                String location = pluginExternalTable.getShowLocation();
+                if (!location.isEmpty()) {
+                    sb.append("\nLOCATION '").append(location).append("'");
                 }
-                sb.append("\n)");
+                Map<String, String> properties = pluginExternalTable.getTableProperties();
+                if (!properties.isEmpty()) {
+                    sb.append("\nPROPERTIES (");
+                    Iterator<Entry<String, String>> iterator = properties.entrySet().iterator();
+                    while (iterator.hasNext()) {
+                        Entry<String, String> prop = iterator.next();
+                        sb.append("\n  \"").append(prop.getKey()).append("\" = \"")
+                                .append(prop.getValue()).append("\"");
+                        if (iterator.hasNext()) {
+                            sb.append(",");
+                        }
+                    }
+                    sb.append("\n)");
+                }
             }
         }
 

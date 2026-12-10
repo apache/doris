@@ -138,6 +138,9 @@ public class ExplainCommand extends Command implements NoForward {
                 explainCtx.getStatementContext().addPlannerHook(InitMaterializationContextHook.INSTANCE);
             }
             planner.plan(logicalPlanAdapter, explainCtx.getSessionVariable().toThrift());
+            if (explainable instanceof InsertOverwriteTableCommand overwrite) {
+                overwrite.configureExplainSinks(planner);
+            }
             executor.setPlanner(planner);
             // Skip SQL block rules check for EXPLAIN statements since they only show
             // the execution plan without actually executing the query

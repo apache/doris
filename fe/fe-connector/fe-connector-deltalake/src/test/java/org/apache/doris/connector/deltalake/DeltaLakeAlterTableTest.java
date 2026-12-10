@@ -1,0 +1,414 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.connector.deltalake;
+
+import org.apache.doris.connector.cache.CatalogMetaCache;
+import org.apache.doris.connector.spi.Connector;
+import org.apache.doris.connector.spi.ConnectorColumn;
+import org.apache.doris.connector.spi.ConnectorMetadata;
+import org.apache.doris.connector.spi.ConnectorType;
+import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
+import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
+import org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest;
+import org.apache.doris.connector.spi.ddl.ConnectorPartitionField;
+import org.apache.doris.connector.spi.ddl.ConnectorPartitionSpec;
+import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import io.delta.kernel.Operation;
+import io.delta.kernel.Scan;
+import io.delta.kernel.Snapshot;
+import io.delta.kernel.TableManager;
+import io.delta.kernel.data.ColumnVector;
+import io.delta.kernel.data.ColumnarBatch;
+import io.delta.kernel.data.FilteredColumnarBatch;
+import io.delta.kernel.data.Row;
+import io.delta.kernel.defaults.engine.DefaultEngine;
+import io.delta.kernel.defaults.engine.DefaultJsonHandler;
+import io.delta.kernel.defaults.internal.data.DefaultColumnarBatch;
+import io.delta.kernel.engine.Engine;
+import io.delta.kernel.engine.FileReadResult;
+import io.delta.kernel.engine.JsonHandler;
+import io.delta.kernel.internal.data.ScanStateRow;
+import io.delta.kernel.internal.util.Utils;
+import io.delta.kernel.internal.util.VectorUtils;
+import io.delta.kernel.types.FieldMetadata;
+import io.delta.kernel.types.IntegerType;
+import io.delta.kernel.types.StructField;
+import io.delta.kernel.types.StructType;
+import io.delta.kernel.utils.CloseableIterable;
+import io.delta.kernel.utils.CloseableIterator;
+import io.delta.kernel.utils.FileStatus;
+import org.apache.hadoop.conf.Configuration;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.atomic.AtomicInteger;
+
+class DeltaLakeAlterTableTest {
+    private static final ConnectorType INT = ConnectorType.of("INT");
+    private static final String MODE = "delta.columnMapping.mode";
+    private static final String ID = "delta.columnMapping.id";
+    private static final String PHYSICAL = "delta.columnMapping.physicalName";
+    private static final String MAX_ID = "delta.columnMapping.maxColumnId";
+
+    @TempDir
+    Path warehouse;
+
+    private Path table;
+    private Connector connector;
+    private ConnectorMetadata ddl;
+    private DeltaLakeFileIO fileIO;
+    private Engine engine;
+
+    @BeforeEach
+    void openCatalog() throws Exception {
+        table = Files.createDirectories(warehouse.resolve("db")).resolve("table");
+        connector = new DeltaLakeConnectorProvider().create(Map.of("warehouse", warehouse.toString()),
+                new RecordingConnectorContext());
+        ddl = connector.getMetadata(null);
+        fileIO = new DeltaLakeFileIO(new Configuration(), new RecordingConnectorContext());
+        engine = DefaultEngine.create(fileIO);
+    }
+
+    @AfterEach
+    void closeCatalog() throws Exception {
+        ddl.close();
+        connector.close();
+        fileIO.close();
+    }
+
+    private ConnectorTableHandle create(Map<String, String> properties, boolean partitioned) {
+        ConnectorCreateTableRequest.Builder request = ConnectorCreateTableRequest.builder()
+                .dbName("db").tableName("table").columns(List.of(column("Key"), column("Part")))
+                .properties(properties);
+        if (partitioned) {
+            request.partitionSpec(new ConnectorPartitionSpec(ConnectorPartitionSpec.Style.IDENTITY,
+                    List.of(new ConnectorPartitionField("Part", "identity", List.of()))));
+        }
+        ddl.createTable(null, request.build());
+        return ddl.getTableHandle(null, "db", "table").orElseThrow();
+    }
+
+    private Snapshot latest() {
+        return TableManager.loadSnapshot(table.toString()).build(engine);
+    }
+
+    private static ConnectorColumn column(String name) {
+        return new ConnectorColumn(name, INT, "comment " + name, true, null);
+    }
+
+    @Test
+    void addsNullableColumnsInOrderAndReplaysOldDataAsNull() throws Exception {
+        ConnectorTableHandle handle = create(Map.of(), false);
+        appendPhysicalRow(latest(), 7, 11);
+
+        ddl.addColumn(null, handle, column("Tail"), null);
+        ddl.addColumn(null, handle, column("Head"), ConnectorColumnPosition.FIRST);
+        ddl.addColumn(null, handle, column("Middle"), ConnectorColumnPosition.after("kEy"));
+        ddl.addColumns(null, handle, List.of(column("Batch1"), column("Batch2")));
+        Snapshot after = latest();
+        Assertions.assertEquals(List.of("Head", "Key", "Middle", "Part", "Tail", "Batch1", "Batch2"),
+                after.getSchema().fieldNames());
+
+        assertSingleDataRow(after, null, 7, null, 11, null, null, null);
+    }
+
+    private void appendPhysicalRow(Snapshot snapshot, int... row) throws Exception {
+        Row state = snapshot.getScanBuilder().build().getScanState(engine);
+        StructType physical = ScanStateRow.getPhysicalDataReadSchema(state);
+        ColumnVector[] values = new ColumnVector[row.length];
+        for (int i = 0; i < row.length; i++) {
+            values[i] = VectorUtils.buildColumnVector(List.of(row[i]), IntegerType.INTEGER);
+        }
+        var batch = new FilteredColumnarBatch(new DefaultColumnarBatch(1, physical, values), Optional.empty());
+        Path file = table.resolve("old.parquet");
+        engine.getParquetHandler().writeParquetFileAtomically(file.toUri().toString(),
+                Utils.singletonCloseableIterator(batch));
+        Path commit = table.resolve(String.format("_delta_log/%020d.json", snapshot.getVersion() + 1));
+        Files.writeString(commit, new ObjectMapper().writeValueAsString(Map.of("add", Map.of(
+                "path", "old.parquet", "partitionValues", Map.of(), "size", Files.size(file),
+                "modificationTime", Files.getLastModifiedTime(file).toMillis(), "dataChange", true))) + "\n");
+    }
+
+    private void assertSingleDataRow(Snapshot snapshot, Integer... expected) throws Exception {
+        Scan scan = snapshot.getScanBuilder().build();
+        Row state = scan.getScanState(engine);
+        StructType readSchema = ScanStateRow.getPhysicalDataReadSchema(state);
+        try (CloseableIterator<Row> scanFiles = Utils.intoRows(scan.getScanFiles(engine))) {
+            Row scanFile = scanFiles.next();
+            FileStatus oldFile = DeltaKernelCompat.fileStatus(scanFile);
+            CloseableIterator<ColumnarBatch> physical = engine.getParquetHandler()
+                    .readParquetFiles(Utils.singletonCloseableIterator(oldFile), readSchema, Optional.empty())
+                    .map(FileReadResult::getData);
+            try (CloseableIterator<Row> rows = Utils.intoRows(Scan.transformPhysicalData(
+                    engine, state, scanFile, physical))) {
+                Row row = rows.next();
+                Assertions.assertEquals(expected.length, row.getSchema().length());
+                for (int i = 0; i < expected.length; i++) {
+                    if (expected[i] == null) {
+                        Assertions.assertTrue(row.isNullAt(i), row.getSchema().at(i).getName());
+                    } else {
+                        Assertions.assertEquals(expected[i], row.getInt(i));
+                    }
+                }
+                Assertions.assertFalse(rows.hasNext());
+            }
+            Assertions.assertFalse(scanFiles.hasNext());
+        }
+    }
+
+    @Test
+    void rejectsInvalidAddsWithoutPublishingAnyColumns() {
+        ConnectorTableHandle handle = create(Map.of(), false);
+        for (ConnectorColumn rejected : List.of(new ConnectorColumn("n", INT, "", false, null),
+                new ConnectorColumn("d", INT, "", true, "0"), column("s").withDefaultValueSql("now()"),
+                new ConnectorColumn("a", INT, "", true, null, false, true),
+                new ConnectorColumn("g", INT, "", true, null, false, false, true), column("kEy"))) {
+            Assertions.assertThrows(DorisConnectorException.class, () -> ddl.addColumn(null, handle, rejected, null));
+        }
+        for (String bad : List.of("has space", "has,comma", "has;semi", "has{brace", "has}brace",
+                "has(paren", "has)paren", "has\nnewline", "has\ttab", "has=equal")) {
+            Assertions.assertThrows(DorisConnectorException.class,
+                    () -> ddl.addColumn(null, handle, column(bad), null), bad);
+        }
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.addColumn(null, handle, column("z"),
+                ConnectorColumnPosition.after("missing")));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ddl.addColumns(null, handle, List.of(column("z"), column("Z"))));
+        Assertions.assertEquals(0, latest().getVersion());
+    }
+
+    @Test
+    void changesUnmappedCommentsAndUpgradesToNameMapping() {
+        ConnectorTableHandle handle = create(Map.of(), false);
+        ddl.modifyColumnComment(null, handle, ConnectorColumnPath.of("keY"), "new comment");
+        Assertions.assertEquals("new comment", latest().getSchema().get("Key").getMetadata().getString("comment"));
+        ddl.modifyColumnComment(null, handle, ConnectorColumnPath.of("KEY"), "");
+        Assertions.assertFalse(latest().getSchema().get("Key").getMetadata().contains("comment"));
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> ddl.renameColumn(null, handle, "key", "renamed"));
+        Assertions.assertTrue(error.getMessage().contains(MODE), error.getMessage());
+
+        ddl.setTableProperties(null, handle, Map.of(MODE, "name"));
+        Snapshot upgraded = latest();
+        Assertions.assertEquals("name", upgraded.getTableProperties().get(MODE));
+        for (StructField field : upgraded.getSchema().fields()) {
+            Assertions.assertTrue(field.getMetadata().getLong(ID) > 0);
+            // Upgrading a populated schema must preserve the physical names of already-written files.
+            Assertions.assertEquals(field.getName(), field.getMetadata().getString(PHYSICAL));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"name", "id"})
+    void mappedSchemaChangesPreservePhysicalIdentity(String mode) {
+        ConnectorTableHandle handle = create(Map.of(MODE, mode), true);
+        Snapshot before = latest();
+        FieldMetadata old = before.getSchema().get("Key").getMetadata();
+        long lastId = Long.parseLong(before.getTableProperties().get(MAX_ID));
+        ddl.addColumns(null, handle, List.of(column("First"), column("Second")));
+        Snapshot added = latest();
+        FieldMetadata first = added.getSchema().get("First").getMetadata();
+        FieldMetadata second = added.getSchema().get("Second").getMetadata();
+        Assertions.assertTrue(first.getLong(ID) > lastId);
+        Assertions.assertTrue(second.getLong(ID) > first.getLong(ID));
+        Assertions.assertNotEquals(first.getString(PHYSICAL), second.getString(PHYSICAL));
+        Assertions.assertFalse(first.getString(PHYSICAL).isEmpty());
+        Assertions.assertFalse(second.getString(PHYSICAL).isEmpty());
+
+        ddl.renameColumn(null, handle, "kEy", "Renamed");
+        Assertions.assertEquals(old, latest().getSchema().get("Renamed").getMetadata());
+        ddl.modifyColumnComment(null, handle, ConnectorColumnPath.of("renamed"), "updated");
+        FieldMetadata expected = FieldMetadata.builder().fromMetadata(old).putString("comment", "updated").build();
+        Assertions.assertEquals(expected, latest().getSchema().get("Renamed").getMetadata());
+        ddl.modifyColumnComment(null, handle, ConnectorColumnPath.of("renamed"), null);
+        Assertions.assertEquals(FieldMetadata.builder().fromMetadata(old).remove("comment").build(),
+                latest().getSchema().get("Renamed").getMetadata());
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.renameColumn(null, handle, "FIRST", "second"));
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.renameColumn(null, handle, "unknown", "x"));
+        DorisConnectorException partition = Assertions.assertThrows(DorisConnectorException.class,
+                () -> ddl.renameColumn(null, handle, "part", "other"));
+        Assertions.assertTrue(partition.getMessage().contains("partition"), partition.getMessage());
+        Assertions.assertEquals(List.of("Part"), latest().getPartitionColumnNames());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"name", "id"})
+    void readdingARenamedColumnGetsItsOwnPhysicalColumn(String mode) throws Exception {
+        ConnectorTableHandle handle = create(Map.of(MODE, mode), false);
+        ddl.addColumn(null, handle, column("amount"), null);
+        appendPhysicalRow(latest(), 7, 11, 23);
+        ddl.renameColumn(null, handle, "amount", "old_amount");
+        ddl.addColumn(null, handle, column("amount"), null);
+        Snapshot after = latest();
+        FieldMetadata old = after.getSchema().get("old_amount").getMetadata();
+        FieldMetadata added = after.getSchema().get("amount").getMetadata();
+        Assertions.assertNotEquals(old.getString(PHYSICAL), added.getString(PHYSICAL));
+        Assertions.assertTrue(added.getLong(ID) > old.getLong(ID));
+        assertSingleDataRow(after, 7, 11, 23, null);
+    }
+
+    @Test
+    void addingAnExternallyDroppedColumnCannotExposeItsHistoricalParquetValues() throws Exception {
+        ConnectorTableHandle handle = create(Map.of(), false);
+        appendPhysicalRow(latest(), 7, 11);
+        ddl.setTableProperties(null, handle, Map.of(MODE, "name"));
+        Snapshot mapped = latest();
+        Assertions.assertEquals("Part", mapped.getSchema().get("Part").getMetadata().getString(PHYSICAL));
+        // An external Delta writer drops Part. Its physical field still exists in the active data file.
+        mapped.buildUpdateTableTransaction("external", Operation.MANUAL_UPDATE)
+                .withUpdatedSchema(new StructType().add(mapped.getSchema().get("Key")))
+                .build(engine).commit(engine, CloseableIterable.emptyIterable());
+        ddl.addColumn(null, handle, column("Part"), null);
+        Snapshot after = latest();
+        Assertions.assertNotEquals("Part", after.getSchema().get("Part").getMetadata().getString(PHYSICAL));
+        assertSingleDataRow(after, 7, null);
+    }
+
+    @Test
+    void rejectsUnsafePropertyChangesWithoutCommitting() {
+        ConnectorTableHandle handle = create(Map.of(), false);
+        Assertions.assertThrows(DorisConnectorException.class, () -> ddl.setTableProperties(null, handle, null));
+        for (Map<String, String> rejected : List.of(Map.<String, String>of(), Map.of(MAX_ID, "999"),
+                Map.of("delta.inCommitTimestampEnablementVersion", "12"),
+                Map.of("delta.inCommitTimestampEnablementTimestamp", "1000"),
+                Map.of("delta.clusteringColumns", "Key"), Map.of("delta.constraints.positive", "Key > 0"),
+                Map.of("delta.feature.checkConstraints", "supported"),
+                Map.of("delta.feature.allowColumnDefaults", "supported"),
+                Map.of("delta.feature.geospatial", "supported"),
+                Map.of("delta.feature.futureFeature", "supported"), Collections.<String, String>singletonMap(null, "x"),
+                Collections.<String, String>singletonMap("x", null))) {
+            Assertions.assertThrows(DorisConnectorException.class,
+                    () -> ddl.setTableProperties(null, handle, rejected), rejected::toString);
+        }
+        Map<String, String> duplicateKeys = Map.of("delta.appendOnly", "true", "delta.appendonly", "false");
+        DorisConnectorException duplicate = Assertions.assertThrows(DorisConnectorException.class,
+                () -> ddl.setTableProperties(null, handle, duplicateKeys));
+        Assertions.assertTrue(duplicate.getMessage().contains("Duplicate Delta Lake table property"));
+        Assertions.assertEquals(0, latest().getVersion());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 3, 4})
+    void retriesVersionConflictsAgainstTheLatestSchema(int winners) {
+        ConnectorTableHandle handle = create(Map.of(), false);
+        AtomicInteger attempts = new AtomicInteger();
+        String tableId = ((DeltaLakeTableHandle) handle).getTableId();
+        Executable losingWriter = () -> DeltaKernelCompat.updateSchema(engine, table.toString(), tableId, snapshot -> {
+            int attempt = attempts.incrementAndGet();
+            if (attempt <= winners) {
+                // Commit after this writer has read the snapshot, before it attempts the same next version.
+                ddl.addColumn(null, handle, column("winner" + attempt), null);
+            }
+            return snapshot.getSchema().add("retried", IntegerType.INTEGER, true);
+        });
+        List<String> expected = new ArrayList<>(List.of("Key", "Part"));
+        for (int i = 1; i <= winners; i++) {
+            expected.add("winner" + i);
+        }
+        if (winners <= 3) {
+            Assertions.assertDoesNotThrow(losingWriter);
+            expected.add("retried");
+        } else {
+            Assertions.assertThrows(DorisConnectorException.class, losingWriter);
+        }
+        Assertions.assertEquals(Math.min(winners + 1, 4), attempts.get());
+        Assertions.assertEquals(expected, latest().getSchema().fieldNames());
+    }
+
+    @Test
+    void refreshesCachedSchemaAfterStoragePublishesAlterAndLosesTheResponse() throws Exception {
+        create(Map.of(), false);
+        Map<String, String> raw = Map.of("warehouse", warehouse.toString(),
+                "meta.cache.deltalake.latest.ttl-second", "-1");
+        DeltaLakeCatalogProperties properties = DeltaLakeCatalogProperties.of(raw);
+        AtomicInteger writes = new AtomicInteger();
+        try (CatalogMetaCache cache = CatalogMetaCache.unmanaged();
+                DeltaLakeRuntime runtime = new DeltaLakeRuntime(properties, new RecordingConnectorContext(),
+                        io -> new DefaultEngine(io) {
+                            @Override
+                            public JsonHandler getJsonHandler() {
+                                return new DefaultJsonHandler(io) {
+                                    @Override
+                                    public void writeJsonFileAtomically(String path, CloseableIterator<Row> rows,
+                                            boolean overwrite) throws IOException {
+                                        super.writeJsonFileAtomically(path, rows, overwrite);
+                                        if (path.endsWith(".json")) {
+                                            writes.incrementAndGet();
+                                            throw new IOException("Lost storage response after publishing commit");
+                                        }
+                                    }
+                                };
+                            }
+                        })) {
+            ConnectorMetadata metadata = new DeltaLakeConnectorMetadata(runtime, properties,
+                    new DeltaLakeSnapshotCache(cache, raw), new DeltaLakeStatisticsCache(cache, raw),
+                    new DeltaLakePartitionFreshness(cache, raw), cache);
+            TestingConnectorSession writer = new TestingConnectorSession("alter");
+            DeltaLakeTableHandle original = (DeltaLakeTableHandle) metadata
+                    .getTableHandle(writer, "db", "table").orElseThrow();
+            Assertions.assertEquals(0, original.getVersion());
+            Assertions.assertDoesNotThrow(() -> metadata.addColumn(writer, original, column("published"), null));
+            Assertions.assertEquals(1, writes.get());
+            Assertions.assertEquals(1, latest().getVersion());
+
+            TestingConnectorSession reader = new TestingConnectorSession("next-statement");
+            DeltaLakeTableHandle visible = (DeltaLakeTableHandle) metadata
+                    .getTableHandle(reader, "db", "table").orElseThrow();
+            Assertions.assertEquals(1, visible.getVersion());
+            Assertions.assertTrue(metadata.getColumnHandles(reader, visible).containsKey("published"));
+            Assertions.assertSame(original, metadata.getTableHandle(writer, "db", "table").orElseThrow());
+        }
+    }
+
+    @Test
+    void rejectsUnsupportedSchemaOperations() {
+        ConnectorTableHandle handle = create(Map.of(), false);
+        ConnectorColumnPath nested = ConnectorColumnPath.of(List.of("s", "field"));
+        for (Executable op : List.<Executable>of(() -> ddl.dropColumn(null, handle, "Key"),
+                () -> ddl.modifyColumn(null, handle, column("key"), null),
+                () -> ddl.reorderColumns(null, handle, List.of("Part", "Key")),
+                () -> ddl.modifyColumnComment(null, handle, nested, "comment"),
+                () -> ddl.addNestedColumn(null, handle, nested, column("field"), null),
+                () -> ddl.dropNestedColumn(null, handle, nested),
+                () -> ddl.renameNestedColumn(null, handle, nested, "other"),
+                () -> ddl.modifyNestedColumn(null, handle, nested, column("field"), null),
+                () -> ddl.renameTable(null, handle, "other"), () -> ddl.truncateTable(null, handle, List.of()))) {
+            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class, op);
+            Assertions.assertTrue(error.getMessage().contains("is not supported for Delta Lake yet"),
+                    error.getMessage());
+        }
+        Assertions.assertEquals(0, latest().getVersion());
+    }
+}

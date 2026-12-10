@@ -23,6 +23,7 @@ import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.doris.RemoteDorisExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.NereidsPlanner;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
@@ -41,6 +42,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentMatchers;
 import org.mockito.Mock;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.MockitoAnnotations;
 import org.mockito.internal.util.collections.Sets;
@@ -73,6 +75,38 @@ class InsertIntoTableCommandTest {
     @BeforeEach
     public void setUp() {
         MockitoAnnotations.openMocks(this);
+    }
+
+    @Test
+    void creationIdentityIsCheckedImmediatelyAfterWriterPinning() throws Exception {
+        var statement = new StatementContext(0);
+        var context = Mockito.mock(ConnectContext.class);
+        Mockito.when(context.getStatementContext()).thenReturn(statement);
+        var table = Mockito.mock(PluginDrivenExternalTable.class);
+        Mockito.when(table.getId()).thenReturn(42L);
+        Mockito.when(table.getName()).thenReturn("target");
+        var insertContext = new PluginDrivenInsertCommandContext();
+        insertContext.setExpectedWriteMetadataIdentity("original");
+        var command = new InsertIntoTableCommand(logicalPlan, Optional.empty(), Optional.of(insertContext),
+                Optional.empty(), false, Optional.empty());
+        try (MockedStatic<InsertUtils> utils = Mockito.mockStatic(InsertUtils.class)) {
+            utils.when(() -> InsertUtils.pinConnectorWriteSchema(statement, table, logicalPlan, Optional.empty()))
+                    .thenAnswer(call -> {
+                        statement.setConnectorWriteMetadataIdentity(42L, "replacement");
+                        return null;
+                    });
+            utils.when(() -> InsertUtils.checkExpectedWriteMetadataIdentity(statement, table,
+                    Optional.of(insertContext))).thenCallRealMethod();
+            var method = InsertIntoTableCommand.class.getDeclaredMethod("initPlanOnce",
+                    ConnectContext.class, StmtExecutor.class, TableIf.class);
+            method.setAccessible(true);
+            var failure = Assertions.assertThrows(java.lang.reflect.InvocationTargetException.class,
+                    () -> method.invoke(command, context, stmtExecutor, table));
+            Assertions.assertInstanceOf(AnalysisException.class, failure.getCause());
+            Assertions.assertTrue(failure.getCause().getMessage().contains("CTAS target"));
+            Assertions.assertEquals(Optional.of("replacement"), statement.getConnectorWriteMetadataIdentity(42L));
+            Mockito.verify(table, Mockito.never()).readLock();
+        }
     }
 
     @Test

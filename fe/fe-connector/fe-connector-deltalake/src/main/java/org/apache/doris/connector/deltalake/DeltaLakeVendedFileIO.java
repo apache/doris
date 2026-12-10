@@ -21,6 +21,8 @@ package org.apache.doris.connector.deltalake;
 import org.apache.doris.connector.spi.ConnectorContext;
 
 import io.delta.kernel.defaults.engine.fileio.InputFile;
+import io.delta.kernel.defaults.engine.fileio.OutputFile;
+import io.delta.kernel.defaults.engine.fileio.PositionOutputStream;
 import io.delta.kernel.defaults.engine.fileio.SeekableInputStream;
 import io.delta.kernel.defaults.engine.hadoopio.HadoopSeekableInputStream;
 import io.delta.kernel.utils.CloseableIterator;
@@ -40,19 +42,29 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 
-/** Hadoop loads S3A providers in the FE class loader. Give its built-in session provider a UC READ grant. */
+/** Hadoop loads S3A providers in the FE class loader. Give its built-in session provider the table-scoped UC grant. */
 final class DeltaLakeVendedFileIO extends DeltaLakeFileIO {
     interface GrantLoader {
         Grant load() throws IOException;
+    }
+
+    enum AccessMode {
+        READ, READ_WRITE
     }
 
     static final class Grant {
         private final String tableId;
         private final Map<String, String> aws;
         private final long refreshAt;
+        private final AccessMode mode;
 
         Grant(String tableId, Map<String, String> aws, long expiry) {
+            this(tableId, aws, expiry, AccessMode.READ);
+        }
+
+        Grant(String tableId, Map<String, String> aws, long expiry, AccessMode mode) {
             this.tableId = tableId;
+            this.mode = mode;
             this.aws = aws;
             long now = System.currentTimeMillis();
             // The open-source static-session vendor may omit expiry. Reauthorize periodically in that case.
@@ -65,12 +77,12 @@ final class DeltaLakeVendedFileIO extends DeltaLakeFileIO {
                 return false;
             }
             Grant other = (Grant) o;
-            return tableId.equals(other.tableId) && aws.equals(other.aws);
+            return mode == other.mode && tableId.equals(other.tableId) && aws.equals(other.aws);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(tableId, aws);
+            return Objects.hash(tableId, aws, mode);
         }
     }
 
@@ -96,6 +108,7 @@ final class DeltaLakeVendedFileIO extends DeltaLakeFileIO {
                     base.set(key, value);
                 }
             }
+            base.setBoolean(S3_CONDITIONAL_CREATE_ENABLED, true);
             this.context = context;
             GenericKeyedObjectPoolConfig config = new GenericKeyedObjectPoolConfig();
             config.setJmxEnabled(false);
@@ -173,12 +186,23 @@ final class DeltaLakeVendedFileIO extends DeltaLakeFileIO {
     }
 
     @FunctionalInterface
-    private interface Read<T> {
+    private interface Operation<T> {
         T apply(DeltaLakeFileIO io) throws IOException;
     }
 
-    private <T> T read(Read<T> action) throws IOException {
+    private Grant writableGrant() throws IOException {
         Grant key = grant();
+        if (key.mode != AccessMode.READ_WRITE) {
+            throw new IOException("Unity Catalog READ grant cannot write storage");
+        }
+        return key;
+    }
+
+    private <T> T withClient(Operation<T> action) throws IOException {
+        return withClient(grant(), action);
+    }
+
+    private <T> T withClient(Grant key, Operation<T> action) throws IOException {
         DeltaLakeFileIO io = clients.borrow(key);
         try {
             return action.apply(io);
@@ -190,17 +214,84 @@ final class DeltaLakeVendedFileIO extends DeltaLakeFileIO {
     @Override
     public CloseableIterator<FileStatus> listFrom(String path) throws IOException {
         // DeltaLakeFileIO materializes the directory entries before returning the iterator.
-        return read(io -> io.listFrom(path));
+        return withClient(io -> io.listFrom(path));
     }
 
     @Override
     public FileStatus getFileStatus(String path) throws IOException {
-        return read(io -> io.getFileStatus(path));
+        return withClient(io -> io.getFileStatus(path));
     }
 
     @Override
     public String resolvePath(String path) throws IOException {
-        return read(io -> io.resolvePath(path));
+        return withClient(io -> io.resolvePath(path));
+    }
+
+    @Override
+    public boolean mkdirs(String path) throws IOException {
+        return withClient(writableGrant(), io -> io.mkdirs(path));
+    }
+
+    @Override
+    public boolean delete(String path) throws IOException {
+        return withClient(writableGrant(), io -> io.delete(path));
+    }
+
+    @Override
+    public void copyFileAtomically(String source, String destination, boolean overwrite) throws IOException {
+        withClient(writableGrant(), io -> {
+            io.copyFileAtomically(source, destination, overwrite);
+            return null;
+        });
+    }
+
+    @Override
+    DeltaLakeOutputFile.PendingWrite openWrite(String path, boolean atomic, boolean overwrite, boolean deferred)
+            throws IOException {
+        Grant key = writableGrant();
+        DeltaLakeFileIO io = clients.borrow(key);
+        try {
+            return new DeltaLakeOutputFile(io, path).open(atomic, overwrite,
+                    () -> clients.pool.returnObject(key, io), deferred);
+        } catch (IOException | RuntimeException | Error e) {
+            clients.pool.returnObject(key, io);
+            throw e;
+        }
+    }
+
+    @Override
+    public OutputFile newOutputFile(String path) {
+        return new OutputFile() {
+            @Override
+            public String path() {
+                return path;
+            }
+
+            @Override
+            public PositionOutputStream create(boolean atomicWrite) throws IOException {
+                return openWrite(path, atomicWrite, true, false);
+            }
+
+            @Override
+            public void writeAtomically(CloseableIterator<String> lines, boolean overwrite) throws IOException {
+                Grant key;
+                DeltaLakeFileIO io;
+                try {
+                    key = writableGrant();
+                    io = clients.borrow(key);
+                } catch (IOException | RuntimeException | Error e) {
+                    // Ownership only reaches the delegate after a client is available.
+                    try (lines) {
+                        throw e;
+                    }
+                }
+                try {
+                    io.newOutputFile(path).writeAtomically(lines, overwrite);
+                } finally {
+                    clients.pool.returnObject(key, io);
+                }
+            }
+        };
     }
 
     @Override
@@ -218,9 +309,9 @@ final class DeltaLakeVendedFileIO extends DeltaLakeFileIO {
 
             @Override
             public SeekableInputStream newStream() throws IOException {
+                Path file = new Path(path);
                 Grant key = grant();
                 DeltaLakeFileIO io = clients.borrow(key);
-                Path file = new Path(path);
                 FSDataInputStream stream;
                 try {
                     stream = io.fileSystem(file).open(file);

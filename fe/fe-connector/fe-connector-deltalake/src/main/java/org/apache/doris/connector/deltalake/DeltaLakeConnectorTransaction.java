@@ -1,0 +1,669 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+
+package org.apache.doris.connector.deltalake;
+
+import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.handle.ConnectorTransaction;
+import org.apache.doris.thrift.TDeltaLakeCommitData;
+
+import com.google.common.collect.ImmutableList;
+import io.delta.kernel.CommitRange;
+import io.delta.kernel.Snapshot;
+import io.delta.kernel.TableManager;
+import io.delta.kernel.TransactionCommitResult;
+import io.delta.kernel.commit.CommitFailedException;
+import io.delta.kernel.commit.CommitMetadata;
+import io.delta.kernel.commit.CommitResponse;
+import io.delta.kernel.commit.Committer;
+import io.delta.kernel.data.Row;
+import io.delta.kernel.engine.Engine;
+import io.delta.kernel.exceptions.CommitStateUnknownException;
+import io.delta.kernel.exceptions.ConcurrentWriteException;
+import io.delta.kernel.exceptions.MaxCommitRetryLimitReachedException;
+import io.delta.kernel.utils.CloseableIterator;
+import org.apache.hadoop.fs.FileStatus;
+import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.Path;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.apache.thrift.TDeserializer;
+import org.apache.thrift.TException;
+import org.apache.thrift.protocol.TBinaryProtocol;
+
+import java.io.FileNotFoundException;
+import java.io.IOException;
+import java.net.URI;
+import java.nio.file.Files;
+import java.nio.file.LinkOption;
+import java.nio.file.Paths;
+import java.nio.file.attribute.BasicFileAttributes;
+import java.sql.SQLException;
+import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.Predicate;
+import java.util.regex.Pattern;
+
+/** One filesystem INSERT. Once publication is possible only storage evidence can release file ownership. */
+final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
+    enum State {
+        OPEN, COMMITTING, COMMITTED, DEFINITELY_ABORTED, STATE_UNKNOWN
+    }
+
+    private static final Logger LOG = LogManager.getLogger(DeltaLakeConnectorTransaction.class);
+    private static final int MAX_APPEND_RETRIES = 10;
+    private static final int MAX_OVERWRITE_RETRIES = 5;
+    private static final String HEX_HALF = "(?:0|[1-9a-f][0-9a-f]{0,15})";
+    private static final Pattern QUERY_ID = Pattern.compile(HEX_HALF + "-" + HEX_HALF);
+    private static final Pattern MAPPED_DIRECTORY = Pattern.compile("[0-9a-f]{2}");
+
+    private final long transactionId;
+    private final DeltaLakeRuntime runtime;
+    private final Pattern fileName;
+    private final Map<String, TDeltaLakeCommitData> files = new LinkedHashMap<>();
+    private Snapshot base;
+    private DeltaLakeTableHandle table;
+    private DeltaLakeUnityCatalog.WriteStorage storage;
+    private String root;
+    private Runnable invalidate;
+    private DeltaLakeWriteSchema schema;
+    private DeltaLakeOverwrite overwrite;
+    private DeltaLakeStatementScope.ReadFence readFence = DeltaLakeStatementScope.ReadFence.NONE;
+    private String probe;
+    private State state = State.OPEN;
+    private long rows;
+
+    DeltaLakeConnectorTransaction(long transactionId, DeltaLakeRuntime runtime, String queryId) {
+        this.transactionId = transactionId;
+        this.runtime = runtime;
+        if (queryId == null || !QUERY_ID.matcher(queryId).matches()) {
+            throw new DorisConnectorException("A Delta INSERT requires a valid Doris query ID");
+        }
+        fileName = Pattern.compile("part-00000-" + Pattern.quote(queryId) + "-" + HEX_HALF + "-" + HEX_HALF
+                + "-(?:0|[1-9][0-9]{0,19})\\.c000(?:\\.(?:snappy|zstd|gz|lz4))?\\.parquet");
+    }
+
+    synchronized void beginWrite(Snapshot snapshot, DeltaLakeWriteSchema binding, String location,
+            DeltaLakeOverwrite overwrite, Runnable invalidateCaches) {
+        beginWrite(snapshot, binding, location, overwrite, null,
+                new DeltaLakeUnityCatalog.WriteStorage(runtime.engine, runtime.fileIO(), Map.of()), invalidateCaches);
+    }
+
+    synchronized void beginWrite(Snapshot snapshot, DeltaLakeWriteSchema binding, String location,
+            DeltaLakeOverwrite overwrite, DeltaLakeTableHandle table, DeltaLakeUnityCatalog.WriteStorage storage,
+            Runnable invalidateCaches) {
+        beginWrite(snapshot, binding, location, overwrite, table, storage,
+                DeltaLakeStatementScope.ReadFence.NONE, invalidateCaches);
+    }
+
+    synchronized void beginWrite(Snapshot snapshot, DeltaLakeWriteSchema binding, String location,
+            DeltaLakeOverwrite overwrite, DeltaLakeTableHandle table, DeltaLakeUnityCatalog.WriteStorage storage,
+            DeltaLakeStatementScope.ReadFence readFence, Runnable invalidateCaches) {
+        if (state != State.OPEN || base != null) {
+            throw new DorisConnectorException("Delta transaction is already bound or closed");
+        }
+        if (!new Path(location).equals(new Path(snapshot.getPath()))) {
+            throw new DorisConnectorException("Delta INSERT output path differs from the analyzed table");
+        }
+        this.overwrite = overwrite;
+        this.readFence = readFence;
+        this.table = table;
+        this.storage = storage;
+        schema = binding;
+        base = snapshot;
+        root = location.endsWith("/") ? location : location + "/";
+        invalidate = invalidateCaches;
+    }
+
+    @Override
+    public synchronized void addCommitData(byte[] fragment) {
+        if (state != State.OPEN || base == null) {
+            throw new DorisConnectorException("Delta INSERT is not accepting commit data");
+        }
+        TDeltaLakeCommitData file = new TDeltaLakeCommitData();
+        try {
+            new TDeserializer(new TBinaryProtocol.Factory()).deserialize(file, fragment);
+        } catch (TException e) {
+            throw new DorisConnectorException("Invalid Delta Lake file commit data", e);
+        }
+        String relative = ownedRelativePath(file);
+        if (!file.isSetRowCount() || file.getRowCount() <= 0 || !file.isSetFileSize() || file.getFileSize() <= 0
+                || !file.isSetModificationTime() || file.getModificationTime() < 0) {
+            throw new DorisConnectorException("Invalid Delta Lake file size, row count or modification time: "
+                    + file.getFilePath());
+        }
+        TDeltaLakeCommitData previous = files.get(relative);
+        if (previous != null) {
+            if (!previous.equals(file)) {
+                throw new DorisConnectorException("Inconsistent duplicate Delta file report: " + relative);
+            }
+            return;
+        }
+        rows = Math.addExact(rows, file.getRowCount());
+        files.put(relative, file);
+        if (probe == null) {
+            probe = DeltaKernelCompat.appendPath(relative);
+        }
+    }
+
+    private String ownedRelativePath(TDeltaLakeCommitData file) {
+        String path = file.getFilePath();
+        if (path == null || !path.startsWith(root)) {
+            throw new DorisConnectorException("Delta file is outside the INSERT table: " + path);
+        }
+        String relative = path.substring(root.length());
+        String[] parts = relative.split("/", -1);
+        List<String> partitions = DeltaLakePartitionValues.fields(base).stream()
+                .map(field -> field.getName()).toList();
+        if (!file.isSetPartitionValues() || !file.isSetPartitionNullMask()
+                || file.getPartitionValuesSize() != partitions.size()
+                || file.getPartitionNullMaskSize() != partitions.size()
+                || !fileName.matcher(parts[parts.length - 1]).matches()) {
+            throw new DorisConnectorException("Invalid Delta INSERT file name or partition arity: " + path);
+        }
+        if (DeltaKernelCompat.hasColumnMapping(base)) {
+            if (parts.length != 2 || !MAPPED_DIRECTORY.matcher(parts[0]).matches()) {
+                throw new DorisConnectorException("Invalid Delta mapped file path: " + path);
+            }
+        } else {
+            if (parts.length != partitions.size() + 1) {
+                throw new DorisConnectorException("Invalid Delta partition path: " + path);
+            }
+            for (int i = 0; i < partitions.size(); i++) {
+                String value = file.getPartitionNullMask().get(i) ? "" : file.getPartitionValues().get(i);
+                if (!parts[i].equals(escapePartition(partitions.get(i)) + "=" + escapePartition(value))) {
+                    throw new DorisConnectorException("Delta file path does not match its partition: " + path);
+                }
+            }
+        }
+        return relative;
+    }
+
+    // VHiveUtils::escape_path_name encodes these ASCII bytes in physical directory names.
+    private static String escapePartition(String value) {
+        if (value.isEmpty()) {
+            return "__HIVE_DEFAULT_PARTITION__";
+        }
+        StringBuilder path = new StringBuilder();
+        String hex = "0123456789ABCDEF";
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < 32 || c == 127 || "\"#%'*/:=?\\{[]^".indexOf(c) >= 0) {
+                path.append('%').append(hex.charAt(c >>> 4)).append(hex.charAt(c & 15));
+            } else {
+                path.append(c);
+            }
+        }
+        return path.toString();
+    }
+
+    @Override
+    public long getTransactionId() {
+        return transactionId;
+    }
+
+    @Override
+    public String profileLabel() {
+        return "DELTALAKE";
+    }
+
+    @Override
+    public synchronized long getUpdateCnt() {
+        return rows;
+    }
+
+    @Override
+    public void commit() {
+        synchronized (this) {
+            if (state == State.COMMITTED) {
+                return;
+            }
+            if (state != State.OPEN) {
+                throw new DorisConnectorException("Cannot commit Delta transaction in state " + state);
+            }
+            state = State.COMMITTING;
+        }
+        try {
+            // An unbound/legacy transaction has NONE. A bound view also validates no-output writes.
+            if (readFence != DeltaLakeStatementScope.ReadFence.NONE) {
+                readFence.isSelfRead(base.getVersion());
+            }
+            // A static overwrite can remove existing files even when the SELECT produced no rows.
+            boolean staticOverwrite = overwrite != null
+                    && overwrite.mode() != DeltaLakeOverwrite.Mode.DYNAMIC_PARTITION;
+            if (!files.isEmpty() || staticOverwrite) {
+                runtime.execute(() -> {
+                    publish();
+                    return null;
+                });
+            }
+            finish(State.COMMITTED);
+        } catch (RuntimeException failure) {
+            synchronized (this) {
+                if (state == State.COMMITTED) {
+                    LOG.warn("Delta INSERT was committed before a post-commit failure", failure);
+                    return;
+                }
+                if (state == State.COMMITTING) {
+                    finish(State.DEFINITELY_ABORTED); // failed before a publication attempt
+                }
+            }
+            if (state == State.DEFINITELY_ABORTED) {
+                deleteOwnedFiles();
+            }
+            throw failure;
+        } finally {
+            invalidateAndRelease();
+        }
+    }
+
+    private void publish() throws IOException {
+        Engine engine = storage.engine();
+        Set<Path> checkedDirectories = new HashSet<>();
+        for (TDeltaLakeCommitData file : files.values()) {
+            checkPhysicalLocation(file.getFilePath(), checkedDirectories);
+        }
+        Predicate<Map<String, String>> target = overwrite == null ? null : overwrite.targets(base, files.values());
+        DeltaLakeUnityCatalog catalog = managed() ? (DeltaLakeUnityCatalog) runtime.resolver : null;
+        String fingerprint = DeltaKernelCompat.writeFingerprint(base);
+        Set<URI> newFiles = new HashSet<>();
+        if (overwrite != null) {
+            files.values().forEach(file -> newFiles.add(new Path(file.getFilePath()).toUri()));
+        }
+        Snapshot attempt = base;
+        for (int retries = 0; ; retries++) {
+            if (table != null && runtime.properties.getCatalogType() != DeltaLakeCatalogType.FILESYSTEM) {
+                runtime.resolver.writableTablePath(table);
+            }
+            DeltaKernelCompat.OverwriteFiles removals = null;
+            if (overwrite != null) {
+                removals = new DeltaKernelCompat.OverwriteFiles(attempt,
+                        overwrite.mode() == DeltaLakeOverwrite.Mode.WHOLE_TABLE, target);
+                removals.collect(engine, attempt, newFiles);
+            }
+            DeltaLakeCommitReceipt receipt = new DeltaLakeCommitReceipt(table == null
+                    ? DeltaKernelCompat.filesystemCommitSource(base.getPath())
+                    : runtime.resolver.commitSource(table.getDatabase(), table.getTable(), table.reference()),
+                    DeltaKernelCompat.commitProbe(probe, removals, files.keySet()));
+            Attempts attempts = new Attempts(base.getCommitter(), receipt);
+            TransactionCommitResult result;
+            try {
+                var write = DeltaKernelCompat.prepareWrite(engine, attempt, attempts, files.values(), removals,
+                        catalog, table);
+                if (write.snapshot().getVersion() != attempt.getVersion() && (removals != null || catalog != null)) {
+                    attempt = rebase(attempt, write.snapshot(), removals, fingerprint, retries);
+                    continue;
+                }
+                if (removals != null) {
+                    if (files.isEmpty() && removals.isEmpty()) {
+                        return;
+                    }
+                }
+                result = write.commit(engine, schema, files.values(), removals,
+                        readFence.isSelfRead(base.getVersion()));
+            } catch (Throwable problem) {
+                // Receipt evidence wins even when a Kernel reporter replaces the stop signal with another failure.
+                if (attempts.confirmedWinner >= 0) {
+                    recoveredCommit(engine, attempts.confirmedWinner);
+                    return;
+                }
+                if (attempts.unknown != null) {
+                    finish(State.STATE_UNKNOWN);
+                    var evidence = new RuntimeException("Cannot determine Delta commit ownership", attempts.unknown);
+                    if (problem != attempts.unknown) {
+                        evidence.addSuppressed(problem);
+                    }
+                    throw unknownOutcome(evidence);
+                }
+                if (problem instanceof Error error) {
+                    throw error;
+                }
+                Exception failure = (Exception) problem;
+                if ((removals != null || catalog != null) && attempts.uncertainVersions.isEmpty()
+                        && !hasCause(failure, CommitStateUnknownException.class)
+                        && failure instanceof MaxCommitRetryLimitReachedException limit
+                        && DeltaKernelCompat.versionConflict(limit)) {
+                    attempt = rebase(attempt, verifyTableIdentity(), removals, fingerprint, retries);
+                    continue;
+                }
+                if (attempts.uncertainVersions.isEmpty() && !hasCause(failure, CommitStateUnknownException.class)
+                        && failure instanceof MaxCommitRetryLimitReachedException limit
+                        && DeltaKernelCompat.versionConflict(limit) && readFence.isSelfRead(base.getVersion())) {
+                    throw selfReadConflict(failure);
+                }
+                resolveFailure(engine, attempts, removals, failure);
+                return;
+            }
+            finish(State.COMMITTED);
+            if (publish(result.getVersion())) {
+                DeltaKernelCompat.runCommitHooks(engine, base.getPath(), result);
+            }
+            return;
+        }
+    }
+
+    private Snapshot rebase(Snapshot attempt, Snapshot latest, DeltaKernelCompat.OverwriteFiles removals,
+            String fingerprint, int retries) throws IOException {
+        int maxRetries = overwrite == null ? MAX_APPEND_RETRIES : MAX_OVERWRITE_RETRIES;
+        if (retries == maxRetries) {
+            throw new DorisConnectorException(operationName() + " exhausted " + retries + " retries");
+        }
+        if (latest.getVersion() > attempt.getVersion() && readFence.isSelfRead(base.getVersion())) {
+            throw selfReadConflict(null);
+        }
+        if (latest.getVersion() <= attempt.getVersion()
+                || !fingerprint.equals(DeltaKernelCompat.writeFingerprint(latest))) {
+            throw new DorisConnectorException("Concurrent table change during " + operationName());
+        }
+        if (removals != null) {
+            removals.checkInterveningCommits(storage.engine(),
+                    commitRange(attempt.getVersion() + 1, latest.getVersion()));
+        }
+        return latest;
+    }
+
+    private DorisConnectorException selfReadConflict(Throwable cause) {
+        return new DorisConnectorException("Delta " + operationName()
+                + " self-read conflicts with a concurrent table version; retry the statement", cause);
+    }
+
+    private void resolveFailure(Engine engine, Attempts attempts, DeltaKernelCompat.OverwriteFiles removals,
+            Exception failure) {
+        boolean reportedUnknown = hasCause(failure, CommitStateUnknownException.class);
+        if (attempts.uncertainVersions.isEmpty() && !reportedUnknown
+                && (attempts.attemptedVersions.isEmpty() || failure instanceof ConcurrentWriteException
+                        || failure instanceof MaxCommitRetryLimitReachedException)) {
+            throw new DorisConnectorException(operationName() + " was aborted for " + base.getPath() + ": "
+                    + failure.getMessage(), failure);
+        }
+        // From this point every exception, including an unreadable or compacted log, preserves the files.
+        finish(State.STATE_UNKNOWN);
+        Set<Long> versions = attempts.uncertainVersions;
+        if (versions.isEmpty() && reportedUnknown) {
+            // An explicit unknown outcome takes precedence over the committer's conflict flags.
+            versions = attempts.attemptedVersions;
+        }
+        long winner = -1;
+        boolean complete = !versions.isEmpty();
+        for (long version : ImmutableList.copyOf(versions).reverse()) {
+            try {
+                var receipt = attempts.receipt.verify(engine, version, attempts.txnId, DeltaKernelCompat.tableId(base));
+                if (receipt.verdict() == DeltaLakeCommitReceipt.Verdict.OWN) {
+                    winner = version;
+                    break;
+                }
+                if (receipt.verdict() == DeltaLakeCommitReceipt.Verdict.UNKNOWN) {
+                    complete = false;
+                    failure.addSuppressed(receipt.failure());
+                }
+            } catch (RuntimeException e) {
+                if (complete) {
+                    failure.addSuppressed(e);
+                }
+                complete = false;
+            }
+        }
+        if (winner >= 0) {
+            recoveredCommit(engine, winner);
+            return;
+        }
+        if (complete) {
+            // A positive probe already proves our write. Negative evidence must also belong
+            // to the same table incarnation before it can authorize deletion.
+            try {
+                verifyTableIdentity();
+            } catch (IOException | RuntimeException inaccessible) {
+                failure.addSuppressed(inaccessible);
+                throw unknownOutcome(failure);
+            }
+            finish(State.DEFINITELY_ABORTED);
+            throw new DorisConnectorException("Other transactions occupied all attempted Delta versions", failure);
+        }
+        throw unknownOutcome(failure);
+    }
+
+    private void recoveredCommit(Engine engine, long winner) {
+        finish(State.COMMITTED);
+        try {
+            if (publish(winner)) {
+                DeltaKernelCompat.recoveredCommitHooks(engine, base, winner);
+            }
+        } catch (Throwable failure) {
+            LOG.warn("Failed post-commit work for recovered Delta version {}", winner, failure);
+        }
+    }
+
+    private DorisConnectorException unknownOutcome(Exception failure) {
+        String message = operationName() + " commit state is unknown for " + base.getPath()
+                + ". Check $history before retrying. Data files have been retained.";
+        SQLException unknown = new SQLException(message, "08007");
+        unknown.addSuppressed(failure);
+        return new DorisConnectorException(message, unknown);
+    }
+
+    private String operationName() {
+        return overwrite == null ? "Delta INSERT" : "Delta OVERWRITE";
+    }
+
+    private boolean managed() {
+        return table != null && table.reference().managed;
+    }
+
+    private CommitRange commitRange(long start, long end) {
+        return managed() ? table.commitRange(runtime, storage.engine(), start, end)
+                : DeltaKernelCompat.filesystemCommitRange(storage.engine(), base.getPath(), start, end);
+    }
+
+    private boolean publish(long version) {
+        if (!managed()) {
+            return true;
+        }
+        try {
+            return DeltaKernelCompat.publishIfNeeded(storage.engine(), verifyTableIdentity(), version);
+        } catch (IOException | RuntimeException e) {
+            LOG.warn("Could not reload committed Unity Catalog version {} for publication ({})",
+                    version, e.getClass().getSimpleName());
+            return false;
+        }
+    }
+
+    private Snapshot verifyTableIdentity() throws IOException {
+        if (table != null && runtime.properties.getCatalogType() != DeltaLakeCatalogType.FILESYSTEM) {
+            runtime.resolver.writableTablePath(table);
+        }
+        Snapshot latest = managed() ? table.reference().load(storage.engine(), runtime.resolver,
+                table.getDatabase(), table.getTable(), java.util.Optional.empty())
+                : TableManager.loadSnapshot(base.getPath()).build(storage.engine());
+        if (!DeltaKernelCompat.tableId(base).equals(DeltaKernelCompat.tableId(latest))) {
+            throw new IOException("The Delta table was replaced during INSERT: " + base.getPath());
+        }
+        return latest;
+    }
+
+    private void checkPhysicalLocation(String path, Set<Path> checkedDirectories) throws IOException {
+        Path target = new Path(path);
+        String scheme = target.toUri().getScheme();
+        if (!"file".equalsIgnoreCase(scheme) && !"hdfs".equalsIgnoreCase(scheme)) {
+            return; // Object storage has keys, not symbolic links.
+        }
+        FileSystem fs = storage.io().fileSystem(target);
+        Path boundary = new Path(root).getParent();
+        for (Path dir = target.getParent(); !dir.equals(boundary); dir = dir.getParent()) {
+            if (!checkedDirectories.contains(dir)) {
+                if (!hasExpectedType(fs, dir, true)) {
+                    throw new IOException("Invalid Delta INSERT directory: " + dir);
+                }
+                checkedDirectories.add(dir);
+            }
+        }
+        if (!hasExpectedType(fs, target, false)) {
+            throw new IOException("Expected a regular Delta INSERT file: " + target);
+        }
+    }
+
+    private static boolean hasExpectedType(FileSystem fs, Path path, boolean directory) throws IOException {
+        if ("file".equalsIgnoreCase(fs.getUri().getScheme())) {
+            // Local Hadoop link-status can follow symlinks when native stat is unavailable.
+            BasicFileAttributes attributes = Files.readAttributes(Paths.get(fs.makeQualified(path).toUri()),
+                    BasicFileAttributes.class, LinkOption.NOFOLLOW_LINKS);
+            return directory ? attributes.isDirectory() : attributes.isRegularFile();
+        }
+        FileStatus status = fs.getFileLinkStatus(path);
+        return !status.isSymlink() && (directory ? status.isDirectory() : status.isFile());
+    }
+
+    private static boolean hasCause(Throwable failure, Class<? extends Throwable> type) {
+        for (Throwable cause = failure; cause != null; cause = cause.getCause()) {
+            if (type.isInstance(cause)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static final class Attempts implements Committer {
+        private final Committer delegate;
+        private final DeltaLakeCommitReceipt receipt;
+        private String txnId;
+        private long confirmedWinner = -1;
+        private Exception unknown;
+        private final Set<Long> attemptedVersions = new LinkedHashSet<>();
+        private final Set<Long> uncertainVersions = new LinkedHashSet<>();
+
+        Attempts(Committer delegate, DeltaLakeCommitReceipt receipt) {
+            this.delegate = delegate;
+            this.receipt = receipt;
+        }
+
+        @Override
+        public CommitResponse commit(Engine engine, CloseableIterator<Row> actions, CommitMetadata metadata)
+                throws CommitFailedException {
+            txnId = DeltaKernelCompat.transactionId(metadata);
+            long version = metadata.getVersion();
+            attemptedVersions.add(version);
+            boolean newlyUncertain = uncertainVersions.add(version);
+            try {
+                CommitResponse response = delegate.commit(engine, actions, metadata);
+                confirmedWinner = version;
+                return response;
+            } catch (CommitFailedException e) {
+                if (e.isConflict()) {
+                    var result = receipt.verify(engine, version, txnId, DeltaKernelCompat.effectiveTableId(metadata));
+                    if (result.verdict() == DeltaLakeCommitReceipt.Verdict.OWN) {
+                        confirmedWinner = version;
+                        throw new DeltaLakeCommitReceipt.Stop(e, result);
+                    }
+                    if (result.verdict() == DeltaLakeCommitReceipt.Verdict.UNKNOWN) {
+                        var stop = new DeltaLakeCommitReceipt.Stop(e, result);
+                        unknown = stop;
+                        throw stop;
+                    }
+                    if (newlyUncertain) {
+                        uncertainVersions.remove(version);
+                    }
+                }
+                throw e;
+            }
+        }
+    }
+
+    private synchronized void finish(State outcome) {
+        state = outcome;
+    }
+
+    @Override
+    public void rollback() {
+        synchronized (this) {
+            if (state != State.OPEN) {
+                return;
+            }
+            state = State.DEFINITELY_ABORTED;
+        }
+        try {
+            deleteOwnedFiles();
+        } finally {
+            invalidateAndRelease();
+        }
+    }
+
+    private void deleteOwnedFiles() {
+        if (files.isEmpty()) {
+            return;
+        }
+        // Glue CTAS uses the same INSERT transaction as ordinary DML. Preserve files on
+        // non-local storage on either path, even when this transaction reported them.
+        if (runtime.resolver instanceof DeltaLakeGlueCatalog
+                && !"file".equalsIgnoreCase(new Path(root).toUri().getScheme())) {
+            return;
+        }
+        try {
+            runtime.execute(() -> {
+                Snapshot latest = verifyTableIdentity();
+                Set<URI> unreferenced = new HashSet<>();
+                files.values().forEach(file -> unreferenced.add(new Path(file.getFilePath()).toUri()));
+                // A replayed fragment can belong to a previous commit or to a retained historical version.
+                DeltaKernelCompat.excludeReferencedFiles(storage.engine(), base, unreferenced);
+                if (latest.getVersion() != base.getVersion() && !unreferenced.isEmpty()) {
+                    DeltaKernelCompat.excludeReferencedFiles(storage.engine(), latest, unreferenced);
+                }
+                Set<Path> checkedDirectories = new HashSet<>();
+                for (URI candidate : unreferenced) {
+                    String path = new Path(candidate).toString();
+                    try {
+                        checkPhysicalLocation(path, checkedDirectories);
+                        storage.io().delete(path);
+                    } catch (FileNotFoundException | java.nio.file.NoSuchFileException missing) {
+                        // No file remains to reclaim.
+                    } catch (IOException | RuntimeException e) {
+                        LOG.warn("Could not remove aborted Delta INSERT file {}", path, e);
+                    }
+                }
+                return null;
+            });
+        } catch (RuntimeException e) {
+            LOG.warn("Could not reclaim files from aborted Delta INSERT", e);
+        }
+    }
+
+    private void invalidateAndRelease() {
+        if (invalidate != null) {
+            try {
+                invalidate.run();
+            } catch (RuntimeException e) {
+                LOG.warn("Could not invalidate caches after Delta INSERT", e);
+            }
+        }
+        files.clear();
+        base = null;
+        table = null;
+        storage = null;
+        schema = null;
+        overwrite = null;
+        readFence = DeltaLakeStatementScope.ReadFence.NONE;
+        invalidate = null;
+    }
+
+    @Override
+    public void close() {
+        rollback();
+    }
+}

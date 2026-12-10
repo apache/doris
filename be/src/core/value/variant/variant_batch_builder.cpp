@@ -1579,6 +1579,21 @@ VariantBatchBuilder::Row VariantBatchBuilder::begin_row() {
     return {this, _impl->active_generation};
 }
 
+void VariantBatchBuilder::register_metadata_key(StringRef key) {
+    // Finishing transfers the dictionary to the materialized batch.
+    if (_impl == nullptr) {
+        throw Exception(ErrorCode::INVALID_ARGUMENT,
+                        "Cannot register a metadata key in a finished Variant batch");
+    }
+    _impl->ensure_open();
+    // An active row can roll back its keys, including any registered during that row.
+    if (_impl->row_active) {
+        throw Exception(ErrorCode::INVALID_ARGUMENT,
+                        "Cannot register a Variant metadata key while a row is active");
+    }
+    _impl->metadata.register_key(key);
+}
+
 VariantBatchBuilder VariantBatchBuilder::finish_batch() {
     if (_impl == nullptr) {
         throw Exception(ErrorCode::INVALID_ARGUMENT, "Variant batch is already materialized");

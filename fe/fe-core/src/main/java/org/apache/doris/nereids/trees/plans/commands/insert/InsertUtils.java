@@ -595,6 +595,19 @@ public class InsertUtils {
                         statementContext.getConnectorWriteMetadataIdentity(targetTableIf.getId())));
     }
 
+    /** Checks CREATE ownership after each attempt pins its independently resolved write target. */
+    static void checkExpectedWriteMetadataIdentity(StatementContext statementContext, TableIf targetTableIf,
+            Optional<InsertCommandContext> insertCtx) {
+        if (insertCtx.isPresent() && insertCtx.get() instanceof PluginDrivenInsertCommandContext pluginCtx) {
+            Optional<String> expected = pluginCtx.getExpectedWriteMetadataIdentity();
+            if (expected.isPresent() && !expected.equals(
+                    statementContext.getConnectorWriteMetadataIdentity(targetTableIf.getId()))) {
+                throw new AnalysisException("CTAS target table " + targetTableIf.getName()
+                        + " changed or was replaced before INSERT binding; retry the CTAS statement");
+            }
+        }
+    }
+
     /**
      * INSERT OVERWRITE normalizes its plan against the writer schema it pinned, expanding DEFAULT and bare rows by
      * position and casting values to the column types, and then runs an inner insert that pins the writer schema

@@ -60,6 +60,7 @@
 #include "exec/operator/cache_sink_operator.h"
 #include "exec/operator/cache_source_operator.h"
 #include "exec/operator/datagen_operator.h"
+#include "exec/operator/deltalake_table_sink_operator.h"
 #include "exec/operator/dict_sink_operator.h"
 #include "exec/operator/distinct_streaming_aggregation_operator.h"
 #include "exec/operator/empty_set_operator.h"
@@ -1336,6 +1337,14 @@ Status PipelineFragmentContext::_create_data_sink(ObjectPool* pool, const TDataS
                                                          output_exprs);
         break;
     }
+    case TDataSinkType::DELTALAKE_TABLE_SINK: {
+        if (!thrift_sink.__isset.deltalake_table_sink) {
+            return Status::InternalError("Missing Delta Lake table sink.");
+        }
+        _sink = std::make_shared<DeltaLakeTableSinkOperatorX>(next_sink_operator_id(), row_desc,
+                                                              output_exprs);
+        break;
+    }
     case TDataSinkType::ICEBERG_TABLE_SINK: {
         if (!thrift_sink.__isset.iceberg_table_sink) {
             return Status::InternalError("Missing iceberg table sink.");
@@ -2606,8 +2615,9 @@ void PipelineFragmentContext::_coordinator_callback(const ReportStatusRequest& r
                                            PrintThriftNetworkAddress(req.coord_addr), e.what());
     }
 
-    const bool requires_external_file_ack =
-            params.__isset.iceberg_commit_datas || params.__isset.paimon_commit_messages;
+    const bool requires_external_file_ack = params.__isset.iceberg_commit_datas ||
+                                            params.__isset.paimon_commit_messages ||
+                                            params.__isset.deltalake_commit_datas;
     if (rpc_status.ok() && requires_external_file_ack &&
         (!res.__isset.external_file_commit_data_accepted ||
          !res.external_file_commit_data_accepted)) {

@@ -59,11 +59,12 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
     static final String START = "deltalake.cdf.start";
     private static final Set<String> KEYS = Set.of("start_version", "start_timestamp", "end_version", "end_timestamp");
 
-    private ConnectorMvccSnapshot pin(String tableId, Snapshot output) {
+    private ConnectorMvccSnapshot pin(String tableId, Snapshot output, boolean fixedEnd) {
         return ConnectorMvccSnapshot.builder().snapshotId(end).schemaId(schemaVersion).retainSchema(true)
                 .property(DeltaLakeConnectorMetadata.TABLE_ID, tableId)
                 .property(DeltaLakeConnectorMetadata.SNAPSHOT_TABLE_ID, DeltaKernelCompat.tableId(output))
-                .property(START, Long.toString(start)).build();
+                .property(START, Long.toString(start))
+                .property(DeltaLakeConnectorMetadata.READ_MODE, fixedEnd ? "time-travel" : "ordinary").build();
     }
 
     static DeltaLakeCdfRange fromPin(ConnectorMvccSnapshot pin) {
@@ -111,13 +112,16 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
         long schemaVersion = end;
         Snapshot output = snapshot(runtime, handle, schemaVersion, latest);
         DeltaLakeCdfRange range = new DeltaLakeCdfRange(start, end, schemaVersion);
+        // Future version ends are clamped and still depend on latest; endAt rejects future timestamp ends.
+        boolean fixedEnd = bounds.containsKey("end_version") && version(bounds.get("end_version")) <= last
+                || endTime != null;
         if (start > end) {
             // For a gap between commits, validate the snapshot that supplies the output schema.
             validateCdfSnapshot(output, handle.reference().managed);
-            return range.pin(handle.getTableId(), output);
+            return range.pin(handle.getTableId(), output, fixedEnd);
         }
         range.window(session, handle, () -> range.buildWindow(runtime, handle, latest, output, log));
-        return range.pin(handle.getTableId(), output);
+        return range.pin(handle.getTableId(), output, fixedEnd);
     }
 
     private static void validateCdfSnapshot(Snapshot snapshot, boolean managed) {
@@ -175,6 +179,8 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
         private static final Layout UNPARTITIONED = new Layout(Map.of(), new StructType(), List.of(), false, false);
 
         static Layout of(Snapshot owner, Snapshot output) {
+            DeltaLakePartitionValues.fields(owner);
+            DeltaLakePartitionValues.fields(output);
             if (owner.getPartitionColumnNames().isEmpty()) {
                 return UNPARTITIONED;
             }
@@ -186,7 +192,7 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
             Map<String, String> keys = new LinkedHashMap<>();
             List<StructField> visible = new ArrayList<>();
             for (String name : owner.getPartitionColumnNames()) {
-                StructField field = owner.getSchema().get(name);
+                StructField field = DeltaLakePartitionValues.field(owner.getSchema(), name);
                 String key = DeltaLakePartitionValues.logKey(field, ownerMapped);
                 keys.put(name, key);
                 // A historical partition may have been renamed or dropped at the start boundary.
@@ -200,6 +206,7 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
         }
 
         static Layout fromRemoveKeys(Snapshot output, Set<String> keys) {
+            DeltaLakePartitionValues.fields(output);
             boolean mapped = DeltaLakeSchemaBuilder.hasColumnMapping(output);
             List<String> visible = output.getSchema().fields().stream()
                     .filter(field -> keys.contains(DeltaLakePartitionValues.logKey(field, mapped)))
@@ -211,7 +218,8 @@ record DeltaLakeCdfRange(long start, long end, long schemaVersion) implements Se
             if (fromRemoveKeys) {
                 // The window advertises the union. Only keys present on this file are partition constants.
                 List<String> present = columns.stream()
-                        .filter(name -> raw.containsKey(DeltaLakePartitionValues.logKey(schema.get(name), mapped)))
+                        .filter(name -> raw.containsKey(DeltaLakePartitionValues.logKey(
+                                DeltaLakePartitionValues.field(schema, name), mapped)))
                         .toList();
                 return DeltaLakePartitionValues.normalize(schema, present, mapped, raw, zone, ignored -> { });
             }

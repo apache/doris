@@ -62,6 +62,50 @@ class DeltaLakeSnapshotPinTest {
     private final Engine engine = DefaultEngine.create(new Configuration());
 
     @Test
+    void readModeCopiesDoNotMutateCachedHandlesAndSurviveSerialization() throws Exception {
+        commit(0, "id", new StructType().add("id", LongType.LONG));
+        Snapshot snapshot = TableManager.loadSnapshot(table.toString()).build(engine);
+        var ordinary = new DeltaLakeTableHandle("db", "table", snapshot);
+        var historical = ordinary.withTimeTravel(true);
+        Assertions.assertSame(ordinary, ordinary.withTimeTravel(false));
+        Assertions.assertSame(historical, historical.withTimeTravel(true));
+        var range = new DeltaLakeCdfRange(0, 0, 0);
+        var changes = historical.withCdf(range);
+        Assertions.assertSame(changes, changes.withCdf(new DeltaLakeCdfRange(0, 0, 0)));
+        Assertions.assertNotSame(changes, changes.withCdf(new DeltaLakeCdfRange(1, 0, 0)));
+        Assertions.assertEquals(range, changes.cdf());
+        Assertions.assertFalse(ordinary.isTimeTravel());
+        Assertions.assertTrue(historical.isTimeTravel());
+        Assertions.assertTrue(historical.withoutSnapshot().isTimeTravel());
+        Assertions.assertTrue(historical.withSnapshot(snapshot).isTimeTravel());
+        Assertions.assertTrue(historical.asSystemTable(DeltaLakeTableKind.FILES).isTimeTravel());
+        Assertions.assertTrue(historical.withCdf(new DeltaLakeCdfRange(0, 0, 0)).isTimeTravel());
+        Assertions.assertTrue(roundTrip(historical).isTimeTravel());
+        Assertions.assertFalse(historical.withTimeTravel(false).isTimeTravel());
+        Assertions.assertTrue(historical.isTimeTravel());
+    }
+
+    @Test
+    void alignedHandleReusesSnapshotAndReferenceWithoutChangingTheOriginalPin() throws Exception {
+        var schema = new StructType().add("id", LongType.LONG);
+        commit(0, "original", schema);
+        Snapshot first = TableManager.loadSnapshot(table.toString()).build(engine);
+        var original = new DeltaLakeTableHandle("db", "table", first);
+        commit(1, "original", schema);
+        Snapshot latest = TableManager.loadSnapshot(table.toString()).build(engine);
+        var aligned = original.withSnapshot(latest);
+        Assertions.assertSame(original.reference(), aligned.reference());
+        Assertions.assertSame(latest, aligned.snapshot(engine, null));
+        Assertions.assertEquals(1, aligned.getVersion());
+        Assertions.assertEquals(0, original.getVersion());
+        Assertions.assertSame(first, original.snapshot(engine, null));
+        Assertions.assertEquals(1, roundTrip(aligned).snapshot(engine, null).getVersion());
+        commit(2, "replacement", schema);
+        Snapshot replacement = TableManager.loadSnapshot(table.toString()).build(engine);
+        Assertions.assertThrows(DorisConnectorException.class, () -> original.withSnapshot(replacement));
+    }
+
+    @Test
     void retentionUsesLatestMetadataAndIncludesTheCutoffMillisecond() throws Exception {
         long committed = 1_000_000L;
         StructType schema = new StructType().add("id", LongType.LONG);
@@ -103,7 +147,7 @@ class DeltaLakeSnapshotPinTest {
                 properties);
         Assertions.assertEquals("ID", schema.getColumns().get(0).getName());
         Assertions.assertEquals("BIGINT", schema.getColumns().get(0).getType().getTypeName());
-        Assertions.assertEquals(first.getPath(), schema.getProperties().get(ConnectorTableSchema.SHOW_LOCATION_KEY));
+        Assertions.assertEquals(first.getPath(), restored.getPath());
     }
 
     @Test

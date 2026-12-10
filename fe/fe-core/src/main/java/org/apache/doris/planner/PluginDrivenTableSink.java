@@ -89,6 +89,7 @@ public class PluginDrivenTableSink extends BaseExternalTableDataSink {
     // enforcement flag onto its BE sink; false for UPDATE and for every non-row-level write.
     private final boolean requireMergeCardinalityCheck;
     private final int beExecVersion;
+    private PluginDrivenInsertCommandContext explainWriteContext;
 
     /**
      * Complete plan-provider mode with the statement-scoped backend execution version.
@@ -134,6 +135,10 @@ public class PluginDrivenTableSink extends BaseExternalTableDataSink {
         return EnumSet.allOf(TFileFormatType.class);
     }
 
+    public void setExplainWriteContext(PluginDrivenInsertCommandContext context) {
+        this.explainWriteContext = context;
+    }
+
     @Override
     public String getExplainString(String prefix, TExplainLevel explainLevel) {
         StringBuilder sb = new StringBuilder();
@@ -146,9 +151,11 @@ public class PluginDrivenTableSink extends BaseExternalTableDataSink {
         // Let the connector surface its own write detail (e.g. jdbc INSERT SQL); the sink itself is
         // source-agnostic. This runs before the write plan is bound (planWrite has not run yet for an
         // EXPLAIN), so the connector derives the detail from the write handle.
-        ConnectorWriteHandle handle = new PluginDrivenWriteHandle(
-                tableHandle, connectorColumns, boundTargetColumns, false, Collections.emptyMap(),
-                Collections.emptySet(), Collections::emptyMap, null, null, Optional.empty(), writeOperation,
+        PluginDrivenInsertCommandContext context = explainWriteContext != null
+                ? explainWriteContext : new PluginDrivenInsertCommandContext();
+        ConnectorWriteHandle handle = new PluginDrivenWriteHandle(tableHandle, connectorColumns, boundTargetColumns,
+                context.isOverwrite(), context.getStaticPartitionSpec(), context.getStaticPartitionNullKeys(),
+                context::castStaticPartitionSpec, null, null, context.getBranchName(), writeOperation,
                 writesDataFiles, requireMergeCardinalityCheck, beExecVersion);
         writePlanProvider.appendExplainInfo(sb, prefix, connectorSession, handle);
         return sb.toString();

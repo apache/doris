@@ -70,6 +70,7 @@ public class PluginDrivenInsertCommandContext extends BaseExternalTableInsertCom
     // writer schema.
     private Optional<List<Column>> normalizedWriteSchema = Optional.empty();
     private Optional<String> normalizedWriteMetadataIdentity = Optional.empty();
+    private Optional<String> expectedWriteMetadataIdentity = Optional.empty();
 
     public Map<String, String> getStaticPartitionSpec() {
         return staticPartitionSpec;
@@ -182,6 +183,14 @@ public class PluginDrivenInsertCommandContext extends BaseExternalTableInsertCom
 
     public Optional<String> getNormalizedWriteMetadataIdentity() {
         return normalizedWriteMetadataIdentity;
+    }
+
+    public Optional<String> getExpectedWriteMetadataIdentity() {
+        return expectedWriteMetadataIdentity;
+    }
+
+    public void setExpectedWriteMetadataIdentity(String identity) {
+        expectedWriteMetadataIdentity = Optional.of(identity);
     }
 
     public void setNormalizedWriteGeneration(List<Column> writeSchema, Optional<String> writeMetadataIdentity) {

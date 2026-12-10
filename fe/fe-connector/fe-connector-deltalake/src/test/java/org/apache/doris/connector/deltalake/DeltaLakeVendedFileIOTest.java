@@ -20,7 +20,10 @@ package org.apache.doris.connector.deltalake;
 import org.apache.doris.connector.metastore.deltalake.uc.UnityCatalogProperties;
 import org.apache.doris.connector.spi.Connector;
 
+import io.delta.kernel.defaults.engine.fileio.OutputFile;
+import io.delta.kernel.defaults.engine.fileio.PositionOutputStream;
 import io.delta.kernel.defaults.engine.fileio.SeekableInputStream;
+import io.delta.kernel.internal.util.Utils;
 import org.apache.commons.pool2.impl.GenericKeyedObjectPool;
 import org.apache.hadoop.conf.Configuration;
 import org.junit.jupiter.api.Assertions;
@@ -56,6 +59,7 @@ class DeltaLakeVendedFileIOTest {
             DeltaLakeVendedFileIO.Grant grant = grant("table-token");
             DeltaLakeFileIO client = clients.borrow(grant);
             try {
+                Assertions.assertEquals("true", client.getConf("fs.s3a.create.conditional.enabled").orElseThrow());
                 Assertions.assertEquals("97", client.getConf("fs.s3a.connection.maximum").orElseThrow());
                 Assertions.assertEquals("45000", client.getConf("fs.s3a.connection.request.timeout").orElseThrow());
                 Assertions.assertEquals("19000", client.getConf("fs.s3a.connection.timeout").orElseThrow());
@@ -95,6 +99,63 @@ class DeltaLakeVendedFileIOTest {
                 }
                 Assertions.assertEquals(13, firstStream.read());
             }
+        }
+    }
+
+    @Test
+    void writeOperationsReturnExactlyOneBorrowedClientEvenOnFailure() throws Exception {
+        Path target = directory.resolve("target");
+        try (DeltaLakeVendedFileIO.Clients clients = clients();
+                DeltaLakeVendedFileIO io = io(clients, writeGrant("writer"))) {
+            GenericKeyedObjectPool<DeltaLakeVendedFileIO.Grant, DeltaLakeFileIO> pool = pool(clients);
+            OutputFile file = io.newOutputFile(target.toString());
+            Assertions.assertEquals(0, pool.getNumActive());
+            try (PositionOutputStream stream = file.create(true)) {
+                Assertions.assertEquals(1, pool.getNumActive());
+                stream.write(7);
+                stream.flush();
+                Assertions.assertEquals(1, stream.getPos());
+                stream.close();
+                Assertions.assertEquals(0, pool.getNumActive());
+            }
+            Assertions.assertEquals(1, pool.getReturnedCount());
+            Files.delete(target);
+            try (PositionOutputStream stream = file.create(true)) {
+                stream.write(1);
+                // Force the underlying atomic publish to fail during close.
+                Files.createDirectory(target);
+                Files.createFile(target.resolve("child"));
+                Assertions.assertThrows(IOException.class, stream::close);
+            }
+            Assertions.assertEquals(2, pool.getReturnedCount());
+            Assertions.assertEquals(0, pool.getNumActive());
+            Assertions.assertThrows(IOException.class, () -> file.create(false));
+            Assertions.assertEquals(3, pool.getReturnedCount());
+
+            String data = directory.resolve("staged").toString();
+            io.newOutputFile(data).writeAtomically(Utils.singletonCloseableIterator("row"), false);
+            Assertions.assertTrue(io.mkdirs(directory.resolve("commits").toString()));
+            String copy = directory.resolve("commits/version").toString();
+            io.copyFileAtomically(data, copy, false);
+            Assertions.assertTrue(io.delete(copy));
+            Assertions.assertEquals(7, pool.getReturnedCount());
+            Assertions.assertEquals(0, pool.getNumActive());
+        }
+    }
+
+    @Test
+    void failedWriteReleasesClientBeforeCallerClosesStream() throws Exception {
+        Path target = directory.resolve("failed");
+        try (DeltaLakeVendedFileIO.Clients clients = clients();
+                DeltaLakeVendedFileIO io = io(clients, writeGrant("writer"));
+                PositionOutputStream stream = io.newOutputFile(target.toString()).create(true)) {
+            GenericKeyedObjectPool<DeltaLakeVendedFileIO.Grant, DeltaLakeFileIO> pool = pool(clients);
+            stream.write(1);
+            Assertions.assertThrows(IndexOutOfBoundsException.class, () -> stream.write(new byte[2], 1, 2));
+            Assertions.assertEquals(0, pool.getNumActive());
+            stream.close();
+            Assertions.assertEquals(1, pool.getReturnedCount());
+            Assertions.assertFalse(Files.exists(target));
         }
     }
 
@@ -156,6 +217,12 @@ class DeltaLakeVendedFileIOTest {
 
     private static DeltaLakeVendedFileIO.Clients clients() {
         return new DeltaLakeVendedFileIO.Clients(new Configuration(false), new RecordingConnectorContext());
+    }
+
+    private static DeltaLakeVendedFileIO.Grant writeGrant(String token) {
+        return new DeltaLakeVendedFileIO.Grant("table-id",
+                Map.of("AWS_ACCESS_KEY", "id", "AWS_SECRET_KEY", "secret", "AWS_TOKEN", token), 0,
+                DeltaLakeVendedFileIO.AccessMode.READ_WRITE);
     }
 
     private static DeltaLakeVendedFileIO.Grant grant(String token) {

@@ -757,6 +757,18 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
             validateCreateTableProperties(createTableInfo);
         }
         makeSureInitialized();
+        boolean ctas = createTableInfo.getCtasCreationRegistrar() != null;
+        ConnectorSession session = ctas ? buildCrossStatementSession() : buildConnectorSession();
+        try {
+            return createTableInScope(createTableInfo, session);
+        } finally {
+            if (ctas) {
+                session.getStatementScope().closeAll();
+            }
+        }
+    }
+
+    private boolean createTableInScope(CreateTableInfo createTableInfo, ConnectorSession session) throws UserException {
         // The database already has a remote identity; the new table name is itself the remote target.
         ExternalDatabase<? extends ExternalTable> db = getDbNullable(createTableInfo.getDbName());
         if (db == null) {
@@ -764,11 +776,9 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
                     + "' in catalog: " + getName());
         }
         String localTableName = db.canonicalLocalTableNameFromRemote(createTableInfo.getTableName());
-        ConnectorSession session = buildConnectorSession();
         ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
         // Both views matter: name folding can expose a local conflict that the remote lookup does not see.
-        boolean remoteExists = metadata.tableExists(session, db.getRemoteName(),
-                createTableInfo.getTableName());
+        boolean remoteExists = tableExistsForCreate(db.getRemoteName(), createTableInfo.getTableName());
         boolean localExists = db.getTableNullable(localTableName) != null;
         if (remoteExists || localExists) {
             if (createTableInfo.isIfNotExists()) {
@@ -785,23 +795,45 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
             // Existing IF NOT EXISTS targets are required no-ops; validate only when a create will be attempted.
             validateCreateTableProperties(createTableInfo);
         }
+        // CREATE returns void through the SPI. A conditional no-op would look like our creation
+        // and let a losing CTAS insert into, or drop, its concurrent winner's table.
         ConnectorCreateTableRequest request = CreateTableInfoToConnectorRequestConverter
-                .convert(createTableInfo, db.getRemoteName());
+                .convert(createTableInfo, db.getRemoteName(), false);
         try {
             metadata.createTable(session, request);
         } catch (DorisConnectorException e) {
-            // The probe and create are not atomic. A successful re-probe turns a lost IF NOT EXISTS race into
-            // the same CTAS-short-circuit result as an initially existing table.
-            if (createTableInfo.isIfNotExists()
-                    && metadata.tableExists(session, db.getRemoteName(),
-                            createTableInfo.getTableName())) {
-                LOG.info("create table[{}.{}.{}] lost the race to a concurrent creator; "
-                                + "treating as an IF NOT EXISTS no-op", getName(),
-                        createTableInfo.getDbName(), createTableInfo.getTableName());
-                invalidateCreatedTableCaches(db, createTableInfo.getTableName(), localTableName);
-                return true;
-            }
             throw new DdlException(e.getMessage(), e);
+        }
+        if (createTableInfo.getCtasCreationRegistrar() != null) {
+            // Capture the connector's original DDL handle while this CREATE metadata instance still
+            // owns its receipt. The nested INSERT can replace the active statement scope.
+            Optional<ConnectorTableHandle> created = metadata.getTableHandleForDdl(session, db.getRemoteName(),
+                    createTableInfo.getTableName());
+            Runnable rollback = () -> {
+                ConnectorTableHandle target = created.orElseThrow(
+                        () -> new DorisConnectorException("Cannot prove ownership of the failed CTAS table"));
+                ConnectorSession cleanup = buildCrossStatementSession();
+                try {
+                    PluginDrivenMetadata.get(cleanup, connector).dropTable(cleanup, target);
+                    finishDropTable(db, localTableName, db.getRemoteName(), createTableInfo.getTableName());
+                } finally {
+                    cleanup.getStatementScope().closeAll();
+                }
+            };
+            // Publish ownership before identity extraction or persistence can fail after CREATE succeeded.
+            createTableInfo.getCtasCreationRegistrar().accept(
+                    new CreateTableInfo.CtasCreation(rollback, Optional.empty()));
+            String expectedIdentity = null;
+            if (created.isPresent()) {
+                var provider = PluginDrivenExternalTable.withPluginContextClassLoader(connector,
+                        () -> connector.getWritePlanProvider(created.get()));
+                if (provider != null) {
+                    expectedIdentity = PluginDrivenExternalTable.withPluginContextClassLoader(provider,
+                            () -> provider.getWriteMetadataIdentity(session, created.get()));
+                }
+            }
+            createTableInfo.getCtasCreationRegistrar().accept(
+                    new CreateTableInfo.CtasCreation(rollback, Optional.ofNullable(expectedIdentity)));
         }
         org.apache.doris.persist.CreateTableInfo persistInfo =
                 new org.apache.doris.persist.CreateTableInfo(
@@ -811,6 +843,16 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         LOG.info("finished to create table {}.{}.{}", getName(),
                 createTableInfo.getDbName(), createTableInfo.getTableName());
         return false;
+    }
+
+    private boolean tableExistsForCreate(String database, String table) {
+        // The CREATE preflight must not pin a negative handle in the CTAS INSERT scope.
+        ConnectorSession probe = buildCrossStatementSession();
+        try {
+            return PluginDrivenMetadata.get(probe, connector).tableExists(probe, database, table);
+        } finally {
+            probe.getStatementScope().closeAll();
+        }
     }
 
     @Override
@@ -1591,12 +1633,16 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     }
 
     private void finishDropTable(ExternalDatabase<? extends ExternalTable> db, ExternalTable table) {
-        Env.getCurrentEnv().getEditLog().logDropTable(
-                new DropInfo(getName(), db.getFullName(), table.getName()));
+        finishDropTable(db, table.getName(), table.getRemoteDbName(), table.getRemoteName());
+    }
+
+    private void finishDropTable(ExternalDatabase<? extends ExternalTable> db, String localName,
+            String remoteDb, String remoteName) {
+        Env.getCurrentEnv().getEditLog().logDropTable(new DropInfo(getName(), db.getFullName(), localName));
         try {
-            connector.invalidateTable(table.getRemoteDbName(), table.getRemoteName());
+            connector.invalidateTable(remoteDb, remoteName);
         } finally {
-            invalidateDroppedTable(db.getFullName(), table.getName());
+            invalidateDroppedTable(db.getFullName(), localName);
         }
     }
 

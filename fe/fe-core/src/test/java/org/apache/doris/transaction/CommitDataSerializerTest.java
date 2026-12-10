@@ -17,6 +17,8 @@
 
 package org.apache.doris.transaction;
 
+import org.apache.doris.thrift.TDeltaLakeColumnStats;
+import org.apache.doris.thrift.TDeltaLakeCommitData;
 import org.apache.doris.thrift.TFileContent;
 import org.apache.doris.thrift.THivePartitionUpdate;
 import org.apache.doris.thrift.TIcebergCommitData;
@@ -35,6 +37,7 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Golden-equivalence tests for {@link CommitDataSerializer} and the write
@@ -117,22 +120,7 @@ public class CommitDataSerializerTest {
                 icebergData("s3://b/data/1.parquet", 13L));
 
         List<byte[]> payloads = new ArrayList<>();
-        Transaction collector = new Transaction() {
-            @Override
-            public void commit() {
-                throw new UnsupportedOperationException("commit not expected in this test");
-            }
-
-            @Override
-            public void rollback() {
-                throw new UnsupportedOperationException("rollback not expected in this test");
-            }
-
-            @Override
-            public void addCommitData(byte[] commitFragment) {
-                payloads.add(commitFragment);
-            }
-        };
+        Transaction collector = collectInto(payloads);
 
         CommitDataSerializer.feed(collector, input);
 
@@ -147,7 +135,46 @@ public class CommitDataSerializerTest {
     @Test
     public void reportFeedRecognizesAndDeliversPaimonData() throws Exception {
         List<byte[]> payloads = new ArrayList<>();
-        Transaction collector = new Transaction() {
+        Transaction collector = collectInto(payloads);
+        TPaimonCommitMessage input = paimonData((byte) 6, (byte) 7);
+        TReportExecStatusParams report = new TReportExecStatusParams()
+                .setPaimonCommitMessages(Arrays.asList(input));
+
+        Assertions.assertTrue(CommitDataSerializer.hasCommitData(report));
+        CommitDataSerializer.feed(collector, report);
+
+        Assertions.assertEquals(1, payloads.size());
+        TPaimonCommitMessage roundTripped = new TPaimonCommitMessage();
+        new TDeserializer(new TBinaryProtocol.Factory()).deserialize(roundTripped, payloads.get(0));
+        Assertions.assertEquals(input, roundTripped);
+    }
+
+    @Test
+    public void reportFeedRecognizesAndDeliversDeltaLakeData() throws Exception {
+        TReportExecStatusParams report = new TReportExecStatusParams();
+        Assertions.assertFalse(CommitDataSerializer.hasCommitData(report));
+        List<TDeltaLakeCommitData> input = List.of(
+                new TDeltaLakeCommitData().setFilePath("data/one.parquet")
+                        .setRowCount(2).setFileSize(512).setModificationTime(1234)
+                        .setPartitionValues(List.of("", "")).setPartitionNullMask(List.of(true, false))
+                        .setColumnStats(new TDeltaLakeColumnStats().setNullCounts(Map.of("id", 1L))
+                                .setMinValues(Map.of("id", "3")).setMaxValues(Map.of("id", "3"))),
+                new TDeltaLakeCommitData().setFilePath("data/two.parquet"));
+        report.setDeltalakeCommitDatas(input);
+        Assertions.assertTrue(CommitDataSerializer.hasCommitData(report));
+        List<byte[]> payloads = new ArrayList<>();
+        CommitDataSerializer.feed(collectInto(payloads), report);
+        Assertions.assertEquals(input.size(), payloads.size());
+        TDeserializer deserializer = new TDeserializer(new TBinaryProtocol.Factory());
+        for (int i = 0; i < input.size(); i++) {
+            TDeltaLakeCommitData decoded = new TDeltaLakeCommitData();
+            deserializer.deserialize(decoded, payloads.get(i));
+            Assertions.assertEquals(input.get(i), decoded);
+        }
+    }
+
+    private static Transaction collectInto(List<byte[]> payloads) {
+        return new Transaction() {
             @Override
             public void commit() {
                 throw new UnsupportedOperationException("commit not expected in this test");
@@ -163,17 +190,5 @@ public class CommitDataSerializerTest {
                 payloads.add(commitFragment);
             }
         };
-        TPaimonCommitMessage input = paimonData((byte) 6, (byte) 7);
-        TReportExecStatusParams report = new TReportExecStatusParams()
-                .setPaimonCommitMessages(Arrays.asList(input));
-
-        Assertions.assertTrue(CommitDataSerializer.hasCommitData(report));
-        CommitDataSerializer.feed(collector, report);
-
-        Assertions.assertEquals(1, payloads.size());
-        TPaimonCommitMessage roundTripped = new TPaimonCommitMessage();
-        new TDeserializer(new TBinaryProtocol.Factory()).deserialize(roundTripped, payloads.get(0));
-        Assertions.assertEquals(input, roundTripped);
     }
-
 }

@@ -219,7 +219,7 @@ public class AlterTableCommandTest {
             AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
                     () -> AlterTableCommand.checkColumnOperationsSupported(table, parseAlter(sql).getOps()));
             Assertions.assertTrue(exception.getMessage()
-                    .contains("Nested column path is only supported for Iceberg tables"));
+                    .contains("Nested column paths are not supported for this table"));
         }
     }
 
@@ -258,7 +258,7 @@ public class AlterTableCommandTest {
             AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
                     () -> AlterTableCommand.checkColumnOperationsSupported(table, parseAlter(sql).getOps()));
             Assertions.assertTrue(exception.getMessage()
-                    .contains("Rollup is not supported for Iceberg column operations"));
+                    .contains("Rollup is not supported for external column operations"));
         }
     }
 
@@ -278,7 +278,7 @@ public class AlterTableCommandTest {
             AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
                     () -> AlterTableCommand.checkColumnOperationsSupported(table, parseAlter(sql).getOps()));
             Assertions.assertTrue(exception.getMessage()
-                    .contains("PROPERTIES are not supported for Iceberg column operations"));
+                    .contains("PROPERTIES are not supported for external column operations"));
         }
     }
 
@@ -295,7 +295,7 @@ public class AlterTableCommandTest {
             AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
                     () -> AlterTableCommand.checkColumnOperationsSupported(table, parseAlter(sql).getOps()));
             Assertions.assertTrue(exception.getMessage()
-                    .contains("KEY is not supported for Iceberg ADD/MODIFY COLUMN"));
+                    .contains("KEY is not supported for external ADD/MODIFY COLUMN"));
         }
     }
 
@@ -312,7 +312,7 @@ public class AlterTableCommandTest {
             AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
                     () -> AlterTableCommand.checkColumnOperationsSupported(table, parseAlter(sql).getOps()));
             Assertions.assertTrue(exception.getMessage()
-                    .contains("Generated columns are not supported for Iceberg ADD/MODIFY COLUMN"));
+                    .contains("Generated columns are not supported for external ADD/MODIFY COLUMN"));
         }
     }
 
@@ -343,7 +343,7 @@ public class AlterTableCommandTest {
             AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
                     () -> AlterTableCommand.checkColumnOperationsSupported(table, parseAlter(sql).getOps()));
             Assertions.assertTrue(exception.getMessage()
-                    .contains("Modifying default values is not supported for Iceberg columns"));
+                    .contains("Modifying default values is not supported for external columns"));
         }
 
         org.apache.doris.nereids.exceptions.AnalysisException complexDefaultException = Assertions.assertThrows(
@@ -358,7 +358,7 @@ public class AlterTableCommandTest {
                         "ALTER TABLE t ADD COLUMN ts DATETIME NULL DEFAULT CURRENT_TIMESTAMP "
                                 + "ON UPDATE CURRENT_TIMESTAMP").getOps()));
         Assertions.assertTrue(onUpdateException.getMessage()
-                .contains("ON UPDATE is not supported for Iceberg ADD COLUMN"));
+                .contains("ON UPDATE is not supported for external ADD COLUMN"));
 
         AlterTableCommand.checkColumnOperationsSupported(table,
                 parseAlter("ALTER TABLE t ADD COLUMN c BIGINT NULL DEFAULT 7").getOps());
@@ -378,7 +378,7 @@ public class AlterTableCommandTest {
             AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
                     () -> AlterTableCommand.checkColumnOperationsSupported(table, parseAlter(sql).getOps()));
             Assertions.assertTrue(exception.getMessage()
-                    .contains("Multiple Iceberg ALTER clauses are not supported"));
+                    .contains("Multiple external ALTER clauses are not supported"));
         }
 
         AlterTableCommand.checkColumnOperationsSupported(table,
