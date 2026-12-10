@@ -109,7 +109,6 @@ jars=(
     cos_api-bundle-5.6.244.4.jar
     hadoop-aws-3.2.1.jar
     paimon-hive-connector-3.1-1.3-SNAPSHOT.jar
-    gcs-connector-hadoop3-2.2.24-shaded.jar
 )
 
 for jar in "${jars[@]}"; do
