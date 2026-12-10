@@ -466,9 +466,10 @@ Status check_bkd_data(const doris::snii::bkd::BkdReader& reader, uint32_t crc32c
 // snii_bkd_data_crc_check_max_bytes, which keeps a cold 100 MiB read off the first answer.
 // Concurrent callers share one check through `check`, and only a pass is remembered, so a skipped,
 // failed or cancelled check runs again next time. A caller waiting for another query's check stops
-// waiting once its own query is cancelled, and gets its cancel reason back unconverted, whatever its
-// code. A failed read becomes INVERTED_INDEX_FILE_CORRUPTED only here, after the shared check, so it
-// stays with the query whose read failed.
+// waiting once its own query is cancelled. A query cancelled by the time its check or its wait ends
+// gets its cancel reason back unconverted, whatever its code. A failed read becomes
+// INVERTED_INDEX_FILE_CORRUPTED only here, after the shared check, so it stays with the query whose
+// read failed.
 Status check_bkd_data_once(const doris::snii::bkd::BkdReader& reader,
                            std::optional<uint32_t> crc32c, const io::IOContext* io_ctx,
                            RuntimeState* runtime_state, doris::snii::bkd::BkdDataCheck* check) {
@@ -493,6 +494,9 @@ Status check_bkd_data_once(const doris::snii::bkd::BkdReader& reader,
     if (cancelled) {
         return status;
     }
+    // The last read of a check follows its last cancel poll. A query cancelled during that read
+    // returns its cancel reason here instead of reading leaves; a pass is still kept for the others.
+    RETURN_IF_ERROR(query_cancel_reason(runtime_state));
     return fall_back_on_read_failure(std::move(status),
                                      "reading bkd_data to check its crc32c failed, which is a read "
                                      "failure and not a checksum mismatch");

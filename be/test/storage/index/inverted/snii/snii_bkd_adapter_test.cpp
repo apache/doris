@@ -1528,6 +1528,50 @@ TEST_F(SniiBkdAdapterTest, CancelledReadAtOpenIsReturnedUnchanged) {
     EXPECT_FALSE(outcome.cached);
 }
 
+// A query cancelled while the last read of its own check is in flight, after the check's last
+// cancel poll, gets its cancel reason back instead of reading leaves. The check still passed, so
+// the next query does not read bkd_data for it.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, QueryCancelledDuringTheLastCheckReadReturnsItsCancelReason) {
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_cancelled_last_read");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    const auto type = InvertedIndexQueryType::GREATER_EQUAL_QUERY;
+    {
+        QueryContextFixture cancelled;
+        SyncPoint* const sync_point = SyncPoint::get_instance();
+        const bool sync_point_was_enabled = sync_point->get_enable();
+        sync_point->enable_processing();
+        DEFER(if (!sync_point_was_enabled) { sync_point->disable_processing(); });
+        SyncPoint::CallbackGuard guard;
+        sync_point->set_call_back(
+                "DorisSniiFileReader::_read_at",
+                [&](auto&& args) {
+                    const auto offset = try_any_cast<uint64_t>(args[0]);
+                    const auto length = try_any_cast<size_t>(args[1]);
+                    if (offset >= data.offset && offset + length == data.offset + data.length) {
+                        cancelled.cancel(Status::InternalError("query cancelled by the test"));
+                    }
+                },
+                &guard);
+        const QueryOutcome outcome = query_snii_bkd(reader, &cancelled, type, 0);
+        EXPECT_TRUE(outcome.status.is<ErrorCode::INTERNAL_ERROR>()) << outcome.status.to_string();
+        const std::string message = outcome.status.to_string();
+        EXPECT_NE(message.find("query cancelled by the test"), std::string::npos) << message;
+    }
+
+    QueryContextFixture fixture;
+    EXPECT_TRUE(bkd_data_check_reads(reader, &fixture, data).empty());
+    const QueryOutcome answered = query_snii_bkd(reader, &fixture, type, 0);
+    assert_ok(answered.status);
+    EXPECT_TRUE(answered.rows == brute_force(rows, 0, std::numeric_limits<int64_t>::max()));
+}
+
 // A cancelled query stops the check at open before its next read and gets the cancel reason back
 // with its own code, here INTERNAL_ERROR, which a failed read would turn into
 // INVERTED_INDEX_FILE_CORRUPTED. Nothing is cached and the check does not count as passed, so the
