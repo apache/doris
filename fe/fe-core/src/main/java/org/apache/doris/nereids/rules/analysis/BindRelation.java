@@ -781,14 +781,15 @@ public class BindRelation extends OneAnalysisRuleFactory {
         if (olapTable.getKeysType().equals(KeysType.DUP_KEYS)) {
             return streamScanType;
         }
-        if (streamScanType.equals(StreamScanType.MIN_DELTA)) {
+        if (streamScanType.equals(StreamScanType.MIN_DELTA)
+                || streamScanType.equals(StreamScanType.DETAIL)) {
             if (!olapTable.isUniqKeyMergeOnWrite()) {
-                throw new AnalysisException("MIN_DELTA INCR query requires base table to be UNIQUE KEY with "
+                throw new AnalysisException(streamScanType + " INCR query requires base table to be UNIQUE KEY with "
                         + "enable_unique_key_merge_on_write=true. Table " + olapTable.getQualifiedName()
                         + " is " + olapTable.getKeysType() + ".");
             }
-            if (!olapTable.getChangelogConfig().getNeedHistoricalValue()) {
-                throw new AnalysisException("MIN_DELTA INCR query requires base table to enable "
+            if (!olapTable.supportsHistoricalValueChangelogScan(streamScanType)) {
+                throw new AnalysisException(streamScanType + " INCR query requires base table to enable "
                         + "changelog.need_historical_value=true. Table " + olapTable.getQualifiedName()
                         + " doesn't enable historical value in changelog.");
             }

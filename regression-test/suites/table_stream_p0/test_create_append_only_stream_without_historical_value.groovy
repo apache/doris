@@ -46,23 +46,23 @@ suite("test_create_append_only_stream_without_historical_value", "nonConcurrent"
             "show_initial_rows" = "false"
         )
     """
-    sql """
-        CREATE STREAM test_detail_without_historical_value_stream
-        ON TABLE test_stream_without_historical_value_base
-        PROPERTIES (
-            "type" = "detail",
-            "show_initial_rows" = "false"
-        )
-    """
+    test {
+        sql """
+            CREATE STREAM test_detail_without_historical_value_stream
+            ON TABLE test_stream_without_historical_value_base
+            PROPERTIES (
+                "type" = "detail",
+                "show_initial_rows" = "false"
+            )
+        """
+        exception "DETAIL table stream requires base mow table to enable changelog.need_historical_value=true"
+    }
 
     order_qt_stream_types """
         SELECT STREAM_NAME, CONSUME_TYPE
         FROM information_schema.table_streams
         WHERE DB_NAME = DATABASE()
-          AND STREAM_NAME IN (
-              'test_append_only_without_historical_value_stream',
-              'test_detail_without_historical_value_stream'
-          )
+          AND STREAM_NAME = 'test_append_only_without_historical_value_stream'
         ORDER BY STREAM_NAME
     """
 
