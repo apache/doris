@@ -45,6 +45,7 @@
 #include "core/data_type/data_type_timestamptz.h"
 #include "core/data_type/data_type_varbinary.h"
 #include "core/data_type/data_type_variant_v2.h"
+#include "core/value/variant/variant_value.h"
 #include "exec/sink/writer/deltalake/delta_test_schema.h"
 #include "exprs/function/parse/variant_string_parse.h"
 #include "format_v2/parquet/parquet_reader.h"
@@ -526,6 +527,37 @@ TEST_F(VDeltaLakeParquetWriterTest, ShreddedFootersKeepPhysicalBoundsAndNativeRe
     ASSERT_TRUE(range && range->HasMinMax());
     EXPECT_EQ(static_cast<const ::parquet::Int32Statistics&>(*range).min(), 65536);
     EXPECT_EQ(static_cast<const ::parquet::Int32Statistics&>(*range).max(), 100000);
+
+    // Read the physical metadata bytes independently of the reader that reconstructs VARIANT.
+    using MetadataKeys = std::vector<std::string>;
+    std::vector<std::optional<MetadataKeys>> actual_metadata;
+    for (int i = 0; i < parquet->metadata()->num_row_groups(); ++i) {
+        auto column = std::static_pointer_cast<::parquet::ByteArrayReader>(
+                parquet->RowGroup(i)->Column(0));
+        while (column->HasNext()) {
+            ::parquet::ByteArray encoded;
+            int16_t definition_level = 0;
+            int64_t values_read = 0;
+            ASSERT_EQ(column->ReadBatch(1, &definition_level, nullptr, &encoded, &values_read), 1);
+            auto& row = actual_metadata.emplace_back();
+            if (values_read == 0) {
+                continue; // A SQL NULL VARIANT has no entry in the metadata leaf.
+            }
+            ASSERT_EQ(values_read, 1);
+            const VariantMetadataRef metadata {reinterpret_cast<const char*>(encoded.ptr),
+                                               encoded.len};
+            EXPECT_TRUE(metadata.sorted_strings());
+            auto& keys = row.emplace();
+            for (uint32_t key = 0; key < metadata.dict_size(); ++key) {
+                keys.push_back(metadata.key_at(key).to_string());
+            }
+        }
+    }
+    const std::vector<std::optional<MetadataKeys>> expected_metadata {
+            MetadataKeys {"k"}, MetadataKeys {"k"}, MetadataKeys {"k", "r", "z"},
+            MetadataKeys {"k"}, MetadataKeys {},    std::nullopt,
+            MetadataKeys {},    MetadataKeys {"k"}};
+    EXPECT_EQ(actual_metadata, expected_metadata);
 
     FileMetaCache cache(32);
     auto* env = ExecEnv::GetInstance();

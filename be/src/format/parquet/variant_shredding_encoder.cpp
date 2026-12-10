@@ -35,6 +35,7 @@
 #include <vector>
 
 #include "core/column/variant_v2/column_variant_v2.h"
+#include "core/custom_allocator.h"
 #include "core/value/variant/variant_batch_builder.h"
 #include "format/arrow/arrow_utils.h"
 
@@ -479,12 +480,12 @@ arrow::Status append_scalar(arrow::ArrayBuilder& dest, VariantRef value) {
     }
 }
 
-// Each destination gets one fragment. Sealing them together remaps keys across fragments.
-// For example, residual {"other":1} and a conflicting array [{"inner":2}] share the same
-// dictionary even though each value goes to a different physical Parquet column.
+// Seal all fragments and names from typed columns against the same sorted row dictionary.
+// For example, the binary fragment {"other":1} and the typed field "k" both need entries.
 struct Residuals {
     std::optional<VariantBatchBuilder> batch;
     std::vector<arrow::BinaryBuilder*> destinations;
+    DorisVector<StringRef> shredded_keys;
 
     VariantBatchBuilder::Row begin(arrow::BinaryBuilder& dest) {
         if (!batch) {
@@ -495,8 +496,23 @@ struct Residuals {
     }
 
     arrow::Status finish(arrow::BinaryBuilder& metadata) {
+        // A fully shredded object still needs metadata even when it has no binary fragments.
         if (!batch) {
-            return metadata.Append(VARIANT_EMPTY_METADATA.data(), VARIANT_EMPTY_METADATA.size());
+            // An empty object has no names to intern.
+            if (shredded_keys.empty()) {
+                return metadata.Append(VARIANT_EMPTY_METADATA.data(),
+                                       VARIANT_EMPTY_METADATA.size());
+            }
+            VariantMetadataBuilder dictionary;
+            for (const auto& key : shredded_keys) {
+                dictionary.register_key(key);
+            }
+            dictionary.seal();
+            return append_binary(metadata, dictionary.encoded_metadata());
+        }
+        // Seal once so every fragment is encoded with IDs from the complete dictionary.
+        for (const auto& key : shredded_keys) {
+            batch->register_metadata_key(key);
         }
         auto encoded = batch->finish_batch();
         for (size_t i = 0; i < destinations.size(); ++i) {
@@ -527,6 +543,8 @@ arrow::Status append_object(arrow::BinaryBuilder& fallback, arrow::StructBuilder
             partial = true;
         } else {
             matches[index] = member;
+            // The object's key is present even when its wrapper falls back to binary value.
+            residuals.shredded_keys.push_back(name);
         }
     }
     if (partial) {

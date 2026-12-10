@@ -59,6 +59,18 @@ VariantRef fragment(const arrow::StructArray& root, const arrow::BinaryArray& re
     return {{metadata.data(), metadata.size()}, {value.data(), value.size()}};
 }
 
+void expect_shredded_metadata_keys(const arrow::StructArray& root, int row,
+                                   std::initializer_list<std::string_view> keys) {
+    const auto encoded = bytes(root, 0).GetView(row);
+    const VariantMetadataRef metadata {encoded.data(), encoded.size()};
+    EXPECT_TRUE(metadata.sorted_strings());
+    ASSERT_EQ(metadata.dict_size(), keys.size());
+    uint32_t index = 0;
+    for (const auto key : keys) {
+        EXPECT_EQ(metadata.key_at(index++), StringRef(key.data(), key.size()));
+    }
+}
+
 TEST(VariantShreddingEncoderTest, ParsesExplicitSchemaAndRejectsInvalidLayouts) {
     std::shared_ptr<arrow::DataType> type;
     ASSERT_TRUE(
@@ -115,16 +127,16 @@ TEST(VariantShreddingEncoderTest, EncodesMissingAndNullAndUsesOneDictionaryForNe
                         .ok());
     auto first = variants({R"({"k":4,"object":{"n":8}})", R"({})", R"({"k":null})", "null", "false",
                            R"([{"arrayKey":1}])"});
-    auto second = variants(
-            {R"({"k":[{"arrayKey":2}],"object":{"n":{"deepKey":7},"r":6},"z":9})", R"({"k":10})"});
+    auto second = variants({R"({"k":[{"arrayKey":2}],"object":{"n":{"deepKey":7},"r":6},"z":9})",
+                            R"({"k":10})", R"({"object":{}})", R"({"k":11})"});
     auto builder = arrow::MakeBuilder(type).ValueOrDie();
     auto& values = static_cast<arrow::StructBuilder&>(*builder);
     ASSERT_TRUE(ParquetVariantShreddingEncoder::append(*first, {}, 0, first->size(), values).ok());
-    const std::array<uint8_t, 2> nulls {0, 1};
+    const std::array<uint8_t, 4> nulls {0, 0, 0, 1};
     ASSERT_TRUE(
             ParquetVariantShreddingEncoder::append(*second, nulls, 0, second->size(), values).ok());
     auto result = finish(values);
-    ASSERT_EQ(result->length(), 8);
+    ASSERT_EQ(result->length(), 10);
     const auto& top = group(*result, 2);
     const auto& k = group(top, 0);
     const auto& nested = group(top, 1);
@@ -135,17 +147,20 @@ TEST(VariantShreddingEncoderTest, EncodesMissingAndNullAndUsesOneDictionaryForNe
             std::string_view(VARIANT_EMPTY_METADATA.data(), VARIANT_EMPTY_METADATA.size());
 
     EXPECT_EQ(ints.Value(0), 4);
-    EXPECT_EQ(bytes(*result, 0).GetView(0), empty);
+    expect_shredded_metadata_keys(*result, 0, {"k", "n", "object"});
     EXPECT_TRUE(bytes(*result, 1).IsNull(0));
+    EXPECT_EQ(bytes(*result, 0).GetView(1), empty);
     EXPECT_TRUE(bytes(*result, 1).IsNull(1)); // {} still has a present typed_value.
     EXPECT_TRUE(k.IsValid(1));
     EXPECT_TRUE(bytes(k, 0).IsNull(1));
     EXPECT_TRUE(ints.IsNull(1));
+    expect_shredded_metadata_keys(*result, 2, {"k"});
     EXPECT_EQ(bytes(k, 0).GetView(2), std::string_view("\0", 1));
     EXPECT_TRUE(ints.IsNull(2));
     EXPECT_EQ(bytes(*result, 0).GetView(3), empty);
     EXPECT_EQ(bytes(*result, 1).GetView(3), std::string_view("\0", 1));
     EXPECT_TRUE(top.IsNull(3));
+    EXPECT_EQ(bytes(*result, 0).GetView(4), empty);
     EXPECT_FALSE(fragment(*result, bytes(*result, 1), 4).get_bool());
     EXPECT_TRUE(top.IsNull(4));
     auto array = fragment(*result, bytes(*result, 1), 5);
@@ -155,12 +170,8 @@ TEST(VariantShreddingEncoderTest, EncodesMissingAndNullAndUsesOneDictionaryForNe
     EXPECT_EQ(member.get_int(), 1);
 
     auto residual = fragment(*result, bytes(*result, 1), 6);
-    ASSERT_TRUE(residual.metadata.sorted_strings());
-    ASSERT_EQ(residual.metadata.dict_size(), 4);
-    EXPECT_EQ(residual.metadata.key_at(0), StringRef("arrayKey"));
-    EXPECT_EQ(residual.metadata.key_at(1), StringRef("deepKey"));
-    EXPECT_EQ(residual.metadata.key_at(2), StringRef("r"));
-    EXPECT_EQ(residual.metadata.key_at(3), StringRef("z"));
+    expect_shredded_metadata_keys(*result, 6,
+                                  {"arrayKey", "deepKey", "k", "n", "object", "r", "z"});
     EXPECT_EQ(residual.num_elements(), 1);
     EXPECT_FALSE(residual.object_find(StringRef("k"), &member));
     EXPECT_FALSE(residual.object_find(StringRef("object"), &member));
@@ -174,7 +185,35 @@ TEST(VariantShreddingEncoderTest, EncodesMissingAndNullAndUsesOneDictionaryForNe
     EXPECT_EQ(member.get_int(), 6);
     ASSERT_TRUE(fragment(*result, bytes(n, 0), 6).object_find(StringRef("deepKey"), &member));
     EXPECT_EQ(member.get_int(), 7);
-    EXPECT_TRUE(result->IsNull(7));
+    expect_shredded_metadata_keys(*result, 7, {"k"});
+    EXPECT_EQ(ints.Value(7), 10);
+    EXPECT_TRUE(nested_data.IsNull(7));
+    expect_shredded_metadata_keys(*result, 8, {"object"});
+    EXPECT_TRUE(nested_data.IsValid(8));
+    EXPECT_TRUE(result->IsNull(9));
+}
+
+TEST(VariantShreddingEncoderTest, DeduplicatesNamesAcrossShreddedFieldsAndResiduals) {
+    std::shared_ptr<arrow::DataType> type;
+    ASSERT_TRUE(ParquetVariantShreddingEncoder::parse_schema(
+                        R"({"k":"int64","object":{"k":"int64","n":"int64"}})", &type)
+                        .ok());
+    auto column = variants({R"({"k":4,"object":{"k":5,"n":{"k":6}}})"});
+    auto builder = arrow::MakeBuilder(type).ValueOrDie();
+    auto& values = static_cast<arrow::StructBuilder&>(*builder);
+    ASSERT_TRUE(
+            ParquetVariantShreddingEncoder::append(*column, {}, 0, column->size(), values).ok());
+    auto result = finish(values);
+
+    expect_shredded_metadata_keys(*result, 0, {"k", "n", "object"});
+    const auto& top = group(*result, 2);
+    const auto& nested = group(group(top, 1), 1);
+    EXPECT_EQ(static_cast<const arrow::Int64Array&>(*group(top, 0).field(1)).Value(0), 4);
+    EXPECT_EQ(static_cast<const arrow::Int64Array&>(*group(nested, 0).field(1)).Value(0), 5);
+    auto residual = fragment(*result, bytes(group(nested, 1), 0), 0);
+    VariantRef member;
+    ASSERT_TRUE(residual.object_find(StringRef("k"), &member));
+    EXPECT_EQ(member.get_int(), 6);
 }
 
 TEST(VariantShreddingEncoderTest, DoesNotInferForUnsupportedOrNullInput) {
