@@ -20,6 +20,9 @@
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 
+#include <algorithm>
+#include <array>
+
 #include "core/string_ref.h"
 #include "gtest/gtest_pred_impl.h"
 
@@ -171,6 +174,22 @@ TEST(VStringFunctionsTest, Ltrim) {
     res = VStringFunctions::ltrim<true>(begin, end, remove_chr);
     EXPECT_EQ(14, end - res);
     EXPECT_EQ(0, strncmp(reinterpret_cast<const char*>(res), "abchello world", 14));
+}
+
+TEST(VStringFunctionsTest, TrimHighBitByte) {
+    const char remove_byte = '\xE4';
+    const StringRef remove_str(&remove_byte, 1);
+
+    for (const size_t count : {1U, 33U}) {
+        std::array<uint8_t, 128> bytes {};
+        auto* begin = bytes.data() + 32;
+        auto* end = begin + 2 * count + 1;
+        std::fill(begin, end, static_cast<uint8_t>(remove_byte));
+        begin[count] = 'x';
+
+        EXPECT_EQ(begin + count, VStringFunctions::ltrim<true>(begin, end, remove_str));
+        EXPECT_EQ(begin + count + 1, VStringFunctions::rtrim<true>(begin, end, remove_str));
+    }
 }
 
 TEST(VStringFunctionsTest, IterateUtf8WithLimitLength) {

@@ -23,12 +23,15 @@
 #include <vector>
 
 #include "exec/pipeline/dependency.h"
+#include "exec/spill/local_spill_data_dir.h"
 #include "exec/spill/spill_file_manager.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/runtime_profile.h"
 #include "storage/olap_define.h"
 #include "testutil/column_helper.h"
+#include "testutil/mock/mock_fragment_manager.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -253,9 +256,7 @@ TEST_F(MultiCastDataStreamerTest, MultiTest) {
 
 TEST_F(MultiCastDataStreamerTest, SpillTest) {
     state.set_enable_spill(true);
-    auto exchg_node_buffer_size_bytes = config::exchg_node_buffer_size_bytes;
-    config::exchg_node_buffer_size_bytes = 1;
-    Defer defer {[&] { config::exchg_node_buffer_size_bytes = exchg_node_buffer_size_bytes; }};
+    test::set_config(config::exchg_node_buffer_size_bytes, 1);
 
     std::vector<Block> blocks;
     const auto input_count = 50;

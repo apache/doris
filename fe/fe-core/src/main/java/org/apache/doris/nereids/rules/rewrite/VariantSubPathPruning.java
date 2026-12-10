@@ -336,7 +336,7 @@ public class VariantSubPathPruning implements CustomRewriter {
 
                     }
                     SlotReference outputSlot = new SlotReference(StatementScopeIdGenerator.newExprId(),
-                            entry.getValue().get(0).getName(), entry.getValue().get(0).getDataType(),
+                            entry.getValue().get(0).getName(), VariantType.INSTANCE,
                             true, ImmutableList.of());
                     outputs.add(outputSlot);
                     // update element to slot map

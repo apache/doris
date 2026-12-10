@@ -18,23 +18,25 @@
 // https://github.com/ClickHouse/ClickHouse/blob/master/src/Interpreters/tests/gtest_lru_file_cache.cpp
 // and modified by Doris
 
+#include <algorithm>
+
 #include "io/cache/block_file_cache_test_common.h"
+#include "io/cache/cache_context.h"
+#include "testutil/test_config.h"
+#include "util/defer_op.h"
 
 namespace doris::io {
 
-TEST_F(BlockFileCacheTest, test_lru_log_record_replay_dump_restore) {
+DORIS_TEST_CONFIG(BlockFileCacheTest, test_lru_log_record_replay_dump_restore) {
     config::enable_evict_file_cache_in_advance = false;
     config::file_cache_enter_disk_resource_limit_mode_percent = 99;
-    config::file_cache_background_lru_dump_interval_ms = 3000;
+    config::file_cache_background_lru_dump_interval_ms = 60 * 60 * 1000;
     config::file_cache_background_lru_dump_update_cnt_threshold = 0;
-    const auto old_replay_interval_ms = config::file_cache_background_lru_log_replay_interval_ms;
-    const auto old_tail_record_num = config::file_cache_background_lru_dump_tail_record_num;
-    Defer defer {[old_replay_interval_ms, old_tail_record_num] {
-        config::file_cache_background_lru_log_replay_interval_ms = old_replay_interval_ms;
-        config::file_cache_background_lru_dump_tail_record_num = old_tail_record_num;
-    }};
     config::file_cache_background_lru_log_replay_interval_ms = 60 * 60 * 1000;
     config::file_cache_background_lru_dump_tail_record_num = 5000000;
+}
+
+TEST_F(BlockFileCacheTest, test_lru_log_record_replay_dump_restore) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -206,8 +208,7 @@ TEST_F(BlockFileCacheTest, test_lru_log_record_replay_dump_restore) {
     ASSERT_EQ(offsets[3], 400000);
     ASSERT_EQ(offsets[4], 200000);
 
-    std::this_thread::sleep_for(
-            std::chrono::milliseconds(2 * config::file_cache_background_lru_dump_interval_ms));
+    cache.dump_lru_queues(/*force=*/false);
 
 #if 0
     // Verify all 4 dump files
@@ -407,16 +408,16 @@ TEST_F(BlockFileCacheTest, test_lru_log_record_replay_dump_restore) {
     }
 }
 
-TEST_F(BlockFileCacheTest, test_lru_duplicate_queue_entry_restore) {
+DORIS_TEST_CONFIG(BlockFileCacheTest, test_lru_duplicate_queue_entry_restore) {
     config::enable_evict_file_cache_in_advance = false;
     config::file_cache_enter_disk_resource_limit_mode_percent = 99;
-    config::file_cache_background_lru_dump_interval_ms = 3000;
+    config::file_cache_background_lru_dump_interval_ms = 60 * 60 * 1000;
     config::file_cache_background_lru_dump_update_cnt_threshold = 0;
-    const auto old_tail_record_num = config::file_cache_background_lru_dump_tail_record_num;
-    Defer defer {[old_tail_record_num] {
-        config::file_cache_background_lru_dump_tail_record_num = old_tail_record_num;
-    }};
+    config::file_cache_background_lru_log_replay_interval_ms = 60 * 60 * 1000;
     config::file_cache_background_lru_dump_tail_record_num = 5000000;
+}
+
+TEST_F(BlockFileCacheTest, test_lru_duplicate_queue_entry_restore) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -473,8 +474,8 @@ TEST_F(BlockFileCacheTest, test_lru_duplicate_queue_entry_restore) {
         blocks.clear();
     }
 
-    std::this_thread::sleep_for(
-            std::chrono::milliseconds(2 * config::file_cache_background_lru_dump_interval_ms));
+    ASSERT_GT(cache.replay_lru_logs_once(), 0);
+    cache.dump_lru_queues(/*force=*/false);
 
     // now we have NORMAL queue dump, let's copy the dump and name it as TTL to create dup
     std::filesystem::path src = cache_base_path / "lru_dump_normal.tail";
@@ -504,18 +505,13 @@ TEST_F(BlockFileCacheTest, test_lru_duplicate_queue_entry_restore) {
     }
 }
 
-TEST_F(BlockFileCacheTest, need_update_lru_blocks_hard_cap) {
-    std::string cache_base_path = caches_dir / "cache_need_update_lru_blocks_hard_cap" / "";
-    const auto old_update_interval_ms = config::file_cache_background_block_lru_update_interval_ms;
-    const auto old_update_queue_max_size =
-            config::file_cache_background_block_lru_update_queue_max_size;
-    Defer defer {[old_update_interval_ms, old_update_queue_max_size] {
-        config::file_cache_background_block_lru_update_interval_ms = old_update_interval_ms;
-        config::file_cache_background_block_lru_update_queue_max_size = old_update_queue_max_size;
-    }};
-
+DORIS_TEST_CONFIG(BlockFileCacheTest, need_update_lru_blocks_hard_cap) {
     config::file_cache_background_block_lru_update_interval_ms = 60 * 60 * 1000;
     config::file_cache_background_block_lru_update_queue_max_size = 2;
+}
+
+TEST_F(BlockFileCacheTest, need_update_lru_blocks_hard_cap) {
+    std::string cache_base_path = caches_dir / "cache_need_update_lru_blocks_hard_cap" / "";
 
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
@@ -537,7 +533,7 @@ TEST_F(BlockFileCacheTest, need_update_lru_blocks_hard_cap) {
 
     io::BlockFileCache cache(cache_base_path, settings);
     ASSERT_TRUE(cache.initialize());
-    wait_until_cache_ready(cache);
+    ASSERT_TRUE(wait_until_cache_ready(cache));
 
     io::CacheContext context;
     ReadStatistics rstats;
@@ -566,18 +562,21 @@ TEST_F(BlockFileCacheTest, need_update_lru_blocks_hard_cap) {
     }
 }
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, cached_remote_file_reader_direct_read_order_check) {
+    config::enable_read_cache_file_directly = true;
+    config::enable_file_cache_async_touch_on_get_or_set = false;
+    config::file_cache_background_block_lru_update_interval_ms = 10;
+}
+
+extern bvar::Adder<uint64_t> g_read_cache_direct_whole_num;
+
 TEST_F(BlockFileCacheTest, cached_remote_file_reader_direct_read_order_check) {
     std::string cache_base_path = caches_dir / "cache_direct_read_order_check" / "";
-    config::enable_read_cache_file_directly = true;
-    config::file_cache_background_block_lru_update_interval_ms = 1000;
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
     fs::create_directories(cache_base_path);
 
-    TUniqueId query_id;
-    query_id.hi = 1;
-    query_id.lo = 1;
     io::FileCacheSettings settings;
     settings.query_queue_size = 6291456;
     settings.query_queue_elements = 6;
@@ -588,14 +587,16 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_direct_read_order_check) {
     settings.capacity = 8388608;
     settings.max_file_block_size = 1048576;
 
-    ASSERT_TRUE(FileCacheFactory::instance()->create_file_cache(cache_base_path, settings).ok());
-    auto cache = FileCacheFactory::instance()->_path_to_cache[cache_base_path];
-    for (int i = 0; i < 100; i++) {
-        if (cache->get_async_open_success()) {
-            break;
-        };
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
+    auto* factory = FileCacheFactory::instance();
+    ASSERT_TRUE(factory->create_file_cache(cache_base_path, settings).ok());
+    Defer cleanup {[&] {
+        factory->_path_to_cache.clear();
+        factory->_caches.clear();
+        factory->_capacity = 0;
+        fs::remove_all(cache_base_path);
+    }};
+    auto* cache = factory->_path_to_cache.at(cache_base_path);
+    ASSERT_TRUE(wait_until_cache_ready(*cache));
     FileReaderSPtr local_reader;
     ASSERT_TRUE(global_local_filesystem()->open_file(tmp_file, &local_reader));
     io::FileReaderOptions opts;
@@ -611,80 +612,57 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_direct_read_order_check) {
     io_ctx.file_cache_stats = &stats;
     size_t bytes_read = 0;
 
-    // read
-    ASSERT_TRUE(reader->read_at(0, Slice(buffer.data(), buffer.size()), &bytes_read, &io_ctx).ok());
-    // order are updated in batch, so wait the former batch complete
-    std::this_thread::sleep_for(std::chrono::milliseconds(
-            2 * config::file_cache_background_block_lru_update_interval_ms));
-    ASSERT_TRUE(
-            reader->read_at(1024 * 1024, Slice(buffer.data(), buffer.size()), &bytes_read, &io_ctx)
-                    .ok());
-    std::this_thread::sleep_for(std::chrono::milliseconds(
-            2 * config::file_cache_background_block_lru_update_interval_ms));
-    ASSERT_TRUE(reader->read_at(1024 * 1024 * 2, Slice(buffer.data(), buffer.size()), &bytes_read,
-                                &io_ctx)
+    auto read = [&](size_t offset) {
+        ASSERT_TRUE(
+                reader->read_at(offset, Slice(buffer.data(), buffer.size()), &bytes_read, &io_ctx)
                         .ok());
-    std::this_thread::sleep_for(std::chrono::milliseconds(
-            2 * config::file_cache_background_block_lru_update_interval_ms));
-    // check inital order
-    std::vector<size_t> initial_offsets;
-    for (auto it = cache->_normal_queue.begin(); it != cache->_normal_queue.end(); ++it) {
-        initial_offsets.push_back(it->offset);
-    }
-    ASSERT_EQ(initial_offsets.size(), 3);
-    ASSERT_EQ(initial_offsets[0], 0);
-    ASSERT_EQ(initial_offsets[1], 1024 * 1024);
-    ASSERT_EQ(initial_offsets[2], 1024 * 1024 * 2);
+        ASSERT_EQ(bytes_read, buffer.size());
+    };
+    auto queue_offsets = [&] {
+        std::lock_guard lock(cache->_mutex);
+        std::vector<size_t> offsets;
+        for (const auto& entry : cache->_normal_queue) {
+            offsets.push_back(entry.offset);
+        }
+        return offsets;
+    };
 
-    // read same but different order
-    ASSERT_TRUE(reader->read_at(1024 * 1024 * 2, Slice(buffer.data(), buffer.size()), &bytes_read,
-                                &io_ctx)
-                        .ok());
-    std::this_thread::sleep_for(std::chrono::milliseconds(
-            2 * config::file_cache_background_block_lru_update_interval_ms));
-    ASSERT_TRUE(
-            reader->read_at(1024 * 1024, Slice(buffer.data(), buffer.size()), &bytes_read, &io_ctx)
-                    .ok());
-    std::this_thread::sleep_for(std::chrono::milliseconds(
-            2 * config::file_cache_background_block_lru_update_interval_ms));
-    ASSERT_TRUE(reader->read_at(0, Slice(buffer.data(), buffer.size()), &bytes_read, &io_ctx).ok());
-    std::this_thread::sleep_for(std::chrono::milliseconds(
-            2 * config::file_cache_background_block_lru_update_interval_ms));
-
-    // check order after update
-    std::vector<size_t> updated_offsets;
-    for (auto it = cache->_normal_queue.begin(); it != cache->_normal_queue.end(); ++it) {
-        updated_offsets.push_back(it->offset);
+    const std::vector<size_t> read_offsets {0, 1_mb, 2_mb};
+    for (size_t offset : read_offsets) {
+        ASSERT_NO_FATAL_FAILURE(read(offset));
     }
-    ASSERT_EQ(updated_offsets.size(), 3);
-    ASSERT_EQ(updated_offsets[0], 1024 * 1024 * 2);
-    ASSERT_EQ(updated_offsets[1], 1024 * 1024);
-    ASSERT_EQ(updated_offsets[2], 0);
+    auto expected_order = read_offsets;
+    ASSERT_EQ(queue_offsets(), expected_order);
+
+    for (auto it = read_offsets.rbegin(); it != read_offsets.rend(); ++it) {
+        const auto direct_reads = g_read_cache_direct_whole_num.get_value();
+        const auto completed_batches = cache->_update_lru_blocks_latency_us->count();
+        ASSERT_NO_FATAL_FAILURE(read(*it));
+        ASSERT_EQ(g_read_cache_direct_whole_num.get_value(), direct_reads + 1);
+
+        // The reader enqueues a touch. The latency recorder is updated after the batch is applied.
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (cache->_update_lru_blocks_latency_us->count() == completed_batches &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_GT(cache->_update_lru_blocks_latency_us->count(), completed_batches);
+        const auto touched = std::find(expected_order.begin(), expected_order.end(), *it);
+        std::rotate(touched, touched + 1, expected_order.end());
+        ASSERT_EQ(queue_offsets(), expected_order);
+    }
 
     EXPECT_TRUE(reader->close().ok());
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
-    FileCacheFactory::instance()->_caches.clear();
-    FileCacheFactory::instance()->_path_to_cache.clear();
-    FileCacheFactory::instance()->_capacity = 0;
+}
+
+DORIS_TEST_CONFIG(BlockFileCacheTest, get_or_set_hit_order_check) {
+    config::enable_file_cache_async_touch_on_get_or_set = true;
+    config::file_cache_background_block_lru_update_interval_ms = 200;
+    config::file_cache_background_block_lru_update_qps_limit = 100000;
 }
 
 TEST_F(BlockFileCacheTest, get_or_set_hit_order_check) {
     std::string cache_base_path = caches_dir / "cache_get_or_set_hit_order_check" / "";
-
-    const auto old_async_touch = config::enable_file_cache_async_touch_on_get_or_set;
-    const auto old_update_interval_ms = config::file_cache_background_block_lru_update_interval_ms;
-    const auto old_update_qps_limit = config::file_cache_background_block_lru_update_qps_limit;
-    Defer defer {[old_async_touch, old_update_interval_ms, old_update_qps_limit] {
-        config::enable_file_cache_async_touch_on_get_or_set = old_async_touch;
-        config::file_cache_background_block_lru_update_interval_ms = old_update_interval_ms;
-        config::file_cache_background_block_lru_update_qps_limit = old_update_qps_limit;
-    }};
-
-    config::enable_file_cache_async_touch_on_get_or_set = true;
-    config::file_cache_background_block_lru_update_interval_ms = 200;
-    config::file_cache_background_block_lru_update_qps_limit = 100000;
 
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);

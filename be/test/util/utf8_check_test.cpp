@@ -17,6 +17,7 @@
 
 #include "util/utf8_check.h"
 
+#include <gen_cpp/PlanNodes_types.h>
 #include <gtest/gtest.h>
 
 #include <cstring>

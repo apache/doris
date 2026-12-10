@@ -22,6 +22,7 @@ import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.ExprId;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
@@ -37,6 +38,7 @@ import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.statistics.model.Statistics;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 
 import java.util.Collection;
 import java.util.List;
@@ -48,41 +50,68 @@ public class PhysicalTVFRelation extends PhysicalRelation implements TVFRelation
 
     protected final TableValuedFunction function;
     protected final ImmutableList<Slot> operativeSlots;
+    protected final ImmutableList<Expression> searchPrefilter;
+    private final Optional<List<Slot>> boundSearchOutput;
 
     public PhysicalTVFRelation(RelationId id, TableValuedFunction function, Collection<Slot> operativeSlots,
             LogicalProperties logicalProperties) {
-        super(id, PlanType.PHYSICAL_TVF_RELATION, Optional.empty(), logicalProperties);
-        this.operativeSlots = ImmutableList.copyOf(operativeSlots);
-        this.function = Objects.requireNonNull(function, "function can not be null");
+        this(id, function, operativeSlots, logicalProperties, ImmutableList.of());
+    }
+
+    public PhysicalTVFRelation(RelationId id, TableValuedFunction function, Collection<Slot> operativeSlots,
+            LogicalProperties logicalProperties, List<Expression> searchPrefilter) {
+        this(id, function, operativeSlots, Optional.empty(), logicalProperties,
+                PhysicalProperties.ANY, null, searchPrefilter);
     }
 
     public PhysicalTVFRelation(RelationId id, TableValuedFunction function, Collection<Slot> operativeSlots,
             Optional<GroupExpression> groupExpression,
             LogicalProperties logicalProperties, PhysicalProperties physicalProperties, Statistics statistics) {
+        this(id, function, operativeSlots, groupExpression, logicalProperties, physicalProperties,
+                statistics, ImmutableList.of());
+    }
+
+    /** Create a physical TVF relation with native search prefilters and their required slots. */
+    public PhysicalTVFRelation(RelationId id, TableValuedFunction function, Collection<Slot> operativeSlots,
+            Optional<GroupExpression> groupExpression, LogicalProperties logicalProperties,
+            PhysicalProperties physicalProperties, Statistics statistics, List<Expression> searchPrefilter) {
         super(id, PlanType.PHYSICAL_TVF_RELATION, groupExpression,
                 logicalProperties, physicalProperties, statistics);
-        this.operativeSlots = ImmutableList.copyOf(operativeSlots);
+        this.searchPrefilter = ImmutableList.copyOf(searchPrefilter);
+        this.boundSearchOutput = searchPrefilter.isEmpty() ? Optional.empty()
+                : Optional.of(logicalProperties.getOutput());
+        this.operativeSlots = ImmutableSet.<Slot>builder().addAll(operativeSlots)
+                .addAll(getInputSlots()).build().asList();
         this.function = Objects.requireNonNull(function, "function can not be null");
     }
 
     @Override
     public PhysicalTVFRelation withGroupExpression(Optional<GroupExpression> groupExpression) {
         return AbstractPlan.copyWithSameId(this, () -> new PhysicalTVFRelation(relationId, function, operativeSlots,
-                groupExpression, getLogicalProperties(), physicalProperties, statistics));
+                groupExpression, getLogicalProperties(), physicalProperties, statistics, searchPrefilter));
     }
 
     @Override
     public Plan withGroupExprLogicalPropChildren(Optional<GroupExpression> groupExpression,
             Optional<LogicalProperties> logicalProperties, List<Plan> children) {
         return AbstractPlan.copyWithSameId(this, () -> new PhysicalTVFRelation(relationId, function, operativeSlots,
-                groupExpression, logicalProperties.get(), physicalProperties, statistics));
+                groupExpression, logicalProperties.get(), physicalProperties, statistics, searchPrefilter));
     }
 
     @Override
     public PhysicalPlan withPhysicalPropertiesAndStats(PhysicalProperties physicalProperties,
             Statistics statistics) {
         return AbstractPlan.copyWithSameId(this, () -> new PhysicalTVFRelation(relationId, function, operativeSlots,
-                Optional.empty(), getLogicalProperties(), physicalProperties, statistics));
+                Optional.empty(), getLogicalProperties(), physicalProperties, statistics, searchPrefilter));
+    }
+
+    public List<Expression> getSearchPrefilter() {
+        return searchPrefilter;
+    }
+
+    @Override
+    public List<Expression> getExpressions() {
+        return searchPrefilter;
     }
 
     public List<Slot> getOperativeSlots() {
@@ -101,12 +130,13 @@ public class PhysicalTVFRelation extends PhysicalRelation implements TVFRelation
             return false;
         }
         PhysicalTVFRelation that = (PhysicalTVFRelation) o;
-        return Objects.equals(function, that.function) && Objects.equals(operativeSlots, that.operativeSlots);
+        return Objects.equals(function, that.function) && Objects.equals(operativeSlots, that.operativeSlots)
+                && searchPrefilter.equals(that.searchPrefilter);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), function);
+        return Objects.hash(super.hashCode(), function, searchPrefilter);
     }
 
     @Override
@@ -121,6 +151,9 @@ public class PhysicalTVFRelation extends PhysicalRelation implements TVFRelation
 
     @Override
     public List<Slot> computeOutput() {
+        if (boundSearchOutput.isPresent()) {
+            return boundSearchOutput.get();
+        }
         IdGenerator<ExprId> exprIdGenerator = StatementScopeIdGenerator.getExprIdGenerator();
         return function.getTable().getBaseSchema()
                 .stream()

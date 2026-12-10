@@ -39,12 +39,14 @@
 #include <functional>
 #include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "common/config.h"
 #include "exec/scan/file_scan_range_utils.h"
+#include "exec/scan/split_source_connector.h"
 #include "exec/sink/load_stream_stub.h"
 #include "exec/sink/writer/maxcompute/vmc_table_writer.h"
 #include "gen_cpp/FrontendService.h"
@@ -54,17 +56,24 @@
 #include "gen_cpp/internal_service.pb.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
+#include "runtime/query_context.h"
 #include "runtime/runtime_state.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/brpc_client_cache.h"
 #include "util/client_cache.h"
 #include "util/client_connection_provider.h"
+#include "util/debug/leak_annotations.h"
 #include "util/debug/leakcheck_disabler.h"
 #include "util/defer_op.h"
 #include "util/dns_cache.h"
 #include "util/private_rpc_tls.h"
 #include "util/thrift_rpc_helper.h"
 #include "util/thrift_server.h"
+
+// POSIX leaves declaring environ to the program: glibc's <unistd.h> declares it under
+// _GNU_SOURCE, macOS's does not.
+extern char** environ;
 
 namespace doris {
 namespace {
@@ -102,33 +111,19 @@ protected:
     static void TearDownTestSuite() { certificates.reset(); }
 
     void SetUp() override {
-        _enabled = config::enable_tls;
-        _excluded = config::tls_excluded_protocols;
-        _mode = config::tls_verify_mode;
-        _certificate = config::tls_certificate_path;
-        _key = config::tls_private_key_path;
-        _ca = config::tls_ca_certificate_path;
-        _refresh = config::tls_cert_refresh_interval_seconds;
-        _connect_timeout = config::thrift_connect_timeout_seconds;
-        config::tls_cert_refresh_interval_seconds = 0;
-        config::enable_tls = true;
-        config::tls_excluded_protocols = "http,arrowflight";
-        config::tls_verify_mode = "verify_fail_if_no_peer_cert";
-        config::tls_certificate_path = path("be.pem");
-        config::tls_private_key_path = path("be.key");
-        config::tls_ca_certificate_path = path("ca.pem");
+        test::set_config(config::tls_certificate_path, path("be.pem"));
+        test::set_config(config::tls_private_key_path, path("be.key"));
+        test::set_config(config::tls_ca_certificate_path, path("ca.pem"));
+
+        // TLS rejection can close the peer before Thrift sends its alert. Match the initialized
+        // BE's SIGPIPE policy so the transport reports the rejection to the test.
+        struct sigaction ignored_pipe_action {};
+        ignored_pipe_action.sa_handler = SIG_IGN;
+        sigemptyset(&ignored_pipe_action.sa_mask);
+        ASSERT_EQ(sigaction(SIGPIPE, &ignored_pipe_action, &_previous_pipe_action), 0);
     }
 
-    void TearDown() override {
-        config::enable_tls = _enabled;
-        config::tls_excluded_protocols = _excluded;
-        config::tls_verify_mode = _mode;
-        config::tls_certificate_path = _certificate;
-        config::tls_private_key_path = _key;
-        config::tls_ca_certificate_path = _ca;
-        config::tls_cert_refresh_interval_seconds = _refresh;
-        config::thrift_connect_timeout_seconds = _connect_timeout;
-    }
+    void TearDown() override { EXPECT_EQ(sigaction(SIGPIPE, &_previous_pipe_action, nullptr), 0); }
 
     static std::string path(const std::string& name) {
         return (certificates->path() / name).string();
@@ -160,6 +155,43 @@ protected:
                                std::string("\0\xfe", 2));
         expect_file_encryption(iceberg.delete_files[1].encryption_info, 'e',
                                std::string("\0\xfd", 2));
+    }
+
+    static void expect_cached_split(ClientCache<FrontendServiceClient>* cache,
+                                    const TNetworkAddress& address, int64_t uuid,
+                                    ThriftServer* server, int64_t expected_connections) {
+        Status status;
+        FrontendServiceConnection connection(cache, address, 3000, &status, 0, uuid);
+        ASSERT_TRUE(status.ok()) << status;
+        expect_successful_split(connection);
+        EXPECT_EQ(expected_connections, server->thrift_connections_total->value());
+    }
+
+    static void expect_late_incarnation_return(ClientCache<FrontendServiceClient>* cache,
+                                               const TNetworkAddress& address, ThriftServer* server,
+                                               int64_t expected_connections) {
+        Status status;
+        FrontendServiceClient* second_client = nullptr;
+        std::unique_ptr<FrontendServiceConnection> second;
+        {
+            FrontendServiceConnection first(cache, address, 3000, &status, 0, 100);
+            ASSERT_TRUE(status.ok()) << status;
+            expect_successful_split(first);
+            // Return the old process's in-flight connection before the new one, leaving it first
+            // in the idle list. A new query must still select the new incarnation's connection.
+            second = std::make_unique<FrontendServiceConnection>(cache, address, 3000, &status, 0,
+                                                                 101);
+            ASSERT_TRUE(status.ok()) << status;
+            expect_successful_split(*second);
+            second_client = second->operator->();
+            EXPECT_NE(first.operator->(), second_client);
+        }
+        second.reset();
+        FrontendServiceConnection reused(cache, address, 3000, &status, 0, 101);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(second_client, reused.operator->());
+        expect_successful_split(reused);
+        EXPECT_EQ(expected_connections, server->thrift_connections_total->value());
     }
 
     static void configure_test_channel(brpc::ChannelOptions* options, const std::string& mode) {
@@ -230,15 +262,15 @@ protected:
     }
 
 private:
-    bool _enabled;
-    int _refresh;
-    int _connect_timeout;
-    std::string _excluded;
-    std::string _mode;
-    std::string _certificate;
-    std::string _key;
-    std::string _ca;
+    struct sigaction _previous_pipe_action {};
 };
+
+DORIS_TEST_SUITE_CONFIG(InternalRpcTlsTest) {
+    config::tls_cert_refresh_interval_seconds = 0;
+    config::enable_tls = true;
+    config::tls_excluded_protocols = "http,arrowflight";
+    config::tls_verify_mode = "verify_fail_if_no_peer_cert";
+}
 
 class TlsEchoService final : public PBackendService {
 public:
@@ -304,6 +336,89 @@ public:
     }
 };
 
+class DelayedSplitService final : public FrontendServiceNull {
+public:
+    static constexpr int64_t FE_UUID = (1LL << 40) + 100;
+
+    DelayedSplitService() : _released(_release.get_future().share()) {}
+
+    void release_first() {
+        std::call_once(_release_once, [&] { _release.set_value(); });
+    }
+
+    void fetchSplitBatch(TFetchSplitBatchResult& result,
+                         const TFetchSplitBatchRequest& request) override {
+        EXPECT_EQ(FE_UUID, request.fe_process_uuid);
+        if (request.split_source_id == 7) {
+            first_calls.fetch_add(1);
+            // Hold a consumed batch until the first caller times out. Its response must never
+            // become the next query's batch, even though the FE process has not restarted.
+            _released.wait();
+        } else {
+            EXPECT_EQ(8, request.split_source_id);
+            second_calls.fetch_add(1);
+        }
+        TFileRangeDesc range;
+        range.__set_path(request.split_source_id == 7 ? "first-query.parquet"
+                                                      : "second-query.parquet");
+        TFileScanRange files;
+        files.__set_ranges({range});
+        TExternalScanRange external;
+        external.__set_file_scan_range(files);
+        TScanRange scan;
+        scan.__set_ext_scan_range(external);
+        TScanRangeLocations location;
+        location.__set_scan_range(scan);
+        result.__set_splits({location});
+        result.__set_status(TStatus());
+        result.status.__set_status_code(TStatusCode::OK);
+    }
+
+    std::atomic_int first_calls {0};
+    std::atomic_int second_calls {0};
+
+private:
+    std::promise<void> _release;
+    std::shared_future<void> _released;
+    std::once_flag _release_once;
+};
+
+Status fetch_test_source(const TNetworkAddress& address, int64_t source_id, bool* has_next,
+                         TFileRangeDesc* range) {
+    TQueryOptions options;
+    options.__set_query_type(TQueryType::SELECT);
+    options.__set_mem_limit(128L * 1024 * 1024);
+    options.__set_query_slot_count(1);
+    options.__set_execution_timeout(30);
+    options.__set_fe_process_uuid(DelayedSplitService::FE_UUID);
+    TUniqueId query_id;
+    query_id.__set_hi(1);
+    query_id.__set_lo(source_id);
+    auto* env = ExecEnv::GetInstance();
+    auto query = QueryContext::create_shared(query_id, env, options, address, true, address,
+                                             QuerySource::INTERNAL_FRONTEND);
+    RuntimeState state(query_id, 0, options, TQueryGlobals(), env, query.get());
+    RemoteSplitSourceConnector source(&state, nullptr, source_id, 1, 1);
+    std::atomic_bool scanner_stop {false};
+    return source.get_next(has_next, range, &scanner_stop);
+}
+
+void expect_late_response_isolation(const TNetworkAddress& address, DelayedSplitService* handler) {
+    bool has_next = true;
+    TFileRangeDesc range;
+    auto first = fetch_test_source(address, 7, &has_next, &range);
+    ASSERT_TRUE(first.is<ErrorCode::IO_ERROR>()) << first;
+    EXPECT_FALSE(has_next);
+    ASSERT_EQ(1, handler->first_calls.load());
+    handler->release_first();
+    auto second = fetch_test_source(address, 8, &has_next, &range);
+    ASSERT_TRUE(second.ok()) << second;
+    EXPECT_TRUE(has_next);
+    EXPECT_EQ("second-query.parquet", range.path);
+    EXPECT_EQ(1, handler->first_calls.load());
+    EXPECT_EQ(1, handler->second_calls.load());
+}
+
 class PlainBrokerService final : public TPaloBrokerServiceNull {
 public:
     void ping(TBrokerOperationStatus& result, const TBrokerPingBrokerRequest&) override {
@@ -348,7 +463,7 @@ TEST_F(InternalRpcTlsTest, JavaWriterCallbacksUseLocalPolicyInsteadOfSinkPropert
     EXPECT_EQ(options.at("fe_rpc_tls_ca_certificate_path"), config::tls_ca_certificate_path);
     EXPECT_EQ(options.at("fe_rpc_connect_timeout_ms"),
               std::to_string(static_cast<int64_t>(config::thrift_connect_timeout_seconds) * 1000));
-    config::tls_excluded_protocols += ",thrift";
+    test::set_config(config::tls_excluded_protocols, config::tls_excluded_protocols + ",thrift");
     EXPECT_EQ(writer._build_base_writer_params().at("fe_rpc_tls_enabled"), "false");
 }
 
@@ -387,16 +502,16 @@ TEST_F(InternalRpcTlsTest, NativeFileKeysRequireBothProtectedProtocolsAndAnExpli
 #endif
 
         for (const auto* excluded : {"brpc", "thrift"}) {
-            config::tls_excluded_protocols = excluded;
+            test::set_config(config::tls_excluded_protocols, excluded);
             EXPECT_FALSE(validate_file_scan_support(params, &range).ok());
         }
-        config::tls_excluded_protocols = "http,arrowflight";
-        config::enable_tls = false;
+        test::set_config(config::tls_excluded_protocols, "http,arrowflight");
+        test::set_config(config::enable_tls, false);
         EXPECT_FALSE(validate_file_scan_support(params, &range).ok());
-        config::enable_tls = true;
-        config::tls_verify_mode = "verify_peer";
+        test::set_config(config::enable_tls, true);
+        test::set_config(config::tls_verify_mode, "verify_peer");
         EXPECT_FALSE(validate_file_scan_support(params, &range).ok());
-        config::tls_verify_mode = "verify_fail_if_no_peer_cert";
+        test::set_config(config::tls_verify_mode, "verify_fail_if_no_peer_cert");
 
         // The physical reader requires the PME marker before it can consume file keys.
         range.__set_format_type(TFileFormatType::FORMAT_PARQUET);
@@ -413,8 +528,8 @@ TEST_F(InternalRpcTlsTest, LazySplitClientRejectsAnotherHostOnTheTrustedCa) {
 }
 
 TEST_F(InternalRpcTlsTest, LazySplitServerRejectsAnUntrustedClient) {
-    config::tls_certificate_path = path("untrusted.pem");
-    config::tls_private_key_path = path("untrusted.key");
+    test::set_config(config::tls_certificate_path, path("untrusted.pem"));
+    test::set_config(config::tls_private_key_path, path("untrusted.key"));
     EXPECT_FALSE(exchange("fe"));
 }
 
@@ -477,12 +592,11 @@ TEST_F(InternalRpcTlsTest, BrpcCacheReturnsNullForTlsConfigurationFailuresAndRec
             std::filesystem::copy_file(path(name), path("brpc-client-" + name),
                                        std::filesystem::copy_options::overwrite_existing);
         }
-        config::tls_certificate_path = path("brpc-client-be.pem");
-        config::tls_private_key_path = path("brpc-client-be.key");
-        config::tls_ca_certificate_path = path("brpc-client-ca.pem");
-        config::tls_verify_mode = "verify_fail_if_no_peer_cert";
+        test::set_config(config::tls_certificate_path, path("brpc-client-be.pem"));
+        test::set_config(config::tls_private_key_path, path("brpc-client-be.key"));
+        test::set_config(config::tls_ca_certificate_path, path("brpc-client-ca.pem"));
+        test::set_config(config::tls_verify_mode, "verify_fail_if_no_peer_cert");
     };
-    Defer restore_configuration {restore};
     auto probe = [](const std::shared_ptr<PBackendService_Stub>& stub) {
         ASSERT_NE(nullptr, stub);
         brpc::Controller controller;
@@ -501,7 +615,8 @@ TEST_F(InternalRpcTlsTest, BrpcCacheReturnsNullForTlsConfigurationFailuresAndRec
              [] { EXPECT_TRUE(std::filesystem::remove(path("brpc-client-be.key"))); }},
             {"missing CA",
              [] { EXPECT_TRUE(std::filesystem::remove(path("brpc-client-ca.pem"))); }},
-            {"unsupported verification", [] { config::tls_verify_mode = "verify_none"; }}};
+            {"unsupported verification",
+             [] { test::set_config(config::tls_verify_mode, "verify_none"); }}};
     for (const auto& [name, fault] : faults) {
         SCOPED_TRACE(name);
         restore();
@@ -574,7 +689,7 @@ TEST_F(InternalRpcTlsTest, InvalidTlsConfigurationCanDestroyAnUnstartedServer) {
     auto handler = std::make_shared<TlsHeartbeatService>();
     auto processor = std::make_shared<HeartbeatServiceProcessor>(handler);
     ThriftServer server("invalid-private-tls-test", processor, 0);
-    config::tls_certificate_path.clear();
+    test::set_config(config::tls_certificate_path, "");
     EXPECT_FALSE(rpc_tls::configure_thrift_server(&server, "127.0.0.1", 0).ok());
 }
 
@@ -593,7 +708,7 @@ TEST_F(InternalRpcTlsTest, IdleThriftPeerCannotKeepAnUnauthenticatedWorker) {
     using apache::thrift::protocol::TBinaryProtocol;
     using apache::thrift::transport::TBufferedTransport;
     using apache::thrift::transport::TSocket;
-    config::thrift_connect_timeout_seconds = 1;
+    test::set_config(config::thrift_connect_timeout_seconds, 1);
     auto handler = std::make_shared<TlsHeartbeatService>();
     auto processor = std::make_shared<HeartbeatServiceProcessor>(handler);
     ThriftServer server("idle-private-tls-test", processor, 0);
@@ -623,7 +738,7 @@ TEST_F(InternalRpcTlsTest, IdleThriftPeerCannotKeepAnUnauthenticatedWorker) {
 TEST_F(InternalRpcTlsTest, ClientAuthenticatesBeforeOpenReturnsWithUnlimitedRpcReads) {
     using apache::thrift::transport::TServerSocket;
     using apache::thrift::transport::TTransportException;
-    config::thrift_connect_timeout_seconds = 1;
+    test::set_config(config::thrift_connect_timeout_seconds, 1);
     TServerSocket peer("127.0.0.1", 0);
     peer.setAcceptTimeout(5000);
     peer.listen();
@@ -651,16 +766,16 @@ TEST_F(InternalRpcTlsTest, ClientAuthenticatesBeforeOpenReturnsWithUnlimitedRpcR
 }
 
 TEST_F(InternalRpcTlsTest, FrontendCacheKeepsDnsIdentityAcrossResolvedConnectionsAndReopen) {
-    config::tls_certificate_path = path("dns-fe.pem");
-    config::tls_private_key_path = path("dns-fe.key");
+    test::set_config(config::tls_certificate_path, path("dns-fe.pem"));
+    test::set_config(config::tls_private_key_path, path("dns-fe.key"));
     auto processor =
             std::make_shared<FrontendServiceProcessor>(std::make_shared<TlsSplitService>());
     ThriftServer server("private-tls-dns-test", processor, 0);
     ASSERT_TRUE(rpc_tls::configure_thrift_server(&server, "127.0.0.1", 0).ok());
     ASSERT_TRUE(server.start().ok());
     Defer shutdown {[&] { server.stop_for_testing(); }};
-    config::tls_certificate_path = path("be.pem");
-    config::tls_private_key_path = path("be.key");
+    test::set_config(config::tls_certificate_path, path("be.pem"));
+    test::set_config(config::tls_private_key_path, path("be.key"));
 
     DNSCache dns([](const std::string&, std::string& ip, bool, int* error) {
         ip = "127.0.0.1";
@@ -695,17 +810,93 @@ TEST_F(InternalRpcTlsTest, FrontendCacheKeepsDnsIdentityAcrossResolvedConnection
     EXPECT_FALSE(status.ok());
 }
 
-// Gtest assertion/exception macros inflate the complexity of this acquire/reopen fault matrix.
-// NOLINTNEXTLINE(readability-function-cognitive-complexity)
-TEST_F(InternalRpcTlsTest, ClientCacheReturnsStatusForTlsConstructionFailuresAndRecovers) {
-    // Match the initialized BE/BRPC signal policy when exercising Thrift in isolation.
+TEST_F(InternalRpcTlsTest, FrontendCacheSeparatesIncarnationsAndPreservesLateReturns) {
+    DNSCache dns([](const std::string&, std::string& ip, bool, int* error) {
+        ip = "127.0.0.1";
+        *error = 0;
+        return Status::OK();
+    });
+    auto* previous_dns = std::exchange(ExecEnv::GetInstance()->_dns_cache, &dns);
+    Defer restore_dns {[&] { ExecEnv::GetInstance()->_dns_cache = previous_dns; }};
+    for (bool tls : {false, true}) {
+        SCOPED_TRACE(tls);
+        test::set_config(config::enable_tls, tls);
+        auto processor =
+                std::make_shared<FrontendServiceProcessor>(std::make_shared<TlsSplitService>());
+        ThriftServer server("private-tls-incarnation-test", processor, 0);
+        // TLS policy supplies its own socket; plaintext needs an explicit socket to expose the
+        // OS-assigned ephemeral port through the same fixture interface.
+        if (!tls) {
+            server.set_server_socket(
+                    std::make_shared<apache::thrift::transport::TServerSocket>("127.0.0.1", 0));
+        }
+        ASSERT_TRUE(rpc_tls::configure_thrift_server(&server, "127.0.0.1", 0).ok());
+        ASSERT_TRUE(server.start().ok());
+        Defer shutdown {[&] { server.stop_for_testing(); }};
+        // Named metric entities outlive each server, including the previous transport-mode run.
+        const auto initial_connections = server.thrift_connections_total->value();
+        TNetworkAddress address;
+        address.__set_hostname("127.0.0.1");
+        address.__set_port(server._server_socket->getPort());
+        ClientCache<FrontendServiceClient> cache;
+        Status status;
+        expect_cached_split(&cache, address, 0, &server, initial_connections + 1);
+        {
+            FrontendServiceConnection first(&cache, address, 3000, &status, 0, 100);
+            ASSERT_TRUE(status.ok()) << status;
+            expect_successful_split(first);
+            EXPECT_EQ(initial_connections + 2, server.thrift_connections_total->value());
+            ASSERT_TRUE(first.reopen(3000).ok());
+            expect_successful_split(first);
+        }
+        expect_cached_split(&cache, address, 0, &server, initial_connections + 3);
+        expect_cached_split(&cache, address, 100, &server, initial_connections + 3);
+        expect_late_incarnation_return(&cache, address, &server, initial_connections + 4);
+        expect_cached_split(&cache, address, 102, &server, initial_connections + 5);
+    }
+}
+
+TEST_F(InternalRpcTlsTest, TimedOutSplitReplyCannotBecomeTheNextQueryBatch) {
     struct sigaction previous_pipe_action {};
     ASSERT_EQ(sigaction(SIGPIPE, nullptr, &previous_pipe_action), 0);
     struct sigaction ignored_pipe_action {};
     ignored_pipe_action.sa_handler = SIG_IGN;
     sigemptyset(&ignored_pipe_action.sa_mask);
     ASSERT_EQ(sigaction(SIGPIPE, &ignored_pipe_action, nullptr), 0);
-    Defer restore_pipe_action {[&] { sigaction(SIGPIPE, &previous_pipe_action, nullptr); }};
+    Defer restore_signal {[&] { sigaction(SIGPIPE, &previous_pipe_action, nullptr); }};
+    const auto previous_timeout = config::thrift_rpc_timeout_ms;
+    test::set_config(config::thrift_rpc_timeout_ms, 500);
+    Defer restore_timeout {
+            [&] { test::set_config(config::thrift_rpc_timeout_ms, previous_timeout); }};
+    auto handler = std::make_shared<DelayedSplitService>();
+    auto processor = std::make_shared<FrontendServiceProcessor>(handler);
+    ThriftServer server("private-tls-late-split-test", processor, 0);
+    ASSERT_TRUE(rpc_tls::configure_thrift_server(&server, "127.0.0.1", 0).ok());
+    ASSERT_TRUE(server.start().ok());
+    Defer shutdown {[&] {
+        handler->release_first();
+        server.stop_for_testing();
+    }};
+    DNSCache dns([](const std::string&, std::string& ip, bool, int* error) {
+        ip = "127.0.0.1";
+        *error = 0;
+        return Status::OK();
+    });
+    auto* env = ExecEnv::GetInstance();
+    auto* previous_dns = std::exchange(env->_dns_cache, &dns);
+    Defer restore_dns {[&] { env->_dns_cache = previous_dns; }};
+    FrontendServiceClientCache cache;
+    auto* previous_cache = std::exchange(env->_frontend_client_cache, &cache);
+    Defer restore_cache {[&] { env->_frontend_client_cache = previous_cache; }};
+    TNetworkAddress address;
+    address.__set_hostname("127.0.0.1");
+    address.__set_port(server._server_socket->getPort());
+    expect_late_response_isolation(address, handler.get());
+}
+
+// Gtest assertion/exception macros inflate the complexity of this acquire/reopen fault matrix.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST_F(InternalRpcTlsTest, ClientCacheReturnsStatusForTlsConstructionFailuresAndRecovers) {
     auto processor =
             std::make_shared<FrontendServiceProcessor>(std::make_shared<TlsSplitService>());
     ThriftServer server("private-tls-construction-test", processor, 0);
@@ -724,17 +915,20 @@ TEST_F(InternalRpcTlsTest, ClientCacheReturnsStatusForTlsConstructionFailuresAnd
     address.__set_port(server._server_socket->getPort());
     std::ofstream(path("malformed.pem")) << "not a PEM identity";
     auto restore = [&] {
-        config::thrift_connect_timeout_seconds = 3;
-        config::tls_certificate_path = path("be.pem");
-        config::tls_private_key_path = path("be.key");
+        test::set_config(config::thrift_connect_timeout_seconds, 3);
+        test::set_config(config::tls_certificate_path, path("be.pem"));
+        test::set_config(config::tls_private_key_path, path("be.key"));
     };
-    Defer restore_configuration {restore};
     const std::vector<std::pair<std::string, std::function<void()>>> faults {
-            {"zero timeout", [] { config::thrift_connect_timeout_seconds = 0; }},
-            {"missing certificate", [] { config::tls_certificate_path = path("missing.pem"); }},
-            {"malformed certificate", [] { config::tls_certificate_path = path("malformed.pem"); }},
-            {"missing key", [] { config::tls_private_key_path = path("missing.key"); }},
-            {"malformed key", [] { config::tls_private_key_path = path("malformed.pem"); }}};
+            {"zero timeout", [] { test::set_config(config::thrift_connect_timeout_seconds, 0); }},
+            {"missing certificate",
+             [] { test::set_config(config::tls_certificate_path, path("missing.pem")); }},
+            {"malformed certificate",
+             [] { test::set_config(config::tls_certificate_path, path("malformed.pem")); }},
+            {"missing key",
+             [] { test::set_config(config::tls_private_key_path, path("missing.key")); }},
+            {"malformed key",
+             [] { test::set_config(config::tls_private_key_path, path("malformed.pem")); }}};
     for (const auto& [name, fault] : faults) {
         for (bool reopen_existing : {false, true}) {
             SCOPED_TRACE(name + (reopen_existing ? " reopen" : " acquire"));
@@ -772,7 +966,7 @@ TEST_F(InternalRpcTlsTest, RemoteFrontendCallbacksRetainPlaintextAcrossReopenAnd
     Defer restore_dns {[&] { ExecEnv::GetInstance()->_dns_cache = previous_dns; }};
     auto processor =
             std::make_shared<FrontendServiceProcessor>(std::make_shared<TlsSplitService>());
-    config::enable_tls = false;
+    test::set_config(config::enable_tls, false);
     ThriftServer first("remote-frontend-first", processor, 0);
     ThriftServer second("remote-frontend-second", processor, 0);
     first.set_server_socket(
@@ -783,7 +977,7 @@ TEST_F(InternalRpcTlsTest, RemoteFrontendCallbacksRetainPlaintextAcrossReopenAnd
     Defer stop_first {[&] { first.stop_for_testing(); }};
     ASSERT_TRUE(second.start().ok());
     Defer stop_second {[&] { second.stop_for_testing(); }};
-    config::enable_tls = true;
+    test::set_config(config::enable_tls, true);
     ClientCache<FrontendServiceClient> remote_cache(2, false);
     TNetworkAddress address;
     address.__set_hostname("127.0.0.1");
@@ -927,6 +1121,9 @@ TEST_F(InternalRpcTlsTest, ExternalFunctionCacheRetainsPlaintextWhilePrivateTlsI
     brpc::Server server;
     ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
     ASSERT_EQ(0, server.Start("127.0.0.1:0", nullptr));
+    // BRPC 1.4 retains this pool after Join because late bthreads still use its mutex.
+    // Annotate only that object so startup, client and RPC allocations remain leak-checked.
+    ANNOTATE_LEAKING_OBJECT_PTR(server._keytable_pool);
     Defer shutdown {[&] {
         server.Stop(0);
         server.Join();

@@ -3814,16 +3814,37 @@ TEST(function_string_test, function_initcap) {
 
     InputTypeSet input_types = {PrimitiveType::TYPE_VARCHAR};
 
-    DataSet data_set = {{{std::string("SKJ_ASD_SAD _1A")}, std::string("Skj_Asd_Sad _1a")},
-                        {{std::string("BC'S aaaaA'' 'S")}, std::string("Bc'S Aaaaa'' 'S")},
-                        {{std::string("NULL")}, std::string("Null")},
-                        {{Null()}, Null()},
-                        {{std::string("GROSSE     àstanbul , ÀÇAC123    ΣΟΦΟΣ")},
-                         std::string("Grosse     Àstanbul , Àçac123    Σοφος")},
-                        {{std::string("HELLO, WORLD!")}, std::string("Hello, World!")},
-                        {{std::string("HHHH+-1; asAAss__!")}, std::string("Hhhh+-1; Asaass__!")},
-                        {{std::string("a,B,C,D")}, std::string("A,B,C,D")},
-                        {{std::string("straße")}, std::string("Straße")}};
+    DataSet data_set = {
+            {{std::string("SKJ_ASD_SAD _1A")}, std::string("Skj_Asd_Sad _1a")},
+            {{std::string("BC'S aaaaA'' 'S")}, std::string("Bc'S Aaaaa'' 'S")},
+            {{std::string("NULL")}, std::string("Null")},
+            {{Null()}, Null()},
+            {{std::string("GROSSE     àstanbul , ÀÇAC123    ΣΟΦΟΣ")},
+             std::string("Grosse     Àstanbul , Àçac123    Σοφος")},
+            {{std::string("HELLO, WORLD!")}, std::string("Hello, World!")},
+            {{std::string("HHHH+-1; asAAss__!")}, std::string("Hhhh+-1; Asaass__!")},
+            {{std::string("a,B,C,D")}, std::string("A,B,C,D")},
+            {{std::string("straße")}, std::string("Straße")},
+            {{std::string("0a\xef\xbf\xbf"
+                          "b")},
+             std::string("0a\xef\xbf\xbf"
+                         "B")},
+            {{std::string("a\xef\xbf\xbf"
+                          "b")},
+             std::string("A\xef\xbf\xbf"
+                         "B")},
+            {{std::string("\xef\xbf\xbf"
+                          "abc")},
+             std::string("\xef\xbf\xbf"
+                         "Abc")},
+            {{std::string("hello\xef\xbf\xbf")}, std::string("Hello\xef\xbf\xbf")},
+            {{std::string("\xef\xbf\xbf\xef\xbf\xbf")}, std::string("\xef\xbf\xbf\xef\xbf\xbf")},
+            {{std::string("\xf0\x9f\x98\x80"
+                          "a\xef\xbf\xbf"
+                          "école")},
+             std::string("\xf0\x9f\x98\x80"
+                         "A\xef\xbf\xbf"
+                         "École")}};
 
     check_function_all_arg_comb<DataTypeString, true>(func_name, input_types, data_set);
 }

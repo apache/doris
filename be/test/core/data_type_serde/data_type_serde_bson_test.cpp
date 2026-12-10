@@ -22,7 +22,10 @@
 #include <limits>
 
 #ifdef ADDRESS_SANITIZER
+#include <pthread.h>
 #include <sanitizer/allocator_interface.h>
+
+#include <atomic>
 #endif
 
 #include "common/exception.h"
@@ -48,11 +51,18 @@
 namespace doris {
 namespace {
 #ifdef ADDRESS_SANITIZER
-thread_local bool measure_bson_allocations = false;
-thread_local size_t largest_bson_allocation = 0;
+// ASAN cannot uninstall these hooks: once installed they run on every allocation of every thread
+// for the rest of the process. So they must not touch a thread_local -- on macOS the first access
+// from a new thread allocates its TLV storage, which calls the hook again, and the thread recurses
+// until its stack overflows. Measure the installing thread only, identified by pthread_self().
+std::atomic<bool> measure_bson_allocations {false};
+std::atomic<pthread_t> measured_thread {};
+std::atomic<size_t> largest_bson_allocation {0};
 void bson_allocation_hook(const volatile void*, size_t bytes) {
-    if (measure_bson_allocations) {
-        largest_bson_allocation = std::max(largest_bson_allocation, bytes);
+    if (measure_bson_allocations.load(std::memory_order_relaxed) &&
+        pthread_equal(pthread_self(), measured_thread.load(std::memory_order_relaxed)) &&
+        bytes > largest_bson_allocation.load(std::memory_order_relaxed)) {
+        largest_bson_allocation.store(bytes, std::memory_order_relaxed);
     }
 }
 void bson_free_hook(const volatile void*) {}
@@ -322,12 +332,13 @@ TEST_F(BsonSerdeTest, WideDocumentValidationUsesBoundedScratch) {
             __sanitizer_install_malloc_and_free_hooks(bson_allocation_hook, bson_free_hook);
     ASSERT_EQ(installed, 1);
     largest_bson_allocation = 0;
+    measured_thread = pthread_self();
     measure_bson_allocations = true;
 #endif
     Status status = validate_bson_tree(BsonValueView::document(document));
 #ifdef ADDRESS_SANITIZER
     measure_bson_allocations = false;
-    EXPECT_LT(largest_bson_allocation, 64 * 1024);
+    EXPECT_LT(largest_bson_allocation.load(), 64 * 1024);
 #endif
     EXPECT_TRUE(status.ok()) << status;
     bson_destroy(&empty);

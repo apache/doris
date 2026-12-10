@@ -17,6 +17,8 @@
 
 #include "exprs/function_context.h"
 
+#include <gen_cpp/Types_types.h>
+
 #include <iostream>
 #include <utility>
 
@@ -48,6 +50,10 @@ std::unique_ptr<doris::FunctionContext> FunctionContext::create_context(
 void FunctionContext::set_constant_cols(
         const std::vector<std::shared_ptr<doris::ConstantExprResult>>& constant_cols) {
     _constant_cols = constant_cols;
+}
+
+void FunctionContext::set_dict_function(const TDictFunction& dict_function) {
+    _dict_function = std::make_shared<const TDictFunction>(dict_function);
 }
 
 std::unique_ptr<FunctionContext> FunctionContext::clone() {

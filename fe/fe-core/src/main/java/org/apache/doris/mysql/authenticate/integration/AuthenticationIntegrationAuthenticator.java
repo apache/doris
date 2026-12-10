@@ -23,6 +23,8 @@ import org.apache.doris.authentication.AuthenticationFailureType;
 import org.apache.doris.authentication.AuthenticationIntegration;
 import org.apache.doris.authentication.AuthenticationIntegrationMeta;
 import org.apache.doris.authentication.AuthenticationRequest;
+import org.apache.doris.authentication.AuthenticationTransportPolicy;
+import org.apache.doris.authentication.AuthenticationTransportPolicy.SecureTransportRequiredException;
 import org.apache.doris.authentication.Principal;
 import org.apache.doris.authentication.handler.AuthenticationOutcome;
 import org.apache.doris.catalog.Env;
@@ -85,7 +87,7 @@ public class AuthenticationIntegrationAuthenticator implements Authenticator {
         return binding != null;
     }
 
-    /** Resolve credential requirements before asking the client to supply any clear text. */
+    /** Prepare the resolver and report whether this binding requires a protected connection. */
     public boolean prepareBoundAuthentication() throws AuthenticationException {
         AuthenticationIntegrationMeta meta = Env.getCurrentEnv().getAuthenticationIntegrationMgr()
                 .getAuthenticationIntegration(binding.getAuthIntegration());
@@ -96,7 +98,18 @@ public class AuthenticationIntegrationAuthenticator implements Authenticator {
         boolean clear = Env.getCurrentEnv().getAuthenticationIntegrationRuntime().requiresClearPassword(meta);
         passwordResolver = new AuthPacketAwarePasswordResolver(clear
                 ? new ClearPasswordResolver() : new NativePasswordResolver());
-        return clear;
+        return clear || AuthenticationTransportPolicy.requiresSecureTransport(meta.getType());
+    }
+
+    /** Avoid a clear credential exchange when every integration in the chain needs TLS. */
+    public boolean requiresTlsForClearPasswordExchange() {
+        try {
+            return resolveAuthenticationChain().stream()
+                    .allMatch(meta -> AuthenticationTransportPolicy.requiresSecureTransport(meta.getType()));
+        } catch (AuthenticationException e) {
+            // The runtime will report the broken chain without a new clear credential.
+            return true;
+        }
     }
 
     @Override
@@ -123,10 +136,12 @@ public class AuthenticationIntegrationAuthenticator implements Authenticator {
         AuthenticationOutcome outcome;
         try {
             outcome = Env.getCurrentEnv().getAuthenticationIntegrationRuntime()
-                    .authenticate(resolveAuthenticationChain(), integrationRequest);
+                    .authenticate(resolveAuthenticationChain(), integrationRequest, request.isSecureTransport());
+        } catch (SecureTransportRequiredException e) {
+            return AuthenticateResponse.failed(AuthenticationFailureSummary.secureTransportRequired());
         } catch (AuthenticationException e) {
             LOG.warn("Authentication integration chain failed for user '{}': {}", request.getUserName(),
-                    e.getMessage());
+                    e.getFailureType());
             return AuthenticateResponse.failed(AuthenticationFailureSummary.forException(e,
                     "Authentication integration chain failed"));
         }
@@ -144,7 +159,7 @@ public class AuthenticationIntegrationAuthenticator implements Authenticator {
                 LOG.info("Authentication integration '{}' rejected user '{}': {}",
                         outcome.getIntegration().getName(),
                         request.getUserName(),
-                        outcome.getAuthResult().getException().getMessage());
+                        outcome.getAuthResult().getException().getFailureType());
                 return AuthenticateResponse.failed(summarizeFailure(outcome.getIntegration(),
                         outcome.getAuthResult().getException(),
                         "Authentication integration '" + outcome.getIntegration().getName()
@@ -157,6 +172,11 @@ public class AuthenticationIntegrationAuthenticator implements Authenticator {
         }
 
         return mapSuccessfulAuthentication(request.getUserName(), request.getRemoteIp(), outcome);
+    }
+
+    @Override
+    public boolean acceptsSingleStepRequest() {
+        return true;
     }
 
     @Override

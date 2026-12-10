@@ -478,7 +478,8 @@ struct PrefetchBuffer : std::enable_shared_from_this<PrefetchBuffer>, public Pro
     BufferStatus _buffer_status {BufferStatus::RESET};
     std::mutex _lock;
     std::condition_variable _prefetched;
-    Status _prefetch_status {Status::OK()};
+    // A failed prefetch terminates this reader; later submissions must not clear its error.
+    AtomicStatus _prefetch_status;
     std::atomic_bool _exceed = false;
     std::function<void(PrefetchBuffer&)> _sync_profile;
     struct Statistics {

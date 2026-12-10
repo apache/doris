@@ -28,6 +28,7 @@
 #include "cloud/cloud_tablet.h"
 #include "common/status.h"
 #include "runtime/memory/mem_tracker_limiter.h"
+#include "storage/changelog.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset.h"
@@ -53,9 +54,10 @@ CloudEngineCalcDeleteBitmapTask::CloudEngineCalcDeleteBitmapTask(
 void CloudEngineCalcDeleteBitmapTask::add_error_tablet_id(int64_t tablet_id, const Status& err) {
     std::lock_guard<std::mutex> lck(_mutex);
     _error_tablet_ids->push_back(tablet_id);
-    if (_res.ok() || _res.is<ErrorCode::DELETE_BITMAP_LOCK_ERROR>()) {
-        _res = err;
-    }
+    // A later non-lock error must replace a lock error, even if another worker wrote first.
+    _res.update_if(err, [](const Status& current, const Status&) {
+        return current.ok() || current.is<ErrorCode::DELETE_BITMAP_LOCK_ERROR>();
+    });
 }
 
 void CloudEngineCalcDeleteBitmapTask::add_succ_tablet_id(int64_t tablet_id) {
@@ -107,7 +109,8 @@ Status CloudEngineCalcDeleteBitmapTask::execute() {
                     });
             VLOG_DEBUG << "submit TabletCalcDeleteBitmapTask for tablet=" << tablet_id;
             if (!submit_st.ok()) {
-                _res = submit_st;
+                // Submission failure overrides worker errors, matching the existing priority.
+                _res.update_if(submit_st, [](const Status&, const Status&) { return true; });
                 break;
             }
         }
@@ -115,11 +118,12 @@ Status CloudEngineCalcDeleteBitmapTask::execute() {
     // wait for all finished
     token->wait();
 
+    const auto result = _res.status();
     LOG(INFO) << "finish to calculate delete bitmap on transaction."
               << "transaction_id=" << transaction_id << ", cost(us): " << watch.get_elapse_time_us()
               << ", error_tablet_size=" << _error_tablet_ids->size()
-              << ", res=" << _res.to_string();
-    return _res;
+              << ", res=" << result.to_string();
+    return result;
 }
 
 CloudTabletCalcDeleteBitmapTask::CloudTabletCalcDeleteBitmapTask(
@@ -351,6 +355,17 @@ Status CloudTabletCalcDeleteBitmapTask::_handle_rowset(
         return status;
     }
 
+    std::shared_ptr<const changelog::ResolvedChangelogLayout> changelog_layout;
+    if (attach_changelog.rowset != nullptr) {
+        if (attach_changelog.column_mappings == nullptr) {
+            return Status::InvalidArgument("cloud txn {} tablet {} misses changelog mappings",
+                                           transaction_id, _tablet_id);
+        }
+        RETURN_IF_ERROR(changelog::resolve_layout(
+                rowset->tablet_schema(), attach_changelog.rowset->tablet_schema(),
+                *attach_changelog.column_mappings, &changelog_layout));
+    }
+
     rowset->set_version(Version(version, version));
     if (rowset->tablet_schema()->is_tso_enabled() && rowset->commit_tso().start_tso() == -1) {
         DORIS_CHECK_EQ(rowset->commit_tso().end_tso(), -1);
@@ -406,14 +421,15 @@ Status CloudTabletCalcDeleteBitmapTask::_handle_rowset(
 
         if (invisible_rowsets == nullptr) {
             status = CloudTablet::update_delete_bitmap(tablet, &txn_info, transaction_id,
-                                                       txn_expiration);
+                                                       txn_expiration, nullptr, changelog_layout);
         } else {
             txn_info.is_txn_load = true;
             txn_info.invisible_rowsets = *invisible_rowsets;
             txn_info.lock_id = _transaction_id;
             txn_info.next_visible_version = _version;
             status = CloudTablet::update_delete_bitmap(tablet, &txn_info, transaction_id,
-                                                       txn_expiration, tablet_delete_bitmap);
+                                                       txn_expiration, tablet_delete_bitmap,
+                                                       changelog_layout);
         }
     }
     if (status != Status::OK()) {

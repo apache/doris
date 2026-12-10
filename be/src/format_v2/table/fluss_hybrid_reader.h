@@ -26,7 +26,7 @@
 
 #include "common/status.h"
 #include "exprs/vexpr_fwd.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/table_reader_runtime.h"
 #include "gen_cpp/PlanNodes_types.h"
 
 namespace doris::format::fluss {
@@ -47,7 +47,7 @@ namespace doris::format::fluss {
  * routed to the wrong side does not fail as a routing mistake, it fails as whatever that child
  * makes of a foreign payload.
  */
-class FlussHybridReader final : public format::TableReader {
+class FlussHybridReader final : public format::TableReaderRuntime {
 public:
     ~FlussHybridReader() override = default;
 
@@ -60,7 +60,7 @@ public:
             std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot = nullptr) override;
     Status get_block(Block* block, bool* eos) override;
     bool current_split_pruned() const override;
-    bool current_split_uses_metadata_count() const override;
+    bool current_split_uses_aggregate_pushdown() const override;
     Status abort_split() override;
     Status close() override;
     void set_batch_size(size_t batch_size) override;
@@ -77,7 +77,7 @@ public:
 private:
     /**
      * What one side of the dispatch cost and produced. Every reader of a scan shares one profile and
-     * therefore one set of the common TableReader timers, so without these a fluss scan's time is a
+     * therefore one set of the common NativeTableReader timers, so without these a fluss scan's time is a
      * single number covering the log side, the lake side and the paimon stack underneath it.
      */
     struct SideMetrics {
@@ -93,16 +93,17 @@ private:
     };
 
     Status _ensure_current_split_reader(const format::SplitReadOptions& options);
-    Status _init_child_reader(format::TableReader* reader, format::FileFormat file_format);
+    Status _init_child_reader(format::ITableReader* reader, format::FileFormat file_format);
     Status _clone_conjuncts(VExprContextSPtrs* conjuncts) const;
     SideMetrics _register_side_metrics(const char* read_time_name,
                                        const char* rows_returned_name) const;
     RangeTypeMetrics* _count_range_of_type(const std::string& range_type, const char* metric_stem,
                                            const char* side_timer_name);
 
-    std::unique_ptr<format::TableReader> _log_reader;  // LOG / PK_FULL / PK_TAIL, via JNI
-    std::unique_ptr<format::TableReader> _lake_reader; // LAKE / LAKE_SUPPRESS, via the paimon stack
-    format::TableReader* _current_split_reader = nullptr;
+    std::unique_ptr<format::ITableReader> _log_reader; // LOG / PK_FULL / PK_TAIL, via JNI
+    std::unique_ptr<format::ITableReader>
+            _lake_reader; // LAKE / LAKE_SUPPRESS, via the paimon stack
+    format::ITableReader* _current_split_reader = nullptr;
 
     SideMetrics _log_metrics;
     SideMetrics _lake_metrics;
@@ -121,8 +122,8 @@ private:
 #ifdef BE_TEST
     // Tests reach in directly (the UT build disables access control) to observe routing and to
     // stand in children that need no cluster.
-    std::function<std::unique_ptr<format::TableReader>()> _test_log_reader_factory;
-    std::function<std::unique_ptr<format::TableReader>()> _test_lake_reader_factory;
+    std::function<std::unique_ptr<format::ITableReader>()> _test_log_reader_factory;
+    std::function<std::unique_ptr<format::ITableReader>()> _test_lake_reader_factory;
 #endif
 };
 

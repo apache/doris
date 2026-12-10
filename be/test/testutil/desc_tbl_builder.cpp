@@ -17,6 +17,7 @@
 
 #include "testutil/desc_tbl_builder.h"
 
+#include <gen_cpp/Descriptors_types.h>
 #include <gtest/gtest.h>
 
 #include "common/status.h"

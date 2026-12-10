@@ -170,6 +170,7 @@ public class OperativeColumnDerive extends DefaultPlanRewriter<DeriveContext> im
     @Override
     public Plan visitLogicalTVFRelation(LogicalTVFRelation relation, DeriveContext context) {
         ImmutableSet.Builder<Slot> operandSlots = ImmutableSet.builder();
+        operandSlots.addAll(relation.getInputSlots());
         for (Slot slot : relation.getOutput()) {
             if (context.operativeSlotIds.contains(slot.getExprId().asInt())) {
                 operandSlots.add(slot);

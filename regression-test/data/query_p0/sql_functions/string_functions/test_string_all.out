@@ -377,6 +377,22 @@ The Quick Brown Fox	Database Management System
 -- !initcap_128 --
 Word1 Word2--Word3	Hello, World! How Are You?
 
+-- !initcap_uffff_1 --
+41EFBFBF42
+
+-- !initcap_uffff_2 --
+EFBFBF416263
+
+-- !initcap_uffff_3 --
+48656C6C6FEFBFBF
+
+-- !initcap_uffff_4 --
+EFBFBFEFBFBF
+
+-- !initcap_uffff_5 --
+0	3061EFBFBF42
+1	3161EFBFBF42
+
 -- !instr_129 --
 2	0
 

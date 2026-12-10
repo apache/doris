@@ -73,7 +73,7 @@ VDataStreamRecvr::SenderQueue::~SenderQueue() {
 Status VDataStreamRecvr::SenderQueue::get_batch(Block* block, bool* eos) {
     BlockItem block_item;
     {
-        INJECT_MOCK_SLEEP(std::lock_guard<std::mutex> l(_lock));
+        std::lock_guard<std::mutex> l(_lock);
 #ifndef NDEBUG
         if (!_is_cancelled && _block_queue.empty() && _num_remaining_senders > 0) {
             throw doris::Exception(ErrorCode::INTERNAL_ERROR,
@@ -110,7 +110,7 @@ Status VDataStreamRecvr::SenderQueue::get_batch(Block* block, bool* eos) {
     COUNTER_UPDATE(_recvr->_decompress_timer, block_item.decompress_time());
     COUNTER_UPDATE(_recvr->_decompress_bytes, block_item.decompress_bytes());
     _recvr->_memory_used_counter->update(-(int64_t)block_byte_size);
-    INJECT_MOCK_SLEEP(std::lock_guard<std::mutex> l(_lock));
+    std::lock_guard<std::mutex> l(_lock);
     sub_blocks_memory_usage(block_byte_size);
     if (_block_queue.empty() && _source_dependency) {
         if (!_is_cancelled && _num_remaining_senders > 0) {
@@ -171,7 +171,7 @@ Status VDataStreamRecvr::SenderQueue::add_block(std::unique_ptr<PBlock> pblock, 
                                                 const int64_t wait_for_worker,
                                                 const uint64_t time_to_find_recvr) {
     {
-        INJECT_MOCK_SLEEP(std::lock_guard<std::mutex> l(_lock));
+        std::lock_guard<std::mutex> l(_lock);
         if (_is_cancelled) {
             return Status::OK();
         }
@@ -194,7 +194,7 @@ Status VDataStreamRecvr::SenderQueue::add_block(std::unique_ptr<PBlock> pblock, 
         }
     }
 
-    INJECT_MOCK_SLEEP(std::lock_guard<std::mutex> l(_lock));
+    std::lock_guard<std::mutex> l(_lock);
     if (_is_cancelled) {
         return Status::OK();
     }
@@ -228,7 +228,7 @@ Status VDataStreamRecvr::SenderQueue::add_blocks(const PTransmitDataParams* requ
                                                  const int64_t wait_for_worker,
                                                  const uint64_t time_to_find_recvr) {
     {
-        INJECT_MOCK_SLEEP(std::lock_guard<std::mutex> l(_lock));
+        std::lock_guard<std::mutex> l(_lock);
         if (_is_cancelled) {
             return Status::OK();
         }
@@ -256,7 +256,7 @@ Status VDataStreamRecvr::SenderQueue::add_blocks(const PTransmitDataParams* requ
         }
     }
 
-    INJECT_MOCK_SLEEP(std::lock_guard<std::mutex> l(_lock));
+    std::lock_guard<std::mutex> l(_lock);
     if (_is_cancelled) {
         return Status::OK();
     }
@@ -298,7 +298,7 @@ void VDataStreamRecvr::SenderQueue::add_block(Block* block, bool use_move) {
         return;
     }
     {
-        INJECT_MOCK_SLEEP(std::unique_lock<std::mutex> l(_lock));
+        std::unique_lock<std::mutex> l(_lock);
         if (_is_cancelled) {
             return;
         }
@@ -323,7 +323,7 @@ void VDataStreamRecvr::SenderQueue::add_block(Block* block, bool use_move) {
 
     auto block_mem_size = nblock->allocated_bytes();
     {
-        INJECT_MOCK_SLEEP(std::lock_guard<std::mutex> l(_lock));
+        std::lock_guard<std::mutex> l(_lock);
         if (_is_cancelled) {
             return;
         }
@@ -336,7 +336,7 @@ void VDataStreamRecvr::SenderQueue::add_block(Block* block, bool use_move) {
 }
 
 void VDataStreamRecvr::SenderQueue::decrement_senders(int be_number) {
-    INJECT_MOCK_SLEEP(std::lock_guard<std::mutex> l(_lock));
+    std::lock_guard<std::mutex> l(_lock);
     if (_sender_eos_set.end() != _sender_eos_set.find(be_number)) {
         return;
     }
@@ -354,7 +354,7 @@ void VDataStreamRecvr::SenderQueue::decrement_senders(int be_number) {
 void VDataStreamRecvr::SenderQueue::cancel(Status cancel_status) {
     std::list<BlockItem> block_queue;
     {
-        INJECT_MOCK_SLEEP(std::lock_guard<std::mutex> l(_lock));
+        std::lock_guard<std::mutex> l(_lock);
         if (_is_cancelled) {
             return;
         }
@@ -375,7 +375,7 @@ void VDataStreamRecvr::SenderQueue::close() {
     // is clear will be memory leak
     std::list<BlockItem> block_queue;
     {
-        INJECT_MOCK_SLEEP(std::lock_guard<std::mutex> l(_lock));
+        std::lock_guard<std::mutex> l(_lock);
         _is_cancelled = true;
         set_source_ready(l);
         block_queue.splice(block_queue.end(), _block_queue);
@@ -506,7 +506,7 @@ std::string VDataStreamRecvr::debug_string() {
     fmt::memory_buffer debug_string_buffer;
     fmt::format_to(debug_string_buffer,
                    "fragment_instance_id: {}, _dest_node_id: {}, _is_merging: {}, _is_closed: {}",
-                   print_id(_fragment_instance_id), _dest_node_id, _is_merging, _is_closed);
+                   print_id(_fragment_instance_id), _dest_node_id, _is_merging, is_closed());
     for (size_t i = 0; i < _sender_queues.size(); i++) {
         fmt::format_to(debug_string_buffer, "No. {} queue: {}", i,
                        _sender_queues[i]->debug_string());
@@ -578,10 +578,10 @@ bool VDataStreamRecvr::queue_exceeds_limit(size_t queue_byte_size) const {
 }
 
 void VDataStreamRecvr::close() {
-    if (_is_closed) {
+    // Signal EOF to local senders and let only one caller clean up the receiver.
+    if (_is_closed.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
-    _is_closed = true;
     for (auto& it : _sender_to_local_channel_dependency) {
         it->set_always_ready();
     }

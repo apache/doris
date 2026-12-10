@@ -155,6 +155,50 @@ public class ConnectorTimeTravelSpecTest {
     }
 
     @Test
+    public void snapshotVersionRefAndTimestampCanBeResolvedInsideABranch() {
+        // WHY: t@branch('dev') FOR VERSION AS OF 2 selects version 2 of dev's chain, not of the main
+        // chain; the qualifier keeps the kind and value, so a connector reads them as before and then the
+        // branch, and a spec on the main chain never equals the same spec inside a branch.
+        ConnectorTimeTravelSpec version = ConnectorTimeTravelSpec.snapshotId("2").withinBranch("dev");
+        Assertions.assertEquals(ConnectorTimeTravelSpec.Kind.SNAPSHOT_ID, version.getKind());
+        Assertions.assertEquals("2", version.getStringValue());
+        Assertions.assertEquals("dev", version.getBranch().get());
+        Assertions.assertNotEquals(ConnectorTimeTravelSpec.snapshotId("2"), version);
+        Assertions.assertEquals(ConnectorTimeTravelSpec.snapshotId("2").withinBranch("dev"), version);
+        Assertions.assertEquals(version.hashCode(),
+                ConnectorTimeTravelSpec.snapshotId("2").withinBranch("dev").hashCode());
+        Assertions.assertNotEquals(ConnectorTimeTravelSpec.snapshotId("2").withinBranch("main"), version);
+        Assertions.assertTrue(version.toString().contains("branch=dev"), version.toString());
+
+        ConnectorTimeTravelSpec time = ConnectorTimeTravelSpec.timestamp("2026-09-19 13:06:10", false)
+                .withinBranch("dev");
+        Assertions.assertEquals(ConnectorTimeTravelSpec.Kind.TIMESTAMP, time.getKind());
+        Assertions.assertFalse(time.isDigital());
+        Assertions.assertEquals("dev", time.getBranch().get());
+        Assertions.assertEquals("dev", ConnectorTimeTravelSpec.versionRef("v2").withinBranch("dev")
+                .getBranch().get());
+    }
+
+    @Test
+    public void onlyAVersionOrATimeIsQualifiedWithABranchAndOnlyOnce() {
+        Assertions.assertFalse(ConnectorTimeTravelSpec.snapshotId("2").getBranch().isPresent());
+        // A BRANCH spec carries its branch as its value, not as a qualifier.
+        Assertions.assertFalse(ConnectorTimeTravelSpec.branch("dev").getBranch().isPresent());
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> ConnectorTimeTravelSpec.tag("v1").withinBranch("dev"));
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> ConnectorTimeTravelSpec.branch("main").withinBranch("dev"));
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> ConnectorTimeTravelSpec.incremental(Collections.singletonMap("k", "v")).withinBranch("dev"));
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> ConnectorTimeTravelSpec.options(Collections.singletonMap("k", "v")).withinBranch("dev"));
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> ConnectorTimeTravelSpec.snapshotId("2").withinBranch("dev").withinBranch("dev"));
+        Assertions.assertThrows(NullPointerException.class,
+                () -> ConnectorTimeTravelSpec.snapshotId("2").withinBranch(null));
+    }
+
+    @Test
     public void factoriesRejectNullMeaningfulArgs() {
         // WHY: a null where a snapshot id / name / params map is required is a programming error in
         // the fe-core extractor; fail loud at construction rather than NPE deep in the connector.

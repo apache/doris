@@ -139,10 +139,15 @@ suite("test_hdfs_orc_group6_orc_files", "p0,external") {
 
 
             uri = "${defaultFS}" + "/user/doris/tvf_data/test_hdfs_orc/group6/map_decimal_date.lz4.orc"
-            order_qt_test_16 """ select * from HDFS(
+            // The map contains ordinal -719530, below 0000-01-01. Returning 1900-01-01
+            // was an unchecked conversion failure, not a valid interpretation of the file.
+            test {
+                sql """ select * from HDFS(
                         "uri" = "${uri}",
                         "hadoop.username" = "${hdfsUserName}",
                         "format" = "orc"); """
+                exception "DATE value -719530 is outside the Doris DATE range"
+            }
 
 
             uri = "${defaultFS}" + "/user/doris/tvf_data/test_hdfs_orc/group6/string-2-double.orc"
@@ -174,10 +179,15 @@ suite("test_hdfs_orc_group6_orc_files", "p0,external") {
 
 
             uri = "${defaultFS}" + "/user/doris/tvf_data/test_hdfs_orc/group6/non_vec_orc_scanner.orc"
-            order_qt_test_21 """ select * from HDFS(
+            // ORC DATE stores epoch days, not YYYYMMDD. The raw ordinal 20191111 is
+            // out of range; the old 1900-01-01 result silently hid that invalid value.
+            test {
+                sql """ select * from HDFS(
                         "uri" = "${uri}",
                         "hadoop.username" = "${hdfsUserName}",
                         "format" = "orc"); """
+                exception "DATE value 20191111 is outside the Doris DATE range"
+            }
 
 
             uri = "${defaultFS}" + "/user/doris/tvf_data/test_hdfs_orc/group6/tinyint.orc"

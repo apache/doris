@@ -64,6 +64,7 @@
 #include "storage/schema.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -176,7 +177,11 @@ public:
         meta->set_num_rows(static_cast<int64_t>(_rows.size()));
         meta->set_rowset_type(BETA_ROWSET);
         _rowset = std::make_shared<FakeRowset>(nullptr, meta);
-        _read_schema = std::make_shared<ReadSchema>(make_changelog_schema()->columns());
+        auto schema = make_changelog_schema();
+        _read_schema = std::make_shared<ReadSchema>(schema->columns());
+        EXPECT_TRUE(
+                _read_schema->init_changelog_column_mappings(*schema, {{VAL_IDX, BEFORE_VAL_IDX}})
+                        .ok());
     }
 
     Status init(RowsetReaderContext*, const RowSetSplits&) override { return Status::OK(); }
@@ -242,7 +247,7 @@ private:
 // kept.
 void configure_two_rowset_merge(BlockReader& reader, std::vector<Row> rowset0_rows,
                                 std::vector<Row> rowset1_rows, size_t batch_size) {
-    config::enable_adaptive_batch_size = false;
+    test::set_config(config::enable_adaptive_batch_size, false);
     reader._reader_context.batch_size = batch_size;
     reader._reader_context.read_changelog = true;
     reader._reader_context.read_orderby_key_columns = nullptr;
@@ -251,11 +256,12 @@ void configure_two_rowset_merge(BlockReader& reader, std::vector<Row> rowset0_ro
     reader._reader_type = ReaderType::READER_BASE_COMPACTION;
 
     reader._tablet_schema = make_changelog_schema();
-    // Identity read schema over the full changelog layout. ReadSchema derives num_key_columns()
-    // from is_key() and tso_ordinal() from the CHANGELOG_TSO_COL name, which Level1Iterator::init()
-    // uses to pick the TSO as the merge sequence column, and which
-    // _validate_merge_compare_contract() checks for the leading key prefix.
+    // Scanner supplies pairs and resolves the system-column UIDs before merge initialization.
     reader._read_schema = std::make_shared<ReadSchema>(reader._tablet_schema->columns());
+    ASSERT_TRUE(reader._read_schema
+                        ->init_changelog_column_mappings(*reader._tablet_schema,
+                                                         {{VAL_IDX, BEFORE_VAL_IDX}})
+                        .ok());
 
     // Mirror BlockReader::_init_collect_iter: init the collect iterator (force_merge=true,
     // as a MIN_DELTA stream does), add one child per rowset, then build the heap.
@@ -324,9 +330,6 @@ std::vector<OutRow> drain(BlockReader& reader, Status (BlockReader::*fn)(Block*,
 
 class BlockReaderChangelogVCollectMergeTest : public testing::Test {
 protected:
-    void SetUp() override { _saved_adaptive = config::enable_adaptive_batch_size; }
-    void TearDown() override { config::enable_adaptive_batch_size = _saved_adaptive; }
-    bool _saved_adaptive = false;
 };
 
 // Two rowsets, same key, different TSO. rowset0 holds the APPEND (tso=1), rowset1 holds

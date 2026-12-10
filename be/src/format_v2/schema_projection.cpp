@@ -25,21 +25,22 @@
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_struct.h"
 
 namespace doris::format {
-namespace {
 
 // Rebuild the complex DataType for one already-pruned semantic ColumnDefinition node.
 //
 // The caller has already matched the projection against ColumnDefinition::children and preserved
 // the file-local child order. This helper only mirrors those projected semantic children into the
-// node type. It intentionally does not understand physical format wrappers. In particular, a MAP
+// node type. Output-representation binding may also replace a complete MAP key type.
+// It intentionally does not understand physical format wrappers. In particular, a MAP
 // node is expected to have semantic children [key, value], even if the underlying format stores a
 // wrapper such as Parquet key_value/entry.
-Status rebuild_semantic_projected_type(const DataTypePtr& original_type,
-                                       const std::vector<ColumnDefinition>& projected_children,
-                                       DataTypePtr* projected_type) {
+Status rebuild_semantic_column_type(const DataTypePtr& original_type,
+                                    const std::vector<ColumnDefinition>& projected_children,
+                                    DataTypePtr* projected_type, bool preserve_map_key) {
     DORIS_CHECK(original_type != nullptr);
     DORIS_CHECK(projected_type != nullptr);
 
@@ -66,7 +67,8 @@ Status rebuild_semantic_projected_type(const DataTypePtr& original_type,
         DORIS_CHECK(remove_nullable(original_type)->get_primitive_type() == TYPE_MAP);
         const auto* original_map_type =
                 assert_cast<const DataTypeMap*>(remove_nullable(original_type).get());
-        DataTypePtr key_type = original_map_type->get_key_type();
+        DataTypePtr key_type =
+                preserve_map_key ? original_map_type->get_key_type() : projected_children[0].type;
         DataTypePtr value_type;
         for (const auto& child : projected_children) {
             // Partial MAP projection only prunes the value subtree. The key stream must remain
@@ -103,14 +105,26 @@ Status rebuild_semantic_projected_type(const DataTypePtr& original_type,
     return Status::OK();
 }
 
-} // namespace
-
 Status project_column_definition(const ColumnDefinition& field, const LocalColumnIndex& projection,
                                  ColumnDefinition* projected_field) {
     if (projected_field == nullptr) {
         return Status::InvalidArgument("projected_field is null");
     }
     *projected_field = field;
+    if (projection.read_null_only) {
+        DORIS_CHECK(!projection.project_all_children && projection.children.empty());
+        if (remove_nullable(field.type)->get_primitive_type() != TYPE_STRUCT) {
+            return Status::InvalidArgument("Nullability projection requires a STRUCT: {}",
+                                           field.name);
+        }
+        // An empty Doris STRUCT cannot retain its row count. A scalar carrier keeps the actual
+        // parent null map without allocating or validating any of its unrequested children.
+        projected_field->children.clear();
+        projected_field->type = field.type->is_nullable()
+                                        ? make_nullable(std::make_shared<DataTypeUInt8>())
+                                        : DataTypePtr(std::make_shared<DataTypeUInt8>());
+        return Status::OK();
+    }
     if (projection.project_all_children || projection.children.empty()) {
         return Status::OK();
     }
@@ -145,8 +159,8 @@ Status project_column_definition(const ColumnDefinition& field, const LocalColum
         return Status::NotSupported("Projection for field {} contains no children", field.name);
     }
 
-    return rebuild_semantic_projected_type(field.type, projected_field->children,
-                                           &projected_field->type);
+    return rebuild_semantic_column_type(field.type, projected_field->children,
+                                        &projected_field->type);
 }
 
 } // namespace doris::format

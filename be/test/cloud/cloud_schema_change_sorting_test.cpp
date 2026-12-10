@@ -19,10 +19,12 @@
 #include <gen_cpp/olap_file.pb.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <filesystem>
 #include <memory>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "agent/be_exec_version_manager.h"
@@ -32,6 +34,7 @@
 #include "cloud/cloud_tablet.h"
 #include "common/config.h"
 #include "common/object_pool.h"
+#include "io/cache/block_file_cache.h"
 #include "io/cache/block_file_cache_factory.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/descriptors.h"
@@ -42,6 +45,7 @@
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/schema.h"
 #include "storage/tablet/tablet_meta.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/time.h"
 #include "util/uid_util.h"
@@ -106,15 +110,8 @@ std::set<std::string> rowset_ids_of_files(const std::string& dir) {
 class CloudSchemaChangeSortingTest : public testing::Test {
 protected:
     void SetUp() override {
-        _origin_enable_debug_points = config::enable_debug_points;
-        config::enable_debug_points = true;
         // The TTL manager of file cache sleeps for these intervals, shorten them so that the
         // file cache can be destroyed quickly in TearDown.
-        _origin_ttl_gc_interval_ms = config::file_cache_background_ttl_gc_interval_ms;
-        _origin_ttl_info_update_interval_ms =
-                config::file_cache_background_ttl_info_update_interval_ms;
-        config::file_cache_background_ttl_gc_interval_ms = 100;
-        config::file_cache_background_ttl_info_update_interval_ms = 100;
 
         auto fs = io::global_local_filesystem();
         ASSERT_TRUE(fs->delete_directory(std::string(kTestDir)).ok());
@@ -135,6 +132,12 @@ protected:
         settings.max_file_block_size = 1024 * 1024;
         settings.max_query_cache_size = 0;
         ASSERT_TRUE(io::FileCacheFactory::instance()->create_file_cache(_cache_dir, settings).ok());
+        auto* cache = io::FileCacheFactory::instance()->get_by_path(_cache_dir);
+        ASSERT_NE(cache, nullptr);
+        for (int attempt = 0; attempt < 200 && !cache->get_async_open_success(); ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        ASSERT_TRUE(cache->get_async_open_success());
 
         EngineOptions options;
         options.backend_uid = UniqueId::gen_uid();
@@ -160,7 +163,6 @@ protected:
 
     void TearDown() override {
         DebugPoints::instance()->clear();
-        config::enable_debug_points = _origin_enable_debug_points;
 
         _base_tablet.reset();
         _new_tablet.reset();
@@ -169,9 +171,6 @@ protected:
         _file_cache_factory.reset();
         ExecEnv::GetInstance()->set_file_cache_factory(_origin_file_cache_factory);
         static_cast<void>(io::global_local_filesystem()->delete_directory(std::string(kTestDir)));
-        config::file_cache_background_ttl_gc_interval_ms = _origin_ttl_gc_interval_ms;
-        config::file_cache_background_ttl_info_update_interval_ms =
-                _origin_ttl_info_update_interval_ms;
     }
 
     // Writes a base rowset sorted by (k1, k2). As a local rowset it is written to the root of
@@ -214,7 +213,7 @@ protected:
     Status run_sorting_schema_change(SchemaChange* sc_procedure, const RowsetSharedPtr& base_rowset,
                                      RowsetSharedPtr* output_rowset) {
         auto read_schema = std::make_shared<ReadSchema>(_base_schema->columns());
-        RETURN_IF_ERROR(read_schema->init_from_tablet_schema(*_base_schema, false, false));
+        RETURN_IF_ERROR(read_schema->init_from_tablet_schema(*_base_schema, false));
         DeleteHandler delete_handler;
         std::vector<TabletColumn> dropped_columns;
         RETURN_IF_ERROR(delete_handler.init({}, 2, read_schema, &dropped_columns));
@@ -261,9 +260,6 @@ protected:
         return changer;
     }
 
-    bool _origin_enable_debug_points = false;
-    int64_t _origin_ttl_gc_interval_ms = 0;
-    int64_t _origin_ttl_info_update_interval_ms = 0;
     std::string _cache_dir;
     io::FileCacheFactory* _origin_file_cache_factory = nullptr;
     std::unique_ptr<io::FileCacheFactory> _file_cache_factory;
@@ -275,6 +271,12 @@ protected:
     ObjectPool _pool;
     DescriptorTbl* _desc_tbl = nullptr;
 };
+
+DORIS_TEST_SUITE_CONFIG(CloudSchemaChangeSortingTest) {
+    config::enable_debug_points = true;
+    config::file_cache_background_ttl_gc_interval_ms = 100;
+    config::file_cache_background_ttl_info_update_interval_ms = 100;
+}
 
 TEST_F(CloudSchemaChangeSortingTest, SortingGeneratesIntermediateRowsets) {
     // Make sure the scenario does generate intermediate rowsets in the file cache path, which

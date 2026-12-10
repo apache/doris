@@ -25,6 +25,7 @@ import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.GlobalVariable;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendServiceImpl;
 import org.apache.doris.thrift.TColumnDef;
@@ -99,6 +100,7 @@ public class FlightSqlSchemaHelperCatalogTest {
     private void checkMetadata(String catalog, List<String> expectedCatalogs, boolean tables, boolean includeSchema,
             boolean showFullName, String pattern) throws Exception {
         ConnectContext ctx = Mockito.mock(ConnectContext.class);
+        Mockito.when(ctx.getSessionVariable()).thenReturn(new SessionVariable());
         Mockito.when(ctx.getCurrentUserIdentity()).thenReturn(UserIdentity.ROOT);
         Mockito.when(ctx.getCurrentUserIdentityForRpc()).thenReturn(UserIdentity.ROOT.toThrift());
         Env env = Mockito.mock(Env.class);

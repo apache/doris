@@ -22,6 +22,7 @@
 #include "common/config.h"
 #include "cpp/obj-storage/parser/obj_storage_config.h"
 #include "io/object_storage/obj_storage_rate_limiter_manager.h"
+#include "testutil/test_config.h"
 #include "util/s3_uri.h"
 
 namespace doris {
@@ -84,22 +85,20 @@ TEST_F(S3UTILTest, refresh_rebuilds_limiter_on_config_change) {
     auto* get_limiter = manager.qps_limiter(ObjStorageRateLimitType::GET);
     ASSERT_NE(get_limiter, nullptr);
 
-    // Save originals so other tests are not affected.
-    const int64_t orig_tps = config::s3_get_token_per_second;
-    const int64_t orig_bucket = config::s3_get_bucket_tokens;
-    const int64_t orig_limit = config::s3_get_token_limit;
-    const int64_t orig_per_core = config::s3_get_requests_per_second_per_core;
+    // The manager reads the limiter config only in refresh(): refresh it again once the test has
+    // ended and config is back, so that no later test sees these limits.
+    test::on_config_reset([] { ObjStorageRateLimiterManager::instance().refresh(); });
 
     // Establish a known baseline (legacy path, no count limit, no throttling).
-    config::s3_get_requests_per_second_per_core = -1;
-    config::s3_get_token_per_second = 1000000000;
-    config::s3_get_bucket_tokens = 1000000000;
-    config::s3_get_token_limit = 0;
+    test::set_config(config::s3_get_requests_per_second_per_core, -1);
+    test::set_config(config::s3_get_token_per_second, 1000000000);
+    test::set_config(config::s3_get_bucket_tokens, 1000000000);
+    test::set_config(config::s3_get_token_limit, 0);
     manager.refresh();
 
     // Impose a hard request-count limit of 3. Since the limit value changes (0 -> 3),
     // the limiter is rebuilt with a fresh counter.
-    config::s3_get_token_limit = 3;
+    test::set_config(config::s3_get_token_limit, 3);
     manager.refresh();
 
     // The bucket/speed are huge so add() never throttles (returns 0); only the count
@@ -111,16 +110,9 @@ TEST_F(S3UTILTest, refresh_rebuilds_limiter_on_config_change) {
 
     // Raise the limit. The refresh must rebuild the limiter so the exhausted counter is
     // reset; otherwise the next request would still be rejected.
-    config::s3_get_token_limit = 100;
+    test::set_config(config::s3_get_token_limit, 100);
     manager.refresh();
     EXPECT_GE(get_limiter->add(1), 0);
-
-    // Restore original configs and apply them back to the limiter.
-    config::s3_get_token_per_second = orig_tps;
-    config::s3_get_bucket_tokens = orig_bucket;
-    config::s3_get_token_limit = orig_limit;
-    config::s3_get_requests_per_second_per_core = orig_per_core;
-    manager.refresh();
 }
 
 } // end namespace doris

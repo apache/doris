@@ -38,7 +38,7 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "format/format_common.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_profile.h"
@@ -50,7 +50,7 @@ using Tail = FlussUnionLakeReader::Tail;
 
 // The lake half, stood in for. Everything about how a paimon split is read is the sibling's answer;
 // what this reader adds is only what happens to the block afterwards, which is what these tests are.
-class RecordingLakeReader final : public format::TableReader {
+class RecordingLakeReader final : public format::NativeTableReader {
 public:
     Status prepare_split(const format::SplitReadOptions& options) override {
         prepared_ranges.push_back(options.current_range);
@@ -75,9 +75,9 @@ public:
                              std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot =
                                      nullptr) override {
         ++refresh_calls;
-        return format::TableReader::refresh_conjuncts(std::move(conjuncts), condition_cache_digest,
-                                                      all_runtime_filters_applied,
-                                                      std::move(predicate_snapshot));
+        return format::NativeTableReader::refresh_conjuncts(
+                std::move(conjuncts), condition_cache_digest, all_runtime_filters_applied,
+                std::move(predicate_snapshot));
     }
 
     Status close() override {
@@ -478,7 +478,8 @@ TEST(FlussUnionLakeReaderTest, WithholdsAggregatePushdownFromTheLakeHalf) {
                             })
                         .ok());
     ASSERT_TRUE(reader._lake_reader != nullptr);
-    EXPECT_EQ(reader._lake_reader->_push_down_agg_type, TPushAggOp::type::NONE);
+    EXPECT_EQ(static_cast<TableReaderRuntime*>(reader._lake_reader.get())->_push_down_agg_type,
+              TPushAggOp::type::NONE);
     EXPECT_EQ(reader._push_down_agg_type, TPushAggOp::type::COUNT);
 }
 

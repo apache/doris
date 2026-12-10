@@ -203,6 +203,31 @@ public class StreamingJobPropertiesTest {
     }
 
     @Test
+    public void testNewSessionNumericBoundsAndHistoricalValues() throws Exception {
+        for (String value : new String[] {"-1", "1.5", "%s"}) {
+            StreamingJobProperties properties = new StreamingJobProperties(
+                    Map.of("session.data_queue_max_blocks", value));
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class, properties::validate);
+            Assertions.assertTrue(error.getMessage().contains("data_queue_max_blocks"), error.getMessage());
+        }
+        for (String value : new String[] {"NaN", "1e309", "1.1"}) {
+            StreamingJobProperties properties = new StreamingJobProperties(
+                    Map.of("session.max_scan_mem_ratio", value));
+            Assertions.assertThrows(AnalysisException.class, properties::validate);
+        }
+        for (String value : new String[] {"0", "1"}) {
+            new StreamingJobProperties(Map.of("session.data_queue_max_blocks", value)).validate();
+        }
+        StreamingJobProperties historical = new StreamingJobProperties(
+                Map.of("session.spill_buffer_size_bytes", "-1"));
+        SessionVariable restored = historical.getSessionVariable(new SessionVariable());
+        Assertions.assertEquals("1048576", restored.getForwardVariables().get("spill_buffer_size_bytes"));
+        Assertions.assertThrows(AnalysisException.class, historical::validate);
+        Assertions.assertThrows(AnalysisException.class, () -> new StreamingJobProperties(
+                Map.of("session.DATA_QUEUE_MAX_BLOCKS", "1")).validate());
+    }
+
+    @Test
     public void testSessionVariables() throws JobException {
         //default
         StreamingJobProperties jobProperties = new StreamingJobProperties(new HashMap<>());

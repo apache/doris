@@ -80,6 +80,17 @@ message TsoRangePB {
     optional int64 end_tso = 2 [default = -1];
 }
 
+message PChangelogWriteColumnMapping {
+    optional int32 source_column_unique_id = 1;
+    optional int32 current_column_unique_id = 2;
+    optional int32 before_column_unique_id = 3;
+}
+
+message PChangelogWriteColumnMappings {
+    repeated PChangelogWriteColumnMapping entries = 1;
+    optional bool need_historical_value = 2;
+}
+
 // ATTN: When adding or deleting fields, please update `message RowsetMetaCloudPB`
 // simultaneously and modify the conversion function in the be/src/cloud/pb_convert.{h,cpp}.
 message RowsetMetaPB {
@@ -200,6 +211,7 @@ message RowsetMetaPB {
     // Real segment ids in rowset position order. Empty means legacy continuous ids [0, num_segments).
     repeated int64 segment_ids = 200;
 
+    optional RowsetVariantDescFingerprintPB variant_desc_fingerprint = 202;
 }
 
 message SchemaDictKeyList {
@@ -331,6 +343,14 @@ message RowsetMetaCloudPB {
     // Real segment ids in rowset position order. Empty means legacy continuous ids [0, num_segments).
     repeated int64 segment_ids = 200;
 
+    optional RowsetVariantDescFingerprintPB variant_desc_fingerprint = 202;
+}
+
+message RowsetVariantDescFingerprintPB {
+    // Each digest contains the 32 raw SHA-256 bytes. Use new field numbers
+    // if the fingerprint algorithm changes.
+    optional bytes layout_digest = 1;
+    optional bytes segment_set_digest = 2;
 }
 
 message SegmentStatisticsPB {
@@ -338,6 +358,7 @@ message SegmentStatisticsPB {
     optional int64 data_size = 2;
     optional int64 index_size = 3;
     optional KeyBoundsPB key_bounds = 4;
+    optional string variant_desc_fingerprint = 6;
 }
 
 // Local-mode only kv value for reclaiming remote rowset.
@@ -410,6 +431,17 @@ enum PatternTypePB {
     MATCH_NAME_GLOB = 2;
 }
 
+// How a VARIANT column shreds its paths into subcolumns and the sparse column. The value only
+// changes what variant_max_subcolumns_count == 0 means; every other count keeps one meaning.
+enum VariantSerializeTypePB {
+    // Columns created before the field existed: count 0 materializes every dynamic path as a
+    // subcolumn.
+    VARIANT_SERIALIZE_V1 = 0;
+    // Count 0 materializes no dynamic path: they all go to the sparse column. Predefined typed
+    // paths are materialized as for any count, unless variant_enable_typed_paths_to_sparse.
+    VARIANT_SERIALIZE_V2 = 1;
+}
+
 message ColumnPB {
     required int32 unique_id = 1; // ColumnMessage.unique_id
     optional string name = 2; // ColumnMessage.name
@@ -455,6 +487,8 @@ message ColumnPB {
     optional bool variant_enable_nested_group = 34 [default = false];
     // Dynamic default expression retained separately from the historical backfill literal.
     optional bytes default_value_expr = 35;
+    optional PTypeDesc agg_state_result_type = 36;
+    optional VariantSerializeTypePB variant_serialize_type = 37 [default = VARIANT_SERIALIZE_V1];
 }
 
 // Dictionary of Schema info, to reduce TabletSchemaCloudPB fdb kv size
@@ -874,6 +908,7 @@ message PendingPublishInfoPB {
     optional int64 partition_id = 1;
     optional int64 transaction_id = 2;
     optional int64 commit_tso = 3;
+    optional PChangelogWriteColumnMappings changelog_column_mappings = 4;
 }
 
 message RowsetBinlogMetasPB {

@@ -236,6 +236,11 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
 
     // Some expressions should not do constant folding
     private static boolean shouldSkipFold(Expression expr) {
+        // CAST(NULL AS GEOMETRY), including nested values, has no ST_* function to skip below.
+        // FE cannot decode spatial PValues, so leave these expressions for runtime evaluation.
+        if (expr.getDataType().toCatalogDataType().typeContainsSpatialType()) {
+            return true;
+        }
         // getResultExpression cannot decode UUID PValues, including UUID inside complex types.
         if (containsUuid(expr.getDataType())) {
             return true;
@@ -353,6 +358,7 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
             queryGlobals.setTimestampMs(System.currentTimeMillis());
             queryGlobals.setTimeZone(
                     TimeUtils.getCanonicalTimeZone(context.getSessionVariable().getTimeZone()));
+            queryGlobals.setLcTimeNames(context.getSessionVariable().getLcTimeNames());
 
             TQueryOptions tQueryOptions = new TQueryOptions();
             tQueryOptions.setBeExecVersion(Config.be_exec_version);
@@ -361,6 +367,7 @@ public class FoldConstantRuleOnBE implements ExpressionPatternRuleFactory {
             tQueryOptions.setNewVersionPercentile(true);
             tQueryOptions.setNewVersionBitmapOpCount(true);
             tQueryOptions.setEnableStrictCast(SessionVariable.enableStrictCast());
+            tQueryOptions.setEnableHyperscanFallback(context.getSessionVariable().enableHyperscanFallback);
 
             TFoldConstantParams tParams = new TFoldConstantParams(paramMap, queryGlobals);
             tParams.setVecExec(true);
