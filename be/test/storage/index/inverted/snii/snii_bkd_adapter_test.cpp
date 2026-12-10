@@ -45,7 +45,6 @@
 #include "common/exception.h"
 #include "common/status.h"
 #include "cpp/sync_point.h"
-#include "io/cache/remote_scan_cache_write_limiter.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
 #include "runtime/memory/cache_manager.h"
@@ -516,7 +515,7 @@ public:
     }
     const IndexQueryContextPtr& context() { return _context; }
     const OlapReaderStatistics& stats() const { return _stats; }
-    // The IO context of the query's reads.
+    // The query's IO context, for a test that sets the session's read options.
     io::IOContext& io_ctx() { return _io_ctx; }
     // Cancels the query with `reason`, as the fragment does.
     void cancel(const Status& reason) { _runtime_state.cancel(reason); }
@@ -735,12 +734,15 @@ void sealed_bkd_file(const std::string& prefix, const std::string& name, NamedBl
     FAIL() << "the index has no " << name;
 }
 
-// One read that reached DorisSniiFileReader, and whether its IO context marks it as index
-// metadata, which the file cache keeps in its index queue.
+// One read that reached DorisSniiFileReader, and what its IO context says: whether it is index
+// metadata, which the file cache keeps in its index queue, whether it skips peer reads, and whether
+// a cache miss leaves the file cache unwritten.
 struct SniiRead {
     uint64_t offset = 0;
     size_t length = 0;
     bool is_index_data = false;
+    bool bypass_peer_read = false;
+    bool remote_only_on_miss = false;
 };
 
 // Records the reads DorisSniiFileReader makes while it is alive, and can fail the reads that start
@@ -757,10 +759,15 @@ public:
                     // DorisSniiFileReader passes the innermost scope's context down. A read outside
                     // every scope takes the reader's default context, which is not index metadata.
                     const io::IOContext* io_ctx = snii_doris::DorisSniiFileReader::_scoped_io_ctx;
-                    _reads.push_back(
-                            SniiRead {.offset = offset,
-                                      .length = length,
-                                      .is_index_data = io_ctx != nullptr && io_ctx->is_index_data});
+                    _reads.push_back(SniiRead {
+                            .offset = offset,
+                            .length = length,
+                            .is_index_data = io_ctx != nullptr && io_ctx->is_index_data,
+                            .bypass_peer_read = io_ctx != nullptr && io_ctx->bypass_peer_read,
+                            .remote_only_on_miss =
+                                    io_ctx != nullptr &&
+                                    io_ctx->file_cache_miss_policy ==
+                                            io::FileCacheMissPolicy::REMOTE_ONLY_ON_MISS});
                     if (_failure.has_value() && inside(offset, _failure->first)) {
                         auto* ret = try_any_cast_ret<Status>(args);
                         ret->first = _failure->second;
@@ -1423,6 +1430,169 @@ TEST_F(SniiBkdAdapterTest, RaisedLimitFindsDamageInACachedSearcher) {
     EXPECT_EQ(fixture.stats().inverted_index_searcher_cache_miss, 1);
 }
 
+// Runs one query and returns its reads of bkd_data: the check reads, if it checks, then the leaf
+// reads. Each call takes its own `value`, so no query cache entry answers it.
+std::vector<SniiRead> bkd_data_query_reads(const std::shared_ptr<SniiBkdIndexReader>& reader,
+                                           QueryContextFixture* fixture,
+                                           const NamedBlobFileRef& data, int64_t value) {
+    SniiReadRecorder recorder;
+    const QueryOutcome outcome =
+            query_snii_bkd(reader, fixture, InvertedIndexQueryType::GREATER_EQUAL_QUERY, value);
+    EXPECT_TRUE(outcome.status.ok()) << outcome.status.to_string();
+    EXPECT_FALSE(outcome.rows.isEmpty());
+    return recorder.reads_inside(data);
+}
+
+uint64_t bytes_read(const std::vector<SniiRead>& reads) {
+    uint64_t bytes = 0;
+    for (const SniiRead& read : reads) {
+        bytes += read.length;
+    }
+    return bytes;
+}
+
+// Whether there are reads and each of them skips peer reads exactly when `skip` is set.
+testing::AssertionResult reads_skip_peers(const std::vector<SniiRead>& reads, bool skip) {
+    if (reads.empty()) {
+        return testing::AssertionFailure() << "no bkd_data read";
+    }
+    for (const SniiRead& read : reads) {
+        if (read.bypass_peer_read != skip) {
+            return testing::AssertionFailure() << "the bkd_data read at " << read.offset
+                                               << (skip ? " may read a peer" : " skips peer reads");
+        }
+    }
+    return testing::AssertionSuccess();
+}
+
+// With peer reads on, a query that relies on the bkd_data check reads bkd_data only from the file
+// cache or remote storage, the copies the check covers: its check reads and its leaf reads skip
+// peer reads, also after the check passed. bkd_data above the limit, or any bkd_data at a limit of
+// 0, is not checked, and its leaf reads still may read a peer.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, CheckedBkdDataSkipsPeerReads) {
+    test::set_config(config::enable_cache_read_from_peer, true);
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_checked_skips_peers");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+
+    QueryContextFixture fixture(/*enable_searcher_cache=*/false);
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes,
+                     static_cast<int64_t>(data.length) - 1);
+    EXPECT_TRUE(reads_skip_peers(bkd_data_query_reads(reader, &fixture, data, 0), false));
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, 0);
+    EXPECT_TRUE(reads_skip_peers(bkd_data_query_reads(reader, &fixture, data, 100), false));
+    ASSERT_FALSE(reader->_bkd_data_check.passed());
+
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, static_cast<int64_t>(data.length));
+    // The first query reads all of bkd_data for the check, then its leaves.
+    const std::vector<SniiRead> checking = bkd_data_query_reads(reader, &fixture, data, 200);
+    EXPECT_GT(bytes_read(checking), data.length);
+    EXPECT_TRUE(reads_skip_peers(checking, true));
+    ASSERT_TRUE(reader->_bkd_data_check.passed());
+    EXPECT_TRUE(reads_skip_peers(bkd_data_query_reads(reader, &fixture, data, 300), true));
+
+    // Below the limit again, a query does not rely on the check that passed.
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes,
+                     static_cast<int64_t>(data.length) - 1);
+    EXPECT_TRUE(reads_skip_peers(bkd_data_query_reads(reader, &fixture, data, 400), false));
+}
+
+// A searcher from the searcher cache follows the same rule at each use: its leaf reads skip peer
+// reads while the limit covers its bkd_data, from the use that checks it on.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, CachedSearcherSkipsPeerReadsWhileItsCheckIsReliedOn) {
+    ScopedSearcherCache searcher_cache;
+    test::set_config(config::enable_cache_read_from_peer, true);
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_cached_skips_peers");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+
+    QueryContextFixture fixture(/*enable_searcher_cache=*/true);
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes,
+                     static_cast<int64_t>(data.length) - 1);
+    EXPECT_TRUE(reads_skip_peers(bkd_data_query_reads(reader, &fixture, data, 0), false));
+    ASSERT_TRUE(searcher_cached(reader));
+
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, static_cast<int64_t>(data.length));
+    const std::vector<SniiRead> checking = bkd_data_query_reads(reader, &fixture, data, 100);
+    EXPECT_GT(bytes_read(checking), data.length);
+    EXPECT_TRUE(reads_skip_peers(checking, true));
+    EXPECT_TRUE(reads_skip_peers(bkd_data_query_reads(reader, &fixture, data, 200), true));
+
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes,
+                     static_cast<int64_t>(data.length) - 1);
+    EXPECT_TRUE(reads_skip_peers(bkd_data_query_reads(reader, &fixture, data, 300), false));
+    EXPECT_EQ(fixture.stats().inverted_index_searcher_cache_miss, 1);
+}
+
+// A query decides once whether it relies on the check. A limit lowered while its check runs does
+// not let its leaf reads read a peer after its check read only cached or remote copies.
+TEST_F(SniiBkdAdapterTest, LeafReadsFollowTheCheckDecisionOfTheirQuery) {
+    test::set_config(config::enable_cache_read_from_peer, true);
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_checked_limit_lowered");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+
+    QueryContextFixture fixture(/*enable_searcher_cache=*/false);
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, static_cast<int64_t>(data.length));
+    SyncPoint* const sync_point = SyncPoint::get_instance();
+    const bool sync_point_was_enabled = sync_point->get_enable();
+    sync_point->enable_processing();
+    DEFER(if (!sync_point_was_enabled) { sync_point->disable_processing(); });
+    SyncPoint::CallbackGuard guard;
+    sync_point->set_call_back(
+            "IndexFileReader::check_bkd_data::before_read",
+            [&](auto&& /*args*/) {
+                test::set_config(config::snii_bkd_data_crc_check_max_bytes,
+                                 static_cast<int64_t>(data.length) - 1);
+            },
+            &guard);
+
+    const std::vector<SniiRead> reads = bkd_data_query_reads(reader, &fixture, data, 0);
+    EXPECT_GT(bytes_read(reads), data.length);
+    EXPECT_TRUE(reads_skip_peers(reads, true));
+    EXPECT_TRUE(reader->_bkd_data_check.passed());
+}
+
+// Skipping peer reads leaves the session's file cache policy as it is: under
+// inverted_index_snii_read_no_write_file_cache the check reads and the leaf reads of checked
+// bkd_data skip peer reads and still leave the file cache unwritten on a miss.
+TEST_F(SniiBkdAdapterTest, CheckedBkdDataKeepsTheSessionFileCachePolicy) {
+    test::set_config(config::enable_cache_read_from_peer, true);
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_checked_no_write_session");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+
+    QueryContextFixture fixture(/*enable_searcher_cache=*/false);
+    fixture.io_ctx().reader_type = ReaderType::READER_QUERY;
+    fixture.io_ctx().inverted_index_snii_read_no_write_file_cache = true;
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, static_cast<int64_t>(data.length));
+
+    const std::vector<SniiRead> reads = bkd_data_query_reads(reader, &fixture, data, 0);
+    EXPECT_GT(bytes_read(reads), data.length);
+    EXPECT_TRUE(reads_skip_peers(reads, true));
+    for (const SniiRead& read : reads) {
+        EXPECT_TRUE(read.remote_only_on_miss) << "bkd_data read at " << read.offset;
+    }
+}
+
 // A failed read in the check of a cached searcher falls back as at open: the query gets
 // INVERTED_INDEX_FILE_CORRUPTED with the read error, and the check does not count as passed, so
 // the next use checks bkd_data again and answers.
@@ -1681,110 +1851,6 @@ TEST_F(SniiBkdAdapterTest, CancelledQueryStopsTheCheckOfACachedSearcher) {
     const QueryOutcome answered = query_snii_bkd(reader, &fixture, type, 0);
     assert_ok(answered.status);
     EXPECT_TRUE(answered.rows == brute_force(rows, 0, std::numeric_limits<int64_t>::max()));
-}
-
-// Makes the SNII reads of `fixture`'s query skip the file cache write on a miss, as the session
-// variable inverted_index_snii_read_no_write_file_cache does.
-void read_without_writing_the_file_cache(QueryContextFixture* fixture) {
-    fixture->io_ctx().reader_type = ReaderType::READER_QUERY;
-    fixture->io_ctx().inverted_index_snii_read_no_write_file_cache = true;
-}
-
-// A query that reads uncached blocks remote-only checks bkd_data without filling the file cache.
-// While peer reads are on, another query's read of such a block can come from a peer's cache, a copy
-// that check did not read, so that query checks bkd_data again. Its pass, read through the cache,
-// covers both kinds of query.
-// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
-TEST_F(SniiBkdAdapterTest, RemoteOnlyPassDoesNotCoverAQueryThatMayReadAPeerCache) {
-    const std::vector<Row> rows = sample_rows(3000, 500);
-    const std::string path = test_path("crc_remote_only_peer_reads");
-    write_segment(path, _meta, rows);
-    NamedBlobFileRef data;
-    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
-    ASSERT_GT(data.length, 0U);
-
-    test::set_config(config::enable_cache_read_from_peer, true);
-    QueryContextFixture remote_only;
-    read_without_writing_the_file_cache(&remote_only);
-    QueryContextFixture through_cache;
-    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
-    EXPECT_FALSE(bkd_data_check_reads(reader, &remote_only, data).empty());
-    EXPECT_TRUE(bkd_data_check_reads(reader, &remote_only, data).empty());
-    EXPECT_FALSE(bkd_data_check_reads(reader, &through_cache, data).empty());
-    EXPECT_TRUE(bkd_data_check_reads(reader, &through_cache, data).empty());
-    EXPECT_TRUE(bkd_data_check_reads(reader, &remote_only, data).empty());
-}
-
-// While peer reads are off, a query that writes the file cache also reads an uncached block from
-// remote storage, so a remote-only pass covers it. Once peer reads are turned on, such a query checks
-// bkd_data again.
-// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
-TEST_F(SniiBkdAdapterTest, RemoteOnlyPassCoversOtherQueriesUntilPeerReadsAreOn) {
-    const std::vector<Row> rows = sample_rows(3000, 500);
-    const std::string path = test_path("crc_remote_only_no_peer_reads");
-    write_segment(path, _meta, rows);
-    NamedBlobFileRef data;
-    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
-    ASSERT_GT(data.length, 0U);
-
-    test::set_config(config::enable_cache_read_from_peer, false);
-    QueryContextFixture remote_only;
-    read_without_writing_the_file_cache(&remote_only);
-    QueryContextFixture through_cache;
-    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
-    EXPECT_FALSE(bkd_data_check_reads(reader, &remote_only, data).empty());
-    EXPECT_TRUE(bkd_data_check_reads(reader, &through_cache, data).empty());
-
-    test::set_config(config::enable_cache_read_from_peer, true);
-    EXPECT_FALSE(bkd_data_check_reads(reader, &through_cache, data).empty());
-    EXPECT_TRUE(bkd_data_check_reads(reader, &through_cache, data).empty());
-}
-
-// A query whose scan has spent its file cache write budget reads uncached blocks remote-only too, so
-// its pass does not cover a query that may read a peer's cache.
-TEST_F(SniiBkdAdapterTest, CheckAfterTheCacheWriteBudgetIsSpentIsARemoteOnlyPass) {
-    const std::vector<Row> rows = sample_rows(3000, 500);
-    const std::string path = test_path("crc_spent_cache_write_budget");
-    write_segment(path, _meta, rows);
-    NamedBlobFileRef data;
-    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
-    ASSERT_GT(data.length, 0U);
-
-    test::set_config(config::enable_cache_read_from_peer, true);
-    io::RemoteScanCacheWriteLimiter spent_budget(TUniqueId(), /*threshold_bytes=*/0);
-    ASSERT_TRUE(spent_budget.remote_only_on_miss());
-    QueryContextFixture budgeted;
-    budgeted.io_ctx().remote_scan_cache_write_limiter = &spent_budget;
-    QueryContextFixture through_cache;
-    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
-    EXPECT_FALSE(bkd_data_check_reads(reader, &budgeted, data).empty());
-    EXPECT_FALSE(bkd_data_check_reads(reader, &through_cache, data).empty());
-}
-
-// A searcher cached by a remote-only query keeps that query's pass, so its first use by a query that
-// may read a peer's cache checks bkd_data at the cache hit, and later uses do not.
-// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
-TEST_F(SniiBkdAdapterTest, CachedSearcherKeepsHowItsCheckRead) {
-    ScopedSearcherCache searcher_cache;
-    const std::vector<Row> rows = sample_rows(3000, 500);
-    const std::string path = test_path("crc_cached_remote_only_pass");
-    write_segment(path, _meta, rows);
-    NamedBlobFileRef data;
-    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
-    ASSERT_GT(data.length, 0U);
-
-    test::set_config(config::enable_cache_read_from_peer, true);
-    QueryContextFixture remote_only(/*enable_searcher_cache=*/true);
-    read_without_writing_the_file_cache(&remote_only);
-    QueryContextFixture through_cache(/*enable_searcher_cache=*/true);
-    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
-    EXPECT_FALSE(bkd_data_check_reads(reader, &remote_only, data).empty());
-    ASSERT_TRUE(searcher_cached(reader));
-    EXPECT_TRUE(bkd_data_check_reads(reader, &remote_only, data).empty());
-    EXPECT_FALSE(bkd_data_check_reads(reader, &through_cache, data).empty());
-    EXPECT_TRUE(bkd_data_check_reads(reader, &through_cache, data).empty());
-    EXPECT_EQ(through_cache.stats().inverted_index_searcher_cache_hit, 2);
-    EXPECT_EQ(through_cache.stats().inverted_index_searcher_cache_miss, 0);
 }
 
 // Bounds every wait of the concurrency tests below, so a failing test stops instead of hanging.
@@ -2484,79 +2550,6 @@ TEST_F(SniiBkdAdapterTest, WaiterCancelledAsTheCheckPassesReturnsItsCancelReason
     EXPECT_FALSE(checked);
     EXPECT_TRUE(leader_status.ok()) << leader_status.to_string();
     EXPECT_TRUE(check.passed());
-}
-
-// A caller that may read a peer's cache waits for a remote-only check instead of checking beside it,
-// then checks bkd_data after that check passes, since that pass does not cover it.
-// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
-TEST_F(SniiBkdAdapterTest, WaiterThatCannotTakeAPassChecksAfterTheCheckItWaitedFor) {
-    using Policy = ::doris::snii::bkd::BkdDataCheckPolicy;
-    ::doris::snii::bkd::BkdDataCheck check;
-    const auto deadline = std::chrono::steady_clock::now() + kProbeWaitLimit;
-    std::mutex mutex;
-    std::condition_variable changed;
-    bool first_check_started = false;
-    bool pass_first_check = false;
-    bool first_check_ended = false;
-    bool waiter_waiting = false;
-    size_t second_checks = 0;
-    bool second_checked_after_the_first = false;
-
-    const auto remote_only_check = [&](bool* /*stopped*/) {
-        std::unique_lock lock(mutex);
-        first_check_started = true;
-        changed.notify_all();
-        changed.wait_until(lock, deadline, [&] { return pass_first_check; });
-        first_check_ended = true;
-        return Status::OK();
-    };
-    const auto through_cache_check = [&](bool* /*stopped*/) {
-        std::scoped_lock lock(mutex);
-        ++second_checks;
-        second_checked_after_the_first = first_check_ended;
-        return Status::OK();
-    };
-    // Stops the waiter at the deadline, so a check that never ends fails the test instead of hanging.
-    const auto note_waiting = [&] {
-        std::scoped_lock lock(mutex);
-        waiter_waiting = true;
-        changed.notify_all();
-        return std::chrono::steady_clock::now() < deadline
-                       ? Status::OK()
-                       : Status::TimedOut("the test stopped waiting for the check");
-    };
-
-    Status leader_status;
-    std::thread leader([&] {
-        SCOPED_INIT_THREAD_CONTEXT();
-        leader_status =
-                check.run(remote_only_check, [] { return Status::OK(); },
-                          {.reads = Policy::kReadsRemoteOnly, .accepted = Policy::kAnyPass});
-    });
-    std::unique_lock lock(mutex);
-    EXPECT_TRUE(changed.wait_until(lock, deadline, [&] { return first_check_started; }));
-    lock.unlock();
-    Status waiter_status;
-    std::thread waiter([&] {
-        SCOPED_INIT_THREAD_CONTEXT();
-        waiter_status = check.run(
-                through_cache_check, note_waiting,
-                {.reads = Policy::kReadsThroughCache, .accepted = Policy::kReadsThroughCache});
-    });
-    lock.lock();
-    EXPECT_TRUE(changed.wait_until(lock, deadline, [&] { return waiter_waiting; }));
-    EXPECT_EQ(second_checks, 0U);
-    pass_first_check = true;
-    changed.notify_all();
-    lock.unlock();
-    leader.join();
-    waiter.join();
-
-    EXPECT_TRUE(leader_status.ok()) << leader_status.to_string();
-    EXPECT_TRUE(waiter_status.ok()) << waiter_status.to_string();
-    EXPECT_EQ(second_checks, 1U);
-    EXPECT_TRUE(second_checked_after_the_first);
-    EXPECT_EQ(check.passes(), Policy::kAnyPass);
 }
 
 // A hand-made BKD of kCraftedRows rows, kCraftedPointsPerLeaf points per leaf:

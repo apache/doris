@@ -53,10 +53,12 @@ Status SniiBkdIndexReader::new_iterator(std::unique_ptr<IndexIterator>* iterator
 Status SniiBkdIndexReader::_get_searcher(const IndexQueryContextPtr& context,
                                          InvertedIndexCacheHandle* cache_handle,
                                          std::unique_ptr<::doris::snii::bkd::BkdSearcher>* uncached,
-                                         const ::doris::snii::bkd::BkdSearcher** searcher) {
+                                         const ::doris::snii::bkd::BkdSearcher** searcher,
+                                         bool* bkd_data_checked) {
     DORIS_CHECK(cache_handle != nullptr);
     DORIS_CHECK(uncached != nullptr);
     DORIS_CHECK(searcher != nullptr);
+    DORIS_CHECK(bkd_data_checked != nullptr);
 
     const bool enable_searcher_cache =
             context->runtime_state != nullptr &&
@@ -80,8 +82,8 @@ Status SniiBkdIndexReader::_get_searcher(const IndexQueryContextPtr& context,
         // checked before its first use after the limit was raised to cover it. That check can read
         // all of bkd_data, so it is timed as an open, where the same check runs.
         SCOPED_RAW_TIMER(&context->stats->inverted_index_searcher_open_timer);
-        if (Status status = IndexFileReader::check_cached_snii_bkd_data(cached, context->io_ctx,
-                                                                        context->runtime_state);
+        if (Status status = IndexFileReader::check_cached_snii_bkd_data(
+                    cached, context->io_ctx, context->runtime_state, bkd_data_checked);
             !status.ok()) {
             return status.prepend(
                     fmt::format("SNII BKD index {} in {}: ", _index_meta.index_id(),
@@ -97,7 +99,7 @@ Status SniiBkdIndexReader::_get_searcher(const IndexQueryContextPtr& context,
             _index_file_reader->init(config::inverted_index_read_buffer_size, context->io_ctx));
     auto opened = DORIS_TRY(_index_file_reader->open_snii_bkd_index(
             &_index_meta, context->io_ctx, cast_set<uint32_t>(_rows_of_segment), &_bkd_data_check,
-            context->runtime_state));
+            context->runtime_state, bkd_data_checked));
 
     if (!enable_searcher_cache) {
         *searcher = opened.get();
@@ -140,7 +142,9 @@ Status SniiBkdIndexReader::query(const IndexQueryContextPtr& context,
     InvertedIndexCacheHandle searcher_cache_handle;
     std::unique_ptr<::doris::snii::bkd::BkdSearcher> uncached;
     const ::doris::snii::bkd::BkdSearcher* searcher = nullptr;
-    RETURN_IF_ERROR(_get_searcher(context, &searcher_cache_handle, &uncached, &searcher));
+    bool bkd_data_checked = false;
+    RETURN_IF_ERROR(_get_searcher(context, &searcher_cache_handle, &uncached, &searcher,
+                                  &bkd_data_checked));
 
     std::string query_str;
     RETURN_IF_ERROR(_encode_query_value(*searcher, query_value, &query_str));
@@ -160,6 +164,11 @@ Status SniiBkdIndexReader::query(const IndexQueryContextPtr& context,
         return Status::OK();
     }
 
+    // The check covers only the copies it read, so the leaves of checked bkd_data skip peer reads as
+    // the check does. The session's cache write policy stays as it is.
+    io::IOContext leaf_io_ctx = context->io_ctx != nullptr ? *context->io_ctx : io::IOContext {};
+    leaf_io_ctx.bypass_peer_read = leaf_io_ctx.bypass_peer_read || bkd_data_checked;
+    snii_doris::DorisSniiFileReader::ScopedIOContext leaf_io_context_scope(&leaf_io_ctx);
     // A damaged leaf fails the query. The segment iterator only logs the status before it evaluates
     // the predicate row by row, so the status names the file to rebuild.
     if (Status status = searcher->reader->range(bounds.lower, bounds.lower_inclusive, bounds.upper,
@@ -185,7 +194,10 @@ Status SniiBkdIndexReader::try_query(const IndexQueryContextPtr& context,
     InvertedIndexCacheHandle searcher_cache_handle;
     std::unique_ptr<::doris::snii::bkd::BkdSearcher> uncached;
     const ::doris::snii::bkd::BkdSearcher* searcher = nullptr;
-    RETURN_IF_ERROR(_get_searcher(context, &searcher_cache_handle, &uncached, &searcher));
+    // The estimate reads no bkd_data.
+    bool bkd_data_checked = false;
+    RETURN_IF_ERROR(_get_searcher(context, &searcher_cache_handle, &uncached, &searcher,
+                                  &bkd_data_checked));
 
     std::string query_str;
     RETURN_IF_ERROR(_encode_query_value(*searcher, query_value, &query_str));
@@ -214,7 +226,10 @@ Status SniiBkdIndexReader::read_null_bitmap(const IndexQueryContextPtr& context,
     InvertedIndexCacheHandle searcher_cache_handle;
     std::unique_ptr<::doris::snii::bkd::BkdSearcher> uncached;
     const ::doris::snii::bkd::BkdSearcher* searcher = nullptr;
-    RETURN_IF_ERROR(_get_searcher(context, &searcher_cache_handle, &uncached, &searcher));
+    // The null bitmap is read from bkd_nulls, which the bkd_data check does not cover.
+    bool bkd_data_checked = false;
+    RETURN_IF_ERROR(_get_searcher(context, &searcher_cache_handle, &uncached, &searcher,
+                                  &bkd_data_checked));
 
     auto null_bitmap = std::make_shared<roaring::Roaring>();
     std::vector<uint8_t> bytes;

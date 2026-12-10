@@ -29,7 +29,6 @@
 #include "common/cast_set.h"
 #include "common/config.h"
 #include "cpp/sync_point.h"
-#include "io/cache/remote_scan_cache_write_limiter.h"
 #include "runtime/exec_env.h"
 #include "runtime/thread_context.h"
 #include "util/countdown_latch.h"
@@ -122,11 +121,6 @@ io::IOContext DorisSniiFileReader::_make_index_io_context(const io::IOContext* i
         index_io_ctx.file_cache_miss_policy = io::FileCacheMissPolicy::REMOTE_ONLY_ON_MISS;
     }
     return index_io_ctx;
-}
-
-bool DorisSniiFileReader::remote_only_on_cache_miss(const io::IOContext* io_ctx) {
-    const io::IOContext index_io_ctx = _make_index_io_context(io_ctx);
-    return io::use_remote_only_on_cache_miss(&index_io_ctx);
 }
 
 DorisSniiFileReader::ScopedIOContext::ScopedIOContext(const io::IOContext* io_ctx)

@@ -93,15 +93,18 @@ public:
     // bkd_data is checked against its crc32c through `bkd_data_check` unless it passed there
     // already; concurrent opens that share it check once. A cancelled `runtime_state` stops the
     // check before its next read, or the wait for another open's check; a null one never does.
+    // `*bkd_data_checked` tells whether the query relies on that check, in which case its leaf
+    // reads must skip peer reads as the check reads do.
     Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> open_snii_bkd_index(
             const TabletIndex* index_meta, const io::IOContext* io_ctx, uint32_t rows_of_segment,
-            doris::snii::bkd::BkdDataCheck* bkd_data_check, RuntimeState* runtime_state) const;
+            doris::snii::bkd::BkdDataCheck* bkd_data_check, RuntimeState* runtime_state,
+            bool* bkd_data_checked) const;
     // Checks the bkd_data of a searcher taken from the searcher cache as open_snii_bkd_index
     // does, unless the searcher passed already, and concurrent uses of the searcher check once.
-    // It reads only through the searcher's own file.
+    // It reads only through the searcher's own file and sets `*bkd_data_checked` the same way.
     static Status check_cached_snii_bkd_data(doris::snii::bkd::BkdSearcher* searcher,
                                              const io::IOContext* io_ctx,
-                                             RuntimeState* runtime_state);
+                                             RuntimeState* runtime_state, bool* bkd_data_checked);
     Result<std::unique_ptr<doris::snii::reader::LogicalIndexReader>> open_snii_index(
             const TabletIndex* index_meta, const io::IOContext* io_ctx = nullptr,
             doris::snii::reader::LogicalIndexOpenMode open_mode =

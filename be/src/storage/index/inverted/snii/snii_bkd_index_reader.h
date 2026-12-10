@@ -56,10 +56,11 @@ private:
     // Resolves the opened index, from the searcher cache when the query allows
     // it. `uncached` owns the reader when caching is off, `cache_handle` owns it
     // otherwise; either way *searcher points at whichever is alive.
+    // `*bkd_data_checked` tells whether the query relies on the bkd_data check.
     Status _get_searcher(const IndexQueryContextPtr& context,
                          InvertedIndexCacheHandle* cache_handle,
                          std::unique_ptr<::doris::snii::bkd::BkdSearcher>* uncached,
-                         const ::doris::snii::bkd::BkdSearcher** searcher);
+                         const ::doris::snii::bkd::BkdSearcher** searcher, bool* bkd_data_checked);
 
     // Encodes `query_value` with the key coder of the INDEX's OWN field type
     // (INV-1) -- the one read out of the header, never the query's own type.
