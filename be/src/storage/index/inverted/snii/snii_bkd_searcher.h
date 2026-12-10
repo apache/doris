@@ -79,14 +79,12 @@ public:
                     status = check(&stopped);
                 } catch (...) {
                     // A check that throws, such as at a memory limit, ends without an answer, so a
-                    // waiter checks bkd_data instead of waiting forever.
-                    _end_check(attempt.get(),
-                               Status::Error<ErrorCode::INTERNAL_ERROR, false>(
-                                       "the bkd_data check threw"),
-                               /*stopped=*/true);
+                    // waiter checks bkd_data instead of waiting forever. Ending it allocates
+                    // nothing, so a second allocation failure cannot leave it running for good.
+                    _end_check(attempt.get(), /*answer=*/nullptr);
                     throw;
                 }
-                _end_check(attempt.get(), status, stopped);
+                _end_check(attempt.get(), stopped ? nullptr : &status);
                 return status;
             }
             // Keeps the check this caller waits for: how it ended decides what this caller does,
@@ -136,24 +134,29 @@ private:
         return status;
     }
 
-    // OK is a pass, and INVERTED_INDEX_FILE_CORRUPTED from a check that was not stopped is a
-    // checksum mismatch, the answer of the waiters too. A stopped check keeps its status even with
-    // that code: a query cancelled because another of its indexes is corrupt must not fail the
-    // waiters on this healthy one. Then one waiter checks bkd_data, and after any other failure
-    // they all do.
-    void _end_check(Attempt* attempt, const Status& status, bool stopped) {
+    // `answer` is the status of the check, or null if the check stopped for its own query or threw.
+    // OK is a pass, and INVERTED_INDEX_FILE_CORRUPTED is a checksum mismatch, the answer of the
+    // waiters too. A stopped check gives no answer even with that code: a query cancelled because
+    // another of its indexes is corrupt must not fail the waiters on this healthy one. Without an
+    // answer one waiter checks bkd_data, and after any other failure they all do.
+    void _end_check(Attempt* attempt, const Status* answer) {
         std::scoped_lock guard(_mutex);
         // DORIS_CHECK's streaming failure branch deliberately expands to an unbraced else.
         // NOLINTNEXTLINE(readability-inconsistent-ifelse-braces)
         DORIS_CHECK(_running.get() == attempt);
         _running.reset();
-        if (status.ok()) {
-            _passed.store(true, std::memory_order_release);
-        }
-        const bool mismatch = !stopped && status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>();
+        // Ended before the copy of a mismatch, which allocates, so the waiters go on even if it
+        // throws.
         attempt->ended = true;
-        attempt->mismatch = mismatch ? status : Status::OK();
-        attempt->waiters_check_at_once = !stopped && !status.ok() && !mismatch;
+        if (answer != nullptr) {
+            if (answer->ok()) {
+                _passed.store(true, std::memory_order_release);
+            } else if (answer->is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) {
+                attempt->mismatch = *answer;
+            } else {
+                attempt->waiters_check_at_once = true;
+            }
+        }
         _ended.notify_all();
     }
 
