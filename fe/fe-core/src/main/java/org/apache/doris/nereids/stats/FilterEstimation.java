@@ -43,7 +43,9 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
 import org.apache.doris.nereids.trees.expressions.literal.ComparableLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.expressions.literal.MaxLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DataType;
@@ -57,12 +59,14 @@ import org.apache.doris.statistics.model.Statistics;
 import org.apache.doris.statistics.model.StatisticsBuilder;
 
 import com.google.common.base.Preconditions;
+import com.google.common.collect.BoundType;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Range;
 import com.google.common.collect.Sets;
 import org.apache.commons.math3.util.Precision;
 import org.jetbrains.annotations.NotNull;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -202,7 +206,10 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
                         new EstimationContext(context.statistics, childMultiplier, context.keyColumns));
             }
             rightStats.enforceValid();
-            double rowCount = leftStats.getRowCount() + rightStats.getRowCount() - andStatsRowCount;
+            // Independent branch estimates can sum to more than the input even when their
+            // predicates are provably disjoint (for example, at an observed range endpoint).
+            double rowCount = Math.min(context.statistics.getRowCount(),
+                    leftStats.getRowCount() + rightStats.getRowCount() - andStatsRowCount);
             Statistics orStats = context.statistics.withRowCount(rowCount);
             // A child of the OR may be compound (nested AND/OR) and restore the input null counts of the
             // columns it does not touch. Scale them with the selectivity of this union before the key
@@ -246,10 +253,14 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
 
     // Column statistics are estimates, not necessarily conservative bounds on the original slot
     // (for example, reversing CAST(s AS INT) = 1 cannot constrain s to the string '1').
-    // Use only necessary constraints from direct, null-rejecting slot-to-literal comparisons.
+    // Use only necessary constraints from direct slot predicates that reject NULL.
     private static Map<Slot, Range<ComparableLiteral>> collectSlotBounds(Expression expression) {
         Map<Slot, Range<ComparableLiteral>> bounds = new HashMap<>();
         for (Expression conjunct : ExpressionUtils.extractConjunction(expression)) {
+            if (conjunct instanceof InPredicate) {
+                collectInBounds((InPredicate) conjunct, bounds);
+                continue;
+            }
             if (!(conjunct instanceof ComparisonPredicate)) {
                 continue;
             }
@@ -258,17 +269,10 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
                 comparison = comparison.commute();
             }
             if (!(comparison.left() instanceof SlotReference)
-                    || !(comparison.right() instanceof ComparableLiteral)) {
+                    || !isBoundLiteral(comparison.right(), comparison.left().getDataType())) {
                 continue;
             }
             Slot slot = (Slot) comparison.left();
-            DataType type = slot.getDataType();
-            // Require matching types and exact ordering. In particular, floating-point ordering
-            // of signed zero is not SQL comparison ordering.
-            if (!type.equals(comparison.right().getDataType())
-                    || !(type.isIntegralType() || type.isDecimalLikeType() || type.isDateLikeType())) {
-                continue;
-            }
             ComparableLiteral literal = (ComparableLiteral) comparison.right();
             Range<ComparableLiteral> range;
             if (comparison instanceof LessThan) {
@@ -284,11 +288,59 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             } else {
                 continue;
             }
-            // Either constraint alone is still necessary if the conjuncts are contradictory.
-            bounds.merge(slot, range, (first, second) ->
-                    first.isConnected(second) ? first.intersection(second) : first);
+            mergeSlotBound(bounds, slot, range);
         }
         return bounds;
+    }
+
+    private static void collectInBounds(InPredicate in, Map<Slot, Range<ComparableLiteral>> bounds) {
+        if (!(in.getCompareExpr() instanceof SlotReference)) {
+            return;
+        }
+        Slot slot = (Slot) in.getCompareExpr();
+        DataType type = slot.getDataType();
+        ComparableLiteral min = null;
+        ComparableLiteral max = null;
+        for (Expression option : in.getOptions()) {
+            // NULL cannot make an IN predicate true.
+            if (option.isNullLiteral()) {
+                continue;
+            }
+            if (!isBoundLiteral(option, type)) {
+                // A nonliteral or differently typed option may match values outside the literal hull.
+                return;
+            }
+            ComparableLiteral literal = (ComparableLiteral) option;
+            if (min == null || literal.compareTo(min) < 0) {
+                min = literal;
+            }
+            if (max == null || literal.compareTo(max) > 0) {
+                max = literal;
+            }
+        }
+        if (min != null) {
+            mergeSlotBound(bounds, slot, Range.closed(min, max));
+        }
+    }
+
+    private static boolean isBoundLiteral(Expression expression, DataType type) {
+        // Require matching types and exact ordering. In particular, floating-point ordering
+        // of signed zero is not SQL comparison ordering. NULL and MAX_VALUE are not value endpoints.
+        if (!(expression instanceof ComparableLiteral) || expression.isNullLiteral()
+                || expression instanceof MaxLiteral || !type.equals(expression.getDataType())) {
+            return false;
+        }
+        if (type.isIntegralType()) {
+            return expression instanceof IntegerLikeLiteral;
+        }
+        return type.isDecimalLikeType() || type.isDateLikeType();
+    }
+
+    private static void mergeSlotBound(Map<Slot, Range<ComparableLiteral>> bounds,
+            Slot slot, Range<ComparableLiteral> range) {
+        // Either constraint alone is still necessary if the conjuncts are contradictory.
+        bounds.merge(slot, range, (first, second) ->
+                first.isConnected(second) ? first.intersection(second) : first);
     }
 
     private static boolean hasDisjointRanges(Statistics leftStats, Statistics rightStats,
@@ -302,19 +354,41 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             ColumnStatistic left = leftStats.findColumnStatistics(slot);
             ColumnStatistic right = rightStats.findColumnStatistics(slot);
             Range<ComparableLiteral> rightRange = entry.getValue();
-            // Retain the known-statistics guard, but prove disjointness from predicate bounds,
-            // including whether their endpoints are open or closed.
-            if (hasKnownFiniteRange(left) && hasKnownFiniteRange(right)
-                    && (!leftRange.isConnected(rightRange) || leftRange.intersection(rightRange).isEmpty())) {
+            // Missing min/max statistics do not prevent a proof from the predicates themselves.
+            if (hasKnownRange(left) && hasKnownRange(right)
+                    && hasEmptyIntersection(slot, leftRange, rightRange)) {
                 return true;
             }
         }
         return false;
     }
 
-    private static boolean hasKnownFiniteRange(ColumnStatistic stats) {
-        return stats != null && !stats.isUnKnown() && !stats.isMinMaxInvalid()
-                && stats.minValue <= stats.maxValue;
+    private static boolean hasEmptyIntersection(Slot slot, Range<ComparableLiteral> left,
+            Range<ComparableLiteral> right) {
+        if (!left.isConnected(right)) {
+            return true;
+        }
+        Range<ComparableLiteral> intersection = left.intersection(right);
+        if (intersection.isEmpty()) {
+            return true;
+        }
+        // An open interval between adjacent integers (e.g. (50, 51)) contains no slot value,
+        // even though it is not empty in a continuous domain. Use exact arithmetic for BIGINT/LARGEINT.
+        if (slot.getDataType().isIntegralType() && intersection.hasLowerBound() && intersection.hasUpperBound()
+                && intersection.lowerBoundType() == BoundType.OPEN
+                && intersection.upperBoundType() == BoundType.OPEN) {
+            IntegerLikeLiteral lower = (IntegerLikeLiteral) intersection.lowerEndpoint();
+            IntegerLikeLiteral upper = (IntegerLikeLiteral) intersection.upperEndpoint();
+            return upper.getBigDecimalValue().subtract(lower.getBigDecimalValue()).compareTo(BigDecimal.ONE) == 0;
+        }
+        return false;
+    }
+
+    private static boolean hasKnownRange(ColumnStatistic stats) {
+        // An omitted endpoint is represented by negative (min) or positive (max) infinity.
+        // Keep rejecting unknown statistics and invalid ranges, including NaN and reversed infinities.
+        return stats != null && !stats.isUnKnown() && stats.minValue <= stats.maxValue
+                && stats.minValue < Double.POSITIVE_INFINITY && stats.maxValue > Double.NEGATIVE_INFINITY;
     }
 
     @Override
