@@ -97,7 +97,8 @@ public:
         int (InstanceRecycler::*run)() = nullptr;
     };
 
-    constinit static const std::array<DecoupledTaskDesc, static_cast<size_t>(DecoupledTaskType::COUNT)>
+    constinit static const std::array<DecoupledTaskDesc,
+                                      static_cast<size_t>(DecoupledTaskType::COUNT)>
             kDecoupledRecycleTasks;
 
     explicit Recycler(std::shared_ptr<TxnKv> txn_kv);
@@ -143,8 +144,7 @@ private:
     std::unordered_map<std::string, std::shared_ptr<InstanceRecycler>> recycling_instance_map_;
     // notify decoupled task workers
     std::condition_variable pending_task_cond_;
-    std::array<std::deque<InstanceInfoPB>,
-               std::tuple_size_v<decltype(kDecoupledRecycleTasks)>>
+    std::array<std::deque<InstanceInfoPB>, std::tuple_size_v<decltype(kDecoupledRecycleTasks)>>
             pending_task_queue_;
     // (instance_id, task_name)
     std::set<std::pair<std::string, std::string>> pending_task_set_;
