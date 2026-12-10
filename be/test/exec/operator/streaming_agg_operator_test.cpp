@@ -753,12 +753,43 @@ TEST_F(StreamingAggOperatorTest, short_string_cache_hit_and_batch_fallback) {
     EXPECT_EQ(fallback->value(), 4);
     EXPECT_EQ(seeded->value(), 4);
 
+    // The canonical table fits in the budget, but 64 new lookup pages push it over.
+    constexpr size_t budget = 512 * 1024;
+    constexpr int group_count = 64;
+    state->set_enable_spill(true);
+    op->_spill_streaming_agg_mem_limit = budget;
+    auto push_many_groups = [&] {
+        auto left = ColumnString::create();
+        auto right = ColumnString::create();
+        for (int key = 1; key <= group_count; ++key) {
+            const auto byte = static_cast<char>(key);
+            left->insert_data(&byte, 1);
+            right->insert_data("X", 1);
+        }
+        Block block {ColumnHelper::create_column_with_name<DataTypeInt64>(
+                             std::vector<int64_t>(group_count, 1)),
+                     {std::move(left), key_type, "left"},
+                     {std::move(right), key_type, "right"}};
+        return op->push(state.get(), &block, false);
+    };
+    ASSERT_TRUE(push_many_groups().ok());
+    ASSERT_TRUE(op->need_more_input_data(state.get()));
+    ASSERT_NE(agg_state->_packed_group_keys, nullptr);
+    const auto memory = agg_state->_memory_usage();
+    ASSERT_GT(memory, budget);
+    ASSERT_LE(memory - agg_state->_packed_group_keys->memory_usage(), budget);
+    for (int batch = 0; batch < 3; ++batch) {
+        ASSERT_TRUE(push_many_groups().ok());
+        ASSERT_TRUE(op->need_more_input_data(state.get()));
+    }
+    EXPECT_EQ(agg_state->_packed_group_keys, nullptr);
+
     Block output;
     bool eos = false;
     ASSERT_TRUE(op->pull(state.get(), &output, &eos).ok());
     EXPECT_TRUE(eos);
     ASSERT_EQ(output.columns(), 3);
-    ASSERT_EQ(output.rows(), 3);
+    ASSERT_EQ(output.rows(), 3 + group_count);
     std::map<std::pair<std::string, std::string>, int64_t> sums;
     for (size_t row = 0; row < output.rows(); ++row) {
         const auto left = output.get_by_position(0).column->get_data_at(row);
@@ -769,7 +800,10 @@ TEST_F(StreamingAggOperatorTest, short_string_cache_hit_and_batch_fallback) {
         std::memcpy(&value, serialized_sum.data, sizeof(value));
         sums.emplace(std::pair {left.to_string(), right.to_string()}, value);
     }
-    const decltype(sums) expected {{{"A", "x"}, 25}, {{"A", "z"}, 32}, {{"B", "y"}, 6}};
+    decltype(sums) expected {{{"A", "x"}, 25}, {{"A", "z"}, 32}, {{"B", "y"}, 6}};
+    for (int key = 1; key <= group_count; ++key) {
+        expected[{std::string(1, static_cast<char>(key)), "X"}] = 4;
+    }
     EXPECT_EQ(sums, expected);
 }
 

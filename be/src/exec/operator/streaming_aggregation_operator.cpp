@@ -29,6 +29,8 @@
 #include "core/column/column_fixed_length_object.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
+#include "core/memcpy_small.h"
+#include "exec/common/hash_table/string_hash_table.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/streaming_agg_memory_limit.h"
 #include "exec/operator/streaming_agg_min_reduction.h"
@@ -40,7 +42,6 @@
 #include "runtime/workload_management/io_context.h"
 #include "runtime/workload_management/memory_context.h"
 #include "runtime/workload_management/resource_context.h"
-#include "util/unaligned.h"
 
 namespace doris {
 class RuntimeState;
@@ -56,9 +57,7 @@ constexpr size_t max_short_key_bytes = sizeof(ShortKey) - 2;
 constexpr size_t max_short_key_groups = 64;
 
 UInt64 pack_short_string_part(StringRef value) {
-    // ColumnString supplies right padding. Mask off bytes beyond the field.
-    const UInt64 mask = (UInt64 {1} << (8 * value.size)) - 1;
-    return (unaligned_load<UInt64>(value.data) & mask) | (UInt64 {value.size} << 56);
+    return to_string_key<UInt64>(value) | (UInt64 {value.size} << 56);
 }
 
 // Keep the boundary between the two strings in the key, including embedded zero bytes.
@@ -475,7 +474,12 @@ bool StreamingAggLocalState::_should_not_do_pre_agg(size_t rows) {
     bool ret_flag = false;
     const auto memory_limit = p._memory_limit(state());
     COUNTER_SET(_memory_use_limit, static_cast<int64_t>(memory_limit));
-    const bool used_too_much_memory = memory_limit > 0 && _memory_usage() > memory_limit;
+    bool used_too_much_memory = memory_limit > 0 && _memory_usage() > memory_limit;
+    if (used_too_much_memory && _packed_group_keys) {
+        // Give the canonical table the full budget before passing through input.
+        _packed_group_keys.reset();
+        used_too_much_memory = _memory_usage() > memory_limit;
+    }
     std::visit(
             Overload {
                     [&](std::monostate& arg) {
