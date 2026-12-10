@@ -311,6 +311,7 @@ public class ConnectContext {
     // isProxy used for forward request from other FE and used in one thread
     // it's default thread-safe
     private boolean isProxy = false;
+    private boolean preparedAuditByReceiver;
 
     @Getter
     @Setter
@@ -2135,6 +2136,14 @@ public class ConnectContext {
 
     public void setUserVars(Map<String, LiteralExpr> userVars) {
         this.userVars = userVars;
+    }
+
+    public boolean isPreparedAuditByReceiver() {
+        return preparedAuditByReceiver;
+    }
+
+    public void setPreparedAuditByReceiver(boolean preparedAuditByReceiver) {
+        this.preparedAuditByReceiver = preparedAuditByReceiver;
     }
 
     public boolean isProxy() {

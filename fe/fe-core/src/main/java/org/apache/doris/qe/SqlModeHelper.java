@@ -32,6 +32,7 @@ import org.apache.logging.log4j.Logger;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.function.Supplier;
 
 public class SqlModeHelper {
     private static final Logger LOG = LogManager.getLogger(SqlModeHelper.class);
@@ -209,20 +210,46 @@ public class SqlModeHelper {
         return combineModeSet;
     }
 
-    public static boolean hasNoBackSlashEscapes() {
+    // Parsing an audit template uses its preparation mode without changing the live session.
+    private static final ThreadLocal<Long> MODE_OVERRIDE = new ThreadLocal<>();
+
+    /** Run a parser with the specified SQL mode, restoring any enclosing override. */
+    public static <T> T withSqlMode(long sqlMode, Supplier<T> parse) {
+        Long enclosing = MODE_OVERRIDE.get();
+        MODE_OVERRIDE.set(sqlMode);
+        try {
+            return parse.get();
+        } finally {
+            if (enclosing == null) {
+                MODE_OVERRIDE.remove();
+            } else {
+                MODE_OVERRIDE.set(enclosing);
+            }
+        }
+    }
+
+    /**
+     * The {@code sql_mode} that decides what the text being read right now means: the mode
+     * {@link #withSqlMode} put in force if one is, this session's otherwise, and the global one when there is
+     * no session on the thread.
+     */
+    public static long readingMode() {
+        Long override = MODE_OVERRIDE.get();
+        if (override != null) {
+            return override;
+        }
         SessionVariable sessionVariable = ConnectContext.get() == null
                 ? VariableMgr.newSessionVariable()
                 : ConnectContext.get().getSessionVariable();
-        return ((sessionVariable.getSqlMode() & MODE_ALLOWED_MASK)
-                & MODE_NO_BACKSLASH_ESCAPES) != 0;
+        return sessionVariable.getSqlMode();
+    }
+
+    public static boolean hasNoBackSlashEscapes() {
+        return ((readingMode() & MODE_ALLOWED_MASK) & MODE_NO_BACKSLASH_ESCAPES) != 0;
     }
 
     public static boolean hasPipeAsConcat() {
-        SessionVariable sessionVariable = ConnectContext.get() == null
-                ? VariableMgr.newSessionVariable()
-                : ConnectContext.get().getSessionVariable();
-        return ((sessionVariable.getSqlMode() & MODE_ALLOWED_MASK)
-                & MODE_PIPES_AS_CONCAT) != 0;
+        return ((readingMode() & MODE_ALLOWED_MASK) & MODE_PIPES_AS_CONCAT) != 0;
     }
 
     public static boolean hasOnlyFullGroupBy() {
