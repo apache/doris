@@ -912,14 +912,19 @@ struct TPaimonBlobResource {
     6: optional bool file_cache_admission = true
 }
 
+enum TBlobReadProvider {
+    LANCE = 1,
+    PAIMON = 2
+}
+
 // A connector declares resources in its scan params; FE assigns query-wide IDs before serialization.
 // Exactly one provider must be set. The public FILE fields carry Paimon ranges, while Lance uses
 // the existing internal row-ID column. Access configuration never travels in FILE values.
 struct TBlobReadResource {
     1: optional i32 source_id
-    2: optional TLanceBlobResource lance_resource
-    3: optional TPaimonBlobResource paimon_resource
-    // 4: reserved for former experimental materialize_on_output.
+    2: optional TBlobReadProvider provider
+    3: optional TLanceBlobResource lance_resource
+    4: optional TPaimonBlobResource paimon_resource
 }
 
 struct TFileScanRangeParams {

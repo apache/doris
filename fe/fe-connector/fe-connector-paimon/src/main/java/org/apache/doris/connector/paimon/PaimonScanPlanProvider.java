@@ -38,6 +38,7 @@ import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.filesystem.properties.StorageProperties;
 import org.apache.doris.rpc.HdfsParams;
+import org.apache.doris.thrift.TBlobReadProvider;
 import org.apache.doris.thrift.TBlobReadResource;
 import org.apache.doris.thrift.TColumnType;
 import org.apache.doris.thrift.TExpr;
@@ -3034,8 +3035,10 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             } catch (org.apache.thrift.TException | IllegalArgumentException e) {
                 throw new DorisConnectorException("Failed to deserialize Paimon BLOB read resource", e);
             }
-            params.putToBlobReadResources("raw", new TBlobReadResource().setPaimonResource(paimonBlobResource));
+            params.putToBlobReadResources("raw", new TBlobReadResource()
+                    .setProvider(TBlobReadProvider.PAIMON).setPaimonResource(paimonBlobResource));
             params.putToBlobReadResources("raw.no-cache", new TBlobReadResource()
+                    .setProvider(TBlobReadProvider.PAIMON)
                     .setPaimonResource(paimonBlobResource.deepCopy().setFileCacheAdmission(false)));
         }
 

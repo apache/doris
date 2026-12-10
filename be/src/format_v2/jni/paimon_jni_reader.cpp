@@ -30,6 +30,11 @@
 namespace doris::format::paimon {
 namespace {
 
+constexpr char PAIMON_SPLIT[] = "paimon_split";
+constexpr char PAIMON_PREDICATE[] = "paimon_predicate";
+constexpr char SERIALIZED_TABLE[] = "serialized_table";
+constexpr char SERIALIZED_TABLE_CACHE_KEY[] = "serialized_table_cache_key";
+constexpr char PAIMON_BLOB_MAX_SIZE[] = "paimon_blob_max_size";
 constexpr std::string_view PAIMON_OPTION_PREFIX = "paimon.";
 constexpr std::string_view HADOOP_OPTION_PREFIX = "hadoop.";
 constexpr std::string_view DORIS_ENABLE_JNI_IO_MANAGER = "jni.enable_jni_io_manager";
@@ -96,16 +101,16 @@ Status PaimonJniReader::build_scanner_params(std::map<std::string, std::string>*
     const auto& paimon_params = _current_range.table_format_params.paimon_params;
     const auto* paimon_predicate = get_paimon_predicate(_scan_params, paimon_params);
     DORIS_CHECK(paimon_predicate != nullptr);
-    (*params)["paimon_split"] = paimon_params.paimon_split;
-    (*params)["paimon_predicate"] = *paimon_predicate;
-    (*params)["serialized_table"] = _scan_params->serialized_table;
+    (*params)[PAIMON_SPLIT] = paimon_params.paimon_split;
+    (*params)[PAIMON_PREDICATE] = *paimon_predicate;
+    (*params)[SERIALIZED_TABLE] = _scan_params->serialized_table;
     // if old Version FE not have set it, generate uuid in BE, so no need to compatible
-    (*params)["serialized_table_cache_key"] =
+    (*params)[SERIALIZED_TABLE_CACHE_KEY] =
             _scan_params->__isset.serialized_table_cache_key &&
                             !_scan_params->serialized_table_cache_key.empty()
                     ? _scan_params->serialized_table_cache_key
                     : generate_uuid_string();
-    (*params)["paimon_blob_max_size"] = std::to_string(
+    (*params)[PAIMON_BLOB_MAX_SIZE] = std::to_string(
             _runtime_state != nullptr ? _runtime_state->query_options().paimon_blob_max_size
                                       : TQueryOptions().paimon_blob_max_size);
 

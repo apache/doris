@@ -56,6 +56,7 @@ protected:
         paimon_blob_resource.__set_file_type(TFileType::FILE_LOCAL);
         TBlobReadResource blob_read_resource;
         blob_read_resource.__set_source_id(source_id);
+        blob_read_resource.__set_provider(TBlobReadProvider::PAIMON);
         blob_read_resource.__set_paimon_resource(paimon_blob_resource);
         return blob_read_resource;
     }
@@ -85,6 +86,7 @@ protected:
         lance_blob_resource.__set_column_name("image");
         TBlobReadResource blob_read_resource;
         blob_read_resource.__set_source_id(source_id);
+        blob_read_resource.__set_provider(TBlobReadProvider::LANCE);
         blob_read_resource.__set_lance_resource(lance_blob_resource);
         return blob_read_resource;
     }
@@ -424,16 +426,58 @@ TEST_F(BlobReaderTest, CancellationStopsBeforeOpeningThePayload) {
 }
 
 TEST_F(BlobReaderTest, RejectsAmbiguousAndMismatchedResourceDeclarations) {
-    EXPECT_FALSE(BlobReader::validate_resources({{2, paimon_resource(1)}}).ok());
+    auto mismatched_id = paimon_resource(1);
+    EXPECT_FALSE(validate_blob_read_resource(2, mismatched_id).ok());
     auto ambiguous = paimon_resource(1);
     ambiguous.__set_lance_resource(lance_resource(1).lance_resource);
-    EXPECT_FALSE(BlobReader::validate_resources({{1, ambiguous}}).ok());
+    EXPECT_FALSE(validate_blob_read_resource(1, ambiguous).ok());
     auto unpinned = lance_resource(1);
     unpinned.lance_resource.__set_version(0);
-    EXPECT_FALSE(BlobReader::validate_resources({{1, unpinned}}).ok());
+    EXPECT_FALSE(validate_blob_read_resource(1, unpinned).ok());
     auto missing_file_type = paimon_resource(1);
     missing_file_type.paimon_resource.__isset.file_type = false;
-    EXPECT_FALSE(BlobReader::validate_resources({{1, missing_file_type}}).ok());
+    EXPECT_FALSE(validate_blob_read_resource(1, missing_file_type).ok());
+
+    auto wrong_provider = paimon_resource(1);
+    wrong_provider.__set_provider(TBlobReadProvider::LANCE);
+    EXPECT_FALSE(validate_blob_read_resource(1, wrong_provider).ok());
+    wrong_provider = lance_resource(1);
+    wrong_provider.__set_provider(TBlobReadProvider::PAIMON);
+    EXPECT_FALSE(validate_blob_read_resource(1, wrong_provider).ok());
+    auto unknown_provider = paimon_resource(1);
+    // Deliberately inject an unassigned wire tag to exercise initialization's rejection path.
+    // NOLINTNEXTLINE(clang-analyzer-optin.core.EnumCastOutOfRange)
+    unknown_provider.__set_provider(static_cast<TBlobReadProvider::type>(0));
+    EXPECT_FALSE(validate_blob_read_resource(1, unknown_provider).ok());
+
+    TBlobReadResource missing_payload;
+    missing_payload.__set_source_id(1);
+    missing_payload.__set_provider(TBlobReadProvider::LANCE);
+    EXPECT_FALSE(validate_blob_read_resource(1, missing_payload).ok());
+}
+
+TEST_F(BlobReaderTest, RejectsMissingProvidersBeforePublishingResources) {
+    auto missing_provider = lance_resource(1);
+    missing_provider.__isset.provider = false;
+    EXPECT_FALSE(validate_blob_read_resource(1, missing_provider).ok());
+    missing_provider = paimon_resource(2);
+    missing_provider.__isset.provider = false;
+    EXPECT_FALSE(validate_blob_read_resource(2, missing_provider).ok());
+    auto query = MockQueryContext::create();
+    EXPECT_FALSE(
+            query->init_blob_read_resources({{1, lance_resource(1)}, {2, missing_provider}}).ok());
+    EXPECT_TRUE(query->get_blob_read_resources().empty());
+
+    ASSERT_TRUE(query->init_blob_read_resources({{1, lance_resource(1)}, {2, paimon_resource(2)}})
+                        .ok());
+
+    // A later invalid entry must not publish even the preceding valid resource.
+    auto invalid = paimon_resource(4);
+    invalid.__set_provider(TBlobReadProvider::LANCE);
+    EXPECT_FALSE(query->init_blob_read_resources({{3, paimon_resource(3)}, {4, invalid}}).ok());
+    EXPECT_EQ(query->get_blob_read_resources().size(), 2);
+    EXPECT_TRUE(query->get_blob_read_resources().contains(1));
+    EXPECT_FALSE(query->get_blob_read_resources().contains(3));
 }
 } // namespace
 } // namespace doris

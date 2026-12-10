@@ -25,37 +25,40 @@
 #include "gen_cpp/PlanNodes_types.h"
 
 namespace doris {
-BlobReader::Type BlobReader::get_type(const TBlobReadResource& blob_read_resource) {
-    if (blob_read_resource.__isset.lance_resource) {
-        return Type::LANCE;
-    }
-    DORIS_CHECK(blob_read_resource.__isset.paimon_resource);
-    return Type::PAIMON;
-}
-
-std::unique_ptr<BlobReader> BlobReader::create(Type blob_reader_type) {
-    if (blob_reader_type == Type::LANCE) {
+std::unique_ptr<BlobReader> BlobReader::create(const TBlobReadResource& blob_read_resource) {
+    DORIS_CHECK(blob_read_resource.__isset.provider);
+    if (blob_read_resource.provider == TBlobReadProvider::LANCE) {
         return std::make_unique<format::lance::LanceBlobReader>();
     }
-    DORIS_CHECK(blob_reader_type == Type::PAIMON);
+    DORIS_CHECK(blob_read_resource.provider == TBlobReadProvider::PAIMON);
     return std::make_unique<format::paimon::PaimonBlobReader>();
 }
 
-Status BlobReader::validate_resources(
-        const std::map<int32_t, TBlobReadResource>& resources_by_source_id) {
-    for (const auto& [source_id, blob_read_resource] : resources_by_source_id) {
-        if (source_id <= 0 || !blob_read_resource.__isset.source_id ||
-            blob_read_resource.source_id != source_id ||
-            blob_read_resource.__isset.lance_resource ==
-                    blob_read_resource.__isset.paimon_resource) {
-            return Status::InvalidArgument("Incomplete FILE resource {}", source_id);
+Status validate_blob_read_resource(int32_t source_id, const TBlobReadResource& resource) {
+    // Each resource needs an explicit provider and exactly one matching payload for dispatch.
+    if (source_id <= 0 || !resource.__isset.source_id || resource.source_id != source_id ||
+        !resource.__isset.provider ||
+        resource.__isset.lance_resource == resource.__isset.paimon_resource) {
+        return Status::InvalidArgument("Incomplete FILE resource {}", source_id);
+    }
+    switch (resource.provider) {
+    case TBlobReadProvider::LANCE:
+        // For example, provider=LANCE with only paimon_resource must fail before dispatch.
+        if (!resource.__isset.lance_resource) {
+            return Status::InvalidArgument("FILE resource {} provider/payload mismatch", source_id);
         }
-        if (blob_read_resource.__isset.lance_resource) {
-            RETURN_IF_ERROR(format::lance::LanceBlobReader::validate_resource(
-                    blob_read_resource.lance_resource));
-        } else if (!blob_read_resource.paimon_resource.__isset.file_type) {
-            return Status::InvalidArgument("Paimon FILE resource requires a filesystem type");
+        RETURN_IF_ERROR(format::lance::LanceBlobReader::validate_resource(resource.lance_resource));
+        break;
+    case TBlobReadProvider::PAIMON:
+        if (!resource.__isset.paimon_resource) {
+            return Status::InvalidArgument("FILE resource {} provider/payload mismatch", source_id);
         }
+        RETURN_IF_ERROR(
+                format::paimon::PaimonBlobReader::validate_resource(resource.paimon_resource));
+        break;
+    default:
+        return Status::InvalidArgument("Unknown FILE resource {} provider {}", source_id,
+                                       static_cast<int>(resource.provider));
     }
     return Status::OK();
 }
