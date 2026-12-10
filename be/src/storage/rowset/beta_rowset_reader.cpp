@@ -72,21 +72,42 @@ struct FirstKeyRange {
     bool include_upper = false;
 };
 
-size_t signed_integer_key_width(FieldType type) {
-    switch (type) {
+size_t first_key_width(const TabletColumn& column) {
+    switch (column.type()) {
+    case FieldType::OLAP_FIELD_TYPE_BOOL:
     case FieldType::OLAP_FIELD_TYPE_TINYINT:
         return sizeof(int8_t);
     case FieldType::OLAP_FIELD_TYPE_SMALLINT:
         return sizeof(int16_t);
+    case FieldType::OLAP_FIELD_TYPE_DATE:
+        return 3; // Legacy DATE encodes a packed uint24_t.
+    case FieldType::OLAP_FIELD_TYPE_DATEV2:
+    case FieldType::OLAP_FIELD_TYPE_DECIMAL32:
     case FieldType::OLAP_FIELD_TYPE_INT:
         return sizeof(int32_t);
+    case FieldType::OLAP_FIELD_TYPE_DATETIME:
+    case FieldType::OLAP_FIELD_TYPE_DATETIMEV2:
+    case FieldType::OLAP_FIELD_TYPE_DECIMAL64:
     case FieldType::OLAP_FIELD_TYPE_BIGINT:
         return sizeof(int64_t);
+    case FieldType::OLAP_FIELD_TYPE_DECIMAL:
+        return 12; // Legacy DECIMAL encodes an int64_t and an int32_t.
+    case FieldType::OLAP_FIELD_TYPE_DECIMAL128I:
     case FieldType::OLAP_FIELD_TYPE_LARGEINT:
         return sizeof(__int128);
+    case FieldType::OLAP_FIELD_TYPE_DECIMAL256:
+        return 32;
+    case FieldType::OLAP_FIELD_TYPE_CHAR:
+        return std::max(column.length(), 0);
     default:
         return 0;
     }
+}
+
+// A CHAR page can strip everything from the first NUL. This projection preserves order
+// but can merge values, e.g. "a\0b" and "a". The first byte is the key's marker, not payload.
+std::string_view char_key_prefix(std::string_view key) {
+    return key.substr(0, key.find('\0', 1));
 }
 
 const TabletColumn* pruning_column(const RowsetMeta& meta, const RowsetReaderContext& context) {
@@ -102,9 +123,9 @@ const TabletColumn* pruning_column(const RowsetMeta& meta, const RowsetReaderCon
     }
     // Linked schema change preserves the first short key: an added leading short key forces
     // a rewrite, and a moved/replaced leading key requires conversion or sorting. Suffix
-    // changes may keep old bounds, but do not change the encoded first integer (e.g. (k, b) -> k).
+    // changes may keep old bounds, but do not change the encoded first key (e.g. (k, b) -> k).
     const auto& first = schema->column(0);
-    const size_t width = signed_integer_key_width(first.type());
+    const size_t width = first_key_width(first);
     // A width larger than the actual encoding would consume suffix bytes even for equal keys.
     return first.is_key() && first.unique_id() >= 0 && width != 0 && width == first.length()
                    ? &first
@@ -116,6 +137,8 @@ DorisVector<FirstKeyRange> project_first_key_ranges(const TabletColumn& first,
     if (options.key_ranges.size() > MAX_FIRST_KEY_RANGES) {
         return {};
     }
+    const auto type = first.type();
+    const bool is_decimal = field_is_decimal_type(type);
     auto project = [&](const RowCursor* key, std::string& bytes, bool& inclusive) {
         if (key == nullptr) {
             return true;
@@ -125,14 +148,25 @@ DorisVector<FirstKeyRange> project_first_key_ranges(const TabletColumn& first,
             return false;
         }
         const auto& column = *key->column(0);
-        if (!column.is_key() || column.unique_id() != first.unique_id() ||
-            column.type() != first.type() || column.length() != first.length() ||
-            column.is_nullable() != first.is_nullable()) {
+        if (!column.is_key() || column.unique_id() != first.unique_id() || column.type() != type ||
+            column.length() != first.length() || column.is_nullable() != first.is_nullable()) {
+            return false;
+        }
+        // The same-width decimal can encode different bytes for the same value after a
+        // scale change (e.g. 1.23 encodes 123 at scale 2 and 1230 at scale 3).
+        if ((is_decimal && column.precision() != first.precision()) ||
+            ((is_decimal || type == FieldType::OLAP_FIELD_TYPE_DATETIMEV2) &&
+             column.frac() != first.frac())) {
             return false;
         }
         // (k, b) > (10, 5) can still match k = 10, and likewise for an exclusive upper bound.
         inclusive |= width > 1;
         key->encode_key<true>(&bytes, 1);
+        if (type == FieldType::OLAP_FIELD_TYPE_CHAR) {
+            bytes.resize(char_key_prefix(bytes).size());
+            // A strict bound cannot exclude a tie after the lossy CHAR projection.
+            inclusive = true;
+        }
         return true;
     };
 
@@ -164,7 +198,8 @@ std::optional<std::string_view> first_key_prefix(std::string_view key, const Tab
     if (key.front() != KeyConsts::KEY_NORMAL_MARKER || key.size() < length) {
         return std::nullopt;
     }
-    return key.substr(0, length);
+    const auto prefix = key.substr(0, length);
+    return first.type() == FieldType::OLAP_FIELD_TYPE_CHAR ? char_key_prefix(prefix) : prefix;
 }
 
 bool first_key_disjoint(const KeyBoundsPB& bounds, const TabletColumn& first,
