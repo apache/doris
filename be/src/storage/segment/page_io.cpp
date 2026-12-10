@@ -91,6 +91,8 @@ Status PageIO::write_page(io::FileWriter* writer, const std::vector<Slice>& body
     case SHORT_KEY_PAGE:
         CHECK(footer.has_short_key_page_footer());
         break;
+    case ZONE_MAP_PAGE:
+        break;
     default:
         CHECK(false) << "Invalid page footer type: " << footer.type();
         break;

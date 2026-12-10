@@ -509,9 +509,8 @@ Status collect_hidden_docs(const RowsetSharedPtr& rowset, const RowsetSegmentVie
         RETURN_IF_ERROR(
                 segment->get_column_reader_for_pruning(delete_sign, read_options, &column_reader));
         bool may_hold_deletes = true;
-        if (column_reader->has_zone_map()) {
-            segment_v2::ZoneMap zone_map;
-            RETURN_IF_ERROR(column_reader->get_segment_zone_map(&zone_map));
+        if (column_reader->has_segment_zone_map()) {
+            const auto& zone_map = column_reader->get_segment_zone_map();
             // Any sign other than 0 deletes the row. Bounds the zone map cannot vouch for say
             // nothing.
             may_hold_deletes = zone_map.pass_all || (zone_map.has_not_null &&

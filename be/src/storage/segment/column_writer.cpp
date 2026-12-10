@@ -482,8 +482,12 @@ Status ScalarColumnWriter::init() {
         // Physical helper writers, such as ARRAY/MAP offsets, disable zone maps and do not have a
         // logical IDataType. Create the type only for writers that actually build a zone map.
         auto data_type = DataTypeFactory::instance().create_data_type(*get_column_meta());
+        // The V3 table setting writes V4 segments on this branch.
+        const auto format = _opts.storage_format == TABLET_STORAGE_FORMAT_V3
+                                    ? ZoneMapFormat::V4
+                                    : ZoneMapFormat::LEGACY;
         RETURN_IF_ERROR(ZoneMapIndexWriter::create(std::move(data_type), get_column(),
-                                                   _zone_map_index_builder));
+                                                   _zone_map_index_builder, format));
     }
 
     if (_opts.need_inverted_index) {
@@ -724,7 +728,7 @@ Status ScalarColumnWriter::write_ordinal_index() {
 
 Status ScalarColumnWriter::write_zone_map() {
     if (_opts.need_zone_map) {
-        return _zone_map_index_builder->finish(_file_writer, _opts.meta->add_indexes());
+        return _zone_map_index_builder->finish(_file_writer, _opts.meta);
     }
     return Status::OK();
 }
