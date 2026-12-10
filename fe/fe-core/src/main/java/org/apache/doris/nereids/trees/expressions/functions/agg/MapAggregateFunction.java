@@ -21,6 +21,7 @@ import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.functions.ComputePrecision;
 import org.apache.doris.nereids.trees.expressions.functions.CustomSignature;
 import org.apache.doris.nereids.trees.expressions.functions.SearchSignature;
 import org.apache.doris.nereids.trees.expressions.literal.MapLiteral;
@@ -34,7 +35,7 @@ import java.util.List;
 
 /** Base class for aggregate functions that aggregate Map values by key. */
 public abstract class MapAggregateFunction extends NotNullableAggregateFunction
-        implements UnaryExpression, CustomSignature, NullIgnoringAggregateFunction {
+        implements UnaryExpression, CustomSignature, ComputePrecision, NullIgnoringAggregateFunction {
 
     protected MapAggregateFunction(String name, Expression arg) {
         this(name, false, arg);
@@ -60,6 +61,13 @@ public abstract class MapAggregateFunction extends NotNullableAggregateFunction
         DataType returnValueType = returnValueType(mapType.getValueType());
         return FunctionSignature.ret(MapType.of(keyType, returnValueType))
                 .args(MapType.of(keyType, argumentValueType));
+    }
+
+    @Override
+    public FunctionSignature computePrecision(FunctionSignature signature) {
+        // customSignature has already chosen the concrete argument and return types.
+        // Do not let default decimal promotion undo the input narrowing of sum_map/avg_map.
+        return signature;
     }
 
     @Override
