@@ -40,12 +40,13 @@ namespace doris::snii::bkd {
 
 // Lets the opens and cache hits of one index check its bkd_data one at a time, and remembers a
 // pass. A caller that arrives during another caller's check waits for it, then returns OK if it
-// passed and its status if it found the file corrupted. Any other result belongs to the query that
-// got it. If that check stopped for its own query, such as on a cancel, or threw, the next waiter
-// checks bkd_data and the others wait for it. After any other failure, such as a failed read, every
-// waiter checks bkd_data itself at the same time, through its own query's I/O policy, so a slow
-// failure is not repeated one waiter after another. A failure is not remembered: a caller that
-// arrives after a check ended checks again.
+// passed and its status if the checksum did not match. Any other result belongs to the query that
+// got it, also a cancel reason with the code of a mismatch. If that check stopped for its own
+// query, such as on a cancel, or threw, the next waiter checks bkd_data and the others wait for
+// it. After any other failure, such as a failed read, every waiter checks bkd_data itself at the
+// same time, through its own query's I/O policy, so a slow failure is not repeated one waiter
+// after another. A failure is not remembered: a caller that arrives after a check ended checks
+// again.
 //
 // Example: opens A, B and C of one index arrive together. A checks while B and C wait. If A's query
 // is cancelled, A returns its cancel reason, B checks bkd_data, and C takes B's pass. If A's read
@@ -79,10 +80,10 @@ public:
                     // waiter checks bkd_data instead of waiting forever.
                     _end_check(Status::Error<ErrorCode::INTERNAL_ERROR, false>(
                                        "the bkd_data check threw"),
-                               /*waiters_check_at_once=*/false);
+                               /*stopped=*/true);
                     throw;
                 }
-                _end_check(status, /*waiters_check_at_once=*/!stopped);
+                _end_check(status, stopped);
                 return status;
             }
             const uint64_t waited_for = _ended_checks;
@@ -117,17 +118,21 @@ private:
         return status;
     }
 
-    // OK is a pass, and INVERTED_INDEX_FILE_CORRUPTED is the answer of the waiters too. Any other
-    // status gives them no answer, and with `waiters_check_at_once` they all check bkd_data then.
-    void _end_check(const Status& status, bool waiters_check_at_once) {
+    // OK is a pass, and INVERTED_INDEX_FILE_CORRUPTED from a check that was not stopped is a
+    // checksum mismatch, the answer of the waiters too. A stopped check keeps its status even with
+    // that code: a query cancelled because another of its indexes is corrupt must not fail the
+    // waiters on this healthy one. Then one waiter checks bkd_data, and after any other failure
+    // they all do.
+    void _end_check(const Status& status, bool stopped) {
         std::scoped_lock guard(_mutex);
         _running = false;
         ++_ended_checks;
         if (status.ok()) {
             _passed.store(true, std::memory_order_release);
         }
-        _failure = status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>() ? status : Status::OK();
-        _waiters_check_at_once = waiters_check_at_once && !status.ok() && _failure.ok();
+        const bool mismatch = !stopped && status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>();
+        _failure = mismatch ? status : Status::OK();
+        _waiters_check_at_once = !stopped && !status.ok() && !mismatch;
         _ended.notify_all();
     }
 
@@ -137,7 +142,7 @@ private:
     // The fields below are guarded by _mutex.
     bool _running = false;
     uint64_t _ended_checks = 0;
-    // The status of the check that ended last if it found the file corrupted, OK otherwise.
+    // The status of the check that ended last if its checksum did not match, OK otherwise.
     Status _failure;
     // Whether the waiters of the check that ended last check bkd_data at the same time.
     bool _waiters_check_at_once = false;

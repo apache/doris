@@ -1801,40 +1801,48 @@ TEST_F(SniiBkdAdapterTest, DamagedBkdDataFailsEveryConcurrentOpen) {
 }
 
 // When the query whose check the other opens wait for is cancelled, its check stops before reading,
-// does not count as passed, and returns the cancel reason to that query alone. One of the waiting
-// opens then checks bkd_data itself and the other takes its pass.
+// does not count as passed, and returns the cancel reason to that query alone. That holds for a
+// reason with the code of a checksum mismatch too, such as the failure of a sibling scan on another
+// corrupt index. One of the waiting opens then checks bkd_data itself and the other takes its pass.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
 TEST_F(SniiBkdAdapterTest, CancelledFirstCheckLeavesTheNextOpenToCheck) {
-    ScopedSearcherCache searcher_cache;
-    const std::vector<Row> rows = sample_rows(3000, 500);
-    const std::string path = test_path("crc_concurrent_cancelled");
-    write_segment(path, _meta, rows);
-    NamedBlobFileRef data;
-    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
-    ASSERT_GT(data.length, 0U);
+    const Status reasons[] = {Status::InternalError("query cancelled by the test"),
+                              Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                                      "query cancelled by the test")};
+    for (size_t i = 0; i < std::size(reasons); ++i) {
+        SCOPED_TRACE(reasons[i].to_string());
+        ScopedSearcherCache searcher_cache;
+        const std::vector<Row> rows = sample_rows(3000, 500);
+        const std::string path = test_path("crc_concurrent_cancelled_" + std::to_string(i));
+        write_segment(path, _meta, rows);
+        NamedBlobFileRef data;
+        ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+        ASSERT_GT(data.length, 0U);
 
-    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
-    QueryContextFixture cancelled(/*enable_searcher_cache=*/true);
-    QueryContextFixture second(/*enable_searcher_cache=*/true);
-    QueryContextFixture third(/*enable_searcher_cache=*/true);
-    BkdDataCheckProbe probe(data);
-    QueriesOnThreads queries(&probe);
-    queries.start([&] { return try_query_bkd(reader, &cancelled); });
-    ASSERT_TRUE(probe.wait_until_reached(1));
-    cancelled.cancel(Status::InternalError("query cancelled by the test"));
-    queries.start([&] { return try_query_bkd(reader, &second); });
-    queries.start([&] { return try_query_bkd(reader, &third); });
-    EXPECT_TRUE(probe.wait_until_reached(3));
-    const std::vector<Status> statuses = queries.finish();
+        auto reader =
+                SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+        QueryContextFixture cancelled(/*enable_searcher_cache=*/true);
+        QueryContextFixture second(/*enable_searcher_cache=*/true);
+        QueryContextFixture third(/*enable_searcher_cache=*/true);
+        BkdDataCheckProbe probe(data);
+        QueriesOnThreads queries(&probe);
+        queries.start([&] { return try_query_bkd(reader, &cancelled); });
+        ASSERT_TRUE(probe.wait_until_reached(1));
+        cancelled.cancel(reasons[i]);
+        queries.start([&] { return try_query_bkd(reader, &second); });
+        queries.start([&] { return try_query_bkd(reader, &third); });
+        EXPECT_TRUE(probe.wait_until_reached(3));
+        const std::vector<Status> statuses = queries.finish();
 
-    const std::string message = statuses[0].to_string();
-    EXPECT_TRUE(statuses[0].is<ErrorCode::INTERNAL_ERROR>()) << message;
-    EXPECT_NE(message.find("query cancelled by the test"), std::string::npos) << message;
-    EXPECT_TRUE(statuses[1].ok()) << statuses[1].to_string();
-    EXPECT_TRUE(statuses[2].ok()) << statuses[2].to_string();
-    // The cancelled check read nothing, and one later check read all of bkd_data.
-    EXPECT_EQ(probe.data_bytes_read(), data.length);
-    EXPECT_TRUE(searcher_cached(reader));
+        const std::string message = statuses[0].to_string();
+        EXPECT_EQ(statuses[0].code(), reasons[i].code()) << message;
+        EXPECT_NE(message.find("query cancelled by the test"), std::string::npos) << message;
+        EXPECT_TRUE(statuses[1].ok()) << statuses[1].to_string();
+        EXPECT_TRUE(statuses[2].ok()) << statuses[2].to_string();
+        // The cancelled check read nothing, and one later check read all of bkd_data.
+        EXPECT_EQ(probe.data_bytes_read(), data.length);
+        EXPECT_TRUE(searcher_cached(reader));
+    }
 }
 
 // An open waiting for another query's check stops waiting once its own query is cancelled, and
