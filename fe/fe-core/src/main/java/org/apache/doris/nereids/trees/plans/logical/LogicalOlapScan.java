@@ -1076,7 +1076,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation
                 return;
             }
             // Maybe query specified index, should not calc, such as select count(*) from t1 index col_index
-            if (this.getSelectedIndexId() != this.getTable().getBaseIndexId()) {
+            if (cache == null || this.getSelectedIndexId() != this.getTable().getBaseIndexId()) {
                 return;
             }
             Plan originalPlan = cache.getOriginalFinalPlan();
@@ -1111,7 +1111,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation
                 return;
             }
             // Maybe query specified index, should not calc, such as select count(*) from t1 index col_index
-            if (this.getSelectedIndexId() != this.getTable().getBaseIndexId()) {
+            if (cache == null || this.getSelectedIndexId() != this.getTable().getBaseIndexId()) {
                 return;
             }
             Plan originalPlan = cache.getOriginalFinalPlan();
@@ -1132,7 +1132,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation
                 return;
             }
             // Maybe query specified index, should not calc, such as select count(*) from t1 index col_index
-            if (this.getSelectedIndexId() != this.getTable().getBaseIndexId()) {
+            if (cache == null || this.getSelectedIndexId() != this.getTable().getBaseIndexId()) {
                 return;
             }
             Plan originalPlan = cache.getOriginalFinalPlan();
@@ -1153,7 +1153,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation
                 return;
             }
             // Maybe query specified index, should not calc, such as select count(*) from t1 index col_index
-            if (this.getSelectedIndexId() != this.getTable().getBaseIndexId()) {
+            if (cache == null || this.getSelectedIndexId() != this.getTable().getBaseIndexId()) {
                 return;
             }
             Plan originalPlan = cache.getOriginalFinalPlan();
@@ -1227,6 +1227,9 @@ public class LogicalOlapScan extends LogicalCatalogRelation
             cache = mtmv.getOrGenerateCache(ConnectContext.get());
         } catch (Exception e) {
             LOG.warn(String.format("LogicalOlapScan constructReplaceMap fail, mv name is %s", mtmv.getName()), e);
+            return replaceMap;
+        }
+        if (cache == null) {
             return replaceMap;
         }
         // Get MV plan's visible output slots (ordered, matching MV definition SELECT list).

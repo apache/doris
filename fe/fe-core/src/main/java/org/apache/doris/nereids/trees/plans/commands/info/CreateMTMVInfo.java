@@ -37,6 +37,7 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.DynamicPartitionUtil;
 import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
@@ -65,19 +66,27 @@ import org.apache.doris.nereids.analyzer.UnboundResultSink;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.properties.SelectHint;
+import org.apache.doris.nereids.properties.SelectHintSetVar;
+import org.apache.doris.nereids.rules.analysis.SessionVarGuardRewriter;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.info.BaseViewInfo.AnalyzerForCreateView;
 import org.apache.doris.nereids.trees.plans.commands.info.BaseViewInfo.PlanSlotFinder;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.LargeIntType;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SessionVariable;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -105,7 +114,6 @@ public class CreateMTMVInfo extends CreateTableInfo {
     private final MTMVRefreshInfo refreshInfo;
     private MTMVRelation relation;
     private MTMVPartitionInfo mvPartitionInfo;
-    private final Map<String, String> sessionVariables;
     private boolean enableIvm;
     private DataType sequenceDataType = BigIntType.INSTANCE;
     /**
@@ -113,6 +121,9 @@ public class CreateMTMVInfo extends CreateTableInfo {
      * distribution and table-information passes lay the MV out differently per table model.
      */
     private boolean ivmAppendOnlyDupModel;
+    private Map<String, String> sessionVariables;
+    // The plan the definition was analyzed into; nullptr-free only after analyzeQuery ran.
+    private Plan analyzedPlan;
 
     /**
      * constructor for create MTMV
@@ -173,6 +184,11 @@ public class CreateMTMVInfo extends CreateTableInfo {
             throw new AnalysisException(message);
         }
         analyzeProperties();
+        // The analysis below is not repeatable in place: it consumes the parsed definition (a plain-column
+        // partition is upgraded to an EXPR partition once the related table's date_trunc is found) and
+        // replaces the derived state. Keep the pre-analysis inputs so the definition can be re-analyzed in
+        // another session time zone without replaying a half-consumed state.
+        AnalyzeQueryState creationState = AnalyzeQueryState.capture(this);
         if (isAutoRefresh()) {
             // AUTO probes IVM as an optimization. If IVM analysis cannot support
             // the query, creation may still succeed as a regular MTMV.
@@ -184,8 +200,24 @@ public class CreateMTMVInfo extends CreateTableInfo {
             enableIvm = isExplicitIncremental();
             analyzeQuery(ctx);
         }
+        // For a TIMESTAMPTZ-partitioned MTMV (date_trunc on a timestamptz column) the derived partition
+        // boundaries are UTC-aligned (see MTMVPartitionExprDateTrunc). Persist time_zone=UTC as the effective
+        // creation zone so the background refresh evaluates the partition key in UTC (matching the UTC
+        // boundaries) and the rewrite guard compares queries against the same UTC semantics. Without this,
+        // content expressions would be materialized in a zone different from the persisted one, and queries
+        // in the persisted (non-UTC) zone could rewrite against a cache built with different semantics.
+        // This must run after EITHER analysis arm has finalized mvPartitionInfo: for REFRESH AUTO the IVM
+        // probe may fall back to the regular path (an aliased date_trunc partition is an EXPR partition,
+        // which the IVM probe rejects), and the persisted session map would otherwise keep the non-UTC DDL
+        // zone while the physical boundaries stay UTC-aligned, so the refresh computes a day boundary that
+        // falls into no MV partition (or into the preceding UTC one). The detection must use the analyzed
+        // base partition column, not the MTMV output columns: an aliased definition projects only
+        // date_trunc(ts, 'day') AS day_ts, so neither the source column name nor its type is visible there.
+        preparePlanSessionVariables(ctx, creationState);
         validateRefreshStrategyForCreate();
         validateIvmOnlyProperties();
+        // An omitted DISTRIBUTED BY is resolved below: an IVM (INCREMENTAL) MV auto-generates a HASH
+        // distribution on its hidden row-id column, and any other MTMV falls back to RANDOM.
         this.partitionDesc = generatePartitionDesc(ctx);
 
         if (properties == null) {
@@ -371,6 +403,7 @@ public class CreateMTMVInfo extends CreateTableInfo {
             validateIvmStreamPrerequisites(mtmvAnalyzeQueryInfo.getRelation());
         }
         this.mvPartitionInfo = mtmvAnalyzeQueryInfo.getMvPartitionInfo();
+        this.analyzedPlan = mtmvAnalyzeQueryInfo.getAnalyzedPlan();
         this.columns = mtmvAnalyzeQueryInfo.getColumnDefinitions();
         this.keys = Utils.copyRequiredList(mtmvAnalyzeQueryInfo.getKeys());
         this.relation = mtmvAnalyzeQueryInfo.getRelation();
@@ -421,6 +454,136 @@ public class CreateMTMVInfo extends CreateTableInfo {
             throw new IvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,
                     "Incremental materialized view does not allow specifying the hidden row-id column. "
                     + "The row-id column is managed by IVM.");
+        }
+    }
+
+    /**
+     * Finalizes the session variables the definition is persisted with.
+     *
+     * <p>A TIMESTAMPTZ-partitioned MTMV (date_trunc on a timestamptz column) derives UTC-aligned partition
+     * boundaries, so its whole definition is materialized in UTC: the map is persisted with time_zone=UTC and
+     * the stored schema is re-derived in that effective session, because {@code analyzeQuery} already folded
+     * constants - and hence nullability - under the creation session, while the refresh and the rewrite cache
+     * reparse the SQL in UTC. Any other definition that depends on the session time zone is only persisted
+     * after the cluster fence check, because an older FE cannot interpret the time_zone plan variable at all.
+     * A definition that pins its own zone with a SET_VAR hint is persisted with that zone, since every later
+     * parse re-applies the hint whatever session the refresh or the cache is built in.
+     *
+     * @param creationState the inputs the first analysis consumed, restored before the re-derivation
+     */
+    private void preparePlanSessionVariables(ConnectContext ctx, AnalyzeQueryState creationState)
+            throws UserException {
+        // A typed offset-bearing TIMESTAMP literal can lose its zone dependency during parsing.
+        // All new definitions persist the creation zone, so require compatible peers even when
+        // the analyzed plan contains no recognizable time-zone-sensitive expression.
+        SessionVarGuardRewriter.checkClusterSupportsPlanTimeZoneFence();
+        String utcTimeZone = TimeUtils.getUTCTimeZone().getID();
+        // A time_zone pinned by a SET_VAR hint inside the definition is applied while the definition is
+        // analyzed and re-applied on every later parse (refresh command and rewrite cache), so it - not the
+        // creating session - decides the zone the content is materialized in.
+        String hintedTimeZone = hintedTimeZone();
+        boolean utcPartition = MTMVPlanUtil.usesUtcTimeStampTzPartition(mvPartitionInfo);
+        if (utcPartition && hintedTimeZone != null
+                && !SessionVarGuardRewriter.timeZonesEquivalent(hintedTimeZone, utcTimeZone)) {
+            throw new AnalysisException("The materialized view definition pins time_zone='" + hintedTimeZone
+                    + "' with a SET_VAR hint, but a time-zone dependent TIMESTAMPTZ partition key is"
+                    + " materialized in UTC. Remove the hint or pin a UTC value.");
+        }
+        String effectiveTimeZone = utcPartition ? utcTimeZone : hintedTimeZone;
+        if (effectiveTimeZone != null) {
+            // Even if the original parser captured the hinted zone, it visited SELECT expressions before
+            // applying SET_VAR. Typed offset-bearing TIMESTAMP literals can already have been converted
+            // in the caller's zone. Reparse and rederive the schema in the effective refresh zone.
+            String previousTimeZone = ctx.getSessionVariable().getTimeZone();
+            boolean effectiveIvm = isEnableIvm();
+            try {
+                creationState.restore(this);
+                this.enableIvm = effectiveIvm;
+                ctx.getSessionVariable().setTimeZone(effectiveTimeZone);
+                this.logicalQuery = parseFreshLogicalQuery();
+                resetStatementContext(ctx);
+                analyzeQuery(ctx);
+            } finally {
+                ctx.getSessionVariable().setTimeZone(previousTimeZone);
+            }
+            Map<String, String> effectiveSessionVariables = Maps.newHashMap(sessionVariables);
+            effectiveSessionVariables.put(SessionVariable.TIME_ZONE, effectiveTimeZone);
+            this.sessionVariables = effectiveSessionVariables;
+        }
+    }
+
+    /**
+     * The time_zone pinned by SET_VAR hints inside the definition, null when it pins none.
+     *
+     * <p>Every hint nested anywhere in the definition is applied to the shared statement session while that
+     * part of the query is analyzed, so a definition may pin the zone more than once. Only a single zone is
+     * persisted for the whole definition, so hints that disagree cannot be represented: analysis order would
+     * decide which branch is materialized in which zone and the stored map would claim one zone for content
+     * produced in another. Such a definition is rejected instead.
+     *
+     * <p>The scan also covers CTE definitions and expression-owned subqueries, neither of which is a normal
+     * child of its owning plan node. Their hints are applied during analysis even when the subquery folds
+     * away to a constant. Hint parameter keys are compared case-insensitively, because
+     * parsing preserves the spelling the user wrote and the variable lookup itself ignores case.
+     */
+    String hintedTimeZone() {
+        return hintedTimeZoneOf(logicalQuery);
+    }
+
+    static String hintedTimeZoneOf(Plan definition) {
+        Set<String> pinnedTimeZones = Sets.newLinkedHashSet();
+        collectHintTimeZones(definition, pinnedTimeZones);
+        if (pinnedTimeZones.isEmpty()) {
+            return null;
+        }
+        if (pinnedTimeZones.size() > 1) {
+            throw new AnalysisException("The materialized view definition pins conflicting time zones"
+                    + " with SET_VAR hints " + pinnedTimeZones + ", but its content is materialized in a"
+                    + " single time zone. Use the same time zone everywhere in the definition.");
+        }
+        return pinnedTimeZones.iterator().next();
+    }
+
+    private static void collectHintTimeZones(Plan root, Set<String> pinnedTimeZones) {
+        for (Plan node : root.<Plan>collectToList(p -> true)) {
+            if (node instanceof LogicalSelectHint) {
+                for (SelectHint hint : ((LogicalSelectHint<?>) node).getHints()) {
+                    if (!(hint instanceof SelectHintSetVar)) {
+                        continue;
+                    }
+                    for (Map.Entry<String, Optional<String>> parameter
+                            : ((SelectHintSetVar) hint).getParameters().entrySet()) {
+                        if (!SessionVariable.TIME_ZONE.equalsIgnoreCase(parameter.getKey())) {
+                            continue;
+                        }
+                        Optional<String> value = parameter.getValue();
+                        if (value == null || !value.isPresent()) {
+                            continue;
+                        }
+                        String hinted = value.get();
+                        if (!pinnedTimeZones.contains(hinted)
+                                && pinnedTimeZones.stream()
+                                        .noneMatch(pinned -> SessionVarGuardRewriter.timeZonesEquivalent(
+                                                pinned, hinted))) {
+                            pinnedTimeZones.add(hinted);
+                        }
+                    }
+                }
+            }
+            // CTE definitions live in aliasQueries rather than in children().
+            if (node instanceof LogicalCTE) {
+                for (Plan aliasQuery : ((LogicalCTE<?>) node).getAliasQueries()) {
+                    collectHintTimeZones(aliasQuery, pinnedTimeZones);
+                }
+            }
+            // A scalar subquery owns its plan on the expression, not as a child node, so its hints are only
+            // reachable through the expressions of the node.
+            for (Expression expression : node.getExpressions()) {
+                for (SubqueryExpr subquery : expression.<SubqueryExpr>collectToSet(
+                        SubqueryExpr.class::isInstance)) {
+                    collectHintTimeZones(subquery.getQueryPlan(), pinnedTimeZones);
+                }
+            }
         }
     }
 

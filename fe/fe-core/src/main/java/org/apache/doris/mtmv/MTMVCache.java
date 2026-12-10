@@ -17,10 +17,17 @@
 
 package org.apache.doris.mtmv;
 
+import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.UnboundAlias;
+import org.apache.doris.nereids.analyzer.UnboundFunction;
+import org.apache.doris.nereids.analyzer.UnboundRelation;
+import org.apache.doris.nereids.analyzer.UnboundResultSink;
+import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.analyzer.UnboundStar;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.jobs.executor.Rewriter;
 import org.apache.doris.nereids.parser.NereidsParser;
@@ -33,12 +40,24 @@ import org.apache.doris.nereids.rules.exploration.mv.StructInfo;
 import org.apache.doris.nereids.rules.rewrite.EliminateSort;
 import org.apache.doris.nereids.rules.rewrite.MergeProjectable;
 import org.apache.doris.nereids.rules.rewrite.PullUpPredicates;
+import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
+import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCheckPolicy;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContextUtil;
@@ -52,6 +71,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 
@@ -115,13 +135,26 @@ public class MTMVCache {
      * @param needCost the plan from def sql should calc cost or not
      * @param needLock should lock when create mtmv cache
      * @param currentContext current context, after create cache,should setThreadLocalInfo
-     * @param addSessionVarGuard whether to add SessionVarGuardExpr to expressions
+     * @param guardMask which session-variable dependency families must be guarded (see
+     *         {@link SessionVarGuardRewriter#GUARD_TIME_ZONE} and {@link SessionVarGuardRewriter#GUARD_OTHER})
      */
     public static MTMVCache from(String defSql,
             ConnectContext createCacheContext,
             boolean needCost, boolean needLock,
             ConnectContext currentContext,
-            boolean addSessionVarGuard) throws AnalysisException {
+            int guardMask) throws AnalysisException {
+        return from(defSql, createCacheContext, needCost, needLock, currentContext, guardMask, false);
+    }
+
+    /**
+     * Return null if a legacy SQL definition cannot be proven independent of the unknown creation zone.
+     * The proof must start before analysis or constant folding can erase a dependency.
+     */
+    public static MTMVCache from(String defSql,
+            ConnectContext createCacheContext,
+            boolean needCost, boolean needLock,
+            ConnectContext currentContext,
+            int guardMask, boolean requireZoneIndependent) throws AnalysisException {
         StatementContext mvSqlStatementContext = new StatementContext(createCacheContext,
                 new OriginStatement(defSql, 0));
         if (!needLock) {
@@ -134,27 +167,44 @@ public class MTMVCache {
         mvSqlStatementContext.setForceRecordTmpPlan(true);
         boolean originalRewriteFlag = createCacheContext.getSessionVariable().enableMaterializedViewRewrite;
         createCacheContext.getSessionVariable().enableMaterializedViewRewrite = false;
-        LogicalPlan unboundMvPlan = new NereidsParser().parseSingle(defSql);
-        NereidsPlanner planner = new NereidsPlanner(mvSqlStatementContext);
         try {
+            LogicalPlan unboundMvPlan = new NereidsParser().parseSingle(defSql);
+            if (requireZoneIndependent && !isSimpleZoneIndependentPlan(unboundMvPlan, false)) {
+                return null;
+            }
+            NereidsPlanner planner = new NereidsPlanner(mvSqlStatementContext);
             // Can not convert to table sink, because use the same column from different table when self join
             // the out slot is wrong
-            if (needCost) {
-                // Only in mv rewrite, we need plan with eliminated cost which is used for mv chosen
+            if (needCost || requireZoneIndependent) {
+                // MV rewrite needs cost for choosing an MV; the legacy proof also needs the analyzed plan.
                 planner.planWithLock(unboundMvPlan, PhysicalProperties.ANY, ExplainLevel.ALL_PLAN);
             } else {
                 // No need cost for performance
                 planner.planWithLock(unboundMvPlan, PhysicalProperties.ANY, ExplainLevel.REWRITTEN_PLAN);
             }
+            // The raw SQL may refer to a view or an MV, or resolve a function differently from its name.
+            // Verify the actual tables and analyzed expressions as well; a folded view definition is
+            // not evidence about the zone in which its old rows were materialized.
+            if (requireZoneIndependent
+                    && (mvSqlStatementContext.getTables().isEmpty()
+                            || mvSqlStatementContext.getTables().values().stream()
+                                    .anyMatch(table -> table.getType() != TableType.OLAP)
+                            || mvSqlStatementContext.hasAliasUdf()
+                            || !isSimpleZoneIndependentPlan(planner.getAnalyzedPlan(), true))) {
+                return null;
+            }
             CascadesContext cascadesContext = planner.getCascadesContext();
             Plan rewritePlan = cascadesContext.getRewritePlan();
 
-            // Only add SessionVarGuardExpr if requested
-            Optional<SessionVarGuardRewriter> exprRewriter = addSessionVarGuard
-                    ? Optional.of(new SessionVarGuardRewriter(
+            // Only add SessionVarGuardExpr for the families selected by guardMask. The mask comes from the
+            // query session that first needs this cache; the guard content is independent of the session the
+            // cache is generated in, so a cache built in the creation zone (background refresh) still carries
+            // the guards and stays effective for a cross-zone query.
+            Optional<SessionVarGuardRewriter> exprRewriter = guardMask == SessionVarGuardRewriter.GUARD_NONE
+                    ? Optional.empty()
+                    : Optional.of(new SessionVarGuardRewriter(
                     ConnectContextUtil.getAffectQueryResultInPlanVariables(createCacheContext),
-                    cascadesContext))
-                    : Optional.empty();
+                    guardMask, cascadesContext));
             Plan addGuardRewritePlan = exprRewriter
                     .map(rewriter -> SessionVarGuardRewriter.rewritePlanTree(rewriter, rewritePlan))
                     .orElse(rewritePlan);
@@ -191,6 +241,65 @@ public class MTMVCache {
                 currentContext.setThreadLocalInfo();
             }
         }
+    }
+
+    // A positive, deliberately narrow proof for legacy metadata: ordinary native-table projections
+    // and simple grouped aggregates. Reject arbitrary expressions, predicates, hints, expression subqueries,
+    // and temporal literals (including typed TIMESTAMP literals already converted by the parser).
+    // Extending this whitelist requires accounting for both parse-time and analysis-time semantics.
+    private static boolean isSimpleZoneIndependentPlan(Plan plan, boolean bound) {
+        if (plan instanceof UnboundRelation) {
+            UnboundRelation relation = (UnboundRelation) plan;
+            return !bound && relation.getHints().isEmpty() && !relation.getTableSample().isPresent()
+                    && !relation.getTableSnapshot().isPresent() && !relation.getIndexName().isPresent()
+                    && relation.getScanParams() == null;
+        }
+        // The parser wraps every table reference in this expression-free node. The analysis
+        // check below requires the expanded plan itself to pass the whitelist.
+        if (plan instanceof LogicalCheckPolicy) {
+            return !bound && isSimpleZoneIndependentPlan(plan.child(0), false);
+        }
+        if (plan instanceof LogicalOlapScan) {
+            return bound && ((LogicalOlapScan) plan).getTable().getType() == TableType.OLAP;
+        }
+        if (!(plan instanceof UnboundResultSink || plan instanceof LogicalResultSink
+                || plan instanceof LogicalProject || plan instanceof LogicalAggregate
+                || plan instanceof LogicalSubQueryAlias)) {
+            return false;
+        }
+        if (plan instanceof LogicalAggregate) {
+            LogicalAggregate<?> aggregate = (LogicalAggregate<?>) plan;
+            if (aggregate.getSourceRepeat().isPresent() || aggregate.getPartitionExpressions().isPresent()) {
+                return false;
+            }
+        }
+        return plan.getExpressions().stream().allMatch(expr -> isSimpleZoneIndependentExpr(expr, bound))
+                && plan.children().stream().allMatch(child -> isSimpleZoneIndependentPlan(child, bound));
+    }
+
+    private static boolean isSimpleZoneIndependentExpr(Expression expr, boolean bound) {
+        if (expr instanceof UnboundStar) {
+            // REPLACE expressions are stored separately, not in the star's expression children.
+            // Do not let a dependency hidden there be folded away during binding.
+            return !bound && ((UnboundStar) expr).getReplacedAlias().isEmpty();
+        }
+        if (expr instanceof UnboundFunction && !bound) {
+            UnboundFunction function = (UnboundFunction) expr;
+            if (function.getDbName() != null
+                    || !ImmutableSet.of("count", "sum", "min", "max")
+                            .contains(function.getName().toLowerCase(Locale.ROOT))) {
+                return false;
+            }
+        } else if (expr instanceof Cast && bound) {
+            if (!expr.getDataType().isIntegralType() || !expr.child(0).getDataType().isIntegralType()) {
+                return false;
+            }
+        } else if (!(expr instanceof UnboundSlot || expr instanceof UnboundAlias
+                || expr instanceof SlotReference || expr instanceof Alias || expr instanceof IntegerLikeLiteral
+                || expr instanceof Count || expr instanceof Sum || expr instanceof Min || expr instanceof Max)) {
+            return false;
+        }
+        return expr.children().stream().allMatch(child -> isSimpleZoneIndependentExpr(child, bound));
     }
 
     // Eliminate result sink because sink operator is useless in query rewrite by materialized view

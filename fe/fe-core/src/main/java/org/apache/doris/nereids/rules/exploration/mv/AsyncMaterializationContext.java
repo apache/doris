@@ -140,6 +140,9 @@ public class AsyncMaterializationContext extends MaterializationContext {
                     generateMaterializationIdentifier()), e);
             return Optional.empty();
         }
+        if (mtmvCache == null) {
+            return Optional.empty();
+        }
         RelationId relationId = null;
         Optional<LogicalOlapScan> logicalOlapScan = this.getScanPlan(null, cascadesContext)
                 .collectFirst(LogicalOlapScan.class::isInstance);
