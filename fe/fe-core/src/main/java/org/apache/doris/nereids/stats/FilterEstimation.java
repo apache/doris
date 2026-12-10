@@ -166,6 +166,7 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
         Statistics outputStats = leftStats;
         for (int i = 1; i < children.size(); i++) {
             Expression child = children.get(i);
+            Set<Slot> rightInputSlots = child.getInputSlots();
             Statistics rightStats;
             double andStatsRowCount;
             if (leftStats.getRowCount() == 0) {
@@ -174,13 +175,17 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
                 andStatsRowCount = 0;
                 rightStats = child.accept(this, context);
             } else if (context.orEvaluationMultiplier >= MAX_OR_EVALUATION_MULTIPLIER) {
-                // This path has exhausted the repeated-evaluation budget. Estimate the branch once
-                // and use independent selectivities only for its overlap.
+                // This path has exhausted the repeated-evaluation budget. Estimate the branch once.
+                // Preserve a proven empty intersection before assuming independent selectivities.
                 rightStats = child.accept(this, context);
-                double leftRows = leftStats.getRowCount();
-                double rightRows = rightStats.getRowCount();
-                andStatsRowCount = Math.min(leftRows, rightRows) * Math.min(1.0,
-                        StatsMathUtil.divide(Math.max(leftRows, rightRows), context.statistics.getRowCount()));
+                if (hasDisjointRanges(leftStats, rightStats, leftInputSlots, rightInputSlots)) {
+                    andStatsRowCount = 0;
+                } else {
+                    double leftRows = leftStats.getRowCount();
+                    double rightRows = rightStats.getRowCount();
+                    andStatsRowCount = Math.min(leftRows, rightRows) * Math.min(1.0,
+                            StatsMathUtil.divide(Math.max(leftRows, rightRows), context.statistics.getRowCount()));
+                }
             } else {
                 // Both visits contribute to the multiplier. The first branch above does not,
                 // and scalar expression estimation or a wrapper that returns early consumes no budget.
@@ -201,7 +206,6 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             // input and overestimates the overlap with this branch.
             orStats.rescaleNumNulls(context.statistics.getRowCount());
 
-            Set<Slot> rightInputSlots = child.getInputSlots();
             for (Slot slot : context.keyColumns) {
                 if (leftInputSlots.contains(slot) && rightInputSlots.contains(slot)) {
                     ColumnStatistic leftColStats = leftStats.findColumnStatistics(slot);
@@ -225,9 +229,32 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             orStats.enforceValid();
             leftStats = orStats;
             outputStats = orStats;
-            leftInputSlots.addAll(child.getInputSlots());
+            leftInputSlots.addAll(rightInputSlots);
         }
         return outputStats;
+    }
+
+    private static boolean hasDisjointRanges(Statistics leftStats, Statistics rightStats,
+            Set<Slot> leftInputSlots, Set<Slot> rightInputSlots) {
+        for (Slot slot : rightInputSlots) {
+            if (!leftInputSlots.contains(slot)) {
+                continue;
+            }
+            ColumnStatistic left = leftStats.findColumnStatistics(slot);
+            ColumnStatistic right = rightStats.findColumnStatistics(slot);
+            // Disjoint non-null ranges do not prove that the predicates are disjoint if both
+            // branches can contain NULL in this column. Unknown or invalid ranges are not proof either.
+            if (hasKnownFiniteRange(left) && hasKnownFiniteRange(right)
+                    && (left.numNulls == 0 || right.numNulls == 0) && !left.hasIntersect(right)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasKnownFiniteRange(ColumnStatistic stats) {
+        return stats != null && !stats.isUnKnown() && !stats.isMinMaxInvalid()
+                && stats.minValue <= stats.maxValue;
     }
 
     @Override
