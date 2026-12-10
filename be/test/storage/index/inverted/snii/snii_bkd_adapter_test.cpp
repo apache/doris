@@ -1626,6 +1626,7 @@ bool fills_block_of(const SniiRead& read, const NamedBlobFileRef& data, uint64_t
 // fills only other blocks may still read a peer.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
 TEST_F(SniiBkdAdapterTest, ReadsThatFillABlockOfCheckedBkdDataSkipPeerReads) {
+    snii_bkd_adapter_use_cloud_mode(true);
     test::set_config(config::enable_cache_read_from_peer, true);
     TabletIndex other_meta;
     init_bkd_index_meta(&other_meta, kOtherIndexId, /*col_unique_id=*/1);

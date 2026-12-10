@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "cloud/config.h"
 #include "common/cast_set.h"
 #include "common/config.h"
 #include "cpp/sync_point.h"
@@ -212,6 +213,12 @@ Status DorisSniiFileReader::_read_file(uint64_t offset, Slice result, size_t* by
 
 bool DorisSniiFileReader::_fills_checked_bkd_data_block(uint64_t offset, size_t len) const {
     DCHECK_GT(len, 0);
+    // Only a cloud BE's file cache reads peers, and peer reads can be turned on at any time. A BE
+    // without a file cache never checks the block size, so it can be 0 there.
+    const int64_t block = config::file_cache_each_block_size;
+    if (!config::is_cloud_mode() || block <= 0) {
+        return false;
+    }
     // The reads of the directory come before its extents are known.
     if (!_bkd_data_extents.has_value()) {
         return true;
@@ -219,7 +226,7 @@ bool DorisSniiFileReader::_fills_checked_bkd_data_block(uint64_t offset, size_t 
     // A miss fills every block of the range the file cache aligns the read to.
     const auto [align_left, align_size] =
             io::CachedRemoteFileReader::s_align_size(offset, len, _reader->size());
-    const auto block_size = static_cast<uint64_t>(config::file_cache_each_block_size);
+    const auto block_size = static_cast<uint64_t>(block);
     const uint64_t first_block = align_left / block_size;
     const uint64_t last_block = (align_left + align_size - 1) / block_size;
     return std::ranges::any_of(*_bkd_data_extents, [&](const FileExtent& extent) {

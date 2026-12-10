@@ -117,7 +117,7 @@ private:
     Status _read_file(uint64_t offset, Slice result, size_t* bytes_read,
                       const io::IOContext* io_ctx) const;
     // Whether the file cache blocks that a read of `len` bytes at `offset` fills on a miss include
-    // one that holds checked bkd_data.
+    // one that holds checked bkd_data, on a BE where a miss can fill blocks from a peer.
     bool _fills_checked_bkd_data_block(uint64_t offset, size_t len) const;
     const io::IOContext* _current_io_ctx() const;
     void _record_read_stats(int64_t request_bytes, int64_t read_bytes, int64_t range_read_count,
