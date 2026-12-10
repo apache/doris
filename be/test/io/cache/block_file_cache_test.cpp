@@ -30,6 +30,7 @@
 #include "io/cache/shard_mem_cache.h"
 #include "io/fs/buffered_reader.h"
 #include "storage/olap_define.h"
+#include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
 #include "util/countdown_latch.h"
 #include "util/debug_points.h"
@@ -6386,14 +6387,19 @@ DORIS_TEST_CONFIG(BlockFileCacheTest, test_check_disk_reource_limit_2) {
 }
 
 TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_2) {
+    test::ScopedTempDirectory cache_dir("disk_resource_limit");
     io::ScopedSimulatedDiskUsage disk_usage(std::pair {10, 1});
-    io::BlockFileCache cache(caches_dir.string(), FileCacheSettings {.storage = "disk"});
+    io::BlockFileCache cache(cache_dir.path().string(), get_file_cache_settings(1_mb, 0));
+    ASSERT_TRUE(cache.initialize().ok());
 
-    cache.check_disk_resource_limit();
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!cache._disk_resource_limit_mode.load() && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 
     EXPECT_EQ(config::file_cache_enter_disk_resource_limit_mode_percent, 2);
     EXPECT_EQ(config::file_cache_exit_disk_resource_limit_mode_percent, 1);
-    EXPECT_TRUE(cache._disk_resource_limit_mode.load());
+    EXPECT_TRUE(cache._disk_resource_limit_mode.load()) << "Disk monitor did not enter limit mode";
 }
 
 DORIS_TEST_CONFIG(BlockFileCacheTest, test_check_disk_reource_limit_3) {
