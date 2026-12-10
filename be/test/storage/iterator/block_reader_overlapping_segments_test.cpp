@@ -15,23 +15,30 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// One load that flushes several memtables writes a rowset whose segments overlap on keys, so the
-// same key can sit in two segments of one rowset. Reading such a rowset takes two merges: the
-// rowset reader merges its segments (VMergeIterator over LazyInitSegmentIterators) and marks
-// every row whose key repeats the row before it, then VCollectIterator merges the rowsets and
-// hands every row with its same-key bit to the BlockReader fold. These tests write such rowsets
-// for AGG_KEYS, merge-on-read UNIQUE_KEYS and sequence-map UNIQUE_KEYS tables, read them through
-// BlockReader as a query and as a compaction, with Block sizes that cut key groups in two, and
-// check the rows that come back:
+// One load that flushes several memtables writes a rowset whose segments
+// overlap on keys, so the same key can sit in two segments of one rowset. These
+// tests write such rowsets for AGG_KEYS, merge-on-read UNIQUE_KEYS,
+// sequence-map UNIQUE_KEYS, DUP_KEYS and merge-on-write TopN tables, read them
+// through BlockReader under both the new BlockIterators and VCollectIterator,
+// with Block row limits that fall inside key groups, and check the rows that
+// come back:
 //   - the row of the segment flushed later is the newer row of its key;
-//   - a key group cut by a Block boundary is still folded into one row;
-//   - a sequence-map table still sees every row of a key, so every column group takes the row
-//     with its own largest sequence value.
+//   - a key group that a Block row limit falls inside is still folded into one
+//   row;
+//   - a sequence-map table sees every row of a key, so every column group takes
+//   the row with its
+//     own largest sequence value;
+//   - rowsets whose keys ascend from one to the next are read one after
+//   another;
+//   - TopN queries pushed down to storage return the first rows by the ORDER BY
+//   key prefix,
+//     including rows of different keys equal on those columns.
 
 #include <gen_cpp/olap_file.pb.h>
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -64,9 +71,10 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_reader.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/uid_util.h"
 
-namespace doris {
+namespace doris::block_reader_overlapping_segments_test {
 
 namespace {
 
@@ -84,11 +92,12 @@ struct ColumnSpec {
     std::string name;
     std::string type; // INT, BIGINT or TINYINT
     bool is_key;
-    std::string aggregation; // AGG_KEYS value columns only
+    std::string aggregation; // value columns only
 };
 
 using Row = std::vector<int64_t>;
-// Sequence map of a UNIQUE_KEYS schema: each sequence column with the one value column it governs.
+// Sequence map of a UNIQUE_KEYS schema: each sequence column with the one value
+// column it governs.
 using SequenceMapSpec = std::vector<std::pair<std::string, std::string>>;
 
 int column_length(const std::string& type) {
@@ -102,6 +111,20 @@ int column_length(const std::string& type) {
     return 1;
 }
 
+TKeysType::type thrift_keys_type(KeysType keys_type) {
+    switch (keys_type) {
+    case KeysType::DUP_KEYS:
+        return TKeysType::DUP_KEYS;
+    case KeysType::UNIQUE_KEYS:
+        return TKeysType::UNIQUE_KEYS;
+    case KeysType::AGG_KEYS:
+        return TKeysType::AGG_KEYS;
+    default:
+        DORIS_CHECK(false) << "unexpected test keys type " << static_cast<int>(keys_type);
+        return TKeysType::AGG_KEYS;
+    }
+}
+
 TPrimitiveType::type thrift_type(FieldType type) {
     switch (type) {
     case FieldType::OLAP_FIELD_TYPE_INT:
@@ -113,18 +136,6 @@ TPrimitiveType::type thrift_type(FieldType type) {
     default:
         DORIS_CHECK(false) << "unexpected test column type " << static_cast<int>(type);
         return TPrimitiveType::INVALID_TYPE;
-    }
-}
-
-TKeysType::type thrift_keys_type(KeysType keys_type) {
-    switch (keys_type) {
-    case KeysType::UNIQUE_KEYS:
-        return TKeysType::UNIQUE_KEYS;
-    case KeysType::AGG_KEYS:
-        return TKeysType::AGG_KEYS;
-    default:
-        DORIS_CHECK(false) << "unexpected keys type " << static_cast<int>(keys_type);
-        return TKeysType::DUP_KEYS;
     }
 }
 
@@ -162,11 +173,22 @@ std::string trace(ReaderType reader_type, int batch_size) {
            " batch_size=" + std::to_string(batch_size);
 }
 
-// A query and a compaction both read through BlockReader, with Blocks of 1, 2 and 3 rows that cut
-// key groups in two and with Blocks that hold the whole merge.
+// A query and a compaction both read through BlockReader, with Blocks of 1, 2
+// and 3 rows whose row limits fall inside key groups and with Blocks that hold
+// the whole merge.
 constexpr std::array kReaderTypes = {ReaderType::READER_QUERY,
                                      ReaderType::READER_CUMULATIVE_COMPACTION};
 constexpr std::array kBatchSizes = {1, 2, 3, 100};
+
+// The first `limit` of `rows` sorted, descending when `descending`.
+std::vector<Row> first_rows(std::vector<Row> rows, size_t limit, bool descending) {
+    std::ranges::sort(rows);
+    if (descending) {
+        std::ranges::reverse(rows);
+    }
+    rows.resize(std::min(rows.size(), limit));
+    return rows;
+}
 
 } // namespace
 
@@ -184,20 +206,19 @@ protected:
         auto engine = std::make_unique<StorageEngine>(options);
         _engine = engine.get();
         ExecEnv::GetInstance()->set_storage_engine(std::move(engine));
-        _saved_adaptive_batch_size = config::enable_adaptive_batch_size;
         // Row-count limits only, so the Block boundaries of a read are deterministic.
-        config::enable_adaptive_batch_size = false;
+        test::set_config(config::enable_adaptive_batch_size, false);
     }
 
     void TearDown() override {
-        config::enable_adaptive_batch_size = _saved_adaptive_batch_size;
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_absolute_dir).ok());
         _engine = nullptr;
         ExecEnv::GetInstance()->set_storage_engine(nullptr);
     }
 
-    // Column unique ids are the positions in `columns`.
-    static TabletSchemaSPtr make_schema(KeysType keys_type, const std::vector<ColumnSpec>& columns,
+    // A schema of `keys_type`; column unique ids are the positions in `columns`.
+    static TabletSchemaSPtr make_schema(const std::vector<ColumnSpec>& columns,
+                                        KeysType keys_type = KeysType::AGG_KEYS,
                                         const SequenceMapSpec& sequence_map = {}) {
         TabletSchemaPB pb;
         pb.set_keys_type(keys_type);
@@ -238,22 +259,24 @@ protected:
         return schema;
     }
 
-    // One rowset with one segment per entry of `segments`, declared OVERLAPPING when there are
-    // several, like the rowset of one load that flushed several memtables: segment i + 1 was
-    // flushed after segment i. Rows of a segment must be in key order.
+    // One rowset with one segment per entry of `segments`, declared OVERLAPPING
+    // when there are several, like the rowset of one load that flushed several
+    // memtables: segment i + 1 was flushed after segment i. With
+    // `segments_overlap` false it is NONOVERLAPPING, like the output of a
+    // compaction: the keys must ascend from one segment to the next. Rows of a
+    // segment must be in key order.
     RowsetSharedPtr write_rowset(const TabletSchemaSPtr& schema,
-                                 const std::vector<std::vector<Row>>& segments, int64_t version) {
-        static int64_t next_rowset_id = 10000;
+                                 const std::vector<std::vector<Row>>& segments, int64_t version,
+                                 bool segments_overlap = true) {
         RowsetWriterContext context;
-        RowsetId rowset_id;
-        rowset_id.init(next_rowset_id++);
-        context.rowset_id = rowset_id;
+        context.rowset_id = _engine->next_rowset_id();
         context.rowset_type = BETA_ROWSET;
         context.rowset_state = VISIBLE;
         context.tablet_schema = schema;
         context.tablet_path = _absolute_dir + "/tablet_path";
         context.version = Version(version, version);
-        context.segments_overlap = segments.size() > 1 ? OVERLAPPING : NONOVERLAPPING;
+        context.segments_overlap =
+                segments.size() > 1 && segments_overlap ? OVERLAPPING : NONOVERLAPPING;
         context.max_rows_per_segment = UINT32_MAX;
         auto res = RowsetFactory::create_rowset_writer(*_engine, context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
@@ -281,8 +304,7 @@ protected:
         return rowset;
     }
 
-    // A merge-on-read tablet of `schema`.
-    TabletSharedPtr create_tablet(const TabletSchema& schema) {
+    TabletSharedPtr create_tablet(const TabletSchema& schema, bool merge_on_write = false) {
         std::vector<TColumn> columns;
         std::unordered_map<uint32_t, uint32_t> col_ordinal_to_unique_id;
         for (size_t i = 0; i < schema.num_columns(); ++i) {
@@ -302,28 +324,42 @@ protected:
         t_schema.__set_columns(columns);
         TabletMetaSharedPtr tablet_meta(new TabletMeta(
                 1, 1, 1, 1, 1, 1, t_schema, 1, col_ordinal_to_unique_id, UniqueId(1, 2),
-                TTabletType::TABLET_TYPE_DISK, TCompressionType::LZ4F, 0,
-                /*enable_unique_key_merge_on_write=*/false));
+                TTabletType::TABLET_TYPE_DISK, TCompressionType::LZ4F,
+                /*storage_policy_id=*/0, merge_on_write));
         TabletSharedPtr tablet(new Tablet(*_engine, tablet_meta, nullptr));
         static_cast<void>(tablet->init());
         return tablet;
     }
 
-    // Read `rowsets` through BlockReader the way a scan or a compaction of `reader_type` with
-    // `batch_size` rows per Block does, and return every row in output order.
+    // Read `rowsets` through BlockReader the way a scan or a compaction of
+    // `reader_type` with `batch_size` rows per Block does, and return every row
+    // in output order. With `topn_limit`, as a query that pushed ORDER BY the
+    // first key column LIMIT `topn_limit` down to storage, descending when
+    // `descending`. With `segments`, only the segments [first, second) of each
+    // rowset are read, as by one of the scanners a parallel scan splits a rowset
+    // among.
     static std::vector<Row> read(const TabletSharedPtr& tablet, const TabletSchemaSPtr& schema,
                                  const std::vector<RowsetSharedPtr>& rowsets,
-                                 ReaderType reader_type, int batch_size) {
+                                 ReaderType reader_type, int batch_size, size_t topn_limit = 0,
+                                 bool descending = false,
+                                 std::pair<int64_t, int64_t> segments = {0, 0}) {
         TabletReader::ReaderParams params;
         params.tablet = tablet;
         params.tablet_schema = schema;
         params.reader_type = reader_type;
         params.version = Version(0, rowsets.back()->end_version());
+        if (topn_limit > 0) {
+            params.read_orderby_key = true;
+            params.read_orderby_key_reverse = descending;
+            params.read_orderby_key_num_prefix_columns = 1;
+            params.read_orderby_key_limit = topn_limit;
+        }
         TabletReadSource read_source;
         for (const auto& rowset : rowsets) {
             RowsetReaderSharedPtr rs_reader;
             EXPECT_TRUE(rowset->create_reader(&rs_reader).ok());
             read_source.rs_splits.emplace_back(std::move(rs_reader));
+            read_source.rs_splits.back().segment_offsets = segments;
         }
         read_source.fill_delete_predicates();
         params.set_read_source(std::move(read_source));
@@ -355,16 +391,16 @@ protected:
 
     StorageEngine* _engine = nullptr;
     std::string _absolute_dir;
-    bool _saved_adaptive_batch_size = false;
 };
 
-// The segment merge orders the rows of one key (and one sequence value) by the data_id of their
-// iterators: the row of the segment flushed later is the newer one. The merge may ask before the
-// lazy iterator has loaded its segment, so data_id must name the segment without loading it, and
-// keep naming it once the segment is loaded.
+// The segment merge orders the rows of one key (and one sequence value) by the
+// data_id of their iterators: the row of the segment flushed later is the newer
+// one. The merge may ask before the lazy iterator has loaded its segment, so
+// data_id must name the segment without loading it, and keep naming it once the
+// segment is loaded.
 TEST_F(BlockReaderOverlappingSegmentsTest, LazySegmentIteratorDataIdIsTheSegmentId) {
-    auto schema = make_schema(KeysType::UNIQUE_KEYS,
-                              {{"k", "INT", true}, {"v", "INT"}, {DELETE_SIGN, "TINYINT"}});
+    auto schema = make_schema({{"k", "INT", true}, {"v", "INT"}, {DELETE_SIGN, "TINYINT"}},
+                              KeysType::UNIQUE_KEYS);
     auto rowset = std::static_pointer_cast<BetaRowset>(
             write_rowset(schema, {{{1, 10, 0}, {2, 20, 0}}, {{1, 11, 0}}}, /*version=*/2));
     auto read_schema = std::make_shared<ReadSchema>(schema->columns());
@@ -385,69 +421,79 @@ TEST_F(BlockReaderOverlappingSegmentsTest, LazySegmentIteratorDataIdIsTheSegment
     }
 }
 
-// Merge-on-read UNIQUE_KEYS without a sequence column: keys 1 and 3 sit in both overlapping
-// segments of one rowset, and the rows of segment 1 are the newer ones that a read keeps.
+// Merge-on-read UNIQUE_KEYS without a sequence column: keys 1 and 3 sit in both
+// overlapping segments of one rowset, and the rows of segment 1 are the newer
+// ones that a read keeps.
 TEST_F(BlockReaderOverlappingSegmentsTest, UniqueKeysKeepTheRowOfTheLaterSegment) {
-    auto schema = make_schema(KeysType::UNIQUE_KEYS,
-                              {{"k", "INT", true}, {"v", "INT"}, {DELETE_SIGN, "TINYINT"}});
+    auto schema = make_schema({{"k", "INT", true}, {"v", "INT"}, {DELETE_SIGN, "TINYINT"}},
+                              KeysType::UNIQUE_KEYS);
     auto tablet = create_tablet(*schema);
     std::vector<RowsetSharedPtr> rowsets = {
             write_rowset(schema, {{{1, 10, 0}, {2, 20, 0}, {3, 30, 0}}, {{1, 11, 0}, {3, 31, 0}}},
                          /*version=*/2),
     };
 
-    for (ReaderType reader_type : kReaderTypes) {
-        for (int batch_size : kBatchSizes) {
-            SCOPED_TRACE(trace(reader_type, batch_size));
-            EXPECT_EQ(read(tablet, schema, rowsets, reader_type, batch_size),
-                      (std::vector<Row> {{1, 11, 0}, {2, 20, 0}, {3, 31, 0}}));
+    for (bool new_block_iterator : {true, false}) {
+        test::set_config(config::enable_new_block_iterator, new_block_iterator);
+        for (ReaderType reader_type : kReaderTypes) {
+            for (int batch_size : kBatchSizes) {
+                SCOPED_TRACE("new_block_iterator=" + std::to_string(new_block_iterator) + " " +
+                             trace(reader_type, batch_size));
+                EXPECT_EQ(read(tablet, schema, rowsets, reader_type, batch_size),
+                          (std::vector<Row> {{1, 11, 0}, {2, 20, 0}, {3, 31, 0}}));
+            }
         }
     }
 }
 
-// AGG_KEYS: both overlapping segments of the lowest-version rowset hold keys 1..3, so its
-// segment merge yields 1 1 2 2 3 3 and Blocks of 1, 2 or 3 rows cut key groups in two. Every key
-// must still come back once, with the SUM of all its rows and the REPLACE value of its newest
+// AGG_KEYS: both overlapping segments of the lowest-version rowset hold
+// keys 1..3, so its segment merge yields 1 1 2 2 3 3 and the row limits of
+// Blocks of 1, 2 or 3 rows fall inside key groups. Every key must still come
+// back once, with the SUM of all its rows and the REPLACE value of its newest
 // row: the later segment within the rowset, the newer rowset when there is one.
+// Two one-segment rowsets whose key ranges share key 2 are merged as well.
 TEST_F(BlockReaderOverlappingSegmentsTest, AggKeysFoldEveryKeyGroupOnce) {
     auto schema = make_schema(
-            KeysType::AGG_KEYS,
             {{"k", "INT", true}, {"s", "BIGINT", false, "SUM"}, {"r", "INT", false, "REPLACE"}});
     auto tablet = create_tablet(*schema);
     auto overlapping = write_rowset(
             schema, {{{1, 1, 10}, {2, 2, 20}, {3, 3, 30}}, {{1, 10, 11}, {2, 20, 21}, {3, 30, 31}}},
             /*version=*/2);
     auto newer = write_rowset(schema, {{{2, 200, 22}, {3, 300, 32}}}, /*version=*/3);
+    auto lower = write_rowset(schema, {{{1, 1, 10}, {2, 2, 20}}}, /*version=*/4);
+    auto upper = write_rowset(schema, {{{2, 20, 21}, {3, 3, 30}}}, /*version=*/5);
     const std::vector<std::pair<std::vector<RowsetSharedPtr>, std::vector<Row>>> cases = {
             {{overlapping}, {{1, 11, 11}, {2, 22, 21}, {3, 33, 31}}},
             {{overlapping, newer}, {{1, 11, 11}, {2, 222, 22}, {3, 333, 32}}},
+            {{lower, upper}, {{1, 1, 10}, {2, 22, 21}, {3, 3, 30}}},
     };
 
-    for (const auto& [rowsets, expected] : cases) {
-        for (ReaderType reader_type : kReaderTypes) {
-            for (int batch_size : kBatchSizes) {
-                SCOPED_TRACE("rowsets=" + std::to_string(rowsets.size()) + " " +
-                             trace(reader_type, batch_size));
-                EXPECT_EQ(read(tablet, schema, rowsets, reader_type, batch_size), expected);
+    for (bool new_block_iterator : {true, false}) {
+        test::set_config(config::enable_new_block_iterator, new_block_iterator);
+        for (const auto& [rowsets, expected] : cases) {
+            for (ReaderType reader_type : kReaderTypes) {
+                for (int batch_size : kBatchSizes) {
+                    SCOPED_TRACE("new_block_iterator=" + std::to_string(new_block_iterator) +
+                                 " rowsets=" + std::to_string(rowsets.size()) + " " +
+                                 trace(reader_type, batch_size));
+                    EXPECT_EQ(read(tablet, schema, rowsets, reader_type, batch_size), expected);
+                }
             }
         }
     }
 }
 
-// UNIQUE_KEYS with the sequence map {s1 -> v1, s2 -> v2}: every column group takes the values of
-// the row with its own largest sequence value, so the read must see every row of a key. Key 1
-// sits in both overlapping segments of one rowset and, in the second case, in a newer rowset too:
-// s1 is largest in segment 0, s2 in segment 1 or in the newer rowset, so no single row holds the
-// result.
+// UNIQUE_KEYS with the sequence map {s1 -> v1, s2 -> v2}: every column group
+// takes the values of the row with its own largest sequence value, so the read
+// must see every row of a key.
 TEST_F(BlockReaderOverlappingSegmentsTest, SequenceMapMergesEveryColumnGroup) {
-    auto schema = make_schema(KeysType::UNIQUE_KEYS,
-                              {{"k", "INT", true},
+    auto schema = make_schema({{"k", "INT", true},
                                {"v1", "INT"},
                                {"s1", "BIGINT"},
                                {"v2", "INT"},
                                {"s2", "BIGINT"},
                                {DELETE_SIGN, "TINYINT"}},
-                              {{"s1", "v1"}, {"s2", "v2"}});
+                              KeysType::UNIQUE_KEYS, {{"s1", "v1"}, {"s2", "v2"}});
     ASSERT_TRUE(schema->has_seq_map());
     auto tablet = create_tablet(*schema);
     auto overlapping = write_rowset(
@@ -459,15 +505,207 @@ TEST_F(BlockReaderOverlappingSegmentsTest, SequenceMapMergesEveryColumnGroup) {
             {{overlapping, newer}, {{1, 10, 5, 102, 9, 0}, {2, 20, 1, 200, 1, 0}}},
     };
 
-    for (const auto& [rowsets, expected] : cases) {
-        for (ReaderType reader_type : kReaderTypes) {
-            for (int batch_size : kBatchSizes) {
-                SCOPED_TRACE("rowsets=" + std::to_string(rowsets.size()) + " " +
-                             trace(reader_type, batch_size));
-                EXPECT_EQ(read(tablet, schema, rowsets, reader_type, batch_size), expected);
+    for (bool new_block_iterator : {true, false}) {
+        test::set_config(config::enable_new_block_iterator, new_block_iterator);
+        for (const auto& [rowsets, expected] : cases) {
+            for (ReaderType reader_type : kReaderTypes) {
+                for (int batch_size : kBatchSizes) {
+                    SCOPED_TRACE("new_block_iterator=" + std::to_string(new_block_iterator) +
+                                 " rowsets=" + std::to_string(rowsets.size()) + " " +
+                                 trace(reader_type, batch_size));
+                    EXPECT_EQ(read(tablet, schema, rowsets, reader_type, batch_size), expected);
+                }
             }
         }
     }
 }
 
-} // namespace doris
+// AGG_KEYS: rowsets whose keys ascend from one rowset to the next, with no
+// segments that overlap, are read one after another; every row comes back as it
+// is, with or without the new block iterators.
+TEST_F(BlockReaderOverlappingSegmentsTest, AggKeysReadRowsetsWithAscendingKeysInTurn) {
+    auto schema = make_schema(
+            {{"k", "INT", true}, {"s", "BIGINT", false, "SUM"}, {"r", "INT", false, "REPLACE"}});
+    auto tablet = create_tablet(*schema);
+    std::vector<RowsetSharedPtr> rowsets = {
+            write_rowset(schema, {{{1, 1, 10}, {2, 2, 20}}}, /*version=*/2),
+            write_rowset(schema, {{{3, 3, 30}, {4, 4, 40}}}, /*version=*/3),
+    };
+
+    for (bool new_block_iterator : {true, false}) {
+        test::set_config(config::enable_new_block_iterator, new_block_iterator);
+        for (ReaderType reader_type : kReaderTypes) {
+            for (int batch_size : kBatchSizes) {
+                SCOPED_TRACE("new_block_iterator=" + std::to_string(new_block_iterator) + " " +
+                             trace(reader_type, batch_size));
+                EXPECT_EQ(read(tablet, schema, rowsets, reader_type, batch_size),
+                          (std::vector<Row> {{1, 1, 10}, {2, 2, 20}, {3, 3, 30}, {4, 4, 40}}));
+            }
+        }
+    }
+}
+
+// AGG_KEYS: a NONOVERLAPPING rowset of several segments is read as one child,
+// its segments one after another, and merges with a newer rowset that shares
+// keys 2 and 3 with it.
+TEST_F(BlockReaderOverlappingSegmentsTest, AggKeysMergeARowsetOfAscendingSegmentsWithANewerOne) {
+    auto schema = make_schema(
+            {{"k", "INT", true}, {"s", "BIGINT", false, "SUM"}, {"r", "INT", false, "REPLACE"}});
+    auto tablet = create_tablet(*schema);
+    std::vector<RowsetSharedPtr> rowsets = {
+            write_rowset(schema, {{{1, 1, 10}, {2, 2, 20}}, {{3, 3, 30}, {4, 4, 40}}},
+                         /*version=*/2, /*segments_overlap=*/false),
+            write_rowset(schema, {{{2, 20, 21}, {3, 30, 31}}}, /*version=*/3),
+    };
+
+    for (bool new_block_iterator : {true, false}) {
+        test::set_config(config::enable_new_block_iterator, new_block_iterator);
+        for (ReaderType reader_type : kReaderTypes) {
+            for (int batch_size : kBatchSizes) {
+                SCOPED_TRACE("new_block_iterator=" + std::to_string(new_block_iterator) + " " +
+                             trace(reader_type, batch_size));
+                EXPECT_EQ(read(tablet, schema, rowsets, reader_type, batch_size),
+                          (std::vector<Row> {{1, 1, 10}, {2, 22, 21}, {3, 33, 31}, {4, 4, 40}}));
+            }
+        }
+    }
+}
+
+// AGG_KEYS: a NONOVERLAPPING rowset of several segments and a newer OVERLAPPING
+// one are merged together: every key comes back once, with the SUM of all its
+// rows and the REPLACE value of the newer rowset, from its later segment where
+// both hold the key.
+TEST_F(BlockReaderOverlappingSegmentsTest, AggKeysMergeAscendingAndOverlappingSegmentsTogether) {
+    auto schema = make_schema(
+            {{"k", "INT", true}, {"s", "BIGINT", false, "SUM"}, {"r", "INT", false, "REPLACE"}});
+    auto tablet = create_tablet(*schema);
+    std::vector<RowsetSharedPtr> rowsets = {
+            write_rowset(schema, {{{1, 1, 10}, {2, 2, 20}}, {{3, 3, 30}, {4, 4, 40}}},
+                         /*version=*/2, /*segments_overlap=*/false),
+            write_rowset(schema, {{{2, 20, 21}, {3, 30, 31}}, {{3, 300, 32}, {5, 500, 52}}},
+                         /*version=*/3),
+    };
+
+    for (bool new_block_iterator : {true, false}) {
+        test::set_config(config::enable_new_block_iterator, new_block_iterator);
+        for (ReaderType reader_type : kReaderTypes) {
+            for (int batch_size : kBatchSizes) {
+                SCOPED_TRACE("new_block_iterator=" + std::to_string(new_block_iterator) + " " +
+                             trace(reader_type, batch_size));
+                EXPECT_EQ(
+                        read(tablet, schema, rowsets, reader_type, batch_size),
+                        (std::vector<Row> {
+                                {1, 1, 10}, {2, 22, 21}, {3, 333, 32}, {4, 4, 40}, {5, 500, 52}}));
+            }
+        }
+    }
+}
+
+// DUP_KEYS with ORDER BY k1 LIMIT 4 pushed down to storage: an OVERLAPPING
+// rowset whose segments interleave, a NONOVERLAPPING rowset of two segments and
+// a one-segment rowset, read ascending and descending. The first 4 rows by k1
+// come back: with the new block iterators just those, else among up to twice as
+// many.
+TEST_F(BlockReaderOverlappingSegmentsTest, DupKeysTopNReturnsTheFirstRowsByTheOrderByColumns) {
+    auto schema = make_schema({{"k1", "INT", true}, {"k2", "INT", true}, {"v", "BIGINT"}},
+                              KeysType::DUP_KEYS);
+    auto tablet = create_tablet(*schema);
+    std::vector<RowsetSharedPtr> rowsets = {
+            write_rowset(
+                    schema,
+                    {{{1, 1, 10}, {3, 1, 30}, {5, 1, 50}}, {{2, 1, 20}, {4, 1, 40}, {6, 1, 60}}},
+                    /*version=*/2),
+            write_rowset(schema, {{{0, 1, 0}, {7, 1, 70}}, {{8, 1, 80}, {9, 1, 90}}},
+                         /*version=*/3, /*segments_overlap=*/false),
+            write_rowset(schema, {{{2, 2, 22}, {10, 1, 100}}}, /*version=*/4),
+    };
+
+    for (bool new_block_iterator : {true, false}) {
+        test::set_config(config::enable_new_block_iterator, new_block_iterator);
+        for (bool descending : {false, true}) {
+            for (int batch_size : kBatchSizes) {
+                SCOPED_TRACE("new_block_iterator=" + std::to_string(new_block_iterator) +
+                             " descending=" + std::to_string(descending) + " " +
+                             trace(ReaderType::READER_QUERY, batch_size));
+                auto rows = read(tablet, schema, rowsets, ReaderType::READER_QUERY, batch_size,
+                                 /*topn_limit=*/4, descending);
+                if (new_block_iterator) {
+                    EXPECT_EQ(rows.size(), 4);
+                }
+                EXPECT_EQ(first_rows(rows, 4, descending),
+                          descending ? (std::vector<Row> {
+                                               {10, 1, 100}, {9, 1, 90}, {8, 1, 80}, {7, 1, 70}})
+                                     : (std::vector<Row> {
+                                               {0, 1, 0}, {1, 1, 10}, {2, 1, 20}, {2, 2, 22}}));
+            }
+        }
+    }
+}
+
+// DUP_KEYS with ORDER BY k1 LIMIT pushed down to storage, on the scanner that a
+// parallel scan gives segments 1 and 2 of an OVERLAPPING rowset, or segment 1
+// of a NONOVERLAPPING one: the first rows of those segments come back, not the
+// smaller k1 of segment 0.
+TEST_F(BlockReaderOverlappingSegmentsTest, DupKeysTopNReadsTheSegmentsOfItsSplit) {
+    auto schema = make_schema({{"k1", "INT", true}, {"k2", "INT", true}, {"v", "BIGINT"}},
+                              KeysType::DUP_KEYS);
+    auto tablet = create_tablet(*schema);
+    auto overlapping = write_rowset(
+            schema, {{{1, 1, 10}, {4, 1, 40}}, {{2, 1, 20}, {5, 1, 50}}, {{3, 1, 30}, {6, 1, 60}}},
+            /*version=*/2);
+    auto ascending = write_rowset(schema, {{{1, 1, 10}}, {{2, 1, 20}, {3, 1, 30}}, {{4, 1, 40}}},
+                                  /*version=*/3, /*segments_overlap=*/false);
+
+    for (bool new_block_iterator : {true, false}) {
+        test::set_config(config::enable_new_block_iterator, new_block_iterator);
+        for (int batch_size : kBatchSizes) {
+            SCOPED_TRACE("new_block_iterator=" + std::to_string(new_block_iterator) + " " +
+                         trace(ReaderType::READER_QUERY, batch_size));
+            auto rows = read(tablet, schema, {overlapping}, ReaderType::READER_QUERY, batch_size,
+                             /*topn_limit=*/3, /*descending=*/false, /*segments=*/ {1, 3});
+            EXPECT_EQ(first_rows(rows, 3, false),
+                      (std::vector<Row> {{2, 1, 20}, {3, 1, 30}, {5, 1, 50}}));
+            rows = read(tablet, schema, {overlapping}, ReaderType::READER_QUERY, batch_size,
+                        /*topn_limit=*/2, /*descending=*/true, /*segments=*/ {1, 3});
+            EXPECT_EQ(first_rows(rows, 2, true), (std::vector<Row> {{6, 1, 60}, {5, 1, 50}}));
+            rows = read(tablet, schema, {ascending}, ReaderType::READER_QUERY, batch_size,
+                        /*topn_limit=*/1, /*descending=*/false, /*segments=*/ {1, 2});
+            EXPECT_EQ(first_rows(rows, 1, false), (std::vector<Row> {{2, 1, 20}}));
+        }
+    }
+}
+
+// Merge-on-write UNIQUE_KEYS with ORDER BY k1 LIMIT 4 pushed down to storage:
+// the segments of an OVERLAPPING rowset hold different keys with the same k1,
+// and the first 4 rows by k1 all come back, ascending and descending.
+TEST_F(BlockReaderOverlappingSegmentsTest, MergeOnWriteTopNKeepsRowsEqualOnTheOrderByColumns) {
+    auto schema = make_schema({{"k1", "INT", true}, {"k2", "INT", true}, {"v", "BIGINT"}},
+                              KeysType::UNIQUE_KEYS);
+    auto tablet = create_tablet(*schema, /*merge_on_write=*/true);
+    std::vector<RowsetSharedPtr> rowsets = {write_rowset(
+            schema, {{{1, 1, 10}, {2, 1, 20}, {3, 1, 30}}, {{1, 2, 11}, {2, 2, 21}, {3, 2, 31}}},
+            /*version=*/2)};
+
+    for (bool new_block_iterator : {true, false}) {
+        test::set_config(config::enable_new_block_iterator, new_block_iterator);
+        for (bool descending : {false, true}) {
+            for (int batch_size : kBatchSizes) {
+                SCOPED_TRACE("new_block_iterator=" + std::to_string(new_block_iterator) +
+                             " descending=" + std::to_string(descending) + " " +
+                             trace(ReaderType::READER_QUERY, batch_size));
+                auto rows = read(tablet, schema, rowsets, ReaderType::READER_QUERY, batch_size,
+                                 /*topn_limit=*/4, descending);
+                if (new_block_iterator) {
+                    EXPECT_EQ(rows.size(), 4);
+                }
+                EXPECT_EQ(first_rows(rows, 4, descending),
+                          descending ? (std::vector<Row> {
+                                               {3, 2, 31}, {3, 1, 30}, {2, 2, 21}, {2, 1, 20}})
+                                     : (std::vector<Row> {
+                                               {1, 1, 10}, {1, 2, 11}, {2, 1, 20}, {2, 2, 21}}));
+            }
+        }
+    }
+}
+
+} // namespace doris::block_reader_overlapping_segments_test

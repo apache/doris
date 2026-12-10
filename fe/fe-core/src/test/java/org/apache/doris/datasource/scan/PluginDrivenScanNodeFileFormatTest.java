@@ -70,6 +70,13 @@ public class PluginDrivenScanNodeFileFormatTest {
     }
 
     @Test
+    public void mapsProtectedParquetBeforeLazyRangesArrive() {
+        // COUNT reader initialization precedes later encrypted ranges in a mixed lazy scan.
+        Assertions.assertEquals(TFileFormatType.FORMAT_PARQUET_PME,
+                PluginDrivenScanNode.mapFileFormatType("parquet_pme"));
+    }
+
+    @Test
     public void isCaseInsensitiveBecauseTheNameComesFromAConnector() {
         // The name arrives as a free-form string in the connector's scan-node properties, so the casing is
         // the connector's choice, not the engine's.

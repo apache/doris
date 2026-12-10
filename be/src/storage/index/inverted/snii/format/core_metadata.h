@@ -44,6 +44,8 @@ struct SectionRefs {
     RegionRef bsbf;
     // Set instead of `norms` when the index stores norms for its non-NULL rows only.
     RegionRef sparse_norms;
+    // Optional: zero length when the index has no gram summary (dict_gram_summary.h).
+    RegionRef dict_gram_summary;
 };
 
 // Digest of the highest-df terms of one index: (hash, df) pairs small enough to travel with

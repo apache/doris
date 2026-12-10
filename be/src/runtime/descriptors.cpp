@@ -22,6 +22,7 @@
 
 #include <fmt/format.h>
 #include <gen_cpp/Descriptors_types.h>
+#include <gen_cpp/Exprs_types.h>
 #include <gen_cpp/Types_types.h>
 #include <gen_cpp/descriptors.pb.h>
 #include <stddef.h>
@@ -42,9 +43,12 @@
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/function/function_helpers.h"
 #include "exprs/vexpr.h"
+#include "runtime/schema_table_descriptor.h"
 #include "util/string_util.h"
 
 namespace doris {
+
+SlotDescriptor::~SlotDescriptor() = default;
 
 SlotDescriptor::SlotDescriptor(const TSlotDescriptor& tdesc)
         : _id(tdesc.id),
@@ -214,8 +218,7 @@ std::string SlotDescriptor::debug_string() const {
 }
 
 TableDescriptor::TableDescriptor(const TTableDescriptor& tdesc)
-        : _table_type(tdesc.tableType),
-          _name(tdesc.tableName),
+        : _name(tdesc.tableName),
           _database(tdesc.dbName),
           _table_id(tdesc.id),
           _num_cols(tdesc.numCols),
@@ -512,6 +515,19 @@ int RowDescriptor::get_column_id(int slot_id) const {
     return -1;
 }
 
+static bool slot_type_contains_unsupported(const TTypeDesc& type) {
+    // Array, map and struct children share the flattened type-node list.
+    for (const auto& node : type.types) {
+        if (node.type == TTypeNodeType::SCALAR &&
+            node.scalar_type.type == TPrimitiveType::UNSUPPORTED) {
+            return true;
+        }
+    }
+    // Aggregate-state inputs are stored as separate type descriptors.
+    return std::any_of(type.sub_types.begin(), type.sub_types.end(),
+                       slot_type_contains_unsupported);
+}
+
 Status DescriptorTbl::create(ObjectPool* pool, const TDescriptorTable& thrift_tbl,
                              DescriptorTbl** tbl) {
     *tbl = pool->add(new DescriptorTbl());
@@ -580,6 +596,11 @@ Status DescriptorTbl::create(ObjectPool* pool, const TDescriptorTable& thrift_tb
     }
 
     for (const auto& tdesc : thrift_tbl.slotDescriptors) {
+        // Older FEs can retain an unsupported fallback column for COUNT(*).
+        if (slot_type_contains_unsupported(tdesc.slotType)) {
+            return Status::NotSupported("Unsupported type UNSUPPORTED for slot {} (column '{}')",
+                                        tdesc.id, tdesc.colName);
+        }
         SlotDescriptor* slot_d = pool->add(new SlotDescriptor(tdesc));
         (*tbl)->_slot_desc_map[tdesc.id] = slot_d;
 

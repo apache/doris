@@ -28,13 +28,12 @@ permissions:
 jobs:
   gitleaks:
     name: Check for secrets
-    runs-on: ubuntu-latest
+    # On master this scan is enforced by the required Code Style job.
+    if: github.base_ref != 'master'
+    runs-on: ubuntu-24.04
     concurrency:
       group: gitleaks-${{ github.event.pull_request.number || github.run_id }}-${{ github.sha }}
       cancel-in-progress: true
-    env:
-      GITLEAKS_VERSION: 8.30.0
-      GITLEAKS_SHA256: 79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e
     steps:
       - name: Verify current PR head
         env:
@@ -51,52 +50,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Gitleaks
-        run: |
-          curl -sSL \
-            -o /tmp/gitleaks.tar.gz \
-            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
-          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tar.gz" | sha256sum -c -
-          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
-          chmod +x /tmp/gitleaks
-
-      - name: Run Gitleaks
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          /tmp/gitleaks git . \
-            --redact \
-            --log-opts="--no-merges ${BASE_SHA}..${HEAD_SHA}" \
-            --report-format json \
-            --report-path gitleaks-report.json
-
-      - name: Summarize Gitleaks findings
-        if: always() && hashFiles('gitleaks-report.json') != ''
-        run: |
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-
-          findings = json.loads(Path("gitleaks-report.json").read_text())
-          print(f"gitleaks findings: {len(findings)}")
-          for finding in findings[:20]:
-              rule_id = finding.get("RuleID", "unknown-rule")
-              file_name = finding.get("File", "unknown-file")
-              line = finding.get("StartLine", "?")
-              description = finding.get("Description", "")
-              print(f"- {rule_id} {file_name}:{line} {description}")
-          if len(findings) > 20:
-              print(f"... {len(findings) - 20} more findings in gitleaks-report.json")
-          PY
-
-      - name: Upload Gitleaks report
-        if: always() && hashFiles('gitleaks-report.json') != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: gitleaks-report
-          path: gitleaks-report.json
-          if-no-files-found: error
+      - name: Check for secrets
+        uses: ./.github/actions/pr-gitleaks

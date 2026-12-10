@@ -18,7 +18,9 @@
 package org.apache.doris.connector.spi.search;
 
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 
 /**
  * Serving the engine's search table functions ({@link ConnectorSearchFunction}) over a catalog's tables, such as
@@ -31,8 +33,9 @@ import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
  * {@link ConnectorSearch#getColumns()} names and refuses the search while a row policy or a data mask applies to the
  * user on the table, since it can apply neither to a search. It scans {@link ConnectorSearch#getScanHandle()} as it
  * scans a table, merges the ranges' candidates with a TopN over the function's result column, and applies the WHERE
- * written on the function to the candidates before the merge; any other filter applies after it. Everything the
- * search itself reads is the connector's: the arguments, the snapshot, the indexes and the ranges.</p>
+ * written on the function according to {@link ConnectorSearch#isWhereFiltersCandidates()}; any other filter
+ * applies after it. A connector may return a Doris engine filter instead of interpreting its filter argument
+ * natively. Everything the search itself reads is the connector's: arguments, snapshot, indexes and ranges.</p>
  */
 public interface ConnectorSearchOps {
 
@@ -47,4 +50,13 @@ public interface ConnectorSearchOps {
      */
     ConnectorSearch prepareSearch(ConnectorSession session, ConnectorTableHandle table,
             ConnectorSearchRequest request);
+
+    /**
+     * Accepts a fully bound, normalized engine prefilter before native candidate selection. The returned search
+     * must keep its columns, ordering, bounds and filter policies; only its scan state may change. Connectors
+     * returning BEFORE_SEARCH engine filters implement this method, and reject unsupported scalar predicates.
+     */
+    default ConnectorSearch applyFilter(ConnectorSession session, ConnectorSearch search, ConnectorExpression filter) {
+        throw new DorisConnectorException("This connector does not support an engine-bound search prefilter");
+    }
 }

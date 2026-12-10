@@ -26,14 +26,16 @@
 
 #include "common/config.h"
 #include "cpp/sync_point.h"
+#include "testutil/test_config.h"
 
 namespace doris::io {
 
-// Scoped capture of the actual JSON submitted to the writer, shared by end-to-end IO tests.
+// Scoped capture of the actual JSON submitted to the writer, shared by end-to-end IO tests. Read IO
+// tracing is on while it lives; it lives inside a test, which test::set_config() requires.
 class ReadIOTraceCapture {
 public:
     ReadIOTraceCapture() : _old_enabled(config::enable_read_io_trace) {
-        config::enable_read_io_trace = true;
+        test::set_config(config::enable_read_io_trace, true);
         SyncPoint::get_instance()->set_call_back(
                 "ReadIOTrace::record",
                 [this](auto&& args) {
@@ -46,7 +48,7 @@ public:
 
     ~ReadIOTraceCapture() {
         SyncPoint::get_instance()->disable_processing();
-        config::enable_read_io_trace = _old_enabled;
+        test::set_config(config::enable_read_io_trace, _old_enabled);
     }
 
     std::vector<rapidjson::Document> events(const char* event_name) {

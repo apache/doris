@@ -17,16 +17,17 @@
 
 #pragma once
 
-#include <gen_cpp/Types_types.h>
-
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
 
 namespace doris {
+
+class TUniqueId;
 
 enum class ReaderType : uint8_t {
     READER_QUERY = 0,
@@ -43,6 +44,7 @@ enum class ReaderType : uint8_t {
 namespace io {
 
 class RemoteScanCacheWriteLimiter;
+struct QueryReadAheadResources;
 enum class CacheWriteMode : uint8_t;
 
 enum class FileCacheMissPolicy : uint8_t {
@@ -285,7 +287,7 @@ struct IOContext {
     // if `is_warmup` == true, this I/O request is from a warm up task
     bool is_warmup {false};
     int64_t condition_cache_filtered_rows = 0;
-    // Rows removed by file-local predicate conjuncts inside FileReader/TableReader. Scanner-level
+    // Rows removed by file-local predicate conjuncts inside FileReader/NativeTableReader. Scanner-level
     // output filtering already records its own unselected rows; this counter carries the rows that
     // were filtered before the block returned to Scanner.
     int64_t predicate_filtered_rows = 0;
@@ -305,6 +307,10 @@ struct IOContext {
     // Scanner-local ingestion counters shared by physical decoding and load materialization.
     int64_t load_filtered_rows = 0;
     int64_t load_unselected_rows = 0;
+
+    // Query-wide policy and admission/cancellation context, created by QueryContext.
+    // Scanner/segment IOContext copies share it; no file or reader-local stats are bound here.
+    std::shared_ptr<const QueryReadAheadResources> query_read_ahead {};
 };
 
 } // namespace io

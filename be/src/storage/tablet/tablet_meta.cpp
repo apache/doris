@@ -39,6 +39,7 @@
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/config.h"
 #include "common/config.h"
+#include "core/data_type/data_type_factory.hpp"
 #include "io/cache/tablet_cache_policy_registry.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
@@ -52,6 +53,7 @@
 #include "storage/tablet/tablet_fwd.h"
 #include "storage/tablet/tablet_meta_manager.h"
 #include "storage/tablet/tablet_schema_cache.h"
+#include "storage/tablet/tablet_schema_thrift.h"
 #include "storage/utils.h"
 #include "util/debug_points.h"
 #include "util/lru_cache.h"
@@ -318,13 +320,18 @@ void TabletMeta::init_column_from_tcolumn(uint32_t unique_id, const TColumn& tco
     EnumToString(TPrimitiveType, tcolumn.column_type.type, data_type);
     column->set_type(data_type);
 
-    uint32_t length = TabletColumn::get_field_length_by_type(tcolumn.column_type.type,
-                                                             tcolumn.column_type.len);
+    uint32_t length = get_field_length_by_type(tcolumn.column_type.type, tcolumn.column_type.len);
     column->set_length(length);
     column->set_index_length(length);
     column->set_precision(tcolumn.column_type.precision);
     column->set_frac(tcolumn.column_type.scale);
 
+    // Persist the producer's signature so later sessions reconstruct the same accumulator width.
+    if (tcolumn.__isset.agg_state_result_type) {
+        DataTypeFactory::instance()
+                .create_data_type(tcolumn.agg_state_result_type, false)
+                ->to_protobuf(column->mutable_agg_state_result_type());
+    }
     if (tcolumn.__isset.result_is_nullable) {
         column->set_result_is_nullable(tcolumn.result_is_nullable);
     }
@@ -397,6 +404,16 @@ void TabletMeta::init_column_from_tcolumn(uint32_t unique_id, const TColumn& tco
     }
     if (tcolumn.column_type.__isset.variant_enable_doc_mode) {
         column->set_variant_enable_doc_mode(tcolumn.column_type.variant_enable_doc_mode);
+    }
+    if (tcolumn.__isset.variant_serialize_type) {
+        switch (tcolumn.variant_serialize_type) {
+        case TVariantSerializeType::V1:
+            column->set_variant_serialize_type(VariantSerializeTypePB::VARIANT_SERIALIZE_V1);
+            break;
+        case TVariantSerializeType::V2:
+            column->set_variant_serialize_type(VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
+            break;
+        }
     }
     if (tcolumn.__isset.variant_doc_materialization_min_rows) {
         column->set_variant_doc_materialization_min_rows(

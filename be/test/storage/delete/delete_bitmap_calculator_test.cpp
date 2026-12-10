@@ -148,6 +148,8 @@ public:
 
     void TearDown() override {
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kSegmentDir).ok());
+        // An engine left in ExecEnv is destroyed at process exit, after DorisMetrics.
+        ExecEnv::GetInstance()->set_storage_engine(nullptr);
     }
 
     void run_test(size_t const num_segments, size_t const max_rows_per_segment,

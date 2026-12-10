@@ -41,7 +41,7 @@
 namespace doris {
 namespace {
 
-MutableColumnPtr make_offsets(const std::vector<size_t>& offsets) {
+MutableColumnPtr make_inner_product_offsets(const std::vector<size_t>& offsets) {
     auto result = ColumnArray::ColumnOffsets::create();
     for (size_t offset : offsets) {
         result->insert_value(offset);
@@ -75,7 +75,8 @@ ColumnPtr make_int_float_map(const std::vector<std::optional<int32_t>>& keys,
                              const std::vector<std::optional<float>>& values,
                              const std::vector<size_t>& offsets) {
     return ColumnMap::create(make_nullable_vector<ColumnInt32>(keys),
-                             make_nullable_vector<ColumnFloat32>(values), make_offsets(offsets));
+                             make_nullable_vector<ColumnFloat32>(values),
+                             make_inner_product_offsets(offsets));
 }
 
 ColumnPtr make_high_cardinality_map_with_shadowed_nulls(size_t key_count) {
@@ -104,14 +105,16 @@ ColumnPtr make_largeint_float_map(const std::vector<std::optional<Int128>>& keys
                                   const std::vector<std::optional<float>>& values,
                                   const std::vector<size_t>& offsets) {
     return ColumnMap::create(make_nullable_vector<ColumnInt128>(keys),
-                             make_nullable_vector<ColumnFloat32>(values), make_offsets(offsets));
+                             make_nullable_vector<ColumnFloat32>(values),
+                             make_inner_product_offsets(offsets));
 }
 
 ColumnPtr make_string_float_map(const std::vector<std::optional<std::string>>& keys,
                                 const std::vector<std::optional<float>>& values,
                                 const std::vector<size_t>& offsets) {
     return ColumnMap::create(make_nullable_string(keys),
-                             make_nullable_vector<ColumnFloat32>(values), make_offsets(offsets));
+                             make_nullable_vector<ColumnFloat32>(values),
+                             make_inner_product_offsets(offsets));
 }
 
 Status execute_inner_product(Block& block, const DataTypePtr& return_type) {

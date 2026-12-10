@@ -39,6 +39,7 @@
 #include "storage/index/inverted/analysis/inverted_index_parser.h"
 #include "storage/index/inverted/inverted_index_reader.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris::segment_v2 {
@@ -492,11 +493,9 @@ TEST_F(InvertedIndexIteratorTest, MatchBindsOldFeNormalizedNormalizerName) {
 }
 
 TEST_F(InvertedIndexIteratorTest, MatchBindsDistinctIkModesAndLowercaseStates) {
-    const auto original_dict_path = config::inverted_index_dict_path;
-    Defer restore_dict_path([&] { config::inverted_index_dict_path = original_dict_path; });
     const char* doris_home = std::getenv("DORIS_HOME");
     ASSERT_NE(doris_home, nullptr);
-    config::inverted_index_dict_path = std::string(doris_home) + "../../dict";
+    test::set_config(config::inverted_index_dict_path, std::string(doris_home) + "../../dict");
     Configuration dictionary_config;
     dictionary_config.setDictPath(config::inverted_index_dict_path + "/ik");
     // A test that failed to load the shared dictionary leaves nothing behind, so this loads it.

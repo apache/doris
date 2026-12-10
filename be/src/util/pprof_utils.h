@@ -31,7 +31,7 @@ public:
     /// check and get "perf" cmd
     static Status get_perf_cmd(std::string* cmd);
 
-    /// get current BE process cmdline from '/proc/self/cmdline'
+    /// get the current BE process's argv[0] (the start of '/proc/self/cmdline' on Linux)
     static Status get_self_cmdline(std::string* cmd);
 
     /// check and get "pprof" command, return the cmd abs path via "cmd".

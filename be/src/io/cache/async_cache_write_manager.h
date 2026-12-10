@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <gen_cpp/Types_types.h>
+
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>

@@ -35,6 +35,7 @@ struct ObjStorageConnectionConfig {
     std::optional<std::chrono::milliseconds> connect_timeout {};
     std::optional<std::chrono::milliseconds> request_timeout {};
     std::optional<int> max_retries {};
+    bool follow_redirects = true;
     bool operator==(const ObjStorageConnectionConfig&) const = default;
 };
 

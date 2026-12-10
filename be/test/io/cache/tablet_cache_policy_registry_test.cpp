@@ -30,6 +30,7 @@
 
 #include "common/config.h"
 #include "cpp/sync_point.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/time.h"
 
@@ -303,10 +304,7 @@ TEST_F(TabletCachePolicyRegistryTest, refresh_forgets_unused_policies) {
 // Cache paths report their tablets once a minute: however short the refresh interval, a policy
 // is kept for several reports.
 TEST_F(TabletCachePolicyRegistryTest, prune_keeps_policies_between_reports) {
-    const auto original_interval = config::file_cache_tablet_policy_refresh_interval_s;
-    Defer restore_interval {
-            [&] { config::file_cache_tablet_policy_refresh_interval_s = original_interval; }};
-    config::file_cache_tablet_policy_refresh_interval_s = 10;
+    test::set_config(config::file_cache_tablet_policy_refresh_interval_s, 10);
     const int64_t now = UnixSeconds();
     _registry.upsert(1, {100, 1000});
     _registry.upsert(2, {100, 1000});

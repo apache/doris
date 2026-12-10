@@ -111,13 +111,17 @@ std::shared_ptr<FileReader> FDCache::get_file_reader(const AccessKeyAndOffset& k
 
 void FDCache::insert_file_reader(const AccessKeyAndOffset& key,
                                  std::shared_ptr<FileReader> file_reader) {
-    if (config::file_cache_max_file_reader_cache_size == 0) [[unlikely]] {
+    // Read once: the capacity is a mutable config.
+    const int64_t capacity = config::file_cache_max_file_reader_cache_size;
+    if (capacity == 0) [[unlikely]] {
         return;
     }
     std::lock_guard wlock(_mtx);
 
     if (auto iter = _file_name_to_reader.find(key); iter == _file_name_to_reader.end()) {
-        if (config::file_cache_max_file_reader_cache_size == _file_reader_list.size()) {
+        // Evict down to the capacity rather than one reader: the capacity may have been lowered
+        // since the cache last filled up.
+        while (_file_reader_list.size() >= static_cast<size_t>(capacity)) {
             _file_name_to_reader.erase(_file_reader_list.back().first);
             _file_reader_list.pop_back();
         }
@@ -1546,8 +1550,16 @@ void FSFileCacheStorage::start_leak_cleaner(BlockFileCache* mgr) {
 }
 
 void FSFileCacheStorage::stop_leak_cleaner() {
-    _stop_leak_cleaner.store(true, std::memory_order_relaxed);
+    {
+        // The loop checks the flag under this mutex right before it waits. Setting the flag
+        // without the mutex could land, with the notification, between that check and the wait:
+        // the loop would miss the notification and sleep a whole scan interval, and so would the
+        // join() below.
+        std::lock_guard<std::mutex> lock(_leak_cleaner_mutex);
+        _stop_leak_cleaner.store(true, std::memory_order_relaxed);
+    }
     _leak_cleaner_cv.notify_all();
+    TEST_SYNC_POINT("FSFileCacheStorage::stop_leak_cleaner::notified");
     if (_cache_leak_cleaner_thread.joinable()) {
         _cache_leak_cleaner_thread.join();
     }
@@ -1565,11 +1577,15 @@ void FSFileCacheStorage::leak_cleaner_loop() {
     int64_t initial_delay = dist(rng);
     TEST_SYNC_POINT_CALLBACK("FSFileCacheStorage::leak_cleaner_loop::initial_delay",
                              &initial_delay);
+    // Called with _leak_cleaner_mutex held, before each wait.
+    auto stop_requested = [this]() {
+        bool stop = _stop_leak_cleaner.load(std::memory_order_relaxed);
+        TEST_SYNC_POINT_CALLBACK("FSFileCacheStorage::leak_cleaner_loop::stop_checked", &stop);
+        return stop;
+    };
     if (initial_delay > 0) {
         std::unique_lock<std::mutex> lock(_leak_cleaner_mutex);
-        _leak_cleaner_cv.wait_for(lock, std::chrono::seconds(initial_delay), [this]() {
-            return _stop_leak_cleaner.load(std::memory_order_relaxed);
-        });
+        _leak_cleaner_cv.wait_for(lock, std::chrono::seconds(initial_delay), stop_requested);
         lock.unlock();
         if (_stop_leak_cleaner.load(std::memory_order_relaxed)) {
             return;
@@ -1581,9 +1597,7 @@ void FSFileCacheStorage::leak_cleaner_loop() {
         TEST_SYNC_POINT_CALLBACK("FSFileCacheStorage::leak_cleaner_loop::interval", &interval_s);
         auto interval = std::chrono::seconds(interval_s);
         std::unique_lock<std::mutex> lock(_leak_cleaner_mutex);
-        _leak_cleaner_cv.wait_for(lock, interval, [this]() {
-            return _stop_leak_cleaner.load(std::memory_order_relaxed);
-        });
+        _leak_cleaner_cv.wait_for(lock, interval, stop_requested);
         lock.unlock();
         if (_stop_leak_cleaner.load(std::memory_order_relaxed)) {
             break;

@@ -32,26 +32,20 @@ class DebugReviewTest(unittest.TestCase):
     def setUp(self):
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, GITHUB_REPOSITORY="apache/doris", GITHUB_RUN_ID="27",
-                                    GITHUB_OUTPUT=str(Path(tmp) / "outputs")))
+                                    GITHUB_RUN_ATTEMPT="1"))
         self.event = Path(tmp) / "event.json"
         self.enterContext(patch.dict(os.environ, GITHUB_EVENT_PATH=str(self.event)))
         self.event.write_text(json.dumps({"comment": {"body": "/review"}}))
         self.pr = dict(state="open", head={"sha": "a"*40}, base={"sha": "b"*40})
         self.snapshot = dict(pr_number=42, head_sha="a"*40, base_sha="b"*40)
         self.receipt = {"request_id": "github:review:27"}
-        self.row = dict(self.snapshot, **self.receipt, preview_only=False)
         self.url = "https://github.com/apache/doris/pull/42#pullrequestreview-89"
         self.result = dict(state="failure", converged=True, rounds=2, review_id=89,
                            review_url=self.url, p0=0, p1=1)
         self.api = self.enterContext(patch.object(debug, "gh", return_value=self.pr))
-        self.real_fc = debug.fc
-        self.fc = self.enterContext(patch.object(debug, "fc"))
+        self.real_fc = debug.submit_to_fc
+        self.fc = self.enterContext(patch.object(debug, "submit_to_fc"))
         self.enterContext(patch.object(debug.time, "sleep"))
-
-    def run_review(self, *rows):
-        self.fc.side_effect = [self.receipt, *rows]
-        debug.review(42, "a"*40, "b"*40)
-        self.assertEqual(("", self.snapshot, (202,)), self.fc.call_args_list[0].args)
 
     def posts(self):
         return [call.args for call in self.api.call_args_list if "-X" in call.args]
@@ -63,27 +57,47 @@ class DebugReviewTest(unittest.TestCase):
             self.assertEqual(expected, debug.requested_focus())
         self.assertEqual("", debug.focus_suffix(""))
         self.assertEqual("/" + hashlib.sha256(expected.encode()).hexdigest(), debug.focus_suffix(expected))
-        def dispatch(path, payload, codes):
-            if not path:
-                self.assertEqual(dict(self.snapshot, review_focus=expected), payload)
-                self.assertEqual(2, len(self.posts()))
-                return self.receipt
-            return dict(self.row, state="completed", result=dict(self.result, gate_receipt=True))
+        def dispatch(payload):
+            self.assertEqual(dict(self.snapshot, review_focus=expected), payload)
+            self.assertEqual(2, len(self.posts()))
+            return self.receipt
         self.fc.side_effect = dispatch
         debug.review(42, "a"*40, "b"*40)
+        self.fc.assert_called_once()
         self.assertTrue(all("state=pending" in post for post in self.posts()))
 
-    def test_slash_review_requires_publication_and_a_durable_verdict(self):
-        self.event.write_text(json.dumps({"comment": {"body": "/review"}}))
-        for row in (dict(self.row, state="queued", preview_only=True),
-                    dict(self.row, state="previewed"), dict(self.row, state="completed", result=self.result)):
-            with self.subTest(row=row), self.assertRaises(RuntimeError):
-                self.fc.side_effect = [self.receipt, row]
+    @patch.dict(os.environ, GITHUB_RUN_ATTEMPT="3")
+    def test_rerun_cannot_bind_an_admitted_run_to_a_different_snapshot(self):
+        expected = f"fc-review/v1/42/{'a'*40}/{'b'*40}"
+        current = {"name": expected, "conclusion": "success"}
+        for changed in (expected.replace("a"*40, "c"*40), expected.replace("b"*40, "d"*40),
+                        expected + "/" + "e"*64):
+            with self.subTest(changed=changed):
+                self.api.reset_mock()
+                self.api.side_effect = [self.pr, [{"jobs": [current]}, {"jobs": [dict(current, name=changed)]}]]
+                with self.assertRaisesRegex(ValueError, "Post a new /review"):
+                    debug.review(42, "a"*40, "b"*40)
+                self.fc.assert_not_called()
+                self.assertEqual([], self.posts())
+
+    @patch.dict(os.environ, GITHUB_RUN_ATTEMPT="2")
+    def test_rerun_reuses_matching_or_previously_unadmitted_snapshot(self):
+        expected = f"fc-review/v1/42/{'a'*40}/{'b'*40}"
+        for job in ({"name": expected, "conclusion": "success"},
+                    {"name": expected.replace("a"*40, "c"*40), "conclusion": "skipped"}):
+            with self.subTest(job=job):
+                self.fc.reset_mock()
+                self.api.side_effect = [self.pr, [{"jobs": [job]}], {}, {}]
+                self.fc.return_value = self.receipt
                 debug.review(42, "a"*40, "b"*40)
+                self.fc.assert_called_once_with(self.snapshot)
+
+    def test_oversized_focus_reports_an_error_before_submission(self):
         self.event.write_text(json.dumps({"comment": {"body": "/review " + "重"*2800}}))
         with self.assertRaisesRegex(ValueError, "8192"):
             debug.review(42, "a"*40, "b"*40)
-        self.assertTrue(all("state=pending" in post for post in self.posts()))
+        self.fc.assert_not_called()
+        self.assertIn("state=error", self.posts()[-1])
 
     def test_retired_command_and_other_slash_commands_do_not_dispatch(self):
         for command in ("run debugreview", "/reviewer", "example /review"):
@@ -95,11 +109,13 @@ class DebugReviewTest(unittest.TestCase):
                 self.fc.assert_not_called()
 
     def test_actions_only_marks_aggregate_and_source_pending(self):
-        self.run_review(dict(self.receipt, state="awaiting_status"), dict(self.row, state="running"),
-                        dict(self.row, state="completed", result=dict(self.result, gate_receipt=True)))
+        self.fc.return_value = self.receipt
+        debug.review(42, "a"*40, "b"*40)
+        self.fc.assert_called_once_with(self.snapshot)
         aggregate, source = self.posts()
         self.assertIn("context=code-review", aggregate)
         self.assertIn("context=code-review/source/automated/pr-42/base-" + "b"*40, source)
+        self.assertIn("description=Waiting for the cloud review receipt.", source)
         self.assertTrue(all("state=pending" in post for post in (aggregate, source)))
 
     def test_publisher_records_verified_result_once_after_lost_ack(self):
@@ -132,19 +148,16 @@ class DebugReviewTest(unittest.TestCase):
                 debug.publish_receipt("apache/doris", "27", 42, "a"*40, "b"*40, result, "cloud[bot]")
         self.assertEqual([], self.posts())
 
-    def test_each_fc_request_uses_a_fresh_review_audience_token(self):
-        values = [(200, {"value": "first"}), (202, self.receipt),
-                  (200, {"value": "next"}), (200, self.row)]
+    def test_fc_retry_gets_a_fresh_token_and_reuses_the_payload(self):
+        responses = [(200, {"value": "first"}), TimeoutError(), (200, {"value": "next"}), (202, self.receipt)]
         identity_url = "https://issuer.example/token?job=17"
         with patch.dict(os.environ, ACTIONS_ID_TOKEN_REQUEST_URL=identity_url,
                         ACTIONS_ID_TOKEN_REQUEST_TOKEN="runner"), patch.object(
-                            debug, "json_request", side_effect=values) as request:
-            self.assertEqual(self.receipt, self.real_fc("", self.snapshot, (202,)))
-            self.assertEqual(self.row, self.real_fc("/status", self.receipt, (200, 202)))
+                            debug, "json_request", side_effect=responses) as request:
+            self.assertEqual(self.receipt, self.real_fc(self.snapshot))
         identity = (identity_url + "&audience=urn%3Aapache%3Adoris%3Aci%3Areview", "runner")
         self.assertEqual([identity, (debug.FC, "first", self.snapshot), identity,
-                          (debug.FC + "/status", "next", self.receipt)],
-                         [c.args for c in request.call_args_list])
+                          (debug.FC, "next", self.snapshot)], [c.args for c in request.call_args_list])
 
     def test_converged_pass_and_incomplete_review(self):
         for change, expected in ((dict(state="success", p1=0), "success"),
@@ -153,23 +166,36 @@ class DebugReviewTest(unittest.TestCase):
                 verdict = debug.verdict(dict(self.result, **change), self.url.split("#")[0], "run", 42)
                 self.assertEqual((expected, "run"), (verdict[0], verdict[2]))
 
-    def test_superseded_and_replayed_snapshots(self):
-        self.run_review(dict(self.row, state="superseded"))
-        for fields in ({"head_sha": "c"*40}, {"base_sha": "c"*40}, {"request_id": "github:review:1"}):
-            with self.subTest(fields=fields), self.assertRaises(ValueError):
-                self.run_review(dict(self.row, **fields, state="completed", result=self.result))
-        self.assertTrue(all("state=pending" in post for post in self.posts()))
+    def test_failed_submission_and_wrong_ack_report_operational_errors(self):
+        for response, error in ((TimeoutError(), TimeoutError), ({"request_id": "github:review:1"}, ValueError)):
+            with self.subTest(response=response):
+                self.api.reset_mock()
+                self.fc.side_effect = [response]
+                with self.assertRaises(error):
+                    debug.review(42, "a"*40, "b"*40)
+                aggregate, source, failed = self.posts()
+                self.assertIn("state=pending", aggregate)
+                self.assertIn("state=pending", source)
+                self.assertIn("state=error", failed)
+                self.assertIn("context=code-review/source/automated/pr-42/base-" + "b"*40, failed)
 
-    def test_failure_or_pr_change_never_writes_a_verdict(self):
-        with self.assertRaises(RuntimeError):
-            self.run_review(dict(self.row, state="failed"))
-        self.assertTrue(all("state=pending" in post for post in self.posts()))
-        self.api.reset_mock()
-        self.fc.reset_mock()
-        self.api.return_value = dict(self.pr, base={"sha": "c"*40})
-        debug.review(42, "a"*40, "b"*40)
-        self.fc.assert_not_called()
-        self.assertEqual([], self.posts())
+    def test_superseded_snapshot_reports_failure_without_dispatch_or_status_writes(self):
+        root = self.event.parent
+        for attempt in ("1", "2"):
+            for pr in (dict(self.pr, head={"sha": "d"*40}), dict(self.pr, base={"sha": "c"*40}),
+                       dict(self.pr, state="closed")):
+                with self.subTest(attempt=attempt, pr=pr), patch.dict(
+                        os.environ, PR_NUMBER="42", HEAD_SHA="a"*40, BASE_SHA="b"*40, GITHUB_RUN_ATTEMPT=attempt,
+                        GITHUB_OUTPUT=str(root / "output"), GITHUB_STEP_SUMMARY=str(root / "summary")):
+                    (root / "output").write_text("")
+                    (root / "summary").write_text("")
+                    self.api.return_value = pr
+                    with self.assertRaisesRegex(SystemExit, "Post a new /review"):
+                        debug.submit_current_review()
+                    self.fc.assert_not_called()
+                    self.assertEqual([], self.posts())
+                    self.assertEqual(["superseded=true"], (root / "output").read_text().splitlines())
+                    self.assertIn("Review was not submitted", (root / "summary").read_text())
 
     def test_malformed_success_never_passes(self):
         for fields in (dict(state="success"), dict(review_url="https://example.org/"), dict(p1=False)):
@@ -196,3 +222,10 @@ class ReviewWorkflowTest(unittest.TestCase):
         self.assertIn("group: code-review-pr-${{ github.event.issue.number }}", jobs)
         self.assertIn("cancel-in-progress: false", jobs)
         self.assertIn("queue: max", jobs)
+        aggregate = jobs.split("  aggregate-review:", 1)[1]
+        self.assertIn("needs: [review-inputs, cloud-review]", aggregate)
+        self.assertIn("superseded: ${{ steps.submit.outputs.superseded }}", jobs)
+        self.assertIn("id: submit", jobs)
+        self.assertIn("always() && needs.review-inputs.outputs.head != ''", aggregate)
+        self.assertIn("needs.cloud-review.result != 'skipped' && needs.cloud-review.outputs.superseded != 'true'", aggregate)
+        self.assertIn("head_sha: ${{ needs.review-inputs.outputs.head }}", aggregate)

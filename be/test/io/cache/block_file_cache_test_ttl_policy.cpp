@@ -26,6 +26,7 @@
 #include "io/cache/block_file_cache_test_common.h"
 #include "io/cache/cache_block_meta_store.h"
 #include "io/cache/tablet_cache_policy_registry.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris::io {
@@ -37,13 +38,10 @@ constexpr size_t kBlockSize = 100000;
 class TtlPolicyTestGuard {
 public:
     TtlPolicyTestGuard() {
-        _sweep_interval_ms = config::file_cache_queue_sweep_interval_ms;
-        _evict_in_advance = config::enable_evict_file_cache_in_advance;
-        _refresh_batch = config::file_cache_tablet_policy_refresh_batch;
         // The tests drive the queue sweep, the eviction and the policy refresh themselves.
-        config::file_cache_queue_sweep_interval_ms = 3600 * 1000;
-        config::enable_evict_file_cache_in_advance = false;
-        config::file_cache_tablet_policy_refresh_batch = 0;
+        test::set_config(config::file_cache_queue_sweep_interval_ms, 3600 * 1000);
+        test::set_config(config::enable_evict_file_cache_in_advance, false);
+        test::set_config(config::file_cache_tablet_policy_refresh_batch, 0);
         auto* registry = TabletCachePolicyRegistry::instance();
         registry->clear();
         // Policies only change when a test says so.
@@ -52,18 +50,10 @@ public:
         });
     }
     ~TtlPolicyTestGuard() {
-        config::file_cache_queue_sweep_interval_ms = _sweep_interval_ms;
-        config::enable_evict_file_cache_in_advance = _evict_in_advance;
-        config::file_cache_tablet_policy_refresh_batch = _refresh_batch;
         auto* registry = TabletCachePolicyRegistry::instance();
         registry->set_fetcher(nullptr);
         registry->clear();
     }
-
-private:
-    int64_t _sweep_interval_ms;
-    bool _evict_in_advance;
-    int64_t _refresh_batch;
 };
 
 FileCacheSettings ttl_policy_test_settings() {
@@ -263,28 +253,34 @@ TEST_F(BlockFileCacheTest, ttl_policy_eviction_skips_and_relocates_protected_blo
     fill(cache, "t2", 3, context_of(2, FileCacheType::NORMAL, 0, &stats));
     registry->upsert(1, {3600, now});
 
+    // Both tablets have a pinned block. Only the unprotected one rotates in the NORMAL queue.
+    auto pinned_protected = block_of(cache, "t1", 0);
+    auto pinned_normal = block_of(cache, "t2", 0);
+    const auto rotated = cache._evict_rotated_in_use_metrics->get_value();
     std::vector<FileBlockCell*> to_evict;
     {
         std::lock_guard<std::mutex> cache_lock(cache._mutex);
         size_t removed_size = 0;
         size_t cur_removed_size = 0;
+        BlockFileCache::EvictScanBudget budget(config::file_cache_evict_max_scan_entries);
         cache.find_evict_candidates(FileCacheType::NORMAL, 2 * kBlockSize, cache._cur_cache_size,
-                                    removed_size, to_evict, cache_lock, cur_removed_size, true);
+                                    removed_size, to_evict, cache_lock, cur_removed_size, true,
+                                    budget);
+        EXPECT_EQ(budget.scanned, 6);
         ASSERT_EQ(removed_size, 2 * kBlockSize);
     }
     ASSERT_EQ(to_evict.size(), 2);
     for (auto* cell : to_evict) {
         EXPECT_EQ(cell->file_block->tablet_id(), 2);
     }
-    EXPECT_EQ(block_of(cache, "t1", 0)->cache_type(), FileCacheType::TTL);
+    EXPECT_EQ(cache._evict_rotated_in_use_metrics->get_value() - rotated, 1);
+    EXPECT_EQ(pinned_protected->cache_type(), FileCacheType::TTL);
+    EXPECT_EQ(pinned_normal->cache_type(), FileCacheType::NORMAL);
     EXPECT_EQ(queue_size(cache, FileCacheType::TTL), 3 * kBlockSize);
 }
 
 TEST_F(BlockFileCacheTest, ttl_policy_time_eviction_skips_hot_demoted_blocks) {
     TtlPolicyTestGuard guard;
-    const int64_t original_skip_limit = config::file_cache_evict_max_skipped_blocks_per_scan;
-    Defer restore_skip_limit {
-            [&] { config::file_cache_evict_max_skipped_blocks_per_scan = original_skip_limit; }};
     auto settings = ttl_policy_test_settings();
     settings.storage = "memory";
     settings.capacity = 4 * kBlockSize;
@@ -324,13 +320,13 @@ TEST_F(BlockFileCacheTest, ttl_policy_time_eviction_skips_hot_demoted_blocks) {
     }
 
     // Two hot entries exhaust the budget before the scan reaches the cold one.
-    config::file_cache_evict_max_skipped_blocks_per_scan = 2;
+    test::set_config(config::file_cache_evict_max_skipped_blocks_per_scan, 2);
     fill_block("index_at_limit", 0, index_context);
     EXPECT_FALSE(is_cached(cache, "old_index", 0));
     ASSERT_TRUE(is_cached(cache, "cold_normal", 0));
 
     // With one more skip available, the same cold block can be reclaimed ahead of INDEX.
-    config::file_cache_evict_max_skipped_blocks_per_scan = 3;
+    test::set_config(config::file_cache_evict_max_skipped_blocks_per_scan, 3);
     fill_block("new_index", 0, index_context);
     EXPECT_FALSE(is_cached(cache, "cold_normal", 0));
     EXPECT_TRUE(is_cached(cache, "index_at_limit", 0));
@@ -401,11 +397,7 @@ TEST_F(BlockFileCacheTest, ttl_policy_restored_ttl_queue_follows_policy) {
         fs::remove_all(cache_base_path);
     }
     fs::create_directories(cache_base_path);
-    const auto original_tail_record_num = config::file_cache_background_lru_dump_tail_record_num;
-    Defer restore_tail_record_num {[&] {
-        config::file_cache_background_lru_dump_tail_record_num = original_tail_record_num;
-    }};
-    config::file_cache_background_lru_dump_tail_record_num = 1000;
+    test::set_config(config::file_cache_background_lru_dump_tail_record_num, 1000);
     auto* registry = TabletCachePolicyRegistry::instance();
     const int64_t now = UnixSeconds();
     ReadStatistics stats;
@@ -861,10 +853,7 @@ TEST_F(BlockFileCacheTest, ttl_policy_counts_protected_bytes_evicted_over_query_
         fs::remove_all(cache_base_path);
     }
     fs::create_directories(cache_base_path);
-    const bool original_query_limit = config::enable_file_cache_query_limit;
-    Defer restore_query_limit {
-            [&] { config::enable_file_cache_query_limit = original_query_limit; }};
-    config::enable_file_cache_query_limit = true;
+    test::set_config(config::enable_file_cache_query_limit, true);
     BlockFileCache cache(cache_base_path, ttl_policy_test_settings());
     open_cache(cache);
     auto* registry = TabletCachePolicyRegistry::instance();
@@ -923,9 +912,7 @@ TEST_F(BlockFileCacheTest, ttl_policy_startup_reservation_keeps_protected_blocks
 
 TEST_F(BlockFileCacheTest, ttl_policy_startup_reservation_limits_skipped_blocks_per_queue) {
     TtlPolicyTestGuard guard;
-    const auto old_limit = config::file_cache_evict_max_skipped_blocks_per_scan;
-    Defer restore_limit {[&] { config::file_cache_evict_max_skipped_blocks_per_scan = old_limit; }};
-    config::file_cache_evict_max_skipped_blocks_per_scan = 2;
+    test::set_config(config::file_cache_evict_max_skipped_blocks_per_scan, 2);
     auto settings = ttl_policy_test_settings();
     settings.storage = "memory";
     BlockFileCache cache(cache_base_path, settings);
@@ -943,7 +930,7 @@ TEST_F(BlockFileCacheTest, ttl_policy_startup_reservation_limits_skipped_blocks_
             std::array {block_of(cache, "disposable", 0), block_of(cache, "disposable", 1),
                         block_of(cache, "normal", 0)};
     const auto skipped = cache._evict_skipped_blocks->get_value();
-    const auto truncated = cache._evict_scan_truncated->get_value();
+    const auto truncated = cache._evict_skip_limit_hits->get_value();
     {
         std::lock_guard cache_lock(cache._mutex);
         cache._disk_resource_limit_mode = true;
@@ -953,7 +940,7 @@ TEST_F(BlockFileCacheTest, ttl_policy_startup_reservation_limits_skipped_blocks_
     EXPECT_TRUE(is_cached(cache, "disposable", 2));
     EXPECT_FALSE(is_cached(cache, "normal", 1));
     EXPECT_EQ(cache._evict_skipped_blocks->get_value() - skipped, 3);
-    EXPECT_EQ(cache._evict_scan_truncated->get_value() - truncated, 1);
+    EXPECT_EQ(cache._evict_skip_limit_hits->get_value() - truncated, 1);
 }
 
 } // namespace doris::io

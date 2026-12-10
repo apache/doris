@@ -210,8 +210,8 @@ final class LanceScanPlanner {
         int indexedFragments = splits.indexSegmentFragmentCount();
         int unindexedFragments = visibleFragments.size() - indexedFragments;
         if (fullText.getCoverageMode() == TFtsCoverageMode.STRICT && unindexedFragments != 0) {
-            throw new DorisConnectorException("Lance FTS coverage_mode=STRICT requires every fragment at dataset "
-                    + "version " + metadata.getVersion() + " to be indexed; column '" + fullText.getColumn()
+            throw new DorisConnectorException("Lance FTS coverage_mode=STRICT requires every fragment at "
+                    + datasetVersion(metadata) + " to be indexed; column '" + fullText.getColumn()
                     + "' has " + unindexedFragments + " unindexed fragments. Rebuild the index or use "
                     + "coverage_mode=index_only");
         }
@@ -317,12 +317,17 @@ final class LanceScanPlanner {
         return Math.max(physicalRows, 1);
     }
 
+    private static String datasetVersion(LanceTableMetadata metadata) {
+        return "dataset version " + metadata.getVersion()
+                + metadata.getBranch().map(branch -> " of branch '" + branch + "'").orElse("");
+    }
+
     private static Map<Long, LanceFragmentInfo> visibleFragments(LanceTableMetadata metadata) {
         Map<Long, LanceFragmentInfo> visible = new LinkedHashMap<>();
         for (LanceFragmentInfo fragment : metadata.getFragments()) {
             if (visible.put(fragment.getId(), fragment) != null) {
                 throw new DorisConnectorException("Duplicate Lance fragment id " + fragment.getId()
-                        + " at dataset version " + metadata.getVersion());
+                        + " at " + datasetVersion(metadata));
             }
         }
         return visible;

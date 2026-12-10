@@ -18,6 +18,7 @@
 #include "storage/index/inverted/snii/reader/logical_index_reader.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <future>
 #include <limits>
@@ -39,6 +40,7 @@
 #include "storage/index/inverted/snii/encoding/zstd_codec.h"
 #include "storage/index/inverted/snii/format/dict_block.h"
 #include "storage/index/inverted/snii/format/dict_block_directory.h"
+#include "storage/index/inverted/snii/format/dict_gram_summary.h"
 #include "storage/index/inverted/snii/format/metadata_blob.h"
 #include "storage/index/inverted/snii/format/norms_pod.h"
 #include "storage/index/inverted/snii/format/null_bitmap.h"
@@ -120,6 +122,15 @@ constexpr size_t kTermLookupMaxInlineBytes = 256;
 constexpr size_t kTermLookupEntryCharge =
         sizeof(std::pair<std::string, LogicalIndexReader::BatchLookupResult>) + 2 * sizeof(void*) +
         64 + 2 * (kTermLookupMaxTermBytes + 1) + kTermLookupMaxInlineBytes + 6 * 16;
+
+#ifdef BE_TEST
+// Blocks opened by prefix walks, for tests only (see prefix_walk_block_count). Relaxed atomic:
+// never a sync point.
+std::atomic<uint64_t>& prefix_walk_block_atomic() {
+    static std::atomic<uint64_t> counter {0};
+    return counter;
+}
+#endif
 
 // L0/L1 tiering threshold (bytes). Defaults to kBsbfResidentMaxBytes; the env
 // SNII_BSBF_RESIDENT_MAX overrides it for tuning and for exercising the
@@ -1204,7 +1215,8 @@ Status LogicalIndexReader::dict_block_scan_memory(uint32_t ordinal,
 
 Status LogicalIndexReader::visit_prefix_terms(
         std::string_view prefix, const PrefixHitVisitor& visitor, DictBlockCache* cache,
-        const std::function<bool(std::string_view term)>& accept_key) const {
+        const std::function<bool(std::string_view term)>& accept_key,
+        std::string_view required_text, bool bounded) const {
     if (!visitor) {
         return Status::Error<ErrorCode::INVALID_ARGUMENT, false>(
                 "logical_index: null prefix visitor");
@@ -1226,7 +1238,29 @@ Status LogicalIndexReader::visit_prefix_terms(
         }
     }
 
+    // The gram summary names the blocks that can hold the required text; once it is read, the
+    // walk opens no other block. A walk of the whole dictionary reads it first. A walk that may
+    // end early (a bounded visitor or a prefix range) opens its first block before it reads the
+    // summary, so a bounded expansion whose matches fill that block never reads it. `candidates`
+    // stays empty without a summary (or with one of a version this reader does not know) or with
+    // a text shorter than a gram, and is all zero when no block can hold the text.
+    uint32_t summary_ordinal = std::numeric_limits<uint32_t>::max();
+    if (resident_dict_blocks_.empty() && required_text.size() >= format::kDictGramBytes &&
+        section_refs().dict_gram_summary.length != 0) {
+        summary_ordinal = bounded || !prefix.empty() ? start + 1 : start;
+    }
+    std::vector<uint64_t> candidates;
+
     for (uint32_t ord = start; ord < dbd_.n_blocks(); ++ord) {
+        if (ord == summary_ordinal) {
+            RETURN_IF_ERROR(dict_gram_candidates(required_text, &candidates));
+        }
+        if (!candidates.empty() && (candidates[ord / 64] & (uint64_t {1} << (ord % 64))) == 0) {
+            continue;
+        }
+#ifdef BE_TEST
+        prefix_walk_block_atomic().fetch_add(1, std::memory_order_relaxed);
+#endif
         const DictBlockReader* br = nullptr;
         std::shared_ptr<const DecodedDictBlock> pin;
         RETURN_IF_ERROR(dict_block_reader_for_ordinal(ord, cache, &pin, &br));
@@ -1256,6 +1290,40 @@ Status LogicalIndexReader::visit_prefix_terms(
         }
     }
     return Status::OK();
+}
+
+Status LogicalIndexReader::dict_gram_candidates(std::string_view text,
+                                                std::vector<uint64_t>* blocks) const {
+    const RegionRef& ref = section_refs().dict_gram_summary;
+    size_t length = 0;
+    RETURN_IF_ERROR(checked_size(ref.length, "dict gram summary: length out of range", &length));
+    std::vector<uint8_t> section;
+    RETURN_IF_ERROR(reader_->read_at(ref.offset, length, &section));
+    if (section.size() != length) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                "dict gram summary: short read");
+    }
+    // A later version of the section is not an error for this reader: it walks every block.
+    if (section.empty() || section[0] != format::kDictGramSummaryVersion) {
+        blocks->clear();
+        return Status::OK();
+    }
+    format::DictGramSummaryReader summary;
+    RETURN_IF_ERROR(format::DictGramSummaryReader::open(std::move(section), &summary));
+    if (summary.n_blocks() != dbd_.n_blocks()) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                "dict gram summary: block count differs from the block directory");
+    }
+    bool any = false;
+    return summary.candidate_blocks(text, blocks, &any);
+}
+
+uint64_t prefix_walk_block_count() {
+#ifdef BE_TEST
+    return prefix_walk_block_atomic().load(std::memory_order_relaxed);
+#else
+    return 0;
+#endif
 }
 
 Status LogicalIndexReader::visit_term_range(std::string_view lower_inclusive,
