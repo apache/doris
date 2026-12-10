@@ -86,23 +86,21 @@ export GCSAk=fixture-key GCSSk=fixture-secret
 configure_hive_gcs
 configure_hive_gcs
 assert_eq "1" grep -c 'Doris Hive GCS begin' "${hive_site}"
+grep -Fq 'fs.gs.impl</name><value>org.apache.hadoop.fs.s3a.S3AFileSystem' "${hive_site}"
+grep -Fq 'fs.s3a.bucket.fixture.gcs-bucket.endpoint</name><value>${env.GCSEndpoint}' "${hive_site}"
 grep -Fq 'fs.s3a.bucket.fixture.gcs-bucket.secret.key</name><value>${env.GCSSk}' "${hive_site}"
 grep -Fq 'fs.s3a.endpoint</name><value>aws.example.test' "${hive_site}"
 if grep -Eq 'fixture-key|fixture-secret' "${hive_site}"; then
     fail "Hive GCS credentials must stay out of hive-site.xml"
 fi
+configured="$(cat "${hive_site}")"
 if (unset GCSSk; configure_hive_gcs) 2>/dev/null; then
     fail "enabling Hive GCS without its HMAC secret must fail"
 fi
 
-export GCSS3Bucket=fixture_gcs_bucket
-export GCSAccountPrivateKey=fixture-native-private-key
-configure_hive_gcs
-assert_eq "1" grep -c 'Doris Hive GCS begin' "${hive_site}"
-grep -Fq 'com.google.cloud.hadoop.fs.gcs.GoogleHadoopFileSystem</value>' "${hive_site}"
-grep -Fq 'fs.gs.auth.service.account.private.key</name><value>${env.GCSAccountPrivateKey}' "${hive_site}"
-if grep -Eq 'fs.s3a.bucket.fixture_gcs_bucket|fixture-native-private-key' "${hive_site}"; then
-    fail "native GCS routing must preserve the native path without rendering its private key"
+if GCSS3Bucket=fixture_gcs_bucket configure_hive_gcs 2>/dev/null; then
+    fail "enabling Hive GCS with a bucket that S3A cannot address must fail"
 fi
+assert_eq "${configured}" cat "${hive_site}"
 
 echo "PASS"
