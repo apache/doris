@@ -44,6 +44,7 @@
 #include "io/io_common.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/cache_manager.h"
 #include "runtime/runtime_state.h"
 #include "storage/index/index_file_reader.h"
 #include "storage/index/index_file_writer.h"
@@ -125,6 +126,9 @@ protected:
 
     void SetUp() override {
         auto* env = ExecEnv::GetInstance();
+        _previous_cache_manager = env->get_cache_manager();
+        _cache_manager.reset(CacheManager::create_global_instance());
+        env->set_cache_manager(_cache_manager.get());
         _previous_query_cache = env->get_inverted_index_query_cache();
         _previous_searcher_cache = env->get_inverted_index_searcher_cache();
         _query_cache.reset(segment_v2::InvertedIndexQueryCache::create_global_cache(1024 * 1024));
@@ -156,10 +160,14 @@ protected:
         auto* env = ExecEnv::GetInstance();
         env->set_inverted_index_query_cache(_previous_query_cache);
         env->set_inverted_index_searcher_cache(_previous_searcher_cache);
+        _query_cache.reset();
+        _searcher_cache.reset();
+        env->set_cache_manager(_previous_cache_manager);
+        _cache_manager.reset();
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
     }
 
-    void write_snii_index(const std::string& prefix) {
+    Status write_snii_index(const std::string& prefix) {
         TabletColumn column;
         column.set_unique_id(0);
         column.set_name("arr");
@@ -184,25 +192,21 @@ protected:
 
         auto fs = io::global_local_filesystem();
         io::FileWriterPtr file_writer;
-        ASSERT_TRUE(
-                fs->create_file(segment_v2::InvertedIndexDescriptor::get_index_file_path_v2(prefix),
-                                &file_writer)
-                        .ok());
+        RETURN_IF_ERROR(fs->create_file(
+                segment_v2::InvertedIndexDescriptor::get_index_file_path_v2(prefix), &file_writer));
         segment_v2::IndexFileWriter index_file_writer(fs, prefix, "array_phrase_rowset", 0,
                                                       InvertedIndexStorageFormatPB::SNII,
                                                       std::move(file_writer));
         std::unique_ptr<segment_v2::IndexColumnWriter> writer;
-        ASSERT_TRUE(segment_v2::IndexColumnWriter::create(&column, &writer, &index_file_writer,
-                                                          &_index_meta)
-                            .ok());
-        ASSERT_TRUE(writer->add_array_values(sizeof(Slice),
-                                             reinterpret_cast<const uint8_t*>(elements.data()),
-                                             element_nulls.data(), offsets.data(), _rows.size())
-                            .ok());
-        ASSERT_TRUE(writer->add_array_nulls(row_nulls.data(), _rows.size()).ok());
-        ASSERT_TRUE(writer->finish().ok());
-        ASSERT_TRUE(index_file_writer.begin_close().ok());
-        ASSERT_TRUE(index_file_writer.finish_close().ok());
+        RETURN_IF_ERROR(segment_v2::IndexColumnWriter::create(&column, &writer, &index_file_writer,
+                                                              &_index_meta));
+        RETURN_IF_ERROR(writer->add_array_values(
+                sizeof(Slice), reinterpret_cast<const uint8_t*>(elements.data()),
+                element_nulls.data(), offsets.data(), _rows.size()));
+        RETURN_IF_ERROR(writer->add_array_nulls(row_nulls.data(), _rows.size()));
+        RETURN_IF_ERROR(writer->finish());
+        RETURN_IF_ERROR(index_file_writer.begin_close());
+        return index_file_writer.finish_close();
     }
 
     ColumnPtr make_array_column() const {
@@ -222,21 +226,21 @@ protected:
                 std::move(offsets));
     }
 
-    std::unique_ptr<segment_v2::IndexIterator> open_snii_index(const std::string& prefix) {
+    Status open_snii_index(const std::string& prefix,
+                           std::unique_ptr<segment_v2::IndexIterator>* iterator) {
         auto file_reader = std::make_shared<segment_v2::IndexFileReader>(
                 io::global_local_filesystem(), prefix, InvertedIndexStorageFormatPB::SNII);
-        EXPECT_TRUE(file_reader->init().ok());
+        RETURN_IF_ERROR(file_reader->init());
         auto reader = segment_v2::SniiIndexReader::create_shared(
                 &_index_meta, file_reader, segment_v2::InvertedIndexReaderType::FULLTEXT,
                 _rows.size(), /*column_is_array=*/true);
-        std::unique_ptr<segment_v2::IndexIterator> iterator;
-        EXPECT_TRUE(reader->new_iterator(&iterator).ok());
+        RETURN_IF_ERROR(reader->new_iterator(iterator));
         auto query_context = std::make_shared<segment_v2::IndexQueryContext>();
         query_context->runtime_state = &_runtime_state;
         query_context->stats = &_stats;
         query_context->io_ctx = &_io_context;
-        iterator->set_context(query_context);
-        return iterator;
+        (*iterator)->set_context(query_context);
+        return Status::OK();
     }
 
     static VExprSPtr make_match_predicate(const std::string& function_name,
@@ -270,6 +274,8 @@ protected:
     RuntimeState _runtime_state;
     OlapReaderStatistics _stats;
     io::IOContext _io_context;
+    CacheManager* _previous_cache_manager = nullptr;
+    std::unique_ptr<CacheManager> _cache_manager;
     segment_v2::InvertedIndexQueryCache* _previous_query_cache = nullptr;
     segment_v2::InvertedIndexSearcherCache* _previous_searcher_cache = nullptr;
     std::unique_ptr<segment_v2::InvertedIndexQueryCache> _query_cache;
@@ -287,9 +293,13 @@ TEST_F(ArrayPhraseSniiParityTest, SniiIndexAndRowFallbackAgreeOnElementBoundarie
                                                            {"match_phrase_edge", "llo wor"}}) {
         SCOPED_TRACE(function_name + " '" + query + "'");
         const std::string prefix = std::string(kTestDir) + "/snii_" + function_name;
-        write_snii_index(prefix);
+        const Status write_status = write_snii_index(prefix);
+        ASSERT_TRUE(write_status.ok()) << write_status;
+        std::unique_ptr<segment_v2::IndexIterator> iterator;
+        const Status open_status = open_snii_index(prefix, &iterator);
+        ASSERT_TRUE(open_status.ok()) << open_status;
         std::vector<std::unique_ptr<segment_v2::IndexIterator>> iterators;
-        iterators.push_back(open_snii_index(prefix));
+        iterators.push_back(std::move(iterator));
 
         TabletSchemaPB schema_pb;
         schema_pb.set_keys_type(KeysType::DUP_KEYS);
