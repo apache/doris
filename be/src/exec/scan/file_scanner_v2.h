@@ -124,9 +124,9 @@ public:
         return _contextualize_output_filter_status(std::move(status), format_type);
     }
     static bool TEST_should_run_adaptive_batch_size(bool predictor_initialized,
-                                                    bool current_split_uses_metadata_count) {
+                                                    bool current_split_uses_aggregate_pushdown) {
         return _should_run_adaptive_batch_size(predictor_initialized,
-                                               current_split_uses_metadata_count);
+                                               current_split_uses_aggregate_pushdown);
     }
     static void TEST_update_file_counter(RuntimeProfile::Counter* counter,
                                          const FileScanSplit& split) {
@@ -216,7 +216,7 @@ private:
     bool _should_enable_adaptive_batch_size(TFileFormatType::type format_type) const;
     bool _should_run_adaptive_batch_size() const;
     static bool _should_run_adaptive_batch_size(bool predictor_initialized,
-                                                bool current_split_uses_metadata_count);
+                                                bool current_split_uses_aggregate_pushdown);
     size_t _predict_reader_batch_rows();
     void _update_adaptive_batch_size(const Block& block);
     static RealtimeCounterDeltas _collect_realtime_counter_deltas(

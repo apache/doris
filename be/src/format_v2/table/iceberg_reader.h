@@ -114,7 +114,7 @@ protected:
                 supports_iceberg_scan_semantics_v1(_scan_params) && _format == FileFormat::PARQUET;
     }
 
-    Status materialize_virtual_columns(Block* table_block) override;
+    Status fill_virtual_columns(Block* table_block) override;
 
     Status customize_file_scan_request(format::FileScanRequest* file_request) override;
 

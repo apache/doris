@@ -1116,7 +1116,7 @@ Status PaimonRustTableReader::_fill_block_from_record_batch(
     // Partition columns and other projected columns absent from the arrow batch
     // are back-filled from split metadata / defaults.
     RETURN_IF_ERROR(_fill_non_arrow_columns(block, rows, materialized_indices));
-    // This direct Arrow path bypasses NativeTableReader::finalize_chunk, whose last
+    // This direct Arrow path bypasses NativeTableReader::materialize_output, whose last
     // step enforces truncate_char_or_varchar_columns — without it, a column
     // narrowed by schema evolution returns untruncated historical values.
     RETURN_IF_ERROR(_truncate_char_or_varchar_columns(block));
@@ -1213,7 +1213,7 @@ Status PaimonRustTableReader::_truncate_char_or_varchar_columns(Block* block) {
         // slot-derived types here — the arrow side is always lengthless Utf8,
         // so any bounded CHAR/VARCHAR target truncates to its declared length.
         // Partition/default expressions can produce ColumnConst(ColumnNullable). The shared
-        // truncation helper expects a materialized nullable column, as in finalize_chunk.
+        // truncation helper expects a materialized nullable column, as in materialize_output.
         auto& column = block->get_by_position(idx).column;
         column = column->convert_to_full_column_if_const();
         _truncate_char_or_varchar_column(block, idx, target_len);
