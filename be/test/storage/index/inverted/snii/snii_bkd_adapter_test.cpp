@@ -25,7 +25,9 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <fstream>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -982,53 +984,47 @@ TEST_F(SniiBkdAdapterTest, ChecksumLimitSetAtRuntimeTakesEffect) {
     EXPECT_EQ(config::get_snii_bkd_data_crc_check_max_bytes(), 1024 * 1024);
 }
 
-// Without deploy_mode, cloud mode comes from cloud_unique_id, a string a heartbeat can rewrite
-// through set_config(). The default limit reads it only under the lock set_config() writes it with:
-// while a reader resolves the default, another thread cannot take that lock.
+// Without deploy_mode, cloud mode comes from cloud_unique_id, which a heartbeat sets through
+// set_config(). The default limit follows it, and reading the limit takes no lock, so a use of an
+// index does not wait while set_config() holds the config lock, such as while it writes
+// be_custom.conf.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
-TEST_F(SniiBkdAdapterTest, DefaultChecksumLimitReadsCloudUniqueIdUnderTheConfigLock) {
-    test::set_config(config::deploy_mode, "");
-    test::set_config(config::cloud_unique_id, "1:cloud_be_without_deploy_mode");
-    // Bounds each wait, so a failing test stops instead of hanging.
-    constexpr auto wait_limit = std::chrono::seconds(60);
-    std::mutex mutex;
-    std::condition_variable changed;
-    bool resolving = false;
-    bool released = false;
-    SyncPoint* const sync_point = SyncPoint::get_instance();
-    const bool sync_point_was_enabled = sync_point->get_enable();
-    sync_point->enable_processing();
-    DEFER(if (!sync_point_was_enabled) { sync_point->disable_processing(); });
-    SyncPoint::CallbackGuard guard;
-    sync_point->set_call_back(
-            "config::get_snii_bkd_data_crc_check_max_bytes::resolve_default",
-            [&](auto&& /*args*/) {
-                std::unique_lock lock(mutex);
-                resolving = true;
-                changed.notify_all();
-                changed.wait_for(lock, wait_limit, [&] { return released; });
-            },
-            &guard);
+TEST_F(SniiBkdAdapterTest, DefaultChecksumLimitFollowsCloudUniqueIdWithoutTheConfigLock) {
+    snii_bkd_adapter_use_cloud_mode(false);
+    EXPECT_EQ(config::get_snii_bkd_data_crc_check_max_bytes(), 64 * 1024 * 1024);
+    test::expect_config_change(config::cloud_unique_id);
+    ASSERT_TRUE(config::set_config("cloud_unique_id", "1:cloud_be_without_deploy_mode").ok());
+    EXPECT_EQ(config::get_snii_bkd_data_crc_check_max_bytes(), config::file_cache_each_block_size);
 
-    int64_t limit = 0;
-    std::thread reader([&limit] { limit = config::get_snii_bkd_data_crc_check_max_bytes(); });
-    {
-        std::unique_lock lock(mutex);
-        EXPECT_TRUE(changed.wait_for(lock, wait_limit, [&] { return resolving; }));
-    }
+    // Bounds the wait, so a read that takes the lock fails the test instead of hanging it.
+    constexpr auto wait_limit = std::chrono::seconds(60);
     std::mutex* const config_lock = config::get_mutable_string_config_lock();
-    const bool config_lock_was_free = config_lock->try_lock();
-    if (config_lock_was_free) {
-        config_lock->unlock();
-    }
-    EXPECT_FALSE(config_lock_was_free);
-    {
-        std::scoped_lock lock(mutex);
-        released = true;
-    }
-    changed.notify_all();
-    reader.join();
-    EXPECT_EQ(limit, config::file_cache_each_block_size);
+    config_lock->lock();
+    std::future<int64_t> limit = std::async(
+            std::launch::async, [] { return config::get_snii_bkd_data_crc_check_max_bytes(); });
+    const bool returned = limit.wait_for(wait_limit) == std::future_status::ready;
+    config_lock->unlock();
+    EXPECT_TRUE(returned) << "reading the limit waited for the config lock";
+    EXPECT_EQ(limit.get(), config::file_cache_each_block_size);
+}
+
+// In cloud mode config::init() also sets enable_file_cache and persists it to be_custom.conf, which
+// cannot be created under /dev/null, so the test writes no file.
+DORIS_TEST_CONFIG(SniiBkdAdapterTest, DefaultChecksumLimitOfCloudModeInBeConf) {
+    config::custom_config_dir = "/dev/null";
+}
+
+// deploy_mode = cloud in be.conf gives the cloud default limit from startup on, without a
+// set_config() call.
+TEST_F(SniiBkdAdapterTest, DefaultChecksumLimitOfCloudModeInBeConf) {
+    snii_bkd_adapter_use_cloud_mode(false);
+    ASSERT_EQ(config::get_snii_bkd_data_crc_check_max_bytes(), 64 * 1024 * 1024);
+    test::expect_config_change(config::deploy_mode);
+    const std::string conf_file = test_path("be.conf");
+    std::ofstream(conf_file) << "deploy_mode = cloud\n";
+    // set_to_default=false sets only the configs in the file; the others keep their values.
+    ASSERT_TRUE(config::init(conf_file.c_str(), false, true, false));
+    EXPECT_EQ(config::get_snii_bkd_data_crc_check_max_bytes(), config::file_cache_each_block_size);
 }
 
 // With the default limit, a first open in cloud mode checks bkd_data only when it fits in one file

@@ -50,7 +50,6 @@
 #include "common/logging.h"
 #include "common/spill_storage_type.h"
 #include "common/status.h"
-#include "cpp/sync_point.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
 #include "load/memtable/memtable_flush_executor.h"
@@ -1536,6 +1535,17 @@ static std::atomic<int64_t> published_snii_bkd_data_crc_check_max_bytes {0};
 DEFINE_ON_UPDATE(snii_bkd_data_crc_check_max_bytes, [](int64_t, int64_t value) {
     published_snii_bkd_data_crc_check_max_bytes.store(value);
 });
+// Whether the BE runs in cloud mode, which picks the default limit. It is published at startup and
+// whenever deploy_mode or cloud_unique_id changes, so reading the limit takes no lock.
+static std::atomic<bool> published_snii_bkd_cloud_mode {false};
+// set_config() runs these callbacks while it holds mutable_string_config_lock, so they do not take
+// it: each takes its new value from its argument and reads the other field directly.
+DEFINE_ON_UPDATE(deploy_mode, [](const std::string&, const std::string& value) {
+    published_snii_bkd_cloud_mode.store(value == "cloud" || !cloud_unique_id.empty());
+});
+DEFINE_ON_UPDATE(cloud_unique_id, [](const std::string&, const std::string& value) {
+    published_snii_bkd_cloud_mode.store(deploy_mode == "cloud" || !value.empty());
+});
 
 int64_t get_snii_bkd_data_crc_check_max_bytes() {
     const int64_t value = published_snii_bkd_data_crc_check_max_bytes.load();
@@ -1544,11 +1554,7 @@ int64_t get_snii_bkd_data_crc_check_max_bytes() {
     }
     // The file cache downloads whole blocks, so an index file no larger than one block is fetched
     // whole by its first read anyway, and a bkd_data up to one block spans at most two blocks.
-    // A heartbeat can rewrite cloud_unique_id through set_config(), which holds this lock. Config
-    // validators and update callbacks run under it too, so they must not call this function.
-    std::scoped_lock lock(*get_mutable_string_config_lock());
-    TEST_SYNC_POINT("config::get_snii_bkd_data_crc_check_max_bytes::resolve_default");
-    return is_cloud_mode() ? file_cache_each_block_size : 64 * 1024 * 1024;
+    return published_snii_bkd_cloud_mode.load() ? file_cache_each_block_size : 64 * 1024 * 1024;
 }
 // dict path for chinese analyzer
 DEFINE_String(inverted_index_dict_path, "${DORIS_HOME}/dict");
@@ -2639,6 +2645,7 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
     published_inverted_index_candidate_pushdown_ratio.store(
             inverted_index_candidate_pushdown_ratio);
     published_snii_bkd_data_crc_check_max_bytes.store(snii_bkd_data_crc_check_max_bytes);
+    published_snii_bkd_cloud_mode.store(is_cloud_mode());
     atomic_lookup_connection_cache_block_pool_size.store(
             static_cast<size_t>(lookup_connection_cache_block_pool_size),
             std::memory_order_relaxed);
