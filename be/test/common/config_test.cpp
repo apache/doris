@@ -28,7 +28,7 @@
 
 #include "common/status.h"
 #include "gtest/gtest_pred_impl.h"
-#include "util/defer_op.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 using namespace config;
@@ -177,23 +177,15 @@ TEST_F(ConfigTest, UpdateConfigs) {
     EXPECT_EQ(cfg_std_string, "doris_config_test_string");
 }
 
-TEST(S3WriteBufferConfigTest, ValidateRuntimeUpdates) {
-    const bool saved_enable_file_cache = config::enable_file_cache;
-    const int64_t saved_block_size = config::file_cache_each_block_size;
-    const int64_t saved_buffer_size = config::s3_write_buffer_size;
-    auto* saved_config_map = config::full_conf_map;
-    Defer restore {[&]() {
-        config::enable_file_cache = saved_enable_file_cache;
-        config::file_cache_each_block_size = saved_block_size;
-        config::s3_write_buffer_size = saved_buffer_size;
-        config::full_conf_map = saved_config_map;
-    }};
-    // Exercise the production registry without changing the configuration dump used by other tests.
-    config::full_conf_map = nullptr;
-    constexpr int64_t kMiB = 1024 * 1024;
+constexpr int64_t kMiB = 1024 * 1024;
+
+DORIS_TEST_CONFIG(S3WriteBufferConfigTest, ValidateRuntimeUpdates) {
     config::enable_file_cache = true;
     config::file_cache_each_block_size = kMiB;
+}
 
+TEST(S3WriteBufferConfigTest, ValidateRuntimeUpdates) {
+    test::expect_config_change(config::s3_write_buffer_size);
     ASSERT_TRUE(config::set_config("s3_write_buffer_size", "8388608").ok());
     EXPECT_EQ(config::s3_write_buffer_size, 8 * kMiB);
 
@@ -205,7 +197,7 @@ TEST(S3WriteBufferConfigTest, ValidateRuntimeUpdates) {
     }
 
     // Reject upload buffers smaller than one cache block.
-    config::file_cache_each_block_size = 8 * kMiB;
+    test::set_config(config::file_cache_each_block_size, 8 * kMiB);
     EXPECT_TRUE(config::set_config("s3_write_buffer_size", "4194304")
                         .is<ErrorCode::INVALID_ARGUMENT>());
     EXPECT_EQ(config::s3_write_buffer_size, 8 * kMiB);
@@ -213,14 +205,14 @@ TEST(S3WriteBufferConfigTest, ValidateRuntimeUpdates) {
     EXPECT_EQ(config::s3_write_buffer_size, 16 * kMiB);
 
     // Reject an invalid block size before evaluating the modulo operation.
-    config::file_cache_each_block_size = 0;
+    test::set_config(config::file_cache_each_block_size, 0);
     EXPECT_TRUE(config::set_config("s3_write_buffer_size", "8388608")
                         .is<ErrorCode::INVALID_ARGUMENT>());
     EXPECT_EQ(config::s3_write_buffer_size, 16 * kMiB);
 
     // Preserve the existing behavior when File Cache is disabled.
-    config::enable_file_cache = false;
-    config::file_cache_each_block_size = kMiB;
+    test::set_config(config::enable_file_cache, false);
+    test::set_config(config::file_cache_each_block_size, kMiB);
     ASSERT_TRUE(config::set_config("s3_write_buffer_size", "5767168").ok());
     EXPECT_EQ(config::s3_write_buffer_size, 5 * kMiB + kMiB / 2);
 }

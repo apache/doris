@@ -61,6 +61,7 @@
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "testutil/variant_util.h"
 
@@ -110,7 +111,7 @@ protected:
         ASSERT_TRUE(_data_dir->init(true).ok());
         ExecEnv::GetInstance()->set_storage_engine(std::move(engine));
 
-        // config::enable_ordered_data_compaction = false;
+        // test::set_config(config::enable_ordered_data_compaction, false);
     }
 
     void TearDown() override {
@@ -461,7 +462,7 @@ TEST_F(VariantDocModeCompactionTest, variant_doc_mode_compaction_merge_10_segmen
     CumulativeCompaction cu_compaction(*engine_ref, tablet);
     cu_compaction._input_rowsets = std::move(input_rowsets);
 
-    config::enable_variant_doc_sparse_write_subcolumns = true;
+    test::set_config(config::enable_variant_doc_sparse_write_subcolumns, true);
     std::cout << "variant start compaction" << std::endl;
     auto start = std::chrono::steady_clock::now();
     auto st = cu_compaction.CompactionMixin::execute_compact();

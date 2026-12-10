@@ -19,12 +19,15 @@ package org.apache.doris.job.extensions.insert.streaming;
 
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.cloud.proto.Cloud;
+import org.apache.doris.cloud.rpc.MetaServiceProxy;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.job.base.AbstractJob;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.cdc.request.CommitOffsetRequest;
 import org.apache.doris.job.cdc.split.BinlogSplit;
@@ -46,6 +49,7 @@ import org.apache.doris.nereids.exceptions.ParseException;
 import org.apache.doris.nereids.trees.plans.commands.AlterJobCommand;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.tablefunction.CdcStreamTableValuedFunction;
 import org.apache.doris.tablefunction.S3TableValuedFunction;
 import org.apache.doris.transaction.GlobalTransactionMgrIface;
@@ -57,6 +61,11 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -741,6 +750,66 @@ public class StreamingInsertJobOffsetPersistenceTest {
     }
 
     @Test
+    public void testTvfJobImageRestoresFirstBinlogAfterSnapshotCommit() throws Exception {
+        Map<String, String> source = new HashMap<>();
+        source.put(DataSourceConfigKeys.TYPE, "postgres");
+        source.put(DataSourceConfigKeys.JDBC_URL, "jdbc:postgresql://127.0.0.1:5432/source_db");
+        source.put(DataSourceConfigKeys.SCHEMA, "public");
+        source.put(DataSourceConfigKeys.TABLE, "orders");
+        source.put(DataSourceConfigKeys.OFFSET, DataSourceConfigKeys.OFFSET_INITIAL);
+        for (boolean compact : new boolean[] {false, true}) {
+            StreamingInsertJob job = new StreamingInsertJob();
+            job.setJobId(9001L);
+            job.setJobStatus(JobStatus.RUNNING);
+            Deencapsulation.setField(job, "tvfType", CdcStreamTableValuedFunction.NAME);
+            Deencapsulation.setField(job, "syncTables", Collections.singletonList("orders"));
+            job.offsetProvider = new JdbcTvfSourceOffsetProvider();
+            job.offsetProvider.ensureInitialized(job.getJobId(), source);
+
+            String progress = compact ? "[{\"splitId\":\"public.orders:1\",\"lsn\":\"100\",\"_compact\":\"1\"}]"
+                    : "[{\"splitId\":\"public.orders:0\",\"lsn\":\"100\"},"
+                            + "{\"splitId\":\"public.orders:1\",\"lsn\":\"200\"}]";
+            TransactionState txn = Mockito.mock(TransactionState.class);
+            Mockito.when(txn.getTxnCommitAttachment()).thenReturn(new StreamingTaskTxnCommitAttachment(
+                    job.getJobId(), 1017L, 2L, 0L, 0L, 0L, 0L, progress));
+            job.replayOnCommitted(txn);
+
+            ByteArrayOutputStream image = new ByteArrayOutputStream();
+            job.write(new DataOutputStream(image));
+            StreamingInsertJob restored = (StreamingInsertJob) AbstractJob.readFields(
+                    new DataInputStream(new ByteArrayInputStream(image.toByteArray())));
+            Assertions.assertEquals(job.getOffsetProviderPersist(), restored.getOffsetProviderPersist());
+            JdbcTvfSourceOffsetProvider provider = (JdbcTvfSourceOffsetProvider) restored.offsetProvider;
+            Assertions.assertNull(provider.getCurrentOffset());
+            Deencapsulation.setField(restored, "originTvfProps", source);
+
+            SnapshotSplit first = new SnapshotSplit("public.orders:0", "public.orders",
+                    Collections.singletonList("id"), null, new Object[] {10}, null);
+            SnapshotSplit last = new SnapshotSplit("public.orders:1", "public.orders",
+                    Collections.singletonList("id"), new Object[] {10}, null, null);
+            try (MockedStatic<StreamingJobUtils> utils = Mockito.mockStatic(StreamingJobUtils.class)) {
+                utils.when(() -> StreamingJobUtils.restoreSplitsToJob(job.getJobId()))
+                        .thenReturn(Collections.singletonMap("orders", Arrays.asList(first, last)));
+                restored.replayOffsetProviderIfNeed();
+            }
+
+            JdbcOffset next = (JdbcOffset) provider.getNextOffset(null, source);
+            Assertions.assertFalse(next.snapshotSplit());
+            BinlogSplit binlog = (BinlogSplit) next.getSplits().get(0);
+            List<SnapshotSplit> finished = binlog.getFinishedSplits();
+            Assertions.assertNotNull(finished);
+            Assertions.assertEquals(2, finished.size());
+            Assertions.assertEquals("public.orders:0", finished.get(0).getSplitId());
+            Assertions.assertArrayEquals(new Object[] {10}, finished.get(0).getSplitEnd());
+            Assertions.assertEquals(Collections.singletonMap("lsn", "100"), finished.get(0).getHighWatermark());
+            Assertions.assertEquals("public.orders:1", finished.get(1).getSplitId());
+            Assertions.assertArrayEquals(new Object[] {10}, finished.get(1).getSplitStart());
+            Assertions.assertEquals(Collections.singletonMap("lsn", compact ? "100" : "200"),
+                    finished.get(1).getHighWatermark());
+        }
+    }
+
+    @Test
     public void testReplayUpdatedPreservesTablesWhenMissing() {
         TestStreamingInsertJob job = newJob(new JdbcSourceOffsetProvider(), 1015L);
         Deencapsulation.setField(job, "syncTables", List.of("retained", "added"));
@@ -784,6 +853,150 @@ public class StreamingInsertJobOffsetPersistenceTest {
         alterOffset(pauseRecord, "{\"fileName\":\"100.csv\"}");
         job.replayOnUpdated(pauseRecord);
         Assertions.assertEquals("{\"fileName\":\"100.csv\"}", provider.getShowCurrentOffset());
+    }
+
+
+    @Test
+    public void testCloudFromToAlterOffsetDoesNotResetMsProgress() throws Exception {
+        JdbcSourceOffsetProvider provider = new JdbcSourceOffsetProvider(
+                9001L, DataSourceType.POSTGRES, Collections.emptyMap());
+        TestStreamingInsertJob job = newJob(provider, 1022L);
+        Deencapsulation.setField(job, "dbId", 1L);
+        MetaServiceProxy ms = Mockito.mock(MetaServiceProxy.class);
+        Mockito.when(ms.resetStreamingJobOffset(Mockito.any())).thenReturn(
+                Cloud.ResetStreamingJobOffsetResponse.newBuilder()
+                        .setStatus(Cloud.MetaServiceResponseStatus.newBuilder().setCode(Cloud.MetaServiceCode.OK))
+                        .build());
+        try (MockedStatic<Config> config = Mockito.mockStatic(Config.class);
+                MockedStatic<MetaServiceProxy> proxy = Mockito.mockStatic(MetaServiceProxy.class);
+                MockedStatic<FrontendOptions> frontend = Mockito.mockStatic(FrontendOptions.class)) {
+            config.when(Config::isCloudMode).thenReturn(true);
+            proxy.when(MetaServiceProxy::getInstance).thenReturn(ms);
+            frontend.when(FrontendOptions::getLocalHostAddressCached).thenReturn("127.0.0.1");
+
+            alterOffset(job, "{\"lsn\":\"1001\"}");
+
+            Assertions.assertEquals("1001", parsePersistedLsn(job));
+            Assertions.assertEquals(1, job.journalCount);
+            Mockito.verifyNoInteractions(ms);
+        }
+    }
+
+    @Test
+    public void testCloudFromToRecoveryIgnoresStaleMsProgress() throws Exception {
+        for (int recovery = 0; recovery < 3; recovery++) {
+            JdbcSourceOffsetProvider provider = new JdbcSourceOffsetProvider(
+                    9001L, DataSourceType.POSTGRES, Collections.emptyMap());
+            TestStreamingInsertJob job = newJob(provider, 1023L);
+            Deencapsulation.setField(job, "dbId", 1L);
+            Deencapsulation.setField(job, "dataSourceType", DataSourceType.POSTGRES);
+            Deencapsulation.setField(job, "sourceProperties",
+                    Map.of(DataSourceConfigKeys.JDBC_URL, "jdbc:postgresql://127.0.0.1:5432/source_db"));
+            // Reproduce a historical ALTER checkpoint, followed by successful consumption.
+            alterOffset(job, "{\"lsn\":\"1001\"}");
+            job.setJobStatus(JobStatus.RUNNING);
+            job.commitOffset(binlogRequest(1023L, "1100"));
+            job.setJobStatus(JobStatus.PAUSED);
+            String persisted = job.getOffsetProviderPersist();
+            StreamingInsertJob imageJob = new StreamingInsertJob();
+            Deencapsulation.setField(imageJob, "jobId", 9001L);
+            Deencapsulation.setField(imageJob, "dbId", 1L);
+            Deencapsulation.setField(imageJob, "dataSourceType", DataSourceType.POSTGRES);
+            Deencapsulation.setField(imageJob, "sourceProperties", job.getSourceProperties());
+            Deencapsulation.setField(imageJob, "properties", new HashMap<>(job.getProperties()));
+            imageJob.setJobStatus(JobStatus.PAUSED);
+            imageJob.setOffsetProviderPersist(persisted);
+            StreamingInsertJob record = GsonUtils.GSON.fromJson(
+                    GsonUtils.GSON.toJson(imageJob, StreamingInsertJob.class), StreamingInsertJob.class);
+            StreamingInsertJob recovering;
+            if (recovery == 0) {
+                recovering = job;
+            } else if (recovery == 1) {
+                // Restart from an image containing the latest checkpoint and the old property.
+                recovering = record;
+            } else {
+                // Replay an update journal onto an earlier job state.
+                recovering = newJob(new JdbcSourceOffsetProvider(
+                        9001L, DataSourceType.POSTGRES, Collections.emptyMap()), 1023L);
+                Deencapsulation.setField(recovering, "dbId", 1L);
+                recovering.replayOnUpdated(record);
+            }
+            StreamingInsertJob resumed = Mockito.spy(recovering);
+            Deencapsulation.setField(resumed, "dataSourceType", DataSourceType.POSTGRES);
+            Mockito.doNothing().when(resumed).advanceSplitsIfNeed();
+            Mockito.doNothing().when(resumed).logUpdateOperation();
+            Mockito.doReturn(new NoopStreamingMultiTblTask(1024L)).when(resumed).createStreamingTask();
+            MetaServiceProxy ms = Mockito.mock(MetaServiceProxy.class);
+            Mockito.when(ms.getStreamingTaskCommitAttach(Mockito.any())).thenReturn(
+                    cloudProgress("[{\"splitId\":\"binlog-split\",\"lsn\":\"1001\"}]"));
+            try (MockedStatic<Config> config = Mockito.mockStatic(Config.class);
+                    MockedStatic<MetaServiceProxy> proxy = Mockito.mockStatic(MetaServiceProxy.class);
+                    MockedStatic<FrontendOptions> frontend = Mockito.mockStatic(FrontendOptions.class)) {
+                config.when(Config::isCloudMode).thenReturn(true);
+                proxy.when(MetaServiceProxy::getInstance).thenReturn(ms);
+                frontend.when(FrontendOptions::getLocalHostAddressCached).thenReturn("127.0.0.1");
+                AlterJobCommand command = new AlterJobCommand("test_job", Map.of("max_interval", "60"),
+                        null, null, null, Collections.emptyMap(), Collections.emptyMap());
+                resumed.alterJob(command);
+                resumed.setJobStatus(JobStatus.PENDING);
+
+                new StreamingJobSchedulerTask(resumed).run();
+
+                Assertions.assertEquals(JobStatus.RUNNING, resumed.getJobStatus());
+                Assertions.assertEquals(persisted, resumed.getOffsetProviderPersist());
+                JdbcSourceOffsetProvider restored = Deencapsulation.getField(resumed, "offsetProvider");
+                Assertions.assertEquals("1100",
+                        GsonUtils.GSON.fromJson(restored.getShowCurrentOffset(), Map.class).get("lsn"));
+                Assertions.assertEquals("{\"lsn\":\"1001\"}",
+                        resumed.getProperties().get(StreamingJobProperties.OFFSET_PROPERTY));
+                Mockito.verifyNoInteractions(ms);
+            }
+        }
+    }
+
+    @Test
+    public void testCloudTvfStillResetsAndRestoresMsProgress() throws Exception {
+        TestStreamingInsertJob job = newJob(new S3SourceOffsetProvider(), 1025L);
+        Deencapsulation.setField(job, "dbId", 1L);
+        Deencapsulation.setField(job, "tvfType", S3TableValuedFunction.NAME);
+        MetaServiceProxy ms = Mockito.mock(MetaServiceProxy.class);
+        Mockito.when(ms.resetStreamingJobOffset(Mockito.any())).thenReturn(
+                Cloud.ResetStreamingJobOffsetResponse.newBuilder()
+                        .setStatus(Cloud.MetaServiceResponseStatus.newBuilder().setCode(Cloud.MetaServiceCode.OK))
+                        .build());
+        Mockito.when(ms.getStreamingTaskCommitAttach(Mockito.any())).thenReturn(
+                cloudProgress("{\"endFile\":\"1100.csv\"}"));
+        try (MockedStatic<Config> config = Mockito.mockStatic(Config.class);
+                MockedStatic<MetaServiceProxy> proxy = Mockito.mockStatic(MetaServiceProxy.class);
+                MockedStatic<FrontendOptions> frontend = Mockito.mockStatic(FrontendOptions.class)) {
+            config.when(Config::isCloudMode).thenReturn(true);
+            proxy.when(MetaServiceProxy::getInstance).thenReturn(ms);
+            frontend.when(FrontendOptions::getLocalHostAddressCached).thenReturn("127.0.0.1");
+
+            alterOffset(job, "{\"fileName\":\"1001.csv\"}");
+            Assertions.assertEquals("{\"fileName\":\"1001.csv\"}", job.offsetProvider.getShowCurrentOffset());
+            Mockito.verify(ms).resetStreamingJobOffset(Mockito.argThat(
+                    request -> request.getJobId() == 9001L && request.getOffset().contains("1001.csv")));
+
+            job.replayOnCloudMode();
+
+            Assertions.assertEquals("{\"fileName\":\"1100.csv\"}", job.offsetProvider.getShowCurrentOffset());
+            Assertions.assertTrue(job.getOffsetProviderPersist().contains("1100.csv"));
+            Mockito.verify(ms).getStreamingTaskCommitAttach(Mockito.any());
+        }
+    }
+
+    private static String parsePersistedLsn(StreamingInsertJob job) {
+        JdbcSourceOffsetProvider persisted = GsonUtils.GSON.fromJson(
+                job.getOffsetProviderPersist(), JdbcSourceOffsetProvider.class);
+        return persisted.getBinlogOffsetPersist().get("lsn");
+    }
+
+    private static Cloud.GetStreamingTaskCommitAttachResponse cloudProgress(String offset) {
+        return Cloud.GetStreamingTaskCommitAttachResponse.newBuilder()
+                .setStatus(Cloud.MetaServiceResponseStatus.newBuilder().setCode(Cloud.MetaServiceCode.OK))
+                .setCommitAttach(Cloud.StreamingTaskCommitAttachmentPB.newBuilder().setOffset(offset))
+                .build();
     }
 
     private static void alterOffset(StreamingInsertJob job, String offset) throws Exception {

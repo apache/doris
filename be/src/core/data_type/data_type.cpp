@@ -21,6 +21,7 @@
 #include "core/data_type/data_type.h"
 
 #include <fmt/format.h>
+#include <gen_cpp/Types_types.h>
 #include <gen_cpp/data.pb.h>
 #include <gen_cpp/types.pb.h>
 
@@ -32,6 +33,7 @@
 #include "core/column/column.h"
 #include "core/column/column_const.h"
 #include "core/data_type/define_primitive_type.h"
+#include "core/data_type/primitive_type_thrift.h"
 #include "core/data_type/storage_field_type.h"
 #include "core/data_type_serde/data_type_serde.h"
 #include "core/field.h"
@@ -248,6 +250,37 @@ std::string IDataType::to_string(const IColumn& column, size_t row_num) const {
     format_options.timezone = &timezone;
     return to_string(column, row_num, format_options);
 }
+
+TTypeDesc IDataType::to_thrift() const {
+    TTypeDesc thrift_type;
+    to_thrift(thrift_type);
+    return thrift_type;
+}
+
+void IDataType::to_thrift(TTypeDesc& thrift_type) const {
+    thrift_type.types.push_back(TTypeNode());
+    TTypeNode& node = thrift_type.types.back();
+    to_thrift(thrift_type, node);
+}
+
+void IDataType::to_thrift(TTypeDesc& thrift_type, TTypeNode& node) const {
+    if (!is_complex_type(get_primitive_type())) {
+        node.type = TTypeNodeType::SCALAR;
+        node.__set_scalar_type(TScalarType());
+        TScalarType& scalar_type = node.scalar_type;
+        scalar_type.__set_type(doris::to_thrift(get_primitive_type()));
+        if (get_primitive_type() == TYPE_DECIMALV2 || get_primitive_type() == TYPE_DECIMAL32 ||
+            get_primitive_type() == TYPE_DECIMAL64 || get_primitive_type() == TYPE_DECIMAL128I ||
+            get_primitive_type() == TYPE_DECIMAL256) {
+            scalar_type.__set_precision(get_precision());
+            scalar_type.__set_scale(get_scale());
+        } else if (get_primitive_type() == TYPE_DATETIMEV2 ||
+                   get_primitive_type() == TYPE_TIMESTAMPTZ) {
+            scalar_type.__set_scale(get_scale());
+        }
+    }
+}
+
 #endif
 
 } // namespace doris

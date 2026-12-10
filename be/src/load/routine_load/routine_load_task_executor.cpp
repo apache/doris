@@ -377,7 +377,7 @@ Status RoutineLoadTaskExecutor::submit_task(const TRoutineLoadTask& task) {
                     ctx->exec_env()->new_load_stream_mgr()->remove(ctx->id);
                     _task_map.erase(ctx->id);
                     LOG(INFO) << "finished routine load task " << ctx->brief()
-                              << ", status: " << ctx->status
+                              << ", status: " << ctx->status.status()
                               << ", current tasks num: " << _task_map.size();
                 }))) {
         // failed to submit task, clear and return
@@ -596,7 +596,7 @@ void RoutineLoadTaskExecutor::exec_task(std::shared_ptr<StreamLoadContext> ctx,
 void RoutineLoadTaskExecutor::err_handler(std::shared_ptr<StreamLoadContext> ctx, const Status& st,
                                           const std::string& err_msg) {
     LOG(WARNING) << err_msg << ", routine load task: " << ctx->brief(true);
-    ctx->status = st;
+    ctx->status.update(st);
     if (ctx->need_rollback) {
         _exec_env->stream_load_executor()->rollback_txn(ctx.get());
         ctx->need_rollback = false;

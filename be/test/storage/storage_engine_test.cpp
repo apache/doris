@@ -35,6 +35,7 @@
 #include "storage/data_dir.h"
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_meta_manager.h"
+#include "testutil/test_config.h"
 #include "util/threadpool.h"
 
 namespace doris {
@@ -43,7 +44,7 @@ using namespace config;
 class StorageEngineTest : public testing::Test {
 public:
     virtual void SetUp() {
-        _engine_data_path = "./be/test/storage/test_data/converter_test_data/tmp";
+        _engine_data_path = "./ut_dir/storage_engine_test";
         auto st = io::global_local_filesystem()->delete_directory(_engine_data_path);
         ASSERT_TRUE(st.ok()) << st;
         st = io::global_local_filesystem()->create_directory(_engine_data_path);
@@ -69,6 +70,8 @@ public:
 };
 
 TEST_F(StorageEngineTest, TestBrokenDisk) {
+    // The engine records broken paths in config::broken_storage_path.
+    test::expect_config_change(config::broken_storage_path);
     std::string path = config::custom_config_dir + "/be_custom.conf";
 
     std::error_code ec;

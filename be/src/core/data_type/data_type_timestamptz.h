@@ -20,8 +20,6 @@
 
 #pragma once
 
-#include <gen_cpp/Types_types.h>
-
 #include <boost/iterator/iterator_facade.hpp>
 #include <memory>
 #include <string>

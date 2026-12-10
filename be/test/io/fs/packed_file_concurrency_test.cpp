@@ -77,6 +77,7 @@
 #include "runtime/exec_env.h"
 #include "runtime/thread_context.h"
 #include "testutil/mock/obj_storage_client_test_stub.h"
+#include "testutil/test_config.h"
 #include "util/slice.h"
 #include "util/threadpool.h"
 
@@ -610,40 +611,25 @@ protected:
 
     void SetUp() override {
         reset_mock_s3_store();
-        _old_small_threshold = config::small_file_threshold_bytes;
-        _old_merge_threshold = config::packed_file_size_threshold_bytes;
-        _old_cleanup_seconds = config::uploaded_file_retention_seconds;
-        _old_time_threshold = config::packed_file_time_threshold_ms;
-        _old_enable_file_cache = config::enable_file_cache;
-
-        config::small_file_threshold_bytes = kLargeThreshold;
-        config::packed_file_size_threshold_bytes = kLargeThreshold * 2;
-        config::uploaded_file_retention_seconds = 10;
-        config::packed_file_time_threshold_ms = 1;
-        config::enable_file_cache = true;
 
         reset_manager_state(PackedFileManager::instance());
         PackedFileManager::instance()->start_background_manager();
     }
 
-    void TearDown() override {
-        config::small_file_threshold_bytes = _old_small_threshold;
-        config::packed_file_size_threshold_bytes = _old_merge_threshold;
-        config::uploaded_file_retention_seconds = _old_cleanup_seconds;
-        config::packed_file_time_threshold_ms = _old_time_threshold;
-        config::enable_file_cache = _old_enable_file_cache;
-        reset_manager_state(PackedFileManager::instance());
-    }
+    void TearDown() override { reset_manager_state(PackedFileManager::instance()); }
 
     static std::shared_ptr<ObjStorageFileSystem> _s3_fs;
 
 private:
-    int64_t _old_small_threshold = 0;
-    int64_t _old_merge_threshold = 0;
-    int64_t _old_cleanup_seconds = 0;
-    int64_t _old_time_threshold = 0;
-    bool _old_enable_file_cache = false;
 };
+
+DORIS_TEST_SUITE_CONFIG(MergeFileConcurrencyTest) {
+    config::small_file_threshold_bytes = kLargeThreshold;
+    config::packed_file_size_threshold_bytes = kLargeThreshold * 2;
+    config::uploaded_file_retention_seconds = 10;
+    config::packed_file_time_threshold_ms = 1;
+    config::enable_file_cache = true;
+}
 
 std::shared_ptr<ObjStorageFileSystem> MergeFileConcurrencyTest::_s3_fs;
 

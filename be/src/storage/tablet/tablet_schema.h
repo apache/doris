@@ -17,8 +17,6 @@
 
 #pragma once
 
-#include <gen_cpp/AgentService_types.h>
-#include <gen_cpp/Types_types.h>
 #include <gen_cpp/olap_common.pb.h>
 #include <gen_cpp/olap_file.pb.h>
 #include <gen_cpp/segment_v2.pb.h>
@@ -184,7 +182,6 @@ public:
     static std::string get_string_by_aggregation_type(FieldAggregationMethod aggregation_type);
     static FieldType get_field_type_by_string(const std::string& str);
     static FieldAggregationMethod get_aggregation_type_by_string(const std::string& str);
-    static uint32_t get_field_length_by_type(TPrimitiveType::type type, uint32_t string_length);
     bool is_row_store_column() const;
     std::string get_aggregation_name() const { return _aggregation_name; }
     bool get_result_is_nullable() const { return _result_is_nullable; }
@@ -649,8 +646,6 @@ public:
     const TabletIndex* get_ngram_bf_index(int32_t col_unique_id) const;
     double get_bloom_filter_fpp(int32_t col_unique_id) const;
     double get_bloom_filter_fpp(const TabletColumn& column) const;
-    const TabletIndex* get_index(int32_t col_unique_id, IndexType index_type,
-                                 const std::string& suffix_path) const;
     void update_indexes_from_thrift(const std::vector<doris::TOlapTableIndex>& indexes);
     // If schema version is not set, it should be -1
     int32_t schema_version() const { return _schema_version; }

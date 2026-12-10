@@ -26,6 +26,7 @@
 #include "common/config.h"
 #include "common/status.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/jdbc_utils.h"
 
 namespace doris {
@@ -36,7 +37,6 @@ protected:
 
     void SetUp() override {
         // Save original config and environment
-        original_jdbc_drivers_dir_ = config::jdbc_drivers_dir;
         const char* original_doris_home = getenv("DORIS_HOME");
         if (original_doris_home != nullptr) {
             original_doris_home_ = original_doris_home;
@@ -54,7 +54,6 @@ protected:
 
     void TearDown() override {
         // Restore original config and environment
-        config::jdbc_drivers_dir = original_jdbc_drivers_dir_;
 
         if (has_original_doris_home_) {
             setenv("DORIS_HOME", original_doris_home_.c_str(), 1);
@@ -79,7 +78,6 @@ protected:
         return (second_temp_home_ / "jdbc_drivers").string();
     }
 
-    std::string original_jdbc_drivers_dir_;
     std::string original_doris_home_;
     bool has_original_doris_home_ = false;
     std::filesystem::path temp_home_;
@@ -110,7 +108,7 @@ TEST_F(JdbcUtilsTest, TestResolveDriverUrlWithRelativeUrl) {
     std::string result_url;
 
     // Set config to default value to trigger the default directory logic
-    config::jdbc_drivers_dir = default_driver_dir();
+    test::set_config(config::jdbc_drivers_dir, default_driver_dir());
 
     // Create the target directory and file for testing
     std::string dir = default_driver_dir();
@@ -135,7 +133,7 @@ TEST_F(JdbcUtilsTest, TestResolveDriverUrlWithRelativeUrl) {
 
 // Test resolve_driver_url with default directory
 TEST_F(JdbcUtilsTest, TestResolveWithDefaultConfig) {
-    config::jdbc_drivers_dir = default_driver_dir();
+    test::set_config(config::jdbc_drivers_dir, default_driver_dir());
 
     // Create the target directory and file for testing
     std::string dir = default_driver_dir();
@@ -159,7 +157,7 @@ TEST_F(JdbcUtilsTest, TestResolveWithDefaultConfig) {
 
 TEST_F(JdbcUtilsTest, TestResolveWithCustomConfig) {
     // Set custom JDBC drivers directory
-    config::jdbc_drivers_dir = "/custom/jdbc/path";
+    test::set_config(config::jdbc_drivers_dir, "/custom/jdbc/path");
 
     std::string result_url;
     Status status = JdbcUtils::resolve_driver_url("postgres-driver.jar", &result_url);
@@ -169,7 +167,7 @@ TEST_F(JdbcUtilsTest, TestResolveWithCustomConfig) {
 }
 
 TEST_F(JdbcUtilsTest, TestDefaultDirectoryFileExistsPath) {
-    config::jdbc_drivers_dir = default_driver_dir();
+    test::set_config(config::jdbc_drivers_dir, default_driver_dir());
 
     std::string dir = default_driver_dir();
     std::string file_path = dir + "/existing-driver.jar";
@@ -191,7 +189,7 @@ TEST_F(JdbcUtilsTest, TestDefaultDirectoryFileExistsPath) {
 }
 
 TEST_F(JdbcUtilsTest, TestFallbackToOldDirectory) {
-    config::jdbc_drivers_dir = default_driver_dir();
+    test::set_config(config::jdbc_drivers_dir, default_driver_dir());
 
     // Create only the old directory and file (not the new one)
     std::string old_dir = old_driver_dir();
@@ -216,7 +214,7 @@ TEST_F(JdbcUtilsTest, TestFallbackToOldDirectory) {
 TEST_F(JdbcUtilsTest, TestPathConstruction) {
     std::filesystem::create_directories(second_temp_home_);
     setenv("DORIS_HOME", second_temp_home_.c_str(), 1);
-    config::jdbc_drivers_dir = second_default_driver_dir();
+    test::set_config(config::jdbc_drivers_dir, second_default_driver_dir());
 
     std::string old_dir = second_old_driver_dir();
     std::string file_path = old_dir + "/test.jar";
@@ -241,7 +239,7 @@ TEST_F(JdbcUtilsTest, TestEdgeCases) {
     std::string result_url;
 
     // Test empty URL - treated as relative, should go through resolve logic
-    config::jdbc_drivers_dir = "/custom/path";
+    test::set_config(config::jdbc_drivers_dir, "/custom/path");
     Status status = JdbcUtils::resolve_driver_url("", &result_url);
     EXPECT_TRUE(status.ok());
 
@@ -255,7 +253,7 @@ TEST_F(JdbcUtilsTest, TestEdgeCases) {
 }
 
 TEST_F(JdbcUtilsTest, TestMultipleCallsConsistency) {
-    config::jdbc_drivers_dir = default_driver_dir();
+    test::set_config(config::jdbc_drivers_dir, default_driver_dir());
 
     std::string dir = default_driver_dir();
     std::string file_path = dir + "/same-driver.jar";
@@ -294,7 +292,7 @@ TEST_F(JdbcUtilsTest, TestUrlDetectionLogic) {
     }
 
     // Test patterns that should be treated as relative
-    config::jdbc_drivers_dir = "/custom/path";
+    test::set_config(config::jdbc_drivers_dir, "/custom/path");
     std::vector<std::string> relative_urls = {"driver.jar", "path/driver.jar", "invalid:no-slash"};
 
     for (const auto& url : relative_urls) {

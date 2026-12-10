@@ -23,10 +23,13 @@
 #include "runtime/exec_env.h"
 #include "runtime/memory/cache_manager.h"
 #include "storage/cache/page_cache.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
-// Give a test a cold data-page cache without deleting the cache owned by the test runner.
+// Give a test a cold data-page cache without deleting the cache owned by the test runner. Only for
+// use within a test (from the fixture's construction to its destruction): it turns the storage page
+// cache on through test::set_config() and puts the setting back when it goes away.
 class ScopedStoragePageCache {
 public:
     explicit ScopedStoragePageCache(size_t capacity = 64 * 1024 * 1024)
@@ -34,12 +37,12 @@ public:
               _previous_disabled(config::disable_storage_page_cache),
               _cache(capacity, 0, 0, StoragePageCache::kDefaultNumShards) {
         ExecEnv::GetInstance()->set_storage_page_cache(&_cache);
-        config::disable_storage_page_cache = false;
+        test::set_config(config::disable_storage_page_cache, false);
     }
 
     ~ScopedStoragePageCache() {
         ExecEnv::GetInstance()->set_storage_page_cache(_previous);
-        config::disable_storage_page_cache = _previous_disabled;
+        test::set_config(config::disable_storage_page_cache, _previous_disabled);
         // BE_TEST replaces registrations by cache type and skips unregistering on destruction.
         // Restore them too, so a later cache prune cannot visit this fixture's destroyed cache.
         if (_previous != nullptr) {

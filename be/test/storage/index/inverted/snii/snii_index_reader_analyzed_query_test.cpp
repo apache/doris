@@ -49,6 +49,7 @@
 #include "storage/index/inverted/snii/writer/snii_compound_writer.h"
 #include "storage/olap_common.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 
 // The analyzed query entry: the caller hands the reader terms it already
@@ -572,7 +573,7 @@ TEST_F(SniiIndexReaderAnalyzedQueryTest, SparseNormsScoreLikeDenseNorms) {
     }
     const auto scores_of = [&](bool sparse, std::string_view name, int64_t* file_size) {
         const bool debug_points_were_enabled = config::enable_debug_points;
-        config::enable_debug_points = !sparse;
+        test::set_config(config::enable_debug_points, !sparse);
         DebugPoints::instance()->clear();
         if (!sparse) {
             DebugPoints::instance()->add("LogicalIndexWriter::build_norms_section.dense_norms");
@@ -580,7 +581,7 @@ TEST_F(SniiIndexReaderAnalyzedQueryTest, SparseNormsScoreLikeDenseNorms) {
         auto reader = open_reader(scored_segment_with_nulls_input(), name, _text_meta,
                                   InvertedIndexReaderType::FULLTEXT);
         DebugPoints::instance()->clear();
-        config::enable_debug_points = debug_points_were_enabled;
+        test::set_config(config::enable_debug_points, debug_points_were_enabled);
         assert_ok(io::global_local_filesystem()->file_size(
                 InvertedIndexDescriptor::get_index_file_path_v2(std::string(kTestDir) + "/" +
                                                                 std::string(name)),

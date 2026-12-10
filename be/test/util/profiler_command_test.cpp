@@ -26,6 +26,7 @@
 #include "agent/utils.h"
 #include "common/config.h"
 #include "runtime/memory/heap_profiler.h"
+#include "testutil/test_config.h"
 #include "util/pprof_utils.h"
 
 namespace doris {
@@ -36,7 +37,6 @@ protected:
     void SetUp() override {
         _old_home = getenv("DORIS_HOME");
         _old_path = getenv("PATH");
-        _old_profile_dir = config::pprof_profile_dir;
         std::string pattern =
                 (std::filesystem::current_path() / "profiler_command.XXXXXX").string();
         ASSERT_NE(mkdtemp(pattern.data()), nullptr);
@@ -44,7 +44,7 @@ protected:
         _home = _root / "tools 'one''two' $(printf injected)";
         _profile_dir = _root / "profiles 'one''two' $(printf injected);#";
         std::filesystem::create_directories(_profile_dir);
-        config::pprof_profile_dir = _profile_dir.string();
+        test::set_config(config::pprof_profile_dir, _profile_dir.string());
         ASSERT_EQ(setenv("DORIS_HOME", _home.c_str(), 1), 0);
         ASSERT_EQ(setenv("PATH", (_home.string() + "/bin:" + _old_path).c_str(), 1), 0);
         write_tool(_home / "bin/jeprof", "printf '%s\\n' \"$@\"\n");
@@ -72,7 +72,6 @@ esac
     void TearDown() override {
         EXPECT_EQ(setenv("DORIS_HOME", _old_home.c_str(), 1), 0);
         EXPECT_EQ(setenv("PATH", _old_path.c_str(), 1), 0);
-        config::pprof_profile_dir = _old_profile_dir;
         std::filesystem::remove_all(_root);
     }
 
@@ -90,7 +89,6 @@ esac
     std::filesystem::path _profile_dir;
     std::string _old_home;
     std::string _old_path;
-    std::string _old_profile_dir;
 };
 
 TEST_F(ProfilerCommandTest, JeprofKeepsPathsLiteral) {

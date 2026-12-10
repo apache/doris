@@ -20,6 +20,7 @@
 #include <limits>
 #include <vector>
 
+#include "testutil/test_config.h"
 #include "util/bit_stream_utils.inline.h"
 #include "util/faststring.h"
 
@@ -118,11 +119,12 @@ TEST(BitPackingTest, PdepUnpackTruncatedInput) {
 }
 
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-TEST(BitPackingTest, DisableBmi2Optimizations) {
-    const bool was_enabled = config::enable_bmi2_optimizations;
+DORIS_TEST_CONFIG(BitPackingTest, DisableBmi2Optimizations) {
     config::enable_bmi2_optimizations = false;
+}
+
+TEST(BitPackingTest, DisableBmi2Optimizations) {
     EXPECT_FALSE(PdepUnpack::is_supported());
-    config::enable_bmi2_optimizations = was_enabled;
 }
 #endif
 

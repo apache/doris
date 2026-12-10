@@ -49,9 +49,11 @@ public final class ConnectorScanRequest {
     private final Optional<ConnectorExpression> filter;
     private final long limit;
     private final long coarseSplitSize;
+    private final Optional<ConnectorVectorSearch> vectorSearch;
     private final List<String> requiredPartitions;
     private final boolean partitionsPrunedToEmpty;
     private final boolean countPushdown;
+    private final boolean countStarOnly;
     private final boolean aggregatePushdown;
     private final boolean explainOnly;
     private final Set<String> backendCapabilities;
@@ -59,16 +61,20 @@ public final class ConnectorScanRequest {
 
     private ConnectorScanRequest(ConnectorTableHandle tableHandle, List<ConnectorColumnHandle> columns,
             Optional<ConnectorExpression> filter, long limit, long coarseSplitSize, List<String> requiredPartitions,
-            boolean partitionsPrunedToEmpty, boolean countPushdown, boolean aggregatePushdown, boolean explainOnly,
-            Set<String> backendCapabilities, ConnectorScanContext scanContext) {
+            boolean partitionsPrunedToEmpty, boolean countPushdown, boolean countStarOnly,
+            boolean aggregatePushdown, boolean explainOnly,
+            Set<String> backendCapabilities, ConnectorScanContext scanContext,
+            Optional<ConnectorVectorSearch> vectorSearch) {
         this.tableHandle = tableHandle;
         this.columns = columns;
         this.filter = filter;
         this.limit = limit;
         this.coarseSplitSize = coarseSplitSize;
+        this.vectorSearch = vectorSearch;
         this.requiredPartitions = requiredPartitions;
         this.partitionsPrunedToEmpty = partitionsPrunedToEmpty;
         this.countPushdown = countPushdown;
+        this.countStarOnly = countStarOnly;
         this.aggregatePushdown = aggregatePushdown;
         this.explainOnly = explainOnly;
         this.backendCapabilities = backendCapabilities;
@@ -99,6 +105,10 @@ public final class ConnectorScanRequest {
     /** The filter remaining after pushdown, or empty when there is none to push. */
     public Optional<ConnectorExpression> getFilter() {
         return filter;
+    }
+
+    public Optional<ConnectorVectorSearch> getVectorSearch() {
+        return vectorSearch;
     }
 
     /** The maximum number of rows to return, or {@code -1} for no limit. */
@@ -150,6 +160,15 @@ public final class ConnectorScanRequest {
         return countPushdown;
     }
 
+    /**
+     * Whether this scan needs only row cardinality, with no value predicates left in the engine.
+     * Unlike metadata count pushdown, this fact also applies to batched and sampled scans. Tuple
+     * carrier columns remain in {@link #getColumns()}; they do not require value interpretation.
+     */
+    public boolean isCountStarOnly() {
+        return countStarOnly;
+    }
+
     /** Whether BE expects a no-grouping aggregate, including COUNT(column) or MIN/MAX. */
     public boolean isAggregatePushdown() {
         return aggregatePushdown;
@@ -188,8 +207,9 @@ public final class ConnectorScanRequest {
     /** This request with the partition set replaced — the batched scan's per-batch request. */
     public ConnectorScanRequest withRequiredPartitions(List<String> partitions) {
         return new ConnectorScanRequest(tableHandle, columns, filter, limit, coarseSplitSize,
-                normalizePartitions(partitions), partitionsPrunedToEmpty, countPushdown, aggregatePushdown, explainOnly,
-                backendCapabilities, scanContext);
+                normalizePartitions(partitions), partitionsPrunedToEmpty, countPushdown, countStarOnly,
+                aggregatePushdown, explainOnly,
+                backendCapabilities, scanContext, vectorSearch);
     }
 
     private static List<String> normalizePartitions(List<String> partitions) {
@@ -204,9 +224,11 @@ public final class ConnectorScanRequest {
         private Optional<ConnectorExpression> filter = Optional.empty();
         private long limit = -1;
         private long coarseSplitSize = -1;
+        private Optional<ConnectorVectorSearch> vectorSearch = Optional.empty();
         private List<String> requiredPartitions = Collections.emptyList();
         private boolean partitionsPrunedToEmpty;
         private boolean countPushdown;
+        private boolean countStarOnly;
         private boolean aggregatePushdown;
         private boolean explainOnly;
         private Set<String> backendCapabilities = Collections.emptySet();
@@ -219,6 +241,11 @@ public final class ConnectorScanRequest {
 
         public Builder filter(Optional<ConnectorExpression> filter) {
             this.filter = Objects.requireNonNull(filter, "filter");
+            return this;
+        }
+
+        public Builder vectorSearch(Optional<ConnectorVectorSearch> vectorSearch) {
+            this.vectorSearch = Objects.requireNonNull(vectorSearch, "vectorSearch");
             return this;
         }
 
@@ -249,6 +276,12 @@ public final class ConnectorScanRequest {
             return this;
         }
 
+        /** Records count-only carrier semantics without enabling metadata aggregation. */
+        public Builder countStarOnly(boolean countStarOnly) {
+            this.countStarOnly = countStarOnly;
+            return this;
+        }
+
         /** Records a no-grouping aggregate that the backend will execute in this scan. */
         public Builder aggregatePushdown(boolean aggregatePushdown) {
             this.aggregatePushdown = aggregatePushdown;
@@ -275,8 +308,9 @@ public final class ConnectorScanRequest {
 
         public ConnectorScanRequest build() {
             return new ConnectorScanRequest(tableHandle, columns, filter, limit, coarseSplitSize,
-                    requiredPartitions, partitionsPrunedToEmpty, countPushdown, aggregatePushdown, explainOnly,
-                    backendCapabilities, scanContext);
+                    requiredPartitions, partitionsPrunedToEmpty, countPushdown, countStarOnly,
+                    aggregatePushdown, explainOnly,
+                    backendCapabilities, scanContext, vectorSearch);
         }
     }
 }

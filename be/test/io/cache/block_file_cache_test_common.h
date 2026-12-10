@@ -93,26 +93,32 @@ extern void complete_into_memory(const io::FileBlocksHolder& holder);
 extern void test_file_cache(io::FileCacheType cache_type);
 extern void test_file_cache_memory_storage(io::FileCacheType cache_type);
 
-inline void wait_until_cache_ready(io::BlockFileCache& cache) {
-    for (int i = 0; i < 100; ++i) {
-        if (cache.get_async_open_success()) {
-            break;
+[[nodiscard]] inline testing::AssertionResult wait_until_cache_ready(
+        const io::BlockFileCache& cache,
+        std::chrono::milliseconds timeout = std::chrono::seconds(10)) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (!cache.get_async_open_success()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            return testing::AssertionFailure()
+                   << "Cache did not finish opening " << cache.get_base_path();
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    ASSERT_TRUE(cache.get_async_open_success());
+    return testing::AssertionSuccess();
+}
+
+// The config every suite built on BlockFileCacheTest starts from: each of them calls this from its
+// DORIS_TEST_SUITE_CONFIG. Evicting in advance is off, which keeps most cases simple to verify.
+inline void declare_block_file_cache_test_config() {
+    config::file_cache_enter_disk_resource_limit_mode_percent = 99;
+    config::file_cache_background_ttl_gc_interval_ms = 2000;
+    config::file_cache_background_ttl_info_update_interval_ms = 2000;
+    config::enable_evict_file_cache_in_advance = false;
 }
 
 class BlockFileCacheTest : public testing::Test {
 public:
     static void SetUpTestSuite() {
-        config::file_cache_enter_disk_resource_limit_mode_percent = 99;
-        config::file_cache_background_ttl_gc_interval_ms = 2000;
-        config::file_cache_background_ttl_info_update_interval_ms = 2000;
-        config::enable_evict_file_cache_in_advance = false; // disable evict in
-                                                            // advance for most
-                                                            // cases for simple
-                                                            // verification
         bool exists {false};
         ASSERT_TRUE(global_local_filesystem()->exists(caches_dir, &exists).ok());
         if (!exists) {
@@ -134,7 +140,6 @@ public:
         ExecEnv::GetInstance()->_file_cache_open_fd_cache = std::make_unique<io::FDCache>();
     }
     static void TearDownTestSuite() {
-        config::file_cache_enter_disk_resource_limit_mode_percent = 99;
         ExecEnv::GetInstance()->_file_cache_open_fd_cache.reset(nullptr);
     }
 

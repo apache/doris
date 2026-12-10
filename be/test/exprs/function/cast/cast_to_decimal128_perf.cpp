@@ -22,6 +22,7 @@
 
 #include "core/column/column_vector.h"
 #include "core/column/common_column_test.h"
+#include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/define_primitive_type.h"
 #include "core/data_type/primitive_type.h"
 #include "core/field.h"

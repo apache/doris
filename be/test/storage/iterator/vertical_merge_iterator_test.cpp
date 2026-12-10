@@ -28,6 +28,7 @@
 #include "core/column/column_decimal.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
+#include "testutil/test_config.h"
 #include "util/faststring.h"
 #include "util/rle_encoding.h"
 #include "util/simd/bits.h"
@@ -38,13 +39,10 @@ class SparseColumnOptimizationTest : public ::testing::Test {
 protected:
     void SetUp() override {
         // Enable sparse column optimization for tests (use max threshold to always enable)
-        original_threshold_percent_ = config::sparse_column_compaction_threshold_percent;
-        config::sparse_column_compaction_threshold_percent = 1.0;
     }
 
     void TearDown() override {
         // Reset to original value
-        config::sparse_column_compaction_threshold_percent = original_threshold_percent_;
     }
 
     // Helper function to create a nullable column with specific NULL pattern
@@ -139,9 +137,11 @@ protected:
         }
         return true;
     }
-
-    double original_threshold_percent_ = 0.0;
 };
+
+DORIS_TEST_SUITE_CONFIG(SparseColumnOptimizationTest) {
+    config::sparse_column_compaction_threshold_percent = 1.0;
+}
 
 TEST_F(SparseColumnOptimizationTest, AllNullColumn) {
     // Test Case 1: All NULL column
@@ -327,10 +327,12 @@ TEST_F(SparseColumnOptimizationTest, MultipleCopies) {
     EXPECT_EQ(count_non_null(result, 0, 15), 6); // 2 non-NULL per copy * 3 copies
 }
 
-TEST_F(SparseColumnOptimizationTest, DisabledOptimization) {
+DORIS_TEST_CONFIG(SparseColumnOptimizationTest, DisabledOptimization) {
     // Test with optimization disabled (threshold = 0 means disabled)
     config::sparse_column_compaction_threshold_percent = 0.0;
+}
 
+TEST_F(SparseColumnOptimizationTest, DisabledOptimization) {
     std::vector<Int64> values = {1, 2, 3, 4, 5};
     std::vector<bool> null_flags = {true, true, true, true, true};
 
@@ -996,10 +998,12 @@ TEST_F(SparseColumnOptimizationTest, CountZeroNumRandomPattern) {
 
 // ==================== Threshold Configuration Tests ====================
 
-TEST_F(SparseColumnOptimizationTest, ThresholdZeroDisablesOptimization) {
+DORIS_TEST_CONFIG(SparseColumnOptimizationTest, ThresholdZeroDisablesOptimization) {
     // Test that threshold = 0 means optimization disabled
     config::sparse_column_compaction_threshold_percent = 0.0;
+}
 
+TEST_F(SparseColumnOptimizationTest, ThresholdZeroDisablesOptimization) {
     // With threshold = 0, optimization should be disabled
     // This affects the decision in Merger::vertical_merge_rowsets
     double density = 0.2;
@@ -1008,21 +1012,24 @@ TEST_F(SparseColumnOptimizationTest, ThresholdZeroDisablesOptimization) {
     EXPECT_DOUBLE_EQ(config::sparse_column_compaction_threshold_percent, 0.0);
 }
 
-TEST_F(SparseColumnOptimizationTest, ThresholdMaxAlwaysEnabled) {
+DORIS_TEST_CONFIG(SparseColumnOptimizationTest, ThresholdMaxAlwaysEnabled) {
     // Test that threshold = 1 means always enabled
     config::sparse_column_compaction_threshold_percent = 1.0;
+}
 
+TEST_F(SparseColumnOptimizationTest, ThresholdMaxAlwaysEnabled) {
     // With max threshold, any density in [0, 1] will be <= threshold
     double density = 1.0;
     EXPECT_LE(density, config::sparse_column_compaction_threshold_percent);
 }
 
-TEST_F(SparseColumnOptimizationTest, ThresholdBasedDecision) {
+DORIS_TEST_CONFIG(SparseColumnOptimizationTest, ThresholdBasedDecision) {
     // Test threshold-based decision logic
     // density <= threshold means sparse (enable optimization)
-
     config::sparse_column_compaction_threshold_percent = 0.1;
+}
 
+TEST_F(SparseColumnOptimizationTest, ThresholdBasedDecision) {
     // Case 1: density = 0.05 <= 0.1, should enable
     double density1 = 0.05;
     bool use_optimization1 = (density1 <= config::sparse_column_compaction_threshold_percent);

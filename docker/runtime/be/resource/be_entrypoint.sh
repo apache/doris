@@ -86,24 +86,23 @@ update_conf_from_configmap()
         log_stderr '[info] Empty $CONFIGMAP_MOUNT_PATH env var, skip it!'
         return 0
     fi
-    if ! test -d $CONFIGMAP_MOUNT_PATH ; then
+    if [[ ! -d "${CONFIGMAP_MOUNT_PATH}" ]]; then
         log_stderr "[info] $CONFIGMAP_MOUNT_PATH not exist or not a directory, ignore ..."
         return 0
     fi
-    local tgtconfdir=$DORIS_HOME/conf
-    for conffile in `ls $CONFIGMAP_MOUNT_PATH`
-    do
-        log_stderr "[info] Process conf file $conffile ..."
-        local tgt=$tgtconfdir/$conffile
-        if test -e $tgt ; then
-            # make a backup
-            mv -f $tgt ${tgt}.bak
+    local source target file
+    for source in "${CONFIGMAP_MOUNT_PATH}"/*; do
+        [[ -e "${source}" ]] || continue
+        file=${source##*/}
+        target="${DORIS_HOME}/conf/${file}"
+        if [[ -e "${target}" || -L "${target}" ]]; then
+            mv -fT -- "${target}" "${target}.bak" || return 1
         fi
-        if [[ "$conffile" == "be.conf" ]]; then
-             cp $CONFIGMAP_MOUNT_PATH/$conffile $DORIS_HOME/conf/$file
-             continue
+        if [[ "${file}" == be.conf ]]; then
+            cp -- "${source}" "${target}" && chmod u+w "${target}" || return 1
+        else
+            ln -sfT -- "${source}" "${target}" || return 1
         fi
-        ln -sfT $CONFIGMAP_MOUNT_PATH/$conffile $tgt
     done
 }
 
@@ -114,6 +113,16 @@ mount_kerberos_config()
     fi
 
     KRB5_CONFIG_DIR=$(dirname "$KRB5_CONFIG")
+    # Resolve only the first link: the conf file may already link to a read-only ConfigMap.
+    if [[ -L "$KRB5_CONFIG" ]]; then
+        local config_link
+        config_link=$(readlink "$KRB5_CONFIG")
+        if [[ "$config_link" == /* ]]; then
+            KRB5_CONFIG_DIR=$(dirname "$config_link")
+        else
+            KRB5_CONFIG_DIR="$KRB5_CONFIG_DIR/$(dirname "$config_link")"
+        fi
+    fi
     # If the krb5 directory does not exist, need to create it.
     if [[ ! -d "$KRB5_CONFIG_DIR" ]]; then
         log_stderr "[info] Creating krb5 directory: $KRB5_CONFIG_DIR"
@@ -511,7 +520,7 @@ else
     log_stderr "[info] the host machine not support avx2 instruction set."
 fi
 
-update_conf_from_configmap
+update_conf_from_configmap || exit 1
 add_workloadgroup_config
 add_cpu_limit_config
 mount_kerberos_config

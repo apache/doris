@@ -1526,6 +1526,7 @@ start_iceberg() {
     fi
 
     bash "${iceberg_dir}/prepare-jars.sh"
+    bash "${iceberg_dir}/prepare-paimon-jars.sh"
     compose_down_stack "${compose_file}" "${env_file}" --remove-orphans
     compose_up_stack "${compose_file}" "${env_file}" -d --wait
 }

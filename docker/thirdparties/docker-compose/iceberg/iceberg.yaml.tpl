@@ -37,6 +37,8 @@ services:
       - ./cache/jars/iceberg-spark-runtime-4.1_2.13-1.11.0.jar:/opt/spark/jars/iceberg-spark-runtime-4.1_2.13-1.11.0.jar:ro
       - ./cache/jars/paimon-s3-2.1.1.jar:/opt/spark/jars/paimon-s3-2.1.1.jar:ro
       - ./cache/jars/paimon-spark-4.1_2.13-2.1.1.jar:/opt/spark/jars/paimon-spark-4.1_2.13-2.1.1.jar:ro
+      - ./cache/paimon/paimon-vector-2.1.1.jar:/opt/spark/jars/paimon-vector-2.1.1.jar:ro
+      - ./cache/paimon/paimon-vector-index-java-0.5.0.jar:/opt/spark/jars/paimon-vector-index-java-0.5.0.jar:ro
     environment:
       - AWS_ACCESS_KEY_ID=admin
       - AWS_SECRET_ACCESS_KEY=password

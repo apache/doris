@@ -62,7 +62,9 @@
 #include "storage/index/index_file_writer.h"
 #include "storage/index/index_writer.h"
 #include "testutil/mock/obj_storage_client_test_stub.h"
+#include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
+#include "util/countdown_latch.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
 #include "util/threadpool.h"
@@ -282,7 +284,6 @@ public:
     static void SetUpTestSuite() {
         auto sp = SyncPoint::get_instance();
         sp->enable_processing();
-        config::file_cache_enter_disk_resource_limit_mode_percent = 99;
         std::for_each(test_mock_callbacks.begin(), test_mock_callbacks.end(),
                       [sp](const MockCallback& mockcallback) {
                           sp->set_call_back(mockcallback.point_name, mockcallback.callback);
@@ -323,18 +324,22 @@ public:
     }
 };
 
+// The writers are created with options, but this suite registers no file cache, so keep
+// FileWriter::init_cache_builder() from looking one up. A test that needs the cache switches it on
+// itself.
+DORIS_TEST_SUITE_CONFIG(S3FileWriterTest) {
+    config::enable_file_cache = false;
+}
+
+DORIS_TEST_CONFIG(S3FileWriterTest, DisableFileCacheWriteFromS3FileWriter) {
+    config::enable_file_cache = true;
+    config::enable_file_cache_write_from_s3_file_writer = false;
+}
+
 TEST_F(S3FileWriterTest, DisableFileCacheWriteFromS3FileWriter) {
     bool upload_called = false;
     bool cache_allocator_called = false;
     bool completion_called = false;
-    bool original_enable_file_cache = config::enable_file_cache;
-    bool original_enable_file_cache_write = config::enable_file_cache_write_from_s3_file_writer;
-    Defer restore_config {[&]() {
-        config::enable_file_cache = original_enable_file_cache;
-        config::enable_file_cache_write_from_s3_file_writer = original_enable_file_cache_write;
-    }};
-    config::enable_file_cache = true;
-    config::enable_file_cache_write_from_s3_file_writer = false;
 
     OperationState state(
             [&completion_called](Status status) {
@@ -360,10 +365,6 @@ TEST_F(S3FileWriterTest, DisableFileCacheWriteFromS3FileWriter) {
 }
 
 TEST_F(S3FileWriterTest, multi_part_io_error) {
-    const bool saved_enable_file_cache = config::enable_file_cache;
-    Defer restore_file_cache {[&] { config::enable_file_cache = saved_enable_file_cache; }};
-    config::enable_file_cache = false;
-
     mock_client = std::make_shared<MockS3Client>();
     doris::io::FileWriterOptions state;
     auto fs = io::global_local_filesystem();
@@ -511,6 +512,45 @@ TEST_F(S3FileWriterTest, offset_test) {
     }
 }
 
+TEST_F(S3FileWriterTest, UploadFailureIsVisibleBeforeCallbackCompletes) {
+    mock_client = std::make_shared<MockS3Client>();
+    io::FileWriterPtr file_writer;
+    ASSERT_TRUE(obj_fs->create_file("upload_status_publication", &file_writer).ok());
+    auto* writer = static_cast<io::ObjStorageFileWriter*>(file_writer.get());
+    CountDownLatch published(1);
+    CountDownLatch release(1);
+    auto* sp = SyncPoint::get_instance();
+    sp->set_call_back("ObjStorageFileWriter::upload_failure_published", [&](auto&&) {
+        published.count_down();
+        release.wait();
+    });
+    writer->_countdown_event.add_count();
+    std::thread callback([&] {
+        EXPECT_TRUE(writer->_complete_part_task_callback(
+                Status::IOError<false>("first upload failure")));
+    });
+    Defer cleanup {[&] {
+        release.count_down();
+        callback.join();
+        sp->clear_call_back("ObjStorageFileWriter::upload_failure_published");
+    }};
+    ASSERT_TRUE(published.wait_for(std::chrono::seconds(5)));
+    Slice data("x", 1);
+    auto status = writer->appendv(&data, 1);
+    EXPECT_TRUE(status.is<ErrorCode::IO_ERROR>()) << status;
+    EXPECT_EQ(status.msg(), "first upload failure");
+    EXPECT_EQ(writer->bytes_appended(), 0);
+
+    // Another upload may fail while the first callback is still finishing.
+    release.count_down();
+    writer->_countdown_event.add_count();
+    EXPECT_TRUE(writer->_complete_part_task_callback(
+            Status::InternalError<false>("secondary upload failure")));
+    status = writer->appendv(&data, 1);
+    EXPECT_TRUE(status.is<ErrorCode::IO_ERROR>()) << status;
+    EXPECT_EQ(status.msg(), "first upload failure");
+}
+
 TEST_F(S3FileWriterTest, put_object_io_error) {
     mock_client = std::make_shared<MockS3Client>();
     doris::io::FileWriterOptions state;
@@ -524,13 +564,13 @@ TEST_F(S3FileWriterTest, put_object_io_error) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         io::ObjStorageFileWriter* writer = try_any_cast<io::ObjStorageFileWriter*>(outcome.at(0));
         auto* buf = try_any_cast<io::UploadFileBuffer*>(outcome.at(1));
-        writer->_st = Status::IOError(
+        auto status = Status::IOError(
                 "failed to put object (bucket={}, key={}, upload_id={}, exception=inject "
                 "error): "
                 "inject error",
                 writer->_obj_storage_path_opts.bucket, writer->_obj_storage_path_opts.path.native(),
                 writer->upload_id());
-        buf->set_status(writer->_st);
+        buf->set_status(status);
         bool* pred = try_any_cast<bool*>(outcome.back());
         *pred = true;
     });
@@ -967,13 +1007,13 @@ TEST_F(S3FileWriterTest, close_error) {
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
         io::ObjStorageFileWriter* writer = try_any_cast<io::ObjStorageFileWriter*>(values.at(0));
         io::UploadFileBuffer* buf = try_any_cast<io::UploadFileBuffer*>(values.at(1));
-        writer->_st = Status::IOError(
+        auto status = Status::IOError(
                 "failed to put object (bucket={}, key={}, upload_id={}, exception=inject "
                 "error): "
                 "inject error",
                 writer->_obj_storage_path_opts.bucket, writer->_obj_storage_path_opts.path.native(),
                 writer->upload_id());
-        buf->set_status(writer->_st);
+        buf->set_status(status);
         bool* pred = try_any_cast<bool*>(values.back());
         *pred = true;
     });
@@ -1431,11 +1471,6 @@ std::string get_s3_path(std::string_view path) {
 // put object
 // create_multi_parts_upload + upload_part + complete_parts
 TEST_F(S3FileWriterTest, write_buffer_boundary) {
-    // diable file cache to avoid write to cache
-    bool enable_file_cache = config::enable_file_cache;
-    config::enable_file_cache = false;
-    Defer defer {[&]() { config::enable_file_cache = enable_file_cache; }};
-
     // The suite's mocks (SetUpTestSuite) answer put_object, upload_part and the other S3 calls
     // before a request reaches any client; this test counts what reaches its own mock_client, so
     // it takes them out and puts them back when it ends. It used to clear every callback for good,
@@ -1529,7 +1564,7 @@ TEST_F(S3FileWriterTest, write_buffer_boundary) {
     test('y', 3 * config::s3_write_buffer_size, fpath(__FILE__, __LINE__, ".dat"));
     test('z', 3 * config::s3_write_buffer_size + 1, fpath(__FILE__, __LINE__, ".dat"));
     // test with large buffer size
-    config::s3_write_buffer_size = 8 * 1024L * 1024L;
+    test::set_config(config::s3_write_buffer_size, 8 * 1024L * 1024L);
     test('0', config::s3_write_buffer_size - 1, fpath(__FILE__, __LINE__, ".dat"));
     test('1', config::s3_write_buffer_size, fpath(__FILE__, __LINE__, ".dat"));
     test('2', config::s3_write_buffer_size + 1, fpath(__FILE__, __LINE__, ".dat"));
@@ -1537,7 +1572,7 @@ TEST_F(S3FileWriterTest, write_buffer_boundary) {
     test('1', 2 * config::s3_write_buffer_size, fpath(__FILE__, __LINE__, ".dat"));
     test('2', 2 * config::s3_write_buffer_size + 1, fpath(__FILE__, __LINE__, ".dat"));
     // test with small buffer size
-    config::s3_write_buffer_size = 4 * 1024L * 1024L;
+    test::set_config(config::s3_write_buffer_size, 4 * 1024L * 1024L);
     test('0', config::s3_write_buffer_size - 1, fpath(__FILE__, __LINE__, ".dat"));
     test('1', config::s3_write_buffer_size, fpath(__FILE__, __LINE__, ".dat"));
     test('2', config::s3_write_buffer_size + 1, fpath(__FILE__, __LINE__, ".dat"));

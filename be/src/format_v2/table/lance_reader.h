@@ -25,10 +25,11 @@
 #include <vector>
 
 #include "common/status.h"
+#include "core/block/block.h"
 #include "core/custom_allocator.h"
 #include "format_v2/lance/lance_record_batch_converter.h"
 #include "format_v2/lance/lance_session_cache_profile.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/table_reader_runtime.h"
 #include "runtime/runtime_profile.h"
 
 struct LanceBatch;
@@ -45,7 +46,7 @@ namespace doris::format::lance {
 // A FORMAT_LANCE table reader. Unlike file formats such as Parquet, a Lance split is not a
 // physical-file range. It either selects fragments from a fixed snapshot or scans the whole
 // latest snapshot, so the dataset is owned by this table reader and each split owns its scanner.
-class LanceTableReader final : public TableReader {
+class LanceTableReader final : public TableReaderRuntime {
 public:
     ~LanceTableReader() override;
 
