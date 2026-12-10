@@ -23,12 +23,15 @@
 #include <vector>
 
 #include "common/status.h"
+#include "core/block/block.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/types.h"
 #include "core/value/large_int_value.h"
 #include "exprs/function/function_test_util.h"
+#include "exprs/function/simple_function_factory.h"
+#include "exprs/function_context.h"
 #include "gtest/gtest_pred_impl.h"
 #include "testutil/any_type.h"
 #include "util/hash/murmur_hash3.h"

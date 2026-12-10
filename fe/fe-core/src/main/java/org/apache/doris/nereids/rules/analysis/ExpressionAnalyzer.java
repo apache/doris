@@ -17,12 +17,15 @@
 
 package org.apache.doris.nereids.rules.analysis;
 
+import org.apache.doris.analysis.MatchPredicate.Operator;
 import org.apache.doris.analysis.SetType;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteNormalizer;
+import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteNormalizer.SpatialMergeBranchCast;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.SqlCacheContext;
@@ -83,6 +86,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregat
 import org.apache.doris.nereids.trees.expressions.functions.agg.SupportMultiDistinct;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AIFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.IvmPlanSignatureFunc;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.udf.AliasUdfBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.udf.UdfBuilder;
@@ -683,7 +687,8 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
     private void disableSqlCacheForUnsupportedFunction(BoundFunction function) {
         if (wantToParseSqlFromSqlCache
-                && (function instanceof Udf || function instanceof AIFunction || function instanceof AIAgg)) {
+                && (function instanceof Udf || function instanceof AIFunction || function instanceof AIAgg
+                        || function instanceof IvmPlanSignatureFunc)) {
             getCascadesContext().getStatementContext().getSqlCacheContext()
                     .ifPresent(cache -> cache.setCannotProcessExpression(true));
         }
@@ -1037,14 +1042,32 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         }
 
         if (left.getDataType().isVariantType()) {
-            left = new Cast(left, right.getDataType());
+            if (Match.hasVariantValuesIndex(left)) {
+                if (match.op() != Operator.MATCH_ANY && match.op() != Operator.MATCH_ALL) {
+                    throw new AnalysisException("VARIANT root column supports only MATCH, MATCH_ANY, and MATCH_ALL. "
+                            + "Please query a subcolumn for " + match);
+                }
+                if (!right.isConstant()) {
+                    throw new AnalysisException("VARIANT root MATCH requires a constant query expression: "
+                            + right.toSql());
+                }
+            } else {
+                left = new Cast(left, right.getDataType());
+            }
         }
+
         return match.withChildren(left, right);
     }
 
     @Override
     public Expression visitCast(Cast cast, ExpressionRewriteContext context) {
         cast = (Cast) super.visitCast(cast, context);
+        if (cast instanceof SpatialMergeBranchCast) {
+            Expression value = ConnectorSpatialWriteNormalizer.normalizeBoundSpatialNulls(
+                    cast.child(), cast.getDataType());
+            return TypeCoercionUtils.castIfNotSameType(value, cast.getDataType());
+        }
+        cast = cast.withTargetType(TypeCoercionUtils.resolveAggStateDeclarations(cast.getDataType()));
 
         // NOTICE: just for compatibility with legacy planner.
         if (cast.child().getDataType().isComplexType() || cast.getDataType().isComplexType()) {

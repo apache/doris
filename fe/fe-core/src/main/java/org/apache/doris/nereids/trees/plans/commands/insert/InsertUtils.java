@@ -30,6 +30,8 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteNormalizer;
+import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteValidator;
 import org.apache.doris.datasource.connector.converter.ConnectorWriteValueConverter;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.foundation.format.FormatOptions;
@@ -95,6 +97,7 @@ import org.apache.doris.thrift.TTxnParams;
 import org.apache.doris.transaction.TransactionEntry;
 import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.transaction.TransactionStatus;
+import org.apache.doris.transaction.TxnWriteSchemaSnapshot;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
@@ -216,21 +219,31 @@ public class InsertUtils {
         txnEntry.setTable(tblObj);
         txnEntry.setDb(dbObj);
         String label = txnEntry.getLabel();
+        Map<Long, Integer> schemaVersions = TxnWriteSchemaSnapshot.schemaVersions((OlapTable) tblObj);
         try {
             long txnId;
             String token = Env.getCurrentEnv().getTokenManager().acquireToken();
-            if (Config.isCloudMode() || Env.getCurrentEnv().isMaster()) {
+            if (Config.isCloudMode()) {
                 txnId = Env.getCurrentGlobalTransactionMgr().beginTransaction(
                         txnConf.getDbId(), Lists.newArrayList(tblObj.getId()), label,
                         new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, 0,
                                 FrontendOptions.getLocalHostAddress(),
                                 ExecuteEnv.getInstance().getStartupTime()),
                         sourceType, timeoutSecond);
+            } else if (Env.getCurrentEnv().isMaster()) {
+                txnId = Env.getCurrentGlobalTransactionMgr().beginTransactionForValues(
+                        txnConf.getDbId(), tblObj.getId(), label, ctx.queryId(),
+                        new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, 0,
+                                FrontendOptions.getLocalHostAddress(),
+                                ExecuteEnv.getInstance().getStartupTime()),
+                        sourceType, timeoutSecond, schemaVersions);
             } else {
                 MasterTxnExecutor masterTxnExecutor = new MasterTxnExecutor(ctx);
                 TLoadTxnBeginRequest request = new TLoadTxnBeginRequest();
                 request.setDb(txnConf.getDb()).setTbl(txnConf.getTbl()).setToken(token)
                         .setLabel(label).setUser("").setUserIp("").setPasswd("");
+                request.setTableId(tblObj.getId()).setRequestId(ctx.queryId()).setTimeout(timeoutSecond)
+                        .setTxnInsertSchemaVersions(schemaVersions);
                 TLoadTxnBeginResult result = masterTxnExecutor.beginTxn(request);
                 txnId = result.getTxnId();
             }
@@ -270,7 +283,7 @@ public class InsertUtils {
         // execute begin txn
         InsertStreamTxnExecutor executor = new InsertStreamTxnExecutor(txnEntry);
         try {
-            executor.beginTransaction(request);
+            executor.beginTransaction(request, schemaVersions);
         } catch (Exception e) {
             throw new AnalysisException(e.getMessage(), e);
         }
@@ -737,10 +750,29 @@ public class InsertUtils {
         addColumnValue(analyzer, optimizedRowConstructor, value, targetType, rewriteContext, strictCast, null);
     }
 
-    private static void addColumnValue(Optional<ExpressionAnalyzer> analyzer,
+    static void addColumnValue(Optional<ExpressionAnalyzer> analyzer,
             ImmutableList.Builder<NamedExpression> optimizedRowConstructor,
             NamedExpression value, DataType targetType, ExpressionRewriteContext rewriteContext,
             boolean strictCast, Column targetColumn) {
+        if (targetColumn != null && targetColumn.getType().typeContainsSpatialType()) {
+            // Keep the source identity until binding can validate kind, CRS and algorithm.
+            if (!analyzer.isPresent()) {
+                optimizedRowConstructor.add(value);
+                return;
+            }
+            value = (NamedExpression) analyzer.get().analyze(value,
+                    new ExpressionRewriteContext(analyzer.get().getCascadesContext()));
+            if (value instanceof Alias && value.child(0) instanceof Cast
+                    && value.child(0).getDataType().isComplexType() && targetType.isComplexType()) {
+                value = (NamedExpression) value.withChildren(ConnectorSpatialWriteNormalizer.normalizeBoundSpatialNulls(
+                        value.child(0), targetType));
+            }
+            ConnectorSpatialWriteValidator.validate(targetColumn, value);
+            if (value instanceof Alias) {
+                value = (NamedExpression) value.withChildren(
+                        ConnectorSpatialWriteNormalizer.normalizeSpatialNulls(value.child(0), targetType));
+            }
+        }
         if (targetColumn != null && targetColumn.getConnectorStringWriteType() != null) {
             // Preserve textual input until binding can apply the connector's semantic conversion.
             if (!analyzer.isPresent()) {

@@ -21,6 +21,9 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.ExpressionEvaluator;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Decode;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Encode;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.LtrimIn;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.RtrimIn;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.TrimIn;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.UrlDecode;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.FloatLiteral;
@@ -93,6 +96,25 @@ class StringArithmeticTest {
     }
 
     @Test
+    void testTrimInMatchesWholeCodePoints() {
+        ExpressionEvaluator evaluator = ExpressionEvaluator.INSTANCE;
+        Assertions.assertEquals(new StringLiteral("😀x"),
+                evaluator.eval(new LtrimIn(new StringLiteral("😁😀x"), new StringLiteral("😁"))));
+        Assertions.assertEquals(new StringLiteral("x🨀"),
+                evaluator.eval(new RtrimIn(new StringLiteral("x🨀😀"), new StringLiteral("😀"))));
+        Assertions.assertEquals(new StringLiteral("😀"),
+                evaluator.eval(new TrimIn(new StringLiteral("😁😀𐈀"), new StringLiteral("😁𐈀"))));
+    }
+
+    @Test
+    void testUrlDecodeDoesNotFoldInvalidPercentEscapes() {
+        for (String value : new String[] {"%４１", "%+1", "%1g", "%"}) {
+            UrlDecode urlDecode = new UrlDecode(new StringLiteral(value));
+            Assertions.assertSame(urlDecode, ExpressionEvaluator.INSTANCE.eval(urlDecode), value);
+        }
+    }
+
+    @Test
     void testUrlDecodeDoesNotFoldInvalidUtf8() {
         String[] invalidUtf8Values = {"%80", "%C0%AF", "%E0%80%80", "%ED%A0%80", "%FF"};
         for (String value : invalidUtf8Values) {
@@ -105,6 +127,7 @@ class StringArithmeticTest {
     void testUrlDecodeStillFoldsValidUtf8() {
         assertUrlDecodeValue("%E4%B8%AD+text", "中 text");
         assertUrlDecodeValue("%EF%BF%BD", "�");
+        assertUrlDecodeValue("中+%f0%9F%98%80%2B", "中 😀+");
     }
 
     @Test

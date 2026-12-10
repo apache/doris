@@ -27,7 +27,6 @@
 #include <string_view>
 #include <vector>
 
-#include "storage/cache/ann_index_ivf_list_cache.h"
 #include "storage/index/ann/ann_index.h"
 #include "storage/index/ann/ann_index_iterator.h"
 #include "storage/index/ann/ann_index_storage.h"
@@ -35,8 +34,10 @@
 #include "storage/index/ann/faiss_ann_index.h"
 #include "storage/index/ann/vector_search_utils.h"
 #include "storage/index/inverted/clucene/lucene_ann_store.h"
+#include "storage/segment/column_reader.h"
 #include "storage/tablet/tablet_schema.h"
-#include "util/defer_op.h"
+#include "testutil/scoped_storage_page_cache.h"
+#include "testutil/test_config.h"
 
 using namespace doris::vector_search_utils;
 
@@ -131,6 +132,58 @@ protected:
     std::shared_ptr<MockIndexFileReader> _mock_index_file_reader;
 };
 
+DORIS_TEST_SUITE_CONFIG(AnnIndexReaderTest) {
+    doris::declare_vector_search_test_config();
+}
+
+TEST_F(AnnIndexReaderTest, AllEmptyRangeResultsRespectDistanceContract) {
+    using namespace segment_v2;
+    for (auto type : {FaissBuildParameter::IndexType::HNSW, FaissBuildParameter::IndexType::IVF,
+                      FaissBuildParameter::IndexType::IVF_ON_DISK}) {
+        for (auto metric :
+             {FaissBuildParameter::MetricType::L2, FaissBuildParameter::MetricType::IP}) {
+            FaissBuildParameter build;
+            build.dim = 2;
+            build.ivf_nlist = 1;
+            build.index_type = type;
+            build.metric_type = metric;
+            auto index = std::make_unique<FaissVectorIndex>();
+            index->build(build);
+            ASSERT_TRUE(index->add_with_ids(0, nullptr, nullptr).ok());
+            AnnIndexReader reader(_tablet_index.get(), _mock_index_file_reader);
+            reader._vector_index = std::move(index);
+            reader._rows_of_segment = 3;
+            reader._index_type = type == FaissBuildParameter::IndexType::HNSW ? AnnIndexType::HNSW
+                                 : type == FaissBuildParameter::IndexType::IVF
+                                         ? AnnIndexType::IVF
+                                         : AnnIndexType::IVF_ON_DISK;
+            reader._metric_type = metric == FaissBuildParameter::MetricType::L2
+                                          ? AnnIndexMetric::L2
+                                          : AnnIndexMetric::IP;
+            roaring::Roaring candidates;
+            candidates.addRange(0, 3);
+            const float query[] = {0, 0};
+            AnnRangeSearchParams params;
+            params.query_value = query;
+            params.radius = 1;
+            params.roaring = &candidates;
+            params.enable_result_cache = false;
+            for (bool less : {false, true}) {
+                params.is_le_or_lt = less;
+                AnnRangeSearchResult result;
+                AnnIndexStats stats;
+                ASSERT_TRUE(reader.range_search(params, VectorSearchUserParams {}, &result, &stats)
+                                    .ok());
+                ASSERT_NE(result.roaring, nullptr);
+                EXPECT_TRUE(result.roaring->isEmpty());
+                const bool complement = (metric == FaissBuildParameter::MetricType::L2) != less;
+                EXPECT_EQ(result.distance == nullptr, complement);
+                EXPECT_EQ(result.row_ids == nullptr, complement);
+            }
+        }
+    }
+}
+
 TEST_F(AnnIndexReaderTest, TestConstructor) {
     auto reader = std::make_unique<segment_v2::AnnIndexReader>(_tablet_index.get(),
                                                                _mock_index_file_reader);
@@ -218,16 +271,22 @@ TEST_F(AnnIndexReaderTest, TestLoadIndexSuccess) {
 }
 
 TEST_F(AnnIndexReaderTest, TestLoadIndexFailureInit) {
-    auto reader = std::make_unique<segment_v2::AnnIndexReader>(_tablet_index.get(),
+    auto column_reader = std::make_shared<segment_v2::ColumnReader>();
+    auto reader = std::make_shared<segment_v2::AnnIndexReader>(_tablet_index.get(),
                                                                _mock_index_file_reader);
+    column_reader->_index_readers.emplace(_tablet_index->index_id(), reader);
 
-    // Mock failed init
     EXPECT_CALL(*_mock_index_file_reader, init(testing::_, testing::_))
             .WillOnce(testing::Return(Status::IOError("Init failed")));
 
     io::IOContext io_ctx;
-    Status status = reader->load_index(&io_ctx);
-    EXPECT_FALSE(status.ok());
+    EXPECT_FALSE(reader->load_index(&io_ctx).ok());
+    // The retained initialization failure must retire the owning ColumnReader
+    // so a later query can retry loading ANN with a new reader.
+    EXPECT_FALSE(reader->healthy_status().ok());
+    EXPECT_FALSE(column_reader->healthy_status().ok());
+    EXPECT_TRUE(column_reader->_healthy_status.status().ok());
+    EXPECT_FALSE(reader->load_index(&io_ctx).ok());
 }
 
 TEST_F(AnnIndexReaderTest, TestLoadIndexFailureOpen) {
@@ -719,16 +778,7 @@ TEST_F(AnnIndexReaderTest, AnnIndexReaderIVFRangeSearch) {
 // logging source and inputs above record the teardown, and an input destroyed after its source
 // writes into freed memory, which ASAN reports.
 TEST_F(AnnIndexReaderTest, IvfOnDiskIndexIsDestroyedBeforeItsSource) {
-    // IVF_ON_DISK reads through the list cache in production (exec_env_init installs it).
-    const bool owns_cache = AnnIndexIVFListCache::instance() == nullptr;
-    if (owns_cache) {
-        AnnIndexIVFListCache::create_global_cache(64 * 1024 * 1024);
-    }
-    Defer destroy_cache([owns_cache] {
-        if (owns_cache) {
-            AnnIndexIVFListCache::destroy_global_cache();
-        }
-    });
+    ScopedStoragePageCache cache;
 
     constexpr int kDim = 8;
     constexpr int kRows = 256;

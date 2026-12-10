@@ -83,6 +83,28 @@ paths = ['''^fe/fe-core/src/test/java/org/apache/doris/common/util/DatasourcePro
 # Keep both path and exact-name constraints so other values in this test remain scanned.
 regexes = ['''^fs\.s3a\.bucket\.fixture\.(encryption\.key|bucket\.secret\.key)$''']
 
+[[rules.allowlists]]
+description = "Ignore the exact public synthetic column-key declaration used by Thrift transport tests"
+condition = "AND"
+regexTarget = "line"
+paths = ['''^fe/fe-thrift/src/test/java/org/apache/doris/thrift/FileEncryptionInfoTest\.java$''']
+# Match the exact test path, symbol, and value; other declarations remain scanned.
+regexes = [
+    '''^\s*private static final byte\[\] COLUMN_KEY = "column-key-12345"\.getBytes\(StandardCharsets\.UTF_8\);\s*$''',
+]
+
+[[rules.allowlists]]
+description = "Ignore the exact public synthetic key declarations used by Parquet column-key tests"
+condition = "AND"
+regexTarget = "line"
+paths = ['''^fe/fe-connector/fe-connector-iceberg/src/test/java/org/apache/doris/connector/iceberg/IcebergParquetColumnKeysTest\.java$''']
+# These fixed bytes exercise file encryption, not service credentials; do not exempt the whole test file.
+regexes = [
+    '''^\s*private static final byte\[\] FOOTER_KEY = "footer-key-12345"\.getBytes\(StandardCharsets\.UTF_8\);\s*$''',
+    '''^\s*private static final byte\[\] FIRST_KEY = "column-key-12345"\.getBytes\(StandardCharsets\.UTF_8\);\s*$''',
+    '''^\s*private static final byte\[\] SECOND_KEY = "column-key-67890"\.getBytes\(StandardCharsets\.UTF_8\);\s*$''',
+]
+
 [[rules]]
 id = "jwt"
 
@@ -99,3 +121,7 @@ id = "private-key"
 [[rules.allowlists]]
 description = "Ignore test-only TLS private key used by MySQL docker-compose fixtures"
 paths = ['''^docker/thirdparties/docker-compose/mysql/certs/server\.key$''']
+
+[[rules.allowlists]]
+description = "Ignore the PKCS#8 form of the existing regression client TLS test key"
+paths = ['''^regression-test/ssl_default_certificate/client-key-pkcs8\.pem$''']

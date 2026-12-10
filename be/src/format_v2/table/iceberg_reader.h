@@ -27,8 +27,8 @@
 #include "core/block/block.h"
 #include "format/table/iceberg_delete_file_reader_helper.h"
 #include "format_v2/file_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "format_v2/table/iceberg_schema_utils.h"
-#include "format_v2/table_reader.h"
 #include "gen_cpp/PlanNodes_types.h"
 
 namespace doris {
@@ -46,16 +46,17 @@ namespace doris::format::iceberg {
 Status prepare_iceberg_initial_default_exprs(format::ColumnDefinition* column);
 
 // Iceberg table-level reader.
-// It reuses TableReader for split orchestration, dynamic partition pruning and table-block
+// It reuses NativeTableReader for split orchestration, dynamic partition pruning and table-block
 // finalization, while composing a FileReader for physical data-file reads instead of inheriting
 // from a concrete file-format reader.
-class IcebergTableReader : public format::TableReader {
+class IcebergTableReader : public format::NativeTableReader {
 public:
+    IcebergTableReader() : NativeTableReader(FileReadSemantics::iceberg()) {}
     ~IcebergTableReader() override = default;
     static Status validate_variant_file_mappings(
             FileFormat format, const std::vector<format::ColumnMapping>& mappings);
     Status init(format::TableReadOptions&& options) override {
-        RETURN_IF_ERROR(format::TableReader::init(std::move(options)));
+        RETURN_IF_ERROR(format::NativeTableReader::init(std::move(options)));
         _mapper_options.mode = format::TableColumnMappingMode::BY_FIELD_ID;
         _mapper_options.reject_missing_required_field =
                 supports_iceberg_scan_semantics_v2(_scan_params);
@@ -67,18 +68,16 @@ public:
                                      format::ProjectedColumnBuildContext* context,
                                      format::ColumnDefinition* column) const override;
     std::string debug_string() const override;
-    format::TableColumnMappingMode mapping_mode() const override {
+    format::TableColumnMappingMode mapping_mode() const {
         return _mapping_mode(_data_reader.file_schema);
     }
 
 protected:
-    // Iceberg UUID uses the same 16-byte STRING/VARBINARY carrier in data, defaults and deletes.
-    bool preserve_binary_uuid() const override { return true; }
-
-    const TFileEncryptionInfo* file_encryption_info() const override {
-        return _iceberg_params.has_value() && _iceberg_params->__isset.encryption_info
-                       ? &_iceberg_params->encryption_info
-                       : nullptr;
+    Status plan_file_mapping(format::TableFileMappingPlan* plan) override {
+        RETURN_IF_ERROR(annotate_file_schema(&plan->schema));
+        plan->options.mode = _mapping_mode(plan->schema);
+        configure_mapper_options(&plan->options);
+        return Status::OK();
     }
 
     Status validate_file_mapping(const format::TableColumnMapper& mapper) const override;
@@ -92,21 +91,22 @@ protected:
     // instead of silently materializing NULL. Only top-level fields are stamped: Iceberg assigns
     // no ids to nested fields, so struct children of an id-less file stay unreadable without a
     // name mapping (or a rewrite that persists field ids).
-    Status annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema) override;
+    Status annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema);
 
     // Iceberg's positional fallback matches an ID-less Parquet file by physical ordinals, so the
     // same table column can bind a different file column when the table's
     // `schema.name-mapping.default` is added or removed without touching the data file. The
-    // condition cache key covers the file identity and the table-level predicate digest only, so it
-    // cannot tell those bindings apart; keep such splits out of the cache (neither read nor
-    // written) instead of reusing a verdict produced by the other binding.
-    bool _should_enable_condition_cache(
+    // localized predicate still names the same physical ordinal; neither digest represents the
+    // changed table-field binding. Keep these splits out of the cache entirely.
+    std::optional<uint64_t> _condition_cache_localized_digest(
             const format::FileScanRequest& file_request) const override {
-        return !_positional_id_fallback &&
-               format::TableReader::_should_enable_condition_cache(file_request);
+        if (_positional_id_fallback) {
+            return std::nullopt;
+        }
+        return format::NativeTableReader::_condition_cache_localized_digest(file_request);
     }
 
-    void configure_mapper_options(format::TableColumnMapperOptions* options) const override {
+    void configure_mapper_options(format::TableColumnMapperOptions* options) const {
         options->enable_row_lineage_virtual_columns = true;
         options->enable_iceberg_metadata_virtual_columns = true;
         options->reject_missing_required_field = supports_iceberg_scan_semantics_v2(_scan_params);
@@ -143,7 +143,7 @@ private:
     static constexpr size_t ICEBERG_ROW_POS_BLOCK_POSITION = 1;
 
     bool _scan_has_any_authoritative_name_mapping() const;
-    // annotate_file_schema() runs before TableReader stores the file schema, so the mode is also
+    // annotate_file_schema() runs before NativeTableReader stores the file schema, so the mode is also
     // computable from the schema being annotated.
     format::TableColumnMappingMode _mapping_mode(
             const std::vector<format::ColumnDefinition>& file_schema) const {
@@ -162,6 +162,8 @@ private:
         return format::TableColumnMappingMode::BY_NAME;
     }
     void _apply_positional_id_fallback(std::vector<format::ColumnDefinition>* file_schema);
+    Status _apply_equality_delete_data_binary_types(
+            std::vector<format::ColumnDefinition>* file_schema);
     Status _apply_table_timestamp_semantics(std::vector<format::ColumnDefinition>* file_schema,
                                             format::TableColumnMappingMode mode) const;
 
@@ -188,15 +190,27 @@ private:
     // Append row position column to file scan request for position delete handling.
     Status _append_row_position_output_column(format::FileScanRequest* request);
     // Append equality delete predicates to file scan request based on the delete files in iceberg
-    // params. DeleteVector and position delete files use the common DeleteRows path in TableReader.
+    // params. DeleteVector and position delete files use the common DeleteRows path in NativeTableReader.
     using EqualityDeleteColumnPath = std::vector<const format::ColumnDefinition*>;
     Status _append_equality_delete_predicates(format::FileScanRequest* request);
-    Status _build_missing_equality_delete_key_expr(const EqualityDeleteFilter& filter,
-                                                   size_t key_idx,
-                                                   const EqualityDeleteColumnPath& data_path,
-                                                   format::FileScanRequest* request,
-                                                   VExprSPtr* key_expr,
-                                                   DataTypePtr* comparison_type);
+    Status _append_equality_delete_predicate(
+            const EqualityDeleteFilter& filter,
+            const std::vector<format::ColumnDefinition>& projected_schema,
+            format::FileScanRequest* request);
+    Status _append_equality_delete_column(const EqualityDeleteFilter& filter, size_t key_idx,
+                                          format::FileScanRequest* request,
+                                          const format::ColumnDefinition** root);
+    Status _collect_equality_delete_columns(
+            format::FileScanRequest* request,
+            std::vector<format::ColumnDefinition>* projected_schema);
+    Status _resolve_missing_equality_delete_path(
+            const EqualityDeleteFilter& filter, size_t key_idx, size_t existing_depth,
+            std::vector<format::ColumnDefinition>* missing_path) const;
+    Status _build_missing_equality_delete_key_expr(
+            const EqualityDeleteFilter& filter, size_t key_idx,
+            const EqualityDeleteColumnPath& data_path,
+            const std::vector<format::ColumnDefinition>& projected_schema,
+            format::FileScanRequest* request, VExprSPtr* key_expr, DataTypePtr* comparison_type);
     // Returns `filter` with its delete keys converted to `comparison_types`, cached per scanner.
     Status _convert_equality_delete_filter(const EqualityDeleteFilter& filter,
                                            const DataTypes& comparison_types,
@@ -204,9 +218,10 @@ private:
     Status _build_converted_equality_delete_filter(const EqualityDeleteFilter& filter,
                                                    const DataTypes& comparison_types,
                                                    EqualityDeleteFilter* result) const;
-    Status _find_equality_delete_data_field(const EqualityDeleteFilter& filter, size_t key_idx,
-                                            EqualityDeleteColumnPath* data_path,
-                                            bool* complete_path) const;
+    Status _find_equality_delete_data_field(
+            const EqualityDeleteFilter& filter, size_t key_idx,
+            const std::vector<format::ColumnDefinition>& file_schema,
+            EqualityDeleteColumnPath* data_path, bool* complete_path) const;
     Status _find_equality_delete_table_field(const EqualityDeleteFilter& filter, size_t key_idx,
                                              format::ColumnDefinition* table_field) const;
     void _append_equality_delete_row_count_carrier(format::FileScanRequest* request);
@@ -223,12 +238,24 @@ private:
     Status _read_equality_delete_file(const TIcebergDeleteFileDesc& delete_file,
                                       const TFileScanRangeParams& scan_params,
                                       IcebergDeleteFileIOContext* delete_io_ctx);
+    Status _prepare_equality_delete_read(const std::vector<EqualityDeleteColumnPath>& delete_paths,
+                                         const EqualityDeleteFilter& filter,
+                                         format::FileScanRequest* request,
+                                         Block* file_block_template,
+                                         std::vector<VExprContextSPtr>* key_exprs,
+                                         const RowDescriptor& row_desc);
+    Status _read_equality_delete_keys(format::FileReader& reader,
+                                      const std::vector<EqualityDeleteColumnPath>& delete_paths,
+                                      const Block& file_block_template,
+                                      const std::vector<VExprContextSPtr>& key_exprs,
+                                      EqualityDeleteFilter* result);
     Status _load_equality_delete_file(const TIcebergDeleteFileDesc& delete_file,
                                       const TFileScanRangeParams& scan_params,
                                       IcebergDeleteFileIOContext* delete_io_ctx,
                                       EqualityDeleteFilter* result);
     Status _resolve_equality_delete_fields(const TIcebergDeleteFileDesc& delete_file,
-                                           const std::vector<format::ColumnDefinition>& schema,
+                                           format::FileReader& reader,
+                                           std::vector<format::ColumnDefinition>& schema,
                                            std::vector<EqualityDeleteColumnPath>* delete_paths,
                                            EqualityDeleteFilter* result) const;
     Status _read_position_delete_file(const TIcebergDeleteFileDesc& delete_file,

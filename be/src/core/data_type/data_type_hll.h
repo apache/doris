@@ -16,7 +16,6 @@
 // under the License.
 
 #pragma once
-#include <gen_cpp/Types_types.h>
 #include <glog/logging.h>
 
 #include <cstddef>
@@ -58,8 +57,6 @@ public:
                                               int be_exec_version) const override;
     char* serialize(const IColumn& column, char* buf, int be_exec_version) const override;
     const char* deserialize(const char* buf, MutableColumnPtr* column,
-                            int be_exec_version) const override;
-    const char* deserialize(const char* buf, const char* end, MutableColumnPtr* column,
                             int be_exec_version) const override;
     MutableColumnPtr create_column() const override;
     Status check_column(const IColumn& column) const override;

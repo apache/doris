@@ -85,6 +85,20 @@ public class SplitAssignmentTest {
     }
 
     @Test
+    void wireValidationFailureIsCheckedAndDoesNotPublishReadiness() throws Exception {
+        Mockito.doThrow(new IllegalArgumentException("File scan [SCAN_RANGE_TOO_LARGE]"))
+                .when(mockScanRangeLocations).write(Mockito.any());
+        Mockito.when(mockSplitToScanRange.getScanRange(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(),
+                Mockito.anyBoolean())).thenReturn(mockScanRangeLocations);
+        UserException failure = Assertions.assertThrows(UserException.class, () -> splitAssignment.createScanRanges(
+                mockBackend, List.of(mockSplit)));
+        Assertions.assertTrue(failure.getMessage().contains("SCAN_RANGE_TOO_LARGE"));
+        Assertions.assertNull(splitAssignment.getSampleSplit(),
+                "An invalid range must not make initialization look successful");
+        Assertions.assertTrue(splitAssignment.getAssignedSplits(mockBackend).isEmpty());
+    }
+
+    @Test
     void lateFirstSplitDoesNotHideTheTimeout() throws Exception {
         Multimap<Backend, Split> batch = ArrayListMultimap.create();
         batch.put(mockBackend, mockSplit);

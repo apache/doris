@@ -32,6 +32,7 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.ObjectInputStream;
 import java.io.ObjectOutputStream;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
@@ -40,6 +41,7 @@ import java.util.Map;
 class FileEncryptionInfoTest {
     private static final byte[] KEY = "synthetic-key-12".getBytes(StandardCharsets.UTF_8);
     private static final byte[] AAD = new byte[] {0, (byte) 255, 7, 0};
+    private static final byte[] COLUMN_KEY = "column-key-12345".getBytes(StandardCharsets.UTF_8);
     private static final byte[] DELETE_KEY = new byte[] {0, (byte) 255, 7, 0, 1, 2, 3, 4,
             5, 6, 7, 8, 9, 10, 11, 12};
 
@@ -53,8 +55,18 @@ class FileEncryptionInfoTest {
             Assertions.assertArrayEquals(KEY, decoded.getEncryptionInfo().getKey());
             Assertions.assertArrayEquals(AAD, decoded.getEncryptionInfo().getAadPrefix());
             Assertions.assertArrayEquals(DELETE_KEY, decoded.getDeleteFiles().get(0).getEncryptionInfo().getKey());
+            Assertions.assertEquals(ByteBuffer.wrap(COLUMN_KEY), decoded.getEncryptionInfo().getColumnKeys().get(65537));
             Assertions.assertFalse(decoded.getDeleteFiles().get(1).isSetEncryptionInfo());
         }
+    }
+
+    @Test
+    void legacyPayloadStillRoundTripsWithoutColumnKeys() throws Exception {
+        TFileEncryptionInfo original = new TFileEncryptionInfo().setVersion(1).setKey(KEY).setAadPrefix(AAD);
+        TFileEncryptionInfo decoded = new TFileEncryptionInfo();
+        new TDeserializer().deserialize(decoded, new TSerializer().serialize(original));
+        Assertions.assertEquals(original, decoded);
+        Assertions.assertFalse(decoded.isSetColumnKeys());
     }
 
     @Test
@@ -82,6 +94,7 @@ class FileEncryptionInfoTest {
         Assertions.assertTrue(diagnostic.contains("<redacted>"), diagnostic);
         Assertions.assertFalse(diagnostic.contains("73 79 6E 74"), diagnostic);
         Assertions.assertFalse(diagnostic.contains("00 FF 07 00"), diagnostic);
+        Assertions.assertFalse(diagnostic.contains("63 6F 6C 75"), diagnostic);
     }
 
     @Test
@@ -91,6 +104,7 @@ class FileEncryptionInfoTest {
         Assertions.assertFalse(diagnostic.contains("synthetic-key"), diagnostic);
         Assertions.assertFalse(diagnostic.contains("key"), diagnostic);
         Assertions.assertFalse(diagnostic.contains("aad_prefix"), diagnostic);
+        Assertions.assertFalse(diagnostic.contains("column_keys"), diagnostic);
     }
 
     @Test
@@ -98,7 +112,7 @@ class FileEncryptionInfoTest {
         for (TProtocolFactory protocol : List.of(new TJSONProtocol.Factory(), new TSimpleJSONProtocol.Factory())) {
             String diagnostic = new String(new TSerializer(protocol).serialize(descriptor()), StandardCharsets.UTF_8);
             Assertions.assertTrue(diagnostic.contains("redacted"), diagnostic);
-            for (byte[] secret : List.of(KEY, AAD, DELETE_KEY)) {
+            for (byte[] secret : List.of(KEY, AAD, DELETE_KEY, COLUMN_KEY)) {
                 Assertions.assertFalse(diagnostic.contains(
                         Base64.getEncoder().withoutPadding().encodeToString(secret)), diagnostic);
             }
@@ -107,7 +121,8 @@ class FileEncryptionInfoTest {
 
     private static TIcebergFileDesc descriptor() {
         return new TIcebergFileDesc().setFormatVersion(3)
-                .setEncryptionInfo(new TFileEncryptionInfo().setVersion(1).setKey(KEY).setAadPrefix(AAD))
+                .setEncryptionInfo(new TFileEncryptionInfo().setVersion(2).setKey(KEY).setAadPrefix(AAD)
+                        .setColumnKeys(Map.of(65537, ByteBuffer.wrap(COLUMN_KEY))))
                 .setDeleteFiles(List.of(new TIcebergDeleteFileDesc().setEncryptionInfo(
                         new TFileEncryptionInfo().setVersion(1).setKey(DELETE_KEY).setAadPrefix(KEY)),
                         new TIcebergDeleteFileDesc()));

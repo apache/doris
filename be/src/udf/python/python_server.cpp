@@ -25,11 +25,16 @@
 #include <sys/poll.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
 
 #include <algorithm>
 #include <boost/asio.hpp>
 #include <boost/process.hpp>
+#include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <fstream>
 #include <thread>
 
@@ -665,6 +670,16 @@ void PythonServerManager::shutdown() {
 }
 
 Status PythonServerManager::_read_process_memory(pid_t pid, size_t* rss_bytes) {
+#ifdef __APPLE__
+    // macOS has no /proc. The kernel reports the resident size in bytes.
+    struct proc_taskinfo info {};
+    if (proc_pidinfo(pid, PROC_PIDTASKINFO, 0, &info, sizeof(info)) != sizeof(info)) {
+        return Status::InternalError("Cannot read the task info of pid {}: {}", pid,
+                                     std::strerror(errno));
+    }
+    *rss_bytes = info.pti_resident_size;
+    return Status::OK();
+#else
     // Read from /proc/{pid}/statm
     // Format: size resident shared text lib data dt
     std::string statm_path = fmt::format("/proc/{}/statm", pid);
@@ -687,6 +702,7 @@ Status PythonServerManager::_read_process_memory(pid_t pid, size_t* rss_bytes) {
     *rss_bytes = rss_pages * page_size;
 
     return Status::OK();
+#endif
 }
 
 void PythonServerManager::_refresh_memory_stats() {

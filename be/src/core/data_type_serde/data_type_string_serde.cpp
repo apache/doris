@@ -942,7 +942,29 @@ template <typename ColumnType>
 Status DataTypeStringSerDeBase<ColumnType>::from_string(StringRef& str, IColumn& column,
                                                         const FormatOptions& options) const {
     auto slice = str.to_slice();
-    return deserialize_one_cell_from_json(column, slice, options);
+    if constexpr (std::is_same_v<ColumnType, ColumnFixedLengthObject>) {
+        // Opaque fixed-size states have no variable string tail; keep their existing decoder.
+        return deserialize_one_cell_from_json(column, slice, options);
+    } else {
+        if (_nesting_level >= 2) {
+            slice.trim_quote();
+        }
+        auto& target = assert_cast<ColumnType&>(column);
+        const size_t begin = target.get_chars().size();
+        target.insert_data(slice.data, slice.size);
+        // Expressions can share the input buffer. Unescape only newly owned output bytes
+        // so another consumer always observes the original input.
+        if (options.escape_char != 0 && slice.size != 0) {
+            size_t decoded_size = slice.size;
+            escape_string(reinterpret_cast<char*>(target.get_chars().data() + begin), &decoded_size,
+                          options.escape_char);
+            target.get_chars().resize(begin + decoded_size);
+            // ColumnString64 inherits a UInt32 alias, but its actual offsets buffer is UInt64.
+            auto& offset = target.get_offsets().back();
+            offset = cast_set<std::remove_reference_t<decltype(offset)>>(begin + decoded_size);
+        }
+        return Status::OK();
+    }
 }
 
 // Deserializes a STRING/VARCHAR/CHAR value from its OLAP string representation

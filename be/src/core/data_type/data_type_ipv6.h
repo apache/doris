@@ -17,7 +17,6 @@
 
 #pragma once
 
-#include <gen_cpp/Types_types.h>
 #include <stddef.h>
 
 #include <algorithm>
@@ -46,14 +45,7 @@ public:
     std::string do_get_name() const override { return "IPv6"; }
 
     bool equals(const IDataType& rhs) const override;
-    Field get_field(const TExprNode& node) const override {
-        IPv6 value;
-        if (!IPv6Value::from_string(value, node.ipv6_literal.value)) {
-            throw doris::Exception(doris::ErrorCode::INVALID_ARGUMENT,
-                                   "Invalid value: {} for type IPv6", node.ipv6_literal.value);
-        }
-        return Field::create_field<TYPE_IPV6>(value);
-    }
+    Field get_field(const TExprNode& node) const override;
 
     MutableColumnPtr create_column() const override;
 

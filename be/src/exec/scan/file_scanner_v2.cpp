@@ -59,6 +59,7 @@
 #include "format_v2/jni/jdbc_reader.h"
 #include "format_v2/jni/max_compute_jni_reader.h"
 #include "format_v2/jni/trino_connector_jni_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "format_v2/predicate_snapshot.h"
 #include "format_v2/table/adbc_reader.h"
 #include "format_v2/table/es_reader.h"
@@ -72,7 +73,6 @@
 #include "format_v2/table/mongodb_reader.h"
 #include "format_v2/table/paimon_reader.h"
 #include "format_v2/table/remote_doris_reader.h"
-#include "format_v2/table_reader.h"
 #include "format_v2/wal/wal_table_reader.h"
 #include "io/cache/block_file_cache_profile.h"
 #include "io/fs/file_meta_cache.h"
@@ -138,7 +138,7 @@ bool is_partition_slot(const TFileScanSlotInfo& slot_info, const std::string& co
 
 bool is_data_file_slot(const TFileScanSlotInfo& slot_info, const std::string& column_name) {
     // CSV and other non-self-describing formats need FE slot descriptors for only the columns that
-    // are physically read from the file. Partition/default/virtual columns stay in TableReader's
+    // are physically read from the file. Partition/default/virtual columns stay in NativeTableReader's
     // mapping layer and are materialized after the file-local block is read. New FE provides an
     // explicit category; old FE falls back to `is_file_slot`.
     if (slot_info.__isset.category) {
@@ -214,7 +214,7 @@ FileScannerV2::FileReaderProfileDeltas FileScannerV2::_collect_file_reader_profi
 
 #ifdef BE_TEST
 FileScannerV2::FileScannerV2(RuntimeState* state, RuntimeProfile* profile,
-                             std::unique_ptr<format::TableReader> table_reader)
+                             std::unique_ptr<format::ITableReader> table_reader)
         : Scanner(state, profile), _table_reader(std::move(table_reader)) {}
 
 Status FileScannerV2::TEST_to_file_format(TFileFormatType::type format_type,
@@ -271,7 +271,9 @@ FileScannerV2::FileScannerV2(RuntimeState* state, FileScanLocalState* local_stat
         : Scanner(state, local_state, limit, profile),
           _split_source(std::move(split_source)),
           _kv_cache(kv_cache),
-          _parquet_profile_cache(local_state->_parquet_profile_cache.get()),
+          _file_reader_services(
+                  std::make_shared<format::FileReaderServices>(format::FileReaderServices {
+                          .parquet_profile_cache = local_state->_parquet_profile_cache.get()})),
           _constructed_scanners(local_state->_max_scanners) {
     (void)colname_to_slot_id;
     if (state->get_query_ctx() != nullptr &&
@@ -505,7 +507,8 @@ bool FileScannerV2::_can_merge_padding_blocks(const Block& /*left*/, const Block
 
 Status FileScannerV2::_contextualize_output_filter_status(Status status,
                                                           TFileFormatType::type format_type) {
-    if (!status.ok() && format_type == TFileFormatType::FORMAT_ORC) {
+    if (!status.ok() && (format_type == TFileFormatType::FORMAT_ORC ||
+                         format_type == TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES)) {
         // Error-preserving expressions cannot be reordered into the ORC reader and therefore run
         // at the scanner boundary; keep their error context identical to ORC callback failures.
         status.prepend("Orc row reader nextBatch failed. reason = ");
@@ -533,7 +536,7 @@ Status FileScannerV2::_prepare_next_split(bool* eos) {
         if (_block_size_predictor != nullptr) {
             // JNI readers open eagerly in prepare_split(). Always seed the probe before preparing
             // the next split: its metadata-COUNT decision is not available yet, and the state
-            // exposed by TableReader can still describe the preceding split. Metadata shortcuts
+            // exposed by NativeTableReader can still describe the preceding split. Metadata shortcuts
             // ignore this batch size, while row-scan fallbacks need it for their first physical
             // read batch.
             _table_reader->set_batch_size(_predict_reader_batch_rows());
@@ -642,6 +645,10 @@ Status FileScannerV2::_init_table_reader(const TFileRangeDesc& range) {
             }
         }
     }
+    // A mixed scan can start with a plaintext file. The shared PME marker keeps COUNT on the
+    // physical path for the whole reader, so later data/delete keys cannot be bypassed by metadata.
+    const bool native_encryption = is_file_encryption_format(_params->format_type) ||
+                                   is_file_encryption_format(format_type);
     RETURN_IF_ERROR(_table_reader->init({
             .projected_columns = _projected_columns,
             .conjuncts = std::move(table_conjuncts),
@@ -650,10 +657,11 @@ Status FileScannerV2::_init_table_reader(const TFileRangeDesc& range) {
             .io_ctx = _io_ctx,
             .runtime_state = _state,
             .scanner_profile = _local_state != nullptr ? _local_state->scanner_profile() : _profile,
-            .parquet_profile_cache = _parquet_profile_cache,
+            .file_reader_services = _file_reader_services,
             .file_slot_descs = &_file_slot_descs,
-            .push_down_agg_type = _local_state != nullptr ? _local_state->get_push_down_agg_type()
-                                                          : TPushAggOp::type::NONE,
+            .push_down_agg_type = _local_state != nullptr && !native_encryption
+                                          ? _local_state->get_push_down_agg_type()
+                                          : TPushAggOp::type::NONE,
             .push_down_count_columns = std::move(push_down_count_columns),
             .condition_cache_digest =
                     _local_state != nullptr ? _local_state->get_condition_cache_digest() : 0,
@@ -681,9 +689,14 @@ Status FileScannerV2::_read_by_rows_wrapped(const TFileRangeDesc& range,
     RETURN_IF_ERROR(validate_file_scan_support(*_params, &range));
     const auto format_type = get_range_format_type(*_params, range);
     if (format_type != TFileFormatType::FORMAT_PARQUET &&
-        format_type != TFileFormatType::FORMAT_ORC) {
+        format_type != TFileFormatType::FORMAT_PARQUET_PME &&
+        format_type != TFileFormatType::FORMAT_ORC &&
+        format_type != TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES &&
+        format_type != TFileFormatType::FORMAT_AVRO &&
+        format_type != TFileFormatType::FORMAT_AVRO_ENCRYPTED) {
         return Status::NotSupported(
-                "FileScannerV2 row-id fetch supports only Parquet and ORC, file format={}",
+                "FileScannerV2 row-id fetch supports only Parquet, encrypted Parquet, ORC and "
+                "Avro, file format={}",
                 to_string(format_type));
     }
 
@@ -752,7 +765,7 @@ Status FileScannerV2::_read_by_rows_wrapped(const TFileRangeDesc& range,
 }
 
 Status FileScannerV2::_create_table_reader_for_format(
-        const TFileRangeDesc& range, std::unique_ptr<format::TableReader>* reader) const {
+        const TFileRangeDesc& range, std::unique_ptr<format::ITableReader>* reader) const {
     DORIS_CHECK(reader != nullptr);
     const auto file_format = get_range_format_type(*_params, range);
     if (file_format == TFileFormatType::FORMAT_WAL) {
@@ -761,7 +774,7 @@ Status FileScannerV2::_create_table_reader_for_format(
     }
     const auto table_format = table_format_name(range);
     if (table_format == "NotSet" || table_format == "tvf") {
-        *reader = std::make_unique<format::TableReader>();
+        *reader = std::make_unique<format::NativeTableReader>();
     } else if (table_format == "hive") {
         *reader = format::hive::HiveReader::create_unique();
     } else if (table_format == "iceberg") {
@@ -989,7 +1002,7 @@ Status FileScannerV2::_init_expr_ctxes() {
     return Status::OK();
 }
 
-Status FileScannerV2::_build_projected_columns(const format::TableReader& table_reader) {
+Status FileScannerV2::_build_projected_columns(const format::ITableReader& table_reader) {
     _projected_columns.clear();
     _projected_columns.reserve(_params->required_slots.size());
     _need_global_rowid_column = false;
@@ -1106,10 +1119,16 @@ Status FileScannerV2::_to_file_format(TFileFormatType::type format_type,
     DORIS_CHECK(file_format != nullptr);
     switch (format_type) {
     case TFileFormatType::FORMAT_PARQUET:
+    case TFileFormatType::FORMAT_PARQUET_PME:
         *file_format = format::FileFormat::PARQUET;
         return Status::OK();
     case TFileFormatType::FORMAT_ORC:
+    case TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES:
         *file_format = format::FileFormat::ORC;
+        return Status::OK();
+    case TFileFormatType::FORMAT_AVRO:
+    case TFileFormatType::FORMAT_AVRO_ENCRYPTED:
+        *file_format = format::FileFormat::AVRO;
         return Status::OK();
     case TFileFormatType::FORMAT_JNI:
         *file_format = format::FileFormat::JNI;
@@ -1191,7 +1210,12 @@ bool FileScannerV2::_should_enable_adaptive_batch_size(TFileFormatType::type for
     }
     switch (format_type) {
     case TFileFormatType::FORMAT_PARQUET:
+    case TFileFormatType::FORMAT_PARQUET_PME:
     case TFileFormatType::FORMAT_ORC:
+    case TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES:
+    // Avro produces materialized blocks and needs the same probe/EWMA byte budget.
+    case TFileFormatType::FORMAT_AVRO:
+    case TFileFormatType::FORMAT_AVRO_ENCRYPTED:
     case TFileFormatType::FORMAT_CSV_PLAIN:
     case TFileFormatType::FORMAT_CSV_GZ:
     case TFileFormatType::FORMAT_CSV_BZ2:
@@ -1220,7 +1244,7 @@ bool FileScannerV2::_should_run_adaptive_batch_size(bool predictor_initialized,
                                                     bool current_split_uses_metadata_count) {
     // Metadata COUNT emits synthetic rows and has no physical row width to learn from. A raw COUNT
     // opcode is not sufficient here: unsupported argument counts, mappings, filters, or deletes
-    // make TableReader fall back to materializing normal rows, which still need adaptive batching.
+    // make NativeTableReader fall back to materializing normal rows, which still need adaptive batching.
     return predictor_initialized && !current_split_uses_metadata_count;
 }
 
@@ -1241,7 +1265,7 @@ void FileScannerV2::_update_adaptive_batch_size(const Block& block) {
     if (block.rows() == 0) {
         return;
     }
-    // The sample is taken after TableReader has finalized file-local columns to table columns.
+    // The sample is taken after NativeTableReader has finalized file-local columns to table columns.
     // This matches the memory shape seen by upstream operators and catches very wide nested
     // columns, such as map/string payloads, after the first probe batch.
     bool first_history_sample = !_block_size_predictor->has_history();

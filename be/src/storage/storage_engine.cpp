@@ -739,7 +739,12 @@ void StorageEngine::stop() {
         }
     }
 
-    _stop_background_threads_latch.count_down();
+    {
+        std::lock_guard lock(_compaction_producer_sleep_mutex);
+        _stop_background_threads_latch.count_down();
+    }
+    // An idle compaction producer can be waiting on its own condition, separate from the latch.
+    _compaction_producer_sleep_cv.notify_one();
     // A manual submission can be waiting for a slot on a disk whose workers are stopping.
     if (_compaction_admission) {
         _compaction_admission->close();
@@ -1389,7 +1394,12 @@ Result<BaseTabletSPtr> StorageEngine::get_tablet(int64_t tablet_id, SyncRowsetSt
                                                  bool force_use_only_cached, bool cache_on_miss) {
     BaseTabletSPtr tablet;
     std::string err;
-    tablet = _tablet_manager->get_tablet(tablet_id, true, &err);
+    bool missing = false;
+    tablet = _tablet_manager->get_tablet(tablet_id, true, &err, &missing);
+    if (missing) {
+        return unexpected(Status::Error<ErrorCode::TABLE_NOT_FOUND>(
+                "failed to get tablet: {}, reason: {}", tablet_id, err));
+    }
     if (tablet == nullptr) {
         return unexpected(
                 Status::InternalError("failed to get tablet: {}, reason: {}", tablet_id, err));

@@ -62,7 +62,8 @@ class BatchRangeFetcher;
 
 namespace doris::snii::format {
 class NormsPodReader;
-}
+class NullBitmapReader;
+} // namespace doris::snii::format
 
 namespace doris::snii::reader {
 
@@ -197,10 +198,15 @@ public:
     // `accept_key`, when set, is a key-only predicate: a term it rejects is skipped before its
     // dictionary entry body is decoded, so a caller that keeps few of the terms (a regexp or
     // wildcard expansion over the whole dictionary) does not pay a body decode for every term.
-    Status visit_prefix_terms(
-            std::string_view prefix, const PrefixHitVisitor& visitor,
-            DictBlockCache* cache = nullptr,
-            const std::function<bool(std::string_view term)>& accept_key = {}) const;
+    // `required_text`, when set, is a byte string every accepted term holds; with it the walk
+    // visits only the DICT blocks the gram summary names for it (dict_gram_summary.h), so the
+    // blocks without the text are neither fetched, decompressed nor scanned. `bounded` says the
+    // visitor may stop the walk early; such a walk, and one over a prefix range, opens its first
+    // block before it reads the summary.
+    Status visit_prefix_terms(std::string_view prefix, const PrefixHitVisitor& visitor,
+                              DictBlockCache* cache = nullptr,
+                              const std::function<bool(std::string_view term)>& accept_key = {},
+                              std::string_view required_text = {}, bool bounded = false) const;
     Status visit_term_range(std::string_view lower_inclusive,
                             std::optional<std::string_view> upper_exclusive,
                             const PrefixHitVisitor& visitor, DictBlockCache* cache = nullptr) const;
@@ -244,8 +250,11 @@ public:
     const format::HighDfTerms& high_df_terms() const { return core_.high_df_terms; }
     format::IndexTier tier() const { return tier_; }
     bool has_positions() const { return has_positions_; }
-    // Whether BM25 norms exist: current writers emit them for analyzed indexes with positions.
-    bool has_norms() const { return core_.section_refs.norms.length != 0; }
+    // Whether BM25 norms exist: current writers emit them for analyzed indexes with positions,
+    // either one byte per row or, as sparse norms, one byte per non-NULL row.
+    bool has_norms() const {
+        return core_.section_refs.norms.length != 0 || core_.section_refs.sparse_norms.length != 0;
+    }
     LogicalIndexOpenMode open_mode() const { return open_mode_; }
     // The chunking scheme of a gram-family index, read back from the core metadata this segment
     // carries. It is what the query side compiles a LIKE / REGEXP pattern against, so a pattern
@@ -256,11 +265,12 @@ public:
     }
     io::FileReader* reader() const { return reader_; }
 
-    // Returns a reader over the validated norms section. The first call reads
-    // and validates the section; later calls share the immutable reader-owned
-    // bytes. The full on-disk section is reserved in memory_usage() before this
-    // LogicalIndexReader enters the searcher cache, so lazy loading cannot make
-    // the cache under-report its eventual resident size.
+    // Returns a reader with one norm byte per row. The first call reads and
+    // validates the section, expanding sparse norms with kNullRowNorm on the NULL
+    // rows; later calls share the immutable reader-owned bytes. Those loaded
+    // bytes are reserved in memory_usage() before this LogicalIndexReader enters
+    // the searcher cache, so lazy loading cannot make the cache under-report its
+    // eventual resident size.
     Status open_norms(format::NormsPodReader* out) const;
     // Compaction scans one source norm vector at a time. This charge matches the
     // reader's full cache accounting; release_compaction_norms() drops the loaded
@@ -288,6 +298,13 @@ public:
 private:
     struct NormsCacheState;
     struct TermLookupCache;
+
+    Status read_dense_norms(std::vector<uint8_t>* bytes, format::NormsPodReader* out) const;
+    Status read_sparse_norms(std::vector<uint8_t>* dense, format::NormsPodReader* out) const;
+    // Reads and validates the null bitmap. *present is false when the index has
+    // no section, which is valid only when it counts no NULL row.
+    Status open_null_bitmap(const NullDocidsDecodeReservation& reserve_decode,
+                            format::NullBitmapReader* out, bool* present) const;
     io::FileReader* reader_ = nullptr;
     format::IndexTier tier_ = format::IndexTier::kT1;
     bool has_positions_ = false;
@@ -316,6 +333,10 @@ private:
     };
     Status load_resident_dict_blocks();
     Status load_resident_bsbf();
+    // Reads the gram summary and names the blocks that can hold every gram of `text`
+    // (DictGramSummaryReader::candidate_blocks); the index must have the section. *blocks is
+    // empty for a section version this reader does not read.
+    Status dict_gram_candidates(std::string_view text, std::vector<uint64_t>* blocks) const;
     // Resolves the DictBlockReader for `ordinal`. Resident blocks return a pointer
     // into the reader-owned resident set with *pin left null (stable for the reader
     // lifetime). On-demand blocks are decoded (optionally via the request-scoped
@@ -349,5 +370,9 @@ private:
     size_t norms_reserved_charge_ = 0;
     std::shared_ptr<TermLookupCache> term_lookups_;
 };
+
+// Test-only instrumentation seam: the number of DICT blocks visit_prefix_terms has opened since
+// the process started, so a test can assert that the gram summary skipped the rest.
+uint64_t prefix_walk_block_count();
 
 } // namespace doris::snii::reader

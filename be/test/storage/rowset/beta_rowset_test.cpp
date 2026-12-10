@@ -33,6 +33,8 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -41,6 +43,7 @@
 
 #include "common/config.h"
 #include "common/status.h"
+#include "core/block/block.h"
 #include "cpp/obj-storage/client/s3_obj_storage_client.h"
 #include "cpp/obj-storage/parser/obj_storage_config.h"
 #include "cpp/sync_point.h"
@@ -55,14 +58,19 @@
 #include "storage/options.h"
 #include "storage/rowset/beta_rowset_writer.h"
 #include "storage/rowset/rowset.h"
+#include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/rowset/rowset_reader.h"
+#include "storage/rowset/rowset_reader_context.h"
 #include "storage/rowset/rowset_writer_context.h"
+#include "storage/rowset/unique_rowset_id_generator.h"
+#include "storage/schema.h"
 #include "storage/segment/segment.h"
 #include "storage/storage_engine.h"
 #include "storage/storage_policy.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
 
 namespace Aws {
 namespace S3 {
@@ -81,20 +89,11 @@ using std::string;
 namespace doris {
 using namespace ErrorCode;
 
-static const uint32_t MAX_PATH_LEN = 1024;
 static const std::string kTestDir = "./data_test/data/beta_rowset_test";
 
 class BetaRowsetTest : public testing::Test {
 public:
     static void SetUpTestSuite() {
-        config::tablet_map_shard_size = 1;
-        config::txn_map_shard_size = 1;
-        config::txn_shard_size = 1;
-
-        char buffer[MAX_PATH_LEN];
-        EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
-        config::storage_root_path = std::string(buffer) + "/data_test";
-
         auto st = io::global_local_filesystem()->delete_directory(config::storage_root_path);
         ASSERT_TRUE(st.ok()) << st;
         st = io::global_local_filesystem()->create_directory(config::storage_root_path);
@@ -176,6 +175,100 @@ protected:
         EXPECT_EQ(Status::OK(), s);
     }
 
+    // (k1 int, k2 int, v int) unique key (k1, k2)
+    void create_unique_tablet_schema(TabletSchemaSPtr tablet_schema) {
+        TabletSchemaPB tablet_schema_pb;
+        tablet_schema_pb.set_keys_type(UNIQUE_KEYS);
+        tablet_schema_pb.set_num_short_key_columns(2);
+        tablet_schema_pb.set_num_rows_per_row_block(1024);
+        tablet_schema_pb.set_compress_kind(COMPRESS_NONE);
+        tablet_schema_pb.set_next_column_unique_id(4);
+        const std::array<const char*, 3> names {"k1", "k2", "v"};
+        for (int32_t i = 0; i < 3; ++i) {
+            ColumnPB* column = tablet_schema_pb.add_column();
+            column->set_unique_id(i + 1);
+            column->set_name(names[i]);
+            column->set_type("INT");
+            column->set_is_key(i < 2);
+            column->set_length(4);
+            column->set_index_length(4);
+            column->set_is_nullable(false);
+            column->set_is_bf_column(false);
+        }
+        tablet_schema->init_from_pb(tablet_schema_pb);
+    }
+
+    // The rowset one load wrote when it flushed several memtables: segment i holds the rows
+    // (k1, k2, v) of `segments[i]`, and the segments overlap on keys.
+    void write_overlapping_rowset(StorageEngine& engine, TabletSchemaSPtr tablet_schema,
+                                  const std::vector<std::vector<std::array<int32_t, 3>>>& segments,
+                                  RowsetSharedPtr* rowset) {
+        RowsetWriterContext context;
+        create_rowset_writer_context(tablet_schema, &context);
+        context.rowset_id = engine.next_rowset_id();
+        context.segments_overlap = OVERLAPPING;
+        auto writer = RowsetFactory::create_rowset_writer(engine, context, false);
+        ASSERT_TRUE(writer.has_value()) << writer.error();
+        for (const auto& rows : segments) {
+            Block block = tablet_schema->create_storage_block();
+            {
+                auto columns_guard = block.mutate_columns_scoped();
+                auto& columns = columns_guard.mutable_columns();
+                for (const auto& row : rows) {
+                    for (size_t i = 0; i < row.size(); ++i) {
+                        columns[i]->insert_data(reinterpret_cast<const char*>(&row[i]),
+                                                sizeof(int32_t));
+                    }
+                }
+            }
+            auto st = writer.value()->add_block(&block);
+            ASSERT_TRUE(st.ok()) << st;
+            st = writer.value()->flush();
+            ASSERT_TRUE(st.ok()) << st;
+        }
+        auto st = writer.value()->build(*rowset);
+        ASSERT_TRUE(st.ok()) << st;
+    }
+
+    // The (k1, k2) of every row a reader of `rowset` initialized with `context` returns.
+    std::vector<std::pair<int32_t, int32_t>> read_keys(Rowset* rowset,
+                                                       RowsetReaderContext& context) {
+        RowsetReaderSharedPtr reader;
+        create_and_init_rowset_reader(rowset, context, &reader);
+        std::vector<std::pair<int32_t, int32_t>> keys;
+        Status st;
+        do {
+            Block block = context.read_schema->create_read_block();
+            st = reader->next_batch(&block);
+            for (size_t row = 0; row < block.rows(); ++row) {
+                keys.emplace_back(
+                        static_cast<int32_t>(block.get_by_position(0).column->get_int(row)),
+                        static_cast<int32_t>(block.get_by_position(1).column->get_int(row)));
+            }
+        } while (st.ok());
+        EXPECT_TRUE(st.is<END_OF_FILE>()) << st;
+        return keys;
+    }
+
+    // The reader context of a read of every column of `tablet_schema` that merges the overlapping
+    // segments of a UNIQUE_KEYS rowset, by `orderby_key_columns` when not null and by the whole
+    // key otherwise.
+    RowsetReaderContext unique_merge_context(const TabletSchema& tablet_schema,
+                                             std::vector<uint32_t>* orderby_key_columns) {
+        auto read_schema = std::make_shared<ReadSchema>(tablet_schema.columns());
+        EXPECT_TRUE(read_schema
+                            ->init_from_tablet_schema(tablet_schema,
+                                                      /*merge_by_sequence_mapping=*/false)
+                            .ok());
+        RowsetReaderContext context;
+        context.read_schema = read_schema;
+        context.stats = &_stats;
+        context.need_ordered_result = true;
+        context.is_unique = true;
+        context.read_orderby_key_columns = orderby_key_columns;
+        return context;
+    }
+
     void init_rs_meta(RowsetMetaSharedPtr& pb1, int64_t start, int64_t end) {
         std::string json_rowset_meta = R"({
             "rowset_id": 540085,
@@ -234,6 +327,13 @@ protected:
 private:
     std::unique_ptr<DataDir> _data_dir;
 };
+
+DORIS_TEST_SUITE_CONFIG(BetaRowsetTest) {
+    config::storage_root_path = std::filesystem::current_path().string() + "/data_test";
+    config::tablet_map_shard_size = 1;
+    config::txn_map_shard_size = 1;
+    config::txn_shard_size = 1;
+}
 
 class BetaRowsetWriterForTest : public BetaRowsetWriter {
 public:
@@ -696,9 +796,7 @@ TEST_F(BetaRowsetTest, GetSegmentNumRowsRetryAfterFailure) {
     auto rowset_meta = std::make_shared<RowsetMeta>();
     init_rs_meta(rowset_meta, 1, 1);
     // Use a dedicated rowset id so that no segment of other tests can be hit in segment cache.
-    RowsetId rowset_id;
-    rowset_id.init(540099);
-    rowset_meta->set_rowset_id(rowset_id);
+    rowset_meta->set_rowset_id(UniqueRowsetIdGenerator(UniqueId::gen_uid()).next_id());
     rowset_meta->set_num_segments(2);
     // No segment rows in meta and no segment files, so loading from segment footer fails.
 
@@ -761,6 +859,59 @@ TEST_F(BetaRowsetTest, GetNumSegmentRowsAPI) {
     ASSERT_EQ(segment_rows[0], 100);
     ASSERT_EQ(segment_rows[1], 200);
     ASSERT_EQ(segment_rows[2], 300);
+}
+
+// A merge-on-write SELECT ... ORDER BY k1 LIMIT n is read by a storage TopN, which merges the
+// overlapping segments of a rowset by the ORDER BY prefix (read_orderby_key_columns). Rows equal
+// on k1 are different keys, so the merge keeps all of them although the table is UNIQUE_KEYS:
+// one load wrote (k1 = i, k2 = i) into the first segment and (k1 = i, k2 = i + 20) into the
+// second, and all 40 rows come back in k1 order.
+TEST_F(BetaRowsetTest, OrderByKeyPrefixMergeKeepsRowsEqualOnThePrefix) {
+    auto tablet_schema = std::make_shared<TabletSchema>();
+    create_unique_tablet_schema(tablet_schema);
+    std::vector<std::vector<std::array<int32_t, 3>>> segments(2);
+    std::vector<std::pair<int32_t, int32_t>> expected_keys;
+    for (int32_t i = 0; i < 20; ++i) {
+        segments[0].push_back({i, i, i});
+        segments[1].push_back({i, i + 20, i + 20});
+        expected_keys.emplace_back(i, i);
+        expected_keys.emplace_back(i, i + 20);
+    }
+    EngineOptions options;
+    StorageEngine engine(options);
+    RowsetSharedPtr rowset;
+    ASSERT_NO_FATAL_FAILURE(write_overlapping_rowset(engine, tablet_schema, segments, &rowset));
+    ASSERT_TRUE(rowset->is_segments_overlapping());
+
+    std::vector<uint32_t> orderby_key_columns {0};
+    auto context = unique_merge_context(*tablet_schema, &orderby_key_columns);
+    auto keys = read_keys(rowset.get(), context);
+    EXPECT_TRUE(std::ranges::is_sorted(keys, {}, &std::pair<int32_t, int32_t>::first));
+    // Rows equal on k1 come out in either order.
+    std::ranges::sort(keys);
+    EXPECT_EQ(keys, expected_keys);
+}
+
+// A merge by the whole key keeps one row of each key that both overlapping segments of a
+// UNIQUE_KEYS rowset hold.
+TEST_F(BetaRowsetTest, WholeKeyMergeKeepsOneRowPerKey) {
+    auto tablet_schema = std::make_shared<TabletSchema>();
+    create_unique_tablet_schema(tablet_schema);
+    std::vector<std::vector<std::array<int32_t, 3>>> segments(2);
+    std::vector<std::pair<int32_t, int32_t>> expected_keys;
+    for (int32_t i = 0; i < 20; ++i) {
+        segments[0].push_back({i, i, i});
+        segments[1].push_back({i, i, i + 20});
+        expected_keys.emplace_back(i, i);
+    }
+    EngineOptions options;
+    StorageEngine engine(options);
+    RowsetSharedPtr rowset;
+    ASSERT_NO_FATAL_FAILURE(write_overlapping_rowset(engine, tablet_schema, segments, &rowset));
+    ASSERT_TRUE(rowset->is_segments_overlapping());
+
+    auto context = unique_merge_context(*tablet_schema, nullptr);
+    EXPECT_EQ(read_keys(rowset.get(), context), expected_keys);
 }
 
 } // namespace doris

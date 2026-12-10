@@ -54,6 +54,7 @@ from pathlib import Path
 import sys
 
 args = sys.argv[1:]
+Path(os.environ["CHECKSUM_URL"]).write_text(args[args.index("-o") - 1])
 Path(args[args.index("-o") + 1]).write_text(os.environ["CHECKSUM_DOCUMENT"])
 """
 
@@ -96,9 +97,11 @@ class RuntimeBuildTest(BuildFixture, unittest.TestCase):
     def build(self, archive, digest, version="4.1.5", script="docker-build.sh", **overrides):
         env = dict(os.environ)
         env.pop("DORIS_IMAGE_TAG_SUFFIX", None)
+        env.pop("DORIS_DOWNLOAD_BASE_URL", None)
         env.update(
             PATH=f"{self.bin}:{env['PATH']}",
             DOCKER_CALLS=str(self.calls),
+            CHECKSUM_URL=str(self.work / "checksum-url"),
             DORIS_ARCHIVE=str(archive),
             DORIS_ARCHIVE_SHA512=digest,
             DORIS_ARCH="arm64",
@@ -148,13 +151,16 @@ class RuntimeBuildTest(BuildFixture, unittest.TestCase):
             with self.subTest(script=script):
                 self.calls.unlink(missing_ok=True)
                 result = self.build(archive, digest, script=str(runtime / script),
-                                    DORIS_BASE_IMAGE="", DORIS_IMAGE_WORK_DIR="")
+                                    DORIS_BASE_IMAGE="", DORIS_IMAGE_WORK_DIR="",
+                                    DORIS_UID="20001", DORIS_GID="20002")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 builds = [call["args"] for call in self.read_calls() if call["args"][0] == "build"]
                 base = f"apache/doris:base-8.0-{variant}-jdk17"
                 self.assertIn(base, builds[0])
                 self.assertIn(f"RUNTIME_DISTRO={distro}", builds[0])
                 for role, args in zip(["fe", "be", "ms"], builds[1:]):
+                    self.assertIn("DORIS_UID=20001", args)
+                    self.assertIn("DORIS_GID=20002", args)
                     self.assertIn(f"BASE_IMAGE={base}", args)
                     self.assertIn(f"runtime-test.{role}:4.1.5{suffix}", args)
                     record = checkout / "output/runtime-images" / variant / f"{role}-4.1.5-arm64.image.json"
@@ -203,6 +209,16 @@ class RuntimeBuildTest(BuildFixture, unittest.TestCase):
                 result = self.build(archive, "", CHECKSUM_DOCUMENT=document)
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_default_checksum_uses_the_apache_download_mirror(self):
+        archive, digest = self.archive()
+        result = self.build(archive, "", CHECKSUM_DOCUMENT=f"{digest}  archive.tar.gz\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            (self.work / "checksum-url").read_text(),
+            "https://apache-doris-downloads.oss-accelerate.aliyuncs.com/"
+            "apache-doris-4.1.5-bin-arm64.tar.gz.sha512",
+        )
+
     def test_ambiguous_or_malformed_checksum_document_is_rejected(self):
         archive, digest = self.archive()
         for document in ["not a checksum", f"{digest}\n{digest}\n"]:
@@ -210,6 +226,17 @@ class RuntimeBuildTest(BuildFixture, unittest.TestCase):
                 result = self.build(archive, "", CHECKSUM_DOCUMENT=document)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertFalse(self.calls.exists())
+
+    def test_invalid_runtime_identity_is_rejected_before_artifact_work(self):
+        archive, digest = self.archive()
+        for key in ("DORIS_UID", "DORIS_GID"):
+            for value in ("0", "-1", "1x", "010001", "4294967295", ""):
+                with self.subTest(key=key, value=value):
+                    self.calls.unlink(missing_ok=True)
+                    result = self.build(archive, digest, **{key: value})
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"Invalid {key}", result.stderr)
+                    self.assertFalse(self.calls.exists())
 
     def test_invalid_version_is_rejected_before_building(self):
         archive, digest = self.archive()

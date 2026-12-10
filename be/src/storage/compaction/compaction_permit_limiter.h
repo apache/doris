@@ -97,7 +97,7 @@ private:
 
     bool _has_disk_slot(const DataDir* dir, CompactionType type, int limit) const;
     void _release(const DataDir* dir, CompactionType type, int64_t charge);
-    void _update_usage_metrics();
+    void _update_usage_metrics() const;
 
     const int64_t _reserved_permits;
     std::mutex _mutex;

@@ -27,6 +27,8 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.literal.DateLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.UuidType;
 import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.utframe.TestWithFeService;
@@ -137,6 +139,20 @@ public class BindFunctionTest extends TestWithFeService implements MemoPatternMa
                 () -> PlanChecker.from(connectContext).analyze(sql));
         Assertions.assertTrue(exception.getMessage().contains("Unknown column 'unknown_col'"),
                 exception.getMessage());
+    }
+
+    @Test
+    void testArraySortLambdaAcceptsUuid() {
+        String array = "ARRAY(CAST('00000000-0000-0000-0000-000000000002' AS UUID),"
+                + " CAST('00000000-0000-0000-0000-000000000001' AS UUID))";
+        for (String sql : List.of(
+                "SELECT array_sort(" + array + ")",
+                "SELECT array_sortby(x -> x, " + array + ")",
+                "SELECT array_sort((a, b) -> CASE WHEN a < b THEN -1 WHEN a > b THEN 1 ELSE 0 END, "
+                        + array + ")")) {
+            Plan plan = PlanChecker.from(connectContext).analyze(sql).getPlan();
+            Assertions.assertEquals(ArrayType.of(UuidType.INSTANCE), plan.getOutput().get(0).getDataType(), sql);
+        }
     }
 
     @Test

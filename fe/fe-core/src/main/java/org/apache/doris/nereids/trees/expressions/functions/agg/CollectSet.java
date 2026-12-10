@@ -42,9 +42,9 @@ public class CollectSet extends NotNullableAggregateFunction
         implements UnaryExpression, ExplicitlyCastableSignature, NullIgnoringAggregateFunction {
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
-            FunctionSignature.ret(ArrayType.of(new FollowToAnyDataType(0))).args(new AnyDataType(0)),
+            FunctionSignature.ret(ArrayType.of(new FollowToAnyDataType(0))).args(AnyDataType.groupEquality(0)),
             FunctionSignature.ret(ArrayType.of(new FollowToAnyDataType(0)))
-                    .args(new AnyDataType(0), IntegerType.INSTANCE)
+                    .args(AnyDataType.groupEquality(0), IntegerType.INSTANCE)
     );
 
     /**
@@ -114,6 +114,11 @@ public class CollectSet extends NotNullableAggregateFunction
     public void checkLegalityBeforeTypeCoercion() {
         // The BE set kernel cannot hash raw VARBINARY; reject it before implicit casts change its type.
         for (Expression argument : getArguments()) {
+            // ANY also admits ARRAY/MAP/STRUCT values containing spatial leaves, but
+            // the BE distinct collect factory has no kernel for those nested values.
+            if (argument.getDataType().toCatalogDataType().typeContainsSpatialType()) {
+                throw new AnalysisException("collect_set does not support spatial arguments");
+            }
             if (argument.getDataType().isVarBinaryType()) {
                 throw new AnalysisException("collect_set does not support VARBINARY arguments");
             }

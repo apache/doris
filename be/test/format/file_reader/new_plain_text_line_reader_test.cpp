@@ -281,6 +281,36 @@ TEST_F(EncloseCsvLineReaderTest, QuoteEscaping) {
                      {{14, 42}});
 }
 
+TEST_F(EncloseCsvLineReaderTest, HighBitColumnSeparator) {
+    const std::string line =
+            "\"a\"\xE4"
+            "b";
+    verify_csv_split(line + "\n", "\n", "\xE4", '"', '\\', false, {line}, {{3}});
+}
+
+TEST_F(EncloseCsvLineReaderTest, HighBitEnclose) {
+    const std::string line =
+            "\xE4"
+            "a,b"
+            "\xE4"
+            ",c";
+    verify_csv_split(line + "\n", "\n", ",", '\xE4', '\\', false, {line}, {{5}});
+
+    const std::string doubled =
+            "\xE4"
+            "a"
+            "\xE4\xE4"
+            "b"
+            "\xE4"
+            ",c";
+    verify_csv_split(doubled + "\n", "\n", ",", '\xE4', '\xE4', false, {doubled}, {{6}});
+}
+
+TEST_F(EncloseCsvLineReaderTest, HighBitEscape) {
+    const std::string line = "\"a\xE5\",b\",c";
+    verify_csv_split(line + "\n", "\n", ",", '"', '\xE5', false, {line}, {{7}});
+}
+
 TEST_F(EncloseCsvLineReaderTest, MultiCharDelimiters) {
     // Test multi-character line delimiter
     verify_csv_split("a,b,c\r\n\nd,e,f", "\r\n\n", ",", '"', '\\', false, {"a,b,c", "d,e,f"},

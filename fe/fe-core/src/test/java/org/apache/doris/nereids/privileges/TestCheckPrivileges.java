@@ -22,9 +22,11 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.authorization.DataMaskSpec;
 import org.apache.doris.authorization.RowFilterSpec;
 import org.apache.doris.authorization.spi.AuthorizationPlugin;
+import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AuthorizationException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
@@ -80,6 +82,10 @@ public class TestCheckPrivileges extends TestWithFeService implements GeneratedM
                     "test_tbl4", ImmutableList.of(
                             new Column("id", PrimitiveType.INT),
                             new Column("name", PrimitiveType.VARCHAR)
+                    ),
+                    "fallback_types", ImmutableList.of(
+                            new Column("unsupported_value", Type.UNSUPPORTED),
+                            new Column("supported_values", ArrayType.create(Type.INT, true))
                     )
             )
     );
@@ -137,6 +143,15 @@ public class TestCheckPrivileges extends TestWithFeService implements GeneratedM
                 .getAccessControllerOrDefault("internal");
         Deencapsulation.setField(Env.getCurrentEnv(), "accessManager", spyAccessManager);
 
+        withPrivileges(ImmutableList.of(MakePrivileges.table(catalog, db, "fallback_types")
+                .allowSelectColumns(user, ImmutableSet.of("unsupported_value"))), () -> {
+                // Authorization precedes scan elimination and must keep its existing column requirements.
+                query("SELECT COUNT(*) FROM (SELECT unsupported_value, supported_values, "
+                        + "unsupported_value AS unused FROM custom_catalog.test_db.fallback_types LIMIT 0) q");
+                AnalysisException error = Assertions.assertThrows(AnalysisException.class, () ->
+                        query("SELECT supported_values FROM custom_catalog.test_db.fallback_types LIMIT 0"));
+                Assertions.assertTrue(error.getMessage().contains("denied"), error.getMessage());
+            });
         withPrivileges(privileges, () -> {
                 // test base table
                 {

@@ -25,10 +25,14 @@ import org.apache.commons.lang3.StringUtils;
 
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.regex.Pattern;
 
 /** Shared Aliyun DLF property binding and neutral catalog configuration. */
 public abstract class AbstractDlfMetaStoreProperties extends AbstractMetaStoreProperties
         implements DlfMetaStoreProperties {
+
+    private static final Pattern REGION_DNS_LABEL =
+            Pattern.compile("[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?");
 
     // These aliases must stay aligned with both OSS binders so one credential set reaches metadata and storage.
     @ConnectorProperty(names = {"dlf.access_key", "dlf.catalog.accessKeyId"}, required = false, sensitive = true,
@@ -45,7 +49,7 @@ public abstract class AbstractDlfMetaStoreProperties extends AbstractMetaStorePr
             description = "DLF session/security token.")
     private String sessionToken = "";
 
-    @ConnectorProperty(names = {"dlf.region"}, required = false,
+    @ConnectorProperty(names = {"dlf.region", "dlf.catalog.region"}, required = false,
             description = "DLF region used to derive the endpoint when it is not set.")
     private String region = "";
 
@@ -96,12 +100,23 @@ public abstract class AbstractDlfMetaStoreProperties extends AbstractMetaStorePr
         if (StringUtils.isBlank(endpoint) && StringUtils.isBlank(region)) {
             throw new IllegalArgumentException("dlf.endpoint is required.");
         }
+        validateEndpointRegion();
+    }
+
+    private void validateEndpointRegion() {
+        // The SDK parses the derived string as a URL, so region delimiters must not change its authority.
+        // Explicit endpoints do not interpolate the signing region and retain their existing contract.
+        if (StringUtils.isBlank(endpoint) && StringUtils.isNotBlank(region)
+                && !REGION_DNS_LABEL.matcher(region).matches()) {
+            throw new IllegalArgumentException("dlf.region must be a DNS label when deriving dlf.endpoint");
+        }
     }
 
     @Override
     public Map<String, String> toDlfCatalogConf() {
         boolean publicAccess = ConnectorPropertiesUtils.parseBooleanProperty(
                 accessPublic, "dlf.access.public");
+        validateEndpointRegion();
         String resolvedEndpoint = endpoint;
         if (StringUtils.isBlank(resolvedEndpoint) && StringUtils.isNotBlank(region)) {
             resolvedEndpoint = publicAccess

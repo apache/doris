@@ -27,6 +27,7 @@
 #include <string_view>
 #include <thread>
 
+#include "common/check.h"
 #include "common/config.h"
 #include "io/cache/block_file_cache.h"
 #include "io/cache/block_file_cache_factory.h"
@@ -48,22 +49,26 @@ public:
     ~FileCacheActionTest() override = default;
 
     static void SetUpTestSuite() {
-        if (doris::ExecEnv::GetInstance()->file_cache_factory() == nullptr) {
-            _suite_factory = std::make_unique<doris::io::FileCacheFactory>();
-            doris::ExecEnv::GetInstance()->_file_cache_factory = _suite_factory.get();
-        }
-
-        if (!doris::ExecEnv::GetInstance()->_file_cache_open_fd_cache) {
-            doris::ExecEnv::GetInstance()->_file_cache_open_fd_cache =
-                    std::make_unique<doris::io::FDCache>();
-        }
+        // A factory and an FD cache of the suite's own, even when ExecEnv already holds them: the
+        // cases remove every cache of the installed factory, which with a factory an earlier suite
+        // left installed (the BlockFileCacheTest suites keep a process-lifetime one) would remove
+        // that suite's caches. TearDownTestSuite puts the previous ones back before it destroys the
+        // suite's own, so that no later test reaches a destroyed factory through
+        // FileCacheFactory::instance().
+        auto* exec_env = doris::ExecEnv::GetInstance();
+        _previous_factory = exec_env->file_cache_factory();
+        _suite_factory = std::make_unique<doris::io::FileCacheFactory>();
+        exec_env->_file_cache_factory = _suite_factory.get();
+        _previous_fd_cache = std::move(exec_env->_file_cache_open_fd_cache);
+        exec_env->_file_cache_open_fd_cache = std::make_unique<doris::io::FDCache>();
     }
     static void TearDownTestSuite() {
-        if (doris::ExecEnv::GetInstance()->file_cache_factory() != nullptr) {
-            doris::io::FileCacheFactory::instance()->clear_file_caches(true);
-        }
+        auto* exec_env = doris::ExecEnv::GetInstance();
+        DORIS_CHECK(exec_env->_file_cache_factory == _suite_factory.get());
+        _suite_factory->clear_file_caches(true);
+        exec_env->_file_cache_factory = _previous_factory;
         _suite_factory.reset(nullptr);
-        doris::ExecEnv::GetInstance()->_file_cache_open_fd_cache.reset(nullptr);
+        exec_env->_file_cache_open_fd_cache = std::move(_previous_fd_cache);
     }
 
     void SetUp() override {
@@ -117,6 +122,8 @@ protected:
     doris::io::BlockFileCache* _cache = nullptr;
 
     inline static std::unique_ptr<doris::io::FileCacheFactory> _suite_factory;
+    inline static doris::io::FileCacheFactory* _previous_factory = nullptr;
+    inline static std::unique_ptr<doris::io::FDCache> _previous_fd_cache;
 
     void reset_file_cache_factory() {
         auto* factory = doris::io::FileCacheFactory::instance();

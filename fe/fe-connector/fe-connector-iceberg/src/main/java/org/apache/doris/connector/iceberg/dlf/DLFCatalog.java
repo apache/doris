@@ -19,6 +19,7 @@ package org.apache.doris.connector.iceberg.dlf;
 
 import org.apache.doris.connector.iceberg.dlf.client.DLFCachedClientPool;
 import org.apache.doris.filesystem.properties.S3CompatibleFileSystemProperties;
+import org.apache.doris.kerberos.HadoopAuthenticator;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hadoop.conf.Configuration;
@@ -49,15 +50,21 @@ import java.util.Map;
 public class DLFCatalog extends HiveCompatibleCatalog {
 
     private final S3CompatibleFileSystemProperties ossStorage;
+    private final HadoopAuthenticator hmsAuthenticator;
 
     public DLFCatalog(S3CompatibleFileSystemProperties ossStorage) {
+        this(ossStorage, null);
+    }
+
+    public DLFCatalog(S3CompatibleFileSystemProperties ossStorage, HadoopAuthenticator hmsAuthenticator) {
         this.ossStorage = ossStorage;
+        this.hmsAuthenticator = hmsAuthenticator;
     }
 
     @Override
     public void initialize(String name, Map<String, String> properties) {
         super.initialize(name, initializeFileIO(properties, conf),
-                new DLFCachedClientPool(conf, properties), properties);
+                new DLFCachedClientPool(conf, properties, hmsAuthenticator), properties);
     }
 
     @Override

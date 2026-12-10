@@ -210,7 +210,7 @@ void CompactionAdmission::_release(const DataDir* dir, CompactionType type, int6
     _cv.notify_all();
 }
 
-void CompactionAdmission::_update_usage_metrics() {
+void CompactionAdmission::_update_usage_metrics() const {
     DorisMetrics::instance()->compaction_used_permits->set_value(_cumulative_used + _other_used);
     auto& metrics = admission_metrics();
     metrics.cumulative_permits_used.set_value(_cumulative_used);

@@ -17,6 +17,8 @@
 
 package org.apache.doris.connector;
 
+import org.apache.doris.catalog.BuiltinTableValuedFunctions;
+import org.apache.doris.catalog.FunctionHelper;
 import org.apache.doris.common.util.DatasourcePrintableMap;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorConfFile;
@@ -24,7 +26,9 @@ import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface.SensitiveKeyPrefix;
+import org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableFunction;
 import org.apache.doris.datasource.CatalogFactory;
+import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
 import org.apache.doris.extension.loader.ApiVersionGate;
 import org.apache.doris.extension.loader.ClassLoadingPolicy;
 import org.apache.doris.extension.loader.DirectoryPluginRuntimeManager;
@@ -33,6 +37,8 @@ import org.apache.doris.extension.loader.LoadReport;
 import org.apache.doris.extension.loader.PluginHandle;
 import org.apache.doris.extension.loader.PluginRegistry;
 
+import com.google.common.base.Supplier;
+import com.google.common.base.Suppliers;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -45,6 +51,7 @@ import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.ServiceConfigurationError;
@@ -52,6 +59,7 @@ import java.util.ServiceLoader;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Manages lifecycle of ConnectorProvider plugins.
@@ -142,11 +150,33 @@ public class ConnectorPluginManager {
     private static final Set<String> RESERVED_CREATE_TABLE_ENGINE_NAMES =
             new HashSet<>(Arrays.asList("olap", "mysql", "odbc", "broker"));
 
+    /** The names of the table functions the engine implements itself, which no plugin may declare. */
+    private static final Supplier<Set<String>> BUILTIN_TABLE_FUNCTION_NAMES = Suppliers.memoize(() -> {
+        Set<String> names = new HashSet<>();
+        for (FunctionHelper.TableValuedFunc function : BuiltinTableValuedFunctions.INSTANCE.tableValuedFunctions) {
+            for (String name : function.names) {
+                names.add(name.toLowerCase(Locale.ROOT));
+            }
+        }
+        return Collections.unmodifiableSet(names);
+    });
+
     private final List<ConnectorProvider> providers = new CopyOnWriteArrayList<>();
     /** Lower-cased type names already claimed by a discovered provider. Guards {@code getType()} uniqueness. */
     private final Set<String> claimedTypes = ConcurrentHashMap.newKeySet();
     /** Lower-cased create-table engine names already claimed. Same uniqueness rule as {@link #claimedTypes}. */
     private final Set<String> claimedEngineNames = ConcurrentHashMap.newKeySet();
+    /** Lower-cased file formats claimed by a provider ({@link ConnectorProvider#getFileFormats()}), with it. */
+    private final Map<String, ConnectorProvider> fileFormatProviders = new ConcurrentHashMap<>();
+    /**
+     * Lower-cased metadata table functions claimed by a provider
+     * ({@link ConnectorProvider#getMetadataTableFunctions()}), with it.
+     */
+    private final Map<String, PluginMetadataTableFunction> metadataTableFunctions = new ConcurrentHashMap<>();
+    /** The reader of each claimed file format, built when a statement first reads it; see {@link #getFileFormat}. */
+    private final Map<String, PluginFileFormat> fileFormats = new ConcurrentHashMap<>();
+    /** The catalog id of the next file format's connector: negative, as no catalog's is. */
+    private final AtomicLong nextFileFormatCatalogId = new AtomicLong(-100);
     private final DirectoryPluginRuntimeManager<ConnectorProvider> runtimeManager =
             new DirectoryPluginRuntimeManager<>();
     private final ClassLoadingPolicy classLoadingPolicy =
@@ -192,12 +222,17 @@ public class ConnectorPluginManager {
                 continue;
             }
             ConnectorSecuritySurface securitySurface;
+            Set<String> formats;
+            List<ConnectorMetadataTableFunction> functions;
             try {
-                // Snapshot self-reported metadata (the security surface included) before publishing the
-                // provider so one throwing implementation is rejected cleanly instead of
-                // aborting startup or being active without an inventory row. A surface built through the
-                // provider's own ServiceLoader fails with ServiceConfigurationError, as construction can.
+                // Snapshot self-reported metadata (the security surface, the file formats and the metadata table
+                // functions included) before publishing the provider so one throwing implementation is rejected
+                // cleanly instead of aborting startup or being active without an inventory row. A surface built
+                // through the provider's own ServiceLoader fails with ServiceConfigurationError, as construction
+                // can.
                 securitySurface = provider.securitySurface();
+                formats = provider.getFileFormats();
+                functions = List.copyOf(provider.getMetadataTableFunctions());
                 PluginRegistry.getInstance().registerBuiltin(PLUGIN_FAMILY, provider);
             } catch (ServiceConfigurationError | RuntimeException e) {
                 LOG.warn("Skip built-in connector provider {}: self-reported metadata failed",
@@ -206,7 +241,7 @@ public class ConnectorPluginManager {
             }
             // Deliberately outside that catch: registerDiscovered's fail-loud
             // IllegalStateException reports a build error, not a "skip this one" condition.
-            if (registerDiscovered(provider, securitySurface, true)) {
+            if (registerDiscovered(provider, securitySurface, formats, functions, true)) {
                 LOG.info("Registered built-in connector provider: {}", provider.getType());
             }
         }
@@ -223,6 +258,8 @@ public class ConnectorPluginManager {
      *
      * @param securitySurface the provider's {@code securitySurface()}, which the caller reads before it
      *                 publishes anything: it is plugin code that may throw
+     * @param formats the provider's {@code getFileFormats()}, which the caller reads the same way
+     * @param functions the provider's {@code getMetadataTableFunctions()}, which the caller reads the same way
      * @param failFast {@code true} for the classpath batch: two providers claiming one type name there is a
      *                 build error and must fail loud. {@code false} for the plugin-directory batch: that is a
      *                 deployment accident, so the offender is skipped and logged, preserving
@@ -230,12 +267,18 @@ public class ConnectorPluginManager {
      * @return true if the provider was admitted
      */
     boolean registerDiscovered(ConnectorProvider provider, ConnectorSecuritySurface securitySurface,
-            boolean failFast) {
+            Set<String> formats, List<ConnectorMetadataTableFunction> functions, boolean failFast) {
         String type = provider.getType();
         Set<String> engineNames = provider.acceptedCreateTableEngineNames();
         String problem = typeNameProblem(type);
         if (problem == null) {
             problem = createTableEngineNameProblem(engineNames);
+        }
+        if (problem == null) {
+            problem = fileFormatProblem(formats);
+        }
+        if (problem == null) {
+            problem = metadataTableFunctionProblem(functions);
         }
         // Claim last, and only once nothing else can reject: a failed claim must not leave a name taken.
         if (problem == null && !claimedTypes.add(type.toLowerCase())) {
@@ -251,6 +294,12 @@ public class ConnectorPluginManager {
         }
         for (String engineName : engineNames) {
             claimedEngineNames.add(engineName.toLowerCase());
+        }
+        for (String format : formats) {
+            fileFormatProviders.put(format.toLowerCase(), provider);
+        }
+        for (ConnectorMetadataTableFunction function : functions) {
+            metadataTableFunctions.put(function.getName(), new PluginMetadataTableFunction(provider, function));
         }
         registerSecrets(securitySurface);
         providers.add(provider);
@@ -300,6 +349,77 @@ public class ConnectorPluginManager {
     }
 
     /**
+     * Same uniqueness rule as the type name, applied to the file formats a provider claims for the file table
+     * functions, so that a format means one reader whatever the load order. The formats the engine reads itself
+     * are reserved: a plugin answering to one would change what existing statements read.
+     */
+    private String fileFormatProblem(Set<String> formats) {
+        for (String format : formats) {
+            if (format == null || format.trim().isEmpty()) {
+                return "getFileFormats() returned a blank format name";
+            }
+            String lower = format.toLowerCase();
+            if (FileFormatProperties.ENGINE_FORMATS.contains(lower)) {
+                return "file format '" + format + "' is reserved for a format the engine reads itself";
+            }
+            if (fileFormatProviders.containsKey(lower)) {
+                return "file format '" + format + "' is already claimed by another registered connector provider";
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Same uniqueness rule as the type name, applied to the metadata table functions a provider declares, so that a
+     * function name means one plugin's function whatever the load order. The names of the table functions the engine
+     * implements itself are reserved: a plugin answering to one would change what existing statements read.
+     */
+    private String metadataTableFunctionProblem(List<ConnectorMetadataTableFunction> functions) {
+        Set<String> names = new HashSet<>();
+        for (ConnectorMetadataTableFunction function : functions) {
+            String name = function.getName();
+            if (BUILTIN_TABLE_FUNCTION_NAMES.get().contains(name)) {
+                return "metadata table function '" + name + "' is reserved for a table function the engine "
+                        + "implements itself";
+            }
+            if (!names.add(name)) {
+                return "metadata table function '" + name + "' is declared twice";
+            }
+            if (metadataTableFunctions.containsKey(name)) {
+                return "metadata table function '" + name
+                        + "' is already claimed by another registered connector provider";
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The metadata table function {@code name} a connector plugin declares, or empty when no plugin declares it.
+     */
+    public Optional<PluginMetadataTableFunction> getMetadataTableFunction(String name) {
+        return Optional.ofNullable(metadataTableFunctions.get(name.toLowerCase(Locale.ROOT)));
+    }
+
+    /**
+     * The reader of {@code format} for the file table functions, or empty when no plugin claims the format. Its
+     * connector is built through {@link ConnectorProvider#createFileFormatConnector} when a statement first reads
+     * the format, with the plugin's own conf and no storage, and kept for the life of the FE.
+     */
+    public Optional<PluginFileFormat> getFileFormat(String format) {
+        String key = format.toLowerCase();
+        ConnectorProvider provider = fileFormatProviders.get(key);
+        if (provider == null) {
+            return Optional.empty();
+        }
+        return Optional.of(fileFormats.computeIfAbsent(key, claimed -> {
+            long catalogId = nextFileFormatCatalogId.getAndDecrement();
+            ConnectorContext context = withConnectorConfig(new DefaultConnectorContext(claimed, catalogId), provider);
+            LOG.info("Creating the file format connector of '{}' via provider '{}'", claimed, provider.getType());
+            return new PluginFileFormat(claimed, provider.createFileFormatConnector(claimed, context), catalogId);
+        }));
+    }
+
+    /**
      * Loads connector provider plugins from plugin root directories.
      * Failures are logged as warnings; partial success is allowed.
      *
@@ -334,22 +454,26 @@ public class ConnectorPluginManager {
                 continue;
             }
             ConnectorProvider provider = handle.getFactory();
-            // Snapshot the security surface before publishing anything: it is plugin code, and one bad plugin
-            // dir must not stop FE. A connector may build it through its own ServiceLoader, as Hive, Iceberg and
-            // Paimon do for their metastore backends, and a descriptor naming a backend that cannot be loaded
-            // fails that with ServiceConfigurationError, an Error.
+            // Snapshot the security surface and the file formats before publishing anything: they are plugin
+            // code, and one bad plugin dir must not stop FE. A connector may build its surface through its own
+            // ServiceLoader, as Hive, Iceberg and Paimon do for their metastore backends, and a descriptor naming
+            // a backend that cannot be loaded fails that with ServiceConfigurationError, an Error.
             ConnectorSecuritySurface securitySurface;
+            Set<String> formats;
+            List<ConnectorMetadataTableFunction> functions;
             try {
                 securitySurface = provider.securitySurface();
+                formats = provider.getFileFormats();
+                functions = List.copyOf(provider.getMetadataTableFunctions());
             } catch (RuntimeException | LinkageError | ServiceConfigurationError e) {
                 runtimeManager.discard(handle.getPluginName());
-                LOG.warn("Skip connector plugin '{}' from {}: securitySurface() failed",
-                        handle.getPluginName(), handle.getPluginDir(), e);
+                LOG.warn("Skip connector plugin '{}' from {}: securitySurface(), getFileFormats() or "
+                        + "getMetadataTableFunctions() failed", handle.getPluginName(), handle.getPluginDir(), e);
                 continue;
             }
             // The inventory row is written only for a provider that was actually admitted, so
             // information_schema.extensions never lists a connector the routing table cannot reach.
-            if (registerDiscovered(provider, securitySurface, false)) {
+            if (registerDiscovered(provider, securitySurface, formats, functions, false)) {
                 PluginRegistry.getInstance().registerExternal(PLUGIN_FAMILY, handle);
                 loadConnectorConfig(handle);
                 LOG.info("Loaded connector plugin: name={}, pluginDir={}, jarCount={}",
@@ -486,8 +610,17 @@ public class ConnectorPluginManager {
      * @return the matching provider, or empty if none matches
      */
     public Optional<ConnectorProvider> findProvider(String catalogType, Map<String, String> properties) {
+        return findProvider(catalogType, properties, false);
+    }
+
+    Optional<ConnectorProvider> findStandaloneCatalogProvider(String catalogType, Map<String, String> properties) {
+        return findProvider(catalogType, properties, true);
+    }
+
+    private Optional<ConnectorProvider> findProvider(String catalogType, Map<String, String> properties,
+            boolean standaloneOnly) {
         for (ConnectorProvider provider : providers) {
-            if (provider.supports(catalogType, properties)) {
+            if (provider.supports(catalogType, properties) && (!standaloneOnly || provider.isStandaloneCatalogType())) {
                 return Optional.of(provider);
             }
         }

@@ -20,9 +20,6 @@
 
 #pragma once
 
-#include <gen_cpp/Descriptors_types.h>
-#include <gen_cpp/Exprs_types.h>
-#include <gen_cpp/Types_types.h>
 #include <glog/logging.h>
 
 #include <cstdint>
@@ -45,12 +42,22 @@ namespace doris {
 class ObjectPool;
 class PTupleDescriptor;
 class PSlotDescriptor;
+class TColumnAccessPath;
+class TDescriptorTable;
+class TExpr;
+class TSlotDescriptor;
+class TTableDescriptor;
+class TTupleDescriptor;
+// Same as the typedef generated from Types.thrift, repeated so this header needs no
+// generated code.
+typedef int32_t TTupleId;
 
 using TColumnAccessPaths = std::vector<TColumnAccessPath>;
 
 class SlotDescriptor {
 public:
-    MOCK_DEFINE(virtual ~SlotDescriptor() = default;)
+    // Out of line: the TColumnAccessPaths members need the complete thrift type to be destroyed.
+    MOCK_FUNCTION ~SlotDescriptor();
     SlotId id() const { return _id; }
     DataTypePtr type() const { return _type; }
     TupleId parent() const { return _parent; }
@@ -156,13 +163,11 @@ public:
         return slot_desc->col_pos() < _num_clustering_cols;
     }
 
-    ::doris::TTableType::type table_type() const { return _table_type; }
     const std::string& name() const { return _name; }
     const std::string& database() const { return _database; }
     int64_t table_id() const { return _table_id; }
 
 private:
-    ::doris::TTableType::type _table_type;
     std::string _name;
     std::string _database;
     int64_t _table_id;
@@ -180,17 +185,6 @@ class DictionaryTableDescriptor : public TableDescriptor {
 public:
     DictionaryTableDescriptor(const TTableDescriptor& tdesc);
     std::string debug_string() const override;
-};
-
-class SchemaTableDescriptor : public TableDescriptor {
-public:
-    SchemaTableDescriptor(const TTableDescriptor& tdesc);
-    ~SchemaTableDescriptor() override;
-    std::string debug_string() const override;
-    TSchemaTableType::type schema_table_type() const { return _schema_table_type; }
-
-private:
-    TSchemaTableType::type _schema_table_type;
 };
 
 class BrokerTableDescriptor : public TableDescriptor {
@@ -225,28 +219,16 @@ public:
     MaxComputeTableDescriptor(const TTableDescriptor& tdesc);
     ~MaxComputeTableDescriptor() override;
     std::string debug_string() const override;
-    std::string region() const { return _region; }
     std::string project() const { return _project; }
     std::string table() const { return _table; }
-    std::string odps_url() const { return _odps_url; }
-    std::string tunnel_url() const { return _tunnel_url; }
-    std::string access_key() const { return _access_key; }
-    std::string secret_key() const { return _secret_key; }
-    std::string public_access() const { return _public_access; }
     std::string endpoint() const { return _endpoint; }
     std::string quota() const { return _quota; }
     Status init_status() const { return _init_status; }
     std::map<std::string, std::string> properties() const { return _props; }
 
 private:
-    std::string _region; //deprecated
     std::string _project;
     std::string _table;
-    std::string _odps_url;      //deprecated
-    std::string _tunnel_url;    //deprecated
-    std::string _access_key;    //deprecated
-    std::string _secret_key;    //deprecated
-    std::string _public_access; //deprecated
     std::string _endpoint;
     std::string _quota;
     std::map<std::string, std::string> _props;

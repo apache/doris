@@ -20,7 +20,6 @@
 
 #pragma once
 
-#include <gen_cpp/Types_types.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -114,18 +113,8 @@ public:
     };
     void to_protobuf(PTypeDesc* ptype, PTypeNode* node, PScalarType* scalar_type) const override;
 #ifdef BE_TEST
-    void to_thrift(TTypeDesc& thrift_type, TTypeNode& node) const override {
-        node.type = TTypeNodeType::STRUCT;
-        node.__set_struct_fields(std::vector<TStructField>());
-        for (size_t i = 0; i < get_elements().size(); i++) {
-            node.struct_fields.push_back(TStructField());
-            node.struct_fields.back().name = get_element_name(i);
-            node.struct_fields.back().contains_null = get_element(i)->is_nullable();
-        }
-        for (size_t i = 0; i < get_elements().size(); i++) {
-            get_element(i)->to_thrift(thrift_type);
-        }
-    }
+    // Defined in the .cpp so the thrift headers stay out of this header.
+    void to_thrift(TTypeDesc& thrift_type, TTypeNode& node) const override;
 #endif
 };
 

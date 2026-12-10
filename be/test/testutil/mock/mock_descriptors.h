@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <gen_cpp/Descriptors_types.h>
+#include <gen_cpp/Types_types.h>
 #include <gmock/gmock-function-mocker.h>
 #include <gmock/gmock.h>
 

@@ -323,6 +323,27 @@ bool is_declared_plain_arrow_binding(const DataTypePtr& type,
                is_declared_plain_arrow_binding(array.get_nested_type(), plain_list.value_type(),
                                                target_list.value_type());
     }
+    if (primitive == TYPE_MAP && plain_arrow_type->id() == arrow::Type::LIST &&
+        target_type->id() == arrow::Type::LIST) {
+        const auto& map = assert_cast<const DataTypeMap&>(*remove_nullable(type));
+        const auto& plain_entries = plain_arrow_type->field(0);
+        const auto& target_entries = target_type->field(0);
+        if (!plain_entries->WithType(target_entries->type())->Equals(target_entries) ||
+            target_entries->type()->id() != arrow::Type::STRUCT ||
+            target_entries->type()->num_fields() != 2) {
+            return false;
+        }
+        for (int i = 0; i < 2; ++i) {
+            const auto& plain_field = plain_entries->type()->field(i);
+            const auto& target_field = target_entries->type()->field(i);
+            if (!plain_field->WithType(target_field->type())->Equals(target_field) ||
+                !is_declared_plain_arrow_binding(i == 0 ? map.get_key_type() : map.get_value_type(),
+                                                 plain_field->type(), target_field->type())) {
+                return false;
+            }
+        }
+        return true;
+    }
     if (primitive == TYPE_MAP && plain_arrow_type->id() == arrow::Type::MAP &&
         target_type->id() == arrow::Type::MAP) {
         const auto& map = assert_cast<const DataTypeMap&>(*remove_nullable(type));
@@ -473,6 +494,13 @@ Status ArrowFlightArrowBlockConvertor::write_column(const std::shared_ptr<const 
     if (is_declared_plain_arrow_binding(type, native_type, field->type())) {
         return serde.write_column_to_arrow(column, null_map, array_builder, start, end, ctz);
     }
+    // MAP-as-LIST is a schema policy, including nested MAPs. Validate the whole shape
+    // before using the nullable-key writer; arbitrary LIST/STRUCT bindings remain invalid.
+    RETURN_IF_ERROR(
+            ArrowFlightSchemaConvertor(ctz.name(), true).convert_to_arrow_type(type, &native_type));
+    if (is_declared_plain_arrow_binding(type, native_type, field->type())) {
+        return serde.write_column_to_arrow(column, null_map, array_builder, start, end, ctz);
+    }
     return DorisArrowBlockConvertor::write_column(type, serde, column, null_map, field,
                                                   array_builder, start, end, ctz);
 }
@@ -545,22 +573,17 @@ Status ArrowBlockConvertor::convert_to_arrow(const Block& block, arrow::MemoryPo
     if (block.columns() != num_fields) {
         return Status::InvalidArgument("number fields not match");
     }
-    const size_t declared_rows = block.rows();
-    const size_t actual_end = end_row == 0 ? declared_rows : end_row;
+    const size_t actual_end = end_row == 0 ? block.rows() : end_row;
     // Validate endpoints before subtraction: an inverted unsigned range otherwise wraps.
-    if (start_row > actual_end || actual_end > declared_rows) {
+    if (start_row > actual_end || actual_end > block.rows()) {
         return Status::InvalidArgument("Row range out of bounds: start={}, end={}, block_rows={}",
-                                       start_row, actual_end, declared_rows);
+                                       start_row, actual_end, block.rows());
     }
     const size_t actual_rows = actual_end - start_row;
     std::vector<std::shared_ptr<arrow::Array>> arrays(num_fields);
     for (int idx = 0; idx < num_fields; ++idx) {
         const auto& entry = block.get_by_position(idx);
         auto column = entry.column->convert_to_full_column_if_const();
-        if (column->size() != declared_rows) {
-            return Status::InvalidArgument("Column {} has {} rows, but block declares {} rows", idx,
-                                           column->size(), declared_rows);
-        }
         auto builder_arrow_type = schema->field(idx)->type();
         if (builder_arrow_type->id() == arrow::Type::STRING &&
             column->byte_size() >= MAX_ARROW_UTF8) {

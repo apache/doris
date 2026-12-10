@@ -28,7 +28,7 @@
 
 #include "common/config.h"
 #include "common/status.h"
-#include "util/defer_op.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -80,10 +80,11 @@ TEST(CompactionPermitLimiterTest, UsageCorrectness) {
     EXPECT_EQ(0, limiter.usage());
 }
 
-TEST(CompactionPermitLimiterTest, BaseCannotConsumeCumulativeReserve) {
-    auto old_total = config::total_permits_for_compaction_score;
-    Defer restore([&] { config::total_permits_for_compaction_score = old_total; });
+DORIS_TEST_CONFIG(CompactionPermitLimiterTest, BaseCannotConsumeCumulativeReserve) {
     config::total_permits_for_compaction_score = 12000;
+}
+
+TEST(CompactionPermitLimiterTest, BaseCannotConsumeCumulativeReserve) {
     CompactionAdmission admission(3000);
     const auto base = CompactionType::BASE_COMPACTION;
     const auto cumulative = CompactionType::CUMULATIVE_COMPACTION;
@@ -104,10 +105,11 @@ TEST(CompactionPermitLimiterTest, BaseCannotConsumeCumulativeReserve) {
     EXPECT_TRUE(admission.acquire(nullptr, base, 4, 9000, false, slow_base).ok());
 }
 
-TEST(CompactionPermitLimiterTest, QueuedAndForceTasksRespectReservedDiskSlot) {
-    auto old_total = config::total_permits_for_compaction_score;
-    Defer restore([&] { config::total_permits_for_compaction_score = old_total; });
+DORIS_TEST_CONFIG(CompactionPermitLimiterTest, QueuedAndForceTasksRespectReservedDiskSlot) {
     config::total_permits_for_compaction_score = 12000;
+}
+
+TEST(CompactionPermitLimiterTest, QueuedAndForceTasksRespectReservedDiskSlot) {
     CompactionAdmission admission(3000);
     const auto base = CompactionType::BASE_COMPACTION;
     const auto cumulative = CompactionType::CUMULATIVE_COMPACTION;
@@ -124,10 +126,11 @@ TEST(CompactionPermitLimiterTest, QueuedAndForceTasksRespectReservedDiskSlot) {
     EXPECT_TRUE(admission.acquire(nullptr, base, 2, 1, false, rejected).ok());
 }
 
-TEST(CompactionPermitLimiterTest, OversizedTaskDrainsOnlyItsOwnLane) {
-    auto old_total = config::total_permits_for_compaction_score;
-    Defer restore([&] { config::total_permits_for_compaction_score = old_total; });
+DORIS_TEST_CONFIG(CompactionPermitLimiterTest, OversizedTaskDrainsOnlyItsOwnLane) {
     config::total_permits_for_compaction_score = 12000;
+}
+
+TEST(CompactionPermitLimiterTest, OversizedTaskDrainsOnlyItsOwnLane) {
     CompactionAdmission admission(3000);
     const auto base = CompactionType::BASE_COMPACTION;
     const auto cumulative = CompactionType::CUMULATIVE_COMPACTION;
@@ -145,10 +148,11 @@ TEST(CompactionPermitLimiterTest, OversizedTaskDrainsOnlyItsOwnLane) {
     EXPECT_TRUE(admission.acquire(nullptr, base, 4, 9000, false, small).ok());
 }
 
-TEST(CompactionPermitLimiterTest, ClosingCancelsBlockingAdmission) {
-    auto old_total = config::total_permits_for_compaction_score;
-    Defer restore([&] { config::total_permits_for_compaction_score = old_total; });
+DORIS_TEST_CONFIG(CompactionPermitLimiterTest, ClosingCancelsBlockingAdmission) {
     config::total_permits_for_compaction_score = 2;
+}
+
+TEST(CompactionPermitLimiterTest, ClosingCancelsBlockingAdmission) {
     CompactionAdmission admission(1);
     const auto base = CompactionType::BASE_COMPACTION;
     std::unique_ptr<CompactionAdmission::Lease> running;

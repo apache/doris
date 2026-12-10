@@ -17,6 +17,7 @@
 
 #include "io/fs/file_range_read_scheduler.h"
 
+#include <gen_cpp/Types_types.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>

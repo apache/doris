@@ -123,6 +123,10 @@ DECLARE_Int32(arrow_flight_sql_port);
 // Validate Arrow input buffers in opted-in Arrow readers before converting them to Doris columns.
 DECLARE_Bool(enable_arrow_input_validation);
 
+// Only permit creating low-compression quantile states after every reader has been upgraded.
+// Disabling creation does not make existing low-compression data readable by older binaries.
+DECLARE_Bool(enable_low_compression_quantile_state);
+
 // port for cdc client scan oltp cdc data
 DECLARE_Int32(cdc_client_port);
 
@@ -353,6 +357,9 @@ DECLARE_mInt32(download_low_speed_time);
 DECLARE_mBool(enable_batch_download);
 // whether to enable stream load forward endpoint for cloud group commit
 DECLARE_mBool(enable_group_commit_streamload_be_forward);
+DECLARE_mString(group_commit_stream_load_plan_mode);
+enum class GroupCommitPlanMode { ROUND_ROBIN, NON_MASTER_ROUND_ROBIN, MASTER };
+GroupCommitPlanMode get_group_commit_stream_load_plan_mode();
 // whether to check md5sum when download
 DECLARE_mBool(enable_download_md5sum_check);
 // download binlog meta timeout
@@ -563,6 +570,8 @@ DECLARE_Bool(enable_low_cardinality_cache_code);
 // so that each output block stays close to preferred_block_size_bytes.
 // When false, the fixed batch_size row behaviour is preserved.
 DECLARE_mBool(enable_adaptive_batch_size);
+// Read through BlockReader's BlockIterator implementations instead of VCollectIterator.
+DECLARE_mBool(enable_new_block_iterator);
 
 // be policy
 // whether check compaction checksum
@@ -1307,10 +1316,13 @@ DECLARE_Int32(blocking_pipeline_executor_size);
 // Lance shared session and optional Foyer data-file cache.
 DECLARE_Int64(lance_index_cache_size_bytes);
 DECLARE_Int64(lance_metadata_cache_size_bytes);
+// Runtime BTree selection uses page metadata and preserves the explicit fragment domain.
+DECLARE_Bool(enable_lance_scalar_index_auto_selection);
 DECLARE_Bool(enable_lance_data_cache);
 DECLARE_String(lance_data_cache_path);
 DECLARE_Int64(lance_data_cache_disk_capacity_bytes);
 DECLARE_Int64(lance_data_cache_read_block_size_bytes);
+DECLARE_Int64(lance_data_cache_memory_capacity_bytes);
 
 // I/O buffering budget per Lance scanner, applied when a new scanner is created.
 DECLARE_mInt64(lance_io_buffer_size_bytes);
@@ -1348,6 +1360,14 @@ DECLARE_mInt32(file_cache_exit_need_evict_cache_in_advance_percent);
 DECLARE_mInt32(file_cache_evict_in_advance_interval_ms);
 DECLARE_mInt64(file_cache_evict_in_advance_batch_bytes);
 DECLARE_mInt64(file_cache_evict_in_advance_recycle_keys_num_threshold);
+// Max LRU entries one cache reservation examines while holding the cache lock, across all of its
+// eviction scans (the other queues by time and by size, its own queue, and the query's own queue
+// under enable_file_cache_query_limit); evict-in-advance passes are reservations too. When the
+// budget runs out before enough space is found, the reservation fails and the block is not
+// cached. A get_or_set over several blocks reserves, and gets a budget, per block. <= 0 means
+// unbounded. The startup async-load path is not bounded by it. Entries a scan skips because
+// they are in use are moved to the end of their queue, so later reservations get past them.
+DECLARE_mInt64(file_cache_evict_max_scan_entries);
 DECLARE_mBool(enable_read_cache_file_directly);
 DECLARE_Bool(file_cache_enable_evict_from_other_queue_by_size);
 DECLARE_mBool(enbale_dump_error_file);
@@ -1517,6 +1537,10 @@ DECLARE_mInt32(snii_inline_read_max_segments);
 // Bigger blocks -> better per-block zstd on the dict region, larger cold
 // fetch+decompress unit per dict-block miss. Write side only.
 DECLARE_mInt32(snii_target_dict_block_bytes);
+// Write the SNII DICT gram summary, which lets a wildcard or regexp expansion skip the
+// dictionary blocks without the literal it must find. Write side only; segments without
+// one are walked in full.
+DECLARE_mBool(snii_dict_gram_summary);
 // Maximum process-memory share for SNII index builds. Above this share, writers with reclaimable posting arenas receive spill requests; zero disables the share trigger but keeps process-pressure backstops.
 DECLARE_mInt32(snii_index_build_max_memory_limit_percent);
 // Minimum reclaimable posting-arena size for a forced spill. Smaller requests remain pending.
@@ -1793,11 +1817,11 @@ DECLARE_String(spill_storage_root_path);
 // Must larger than 0.
 // If specified as percentage, the final limit value is:
 //   disk_capacity_bytes * storage_flood_stage_usage_percent * spill_storage_limit
-// It does not apply to the object storage store of spill_storage_type=s3, which is bounded by
+// It does not apply to the object storage store of spill_storage_type=remote, which is bounded by
 // spill_storage_limit_bytes only.
 DECLARE_String(spill_storage_limit);
 // Upper bound, in bytes, of the spill data kept by each spill store: every local spill path
-// and the object storage store of spill_storage_type=s3 are limited separately. For a local
+// and the object storage store of spill_storage_type=remote are limited separately. For a local
 // path the effective limit is the smaller of this and spill_storage_limit, which always
 // applies. 0 means no byte limit (a local path is then bounded by spill_storage_limit only,
 // object storage is unbounded).
@@ -1807,15 +1831,16 @@ DECLARE_mInt32(spill_gc_work_time_ms);
 // Maximum size of each spill part file before rotation (bytes). Default 1GB.
 DECLARE_mInt64(spill_file_part_size_bytes);
 DECLARE_Int64(spill_in_paused_queue_timeout_ms);
-// Where spill data is written: "local" (spill_storage_root_path) or "s3" (the storage vault of a
-// cloud instance). "s3" is only valid in cloud mode.
+// Where spill data is written: "local" (spill_storage_root_path) or "remote" (the storage vault of a
+// cloud instance). Remote spill is cloud-mode only; the old "s3" value is rejected.
 DECLARE_String(spill_storage_type);
-// Storage vault ID (not the vault name) used by spill when spill_storage_type is "s3". When
+// Remote spill settings use the spill_remote_* prefix; migrate any pre-release spill_s3_* keys.
+// Storage vault ID (not the vault name) used by spill when remote spill is enabled. When
 // empty, an instance without storage vaults uses its latest object storage and an instance
 // with storage vaults uses the S3 vault with the largest ID (the newest one), so that changing
 // the default vault does not move spill. Files already spilled stay on the vault they were
 // written to until they are deleted.
-DECLARE_String(spill_s3_storage_vault_id);
+DECLARE_String(spill_remote_storage_vault_id);
 // Back-pressure threshold for spill uploads to object storage: spill writers pause before
 // appending another serialized block to object storage while the S3 upload queue (shared with
 // every other S3 writer of this BE) holds at least this many bytes of buffers waiting for an
@@ -1824,12 +1849,12 @@ DECLARE_String(spill_s3_storage_vault_id);
 // being uploaded by a thread and buffers still being filled by open writers are not counted,
 // the buffers of one block each concurrently appending writer may add after the check and the
 // final buffer of every part are queued without waiting for the check.
-DECLARE_mInt64(spill_s3_max_inflight_upload_bytes);
+DECLARE_mInt64(spill_remote_max_inflight_upload_bytes);
 // Upper bound of one object-storage read of spill data. Adjacent spilled blocks are coalesced
 // into one GET of at most this size (further capped by the query's spill_buffer_size_bytes);
 // a single block larger than it is still read whole. 0 reads the part footer exactly and
 // every block with its own GET.
-DECLARE_mInt64(spill_s3_read_coalesce_bytes);
+DECLARE_mInt64(spill_remote_read_coalesce_bytes);
 DECLARE_Int64(wait_cancel_release_memory_ms);
 
 DECLARE_mBool(check_segment_when_build_rowset_meta);
@@ -1906,6 +1931,9 @@ DECLARE_mInt64(iceberg_sink_max_file_size);
 /** Paimon sink configurations **/
 // Hard upper bound for Doris-managed Paimon write-buffer memory per JNI writer.
 DECLARE_mInt64(paimon_jni_writer_memory_pool_limit_bytes);
+// Fixed reservation budget, not an actual-allocation or RSS limit.
+DECLARE_mInt64(paimon_rust_writer_memory_limit_bytes);
+DECLARE_mInt32(paimon_rust_writer_max_concurrency);
 
 // Number of open tries, default 1 means only try to open once.
 // Retry the Open num_retries time waiting 100 milliseconds between retries.
@@ -1913,6 +1941,9 @@ DECLARE_mInt32(thrift_client_open_num_tries);
 
 // Default HTTP scheme used by S3Client when the endpoint has no scheme.
 DECLARE_String(s3_client_http_scheme);
+
+// Allow the AWS SDK HTTP transport to automatically follow redirects for BE S3 clients.
+DECLARE_Bool(s3_client_follow_redirects);
 
 DECLARE_mBool(ignore_schema_change_check);
 
@@ -1931,8 +1962,6 @@ DECLARE_mInt32(segment_file_cache_consume_rowids_batch_size);
 DECLARE_mBool(enable_query_segment_file_cache_prefetch);
 // Number of blocks to prefetch ahead in segment iterator for query
 DECLARE_mInt32(query_segment_file_cache_prefetch_block_size);
-// Enable exact range read-ahead for query data pages
-DECLARE_mBool(enable_query_read_ahead);
 // Opt-in interval/lifecycle diagnostics, buffered and written to separate JSONL files.
 DECLARE_mBool(enable_read_io_trace);
 DECLARE_String(read_io_trace_dir);
@@ -2110,13 +2139,11 @@ DECLARE_Int32(omp_threads_limit);
 DECLARE_Int32(ann_index_build_threads_per_task);
 // The capacity of segment partial column cache, used to cache column readers for each segment.
 DECLARE_mInt32(max_segment_partial_column_cache_size);
-// Cache for ANN index IVF on-disk list data.
-// Default "70%" means 70% of total physical memory.
-DECLARE_String(ann_index_ivf_list_cache_limit);
-// Stale sweep time for ANN index IVF list cache in seconds.
-DECLARE_mInt32(ann_index_ivf_list_cache_stale_sweep_time_sec);
 // Minimum segment rows required to persist an ANN index.
 DECLARE_mInt64(ann_index_build_min_segment_rows);
+// Maximum number of inverted lists derived from ivf_cluster_rows for one ANN segment.
+DECLARE_mInt32(ann_index_ivf_max_nlist);
+DECLARE_mBool(enable_ann_index_empty_array);
 
 DECLARE_mBool(enable_prefill_output_dbm_agg_cache_after_compaction);
 DECLARE_mBool(enable_prefill_all_dbm_agg_cache_after_compaction);
