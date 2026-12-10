@@ -39,7 +39,7 @@ configuration. Check enable flags and unconditional skip guards before provision
 | JDBC and CDC | DB2, OceanBase, SQLServer and matching drivers; OceanBase CDC service for CDC suites | Reuse thirdparties initialization scripts; many cases create rows themselves |
 | Trino connector | Doris embedded connector artifacts plus Hive TPC-H ORC/Parquet or SQLServer fixtures | Hive suites read eight tables in `tpch1_orc` and `tpch1_parquet`; these suites do not require a standalone Trino server |
 | Paimon filesystem | OSS/COS/OBS warehouses with `db1.all_table`, including snapshot 1 | Preserve table metadata and history, not just Parquet or ORC files |
-| Paimon HMS | HMS/HDFS and `external_test_table` in HDFS/OSS/OBS/COS/AWS/GCS namespaces | Include metastore registrations and the dedicated Kerberos fixture/keytabs; the writer suite creates its own tables in `hdfs_db` |
+| Paimon HMS | HMS and the selected HDFS or object-storage provider | The provider-specific suites create their own data. Include `kerberos` in `PAIMON_HMS_PROVIDERS` to stage the authenticated fixture and run its separate suite. |
 | Iceberg V3 row lineage | Docker Iceberg REST catalog and storage | Use the matching Docker bootstrap and Iceberg version |
 | Glue and S3Tables | AWS Glue, S3Tables namespace/buckets and permissions | Active Glue-backed variants need AWS resources; Aliyun OSS does not exercise this path |
 | Multi-cloud storage | AWS, COS, OBS, Azure Blob/ADLS and GCS access, endpoints and buckets | Storage parameter, TVF and export suites generally create their own files; preserve the transport-specific variants |

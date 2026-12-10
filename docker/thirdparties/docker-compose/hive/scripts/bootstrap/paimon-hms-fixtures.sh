@@ -17,7 +17,7 @@
 # under the License.
 
 paimon_hms_providers() {
-    local raw="${PAIMON_HMS_PROVIDERS-hdfs,kerberos,s3,oss,obs,cos,gcs}"
+    local raw="${PAIMON_HMS_PROVIDERS-hdfs,oss,obs,cos,s3,gcs}"
     local providers=()
     local provider
     local seen=","

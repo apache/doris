@@ -1677,32 +1677,6 @@ download_kerberos_paimon_jars() {
     done
 }
 
-# enablePaimonHms lives in hive-3x_settings.env, which the pipeline already
-# patches with the real value. Read it from there instead of duplicating the
-# switch into kerberos*_settings.env, where the two copies would drift and one
-# stack would silently lose the fixture. Sourced in a subshell so that hive3's
-# FS_PORT / HMS_PORT cannot leak into the kerberos settings sourced a few lines
-# below.
-resolve_kerberos_paimon_env() {
-    local hive3_settings="${ROOT}/docker-compose/hive/hive-3x_settings.env"
-
-    enablePaimonHms="$(
-        if [[ -f "${hive3_settings}" ]]; then
-            . "${hive3_settings}" >/dev/null 2>&1
-        fi
-        local providers
-        if [[ "${enablePaimonHms:-false}" == "true" ]]; then
-            providers="$(paimon_hms_providers)" || exit 1
-            if [[ $'\n'"${providers}"$'\n' == *$'\nkerberos\n'* ]]; then
-                printf '%s\n' true
-                exit 0
-            fi
-        fi
-        printf '%s\n' false
-    )" || return
-    export enablePaimonHms
-}
-
 start_kerberos() {
     echo "RUN_KERBEROS"
     local KERBEROS_DIR="${ROOT}/docker-compose/kerberos"
@@ -1720,9 +1694,12 @@ start_kerberos() {
     # auxlib must exist even when the fixture is off: kerberos1 mounts it read-only.
     mkdir -p "${KERBEROS_DIR}/conf/kerberos1" "${KERBEROS_DIR}/conf/kerberos2" \
         "${KERBEROS_DIR}/two-kerberos-hives" "${KERBEROS_DIR}/auxlib"
+    local -x PAIMON_HMS_KERBEROS_SELECTED=false
     if [[ "${STOP}" -ne 1 ]]; then
-        resolve_kerberos_paimon_env || return
-        if [[ "${enablePaimonHms}" == "true" ]]; then
+        local providers
+        providers="$(paimon_hms_providers)" || return
+        if [[ $'\n'"${providers}"$'\n' == *$'\nkerberos\n'* ]]; then
+            PAIMON_HMS_KERBEROS_SELECTED=true
             download_kerberos_paimon_jars "${KERBEROS_DIR}/auxlib" || return
         fi
     fi
