@@ -440,9 +440,9 @@ Status query_cancel_reason(RuntimeState* runtime_state) {
 // check does not fill the file cache's index queue. It reads one file cache block at a time, so each
 // block comes from the copy a leaf read inside it would use: the cached copy, or the remote copy
 // when the block is not cached and the query does not write the cache. A cancelled query stops the
-// check before its next read and gets the cancel reason back unconverted, whatever its code.
+// check before its next read and sets `*cancelled`. A failed read is returned as it is.
 Status check_bkd_data(const doris::snii::bkd::BkdReader& reader, uint32_t crc32c,
-                      const io::IOContext* io_ctx, RuntimeState* runtime_state) {
+                      const io::IOContext* io_ctx, RuntimeState* runtime_state, bool* cancelled) {
     io::IOContext data_io_ctx = io_ctx != nullptr ? *io_ctx : io::IOContext {};
     data_io_ctx.is_inverted_index = true;
     data_io_ctx.is_index_data = false;
@@ -451,29 +451,24 @@ Status check_bkd_data(const doris::snii::bkd::BkdReader& reader, uint32_t crc32c
     const uint64_t cache_block_size =
             config::enable_file_cache ? static_cast<uint64_t>(config::file_cache_each_block_size)
                                       : 0;
-    bool cancelled = false;
-    Status status = reader.check_data_crc32c(
+    return reader.check_data_crc32c(
             crc32c,
-            [runtime_state, &cancelled]() {
+            [runtime_state, cancelled]() {
                 TEST_SYNC_POINT("IndexFileReader::check_bkd_data::before_read");
                 Status reason = query_cancel_reason(runtime_state);
-                cancelled = !reason.ok();
+                *cancelled = !reason.ok();
                 return reason;
             },
             cache_block_size);
-    if (cancelled) {
-        return status;
-    }
-    return fall_back_on_read_failure(std::move(status),
-                                     "reading bkd_data to check its crc32c failed, which is a read "
-                                     "failure and not a checksum mismatch");
 }
 
 // Checks bkd_data unless it passed through `check`, the index has no bkd_data, or bkd_data is above
 // snii_bkd_data_crc_check_max_bytes, which keeps a cold 100 MiB read off the first answer.
 // Concurrent callers share one check through `check`, and only a pass is remembered, so a skipped,
 // failed or cancelled check runs again next time. A caller waiting for another query's check stops
-// waiting once its own query is cancelled.
+// waiting once its own query is cancelled, and gets its cancel reason back unconverted, whatever its
+// code. A failed read becomes INVERTED_INDEX_FILE_CORRUPTED only here, after the shared check, so it
+// stays with the query whose read failed.
 Status check_bkd_data_once(const doris::snii::bkd::BkdReader& reader,
                            std::optional<uint32_t> crc32c, const io::IOContext* io_ctx,
                            RuntimeState* runtime_state, doris::snii::bkd::BkdDataCheck* check) {
@@ -482,11 +477,25 @@ Status check_bkd_data_once(const doris::snii::bkd::BkdReader& reader,
                              config::get_snii_bkd_data_crc_check_max_bytes())) {
         return Status::OK();
     }
-    return check->run([&]() { return check_bkd_data(reader, *crc32c, io_ctx, runtime_state); },
-                      [runtime_state]() {
-                          TEST_SYNC_POINT("IndexFileReader::check_bkd_data_once::wait");
-                          return query_cancel_reason(runtime_state);
-                      });
+    bool cancelled = false;
+    Status status = check->run(
+            [&](bool* stopped) {
+                Status result = check_bkd_data(reader, *crc32c, io_ctx, runtime_state, &cancelled);
+                *stopped = cancelled;
+                return result;
+            },
+            [runtime_state, &cancelled]() {
+                TEST_SYNC_POINT("IndexFileReader::check_bkd_data_once::wait");
+                Status reason = query_cancel_reason(runtime_state);
+                cancelled = !reason.ok();
+                return reason;
+            });
+    if (cancelled) {
+        return status;
+    }
+    return fall_back_on_read_failure(std::move(status),
+                                     "reading bkd_data to check its crc32c failed, which is a read "
+                                     "failure and not a checksum mismatch");
 }
 
 // Opens the BKD reader with the segment's row count as the bound on leaf doc ids, then checks

@@ -1529,7 +1529,8 @@ constexpr size_t kConcurrentOpens = 4;
 
 // Holds every bkd_data check before its first read until release(), and counts the bkd_data bytes
 // read. A thread reaches the probe when its check is about to read, or when it starts waiting for
-// another thread's check, so a test knows when concurrent opens have all met at the check.
+// another thread's check, so a test knows when concurrent opens have all met at the check. It can
+// also fail the bkd_data reads of the first check that reaches it.
 class BkdDataCheckProbe {
 public:
     explicit BkdDataCheckProbe(NamedBlobFileRef data) : _data(std::move(data)) {
@@ -1538,6 +1539,9 @@ public:
                 "IndexFileReader::check_bkd_data::before_read",
                 [this](auto&& /*args*/) {
                     std::unique_lock lock(_mutex);
+                    if (!_first_check.has_value()) {
+                        _first_check = std::this_thread::get_id();
+                    }
                     _reached.insert(std::this_thread::get_id());
                     _changed.notify_all();
                     _changed.wait_for(lock, kProbeWaitLimit, [this] { return _released; });
@@ -1558,6 +1562,13 @@ public:
                     const auto length = try_any_cast<size_t>(args[1]);
                     if (offset >= _data.offset && offset - _data.offset < _data.length) {
                         std::scoped_lock lock(_mutex);
+                        if (_first_check_failure.has_value() &&
+                            _first_check == std::this_thread::get_id()) {
+                            auto* ret = try_any_cast_ret<Status>(args);
+                            ret->first = *_first_check_failure;
+                            ret->second = true;
+                            return;
+                        }
                         _data_bytes_read += length;
                     }
                 },
@@ -1592,6 +1603,12 @@ public:
         return _data_bytes_read;
     }
 
+    // Every bkd_data read of the first check that reaches the probe returns `failure` instead.
+    void fail_reads_of_first_check(Status failure) {
+        std::scoped_lock lock(_mutex);
+        _first_check_failure = std::move(failure);
+    }
+
 private:
     SyncPoint* const _sync_point = SyncPoint::get_instance();
     // Read before the constructor turns processing on.
@@ -1602,6 +1619,8 @@ private:
     std::set<std::thread::id> _reached;
     bool _released = false;
     uint64_t _data_bytes_read = 0;
+    std::optional<std::thread::id> _first_check;
+    std::optional<Status> _first_check_failure;
     // Declared last, so the callbacks are cleared before the state they use is destroyed.
     SyncPoint::CallbackGuard _before_read_guard;
     SyncPoint::CallbackGuard _wait_guard;
@@ -1883,7 +1902,7 @@ TEST_F(SniiBkdAdapterTest, CheckThatThrowsLetsTheNextCallerCheck) {
     ::doris::snii::bkd::BkdDataCheck check;
     const auto never_stop = [] { return Status::OK(); };
     EXPECT_THROW(static_cast<void>(check.run(
-                         []() -> Status {
+                         [](bool* /*stopped*/) -> Status {
                              throw Exception(ErrorCode::MEM_ALLOC_FAILED, "memory limit reached");
                          },
                          never_stop)),
@@ -1894,13 +1913,120 @@ TEST_F(SniiBkdAdapterTest, CheckThatThrowsLetsTheNextCallerCheck) {
     const auto must_not_wait = [] { return Status::Cancelled("waited for the check that threw"); };
     bool checked = false;
     const Status status = check.run(
-            [&] {
+            [&](bool* /*stopped*/) {
                 checked = true;
                 return Status::OK();
             },
             must_not_wait);
     EXPECT_TRUE(status.ok()) << status.to_string();
     EXPECT_TRUE(checked);
+    EXPECT_TRUE(check.passed());
+}
+
+// A failed read of bkd_data stays with the query whose check made it, and that query falls back on
+// it. The opens that waited for that check do not take the failure: each checks bkd_data itself,
+// through its own query's I/O context, and answers.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, FailedReadInASharedCheckStaysWithItsQuery) {
+    ScopedSearcherCache searcher_cache;
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_concurrent_failed_read");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    QueryContextFixture failing(/*enable_searcher_cache=*/true);
+    QueryContextFixture second(/*enable_searcher_cache=*/true);
+    QueryContextFixture third(/*enable_searcher_cache=*/true);
+    const Status failure =
+            Status::Error<ErrorCode::NETWORK_ERROR, false>("object storage did not answer");
+    BkdDataCheckProbe probe(data);
+    probe.fail_reads_of_first_check(failure);
+    QueriesOnThreads queries(&probe);
+    queries.start([&] { return try_query_bkd(reader, &failing); });
+    ASSERT_TRUE(probe.wait_until_reached(1));
+    queries.start([&] { return try_query_bkd(reader, &second); });
+    queries.start([&] { return try_query_bkd(reader, &third); });
+    ASSERT_TRUE(probe.wait_until_reached(3));
+    const std::vector<Status> statuses = queries.finish();
+
+    const std::string message = statuses[0].to_string();
+    EXPECT_TRUE(statuses[0].is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) << message;
+    EXPECT_NE(message.find(failure.to_string_no_stack()), std::string::npos) << message;
+    EXPECT_NE(message.find("which is a read failure"), std::string::npos) << message;
+    EXPECT_TRUE(statuses[1].ok()) << statuses[1].to_string();
+    EXPECT_TRUE(statuses[2].ok()) << statuses[2].to_string();
+    // Each waiting open read all of bkd_data, instead of one taking the other's pass.
+    EXPECT_EQ(probe.data_bytes_read(), 2 * data.length);
+    EXPECT_TRUE(searcher_cached(reader));
+}
+
+// After a check fails without being stopped, such as on a read that times out while object storage
+// is down, the callers that waited for it check bkd_data at the same time, so none of them waits for
+// more than one other failure.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, FailedCheckLetsItsWaitersCheckAtTheSameTime) {
+    ::doris::snii::bkd::BkdDataCheck check;
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool first_check_started = false;
+    bool fail_first_check = false;
+    std::set<std::thread::id> waiting;
+    size_t checking = 0;
+
+    const auto failing_check = [&](bool* /*stopped*/) {
+        std::unique_lock lock(mutex);
+        first_check_started = true;
+        changed.notify_all();
+        changed.wait_for(lock, kProbeWaitLimit, [&] { return fail_first_check; });
+        return Status::IOError("object storage is down");
+    };
+    // Passes once both waiters are inside their checks together, which they are not if they take
+    // turns.
+    const auto check_beside_the_other_waiter = [&](bool* /*stopped*/) {
+        std::unique_lock lock(mutex);
+        ++checking;
+        changed.notify_all();
+        return changed.wait_for(lock, kProbeWaitLimit, [&] { return checking == 2; })
+                       ? Status::OK()
+                       : Status::InternalError("the waiters checked one after another");
+    };
+    const auto note_waiting = [&] {
+        std::scoped_lock lock(mutex);
+        waiting.insert(std::this_thread::get_id());
+        changed.notify_all();
+        return Status::OK();
+    };
+
+    std::vector<Status> statuses(3);
+    std::vector<std::thread> threads;
+    threads.emplace_back([&] {
+        SCOPED_INIT_THREAD_CONTEXT();
+        statuses[0] = check.run(failing_check, [] { return Status::OK(); });
+    });
+    std::unique_lock lock(mutex);
+    EXPECT_TRUE(changed.wait_for(lock, kProbeWaitLimit, [&] { return first_check_started; }));
+    lock.unlock();
+    for (size_t i = 1; i < statuses.size(); ++i) {
+        threads.emplace_back([&, i] {
+            SCOPED_INIT_THREAD_CONTEXT();
+            statuses[i] = check.run(check_beside_the_other_waiter, note_waiting);
+        });
+    }
+    lock.lock();
+    EXPECT_TRUE(changed.wait_for(lock, kProbeWaitLimit, [&] { return waiting.size() == 2; }));
+    fail_first_check = true;
+    changed.notify_all();
+    lock.unlock();
+    for (std::thread& thread : threads) {
+        thread.join();
+    }
+
+    EXPECT_TRUE(statuses[0].is<ErrorCode::IO_ERROR>()) << statuses[0].to_string();
+    EXPECT_TRUE(statuses[1].ok()) << statuses[1].to_string();
+    EXPECT_TRUE(statuses[2].ok()) << statuses[2].to_string();
     EXPECT_TRUE(check.passed());
 }
 

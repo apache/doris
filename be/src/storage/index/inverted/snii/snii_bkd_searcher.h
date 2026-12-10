@@ -41,13 +41,21 @@ namespace doris::snii::bkd {
 // Lets the opens and cache hits of one index check its bkd_data one at a time, and remembers a
 // pass. A caller that arrives during another caller's check waits for it, then returns OK if it
 // passed and its status if it found the file corrupted. Any other result belongs to the query that
-// got it, such as its cancel reason, so a waiter then checks bkd_data itself. A failure is not
-// remembered: a caller that arrives after a check ended checks again.
+// got it. If that check stopped for its own query, such as on a cancel, or threw, the next waiter
+// checks bkd_data and the others wait for it. After any other failure, such as a failed read, every
+// waiter checks bkd_data itself at the same time, through its own query's I/O policy, so a slow
+// failure is not repeated one waiter after another. A failure is not remembered: a caller that
+// arrives after a check ended checks again.
 //
 // Example: opens A, B and C of one index arrive together. A checks while B and C wait. If A's query
-// is cancelled, A returns its cancel reason, B checks bkd_data, and C takes B's pass.
+// is cancelled, A returns its cancel reason, B checks bkd_data, and C takes B's pass. If A's read
+// fails instead, B and C check bkd_data at the same time.
 class BkdDataCheck {
 public:
+    // Checks bkd_data once, and sets `*stopped` if it stopped early for its caller's query, as
+    // `stop` would.
+    using Check = std::function<Status(bool* stopped)>;
+
     bool passed() const { return _passed.load(std::memory_order_acquire); }
 
     // Records a pass of the same file seen through another BkdDataCheck, before this one is shared.
@@ -56,23 +64,25 @@ public:
     // Runs `check` unless bkd_data passed already. While another caller's check runs, calls `stop`
     // when it starts waiting and again every few milliseconds, and returns the first non-OK status
     // `stop` gives, such as the cancel reason of the caller's query.
-    Status run(const std::function<Status()>& check, const std::function<Status()>& stop) {
+    Status run(const Check& check, const std::function<Status()>& stop) {
         std::unique_lock lock(_mutex);
         while (!passed()) {
             if (!_running) {
                 _running = true;
                 lock.unlock();
+                bool stopped = false;
                 Status status;
                 try {
-                    status = check();
+                    status = check(&stopped);
                 } catch (...) {
                     // A check that throws, such as at a memory limit, ends without an answer, so a
                     // waiter checks bkd_data instead of waiting forever.
                     _end_check(Status::Error<ErrorCode::INTERNAL_ERROR, false>(
-                            "the bkd_data check threw"));
+                                       "the bkd_data check threw"),
+                               /*waiters_check_at_once=*/false);
                     throw;
                 }
-                _end_check(status);
+                _end_check(status, /*waiters_check_at_once=*/!stopped);
                 return status;
             }
             const uint64_t waited_for = _ended_checks;
@@ -86,6 +96,10 @@ public:
             if (!_failure.ok()) {
                 return _failure;
             }
+            if (_waiters_check_at_once) {
+                lock.unlock();
+                return _check_without_waiting(check);
+            }
         }
         return Status::OK();
     }
@@ -93,9 +107,19 @@ public:
 private:
     static constexpr std::chrono::milliseconds kStopPollInterval {10};
 
+    // Checks bkd_data beside the other waiters released by the same failure, and remembers a pass.
+    Status _check_without_waiting(const Check& check) {
+        bool stopped = false;
+        Status status = check(&stopped);
+        if (status.ok()) {
+            _passed.store(true, std::memory_order_release);
+        }
+        return status;
+    }
+
     // OK is a pass, and INVERTED_INDEX_FILE_CORRUPTED is the answer of the waiters too. Any other
-    // status gives them no answer.
-    void _end_check(const Status& status) {
+    // status gives them no answer, and with `waiters_check_at_once` they all check bkd_data then.
+    void _end_check(const Status& status, bool waiters_check_at_once) {
         std::scoped_lock guard(_mutex);
         _running = false;
         ++_ended_checks;
@@ -103,6 +127,7 @@ private:
             _passed.store(true, std::memory_order_release);
         }
         _failure = status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>() ? status : Status::OK();
+        _waiters_check_at_once = waiters_check_at_once && !status.ok() && _failure.ok();
         _ended.notify_all();
     }
 
@@ -114,6 +139,8 @@ private:
     uint64_t _ended_checks = 0;
     // The status of the check that ended last if it found the file corrupted, OK otherwise.
     Status _failure;
+    // Whether the waiters of the check that ended last check bkd_data at the same time.
+    bool _waiters_check_at_once = false;
 };
 
 struct BkdSearcher {
