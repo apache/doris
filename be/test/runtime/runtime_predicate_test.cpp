@@ -43,7 +43,7 @@ constexpr TPlanNodeId TARGET_NODE_ID = 20;
 constexpr SlotId SLOT_ID = 0;
 
 TTopnFilterDesc create_topn_filter_desc(PrimitiveType type = TYPE_INT, bool is_asc = true,
-                                        bool nulls_first = false) {
+                                        bool nulls_first = false, bool strict = false) {
     auto target_expr = TRuntimeFilterDescBuilder::get_default_expr();
     target_expr.nodes[0].__set_type(create_type_desc(type));
 
@@ -52,6 +52,9 @@ TTopnFilterDesc create_topn_filter_desc(PrimitiveType type = TYPE_INT, bool is_a
     desc.__set_is_asc(is_asc);
     desc.__set_null_first(nulls_first);
     desc.__set_target_node_id_to_target_expr({{TARGET_NODE_ID, target_expr}});
+    if (strict) {
+        desc.__set_strict_target_node_ids({TARGET_NODE_ID});
+    }
     return desc;
 }
 
@@ -91,7 +94,7 @@ VExprContextSPtr create_prepared_topn_expr(MockRuntimeState* state, const DataTy
     if (init_source) {
         predicate.set_detected_source();
     }
-    DORIS_CHECK(predicate.init_target(TARGET_NODE_ID, {}, -1).ok());
+    DORIS_CHECK(predicate.init_target(TARGET_NODE_ID, nullptr, -1).ok());
     if (!top_value.is_null()) {
         DORIS_CHECK(predicate.update(top_value).ok());
     }
@@ -112,13 +115,13 @@ void check_topn_uuid_scanner_predicate(bool is_asc, bool nulls_first) {
 
     SCOPED_TRACE(is_asc);
     SCOPED_TRACE(nulls_first);
-    RuntimePredicate predicate(create_topn_filter_desc(TYPE_UUID, is_asc, nulls_first), {});
+    RuntimePredicate predicate(create_topn_filter_desc(TYPE_UUID, is_asc, nulls_first));
     predicate.set_detected_source();
     SlotDescriptor slot_desc;
     slot_desc._id = SLOT_ID;
     slot_desc._col_name = "u";
     slot_desc._type = type;
-    ASSERT_TRUE(predicate.init_target(TARGET_NODE_ID, {{SLOT_ID, &slot_desc}}, 0).ok());
+    ASSERT_TRUE(predicate.init_target(TARGET_NODE_ID, &slot_desc, 0).ok());
     ASSERT_TRUE(predicate.enable());
     const auto scanner_predicate = predicate.get_predicate(TARGET_NODE_ID);
     ASSERT_NE(scanner_predicate, nullptr);
@@ -146,11 +149,10 @@ void check_topn_uuid_scanner_predicate(bool is_asc, bool nulls_first) {
 }
 
 void check_strict_scanner_predicate(bool ascending, bool nulls_first) {
-    RuntimePredicate predicate(create_topn_filter_desc(TYPE_INT, ascending, nulls_first),
-                               {TARGET_NODE_ID});
+    RuntimePredicate predicate(create_topn_filter_desc(TYPE_INT, ascending, nulls_first, true));
     predicate.set_detected_source();
     auto slot = create_int_slot_descriptor();
-    ASSERT_TRUE(predicate.init_target(TARGET_NODE_ID, {{SLOT_ID, &slot}}, 0).ok());
+    ASSERT_TRUE(predicate.init_target(TARGET_NODE_ID, &slot, 0).ok());
     const auto scanner_predicate = predicate.get_predicate(TARGET_NODE_ID);
     auto column = ColumnInt32::create();
     for (int value : {2, 3, 4}) {
@@ -172,14 +174,13 @@ void check_strict_scanner_predicate(bool ascending, bool nulls_first) {
     EXPECT_EQ(scanner_predicate->evaluate_and(zone_map), nulls_first);
 }
 
-void check_comparison_mode(bool ascending, bool strict, const char* expected_function) {
-    RuntimePredicate predicate(
-            create_topn_filter_desc(TYPE_INT, ascending, false),
-            strict ? std::unordered_set<int32_t> {TARGET_NODE_ID} : std::unordered_set<int32_t> {});
-    EXPECT_EQ(predicate.is_strict(TARGET_NODE_ID), strict);
+void check_comparison_mode(bool ascending, bool strict, const char* expected_function,
+                           TExprOpcode::type expected_opcode) {
+    RuntimePredicate predicate(create_topn_filter_desc(TYPE_INT, ascending, false, strict));
+    EXPECT_EQ(predicate.comparison_opcode(), expected_opcode);
     predicate.set_detected_source();
-    EXPECT_EQ(predicate.is_strict(TARGET_NODE_ID), strict);
-    EXPECT_STREQ(predicate.comparison_function(TARGET_NODE_ID), expected_function);
+    EXPECT_EQ(predicate.comparison_opcode(), expected_opcode);
+    EXPECT_STREQ(predicate.comparison_function(), expected_function);
     const auto bound = Field::create_field<TYPE_INT>(3);
     ASSERT_TRUE(predicate.update(bound).ok());
     predicate.set_detected_source();
@@ -193,7 +194,7 @@ void check_scan_prepared_before_source(bool ascending) {
     auto context = create_prepared_topn_expr(&state, type, Field(), ascending, false, true, false);
     auto& predicate = state.get_query_ctx()->get_runtime_predicate(SOURCE_NODE_ID);
     auto slot = create_int_slot_descriptor();
-    ASSERT_TRUE(predicate.init_target(TARGET_NODE_ID, {{SLOT_ID, &slot}}, 0).ok());
+    ASSERT_TRUE(predicate.init_target(TARGET_NODE_ID, &slot, 0).ok());
     const auto scanner_predicate = predicate.get_predicate(TARGET_NODE_ID);
     ASSERT_NE(scanner_predicate, nullptr);
 
@@ -232,12 +233,10 @@ void check_scan_prepared_before_source(bool ascending) {
 }
 
 void check_bounds_reset(bool ascending, bool strict) {
-    RuntimePredicate predicate(
-            create_topn_filter_desc(TYPE_INT, ascending, false),
-            strict ? std::unordered_set<int32_t> {TARGET_NODE_ID} : std::unordered_set<int32_t> {});
+    RuntimePredicate predicate(create_topn_filter_desc(TYPE_INT, ascending, false, strict));
     predicate.set_detected_source();
     auto slot = create_int_slot_descriptor();
-    ASSERT_TRUE(predicate.init_target(TARGET_NODE_ID, {{SLOT_ID, &slot}}, 0).ok());
+    ASSERT_TRUE(predicate.init_target(TARGET_NODE_ID, &slot, 0).ok());
     const auto scanner_predicate = predicate.get_predicate(TARGET_NODE_ID);
     ASSERT_TRUE(predicate.update(Field::create_field<TYPE_INT>(3)).ok());
 
@@ -264,15 +263,13 @@ void check_bounds_reset(bool ascending, bool strict) {
 }
 
 void check_inclusive_bounds(bool ascending) {
-    RuntimePredicate predicate(create_topn_filter_desc(TYPE_INT, ascending, false), {});
+    RuntimePredicate predicate(create_topn_filter_desc(TYPE_INT, ascending, false));
     predicate.set_detected_source();
-    EXPECT_FALSE(predicate.is_strict(TARGET_NODE_ID));
-    EXPECT_STREQ(predicate.comparison_function(TARGET_NODE_ID), ascending ? "le" : "ge");
-    EXPECT_EQ(predicate.comparison_opcode(TARGET_NODE_ID),
-              ascending ? TExprOpcode::LE : TExprOpcode::GE);
+    EXPECT_STREQ(predicate.comparison_function(), ascending ? "le" : "ge");
+    EXPECT_EQ(predicate.comparison_opcode(), ascending ? TExprOpcode::LE : TExprOpcode::GE);
 
     auto slot = create_int_slot_descriptor();
-    ASSERT_TRUE(predicate.init_target(TARGET_NODE_ID, {{SLOT_ID, &slot}}, 0).ok());
+    ASSERT_TRUE(predicate.init_target(TARGET_NODE_ID, &slot, 0).ok());
     ASSERT_TRUE(predicate.enable());
     ASSERT_TRUE(predicate.update(Field::create_field<TYPE_INT>(3)).ok());
     const auto scanner_predicate = predicate.get_predicate(TARGET_NODE_ID);
@@ -291,10 +288,9 @@ void check_inclusive_bounds(bool ascending) {
     EXPECT_TRUE(scanner_predicate->evaluate_and(zone_map));
 }
 
-void check_mixed_target_evaluation(RuntimePredicate& predicate, const VExprContextSPtr& context,
-                                   int target, bool ascending) {
+void check_source_target_evaluation(RuntimePredicate& predicate, const VExprContextSPtr& context,
+                                    int target, bool ascending, bool strict) {
     const auto type = std::make_shared<DataTypeInt32>();
-    const bool strict = target == 30;
     std::array<int32_t, 24> values {};
     auto column = ColumnInt32::create();
     for (size_t row = 0; row < values.size(); ++row) {
@@ -331,38 +327,58 @@ void check_mixed_target_evaluation(RuntimePredicate& predicate, const VExprConte
               strict ? ZoneMapFilterResult::kNoMatch : ZoneMapFilterResult::kMayMatch);
     VExprSPtr binary;
     ASSERT_TRUE(assert_cast<VTopNPred*>(context->root().get())->get_binary_expr(binary));
-    EXPECT_EQ(binary->op(), predicate.comparison_opcode(target));
+    EXPECT_EQ(binary->op(), predicate.comparison_opcode());
 }
 
-void check_mixed_target_lifecycle(bool ascending) {
-    MockRuntimeState state;
-    auto desc = create_topn_filter_desc(TYPE_INT, ascending);
-    desc.target_node_id_to_target_expr.emplace(30, desc.target_node_id_to_target_expr.at(20));
-    desc.__set_strict_target_node_ids({30});
-    state.get_query_ctx()->init_runtime_predicates({desc});
+void check_source_targets_evaluation(
+        RuntimePredicate& predicate,
+        const std::vector<std::pair<int, VExprContextSPtr>>& expressions, bool ascending,
+        bool strict) {
+    for (const auto& [target, expression] : expressions) {
+        ASSERT_NO_FATAL_FAILURE(
+                check_source_target_evaluation(predicate, expression, target, ascending, strict));
+    }
+}
+
+Status prepare_source_target_expressions(
+        MockRuntimeState& state, std::vector<std::pair<int, VExprContextSPtr>>& expressions) {
     auto& predicate = state.get_query_ctx()->get_runtime_predicate(SOURCE_NODE_ID);
     const auto type = std::make_shared<DataTypeInt32>();
     auto slot = create_int_slot_descriptor();
-    std::vector<std::pair<int, VExprContextSPtr>> expressions;
     for (const auto target : {20, 30}) {
-        ASSERT_TRUE(predicate.init_target(target, {{SLOT_ID, &slot}}, 0).ok());
+        RETURN_IF_ERROR(predicate.init_target(target, &slot, 0));
         auto expression = prepare_topn_target(&state, type, target);
         VExprContextSPtr clone;
-        ASSERT_TRUE(expression->clone(&state, clone).ok());
+        RETURN_IF_ERROR(expression->clone(&state, clone));
         expressions.emplace_back(target, expression);
         expressions.emplace_back(target, clone);
     }
+    return Status::OK();
+}
+
+void check_source_target_lifecycle(bool ascending, bool strict) {
+    MockRuntimeState state;
+    auto desc = create_topn_filter_desc(TYPE_INT, ascending);
+    desc.target_node_id_to_target_expr.emplace(30, desc.target_node_id_to_target_expr.at(20));
+    if (strict) {
+        desc.__set_strict_target_node_ids({20, 30});
+    }
+    state.get_query_ctx()->init_runtime_predicates({desc});
+    auto& predicate = state.get_query_ctx()->get_runtime_predicate(SOURCE_NODE_ID);
+    std::vector<std::pair<int, VExprContextSPtr>> expressions;
+    ASSERT_TRUE(prepare_source_target_expressions(state, expressions).ok());
     // Prepare both targets (and clones) before detecting the source and publishing a bound.
     predicate.set_detected_source();
     ASSERT_TRUE(predicate.update(Field::create_field<TYPE_INT>(3)).ok());
-    for (const auto& [target, expression] : expressions) {
-        ASSERT_NO_FATAL_FAILURE(
-                check_mixed_target_evaluation(predicate, expression, target, ascending));
-    }
+    ASSERT_NO_FATAL_FAILURE(
+            check_source_targets_evaluation(predicate, expressions, ascending, strict));
+    const auto opcode = predicate.comparison_opcode();
     predicate.reset_bounds();
-    EXPECT_FALSE(predicate.is_strict(20));
-    EXPECT_TRUE(predicate.is_strict(30));
+    EXPECT_EQ(predicate.comparison_opcode(), opcode);
     EXPECT_FALSE(predicate.has_value());
+    ASSERT_TRUE(predicate.update(Field::create_field<TYPE_INT>(3)).ok());
+    ASSERT_NO_FATAL_FAILURE(
+            check_source_targets_evaluation(predicate, expressions, ascending, strict));
     for (auto& [target, expression] : expressions) {
         expression->close();
     }
@@ -377,29 +393,49 @@ TEST(RuntimePredicateTest, InclusiveBoundsRetainEqualRows) {
 }
 
 TEST(RuntimePredicateTest, SourcePreservesComparisonModeAndPublishedBounds) {
-    ASSERT_NO_FATAL_FAILURE(check_comparison_mode(true, false, "le"));
-    ASSERT_NO_FATAL_FAILURE(check_comparison_mode(true, true, "lt"));
-    ASSERT_NO_FATAL_FAILURE(check_comparison_mode(false, false, "ge"));
-    ASSERT_NO_FATAL_FAILURE(check_comparison_mode(false, true, "gt"));
+    ASSERT_NO_FATAL_FAILURE(check_comparison_mode(true, false, "le", TExprOpcode::LE));
+    ASSERT_NO_FATAL_FAILURE(check_comparison_mode(true, true, "lt", TExprOpcode::LT));
+    ASSERT_NO_FATAL_FAILURE(check_comparison_mode(false, false, "ge", TExprOpcode::GE));
+    ASSERT_NO_FATAL_FAILURE(check_comparison_mode(false, true, "gt", TExprOpcode::GT));
 }
 
 TEST(RuntimePredicateTest, MissingOrEmptyFrontendModesKeepTies) {
-    for (const bool explicit_empty : {false, true}) {
-        MockRuntimeState state;
-        auto desc = create_topn_filter_desc();
-        if (explicit_empty) {
-            desc.__set_strict_target_node_ids({});
+    for (const bool ascending : {false, true}) {
+        for (const bool explicit_empty : {false, true}) {
+            MockRuntimeState state;
+            auto desc = create_topn_filter_desc(TYPE_INT, ascending);
+            if (explicit_empty) {
+                desc.__set_strict_target_node_ids({});
+            }
+            state.get_query_ctx()->init_runtime_predicates({desc});
+            EXPECT_EQ(state.get_query_ctx()
+                              ->get_runtime_predicate(SOURCE_NODE_ID)
+                              .comparison_opcode(),
+                      ascending ? TExprOpcode::LE : TExprOpcode::GE);
         }
-        state.get_query_ctx()->init_runtime_predicates({desc});
-        EXPECT_FALSE(state.get_query_ctx()
-                             ->get_runtime_predicate(SOURCE_NODE_ID)
-                             .is_strict(TARGET_NODE_ID));
     }
 }
 
-TEST(RuntimePredicateTest, MixedTargetsKeepTheirModesAcrossEvaluationCloneAndReset) {
-    ASSERT_NO_FATAL_FAILURE(check_mixed_target_lifecycle(false));
-    ASSERT_NO_FATAL_FAILURE(check_mixed_target_lifecycle(true));
+TEST(RuntimePredicateDeathTest, RejectsInconsistentStrictTargets) {
+    auto desc = create_topn_filter_desc();
+    desc.target_node_id_to_target_expr.emplace(30, desc.target_node_id_to_target_expr.at(20));
+    for (const auto& targets : {std::vector<int32_t> {20}, std::vector<int32_t> {20, 99},
+                                std::vector<int32_t> {20, 20}}) {
+        desc.__set_strict_target_node_ids(targets);
+#ifdef NDEBUG
+        EXPECT_THROW({ RuntimePredicate predicate(desc); }, Exception);
+#else
+        EXPECT_DEATH({ RuntimePredicate predicate(desc); }, "Check failed");
+#endif
+    }
+}
+
+TEST(RuntimePredicateTest, TargetsShareSourceModeAcrossEvaluationCloneAndReset) {
+    for (const bool ascending : {false, true}) {
+        for (const bool strict : {false, true}) {
+            ASSERT_NO_FATAL_FAILURE(check_source_target_lifecycle(ascending, strict));
+        }
+    }
 }
 
 TEST(RuntimePredicateTest, ScanPreparedBeforeSourceUsesFrontendModeAcrossEvaluationPaths) {
@@ -477,14 +513,12 @@ TEST(RuntimePredicateTest, StrictBinaryBoundsRejectEquality) {
 }
 
 TEST(RuntimePredicateTest, init_target_creates_column_predicate_for_valid_column_id) {
-    RuntimePredicate predicate(create_topn_filter_desc(), {});
+    RuntimePredicate predicate(create_topn_filter_desc());
     predicate.set_detected_source();
 
     auto slot_desc = create_int_slot_descriptor();
-    phmap::flat_hash_map<int, SlotDescriptor*> slot_id_to_slot_desc;
-    slot_id_to_slot_desc[SLOT_ID] = &slot_desc;
 
-    ASSERT_TRUE(predicate.init_target(TARGET_NODE_ID, slot_id_to_slot_desc, 0).ok());
+    ASSERT_TRUE(predicate.init_target(TARGET_NODE_ID, &slot_desc, 0).ok());
 
     EXPECT_TRUE(predicate.enable());
     EXPECT_EQ("k1", predicate.get_col_name(TARGET_NODE_ID));
@@ -492,11 +526,10 @@ TEST(RuntimePredicateTest, init_target_creates_column_predicate_for_valid_column
 }
 
 TEST(RuntimePredicateTest, init_target_without_column_predicate_still_enables_runtime_filter) {
-    RuntimePredicate predicate(create_topn_filter_desc(), {});
+    RuntimePredicate predicate(create_topn_filter_desc());
     predicate.set_detected_source();
 
-    phmap::flat_hash_map<int, SlotDescriptor*> slot_id_to_slot_desc;
-    ASSERT_TRUE(predicate.init_target(TARGET_NODE_ID, slot_id_to_slot_desc, -1).ok());
+    ASSERT_TRUE(predicate.init_target(TARGET_NODE_ID, nullptr, -1).ok());
 
     EXPECT_TRUE(predicate.enable());
     EXPECT_EQ(nullptr, predicate.get_predicate(TARGET_NODE_ID));

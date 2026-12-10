@@ -1281,20 +1281,17 @@ Status ScanOperatorX<LocalStateType>::prepare(RuntimeState* state) {
         _slot_id_to_slot_desc[slot->id()] = slot;
     }
     for (auto id : _topn_filter_source_node_ids) {
+        auto& predicate = state->get_query_ctx()->get_runtime_predicate(id);
+        const SlotDescriptor* slot = nullptr;
         int cid = -1;
-        if (state->get_query_ctx()->get_runtime_predicate(id).target_is_slot(node_id())) {
-            auto s = _slot_id_to_slot_desc[state->get_query_ctx()
-                                                   ->get_runtime_predicate(id)
-                                                   .get_texpr(node_id())
-                                                   .nodes[0]
-                                                   .slot_ref.slot_id];
-            DCHECK(s != nullptr);
-            if (can_push_down_column_predicate(s)) {
-                cid = _output_tuple_desc->get_column_id(s->id());
+        if (predicate.target_is_slot(node_id())) {
+            slot = _slot_id_to_slot_desc[predicate.get_texpr(node_id()).nodes[0].slot_ref.slot_id];
+            DCHECK(slot != nullptr);
+            if (can_push_down_column_predicate(slot)) {
+                cid = _output_tuple_desc->get_column_id(slot->id());
             }
         }
-        RETURN_IF_ERROR(state->get_query_ctx()->get_runtime_predicate(id).init_target(
-                node_id(), _slot_id_to_slot_desc, cid));
+        RETURN_IF_ERROR(predicate.init_target(node_id(), slot, cid));
     }
 
     RETURN_IF_CANCELLED(state);
