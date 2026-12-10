@@ -346,10 +346,16 @@ struct PaimonRustTableReader::PaimonHandles {
 PaimonRustTableReader::PaimonRustTableReader() = default;
 
 PaimonRustTableReader::~PaimonRustTableReader() {
-    // close() normally unregistered already; idempotent. A reader torn down
-    // without close (an error path that skipped the scanner's close) must
-    // still drop its watcher registration -- otherwise the entry lingers
-    // until the query-gone tick purge notices it.
+    // The unregister lives HERE, in the destructor only, and not in close():
+    // close() may be retried by the scanner teardown (file_scanner_v2.cpp
+    // retries a failed reader close), and it releases this reader through
+    // _table_reader.reset() anyway -- so the destructor runs at close time
+    // when close succeeds, and exactly once per reader by construction.
+    // That exactly-once property is what keeps the watcher's ENTRY-level
+    // `registered` guard sound: a second unregister for the same reader
+    // could never be filtered by it (the guard is per entry, not per
+    // reader), and would consume a live sibling's reference and tear a
+    // multi-scanner query's shared entry down mid-query.
     PaimonRustMemWatcher::instance()->unregister_reader(_mem_entry);
 }
 
@@ -561,12 +567,10 @@ Status PaimonRustTableReader::close() {
         _close_split_reader();
         _close_table();
     }
-    // Drop this reader's share of the query's watcher registration; for the
-    // last reader of the query it publishes the final reserved delta and
-    // removes the entry. Safe with the split pipeline already closed above
-    // (the C bindings clone the context, so nothing dangling is touched).
-    // Idempotent with the destructor's unregister.
-    PaimonRustMemWatcher::instance()->unregister_reader(_mem_entry);
+    // No unregister here: the destructor is the single unregister site (see
+    // its comment). close() releases this reader through the scanner's
+    // _table_reader.reset(), so the destructor runs now, and a retried
+    // close cannot double-drop the registration.
     return format::TableReaderRuntime::close();
 }
 

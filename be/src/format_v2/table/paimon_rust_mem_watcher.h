@@ -60,6 +60,23 @@ struct PaimonRustMemEntry {
     // from the last-published value to the freshly observed one under a CAS,
     // so every byte is published exactly once whichever publisher wins.
     std::atomic<int64_t> reserved {0};
+    // Whether the entry is currently in the watcher's registry; guarded by
+    // _mutex, but atomic because claim_paimon_mem_delta() re-checks it AFTER
+    // winning the CAS without holding the registry lock: a reader teardown
+    // can erase the entry while a tick's claim holds a pre-teardown rust
+    // sample, and that stale sample must not be published (see the claim
+    // comment for the interleave). Idempotent unregister is against both the
+    // last-reader removal and the tick's stale purge.
+    std::atomic<bool> registered {false};
+    // Set when the query's LAST reader unregistered: the entry stays in the
+    // registry so the tick can publish the asynchronous reservation RELEASES
+    // that paimon-rust performs after the C++ reader is gone (v0.5.0 keeps
+    // row-group ReadPermits in detached tokio producer tasks, so dropping the
+    // record-batch reader does not synchronously return their reservations).
+    // The tick drains such entries (publishing each release delta) and erases
+    // them once nothing is reserved; the query-gone purge is the backstop.
+    // A late reader registering onto a draining entry revives it.
+    std::atomic<bool> draining {false};
     // Identity for logging and registry dedup. Keyed by UniqueId rather
     // than QueryContext* so a recycled address cannot alias a live query's
     // entry.
@@ -74,10 +91,6 @@ struct PaimonRustMemEntry {
     // tick finds the query gone), but shared_ptrs held by readers and tick
     // snapshots keep the context itself alive until the last one drops.
     int reader_refs = 0;
-    // Whether the entry is currently in the watcher's registry; guarded by
-    // _mutex. Makes unregister idempotent against both the last-reader
-    // removal and the tick's stale purge.
-    bool registered = false;
 };
 
 // Current reserved bytes of the context, or -1 when the metrics call fails.
@@ -96,9 +109,11 @@ int64_t paimon_ctx_reserved_bytes(const PaimonResourceContextPtr& context);
 // that reading under a CAS loop. Returns the delta the caller now owns and
 // must publish into the query MemTracker exactly once (sign included:
 // negative deltas are row-group reservations released back). Returns 0 when
-// nothing changed, when the metrics call failed, or when another publisher
-// won the race -- the delta telescopes, so every byte is published exactly
-// once regardless of which publisher sees it.
+// nothing changed, when the metrics call failed, when another publisher
+// won the race, or when the entry left the registry while this claim held
+// its rust sample (see the interleave comment in the .cpp) -- the delta
+// telescopes, so every byte is published exactly once regardless of which
+// publisher sees it.
 //
 // Declared here (and not TU-local in the .cpp) so the watcher's unit tests
 // can drive the CAS directly; all implementations live in the .cpp, where
