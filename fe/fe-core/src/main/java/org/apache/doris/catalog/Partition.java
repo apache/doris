@@ -323,7 +323,11 @@ public class Partition extends MetaObject {
                     // (e.g. replica becomes bad, lastFailedVersion is set, version/state changes).
                     updateMetaChecksum(digest, (byte) 5, replica.getVersion());
                     updateMetaChecksum(digest, (byte) 6, replica.getLastFailedVersion());
-                    updateMetaChecksum(digest, (byte) 7, replica.getPathHash());
+                    // pathHash is not serialized in the payload sent to the remote cluster, and
+                    // followers keep -1 because only the master learns it from tablet reports, so
+                    // hash the follower's -1 on every FE. Hashing it (rather than dropping tag 7)
+                    // keeps the checksum equal to older followers' during a rolling upgrade.
+                    updateMetaChecksum(digest, (byte) 7, -1L);
                     Replica.ReplicaState state = replica.getState();
                     updateMetaChecksum(digest, (byte) 8, state == null ? -1L : state.ordinal());
                     updateMetaChecksum(digest, (byte) 9, replica.isBad() ? 1L : 0L);
