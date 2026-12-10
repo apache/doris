@@ -315,13 +315,20 @@ TEST(PhraseSetTest, NullRowsAreUnknownWhereNoPhraseMatches) {
 }
 
 // A source that batches its reads runs the phrase queries (see compiles_phrase_sets); the set
-// refuses one rather than read it a document at a time.
+// refuses one rather than read it a document at a time. DORIS_CHECK aborts in debug builds and
+// throws in release builds.
 TEST(PhraseSetTest, RefusesASourceThatBatchesItsReads) {
     auto source = random_source(1, 50);
     source->batches = true;
     auto weight = set_weight(test_phrases());
+#ifndef NDEBUG
+    EXPECT_DEATH(static_cast<void>(weight->scorer(exec_context(source))), "batches_reads");
+    EXPECT_DEATH(static_cast<void>(weight->listed_rows(exec_context(source), "", nullptr)),
+                 "batches_reads");
+#else
     EXPECT_THROW(weight->scorer(exec_context(source)), Exception);
     EXPECT_THROW(weight->listed_rows(exec_context(source), "", nullptr), Exception);
+#endif
 }
 
 // The set opens each word once for its documents and once for its positions, where the phrases
