@@ -25,12 +25,12 @@ import org.awaitility.Awaitility
 import static java.util.concurrent.TimeUnit.SECONDS
 
 suite("test_streaming_insert_job_s3_event_iam_role") {
-    String queueUrl = getConf("s3EventIamRoleQueueUrl", "")
+    String queueUrl = getConf("s3EventIamRoleQueueUrl")
     if (!queueUrl) {
         logger.info("Skip ${name}: s3EventIamRoleQueueUrl is not configured")
         return
     }
-    String eventPrefix = getConf("s3EventIamRolePrefix", "")
+    String eventPrefix = getConf("s3EventIamRolePrefix")
     def config = context.config
     ["awsEndpoint", "awsRegion", "awsBucket", "awsAccessKey", "awsSecretKey"].each { key ->
         if (!config[key]?.trim()) {

@@ -21,14 +21,16 @@ suite("test_paimon_hms_catalog_kerberos", "p2,external") {
         return
     }
     String runId = UUID.randomUUID().toString().replace("-", "")
-    String extHiveHmsHost = getConf("externalEnvIp")
-    String keytabDir = getConf("paimonHmsKerberosKeytabDir", "/keytabs")
+    String extHiveHmsHost = requireConf("externalEnvIp")
+    String hmsPort = requireConf("kerberosPrimaryHmsPort")
+    String hdfsPort = requireConf("kerberosPrimaryHdfsPort")
+    String keytabDir = requireConf("kerberosPrimaryKeytabDir")
     String hdfsWarehouseProperties = """
-        'warehouse' = 'hdfs://${extHiveHmsHost}:8520/user/hive/warehouse/',
+        'warehouse' = 'hdfs://${extHiveHmsHost}:${hdfsPort}/user/hive/warehouse/',
     """
 
     String hdfs_kerberos_properties = """
-                "fs.defaultFS" = "hdfs://${extHiveHmsHost}:8520",
+                "fs.defaultFS" = "hdfs://${extHiveHmsHost}:${hdfsPort}",
                 "dfs.namenode.kerberos.principal" = "hdfs/hadoop-master@LABS.TERADATA.COM",
                 "dfs.client.use.datanode.hostname" = "true",
                 "dfs.data.transfer.protection" = "authentication",
@@ -39,7 +41,7 @@ suite("test_paimon_hms_catalog_kerberos", "p2,external") {
     """
 
     String hdfs_new_kerberos_properties = """
-                "fs.defaultFS" = "hdfs://${extHiveHmsHost}:8520",
+                "fs.defaultFS" = "hdfs://${extHiveHmsHost}:${hdfsPort}",
                 "dfs.namenode.kerberos.principal" = "hdfs/hadoop-master@LABS.TERADATA.COM",
                 "dfs.client.use.datanode.hostname" = "true",
                 "dfs.data.transfer.protection" = "authentication",
@@ -49,7 +51,7 @@ suite("test_paimon_hms_catalog_kerberos", "p2,external") {
                 "hdfs.authentication.kerberos.keytab" = "${keytabDir}/hive-presto-master.keytab"
     """
     String hms_kerberos_new_prop = """
-                "hive.metastore.uris" = "thrift://${extHiveHmsHost}:9583",
+                "hive.metastore.uris" = "thrift://${extHiveHmsHost}:${hmsPort}",
                 "hive.metastore.client.principal"="hive/presto-master.docker.cluster@LABS.TERADATA.COM",
                 "hive.metastore.client.keytab" = "${keytabDir}/hive-presto-master.keytab",
                 "hive.metastore.service.principal" = "hive/hadoop-master@LABS.TERADATA.COM",

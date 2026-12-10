@@ -207,9 +207,9 @@ suite("refactor_storage_backup_restore_object_storage", "p0,external") {
     /*-------------AWS S3--------------------------------*/
     String ak = context.config.otherConfigs.get("AWSAK")
     String sk = context.config.otherConfigs.get("AWSSK")
-    String s3_endpoint = requireStorageConfig("AWSEndpoint")
-    String region = requireStorageConfig("AWSRegion")
-    String bucket = requireStorageConfig("AWSS3Bucket")
+    String s3_endpoint = requireConf("AWSEndpoint")
+    String region = requireConf("AWSRegion")
+    String bucket = requireConf("AWSS3Bucket")
     String objPrefix="s3"
     test_backup_restore(ak,sk,s3_endpoint,region,bucket,objPrefix)
     //todo When the new fs is fully enabled, we need to open this startup
@@ -220,9 +220,9 @@ suite("refactor_storage_backup_restore_object_storage", "p0,external") {
     /*-----------------Tencent COS----------------*/
     ak = context.config.otherConfigs.get("txYunAk")
     sk = context.config.otherConfigs.get("txYunSk")
-    s3_endpoint = requireStorageConfig("txYunEndpoint")
-    region = requireStorageConfig("txYunRegion");
-    bucket = requireStorageConfig("txYunBucket")
+    s3_endpoint = requireConf("txYunEndpoint")
+    region = requireConf("txYunRegion");
+    bucket = requireConf("txYunBucket")
 
     objPrefix="cos"
     test_backup_restore(ak,sk,s3_endpoint,region,bucket,objPrefix)
@@ -247,9 +247,9 @@ suite("refactor_storage_backup_restore_object_storage", "p0,external") {
     /*-----------------Huawei OBS----------------*/
     ak = context.config.otherConfigs.get("hwYunAk")
     sk = context.config.otherConfigs.get("hwYunSk")
-    s3_endpoint = requireStorageConfig("hwYunEndpoint")
-    region = requireStorageConfig("hwYunRegion")
-    bucket = requireStorageConfig("hwYunBucket");
+    s3_endpoint = requireConf("hwYunEndpoint")
+    region = requireConf("hwYunRegion")
+    bucket = requireConf("hwYunBucket");
     objPrefix="obs"
     test_backup_restore(ak,sk,s3_endpoint,region,bucket,objPrefix)
     def obs_repoName1 = "${objPrefix}_repo_obs_prefix_1"
@@ -271,9 +271,9 @@ suite("refactor_storage_backup_restore_object_storage", "p0,external") {
     /*-----------------Aliyun OSS----------------*/
     ak = context.config.otherConfigs.get("aliYunAk")
     sk = context.config.otherConfigs.get("aliYunSk")
-    s3_endpoint = requireStorageConfig("aliYunEndpoint")
-    region = requireStorageConfig("aliYunRegion")
-    bucket = requireStorageConfig("aliYunBucket");
+    s3_endpoint = requireConf("aliYunEndpoint")
+    region = requireConf("aliYunRegion")
+    bucket = requireConf("aliYunBucket");
     objPrefix="oss"
     // oss has some problem, so we comment it.
     //test_backup_restore(ak,sk,s3_endpoint,region,bucket,objPrefix)

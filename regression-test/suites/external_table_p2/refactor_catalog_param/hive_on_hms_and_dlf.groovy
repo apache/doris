@@ -391,14 +391,19 @@ suite("hive_on_hms_and_dlf", "p2,external") {
         """
         assert queryResult.get(0).get(0) == data_count
     }
-    String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
+    String externalEnvIp = requireConf("externalEnvIp")
+    String hive3HmsPort = requireConf("hive3HmsPort")
+    String hive3HdfsPort = requireConf("hive3HdfsPort")
+    String kerberosHmsPort = requireConf("kerberosPrimaryHmsPort")
+    String kerberosHdfsPort = requireConf("kerberosPrimaryHdfsPort")
+    String keytabDir = requireConf("kerberosPrimaryKeytabDir")
     String keytab_root_dir = "/keytabs"
     /*-----S3------*/
     String s3_ak = context.config.otherConfigs.get("AWSAK")
     String s3_sk = context.config.otherConfigs.get("AWSSK")
-    String s3_endpoint = "http://${requireStorageConfig("AWSEndpoint")}/"
-    String s3_region = requireStorageConfig("AWSRegion")
-    String s3_parent_path = "${requireStorageConfig("AWSS3Bucket")}/refactor-test"
+    String s3_endpoint = "http://${requireConf("AWSEndpoint")}/"
+    String s3_region = requireConf("AWSRegion")
+    String s3_parent_path = "${requireConf("AWSS3Bucket")}/refactor-test"
     String s3_storage_properties = """
       's3.access_key' = '${s3_ak}',
       's3.secret_key' = '${s3_sk}',
@@ -436,13 +441,13 @@ suite("hive_on_hms_and_dlf", "p2,external") {
     /****************COS*******************/
     String cos_ak = context.config.otherConfigs.get("txYunAk")
     String cos_sk = context.config.otherConfigs.get("txYunSk")
-    String cos_endpoint = requireStorageConfig("txYunEndpoint")
-    String cos_region = requireStorageConfig("txYunRegion")
+    String cos_endpoint = requireConf("txYunEndpoint")
+    String cos_region = requireConf("txYunRegion")
     String cos_region_param = """
               'cos.region' = '${cos_region}',
     """
 
-    String cos_parent_path = requireStorageConfig("txYunBucket");
+    String cos_parent_path = requireConf("txYunBucket");
 
     String cos_storage_properties = """
               'cos.access_key' = '${cos_ak}',
@@ -470,13 +475,13 @@ suite("hive_on_hms_and_dlf", "p2,external") {
 
     /****************HDFS*******************/
     //simple
-    String hdfs_parent_path = "hdfs://${externalEnvIp}:8320/user/hive/warehouse"
+    String hdfs_parent_path = "hdfs://${externalEnvIp}:${hive3HdfsPort}/user/hive/warehouse"
     String hdfs_properties = """
                 "hadoop.username" = "doris"
     """
     // kerberos
     String hdfs_kerberos_properties = """
-                "fs.defaultFS" = "hdfs://${externalEnvIp}:8520",
+                "fs.defaultFS" = "hdfs://${externalEnvIp}:${kerberosHdfsPort}",
                 "dfs.namenode.kerberos.principal" = "hdfs/hadoop-master@LABS.TERADATA.COM",
                 "dfs.client.use.datanode.hostname" = "true",
                 "dfs.data.transfer.protection" = "authentication",
@@ -487,7 +492,7 @@ suite("hive_on_hms_and_dlf", "p2,external") {
                 "hadoop.kerberos.keytab" = "${keytab_root_dir}/hive-presto-master.keytab"
     """
     String hdfs_new_kerberos_properties = """
-                "fs.defaultFS" = "hdfs://${externalEnvIp}:8520",
+                "fs.defaultFS" = "hdfs://${externalEnvIp}:${kerberosHdfsPort}",
                 "dfs.namenode.kerberos.principal" = "hdfs/hadoop-master@LABS.TERADATA.COM",
                 "dfs.client.use.datanode.hostname" = "true",
                 "dfs.data.transfer.protection" = "authentication",
@@ -498,7 +503,7 @@ suite("hive_on_hms_and_dlf", "p2,external") {
     """
     
     String hms_kerberos_old_prop = """
-                "hive.metastore.uris" = "thrift://${externalEnvIp}:9583",
+                "hive.metastore.uris" = "thrift://${externalEnvIp}:${kerberosHmsPort}",
                 "hadoop.security.authentication" = "kerberos",
                 "hadoop.kerberos.principal"="hive/presto-master.docker.cluster@LABS.TERADATA.COM",
                 "hadoop.kerberos.keytab" = "${keytab_root_dir}/hive-presto-master.keytab",
@@ -511,7 +516,7 @@ suite("hive_on_hms_and_dlf", "p2,external") {
 
 
     String hms_kerberos_new_prop = """
-                "hive.metastore.uris" = "thrift://${externalEnvIp}:9583",
+                "hive.metastore.uris" = "thrift://${externalEnvIp}:${kerberosHmsPort}",
                 "hive.metastore.client.principal"="hive/presto-master.docker.cluster@LABS.TERADATA.COM",
                 "hive.metastore.client.keytab" = "${keytab_root_dir}/hive-presto-master.keytab",
                 "hive.metastore.service.principal" = "hive/hadoop-master@LABS.TERADATA.COM",
@@ -525,7 +530,7 @@ suite("hive_on_hms_and_dlf", "p2,external") {
 
     String hms_properties = """
         "type"="hms",
-        "hive.metastore.uris" = "thrift://${externalEnvIp}:9383",
+        "hive.metastore.uris" = "thrift://${externalEnvIp}:${hive3HmsPort}",
     """
     String hms_type_properties = """
         "type"="hms",
@@ -543,11 +548,11 @@ suite("hive_on_hms_and_dlf", "p2,external") {
     testInsertOverwrite(hms_properties + obs_storage_properties, "hive_hms_obs_overwrite_test", db_location)
     //GCS
     if ("true".equalsIgnoreCase(context.config.otherConfigs.get("enableGCS")?.toString())) {
-        String gcs_ak = requireStorageConfig("GCSAk")
-        String gcs_sk = requireStorageConfig("GCSSk")
-        String gcs_endpoint = requireStorageConfig("GCSEndpoint")
+        String gcs_ak = requireConf("GCSAk")
+        String gcs_sk = requireConf("GCSSk")
+        String gcs_endpoint = requireConf("GCSEndpoint")
 
-        String gcs_parent_path = requireStorageConfig("GCSS3Bucket")
+        String gcs_parent_path = requireConf("GCSS3Bucket")
         // HMS DDL can perform several GCS requests before returning.
         String gcs_hms_properties = hms_properties + """
                   'hive.metastore.client.socket.timeout' = '60s',
@@ -627,7 +632,7 @@ suite("hive_on_hms_and_dlf", "p2,external") {
     db_location = "${hdfs_parent_path}/hive/hms/" + System.currentTimeMillis()
     testQueryAndInsert(hms_properties + hdfs_properties, "hive_hms_hdfs_test", db_location)
     //kerberos
-    db_location = "hdfs://${externalEnvIp}:8520/hive/hms/" + System.currentTimeMillis()
+    db_location = "hdfs://${externalEnvIp}:${kerberosHdfsPort}/hive/hms/" + System.currentTimeMillis()
 
     testQueryAndInsert(hms_type_properties + hms_kerberos_new_prop + hdfs_kerberos_properties, "hive_hms_hdfs_kerberos_test", db_location)
     testQueryAndInsert(hms_type_properties + hms_kerberos_new_prop + hdfs_new_kerberos_properties, "hive_hms_hdfs_new_kerberos_test", db_location)

@@ -22,12 +22,10 @@ suite("test_mc_write_catalog_block_bytes", "p2,external") {
         return
     }
 
-    String ak = context.config.otherConfigs.get("ak")
-    String sk = context.config.otherConfigs.get("sk")
-    String endpoint = context.config.otherConfigs.get("mcEndpoint")
-    assertTrue(endpoint != null && !endpoint.trim().isEmpty(),
-            "Configure mcEndpoint before enabling MaxCompute suites")
-    String defaultProject = context.config.otherConfigs.get("mcWriteProject") ?: "mc_doris_test_write"
+    String ak = requireConf("mcAccessKey")
+    String sk = requireConf("mcSecretKey")
+    String endpoint = requireConf("mcEndpoint")
+    String defaultProject = requireConf("mcWriteProject")
     String uuid = UUID.randomUUID().toString().replace("-", "").substring(0, 8)
 
     int rowCount = 128
@@ -111,7 +109,7 @@ suite("test_mc_write_catalog_block_bytes", "p2,external") {
                 "mc.access_key" = "${ak}",
                 "mc.secret_key" = "${sk}",
                 "mc.endpoint" = "${endpoint}",
-                "mc.quota" = "pay-as-you-go",
+                "mc.quota" = "${requireConf("mcStorageQuota")}",
                 "mc.enable.namespace.schema" = "true",
                 "mc.write_max_block_bytes" = "${maxBlockBytes}"
             );

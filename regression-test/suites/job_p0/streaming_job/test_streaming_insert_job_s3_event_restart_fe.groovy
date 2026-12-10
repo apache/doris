@@ -26,12 +26,12 @@ import org.awaitility.Awaitility
 import static java.util.concurrent.TimeUnit.SECONDS
 
 suite("test_streaming_insert_job_s3_event_restart_fe", "docker") {
-    String queueUrl = getConf("s3EventQueueUrl", "")
+    String queueUrl = getConf("s3EventQueueUrl")
     if (!queueUrl) {
         logger.info("Skip ${name}: s3EventQueueUrl is not configured")
         return
     }
-    String eventPrefix = getConf("s3EventPrefix", "")
+    String eventPrefix = getConf("s3EventPrefix")
     def config = context.config
     ["awsEndpoint", "awsRegion", "awsBucket", "awsAccessKey", "awsSecretKey"].each { key ->
         if (!config[key]?.trim()) {

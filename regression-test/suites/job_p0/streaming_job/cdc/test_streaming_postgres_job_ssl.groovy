@@ -62,8 +62,8 @@ suite("test_streaming_postgres_job_ssl", "p0,external,pg,external_docker,externa
             // ignore
         }
 
-        String caBucket = requireStorageConfig("aliYunBucket")
-        String caEndpoint = requireStorageConfig("aliYunEndpoint")
+        String caBucket = requireConf("aliYunBucket")
+        String caEndpoint = requireConf("aliYunEndpoint")
         withOssCertificateUrl(caBucket, caEndpoint, "jianxu/root.crt") { certificateUrl ->
             sql """CREATE FILE "ca.pem"
                 IN ${currentDb}

@@ -294,11 +294,11 @@ suite("iceberg_rest_s3_storage_vended_test", "p2,external") {
         """
 
         /****************S3********************/
-        String s3_parent_path = requireStorageConfig("AWSS3Bucket")
+        String s3_parent_path = requireConf("AWSS3Bucket")
         /****************OSS*******************/
-        String oss_parent_path = requireStorageConfig("aliYunBucket")
+        String oss_parent_path = requireConf("aliYunBucket")
         /****************COS*******************/
-        String cos_parent_path = requireStorageConfig("COSS3Bucket");
+        String cos_parent_path = requireConf("COSS3Bucket");
 
 
         // -------- REST on OSS --------

@@ -387,14 +387,19 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
         assert queryResult.get(0).get(0) == data_count
     }
 
-    String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
+    String externalEnvIp = requireConf("externalEnvIp")
+    String hive3HmsPort = requireConf("hive3HmsPort")
+    String hive3HdfsPort = requireConf("hive3HdfsPort")
+    String kerberosHmsPort = requireConf("kerberosPrimaryHmsPort")
+    String kerberosHdfsPort = requireConf("kerberosPrimaryHdfsPort")
+    String keytabDir = requireConf("kerberosPrimaryKeytabDir")
     String keytab_root_dir = "/keytabs"
     /*-----S3------*/
     String s3_ak = context.config.otherConfigs.get("AWSAK")
     String s3_sk = context.config.otherConfigs.get("AWSSK")
     String s3_endpoint = context.config.otherConfigs.get("AWSEndpoint")
     String s3_region = context.config.otherConfigs.get("AWSRegion")
-    String s3_parent_path = "${requireStorageConfig("AWSS3Bucket")}/refactor-test"
+    String s3_parent_path = "${requireConf("AWSS3Bucket")}/refactor-test"
     String s3_storage_properties = """
       's3.access_key' = '${s3_ak}',
       's3.secret_key' = '${s3_sk}',
@@ -422,13 +427,13 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
     /****************COS*******************/
     String cos_ak = context.config.otherConfigs.get("txYunAk")
     String cos_sk = context.config.otherConfigs.get("txYunSk")
-    String cos_endpoint = requireStorageConfig("txYunEndpoint")
-    String cos_region = requireStorageConfig("txYunRegion")
+    String cos_endpoint = requireConf("txYunEndpoint")
+    String cos_region = requireConf("txYunRegion")
     String cos_region_param = """
               'cos.region' = '${cos_region}',
     """
 
-    String cos_parent_path = requireStorageConfig("txYunBucket");
+    String cos_parent_path = requireConf("txYunBucket");
 
     String cos_storage_properties = """
               'cos.access_key' = '${cos_ak}',
@@ -457,11 +462,11 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
     String gcs_storage_old_properties
     String gcs_storage_new_properties
     if (enableGcs) {
-        String gcs_ak = requireStorageConfig("GCSAk")
-        String gcs_sk = requireStorageConfig("GCSSk")
-        String gcs_endpoint = requireStorageConfig("GCSEndpoint")
+        String gcs_ak = requireConf("GCSAk")
+        String gcs_sk = requireConf("GCSSk")
+        String gcs_endpoint = requireConf("GCSEndpoint")
 
-        gcs_parent_path = requireStorageConfig("GCSS3Bucket")
+        gcs_parent_path = requireConf("GCSS3Bucket")
         gcs_storage_old_properties = """
                   'gs.access_key' = '${gcs_ak}',
                   'gs.secret_key' = '${gcs_sk}',
@@ -476,13 +481,13 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
     }
     /****************HDFS*******************/
     //simple
-    String hdfs_parent_path = "hdfs://${externalEnvIp}:8320/user/iceberg/warehouse"
+    String hdfs_parent_path = "hdfs://${externalEnvIp}:${hive3HdfsPort}/user/iceberg/warehouse"
     String hdfs_properties = """
                 "hadoop.username" = "doris"
     """
     // kerberos
     String hdfs_kerberos_properties = """
-                "fs.defaultFS" = "hdfs://${externalEnvIp}:8520",
+                "fs.defaultFS" = "hdfs://${externalEnvIp}:${kerberosHdfsPort}",
                 "dfs.namenode.kerberos.principal" = "hdfs/hadoop-master@LABS.TERADATA.COM",
                 "dfs.client.use.datanode.hostname" = "true",
                 "dfs.data.transfer.protection" = "authentication",
@@ -493,7 +498,7 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
     """
 
     String hdfs_new_kerberos_properties = """
-                "fs.defaultFS" = "hdfs://${externalEnvIp}:8520",
+                "fs.defaultFS" = "hdfs://${externalEnvIp}:${kerberosHdfsPort}",
                 "dfs.namenode.kerberos.principal" = "hdfs/hadoop-master@LABS.TERADATA.COM",
                 "dfs.client.use.datanode.hostname" = "true",
                 "dfs.data.transfer.protection" = "authentication",
@@ -505,11 +510,11 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
     
 
     String hms_prop = """
-              'hive.metastore.uris' = 'thrift://${externalEnvIp}:9383',
+              'hive.metastore.uris' = 'thrift://${externalEnvIp}:${hive3HmsPort}',
     """
 
     String hms_kerberos_old_prop = """
-                "hive.metastore.uris" = "thrift://${externalEnvIp}:9583",
+                "hive.metastore.uris" = "thrift://${externalEnvIp}:${kerberosHmsPort}",
                 "hadoop.security.authentication" = "kerberos",
                 "hadoop.kerberos.principal"="hive/presto-master.docker.cluster@LABS.TERADATA.COM",
                 "hadoop.kerberos.keytab" = "${keytab_root_dir}/hive-presto-master.keytab",
@@ -522,13 +527,13 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
      """
 
     String hms_kerberos_old_prop_not_include_kerberos_prop = """
-                "hive.metastore.uris" = "thrift://${externalEnvIp}:9583",
+                "hive.metastore.uris" = "thrift://${externalEnvIp}:${kerberosHmsPort}",
                 "hive.metastore.sasl.enabled " = "true",
                 "hive.metastore.kerberos.principal" = "hive/hadoop-master@LABS.TERADATA.COM",
      """
 
     String hms_kerberos_new_prop = """
-                "hive.metastore.uris" = "thrift://${externalEnvIp}:9583",
+                "hive.metastore.uris" = "thrift://${externalEnvIp}:${kerberosHmsPort}",
                 "hive.metastore.client.principal"="hive/presto-master.docker.cluster@LABS.TERADATA.COM",
                 "hive.metastore.client.keytab" = "${keytab_root_dir}/hive-presto-master.keytab",
                 "hive.metastore.service.principal" = "hive/hadoop-master@LABS.TERADATA.COM",
@@ -621,7 +626,7 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
     """
     hmsTestQueryAndInsert(hms_prop + warehouse + hdfs_properties, "iceberg_hms_on_hdfs")
     warehouse = """
-     'warehouse' = 'hdfs://${externalEnvIp}:8520/iceberg-hms-hdfs-warehouse',
+     'warehouse' = 'hdfs://${externalEnvIp}:${kerberosHdfsPort}/iceberg-hms-hdfs-warehouse',
     """
     //old kerberos
     hmsTestQueryAndInsert(hms_kerberos_old_prop_not_include_kerberos_prop + warehouse + hdfs_kerberos_properties, "iceberg_hms_on_hdfs_kerberos_old")
@@ -695,7 +700,7 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
     testQueryAndInsert(iceberg_file_system_catalog_properties + warehouse + hdfs_properties, "iceberg_fs_on_hdfs")
     //kerberos
     warehouse = """
-        'warehouse' = 'hdfs://${externalEnvIp}:8520/iceberg-fs-hdfs-warehouse',
+        'warehouse' = 'hdfs://${externalEnvIp}:${kerberosHdfsPort}/iceberg-fs-hdfs-warehouse',
     """
     testQueryAndInsert(iceberg_file_system_catalog_properties + warehouse + hdfs_kerberos_properties, "iceberg_fs_on_hdfs_kerberos")
     testQueryAndInsert(iceberg_file_system_catalog_properties + warehouse + hdfs_new_kerberos_properties, "iceberg_fs_on_hdfs_new_kerberos")
@@ -716,27 +721,27 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
     /*--------FILESYSTEM END-----------*/
 
 
-    String dlf_uid = context.config.otherConfigs.get("dlf_uid")
-    String dlf_catalog_id = context.config.otherConfigs.get("dlf_catalog_id")
-    String dlf_access_key = context.config.otherConfigs.get("dlf_access_key")
-    String dlf_secret_key = context.config.otherConfigs.get("dlf_secret_key")
+    String dlf_uid = requireConf("dlf_uid")
+    String dlf_catalog_id = requireConf("dlf_catalog_id")
+    String dlf_access_key = requireConf("dlf_access_key")
+    String dlf_secret_key = requireConf("dlf_secret_key")
 /**************** DLF *******************/
-    String dlf_warehouse = "oss://${requireStorageConfig("aliYunBucket")}/hive-dlf-oss-warehouse"
+    String dlf_warehouse = requireConf("icebergDlfWarehouse")
     String hive_dlf_type_properties = """
             'type'='hms',
             'hive.metastore.type'='dlf',
             """
     String dlf_catalog_base_properties = """
-            "dlf.uid" = "203225413946383283",
-            "dlf.catalog.id" = "p2_regression_case",
+            "dlf.uid" = "${dlf_uid}",
+            "dlf.catalog.id" = "${dlf_catalog_id}",
             "dlf.access_key" = "${dlf_access_key}",
             "dlf.secret_key" = "${dlf_secret_key}"
    """
-    String dlf_region = "cn-beijing"
+    String dlf_region = requireConf("dlf_region")
     String dlf_region_param = """
             "dlf.region" = "${dlf_region}",
     """
-    String dlf_endpoint = context.config.otherConfigs.get("dlf_endpoint")
+    String dlf_endpoint = requireConf("dlf_endpoint")
     String dlf_endpoint_properties = """
              "dlf.endpoint" = "${dlf_endpoint}",
     """
@@ -749,7 +754,7 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
     String iceberg_dlf_type_properties = """
             'type'='iceberg',
             'iceberg.catalog.type'='dlf',
-            'warehouse'='${dlf_warehouse}/iceberg/dlf-oss/',
+            'warehouse'='${dlf_warehouse}',
             """
 
     String iceberg_dlf_type_properties_no_warehouse = """

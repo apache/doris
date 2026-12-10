@@ -105,18 +105,18 @@ Suite.metaClass.testPaimonHmsProvider = { String provider ->
     def cloudProperties = { String propertyPrefix ->
         """
             'location-in-properties' = 'true',
-            'warehouse' = '${fixture.scheme}://${suite.requireStorageConfig(fixture.bucket as String)}/${fixturePrefix}',
-            '${propertyPrefix}.access_key' = '${suite.requireStorageConfig(fixture.ak as String)}',
-            '${propertyPrefix}.secret_key' = '${suite.requireStorageConfig(fixture.sk as String)}',
-            '${propertyPrefix}.endpoint' = '${suite.requireStorageConfig(fixture.endpoint as String)}'
+            'warehouse' = '${fixture.scheme}://${suite.requireConf(fixture.bucket as String)}/${fixturePrefix}',
+            '${propertyPrefix}.access_key' = '${suite.requireConf(fixture.ak as String)}',
+            '${propertyPrefix}.secret_key' = '${suite.requireConf(fixture.sk as String)}',
+            '${propertyPrefix}.endpoint' = '${suite.requireConf(fixture.endpoint as String)}'
         """
     }
     if (provider == "gcs") {
-        String bucket = suite.requireStorageConfig("GCSS3Bucket")
-        String endpoint = suite.requireStorageConfig("GCSEndpoint")
-        String region = suite.requireStorageConfig("GCSRegion")
-        String ak = suite.requireStorageConfig("GCSAk")
-        String sk = suite.requireStorageConfig("GCSSk")
+        String bucket = suite.requireConf("GCSS3Bucket")
+        String endpoint = suite.requireConf("GCSEndpoint")
+        String region = suite.requireConf("GCSRegion")
+        String ak = suite.requireConf("GCSAk")
+        String sk = suite.requireConf("GCSSk")
         String probeKey = "${fixturePrefix}/probe"
         suite.logger.info("GCS HMS fixture run=${runId}, endpoint=${endpoint}, prefix=${fixturePrefix}")
 
@@ -144,7 +144,7 @@ Suite.metaClass.testPaimonHmsProvider = { String provider ->
     }
 
     String writerPrefix = fixture.properties.first()
-    String region = suite.requireStorageConfig(fixture.region as String)
+    String region = suite.requireConf(fixture.region as String)
     // OSS signs with a region such as cn-beijing.
     if (provider == "oss") {
         region = region.replaceFirst(/^oss-/, "")

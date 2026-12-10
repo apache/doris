@@ -596,16 +596,15 @@ class Config {
         log.info("caseNamePrefix is ${config.caseNamePrefix}".toString())
         log.info("validateBackupPrefix is ${config.validateBackupPrefix}".toString())
         log.info("dryRun is ${config.dryRun}".toString())
-        def s3SourceList = ["aliyun", "aliyun-internal", "tencent", "huawei", "azure", "gcp"]
-        if (s3SourceList.contains(config.s3Source)) {
-            log.info("s3Source is ${config.s3Source}".toString())
-            log.info("s3Provider is ${config.otherConfigs.get("s3Provider")}".toString())
-            log.info("s3BucketName is ${config.otherConfigs.get("s3BucketName")}".toString())
-            log.info("s3Region is ${config.otherConfigs.get("s3Region")}".toString())
-            log.info("s3Endpoint is ${config.otherConfigs.get("s3Endpoint")}".toString())
-        } else {
-            throw new Exception("The s3Source '${config.s3Source}' is invalid, optional values ${s3SourceList}")
+        def s3Sources = ["aliyun", "aliyun-internal", "tencent", "huawei", "aws", "azure", "gcp"]
+        if (config.s3Source != null && !s3Sources.contains(config.s3Source)) {
+            throw new IllegalArgumentException("Invalid s3Source '${config.s3Source}'; expected one of ${s3Sources}")
         }
+        log.info("s3Source is ${config.s3Source}".toString())
+        log.info("s3Provider is ${config.otherConfigs.get('s3Provider')}".toString())
+        log.info("s3BucketName is ${config.otherConfigs.get('s3BucketName')}".toString())
+        log.info("s3Region is ${config.otherConfigs.get('s3Region')}".toString())
+        log.info("s3Endpoint is ${config.otherConfigs.get('s3Endpoint')}".toString())
 
         // mainly auth_xxx cases use defaultDb, these suites better not use defaultDb
         config.createDefaultDb()
@@ -768,45 +767,28 @@ class Config {
     }
 
     static void fillDefaultConfig(Config config) {
-        if (config.s3Source == null) {
-            config.s3Source = "aliyun"
-            log.info("Set s3Source to 'aliyun' because not specify.".toString())
-        }
-
-        if (config.otherConfigs.get("s3Provider") == null) {
-            def s3Provider = "OSS"
-            if (config.s3Source == "aliyun" || config.s3Source == "aliyun-internal") {
-                s3Provider = "OSS"
-            } else if (config.s3Source == "tencent") {
-                s3Provider = "COS"
-            } else if (config.s3Source == "huawei") {
-                s3Provider = "OBS"
-            } else if (config.s3Source == "azure") {
-                s3Provider = "Azure" // case insensitive test
-            } else if (config.s3Source == "gcp") {
-                s3Provider = "GCP"
+        // Derive generic names only from a provider explicitly selected in the regression config.
+        if (config.s3Source != null) {
+            def providers = [aliyun: "OSS", "aliyun-internal": "OSS", tencent: "COS",
+                             huawei: "OBS", aws: "S3", azure: "Azure", gcp: "GCP"]
+            def provider = providers[config.s3Source]
+            if (provider && !config.otherConfigs.get("s3Provider")) {
+                config.otherConfigs.put("s3Provider", provider)
             }
-            config.otherConfigs.put("s3Provider", "${s3Provider}")
-            log.info("Set s3Provider to '${s3Provider}' because not specify.".toString())
-        }
-        // Reuse provider-specific settings when the job does not set the generic fixture keys.
-        def ossKeys = ["aliYunBucket", "aliYunRegion", "aliYunEndpoint"]
-        def storageKeys = [
-            "aliyun": ossKeys,
-            "aliyun-internal": ossKeys,
-            "tencent": ["txYunBucket", "txYunRegion", "txYunEndpoint"],
-            "huawei": ["hwYunBucket", "hwYunRegion", "hwYunEndpoint"],
-            "azure": ["abfsContainer", "abfsRegion", "abfsEndpoint"],
-            "gcp": ["GCSS3Bucket", "GCSRegion", "GCSEndpoint"],
-        ][config.s3Source]
-        ["s3BucketName", "s3Region", "s3Endpoint"].eachWithIndex { key, index ->
-            if (!config.otherConfigs.get(key)) {
-                def storageKey = storageKeys?.getAt(index)
-                def value = System.getenv(key)
-                if (!value && storageKey != null) {
-                    value = config.otherConfigs.get(storageKey) ?: System.getenv(storageKey)
-                }
-                if (value) {
+
+            def ossKeys = ["aliYunBucket", "aliYunRegion", "aliYunEndpoint"]
+            def storageKeys = [
+                aliyun: ossKeys,
+                "aliyun-internal": ossKeys,
+                tencent: ["txYunBucket", "txYunRegion", "txYunEndpoint"],
+                huawei: ["hwYunBucket", "hwYunRegion", "hwYunEndpoint"],
+                aws: ["AWSS3Bucket", "AWSRegion", "AWSEndpoint"],
+                azure: ["abfsContainer", "abfsRegion", "abfsEndpoint"],
+                gcp: ["GCSS3Bucket", "GCSRegion", "GCSEndpoint"],
+            ][config.s3Source]
+            ["s3BucketName", "s3Region", "s3Endpoint"].eachWithIndex { key, index ->
+                def value = storageKeys == null ? null : config.otherConfigs.get(storageKeys[index])
+                if (!config.otherConfigs.get(key) && value) {
                     config.otherConfigs.put(key, value)
                 }
             }

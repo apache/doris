@@ -30,9 +30,9 @@ configuration. Check enable flags and unconditional skip guards before provision
 | --- | --- | --- |
 | EMR migration | Hive HMS/HDFS; four Iceberg and two Paimon tables | [Reproduce migration history](emr/README.md), including Hive source files and later appends |
 | ORC stream regression | `regression.test_orc_merge_io_input_streams_table`, ZLIB file with consecutive stripes whose row groups all reject the target | Use `emr/GenerateOrcMergeFixture.java` and `emr/orc_merge_table.sql`; the suite checks the actual row-group and merged-IO path through its Profile |
-| MaxCompute | Read projects, schema project, write project and Storage API quota access | See [MaxCompute initialization](maxcompute/README.md); write suites create their own tables |
+| MaxCompute | Read projects, schema project, write project and Storage API quota access | See [MaxCompute initialization](maxcompute/README.md). The write, IN-predicate and materialized-view suites create their own rows |
 | DLF | Legacy and REST metadata plus OSS warehouses | See [DLF initialization](dlf/README.md); preserve Paimon snapshot 1 and Iceberg metadata |
-| Iceberg equality deletes | `flink_db.sample` with data, position-delete and equality-delete files | Preserve the complete Iceberg table, including manifests and delete files |
+| Iceberg equality deletes | `flink_db.sample` with data, position-delete and equality-delete files | Set `icebergEqualDeleteWarehouse` to the full OSS warehouse URI. Preserve the complete table, including manifests and delete files |
 | Hive compression | Hive 3 HMS/HDFS; `multi_catalog.test_compress_partitioned` | Use the published bootstrap archive; preserve 16 files, 734,675,596 bytes and eight partitions |
 | Hudi | Docker Hive/HDFS and generated Hudi tables | Retain the Docker suites and their generator data; obsolete disabled EMR suites are removed |
 | Elasticsearch | ES 5/6/7/8 and version-specific mappings/documents | Replay repository scripts and JSON under `docker/thirdparties/docker-compose/elasticsearch/` |
@@ -45,6 +45,25 @@ configuration. Check enable flags and unconditional skip guards before provision
 | Multi-cloud storage | AWS, COS, OBS, Azure Blob/ADLS and GCS access, endpoints and buckets | Storage parameter, TVF and export suites generally create their own files; preserve the transport-specific variants |
 | OSS-HDFS | Actual OSS-HDFS service and a registered DLF Paimon table | The filesystem variant creates its own table. The DLF variant uses the configured catalog registration. |
 | Ranger | Ranger service, policies and Hive fixtures | Row migration alone cannot provision authorization behavior |
+
+## Configure suite dependencies
+
+Put environment-specific settings in `regression-conf-custom.groovy` next to
+the active `regression-conf.groovy`. The checked-in External configuration can
+also import the listed keys from the CI job environment into the conf. Set the
+keys needed by the selected suites. A missing or blank required value raises an
+error naming the key. Keep AK/SK and account keys in the CI secret store.
+
+| When running | Configuration |
+| --- | --- |
+| Generic object storage suites | Set `s3Provider`, `s3BucketName`, `s3Endpoint`, `s3Region`, `ak` and `sk`. Alternatively, select `s3Source` and set its provider-specific bucket, endpoint and region. Provide the generic credentials explicitly in either case. |
+| Azure P2 | Set `abfsAccountName`, `abfsAccountKey`, `abfsContainer`, `abfsEndpoint` (the Blob HTTPS endpoint) and `abfsDfsEndpoint` (the DFS host for `abfs://` and `abfss://`). Use an HNS-enabled account with write and delete permissions on the test container. Set `abfsRegion` as well if Azure is also the generic object-storage source. |
+| GCS P2 | Set `enableGCS`, `GCSS3Bucket`, `GCSEndpoint`, `GCSRegion`, `GCSAk`, and `GCSSk` for the selected suites. The access and secret keys are GCS HMAC credentials. |
+| AWS Glue | Set `AWSGlueEndpoint` along with `AWSS3Bucket`, `AWSEndpoint`, `AWSAK` and `AWSSK`. |
+| MaxCompute P2 | Set `enableMaxComputeTest`, `mcEndpoint`, `mcAccessKey`, `mcSecretKey`, `mcStorageQuota`, and each project used by the selected suites (`mcDefaultProject`, `mcCrossProject`, `mcSchemaProject`, `mcWriteProject`). The write project needs schema, table and data-write permissions. |
+| Iceberg legacy DLF | Set `dlf_uid`, `dlf_catalog_id`, `dlf_region`, `dlf_endpoint`, `dlf_access_key`, `dlf_secret_key` and `icebergDlfWarehouse`. The metadata-only read variants use the registered table described in the DLF fixture instructions. |
+| Non-default Hive and Kerberos deployments | Override `externalEnvIp`, `hive2HmsPort`, `hive3HmsPort`, `hive3HdfsPort`, `kerberosPrimaryHmsPort`, `kerberosPrimaryHdfsPort` and `kerberosPrimaryKeytabDir` as needed. The primary settings refer to the first Kerberos Docker stack. |
+| Rootless CI managed fixtures and backups | Set `ciFixtureBaseUrl` to the base URL of the published fixture bucket. When enabling managed backups, set `ciBackupRepositoryEnabled` and the corresponding bucket, endpoint, region, profile and prefix in the External conf. |
 
 ## Reuse published bootstrap data
 

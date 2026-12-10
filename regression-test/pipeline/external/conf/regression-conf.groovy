@@ -180,14 +180,6 @@ es_8_port=39200
 
 cacheDataPath = "/data/regression/"
 
-s3Source = "aliyun"
-
-// for multi cloud test case, eg. paimon_base_filesystem
-aliYunAk="***********"
-aliYunSk="***********"
-txYunAk="***********"
-txYunSk="***********"
-
 // max compute catalog test config
 enableMaxComputeTest=true
 
@@ -257,6 +249,10 @@ mongodb_password = "mongodb_test"
 enableKerberosTest = true
 kerberosHmsPort=9883
 kerberosHdfsPort=8820
+// Hive, Iceberg and Paimon remote suites use the first Kerberos stack.
+kerberosPrimaryHmsPort=9583
+kerberosPrimaryHdfsPort=8520
+kerberosPrimaryKeytabDir="/keytabs"
 enableNonCatalogKerberosTest = true
 
 
@@ -294,11 +290,6 @@ if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
 // Preserve other environments; addresses, local paths, credentials and build IDs are injected at deployment.
 if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
     s3FixtureProtocol = "https"
-    def fixtureBucket = System.getenv("s3BucketName") ?: System.getenv("aliYunBucket")
-    def fixtureEndpoint = System.getenv("s3Endpoint") ?: System.getenv("aliYunEndpoint")
-    if (fixtureBucket && fixtureEndpoint) {
-        ciFixtureBaseUrl = "https://${fixtureBucket}.${fixtureEndpoint}"
-    }
     ciFixtureStsEnabled = true
     ciScopedDynamicFixturesEnabled = true
     ciFixtureProfile = "external"
@@ -306,11 +297,37 @@ if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
     backendFilesystemTransport = "local-rootless"
     ciTrinoLocalDispatchEnabled = true
     backendLocalPathAllowlist = "[\"/tmp/test_export_view\"]"
-    // Preserve the existing build-scoped backup repository; its build ID is injected separately.
-    ciBackupRepositoryEnabled = true
-    ciBackupRepositoryBucket = "doris-ci-artifacts-1949087886039699-hk"
-    ciBackupRepositoryEndpoint = "https://oss-cn-hongkong-internal.aliyuncs.com"
-    ciBackupRepositoryRegion = "oss-cn-hongkong"
-    ciBackupRepositoryProfile = "external"
-    ciBackupRepositoryPrefix = "external"
+}
+
+// The CI job may supply these conf values through its deployment environment.
+// A sibling regression-conf-custom.groovy overrides them for other deployments.
+def deploymentKeys = [
+    "s3Source", "s3Provider", "s3BucketName", "s3Endpoint", "s3Region", "ak", "sk",
+    "AWSS3Bucket", "AWSEndpoint", "AWSRegion", "AWSGlueEndpoint", "AWSAK", "AWSSK",
+    "aliYunBucket", "aliYunEndpoint", "aliYunRegion", "aliYunAk", "aliYunSk",
+    "txYunBucket", "COSS3Bucket", "txYunEndpoint", "txYunRegion", "txYunAk", "txYunSk",
+    "hwYunBucket", "hwYunEndpoint", "hwYunRegion", "hwYunAk", "hwYunSk",
+    "GCSS3Bucket", "GCSEndpoint", "GCSRegion", "GCSAk", "GCSSk", "enableGCS",
+    "abfsContainer", "abfsEndpoint", "abfsDfsEndpoint", "abfsRegion", "abfsAccountName", "abfsAccountKey",
+    "enableMaxComputeTest", "mcEndpoint", "mcDefaultProject", "mcCrossProject", "mcSchemaProject",
+    "mcWriteProject", "mcAccessKey", "mcSecretKey", "mcStorageQuota",
+    "dlf_uid", "dlf_catalog_id", "dlf_endpoint", "dlf_region", "dlf_access_key", "dlf_secret_key",
+    "dlfWarehouse", "icebergDlfWarehouse", "icebergEqualDeleteWarehouse",
+    "ossHdfsBucket", "ossHdfsEndpoint", "ossHdfsRegion", "ossHdfsAk", "ossHdfsSk",
+    "externalEnvIp", "hive2HmsPort", "hive3HmsPort", "hive3HdfsPort",
+    "kerberosPrimaryHmsPort", "kerberosPrimaryHdfsPort", "kerberosPrimaryKeytabDir",
+    "enableExternalHiveTest", "enableExternalIcebergTest", "enableOssHdfsHmsCatalogTest",
+    "iceberg_rest_uri_port_s3", "emrHmsProps",
+    "paimonDlfWarehouseOnOssHdfsQueryTable", "paimonDlfWarehouseOnOssHdfsQueryCount",
+    "paimonDlfOnOssHdfsCatalogOldProperties", "paimonDlfOnOssHdfsCatalogNewProperties1",
+    "paimonDlfOnOssHdfsCatalogNewProperties2",
+    "ciFixtureBaseUrl", "ciBackupRepositoryEnabled", "ciBackupRepositoryBucket",
+    "ciBackupRepositoryEndpoint", "ciBackupRepositoryRegion",
+    "ciBackupRepositoryProfile", "ciBackupRepositoryPrefix"
+]
+deploymentKeys.each { key ->
+    String value = System.getenv(key)
+    if (value?.trim()) {
+        this.setProperty(key, value)
+    }
 }

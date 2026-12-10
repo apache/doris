@@ -115,8 +115,8 @@ brokerName = "broker_name"
 // broker load test config
 enableBrokerLoad=true
 
-// for s3 releated cases, "aliyun" or "aliyun-internal" or "tencent" or "huawei" or "azure" or "gcp"
-// if s3Source is set,  s3Endpoint s3BucketName s3Region s3Provider will be filled with default value if not set
+// For S3 fixture cases, configure the generic keys or select a provider with explicit settings.
+// Providers: aliyun, aliyun-internal, tencent, huawei, aws, azure, gcp.
 s3Source="aliyun"
 // s3Endpoint = ""
 // s3BucketName = ""
@@ -308,6 +308,10 @@ mongodb_password = "mongodb_test"
 enableKerberosTest=false
 kerberosHmsPort=9883
 kerberosHdfsPort=8820
+// Hive, Iceberg and Paimon remote suites use the first Kerberos stack.
+kerberosPrimaryHmsPort=9583
+kerberosPrimaryHdfsPort=8520
+kerberosPrimaryKeytabDir="/keytabs"
 enableRefactorParamsHdfsTest=true
 
 
@@ -386,4 +390,13 @@ hudiMinioSecretKey="minio123"
 icebergDlfRestCatalog="'type' = 'iceberg', 'warehouse' = 'new_dlf_iceberg_catalog', 'iceberg.catalog.type' = 'rest', 'iceberg.rest.uri' = 'http://cn-beijing-vpc.dlf.aliyuncs.com/iceberg', 'iceberg.rest.sigv4-enabled' = 'true', 'iceberg.rest.signing-name' = 'DlfNext', 'iceberg.rest.access-key-id' = 'ak', 'iceberg.rest.secret-access-key' = 'sk', 'iceberg.rest.signing-region' = 'cn-beijing', 'iceberg.rest.vended-credentials-enabled' = 'true', 'io-impl' = 'org.apache.iceberg.rest.DlfFileIO', 'fs.oss.support' = 'true'"
 
 // For python UDF test, set the runtime version of python, default: 3.8.10
-// pythonUdfRuntimeVersion = ""
+
+pythonUdfRuntimeVersion = "3.8.10"
+
+// Import fixture settings through the conf file so storage suites never read the runner environment.
+["s3BucketName", "s3Endpoint", "s3Region", "aliYunBucket", "aliYunEndpoint", "aliYunRegion"].each { key ->
+    String value = System.getenv(key)
+    if (value?.trim()) {
+        this.setProperty(key, value)
+    }
+}

@@ -72,9 +72,9 @@ suite("test_outfile_s3_storage", "p2,external") {
     try {
         ak = context.config.otherConfigs.get("AWSAK")
         sk = context.config.otherConfigs.get("AWSSK")
-        s3_endpoint = requireStorageConfig("AWSEndpoint")
-        region = requireStorageConfig("AWSRegion")
-        bucket = requireStorageConfig("AWSS3Bucket")
+        s3_endpoint = requireConf("AWSEndpoint")
+        region = requireConf("AWSRegion")
+        bucket = requireConf("AWSS3Bucket")
 
         // 1. test s3 schema
         def outFilePath = "${bucket}/test_outfile_s3_storage/exp_"
@@ -117,9 +117,9 @@ suite("test_outfile_s3_storage", "p2,external") {
     try {
         ak = context.config.otherConfigs.get("txYunAk")
         sk = context.config.otherConfigs.get("txYunSk")
-        s3_endpoint = requireStorageConfig("txYunEndpoint")
-        region = requireStorageConfig("txYunRegion");
-        bucket = requireStorageConfig("txYunBucket")
+        s3_endpoint = requireConf("txYunEndpoint")
+        region = requireConf("txYunRegion");
+        bucket = requireConf("txYunBucket")
 
         // 1. test s3 schema
         def outFilePath = "${bucket}/test_outfile_s3_storage/exp_"
@@ -162,9 +162,9 @@ suite("test_outfile_s3_storage", "p2,external") {
     try {
         ak = context.config.otherConfigs.get("aliYunAk")
         sk = context.config.otherConfigs.get("aliYunSk")
-        s3_endpoint = requireStorageConfig("aliYunEndpoint")
-        region = requireStorageConfig("aliYunRegion")
-        bucket = requireStorageConfig("aliYunBucket");
+        s3_endpoint = requireConf("aliYunEndpoint")
+        region = requireConf("aliYunRegion")
+        bucket = requireConf("aliYunBucket");
 
         // 1. test s3 schema
         def outFilePath = "${bucket}/test_outfile_s3_storage/exp_"

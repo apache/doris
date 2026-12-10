@@ -22,11 +22,11 @@ suite("test_paimon_gcs", "p2,external") {
     }
 
     String runId = UUID.randomUUID().toString().replace("-", "")
-    String warehouse = "s3://${requireStorageConfig("GCSS3Bucket")}/ci/paimon-gcs/${runId}"
-    String ak = requireStorageConfig("GCSAk")
-    String sk = requireStorageConfig("GCSSk")
-    String endpoint = requireStorageConfig("GCSEndpoint")
-    String region = requireStorageConfig("GCSRegion")
+    String warehouse = "s3://${requireConf("GCSS3Bucket")}/ci/paimon-gcs/${runId}"
+    String ak = requireConf("GCSAk")
+    String sk = requireConf("GCSSk")
+    String endpoint = requireConf("GCSEndpoint")
+    String region = requireConf("GCSRegion")
 
     def createCatalog = { String catalog, String propertyPrefix, boolean withRegion ->
         String regionProperty = withRegion ? ", '${propertyPrefix}.region' = '${region}'" : ""
