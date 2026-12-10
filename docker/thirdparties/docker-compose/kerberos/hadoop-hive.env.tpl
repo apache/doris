@@ -29,5 +29,3 @@ PRESTO_CLIENT_KEYTAB=${PRESTO_CLIENT_KEYTAB}
 HADOOP_CONF_DIR=/opt/doris/conf
 HIVE_CONF_DIR=/opt/doris/conf
 KRB5_CONFIG=/etc/krb5.conf
-# The launcher derives this value from the selected Paimon HMS providers.
-PAIMON_HMS_KERBEROS_SELECTED=${PAIMON_HMS_KERBEROS_SELECTED}

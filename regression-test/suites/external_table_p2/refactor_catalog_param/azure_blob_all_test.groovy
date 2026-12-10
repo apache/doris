@@ -14,16 +14,15 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
-import static groovy.test.GroovyAssert.shouldFail;
 import java.util.concurrent.ThreadLocalRandom
 
 suite("azure_blob_all_test", "p2,external") {
 
 
-    String abfsAzureAccountName = context.config.otherConfigs.get("abfsAccountName")
-    String abfsAzureAccountKey = context.config.otherConfigs.get("abfsAccountKey")
-    String abfsContainer = context.config.otherConfigs.get("abfsContainer")
-    String abfsEndpoint = context.config.otherConfigs.get("abfsEndpoint")
+    String abfsAzureAccountName = requireStorageConfig("abfsAccountName")
+    String abfsAzureAccountKey = requireStorageConfig("abfsAccountKey")
+    String abfsContainer = requireStorageConfig("abfsContainer")
+    String abfsEndpoint = requireStorageConfig("abfsEndpoint")
     def abfs_azure_config_props = """
         "provider" = "azure",
         "azure.endpoint"="${abfsEndpoint}",
@@ -85,57 +84,46 @@ suite("azure_blob_all_test", "p2,external") {
     }
 
 
-    //abfs
-    testIcebergTest(abfs_azure_config_props, "iceberg_fs_abfs_catalog", "abfs","dfs")
-    testIcebergTest(abfs_azure_config_props, "iceberg_fs_abfss_catalog", "abfss","dfs")
-    
-   
-    
-    //abfss
-    def testPaimonTest = { String storage_props,String paimon_catalog_name, String protocol,String hdfsLocationType,String queryTbl ->
-        sql """
-         drop catalog if exists ${paimon_catalog_name};
-        """
-        sql"""
-        create catalog ${paimon_catalog_name} properties(
-        'type'='paimon',
-        'paimon.catalog.type'='filesystem',
-        'warehouse'='${protocol}://${abfsContainer}@${abfsAzureAccountName}.${hdfsLocationType}.core.windows.net/regression/azure/${protocol}/paimon_fs_warehouse/',
-        ${abfs_azure_config_props}
-    );
-    """
+    testIcebergTest(abfs_azure_config_props, "iceberg_fs_abfs_catalog", "abfs", "dfs")
+    testIcebergTest(abfs_azure_config_props, "iceberg_fs_abfss_catalog", "abfss", "dfs")
 
-        sql """ 
-         switch ${paimon_catalog_name} 
-    """
+    String runId = UUID.randomUUID().toString().replace("-", "")
+    sql "SET force_jni_scanner=false"
+    for (String protocol : ["abfs", "abfss"]) {
+        String warehouse = "${protocol}://${abfsContainer}@${abfsAzureAccountName}.dfs.core.windows.net/" +
+                "ci/paimon-azure/${runId}/${protocol}"
+        def createPaimonCatalog = { String catalog ->
+            sql """
+                CREATE CATALOG ${catalog} PROPERTIES (
+                    'type' = 'paimon',
+                    'paimon.catalog.type' = 'filesystem',
+                    'warehouse' = '${warehouse}',
+                    ${abfs_azure_config_props}
+                )
+            """
+        }
 
-        def query_result =sql """
-        select * from ${paimon_catalog_name}.${queryTbl}
-        """
-        println query_result
+        String writer = "paimon_azure_${protocol}_writer_${runId}"
+        createPaimonCatalog(writer)
+        try {
+            sql "CREATE DATABASE ${writer}.paimon_azure"
+            sql """
+                CREATE TABLE ${writer}.paimon_azure.external_test_table (id INT, label STRING)
+                ENGINE=paimon PROPERTIES ("bucket" = "-1")
+            """
+            sql "INSERT INTO ${writer}.paimon_azure.external_test_table VALUES (1, 'one'), (2, 'two')"
+        } finally {
+            sql "DROP CATALOG ${writer}"
+        }
 
-        sql """
-         drop catalog if exists ${paimon_catalog_name};
-        """
+        String reader = "paimon_azure_${protocol}_reader_${runId}"
+        createPaimonCatalog(reader)
+        try {
+            "order_qt_paimon_${protocol}" """
+                SELECT id, label FROM ${reader}.paimon_azure.external_test_table
+            """
+        } finally {
+            sql "DROP CATALOG ${reader}"
+        }
     }
-    
-    // Paimon FS
-    sql """
-    set force_jni_scanner=false;
-    """
-  
-    def paimon_fs_abfss_db_tbl = "paimon_fs_abfss_test_db.external_test_table"
-    def paimon_fs_abfs_db_tbl = "paimon_fs_abfs_test_db.external_test_table"
-    testPaimonTest(abfs_azure_config_props, "paimon_fs_abfs_catalog", "abfs","dfs",paimon_fs_abfs_db_tbl)
-    testPaimonTest(abfs_azure_config_props, "paimon_fs_abfss_catalog", "abfss","dfs",paimon_fs_abfss_db_tbl)
-
-    // TODO: Enable this once BE's HDFS dependency management is fully ready.
-    //       This module requires higher-version JARs to support JDK 17 access.
-   /*    sql """
-    set force_jni_scanner=true;
-    """
-    testPaimonTest(abfs_azure_config_props, "paimon_fs_abfs_catalog", "abfs","dfs",paimon_fs_abfs_db_tbl)
-    testPaimonTest(abfs_azure_config_props, "paimon_fs_abfss_catalog", "abfss","dfs",paimon_fs_abfss_db_tbl)*/
-    
-    
 }

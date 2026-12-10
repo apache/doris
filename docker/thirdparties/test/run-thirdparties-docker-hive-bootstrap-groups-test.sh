@@ -20,7 +20,6 @@ set -eo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." &>/dev/null && pwd)"
 . "${ROOT}/docker-compose/hive/scripts/bootstrap/bootstrap-groups.sh"
-. "${ROOT}/docker-compose/hive/scripts/bootstrap/paimon-hms-fixtures.sh"
 . "${ROOT}/docker-compose/hive/scripts/hive-common-lib.sh"
 
 fail() {
@@ -62,13 +61,6 @@ assert_selected "common,hive3_only" run_sh "data/multi_catalog/test_complex_type
 assert_eq "hive3_only" bootstrap_item_group run_sh "data/multi_catalog/test_wide_table/run.sh"
 assert_not_selected "common,hive2_only" run_sh "data/multi_catalog/test_wide_table/run.sh"
 assert_selected "common,hive3_only" run_sh "data/multi_catalog/test_wide_table/run.sh"
-
-(unset PAIMON_HMS_PROVIDERS; assert_eq $'hdfs\noss\nobs\ncos\ns3\ngcs' paimon_hms_providers)
-PAIMON_HMS_PROVIDERS="kerberos" assert_eq "kerberos" paimon_hms_providers
-PAIMON_HMS_PROVIDERS="gcs, hdfs" assert_eq $'gcs\nhdfs' paimon_hms_providers
-if PAIMON_HMS_PROVIDERS="gcs,gcs" paimon_hms_providers >/dev/null 2>&1; then
-    fail "expected duplicate providers to fail"
-fi
 
 conf_dir="$(mktemp -d)"
 trap 'rm -r "${conf_dir}"' EXIT

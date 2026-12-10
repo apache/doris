@@ -66,12 +66,30 @@ suite("test_paimon_hms_catalog_kerberos", "p2,external") {
         'paimon.catalog.type'='hms',
     """
 
+    String dbName = "paimon_hms_kerberos_${runId}"
+    String writer = "ph_kerberos_writer_${runId}"
+    sql """
+        CREATE CATALOG ${writer} PROPERTIES (
+            ${paimonType + hdfsWarehouseProperties + hms_kerberos_new_prop + hdfs_new_kerberos_properties}
+        )
+    """
+    try {
+        sql "CREATE DATABASE ${writer}.${dbName}"
+        sql """
+            CREATE TABLE ${writer}.${dbName}.external_test_table (a INT, b STRING)
+            ENGINE=paimon PROPERTIES ("bucket" = "-1")
+        """
+        sql "INSERT INTO ${writer}.${dbName}.external_test_table VALUES (11111111, 'hdfs_db_test')"
+    } finally {
+        sql "DROP CATALOG ${writer}"
+    }
+
     ["", "support_"].each { support ->
         String fsSupport = support ? "'fs.hdfs.support' = 'true'," : ""
         String catalog = paimonType + fsSupport + hdfsWarehouseProperties + hms_kerberos_new_prop
         checkPaimonHmsReaders("ph_${support}hdfs_kerberos_${runId}",
-                catalog + hdfs_kerberos_properties, "hdfs_db", "${support}hdfs_kerberos")
+                catalog + hdfs_kerberos_properties, dbName, "${support}hdfs_kerberos")
         checkPaimonHmsReaders("ph_${support}hdfs_new_kerberos_${runId}",
-                catalog + hdfs_new_kerberos_properties, "hdfs_db", "${support}hdfs_new_kerberos")
+                catalog + hdfs_new_kerberos_properties, dbName, "${support}hdfs_new_kerberos")
     }
 }
