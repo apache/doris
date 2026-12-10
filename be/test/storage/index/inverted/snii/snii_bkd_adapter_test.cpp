@@ -46,6 +46,7 @@
 #include "cpp/sync_point.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/cache_manager.h"
 #include "runtime/memory/mem_tracker.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
@@ -1193,19 +1194,30 @@ TEST_F(SniiBkdAdapterTest, DamagedBkdDataIsCheckedAgainAtTheNextOpen) {
 }
 
 // Gives the test its own searcher cache and puts the previous one back when it goes out of scope.
+// The cache registers in a cache manager of the test's own, because under BE_TEST a destroyed cache
+// stays registered in its manager.
 class ScopedSearcherCache {
 public:
-    ScopedSearcherCache() { _env->set_inverted_index_searcher_cache(_cache.get()); }
-    ~ScopedSearcherCache() { _env->set_inverted_index_searcher_cache(_previous); }
+    ScopedSearcherCache() {
+        _env->set_cache_manager(_cache_manager.get());
+        _cache.reset(InvertedIndexSearcherCache::create_global_instance(1024 * 1024, 1));
+        _env->set_inverted_index_searcher_cache(_cache.get());
+    }
+    ~ScopedSearcherCache() {
+        _env->set_inverted_index_searcher_cache(_previous_cache);
+        _cache.reset();
+        _env->set_cache_manager(_previous_cache_manager);
+    }
 
     ScopedSearcherCache(const ScopedSearcherCache&) = delete;
     ScopedSearcherCache& operator=(const ScopedSearcherCache&) = delete;
 
 private:
     ExecEnv* const _env = ExecEnv::GetInstance();
-    InvertedIndexSearcherCache* const _previous = _env->get_inverted_index_searcher_cache();
-    std::unique_ptr<InvertedIndexSearcherCache> _cache {
-            InvertedIndexSearcherCache::create_global_instance(1024 * 1024, 1)};
+    InvertedIndexSearcherCache* const _previous_cache = _env->get_inverted_index_searcher_cache();
+    CacheManager* const _previous_cache_manager = _env->get_cache_manager();
+    std::unique_ptr<CacheManager> _cache_manager {CacheManager::create_global_instance()};
+    std::unique_ptr<InvertedIndexSearcherCache> _cache;
 };
 
 // Whether the searcher cache holds a searcher of `reader`'s index.
@@ -1848,6 +1860,9 @@ TEST_F(SniiBkdAdapterTest, CancelledQueryStopsWaitingForAnotherCheck) {
     ASSERT_TRUE(probe.wait_until_reached(2));
     waiting.cancel(Status::InternalError("query cancelled by the test"));
     EXPECT_TRUE(queries.wait_until_done(1));
+    // The first check had read nothing, so it was still held and the cancelled open did not wait
+    // for it to end, which the probe's time limit would also bring.
+    EXPECT_EQ(probe.data_bytes_read(), 0U);
     const std::vector<Status> statuses = queries.finish();
 
     EXPECT_TRUE(statuses[0].ok()) << statuses[0].to_string();
