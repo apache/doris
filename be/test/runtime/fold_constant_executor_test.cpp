@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "core/data_type/primitive_type.h"
+#include "core/data_type/primitive_type_thrift.h"
 #include "runtime/descriptor_helper.h"
 
 namespace doris {

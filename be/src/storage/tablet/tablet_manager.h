@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "common/status.h"
+#include "storage/data_dir_info.h"
 #include "storage/olap_common.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_meta.h"

@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <fstream>
 #include <ios>
 #include <map>
 #include <memory>
