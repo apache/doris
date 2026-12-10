@@ -39,6 +39,9 @@ Status collect_expanded_rows(index_query::IndexSource& source, index_query::Term
                              roaring::Roaring* rows) {
     std::vector<std::string> terms;
     RETURN_IF_ERROR(source.expand_terms(pattern, max_expansions, &terms));
+    if (terms.empty()) {
+        return Status::OK();
+    }
     index_query::RoaringDocIdSink sink(*rows);
     if (candidates == nullptr) {
         return source.collect_terms(terms, sink);
@@ -57,12 +60,16 @@ Status collect_expanded_rows(index_query::IndexSource& source, index_query::Term
             &selected);
 }
 
+// The pattern is rejected here, not when the dictionary is read: a Boolean that the other
+// clauses already decide reads no row of this one.
 ExpandWeight::ExpandWeight(IndexQueryContextPtr context, std::wstring field,
                            index_query::TermPatternKind kind, std::string pattern)
         : _context(std::move(context)),
           _field(std::move(field)),
           _kind(kind),
-          _pattern(std::move(pattern)) {}
+          _pattern(std::move(pattern)) {
+    THROW_IF_ERROR(index_query::TermPattern::validate(_kind, _pattern));
+}
 
 std::shared_ptr<roaring::Roaring> ExpandWeight::_rows(const QueryExecutionContext& context,
                                                       const std::string& binding_key,

@@ -332,15 +332,12 @@ std::vector<std::vector<size_t>> phrase_sets(const logical::Bool& boolean, const
             }
             return i;
         };
-        std::vector<std::pair<std::string_view, size_t>> owners;
+        // The first phrase holding each word; a later phrase holding it joins that one's group.
+        std::unordered_map<std::string_view, size_t> owners;
         for (size_t k = 0; k < phrases.size(); ++k) {
             for (const auto& slot : clauses[phrases[k]].second->as<logical::Phrase>()->slots) {
-                const std::string_view word = slot.get_single_term();
-                auto owner = std::ranges::find(owners, word,
-                                               &std::pair<std::string_view, size_t>::first);
-                if (owner == owners.end()) {
-                    owners.emplace_back(word, k);
-                } else {
+                const auto [owner, first] = owners.try_emplace(slot.get_single_term(), k);
+                if (!first) {
                     group[root(k)] = root(owner->second);
                 }
             }

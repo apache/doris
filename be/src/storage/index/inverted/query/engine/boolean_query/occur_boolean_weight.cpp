@@ -17,6 +17,10 @@
 
 #include "storage/index/inverted/query/engine/boolean_query/occur_boolean_weight.h"
 
+#include <cstdint>
+#include <limits>
+#include <optional>
+
 #include "storage/index/inverted/query/engine/all_query/all_query.h"
 #include "storage/index/inverted/query/engine/complete_null_bitmap.h"
 #include "storage/index/inverted/query/engine/disjunction_scorer.h"
@@ -401,6 +405,47 @@ bool OccurBooleanWeight<ScoreCombinerPtrT>::lists_rows(const QueryExecutionConte
     return false;
 }
 
+// Each clause with what reading it costs: a scorer's cost, or for a clause listing its rows the
+// bound it gives on them in an AND, or else nothing, which puts it after the others. An AND reads
+// the cheapest first, as each leaves fewer rows to the next; an OR reads its scorers cheapest
+// first and then the clauses listing their rows, in the order written.
+template <typename ScoreCombinerPtrT>
+std::optional<std::vector<typename OccurBooleanWeight<ScoreCombinerPtrT>::ListedStep>>
+OccurBooleanWeight<ScoreCombinerPtrT>::listed_steps(const QueryExecutionContext& context,
+                                                    const std::string& binding_key,
+                                                    bool conjunction) {
+    std::vector<ListedStep> steps;
+    for (size_t i = 0; i < _sub_weights.size(); ++i) {
+        const WeightPtr& weight = _sub_weights[i].second;
+        const std::string& key = clause_key(i, binding_key);
+        if (weight->lists_rows(context, key)) {
+            std::optional<uint64_t> bound;
+            if (conjunction) {
+                bound = weight->listed_rows_bound(context, key);
+            }
+            steps.push_back({.clause = i,
+                             .cost = bound.value_or(std::numeric_limits<uint64_t>::max()),
+                             .scorer = nullptr});
+            continue;
+        }
+        auto scorer = weight->scorer(context, key);
+        if (scorer == nullptr) {
+            continue;
+        }
+        const bool every_row = dynamic_cast<AllScorer*>(scorer.get()) != nullptr;
+        const bool no_row = dynamic_cast<EmptyScorer*>(scorer.get()) != nullptr;
+        if (conjunction ? no_row : every_row) {
+            return std::nullopt;
+        }
+        if (!every_row && !no_row) {
+            const uint64_t cost = scorer->cost();
+            steps.push_back({.clause = i, .cost = cost, .scorer = std::move(scorer)});
+        }
+    }
+    std::ranges::stable_sort(steps, {}, &ListedStep::cost);
+    return steps;
+}
+
 // The rows of the union or the intersection complex_scorer builds for these clauses, read on
 // fewer rows. A clause matching every row makes an OR match every row and constrains no AND, and
 // an empty one adds no row to an OR and leaves an AND none.
@@ -411,64 +456,46 @@ index_query::TruthSet OccurBooleanWeight<ScoreCombinerPtrT>::listed_rows(
     DORIS_CHECK(lists_rows(context, binding_key));
     const bool conjunction = _sub_weights.front().first == Occur::MUST;
     index_query::TruthSet result;
+    // The rows not yet decided. While they are every row of the segment, the clauses are asked
+    // about every row (no candidates), which costs them nothing to narrow to.
     roaring::Roaring open;
+    bool every_row_open = candidates == nullptr;
     if (candidates != nullptr) {
         open = *candidates;
     } else {
         open.addRange(0, context.segment_num_rows);
     }
-    // The clauses read through their scorers come first, cheapest first, as each one leaves
-    // fewer rows to the next; the clauses that list their rows follow, in the order written.
-    std::vector<std::pair<size_t, ScorerPtr>> scored;
-    std::vector<size_t> listing;
-    for (size_t i = 0; i < _sub_weights.size(); ++i) {
-        const WeightPtr& weight = _sub_weights[i].second;
-        if (weight->lists_rows(context, clause_key(i, binding_key))) {
-            listing.push_back(i);
-            continue;
+    auto steps = listed_steps(context, binding_key, conjunction);
+    if (!steps.has_value()) {
+        if (!conjunction) {
+            result.true_rows = std::move(open);
         }
-        auto scorer = weight->scorer(context, clause_key(i, binding_key));
-        if (scorer == nullptr) {
-            continue;
-        }
-        const bool every_row = dynamic_cast<AllScorer*>(scorer.get()) != nullptr;
-        const bool no_row = dynamic_cast<EmptyScorer*>(scorer.get()) != nullptr;
-        if (conjunction ? no_row : every_row) {
-            if (!conjunction) {
-                result.true_rows = std::move(open);
-            }
-            return result;
-        }
-        if (!every_row && !no_row) {
-            scored.emplace_back(i, std::move(scorer));
-        }
+        return result;
     }
-    std::ranges::stable_sort(scored, {}, [](const auto& clause) { return clause.second->cost(); });
-
     // An OR keeps the rows a clause matched and reads the next clause on the others; an AND
     // reads the next clause on the rows it matched.
     const auto narrow = [&](roaring::Roaring matched) {
         matched &= open;
+        const uint64_t before = open.cardinality();
         if (conjunction) {
             open = std::move(matched);
         } else {
             open -= matched;
             result.true_rows |= matched;
         }
+        every_row_open = every_row_open && open.cardinality() == before;
     };
-    for (auto& [i, scorer] : scored) {
+    for (ListedStep& step : *steps) {
         if (open.isEmpty()) {
             break;
         }
-        narrow(collect_truth_set(scorer, context.null_resolver, &open).true_rows);
-    }
-    for (size_t i : listing) {
-        if (open.isEmpty()) {
-            break;
+        const roaring::Roaring* asked = every_row_open ? nullptr : &open;
+        if (step.scorer != nullptr) {
+            narrow(collect_truth_set(step.scorer, context.null_resolver, asked).true_rows);
+        } else {
+            const std::string& key = clause_key(step.clause, binding_key);
+            narrow(_sub_weights[step.clause].second->listed_rows(context, key, asked).true_rows);
         }
-        narrow(_sub_weights[i]
-                       .second->listed_rows(context, clause_key(i, binding_key), &open)
-                       .true_rows);
     }
     if (conjunction) {
         result.true_rows = std::move(open);

@@ -19,9 +19,11 @@
 
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <numeric>
 #include <span>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 #include "common/check.h"
@@ -49,7 +51,8 @@ struct PhraseSetEngine::Plan {
     std::vector<std::string_view> words;
     std::vector<std::vector<size_t>> clause_words;
     std::vector<std::vector<size_t>> word_phrases;
-    // Each word opened once with positions, null when the segment lacks it.
+    // Each word's postings with positions, opened once and read at the rows checked; null when
+    // the segment lacks the word.
     std::vector<SegmentPostingsPtr> postings;
     std::vector<uint64_t> doc_counts;
     std::vector<uint64_t> costs;
@@ -60,15 +63,15 @@ struct PhraseSetEngine::Plan {
 
     explicit Plan(const std::vector<PhraseSetPhrase>& phrases)
             : clause_words(phrases.size()), alive(phrases.size()), rows(phrases.size()) {
+        std::unordered_map<std::string_view, size_t> index;
         for (size_t p = 0; p < phrases.size(); ++p) {
             for (const TermInfo& clause : phrases[p].clauses) {
-                const std::string& term = clause.get_single_term();
-                auto it = std::ranges::find(words, std::string_view(term));
-                if (it == words.end()) {
-                    it = words.insert(words.end(), term);
+                const auto [it, added] = index.try_emplace(clause.get_single_term(), words.size());
+                if (added) {
+                    words.push_back(it->first);
                     word_phrases.emplace_back();
                 }
-                const auto w = static_cast<size_t>(it - words.begin());
+                const size_t w = it->second;
                 clause_words[p].push_back(w);
                 if (word_phrases[w].empty() || word_phrases[w].back() != p) {
                     word_phrases[w].push_back(p);
@@ -154,9 +157,10 @@ std::unique_ptr<PhraseSetEngine> PhraseSetEngine::open(index_query::IndexSource&
     return engine;
 }
 
-// The words are read from the rarest up. A word much more common than the rows its phrases may
-// still match on seeks to each of them and keeps its positions there; any other lists all its
-// documents and keeps its postings to read positions from on the rows checked.
+// The words are read from the rarest up, for their documents only. A word much more common than
+// the rows its phrases may still match on seeks to each of them; any other lists all its
+// documents. Every word keeps its postings to read positions from on the rows checked, so no
+// position is read on a row a later word rules out.
 void PhraseSetEngine::read_words(index_query::IndexSource& source, Plan& plan,
                                  const roaring::Roaring* within) {
     std::vector<size_t> order(plan.words.size());
@@ -168,39 +172,42 @@ void PhraseSetEngine::read_words(index_query::IndexSource& source, Plan& plan,
             continue;
         }
         const std::optional<roaring::Roaring> needed = plan.needed(w, within);
-        Word& word = _words[w];
         roaring::Roaring docs;
         if (needed.has_value() && needed->cardinality() * kSeekFactor < plan.doc_counts[w]) {
-            read_ahead(*plan.postings[w], *needed, &word);
-            docs.addMany(word.rows.size(), word.rows.data());
+            seek_docs(source, plan.words[w], *needed, &docs);
         } else {
             const std::string term(plan.words[w]);
             index_query::RoaringDocIdSink sink(docs);
             THROW_IF_ERROR(source.collect_terms(std::span(&term, 1), sink));
-            word.postings = std::move(plan.postings[w]);
         }
+        _words[w].postings = std::move(plan.postings[w]);
         plan.narrow(w, docs, within);
     }
     plan.postings.clear();
 }
 
-void PhraseSetEngine::read_ahead(SegmentPostings& cursor, const roaring::Roaring& needed,
-                                 Word* word) {
+void PhraseSetEngine::seek_docs(index_query::IndexSource& source, std::string_view word,
+                                const roaring::Roaring& needed, roaring::Roaring* docs) {
+    std::unique_ptr<index_query::PostingsCursor> cursor;
+    THROW_IF_ERROR(source.open_term(word, /*positions=*/false, /*scoring=*/false, &cursor));
+    if (cursor == nullptr) {
+        return;
+    }
+    auto postings = make_segment_postings(std::move(cursor), /*scoring=*/false, nullptr);
+    std::vector<uint32_t> held;
     for (const uint32_t row : needed) {
-        uint32_t doc = cursor.doc();
+        uint32_t doc = postings->doc();
         if (doc < row) {
-            doc = cursor.seek(row);
+            doc = postings->seek(row);
         }
         if (doc == TERMINATED) {
             break;
         }
         if (doc == row) {
-            word->rows.push_back(row);
-            word->offsets.push_back(static_cast<uint32_t>(word->held.size()));
-            cursor.append_positions_with_offset(0, word->held);
+            held.push_back(row);
         }
     }
-    word->offsets.push_back(static_cast<uint32_t>(word->held.size()));
+    docs->addMany(held.size(), held.data());
 }
 
 // Each phrase some row holds every word of checks positions as its phrase query would, its
@@ -273,13 +280,6 @@ uint32_t PhraseSetEngine::Phrase::advance_to(uint32_t target) {
 
 Status PhraseSetEngine::load(size_t word, uint32_t row, index_query::PhrasePositionSpan* span) {
     Word& w = _words[word];
-    if (w.postings == nullptr) {
-        w.at = static_cast<size_t>(std::lower_bound(w.rows.begin() + w.at, w.rows.end(), row) -
-                                   w.rows.begin());
-        DCHECK(w.at < w.rows.size() && w.rows[w.at] == row);
-        *span = {w.held.data() + w.offsets[w.at], w.held.data() + w.offsets[w.at + 1]};
-        return Status::OK();
-    }
     if (w.loaded_row != row) {
         if (w.postings->doc() < row) {
             w.postings->seek(row);
@@ -409,6 +409,28 @@ public:
     bool lists_rows(const QueryExecutionContext& ctx,
                     const std::string& binding_key) const override {
         return lookup_source(_field, ctx, binding_key) != nullptr;
+    }
+
+    // A phrase matches only rows holding its rarest word, and the set the rows of any phrase:
+    // the sum over the phrases of their rarest word's documents, from the dictionary.
+    std::optional<uint64_t> listed_rows_bound(const QueryExecutionContext& ctx,
+                                              const std::string& binding_key) const override {
+        auto source = _source(ctx, binding_key);
+        std::unordered_map<std::string_view, uint64_t> docs_of;
+        uint64_t bound = 0;
+        for (const PhraseSetPhrase& phrase : *_phrases) {
+            uint64_t rarest = std::numeric_limits<uint64_t>::max();
+            for (const TermInfo& clause : phrase.clauses) {
+                const std::string& word = clause.get_single_term();
+                auto [it, added] = docs_of.try_emplace(word, 0);
+                if (added) {
+                    THROW_IF_ERROR(source->doc_freq(word, &it->second));
+                }
+                rarest = std::min(rarest, it->second);
+            }
+            bound += rarest;
+        }
+        return bound;
     }
 
     // The rows any phrase matches among `candidates`, and the field's NULL rows among them,

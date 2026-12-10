@@ -85,6 +85,30 @@ bool SlotPhraseWeight::lists_rows(const QueryExecutionContext& ctx,
     return source != nullptr && !_enable_scoring && _lists(*source);
 }
 
+// A phrase matches only rows holding a term of each slot: the fewest documents of the slots
+// whose terms are known, which the dictionary gives without reading postings.
+std::optional<uint64_t> SlotPhraseWeight::listed_rows_bound(const QueryExecutionContext& ctx,
+                                                            const std::string& binding_key) const {
+    auto source = lookup_source(_field, ctx, binding_key);
+    if (source == nullptr || !_lists(*source)) {
+        return std::nullopt;
+    }
+    std::optional<uint64_t> bound;
+    for (const PhraseSlot& slot : _slots()) {
+        if (slot.expand.has_value()) {
+            continue;
+        }
+        uint64_t rows = 0;
+        for (const std::string& term : slot.terms) {
+            uint64_t docs = 0;
+            THROW_IF_ERROR(source->doc_freq(term, &docs));
+            rows += docs;
+        }
+        bound = std::min(bound.value_or(rows), rows);
+    }
+    return bound;
+}
+
 index_query::TruthSet SlotPhraseWeight::listed_rows(const QueryExecutionContext& ctx,
                                                     const std::string& binding_key,
                                                     const roaring::Roaring* candidates) {

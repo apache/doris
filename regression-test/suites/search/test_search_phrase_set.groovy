@@ -158,5 +158,19 @@ suite("test_search_phrase_set") {
                 SELECT id, ROUND(score(), 4) AS s FROM ${table} WHERE search('${dsls[i]}')
                 ORDER BY score() DESC, id LIMIT 10""")
         }
+
+        // A regular expression the index rejects fails the query, also where the clauses before
+        // it decide every row, or every row the scan keeps, before it is read.
+        ['title:*', 'title:hr', 'title:"hr intern"'].each { first ->
+            modes.each { modeName, mode ->
+                ["", "id < 90 AND "].each { filter ->
+                    test {
+                        sql """SELECT count(*) FROM ${table}
+                               WHERE ${filter}search('${first} OR title:/a{51}/', '${mode}')"""
+                        exception "bounded repetition exceeds 50"
+                    }
+                }
+            }
+        }
     }
 }

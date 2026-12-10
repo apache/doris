@@ -138,6 +138,9 @@ class TermPattern {
 public:
     // Fails for a glob that is not valid UTF-8 and for a regular expression Hyperscan runs slowly.
     static Status create(TermPatternKind kind, std::string_view pattern, TermPattern* out);
+    // The errors create returns for the pattern, found without compiling it, so a query can
+    // reject the pattern before it knows whether it reads the dictionary.
+    static Status validate(TermPatternKind kind, std::string_view pattern);
 
     const std::string& enumeration_prefix() const { return _enumeration_prefix; }
 

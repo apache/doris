@@ -22,6 +22,7 @@
 #include <optional>
 #include <roaring/roaring.hh>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -35,12 +36,12 @@
 //
 // Run as separate phrase queries, each phrase opens its own postings of every word, intersects
 // them and reads positions on the rows they share, so a word that several phrases hold is looked
-// up, decoded and position-read once per phrase. Here every distinct word is opened once for the
-// whole set, and the words are read from the rarest up: a row may match a phrase only when it
-// holds every word of it, so a word much more common than the rows its phrases may still match
-// on seeks to those rows instead of reading all its documents. Positions are read once per word
-// and row, and a row is checked only for the phrases whose words it holds; the first phrase that
-// matches settles it.
+// up, decoded and position-read once per phrase. Here every distinct word is looked up for the
+// whole set, its documents read once and its positions read once per row checked, and the words
+// are read from the rarest up: a row may match a phrase only when it holds every word of it, so a
+// word much more common than the rows its phrases may still match on seeks to those rows instead
+// of reading all its documents. A row is checked only for the phrases whose words it holds; the
+// first phrase that matches settles it.
 //
 // The set is one two-valued scorer, and it also lists its rows for a set of candidates (a
 // conjunction's, or the scan's at a SEARCH root), which leaves the other rows unread. It reads a
@@ -54,7 +55,7 @@ struct PhraseSetPhrase {
     bool ordered = false;
 };
 
-// The words of a set opened once on one segment, and the rows that hold every word of a phrase.
+// The words of a set read on one segment, and the rows that hold every word of a phrase.
 class PhraseSetEngine {
 public:
     // Opens the distinct words of `phrases` on `source`, for the rows in `within` only when it is
@@ -78,14 +79,8 @@ public:
 
 private:
     struct Word {
-        // The postings with positions, read at the rows checked; null for a word read ahead.
+        // The postings with positions, read only at the rows checked.
         SegmentPostingsPtr postings;
-        // A word read ahead, at the few rows its phrases may match on: the ones it holds,
-        // ascending, and its positions at rows[i] from offsets[i] up to offsets[i + 1].
-        std::vector<uint32_t> rows;
-        std::vector<uint32_t> offsets;
-        std::vector<uint32_t> held;
-        size_t at = 0;
         // The positions at the last row read from the postings.
         std::vector<uint32_t> positions;
         uint32_t loaded_row = TERMINATED;
@@ -110,8 +105,10 @@ private:
     // Reads the words of `plan` from the rarest up, narrowing each phrase to the rows holding
     // its words read so far.
     void read_words(index_query::IndexSource& source, Plan& plan, const roaring::Roaring* within);
-    // Seeks `cursor` to each row of `needed` and keeps the rows it holds with their positions.
-    static void read_ahead(SegmentPostings& cursor, const roaring::Roaring& needed, Word* word);
+    // Adds to `docs` the rows of `needed` holding `word`, seeking its documents to each of them
+    // without reading positions.
+    static void seek_docs(index_query::IndexSource& source, std::string_view word,
+                          const roaring::Roaring& needed, roaring::Roaring* docs);
     // Adds the phrases some row holds every word of.
     void add_phrases(const std::vector<PhraseSetPhrase>& phrases, Plan& plan);
     // Drops the words no phrase reads and queues the phrases by their first row.

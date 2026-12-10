@@ -653,5 +653,62 @@ TEST(BooleanTruthContractTest, CollectionWithinCandidatesKeepsTheirMatches) {
     EXPECT_EQ(work->seeks, 0U);
 }
 
+// An unscored standard OR with a clause listing its rows lists its own: each clause reads only the
+// candidates the ones before it left undecided, UNKNOWN ones included as a later clause can still
+// make them TRUE, and the rows come out as the three-valued OR gives them.
+TEST(BooleanTruthContractTest, AStandardOrReadsEachClauseOnTheCandidatesLeftUndecided) {
+    constexpr uint32_t row_count = 512;
+    TruthRows scored;
+    TruthRows listing;
+    roaring::Roaring candidates;
+    index_query::TruthSet expected;
+    const auto truth = [](uint32_t row, uint32_t period) {
+        if (row % period == 0) {
+            return ScalarTruth::True;
+        }
+        if (row % period == 1) {
+            return ScalarTruth::Unknown;
+        }
+        return ScalarTruth::False;
+    };
+    for (uint32_t row = 0; row < row_count; ++row) {
+        scored.add(row, truth(row, 4));
+        listing.add(row, truth(row, 3));
+        if (row % 5 == 0) {
+            continue;
+        }
+        candidates.add(row);
+        const ScalarTruth value =
+                evaluate_binary(OperatorType::OP_OR, truth(row, 4), truth(row, 3));
+        if (value == ScalarTruth::True) {
+            expected.true_rows.add(row);
+        } else if (value == ScalarTruth::Unknown) {
+            expected.null_rows.add(row);
+        }
+    }
+    auto listed = std::make_shared<std::vector<roaring::Roaring>>();
+    auto builder = create_operator_boolean_query_builder(OperatorType::OP_OR);
+    builder->add(std::make_shared<ForwardOnlyQuery>(scored, 1.0F));
+    builder->add(std::make_shared<ListingQuery>(listing, listed));
+    const QueryPtr query = builder->build();
+    auto weight = query->weight(false);
+    QueryExecutionContext context;
+    context.segment_num_rows = row_count;
+    ASSERT_TRUE(weight->lists_rows(context, ""));
+
+    const auto rows = weight->listed_rows(context, "", &candidates);
+    EXPECT_EQ(rows.true_rows, expected.true_rows);
+    EXPECT_EQ(rows.null_rows, expected.null_rows);
+    ASSERT_EQ(listed->size(), 1U);
+    EXPECT_EQ(listed->front(), candidates - *scored.true_rows);
+
+    // A standard OR whose clauses are all read through scorers, and a scored one, keep the scorer.
+    auto scorers = create_operator_boolean_query_builder(OperatorType::OP_OR);
+    scorers->add(std::make_shared<ForwardOnlyQuery>(scored, 1.0F));
+    scorers->add(std::make_shared<ForwardOnlyQuery>(listing, 1.0F));
+    EXPECT_FALSE(scorers->build()->weight(false)->lists_rows(context, ""));
+    EXPECT_FALSE(query->weight(true)->lists_rows(context, ""));
+}
+
 } // namespace
 } // namespace doris::segment_v2::inverted_index::query_v2

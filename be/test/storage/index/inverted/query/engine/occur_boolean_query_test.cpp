@@ -28,6 +28,7 @@
 
 #include "storage/index/inverted/analysis/analyzer/custom_analyzer.h"
 #include "storage/index/inverted/query/engine/all_query/all_query.h"
+#include "storage/index/inverted/query/engine/boolean_query/boolean_query_builder.h"
 #include "storage/index/inverted/query/engine/boolean_query/occur.h"
 #include "storage/index/inverted/query/engine/boolean_query/occur_boolean_weight.h"
 #include "storage/index/inverted/query/engine/empty_query.h"
@@ -125,15 +126,18 @@ private:
     float _score_val;
 };
 
-// A clause that lists its rows, recording the candidates it is asked about.
+// A clause that lists its rows, recording the candidates it is asked about, and whether it was
+// asked about every row (no candidates).
 struct ListedCalls {
     std::vector<roaring::Roaring> candidates;
+    std::vector<bool> unrestricted;
 };
 
 class ListedWeight : public Weight {
 public:
-    ListedWeight(std::vector<uint32_t> docs, std::shared_ptr<ListedCalls> calls)
-            : _docs(std::move(docs)), _calls(std::move(calls)) {}
+    ListedWeight(std::vector<uint32_t> docs, std::shared_ptr<ListedCalls> calls,
+                 std::optional<uint64_t> bound)
+            : _docs(std::move(docs)), _calls(std::move(calls)), _bound(bound) {}
 
     ScorerPtr scorer(const QueryExecutionContext& /*context*/) override {
         return std::make_shared<MockScorer>(_docs);
@@ -142,9 +146,14 @@ public:
                     const std::string& /*binding_key*/) const override {
         return true;
     }
+    std::optional<uint64_t> listed_rows_bound(const QueryExecutionContext& /*context*/,
+                                              const std::string& /*binding_key*/) const override {
+        return _bound;
+    }
     index_query::TruthSet listed_rows(const QueryExecutionContext& context,
                                       const std::string& /*binding_key*/,
                                       const roaring::Roaring* candidates) override {
+        _calls->unrestricted.push_back(candidates == nullptr);
         roaring::Roaring asked;
         if (candidates != nullptr) {
             asked = *candidates;
@@ -161,19 +170,22 @@ public:
 private:
     std::vector<uint32_t> _docs;
     std::shared_ptr<ListedCalls> _calls;
+    std::optional<uint64_t> _bound;
 };
 
 class ListedQuery : public Query {
 public:
-    ListedQuery(std::vector<uint32_t> docs, std::shared_ptr<ListedCalls> calls)
-            : _docs(std::move(docs)), _calls(std::move(calls)) {}
+    ListedQuery(std::vector<uint32_t> docs, std::shared_ptr<ListedCalls> calls,
+                std::optional<uint64_t> bound = std::nullopt)
+            : _docs(std::move(docs)), _calls(std::move(calls)), _bound(bound) {}
     WeightPtr weight(bool /*enable_scoring*/) override {
-        return std::make_shared<ListedWeight>(_docs, _calls);
+        return std::make_shared<ListedWeight>(_docs, _calls, _bound);
     }
 
 private:
     std::vector<uint32_t> _docs;
     std::shared_ptr<ListedCalls> _calls;
+    std::optional<uint64_t> _bound;
 };
 
 } // anonymous namespace
@@ -1324,6 +1336,117 @@ TEST_F(OccurBooleanQueryTest, OtherAndsKeepTheirScorer) {
     EXPECT_TRUE(make({{Occur::MUST, false}, {Occur::MUST, true}})->lists_rows(_ctx, ""));
     EXPECT_FALSE(make({{Occur::MUST, true}, {Occur::SHOULD, true}})->lists_rows(_ctx, ""));
     EXPECT_FALSE(make({{Occur::MUST, true}, {Occur::MUST_NOT, true}})->lists_rows(_ctx, ""));
+}
+
+// Until a clause decides a row, the next clause is asked about every row (no candidates), which
+// costs it nothing to narrow to; once one does, the next is asked about the rows left.
+TEST_F(OccurBooleanQueryTest, ClausesAreAskedAboutEveryRowUntilARowIsDecided) {
+    _ctx.segment_num_rows = 100;
+    const auto listed = generate_range_docs(40, 70);
+    roaring::Roaring listed_rows;
+    listed_rows.addMany(listed.size(), listed.data());
+    const auto run = [&](Occur occur, std::vector<uint32_t> scored,
+                         const std::shared_ptr<ListedCalls>& calls) {
+        std::vector<std::pair<Occur, QueryPtr>> clauses;
+        clauses.emplace_back(occur, std::make_shared<MockQuery>(std::move(scored)));
+        clauses.emplace_back(occur, std::make_shared<ListedQuery>(listed, calls));
+        OccurBooleanQuery query(std::move(clauses));
+        return query.weight(false)->listed_rows(_ctx, "", nullptr).true_rows;
+    };
+
+    // An OR clause matching no row, and an AND clause matching every row, decide none.
+    auto calls = std::make_shared<ListedCalls>();
+    EXPECT_EQ(run(Occur::SHOULD, {}, calls), listed_rows);
+    EXPECT_EQ(run(Occur::MUST, generate_range_docs(0, 100), calls), listed_rows);
+    EXPECT_EQ(calls->unrestricted, std::vector<bool>({true, true}));
+
+    // An OR clause matching some rows leaves the others to the next one.
+    calls = std::make_shared<ListedCalls>();
+    roaring::Roaring expected;
+    expected.addRange(10, 70);
+    EXPECT_EQ(run(Occur::SHOULD, generate_range_docs(10, 50), calls), expected);
+    EXPECT_EQ(calls->unrestricted, std::vector<bool>({false}));
+    roaring::Roaring left;
+    left.addRange(0, 100);
+    left.removeRange(10, 50);
+    EXPECT_EQ(calls->candidates[0], left);
+}
+
+// An AND reads a clause listing its rows first when the bound it gives on them is below the
+// other clauses' costs, so a rare phrase is not read after a common term; without a bound, or
+// with a higher one, it reads the clause last on the rows the others kept.
+TEST_F(OccurBooleanQueryTest, AnAndReadsTheClauseWithTheLowestCostFirst) {
+    _ctx.segment_num_rows = 1000;
+    const auto wide = generate_random_docs(600, 1000, 1);
+    const auto rare = generate_random_docs(5, 1000, 4);
+    roaring::Roaring expected;
+    const auto both = set_intersection(wide, rare);
+    expected.addMany(both.size(), both.data());
+    roaring::Roaring kept;
+    kept.addMany(wide.size(), wide.data());
+    const auto run = [&](std::optional<uint64_t> bound, const std::shared_ptr<ListedCalls>& calls) {
+        std::vector<std::pair<Occur, QueryPtr>> clauses;
+        clauses.emplace_back(Occur::MUST, std::make_shared<MockQuery>(wide));
+        clauses.emplace_back(Occur::MUST, std::make_shared<ListedQuery>(rare, calls, bound));
+        OccurBooleanQuery query(std::move(clauses));
+        return query.weight(false)->listed_rows(_ctx, "", nullptr).true_rows;
+    };
+
+    auto calls = std::make_shared<ListedCalls>();
+    EXPECT_EQ(run(rare.size(), calls), expected);
+    EXPECT_EQ(calls->unrestricted, std::vector<bool>({true}));
+
+    for (const std::optional<uint64_t> bound :
+         {std::optional<uint64_t>(700), std::optional<uint64_t>()}) {
+        calls = std::make_shared<ListedCalls>();
+        EXPECT_EQ(run(bound, calls), expected);
+        EXPECT_EQ(calls->unrestricted, std::vector<bool>({false}));
+        EXPECT_EQ(calls->candidates[0], kept);
+    }
+}
+
+// An OR asks no clause for its bound, which only orders an AND.
+TEST_F(OccurBooleanQueryTest, AnOrReadsItsListingClausesAfterItsScorers) {
+    _ctx.segment_num_rows = 100;
+    auto calls = std::make_shared<ListedCalls>();
+    std::vector<std::pair<Occur, QueryPtr>> clauses;
+    clauses.emplace_back(Occur::SHOULD,
+                         std::make_shared<ListedQuery>(generate_range_docs(40, 70), calls, 0));
+    clauses.emplace_back(Occur::SHOULD, std::make_shared<MockQuery>(generate_range_docs(10, 50)));
+    OccurBooleanQuery query(std::move(clauses));
+    roaring::Roaring expected;
+    expected.addRange(10, 70);
+    EXPECT_EQ(query.weight(false)->listed_rows(_ctx, "", nullptr).true_rows, expected);
+    EXPECT_EQ(calls->unrestricted, std::vector<bool>({false}));
+}
+
+// A standard AND orders a clause listing its rows by the bound it gives on them, as an AND in
+// lucene mode does.
+TEST_F(OccurBooleanQueryTest, AStandardAndReadsTheClauseWithTheLowestCostFirst) {
+    _ctx.segment_num_rows = 1000;
+    const auto wide = generate_random_docs(600, 1000, 1);
+    const auto rare = generate_random_docs(5, 1000, 4);
+    const auto expected = set_intersection(wide, rare);
+    roaring::Roaring kept;
+    kept.addMany(wide.size(), wide.data());
+    const auto run = [&](std::optional<uint64_t> bound, const std::shared_ptr<ListedCalls>& calls) {
+        auto builder = create_operator_boolean_query_builder(OperatorType::OP_AND);
+        builder->add(std::make_shared<MockQuery>(wide));
+        builder->add(std::make_shared<ListedQuery>(rare, calls, bound));
+        return collect_docs(builder->build()->weight(false)->scorer(_ctx));
+    };
+
+    auto calls = std::make_shared<ListedCalls>();
+    EXPECT_EQ(run(rare.size(), calls), expected);
+    EXPECT_EQ(calls->unrestricted, std::vector<bool>({true}));
+
+    for (const std::optional<uint64_t> bound :
+         {std::optional<uint64_t>(700), std::optional<uint64_t>()}) {
+        calls = std::make_shared<ListedCalls>();
+        EXPECT_EQ(run(bound, calls), expected);
+        EXPECT_EQ(calls->unrestricted, std::vector<bool>({false}));
+        EXPECT_EQ(calls->candidates[0], kept);
+    }
 }
 
 } // namespace doris::segment_v2::inverted_index::query_v2

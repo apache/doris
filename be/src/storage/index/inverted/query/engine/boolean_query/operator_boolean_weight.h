@@ -18,7 +18,10 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -48,6 +51,29 @@ public:
               _binding_keys(std::move(binding_keys)),
               _score_combiner(std::move(score_combiner)) {}
     ~OperatorBooleanWeight() override = default;
+
+    // An unscored OR lists its rows when a clause lists its own, which then reads only the
+    // candidates the clauses before it left undecided (see evaluate_children). Clauses that are
+    // all read through their scorers gain nothing over their union.
+    bool lists_rows(const QueryExecutionContext& context,
+                    const std::string& /*binding_key*/) const override {
+        if (!_is_do_nothing_combiner() || _type != OperatorType::OP_OR) {
+            return false;
+        }
+        for (size_t i = 0; i < _sub_weights.size(); ++i) {
+            if (_sub_weights[i]->lists_rows(context, _binding_keys[i])) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    index_query::TruthSet listed_rows(const QueryExecutionContext& context,
+                                      const std::string& binding_key,
+                                      const roaring::Roaring* candidates) override {
+        DORIS_CHECK(lists_rows(context, binding_key));
+        return evaluate_children(context, candidates);
+    }
 
     ScorerPtr scorer(const QueryExecutionContext& context) override {
         if (_is_do_nothing_combiner()) {
@@ -251,19 +277,37 @@ private:
                                  candidates);
     }
 
-    index_query::TruthSet evaluate_children(const QueryExecutionContext& context) {
+    // The rows of the clauses combined, among `candidates` when an OR lists its rows. Such an OR
+    // reads each clause only on the candidates the clauses before it left undecided: the ones
+    // no clause made TRUE, UNKNOWN ones included, as a later clause can still make them TRUE.
+    index_query::TruthSet evaluate_children(const QueryExecutionContext& context,
+                                            const roaring::Roaring* candidates = nullptr) {
         auto groups = listed_terms(context, /*scoring=*/false);
         if (_type == OperatorType::OP_AND) {
             return evaluate_conjunction(context, groups);
         }
+        DORIS_CHECK(candidates == nullptr || _type == OperatorType::OP_OR);
         index_query::TruthSet result;
         for (ListedTerms& group : groups) {
             result.union_with(group.disjunction());
         }
+        roaring::Roaring undecided;
         for (size_t i = 0; i < _sub_weights.size(); ++i) {
-            if (!is_listed(groups, i)) {
-                result.union_with(clause_rows(context, i, nullptr));
+            if (is_listed(groups, i)) {
+                continue;
             }
+            if (candidates != nullptr) {
+                undecided = *candidates - result.true_rows;
+                if (undecided.isEmpty()) {
+                    break;
+                }
+            }
+            result.union_with(
+                    clause_rows(context, i, candidates != nullptr ? &undecided : nullptr));
+        }
+        if (candidates != nullptr) {
+            result.true_rows &= *candidates;
+            result.null_rows &= *candidates;
         }
         if (_type == OperatorType::OP_NOT) {
             result.negate(context.segment_num_rows);
@@ -271,8 +315,9 @@ private:
         return result;
     }
 
-    // Cheaper clauses run first, so the others read only the rows they keep: the scorers and
-    // the listed groups in cost order, then the clauses listing their own rows on what is left.
+    // Cheaper clauses run first, so the others read only the rows they keep: the scorers, the
+    // listed groups and the clauses listing their own rows with a bound in cost order, then the
+    // clauses listing their own rows without one, on what is left.
     index_query::TruthSet evaluate_conjunction(const QueryExecutionContext& context,
                                                std::vector<ListedTerms>& groups) {
         index_query::TruthSet result;
@@ -282,29 +327,38 @@ private:
             })) {
             return result;
         }
+        // A clause listing its own rows costs the bound it gives on them, or else comes last.
         struct Step {
             uint64_t cost = 0;
             ScorerPtr scorer;
             ListedTerms* group = nullptr;
+            std::optional<size_t> listing;
         };
         std::vector<Step> steps;
-        std::vector<size_t> listing;
         for (size_t i = 0; i < _sub_weights.size(); ++i) {
             if (is_listed(groups, i)) {
                 continue;
             }
             if (_sub_weights[i]->lists_rows(context, _binding_keys[i])) {
-                listing.push_back(i);
+                const auto bound = _sub_weights[i]->listed_rows_bound(context, _binding_keys[i]);
+                steps.push_back({.cost = bound.value_or(std::numeric_limits<uint64_t>::max()),
+                                 .scorer = nullptr,
+                                 .group = nullptr,
+                                 .listing = i});
                 continue;
             }
             auto scorer = _sub_weights[i]->scorer(context, _binding_keys[i]);
             DORIS_CHECK(scorer != nullptr);
-            steps.push_back(
-                    {.cost = scorer->cost(), .scorer = std::move(scorer), .group = nullptr});
+            steps.push_back({.cost = scorer->cost(),
+                             .scorer = std::move(scorer),
+                             .group = nullptr,
+                             .listing = std::nullopt});
         }
         for (ListedTerms& group : groups) {
-            steps.push_back(
-                    {.cost = group.cheapest_doc_freq(), .scorer = nullptr, .group = &group});
+            steps.push_back({.cost = group.cheapest_doc_freq(),
+                             .scorer = nullptr,
+                             .group = &group,
+                             .listing = std::nullopt});
         }
         std::ranges::stable_sort(steps, {}, &Step::cost);
         result.true_rows.addRange(0, context.segment_num_rows);
@@ -324,7 +378,9 @@ private:
         };
         for (Step& step : steps) {
             bool exhausted = false;
-            if (step.group != nullptr) {
+            if (step.listing.has_value()) {
+                exhausted = narrow(clause_rows(context, *step.listing, candidates));
+            } else if (step.group != nullptr) {
                 const std::vector<uint32_t>* chain_candidates = nullptr;
                 if (candidates != nullptr) {
                     listed_candidates.resize(candidates->cardinality());
@@ -337,11 +393,6 @@ private:
                         narrow(collect_truth_set(step.scorer, context.null_resolver, candidates));
             }
             if (exhausted) {
-                return result;
-            }
-        }
-        for (const size_t clause : listing) {
-            if (narrow(clause_rows(context, clause, candidates))) {
                 return result;
             }
         }

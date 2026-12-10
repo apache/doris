@@ -19,6 +19,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -96,12 +97,22 @@ public:
     virtual bool is_two_valued() const { return false; }
 
     // Whether the weight lists its rows for a set of candidates itself, without a scorer, so
-    // a conjunction runs it last on the rows the other clauses kept (see listed_rows).
+    // a conjunction runs it on the rows the other clauses kept (see listed_rows).
     virtual bool lists_rows(const QueryExecutionContext& context,
                             const std::string& binding_key) const {
         (void)context;
         (void)binding_key;
         return false;
+    }
+
+    // At least as many rows as listed_rows can hold TRUE, found without listing them, for a
+    // conjunction to read a rare listing clause before common scored ones; none when the weight
+    // cannot tell, and such a clause runs after the others.
+    virtual std::optional<uint64_t> listed_rows_bound(const QueryExecutionContext& context,
+                                                      const std::string& binding_key) const {
+        (void)context;
+        (void)binding_key;
+        return std::nullopt;
     }
 
     // The rows the weight holds TRUE among `candidates` (every row when null) and the rows it

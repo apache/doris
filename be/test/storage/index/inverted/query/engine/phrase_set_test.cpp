@@ -234,7 +234,8 @@ TEST(PhraseSetTest, ManyPhrasesMatchTheRowsOfTheirPhrases) {
 }
 
 // A word in every row beside rare ones seeks to the rows of the rare words instead of listing
-// all its documents, as an intersection would skip through it, and keeps its positions there.
+// all its documents, as an intersection would skip through it: once for its documents, and once
+// for its positions at the rows checked.
 TEST(PhraseSetTest, ACommonWordSeeksToTheRowsOfTheRareOnes) {
     auto source = std::make_shared<FakeIndexSource>();
     source->set_doc_count(1000);
@@ -259,7 +260,7 @@ TEST(PhraseSetTest, ACommonWordSeeksToTheRowsOfTheRareOnes) {
     for (const auto& term : source->opened) {
         ++opens[term];
     }
-    EXPECT_EQ(opens["the"], 1);
+    EXPECT_EQ(opens["the"], 2);
     EXPECT_EQ(opens["zebra"], 2);
     EXPECT_EQ(opens["yak"], 2);
 }
@@ -349,9 +350,9 @@ TEST(PhraseSetTest, OpensEachWordAtMostTwice) {
     EXPECT_EQ(opens["absent"], 1);
 }
 
-// Asked about a few rows, the set opens a word much more common than them once: the word keeps
-// its positions at the rows it seeks to, so it is not opened again to check them.
-TEST(PhraseSetTest, AFewCandidatesOpenACommonWordOnce) {
+// Asked about a few rows, the set seeks a word much more common than them to each of them, and
+// still opens it at most twice: once for its documents and once for its positions.
+TEST(PhraseSetTest, AFewCandidatesSeekACommonWord) {
     auto source = random_source(5, 300);
     const auto phrases = test_phrases();
     const roaring::Roaring expected = expected_rows(source, phrases);
@@ -374,14 +375,40 @@ TEST(PhraseSetTest, AFewCandidatesOpenACommonWordOnce) {
     size_t common = 0;
     for (const auto& [term, count] : opens) {
         // More than twice as common as the rows asked about.
-        if (rows[term] > few.cardinality() * 2) {
-            ++common;
-            EXPECT_EQ(count, 1) << term;
-        } else {
-            EXPECT_LE(count, 2) << term;
-        }
+        common += rows[term] > few.cardinality() * 2 ? 1 : 0;
+        EXPECT_LE(count, 2) << term;
     }
     EXPECT_GT(common, 0);
+}
+
+// A word sought on the rows its phrases may match reads no positions there: a later, more common
+// word can still rule every row out, as "z" does here for both phrases.
+TEST(PhraseSetTest, ARowRuledOutReadsNoPositions) {
+    auto source = std::make_shared<FakeIndexSource>();
+    source->set_doc_count(1000);
+    const auto postings = [](uint32_t from, uint32_t to, uint32_t position) {
+        std::vector<FakeIndexSource::Posting> list;
+        for (uint32_t doc = from; doc < to; ++doc) {
+            list.push_back({.doc = doc, .positions = {position}});
+        }
+        return list;
+    };
+    // "a" and "b" share 50 rows; "x" holds them and 300 more, so it is sought on them; the more
+    // common "z" holds none of them.
+    source->add("a", postings(0, 50, 0));
+    source->add("b", postings(0, 50, 0));
+    auto x = postings(0, 50, 1);
+    for (auto& posting : postings(100, 400, 1)) {
+        x.push_back(std::move(posting));
+    }
+    source->add("x", std::move(x));
+    source->add("z", postings(500, 1000, 2));
+    const std::vector<query_v2::PhraseSetPhrase> phrases = {{.clauses = clauses({"a", "x", "z"})},
+                                                            {.clauses = clauses({"b", "x", "z"})}};
+    EXPECT_TRUE(set_weight(phrases)
+                        ->listed_rows(exec_context(source), "", nullptr)
+                        .true_rows.isEmpty());
+    EXPECT_EQ(source->positions_read, 0);
 }
 
 } // namespace doris::segment_v2
