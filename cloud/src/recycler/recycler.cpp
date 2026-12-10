@@ -66,10 +66,10 @@
 #endif
 #include "common/bvars.h"
 #include "common/config.h"
-#include "common/encryption_util.h"
 #include "common/logging.h"
 #include "common/simple_thread_pool.h"
 #include "common/util.h"
+#include "cpp/aws_sdk.h"
 #include "cpp/sync_point.h"
 #include "meta-store/codec.h"
 #include "meta-store/document_message.h"
@@ -78,6 +78,10 @@
 #include "recycler/sync_executor.h"
 #include "recycler/util.h"
 #include "snapshot/snapshot_manager_factory.h"
+
+#ifdef USE_AZURE
+#include "cpp/obj-storage/client/azure_obj_storage_client.h"
+#endif
 
 namespace doris::cloud {
 
@@ -496,7 +500,10 @@ void Recycler::check_recycle_tasks() {
 
 int Recycler::start(brpc::Server* server) {
     g_bvar_recycler_task_max_concurrency.set_value(config::recycle_concurrency);
-    S3Environment::getInstance();
+    ensure_aws_sdk_initialized(config::aws_log_level);
+#ifdef USE_AZURE
+    initialize_azure_sdk(config::azure_log_level);
+#endif
 
     if (config::enable_checker) {
         checker_ = std::make_unique<Checker>(txn_kv_);
@@ -696,7 +703,7 @@ int InstanceRecycler::init_obj_store_accessors() {
 #ifdef UNIT_TEST
         auto accessor = std::make_shared<MockAccessor>();
 #else
-        auto s3_conf = S3Conf::from_obj_store_info(obj_info);
+        auto s3_conf = parse_recycler_storage_config(obj_info);
         if (!s3_conf) {
             LOG(WARNING) << "failed to init object accessor, instance_id=" << instance_id_;
             return -1;
@@ -774,10 +781,11 @@ int InstanceRecycler::init_storage_vault_accessors() {
 #endif
         } else if (vault.has_obj_info()) {
             // TODO: Propagate object storage session tokens to Recycler in a follow-up PR.
-            auto s3_conf = S3Conf::from_obj_store_info(vault.obj_info());
+            auto s3_conf = parse_recycler_storage_config(vault.obj_info());
             if (!s3_conf) {
                 LOG(WARNING) << "failed to init object accessor, invalid conf, instance_id="
-                             << instance_id_ << " s3_vault=" << vault.obj_info().ShortDebugString();
+                             << instance_id_ << " resource_id=" << vault.id()
+                             << " name=" << vault.name();
                 continue;
             }
 
@@ -786,13 +794,12 @@ int InstanceRecycler::init_storage_vault_accessors() {
             if (ret != 0) {
                 LOG(WARNING) << "failed to init s3 accessor. instance_id=" << instance_id_
                              << " resource_id=" << vault.id() << " name=" << vault.name()
-                             << " ret=" << ret
-                             << " s3_vault=" << encryt_sk(vault.obj_info().ShortDebugString());
+                             << " ret=" << ret;
                 continue;
             }
             LOG(INFO) << "succeed to init s3 accessor. instance_id=" << instance_id_
-                      << " resource_id=" << vault.id() << " name=" << vault.name() << " ret=" << ret
-                      << " s3_vault=" << encryt_sk(vault.obj_info().ShortDebugString());
+                      << " resource_id=" << vault.id() << " name=" << vault.name()
+                      << " ret=" << ret;
             accessor_map_.emplace(vault.id(), std::move(accessor));
         }
     }
@@ -5635,6 +5642,7 @@ int InstanceRecycler::recycle_rowsets() {
     };
 
     std::vector<std::string> rowset_keys;
+    int64_t num_compacted_in_batch = 0;
     std::vector<std::string> rowset_keys_to_mark_recycled;
     std::vector<std::string> rowset_keys_to_abort_job;
     // rowset_id -> rowset_meta
@@ -5806,7 +5814,9 @@ int InstanceRecycler::recycle_rowsets() {
                 return -1;
             }
         } else {
-            num_compacted += rowset.type() == RecycleRowsetPB::COMPACT;
+            bool is_compacted = rowset.type() == RecycleRowsetPB::COMPACT;
+            num_compacted += is_compacted;
+            num_compacted_in_batch += is_compacted;
             rowset_keys.emplace_back(k);
             rowsets.emplace(rowset_meta->rowset_id_v2(), std::move(*rowset_meta));
             if (rowset_meta->num_segments() <= 0) { // Skip empty rowset
@@ -5827,6 +5837,7 @@ int InstanceRecycler::recycle_rowsets() {
         std::vector<std::string> mark_keys_to_process;
         std::vector<std::string> abort_job_keys_to_process;
         rowset_keys_to_delete.swap(rowset_keys);
+        int64_t compacted_rowsets_to_delete = std::exchange(num_compacted_in_batch, 0);
         rowsets_to_delete.swap(rowsets);
         mark_keys_to_process.swap(rowset_keys_to_mark_recycled);
         abort_job_keys_to_process.swap(rowset_keys_to_abort_job);
@@ -5839,7 +5850,8 @@ int InstanceRecycler::recycle_rowsets() {
                                                &num_recycled, &metrics_context);
         }
         worker_pool->submit([&, rowset_keys_to_delete = std::move(rowset_keys_to_delete),
-                             rowsets_to_delete = std::move(rowsets_to_delete)]() mutable {
+                             rowsets_to_delete = std::move(rowsets_to_delete),
+                             compacted_rowsets_to_delete]() mutable {
             std::vector<std::vector<std::string>> versioned_delete_bitmap_key_groups;
             if (delete_rowset_data(rowsets_to_delete, RowsetRecyclingState::FORMAL_ROWSET,
                                    metrics_context, &versioned_delete_bitmap_key_groups) != 0) {
@@ -5858,6 +5870,10 @@ int InstanceRecycler::recycle_rowsets() {
                 return;
             }
             num_recycled.fetch_add(rowset_keys_to_delete.size(), std::memory_order_relaxed);
+            if (compacted_rowsets_to_delete > 0) {
+                g_bvar_compaction_recycle_rowset_kv_remove_total.put({instance_id_},
+                                                                     compacted_rowsets_to_delete);
+            }
             metrics_context.total_recycled_num.fetch_add(rowset_keys_to_delete.size(),
                                                          std::memory_order_relaxed);
             metrics_context.report();
@@ -7421,38 +7437,12 @@ int InstanceRecycler::init_copy_job_accessor(const std::string& stage_id,
     const auto& object_store_info = stage_it->obj_info();
     auto stage_access_type = stage_it->has_access_type() ? stage_it->access_type() : StagePB::AKSK;
 
-    S3Conf s3_conf;
+    std::optional<ObjStorageResourceConfig> s3_conf;
     if (stage_type == StagePB::EXTERNAL) {
         if (stage_access_type == StagePB::AKSK) {
-            auto conf = S3Conf::from_obj_store_info(object_store_info);
-            if (!conf) {
-                return -1;
-            }
-
-            s3_conf = std::move(*conf);
+            s3_conf = parse_recycler_storage_config(object_store_info);
         } else if (stage_access_type == StagePB::BUCKET_ACL) {
-            auto conf = S3Conf::from_obj_store_info(object_store_info, true /* skip_aksk */);
-            if (!conf) {
-                return -1;
-            }
-
-            s3_conf = std::move(*conf);
-            if (instance_info_.ram_user().has_encryption_info()) {
-                AkSkPair plain_ak_sk_pair;
-                int ret = decrypt_ak_sk_helper(
-                        instance_info_.ram_user().ak(), instance_info_.ram_user().sk(),
-                        instance_info_.ram_user().encryption_info(), &plain_ak_sk_pair);
-                if (ret != 0) {
-                    LOG(WARNING) << "fail to decrypt ak sk. instance_id: " << instance_id_
-                                 << " ram_user: " << proto_to_json(instance_info_.ram_user());
-                    return -1;
-                }
-                s3_conf.ak = std::move(plain_ak_sk_pair.first);
-                s3_conf.sk = std::move(plain_ak_sk_pair.second);
-            } else {
-                s3_conf.ak = instance_info_.ram_user().ak();
-                s3_conf.sk = instance_info_.ram_user().sk();
-            }
+            s3_conf = parse_recycler_storage_config(object_store_info, &instance_info_.ram_user());
         } else {
             LOG(INFO) << "Unsupported stage access type=" << stage_access_type
                       << ", instance_id=" << instance_id_ << ", stage_id=" << stage_id;
@@ -7465,21 +7455,19 @@ int InstanceRecycler::init_copy_job_accessor(const std::string& stage_id,
             return -1;
         }
 
-        const auto& old_obj = instance_info_.obj_info()[idx - 1];
-        auto conf = S3Conf::from_obj_store_info(old_obj);
-        if (!conf) {
-            return -1;
-        }
-
-        s3_conf = std::move(*conf);
-        s3_conf.prefix = object_store_info.prefix();
+        auto vault = instance_info_.obj_info()[idx - 1];
+        vault.set_prefix(object_store_info.prefix());
+        s3_conf = parse_recycler_storage_config(std::move(vault));
     } else {
         LOG(WARNING) << "unknown stage type " << stage_type;
         return -1;
     }
 
+    if (!s3_conf) {
+        return -1;
+    }
     std::shared_ptr<S3Accessor> s3_accessor;
-    int ret = S3Accessor::create(std::move(s3_conf), &s3_accessor);
+    int ret = S3Accessor::create(std::move(*s3_conf), &s3_accessor);
     if (ret != 0) {
         LOG(WARNING) << "failed to init s3 accessor ret=" << ret;
         return -1;
@@ -7537,7 +7525,7 @@ int InstanceRecycler::recycle_stage() {
         int ret = SYNC_POINT_HOOK_RETURN_VALUE(
                 [&] {
                     auto& old_obj = instance_info_.obj_info()[idx - 1];
-                    auto s3_conf = S3Conf::from_obj_store_info(old_obj);
+                    auto s3_conf = parse_recycler_storage_config(old_obj);
                     if (!s3_conf) {
                         return -1;
                     }
@@ -7640,9 +7628,10 @@ int InstanceRecycler::recycle_expired_stage_objects() {
         }
 
         const auto& old_obj = instance_info_.obj_info()[idx - 1];
-        auto s3_conf = S3Conf::from_obj_store_info(old_obj);
+        auto s3_conf = parse_recycler_storage_config(old_obj);
         if (!s3_conf) {
-            LOG(WARNING) << "failed to init s3_conf with obj_info=" << old_obj.ShortDebugString();
+            LOG(WARNING) << "failed to parse stage object storage configuration, instance_id="
+                         << instance_id_ << " object_store_id=" << old_obj.id();
             continue;
         }
 
@@ -8125,7 +8114,7 @@ int InstanceRecycler::scan_and_statistics_stage() {
         int ret = SYNC_POINT_HOOK_RETURN_VALUE(
                 [&] {
                     auto& old_obj = instance_info_.obj_info()[idx - 1];
-                    auto s3_conf = S3Conf::from_obj_store_info(old_obj);
+                    auto s3_conf = parse_recycler_storage_config(old_obj);
                     if (!s3_conf) {
                         return 0;
                     }
@@ -8174,7 +8163,7 @@ int InstanceRecycler::scan_and_statistics_expired_stage_objects() {
                 continue;
             }
             const auto& old_obj = instance_info_.obj_info()[idx - 1];
-            auto s3_conf = S3Conf::from_obj_store_info(old_obj);
+            auto s3_conf = parse_recycler_storage_config(old_obj);
             if (!s3_conf) {
                 continue;
             }
