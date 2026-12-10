@@ -19,19 +19,38 @@ suite("test_non_nullable_maxcompute_mtmv", "p2,external") {
     if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableMaxComputeTest"))) {
         return
     }
-    String project = context.config.otherConfigs.get("mcDefaultProject") ?: "mc_datalake"
-    String endpoint = context.config.otherConfigs.get("mcEndpoint")
-    assertTrue(endpoint != null && !endpoint.trim().isEmpty(),
-            "Configure mcEndpoint before enabling MaxCompute suites")
+    String project = requireConf("mcWriteProject")
+    String endpoint = requireConf("mcEndpoint")
+    String accessKey = requireConf("mcAccessKey")
+    String secretKey = requireConf("mcSecretKey")
+    String quota = requireConf("mcStorageQuota")
+    String runId = UUID.randomUUID().toString().replace("-", "")
+    String catalog = "non_nullable_mc_${runId}"
+    String db = "mv_fixture_${runId}"
+    String mv = "non_nullable_maxcompute_mv_${runId.take(16)}"
+
     sql "SET materialized_view_rewrite_enable_contain_external_table = true"
-    String accessKey = context.config.otherConfigs.get("ak")
-    String secretKey = context.config.otherConfigs.get("sk")
-    sql "DROP CATALOG IF EXISTS non_nullable_mv_maxcompute"
-    sql """CREATE CATALOG non_nullable_mv_maxcompute PROPERTIES (
-        "type" = "max_compute", "mc.default.project" = "${project}",
-        "mc.access_key" = "${accessKey}", "mc.secret_key" = "${secretKey}",
-        "mc.endpoint" = "${endpoint}", "mc.quota" = "pay-as-you-go"
+    sql """CREATE CATALOG ${catalog} PROPERTIES (
+        "type" = "max_compute",
+        "mc.default.project" = "${project}",
+        "mc.access_key" = "${accessKey}",
+        "mc.secret_key" = "${secretKey}",
+        "mc.endpoint" = "${endpoint}",
+        "mc.quota" = "${quota}",
+        "mc.enable.namespace.schema" = "true"
     )"""
-    checkNonNullableMvRewrite("non_nullable_mv_maxcompute.${project}.mc_all_types",
-            "id", "non_nullable_maxcompute_mv")
+    try {
+        sql "CREATE DATABASE ${catalog}.${db}"
+        retry(10, 1000) { sql "SHOW TABLES FROM ${catalog}.${db}" }
+        sql "CREATE TABLE ${catalog}.${db}.mv_source (id INT)"
+        sql "INSERT INTO ${catalog}.${db}.mv_source VALUES (1), (2), (3)"
+        checkNonNullableMvRewrite("${catalog}.${db}.mv_source", "id", mv)
+    } finally {
+        try {
+            sql "DROP MATERIALIZED VIEW IF EXISTS ${mv}"
+            sql "DROP DATABASE IF EXISTS ${catalog}.${db}"
+        } finally {
+            sql "DROP CATALOG IF EXISTS ${catalog}"
+        }
+    }
 }

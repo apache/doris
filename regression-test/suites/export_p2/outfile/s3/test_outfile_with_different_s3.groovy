@@ -133,9 +133,9 @@ suite("test_outfile_with_different_s3", "p2") {
     try {
         String ak = context.config.otherConfigs.get("txYunAk")
         String sk = context.config.otherConfigs.get("txYunSk")
-        String s3_endpoint = requireStorageConfig("txYunEndpoint")
-        String region = requireStorageConfig("txYunRegion")
-        String bucket = requireStorageConfig("txYunBucket");
+        String s3_endpoint = requireConf("txYunEndpoint")
+        String region = requireConf("txYunRegion")
+        String bucket = requireConf("txYunBucket");
 
         def outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
 
@@ -188,9 +188,9 @@ suite("test_outfile_with_different_s3", "p2") {
     try {
         String ak = context.config.otherConfigs.get("hwYunAk")
         String sk = context.config.otherConfigs.get("hwYunSk")
-        String s3_endpoint = requireStorageConfig("hwYunEndpoint")
-        String region = requireStorageConfig("hwYunRegion")
-        String bucket = requireStorageConfig("hwYunBucket");
+        String s3_endpoint = requireConf("hwYunEndpoint")
+        String region = requireConf("hwYunRegion")
+        String bucket = requireConf("hwYunBucket");
         
         def outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
 

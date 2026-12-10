@@ -303,9 +303,9 @@ suite("iceberg_rest_storage_test", "p2,external") {
         /*-----S3------*/
         String s3_ak = context.config.otherConfigs.get("AWSAk")
         String s3_sk = context.config.otherConfigs.get("AWSSk")
-        String s3_parent_path = requireStorageConfig("AWSS3Bucket")
-        String s3_endpoint = "https://${requireStorageConfig("AWSEndpoint")}"
-        String s3_region = requireStorageConfig("AWSRegion")
+        String s3_parent_path = requireConf("AWSS3Bucket")
+        String s3_endpoint = "https://${requireConf("AWSEndpoint")}"
+        String s3_region = requireConf("AWSRegion")
         String s3_storage_properties = """
           's3.access_key' = '${s3_ak}',
           's3.secret_key' = '${s3_sk}',
@@ -333,9 +333,9 @@ suite("iceberg_rest_storage_test", "p2,external") {
         /****************COS*******************/
         String cos_ak = context.config.otherConfigs.get("txYunAk")
         String cos_sk = context.config.otherConfigs.get("txYunSk")
-        String cos_parent_path = requireStorageConfig("COSS3Bucket");
-        String cos_endpoint = "https://${requireStorageConfig("txYunEndpoint")}"
-        String cos_region = requireStorageConfig("txYunRegion")
+        String cos_parent_path = requireConf("COSS3Bucket");
+        String cos_endpoint = "https://${requireConf("txYunEndpoint")}"
+        String cos_region = requireConf("txYunRegion")
         String cos_region_param = """
          'cos.region' = '${cos_region}',
         """
@@ -350,9 +350,9 @@ suite("iceberg_rest_storage_test", "p2,external") {
         /****************OBS*******************/
         String obs_ak = context.config.otherConfigs.get("hwYunAk")
         String obs_sk = context.config.otherConfigs.get("hwYunSk")
-        String obs_parent_path = requireStorageConfig("hwYunBucket")
-        String obs_endpoint = "https://${requireStorageConfig("hwYunEndpoint")}"
-        String obs_region = requireStorageConfig("hwYunRegion")
+        String obs_parent_path = requireConf("hwYunBucket")
+        String obs_endpoint = "https://${requireConf("hwYunEndpoint")}"
+        String obs_region = requireConf("hwYunRegion")
         String obs_region_param = """
          'obs.region' = '${obs_region}',
         """
@@ -404,17 +404,17 @@ suite("iceberg_rest_storage_test", "p2,external") {
 
         // -------- REST on GCS --------
         if ("true".equalsIgnoreCase(context.config.otherConfigs.get("enableGCS")?.toString())) {
-            String rest_port_gcs = requireStorageConfig("iceberg_rest_uri_port_gcs")
+            String rest_port_gcs = requireConf("iceberg_rest_uri_port_gcs")
             String iceberg_rest_type_prop_gcs = """
                 'type'='iceberg',
                 'iceberg.catalog.type'='rest',
                 'iceberg.rest.uri' = 'http://${externalEnvIp}:${rest_port_gcs}',
             """
 
-            String gcs_ak = requireStorageConfig("GCSAk")
-            String gcs_sk = requireStorageConfig("GCSSk")
-            String gcs_parent_path = requireStorageConfig("GCSS3Bucket")
-            String gcs_endpoint = "https://${requireStorageConfig("GCSEndpoint")}"
+            String gcs_ak = requireConf("GCSAk")
+            String gcs_sk = requireConf("GCSSk")
+            String gcs_parent_path = requireConf("GCSS3Bucket")
+            String gcs_endpoint = "https://${requireConf("GCSEndpoint")}"
             String gcs_storage_properties = """
               'gs.access_key' = '${gcs_ak}',
               'gs.secret_key' = '${gcs_sk}',

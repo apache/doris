@@ -75,3 +75,14 @@ max_failure_num=50
 externalEnvIp="127.0.0.1"
 
 enableBrokerLoad=true
+
+pythonUdfRuntimeVersion = "3.8.10"
+privateRpcTlsPackageHome = "${DORIS_HOME}"
+
+// Import fixture settings through the conf file so storage suites never read the runner environment.
+["s3BucketName", "s3Endpoint", "s3Region", "aliYunBucket", "aliYunEndpoint", "aliYunRegion"].each { key ->
+    String value = System.getenv(key)
+    if (value?.trim()) {
+        this.setProperty(key, value)
+    }
+}

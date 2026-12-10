@@ -52,3 +52,5 @@ if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
     // Vault fixtures use the OSS provider; the other S3 lanes retain S3.
     s3Provider = "OSS"
 }
+
+pythonUdfRuntimeVersion = "3.8.10"

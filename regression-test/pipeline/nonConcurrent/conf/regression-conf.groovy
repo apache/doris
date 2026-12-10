@@ -168,3 +168,13 @@ if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
     // Preserve the Hong Kong regression fixtures and their public HTTPS endpoint.
     s3Provider = "S3"
 }
+
+pythonUdfRuntimeVersion = "3.8.10"
+
+// Import fixture settings through the conf file so storage suites never read the runner environment.
+["s3BucketName", "s3Endpoint", "s3Region", "aliYunBucket", "aliYunEndpoint", "aliYunRegion"].each { key ->
+    String value = System.getenv(key)
+    if (value?.trim()) {
+        this.setProperty(key, value)
+    }
+}

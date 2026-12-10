@@ -44,7 +44,7 @@ suite("test_remote_doris_private_rpc_tls", "p0,nonConcurrent") {
         fixtureTests.destroyForcibly()
     }
     def process = new ProcessBuilder("python3", helper.absolutePath,
-            "--package-home", getConf("privateRpcTlsPackageHome", System.getProperty("DORIS_HOME")),
+            "--package-home", requireConf("privateRpcTlsPackageHome"),
             "--log-dir", logs.absolutePath).redirectError(new File(logs, "fixture.log")).start()
     def reader = process.inputStream.newReader("UTF-8")
     try {

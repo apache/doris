@@ -59,10 +59,10 @@ suite("test_paimon_s3", "p0,external") {
     }
     String enabled = context.config.otherConfigs.get("enablePaimonTest")
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
-        String s3_warehouse = "s3://${requireStorageConfig("AWSS3Bucket")}/paimon_warehouse"
+        String s3_warehouse = "s3://${requireConf("AWSS3Bucket")}/paimon_warehouse"
         String aws_ak = context.config.otherConfigs.get("AWSAK")
         String aws_sk = context.config.otherConfigs.get("AWSSK")
-        String aws_endpoint = requireStorageConfig("AWSEndpoint")
+        String aws_endpoint = requireConf("AWSEndpoint")
         String s3_warehouse_properties = """
         'warehouse' = '${s3_warehouse}',
     """

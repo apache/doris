@@ -95,9 +95,9 @@ suite("test_s3_tvf_s3_storage", "p2,external") {
     try {
         ak = context.config.otherConfigs.get("AWSAK")
         sk = context.config.otherConfigs.get("AWSSK")
-        s3_endpoint = requireStorageConfig("AWSEndpoint")
-        region = requireStorageConfig("AWSRegion")
-        bucket = requireStorageConfig("AWSS3Bucket")
+        s3_endpoint = requireConf("AWSEndpoint")
+        region = requireConf("AWSRegion")
+        bucket = requireConf("AWSS3Bucket")
 
         outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
 
@@ -128,9 +128,9 @@ suite("test_s3_tvf_s3_storage", "p2,external") {
     try {
         ak = context.config.otherConfigs.get("txYunAk")
         sk = context.config.otherConfigs.get("txYunSk")
-        s3_endpoint = requireStorageConfig("txYunEndpoint")
-        region = requireStorageConfig("txYunRegion");
-        bucket = requireStorageConfig("txYunBucket")
+        s3_endpoint = requireConf("txYunEndpoint")
+        region = requireConf("txYunRegion");
+        bucket = requireConf("txYunBucket")
 
 
         outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
@@ -168,9 +168,9 @@ suite("test_s3_tvf_s3_storage", "p2,external") {
     try {
         ak = context.config.otherConfigs.get("aliYunAk")
         sk = context.config.otherConfigs.get("aliYunSk")
-        s3_endpoint = requireStorageConfig("aliYunEndpoint")
-        region = requireStorageConfig("aliYunRegion")
-        bucket = requireStorageConfig("aliYunBucket");
+        s3_endpoint = requireConf("aliYunEndpoint")
+        region = requireConf("aliYunRegion")
+        bucket = requireConf("aliYunBucket");
 
 
         outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
@@ -220,9 +220,9 @@ suite("test_s3_tvf_s3_storage", "p2,external") {
     try {
         ak = context.config.otherConfigs.get("hwYunAk")
         sk = context.config.otherConfigs.get("hwYunSk")
-        s3_endpoint = requireStorageConfig("hwYunEndpoint")
-        region = requireStorageConfig("hwYunRegion")
-        bucket = requireStorageConfig("hwYunBucket");
+        s3_endpoint = requireConf("hwYunEndpoint")
+        region = requireConf("hwYunRegion")
+        bucket = requireConf("hwYunBucket");
 
 
         outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)

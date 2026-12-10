@@ -22,11 +22,11 @@ suite("paimon_base_filesystem", "p2,external") {
 
     String runId = UUID.randomUUID().toString().replace("-", "")
     String prefix = "ci/paimon-filesystem/${runId}"
-    String cosBucket = requireStorageConfig("COSS3Bucket")
+    String cosBucket = requireConf("COSS3Bucket")
     def providers = [
-        oss: [warehouse: "oss://${requireStorageConfig('aliYunBucket')}/${prefix}", property: "oss",
+        oss: [warehouse: "oss://${requireConf('aliYunBucket')}/${prefix}", property: "oss",
               ak: "aliYunAk", sk: "aliYunSk", endpoint: "aliYunEndpoint", region: "aliYunRegion"],
-        obs: [warehouse: "obs://${requireStorageConfig('hwYunBucket')}/${prefix}", property: "obs",
+        obs: [warehouse: "obs://${requireConf('hwYunBucket')}/${prefix}", property: "obs",
               ak: "hwYunAk", sk: "hwYunSk", endpoint: "hwYunEndpoint", region: "hwYunRegion"],
         cos: [warehouse: "s3://${cosBucket}/${prefix}", property: "s3",
               ak: "txYunAk", sk: "txYunSk", endpoint: "txYunEndpoint", region: "txYunRegion"],
@@ -41,9 +41,9 @@ suite("paimon_base_filesystem", "p2,external") {
                 'type' = 'paimon',
                 'paimon.catalog.type' = 'filesystem',
                 'warehouse' = '${provider.warehouse}',
-                '${property}.access_key' = '${requireStorageConfig(provider.ak as String)}',
-                '${property}.secret_key' = '${requireStorageConfig(provider.sk as String)}',
-                '${property}.endpoint' = '${requireStorageConfig(provider.endpoint as String)}'
+                '${property}.access_key' = '${requireConf(provider.ak as String)}',
+                '${property}.secret_key' = '${requireConf(provider.sk as String)}',
+                '${property}.endpoint' = '${requireConf(provider.endpoint as String)}'
                 ${regionProperty}
             )
         """
@@ -53,7 +53,7 @@ suite("paimon_base_filesystem", "p2,external") {
     for (String provider : ["oss", "obs", "cos"]) {
         String writer = "paimon_fs_${provider}_writer_${runId}"
         Map storage = providers[provider]
-        String region = requireStorageConfig(storage.region as String)
+        String region = requireConf(storage.region as String)
         // OSS signatures use the bare region name.
         createCatalog(writer, storage, provider == "oss" ? region.replaceFirst(/^oss-/, "") : region)
         try {

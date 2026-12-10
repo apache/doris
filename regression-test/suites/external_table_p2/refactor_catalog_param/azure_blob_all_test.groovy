@@ -14,15 +14,15 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
-import java.util.concurrent.ThreadLocalRandom
 
 suite("azure_blob_all_test", "p2,external") {
 
 
-    String abfsAzureAccountName = requireStorageConfig("abfsAccountName")
-    String abfsAzureAccountKey = requireStorageConfig("abfsAccountKey")
-    String abfsContainer = requireStorageConfig("abfsContainer")
-    String abfsEndpoint = requireStorageConfig("abfsEndpoint")
+    String abfsAzureAccountName = requireConf("abfsAccountName")
+    String abfsAzureAccountKey = requireConf("abfsAccountKey")
+    String abfsContainer = requireConf("abfsContainer")
+    String abfsEndpoint = requireConf("abfsEndpoint")
+    String abfsDfsEndpoint = requireConf("abfsDfsEndpoint")
     def abfs_azure_config_props = """
         "provider" = "azure",
         "azure.endpoint"="${abfsEndpoint}",
@@ -30,11 +30,13 @@ suite("azure_blob_all_test", "p2,external") {
         "azure.account_key" = "${abfsAzureAccountKey}" 
     """
     
+    String runId = UUID.randomUUID().toString().replace("-", "")
+
     // Iceberg FS 
     
-    def testIcebergTest = { String storage_props,String iceberg_fs_catalog_name, String protocol,String hdfsLocationType ->
+    def testIcebergTest = { String storage_props,String iceberg_fs_catalog_name, String protocol ->
         
-        iceberg_fs_catalog_name = iceberg_fs_catalog_name + "_" + ThreadLocalRandom.current().nextInt(100) 
+        iceberg_fs_catalog_name = iceberg_fs_catalog_name + "_" + runId.take(16)
         sql """
          drop catalog if exists ${iceberg_fs_catalog_name};
         """
@@ -42,7 +44,7 @@ suite("azure_blob_all_test", "p2,external") {
         create catalog ${iceberg_fs_catalog_name} properties(
         'type'='iceberg',
         'iceberg.catalog.type'='hadoop',
-        'warehouse'='${protocol}://${abfsContainer}@${abfsAzureAccountName}.${hdfsLocationType}.core.windows.net/regression/external/azure/${protocol}/iceberg_fs_warehouse/',
+        'warehouse'='${protocol}://${abfsContainer}@${abfsDfsEndpoint}/ci/iceberg-azure/${runId}/${protocol}/',
         ${storage_props}
         );
         """
@@ -84,13 +86,12 @@ suite("azure_blob_all_test", "p2,external") {
     }
 
 
-    testIcebergTest(abfs_azure_config_props, "iceberg_fs_abfs_catalog", "abfs", "dfs")
-    testIcebergTest(abfs_azure_config_props, "iceberg_fs_abfss_catalog", "abfss", "dfs")
+    testIcebergTest(abfs_azure_config_props, "iceberg_fs_abfs_catalog", "abfs")
+    testIcebergTest(abfs_azure_config_props, "iceberg_fs_abfss_catalog", "abfss")
 
-    String runId = UUID.randomUUID().toString().replace("-", "")
     sql "SET force_jni_scanner=false"
     for (String protocol : ["abfs", "abfss"]) {
-        String warehouse = "${protocol}://${abfsContainer}@${abfsAzureAccountName}.dfs.core.windows.net/" +
+        String warehouse = "${protocol}://${abfsContainer}@${abfsDfsEndpoint}/" +
                 "ci/paimon-azure/${runId}/${protocol}"
         def createPaimonCatalog = { String catalog ->
             sql """
