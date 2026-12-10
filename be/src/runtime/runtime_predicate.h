@@ -17,12 +17,11 @@
 
 #pragma once
 
-#include <functional>
+#include <cstdint>
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <string>
-#include <unordered_set>
 
 #include "common/status.h"
 #include "core/arena.h"
@@ -38,15 +37,16 @@
 
 namespace doris {
 class ColumnPredicate;
+class SlotDescriptor;
+namespace simd {
+enum class RawComparisonOp : uint8_t;
+}
 
 class RuntimePredicate {
 public:
-    RuntimePredicate(const TTopnFilterDesc& desc,
-                     const std::unordered_set<int32_t>& strict_target_node_ids);
+    explicit RuntimePredicate(const TTopnFilterDesc& desc);
 
-    Status init_target(int32_t target_node_id,
-                       phmap::flat_hash_map<int, SlotDescriptor*> slot_id_to_slot_desc,
-                       const int column_id);
+    Status init_target(int32_t target_node_id, const SlotDescriptor* slot_desc, int column_id);
 
     bool enable() const {
         // when sort node and scan node are not in the same fragment, predicate will be disabled
@@ -88,24 +88,11 @@ public:
 
     bool is_asc() const { return _is_asc; }
 
-    bool is_strict(int32_t target_node_id) const {
-        check_target_node_id(target_node_id);
-        return _contexts.find(target_node_id)->second.is_strict;
-    }
+    const char* comparison_function() const { return _comparison.function; }
 
-    const char* comparison_function(int32_t target_node_id) const {
-        if (_is_asc) {
-            return is_strict(target_node_id) ? "lt" : "le";
-        }
-        return is_strict(target_node_id) ? "gt" : "ge";
-    }
+    TExprOpcode::type comparison_opcode() const { return _comparison.opcode; }
 
-    TExprOpcode::type comparison_opcode(int32_t target_node_id) const {
-        if (_is_asc) {
-            return is_strict(target_node_id) ? TExprOpcode::LT : TExprOpcode::LE;
-        }
-        return is_strict(target_node_id) ? TExprOpcode::GT : TExprOpcode::GE;
-    }
+    simd::RawComparisonOp raw_comparison_op() const { return _comparison.raw_op; }
 
     bool nulls_first() const { return _nulls_first; }
 
@@ -138,14 +125,9 @@ private:
     }
     struct TargetContext {
         TExpr expr;
-        // Fixed before QueryContext is published. Targets share a bound, not its inclusiveness.
-        bool is_strict = false;
         std::string col_name;
         DataTypePtr col_data_type;
         std::shared_ptr<ColumnPredicate> predicate;
-        std::function<std::shared_ptr<ColumnPredicate>(const int, const std::string&,
-                                                       const DataTypePtr&, const Field&, bool)>
-                pred_constructor;
 
         bool target_is_slot() const {
             return expr.nodes[0].node_type == TExprNodeType::SLOT_REF &&
@@ -153,12 +135,24 @@ private:
         }
     };
 
+    struct ComparisonMode {
+        TExprOpcode::type opcode;
+        const char* function;
+        simd::RawComparisonOp raw_op;
+        std::shared_ptr<ColumnPredicate> (*create_predicate)(uint32_t, std::string,
+                                                             const DataTypePtr&, const Field&,
+                                                             bool);
+    };
+
+    static ComparisonMode select_comparison(bool is_asc, bool is_strict);
     bool _init(PrimitiveType type);
 
     mutable std::shared_mutex _rwlock;
 
-    bool _nulls_first;
-    bool _is_asc;
+    const bool _nulls_first;
+    const bool _is_asc;
+    // Fixed before publication: every target of an ASC strict source uses LT, including clones.
+    const ComparisonMode _comparison;
     std::map<int32_t, TargetContext> _contexts;
 
     Field _orderby_extrem {PrimitiveType::TYPE_NULL};
