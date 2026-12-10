@@ -30,6 +30,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <vector>
 
 #include "common/consts.h"
 #include "common/logging.h"
@@ -125,9 +126,9 @@ const TabletColumn* pruning_column(const RowsetMeta& meta, const RowsetReaderCon
                    : nullptr;
 }
 
-DorisVector<FirstKeyRange> project_first_key_ranges(const TabletColumn& first,
-                                                    const StorageReadOptions& options) {
-    if (options.key_ranges.size() > MAX_FIRST_KEY_RANGES) {
+DorisVector<FirstKeyRange> project_first_key_ranges(
+        const TabletColumn& first, const std::vector<StorageReadOptions::KeyRange>& key_ranges) {
+    if (key_ranges.size() > MAX_FIRST_KEY_RANGES) {
         return {};
     }
     const auto type = first.type();
@@ -162,14 +163,14 @@ DorisVector<FirstKeyRange> project_first_key_ranges(const TabletColumn& first,
     };
 
     DorisVector<FirstKeyRange> ranges;
-    ranges.reserve(options.key_ranges.size());
-    for (const auto& range : options.key_ranges) {
-        auto& first_range = ranges.emplace_back();
-        first_range.include_lower = range.include_lower;
-        first_range.include_upper = range.include_upper;
+    ranges.reserve(key_ranges.size());
+    for (const auto& range : key_ranges) {
+        auto& projected_range = ranges.emplace_back();
+        projected_range.include_lower = range.include_lower;
+        projected_range.include_upper = range.include_upper;
         // Ranges form a union; an unprojectable range must not be dropped from the union.
-        if (!project(range.lower_key, first_range.lower, first_range.include_lower) ||
-            !project(range.upper_key, first_range.upper, first_range.include_upper)) {
+        if (!project(range.lower_key, projected_range.lower, projected_range.include_lower) ||
+            !project(range.upper_key, projected_range.upper, projected_range.include_upper)) {
             return {};
         }
     }
@@ -428,14 +429,15 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
     const auto& meta = *_rowset->rowset_meta();
     const auto* first =
             _read_options.key_ranges.empty() ? nullptr : pruning_column(meta, *read_context);
-    const auto ranges =
-            first ? project_first_key_ranges(*first, _read_options) : DorisVector<FirstKeyRange> {};
+    const auto ranges = first ? project_first_key_ranges(*first, _read_options.key_ranges)
+                              : DorisVector<FirstKeyRange> {};
     const bool aggregated = meta.is_segments_key_bounds_aggregated();
     if (aggregated && !ranges.empty()) {
         // An input max truncated before aggregation can sort below a smaller complete max.
         // A single segment has no competing max, and truncation can only lower the overall min.
         const bool use_max = !meta.is_segments_key_bounds_truncated() || segment_count == 1;
         if (first_key_disjoint(meta.get_segments_key_bounds().Get(0), *first, ranges, use_max)) {
+            _stats->segments_pruned_by_key_bounds += seg_end - seg_start;
             return Status::OK();
         }
     }
@@ -445,6 +447,7 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
         const auto segment = _rowset->segment(pos);
         if (!aggregated && !ranges.empty() &&
             first_key_disjoint(segment.key_bounds(), *first, ranges)) {
+            ++_stats->segments_pruned_by_key_bounds;
             continue;
         }
         const auto seg = segment.ref();

@@ -388,6 +388,8 @@ struct OlapReaderStatistics {
     int64_t output_index_result_column_timer = 0;
     // number of segment filtered by column stat when creating seg iterator
     int64_t filtered_segment_number = 0;
+    // Scan candidates skipped by first-key bounds; a file may occur in multiple scan splits.
+    int64_t segments_pruned_by_key_bounds = 0;
     // number of condition cache lookups, including misses
     int64_t condition_cache_lookup_count = 0;
     // number of segment with condition cache hit

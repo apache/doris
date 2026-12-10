@@ -29,6 +29,7 @@
 #include <ostream>
 #include <set>
 #include <unordered_map>
+#include <utility>
 
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/cloud_tablet_hotspot.h"
@@ -838,7 +839,12 @@ void OlapScanner::update_realtime_counters() {
         return;
     }
     OlapScanLocalState* local_state = static_cast<OlapScanLocalState*>(_local_state);
-    const OlapReaderStatistics& stats = _tablet_reader->stats();
+    auto& stats = *_tablet_reader->mutable_stats();
+    // Publish before a shared LIMIT can stop this scanner without reaching EOS.
+    const auto pruned_segments = std::exchange(stats.segments_pruned_by_key_bounds, 0);
+    if (pruned_segments != 0) {
+        COUNTER_UPDATE(local_state->_key_bounds_pruned_segment_counter, pruned_segments);
+    }
     if (stats.read_ahead_stats != nullptr) {
         stats.read_ahead_stats->update_profile(local_state->_segment_profile.get());
     }

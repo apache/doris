@@ -979,10 +979,13 @@ TEST_F(BetaRowsetTest, FirstKeyPruningKeepsSegmentPositions) {
                           std::initializer_list<KeyValues> upper_values,
                           const std::vector<bool>& include_lower,
                           const std::vector<bool>& include_upper,
-                          const std::vector<uint64_t>& expected) {
+                          const std::vector<uint64_t>& expected,
+                          std::pair<int64_t, int64_t> segment_offsets = {0, 0}) {
         auto lower = make_keys(lower_values);
         auto upper = make_keys(upper_values);
         RowsetReaderContext context;
+        OlapReaderStatistics stats;
+        context.stats = &stats;
         context.read_schema = std::make_shared<ReadSchema>(schema->columns());
         context.lower_bound_keys = &lower;
         context.upper_bound_keys = &upper;
@@ -991,6 +994,9 @@ TEST_F(BetaRowsetTest, FirstKeyPruningKeepsSegmentPositions) {
         auto rowset = std::make_shared<BetaRowset>(schema, meta, "");
         RowsetReaderSharedPtr reader;
         ASSERT_TRUE(rowset->create_reader(&reader).ok());
+        RowSetSplits split(reader);
+        split.segment_offsets = segment_offsets;
+        ASSERT_TRUE(reader->init(&context, split).ok());
         std::vector<RowwiseIteratorUPtr> iterators;
         ASSERT_TRUE(reader->get_segment_iterators(&context, &iterators).ok());
         std::vector<uint64_t> ids;
@@ -998,6 +1004,10 @@ TEST_F(BetaRowsetTest, FirstKeyPruningKeepsSegmentPositions) {
             ids.push_back(iter->data_id());
         }
         EXPECT_EQ(ids, expected);
+        const auto [start, end] = segment_offsets;
+        const auto candidates = start == end ? meta->num_segments() : end - start;
+        EXPECT_EQ(stats.segments_pruned_by_key_bounds,
+                  candidates - static_cast<int64_t>(expected.size()));
     };
 
     // Same non-MoW query: three candidates without pruning, one with complete per-segment bounds.
@@ -1028,6 +1038,7 @@ TEST_F(BetaRowsetTest, FirstKeyPruningKeepsSegmentPositions) {
     meta->set_segments_key_bounds(bounds, true);
     expect_ids({{-2}}, {{-2}}, {true}, {true}, {10, 20, 30});
     expect_ids({{6}}, {{}}, {true}, {false}, {});
+    expect_ids({{6}}, {{}}, {true}, {false}, {}, {1, 2});
 
     // Five bytes retain the first INT (marker + four bytes), but not the whole key.
     test::set_config(config::segments_key_bounds_truncation_threshold, 5);

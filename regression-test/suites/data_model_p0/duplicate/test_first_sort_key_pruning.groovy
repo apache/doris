@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.action.ProfileAction
+
 suite("test_first_sort_key_pruning") {
     sql "DROP TABLE IF EXISTS test_first_sort_key_pruning"
     sql """
@@ -33,6 +35,25 @@ suite("test_first_sort_key_pruning") {
     order_qt_first_null "SELECT k1,k2,v FROM test_first_sort_key_pruning WHERE k1 IS NULL ORDER BY k1,k2,v"
     order_qt_second_key_only "SELECT k1,k2,v FROM test_first_sort_key_pruning WHERE k2 = 2 ORDER BY k1,k2,v"
     order_qt_no_matching_rowset "SELECT k1,k2,v FROM test_first_sort_key_pruning WHERE k1 > 10 ORDER BY k1,k2,v"
+
+    sql "SET enable_sql_cache = false"
+    sql "SET enable_query_cache = false"
+    sql "SET enable_parallel_scan = false"
+    sql "SET enable_profile = true"
+    sql "SET profile_level = 2"
+    def profiles = new ProfileAction(context)
+    def checkPrunedSegments = { String predicate, long expected ->
+        String token = UUID.randomUUID().toString()
+        sql "/* ${token} */ SELECT v FROM test_first_sort_key_pruning WHERE ${predicate}"
+        String profile = profiles.getProfileBySql(token, ["NumSegmentPrunedByKeyBounds"])
+        def counter = profile =~ /(?m)^\s*- NumSegmentPrunedByKeyBounds: (\d+)$/
+        assertTrue(counter.find(), profile)
+        assertEquals(expected, counter.group(1).toLong())
+    }
+    // Three INSERTs produce three segments; only the middle one can contain k1 = 5.
+    checkPrunedSegments("k1 = 5", 2)
+    checkPrunedSegments("k2 = 2", 0)
+    sql "SET enable_profile = false"
 
     // Dropping a suffix key keeps the first integer's encoding. Dropping the first key is
     // different: pre-ALTER bounds for k1 must never reject results on the new first key, k2.
