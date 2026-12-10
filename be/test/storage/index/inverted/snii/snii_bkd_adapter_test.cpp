@@ -1673,7 +1673,8 @@ private:
 };
 
 // Runs queries on threads of their own. finish(), and the destructor of a test that stopped early,
-// releases the probe and joins every thread.
+// releases the probe and joins every thread. A query that has not returned within the limit by then
+// fails the test and is cancelled before the join, so a check that never ends cannot hang the test.
 class QueriesOnThreads {
 public:
     explicit QueriesOnThreads(BkdDataCheckProbe* probe) : _probe(probe) {}
@@ -1682,8 +1683,10 @@ public:
     QueriesOnThreads(const QueriesOnThreads&) = delete;
     QueriesOnThreads& operator=(const QueriesOnThreads&) = delete;
 
-    void start(std::function<Status()> query) {
+    // Starts `query`, which runs in the query context of `fixture`.
+    void start(QueryContextFixture* fixture, std::function<Status()> query) {
         Query* started = _queries.emplace_back(std::make_unique<Query>()).get();
+        started->fixture = fixture;
         started->thread = std::thread([this, started, query = std::move(query)] {
             // The reads allocate through the Doris allocator, which needs a thread context.
             SCOPED_INIT_THREAD_CONTEXT();
@@ -1715,6 +1718,7 @@ public:
 
 private:
     struct Query {
+        QueryContextFixture* fixture = nullptr;
         std::thread thread;
         Status status;
         bool done = false;
@@ -1722,6 +1726,19 @@ private:
 
     void join() {
         _probe->release();
+        std::unique_lock lock(_mutex);
+        const bool all_done = _done.wait_for(lock, kProbeWaitLimit, [&] {
+            return std::ranges::all_of(_queries, [](const auto& query) { return query->done; });
+        });
+        if (!all_done) {
+            ADD_FAILURE() << "a query did not return within the limit after the probe released it";
+            for (const auto& query : _queries) {
+                if (!query->done) {
+                    query->fixture->cancel(Status::Cancelled("the test stopped waiting for it"));
+                }
+            }
+        }
+        lock.unlock();
         for (const auto& query : _queries) {
             if (query->thread.joinable()) {
                 query->thread.join();
@@ -1763,7 +1780,8 @@ TEST_F(SniiBkdAdapterTest, ConcurrentFirstOpensCheckBkdDataOnce) {
     BkdDataCheckProbe probe(data);
     QueriesOnThreads queries(&probe);
     for (const auto& fixture : fixtures) {
-        queries.start([&reader, query = fixture.get()] { return try_query_bkd(reader, query); });
+        queries.start(fixture.get(),
+                      [&reader, query = fixture.get()] { return try_query_bkd(reader, query); });
     }
     EXPECT_TRUE(probe.wait_until_reached(fixtures.size()));
     for (const Status& status : queries.finish()) {
@@ -1805,7 +1823,7 @@ TEST_F(SniiBkdAdapterTest, DamagedBkdDataFailsEveryConcurrentOpen) {
         BkdDataCheckProbe probe(data);
         QueriesOnThreads queries(&probe);
         for (size_t i = 0; i < fixtures.size(); ++i) {
-            queries.start([&, i] {
+            queries.start(fixtures[i].get(), [&, i] {
                 outcomes[i] = query_snii_bkd(reader, fixtures[i].get(), type, 0);
                 return outcomes[i].status;
             });
@@ -1859,11 +1877,11 @@ TEST_F(SniiBkdAdapterTest, CancelledFirstCheckLeavesTheNextOpenToCheck) {
         QueryContextFixture third(/*enable_searcher_cache=*/true);
         BkdDataCheckProbe probe(data);
         QueriesOnThreads queries(&probe);
-        queries.start([&] { return try_query_bkd(reader, &cancelled); });
+        queries.start(&cancelled, [&] { return try_query_bkd(reader, &cancelled); });
         ASSERT_TRUE(probe.wait_until_reached(1));
         cancelled.cancel(reasons[i]);
-        queries.start([&] { return try_query_bkd(reader, &second); });
-        queries.start([&] { return try_query_bkd(reader, &third); });
+        queries.start(&second, [&] { return try_query_bkd(reader, &second); });
+        queries.start(&third, [&] { return try_query_bkd(reader, &third); });
         EXPECT_TRUE(probe.wait_until_reached(3));
         const std::vector<Status> statuses = queries.finish();
 
@@ -1895,9 +1913,9 @@ TEST_F(SniiBkdAdapterTest, CancelledQueryStopsWaitingForAnotherCheck) {
     QueryContextFixture waiting(/*enable_searcher_cache=*/true);
     BkdDataCheckProbe probe(data);
     QueriesOnThreads queries(&probe);
-    queries.start([&] { return try_query_bkd(reader, &checking); });
+    queries.start(&checking, [&] { return try_query_bkd(reader, &checking); });
     ASSERT_TRUE(probe.wait_until_reached(1));
-    queries.start([&] { return try_query_bkd(reader, &waiting); });
+    queries.start(&waiting, [&] { return try_query_bkd(reader, &waiting); });
     ASSERT_TRUE(probe.wait_until_reached(2));
     waiting.cancel(Status::InternalError("query cancelled by the test"));
     EXPECT_TRUE(queries.wait_until_done(1));
@@ -1939,7 +1957,8 @@ TEST_F(SniiBkdAdapterTest, ConcurrentUsesOfACachedSearcherCheckBkdDataOnce) {
     BkdDataCheckProbe probe(data);
     QueriesOnThreads queries(&probe);
     for (const auto& fixture : fixtures) {
-        queries.start([&reader, query = fixture.get()] { return try_query_bkd(reader, query); });
+        queries.start(fixture.get(),
+                      [&reader, query = fixture.get()] { return try_query_bkd(reader, query); });
     }
     EXPECT_TRUE(probe.wait_until_reached(fixtures.size()));
     for (const Status& status : queries.finish()) {
@@ -2001,10 +2020,10 @@ TEST_F(SniiBkdAdapterTest, FailedReadInASharedCheckStaysWithItsQuery) {
     BkdDataCheckProbe probe(data);
     probe.fail_reads_of_first_check(failure);
     QueriesOnThreads queries(&probe);
-    queries.start([&] { return try_query_bkd(reader, &failing); });
+    queries.start(&failing, [&] { return try_query_bkd(reader, &failing); });
     ASSERT_TRUE(probe.wait_until_reached(1));
-    queries.start([&] { return try_query_bkd(reader, &second); });
-    queries.start([&] { return try_query_bkd(reader, &third); });
+    queries.start(&second, [&] { return try_query_bkd(reader, &second); });
+    queries.start(&third, [&] { return try_query_bkd(reader, &third); });
     ASSERT_TRUE(probe.wait_until_reached(3));
     const std::vector<Status> statuses = queries.finish();
 
@@ -2025,6 +2044,7 @@ TEST_F(SniiBkdAdapterTest, FailedReadInASharedCheckStaysWithItsQuery) {
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
 TEST_F(SniiBkdAdapterTest, FailedCheckLetsItsWaitersCheckAtTheSameTime) {
     ::doris::snii::bkd::BkdDataCheck check;
+    const auto deadline = std::chrono::steady_clock::now() + kProbeWaitLimit;
     std::mutex mutex;
     std::condition_variable changed;
     bool first_check_started = false;
@@ -2049,11 +2069,14 @@ TEST_F(SniiBkdAdapterTest, FailedCheckLetsItsWaitersCheckAtTheSameTime) {
                        ? Status::OK()
                        : Status::InternalError("the waiters checked one after another");
     };
+    // Stops a waiter at the deadline, so a check that never ends fails the test instead of hanging.
     const auto note_waiting = [&] {
         std::scoped_lock lock(mutex);
         waiting.insert(std::this_thread::get_id());
         changed.notify_all();
-        return Status::OK();
+        return std::chrono::steady_clock::now() < deadline
+                       ? Status::OK()
+                       : Status::TimedOut("the test stopped waiting for the check");
     };
 
     std::vector<Status> statuses(3);
