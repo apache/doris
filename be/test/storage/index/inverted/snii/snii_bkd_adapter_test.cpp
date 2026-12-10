@@ -2207,6 +2207,66 @@ TEST_F(SniiBkdAdapterTest, WaitersActOnTheCheckTheyWaitedFor) {
     EXPECT_TRUE(check.passed());
 }
 
+// A caller whose query is cancelled while it waits returns its cancel reason, also when the check
+// it waited for passes before the caller wakes, so the query does not go on to read leaves.
+TEST_F(SniiBkdAdapterTest, WaiterCancelledAsTheCheckPassesReturnsItsCancelReason) {
+    ::doris::snii::bkd::BkdDataCheck check;
+    const auto deadline = std::chrono::steady_clock::now() + kProbeWaitLimit;
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool check_started = false;
+    bool pass_check = false;
+    bool leader_returned = false;
+    Status leader_status;
+
+    std::thread leader([&] {
+        SCOPED_INIT_THREAD_CONTEXT();
+        Status status = check.run(
+                [&](bool* /*stopped*/) {
+                    std::unique_lock lock(mutex);
+                    check_started = true;
+                    changed.notify_all();
+                    changed.wait_until(lock, deadline, [&] { return pass_check; });
+                    return Status::OK();
+                },
+                [] { return Status::OK(); });
+        std::scoped_lock lock(mutex);
+        leader_status = std::move(status);
+        leader_returned = true;
+        changed.notify_all();
+    });
+    std::unique_lock lock(mutex);
+    EXPECT_TRUE(changed.wait_until(lock, deadline, [&] { return check_started; }));
+    lock.unlock();
+
+    // The caller's first poll finds its query running. Before that poll returns, the query is
+    // cancelled and the check the caller waits for passes.
+    bool cancelled = false;
+    bool checked = false;
+    const Status status = check.run(
+            [&](bool* /*stopped*/) {
+                checked = true;
+                return Status::OK();
+            },
+            [&]() -> Status {
+                std::unique_lock poll_lock(mutex);
+                if (cancelled) {
+                    return Status::Cancelled("query cancelled by the test");
+                }
+                cancelled = true;
+                pass_check = true;
+                changed.notify_all();
+                changed.wait_until(poll_lock, deadline, [&] { return leader_returned; });
+                return Status::OK();
+            });
+    leader.join();
+
+    EXPECT_TRUE(status.is<ErrorCode::CANCELLED>()) << status.to_string();
+    EXPECT_FALSE(checked);
+    EXPECT_TRUE(leader_status.ok()) << leader_status.to_string();
+    EXPECT_TRUE(check.passed());
+}
+
 // A hand-made BKD of kCraftedRows rows, kCraftedPointsPerLeaf points per leaf:
 //   leaf 0  values 0..7              doc ids 0..7    kRaw
 //   leaf 1  value 100                doc ids 8..15   kAllEqual

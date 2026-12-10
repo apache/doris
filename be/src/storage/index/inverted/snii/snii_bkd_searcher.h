@@ -64,8 +64,8 @@ public:
     void mark_passed() { _passed.store(true, std::memory_order_release); }
 
     // Runs `check` unless bkd_data passed already. While another caller's check runs, calls `stop`
-    // when it starts waiting and again every few milliseconds, and returns the first non-OK status
-    // `stop` gives, such as the cancel reason of the caller's query.
+    // when it starts waiting, then every few milliseconds and once more when that check ends, and
+    // returns the first non-OK status it gives, such as the cancel reason of the caller's query.
     Status run(const Check& check, const std::function<Status()>& stop) {
         std::unique_lock lock(_mutex);
         while (!passed()) {
@@ -92,11 +92,16 @@ public:
             // Keeps the check this caller waits for: how it ended decides what this caller does,
             // even if a later check has also ended by the time this caller wakes.
             const std::shared_ptr<Attempt> attempt = _running;
-            while (!attempt->ended) {
+            for (bool ended = false; !ended;) {
+                ended = attempt->ended;
                 lock.unlock();
+                // Also polled after the check ended: a query cancelled while this caller slept
+                // returns its cancel reason instead of going on to read leaves after a pass.
                 RETURN_IF_ERROR(stop());
                 lock.lock();
-                _ended.wait_for(lock, kStopPollInterval, [&] { return attempt->ended; });
+                if (!ended) {
+                    _ended.wait_for(lock, kStopPollInterval, [&] { return attempt->ended; });
+                }
             }
             if (!attempt->mismatch.ok()) {
                 return attempt->mismatch;
