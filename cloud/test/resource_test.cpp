@@ -1467,10 +1467,38 @@ TEST(ResourceManagerTest, ConcurrentCacheRefreshSerializedWithoutRegression) {
             FAIL() << "T1 did not pause before refresh, err=" << t1_err;
         }
 
-        // T2 runs to completion while T1 is paused between commit and refresh.
-        NodeInfo n2 {Role::COMPUTE_NODE, inst_id, cluster_name, cluster_id,
-                     make_node_pb("opaque_node_2", "10.0.0.3", 9050)};
-        ASSERT_EQ(resource_mgr->modify_nodes(inst_id, {n2}, {}), "");
+        // Run T2 in a bounded worker while T1 is paused between commit and refresh so a
+        // writer-side lock regression fails cleanly instead of hanging the test thread.
+        std::atomic<bool> t2_done {false};
+        std::string t2_err;
+        std::thread t2([&]() {
+            DORIS_CLOUD_DEFER {
+                t2_done.store(true);
+            };
+            NodeInfo n2 {Role::COMPUTE_NODE, inst_id, cluster_name, cluster_id,
+                         make_node_pb("opaque_node_2", "10.0.0.3", 9050)};
+            t2_err = resource_mgr->modify_nodes(inst_id, {n2}, {});
+        });
+        DORIS_CLOUD_DEFER {
+            release_t1.store(true);
+            if (t2.joinable()) {
+                t2.join();
+            }
+        };
+
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!t2_done.load() && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!t2_done.load()) {
+            release_t1.store(true);
+            t1.join();
+            t2.join();
+            FAIL() << "T2 blocked while T1 was paused between commit and refresh, t1_err=" << t1_err
+                   << " t2_err=" << t2_err;
+        }
+        t2.join();
+        ASSERT_EQ(t2_err, "");
 
         release_t1.store(true);
         t1.join();
