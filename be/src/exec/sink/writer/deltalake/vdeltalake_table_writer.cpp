@@ -450,8 +450,7 @@ Status VDeltaLakeTableWriter::_write_partition(const Key& key, Block& block) {
                     "Too many open partitions for Delta Lake writer: open partitions={}, "
                     "attempted partitions={}, limit={}. This is a per-writer limit "
                     "controlled by BE configuration "
-                    "'table_sink_partition_write_max_partition_nums_per_writer'. "
-                    "Split the write into multiple statements or increase this configuration.",
+                    "'table_sink_partition_write_max_partition_nums_per_writer'.",
                     _writers.size(), _writers.size() + 1,
                     config::table_sink_partition_write_max_partition_nums_per_writer);
         }

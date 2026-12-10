@@ -728,6 +728,7 @@ TEST_F(VDeltaLakeTableWriterTest, ExcessPartitionAbortsRolledAndOpenFilesAcrossB
               status.to_string().find("open partitions=2, attempted partitions=3, limit=2"));
     EXPECT_NE(std::string::npos,
               status.to_string().find("table_sink_partition_write_max_partition_nums_per_writer"));
+    EXPECT_EQ(std::string::npos, status.to_string().find("Split the write"));
     EXPECT_TRUE(writer._writers.empty());
     for (const auto& entry : fs::recursive_directory_iterator(root)) {
         EXPECT_FALSE(entry.is_regular_file());
