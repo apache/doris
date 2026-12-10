@@ -462,8 +462,9 @@ Status check_bkd_data(const doris::snii::bkd::BkdReader& reader, uint32_t crc32c
             cache_block_size);
 }
 
-// Checks bkd_data unless it passed through `check`, the index has no bkd_data, or bkd_data is above
-// snii_bkd_data_crc_check_max_bytes, which keeps a cold 100 MiB read off the first answer.
+// Checks bkd_data unless it passed through `check`, the index has no bkd_data,
+// snii_bkd_data_crc_check_max_bytes is 0, or bkd_data is above that limit, which keeps a cold
+// 100 MiB read off the first answer.
 // Concurrent callers share one check through `check`, and only a pass is remembered, so a skipped,
 // failed or cancelled check runs again next time. A caller waiting for another query's check stops
 // waiting once its own query is cancelled. A query cancelled by the time its check or its wait ends
@@ -473,9 +474,11 @@ Status check_bkd_data(const doris::snii::bkd::BkdReader& reader, uint32_t crc32c
 Status check_bkd_data_once(const doris::snii::bkd::BkdReader& reader,
                            std::optional<uint32_t> crc32c, const io::IOContext* io_ctx,
                            RuntimeState* runtime_state, doris::snii::bkd::BkdDataCheck* check) {
-    if (check->passed() || !crc32c.has_value() ||
-        !std::cmp_less_equal(reader.data_length(),
-                             config::get_snii_bkd_data_crc_check_max_bytes())) {
+    const int64_t limit = config::get_snii_bkd_data_crc_check_max_bytes();
+    // A limit of 0 turns the check off. The size test alone would still check the 0-byte bkd_data
+    // of an all-NULL column, since 0 <= 0.
+    if (check->passed() || !crc32c.has_value() || limit == 0 ||
+        !std::cmp_less_equal(reader.data_length(), limit)) {
         return Status::OK();
     }
     bool cancelled = false;

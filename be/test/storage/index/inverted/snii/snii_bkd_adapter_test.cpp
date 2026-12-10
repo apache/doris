@@ -1189,6 +1189,32 @@ TEST_F(SniiBkdAdapterTest, BkdDataSkippedAboveTheLimitIsCheckedOnceTheLimitAllow
     EXPECT_FALSE(open_checks_bkd_data());
 }
 
+// At snii_bkd_data_crc_check_max_bytes = 0 no open checks bkd_data, also the 0-byte bkd_data of an
+// all-NULL column, which reads nothing. So no pass is recorded until a positive limit checks it.
+TEST_F(SniiBkdAdapterTest, ZeroLimitSkipsTheCheckOfAnEmptyBkdData) {
+    const std::vector<Row> rows(500, Row {.is_null = true, .value = 0});
+    const std::string path = test_path("crc_zero_limit_empty");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_EQ(data.length, 0U);
+
+    QueryContextFixture fixture(/*enable_searcher_cache=*/false);
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    // Each call opens the index again, and the open checks bkd_data unless the limit skips it.
+    const auto open = [&] {
+        size_t count = 0;
+        assert_ok(reader->try_query(fixture.context(), "c1", int64_field(0),
+                                    InvertedIndexQueryType::GREATER_EQUAL_QUERY, &count));
+    };
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, 0);
+    open();
+    EXPECT_FALSE(reader->_bkd_data_check.passed());
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, 1);
+    open();
+    EXPECT_TRUE(reader->_bkd_data_check.passed());
+}
+
 // A check that failed does not count as passed, so damaged bkd_data is checked again at every open
 // and every query falls back. The checksum message shows that the check, not the leaf decoder,
 // failed the second query.
