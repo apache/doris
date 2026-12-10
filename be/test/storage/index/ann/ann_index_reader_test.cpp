@@ -27,7 +27,6 @@
 #include <string_view>
 #include <vector>
 
-#include "storage/cache/ann_index_ivf_list_cache.h"
 #include "storage/index/ann/ann_index.h"
 #include "storage/index/ann/ann_index_iterator.h"
 #include "storage/index/ann/ann_index_storage.h"
@@ -37,7 +36,7 @@
 #include "storage/index/inverted/clucene/lucene_ann_store.h"
 #include "storage/segment/column_reader.h"
 #include "storage/tablet/tablet_schema.h"
-#include "util/defer_op.h"
+#include "testutil/scoped_storage_page_cache.h"
 
 using namespace doris::vector_search_utils;
 
@@ -773,16 +772,7 @@ TEST_F(AnnIndexReaderTest, AnnIndexReaderIVFRangeSearch) {
 // logging source and inputs above record the teardown, and an input destroyed after its source
 // writes into freed memory, which ASAN reports.
 TEST_F(AnnIndexReaderTest, IvfOnDiskIndexIsDestroyedBeforeItsSource) {
-    // IVF_ON_DISK reads through the list cache in production (exec_env_init installs it).
-    const bool owns_cache = AnnIndexIVFListCache::instance() == nullptr;
-    if (owns_cache) {
-        AnnIndexIVFListCache::create_global_cache(64 * 1024 * 1024);
-    }
-    Defer destroy_cache([owns_cache] {
-        if (owns_cache) {
-            AnnIndexIVFListCache::destroy_global_cache();
-        }
-    });
+    ScopedStoragePageCache cache;
 
     constexpr int kDim = 8;
     constexpr int kRows = 256;

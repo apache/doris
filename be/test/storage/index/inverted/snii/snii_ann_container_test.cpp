@@ -39,7 +39,6 @@
 #include "io/fs/local_file_system.h"
 #include "io/io_common.h"
 #include "runtime/exec_env.h"
-#include "storage/cache/ann_index_ivf_list_cache.h"
 #include "storage/index/ann/ann_index_files.h"
 #include "storage/index/ann/ann_index_reader.h"
 #include "storage/index/ann/ann_index_storage.h"
@@ -57,6 +56,7 @@
 #include "storage/olap_common.h"
 #include "storage/options.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/scoped_storage_page_cache.h"
 #include "util/debug_points.h"
 
 namespace doris::segment_v2 {
@@ -181,23 +181,11 @@ protected:
         // wrong entry would then also disagree on the length.
         _synthetic["fake_bkd_data"] = synthetic_bytes(0x11, 4096 + 17);
         _synthetic["fake_bkd_index"] = synthetic_bytes(0x77, 1024 + 3);
-        // IVF-on-disk reads its lists through AnnIndexIVFListCache, which
-        // exec_env_init installs unconditionally at BE startup -- so this is the
-        // production path, not a test convenience. Installed only if nobody else
-        // in this binary already has one, and torn down only by whoever installed
-        // it: create_global_cache DCHECKs on a second install, and clobbering
-        // another fixture's cache is how shared-state bugs start.
-        if (AnnIndexIVFListCache::instance() == nullptr) {
-            (void)AnnIndexIVFListCache::create_global_cache(8 * 1024 * 1024);
-            _owns_ivf_list_cache = true;
-        }
+        _page_cache = std::make_unique<ScopedStoragePageCache>();
     }
 
     void TearDown() override {
-        if (_owns_ivf_list_cache) {
-            AnnIndexIVFListCache::destroy_global_cache();
-            _owns_ivf_list_cache = false;
-        }
+        _page_cache.reset();
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
     }
 
@@ -272,7 +260,7 @@ protected:
     TabletIndex _meta;
     TabletIndex _fake_bkd_meta;
     TabletIndex _ivf_on_disk_meta;
-    bool _owns_ivf_list_cache = false;
+    std::unique_ptr<ScopedStoragePageCache> _page_cache;
     std::map<std::string, std::vector<uint8_t>> _synthetic;
 };
 

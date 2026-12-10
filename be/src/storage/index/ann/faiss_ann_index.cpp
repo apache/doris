@@ -55,7 +55,6 @@
 #include "faiss/impl/IDSelector.h"
 #include "faiss/impl/io.h"
 #include "io/io_common.h"
-#include "storage/cache/ann_index_ivf_list_cache.h"
 #include "storage/cache/page_cache.h"
 #include "storage/index/ann/ann_index.h"
 #include "storage/index/ann/ann_index_files.h"
@@ -325,10 +324,11 @@ public:
  * Cache granularity matches the IVF access pattern exactly: one entry per
  * list's codes region and one per list's ids region, keyed by
  * (file_prefix, file_size, byte_offset).  Every repeated borrow() on the
- * same list is a guaranteed zero-copy cache hit.
+ * same list can reuse a pinned data page without copying. IVF lists share
+ * the data-page capacity, memory accounting and LRU-K policy with column data.
  *
- * Thread-safety: cache lookups / inserts are lock-free (the LRU cache is
- * internally sharded).  Disk reads are serialised by _io_mutex because
+ * Thread-safety: cache lookups / inserts use the page cache's internal shard locks.
+ * Disk reads are serialised by _io_mutex because
  * the input is stateful (a cursor and a read buffer).
  *
  * Stampede protection: when multiple threads concurrently miss the cache
@@ -341,7 +341,7 @@ struct CachedRandomAccessReader : faiss::RandomAccessReader {
     CachedRandomAccessReader(std::unique_ptr<AnnIndexInput> input, std::string cache_key_prefix,
                              size_t file_size)
             : _input(std::move(input)),
-              _cache_key_prefix(std::move(cache_key_prefix)),
+              _cache_key_prefix(std::move(cache_key_prefix) + "/ann.ivfdata"),
               _file_size(file_size) {}
 
     // ---- faiss::RandomAccessReader interface ----
@@ -360,8 +360,8 @@ struct CachedRandomAccessReader : faiss::RandomAccessReader {
             return nullptr;
         }
 
-        auto* cache = AnnIndexIVFListCache::instance();
-        if (!cache) {
+        auto* cache = StoragePageCache::instance();
+        if (!cache || config::disable_storage_page_cache) {
             // Read it ourselves. NOT RandomAccessReader::borrow(): faiss documents
             // its default as "allocates a buffer and calls read_at()", and read_at()
             // below is implemented by calling borrow() -- so delegating to the base
@@ -376,12 +376,12 @@ struct CachedRandomAccessReader : faiss::RandomAccessReader {
             return std::make_unique<OwnedReadRef>(std::move(bytes));
         }
 
-        AnnIndexIVFListCache::CacheKey key(_cache_key_prefix, _file_size,
-                                           static_cast<int64_t>(offset));
+        // The ivfdata suffix keeps list offsets separate from other page-cache users.
+        StoragePageCache::CacheKey key(_cache_key_prefix, _file_size, static_cast<int64_t>(offset));
 
-        // Fast path: cache hit — zero-copy, lock-free.
+        // Fast path: cache hit — zero-copy, without taking the I/O lock.
         PageCacheHandle handle;
-        if (cache->lookup(key, &handle)) {
+        if (cache->lookup(key, &handle, segment_v2::DATA_PAGE)) {
             ++g_ivf_on_disk_cache_stats.hit_cnt;
             return _make_pinned_ref(std::move(handle), nbytes);
         }
@@ -398,14 +398,14 @@ struct CachedRandomAccessReader : faiss::RandomAccessReader {
 
         // Double-check: a preceding thread may have loaded this key while
         // we waited on _io_mutex.
-        if (cache->lookup(key, &handle)) {
+        if (cache->lookup(key, &handle, segment_v2::DATA_PAGE)) {
             ++g_ivf_on_disk_cache_stats.hit_cnt;
             return _make_pinned_ref(std::move(handle), nbytes);
         }
 
         // Still a miss — we are the first thread to reach here; read from disk.
-        auto page = _fetch_from_disk_locked(offset, nbytes, cache->mem_tracker());
-        cache->insert(key, page.get(), &handle);
+        auto page = _fetch_from_disk_locked(offset, nbytes);
+        cache->insert(key, page.get(), &handle, segment_v2::DATA_PAGE);
         page.release(); // ownership transferred to cache
         return _make_pinned_ref(std::move(handle), nbytes);
     }
@@ -413,7 +413,7 @@ struct CachedRandomAccessReader : faiss::RandomAccessReader {
 private:
     // ---- ReadRef that pins a cache entry ----
 
-    // Owns the bytes it serves. Used when there is no list cache to pin a page in.
+    // Owns the bytes it serves. Used when the page cache is unavailable or disabled.
     struct OwnedReadRef : faiss::ReadRef {
         explicit OwnedReadRef(std::vector<uint8_t> bytes) : _bytes(std::move(bytes)) {
             data_ = _bytes.data();
@@ -445,9 +445,8 @@ private:
 
     /// Read a region from the input, wrapped in a DataPage, and record fetch metrics.
     /// Caller must already hold _io_mutex.
-    std::unique_ptr<DataPage> _fetch_from_disk_locked(
-            size_t offset, size_t nbytes, std::shared_ptr<MemTrackerLimiter> mem_tracker) const {
-        auto page = std::make_unique<DataPage>(nbytes, std::move(mem_tracker));
+    std::unique_ptr<DataPage> _fetch_from_disk_locked(size_t offset, size_t nbytes) const {
+        auto page = std::make_unique<DataPage>(nbytes, true, segment_v2::DATA_PAGE);
 
         const int64_t start_ns = MonotonicNanos();
         _read_input(offset, page->data(), nbytes);
