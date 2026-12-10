@@ -1575,6 +1575,10 @@ Status SegmentIterator::_apply_index_expr() {
         expr_ctx->set_approx_index_result_consumer(expr_ctx->root().get());
         if (Status st = evaluate_with_candidate_policy(expr_ctx, /*filters=*/true); !st.ok()) {
             if (_downgrade_without_index(st) || st.code() == ErrorCode::NOT_IMPLEMENTED_ERROR) {
+                // The conjunct would be evaluated row by row. A cancelled query stops with its
+                // cancel reason instead, also when this status is that reason, such as a
+                // NOT_IMPLEMENTED_ERROR from another operator of the query.
+                RETURN_IF_ERROR(_query_cancel_reason());
                 continue;
             } else {
                 // other code is not to be handled, we should just break
@@ -1592,6 +1596,11 @@ Status SegmentIterator::_apply_index_expr() {
                 consumed_by_index.push_back(expr_ctx.get());
             }
         } else {
+            // An AND or OR returns OK without a result once a child falls back, also when the
+            // child got the query's cancel reason, such as INVERTED_INDEX_FILE_CORRUPTED after
+            // another index of the query failed. A cancelled query stops here instead of
+            // evaluating the conjunct row by row.
+            RETURN_IF_ERROR(_query_cancel_reason());
             // Approximate results come here: prune the candidates only, never consume the
             // expression.
             if (_apply_approx_index_result(expr_ctx.get())) {
@@ -1625,6 +1634,8 @@ Status SegmentIterator::_apply_index_expr() {
             }
             if (Status st = evaluate_with_candidate_policy(expr_ctx, /*filters=*/false); !st.ok()) {
                 if (_downgrade_without_index(st) || st.code() == ErrorCode::NOT_IMPLEMENTED_ERROR) {
+                    // As for a conjunct, a cancelled query stops before row-by-row evaluation.
+                    RETURN_IF_ERROR(_query_cancel_reason());
                     continue;
                 } else {
                     LOG(WARNING) << "failed to evaluate inverted index for virtual column expr: "
@@ -1632,6 +1643,11 @@ Status SegmentIterator::_apply_index_expr() {
                                  << ", error msg: " << st.to_string();
                     return st;
                 }
+            }
+            // As for a conjunct, an AND or OR that fell back has no result, and a cancelled query
+            // stops before row-by-row evaluation.
+            if (!expr_ctx->all_expr_inverted_index_evaluated()) {
+                RETURN_IF_ERROR(_query_cancel_reason());
             }
         }
     }
@@ -1846,13 +1862,23 @@ Status SegmentIterator::_emit_count_shortcut_batch(Block* block) {
     return Status::OK();
 }
 
+Status SegmentIterator::_query_cancel_reason() const {
+    if (_opts.runtime_state == nullptr || !_opts.runtime_state->is_cancelled()) {
+        return Status::OK();
+    }
+    return _opts.runtime_state->cancel_reason();
+}
+
+bool SegmentIterator::_is_query_cancel_reason(const Status& status) const {
+    const Status reason = _query_cancel_reason();
+    return !reason.ok() && reason.code() == status.code();
+}
+
 bool SegmentIterator::_downgrade_without_index(Status res, bool need_remaining) {
     // An index read of a cancelled query can return the cancel reason, such as
     // INVERTED_INDEX_FILE_CORRUPTED after another index of the query failed; the scan stops with it
-    // instead of reading the column. Other results still downgrade, such as BYPASS in a LIMIT query
-    // that LIMIT_REACH cancelled once it had its rows.
-    if (_opts.runtime_state->is_cancelled() &&
-        _opts.runtime_state->cancel_reason().code() == res.code()) {
+    // instead of reading the column.
+    if (_is_query_cancel_reason(res)) {
         return false;
     }
     bool is_fallback =
@@ -3166,7 +3192,9 @@ Status SegmentIterator::next_batch(Block* block) {
     }();
 
     // if rows read by batch is 0, will return end of file, we should not remove segment cache in this situation.
-    if (!status.ok() && !status.is<END_OF_FILE>()) {
+    // A scan stopped by its query's cancel reason, such as LIMIT_REACH once a LIMIT query has its
+    // rows, found no fault in the segment, so the segment cache keeps it.
+    if (!status.ok() && !status.is<END_OF_FILE>() && !_is_query_cancel_reason(status)) {
         _segment->update_healthy_status(status);
     }
     return status;

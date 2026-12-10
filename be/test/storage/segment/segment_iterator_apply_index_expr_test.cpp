@@ -21,7 +21,10 @@
 #include <memory>
 
 #include "common/status.h"
+#include "core/block/block.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/primitive_type_thrift.h"
+#include "exprs/vcompound_pred.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/runtime_state.h"
@@ -108,21 +111,44 @@ std::shared_ptr<Segment> make_stub_segment(uint32_t num_rows,
     return seg;
 }
 
+// Helper to create an index context without index iterators.
+std::shared_ptr<IndexExecContext> make_index_context() {
+    std::vector<std::unique_ptr<IndexIterator>> index_iters;
+    std::vector<IndexFieldNameAndTypePair> storage_types;
+    std::unordered_map<ColumnId, std::unordered_map<const VExpr*, bool>> status_map;
+    ColumnIteratorOptions column_iter_opts;
+    return std::make_shared<IndexExecContext>(
+            index_iters, storage_types, status_map, nullptr, nullptr, column_iter_opts,
+            std::make_shared<ReadSchema>(std::vector<TabletColumnPtr> {}));
+}
+
 // Helper to create a VExprContext with a MockEvalExpr root.
 VExprContextSPtr make_mock_ctx(Status eval_status, bool with_index_context = true) {
     auto expr = std::make_shared<MockEvalExpr>();
     expr->set_evaluate_status(std::move(eval_status));
     auto ctx = std::make_shared<VExprContext>(expr);
     if (with_index_context) {
-        std::vector<std::unique_ptr<IndexIterator>> index_iters;
-        std::vector<IndexFieldNameAndTypePair> storage_types;
-        std::unordered_map<ColumnId, std::unordered_map<const VExpr*, bool>> status_map;
-        ColumnIteratorOptions column_iter_opts;
-        auto index_ctx = std::make_shared<IndexExecContext>(
-                index_iters, storage_types, status_map, nullptr, nullptr, column_iter_opts,
-                std::make_shared<ReadSchema>(std::vector<TabletColumnPtr> {}));
-        ctx->set_index_context(index_ctx);
+        ctx->set_index_context(make_index_context());
     }
+    return ctx;
+}
+
+// Helper to create a VExprContext whose root is an AND or OR of two MockEvalExprs.
+VExprContextSPtr make_compound_ctx(TExprOpcode::type op, Status left_status, Status right_status) {
+    TExprNode node;
+    node.__set_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
+    node.__set_node_type(TExprNodeType::COMPOUND_PRED);
+    node.__set_opcode(op);
+    node.__set_num_children(2);
+    node.__set_is_nullable(false);
+    auto compound = VCompoundPred::create_shared(node);
+    for (Status* status : {&left_status, &right_status}) {
+        auto child = std::make_shared<MockEvalExpr>();
+        child->set_evaluate_status(std::move(*status));
+        compound->add_child(child);
+    }
+    auto ctx = std::make_shared<VExprContext>(compound);
+    ctx->set_index_context(make_index_context());
     return ctx;
 }
 
@@ -245,15 +271,105 @@ TEST_F(SegmentIteratorApplyIndexExprTest, virtual_column_cancel_reason_is_not_do
     EXPECT_EQ(_stats.inverted_index_downgrade_count, 0);
 }
 
-// A LIMIT query cancels itself once it has its rows. An index result of another code still
-// downgrades, as before the query was cancelled.
-TEST_F(SegmentIteratorApplyIndexExprTest, virtual_column_cancelled_query_downgrades_other_codes) {
+// A LIMIT query cancels itself with LIMIT_REACH once it has its rows. An index result that would
+// have the expression evaluated row by row stops the scan with that reason instead.
+TEST_F(SegmentIteratorApplyIndexExprTest, virtual_column_fallback_stops_a_cancelled_query) {
     _runtime_state.cancel(Status::Error<ErrorCode::LIMIT_REACH>("limit reached"));
     _iter->_virtual_column_exprs[0] =
             make_mock_ctx(Status::Error<ErrorCode::INVERTED_INDEX_BYPASS>("bypass"));
+    auto next_ctx = make_mock_ctx(Status::OK());
+    _iter->_virtual_column_exprs[1] = next_ctx;
+    Status st = _iter->_apply_index_expr();
+    EXPECT_EQ(st.code(), ErrorCode::LIMIT_REACH) << st.to_string();
+    EXPECT_EQ(std::static_pointer_cast<MockEvalExpr>(next_ctx->root())->evaluate_count(), 0);
+}
+
+// An AND takes an index error such as INVERTED_INDEX_FILE_CORRUPTED as a missing index and returns
+// OK without a result, so the conjunct would be evaluated row by row. When that error is the cancel
+// reason of the query, the scan stops with it instead.
+TEST_F(SegmentIteratorApplyIndexExprTest, compound_conjunct_fallback_stops_a_cancelled_query) {
+    const Status reason = Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>("other index");
+    _runtime_state.cancel(reason);
+    _iter->_common_expr_ctxs_push_down.push_back(
+            make_compound_ctx(TExprOpcode::COMPOUND_AND, reason, Status::OK()));
+    Status st = _iter->_apply_index_expr();
+    EXPECT_EQ(st.code(), ErrorCode::INVERTED_INDEX_FILE_CORRUPTED) << st.to_string();
+}
+
+// While the query runs, the same AND still falls back: the conjunct stays for row evaluation.
+TEST_F(SegmentIteratorApplyIndexExprTest, compound_conjunct_falls_back_while_the_query_runs) {
+    _iter->_common_expr_ctxs_push_down.push_back(make_compound_ctx(
+            TExprOpcode::COMPOUND_AND,
+            Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>("corrupted"), Status::OK()));
     Status st = _iter->_apply_index_expr();
     EXPECT_TRUE(st.ok()) << st.to_string();
-    EXPECT_EQ(_stats.inverted_index_downgrade_count, 1);
+    EXPECT_EQ(_iter->_common_expr_ctxs_push_down.size(), 1);
+    EXPECT_EQ(_iter->_row_bitmap.cardinality(), _segment->num_rows());
+}
+
+// A virtual column whose OR got the cancel reason stops the scan the same way.
+TEST_F(SegmentIteratorApplyIndexExprTest,
+       virtual_column_compound_fallback_stops_a_cancelled_query) {
+    const Status reason = Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>("other index");
+    _runtime_state.cancel(reason);
+    _iter->_virtual_column_exprs[0] =
+            make_compound_ctx(TExprOpcode::COMPOUND_OR, reason, Status::OK());
+    Status st = _iter->_apply_index_expr();
+    EXPECT_EQ(st.code(), ErrorCode::INVERTED_INDEX_FILE_CORRUPTED) << st.to_string();
+}
+
+// A conjunct whose index answers NOT_IMPLEMENTED_ERROR is evaluated row by row. When that status is
+// the cancel reason of the query, the scan stops with it instead.
+TEST_F(SegmentIteratorApplyIndexExprTest, not_implemented_cancel_reason_stops_the_scan) {
+    const Status reason = Status::Error<ErrorCode::NOT_IMPLEMENTED_ERROR>("other operator");
+    _runtime_state.cancel(reason);
+    _iter->_common_expr_ctxs_push_down.push_back(make_mock_ctx(reason));
+    Status st = _iter->_apply_index_expr();
+    EXPECT_EQ(st.code(), ErrorCode::NOT_IMPLEMENTED_ERROR) << st.to_string();
+}
+
+// An index error that does not fall back is returned as it is, also in a cancelled query.
+TEST_F(SegmentIteratorApplyIndexExprTest, cancelled_query_returns_other_index_errors) {
+    _runtime_state.cancel(Status::Error<ErrorCode::LIMIT_REACH>("limit reached"));
+    _iter->_common_expr_ctxs_push_down.push_back(
+            make_mock_ctx(Status::Error<ErrorCode::INTERNAL_ERROR>("internal error")));
+    Status st = _iter->_apply_index_expr();
+    EXPECT_EQ(st.code(), ErrorCode::INTERNAL_ERROR) << st.to_string();
+}
+
+// A scan stopped by the cancel reason of its query found no failure of the segment, so the segment
+// cache keeps the segment instead of loading it again. next_batch on this stub segment fails while
+// it applies the index expressions.
+TEST_F(SegmentIteratorApplyIndexExprTest, cancel_reason_keeps_the_segment_healthy) {
+    const Status reason = Status::Error<ErrorCode::LIMIT_REACH>("limit reached");
+    _runtime_state.cancel(reason);
+    _iter->_common_expr_ctxs_push_down.push_back(make_mock_ctx(reason));
+    Block block = _read_schema->create_read_block();
+    Status st = _iter->next_batch(&block);
+    EXPECT_EQ(st.code(), ErrorCode::LIMIT_REACH) << st.to_string();
+    EXPECT_TRUE(_segment->healthy_status().ok()) << _segment->healthy_status().to_string();
+}
+
+// Another error of the scan still marks the segment unhealthy.
+TEST_F(SegmentIteratorApplyIndexExprTest, index_error_marks_the_segment_unhealthy) {
+    _iter->_common_expr_ctxs_push_down.push_back(
+            make_mock_ctx(Status::Error<ErrorCode::INTERNAL_ERROR>("internal error")));
+    Block block = _read_schema->create_read_block();
+    Status st = _iter->next_batch(&block);
+    EXPECT_EQ(st.code(), ErrorCode::INTERNAL_ERROR) << st.to_string();
+    EXPECT_EQ(_segment->healthy_status().code(), ErrorCode::INTERNAL_ERROR);
+}
+
+// Also in a cancelled query, an error other than its cancel reason marks the segment unhealthy.
+TEST_F(SegmentIteratorApplyIndexExprTest,
+       cancelled_query_marks_the_segment_unhealthy_on_other_errors) {
+    _runtime_state.cancel(Status::Error<ErrorCode::LIMIT_REACH>("limit reached"));
+    _iter->_common_expr_ctxs_push_down.push_back(
+            make_mock_ctx(Status::Error<ErrorCode::INTERNAL_ERROR>("internal error")));
+    Block block = _read_schema->create_read_block();
+    Status st = _iter->next_batch(&block);
+    EXPECT_EQ(st.code(), ErrorCode::INTERNAL_ERROR) << st.to_string();
+    EXPECT_EQ(_segment->healthy_status().code(), ErrorCode::INTERNAL_ERROR);
 }
 
 // When evaluate_inverted_index returns INVERTED_INDEX_FILE_CORRUPTED,

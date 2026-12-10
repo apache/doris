@@ -193,6 +193,11 @@ private:
     bool _column_has_fulltext_index(int32_t cid);
     bool _column_has_ann_index(int32_t cid);
     bool _downgrade_without_index(Status res, bool need_remaining = false);
+    // The cancel reason of the scan's query, or OK while it runs. A null runtime_state is never
+    // cancelled.
+    Status _query_cancel_reason() const;
+    // Whether `status` has the code of the cancel reason of the scan's query.
+    bool _is_query_cancel_reason(const Status& status) const;
     inline bool _inverted_index_not_support_pred_type(const PredicateType& type);
 
     void _init_column_states();
