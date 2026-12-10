@@ -42,6 +42,9 @@ enum RunMode {
 @Slf4j
 @CompileStatic
 class Config {
+    private static final Set<String> AWS_FIXTURE_KEYS =
+            ["awsBucket", "awsEndpoint", "awsRegion", "awsAccessKey", "awsSecretKey"] as Set<String>
+
     public String jdbcUrl
     public String jdbcUser
     public String jdbcPassword
@@ -724,7 +727,8 @@ class Config {
                 .toSet()
         for (def kv : obj.toProperties().entrySet()) {
             String key = kv.getKey() as String
-            if (!declareFileNames.contains(key)) {
+            // Storage fixtures also use these typed AWS settings through Suite.getConf.
+            if (!declareFileNames.contains(key) || AWS_FIXTURE_KEYS.contains(key)) {
                 config.otherConfigs.put(key, kv.getValue())
             }
         }

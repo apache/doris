@@ -16,6 +16,12 @@
 # specific language governing permissions and limitations
 # under the License.
 
+hive_fixture_base_url() {
+    if [[ -n "${s3BucketName:-}" && -n "${s3Endpoint:-}" ]]; then
+        printf 'https://%s.%s' "${s3BucketName}" "${s3Endpoint}"
+    fi
+}
+
 # A CI runner can prefetch private artifacts into this layout with its storage credentials.
 fetch_hive_fixture() {
     local prefix="$1"
@@ -25,6 +31,10 @@ fetch_hive_fixture() {
     if [[ -n "${HIVE_FIXTURE_ARTIFACT_DIR:-}" && -f "${local_artifact}" ]]; then
         cp "${local_artifact}" "${destination}"
     else
+        if [[ -z "${prefix}" ]]; then
+            echo "Set ossBucket and ossEndpoint before downloading Hive fixture ${object_key} (or stage it in HIVE_FIXTURE_ARTIFACT_DIR)" >&2
+            return 1
+        fi
         curl -fsSL --retry 3 --connect-timeout 15 -o "${destination}" "${prefix}/${object_key}"
     fi
 }

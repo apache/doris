@@ -18,11 +18,51 @@
 package org.apache.doris.regression
 
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
 
 import static org.junit.jupiter.api.Assertions.assertEquals
 import static org.junit.jupiter.api.Assertions.assertThrows
 
 class StorageConfigTest {
+    @TempDir
+    File configDirectory
+
+    @Test
+    void awsFixtureSettingsAreAvailableWhenLoadedFromConf() {
+        File conf = new File(configDirectory, "regression-conf.groovy")
+        File custom = new File(configDirectory, "regression-conf-custom.groovy")
+        conf.text = "awsRegion = 'us-east-1'"
+        custom.text = """
+            awsBucket = "aws-fixture"
+            awsEndpoint = "s3.example.test"
+            awsRegion = "us-west-2"
+            awsAccessKey = "aws-access"
+            awsSecretKey = "aws-secret"
+        """
+
+        def loadConfig = {
+            Config.fromCommandLine(ConfigOptions.initCommands(["-cf", conf.path] as String[]))
+        }
+        def direct = loadConfig()
+        assertEquals("aws-fixture", direct.otherConfigs.get("awsBucket"))
+        assertEquals("aws-access", direct.otherConfigs.get("awsAccessKey"))
+
+        custom.append('\nfixtureStorageProvider = "aws"\n')
+        def selected = loadConfig()
+        assertEquals("aws", selected.s3Source)
+        assertEquals("S3", selected.otherConfigs.get("s3Provider"))
+        assertEquals("aws-fixture", selected.awsBucket)
+        assertEquals("s3.example.test", selected.awsEndpoint)
+        assertEquals("us-west-2", selected.awsRegion)
+        assertEquals("aws-access", selected.awsAccessKey)
+        assertEquals("aws-secret", selected.awsSecretKey)
+        assertEquals(selected.awsBucket, selected.otherConfigs.get("s3BucketName"))
+        assertEquals(selected.awsEndpoint, selected.otherConfigs.get("s3Endpoint"))
+        assertEquals(selected.awsRegion, selected.otherConfigs.get("s3Region"))
+        assertEquals(selected.awsAccessKey, selected.otherConfigs.get("ak"))
+        assertEquals(selected.awsSecretKey, selected.otherConfigs.get("sk"))
+    }
+
     @Test
     void canonicalFixtureProviderUsesItsCompleteConfiguration() {
         def config = new Config()

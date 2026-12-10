@@ -1974,7 +1974,8 @@ start_iceberg_rest() {
     if [[ "${STOP}" -ne 1 && "${RUN_ICEBERG_REST}" -eq 1 ]]; then
         require_fixture_buckets
     fi
-    if [[ "${STOP}" -ne 1 && "${RUN_ICEBERG_REST}" -eq 1 && "${enableGCS:-false}" == "true" ]]; then
+    local gcs_enabled="${enableGCS:-false}"
+    if [[ "${STOP}" -ne 1 && "${RUN_ICEBERG_REST}" -eq 1 && "${gcs_enabled,,}" == "true" ]]; then
         : "${gcsBucket:?Set gcsBucket when enableGCS is true}"
         : "${gcsEndpoint:?Set gcsEndpoint when enableGCS is true}"
         : "${gcsAccessKey:?Set gcsAccessKey when enableGCS is true}"

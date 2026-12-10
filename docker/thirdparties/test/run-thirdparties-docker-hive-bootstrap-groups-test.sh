@@ -64,6 +64,18 @@ assert_selected "common,hive3_only" run_sh "data/multi_catalog/test_wide_table/r
 
 conf_dir="$(mktemp -d)"
 trap 'rm -r "${conf_dir}"' EXIT
+
+. "${ROOT}/docker-compose/hive/scripts/bootstrap/hive-fixture-artifacts.sh"
+test_key="regression/datalake/pipeline_data/tpch1.db.tar.gz"
+if HIVE_FIXTURE_ARTIFACT_DIR="" fetch_hive_fixture "" "${test_key}" "${conf_dir}/download" \
+        2>"${conf_dir}/missing-fixture.log"; then
+    fail "cold Hive fixture download succeeded without coordinates"
+fi
+grep -Fq "Set ossBucket and ossEndpoint before downloading Hive fixture ${test_key}" "${conf_dir}/missing-fixture.log"
+mkdir -p "${conf_dir}/prefetched/${test_key%/*}"
+echo "prefetched test fixture" >"${conf_dir}/prefetched/${test_key}"
+HIVE_FIXTURE_ARTIFACT_DIR="${conf_dir}/prefetched" fetch_hive_fixture "" "${test_key}" "${conf_dir}/download"
+cmp "${conf_dir}/prefetched/${test_key}" "${conf_dir}/download"
 hive_site="${conf_dir}/hive-site.xml"
 cat >"${hive_site}" <<'EOF'
 <configuration>
@@ -75,7 +87,7 @@ HIVE_CONF_DIR="${conf_dir}" enableGCS=false configure_hive_gcs
 assert_eq "${original}" cat "${hive_site}"
 
 export HIVE_CONF_DIR="${conf_dir}"
-export enableGCS=true gcsBucket=fixture.gcs-bucket gcsEndpoint=gcs.example.test
+export enableGCS=TRUE gcsBucket=fixture.gcs-bucket gcsEndpoint=gcs.example.test
 export gcsAccessKey=fixture-key gcsSecretKey=fixture-secret
 configure_hive_gcs
 configure_hive_gcs

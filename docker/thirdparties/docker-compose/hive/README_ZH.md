@@ -144,7 +144,8 @@ bash docker/thirdparties/docker-compose/hive/scripts/snapshot-hive-baseline.sh \
 ### 启动 / 停止
 
 ```bash
-# 启动 Hive3（默认为 refresh 模式）
+# Hive3 冷启动默认以 refresh 模式下载预置资源。
+export ossBucket="<预置资源桶>" ossEndpoint="<OSS endpoint 主机名>"
 ./docker/thirdparties/run-thirdparties-docker.sh -c hive3
 
 # 启动 Hive2

@@ -57,9 +57,7 @@ suite("test_streaming_mysql_job_ssl", "p0,external,mysql,external_docker,externa
             // ignore
         }
 
-        String caBucket = requireConf("ossBucket")
-        String caEndpoint = requireConf("ossEndpoint")
-        withOssCertificateUrl(caBucket, caEndpoint, "jianxu/root.crt") { certificateUrl ->
+        withCdcCertificateUrl("mysql") { certificateUrl ->
             sql """CREATE FILE "mysql_ca.pem"
                 IN ${currentDb}
                 PROPERTIES
