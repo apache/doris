@@ -367,6 +367,45 @@ TEST_F(PaimonRustMemWatcherQueryTest, TickDoesNotRetireAnEntryRevivedMidTick) {
     EXPECT_EQ(watcher->entry_count(), before);
 }
 
+// The F-07 regression from the third review round: a drain classification
+// (draining, zero baseline) is not sufficient when a final publish from ANY
+// cohort is still in flight -- in the real interleave, an earlier cohort's
+// unregister arms the drain at reader_refs == 0 while a later cohort's
+// unregister sits between its claim's CAS and its tracker publish, and
+// retiring under that straggler makes the claim's registered-guard drop the
+// already-owned -R (a still-live query keeps a phantom +R forever). The
+// mid-claim pause cannot be scheduled from a test, so this constructs the
+// exact mid-interleave state directly: the straggler's registration is the
+// `pending_publishers` increment its first locked section took and its
+// second locked section has not yet decremented (a public field guarded by
+// the watcher's mutex, which nothing else holds here). The retirement must
+// wait for it.
+TEST_F(PaimonRustMemWatcherQueryTest, TickDoesNotRetireAnEntryWithAPendingFinalPublish) {
+    auto* watcher = PaimonRustMemWatcher::instance();
+    const size_t before = watcher->entry_count();
+
+    auto entry = watcher->register_reader(_query_ctx);
+    watcher->unregister_reader(entry);
+    // The cohort's final publish completed: its registration was released.
+    EXPECT_TRUE(entry->draining.load());
+    EXPECT_EQ(entry->pending_publishers, 0);
+
+    // A later cohort's final publish is mid-claim: registered under the
+    // watcher's mutex by its first locked section, not yet released. The
+    // tick must not retire the entry out from under it.
+    entry->pending_publishers = 1;
+    watcher->tick();
+    EXPECT_EQ(watcher->entry_count(), before + 1)
+            << "the tick retired an entry with a pending final publish";
+    EXPECT_TRUE(entry->registered.load());
+
+    // The straggler completes (its second locked section releases the
+    // registration): the entry is now fully accounted and retire-able.
+    entry->pending_publishers = 0;
+    watcher->tick();
+    EXPECT_EQ(watcher->entry_count(), before);
+}
+
 // An entry whose query is already gone must never publish into a dead
 // tracker: the tick drops it even while its readers are still alive, and a
 // reader unregistering afterwards takes the idempotent no-op path.

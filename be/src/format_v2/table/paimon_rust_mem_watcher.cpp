@@ -101,11 +101,17 @@ int64_t claim_paimon_mem_delta(const std::shared_ptr<PaimonRustMemEntry>& entry)
             // published state). The publish side would drop the delta for a
             // gone query anyway; the guard keeps the claim itself from
             // handing out deltas on entries nobody owns. A retirement of a
-            // LIVE query's entry cannot meet a pending publish here:
-            // unregister_reader arms `draining` -- the tick's drain-retirement
-            // condition -- only AFTER its final claim+publish completed, so
-            // the only in-flight claims a retirement can interleave with
-            // belong to an already-finished query.
+            // LIVE query's entry must not meet a pending final publish --
+            // which the arming order in unregister_reader alone CANNOT
+            // guarantee: a later cohort's publish can be in flight while an
+            // earlier unregister's second locked section arms the drain (the
+            // cross-cohort interleave found in the third review round), so
+            // the retirement itself refuses to fire while any final
+            // publisher is registered (`pending_publishers`, re-checked
+            // under the registry lock in the tick). With that gate, every
+            // claim a live retirement can still interleave with belongs to
+            // an already-finished query, whose publisher drops the delta
+            // anyway.
             if (UNLIKELY(!entry->registered.load(std::memory_order_acquire))) {
                 entry->reserved.store(last_published, std::memory_order_release);
                 return 0;
@@ -268,6 +274,16 @@ void PaimonRustMemWatcher::unregister_reader(const std::shared_ptr<PaimonRustMem
         if (--entry->reader_refs > 0) {
             return;
         }
+        // This call owns the cohort's final publish now. Register it before
+        // releasing the lock: the publish below runs unlocked, and the tick's
+        // drain retirement must not fire while it is in flight -- a claim
+        // already past its CAS but not yet published would otherwise be
+        // dropped by the claim guard once the entry retired (the
+        // cross-cohort interleave: an EARLIER cohort's unregister can arm
+        // `draining` below while THIS publisher is mid-claim, because all it
+        // can see is reader_refs == 0; the retirement, not the arming, is
+        // what must wait for the straggler).
+        ++entry->pending_publishers;
     }
     // Last reader of the query. The entry does NOT leave the registry here
     // and `draining` is NOT armed yet: paimon-rust returns row-group
@@ -296,13 +312,22 @@ void PaimonRustMemWatcher::unregister_reader(const std::shared_ptr<PaimonRustMem
     publish_remaining_delta(entry);
     {
         std::lock_guard<std::mutex> lock(_mutex);
-        // Arm the drain only if nothing changed while the final publish
+        // This call's final publish is done; release its registration. The
+        // decrement is unconditional: the tick may have retired the entry
+        // (the query finished) while the publish ran, and a straggler's
+        // counter must not leak on a dead entry either.
+        --entry->pending_publishers;
+        // Arm the drain if nothing else changed while the final publish
         // ran: the tick may have retired the entry (the query finished --
         // its weak ref expired, nothing left to observe or publish into),
         // and a reader that registered in that window revived the entry
         // (its register took refs back above zero under this same mutex)
         // and now owns the next cohort's final accounting -- that cohort's
-        // own unregister arms the drain.
+        // own unregister arms the drain. Arming here does NOT require
+        // pending_publishers == 0: this call cannot see a later cohort's
+        // publisher (that is the whole F-07 interleave), so the arming is
+        // only a hint -- the tick's retirement re-validates the full
+        // condition, pending publishers included, under its lock.
         if (entry->registered && entry->reader_refs == 0) {
             entry->draining = true;
         }
@@ -378,22 +403,37 @@ void PaimonRustMemWatcher::tick() {
     for (const auto& query_id : drained) {
         if (auto it = _entries_by_query.find(query_id); it != _entries_by_query.end()) {
             // Re-validate the drain decision under this lock: it was made
-            // outside it, from the snapshot, and a reader of this query may
-            // have registered since -- register_reader revives the entry
-            // (refs > 0, draining = false) under this same mutex, so if the
-            // revival won the lock first, the flags here say so. Retiring
-            // by the stale decision would detach a live reader's entry
-            // from the registry: its reservations would never be observed
-            // again and later readers of the query would admit against a
-            // fresh context, splitting the query's shared budget. (The map
-            // still holds the same entry: only this tick retires, and a
-            // finished query's id cannot be re-inserted.) `draining` implies
-            // reader_refs == 0 (refs only reach zero with every reader
-            // gone, and any register clears draining under this mutex), and
-            // `reserved` may have moved since the decision (a revived
-            // reader admitting row groups), so re-read both.
+            // outside it, from the snapshot, and the world may have moved.
+            // The flags:
+            // - `draining` cleared means a reader of this query registered
+            //   since the decision (register_reader revives the entry,
+            //   refs > 0, under this same mutex): retire by the stale
+            //   decision and the live reader loses its accounting -- its
+            //   reservations would never be observed again and later readers
+            //   of the query would admit against a fresh context, splitting
+            //   the query's shared budget.
+            // - a nonzero `reserved` means the tick's own claim above did
+            //   not telescope to zero (a revived reader admitting row
+            //   groups, or a release still pending): retirement waits.
+            // - a nonzero `pending_publishers` means a final publish is
+            //   mid-flight RIGHT NOW (some unregister call is between its
+            //   claim and its tracker publish, possibly a LATER cohort's
+            //   whose in-flight state the arming call could not see -- the
+            //   cross-cohort interleave found in the third review round:
+            //   A's arming runs at refs==0 while B's claim has already
+            //   CASed the baseline down but not yet passed the guard, this
+            //   re-validation is the only place that can see B's
+            //   registration). Retiring now would set registered=false
+            //   under B's claim, its guard would drop the already-owned -R,
+            //   and a still-live query would keep a phantom +R forever.
+            // (The map still holds the same entry: only this tick retires,
+            // and a finished query's id cannot be re-inserted.)
+            // `draining` implies reader_refs == 0 (refs only reach zero
+            // with every reader gone, and any register clears draining under
+            // this mutex).
             if (it->second->draining.load(std::memory_order_acquire) &&
-                it->second->reserved.load(std::memory_order_relaxed) == 0) {
+                it->second->reserved.load(std::memory_order_relaxed) == 0 &&
+                it->second->pending_publishers == 0) {
                 it->second->registered = false;
                 _entries_by_query.erase(it);
             }

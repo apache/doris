@@ -95,7 +95,26 @@ struct PaimonRustMemEntry {
     // purge is the backstop if a release never lands. A late reader
     // registering onto a draining entry revives it (clearing draining, under
     // the mutex), and its own cohort's last unregister re-arms the drain.
+    // Arming may still overlap a LATER cohort's in-flight final publish (the
+    // unregister that arms sees reader_refs == 0 but cannot know a newer
+    // cohort's publisher is mid-claim); the retirement is what waits for
+    // that, through `pending_publishers` below.
     std::atomic<bool> draining {false};
+    // Final publishers currently in flight: a final publish is the last
+    // reader's claim + tracker consume inside unregister_reader, and it runs
+    // with the registry lock released, so its author is "in flight" between
+    // the two locked sections of its call. Registered (++) in the first
+    // locked section of the call that takes reader_refs to zero and
+    // unregistered (--) in its second, both under _mutex; a plain int like
+    // reader_refs, because the only reader outside those sections is the
+    // tick's drain re-validation, which holds the same lock. The retirement
+    // waits for ALL of them, including a later cohort's: an earlier cohort's
+    // drain arming cannot see a newer publisher (the unregister that arms
+    // observes only reader_refs), and retiring under that straggler would
+    // make its claim's registered-guard drop an already-claimed negative
+    // correction -- a still-live query would keep a phantom +R forever (the
+    // cross-cohort interleave found in the third review round).
+    int pending_publishers = 0;
     // Identity for logging and registry dedup. Keyed by UniqueId rather
     // than QueryContext* so a recycled address cannot alias a live query's
     // entry.
