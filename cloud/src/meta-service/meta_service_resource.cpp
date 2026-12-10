@@ -2434,6 +2434,8 @@ static bool add_initial_fe_cluster(ResourceManager& resource_mgr, const ClusterP
     initial_cluster->CopyFrom(cluster);
     initial_cluster->set_ctime(now);
     initial_cluster->set_mtime(now);
+    initial_cluster->mutable_nodes(0)->clear_previous_cloud_unique_id();
+    initial_cluster->mutable_nodes(0)->clear_cloud_unique_id_mtime();
     initial_cluster->mutable_nodes(0)->set_ctime(now);
     initial_cluster->mutable_nodes(0)->set_mtime(now);
     return true;
@@ -3414,9 +3416,10 @@ void handle_drop_node(const std::string& instance_id, const AlterClusterRequest*
 }
 
 static bool matches_node(const NodeInfoPB& node, const NodeInfoPB& requested) {
-    if (!ResourceManager::is_node_cloud_unique_id_valid(node, requested.cloud_unique_id(),
-                                                        ResourceManager::now_ms()) ||
-        node.heartbeat_port() != requested.heartbeat_port()) {
+    bool id_matches = node.cloud_unique_id() == requested.cloud_unique_id() ||
+                      ResourceManager::is_node_cloud_unique_id_valid(
+                              node, requested.cloud_unique_id(), ResourceManager::now_ms());
+    if (!id_matches || node.heartbeat_port() != requested.heartbeat_port()) {
         return false;
     }
     if (node.has_ip() && requested.has_ip()) {

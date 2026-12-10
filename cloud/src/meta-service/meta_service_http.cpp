@@ -141,8 +141,12 @@ static std::string format_http_request(brpc::Controller* cntl) {
     for (auto it = request.HeaderBegin(); it != request.HeaderEnd(); ++it) {
         ss << "\n" << it->first << ":" << it->second;
     }
-    std::string body = cntl->request_attachment().to_string();
-    ss << "\nbody=" << (body.empty() ? "(empty)" : body);
+    if (split_http_api_path(unresolved_path).route == "rotate_cloud_unique_id") {
+        ss << "\nbody=(redacted)";
+    } else {
+        std::string body = cntl->request_attachment().to_string();
+        ss << "\nbody=" << (body.empty() ? "(empty)" : body);
+    }
     return ss.str();
 }
 

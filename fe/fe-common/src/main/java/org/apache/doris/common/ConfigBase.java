@@ -610,8 +610,8 @@ public class ConfigBase {
         return readEffectiveConfigValue(key, confFile, customConfFile);
     }
 
-    public static String readEffectiveConfigValue(String key, String baseConfPath, String customConfPath)
-            throws IOException {
+    public static synchronized String readEffectiveConfigValue(
+            String key, String baseConfPath, String customConfPath) throws IOException {
         if (Strings.isNullOrEmpty(baseConfPath)) {
             throw new IOException("FE config file path is not initialized");
         }

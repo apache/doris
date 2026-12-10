@@ -263,6 +263,31 @@ suite("test_credential_rotation_cloud_docker", "docker") {
         assertEquals(fes.size(), feIdx)
         assertEquals(bes.size(), beIdx)
 
+        // Capture pre-rotation IDs before submitting rotation to MS so the 1s FE checker and
+        // heartbeat cannot persist the replacement ID into be_custom.conf first.
+        def oldFeIds = []
+        for (def fe : fes) {
+            def feCustomConf = new File(fe.getBasePath() + "/conf/fe_custom.conf")
+            def oldId = (feCustomConf.exists() ? readConfKey(feCustomConf.getAbsolutePath(), "cloud_unique_id") : null)
+                    ?: readConfKey(fe.getConfFilePath(), "cloud_unique_id")
+            def newId = feNewIdByHostPort["${fe.host}:${fe.editLogPort}"]
+            assertNotNull(oldId, "Expected pre-rotation cloud_unique_id for FE ${fe.host}:${fe.editLogPort}")
+            assertNotNull(newId, "Expected rotated ID for FE ${fe.host}:${fe.editLogPort}")
+            assertNotEquals(oldId, newId)
+            oldFeIds.add(oldId)
+        }
+        def oldBeIds = []
+        for (def be : bes) {
+            def beCustomConf = new File(be.getBasePath() + "/conf/be_custom.conf")
+            def oldId = (beCustomConf.exists() ? readConfKey(beCustomConf.getAbsolutePath(), "cloud_unique_id") : null)
+                    ?: readConfKey(be.getConfFilePath(), "cloud_unique_id")
+            def newId = beNewIdByHostPort["${be.host}:${be.heartbeatPort}"]
+            assertNotNull(oldId, "Expected pre-rotation cloud_unique_id for BE ${be.host}:${be.heartbeatPort}")
+            assertNotNull(newId, "Expected rotated ID for BE ${be.host}:${be.heartbeatPort}")
+            assertNotEquals(oldId, newId)
+            oldBeIds.add(oldId)
+        }
+
         def rotatePayload = JsonOutput.toJson([nodes: rotateNodes])
         def firstMtimes = []
         httpTest {
@@ -342,18 +367,9 @@ suite("test_credential_rotation_cloud_docker", "docker") {
         }
         assertTrue(ms2Synced, "Expected MS2 replica cache to resolve rotated opaque ID rot_opaque_fe_1")
 
-        // 5. Capture pre-rotation FE & BE cloud_unique_ids, then update local config files and
-        //    invoke node-local /api/rotate_cloud_unique_id.
-        def oldFeIds = []
+        // 5. Update local config files and invoke node-local /api/rotate_cloud_unique_id.
         for (def fe : fes) {
-            def feCustomConf = new File(fe.getBasePath() + "/conf/fe_custom.conf")
-            def oldId = (feCustomConf.exists() ? readConfKey(feCustomConf.getAbsolutePath(), "cloud_unique_id") : null)
-                    ?: readConfKey(fe.getConfFilePath(), "cloud_unique_id")
             def newId = feNewIdByHostPort["${fe.host}:${fe.editLogPort}"]
-            assertNotNull(oldId, "Expected pre-rotation cloud_unique_id for FE ${fe.host}:${fe.editLogPort}")
-            assertNotNull(newId, "Expected rotated ID for FE ${fe.host}:${fe.editLogPort}")
-            assertNotEquals(oldId, newId)
-            oldFeIds.add(oldId)
             updateConfKey(fe.getConfFilePath(), "cloud_unique_id", newId)
             httpTest {
                 endpoint "${fe.host}:${fe.httpPort}"
@@ -367,16 +383,9 @@ suite("test_credential_rotation_cloud_docker", "docker") {
             }
         }
 
-        def oldBeIds = []
         for (def be : bes) {
             def beCustomConf = new File(be.getBasePath() + "/conf/be_custom.conf")
-            def oldId = (beCustomConf.exists() ? readConfKey(beCustomConf.getAbsolutePath(), "cloud_unique_id") : null)
-                    ?: readConfKey(be.getConfFilePath(), "cloud_unique_id")
             def newId = beNewIdByHostPort["${be.host}:${be.heartbeatPort}"]
-            assertNotNull(oldId, "Expected pre-rotation cloud_unique_id for BE ${be.host}:${be.heartbeatPort}")
-            assertNotNull(newId, "Expected rotated ID for BE ${be.host}:${be.heartbeatPort}")
-            assertNotEquals(oldId, newId)
-            oldBeIds.add(oldId)
             updateConfKey(be.getConfFilePath(), "cloud_unique_id", newId)
             if (beCustomConf.exists()) {
                 updateConfKey(beCustomConf.getAbsolutePath(), "cloud_unique_id", newId)

@@ -425,6 +425,12 @@ TEST(RotateCredentialActionTest, HeartbeatPersistRetryAndRotateSerialization) {
             (void)config::update_cloud_unique_id_from_heartbeat("1:inst1:be-HB", &hb_updated);
         }
     });
+    Defer join_hb {[&]() {
+        stop_hb.store(true, std::memory_order_relaxed);
+        if (hb_thread.joinable()) {
+            hb_thread.join();
+        }
+    }};
     bool changed = false;
     Status rot_st = config::rotate_cloud_unique_id_from_config("", "", &changed);
     ASSERT_TRUE(rot_st.ok()) << rot_st;

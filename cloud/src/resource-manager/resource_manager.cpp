@@ -553,6 +553,10 @@ bool ResourceManager::validate_nodes(const ClusterPB& cluster, std::string* err,
     int follower_num = 0;
 
     for (auto& n : cluster.nodes()) {
+        if (n.has_previous_cloud_unique_id() || n.has_cloud_unique_id_mtime()) {
+            *err = "previous_cloud_unique_id and cloud_unique_id_mtime are server-managed";
+            return false;
+        }
         // check here cloud_unique_id
         std::string cloud_unique_id = n.cloud_unique_id();
         auto [is_degrade_format, instance_id] = get_instance_id_by_cloud_unique_id(cloud_unique_id);
@@ -969,6 +973,10 @@ std::pair<MetaServiceCode, std::string> ResourceManager::add_cluster(const std::
 
     auto to_add_cluster = instance.add_clusters();
     to_add_cluster->CopyFrom(cluster.cluster);
+    for (auto& n : *to_add_cluster->mutable_nodes()) {
+        n.clear_previous_cloud_unique_id();
+        n.clear_cloud_unique_id_mtime();
+    }
     // create compute cluster, set it status normal as default value
     if (cluster.cluster.type() == ClusterPB::COMPUTE) {
         to_add_cluster->set_cluster_status(ClusterStatus::NORMAL);
@@ -1587,7 +1595,10 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
         node.set_mtime(time);
         copied_original_cluster.CopyFrom(c);
         auto& change_cluster = const_cast<std::decay_t<decltype(c)>&>(c);
-        change_cluster.add_nodes()->CopyFrom(node);
+        auto* added_node = change_cluster.add_nodes();
+        added_node->CopyFrom(node);
+        added_node->clear_previous_cloud_unique_id();
+        added_node->clear_cloud_unique_id_mtime();
         copied_cluster.CopyFrom(change_cluster);
         change_from_to_clusters.emplace_back(std::move(copied_original_cluster),
                                              std::move(copied_cluster));

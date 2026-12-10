@@ -4586,6 +4586,56 @@ TEST(MetaServiceHttpTest, RotateCloudUniqueIdCiReviewFixes) {
         }
         EXPECT_TRUE(saw_legacy_no_id);
     }
+
+    // 4. Reject embedded NULs in JSON rotation strings and keep grace fields server-managed.
+    {
+        auto [code, body] = send_rotate(
+                R"({"nodes":[{"instance_id":"inst1","cluster_id":"fe_cluster_1","host":"fe-1.internal","port":9010,"new_cloud_unique_id":"opaque-valid\u0000suffix"}]})");
+        ASSERT_EQ(code, 400) << body;
+        rapidjson::Document resp;
+        ASSERT_FALSE(resp.Parse(body.c_str()).HasParseError());
+        EXPECT_STREQ(resp["code"].GetString(), "INVALID_ARGUMENT");
+
+        ClusterInfo spoofed_cluster;
+        spoofed_cluster.cluster.set_cluster_id("spoof_cid");
+        spoofed_cluster.cluster.set_cluster_name("spoof_cname");
+        spoofed_cluster.cluster.set_type(ClusterPB::COMPUTE);
+        auto* sn = spoofed_cluster.cluster.add_nodes();
+        sn->set_ip("10.0.0.99");
+        sn->set_heartbeat_port(9050);
+        sn->set_cloud_unique_id("1:inst1:be-spoof");
+        sn->set_previous_cloud_unique_id("spoofed-prev-id");
+        sn->set_cloud_unique_id_mtime(fake_now_ms);
+        auto [add_code, add_msg] =
+                meta_service->resource_mgr()->add_cluster("inst1", spoofed_cluster);
+        EXPECT_NE(add_code, MetaServiceCode::OK) << add_msg;
+
+        InstanceInfoPB inst_mod;
+        inst_mod.set_instance_id("inst_mod");
+        inst_mod.set_status(InstanceInfoPB::NORMAL);
+        auto* mod_c = inst_mod.add_clusters();
+        mod_c->set_cluster_id("mod_cid");
+        mod_c->set_cluster_name("mod_cname");
+        mod_c->set_type(ClusterPB::COMPUTE);
+        seed_instance("inst_mod", inst_mod);
+
+        NodeInfo direct_add;
+        direct_add.role = Role::COMPUTE_NODE;
+        direct_add.instance_id = "inst_mod";
+        direct_add.cluster_id = "mod_cid";
+        direct_add.cluster_name = "mod_cname";
+        direct_add.node_info.set_ip("10.0.0.100");
+        direct_add.node_info.set_heartbeat_port(9050);
+        direct_add.node_info.set_cloud_unique_id("1:inst_mod:be-direct");
+        direct_add.node_info.set_previous_cloud_unique_id("spoofed-direct-prev");
+        direct_add.node_info.set_cloud_unique_id_mtime(fake_now_ms);
+        std::string mod_err =
+                meta_service->resource_mgr()->modify_nodes("inst_mod", {direct_add}, {});
+        ASSERT_TRUE(mod_err.empty()) << mod_err;
+        EXPECT_EQ(get_instance_id(meta_service->resource_mgr(), "1:inst_mod:be-direct"),
+                  "inst_mod");
+        EXPECT_EQ(get_instance_id(meta_service->resource_mgr(), "spoofed-direct-prev"), "");
+    }
 }
 
 } // namespace doris::cloud

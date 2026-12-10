@@ -1487,8 +1487,8 @@ HttpResponse process_rotate_cloud_unique_id(MetaServiceImpl* service, brpc::Cont
             if (!item.HasMember(field) || !item[field].IsString()) {
                 return false;
             }
-            *out = item[field].GetString();
-            return !out->empty();
+            out->assign(item[field].GetString(), item[field].GetStringLength());
+            return !out->empty() && out->find('\0') == std::string::npos;
         };
         auto get_optional_string = [&](const char* field, std::string* out) -> bool {
             if (!item.HasMember(field)) {
@@ -1497,8 +1497,8 @@ HttpResponse process_rotate_cloud_unique_id(MetaServiceImpl* service, brpc::Cont
             if (!item[field].IsString()) {
                 return false;
             }
-            *out = item[field].GetString();
-            return true;
+            out->assign(item[field].GetString(), item[field].GetStringLength());
+            return out->find('\0') == std::string::npos;
         };
 
         RotateCloudUniqueIdNodeReq node_req;
