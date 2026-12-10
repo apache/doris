@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <condition_variable>
@@ -909,6 +910,9 @@ TEST_F(SniiBkdAdapterTest, RejectedChecksumLimitIsNeverUsed) {
     NamedBlobFileRef data;
     ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
     ASSERT_GT(data.length, 0U);
+    // The open below runs inside set_config(), under the config lock, so the last accepted limit is
+    // an explicit one, which the open reads without that lock.
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, static_cast<int64_t>(data.length));
 
     QueryContextFixture fixture;
     std::optional<bool> checked_during_update;
@@ -976,6 +980,21 @@ TEST_F(SniiBkdAdapterTest, ChecksumLimitSetAtRuntimeTakesEffect) {
     EXPECT_EQ(config::get_snii_bkd_data_crc_check_max_bytes(), 8 * 1024 * 1024);
     ASSERT_TRUE(config::set_config("snii_bkd_data_crc_check_max_bytes", "-1").ok());
     EXPECT_EQ(config::get_snii_bkd_data_crc_check_max_bytes(), 1024 * 1024);
+}
+
+// Without deploy_mode, cloud mode comes from cloud_unique_id, a string a heartbeat can rewrite
+// through set_config(). The default limit reads it only under the lock set_config() writes it with.
+TEST_F(SniiBkdAdapterTest, DefaultChecksumLimitReadsCloudUniqueIdUnderTheConfigLock) {
+    test::set_config(config::deploy_mode, "");
+    test::set_config(config::cloud_unique_id, "1:cloud_be_without_deploy_mode");
+    std::unique_lock lock(*config::get_mutable_string_config_lock());
+    std::atomic<int64_t> limit {0};
+    std::thread reader([&limit] { limit = config::get_snii_bkd_data_crc_check_max_bytes(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    EXPECT_EQ(limit.load(), 0);
+    lock.unlock();
+    reader.join();
+    EXPECT_EQ(limit.load(), config::file_cache_each_block_size);
 }
 
 // With the default limit, a first open in cloud mode checks bkd_data only when it fits in one file

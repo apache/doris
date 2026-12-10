@@ -1543,6 +1543,9 @@ int64_t get_snii_bkd_data_crc_check_max_bytes() {
     }
     // The file cache downloads whole blocks, so an index file no larger than one block is fetched
     // whole by its first read anyway, and a bkd_data up to one block spans at most two blocks.
+    // A heartbeat can rewrite cloud_unique_id through set_config(), which holds this lock. Config
+    // validators and update callbacks run under it too, so they must not call this function.
+    std::scoped_lock lock(*get_mutable_string_config_lock());
     return is_cloud_mode() ? file_cache_each_block_size : 64 * 1024 * 1024;
 }
 // dict path for chinese analyzer
