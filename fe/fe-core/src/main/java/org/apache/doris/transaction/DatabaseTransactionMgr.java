@@ -1858,7 +1858,11 @@ public class DatabaseTransactionMgr {
             txnOperated = unprotectAbortTransaction(transactionId, reason);
         } finally {
             writeUnlock();
-            transactionState.afterStateTransform(TransactionStatus.ABORTED, txnOperated, reason);
+            try {
+                transactionState.afterStateTransform(TransactionStatus.ABORTED, txnOperated, reason);
+            } catch (Throwable e) {
+                LOG.warn("afterStateTransform txn {} failed. exception: ", transactionState, e);
+            }
         }
 
         // send clear txn task to BE to clear the transactions on BE.
@@ -1900,7 +1904,11 @@ public class DatabaseTransactionMgr {
             txnOperated = unprotectAbortTransaction(transactionId, "User Abort");
         } finally {
             writeUnlock();
-            transactionState.afterStateTransform(TransactionStatus.ABORTED, txnOperated, "User Abort");
+            try {
+                transactionState.afterStateTransform(TransactionStatus.ABORTED, txnOperated, "User Abort");
+            } catch (Throwable e) {
+                LOG.warn("afterStateTransform txn {} failed. exception: ", transactionState, e);
+            }
         }
 
         // send clear txn task to BE to clear the transactions on BE.

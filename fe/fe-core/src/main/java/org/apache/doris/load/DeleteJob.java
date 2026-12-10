@@ -237,7 +237,11 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
 
     @Override
     public void afterAborted(TransactionState txnState, boolean txnOperated, String txnStatusChangeReason) {
-        // just to clean the callback
+        if (!Config.isCloudMode() && txnState.getTransactionStatus() != TransactionStatus.ABORTED) {
+            // A rejected local abort leaves the callback registered until the transaction aborts or publishes.
+            return;
+        }
+        // Cloud also needs to remove the callback when Meta Service already aborted the transaction.
         Env.getCurrentGlobalTransactionMgr().getCallbackFactory().removeCallback(getId());
     }
 
