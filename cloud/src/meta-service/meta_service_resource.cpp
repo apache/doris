@@ -2504,10 +2504,6 @@ void MetaServiceImpl::create_instance_impl(google::protobuf::RpcController* cont
         return;
     }
 
-    std::unique_lock<bthread::Mutex> refresh_lock;
-    if (initial_fe_cluster != nullptr) {
-        refresh_lock = resource_mgr_->lock_instance_refresh();
-    }
     TxnErrorCode err = txn_kv_->create_txn(&txn);
     if (err != TxnErrorCode::TXN_OK) {
         code = cast_as<ErrCategory::CREATE>(err);
@@ -2577,19 +2573,23 @@ void MetaServiceImpl::create_instance_impl(google::protobuf::RpcController* cont
     txn->atomic_add(system_meta_service_instance_update_key(), 1);
     txn->put(key, val);
     LOG(INFO) << "put instance_id=" << request->instance_id() << " instance_key=" << hex(key);
+    bool local_refreshed = false;
     err = txn->commit();
     if (err != TxnErrorCode::TXN_OK) {
         code = cast_as<ErrCategory::COMMIT>(err);
         msg = fmt::format("failed to commit kv txn, err={}", err);
         LOG(WARNING) << msg;
     } else if (initial_fe_cluster != nullptr) {
-        resource_mgr_->refresh_instance(instance_id, instance);
-    }
-    if (refresh_lock.owns_lock()) {
-        refresh_lock.unlock();
+        auto [refresh_code, refresh_msg] = resource_mgr_->refresh_instance(instance_id);
+        if (refresh_code == MetaServiceCode::OK) {
+            local_refreshed = true;
+        } else {
+            LOG(WARNING) << "failed to refresh_instance after create_instance, instance_id="
+                         << instance_id << " code=" << refresh_code << " msg=" << refresh_msg;
+        }
     }
 
-    const bool include_self = err != TxnErrorCode::TXN_OK || initial_fe_cluster == nullptr;
+    const bool include_self = !local_refreshed;
     async_notify_refresh_instance(
             txn_kv_, request->instance_id(), include_self,
             [instance_id = request->instance_id()](const KVStats& stats) {

@@ -21,7 +21,6 @@
 #include <gen_cpp/cloud.pb.h>
 
 #include <map>
-#include <mutex>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
@@ -222,13 +221,6 @@ public:
      */
     virtual void refresh_instance(const std::string& instance_id, const InstanceInfoPB& instance);
 
-    /**
-     * Acquires the control-plane mutex that serializes KV read/commit and local cache
-     * publication across writers and refresh_instance(instance_id) without blocking
-     * hot-path readers on mtx_. Lock order: refresh_mtx_ -> mtx_.
-     */
-    [[nodiscard]] std::unique_lock<bthread::Mutex> lock_instance_refresh();
-
     virtual bool is_version_read_enabled(std::string_view instance_id) const;
 
     virtual bool is_version_write_enabled(std::string_view instance_id) const;
@@ -246,7 +238,8 @@ private:
 
     MultiVersionStatus get_instance_multi_version_status(std::string_view instance_id) const;
 
-    // Serializes instance metadata KV read/commit + cache refresh; never held by hot-path readers.
+    // Serializes refresh_instance(instance_id) KV reads and cache publication;
+    // never acquired by hot-path readers on mtx_. Lock order: refresh_mtx_ -> mtx_.
     bthread::Mutex refresh_mtx_;
     mutable std::shared_mutex mtx_;
     // cloud_unique_id -> NodeInfo

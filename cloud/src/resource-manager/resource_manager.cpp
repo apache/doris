@@ -521,8 +521,6 @@ std::pair<MetaServiceCode, std::string> ResourceManager::add_cluster(const std::
         }
     }
 
-    auto refresh_lock = lock_instance_refresh();
-
     std::unique_ptr<Transaction> txn0;
     TxnErrorCode err = txn_kv_->create_txn(&txn0);
     if (err != TxnErrorCode::TXN_OK) {
@@ -638,7 +636,10 @@ std::pair<MetaServiceCode, std::string> ResourceManager::add_cluster(const std::
         return std::make_pair(cast_as<ErrCategory::COMMIT>(err), msg);
     }
 
-    refresh_instance(instance_id, instance);
+    if (auto [code, refresh_msg] = refresh_instance(instance_id); code != MetaServiceCode::OK) {
+        LOG(WARNING) << "failed to refresh_instance after add_cluster, instance_id=" << instance_id
+                     << " code=" << code << " msg=" << refresh_msg;
+    }
 
     return std::make_pair(MetaServiceCode::OK, "");
 }
@@ -676,8 +677,6 @@ std::pair<MetaServiceCode, std::string> ResourceManager::drop_cluster(
         LOG(INFO) << msg;
         return std::make_pair(MetaServiceCode::INVALID_ARGUMENT, msg);
     }
-
-    auto refresh_lock = lock_instance_refresh();
 
     std::unique_ptr<Transaction> txn0;
     TxnErrorCode err = txn_kv_->create_txn(&txn0);
@@ -791,7 +790,10 @@ std::pair<MetaServiceCode, std::string> ResourceManager::drop_cluster(
         return std::make_pair(cast_as<ErrCategory::COMMIT>(err), msg);
     }
 
-    refresh_instance(instance_id, new_instance);
+    if (auto [code, refresh_msg] = refresh_instance(instance_id); code != MetaServiceCode::OK) {
+        LOG(WARNING) << "failed to refresh_instance after drop_cluster, instance_id=" << instance_id
+                     << " code=" << code << " msg=" << refresh_msg;
+    }
 
     return std::make_pair(MetaServiceCode::OK, "");
 }
@@ -814,8 +816,6 @@ std::string ResourceManager::update_cluster(
         LOG(INFO) << msg;
         return msg;
     }
-
-    auto refresh_lock = lock_instance_refresh();
 
     std::unique_ptr<Transaction> txn0;
     TxnErrorCode err = txn_kv_->create_txn(&txn0);
@@ -940,8 +940,10 @@ std::string ResourceManager::update_cluster(
 
     LOG(INFO) << "update cluster instance_id=" << instance_id;
 
-    refresh_instance(instance_id, instance);
-    refresh_lock.unlock();
+    if (auto [code, refresh_msg] = refresh_instance(instance_id); code != MetaServiceCode::OK) {
+        LOG(WARNING) << "failed to refresh_instance after update_cluster, instance_id="
+                     << instance_id << " code=" << code << " msg=" << refresh_msg;
+    }
     TEST_INJECTION_POINT("ResourceManager::node_update:after_refresh");
 
     return msg;
@@ -1059,8 +1061,6 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
         LOG(WARNING) << msg;
         return msg;
     }
-
-    auto refresh_lock = lock_instance_refresh();
 
     std::unique_ptr<Transaction> txn0;
     TxnErrorCode err = txn_kv_->create_txn(&txn0);
@@ -1418,16 +1418,13 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
     }
 
     TEST_SYNC_POINT("ResourceManager::modify_nodes:after_commit_before_publish");
-    refresh_instance(instance_id, instance);
-    refresh_lock.unlock();
+    if (auto [code, refresh_msg] = refresh_instance(instance_id); code != MetaServiceCode::OK) {
+        LOG(WARNING) << "failed to refresh_instance after modify_nodes, instance_id=" << instance_id
+                     << " code=" << code << " msg=" << refresh_msg;
+    }
     TEST_INJECTION_POINT("ResourceManager::node_update:after_refresh");
 
     return "";
-}
-
-std::unique_lock<bthread::Mutex> ResourceManager::lock_instance_refresh() {
-    TEST_SYNC_POINT("ResourceManager::lock_instance_refresh:before_lock");
-    return std::unique_lock<bthread::Mutex>(refresh_mtx_);
 }
 
 std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance(
@@ -1441,7 +1438,8 @@ std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance(
                   << " code=" << std::get<0>(ret0) << " msg=" << std::get<1>(ret0);
     };
 
-    auto refresh_lock = lock_instance_refresh();
+    TEST_SYNC_POINT("ResourceManager::refresh_instance:before_lock");
+    std::lock_guard<bthread::Mutex> refresh_lock(refresh_mtx_);
 
     TEST_SYNC_POINT("ResourceManager::refresh_instance:before_read");
     std::unique_ptr<Transaction> txn0;

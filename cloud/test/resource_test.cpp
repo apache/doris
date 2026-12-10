@@ -1411,12 +1411,11 @@ TEST(ResourceManagerTest, ConcurrentCacheRefreshSerializedWithoutRegression) {
         *cluster->add_nodes() = make_node_pb("opaque_node_0", "10.0.0.1", 9050);
     }
     {
-        auto refresh_lock = resource_mgr->lock_instance_refresh();
         std::unique_ptr<Transaction> txn;
         ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
         txn->put(instance_key({inst_id}), initial_inst.SerializeAsString());
         ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
-        resource_mgr->refresh_instance(inst_id, initial_inst);
+        ASSERT_EQ(resource_mgr->refresh_instance(inst_id).first, MetaServiceCode::OK);
     }
 
     auto* sp = SyncPoint::get_instance();
@@ -1427,10 +1426,10 @@ TEST(ResourceManagerTest, ConcurrentCacheRefreshSerializedWithoutRegression) {
         sp->disable_processing();
     };
 
-    // Part 1: Single-MS concurrent modify_nodes (T1 paused after commit, before publish).
-    // T1 holds refresh_mtx_, so hot-path get_node() stays unblocked (checked with a bounded
-    // worker so a regression fails cleanly instead of hanging), while T2 contends on
-    // refresh_mtx_ and only opens its KV txn after T1 publishes opaque_node_1.
+    // Part 1: Original post-commit race across two concurrent modify_nodes calls.
+    // T1 commits opaque_node_1 and pauses before refreshing cache. T2 commits opaque_node_2 and
+    // finishes refresh_instance(inst_id). When T1 resumes, its 1-arg refresh_instance(inst_id)
+    // reloads the latest KV state under refresh_mtx_ instead of overwriting with stale PB1.
     {
         std::atomic<bool> t1_paused {false};
         std::atomic<bool> release_t1 {false};
@@ -1465,10 +1464,71 @@ TEST(ResourceManagerTest, ConcurrentCacheRefreshSerializedWithoutRegression) {
         if (!wait_until_flag(t1_paused, t1_done)) {
             release_t1.store(true);
             t1.join();
-            FAIL() << "T1 did not pause before publish, err=" << t1_err;
+            FAIL() << "T1 did not pause before refresh, err=" << t1_err;
         }
 
-        // Bounded hot-path lookup on mtx_: must finish while T1 still holds refresh_mtx_.
+        // T2 runs to completion while T1 is paused between commit and refresh.
+        NodeInfo n2 {Role::COMPUTE_NODE, inst_id, cluster_name, cluster_id,
+                     make_node_pb("opaque_node_2", "10.0.0.3", 9050)};
+        ASSERT_EQ(resource_mgr->modify_nodes(inst_id, {n2}, {}), "");
+
+        release_t1.store(true);
+        t1.join();
+        ASSERT_EQ(t1_err, "");
+    }
+
+    std::vector<NodeInfo> nodes;
+    for (const char* uid : {"opaque_node_0", "opaque_node_1", "opaque_node_2"}) {
+        nodes.clear();
+        EXPECT_EQ(resource_mgr->get_node(uid, &nodes), "") << uid;
+        EXPECT_EQ(nodes.size(), 1) << uid;
+    }
+
+    // Part 2: Concurrent refresh_instance(inst_id) serialization + hot-path reader isolation.
+    // R1 reads KV and pauses under refresh_mtx_ before publishing. While R1 holds refresh_mtx_:
+    //  1) Hot-path get_node() completes immediately in a bounded worker (never blocked by lock).
+    //  2) Contending R2 queues at refresh_instance:before_lock and cannot reach before_read.
+    //  3) Remote MS2 commits opaque_node_3 to KV after R2 is queued; once R1 finishes publishing
+    //     its older snapshot and releases refresh_mtx_, R2 opens a fresh KV txn and publishes
+    //     opaque_node_3.
+    {
+        std::atomic<bool> r1_paused {false};
+        std::atomic<bool> release_r1 {false};
+        std::atomic<bool> r1_done {false};
+        sp->set_call_back("ResourceManager::refresh_instance:after_read_before_publish",
+                          [&](auto&&) {
+                              if (!r1_paused.exchange(true)) {
+                                  while (!release_r1.load()) {
+                                      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                                  }
+                              }
+                          });
+        DORIS_CLOUD_DEFER {
+            sp->clear_call_back("ResourceManager::refresh_instance:after_read_before_publish");
+        };
+
+        std::pair<MetaServiceCode, std::string> r1_ret {MetaServiceCode::OK, ""};
+        std::thread r1([&]() {
+            DORIS_CLOUD_DEFER {
+                r1_done.store(true);
+            };
+            r1_ret = resource_mgr->refresh_instance(inst_id);
+        });
+        DORIS_CLOUD_DEFER {
+            release_r1.store(true);
+            if (r1.joinable()) {
+                r1.join();
+            }
+        };
+
+        if (!wait_until_flag(r1_paused, r1_done)) {
+            release_r1.store(true);
+            r1.join();
+            FAIL() << "R1 did not pause before publish, code=" << r1_ret.first
+                   << " msg=" << r1_ret.second;
+        }
+
+        // Bounded hot-path lookup on mtx_: must finish while R1 holds refresh_mtx_.
         {
             std::atomic<bool> hot_done {false};
             std::string hot_err;
@@ -1482,210 +1542,29 @@ TEST(ResourceManagerTest, ConcurrentCacheRefreshSerializedWithoutRegression) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
             }
             if (!hot_done.load()) {
-                release_t1.store(true);
-                t1.join();
+                release_r1.store(true);
+                r1.join();
                 hot_reader.join();
-                FAIL() << "hot-path get_node() blocked while T1 held refresh_mtx_";
+                FAIL() << "hot-path get_node() blocked while R1 held refresh_mtx_";
             }
             hot_reader.join();
             EXPECT_EQ(hot_err, "");
             EXPECT_EQ(hot_nodes.size(), 1);
         }
 
-        std::atomic<bool> t2_at_lock {false};
-        std::atomic<bool> t2_done {false};
-        std::atomic<bool> t2_saw_t1_published {false};
-        std::atomic<bool> t2_entered_before_release {false};
-        sp->set_call_back("ResourceManager::lock_instance_refresh:before_lock",
-                          [&](auto&&) { t2_at_lock.store(true); });
-        sp->set_call_back("modify_nodes:get_instance", [&](auto&&) {
-            if (!release_t1.load()) {
-                t2_entered_before_release.store(true);
-            }
-            std::vector<NodeInfo> probe;
-            if (resource_mgr->get_node("opaque_node_1", &probe).empty() && probe.size() == 1) {
-                t2_saw_t1_published.store(true);
-            }
-        });
-        DORIS_CLOUD_DEFER {
-            sp->clear_call_back("ResourceManager::lock_instance_refresh:before_lock");
-            sp->clear_call_back("modify_nodes:get_instance");
-        };
-
-        std::string t2_err;
-        std::thread t2([&]() {
-            DORIS_CLOUD_DEFER {
-                t2_done.store(true);
-            };
-            NodeInfo n2 {Role::COMPUTE_NODE, inst_id, cluster_name, cluster_id,
-                         make_node_pb("opaque_node_2", "10.0.0.3", 9050)};
-            t2_err = resource_mgr->modify_nodes(inst_id, {n2}, {});
-        });
-        DORIS_CLOUD_DEFER {
-            release_t1.store(true);
-            if (t2.joinable()) {
-                t2.join();
-            }
-        };
-
-        if (!wait_until_flag(t2_at_lock, t2_done)) {
-            release_t1.store(true);
-            t1.join();
-            t2.join();
-            FAIL() << "T2 did not reach lock_instance_refresh, t2_err=" << t2_err;
-        }
-        EXPECT_FALSE(t2_done.load());
-        EXPECT_FALSE(t2_entered_before_release.load());
-
-        release_t1.store(true);
-        t1.join();
-        t2.join();
-        ASSERT_EQ(t1_err, "");
-        ASSERT_EQ(t2_err, "");
-        EXPECT_FALSE(t2_entered_before_release.load());
-        EXPECT_TRUE(t2_saw_t1_published.load());
-    }
-
-    std::vector<NodeInfo> nodes;
-    for (const char* uid : {"opaque_node_0", "opaque_node_1", "opaque_node_2"}) {
-        nodes.clear();
-        EXPECT_EQ(resource_mgr->get_node(uid, &nodes), "") << uid;
-        EXPECT_EQ(nodes.size(), 1) << uid;
-    }
-
-    // Part 2: Cross-MS update while local writer T3 pauses after commit, before publish.
-    // Another MS commits opaque_node_4 directly to KV and triggers a local refresh_instance(id).
-    // Local refresh_instance(id) waits for T3 to publish opaque_node_3 and release refresh_mtx_,
-    // then opens a fresh KV txn and publishes opaque_node_4.
-    {
-        std::atomic<bool> t3_paused {false};
-        std::atomic<bool> release_t3 {false};
-        std::atomic<bool> t3_done {false};
-        sp->set_call_back("ResourceManager::modify_nodes:after_commit_before_publish", [&](auto&&) {
-            if (!t3_paused.exchange(true)) {
-                while (!release_t3.load()) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                }
-            }
-        });
-        DORIS_CLOUD_DEFER {
-            sp->clear_call_back("ResourceManager::modify_nodes:after_commit_before_publish");
-        };
-
-        std::string t3_err;
-        std::thread t3([&]() {
-            DORIS_CLOUD_DEFER {
-                t3_done.store(true);
-            };
-            NodeInfo n3 {Role::COMPUTE_NODE, inst_id, cluster_name, cluster_id,
-                         make_node_pb("opaque_node_3", "10.0.0.4", 9050)};
-            t3_err = resource_mgr->modify_nodes(inst_id, {n3}, {});
-        });
-        DORIS_CLOUD_DEFER {
-            release_t3.store(true);
-            if (t3.joinable()) {
-                t3.join();
-            }
-        };
-
-        if (!wait_until_flag(t3_paused, t3_done)) {
-            release_t3.store(true);
-            t3.join();
-            FAIL() << "T3 did not pause before publish, err=" << t3_err;
-        }
-
-        std::atomic<bool> r1_at_lock {false};
-        std::atomic<bool> r1_done {false};
-        std::atomic<bool> r1_saw_t3_published {false};
-        std::atomic<bool> r1_read_before_release {false};
-        sp->set_call_back("ResourceManager::lock_instance_refresh:before_lock",
-                          [&](auto&&) { r1_at_lock.store(true); });
-        sp->set_call_back("ResourceManager::refresh_instance:before_read", [&](auto&&) {
-            if (!release_t3.load()) {
-                r1_read_before_release.store(true);
-            }
-            std::vector<NodeInfo> probe;
-            if (resource_mgr->get_node("opaque_node_3", &probe).empty() && probe.size() == 1) {
-                r1_saw_t3_published.store(true);
-            }
-        });
-        DORIS_CLOUD_DEFER {
-            sp->clear_call_back("ResourceManager::lock_instance_refresh:before_lock");
-            sp->clear_call_back("ResourceManager::refresh_instance:before_read");
-        };
-
-        std::pair<MetaServiceCode, std::string> r1_ret {MetaServiceCode::OK, ""};
-        std::thread r1([&]() {
-            DORIS_CLOUD_DEFER {
-                r1_done.store(true);
-            };
-            r1_ret = resource_mgr->refresh_instance(inst_id);
-        });
-        DORIS_CLOUD_DEFER {
-            release_t3.store(true);
-            if (r1.joinable()) {
-                r1.join();
-            }
-        };
-
-        if (!wait_until_flag(r1_at_lock, r1_done)) {
-            release_t3.store(true);
-            t3.join();
-            r1.join();
-            FAIL() << "R1 did not reach lock_instance_refresh, code=" << r1_ret.first
-                   << " msg=" << r1_ret.second;
-        }
-        EXPECT_FALSE(r1_done.load());
-        EXPECT_FALSE(r1_read_before_release.load());
-
-        // Simulate remote MS2 committing opaque_node_4 AFTER R1 is already queued on
-        // refresh_mtx_, so R1 can only observe opaque_node_4 if it opens its KV txn after
-        // acquiring refresh_mtx_ (i.e., after T3 finishes publishing opaque_node_3).
-        {
-            std::unique_ptr<Transaction> txn;
-            ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
-            std::string val;
-            ASSERT_EQ(txn->get(instance_key({inst_id}), &val), TxnErrorCode::TXN_OK);
-            InstanceInfoPB remote_pb;
-            ASSERT_TRUE(remote_pb.ParseFromString(val));
-            *remote_pb.mutable_clusters(0)->add_nodes() =
-                    make_node_pb("opaque_node_4", "10.0.0.5", 9050);
-            txn->put(instance_key({inst_id}), remote_pb.SerializeAsString());
-            ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
-        }
-
-        release_t3.store(true);
-        t3.join();
-        r1.join();
-        ASSERT_EQ(t3_err, "");
-        ASSERT_EQ(r1_ret.first, MetaServiceCode::OK) << r1_ret.second;
-        EXPECT_FALSE(r1_read_before_release.load());
-        EXPECT_TRUE(r1_saw_t3_published.load());
-    }
-
-    for (const char* uid : {"opaque_node_3", "opaque_node_4"}) {
-        nodes.clear();
-        EXPECT_EQ(resource_mgr->get_node(uid, &nodes), "") << uid;
-        EXPECT_EQ(nodes.size(), 1) << uid;
-    }
-
-    // Part 3: Delayed 1-arg refresh_instance(inst_id) paused after KV read vs concurrent writer.
-    // Writer T4 contends on refresh_mtx_ before opening its KV txn and only commits/publishes
-    // opaque_node_5 after R2 finishes publishing and releases refresh_mtx_.
-    {
-        std::atomic<bool> r2_paused {false};
-        std::atomic<bool> release_r2 {false};
+        std::atomic<bool> r2_at_lock {false};
         std::atomic<bool> r2_done {false};
-        sp->set_call_back("ResourceManager::refresh_instance:after_read_before_publish",
-                          [&](auto&&) {
-                              if (!r2_paused.exchange(true)) {
-                                  while (!release_r2.load()) {
-                                      std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                                  }
-                              }
-                          });
+        std::atomic<bool> r2_read_before_release {false};
+        sp->set_call_back("ResourceManager::refresh_instance:before_lock",
+                          [&](auto&&) { r2_at_lock.store(true); });
+        sp->set_call_back("ResourceManager::refresh_instance:before_read", [&](auto&&) {
+            if (!release_r1.load()) {
+                r2_read_before_release.store(true);
+            }
+        });
         DORIS_CLOUD_DEFER {
-            sp->clear_call_back("ResourceManager::refresh_instance:after_read_before_publish");
+            sp->clear_call_back("ResourceManager::refresh_instance:before_lock");
+            sp->clear_call_back("ResourceManager::refresh_instance:before_read");
         };
 
         std::pair<MetaServiceCode, std::string> r2_ret {MetaServiceCode::OK, ""};
@@ -1696,69 +1575,146 @@ TEST(ResourceManagerTest, ConcurrentCacheRefreshSerializedWithoutRegression) {
             r2_ret = resource_mgr->refresh_instance(inst_id);
         });
         DORIS_CLOUD_DEFER {
-            release_r2.store(true);
+            release_r1.store(true);
             if (r2.joinable()) {
                 r2.join();
             }
         };
 
-        if (!wait_until_flag(r2_paused, r2_done)) {
-            release_r2.store(true);
+        if (!wait_until_flag(r2_at_lock, r2_done)) {
+            release_r1.store(true);
+            r1.join();
             r2.join();
-            FAIL() << "R2 did not pause before publish, code=" << r2_ret.first
+            FAIL() << "R2 did not reach refresh_instance:before_lock, code=" << r2_ret.first
                    << " msg=" << r2_ret.second;
         }
+        EXPECT_FALSE(r2_done.load());
+        EXPECT_FALSE(r2_read_before_release.load());
 
-        std::atomic<bool> t4_at_lock {false};
-        std::atomic<bool> t4_done {false};
-        std::atomic<bool> t4_entered_before_release {false};
-        sp->set_call_back("ResourceManager::lock_instance_refresh:before_lock",
-                          [&](auto&&) { t4_at_lock.store(true); });
-        sp->set_call_back("modify_nodes:get_instance", [&](auto&&) {
-            if (!release_r2.load()) {
-                t4_entered_before_release.store(true);
-            }
-        });
-        DORIS_CLOUD_DEFER {
-            sp->clear_call_back("ResourceManager::lock_instance_refresh:before_lock");
-            sp->clear_call_back("modify_nodes:get_instance");
-        };
-
-        std::string t4_err;
-        std::thread t4([&]() {
-            DORIS_CLOUD_DEFER {
-                t4_done.store(true);
-            };
-            NodeInfo n5 {Role::COMPUTE_NODE, inst_id, cluster_name, cluster_id,
-                         make_node_pb("opaque_node_5", "10.0.0.6", 9050)};
-            t4_err = resource_mgr->modify_nodes(inst_id, {n5}, {});
-        });
-        DORIS_CLOUD_DEFER {
-            release_r2.store(true);
-            if (t4.joinable()) {
-                t4.join();
-            }
-        };
-
-        if (!wait_until_flag(t4_at_lock, t4_done)) {
-            release_r2.store(true);
-            r2.join();
-            t4.join();
-            FAIL() << "T4 did not reach lock_instance_refresh, t4_err=" << t4_err;
+        // Commit opaque_node_3 AFTER R2 is queued on refresh_mtx_ so R2 only sees it if it
+        // acquires refresh_mtx_ before opening its KV transaction.
+        {
+            std::unique_ptr<Transaction> txn;
+            ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+            std::string val;
+            ASSERT_EQ(txn->get(instance_key({inst_id}), &val), TxnErrorCode::TXN_OK);
+            InstanceInfoPB remote_pb;
+            ASSERT_TRUE(remote_pb.ParseFromString(val));
+            *remote_pb.mutable_clusters(0)->add_nodes() =
+                    make_node_pb("opaque_node_3", "10.0.0.4", 9050);
+            txn->put(instance_key({inst_id}), remote_pb.SerializeAsString());
+            ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
         }
-        EXPECT_FALSE(t4_done.load());
-        EXPECT_FALSE(t4_entered_before_release.load());
 
-        release_r2.store(true);
+        release_r1.store(true);
+        r1.join();
         r2.join();
-        t4.join();
+        ASSERT_EQ(r1_ret.first, MetaServiceCode::OK) << r1_ret.second;
         ASSERT_EQ(r2_ret.first, MetaServiceCode::OK) << r2_ret.second;
-        ASSERT_EQ(t4_err, "");
-        EXPECT_FALSE(t4_entered_before_release.load());
+        EXPECT_FALSE(r2_read_before_release.load());
     }
 
     nodes.clear();
-    EXPECT_EQ(resource_mgr->get_node("opaque_node_5", &nodes), "");
+    EXPECT_EQ(resource_mgr->get_node("opaque_node_3", &nodes), "");
+    EXPECT_EQ(nodes.size(), 1);
+
+    // Part 3: Delayed refresh_instance(inst_id) paused under refresh_mtx_ vs concurrent writer.
+    // Writer T3 commits opaque_node_4 without blocking on refresh_mtx_, then waits on
+    // refresh_mtx_ inside its post-commit refresh_instance(inst_id) until R3 finishes publishing,
+    // ensuring R3's older snapshot never overwrites opaque_node_4.
+    {
+        std::atomic<bool> r3_paused {false};
+        std::atomic<bool> release_r3 {false};
+        std::atomic<bool> r3_done {false};
+        sp->set_call_back("ResourceManager::refresh_instance:after_read_before_publish",
+                          [&](auto&&) {
+                              if (!r3_paused.exchange(true)) {
+                                  while (!release_r3.load()) {
+                                      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                                  }
+                              }
+                          });
+        DORIS_CLOUD_DEFER {
+            sp->clear_call_back("ResourceManager::refresh_instance:after_read_before_publish");
+        };
+
+        std::pair<MetaServiceCode, std::string> r3_ret {MetaServiceCode::OK, ""};
+        std::thread r3([&]() {
+            DORIS_CLOUD_DEFER {
+                r3_done.store(true);
+            };
+            r3_ret = resource_mgr->refresh_instance(inst_id);
+        });
+        DORIS_CLOUD_DEFER {
+            release_r3.store(true);
+            if (r3.joinable()) {
+                r3.join();
+            }
+        };
+
+        if (!wait_until_flag(r3_paused, r3_done)) {
+            release_r3.store(true);
+            r3.join();
+            FAIL() << "R3 did not pause before publish, code=" << r3_ret.first
+                   << " msg=" << r3_ret.second;
+        }
+
+        std::atomic<bool> t3_committed {false};
+        std::atomic<bool> t3_at_lock {false};
+        std::atomic<bool> t3_done {false};
+        std::atomic<bool> t3_read_before_release {false};
+        sp->set_call_back("ResourceManager::modify_nodes:after_commit_before_publish",
+                          [&](auto&&) { t3_committed.store(true); });
+        sp->set_call_back("ResourceManager::refresh_instance:before_lock",
+                          [&](auto&&) { t3_at_lock.store(true); });
+        sp->set_call_back("ResourceManager::refresh_instance:before_read", [&](auto&&) {
+            if (!release_r3.load()) {
+                t3_read_before_release.store(true);
+            }
+        });
+        DORIS_CLOUD_DEFER {
+            sp->clear_call_back("ResourceManager::modify_nodes:after_commit_before_publish");
+            sp->clear_call_back("ResourceManager::refresh_instance:before_lock");
+            sp->clear_call_back("ResourceManager::refresh_instance:before_read");
+        };
+
+        std::string t3_err;
+        std::thread t3([&]() {
+            DORIS_CLOUD_DEFER {
+                t3_done.store(true);
+            };
+            NodeInfo n4 {Role::COMPUTE_NODE, inst_id, cluster_name, cluster_id,
+                         make_node_pb("opaque_node_4", "10.0.0.5", 9050)};
+            t3_err = resource_mgr->modify_nodes(inst_id, {n4}, {});
+        });
+        DORIS_CLOUD_DEFER {
+            release_r3.store(true);
+            if (t3.joinable()) {
+                t3.join();
+            }
+        };
+
+        if (!wait_until_flag(t3_at_lock, t3_done)) {
+            release_r3.store(true);
+            r3.join();
+            t3.join();
+            FAIL() << "T3 did not reach refresh_instance:before_lock, t3_err=" << t3_err;
+        }
+        // T3 committed KV while R3 still held refresh_mtx_, proving write txns do not block on it.
+        EXPECT_TRUE(t3_committed.load());
+        EXPECT_FALSE(t3_done.load());
+        EXPECT_FALSE(t3_read_before_release.load());
+
+        release_r3.store(true);
+        r3.join();
+        t3.join();
+        ASSERT_EQ(r3_ret.first, MetaServiceCode::OK) << r3_ret.second;
+        ASSERT_EQ(t3_err, "");
+        EXPECT_FALSE(t3_read_before_release.load());
+    }
+
+    nodes.clear();
+    EXPECT_EQ(resource_mgr->get_node("opaque_node_4", &nodes), "");
     EXPECT_EQ(nodes.size(), 1);
 }
 
