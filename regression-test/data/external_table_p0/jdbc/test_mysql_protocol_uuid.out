@@ -40,3 +40,44 @@ deep	array<array<array<uuid>>>	Yes	true	\N
 3
 4
 
+-- !array_cast_oracle --
+1
+3
+
+-- !array_cast_ne --
+1
+3
+
+-- !array_cast_ne_limit --
+1
+
+-- !array_cast_ne_reversed --
+1
+3
+
+-- !array_cast_and --
+1
+
+-- !array_cast_or --
+1
+3
+4
+
+-- !nested_array_cast_ne --
+1
+3
+
+-- !array_cast_to_uuid --
+1
+2
+3
+5
+6
+
+-- !array_cast_identity --
+1
+2
+3
+5
+6
+

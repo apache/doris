@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.hudi;
 
+import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 
 import java.util.Objects;
@@ -33,6 +34,7 @@ public class HudiColumnHandle implements ConnectorColumnHandle {
     private final String name;
     private final String typeName;
     private final boolean isPartitionKey;
+    private final boolean requiresUuidReader;
     // Hudi InternalSchema field id (stable across renames), sourced from the mode-aware InternalSchema and
     // threaded here by HudiConnectorMetadata.getColumnHandles. ConnectorColumn.UNSET_UNIQUE_ID (-1) when no id
     // was resolved (e.g. a _hoodie_* meta column absent from a commit-metadata schema). BE's field-id mode is
@@ -44,10 +46,30 @@ public class HudiColumnHandle implements ConnectorColumnHandle {
     private final int fieldId;
 
     public HudiColumnHandle(String name, String typeName, boolean isPartitionKey, int fieldId) {
+        this(name, typeName, isPartitionKey, fieldId, "UUID".equalsIgnoreCase(typeName));
+    }
+
+    public HudiColumnHandle(String name, ConnectorType type, boolean isPartitionKey, int fieldId) {
+        this(name, type.getTypeName(), isPartitionKey, fieldId, containsUuid(type));
+    }
+
+    private HudiColumnHandle(String name, String typeName, boolean isPartitionKey, int fieldId,
+            boolean requiresUuidReader) {
         this.name = Objects.requireNonNull(name);
         this.typeName = Objects.requireNonNull(typeName);
         this.isPartitionKey = isPartitionKey;
         this.fieldId = fieldId;
+        this.requiresUuidReader = requiresUuidReader;
+    }
+
+    private static boolean containsUuid(ConnectorType type) {
+        // The root name ARRAY/MAP/STRUCT loses its UUID children; retain the reader requirement first.
+        return "UUID".equalsIgnoreCase(type.getTypeName()) || type.getChildren().stream()
+                .anyMatch(HudiColumnHandle::containsUuid);
+    }
+
+    public boolean requiresUuidReader() {
+        return requiresUuidReader;
     }
 
     public String getName() {

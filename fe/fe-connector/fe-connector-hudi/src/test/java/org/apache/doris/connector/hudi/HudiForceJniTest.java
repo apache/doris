@@ -17,7 +17,17 @@
 
 package org.apache.doris.connector.hudi;
 
+import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorTableSchema;
+import org.apache.doris.connector.spi.ConnectorType;
+import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
+import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
+import org.apache.doris.connector.spi.scan.ConnectorScanRange;
+import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
+import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRangeParams;
@@ -28,8 +38,10 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Tests the {@code force_jni_scanner} escape hatch (legacy {@code HudiScanNode.canUseNativeReader()} /
@@ -59,6 +71,145 @@ public class HudiForceJniTest {
                 Assertions.assertEquals(!forceJni && parquet, params.isContainsNativeParquet(),
                         inputFormat + ", force_jni_scanner=" + forceJni);
             }
+        }
+    }
+
+    @Test
+    public void uuidJniScanRejectsUnverifiedBackendsBeforePlanning() {
+        HudiScanPlanProvider provider = new HudiScanPlanProvider(Collections.emptyMap(), null);
+        HudiTableHandle table = new HudiTableHandle.Builder("db", "t", "s3://bucket/t", "MERGE_ON_READ").build();
+        ConnectorSession session = sessionWithProps(Collections.singletonMap("force_jni_scanner", "true"));
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> provider.planScan(session, ConnectorScanRequest.builder(table,
+                        Collections.singletonList(new HudiColumnHandle("u", "UUID", false, 0))).build()));
+        Assertions.assertTrue(error.getMessage().contains("hudi-uuid-reader"), error.getMessage());
+    }
+
+    @Test
+    public void nestedUuidProjectionRequiresCapabilityForNativeAndJniPlanning() {
+        ConnectorType uuid = ConnectorType.of("UUID");
+        for (ConnectorType type : Arrays.asList(uuid, ConnectorType.arrayOf(uuid),
+                ConnectorType.mapOf(uuid, ConnectorType.of("STRING")),
+                ConnectorType.mapOf(ConnectorType.of("STRING"), ConnectorType.arrayOf(uuid)),
+                ConnectorType.structOf(Collections.singletonList("ids"),
+                        Collections.singletonList(ConnectorType.arrayOf(uuid))))) {
+            HudiTableHandle table = new HudiTableHandle.Builder("db", "t", "s3://bucket/t", "COPY_ON_WRITE").build();
+            HudiConnectorMetadata metadata = new HudiConnectorMetadata(null, HudiTestProperties.minimal(),
+                    HudiMetaClientExecutor.inline()) {
+                @Override
+                public ConnectorTableSchema getTableSchema(ConnectorSession session, ConnectorTableHandle handle) {
+                    return new ConnectorTableSchema("t", Arrays.asList(
+                            new ConnectorColumn("value", type, null, true, null),
+                            new ConnectorColumn("id", ConnectorType.of("INT"), null, true, null)),
+                            "hudi", Collections.emptyMap());
+                }
+            };
+            List<ConnectorColumnHandle> columns = Collections.singletonList(
+                    metadata.getColumnHandles(null, table).get("value"));
+            Assertions.assertTrue(((HudiColumnHandle) columns.get(0)).requiresUuidReader());
+            for (boolean forceJni : Arrays.asList(false, true)) {
+                Map<String, String> properties = Collections.singletonMap("force_jni_scanner", String.valueOf(forceJni));
+                CompatibilityProvider provider = new CompatibilityProvider();
+                ConnectorSession legacy = sessionWithProps(properties);
+                Assertions.assertThrows(DorisConnectorException.class,
+                        () -> provider.planScan(legacy, ConnectorScanRequest.builder(table, columns).build()));
+                ConnectorSession capable = sessionWithProps(properties, Collections.singleton("hudi-uuid-reader"));
+                Map<String, String> scanProperties = provider.getScanNodeProperties(
+                        capable, table, columns, Optional.empty());
+                Assertions.assertEquals("Hudi UUID reads",
+                        scanProperties.get(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS));
+                // The actual request intersection is authoritative, even if a session previously saw support.
+                Assertions.assertThrows(DorisConnectorException.class,
+                        () -> provider.planScan(capable, ConnectorScanRequest.builder(table, columns).build()));
+                Assertions.assertEquals(0, provider.planned);
+                provider.planScan(capable, ConnectorScanRequest.builder(table, columns)
+                        .backendCapabilities(Collections.singleton("hudi-uuid-reader")).build());
+                Assertions.assertEquals(1, provider.planned);
+                List<ConnectorColumnHandle> ordinary = Collections.singletonList(
+                        metadata.getColumnHandles(null, table).get("id"));
+                Assertions.assertFalse(provider.getScanNodeProperties(legacy, table, ordinary, Optional.empty())
+                        .containsKey(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS));
+                provider.planScan(legacy, ConnectorScanRequest.builder(table, ordinary).build());
+                Assertions.assertEquals(2, provider.planned);
+            }
+        }
+    }
+
+    @Test
+    public void preProjectionPropertiesDoNotBlockOrdinaryReadsOnLegacyBackends() {
+        HudiTableHandle table = new HudiTableHandle.Builder("db", "t", "s3://bucket/t", "COPY_ON_WRITE").build();
+        ConnectorColumnHandle id = new HudiColumnHandle("id", "INT", false, 0);
+        ConnectorColumnHandle uuid = new HudiColumnHandle("u", ConnectorType.arrayOf(ConnectorType.of("UUID")), false, 1);
+        for (boolean forceJni : Arrays.asList(false, true)) {
+            CompatibilityProvider provider = new CompatibilityProvider();
+            ConnectorSession legacy = sessionWithProps(Map.of("force_jni_scanner", String.valueOf(forceJni)));
+            // initSchemaParams can request properties before Nereids removes the unread UUID slot.
+            Assertions.assertDoesNotThrow(() -> provider.getScanNodeProperties(
+                    legacy, table, Arrays.asList(id, uuid), Optional.empty()));
+            Map<String, String> finalized = provider.getScanNodeProperties(
+                    legacy, table, Collections.singletonList(id), Optional.empty());
+            Assertions.assertFalse(finalized.containsKey(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS));
+            provider.planScan(legacy, ConnectorScanRequest.builder(table, Collections.singletonList(id)).build());
+            Assertions.assertEquals(1, provider.planned);
+            Assertions.assertThrows(DorisConnectorException.class, () -> provider.planScan(
+                    legacy, ConnectorScanRequest.builder(table, Collections.singletonList(uuid)).build()));
+            Assertions.assertEquals(1, provider.planned);
+        }
+    }
+
+    @Test
+    public void historicalUuidHandlesUseThePinnedSchemaForAdmission() {
+        HudiTableHandle table = new HudiTableHandle.Builder("db", "t", "s3://bucket/t", "COPY_ON_WRITE").build();
+        HudiConnectorMetadata metadata = new HudiConnectorMetadata(null, HudiTestProperties.minimal(),
+                HudiMetaClientExecutor.inline()) {
+            @Override
+            public ConnectorTableSchema getTableSchema(ConnectorSession session, ConnectorTableHandle handle) {
+                return fixtureSchema(ConnectorType.of("STRING"));
+            }
+
+            @Override
+            public ConnectorTableSchema getTableSchema(ConnectorSession session, ConnectorTableHandle handle,
+                    ConnectorMvccSnapshot snapshot) {
+                return fixtureSchema(ConnectorType.arrayOf(ConnectorType.of("UUID")));
+            }
+
+            private ConnectorTableSchema fixtureSchema(ConnectorType type) {
+                return new ConnectorTableSchema("t", Collections.singletonList(
+                        new ConnectorColumn("value", type, null, true, null)), "hudi", Collections.emptyMap());
+            }
+        };
+        HudiColumnHandle latest = (HudiColumnHandle) metadata.getColumnHandles(null, table).get("value");
+        Assertions.assertFalse(latest.requiresUuidReader());
+        HudiColumnHandle historical = (HudiColumnHandle) metadata.getColumnHandles(null, table,
+                ConnectorMvccSnapshot.builder().snapshotId(1).schemaId(1).build()).get("value");
+        Assertions.assertTrue(historical.requiresUuidReader());
+        Assertions.assertThrows(DorisConnectorException.class, () -> new CompatibilityProvider()
+                .planScan(sessionWithProps(Collections.emptyMap()), ConnectorScanRequest.builder(table,
+                        Collections.singletonList(historical)).build()));
+    }
+
+    private static final class CompatibilityProvider extends HudiScanPlanProvider {
+        private int planned;
+
+        private CompatibilityProvider() {
+            super(Collections.emptyMap(), null);
+        }
+
+        @Override
+        HudiStatementTable resolveHudiTable(ConnectorSession session, HudiTableHandle table) {
+            return null;
+        }
+
+        @Override
+        Optional<String> schemaEvolutionDict(HudiStatementTable table, HudiTableHandle handle,
+                List<ConnectorColumnHandle> columns) {
+            return Optional.empty();
+        }
+
+        @Override
+        List<ConnectorScanRange> doPlanScan(ConnectorSession session, ConnectorScanRequest request) {
+            planned++;
+            return Collections.emptyList();
         }
     }
 
@@ -138,7 +289,16 @@ public class HudiForceJniTest {
     }
 
     private static ConnectorSession sessionWithProps(Map<String, String> sessionProps) {
+        return sessionWithProps(sessionProps, Collections.emptySet());
+    }
+
+    private static ConnectorSession sessionWithProps(Map<String, String> sessionProps, Set<String> capabilities) {
         return new ConnectorSession() {
+            @Override
+            public Set<String> getBackendCapabilities() {
+                return capabilities;
+            }
+
             @Override
             public String getQueryId() {
                 return "q";

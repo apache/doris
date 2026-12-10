@@ -3128,9 +3128,28 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         // Erasing UUID-to-text casts lets a remote UUID comparator coerce compact text, losing rows.
         // Keep nonidentity conversions and their LIMIT local before the neutral converter strips them.
         expr.collect(node -> node instanceof CastExpr
-                && (node.getType().isUuid() || node.getChild(0).getType().isUuid())
+                && (containsUuidType(node.getType()) || containsUuidType(node.getChild(0).getType()))
                 && !node.getType().equals(node.getChild(0).getType()), casts);
         return !casts.isEmpty();
+    }
+
+    private static boolean containsUuidType(Type type) {
+        // ARRAY<UUID> to ARRAY<STRING> changes element comparison just like a scalar UUID cast.
+        // The outer kind stays ARRAY, so the complex-kind guard alone cannot protect this conversion.
+        if (type.isUuid()) {
+            return true;
+        }
+        if (type instanceof ArrayType) {
+            return containsUuidType(((ArrayType) type).getItemType());
+        }
+        if (type instanceof MapType) {
+            MapType map = (MapType) type;
+            return containsUuidType(map.getKeyType()) || containsUuidType(map.getValueType());
+        }
+        if (type instanceof StructType) {
+            return ((StructType) type).getFields().stream().anyMatch(field -> containsUuidType(field.getType()));
+        }
+        return false;
     }
 
     static boolean containsTimestampTzCast(Expr expr) {

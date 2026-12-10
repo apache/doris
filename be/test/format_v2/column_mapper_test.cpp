@@ -2304,6 +2304,84 @@ TEST_F(ColumnMapperCastTest, NullableFileRootsKeepRequiredPredicatesAboveReader)
     }
 }
 
+TEST_F(ColumnMapperCastTest, ProjectedRequiredRootBlocksFilteringOnAnotherColumn) {
+    const auto id = name_col("id", i32());
+    for (const auto& value_type : {DataTypePtr(std::make_shared<DataTypeUUID>()), varbinary()}) {
+        const auto value = name_col("value", value_type);
+        auto file_id = name_col("id", make_nullable(i32()), 0);
+        file_id.physical_nullable = false;
+        for (bool project_value : {false, true}) {
+            for (bool physical_optional : {false, true}) {
+                auto file_value = name_col("value", make_nullable(value.type), 1);
+                file_value.physical_nullable = physical_optional;
+                const auto slot = table_slot(0, 0, id.type, "id");
+                TableFilter filter {.conjunct = VExprContext::create_shared(binary_predicate(
+                                            TExprOpcode::EQ, slot,
+                                            literal(id.type, Field::create_field<TYPE_INT>(2)))),
+                                    .global_indices = {GlobalIndex(0)}};
+                const std::vector<ColumnDefinition> projected =
+                        project_value ? std::vector {id, value} : std::vector {id};
+                TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
+                ASSERT_TRUE(mapper.create_mapping(projected, {}, {file_id, file_value}).ok());
+                FileScanRequest request;
+                ASSERT_TRUE(mapper.create_scan_request({filter}, projected, &request, &state).ok());
+                // id=2 cannot hide a NULL in another projected required root. Unused roots and
+                // physically REQUIRED UUIDs do not need this validation barrier.
+                EXPECT_EQ(project_value && physical_optional, request.conjuncts.empty());
+            }
+        }
+    }
+}
+
+TEST_F(ColumnMapperCastTest, ProjectedRequiredChildBlocksFilteringOnAnotherColumn) {
+    const auto id = name_col("id", i32());
+    auto value = struct_name_col("value", {name_col("child", i32())});
+    value.type = make_nullable(value.type);
+    auto file_id = name_col("id", make_nullable(i32()), 0);
+    file_id.physical_nullable = false;
+    for (bool project_value : {false, true}) {
+        for (bool physical_optional : {false, true}) {
+            auto file_value =
+                    struct_name_col("value", {name_col("child", make_nullable(i32()), 0)}, 1);
+            file_value.type = make_nullable(file_value.type);
+            file_value.physical_nullable = true;
+            file_value.children[0].physical_nullable = physical_optional;
+            const auto slot = table_slot(0, 0, id.type, "id");
+            TableFilter filter {.conjunct = VExprContext::create_shared(binary_predicate(
+                                        TExprOpcode::EQ, slot,
+                                        literal(id.type, Field::create_field<TYPE_INT>(2)))),
+                                .global_indices = {GlobalIndex(0)}};
+            const std::vector<ColumnDefinition> projected =
+                    project_value ? std::vector {id, value} : std::vector {id};
+            TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
+            ASSERT_TRUE(mapper.create_mapping(projected, {}, {file_id, file_value}).ok());
+            FileScanRequest request;
+            ASSERT_TRUE(mapper.create_scan_request({filter}, projected, &request, &state).ok());
+            // A nullable struct parent does not permit NULL in a required child of a present parent.
+            EXPECT_EQ(project_value && physical_optional, request.conjuncts.empty());
+        }
+    }
+}
+
+TEST_F(ColumnMapperCastTest, ProjectedNullableCastRetainsIndependentFiltering) {
+    const auto id = name_col("id", i32());
+    const auto value = name_col("value", make_nullable(i32()));
+    auto file_id = name_col("id", make_nullable(i32()), 0);
+    file_id.physical_nullable = false;
+    const auto file_value = name_col("value", make_nullable(i64()), 1);
+    const auto slot = table_slot(0, 0, id.type, "id");
+    TableFilter filter {
+            .conjunct = VExprContext::create_shared(binary_predicate(
+                    TExprOpcode::EQ, slot, literal(id.type, Field::create_field<TYPE_INT>(2)))),
+            .global_indices = {GlobalIndex(0)}};
+    TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
+    ASSERT_TRUE(mapper.create_mapping({id, value}, {}, {file_id, file_value}).ok());
+    FileScanRequest request;
+    ASSERT_TRUE(mapper.create_scan_request({filter}, {id, value}, &request, &state).ok());
+    // A narrowing conversion may yield NULL here because the table value is nullable.
+    ASSERT_EQ(1, request.conjuncts.size());
+}
+
 TEST_F(ColumnMapperCastTest, ParquetPhysicalNullabilityControlsRequiredRootLocalization) {
     for (bool physical_optional : {false, true}) {
         tparquet::SchemaElement root;

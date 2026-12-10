@@ -160,6 +160,7 @@ public class Backend implements Writable {
     private transient volatile long fileEncryptionHeartbeatTimeMs;
     private transient volatile long lanceApproxModeHeartbeatTimeMs;
     private transient volatile long nativeAvroHeartbeatTimeMs;
+    private transient volatile long hudiUuidHeartbeatTimeMs;
     // from config::pipeline_executor_size , default equal cpuCores
     @SerializedName("pipelineExecutorSize")
     private int pipelineExecutorSize = 1;
@@ -308,6 +309,12 @@ public class Backend implements Writable {
         if (isAlive() && avroHeartbeat >= PROCESS_START_TIME_MS
                 && Math.abs(System.currentTimeMillis() - avroHeartbeat) <= 3_000L * Config.heartbeat_interval_second) {
             capabilities.add("native-avro-reader");
+        }
+        // A previous image or stale heartbeat cannot attest the current Hudi scanner's vector layout.
+        long hudiHeartbeat = hudiUuidHeartbeatTimeMs;
+        if (isAlive() && hudiHeartbeat >= PROCESS_START_TIME_MS
+                && Math.abs(System.currentTimeMillis() - hudiHeartbeat) <= 3_000L * Config.heartbeat_interval_second) {
+            capabilities.add("hudi-uuid-reader");
         }
         return Collections.unmodifiableSet(capabilities);
     }
@@ -943,6 +950,11 @@ public class Backend implements Writable {
         nativeAvroHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
                 && hbResponse.isNativeAvroReaderSupported() ? hbResponse.getHbTime() : 0;
         isChanged |= previousAvroCapabilityTime != 0 || nativeAvroHeartbeatTimeMs != 0;
+        long previousHudiCapabilityTime = hudiUuidHeartbeatTimeMs;
+        // Revoke UUID transport admission even during the ordinary heartbeat liveness grace period.
+        hudiUuidHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
+                && hbResponse.isHudiUuidReaderSupported() ? hbResponse.getHbTime() : 0;
+        isChanged |= previousHudiCapabilityTime != 0 || hudiUuidHeartbeatTimeMs != 0;
         if (hbResponse.getStatus() == HbStatus.OK) {
             // An absent capability also clears support after a downgrade or legacy heartbeat replay.
             if (supportsPaimonRustReader != hbResponse.isPaimonRustReaderSupported()) {

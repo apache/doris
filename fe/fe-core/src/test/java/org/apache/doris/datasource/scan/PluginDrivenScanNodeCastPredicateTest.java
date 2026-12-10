@@ -64,7 +64,7 @@ public class PluginDrivenScanNodeCastPredicateTest extends TestWithFeService {
         FeConstants.runningUnitTest = true;
         createDatabase("db1");
         createTables("create table db1.cast_predicates (id int, code string, amount decimal(10, 2),"
-                + " arr array<int>, m map<string, int>, s struct<f:int>, u uuid)"
+                + " arr array<int>, m map<string, int>, s struct<f:int>, u uuid, au array<uuid>, atxt array<string>, mu map<string,array<uuid>>, st struct<f:array<uuid>>)"
                 + " distributed by hash(id) properties('replication_num' = '1')");
     }
 
@@ -197,6 +197,44 @@ public class PluginDrivenScanNodeCastPredicateTest extends TestWithFeService {
         Assertions.assertTrue(filter.isPresent());
         Assertions.assertEquals(Collections.singletonList(plainIndex),
                 Deencapsulation.getField(node, "filteredToOriginalIndex"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"cast(au as array<string>) <> atxt", "atxt <> cast(au as array<string>)",
+            "cast(atxt as array<uuid>) = au", "cast(mu as map<string,array<string>>) is not null",
+            "cast(st as struct<f:array<string>>) is not null",
+            "cast(au as array<string>) <> atxt or id = 1"})
+    public void nestedUuidValueCastsStayLocal(String predicate) throws Exception {
+        List<Expr> conjuncts = planConjuncts(predicate);
+        Assertions.assertTrue(conjuncts.stream().anyMatch(PluginDrivenScanNode::containsCastExpr), predicate);
+        List<Expr> before = Expr.cloneList(conjuncts);
+        PluginDrivenScanNode node = nodeWith(conjuncts, true);
+        Optional<ConnectorExpression> filter = Deencapsulation.invoke(node, "buildRemainingFilter");
+        Assertions.assertFalse(filter.isPresent(), predicate);
+        Assertions.assertEquals(Collections.emptyList(),
+                Deencapsulation.getField(node, "filteredToOriginalIndex"), predicate);
+        Assertions.assertEquals(before, conjuncts, predicate);
+    }
+
+    @Test
+    public void nestedUuidCastKeepsIndependentConjunctPushable() throws Exception {
+        List<Expr> conjuncts = planConjuncts("cast(au as array<string>) <> atxt and id = 1");
+        int plainIndex = PluginDrivenScanNode.containsCastExpr(conjuncts.get(0)) ? 1 : 0;
+        PluginDrivenScanNode node = nodeWith(conjuncts, true);
+        Optional<ConnectorExpression> filter = Deencapsulation.invoke(node, "buildRemainingFilter");
+        Assertions.assertTrue(filter.isPresent());
+        Assertions.assertEquals(Collections.singletonList(plainIndex),
+                Deencapsulation.getField(node, "filteredToOriginalIndex"));
+    }
+
+    @Test
+    public void identityNestedUuidCastRemainsPushable() throws Exception {
+        List<Expr> conjuncts = planConjuncts("cast(au as array<uuid>) = au");
+        Assertions.assertFalse(conjuncts.stream().anyMatch(PluginDrivenScanNode::containsUuidValueCast));
+        PluginDrivenScanNode node = nodeWith(conjuncts, true);
+        Optional<ConnectorExpression> filter = Deencapsulation.invoke(node, "buildRemainingFilter");
+        Assertions.assertTrue(filter.isPresent());
+        Assertions.assertNull(Deencapsulation.getField(node, "filteredToOriginalIndex"));
     }
 
     private List<Expr> planConjuncts(String predicate) throws Exception {

@@ -26,6 +26,7 @@ import org.apache.hadoop.hive.conf.HiveConf;
 import org.apache.hadoop.hive.metastore.HiveMetaStoreClient;
 import org.apache.hadoop.hive.metastore.api.Database;
 import org.apache.hadoop.hive.metastore.api.FieldSchema;
+import org.apache.hadoop.hive.metastore.api.Partition;
 import org.apache.hadoop.hive.metastore.api.SerDeInfo;
 import org.apache.hadoop.hive.metastore.api.StorageDescriptor;
 import org.apache.hadoop.hive.metastore.api.Table;
@@ -45,6 +46,7 @@ import org.apache.hudi.common.model.HoodieAvroIndexedRecord;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieDeltaWriteStat;
 import org.apache.hudi.common.model.HoodieLogFile;
+import org.apache.hudi.common.model.HoodiePartitionMetadata;
 import org.apache.hudi.common.model.HoodieRecord;
 import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.model.HoodieWriteStat;
@@ -70,7 +72,9 @@ import org.apache.hudi.storage.StoragePath;
 import org.apache.hudi.storage.hadoop.HadoopStorageConfiguration;
 import org.apache.orc.CompressionKind;
 import org.apache.parquet.avro.AvroParquetWriter;
+import org.apache.parquet.avro.AvroParquetReader;
 import org.apache.parquet.hadoop.ParquetWriter;
+import org.apache.parquet.hadoop.ParquetReader;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -80,6 +84,7 @@ import java.util.Collections;
 import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 
@@ -198,6 +203,60 @@ public class CreateHudiUuidFixtures {
             register(conf, args[1], databasePath, name, tablePath, true, false, false);
         }
         System.out.println("HUDI_UUID_VERIFIED " + name + " 3");
+        name = "uuid_partition_spellings_cow";
+        tablePath = new Path(databasePath, name);
+        createPartitionedTable(conf, tablePath, name);
+        if ("register".equals(args[2])) {
+            register(conf, args[1], databasePath, name, tablePath, true, false, false, true);
+        }
+        System.out.println("HUDI_UUID_VERIFIED " + name + " 3");
+    }
+
+    private static List<String> uuidPartitionPaths() {
+        return Arrays.asList("u=" + NORMAL.toUpperCase(Locale.ROOT), "u=" + NORMAL.replace("-", ""), "u=" + HIGH);
+    }
+
+    private static void createPartitionedTable(Configuration conf, Path path, String name) throws Exception {
+        Schema schema = schema(name, true);
+        HoodieTableMetaClient meta = HoodieTableMetaClient.newTableBuilder()
+                .setTableType(HoodieTableType.COPY_ON_WRITE).setTableName(name).setRecordKeyFields("id")
+                .setPopulateMetaFields(true).setPartitionFields("u").setHiveStylePartitioningEnable(true)
+                .setUrlEncodePartitioning(false).setRecordMergeMode(RecordMergeMode.COMMIT_TIME_ORDERING)
+                .setTableCreateSchema(schema.toString()).setBaseFileFormat("PARQUET")
+                .initTable(new HadoopStorageConfiguration(conf), path.toString());
+        List<HoodieWriteStat> stats = new ArrayList<>();
+        int id = 0;
+        for (String partition : uuidPartitionPaths()) {
+            Path directory = new Path(path, partition);
+            String fileId = FILE_ID + "-" + ++id;
+            String baseName = FSUtils.makeBaseFileName(FIRST, "0-0-0", fileId, ".parquet");
+            GenericRecord record = row(schema, id, id == 3 ? HIGH : NORMAL, FIRST, baseName);
+            record.put("_hoodie_partition_path", partition);
+            try (ParquetWriter<GenericRecord> writer = AvroParquetWriter.<GenericRecord>builder(new Path(directory, baseName))
+                    .withSchema(schema).withConf(conf).build()) {
+                writer.write(record);
+            }
+            // Read the actual writer output independently of Doris, including the exact physical path.
+            try (ParquetReader<GenericRecord> reader = AvroParquetReader.<GenericRecord>builder(new Path(directory, baseName))
+                    .withConf(conf).build()) {
+                GenericRecord actual = reader.read();
+                String expectedUuid = id == 3 ? HIGH : NORMAL;
+                if (!Integer.valueOf(id).equals(actual.get("id"))
+                        || !partition.equals(actual.get("_hoodie_partition_path").toString())
+                        || !uuidValue(actual.getSchema().getField("u").schema(), expectedUuid).equals(actual.get("u"))
+                        || reader.read() != null) {
+                    throw new AssertionError("Partition file differs: " + actual);
+                }
+            }
+            new HoodiePartitionMetadata(meta.getStorage(), FIRST, meta.getBasePath(),
+                    new StoragePath(directory.toString()), Option.empty()).trySave();
+            HoodieWriteStat stat = new HoodieWriteStat();
+            stat.setFileId(fileId);
+            stat.setPartitionPath(partition);
+            stat.setPath(partition + "/" + baseName);
+            stats.add(stat);
+        }
+        complete(meta, schema, false, FIRST, stats);
     }
 
     private static Schema schema(String name, boolean fixed) {
@@ -355,6 +414,11 @@ public class CreateHudiUuidFixtures {
 
     private static void complete(HoodieTableMetaClient meta, Schema schema, boolean mor, String time,
             HoodieWriteStat stat) {
+        complete(meta, schema, mor, time, Collections.singletonList(stat));
+    }
+
+    private static void complete(HoodieTableMetaClient meta, Schema schema, boolean mor, String time,
+            List<HoodieWriteStat> stats) {
         String action = mor ? HoodieTimeline.DELTA_COMMIT_ACTION : HoodieTimeline.COMMIT_ACTION;
         HoodieActiveTimeline timeline = meta.getActiveTimeline();
         InstantGenerator instants = meta.getInstantGenerator();
@@ -363,7 +427,9 @@ public class CreateHudiUuidFixtures {
         HoodieCommitMetadata metadata = new HoodieCommitMetadata();
         metadata.setOperationType(WriteOperationType.UPSERT);
         metadata.addMetadata(HoodieCommitMetadata.SCHEMA_KEY, schema.toString());
-        metadata.addWriteStat("", stat);
+        for (HoodieWriteStat stat : stats) {
+            metadata.addWriteStat(stat.getPartitionPath(), stat);
+        }
         timeline.saveAsComplete(instants.createNewInstant(State.INFLIGHT, action, time), Option.of(metadata));
     }
 
@@ -449,6 +515,11 @@ public class CreateHudiUuidFixtures {
 
     private static void register(Configuration conf, String database, Path databasePath, String name,
             Path tablePath, boolean fixed, boolean mor, boolean orc) throws Exception {
+        register(conf, database, databasePath, name, tablePath, fixed, mor, orc, false);
+    }
+
+    private static void register(Configuration conf, String database, Path databasePath, String name,
+            Path tablePath, boolean fixed, boolean mor, boolean orc, boolean partitioned) throws Exception {
         HiveMetaStoreClient client = new HiveMetaStoreClient(new HiveConf(conf, CreateHudiUuidFixtures.class));
         try {
             if (!client.getAllDatabases().contains(database)) {
@@ -461,7 +532,9 @@ public class CreateHudiUuidFixtures {
                 columns.add(new FieldSchema(field, "string", ""));
             }
             columns.add(new FieldSchema("id", "int", ""));
-            columns.add(new FieldSchema("u", carrier, ""));
+            if (!partitioned) {
+                columns.add(new FieldSchema("u", carrier, ""));
+            }
             columns.add(new FieldSchema("ids", "array<" + carrier + ">", ""));
             columns.add(new FieldSchema("by_name", "map<string," + carrier + ">", ""));
             columns.add(new FieldSchema("payload", "struct<u:" + carrier + ">", ""));
@@ -485,7 +558,8 @@ public class CreateHudiUuidFixtures {
             table.setDbName(database);
             table.setTableName(name);
             table.setTableType("EXTERNAL_TABLE");
-            table.setPartitionKeys(Collections.emptyList());
+            table.setPartitionKeys(partitioned ? Collections.singletonList(new FieldSchema("u", "string", ""))
+                    : Collections.emptyList());
             table.setSd(storage);
             Map<String, String> parameters = new HashMap<>();
             parameters.put("EXTERNAL", "TRUE");
@@ -496,6 +570,19 @@ public class CreateHudiUuidFixtures {
             }
             table.setParameters(parameters);
             client.createTable(table);
+            if (partitioned) {
+                for (String partPath : uuidPartitionPaths()) {
+                    Partition partition = new Partition();
+                    partition.setDbName(database);
+                    partition.setTableName(name);
+                    partition.setValues(Collections.singletonList(partPath.substring(2)));
+                    StorageDescriptor partStorage = storage.deepCopy();
+                    partStorage.setLocation(new Path(tablePath, partPath).toString());
+                    partition.setSd(partStorage);
+                    partition.setParameters(new HashMap<>());
+                    client.add_partition(partition);
+                }
+            }
         } finally {
             client.close();
         }

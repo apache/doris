@@ -235,10 +235,20 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
     @Override
     public Map<String, ConnectorColumnHandle> getColumnHandles(
             ConnectorSession session, ConnectorTableHandle handle) {
-        HudiTableHandle hudiHandle = (HudiTableHandle) handle;
-        ConnectorTableSchema schema = getTableSchema(session, handle);
-        List<String> partKeyNames = hudiHandle.getPartitionKeyNames();
+        return columnHandlesFromSchema((HudiTableHandle) handle, getTableSchema(session, handle));
+    }
 
+    @Override
+    public Map<String, ConnectorColumnHandle> getColumnHandles(ConnectorSession session, ConnectorTableHandle handle,
+            ConnectorMvccSnapshot snapshot) {
+        // A historical UUID may now be plain text. Admission must follow the same pinned types as
+        // the bound scan slots, rather than granting an old BE the latest schema's reader contract.
+        return columnHandlesFromSchema((HudiTableHandle) handle, getTableSchema(session, handle, snapshot));
+    }
+
+    private static Map<String, ConnectorColumnHandle> columnHandlesFromSchema(
+            HudiTableHandle hudiHandle, ConnectorTableSchema schema) {
+        List<String> partKeyNames = hudiHandle.getPartitionKeyNames();
         Map<String, ConnectorColumnHandle> handles = new LinkedHashMap<>();
         for (ConnectorColumn col : schema.getColumns()) {
             boolean isPartKey = partKeyNames != null
@@ -248,7 +258,7 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
             // scan-level dict is gated OFF for the whole scan (per-file BY_NAME), not per-column.
             handles.put(col.getName(),
                     new HudiColumnHandle(col.getName(),
-                            col.getType().getTypeName(), isPartKey, col.getUniqueId()));
+                            col.getType(), isPartKey, col.getUniqueId()));
         }
         return handles;
     }
@@ -1410,7 +1420,10 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
             // TIMESTAMPTZ literals carry UTC fields across the SPI, but partition text is session-local.
             // String equality could discard matching partitions; leave instant comparisons to typed FE/BE
             // filtering. applyFilter retains the original expression as its remaining filter.
-            if ("TIMESTAMPTZ".equals(column.getType().getTypeName())) {
+            // UUID partition paths may use uppercase or compact text for the same typed value.
+            // Keep UUID comparisons in typed filtering rather than pruning by raw path spelling.
+            if ("TIMESTAMPTZ".equals(column.getType().getTypeName())
+                    || "UUID".equals(column.getType().getTypeName())) {
                 return null;
             }
             return column.getColumnName();

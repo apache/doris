@@ -702,6 +702,17 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     // ========== ConnectorTableOps: Column Handles ==========
 
     @Override
+    public Map<String, ConnectorColumnHandle> getColumnHandles(ConnectorSession session, ConnectorTableHandle handle,
+            ConnectorMvccSnapshot snapshot) {
+        if (!(handle instanceof HiveTableHandle)) {
+            // A Hudi historical UUID must retain its pinned type through the HMS gateway, or reader
+            // admission can mistake the latest plain-text column for the historical UUID payload.
+            return siblingMetadata(session, handle).getColumnHandles(session, handle, snapshot);
+        }
+        return getColumnHandles(session, handle);
+    }
+
+    @Override
     public Map<String, ConnectorColumnHandle> getColumnHandles(
             ConnectorSession session, ConnectorTableHandle handle) {
         if (!(handle instanceof HiveTableHandle)) {

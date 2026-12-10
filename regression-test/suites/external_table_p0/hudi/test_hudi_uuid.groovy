@@ -58,7 +58,7 @@ suite("test_hudi_uuid", "p0,external,hudi,external_docker,external_docker_hudi")
     try {
         String output = executeCommand("${dockerCommand} exec ${container} bash -lc " +
                 "'${javaCommand} env ${database} register'")
-        assertEquals(9, output.readLines().count { it.startsWith("HUDI_UUID_VERIFIED ") })
+        assertEquals(10, output.readLines().count { it.startsWith("HUDI_UUID_VERIFIED ") })
         String ip = context.config.otherConfigs.get("externalEnvIp")
         String hmsPort = context.config.otherConfigs.get("hudiHmsPort")
         String minioPort = context.config.otherConfigs.get("hudiMinioPort")
@@ -94,6 +94,23 @@ suite("test_hudi_uuid", "p0,external,hudi,external_docker,external_docker_hudi")
                 }
             }
         }
+        // Equivalent UUID spellings are distinct physical paths, not distinct typed values.
+        for (boolean hiveSync : [false, true]) {
+            sql "ALTER CATALOG ${catalog} SET PROPERTIES ('use_hive_sync_partition'='${hiveSync}')"
+            for (boolean jni : [false, true]) {
+                sql "SET force_jni_scanner = ${jni}"
+                String tag = "partition_hms_${hiveSync}_jni_${jni}"
+                "qt_${tag}_all" """SELECT id,CAST(u AS STRING),_hoodie_partition_path
+                    FROM ${catalog}.${database}.uuid_partition_spellings_cow ORDER BY id"""
+                "qt_${tag}_eq" """SELECT id,CAST(u AS STRING),_hoodie_partition_path
+                    FROM ${catalog}.${database}.uuid_partition_spellings_cow
+                    WHERE u = CAST('00112233-4455-6677-8899-aabbccddeeff' AS UUID) ORDER BY id"""
+                "qt_${tag}_in" """SELECT id,CAST(u AS STRING),_hoodie_partition_path
+                    FROM ${catalog}.${database}.uuid_partition_spellings_cow
+                    WHERE u IN (CAST('00112233-4455-6677-8899-aabbccddeeff' AS UUID),
+                        CAST('fedcba98-7654-3210-8123-456789abcdef' AS UUID)) ORDER BY id"""
+            }
+        }
         qt_required_uuid_schema "DESCRIBE ${catalog}.${database}.uuid_required_uuid_null_cow"
         // A physical NULL must fail before a native or JNI predicate can hide the required value.
         for (boolean jni : [false, true]) {
@@ -104,7 +121,7 @@ suite("test_hudi_uuid", "p0,external,hudi,external_docker,external_docker_hudi")
                     exception "Default expression produced NULL for non-nullable table column"
                 }
             }
-            for (String predicate : [
+            for (String predicate : ["id = 2", "2 = id", "id IN (2)", "id NOT IN (1)",
                     "u = CAST('fedcba98-7654-3210-8123-456789abcdef' AS UUID)",
                     "CAST('fedcba98-7654-3210-8123-456789abcdef' AS UUID) = u",
                     "u IN (CAST('fedcba98-7654-3210-8123-456789abcdef' AS UUID))", "u IS NOT NULL"]) {

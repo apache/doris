@@ -30,6 +30,7 @@ import org.apache.paimon.format.OrcOptions;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.ResolvingFileIO;
+import org.apache.paimon.hive.HiveCatalog;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.rest.RESTCatalog;
@@ -369,7 +370,7 @@ public interface PaimonCatalogOps {
                 String catalogDefault = catalog.options().get(Catalog.TABLE_DEFAULT_OPTION_PREFIX + legacyKey);
                 if (catalogDefault != null) {
                     options.put(legacyKey, catalogDefault);
-                } else if (!registersExistingStorage(schema)) {
+                } else if (!registersExistingStorage(identifier, schema)) {
                     options.put(legacyKey, "false");
                 }
             }
@@ -378,8 +379,9 @@ public interface PaimonCatalogOps {
             catalog.createTable(identifier, createSchema, ignoreIfExists);
         }
 
-        private boolean registersExistingStorage(Schema schema) {
-            if (restCatalog(catalog) == null) {
+        private boolean registersExistingStorage(Identifier identifier, Schema schema) {
+            Catalog rootCatalog = DelegateCatalog.rootCatalog(catalog);
+            if (!(rootCatalog instanceof RESTCatalog) && !(rootCatalog instanceof HiveCatalog)) {
                 return false;
             }
             // The SDK merges catalog defaults before inference, with statement options winning.
@@ -388,7 +390,17 @@ public interface PaimonCatalogOps {
             Options effectiveOptions = Options.fromMap(effective);
             String location = effectiveOptions.get(CoreOptions.PATH);
             // Format Tables can contain unrelated schema sidecars; the SDK never probes those as Paimon storage.
-            if (effectiveOptions.get(CoreOptions.TYPE) != TableType.TABLE || location == null) {
+            if (effectiveOptions.get(CoreOptions.TYPE) != TableType.TABLE) {
+                return false;
+            }
+            if (rootCatalog instanceof HiveCatalog) {
+                // HMS can register storage at SQL LOCATION (normalized to path) or its database default.
+                // Reuse the catalog's path-specific FileIO and Hadoop configuration for that schema probe.
+                HiveCatalog hive = (HiveCatalog) rootCatalog;
+                Path path = location == null ? hive.getTableLocation(identifier) : new Path(location);
+                return hive.tableSchemaInFileSystem(path, Identifier.DEFAULT_MAIN_BRANCH).isPresent();
+            }
+            if (location == null) {
                 return false;
             }
             // REST validates supplied options against the stored schema during registration. An

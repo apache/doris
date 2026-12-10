@@ -181,6 +181,34 @@ public class HudiPartitionPruningTest {
     }
 
     @Test
+    public void uuidPartitionPredicatesRemainForTypedFiltering() {
+        List<String> paths = Arrays.asList("u=00112233-4455-6677-8899-AABBCCDDEEFF/region=east",
+                "u=00112233445566778899aabbccddeeff/region=west");
+        HudiTableHandle handle = partitionedHandle().toBuilder()
+                .partitionKeyNames(Arrays.asList("u", "region")).build();
+        ConnectorType type = ConnectorType.of("UUID");
+        ConnectorColumnRef column = new ConnectorColumnRef("u", type);
+        ConnectorLiteral uuid = new ConnectorLiteral(type, "00112233-4455-6677-8899-aabbccddeeff");
+        ConnectorExpression equality = new ConnectorComparison(ConnectorComparison.Operator.EQ, column, uuid);
+        ConnectorExpression inList = new ConnectorIn(column, Collections.singletonList(uuid), false);
+        for (boolean hiveSync : Arrays.asList(false, true)) {
+            HudiConnectorMetadata metadata = metadata(new FakeHmsClient(paths),
+                    HudiTestProperties.with(HudiCatalogProperties.USE_HIVE_SYNC_PARTITION, String.valueOf(hiveSync)),
+                    new StubMetaClientExecutor(paths));
+            for (ConnectorExpression predicate : Arrays.asList(equality, inList)) {
+                Assertions.assertFalse(metadata.applyFilter(null, handle,
+                        new ConnectorFilterConstraint(predicate)).isPresent());
+                ConnectorExpression conjunction = and(predicate, eq("region", "east"));
+                Optional<FilterApplicationResult<ConnectorTableHandle>> result = metadata.applyFilter(
+                        null, handle, new ConnectorFilterConstraint(conjunction));
+                // A second partition key can prune, but the physical UUID path must retain its case.
+                Assertions.assertEquals(Collections.singletonList(paths.get(0)), prunedPaths(result));
+                Assertions.assertSame(conjunction, result.get().getRemainingFilter());
+            }
+        }
+    }
+
+    @Test
     public void timestampTzPredicatesRemainForTypedFiltering() {
         List<String> paths = Arrays.asList("dt=2023-12-01 08%3A00%3A00/region=east",
                 "dt=2023-12-01 10%3A00%3A00/region=west");

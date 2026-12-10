@@ -61,6 +61,8 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
     private int nativeFileEncryptionVersion;
     @SerializedName("supportsNativeAvroReader")
     private boolean supportsNativeAvroReader;
+    @SerializedName("supportsHudiUuidReader")
+    private boolean supportsHudiUuidReader;
 
     public BackendHbResponse() {
         super(HeartbeatResponse.Type.BACKEND);
@@ -196,6 +198,14 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
 
     public void setNativeAvroReaderSupported(boolean supported) {
         supportsNativeAvroReader = supported;
+    }
+
+    public boolean isHudiUuidReaderSupported() {
+        return supportsHudiUuidReader;
+    }
+
+    public void setHudiUuidReaderSupported(boolean supported) {
+        supportsHudiUuidReader = supported;
     }
 
     public void setNativeFileEncryptionSupported(boolean supported) {
