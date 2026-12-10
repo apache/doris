@@ -32,6 +32,7 @@
 #include "common/logging.h"
 #include "common/status.h"
 #include "core/block/block.h"
+#include "cpp/sync_point.h"
 #include "exec/pipeline/pipeline_task.h"
 #include "exec/scan/file_scanner.h"
 #include "exec/scan/olap_scanner.h" // IWYU pragma: keep
@@ -156,10 +157,9 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
     // we set and get counter according below order, to make sure the counter is updated before get_block, and the time of get_block is recorded in the counter.
     // 1. update_wait_worker_timer to make sure the time of waiting for worker thread is recorded in the timer
     // 2. start_scan_cpu_timer to make sure the cpu timer include the time of open and get_block, which is the real cpu time of scanner
-    // 3. update_scan_cpu_timer at exit (in the Defer below for the non-eos yield path,
-    //    in the explicit eos block at the end of this function for the eos / error path),
-    //    to make sure the cpu timer includes the time of open and get_block, which is the real cpu time of scanner
-    // 4. start_wait_worker_timer when defer, to make sure the time of waiting for worker thread is recorded in the timer
+    // 3. update_scan_cpu_timer and realtime counters before push_back_scan_task hands the task to
+    //    another worker thread, because CLOCK_THREAD_CPUTIME_ID is per-thread
+    // 4. start_wait_worker_timer on non-eos yield before push_back_scan_task re-enqueues the task
 
     MonotonicStopWatch max_run_time_watch;
     max_run_time_watch.start();
@@ -173,15 +173,6 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
 
     Status status = Status::OK();
     bool eos = false;
-    Defer defer_scanner([&] {
-        if (status.ok() && !eos) {
-            // Only start wait worker timer when the scanner will be re-submitted to the thread
-            // pool. When status is not ok or eos is true, the scanner is done and won't be
-            // re-scheduled, so there is no "waiting for worker" phase to track.
-            scanner->start_wait_worker_timer();
-            update_scanner_profile();
-        }
-    });
 
     ASSIGN_STATUS_IF_CATCH_EXCEPTION(
             RuntimeState* state = ctx->state(); DCHECK(nullptr != state);
@@ -362,11 +353,13 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
         eos = true;
     }
 
+    // Update CPU and realtime counters on the worker thread that started _cpu_watch before
+    // push_back_scan_task() exposes scan_task to re-scheduling on another thread.
+    update_scanner_profile();
     if (eos) {
-        // If eos, scanner will call _collect_profile_before_close to update profile,
-        // so we need update_scanner_profile here
-        update_scanner_profile();
         scanner->mark_to_need_to_close();
+    } else {
+        scanner->start_wait_worker_timer();
     }
     scan_task->set_eos(eos);
 
@@ -377,6 +370,8 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
             status.to_string());
 
     ctx->push_back_scan_task(scan_task);
+    TEST_SYNC_POINT_CALLBACK("ScannerScheduler::_scanner_scan:after_push_back_scan_task",
+                             scan_task.get());
 }
 int ScannerScheduler::default_local_scan_thread_num() {
     return config::doris_scanner_thread_pool_thread_num > 0
