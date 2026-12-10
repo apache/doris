@@ -158,12 +158,8 @@ public:
         auto null_column = ColumnUInt8::create(input_rows_count);
         auto& null_map = null_column->get_data();
 
-        std::string uncompressed;
         Slice data;
         Slice uncompressed_slice;
-
-        size_t total = arg_offset[input_rows_count - 1];
-        col_data.reserve(total * 1000);
 
         for (size_t row = 0; row < input_rows_count; row++) {
             null_map[row] = false;
@@ -175,6 +171,14 @@ public:
                 continue;
             }
 
+            // A nonempty input needs both the four-byte length and a compressed stream.
+            // Short inputs must not read past the row or underflow the compressed size.
+            if (data_length <= COMPRESS_STR_LENGTH) {
+                col_offset[row] = col_offset[row - 1];
+                null_map[row] = true;
+                continue;
+            }
+
             union {
                 char bytes[COMPRESS_STR_LENGTH];
                 uint32_t value;
@@ -182,19 +186,24 @@ public:
             std::memcpy(length.bytes, data.data, COMPRESS_STR_LENGTH);
 
             size_t idx = col_data.size();
-            col_data.resize(col_data.size() + length.value);
+            ColumnString::check_chars_length(idx + length.value, row + 1, input_rows_count);
+            col_data.resize(idx + length.value);
             uncompressed_slice = Slice(col_data.data() + idx, length.value);
 
             Slice compressed_data(data.data + COMPRESS_STR_LENGTH, data.size - COMPRESS_STR_LENGTH);
             auto st = compression_codec->decompress(compressed_data, &uncompressed_slice);
 
-            if (!st.ok()) {                                      // is not a legal compressed string
-                col_data.resize(col_data.size() - length.value); // remove compressed_data
+            if (!st.ok()) { // is not a legal compressed string
+                col_data.resize(idx);
                 col_offset[row] = col_offset[row - 1];
                 null_map[row] = true;
                 continue;
             }
-            col_offset[row] = col_offset[row - 1] + length.value;
+            // The prefix is an output capacity, not the number of bytes zlib produced.
+            // For example, a capacity of 4096 can decode to just "a". Trim the unwritten
+            // tail before publishing this row and before appending the next row.
+            col_data.resize(idx + uncompressed_slice.size);
+            col_offset[row] = cast_set<UInt32>(col_data.size());
         }
 
         block.replace_by_position(
