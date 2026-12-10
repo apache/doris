@@ -298,12 +298,14 @@ struct BitmapFromBase64 {
                 last_decode_buff_len = curr_decode_buff_len;
             }
             auto outlen = base64_decode(src_str, src_size, decode_buff.data());
-            if (outlen < 0) {
+            // decode_buff is reused across rows. Parsing must stay within the bytes
+            // decoded for this row, otherwise an empty input reads the previous row.
+            if (outlen <= 0) {
                 res.emplace_back();
                 null_map[i] = 1;
             } else {
                 BitmapValue bitmap_val;
-                if (!bitmap_val.deserialize(decode_buff.data())) {
+                if (!bitmap_val.deserialize(decode_buff.data(), static_cast<size_t>(outlen))) {
                     return Status::RuntimeError("bitmap_from_base64 decode failed: base64: {}",
                                                 std::string(src_str, src_size));
                 }
