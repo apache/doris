@@ -45,6 +45,7 @@
 #include "common/exception.h"
 #include "common/status.h"
 #include "cpp/sync_point.h"
+#include "io/cache/cached_remote_file_reader.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
 #include "runtime/memory/cache_manager.h"
@@ -90,6 +91,8 @@ using ::doris::snii::format::LogicalIndexMetadataRef;
 using ::doris::snii::format::NamedBlobFileRef;
 
 constexpr int64_t kIndexId = 11;
+// A second index of the same file, in the tests that write two.
+constexpr int64_t kOtherIndexId = 12;
 constexpr FieldType kFieldType = FieldType::OLAP_FIELD_TYPE_BIGINT;
 constexpr const char* kTestDir = "./ut_dir/snii_bkd_adapter_test";
 
@@ -97,12 +100,13 @@ void assert_ok(const Status& status) {
     ASSERT_TRUE(status.ok()) << status.to_string();
 }
 
-void init_bkd_index_meta(TabletIndex* meta) {
+void init_bkd_index_meta(TabletIndex* meta, int64_t index_id = kIndexId,
+                         int32_t col_unique_id = 0) {
     TabletIndexPB pb;
     pb.set_index_type(IndexType::INVERTED);
-    pb.set_index_id(kIndexId);
+    pb.set_index_id(index_id);
     pb.set_index_name("bkd_idx");
-    pb.add_col_unique_id(0);
+    pb.add_col_unique_id(col_unique_id);
     meta->init_from_pb(pb);
 }
 
@@ -162,11 +166,16 @@ roaring::Roaring null_rows(const std::vector<Row>& rows) {
     return nulls;
 }
 
+// One BKD index of a segment and the rows of the column it indexes.
+struct IndexedColumn {
+    const TabletIndex* meta = nullptr;
+    const std::vector<Row>* rows = nullptr;
+};
+
 // Drives the adapter exactly the way the segment writer does: consecutive
 // non-null rows arrive as ONE add_values call over a contiguous CppType array,
 // and each NULL run as one add_nulls.
-void write_segment(const std::string& prefix, const TabletIndex& meta,
-                   const std::vector<Row>& rows) {
+void write_segment(const std::string& prefix, const std::vector<IndexedColumn>& columns) {
     io::FileWriterPtr file_writer;
     assert_ok(io::global_local_filesystem()->create_file(
             InvertedIndexDescriptor::get_index_file_path_v2(prefix), &file_writer));
@@ -175,29 +184,38 @@ void write_segment(const std::string& prefix, const TabletIndex& meta,
                                       std::move(file_writer), /*can_use_ram_dir=*/true,
                                       /*tablet_id=*/301);
 
-    SniiBkdIndexColumnWriter writer(&index_file_writer, &meta, kFieldType);
-    assert_ok(writer.init());
+    for (const IndexedColumn& column : columns) {
+        const std::vector<Row>& rows = *column.rows;
+        SniiBkdIndexColumnWriter writer(&index_file_writer, column.meta, kFieldType);
+        assert_ok(writer.init());
 
-    size_t i = 0;
-    while (i < rows.size()) {
-        size_t j = i;
-        while (j < rows.size() && rows[j].is_null == rows[i].is_null) {
-            ++j;
-        }
-        if (rows[i].is_null) {
-            assert_ok(writer.add_nulls(static_cast<uint32_t>(j - i)));
-        } else {
-            std::vector<int64_t> run;
-            for (size_t k = i; k < j; ++k) {
-                run.push_back(rows[k].value);
+        size_t i = 0;
+        while (i < rows.size()) {
+            size_t j = i;
+            while (j < rows.size() && rows[j].is_null == rows[i].is_null) {
+                ++j;
             }
-            assert_ok(writer.add_values(reinterpret_cast<const uint8_t*>(run.data()), run.size()));
+            if (rows[i].is_null) {
+                assert_ok(writer.add_nulls(static_cast<uint32_t>(j - i)));
+            } else {
+                std::vector<int64_t> run;
+                for (size_t k = i; k < j; ++k) {
+                    run.push_back(rows[k].value);
+                }
+                assert_ok(writer.add_values(reinterpret_cast<const uint8_t*>(run.data()),
+                                            run.size()));
+            }
+            i = j;
         }
-        i = j;
+        assert_ok(writer.finish());
     }
-    assert_ok(writer.finish());
     assert_ok(index_file_writer.begin_close());
     assert_ok(index_file_writer.finish_close());
+}
+
+void write_segment(const std::string& prefix, const TabletIndex& meta,
+                   const std::vector<Row>& rows) {
+    write_segment(prefix, {{.meta = &meta, .rows = &rows}});
 }
 
 // Resolves the sealed container's blob entry into the reader's two extents plus
@@ -716,14 +734,15 @@ void write_index_bytes(const std::string& prefix, const std::vector<uint8_t>& by
     assert_ok(file.finalize());
 }
 
-// The container directory entry of one sub-file of the sealed BKD index.
-void sealed_bkd_file(const std::string& prefix, const std::string& name, NamedBlobFileRef* out) {
+// The container directory entry of one sub-file of a sealed BKD index.
+void sealed_bkd_file(const std::string& prefix, const std::string& name, NamedBlobFileRef* out,
+                     int64_t index_id = kIndexId) {
     ::doris::snii::io::LocalFileReader file;
     assert_ok(file.open(InvertedIndexDescriptor::get_index_file_path_v2(prefix)));
     ::doris::snii::reader::SniiSegmentReader segment;
     assert_ok(::doris::snii::reader::SniiSegmentReader::open(&file, &segment));
     const LogicalIndexMetadataRef* entry = nullptr;
-    assert_ok(segment.blob_entry(static_cast<uint64_t>(kIndexId), "", &entry));
+    assert_ok(segment.blob_entry(static_cast<uint64_t>(index_id), "", &entry));
     ASSERT_NE(entry, nullptr);
     for (const NamedBlobFileRef& blob : entry->files) {
         if (blob.name == name) {
@@ -734,9 +753,9 @@ void sealed_bkd_file(const std::string& prefix, const std::string& name, NamedBl
     FAIL() << "the index has no " << name;
 }
 
-// One read that reached DorisSniiFileReader, and what its IO context says: whether it is index
-// metadata, which the file cache keeps in its index queue, whether it skips peer reads, and whether
-// a cache miss leaves the file cache unwritten.
+// One read of the file through DorisSniiFileReader, and what the IO context it reached the file with
+// says: whether it is index metadata, which the file cache keeps in its index queue, whether it skips
+// peer reads, and whether a cache miss leaves the file cache unwritten.
 struct SniiRead {
     uint64_t offset = 0;
     size_t length = 0;
@@ -756,18 +775,14 @@ public:
                 [this](auto&& args) {
                     const auto offset = try_any_cast<uint64_t>(args[0]);
                     const auto length = try_any_cast<size_t>(args[1]);
-                    // DorisSniiFileReader passes the innermost scope's context down. A read outside
-                    // every scope takes the reader's default context, which is not index metadata.
-                    const io::IOContext* io_ctx = snii_doris::DorisSniiFileReader::_scoped_io_ctx;
+                    const auto* io_ctx = try_any_cast<const io::IOContext*>(args[2]);
                     _reads.push_back(SniiRead {
                             .offset = offset,
                             .length = length,
-                            .is_index_data = io_ctx != nullptr && io_ctx->is_index_data,
-                            .bypass_peer_read = io_ctx != nullptr && io_ctx->bypass_peer_read,
-                            .remote_only_on_miss =
-                                    io_ctx != nullptr &&
-                                    io_ctx->file_cache_miss_policy ==
-                                            io::FileCacheMissPolicy::REMOTE_ONLY_ON_MISS});
+                            .is_index_data = io_ctx->is_index_data,
+                            .bypass_peer_read = io_ctx->bypass_peer_read,
+                            .remote_only_on_miss = io_ctx->file_cache_miss_policy ==
+                                                   io::FileCacheMissPolicy::REMOTE_ONLY_ON_MISS});
                     if (_failure.has_value() && inside(offset, _failure->first)) {
                         auto* ret = try_any_cast_ret<Status>(args);
                         ret->first = _failure->second;
@@ -790,6 +805,8 @@ public:
     void fail_reads_of(const NamedBlobFileRef& blob, Status status) {
         _failure.emplace(blob, std::move(status));
     }
+
+    const std::vector<SniiRead>& reads() const { return _reads; }
 
     // The recorded reads that start inside `blob`.
     std::vector<SniiRead> reads_inside(const NamedBlobFileRef& blob) const {
@@ -1454,11 +1471,11 @@ uint64_t bytes_read(const std::vector<SniiRead>& reads) {
 // Whether there are reads and each of them skips peer reads exactly when `skip` is set.
 testing::AssertionResult reads_skip_peers(const std::vector<SniiRead>& reads, bool skip) {
     if (reads.empty()) {
-        return testing::AssertionFailure() << "no bkd_data read";
+        return testing::AssertionFailure() << "no read";
     }
     for (const SniiRead& read : reads) {
         if (read.bypass_peer_read != skip) {
-            return testing::AssertionFailure() << "the bkd_data read at " << read.offset
+            return testing::AssertionFailure() << "the read at " << read.offset
                                                << (skip ? " may read a peer" : " skips peer reads");
         }
     }
@@ -1590,6 +1607,92 @@ TEST_F(SniiBkdAdapterTest, CheckedBkdDataKeepsTheSessionFileCachePolicy) {
     EXPECT_TRUE(reads_skip_peers(reads, true));
     for (const SniiRead& read : reads) {
         EXPECT_TRUE(read.remote_only_on_miss) << "bkd_data read at " << read.offset;
+    }
+}
+
+// Whether `read` fills a file cache block that holds `data` on a miss. It fills the blocks the file
+// cache aligns it to.
+bool fills_block_of(const SniiRead& read, const NamedBlobFileRef& data, uint64_t file_size) {
+    const auto block = static_cast<uint64_t>(config::file_cache_each_block_size);
+    const auto [left, size] =
+            io::CachedRemoteFileReader::s_align_size(read.offset, read.length, file_size);
+    return data.length > 0 && left / block <= (data.offset + data.length - 1) / block &&
+           data.offset / block <= (left + size - 1) / block;
+}
+
+// A file cache miss fills whole blocks, and a block that holds checked bkd_data is filled only from
+// remote storage. With peer reads on, every read that fills such a block skips peer reads, also a
+// read of the checked index's bkd_index or bkd_nulls, or of another index in the file. A read that
+// fills only other blocks may still read a peer.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, ReadsThatFillABlockOfCheckedBkdDataSkipPeerReads) {
+    test::set_config(config::enable_cache_read_from_peer, true);
+    TabletIndex other_meta;
+    init_bkd_index_meta(&other_meta, kOtherIndexId, /*col_unique_id=*/1);
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    // Ascending values, so the lowest and the highest ones are in the first and the last leaves.
+    std::vector<Row> other_rows;
+    for (int64_t value = 0; value < 40000; ++value) {
+        other_rows.push_back(Row {.is_null = false, .value = value});
+    }
+
+    for (const bool one_block : {true, false}) {
+        SCOPED_TRACE(one_block ? "the file in one block" : "4 KiB blocks");
+        const std::string path = test_path(one_block ? "peer_one_block" : "peer_small_blocks");
+        write_segment(path, {{.meta = &_meta, .rows = &rows},
+                             {.meta = &other_meta, .rows = &other_rows}});
+        NamedBlobFileRef data;
+        NamedBlobFileRef index;
+        NamedBlobFileRef nulls;
+        NamedBlobFileRef other_data;
+        NamedBlobFileRef other_index;
+        ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+        ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_index", &index));
+        ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_nulls", &nulls));
+        ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &other_data, kOtherIndexId));
+        ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_index", &other_index, kOtherIndexId));
+        // The limit covers the first index's bkd_data and not the other's.
+        ASSERT_GT(data.length, 0U);
+        ASSERT_GT(other_data.length, data.length);
+        test::set_config(config::snii_bkd_data_crc_check_max_bytes,
+                         static_cast<int64_t>(data.length));
+
+        std::shared_ptr<IndexFileReader> file = open_file_reader(path);
+        const auto file_size = static_cast<uint64_t>(file->get_inverted_file_size());
+        test::set_config(config::file_cache_each_block_size,
+                         one_block ? static_cast<int64_t>(file_size) : 4096);
+        auto reader = SniiBkdIndexReader::create_shared(&_meta, file, rows.size());
+        auto other = SniiBkdIndexReader::create_shared(&other_meta, file, other_rows.size());
+
+        QueryContextFixture fixture(/*enable_searcher_cache=*/false);
+        SniiReadRecorder recorder;
+        // The open reads bkd_index, then the check and the leaves read bkd_data.
+        assert_ok(query_snii_bkd(reader, &fixture, InvertedIndexQueryType::GREATER_EQUAL_QUERY, 0)
+                          .status);
+        InvertedIndexQueryCacheHandle null_bitmap;
+        assert_ok(reader->read_null_bitmap(fixture.context(), &null_bitmap));
+        assert_ok(query_snii_bkd(other, &fixture, InvertedIndexQueryType::LESS_EQUAL_QUERY, 10)
+                          .status);
+        assert_ok(
+                query_snii_bkd(other, &fixture, InvertedIndexQueryType::GREATER_EQUAL_QUERY, 39990)
+                        .status);
+
+        if (one_block) {
+            EXPECT_TRUE(reads_skip_peers(recorder.reads_inside(index), true));
+            EXPECT_TRUE(reads_skip_peers(recorder.reads_inside(nulls), true));
+            EXPECT_TRUE(reads_skip_peers(recorder.reads_inside(other_index), true));
+            EXPECT_TRUE(reads_skip_peers(recorder.reads_inside(other_data), true));
+            continue;
+        }
+        for (const SniiRead& read : recorder.reads()) {
+            EXPECT_EQ(read.bypass_peer_read, fills_block_of(read, data, file_size))
+                    << "the read at " << read.offset;
+        }
+        std::vector<SniiRead> other_reads = recorder.reads_inside(other_data);
+        std::ranges::copy(recorder.reads_inside(other_index), std::back_inserter(other_reads));
+        EXPECT_TRUE(std::ranges::any_of(other_reads, [&](const SniiRead& read) {
+            return !fills_block_of(read, data, file_size);
+        }));
     }
 }
 

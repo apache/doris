@@ -213,6 +213,17 @@ Status IndexFileReader::_init_snii(const io::IOContext* io_ctx) {
     snii_doris::DorisSniiFileReader::ScopedIOContext io_context_scope(&meta_io_ctx);
     RETURN_IF_ERROR(doris::snii::reader::SniiSegmentReader::open(_snii_file_reader.get(),
                                                                  _snii_segment_reader.get()));
+    // The reader needs every bkd_data extent to tell which file cache blocks hold checked bkd_data.
+    std::vector<snii_doris::DorisSniiFileReader::FileExtent> bkd_data_extents;
+    for (const doris::snii::format::LogicalIndexMetadataRef& entry :
+         _snii_segment_reader->logical_indexes()) {
+        for (const doris::snii::format::NamedBlobFileRef& blob : entry.files) {
+            if (blob.name == "bkd_data") {
+                bkd_data_extents.push_back({.offset = blob.offset, .length = blob.length});
+            }
+        }
+    }
+    _snii_file_reader->set_bkd_data_extents(std::move(bkd_data_extents));
     return Status::OK();
 }
 
@@ -478,10 +489,7 @@ Status check_bkd_data_once(const doris::snii::bkd::BkdReader& reader,
                            std::optional<uint32_t> crc32c, const io::IOContext* io_ctx,
                            RuntimeState* runtime_state, doris::snii::bkd::BkdDataCheck* check,
                            bool* checked) {
-    const int64_t limit = config::get_snii_bkd_data_crc_check_max_bytes();
-    // A limit of 0 turns the check off. The size test alone would still check the 0-byte bkd_data
-    // of an all-NULL column, since 0 <= 0.
-    *checked = crc32c.has_value() && limit != 0 && std::cmp_less_equal(reader.data_length(), limit);
+    *checked = crc32c.has_value() && snii_doris::bkd_data_check_covers(reader.data_length());
     if (!*checked || check->passed()) {
         return Status::OK();
     }

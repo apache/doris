@@ -165,7 +165,8 @@ Status SniiBkdIndexReader::query(const IndexQueryContextPtr& context,
     }
 
     // The check covers only the copies it read, so the leaves of checked bkd_data skip peer reads as
-    // the check does. The session's cache write policy stays as it is.
+    // the check does, also when the limit drops after the check. The session's cache write policy
+    // stays as it is.
     io::IOContext leaf_io_ctx = context->io_ctx != nullptr ? *context->io_ctx : io::IOContext {};
     leaf_io_ctx.bypass_peer_read = leaf_io_ctx.bypass_peer_read || bkd_data_checked;
     snii_doris::DorisSniiFileReader::ScopedIOContext leaf_io_context_scope(&leaf_io_ctx);

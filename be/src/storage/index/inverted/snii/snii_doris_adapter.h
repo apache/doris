@@ -18,6 +18,7 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "common/status.h"
@@ -34,6 +35,10 @@ class ThreadPool;
 
 namespace doris::segment_v2::snii_doris {
 
+// Whether queries check a bkd_data of `length` bytes against its crc32c before they read it, under
+// snii_bkd_data_crc_check_max_bytes.
+bool bkd_data_check_covers(uint64_t length);
+
 class DorisSniiFileWriter final : public ::doris::snii::io::FileWriter {
 public:
     explicit DorisSniiFileWriter(io::FileWriter* writer) : _writer(writer) {}
@@ -48,6 +53,12 @@ private:
 
 class DorisSniiFileReader final : public ::doris::snii::io::FileReader {
 public:
+    // The offset and length of one sub-file of the container.
+    struct FileExtent {
+        uint64_t offset = 0;
+        uint64_t length = 0;
+    };
+
     class ScopedIOContext {
     public:
         explicit ScopedIOContext(const io::IOContext* io_ctx);
@@ -83,6 +94,10 @@ public:
                       index_query::IoReadResult* outs) override;
     uint64_t size() const override;
 
+    // Takes the extent of every bkd_data in the container's directory. Called once the directory is
+    // read and before the reader is shared. Until then every read skips peer reads.
+    void set_bkd_data_extents(std::vector<FileExtent> extents);
+
     // Test-only: inject (or clear with nullptr) the thread pool used to fan out
     // batch segment reads. nullptr (default) routes to the BE buffered-reader
     // prefetch pool when ExecEnv is ready, otherwise a serial fallback.
@@ -98,6 +113,12 @@ private:
     Status _check_read_range(uint64_t offset, size_t len) const;
     Status _read_at(uint64_t offset, size_t len, std::vector<uint8_t>* out,
                     const io::IOContext* io_ctx) const;
+    // Reads `result.size` bytes at `offset` from the file. Every read of the file passes here.
+    Status _read_file(uint64_t offset, Slice result, size_t* bytes_read,
+                      const io::IOContext* io_ctx) const;
+    // Whether the file cache blocks that a read of `len` bytes at `offset` fills on a miss include
+    // one that holds checked bkd_data.
+    bool _fills_checked_bkd_data_block(uint64_t offset, size_t len) const;
     const io::IOContext* _current_io_ctx() const;
     void _record_read_stats(int64_t request_bytes, int64_t read_bytes, int64_t range_read_count,
                             int64_t serial_read_rounds) const;
@@ -120,6 +141,8 @@ private:
     const bool _direct_remote_io = false;
     const bool _local_fs = false;
     io::IOContext _default_io_ctx;
+    // The bkd_data extents of the directory, unset until the directory is read.
+    std::optional<std::vector<FileExtent>> _bkd_data_extents;
     static thread_local const io::IOContext* _scoped_io_ctx;
     // Test seam for the batch-read executor; see set_io_thread_pool_for_test.
     static ThreadPool* _io_pool_for_test;

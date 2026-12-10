@@ -24,17 +24,27 @@
 #include <chrono>
 #include <cstddef>
 #include <limits>
+#include <utility>
 #include <vector>
 
 #include "common/cast_set.h"
 #include "common/config.h"
 #include "cpp/sync_point.h"
+#include "io/cache/cached_remote_file_reader.h"
 #include "runtime/exec_env.h"
 #include "runtime/thread_context.h"
 #include "util/countdown_latch.h"
 #include "util/threadpool.h"
 
 namespace doris::segment_v2::snii_doris {
+
+bool bkd_data_check_covers(uint64_t length) {
+    const int64_t limit = config::get_snii_bkd_data_crc_check_max_bytes();
+    // A limit of 0 turns the check off. The size test alone would still check the 0-byte bkd_data
+    // of an all-NULL column, since 0 <= 0.
+    return limit != 0 && std::cmp_less_equal(length, limit);
+}
+
 namespace {
 // Per-call cap on concurrently dispatched physical segment reads. A coalesced
 // batch of at most this many segments is served as a single concurrent round
@@ -153,12 +163,8 @@ Status DorisSniiFileReader::read_into(uint64_t offset, uint8_t* out, size_t out_
         return Status::Error<ErrorCode::INVALID_ARGUMENT, false>("output buffer is null");
     }
     RETURN_IF_ERROR(_check_read_range(offset, out_len));
-    TEST_SYNC_POINT_RETURN_WITH_VALUE("DorisSniiFileReader::_read_at",
-                                      Status::IOError("injected SNII read failure"), offset,
-                                      out_len);
-    DCHECK(_reader != nullptr);
     size_t bytes_read = 0;
-    RETURN_IF_ERROR(_reader->read_at(offset, Slice(out, out_len), &bytes_read, _current_io_ctx()));
+    RETURN_IF_ERROR(_read_file(offset, Slice(out, out_len), &bytes_read, _current_io_ctx()));
     if (bytes_read != out_len) {
         return Status::Error<ErrorCode::IO_ERROR, false>(fmt::format(
                 "short read at offset {}, expect {}, got {}", offset, out_len, bytes_read));
@@ -170,9 +176,6 @@ Status DorisSniiFileReader::read_into(uint64_t offset, uint8_t* out, size_t out_
 // NOLINTNEXTLINE(readability-non-const-parameter): out is the SNII read output buffer.
 Status DorisSniiFileReader::_read_at(uint64_t offset, size_t len, std::vector<uint8_t>* out,
                                      const io::IOContext* io_ctx) const {
-    TEST_SYNC_POINT_RETURN_WITH_VALUE("DorisSniiFileReader::_read_at",
-                                      Status::IOError("injected SNII read failure"), offset, len);
-    DCHECK(_reader != nullptr);
     DCHECK(out != nullptr);
     DCHECK(_check_read_range(offset, len).ok());
     if (len == 0) {
@@ -181,15 +184,53 @@ Status DorisSniiFileReader::_read_at(uint64_t offset, size_t len, std::vector<ui
     }
     out->resize(len);
     size_t bytes_read = 0;
-    auto status = _reader->read_at(offset, Slice(out->data(), len), &bytes_read, io_ctx);
-    if (!status.ok()) {
-        return status;
-    }
+    RETURN_IF_ERROR(_read_file(offset, Slice(out->data(), len), &bytes_read, io_ctx));
     if (bytes_read != len) {
         return Status::Error<ErrorCode::IO_ERROR, false>(
                 fmt::format("short read at offset {}, expect {}, got {}", offset, len, bytes_read));
     }
     return Status::OK();
+}
+
+Status DorisSniiFileReader::_read_file(uint64_t offset, Slice result, size_t* bytes_read,
+                                       const io::IOContext* io_ctx) const {
+    DCHECK(_reader != nullptr);
+    DCHECK(io_ctx != nullptr);
+    // A block that a miss fills from a peer is served from the local cache afterwards, and no check
+    // read that copy. So any read that fills a block of checked bkd_data skips peer reads.
+    std::optional<io::IOContext> no_peer_io_ctx;
+    if (!io_ctx->bypass_peer_read && _fills_checked_bkd_data_block(offset, result.size)) {
+        no_peer_io_ctx.emplace(*io_ctx);
+        no_peer_io_ctx->bypass_peer_read = true;
+        io_ctx = &*no_peer_io_ctx;
+    }
+    TEST_SYNC_POINT_RETURN_WITH_VALUE("DorisSniiFileReader::_read_at",
+                                      Status::IOError("injected SNII read failure"), offset,
+                                      result.size, io_ctx);
+    return _reader->read_at(offset, result, bytes_read, io_ctx);
+}
+
+bool DorisSniiFileReader::_fills_checked_bkd_data_block(uint64_t offset, size_t len) const {
+    DCHECK_GT(len, 0);
+    // The reads of the directory come before its extents are known.
+    if (!_bkd_data_extents.has_value()) {
+        return true;
+    }
+    // A miss fills every block of the range the file cache aligns the read to.
+    const auto [align_left, align_size] =
+            io::CachedRemoteFileReader::s_align_size(offset, len, _reader->size());
+    const auto block_size = static_cast<uint64_t>(config::file_cache_each_block_size);
+    const uint64_t first_block = align_left / block_size;
+    const uint64_t last_block = (align_left + align_size - 1) / block_size;
+    return std::ranges::any_of(*_bkd_data_extents, [&](const FileExtent& extent) {
+        return extent.length > 0 && bkd_data_check_covers(extent.length) &&
+               extent.offset / block_size <= last_block &&
+               first_block <= (extent.offset + extent.length - 1) / block_size;
+    });
+}
+
+void DorisSniiFileReader::set_bkd_data_extents(std::vector<FileExtent> extents) {
+    _bkd_data_extents = std::move(extents);
 }
 
 // NOLINTBEGIN(readability-non-const-parameter): outs is the SNII batch read output buffer.
