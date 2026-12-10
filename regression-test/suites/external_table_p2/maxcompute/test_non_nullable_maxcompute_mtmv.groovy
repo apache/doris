@@ -48,7 +48,7 @@ suite("test_non_nullable_maxcompute_mtmv", "p2,external") {
     } finally {
         try {
             sql "DROP MATERIALIZED VIEW IF EXISTS ${mv}"
-            sql "DROP DATABASE IF EXISTS ${catalog}.${db}"
+            sql "DROP DATABASE IF EXISTS ${catalog}.${db} FORCE"
         } finally {
             sql "DROP CATALOG IF EXISTS ${catalog}"
         }

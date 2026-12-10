@@ -172,7 +172,7 @@ if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
 pythonUdfRuntimeVersion = "3.8.10"
 
 // Import fixture settings through the conf file so storage suites never read the runner environment.
-["s3BucketName", "s3Endpoint", "s3Region", "aliYunBucket", "aliYunEndpoint", "aliYunRegion"].each { key ->
+["s3BucketName", "s3Endpoint", "s3Region", "ossBucket", "ossEndpoint", "ossRegion"].each { key ->
     String value = System.getenv(key)
     if (value?.trim()) {
         this.setProperty(key, value)

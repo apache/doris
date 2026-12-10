@@ -1,0 +1,61 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.regression
+
+import groovy.transform.CompileStatic
+
+/** Resolves the generic regression fixture from the selected storage provider. */
+@CompileStatic
+final class StorageConfig {
+    private static final Map<String, String> SOURCES = [
+        oss: "aliyun", cos: "tencent", obs: "huawei", aws: "aws", gcs: "gcp", azure: "azure"
+    ]
+    private static final Map<String, String> PROVIDERS = [
+        oss: "OSS", cos: "COS", obs: "OBS", aws: "S3", gcs: "GCP", azure: "Azure"
+    ]
+
+    static String selectFixtureProvider(Properties properties) {
+        String provider = configured(properties, "fixtureStorageProvider")
+        if (provider == null) {
+            return null
+        }
+        String source = SOURCES[provider]
+        if (source == null) {
+            throw new IllegalArgumentException("Invalid fixtureStorageProvider '${provider}'; expected ${SOURCES.keySet()}")
+        }
+
+        List<String> keys = provider == "azure"
+                ? ["azureContainer", "azureBlobEndpoint", "azureRegion", "azureAccountName", "azureAccountKey"]
+                : ["Bucket", "Endpoint", "Region", "AccessKey", "SecretKey"].collect { String suffix -> provider + suffix }
+        List<String> fixtureKeys = ["s3BucketName", "s3Endpoint", "s3Region", "ak", "sk"]
+        keys.eachWithIndex { String key, int index ->
+            String value = configured(properties, key)
+            if (value == null) {
+                throw new IllegalArgumentException("Missing regression config: ${key}")
+            }
+            properties.setProperty(fixtureKeys[index], value)
+        }
+        properties.setProperty("s3Provider", PROVIDERS[provider])
+        return source
+    }
+
+    private static String configured(Properties properties, String key) {
+        String value = properties.get(key)?.toString()
+        return value?.trim() ? value : null
+    }
+}

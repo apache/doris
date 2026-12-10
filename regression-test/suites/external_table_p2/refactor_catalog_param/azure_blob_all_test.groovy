@@ -18,14 +18,14 @@
 suite("azure_blob_all_test", "p2,external") {
 
 
-    String abfsAzureAccountName = requireConf("abfsAccountName")
-    String abfsAzureAccountKey = requireConf("abfsAccountKey")
-    String abfsContainer = requireConf("abfsContainer")
-    String abfsEndpoint = requireConf("abfsEndpoint")
-    String abfsDfsEndpoint = requireConf("abfsDfsEndpoint")
+    String abfsAzureAccountName = requireConf("azureAccountName")
+    String abfsAzureAccountKey = requireConf("azureAccountKey")
+    String azureContainer = requireConf("azureContainer")
+    String azureBlobEndpoint = requireConf("azureBlobEndpoint")
+    String azureDfsEndpoint = requireConf("azureDfsEndpoint")
     def abfs_azure_config_props = """
         "provider" = "azure",
-        "azure.endpoint"="${abfsEndpoint}",
+        "azure.endpoint"="${azureBlobEndpoint}",
         "azure.account_name" = "${abfsAzureAccountName}",
         "azure.account_key" = "${abfsAzureAccountKey}" 
     """
@@ -44,7 +44,7 @@ suite("azure_blob_all_test", "p2,external") {
         create catalog ${iceberg_fs_catalog_name} properties(
         'type'='iceberg',
         'iceberg.catalog.type'='hadoop',
-        'warehouse'='${protocol}://${abfsContainer}@${abfsDfsEndpoint}/ci/iceberg-azure/${runId}/${protocol}/',
+        'warehouse'='${protocol}://${azureContainer}@${azureDfsEndpoint}/ci/iceberg-azure/${runId}/${protocol}/',
         ${storage_props}
         );
         """
@@ -91,7 +91,7 @@ suite("azure_blob_all_test", "p2,external") {
 
     sql "SET force_jni_scanner=false"
     for (String protocol : ["abfs", "abfss"]) {
-        String warehouse = "${protocol}://${abfsContainer}@${abfsDfsEndpoint}/" +
+        String warehouse = "${protocol}://${azureContainer}@${azureDfsEndpoint}/" +
                 "ci/paimon-azure/${runId}/${protocol}"
         def createPaimonCatalog = { String catalog ->
             sql """

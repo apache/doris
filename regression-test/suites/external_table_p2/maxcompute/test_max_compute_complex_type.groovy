@@ -172,7 +172,8 @@ suite("test_max_compute_complex_type", "p2,external") {
                 "mc.default.project" = "${defaultProject}",
                 "mc.access_key" = "${ak}",
                 "mc.secret_key" = "${sk}",
-                "mc.endpoint" = "${endpoint}"
+                "mc.endpoint" = "${endpoint}",
+                "mc.quota" = "${requireConf("mcStorageQuota")}"
         );
         """
 

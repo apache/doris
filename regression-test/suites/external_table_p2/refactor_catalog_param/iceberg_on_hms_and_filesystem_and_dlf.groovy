@@ -393,13 +393,12 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
     String kerberosHmsPort = requireConf("kerberosPrimaryHmsPort")
     String kerberosHdfsPort = requireConf("kerberosPrimaryHdfsPort")
     String keytabDir = requireConf("kerberosPrimaryKeytabDir")
-    String keytab_root_dir = "/keytabs"
     /*-----S3------*/
-    String s3_ak = context.config.otherConfigs.get("AWSAK")
-    String s3_sk = context.config.otherConfigs.get("AWSSK")
-    String s3_endpoint = context.config.otherConfigs.get("AWSEndpoint")
-    String s3_region = context.config.otherConfigs.get("AWSRegion")
-    String s3_parent_path = "${requireConf("AWSS3Bucket")}/refactor-test"
+    String s3_ak = context.config.otherConfigs.get("awsAccessKey")
+    String s3_sk = context.config.otherConfigs.get("awsSecretKey")
+    String s3_endpoint = context.config.otherConfigs.get("awsEndpoint")
+    String s3_region = context.config.otherConfigs.get("awsRegion")
+    String s3_parent_path = "${requireConf("awsBucket")}/refactor-test"
     String s3_storage_properties = """
       's3.access_key' = '${s3_ak}',
       's3.secret_key' = '${s3_sk}',
@@ -409,13 +408,13 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
      's3.region' = '${s3_region}',
     """
     /****************OSS*******************/
-    String oss_ak = context.config.otherConfigs.get("aliYunAk")
-    String oss_sk = context.config.otherConfigs.get("aliYunSk")
-    String oss_endpoint = context.config.otherConfigs.get("aliYunEndpoint")
-    String oss_bucket = context.config.otherConfigs.get("aliYunBucket")
+    String oss_ak = context.config.otherConfigs.get("ossAccessKey")
+    String oss_sk = context.config.otherConfigs.get("ossSecretKey")
+    String oss_endpoint = context.config.otherConfigs.get("ossEndpoint")
+    String oss_bucket = context.config.otherConfigs.get("ossBucket")
     String oss_parent_path = "${oss_bucket}/refactor-test"
     String oss_bucket_endpoint_parent_path="${oss_bucket}.${oss_endpoint}/refactor-test"
-    String oss_region = context.config.otherConfigs.get("aliYunRegion")
+    String oss_region = context.config.otherConfigs.get("ossRegion")
     String oss_region_param = """
               'oss.region' = '${oss_region}',
     """
@@ -425,15 +424,15 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
               'oss.endpoint' = '${oss_endpoint}'
     """
     /****************COS*******************/
-    String cos_ak = context.config.otherConfigs.get("txYunAk")
-    String cos_sk = context.config.otherConfigs.get("txYunSk")
-    String cos_endpoint = requireConf("txYunEndpoint")
-    String cos_region = requireConf("txYunRegion")
+    String cos_ak = context.config.otherConfigs.get("cosAccessKey")
+    String cos_sk = context.config.otherConfigs.get("cosSecretKey")
+    String cos_endpoint = requireConf("cosEndpoint")
+    String cos_region = requireConf("cosRegion")
     String cos_region_param = """
               'cos.region' = '${cos_region}',
     """
 
-    String cos_parent_path = requireConf("txYunBucket");
+    String cos_parent_path = requireConf("cosBucket");
 
     String cos_storage_properties = """
               'cos.access_key' = '${cos_ak}',
@@ -441,15 +440,15 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
               'cos.endpoint' = '${cos_endpoint}'
     """
     /***************OBS*******************/
-    String obs_ak = context.config.otherConfigs.get("hwYunAk")
-    String obs_sk = context.config.otherConfigs.get("hwYunSk")
-    String obs_endpoint =context.config.otherConfigs.get("hwYunEndpoint")
-    String obs_region = context.config.otherConfigs.get("hwYunRegion")
+    String obs_ak = context.config.otherConfigs.get("obsAccessKey")
+    String obs_sk = context.config.otherConfigs.get("obsSecretKey")
+    String obs_endpoint =context.config.otherConfigs.get("obsEndpoint")
+    String obs_region = context.config.otherConfigs.get("obsRegion")
     String obs_region_param = """
               'obs.region' = '${obs_region}',
     """
 
-    String obs_parent_path = context.config.otherConfigs.get("hwYunBucket")
+    String obs_parent_path = context.config.otherConfigs.get("obsBucket")
     
     String obs_storage_properties = """
               'obs.access_key' = '${obs_ak}',
@@ -462,11 +461,11 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
     String gcs_storage_old_properties
     String gcs_storage_new_properties
     if (enableGcs) {
-        String gcs_ak = requireConf("GCSAk")
-        String gcs_sk = requireConf("GCSSk")
-        String gcs_endpoint = requireConf("GCSEndpoint")
+        String gcs_ak = requireConf("gcsAccessKey")
+        String gcs_sk = requireConf("gcsSecretKey")
+        String gcs_endpoint = requireConf("gcsEndpoint")
 
-        gcs_parent_path = requireConf("GCSS3Bucket")
+        gcs_parent_path = requireConf("gcsBucket")
         gcs_storage_old_properties = """
                   'gs.access_key' = '${gcs_ak}',
                   'gs.secret_key' = '${gcs_sk}',
@@ -494,7 +493,7 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
                 "hadoop.security.token.service.use_ip" = "false",
                 "hadoop.security.authentication" = "kerberos", 
                 "hadoop.kerberos.principal"="hive/presto-master.docker.cluster@LABS.TERADATA.COM",
-                "hadoop.kerberos.keytab" = "${keytab_root_dir}/hive-presto-master.keytab"
+                "hadoop.kerberos.keytab" = "${keytabDir}/hive-presto-master.keytab"
     """
 
     String hdfs_new_kerberos_properties = """
@@ -505,7 +504,7 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
                 "hadoop.security.token.service.use_ip" = "false",
                 "hdfs.authentication.type" = "kerberos",
                 "hdfs.authentication.kerberos.principal"="hive/presto-master.docker.cluster@LABS.TERADATA.COM",
-                "hdfs.authentication.kerberos.keytab" = "${keytab_root_dir}/hive-presto-master.keytab"
+                "hdfs.authentication.kerberos.keytab" = "${keytabDir}/hive-presto-master.keytab"
     """
     
 
@@ -517,7 +516,7 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
                 "hive.metastore.uris" = "thrift://${externalEnvIp}:${kerberosHmsPort}",
                 "hadoop.security.authentication" = "kerberos",
                 "hadoop.kerberos.principal"="hive/presto-master.docker.cluster@LABS.TERADATA.COM",
-                "hadoop.kerberos.keytab" = "${keytab_root_dir}/hive-presto-master.keytab",
+                "hadoop.kerberos.keytab" = "${keytabDir}/hive-presto-master.keytab",
                 "hadoop.security.auth_to_local" = "RULE:[2:\\\$1@\\\$0](.*@LABS.TERADATA.COM)s/@.*//
                                    RULE:[2:\\\$1@\\\$0](.*@OTHERLABS.TERADATA.COM)s/@.*//
                                    RULE:[2:\\\$1@\\\$0](.*@OTHERREALM.COM)s/@.*//
@@ -535,7 +534,7 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external") {
     String hms_kerberos_new_prop = """
                 "hive.metastore.uris" = "thrift://${externalEnvIp}:${kerberosHmsPort}",
                 "hive.metastore.client.principal"="hive/presto-master.docker.cluster@LABS.TERADATA.COM",
-                "hive.metastore.client.keytab" = "${keytab_root_dir}/hive-presto-master.keytab",
+                "hive.metastore.client.keytab" = "${keytabDir}/hive-presto-master.keytab",
                 "hive.metastore.service.principal" = "hive/hadoop-master@LABS.TERADATA.COM",
                 "hive.metastore.sasl.enabled " = "true",
                 "hive.metastore.authentication.type"="kerberos",

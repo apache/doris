@@ -767,7 +767,12 @@ class Config {
     }
 
     static void fillDefaultConfig(Config config) {
-        // Derive generic names only from a provider explicitly selected in the regression config.
+        String fixtureSource = StorageConfig.selectFixtureProvider(config.otherConfigs)
+        if (fixtureSource != null) {
+            config.s3Source = fixtureSource
+        }
+
+        // Older configs may also derive fixture coordinates without sharing credentials.
         if (config.s3Source != null) {
             def providers = [aliyun: "OSS", "aliyun-internal": "OSS", tencent: "COS",
                              huawei: "OBS", aws: "S3", azure: "Azure", gcp: "GCP"]
@@ -776,15 +781,15 @@ class Config {
                 config.otherConfigs.put("s3Provider", provider)
             }
 
-            def ossKeys = ["aliYunBucket", "aliYunRegion", "aliYunEndpoint"]
+            def ossKeys = ["ossBucket", "ossRegion", "ossEndpoint"]
             def storageKeys = [
                 aliyun: ossKeys,
                 "aliyun-internal": ossKeys,
-                tencent: ["txYunBucket", "txYunRegion", "txYunEndpoint"],
-                huawei: ["hwYunBucket", "hwYunRegion", "hwYunEndpoint"],
-                aws: ["AWSS3Bucket", "AWSRegion", "AWSEndpoint"],
-                azure: ["abfsContainer", "abfsRegion", "abfsEndpoint"],
-                gcp: ["GCSS3Bucket", "GCSRegion", "GCSEndpoint"],
+                tencent: ["cosBucket", "cosRegion", "cosEndpoint"],
+                huawei: ["obsBucket", "obsRegion", "obsEndpoint"],
+                aws: ["awsBucket", "awsRegion", "awsEndpoint"],
+                azure: ["azureContainer", "azureRegion", "azureBlobEndpoint"],
+                gcp: ["gcsBucket", "gcsRegion", "gcsEndpoint"],
             ][config.s3Source]
             ["s3BucketName", "s3Region", "s3Endpoint"].eachWithIndex { key, index ->
                 def value = storageKeys == null ? null : config.otherConfigs.get(storageKeys[index])

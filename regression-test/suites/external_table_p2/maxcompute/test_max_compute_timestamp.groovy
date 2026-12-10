@@ -103,6 +103,7 @@ suite("test_max_compute_timestamp", "p2,external") {
                 "mc.access_key" = "${ak}",
                 "mc.secret_key" = "${sk}",
                 "mc.endpoint" = "${endpoint}",
+                "mc.quota" = "${requireConf("mcStorageQuota")}",
                 "mc.datetime_predicate_push_down" = "false"
             );
         """
@@ -180,6 +181,7 @@ suite("test_max_compute_timestamp", "p2,external") {
                 "mc.access_key" = "${ak}",
                 "mc.secret_key" = "${sk}",
                 "mc.endpoint" = "${endpoint}",
+                "mc.quota" = "${requireConf("mcStorageQuota")}",
                 "mc.datetime_predicate_push_down" = "true"
             );
         """

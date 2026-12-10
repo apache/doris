@@ -119,8 +119,8 @@ suite("oss_hdfs_catalog_test", "p2,external") {
     }
 
     /****************OSS_HDFS*******************/
-    String oss_hdfs_ak = requireConf("ossHdfsAk")
-    String oss_hdfs_sk = requireConf("ossHdfsSk")
+    String oss_hdfs_ak = requireConf("ossHdfsAccessKey")
+    String oss_hdfs_sk = requireConf("ossHdfsSecretKey")
     String oss_hdfs_endpoint = requireConf("ossHdfsEndpoint")
     String oss_hdfs_bucket = requireConf("ossHdfsBucket")
     String oss_hdfs_parent_path = "${oss_hdfs_bucket}/refactor-test"

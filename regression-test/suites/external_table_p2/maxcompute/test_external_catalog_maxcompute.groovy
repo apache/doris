@@ -344,6 +344,7 @@ suite("test_external_catalog_maxcompute", "p2,external") {
                 "mc.access_key" = "${ak}",
                 "mc.secret_key" = "${sk}",
                 "mc.endpoint" = "${endpoint}",
+                "mc.quota" = "${requireConf("mcStorageQuota")}",
                 "test_connection" = "true"
             );
         """
@@ -383,6 +384,7 @@ suite("test_external_catalog_maxcompute", "p2,external") {
                 "mc.access_key" = "${ak}",
                 "mc.secret_key" = "${sk}",
                 "mc.endpoint" = "${endpoint}",
+                "mc.quota" = "${requireConf("mcStorageQuota")}",
                 "test_connection" = "true"
             );
         """
@@ -420,7 +422,8 @@ suite("test_external_catalog_maxcompute", "p2,external") {
                 "mc.default.project" = "${crossProject}",
                 "mc.access_key" = "${ak}",
                 "mc.secret_key" = "${sk}",
-                "mc.endpoint" = "${endpoint}"
+                "mc.endpoint" = "${endpoint}",
+                "mc.quota" = "${requireConf("mcStorageQuota")}"
             );
         """
         sql """ switch `${mc_catalog_name}_2` """

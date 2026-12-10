@@ -75,24 +75,24 @@ HIVE_CONF_DIR="${conf_dir}" enableGCS=false configure_hive_gcs
 assert_eq "${original}" cat "${hive_site}"
 
 export HIVE_CONF_DIR="${conf_dir}"
-export enableGCS=true GCSS3Bucket=fixture.gcs-bucket GCSEndpoint=gcs.example.test
-export GCSAk=fixture-key GCSSk=fixture-secret
+export enableGCS=true gcsBucket=fixture.gcs-bucket gcsEndpoint=gcs.example.test
+export gcsAccessKey=fixture-key gcsSecretKey=fixture-secret
 configure_hive_gcs
 configure_hive_gcs
 assert_eq "1" grep -c 'Doris Hive GCS begin' "${hive_site}"
 grep -Fq 'fs.gs.impl</name><value>org.apache.hadoop.fs.s3a.S3AFileSystem' "${hive_site}"
-grep -Fq 'fs.s3a.bucket.fixture.gcs-bucket.endpoint</name><value>${env.GCSEndpoint}' "${hive_site}"
-grep -Fq 'fs.s3a.bucket.fixture.gcs-bucket.secret.key</name><value>${env.GCSSk}' "${hive_site}"
+grep -Fq 'fs.s3a.bucket.fixture.gcs-bucket.endpoint</name><value>${env.gcsEndpoint}' "${hive_site}"
+grep -Fq 'fs.s3a.bucket.fixture.gcs-bucket.secret.key</name><value>${env.gcsSecretKey}' "${hive_site}"
 grep -Fq 'fs.s3a.endpoint</name><value>aws.example.test' "${hive_site}"
 if grep -Eq 'fixture-key|fixture-secret' "${hive_site}"; then
     fail "Hive GCS credentials must stay out of hive-site.xml"
 fi
 configured="$(cat "${hive_site}")"
-if (unset GCSSk; configure_hive_gcs) 2>/dev/null; then
+if (unset gcsSecretKey; configure_hive_gcs) 2>/dev/null; then
     fail "enabling Hive GCS without its HMAC secret must fail"
 fi
 
-if GCSS3Bucket=fixture_gcs_bucket configure_hive_gcs 2>/dev/null; then
+if gcsBucket=fixture_gcs_bucket configure_hive_gcs 2>/dev/null; then
     fail "enabling Hive GCS with a bucket that S3A cannot address must fail"
 fi
 assert_eq "${configured}" cat "${hive_site}"

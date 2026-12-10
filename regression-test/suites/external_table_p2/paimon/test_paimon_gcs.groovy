@@ -22,11 +22,11 @@ suite("test_paimon_gcs", "p2,external") {
     }
 
     String runId = UUID.randomUUID().toString().replace("-", "")
-    String warehouse = "s3://${requireConf("GCSS3Bucket")}/ci/paimon-gcs/${runId}"
-    String ak = requireConf("GCSAk")
-    String sk = requireConf("GCSSk")
-    String endpoint = requireConf("GCSEndpoint")
-    String region = requireConf("GCSRegion")
+    String warehouse = "s3://${requireConf("gcsBucket")}/ci/paimon-gcs/${runId}"
+    String ak = requireConf("gcsAccessKey")
+    String sk = requireConf("gcsSecretKey")
+    String endpoint = requireConf("gcsEndpoint")
+    String region = requireConf("gcsRegion")
 
     def createCatalog = { String catalog, String propertyPrefix, boolean withRegion ->
         String regionProperty = withRegion ? ", '${propertyPrefix}.region' = '${region}'" : ""
@@ -52,6 +52,7 @@ suite("test_paimon_gcs", "p2,external") {
             ENGINE=paimon PROPERTIES ("bucket" = "-1")
         """
         sql "INSERT INTO ${writer}.gcs_db.gcs_fixture VALUES (1, 'one'), (2, 'two')"
+        sql "INSERT INTO ${writer}.gcs_db.gcs_fixture VALUES (3, 'three')"
     } finally {
         sql "DROP CATALOG ${writer}"
     }
@@ -62,7 +63,17 @@ suite("test_paimon_gcs", "p2,external") {
             String catalog = "paimon_gcs_${tag}_${runId}"
             createCatalog(catalog, propertyPrefix, withRegion)
             try {
-                "order_qt_${tag}" "SELECT * FROM ${catalog}.gcs_db.gcs_fixture"
+                "order_qt_${tag}" "SELECT id, label FROM ${catalog}.gcs_db.gcs_fixture"
+                "order_qt_${tag}_snapshot_1" """
+                    SELECT id, label FROM ${catalog}.gcs_db.gcs_fixture FOR VERSION AS OF 1
+                """
+                "order_qt_${tag}_increment" """
+                    SELECT id, label FROM ${catalog}.gcs_db.gcs_fixture
+                    @incr('startSnapshotId'='1', 'endSnapshotId'='2', 'incrementalBetweenScanMode'='delta')
+                """
+                "order_qt_${tag}_snapshots" """
+                    SELECT snapshot_id, total_record_count FROM ${catalog}.gcs_db.gcs_fixture\$snapshots
+                """
             } finally {
                 sql "DROP CATALOG ${catalog}"
             }

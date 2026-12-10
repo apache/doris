@@ -65,13 +65,14 @@ Each Paimon HMS provider has its own P2 suite, `test_paimon_hms_catalog_<provide
 The External regression job uses `PAIMON_HMS_PROVIDERS` for suite selection. The default is
 `hdfs,oss,obs,cos,s3,gcs`. Add `kerberos` for the authenticated suite, which creates its
 table through the separate Kerberos HMS and HDFS stack. Provision its keytab at
-`/keytabs` or set `paimonHmsKerberosKeytabDir` in the regression configuration to its path
+`/keytabs` or set `kerberosPrimaryKeytabDir` in the regression configuration to its path
 on Doris nodes. Doris prepares ordinary provider tables at run-scoped locations under
-`ci/paimon-hms/`. Use the existing `-s` option with a provider's suite name for targeted
-runs. `test_paimon_hms_catalog_semantics` uses Hive3 and local Iceberg MinIO for snapshot,
+`ci/paimon-hms/`. For a targeted run with the External config, use
+`-g p2 -xg p1 -s test_paimon_hms_catalog_<provider>`.
+`test_paimon_hms_catalog_semantics` uses Hive3 and local Iceberg MinIO for snapshot,
 refresh and reader-selection checks.
 
-For the opt-in Hive and Iceberg HMS GCS cases, set `enableGCS=true` and pass `GCSS3Bucket`, `GCSEndpoint`, `GCSAk`, and `GCSSk` to Hive3 as well as the regression job. Hive3 uses Hadoop S3A against the GCS XML API for that fixture bucket. The table locations stay on `gs://`. Set a DNS-compatible fixture bucket for HMAC access.
+For the opt-in Hive and Iceberg HMS GCS cases, set `enableGCS=true` and pass `gcsBucket`, `gcsEndpoint`, `gcsAccessKey`, and `gcsSecretKey` to Hive3 as well as the regression job. Hive3 uses Hadoop S3A against the GCS XML API for that fixture bucket. The table locations stay on `gs://`. Set a DNS-compatible fixture bucket for HMAC access.
 
 For private fixture storage, CI can populate `HIVE_FIXTURE_ARTIFACT_DIR` with files at their object keys, including `regression/datalake/pipeline_data/` for data and baselines, and `regression/docker/hive3/` for auxiliary JARs. Hive uses prefetched files when present and otherwise downloads from the configured endpoint.
 

@@ -34,6 +34,7 @@ for file in \
     docker-compose/hive/hadoop-hive-3x.env.tpl \
     docker-compose/hive/hive-3x.yaml.tpl \
     docker-compose/fluss/fluss.env.tpl docker-compose/fluss/fluss.yaml.tpl \
+    docker-compose/iceberg-rest/{iceberg-rest_settings.env,docker-compose.yaml.tpl,hdfs-rootless.yaml.tpl} \
     docker-compose/kerberos/hadoop-hive.env.tpl docker-compose/kerberos/kerberos.yaml.tpl \
     docker-compose/kerberos/kerberos1_settings.env docker-compose/kerberos/kerberos2_settings.env \
     docker-compose/kerberos/conf/{kdc.conf,krb5.conf,core-site.xml,hdfs-site.xml,hive-site.xml}.tpl; do
@@ -56,7 +57,9 @@ fi
 printf '%s\n' "$*" >>"${STOP_TEST_DOCKER_LOG}"
 [[ "${1:-}" == compose ]] || exit 1
 for argument in "$@"; do
-    if [[ "${argument}" == down ]]; then exit 0; fi
+    case "$argument" in
+        down|config|up|rm) exit 0 ;;
+    esac
 done
 exit 1
 EOF
@@ -87,3 +90,15 @@ grep -q '/kerberos/kerberos.yaml .*down --remove-orphans$' "${STOP_TEST_DOCKER_L
 echo "Hive stop bypasses data preparation and only tears down compose"
 echo "Fluss stop needs no network-address discovery"
 echo "Kerberos stop tears down the compose stack"
+
+bash "${fixture}/run-thirdparties-docker.sh" -c iceberg-rest-hdfs \
+    >"${test_dir}/iceberg-rest-hdfs-start.log" 2>&1
+grep -q '/iceberg-rest/docker-compose.yaml up -d --wait iceberg-rest-hdfs$' "${STOP_TEST_DOCKER_LOG}"
+bash "${fixture}/run-thirdparties-docker.sh" -c iceberg-rest-hdfs --stop \
+    >"${test_dir}/iceberg-rest-hdfs-stop.log" 2>&1
+grep -q '/iceberg-rest/docker-compose.yaml rm -s -f iceberg-rest-hdfs hdfs-datanode hdfs-namenode$' "${STOP_TEST_DOCKER_LOG}"
+if grep -q '/iceberg-rest/docker-compose.yaml .*down' "${STOP_TEST_DOCKER_LOG}"; then
+    echo "HDFS-only mode must not bring down the REST cloud catalogs" >&2
+    exit 1
+fi
+echo "Iceberg REST HDFS starts and stops without cloud bucket settings"

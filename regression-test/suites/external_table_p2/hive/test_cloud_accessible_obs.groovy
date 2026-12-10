@@ -26,8 +26,8 @@ suite("test_cloud_accessible_obs", "p2,external") {
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
         String extHiveHmsHost = context.config.otherConfigs.get("extHiveHmsHost")
         String extHiveHmsPort = context.config.otherConfigs.get("extHiveHmsPort")
-        String ak = requireConf("hwYunAk")
-        String sk = requireConf("hwYunSk")
+        String ak = requireConf("obsAccessKey")
+        String sk = requireConf("obsSecretKey")
         String hms_catalog_name = "test_cloud_accessible_obs"
         sql """drop catalog if exists ${hms_catalog_name};"""
         sql """
@@ -35,7 +35,7 @@ suite("test_cloud_accessible_obs", "p2,external") {
             PROPERTIES ( 
                 'type' = 'hms',
                 'hive.metastore.uris' = 'thrift://${extHiveHmsHost}:${extHiveHmsPort}',
-                'obs.endpoint' = '${requireConf("hwYunEndpoint")}',
+                'obs.endpoint' = '${requireConf("obsEndpoint")}',
                 'obs.access_key' = '${ak}',
                 'obs.secret_key' = '${sk}'
             );
