@@ -1310,6 +1310,44 @@ TEST_F(SniiBkdAdapterTest, RaisedLimitChecksACachedSearcherAtItsNextUse) {
     EXPECT_EQ(fixture.stats().inverted_index_searcher_cache_hit, 4);
 }
 
+// The check of a searcher cached unchecked, at its first use after the limit was raised to cover
+// its bkd_data, is timed as a searcher open, where the same check runs, not as the cache lookup.
+TEST_F(SniiBkdAdapterTest, CheckOfACachedSearcherIsTimedAsAnOpen) {
+    ScopedSearcherCache searcher_cache;
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_cached_check_timed");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    QueryContextFixture opening(/*enable_searcher_cache=*/true);
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes,
+                     static_cast<int64_t>(data.length) - 1);
+    EXPECT_TRUE(bkd_data_check_reads(reader, &opening, data).empty());
+    ASSERT_TRUE(searcher_cached(reader));
+
+    // The check sleeps before its first read, so it takes at least kCheckTime.
+    constexpr auto kCheckTime = std::chrono::milliseconds(200);
+    SyncPoint* const sync_point = SyncPoint::get_instance();
+    const bool sync_point_was_enabled = sync_point->get_enable();
+    sync_point->enable_processing();
+    DEFER(if (!sync_point_was_enabled) { sync_point->disable_processing(); });
+    SyncPoint::CallbackGuard guard;
+    sync_point->set_call_back(
+            "IndexFileReader::check_bkd_data::before_read",
+            [&](auto&& /*args*/) { std::this_thread::sleep_for(kCheckTime); }, &guard);
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, static_cast<int64_t>(data.length));
+    QueryContextFixture hit(/*enable_searcher_cache=*/true);
+    EXPECT_FALSE(bkd_data_check_reads(reader, &hit, data).empty());
+
+    EXPECT_EQ(hit.stats().inverted_index_searcher_cache_hit, 1);
+    const int64_t check_ns = std::chrono::nanoseconds(kCheckTime).count();
+    EXPECT_GE(hit.stats().inverted_index_searcher_open_timer, check_ns);
+    EXPECT_LT(hit.stats().inverted_index_lookup_timer, check_ns);
+}
+
 // A damaged bkd_data cached unchecked above the limit fails every query once the limit covers it,
 // with the checksum message, and no query is answered or cached from the damaged leaves.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.

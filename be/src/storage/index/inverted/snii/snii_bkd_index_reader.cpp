@@ -64,26 +64,31 @@ Status SniiBkdIndexReader::_get_searcher(const IndexQueryContextPtr& context,
     const auto index_file_key = _index_file_reader->get_index_file_cache_key(&_index_meta);
     InvertedIndexSearcherCache::CacheKey searcher_cache_key(index_file_key);
 
+    bool cache_hit = false;
     if (enable_searcher_cache) {
         SCOPED_RAW_TIMER(&context->stats->inverted_index_lookup_timer);
-        if (InvertedIndexSearcherCache::instance()->lookup(searcher_cache_key, cache_handle)) {
-            context->stats->inverted_index_searcher_cache_hit++;
-            auto* cached = cache_handle->get<SniiBkdSearcherCacheValue>()->searcher.get();
-            if (cached == nullptr) {
-                return Status::InternalError("SNII searcher cache entry has no BKD searcher");
-            }
-            // A searcher cached while its bkd_data was above snii_bkd_data_crc_check_max_bytes is
-            // checked before its first use after the limit was raised to cover it.
-            if (Status status = IndexFileReader::check_cached_snii_bkd_data(cached, context->io_ctx,
-                                                                            context->runtime_state);
-                !status.ok()) {
-                return status.prepend(
-                        fmt::format("SNII BKD index {} in {}: ", _index_meta.index_id(),
-                                    _index_file_reader->get_index_file_path(&_index_meta)));
-            }
-            *searcher = cached;
-            return Status::OK();
+        cache_hit =
+                InvertedIndexSearcherCache::instance()->lookup(searcher_cache_key, cache_handle);
+    }
+    if (cache_hit) {
+        context->stats->inverted_index_searcher_cache_hit++;
+        auto* cached = cache_handle->get<SniiBkdSearcherCacheValue>()->searcher.get();
+        if (cached == nullptr) {
+            return Status::InternalError("SNII searcher cache entry has no BKD searcher");
         }
+        // A searcher cached while its bkd_data was above snii_bkd_data_crc_check_max_bytes is
+        // checked before its first use after the limit was raised to cover it. That check can read
+        // all of bkd_data, so it is timed as an open, where the same check runs.
+        SCOPED_RAW_TIMER(&context->stats->inverted_index_searcher_open_timer);
+        if (Status status = IndexFileReader::check_cached_snii_bkd_data(cached, context->io_ctx,
+                                                                        context->runtime_state);
+            !status.ok()) {
+            return status.prepend(
+                    fmt::format("SNII BKD index {} in {}: ", _index_meta.index_id(),
+                                _index_file_reader->get_index_file_path(&_index_meta)));
+        }
+        *searcher = cached;
+        return Status::OK();
     }
 
     SCOPED_RAW_TIMER(&context->stats->inverted_index_searcher_open_timer);
