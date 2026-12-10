@@ -15,10 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <gen_cpp/Exprs_types.h>
 #include <gtest/gtest.h>
 
 #include <functional>
 #include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "common/status.h"
 #include "core/block/block.h"
@@ -27,8 +31,12 @@
 #include "exprs/vcompound_pred.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
+#include "exprs/vsearch.h"
 #include "runtime/runtime_state.h"
+#include "storage/index/index_file_reader.h"
 #include "storage/index/index_query_context.h"
+#include "storage/index/inverted/inverted_index_iterator.h"
+#include "storage/index/inverted/inverted_index_reader.h"
 #include "storage/index/inverted/query/scoring/collection_similarity.h"
 #include "storage/olap_common.h"
 #include "storage/schema.h"
@@ -39,6 +47,7 @@
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wkeyword-macro"
 #endif
+#include "exprs/vslot_ref.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_iterator.h"
 #if defined(__clang__)
@@ -151,6 +160,100 @@ VExprContextSPtr make_compound_ctx(TExprOpcode::type op, Status left_status, Sta
     ctx->set_index_context(make_index_context());
     return ctx;
 }
+
+// A BKD index reader whose query returns `status`, as a SNII BKD read returns the result of its
+// bkd_data check, or the query's cancel reason when the query is cancelled during that check.
+class StatusBkdIndexReader final : public InvertedIndexReader {
+public:
+    StatusBkdIndexReader(const TabletIndex* index_meta, Status status)
+            : InvertedIndexReader(index_meta, std::make_shared<IndexFileReader>(
+                                                      nullptr, "search_over_status_bkd",
+                                                      InvertedIndexStorageFormatPB::SNII)),
+              _status(std::move(status)) {}
+
+    Status new_iterator(std::unique_ptr<IndexIterator>* /*iterator*/) override {
+        return Status::OK();
+    }
+    Status query(const IndexQueryContextPtr& /*context*/, const std::string& /*column_name*/,
+                 const Field& /*query_value*/, InvertedIndexQueryType /*query_type*/,
+                 std::shared_ptr<roaring::Roaring>& /*bit_map*/,
+                 const InvertedIndexAnalyzerCtx* /*analyzer_ctx*/) override {
+        return _status;
+    }
+    Status try_query(const IndexQueryContextPtr& /*context*/, const std::string& /*column_name*/,
+                     const Field& /*query_value*/, InvertedIndexQueryType /*query_type*/,
+                     size_t* /*count*/) override {
+        return Status::OK();
+    }
+    InvertedIndexReaderType type() override { return InvertedIndexReaderType::BKD; }
+
+private:
+    const Status _status;
+};
+
+// The SEARCH conjunct `k0:5` over a BKD index on k0 whose read returns `read_status`. Its index
+// query context carries the query's runtime state, as SegmentIterator sets it up.
+class SearchOverBkd {
+public:
+    SearchOverBkd(Status read_status, RuntimeState* runtime_state) {
+        TabletIndexPB index_pb;
+        index_pb.set_index_type(IndexType::INVERTED);
+        index_pb.set_index_id(1);
+        index_pb.set_index_name("k0_idx");
+        index_pb.add_col_unique_id(0);
+        _index_meta.init_from_pb(index_pb);
+        _query_context->runtime_state = runtime_state;
+        _query_context->stats = &_stats;
+
+        auto iterator = std::make_unique<InvertedIndexIterator>();
+        iterator->add_reader(
+                InvertedIndexReaderType::BKD,
+                std::make_shared<StatusBkdIndexReader>(&_index_meta, std::move(read_status)));
+        iterator->set_context(_query_context);
+        _iterators.push_back(std::move(iterator));
+        _storage_types.emplace_back("k0", std::make_shared<DataTypeInt32>());
+
+        TSearchParam param;
+        param.original_dsl = "k0:5";
+        param.root.clause_type = "TERM";
+        param.root.__set_field_name("k0");
+        param.root.__set_value("5");
+        TSearchFieldBinding binding;
+        binding.field_name = "k0";
+        binding.slot_index = 0;
+        param.field_bindings = {binding};
+        TExprNode node;
+        node.__set_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
+        node.__set_node_type(TExprNodeType::SEARCH_EXPR);
+        node.__set_num_children(1);
+        node.__set_is_nullable(false);
+        node.__set_search_param(param);
+        auto search = VSearchExpr::create_shared(node);
+        auto slot = VSlotRef::create_shared(0, 0, -1, std::make_shared<DataTypeInt32>(), "k0");
+        slot->set_node_type(TExprNodeType::SLOT_REF);
+        search->add_child(slot);
+        _status_map[0][search.get()] = false;
+
+        auto index_context = std::make_shared<IndexExecContext>(
+                _iterators, _storage_types, _status_map, nullptr, nullptr, _column_iter_opts,
+                std::make_shared<ReadSchema>(std::vector<TabletColumnPtr> {}));
+        index_context->set_index_query_context(_query_context);
+        _ctx = std::make_shared<VExprContext>(search);
+        _ctx->set_index_context(index_context);
+    }
+
+    const VExprContextSPtr& ctx() const { return _ctx; }
+
+private:
+    TabletIndex _index_meta;
+    OlapReaderStatistics _stats;
+    IndexQueryContextPtr _query_context = std::make_shared<IndexQueryContext>();
+    std::vector<std::unique_ptr<IndexIterator>> _iterators;
+    std::vector<IndexFieldNameAndTypePair> _storage_types;
+    std::unordered_map<ColumnId, std::unordered_map<const VExpr*, bool>> _status_map;
+    ColumnIteratorOptions _column_iter_opts;
+    VExprContextSPtr _ctx;
+};
 
 } // namespace
 
@@ -348,6 +451,50 @@ TEST_F(SegmentIteratorApplyIndexExprTest, cancel_reason_keeps_the_segment_health
     Status st = _iter->next_batch(&block);
     EXPECT_EQ(st.code(), ErrorCode::LIMIT_REACH) << st.to_string();
     EXPECT_TRUE(_segment->healthy_status().ok()) << _segment->healthy_status().to_string();
+}
+
+// SEARCH cannot fall back to rows, so it turns an index error into INVERTED_INDEX_NOT_SUPPORTED,
+// but it returns the cancel reason of its query as it is. Here another index of the query failed
+// and cancelled it with INVERTED_INDEX_FILE_CORRUPTED, and the BKD read of this healthy segment
+// returned that reason, so the segment stays healthy.
+TEST_F(SegmentIteratorApplyIndexExprTest, search_cancel_reason_keeps_the_segment_healthy) {
+    const Status reason =
+            Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>("another index is corrupted");
+    _runtime_state.cancel(reason);
+    SearchOverBkd search(reason, &_runtime_state);
+    _iter->_common_expr_ctxs_push_down.push_back(search.ctx());
+    Block block = _read_schema->create_read_block();
+    Status st = _iter->next_batch(&block);
+    EXPECT_EQ(st.code(), ErrorCode::INVERTED_INDEX_FILE_CORRUPTED) << st.to_string();
+    EXPECT_TRUE(_segment->healthy_status().ok()) << _segment->healthy_status().to_string();
+}
+
+// A corrupted index of the segment itself fails SEARCH with INVERTED_INDEX_NOT_SUPPORTED, which
+// marks the segment unhealthy.
+TEST_F(SegmentIteratorApplyIndexExprTest, search_index_corruption_marks_the_segment_unhealthy) {
+    SearchOverBkd search(
+            Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>("bkd_data does not match"),
+            &_runtime_state);
+    _iter->_common_expr_ctxs_push_down.push_back(search.ctx());
+    Block block = _read_schema->create_read_block();
+    Status st = _iter->next_batch(&block);
+    EXPECT_EQ(st.code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED) << st.to_string();
+    EXPECT_EQ(_segment->healthy_status().code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED);
+}
+
+// In a query cancelled for another reason, a corrupted index of the segment still fails SEARCH
+// with INVERTED_INDEX_NOT_SUPPORTED and marks the segment unhealthy.
+TEST_F(SegmentIteratorApplyIndexExprTest,
+       cancelled_search_marks_the_segment_unhealthy_on_index_corruption) {
+    _runtime_state.cancel(Status::Error<ErrorCode::LIMIT_REACH>("limit reached"));
+    SearchOverBkd search(
+            Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>("bkd_data does not match"),
+            &_runtime_state);
+    _iter->_common_expr_ctxs_push_down.push_back(search.ctx());
+    Block block = _read_schema->create_read_block();
+    Status st = _iter->next_batch(&block);
+    EXPECT_EQ(st.code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED) << st.to_string();
+    EXPECT_EQ(_segment->healthy_status().code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED);
 }
 
 // Another error of the scan still marks the segment unhealthy.

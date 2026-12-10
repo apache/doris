@@ -263,6 +263,16 @@ Status prevent_search_row_fallback(Status status) {
             "SEARCH cannot fall back to row execution: {}", status.to_string());
 }
 
+// Whether `status` has the code of the cancel reason of a cancelled query. A query without an index
+// query context or a runtime state is never cancelled.
+bool is_query_cancel_reason(const IndexQueryContext* index_query_context, const Status& status) {
+    if (index_query_context == nullptr || index_query_context->runtime_state == nullptr ||
+        !index_query_context->runtime_state->is_cancelled()) {
+        return false;
+    }
+    return index_query_context->runtime_state->cancel_reason().code() == status.code();
+}
+
 } // namespace
 
 VSearchExpr::VSearchExpr(const TExprNode& node) : VExpr(node) {
@@ -343,6 +353,12 @@ Status VSearchExpr::evaluate_inverted_index(VExprContext* context, uint32_t segm
 
     if (!status.ok()) {
         LOG(WARNING) << "VSearchExpr: Function evaluation failed: " << status.to_string();
+        // An index read of a cancelled query can return the cancel reason, such as
+        // INVERTED_INDEX_FILE_CORRUPTED from the SNII BKD check after another index of the query
+        // failed. Wrapped, it would mark this healthy segment unhealthy, so it is returned as it is.
+        if (is_query_cancel_reason(index_query_context.get(), status)) {
+            return status;
+        }
         return prevent_search_row_fallback(std::move(status));
     }
 
