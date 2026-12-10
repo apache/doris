@@ -237,5 +237,7 @@ struct HNSWSearchParameters : public IndexSearchParameters {
 
 struct IVFSearchParameters : public IndexSearchParameters {
     int nprobe = 1;
+    // Used when nprobe is -1: probe ceil(nprobe_ratio * nlist) lists in the searched segment.
+    double nprobe_ratio = 0.0;
 };
 } // namespace doris::segment_v2

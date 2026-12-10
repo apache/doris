@@ -20,6 +20,7 @@
 
 #pragma once
 #include <cstdint>
+#include <list>
 #include <vector>
 
 #include "common/config.h"
@@ -27,6 +28,8 @@
 #include "io/io_common.h"
 
 namespace doris::io {
+
+struct CacheContext;
 
 inline static constexpr size_t REMOTE_FS_OBJECTS_CACHE_DEFAULT_ELEMENTS = 100 * 1024;
 inline static constexpr size_t FILE_CACHE_MAX_FILE_BLOCK_SIZE = 1 * 1024 * 1024;
@@ -182,44 +185,6 @@ FileCacheSettings get_file_cache_settings(size_t capacity, size_t max_query_cach
                                           size_t index_percent = DEFAULT_INDEX_PERCENT,
                                           size_t ttl_percent = DEFAULT_TTL_PERCENT,
                                           const std::string& storage = "disk");
-
-struct CacheContext {
-    CacheContext(const IOContext* io_context) {
-        if (io_context->expiration_time != 0) {
-            cache_type = FileCacheType::TTL;
-            expiration_time = io_context->expiration_time;
-        } else if (io_context->is_index_data) {
-            cache_type = FileCacheType::INDEX;
-        } else if (io_context->is_disposable) {
-            cache_type = FileCacheType::DISPOSABLE;
-        } else {
-            cache_type = FileCacheType::NORMAL;
-        }
-        query_id = io_context->query_id ? *io_context->query_id : TUniqueId();
-        is_warmup = io_context->is_warmup;
-        remote_scan_cache_write_limiter = io_context->remote_scan_cache_write_limiter;
-        admit_cache_write_by_remote_scan_limiter =
-                remote_scan_cache_write_limiter != nullptr &&
-                io_context->reader_type == ReaderType::READER_QUERY &&
-                (!io_context->is_index_data || io_context->is_inverted_index ||
-                 config::enable_file_cache_query_limit_segment_meta) &&
-                !io_context->is_warmup;
-    }
-    CacheContext() = default;
-    bool operator==(const CacheContext& rhs) const {
-        return query_id == rhs.query_id && cache_type == rhs.cache_type &&
-               expiration_time == rhs.expiration_time && is_cold_data == rhs.is_cold_data;
-    }
-    TUniqueId query_id {};
-    FileCacheType cache_type {FileCacheType::NORMAL};
-    int64_t expiration_time {0};
-    bool is_cold_data {false};
-    ReadStatistics* stats {nullptr};
-    bool is_warmup {false};
-    int64_t tablet_id {0};
-    RemoteScanCacheWriteLimiter* remote_scan_cache_write_limiter = nullptr;
-    bool admit_cache_write_by_remote_scan_limiter {false};
-};
 
 template <class Lock>
 concept IsXLock = std::same_as<Lock, std::lock_guard<std::mutex>> ||

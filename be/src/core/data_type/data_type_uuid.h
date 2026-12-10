@@ -31,10 +31,7 @@ public:
 
     bool equals(const IDataType& rhs) const override;
 
-    Field get_field(const TExprNode& node) const override {
-        return Field::create_field<TYPE_UUID>(
-                UUIDValue::from_parts(node.uuid_literal.hi, node.uuid_literal.lo));
-    }
+    Field get_field(const TExprNode& node) const override;
 
     MutableColumnPtr create_column() const override;
 

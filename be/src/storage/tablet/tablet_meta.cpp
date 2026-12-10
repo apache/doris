@@ -52,6 +52,7 @@
 #include "storage/tablet/tablet_fwd.h"
 #include "storage/tablet/tablet_meta_manager.h"
 #include "storage/tablet/tablet_schema_cache.h"
+#include "storage/tablet/tablet_schema_thrift.h"
 #include "storage/utils.h"
 #include "util/debug_points.h"
 #include "util/lru_cache.h"
@@ -318,8 +319,7 @@ void TabletMeta::init_column_from_tcolumn(uint32_t unique_id, const TColumn& tco
     EnumToString(TPrimitiveType, tcolumn.column_type.type, data_type);
     column->set_type(data_type);
 
-    uint32_t length = TabletColumn::get_field_length_by_type(tcolumn.column_type.type,
-                                                             tcolumn.column_type.len);
+    uint32_t length = get_field_length_by_type(tcolumn.column_type.type, tcolumn.column_type.len);
     column->set_length(length);
     column->set_index_length(length);
     column->set_precision(tcolumn.column_type.precision);

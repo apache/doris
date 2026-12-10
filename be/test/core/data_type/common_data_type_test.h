@@ -16,6 +16,7 @@
 // under the License.
 #pragma once
 
+#include <gen_cpp/Exprs_types.h>
 #include <gen_cpp/data.pb.h>
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
