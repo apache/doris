@@ -50,6 +50,7 @@ import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStatusCode;
 
+import com.google.common.base.Splitter;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
@@ -65,12 +66,15 @@ import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 
 public class JdbcExternalCatalog extends ExternalCatalog {
     private static final Logger LOG = LogManager.getLogger(JdbcExternalCatalog.class);
     private static final String JDBC_URL_ALIAS = JdbcResource.JDBC_PROPERTIES_PREFIX + JdbcResource.JDBC_URL;
+    private static final String CLICKHOUSE_TIMESTAMP_RANGE_PUSHDOWN_TABLES =
+            "clickhouse_timestamp_range_pushdown_tables";
 
     private static final List<String> REQUIRED_PROPERTIES = ImmutableList.of(
             JdbcResource.JDBC_URL,
@@ -97,6 +101,34 @@ public class JdbcExternalCatalog extends ExternalCatalog {
 
     public JdbcClient getJdbcClient() {
         return jdbcClient;
+    }
+
+    /**
+     * The list is an opt-in for exact remote database.table names. Enable only for tables whose
+     * underlying storage on every shard permits time filtering before row selection, such as
+     * Distributed over plain MergeTree. Do not list views or tables using version replacement.
+     */
+    public boolean allowClickHouseTimestampRangePushdown(JdbcTable table) {
+        String databaseName = table.getRemoteDatabaseName();
+        String tableName = table.getRemoteTableName();
+        if (databaseName == null || tableName == null || databaseName.contains(".") || tableName.contains(".")) {
+            return false;
+        }
+        String qualifiedName = databaseName + "." + tableName;
+        // ALTER validates tentative properties under this lock. A scan may still hold the previous connection.
+        return Env.getCurrentEnv().getExtMetaCacheMgr().withCatalogLifecycleLock(getId(), () -> {
+            CatalogProperty properties = getCatalogProperty();
+            String tables = properties.getOrDefault(CLICKHOUSE_TIMESTAMP_RANGE_PUSHDOWN_TABLES, "");
+            if (!Splitter.on(',').trimResults().splitToList(tables).contains(qualifiedName)) {
+                return false;
+            }
+            return Objects.equals(table.getJdbcUrl(), properties.getOrDefault(JdbcResource.JDBC_URL, ""))
+                    && Objects.equals(table.getJdbcUser(), properties.getOrDefault(JdbcResource.USER, ""))
+                    && Objects.equals(table.getJdbcPasswd(), properties.getOrDefault(JdbcResource.PASSWORD, ""))
+                    && Objects.equals(table.getDriverClass(), properties.getOrDefault(JdbcResource.DRIVER_CLASS, ""))
+                    && Objects.equals(table.getDriverUrl(), properties.getOrDefault(JdbcResource.DRIVER_URL, ""))
+                    && Objects.equals(table.getCheckSum(), properties.getOrDefault(JdbcResource.CHECK_SUM, ""));
+        });
     }
 
     @Override

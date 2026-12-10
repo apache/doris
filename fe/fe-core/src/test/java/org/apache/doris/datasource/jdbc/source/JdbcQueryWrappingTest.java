@@ -251,8 +251,8 @@ class JdbcQueryWrappingTest {
             slot.setColumn(column);
             tuple.addSlot(slot);
         }
-        JdbcScanNode node = new JdbcScanNode(new org.apache.doris.planner.PlanNodeId(0), tuple, false,
-                org.apache.doris.planner.ScanContext.EMPTY);
+        JdbcScanNode node = new JdbcScanNode(new org.apache.doris.planner.PlanNodeId(0), tuple,
+                new org.apache.doris.analysis.DescriptorTable(), org.apache.doris.planner.ScanContext.EMPTY);
         Method project = JdbcScanNode.class.getDeclaredMethod("createJdbcColumns");
         project.setAccessible(true);
         project.invoke(node);
