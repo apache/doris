@@ -45,8 +45,9 @@ namespace doris::snii::bkd {
 // query, such as on a cancel, or threw, the next waiter checks bkd_data and the others wait for
 // it. After any other failure, such as a failed read, every waiter checks bkd_data itself at the
 // same time, through its own query's I/O policy, so a slow failure is not repeated one waiter
-// after another. A failure is not remembered: a caller that arrives after a check ended checks
-// again.
+// after another. Each waiter acts on how the check it waited for ended, even if a later check
+// ended before the waiter woke. A failure is not remembered: a caller that arrives after a check
+// ended checks again.
 //
 // Example: opens A, B and C of one index arrive together. A checks while B and C wait. If A's query
 // is cancelled, A returns its cancel reason, B checks bkd_data, and C takes B's pass. If A's read
@@ -68,8 +69,9 @@ public:
     Status run(const Check& check, const std::function<Status()>& stop) {
         std::unique_lock lock(_mutex);
         while (!passed()) {
-            if (!_running) {
-                _running = true;
+            if (_running == nullptr) {
+                auto attempt = std::make_shared<Attempt>();
+                _running = attempt;
                 lock.unlock();
                 bool stopped = false;
                 Status status;
@@ -78,26 +80,28 @@ public:
                 } catch (...) {
                     // A check that throws, such as at a memory limit, ends without an answer, so a
                     // waiter checks bkd_data instead of waiting forever.
-                    _end_check(Status::Error<ErrorCode::INTERNAL_ERROR, false>(
+                    _end_check(attempt.get(),
+                               Status::Error<ErrorCode::INTERNAL_ERROR, false>(
                                        "the bkd_data check threw"),
                                /*stopped=*/true);
                     throw;
                 }
-                _end_check(status, stopped);
+                _end_check(attempt.get(), status, stopped);
                 return status;
             }
-            const uint64_t waited_for = _ended_checks;
-            while (_ended_checks == waited_for) {
+            // Keeps the check this caller waits for: how it ended decides what this caller does,
+            // even if a later check has also ended by the time this caller wakes.
+            const std::shared_ptr<Attempt> attempt = _running;
+            while (!attempt->ended) {
                 lock.unlock();
                 RETURN_IF_ERROR(stop());
                 lock.lock();
-                _ended.wait_for(lock, kStopPollInterval,
-                                [&] { return _ended_checks != waited_for; });
+                _ended.wait_for(lock, kStopPollInterval, [&] { return attempt->ended; });
             }
-            if (!_failure.ok()) {
-                return _failure;
+            if (!attempt->mismatch.ok()) {
+                return attempt->mismatch;
             }
-            if (_waiters_check_at_once) {
+            if (attempt->waiters_check_at_once) {
                 lock.unlock();
                 return _check_without_waiting(check);
             }
@@ -107,6 +111,15 @@ public:
 
 private:
     static constexpr std::chrono::milliseconds kStopPollInterval {10};
+
+    // One check of bkd_data and how it ended. Its fields are guarded by _mutex.
+    struct Attempt {
+        bool ended = false;
+        // The status of the check if its checksum did not match, OK otherwise.
+        Status mismatch;
+        // Whether the callers that waited for this check check bkd_data at the same time.
+        bool waiters_check_at_once = false;
+    };
 
     // Checks bkd_data beside the other waiters released by the same failure, and remembers a pass.
     Status _check_without_waiting(const Check& check) {
@@ -123,29 +136,27 @@ private:
     // that code: a query cancelled because another of its indexes is corrupt must not fail the
     // waiters on this healthy one. Then one waiter checks bkd_data, and after any other failure
     // they all do.
-    void _end_check(const Status& status, bool stopped) {
+    void _end_check(Attempt* attempt, const Status& status, bool stopped) {
         std::scoped_lock guard(_mutex);
-        _running = false;
-        ++_ended_checks;
+        // DORIS_CHECK's streaming failure branch deliberately expands to an unbraced else.
+        // NOLINTNEXTLINE(readability-inconsistent-ifelse-braces)
+        DORIS_CHECK(_running.get() == attempt);
+        _running.reset();
         if (status.ok()) {
             _passed.store(true, std::memory_order_release);
         }
         const bool mismatch = !stopped && status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>();
-        _failure = mismatch ? status : Status::OK();
-        _waiters_check_at_once = !stopped && !status.ok() && !mismatch;
+        attempt->ended = true;
+        attempt->mismatch = mismatch ? status : Status::OK();
+        attempt->waiters_check_at_once = !stopped && !status.ok() && !mismatch;
         _ended.notify_all();
     }
 
     std::atomic<bool> _passed {false};
     std::mutex _mutex;
     std::condition_variable _ended;
-    // The fields below are guarded by _mutex.
-    bool _running = false;
-    uint64_t _ended_checks = 0;
-    // The status of the check that ended last if its checksum did not match, OK otherwise.
-    Status _failure;
-    // Whether the waiters of the check that ended last check bkd_data at the same time.
-    bool _waiters_check_at_once = false;
+    // The check running now, null when none runs. Guarded by _mutex.
+    std::shared_ptr<Attempt> _running;
 };
 
 struct BkdSearcher {

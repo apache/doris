@@ -2086,6 +2086,104 @@ TEST_F(SniiBkdAdapterTest, FailedCheckLetsItsWaitersCheckAtTheSameTime) {
     EXPECT_TRUE(check.passed());
 }
 
+// A caller acts on how the check it waited for ended, even when a later check ended before the
+// caller woke: the callers that waited for a failed check check bkd_data at the same time, though a
+// cancelled check started and ended in between.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, WaitersActOnTheCheckTheyWaitedFor) {
+    ::doris::snii::bkd::BkdDataCheck check;
+    const auto deadline = std::chrono::steady_clock::now() + kProbeWaitLimit;
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool first_check_started = false;
+    bool fail_first_check = false;
+    bool hold_waiters = false;
+    std::set<std::thread::id> waiting;
+    std::set<std::thread::id> held;
+    size_t checking = 0;
+
+    const auto failing_check = [&](bool* /*stopped*/) {
+        std::unique_lock lock(mutex);
+        first_check_started = true;
+        changed.notify_all();
+        changed.wait_until(lock, deadline, [&] { return fail_first_check; });
+        return Status::IOError("object storage is down");
+    };
+    // Passes once both waiters are inside their checks together, which they are not if they take
+    // turns.
+    const auto check_beside_the_other_waiter = [&](bool* /*stopped*/) {
+        std::unique_lock lock(mutex);
+        ++checking;
+        changed.notify_all();
+        return changed.wait_until(lock, deadline, [&] { return checking == 2; })
+                       ? Status::OK()
+                       : Status::InternalError("the waiters checked one after another");
+    };
+    // Holds a waiter here, outside the lock of `check`, while hold_waiters is set, and stops it at
+    // the deadline.
+    const auto wait_while_held = [&] {
+        std::unique_lock lock(mutex);
+        waiting.insert(std::this_thread::get_id());
+        if (hold_waiters) {
+            held.insert(std::this_thread::get_id());
+            changed.notify_all();
+            changed.wait_until(lock, deadline, [&] { return !hold_waiters; });
+        }
+        changed.notify_all();
+        return std::chrono::steady_clock::now() < deadline
+                       ? Status::OK()
+                       : Status::TimedOut("the test stopped waiting for the check");
+    };
+
+    std::vector<Status> statuses(3);
+    std::vector<std::thread> threads;
+    threads.emplace_back([&] {
+        SCOPED_INIT_THREAD_CONTEXT();
+        statuses[0] = check.run(failing_check, [] { return Status::OK(); });
+    });
+    std::unique_lock lock(mutex);
+    EXPECT_TRUE(changed.wait_until(lock, deadline, [&] { return first_check_started; }));
+    lock.unlock();
+    for (size_t i = 1; i < statuses.size(); ++i) {
+        threads.emplace_back([&, i] {
+            SCOPED_INIT_THREAD_CONTEXT();
+            statuses[i] = check.run(check_beside_the_other_waiter, wait_while_held);
+        });
+    }
+    lock.lock();
+    EXPECT_TRUE(changed.wait_until(lock, deadline, [&] { return waiting.size() == 2; }));
+    hold_waiters = true;
+    EXPECT_TRUE(changed.wait_until(lock, deadline, [&] { return held.size() == 2; }));
+    fail_first_check = true;
+    changed.notify_all();
+    lock.unlock();
+    threads[0].join();
+
+    // While the waiters are held, a caller whose query is cancelled starts a check and ends it.
+    const Status cancelled = check.run(
+            [](bool* stopped) {
+                *stopped = true;
+                return Status::Cancelled("query cancelled by the test");
+            },
+            [] { return Status::Cancelled("waited for another check"); });
+    EXPECT_TRUE(cancelled.is<ErrorCode::CANCELLED>()) << cancelled.to_string();
+    EXPECT_NE(cancelled.to_string().find("query cancelled by the test"), std::string::npos)
+            << cancelled.to_string();
+
+    lock.lock();
+    hold_waiters = false;
+    changed.notify_all();
+    lock.unlock();
+    for (size_t i = 1; i < threads.size(); ++i) {
+        threads[i].join();
+    }
+
+    EXPECT_TRUE(statuses[0].is<ErrorCode::IO_ERROR>()) << statuses[0].to_string();
+    EXPECT_TRUE(statuses[1].ok()) << statuses[1].to_string();
+    EXPECT_TRUE(statuses[2].ok()) << statuses[2].to_string();
+    EXPECT_TRUE(check.passed());
+}
+
 // A hand-made BKD of kCraftedRows rows, kCraftedPointsPerLeaf points per leaf:
 //   leaf 0  values 0..7              doc ids 0..7    kRaw
 //   leaf 1  value 100                doc ids 8..15   kAllEqual
