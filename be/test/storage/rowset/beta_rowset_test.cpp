@@ -1022,8 +1022,38 @@ TEST_F(BetaRowsetTest, FirstKeyPruningKeepsSegmentPositions) {
     meta->set_segments_key_bounds(bounds, true);
     expect_ids({{-2}}, {{-2}}, {true}, {true}, {10, 20, 30});
     expect_ids({{6}}, {{}}, {true}, {false}, {});
-    meta->set_segments_key_bounds_truncated(true);
-    expect_ids({{6}}, {{}}, {true}, {false}, {10, 20, 30});
+
+    // Five bytes retain the first INT (marker + four bytes), but not the whole key.
+    test::set_config(config::segments_key_bounds_truncation_threshold, 5);
+    meta->set_segments_key_bounds(bounds, false);
+    ASSERT_TRUE(meta->is_segments_key_bounds_truncated());
+    ASSERT_EQ(meta->get_segments_key_bounds().Get(1).max_key().size(), 5);
+    const auto suffix_truncated = meta->get_segments_key_bounds().Get(1);
+    expect_ids({{-2}}, {{-2}}, {true}, {true}, {20});
+    expect_ids({{std::nullopt}}, {{std::nullopt}}, {true}, {true}, {10});
+
+    test::set_config(config::segments_key_bounds_truncation_threshold, -1);
+    meta->set_segments_key_bounds(short_prefix, false);
+    expect_ids({{5}}, {{5}}, {true}, {true}, {20, 30});
+
+    // If 5's maximum was truncated to the normal marker before aggregation, 0's
+    // complete maximum wins the byte comparison. It must not reject a lookup for 5.
+    auto mixed = bounds;
+    mixed[0] = segment_bounds(0);
+    mixed[2].mutable_max_key()->resize(1);
+    meta->set_segments_key_bounds(mixed, true);
+    ASSERT_EQ(meta->get_segments_key_bounds().Get(0).max_key(), mixed[0].max_key());
+    expect_ids({{5}}, {{5}}, {true}, {true}, {10, 20, 30});
+    // The minimum remains a lower bound and can exclude k1 < -2, but not k1 <= -2.
+    expect_ids({{}}, {{-2}}, {false}, {false}, {});
+    expect_ids({{}}, {{-2}}, {false}, {true}, {10, 20, 30});
+
+    // A single-segment aggregate cannot hide a different segment's maximum.
+    meta->set_num_segments(1);
+    meta->set_segment_ids({20});
+    meta->set_segments_key_bounds({suffix_truncated}, true);
+    expect_ids({{-2}}, {{}}, {false}, {false}, {});
+    expect_ids({{-2}}, {{}}, {true}, {false}, {20});
 }
 
 } // namespace doris

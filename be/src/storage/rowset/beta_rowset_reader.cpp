@@ -92,13 +92,11 @@ size_t signed_integer_key_width(FieldType type) {
 const TabletColumn* pruning_column(const RowsetMeta& meta, const RowsetReaderContext& context) {
     const auto& schema = meta.tablet_schema();
     const auto bounds_count = meta.get_segments_key_bounds().size();
-    // In particular, merging truncated, aggregated bounds can hide a larger maximum whose
-    // encoding was shortened. Do not use truncated metadata for rejection.
     if (context.reader_type != ReaderType::READER_QUERY || context.read_changelog ||
         context.rowid_conversion != nullptr || context.ann_topn_runtime || context.score_runtime ||
         context.collection_statistics || !schema || schema->sort_type() != SortType::LEXICAL ||
         !schema->cluster_key_uids().empty() || schema->num_short_key_columns() == 0 ||
-        meta.is_segments_key_bounds_truncated() || bounds_count == 0 ||
+        bounds_count == 0 ||
         bounds_count != (meta.is_segments_key_bounds_aggregated() ? 1 : meta.num_segments())) {
         return nullptr;
     }
@@ -162,6 +160,7 @@ std::optional<std::string_view> first_key_prefix(std::string_view key, const Tab
         return key.substr(0, 1);
     }
     const size_t length = 1 + static_cast<size_t>(first.length());
+    // A truncated suffix does not matter when the marker and all first-key bytes are present.
     if (key.front() != KeyConsts::KEY_NORMAL_MARKER || key.size() < length) {
         return std::nullopt;
     }
@@ -169,14 +168,14 @@ std::optional<std::string_view> first_key_prefix(std::string_view key, const Tab
 }
 
 bool first_key_disjoint(const KeyBoundsPB& bounds, const TabletColumn& first,
-                        const DorisVector<FirstKeyRange>& ranges) {
+                        const DorisVector<FirstKeyRange>& ranges, bool use_max = true) {
     const auto min = first_key_prefix(bounds.min_key(), first);
-    const auto max = first_key_prefix(bounds.max_key(), first);
-    if (!min || !max || *min > *max) {
+    const auto max = use_max ? first_key_prefix(bounds.max_key(), first) : std::nullopt;
+    if (!min || (use_max && (!max || *min > *max))) {
         return false;
     }
     return std::ranges::all_of(ranges, [&](const FirstKeyRange& range) {
-        const int lower = range.lower.empty() ? 1 : max->compare(range.lower);
+        const int lower = !max || range.lower.empty() ? 1 : max->compare(range.lower);
         const int upper = range.upper.empty() ? -1 : min->compare(range.upper);
         return lower < 0 || (lower == 0 && !range.include_lower) || upper > 0 ||
                (upper == 0 && !range.include_upper);
@@ -407,9 +406,13 @@ Status BetaRowsetReader::get_segment_iterators(RowsetReaderContext* read_context
     const auto ranges =
             first ? project_first_key_ranges(*first, _read_options) : DorisVector<FirstKeyRange> {};
     const bool aggregated = meta.is_segments_key_bounds_aggregated();
-    if (aggregated && !ranges.empty() &&
-        first_key_disjoint(meta.get_segments_key_bounds().Get(0), *first, ranges)) {
-        return Status::OK();
+    if (aggregated && !ranges.empty()) {
+        // An input max truncated before aggregation can sort below a smaller complete max.
+        // A single segment has no competing max, and truncation can only lower the overall min.
+        const bool use_max = !meta.is_segments_key_bounds_truncated() || segment_count == 1;
+        if (first_key_disjoint(meta.get_segments_key_bounds().Get(0), *first, ranges, use_max)) {
+            return Status::OK();
+        }
     }
 
     for (int64_t i = seg_start; i < seg_end; i++) {
