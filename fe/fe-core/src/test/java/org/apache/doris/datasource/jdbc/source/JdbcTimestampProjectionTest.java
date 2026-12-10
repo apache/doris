@@ -250,6 +250,16 @@ class JdbcTimestampProjectionTest {
     }
 
     @Test
+    void testClickHouseTimestampRangeStaysLocalWhenBoundColumnIsString() throws Exception {
+        // The analyzed slot is still TIMESTAMPTZ, but a refreshed JDBC table maps it to STRING.
+        String query = clickHouseQuery("doris_test.event_stream", "jdbc:clickhouse://current:8123",
+                Collections.singletonList("event_time"), timestampBounds("event_time"), 1,
+                ScalarType.createStringType());
+        Assertions.assertEquals("SELECT toUnixTimestamp64Micro(toDateTime64(\"event_time\", 6)) AS \"event_time\""
+                + " FROM \"doris_test\".\"event_stream\"", query);
+    }
+
+    @Test
     void testClickHouseScansKeepThePlannedConnectionAcrossRefreshAndCatalogChange() throws Exception {
         String firstUrl = "jdbc:clickhouse://first:8123";
         String secondUrl = "jdbc:clickhouse://second:8123";
@@ -415,6 +425,12 @@ class JdbcTimestampProjectionTest {
 
     private static String clickHouseQuery(String configuredTables, String scanJdbcUrl, List<String> names,
             List<Expr> predicates, long limit) throws Exception {
+        return clickHouseQuery(configuredTables, scanJdbcUrl, names, predicates, limit,
+                ScalarType.createTimeStampTzType(6));
+    }
+
+    private static String clickHouseQuery(String configuredTables, String scanJdbcUrl, List<String> names,
+            List<Expr> predicates, long limit, ScalarType boundColumnType) throws Exception {
         JdbcScanNode node = Mockito.mock(JdbcScanNode.class, Mockito.CALLS_REAL_METHODS);
         for (Field field : JdbcScanNode.class.getDeclaredFields()) {
             if (List.class.isAssignableFrom(field.getType())) {
@@ -431,6 +447,7 @@ class JdbcTimestampProjectionTest {
         for (String name : names) {
             SlotDescriptor slot = Mockito.mock(SlotDescriptor.class);
             Mockito.when(slot.getColumn()).thenReturn(new Column(name, ScalarType.createTimeStampTzType(6)));
+            Mockito.when(table.getColumn(name)).thenReturn(new Column(name, boundColumnType));
             slots.add(slot);
         }
         Mockito.when(descriptor.getSlots()).thenReturn(slots);

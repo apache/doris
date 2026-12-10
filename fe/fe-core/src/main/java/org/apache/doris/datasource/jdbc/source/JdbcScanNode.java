@@ -167,7 +167,12 @@ public class JdbcScanNode extends ExternalScanNode {
                 if (desc.getTable() instanceof JdbcExternalTable) {
                     JdbcExternalTable externalTable = (JdbcExternalTable) desc.getTable();
                     JdbcExternalCatalog catalog = (JdbcExternalCatalog) externalTable.getCatalog();
-                    if (catalog.allowClickHouseTimestampRangePushdown(tbl)) {
+                    // The bound table may have refreshed since the slot was analyzed.
+                    Expr left = p.getChild(0);
+                    SlotRef slot = (SlotRef) (left instanceof SlotRef ? left : p.getChild(1));
+                    Column boundColumn = tbl.getColumn(slot.getColumnName());
+                    if (boundColumn != null && boundColumn.getType().isTimeStampTz()
+                            && catalog.allowClickHouseTimestampRangePushdown(tbl)) {
                         pushDownConjuncts.add(p);
                     }
                 }
