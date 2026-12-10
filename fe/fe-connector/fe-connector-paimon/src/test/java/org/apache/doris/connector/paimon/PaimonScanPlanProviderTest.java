@@ -223,6 +223,7 @@ public class PaimonScanPlanProviderTest {
         Map<String, org.apache.doris.thrift.TBlobReadResource> resources = params.getBlobReadResources();
         int sourceId = 1;
         for (org.apache.doris.thrift.TBlobReadResource resource : resources.values()) {
+            Assertions.assertEquals(org.apache.doris.thrift.TBlobReadProvider.PAIMON, resource.getProvider());
             resource.setSourceId(sourceId++);
             Assertions.assertEquals("value", resource.getPaimonResource().getProperties().get("key"));
             Assertions.assertEquals("hdfs://default", resource.getPaimonResource().getHdfsParams().getFsName());

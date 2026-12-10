@@ -158,6 +158,8 @@ Status LanceBlobReader::_read_blob_payloads(RuntimeState* runtime_state,
         RETURN_IF_ERROR(validate_payload_size(blob_size));
         const auto payload_size = static_cast<size_t>(blob_size);
         char* payload_data = payload_size == 0 ? nullptr : payload_column->alloc(payload_size);
+        // TODO: After upgrading lance-c, use lance_dataset_read_blob_ranges with bounded I/O
+        // batches and account native payload buffers against query memory before reading.
         if (payload_size != 0 &&
             lance_blob_file_read_range(blob_handles[blob_index], 0,
                                        reinterpret_cast<uint8_t*>(payload_data),

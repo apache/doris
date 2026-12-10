@@ -29,6 +29,7 @@
 #include "core/data_type/data_type_varbinary.h"
 #include "exprs/function/function.h"
 #include "exprs/function/simple_function_factory.h"
+#include "gen_cpp/PlanNodes_types.h"
 #include "runtime/blob_reader.h"
 #include "runtime/query_context.h"
 #include "runtime/runtime_state.h"
@@ -40,11 +41,11 @@ class FunctionFlGetBinary : public IFunction {
         void init(const std::map<int32_t, TBlobReadResource>& resources_by_source_id) {
             // Build the provider set before publishing FRAGMENT_LOCAL state to expression clones.
             for (const auto& [source_id, blob_read_resource] : resources_by_source_id) {
-                const auto blob_reader_type = BlobReader::get_type(blob_read_resource);
+                const auto blob_reader_type = blob_read_resource.provider;
                 auto [blob_reader_it, blob_reader_inserted] =
                         blob_readers_by_type.try_emplace(blob_reader_type);
                 if (blob_reader_inserted) {
-                    blob_reader_it->second = BlobReader::create(blob_reader_type);
+                    blob_reader_it->second = BlobReader::create(blob_read_resource);
                 }
             }
         }
@@ -69,7 +70,7 @@ class FunctionFlGetBinary : public IFunction {
                                                    source_id);
                 }
                 const auto blob_reader_it =
-                        blob_readers_by_type.find(BlobReader::get_type(resource_iterator->second));
+                        blob_readers_by_type.find(resource_iterator->second.provider);
                 DORIS_CHECK(blob_reader_it != blob_readers_by_type.end());
                 RETURN_IF_ERROR(blob_reader_it->second->read_blob(
                         runtime_state, resource_iterator->second, source_blob_read_requests,
@@ -79,7 +80,7 @@ class FunctionFlGetBinary : public IFunction {
         }
 
         // Immutable after init(); each provider owns synchronization for its shared caches.
-        std::map<BlobReader::Type, std::unique_ptr<BlobReader>> blob_readers_by_type;
+        std::map<TBlobReadProvider::type, std::unique_ptr<BlobReader>> blob_readers_by_type;
     };
 
 public:
