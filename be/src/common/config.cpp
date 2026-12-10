@@ -50,6 +50,7 @@
 #include "common/logging.h"
 #include "common/spill_storage_type.h"
 #include "common/status.h"
+#include "cpp/sync_point.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
 #include "load/memtable/memtable_flush_executor.h"
@@ -1546,6 +1547,7 @@ int64_t get_snii_bkd_data_crc_check_max_bytes() {
     // A heartbeat can rewrite cloud_unique_id through set_config(), which holds this lock. Config
     // validators and update callbacks run under it too, so they must not call this function.
     std::scoped_lock lock(*get_mutable_string_config_lock());
+    TEST_SYNC_POINT("config::get_snii_bkd_data_crc_check_max_bytes::resolve_default");
     return is_cloud_mode() ? file_cache_each_block_size : 64 * 1024 * 1024;
 }
 // dict path for chinese analyzer

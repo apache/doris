@@ -20,7 +20,6 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <atomic>
 #include <bit>
 #include <chrono>
 #include <condition_variable>
@@ -984,18 +983,52 @@ TEST_F(SniiBkdAdapterTest, ChecksumLimitSetAtRuntimeTakesEffect) {
 }
 
 // Without deploy_mode, cloud mode comes from cloud_unique_id, a string a heartbeat can rewrite
-// through set_config(). The default limit reads it only under the lock set_config() writes it with.
+// through set_config(). The default limit reads it only under the lock set_config() writes it with:
+// while a reader resolves the default, another thread cannot take that lock.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
 TEST_F(SniiBkdAdapterTest, DefaultChecksumLimitReadsCloudUniqueIdUnderTheConfigLock) {
     test::set_config(config::deploy_mode, "");
     test::set_config(config::cloud_unique_id, "1:cloud_be_without_deploy_mode");
-    std::unique_lock lock(*config::get_mutable_string_config_lock());
-    std::atomic<int64_t> limit {0};
+    // Bounds each wait, so a failing test stops instead of hanging.
+    constexpr auto wait_limit = std::chrono::seconds(60);
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool resolving = false;
+    bool released = false;
+    SyncPoint* const sync_point = SyncPoint::get_instance();
+    const bool sync_point_was_enabled = sync_point->get_enable();
+    sync_point->enable_processing();
+    DEFER(if (!sync_point_was_enabled) { sync_point->disable_processing(); });
+    SyncPoint::CallbackGuard guard;
+    sync_point->set_call_back(
+            "config::get_snii_bkd_data_crc_check_max_bytes::resolve_default",
+            [&](auto&& /*args*/) {
+                std::unique_lock lock(mutex);
+                resolving = true;
+                changed.notify_all();
+                changed.wait_for(lock, wait_limit, [&] { return released; });
+            },
+            &guard);
+
+    int64_t limit = 0;
     std::thread reader([&limit] { limit = config::get_snii_bkd_data_crc_check_max_bytes(); });
-    std::this_thread::sleep_for(std::chrono::milliseconds(100));
-    EXPECT_EQ(limit.load(), 0);
-    lock.unlock();
+    {
+        std::unique_lock lock(mutex);
+        EXPECT_TRUE(changed.wait_for(lock, wait_limit, [&] { return resolving; }));
+    }
+    std::mutex* const config_lock = config::get_mutable_string_config_lock();
+    const bool config_lock_was_free = config_lock->try_lock();
+    if (config_lock_was_free) {
+        config_lock->unlock();
+    }
+    EXPECT_FALSE(config_lock_was_free);
+    {
+        std::scoped_lock lock(mutex);
+        released = true;
+    }
+    changed.notify_all();
     reader.join();
-    EXPECT_EQ(limit.load(), config::file_cache_each_block_size);
+    EXPECT_EQ(limit, config::file_cache_each_block_size);
 }
 
 // With the default limit, a first open in cloud mode checks bkd_data only when it fits in one file
