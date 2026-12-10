@@ -145,7 +145,7 @@ fi
 start_service hive --service metastore -p "${HMS_PORT}"
 wait_for_port "${HOST}" "${HMS_PORT}" "Hive Metastore"
 
-# Register the Paimon fixture consumed by test_paimon_hms_catalog. This runs
+# Register the Paimon fixture consumed by test_paimon_hms_catalog_kerberos. This runs
 # before the readiness marker below on purpose: run-thirdparties-docker.sh
 # releases the pipeline on DORIS_KERBEROS_READY, so anything published later
 # would race the suites. A failure here aborts the container (set -e) instead of
@@ -155,7 +155,7 @@ wait_for_port "${HOST}" "${HMS_PORT}" "Hive Metastore"
 # fixture and its mounts (sql/, paimon_data/, auxlib/) belong to kerberos1 only -
 # its metastore (9583) is the one the suite talks to. Gate on the container role,
 # not on the mounts, so a broken mount on kerberos1 still fails loudly.
-if [[ "${enablePaimonHms:-false}" == "true" && "${HOST:-}" == "hadoop-master" ]]; then
+if [[ "${PAIMON_HMS_KERBEROS_SELECTED:-false}" == "true" && "${HOST:-}" == "hadoop-master" ]]; then
     report_stage "load-paimon-hms"
     export KRB5CCNAME=FILE:/tmp/hive-admin.ccache
     kinit -kt /data/keytabs/hive.keytab "${HIVE_PRINCIPAL}"

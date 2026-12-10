@@ -204,8 +204,22 @@ exportMinioAccessKey = "minioadmin"
 exportMinioSecretKey = "minioadmin"
 
 enablePaimonTest=true
-if (System.getenv("PAIMON_HMS_PROVIDERS") != null) {
-    paimonHmsProviders = System.getenv("PAIMON_HMS_PROVIDERS")
+// Keep the default and allowed providers aligned with paimon-hms-fixtures.sh.
+def paimonHmsProviders = ["hdfs", "oss", "obs", "cos", "s3", "gcs"]
+def allPaimonHmsProviders = paimonHmsProviders + ["kerberos"]
+def configuredPaimonHmsProviders = System.getenv("PAIMON_HMS_PROVIDERS")
+if (configuredPaimonHmsProviders != null) {
+    paimonHmsProviders = configuredPaimonHmsProviders.replaceAll(/\s+/, "").split(",", -1).toList()
+    if (!allPaimonHmsProviders.containsAll(paimonHmsProviders)
+            || paimonHmsProviders.toSet().size() != paimonHmsProviders.size()) {
+        throw new IllegalArgumentException("PAIMON_HMS_PROVIDERS must list distinct providers from ${allPaimonHmsProviders}")
+    }
+}
+def excludedPaimonHmsSuites = (allPaimonHmsProviders - paimonHmsProviders).collect {
+    "test_paimon_hms_catalog_${it}"
+}
+if (excludedPaimonHmsSuites) {
+    excludeSuites += "," + excludedPaimonHmsSuites.join(",")
 }
 
 hdfs_port=8020

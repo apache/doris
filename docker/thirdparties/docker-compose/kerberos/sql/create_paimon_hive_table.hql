@@ -1,6 +1,6 @@
 -- Paimon table registered in the kerberized Hive Metastore, consumed by the
 -- hdfs_kerberos / hdfs_new_kerberos cases of
--- external_table_p2/paimon/test_paimon_hms_catalog.groovy.
+-- external_table_p2/paimon/test_paimon_hms_catalog_kerberos.groovy.
 --
 -- hdfs_db is backed by ../paimon_data, which the entrypoint uploads into HDFS.
 -- (branch-4.0 additionally registers ali_db over OSS here; master has no case

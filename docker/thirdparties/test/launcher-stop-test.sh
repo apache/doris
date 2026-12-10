@@ -82,7 +82,7 @@ grep -q ' down$' "${STOP_TEST_DOCKER_LOG}"
 bash "${fixture}/run-thirdparties-docker.sh" -c fluss --stop \
     >"${test_dir}/fluss-stop.log" 2>&1
 grep -q '/fluss/fluss.yaml ' "${STOP_TEST_DOCKER_LOG}"
-enablePaimonHms=true PAIMON_HMS_PROVIDERS='' \
+PAIMON_HMS_PROVIDERS='' \
     bash "${fixture}/run-thirdparties-docker.sh" -c kerberos --stop \
     >"${test_dir}/kerberos-stop.log" 2>&1
 grep -q '/kerberos/kerberos.yaml .*down --remove-orphans$' "${STOP_TEST_DOCKER_LOG}"

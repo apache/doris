@@ -61,7 +61,15 @@ Modules are refreshed incrementally: only modules whose content SHA changed are 
 | `preinstalled_hql` | `scripts/create_preinstalled_scripts/*.hql` | ~77 HQL files, executed in parallel via `xargs -P` |
 | `view` | `scripts/create_view_scripts/create_view.hql` | View definitions |
 
-Set `PAIMON_HMS_PROVIDERS` to select the providers in `test_paimon_hms_catalog`. The default is `hdfs,kerberos,s3,oss,obs,cos,gcs`. Doris prepares each ordinary HDFS or object-storage fixture in the regression, using run-scoped locations under `ci/paimon-hms/`. Hive3 supplies the metastore. The Kerberos stack still stages and registers its authenticated fixture when `enablePaimonHms=true` and `kerberos` is selected. `test_paimon_hms_catalog_semantics` checks snapshots, refresh, and reader selection using HMS and the local Iceberg MinIO service.
+Each Paimon HMS provider has its own P2 suite, `test_paimon_hms_catalog_<provider>`.
+Use the same `PAIMON_HMS_PROVIDERS` list for the External regression job and Docker launcher.
+The default is `hdfs,oss,obs,cos,s3,gcs`. Add `kerberos` to the list to run the authenticated
+suite and prepare its fixture on the separate Kerberos stack. Provision its keytab at
+`/keytabs` or set `paimonHmsKerberosKeytabDir` in the regression configuration to its path
+on Doris nodes. Doris prepares ordinary provider tables at run-scoped locations under
+`ci/paimon-hms/`. Use the existing `-s` option with a provider's suite name for targeted
+runs. `test_paimon_hms_catalog_semantics` uses Hive3 and local Iceberg MinIO for snapshot,
+refresh and reader-selection checks.
 
 For the opt-in Hive and Iceberg HMS GCS cases, set `enableGCS=true` and pass `GCSS3Bucket`, `GCSEndpoint`, `GCSAk`, and `GCSSk` to Hive3 as well as the regression job. Hive3 uses Hadoop S3A against the GCS XML API for that fixture bucket. The table locations stay on `gs://`. Set a DNS-compatible fixture bucket for HMAC access.
 

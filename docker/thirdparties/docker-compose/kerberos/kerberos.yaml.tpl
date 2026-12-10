@@ -38,7 +38,7 @@ services:
     <<: *kerberos-service
     container_name: doris-${CONTAINER_UID}-kerberos1
     hostname: hadoop-master
-    # auxlib/sql/paimon_data are mounted on kerberos1 only: test_paimon_hms_catalog
+    # auxlib/sql/paimon_data are mounted on kerberos1 only: test_paimon_hms_catalog_kerberos
     # is the sole consumer and it talks to this metastore (9583). Leaving kerberos2
     # untouched keeps the second container as light as it was.
     volumes:
