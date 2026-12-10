@@ -17,6 +17,7 @@
 
 #include "io/fs/stream_load_pipe.h"
 
+#include <gen_cpp/Types_types.h>
 #include <glog/logging.h>
 
 #include <algorithm>

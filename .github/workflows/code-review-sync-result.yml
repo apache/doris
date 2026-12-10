@@ -2,7 +2,7 @@ name: Code Review
 
 on:
   workflow_run:
-    workflows: [Pull Request Events, Code Review Dismissal]
+    workflows: [Code Review Dismissal]
     types: [completed]
   issue_comment:
     types: [created]
@@ -19,7 +19,7 @@ jobs:
       github.event.workflow_run.event == 'pull_request_review' &&
       github.event.workflow_run.path == '.github/workflows/code-review-dismissed.yml' &&
       github.event.workflow_run.conclusion == 'success'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       head_sha: ${{ steps.record.outputs.head_sha }}
     steps:
@@ -35,6 +35,7 @@ jobs:
         id: record
         env:
           GH_TOKEN: ${{ github.token }}
+          DORIS_REVIEW_APP_BOT: ${{ vars.DORIS_REVIEW_APP_BOT }}
           RUN_ACTOR_ID: ${{ github.event.workflow_run.actor.id }}
           RUN_TITLE: ${{ github.event.workflow_run.display_title }}
         run: python3 .github/scripts/record_review_dismissal.py
@@ -48,7 +49,7 @@ jobs:
 
   accept-skill-review:
     name: Accept local skill review PASS
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       accepted: ${{ steps.validation.outputs.valid }}
       head_sha: ${{ steps.validation.outputs.head_sha }}
@@ -239,7 +240,7 @@ jobs:
 
   skip-on-comment:
     name: Skip review via skip buildall comment
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     outputs:
       accepted: ${{ steps.skip.outputs.accepted }}
       head_sha: ${{ steps.skip.outputs.head_sha }}
@@ -271,16 +272,30 @@ jobs:
 
       - name: Check user permission and mark review as success
         id: skip
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           COMMENT_USER_ID: ${{ github.event.comment.user.id }}
           PR_NUMBER: ${{ github.event.issue.number }}
         run: |
-          PR_INFO=$(python3 "$REVIEW_GH_HELPER" api repos/${REPO}/pulls/${PR_NUMBER})
-          HEAD_SHA=$(echo "${PR_INFO}" | jq -r '.head.sha')
-          BASE_SHA=$(echo "${PR_INFO}" | jq -r '.base.sha')
-          TARGET_BRANCH=$(echo "${PR_INFO}" | jq -r '.base.ref')
+          if ! jq -e '.action == "created" and .sender.id == .comment.user.id and
+              (.comment.body | test("\\A[ \\t\\r\\n]*skip buildall[ \\t\\r\\n]*\\z"))' "$GITHUB_EVENT_PATH" >/dev/null; then
+            exit 0
+          fi
+          # A rerun carries the original issue_comment event, without a PR revision.
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            echo 'Post a new skip buildall comment for the current revision.' >&2
+            exit 1
+          fi
+          read_snapshot() {
+            python3 "$REVIEW_GH_HELPER" api "repos/$REPO/pulls/$PR_NUMBER" |
+              jq -ce 'select(.state == "open" and (.updated_at | type == "string")) | {head: .head.sha, base: .base.sha, branch: .base.ref, updated_at}'
+          }
+          snapshot=$(read_snapshot)
+          HEAD_SHA=$(jq -er '.head' <<< "$snapshot")
+          BASE_SHA=$(jq -er '.base' <<< "$snapshot")
+          TARGET_BRANCH=$(jq -er '.branch' <<< "$snapshot")
 
           ALLOWED=false
           if [[ "${COMMENT_USER_ID}" == '27881198' || "${COMMENT_USER_ID}" == '37901441' || "${COMMENT_USER_ID}" == '61408379' ]]; then
@@ -303,6 +318,20 @@ jobs:
               exit 0
           fi
 
+          # issue_comment does not carry head/base. Reject a PR updated since the
+          # event and bind both writes to the same open PR and comment version.
+          comment_id=$(jq -er '.comment.id' "$GITHUB_EVENT_PATH")
+          current_comment=$(python3 "$REVIEW_GH_HELPER" api "repos/$REPO/issues/comments/$comment_id")
+          if ! jq -e --slurpfile event "$GITHUB_EVENT_PATH" '
+                def version: {id, body, updated_at, issue_url, author: .user.id};
+                version == ($event[0].comment | version)' <<< "$current_comment" >/dev/null ||
+             ! jq -e --slurpfile event "$GITHUB_EVENT_PATH" '
+                .updated_at <= $event[0].comment.created_at' <<< "$snapshot" >/dev/null ||
+             [[ "$(read_snapshot)" != "$snapshot" ]]; then
+            echo 'The PR or comment changed. Post a new skip buildall comment.' >&2
+            exit 1
+          fi
+
           echo "COMMENT_USER_ID ${COMMENT_USER_ID} is allowed to skip code review for ${TARGET_BRANCH}."
           source_context="code-review/source/skip/pr-${PR_NUMBER}/base-${BASE_SHA}"
           python3 "$REVIEW_GH_HELPER" api repos/${REPO}/statuses/${HEAD_SHA} \
@@ -310,14 +339,14 @@ jobs:
             -f state="pending" \
             -f context='code-review' \
             -f description="Recalculating code review for PR #${PR_NUMBER}." \
-            -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
           python3 "$REVIEW_GH_HELPER" api repos/${REPO}/statuses/${HEAD_SHA} \
             -X POST \
             -f state="success" \
             -f context="$source_context" \
             -f description="Code review skipped for PR #${PR_NUMBER} at ${BASE_SHA:0:12}." \
-            -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
 
           echo "accepted=true" >> "$GITHUB_OUTPUT"
           echo "head_sha=$HEAD_SHA" >> "$GITHUB_OUTPUT"
@@ -338,32 +367,6 @@ jobs:
     uses: ./.github/workflows/code-review-aggregate-status.yml
     with:
       head_sha: ${{ needs.skip-on-comment.outputs.head_sha }}
-    permissions:
-      contents: read
-      pull-requests: read
-      statuses: write
-
-  resolve-event:
-    if: >-
-      github.event_name == 'workflow_run' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'pull_request'
-    uses: ./.github/workflows/resolve-pr-event.yml
-    permissions:
-      actions: read
-      contents: read
-      pull-requests: read
-
-  sync-status:
-    name: Sync review status
-    needs: resolve-event
-    strategy:
-      fail-fast: false
-      matrix:
-        head_sha: ${{ fromJSON(needs.resolve-event.outputs.head_shas) }}
-    uses: ./.github/workflows/code-review-aggregate-status.yml
-    with:
-      head_sha: ${{ matrix.head_sha }}
     permissions:
       contents: read
       pull-requests: read

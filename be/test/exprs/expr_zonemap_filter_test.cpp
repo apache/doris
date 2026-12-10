@@ -68,6 +68,7 @@
 #include "storage/index/zone_map/zone_map_index.h"
 #include "storage/index/zone_map/zonemap_eval_context.h"
 #include "storage/segment/segment_iterator.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 #if defined(__clang__)
@@ -1174,12 +1175,11 @@ TEST(ExprZonemapFilterTest, CharZonemapUsesTrimmedLogicalBounds) {
               expr_zonemap::eval_in_zonemap(in_ctx, slot, false, values.min_max, *values.set));
 }
 
-TEST(ExprZonemapFilterTest, InZonemapUsesConfiguredPointCheckThreshold) {
-    const int32_t old_threshold = config::in_zonemap_point_check_threshold;
-    Defer restore_threshold {
-            [old_threshold]() { config::in_zonemap_point_check_threshold = old_threshold; }};
+DORIS_TEST_CONFIG(ExprZonemapFilterTest, InZonemapUsesConfiguredPointCheckThreshold) {
     config::in_zonemap_point_check_threshold = 64;
+}
 
+TEST(ExprZonemapFilterTest, InZonemapUsesConfiguredPointCheckThreshold) {
     auto type = int_type();
     auto slot = make_slot(0, type);
     auto ctx = make_context(make_int_zonemap(10, 20), type);
@@ -1208,7 +1208,7 @@ TEST(ExprZonemapFilterTest, InZonemapUsesConfiguredPointCheckThreshold) {
     EXPECT_EQ(0, ctx.stats.in_zonemap_point_check_count);
     EXPECT_EQ(1, ctx.stats.in_zonemap_range_only_count);
 
-    config::in_zonemap_point_check_threshold = 65;
+    test::set_config(config::in_zonemap_point_check_threshold, 65);
     auto point_ctx = make_context(make_int_zonemap(10, 20), type);
     EXPECT_EQ(ZoneMapFilterResult::kMayMatch,
               expr_zonemap::eval_in_zonemap(point_ctx, slot, false, values_with_min_max.min_max,

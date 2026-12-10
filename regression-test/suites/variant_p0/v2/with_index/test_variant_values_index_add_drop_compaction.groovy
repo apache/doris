@@ -23,6 +23,8 @@ suite("test_variant_values_index_add_drop_compaction", "p0,nonConcurrent") {
     sql "SET enable_inverted_index_query_cache=false"
     sql "SET debug_variant_enable_doc_mode=false"
     sql "SET debug_variant_enable_nested_group=false"
+    sql "SET debug_variant_doc_materialization_min_rows=0"
+    sql "SET debug_variant_max_subcolumns_count=64"
     boolean cloud = isCloudMode()
     def rowsets = {
         sql_return_maparray("SHOW TABLETS FROM vvi_add_drop_compaction").collectMany { tablet ->
@@ -47,10 +49,10 @@ suite("test_variant_values_index_add_drop_compaction", "p0,nonConcurrent") {
         logger.info("values-index lifecycle ${tag}: tablets=${after.collect { it.tablet_id }}, inputs=${before}, outputs=${after.collect { it.rowset_id_v2 }}")
     }
     // Selected combinations cover each layout and compaction route without a Cartesian product.
-    // max_subcolumns_count=0 keeps all paths materialized; 1 mixes materialized and sparse paths.
+    // max_subcolumns_count=64 keeps all paths materialized; 1 mixes materialized and sparse paths.
     def scenarios = [
-        [name: "materialized_horizontal", doc: false, max: 0, shards: 1, mode: "horizontal", nativeMerge: false],
-        [name: "materialized_vertical", doc: false, max: 0, shards: 1, mode: "vertical_root", nativeMerge: true],
+        [name: "materialized_horizontal", doc: false, max: 64, shards: 1, mode: "horizontal", nativeMerge: false],
+        [name: "materialized_vertical", doc: false, max: 64, shards: 1, mode: "vertical_root", nativeMerge: true],
         [name: "sparse_horizontal", doc: false, max: 1, shards: 1, mode: "horizontal", nativeMerge: true],
         [name: "sparse_vertical", doc: false, max: 1, shards: 4, mode: "vertical_paths", nativeMerge: false],
         [name: "doc_vertical_root", doc: true, max: 1, shards: 1, mode: "vertical_root", nativeMerge: false],
@@ -69,7 +71,7 @@ suite("test_variant_values_index_add_drop_compaction", "p0,nonConcurrent") {
             // DOC and ordinary-layout column properties are mutually exclusive in the DDL.
             String variantProperties = scenario.doc
                 ? '"variant_enable_doc_mode"="true","variant_doc_hash_shard_count"="' + scenario.shards + '","variant_doc_materialization_min_rows"="4"'
-                : '"variant_max_subcolumns_count"="' + scenario.max + '","variant_sparse_hash_shard_count"="' + scenario.shards + '"'
+                : '"variant_max_subcolumns_count"="' + scenario.max + '","variant_doc_hash_shard_count"="' + scenario.shards + '"'
             // Start without any index container, including on historical rowsets.
             sql """CREATE TABLE vvi_add_drop_compaction(id INT,
                 v VARIANT<PROPERTIES(${variantProperties})>)

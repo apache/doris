@@ -2,7 +2,7 @@
 
 > **Core conclusion:** FileScannerV2 is not primarily about rewriting a file reader. Its purpose is
 > to establish stable layer boundaries: Operator/Scheduler owns the control plane, Scanner owns
-> query integration and the Split lifecycle, TableReader owns table semantics, and format readers
+> query integration and the Split lifecycle, table-reader implementations own table semantics, and format readers
 > own physical reads. All optimizations aim to eliminate unnecessary I/O as early as possible,
 > control batch cost, preserve consistent semantics across formats, and make state reusable and
 > observable.
@@ -43,10 +43,12 @@ lower layers may evolve independently for each format.
 flowchart TB
     Q[Query Plan and Scan Operator] --> S[Scanner Scheduler and Split Source]
     S --> F[FileScannerV2 Query Integration]
-    F --> T[TableReader Table-Semantics Orchestration]
-    T --> N[Native FileReader]
-    T --> J[JNI Reader]
-    N --> P[Parquet / ORC / CSV / Text / JSON]
+    F --> I[ITableReader Protocol]
+    I --> T[NativeTableReader]
+    I --> J[JNI / Arrow / Hybrid Readers]
+    T --> B[FileReaderFactory]
+    B --> N[Native FileReader]
+    N --> P[Parquet / ORC / Avro / CSV / Text / JSON]
     J --> C[Paimon / Hudi / JDBC / Trino / MaxCompute]
     F -. "Profile and Resource Accounting" .-> O[Query Observability]
     N -. "FileCache and I/O Statistics" .-> O
@@ -56,12 +58,79 @@ flowchart TB
 | --- | --- | --- |
 | Operator / Scheduler | Create FileScannerV2, control concurrency, distribute Splits, and apply late Runtime Filters | Does not understand file-schema mapping or interpret format metadata |
 | FileScannerV2 | Maintain Scanner lifecycle, advance Splits, connect query context, predict batch size, handle errors, and collect statistics | Does not decode specific formats or implement table-format delete semantics |
-| TableReader | Restore table-level column semantics and manage partition constants, predicates, deletes, Split state, and reader open order | Does not depend on Scanner scheduling |
+| Table-reader implementations | Restore table-level column semantics and manage partition constants, predicates, deletes, Split state, and reader open order | Does not depend on Scanner scheduling |
 | Format Reader | Interpret physical formats, metadata, encodings, pages, row groups, and JNI protocols | Does not control query-level concurrency or resource governance |
 
 > **Primary benefit:** Add a new format by extending a reader, add new table semantics by extending
-> TableReader, and add query-level governance in Scanner/Operator. Each change remains in the layer
+> NativeTableReader, and add query-level governance in Scanner/Operator. Each change remains in the layer
 > that owns it.
+
+### Reader contracts and ownership
+
+`ITableReader` is the Scanner-facing execution protocol. Projection annotation is valid before
+initialization. `TableReaderRuntime` shares query options, predicate snapshots, partition pruning,
+metadata-count eligibility, batch sizing and row accounting. JNI, Lance, Rust and Hybrid readers
+inherit that runtime without native file readers, mappers, delete state or condition-cache bitmaps.
+The native `NativeTableReader` owns those resources in its file session.
+
+The inheritance tree separates the public protocol from implementation reuse:
+
+```mermaid
+classDiagram
+    FileScannerV2 --> ITableReader : owns
+    ITableReader <|-- TableReaderRuntime
+    TableReaderRuntime <|-- NativeTableReader
+    TableReaderRuntime <|-- JniTableReader
+    TableReaderRuntime <|-- LanceTableReader
+    TableReaderRuntime <|-- PaimonRustTableReader
+    TableReaderRuntime <|-- HudiHybridReader
+    NativeTableReader <|-- HiveReader
+    NativeTableReader <|-- IcebergTableReader
+    NativeTableReader <|-- LoadTableReader
+    HudiHybridReader --> ITableReader : selects child
+```
+
+| Base | Ownership and interface responsibility | Extension contract |
+| --- | --- | --- |
+| `ITableReader` | Stateless Scanner protocol: projection annotation/validation, initialization, split preparation, block output, predicate refresh, refinement, abort, close and cumulative counters | Implement an execution model without exposing physical state to Scanner |
+| `TableReaderRuntime` | Query options, shared snapshots, partition values, batch hints, profiles and metadata-count state | Abstract: no `get_block` implementation; derived readers close their own native/JNI/SDK resources before resetting shared state |
+| `NativeTableReader` | Current canonical file resource, `FileReader`, `TableColumnMapper`, file Block, delete dependencies and complete condition-cache bitmap | Declare mapping/request/output policy through protected hooks; retain the fixed native opening, batch and cleanup pipeline |
+
+Scanner calls projection annotation and validation **before** `init`, so these hooks use
+`ProjectedColumnBuildContext` instead of initialized reader members. It then repeats
+`prepare_split` and `get_block` until the split reaches EOF, optionally refreshing predicates at
+reader-supported boundaries. An empty filtered/rejected batch does not by itself mean EOF.
+`abort_split` discards an incomplete split; `close` releases execution resources explicitly.
+Successful repeated cleanup is harmless. Metadata COUNT keeps terminal zero until the next split.
+
+Native extension points have separate responsibilities: `create_file_reader` constructs a reader;
+`plan_file_mapping` declares semantic schema and mapper options; `customize_file_scan_request` adds
+file-local dependencies, followed by mapper reconciliation and `validate_file_mapping`.
+`prepare_output_materializer` runs after physical open; `materialize_output` consumes the current
+batch before physical EOF cleanup. Its default calls `finalize_chunk`, including virtual columns
+and character bounds. Load overrides output hooks rather than native opening or cleanup.
+Profile names and existing debug-point identifiers remain stable when implementation classes move.
+
+`FileReaderFactory` constructs physical decoders for data files, delete files and schema inference.
+Its inputs keep schema interpretation (standard, Hive or Iceberg), UUID/spatial representations,
+per-file transport/encryption metadata and runtime services separate. Encryption belongs to each
+resource; a delete must not inherit the data file's key or filesystem namespace. The prepared file
+description remains the canonical physical resource, while the original range retains table identity.
+
+A native file opens in fixed phases: discover its schema, declare a `TableFileMappingPlan`, let
+`TableColumnMapper` construct the authoritative mapping/request, add table dependencies and reconcile
+the mapping, then open the decoder and prepare the output materializer. Load consumers provide a
+materializer without replacing opening or cleanup. EOF and abort use the physical close protocol;
+incomplete scans never publish condition-cache entries.
+
+Raw binary output for an annotated spatial field is an explicit file-local binding in
+`FileScanRequest`. The mapper resolves its table field once. The Parquet adapter validates that
+binding before decoder creation, preserving physical IDs and neighboring timestamp types. There is
+no reverse callback from table semantics into a concrete reader's mutable schema.
+
+Physical split support comes from factory capabilities and can be checked without opening a file.
+COUNT, MIN/MAX and condition-cache eligibility remain runtime decisions: deletes, casts, residual
+expressions, predicate identity and incomplete runtime filters can disable them on a capable format.
 
 ## 3. Core Scan Pipeline
 
@@ -74,7 +143,7 @@ sequenceDiagram
     participant S as ScannerScheduler
     participant X as SplitSource
     participant F as FileScannerV2
-    participant T as TableReader
+    participant T as ITableReader
     participant R as Format Reader
     participant U as Upstream Operator
     O->>S: Create and schedule Scanner
@@ -104,13 +173,13 @@ sequenceDiagram
 
 1. **Selection and scheduling:** Operator selects V2 from feature flags, the scan scenario, and the
    complete format-support matrix. Multiple Scanners dynamically fetch work from one SplitSource.
-2. **One-time initialization:** Expressions, projected columns, I/O Context, and TableReader are
+2. **One-time initialization:** Expressions, projected columns, I/O Context, and the table reader are
    reused throughout the Scanner lifecycle.
 3. **Per-Split preparation:** Update only the current file, partition values, delete information,
    and the latest available filters.
 4. **Open on demand:** Construct the format reader only when data must actually be read, preserving
    the opportunity for early pruning.
-5. **Repeated delivery:** TableReader produces stable table-level Blocks. Scanner then applies the
+5. **Repeated delivery:** The table reader produces stable table-level Blocks. Scanner then applies the
    common upstream filtering, projection, and statistics path.
 
 > **Core invariant:** Upstream operators always observe table-level column order and types. Split
@@ -144,7 +213,7 @@ stateDiagram-v2
 sequenceDiagram
     participant S as Scheduler
     participant F as FileScannerV2
-    participant T as TableReader
+    participant T as ITableReader
     participant R as Concrete Reader
     S->>F: Inject latest Runtime Filters
     F->>T: Current Split and latest filter snapshot
@@ -219,7 +288,7 @@ flowchart TB
     B --> B3[Delete-Semantics Pushdown]
     C[Control Per-batch Cost] --> C1[Small Probe Batch]
     C --> C2[Adapt from Materialized Bytes per Row]
-    D[Reuse and Caching] --> D1[Scanner / TableReader Reuse Across Splits]
+    D[Reuse and Caching] --> D1[Scanner / Reader Reuse Across Splits]
     D --> D2[FileCache]
     D --> D3[Condition Cache and Metadata Cache]
     E[Avoid Materialization] --> E1[COUNT / MIN / MAX Aggregate Pushdown]
@@ -240,15 +309,15 @@ flowchart TB
 
 ## 7. Format Extension and Hybrid Readers
 
-V2 does not require every data source to use one physical execution mechanism. TableReader provides
-uniform table semantics, while each Split can use native execution, JNI, or a hybrid reader that
-dispatches between them.
+V2 does not require every data source to use one physical execution mechanism. `ITableReader`
+provides the uniform execution protocol. Each split can use `NativeTableReader`, JNI, or a hybrid
+reader that dispatches between children while sharing `TableReaderRuntime` behavior.
 
 ```mermaid
 flowchart TB
     S[Current Split] --> D{Table Format and Split Type}
-    D -->|Regular File| N[Native TableReader]
-    D -->|Java Connector| J[JNI TableReader]
+    D -->|Regular File| N[NativeTableReader]
+    D -->|Java Connector| J[JniTableReader]
     D -->|Mixed Splits in One Table| H[Hybrid Reader]
     H --> HN[Native Child]
     H --> HJ[JNI Child]
@@ -264,7 +333,7 @@ flowchart TB
 ### Adding a new file format
 
 - Implement schema discovery, reads, and format-level Profile reporting.
-- Reuse TableReader mapping, deletes, constants, and finalize logic.
+- Reuse NativeTableReader mapping, deletes, constants, and finalize logic.
 - Register the reader in the format factory and report unsupported operations explicitly.
 
 ### Adding a new table format
@@ -293,7 +362,7 @@ FileScannerV2
 ```
 
 Scanner lifecycle and Split scheduling are charged to `FileScannerV2`; table-schema restoration,
-delete handling, and reader lifecycle are charged to `TableReader`; metadata, index, decode, and
+delete handling, and reader lifecycle are charged to the stable `TableReader` profile node; metadata, index, decode, and
 materialization are charged to `FileReader` and its format subtree; physical reads, bytes, cache
 waits, and remote/local attribution remain under `IO`. Every executable lifecycle path needs a
 timer, and cumulative child-reader statistics must be published at batch boundaries as well as
@@ -326,7 +395,7 @@ flowchart LR
 
 | Design choice | Primary benefit | Cost and constraint |
 | --- | --- | --- |
-| Scanner, TableReader, and Format Reader layering | Stable responsibilities, extensible formats, and clear test boundaries | Adds translation and state contracts |
+| Scanner, table-reader, and format-reader layering | Stable responsibilities, extensible formats, and clear test boundaries | Adds translation and state contracts |
 | One Scanner consumes multiple Splits | Reuses expressions, caches, and reader-orchestration state | Requires complete isolation of Split-local state |
 | Separate table-global and file-local semantics | Supports schema evolution, field mapping, and complex-column pruning | Makes Column Mapper and finalize logic more complex |
 | Prune before opening a reader | Maximizes avoided remote I/O and initialization | Can evaluate only predicates that are safe to decide early |
@@ -340,18 +409,21 @@ flowchart LR
 ## File Load Adapter
 
 Traditional `FileLoadScanNode` plans keep their existing FE and Thrift representation.
-`LoadTableReader` derives from `TableReader` and consumes `src_tuple_id`, `required_slots`,
+`LoadTableReader` derives from `NativeTableReader` and consumes `src_tuple_id`, `required_slots`,
 source defaults, pre-filters, destination expressions and strict-mode metadata. It returns the
 original destination tuple, so Scanner continues to apply destination conjuncts before its
 ordinary output projections.
 
 The base reader receives no destination predicates, aggregate pushdown or condition-cache
-snapshot. `LoadTableReader::finalize_chunk()` invokes base finalization to materialize and validate
+snapshot. `LoadNativeTableReader::materialize_output()` invokes base finalization to materialize and validate
 the source schema, including path columns, then applies per-record defaults or flexible-update
 missing-column marks, source pre-filters, destination expressions and strict/nullability checks.
+Avro keeps typed, lexical, and JSON source views for consumers sharing the same source slot.
+The JSON view encodes BYTES and FIXED values as hexadecimal strings, including `"0x"` for an empty
+value, so nested binary data remains valid JSON without assuming UTF-8.
 The base read loop owns file opening, batch progression and EOF, without any load-specific state
-or branches. Source schema checks run before the finalization hook changes columns or row counts.
-`LoadTableReader::customize_file_scan_request()` enables malformed-record rejection before the
+or branches. Source schema checks run before the output materializer changes columns or row counts.
+`LoadNativeTableReader::customize_file_scan_request()` enables malformed-record rejection before the
 physical reader opens. Rejected and unselected rows are counted separately through scanner-local
 IOContext counters. Physical text decoders report malformed records through the same rejected-row
 channel.
@@ -370,7 +442,7 @@ The FE keeps sending true in the existing optional Thrift field for compatibilit
 Unsupported table formats or reader operations return an error from the concrete reader rather
 than selecting another scanner. Arrow IPC stream loads use `LoadTableReader` and the V2 Arrow
 stream reader. Historical Push ingestion also uses `LoadTableReader`, and Iceberg position-delete
-files are read through a standalone V2 `TableReader`. Load ranges retain FE split boundaries
+files are read through a standalone V2 `NativeTableReader`. Load ranges retain FE split boundaries
 rather than publishing additional physical children.
 
 ## Further Reading

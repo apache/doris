@@ -30,7 +30,7 @@
 
 #include "common/status.h"
 #include "format_v2/file_reader.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "gen_cpp/PlanNodes_types.h"
 
 namespace doris {
@@ -114,7 +114,7 @@ private:
     std::unordered_map<std::string, LocalColumnId> _col_name_to_file_id;
 };
 
-class AdbcReader final : public TableReader {
+class AdbcReader final : public NativeTableReader {
 public:
     explicit AdbcReader(AdbcStreamFactory stream_factory = {});
 

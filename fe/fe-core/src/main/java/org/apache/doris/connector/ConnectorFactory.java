@@ -109,6 +109,16 @@ public final class ConnectorFactory {
         return mgr.findProvider(catalogType, properties);
     }
 
+    /** Finds a provider eligible to back a standalone catalog, without creating a connector. */
+    public static Optional<ConnectorProvider> findStandaloneCatalogProvider(
+            String catalogType, Map<String, String> properties) {
+        ConnectorPluginManager mgr = pluginManager;
+        if (mgr == null) {
+            return Optional.empty();
+        }
+        return mgr.findStandaloneCatalogProvider(catalogType, properties);
+    }
+
     /**
      * The reader of {@code format} for the file table functions, when a connector plugin claims the format
      * ({@code ConnectorProvider#getFileFormats}); empty when none does or the plugin manager is not initialized.
@@ -121,6 +131,21 @@ public final class ConnectorFactory {
             return Optional.empty();
         }
         return mgr.getFileFormat(format);
+    }
+
+    /**
+     * The metadata table function {@code name}, when a connector plugin declares it
+     * ({@code ConnectorProvider#getMetadataTableFunctions}); empty when none does or the plugin manager is not
+     * initialized.
+     *
+     * @see ConnectorPluginManager#getMetadataTableFunction
+     */
+    public static Optional<PluginMetadataTableFunction> getMetadataTableFunction(String name) {
+        ConnectorPluginManager mgr = pluginManager;
+        if (mgr == null) {
+            return Optional.empty();
+        }
+        return mgr.getMetadataTableFunction(name);
     }
 
     /** Returns true if the plugin manager has been initialized. */

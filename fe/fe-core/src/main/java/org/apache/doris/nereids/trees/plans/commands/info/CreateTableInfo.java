@@ -432,7 +432,7 @@ public class CreateTableInfo {
                 ctlName = InternalCatalog.INTERNAL_CATALOG_NAME;
             }
         }
-        resolveTargetCatalog();
+        CatalogIf<?> targetCatalog = resolveTargetCatalog();
 
         // not allow auto bucket with auto list partition
         if (partitionTableInfo != null
@@ -483,12 +483,14 @@ public class CreateTableInfo {
 
         //check datatype: datev1, decimalv2
         for (ColumnDefinition columnDef : columns) {
+            columnDef.analyzeType();
             String columnNameUpperCase = columnDef.getName().toUpperCase();
             if (columnNameUpperCase.startsWith("__DORIS_")) {
                 throw new AnalysisException(
                         "Disable to create table column with name start with __DORIS_: " + columnNameUpperCase);
             }
-            if (columnDef.getType().isVarBinaryType()) {
+            // External catalogs validate VARBINARY support in their connectors.
+            if (targetIsInternalCatalog && columnDef.getType().isVarBinaryType()) {
                 throw new AnalysisException("doris do not support varbinary create table, could use it by catalog");
             }
             if (columnDef.getType().isDateType() && Config.disable_datev1) {
@@ -498,6 +500,12 @@ public class CreateTableInfo {
             if (columnDef.getType().isDecimalV2Type() && Config.disable_decimalv2) {
                 throw new AnalysisException("Disable to create table with `DECIMAL` type columns,"
                         + "please use `DECIMALV3`.");
+            }
+            DataType type = columnDef.getType();
+            if (type instanceof VariantType
+                    && ((VariantType) type).hasDecimal256Template()) {
+                throw new AnalysisException("Decimal256 is not supported in VARIANT templates for column '"
+                        + columnDef.getName() + "'");
             }
         }
         // check duplicated columns
@@ -601,15 +609,9 @@ public class CreateTableInfo {
                         && !isEffectiveChangelogEnabled()
                         && PropertyAnalyzer.analyzeUseLightSchemaChange(new HashMap<>(properties))) {
                     // exclude columns whose data type can not be order key, see {@link ColumnDefinition#validate}
-                    List<ColumnDefinition> orderKeysCandidates = columns.stream().filter(c -> {
-                        DataType type = c.getType();
-                        return !(type.isFloatLikeType() || type.isStringType() || type.isArrayType()
-                                || type.isBitmapType() || type.isHllType() || type.isQuantileStateType()
-                                || type.isJsonType()
-                                || type.isVariantType()
-                                || type.isMapType()
-                                || type.isStructType());
-                    }).collect(Collectors.toList());
+                    List<ColumnDefinition> orderKeysCandidates = columns.stream()
+                            .filter(c -> ColumnDefinition.isEligibleKeyType(c.getType()))
+                            .collect(Collectors.toList());
                     if (orderKeysCandidates.size() > 0) {
                         sortOrderFields = new ArrayList<>();
                         Random random = new Random();
@@ -792,8 +794,13 @@ public class CreateTableInfo {
         orderKeySet.addAll(sortOrderFields.stream().map(SortFieldInfo::getColumnName).collect(Collectors.toSet()));
         // Internal statistics tables need state columns. The internal-query flag can also be set by user SHOWs.
         boolean isSystemGeneratedTable = targetIsInternalCatalog && FeConstants.INTERNAL_DB_NAME.equals(dbName);
+        // Ordinary DDL must not initialize a connector merely to ask about an unused spatial feature.
+        boolean allowNestedSpatialTypes = columns.stream().anyMatch(ColumnDefinition::containsNestedSpatialType)
+                && targetCatalog instanceof PluginDrivenExternalCatalog
+                && ((PluginDrivenExternalCatalog) targetCatalog)
+                        .hasConnectorCapability(ConnectorCapability.SUPPORTS_NESTED_SPATIAL_TYPES);
         columns.forEach(c -> c.validate(targetIsInternalCatalog, keysSet, orderKeySet, finalEnableMergeOnWrite,
-                keysType, isSystemGeneratedTable));
+                keysType, isSystemGeneratedTable, allowNestedSpatialTypes));
 
         try {
             invertedIndexFileStorageFormat =
@@ -880,7 +887,7 @@ public class CreateTableInfo {
      * engine name: nothing past analysis reads one (the connector request is built from columns, partitioning,
      * bucketing and properties), which is why the engine can stop inventing one.</p>
      */
-    private void resolveTargetCatalog() {
+    private CatalogIf<?> resolveTargetCatalog() {
         Preconditions.checkArgument(!Strings.isNullOrEmpty(ctlName));
         CatalogIf<?> catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(ctlName);
         if (catalog == null) {
@@ -915,6 +922,7 @@ public class CreateTableInfo {
         if (isTemp && !rollups.isEmpty()) {
             throw new AnalysisException("Do not support temporary table with rollup ");
         }
+        return catalog;
     }
 
     /**

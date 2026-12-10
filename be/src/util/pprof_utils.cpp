@@ -19,6 +19,9 @@
 
 #include <stdio.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <crt_externs.h>
+#endif
 
 #include <cstdlib>
 #include <fstream> // IWYU pragma: keep
@@ -70,7 +73,15 @@ Status PprofUtils::get_perf_cmd(std::string* cmd) {
 }
 
 Status PprofUtils::get_self_cmdline(std::string* cmd) {
-    // get cmdline
+#ifdef __APPLE__
+    // macOS has no /proc. argv[0] is what the Linux branch reads: /proc/self/cmdline starts with it.
+    // A process can be started with an empty argv, as the empty cmdline file on Linux.
+    if (*_NSGetArgc() < 1) {
+        return Status::InternalError("get_self_cmdline: the process has no argv[0]");
+    }
+    *cmd = (*_NSGetArgv())[0];
+    return Status::OK();
+#else
     FILE* fp = fopen("/proc/self/cmdline", "r");
     if (fp == nullptr) {
         return Status::InternalError("Unable to open file: /proc/self/cmdline");
@@ -85,6 +96,7 @@ Status PprofUtils::get_self_cmdline(std::string* cmd) {
     fclose(fp);
     *cmd = buf;
     return res;
+#endif
 }
 
 Status PprofUtils::get_readable_profile(const std::string& file_or_content, bool is_file,

@@ -36,13 +36,19 @@ import org.apache.doris.kerberos.HadoopAuthenticator;
 
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableOperations;
+import org.apache.iceberg.encryption.EncryptionManager;
+import org.apache.iceberg.exceptions.ValidationException;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.LocationProvider;
 
 import java.time.ZoneId;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -201,14 +207,22 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
         // Resolve the per-request ops before the auth scope so a session=user fail-closed surfaces the
         // DorisConnectorException verbatim (not wrapped by executeAuthenticated's catch).
         IcebergCatalogOps ops = catalogOpsResolver.apply(session);
+        Function<Table, ConnectorProcedureResult> execute = table -> {
+            // Some maintenance actions delete directly through FileIO without a transaction/CAS.
+            // Apply the read-only encryption boundary before any action can open or stage objects.
+            IcebergEncryptionRead.checkWrite(table);
+            checkRestManifestWrite(table, action.getActionType());
+            Table guarded = fenceProcedureFormat(wrapTableForProcedure(table));
+            IcebergWriterHelper.validateWriteFormat(guarded);
+            return action.execute(guarded, session);
+        };
         ConnectorProcedureResult result;
         if (context == null) {
-            result = ops.withTable(handle.getDbName(), handle.getTableName(), table -> action.execute(table, session));
+            result = ops.withTable(handle.getDbName(), handle.getTableName(), execute);
         } else {
             try {
                 result = context.executeAuthenticated(() ->
-                        ops.withTable(handle.getDbName(), handle.getTableName(),
-                                table -> action.execute(wrapTableForProcedure(table), session)));
+                        ops.withTable(handle.getDbName(), handle.getTableName(), execute));
             } catch (DorisConnectorException e) {
                 throw e;
             } catch (Exception e) {
@@ -238,6 +252,9 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
         // surfaces verbatim.
         IcebergCatalogOps ops = catalogOpsResolver.apply(session);
         Function<Table, List<RewriteDataGroup>> planTasks = table -> {
+            IcebergEncryptionRead.checkWrite(table);
+            checkRestManifestWrite(table, IcebergExecuteActionFactory.REWRITE_DATA_FILES);
+            IcebergWriterHelper.validateWriteFormat(table);
             IcebergSchemaUtils.validateNoUnknownForWrite(table.schema());
             return planner.planAndOrganizeTasks(IcebergScanPlanning.requiresServerSideScanPlanning(table)
                     ? table : wrapTableForProcedure(table));
@@ -259,6 +276,16 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
             }
         }
         return groups.stream().map(IcebergProcedureOps::toConnectorRewriteGroup).collect(Collectors.toList());
+    }
+
+    private void checkRestManifestWrite(Table table, String procedure) {
+        if (Set.of(IcebergExecuteActionFactory.REWRITE_MANIFESTS,
+                        IcebergExecuteActionFactory.REWRITE_DATA_FILES,
+                        IcebergExecuteActionFactory.CHERRYPICK_SNAPSHOT,
+                        IcebergExecuteActionFactory.PUBLISH_CHANGES).contains(procedure)) {
+            // These maintenance actions can create plaintext manifests even without a native data sink.
+            IcebergEncryptionRead.checkRestWrite(table, IcebergCatalogProperties.of(properties).getFlavor(), context);
+        }
     }
 
     /**
@@ -288,7 +315,99 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
         TableOperations rawOps = baseTable.operations();
         return new BaseTable(new IcebergAuthenticatedTableOperations(rawOps,
                 IcebergAuthenticatedFileIO.withPrefixOperations(rawOps.io(), auth)),
-                table.name(), baseTable.reporter());
+                table.name(), baseTable.reporter(), baseTable.labels());
+    }
+
+    private Table fenceProcedureFormat(Table table) {
+        if (!(table instanceof BaseTable)) {
+            return table;
+        }
+        BaseTable base = (BaseTable) table;
+        TableOperations ops = base.operations();
+        return new BaseTable(new ProcedureTableOperations(ops, ops.current().formatVersion()),
+                table.name(), base.reporter(), base.labels());
+    }
+
+    private static final class ProcedureTableOperations implements TableOperations {
+        private final TableOperations delegate;
+        private final int admittedFormat;
+        private volatile boolean committed;
+
+        private ProcedureTableOperations(TableOperations delegate, int admittedFormat) {
+            this.delegate = delegate;
+            this.admittedFormat = admittedFormat;
+        }
+
+        private TableMetadata validate(TableMetadata metadata) {
+            Objects.requireNonNull(metadata, "Procedure table no longer exists");
+            // A concurrent encryption change also revokes maintenance on refresh and CAS replay.
+            IcebergEncryptionRead.checkWrite(metadata);
+            if (metadata.formatVersion() != admittedFormat) {
+                // A definite precommit refusal must be CleanableFailure so the SDK deletes staged metadata.
+                throw new ValidationException("Iceberg table format changed during procedure: admitted %s, found %s",
+                        admittedFormat, metadata.formatVersion());
+            }
+            return metadata;
+        }
+
+        @Override
+        public TableMetadata current() {
+            TableMetadata metadata = delegate.current();
+            // SDK result events and expired-file cleanup read metadata after the mutation has succeeded.
+            return committed ? metadata : validate(metadata);
+        }
+
+        @Override
+        public TableMetadata refresh() {
+            TableMetadata metadata = delegate.refresh();
+            return committed ? metadata : validate(metadata);
+        }
+
+        @Override
+        public void commit(TableMetadata base, TableMetadata metadata) {
+            // A previous successful mutation must not authorize another commit in a different format.
+            committed = false;
+            validate(base);
+            validate(metadata);
+            // The SDK refreshes before applying and after CAS conflicts, through this guard on every retry.
+            IcebergRestSchemaCompatibility.commitWithFormatFence(delegate, base, metadata, admittedFormat);
+            committed = true;
+        }
+
+        @Override
+        public FileIO io() {
+            return delegate.io();
+        }
+
+        @Override
+        public EncryptionManager encryption() {
+            return delegate.encryption();
+        }
+
+        @Override
+        public String metadataFileLocation(String fileName) {
+            return delegate.metadataFileLocation(fileName);
+        }
+
+        @Override
+        public LocationProvider locationProvider() {
+            return delegate.locationProvider();
+        }
+
+        @Override
+        public TableOperations temp(TableMetadata metadata) {
+            return new ProcedureTableOperations(delegate.temp(validate(metadata)), admittedFormat);
+        }
+
+        @Override
+        public long newSnapshotId() {
+            return delegate.newSnapshotId();
+        }
+
+        @Override
+        public boolean requireStrictCleanup() {
+            return delegate.requireStrictCleanup();
+        }
     }
 
     private <T> T withCatalogLease(Supplier<T> operation) {

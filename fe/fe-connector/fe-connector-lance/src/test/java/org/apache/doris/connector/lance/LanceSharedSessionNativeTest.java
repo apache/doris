@@ -36,6 +36,7 @@ import org.lance.Dataset;
 import org.lance.Fragment;
 import org.lance.FragmentMetadata;
 import org.lance.FragmentOperation;
+import org.lance.Ref;
 import org.lance.Session;
 import org.lance.WriteParams;
 import org.lance.index.IndexParams;
@@ -54,14 +55,16 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /**
  * A catalog's Lance Session on a real dataset: every metadata read of a generation opens its dataset with that one
  * Session, a later read of a version already read is served from its metadata cache, the newest version is still
- * found, a table described with vended options is read with a Session of its own, and every REFRESH closes the
- * Session and moves the next read to a new one, which reads afresh a dataset written again at the same URI.
+ * found, a table described with vended options is read with a Session of its own, every REFRESH closes the
+ * Session and moves the next read to a new one, which reads afresh a dataset written again at the same URI, and a
+ * scan's indexes come from the dataset its metadata was read from.
  *
  * <p>Describes go to a recording namespace that names the copied dataset, so that the table-access cache can be
  * counted; the allocator, the Session and the dataset reads are the real ones. Skips, loudly, where the native
@@ -190,12 +193,7 @@ class LanceSharedSessionNativeTest {
         String uri = recreated.toString();
         resources.nextNamespace = () -> new FakeLanceNamespace().describing(
                 new DescribeTableResponse().tableUri(uri));
-        // Version 1 holds the rows, version 2 adds a BTREE index on them.
-        commitRows(uri, 0);
-        try (Dataset writer = Dataset.open(uri)) {
-            writer.createIndex(Collections.singletonList("id"), IndexType.BTREE, Optional.of("id_idx"),
-                    IndexParams.builder().setScalarIndexParams(ScalarIndexParams.create("btree")).build(), true);
-        }
+        commitIndexedRows(uri, "id_idx");
         Assertions.assertEquals(Collections.singletonList("id_idx"), indexesOfTheNewestVersion(2));
 
         // The same URI again: version 1 holds other rows, version 2 changes a setting and indexes nothing.
@@ -210,6 +208,56 @@ class LanceSharedSessionNativeTest {
         refresh.run(new LanceConnector(properties, new LanceTestContext(), client));
         Assertions.assertEquals(Collections.emptyList(), indexesOfTheNewestVersion(2));
         Assertions.assertEquals(2, resources.sessions.size());
+    }
+
+    /**
+     * A scan reads the indexes of the dataset its metadata was read from, with the same access and at the same
+     * version, and does not describe the table again: the namespace may have moved the table in between, and the
+     * index segments of another dataset would not cover the fragments the scan plans. The table is described with
+     * vended options, so no cached access stands in for a second describe.
+     */
+    @Test
+    void indexesAreReadFromTheDatasetTheMetadataWasReadFrom() {
+        String pinned = warehouse.resolve("pinned.lance").toString();
+        String moved = warehouse.resolve("moved.lance").toString();
+        commitIndexedRows(pinned, "pinned_idx");
+        commitIndexedRows(moved, "moved_idx");
+        AtomicReference<String> location = new AtomicReference<>(pinned);
+        resources.nextNamespace = () -> {
+            FakeLanceNamespace namespace = new FakeLanceNamespace();
+            namespace.describe = request -> new DescribeTableResponse().tableUri(location.get())
+                    .storageOptions(Collections.singletonMap("doris_test_token", "token"));
+            return namespace;
+        };
+        LanceMetadataMetrics metrics = new LanceMetadataMetrics();
+        LanceTableMetadata metadata = client.loadTableMetadata("default", "moving", LanceRefSelector.latest(),
+                metrics);
+        location.set(moved);
+
+        Assertions.assertEquals(Collections.singletonList("pinned_idx"), indexNames("moving", metadata, metrics));
+        Assertions.assertEquals(1, resources.namespaces.get(0).describes.size());
+    }
+
+    /**
+     * A branch's indexes are read from the branch's directory, as its rows are: this branch was forked before the
+     * main chain was indexed and has an index of its own at the version where main has another.
+     */
+    @Test
+    void indexesOfABranchAreReadFromTheBranch() {
+        String uri = warehouse.resolve("branched.lance").toString();
+        commitIndexedRows(uri, "main_idx");
+        try (Dataset dataset = Dataset.open(uri);
+                Dataset branch = dataset.createBranch("dev", Ref.ofMain(1))) {
+            branch.createIndex(Collections.singletonList("id"), IndexType.BTREE, Optional.of("dev_idx"),
+                    IndexParams.builder().setScalarIndexParams(ScalarIndexParams.create("btree")).build(), true);
+        }
+        resources.nextNamespace = () -> new FakeLanceNamespace().describing(
+                new DescribeTableResponse().tableUri(uri));
+        LanceMetadataMetrics metrics = new LanceMetadataMetrics();
+        LanceTableMetadata dev = client.loadTableMetadata("default", "branched",
+                LanceRefSelector.latest(Optional.of("dev")), metrics);
+        Assertions.assertEquals(2, dev.getVersion());
+        Assertions.assertEquals(Collections.singletonList("dev_idx"), indexNames("branched", dev, metrics));
     }
 
     /** The REFRESH statements, as the engine routes them to the connector. */
@@ -237,16 +285,33 @@ class LanceSharedSessionNativeTest {
     }
 
     private LanceTableMetadata read(OptionalLong version) {
-        return client.loadTableMetadata("default", "all_types", version, new LanceMetadataMetrics());
+        return client.loadTableMetadata("default", "all_types", version.isPresent()
+                ? LanceRefSelector.version(Optional.empty(), version.getAsLong()) : LanceRefSelector.latest(),
+                new LanceMetadataMetrics());
     }
 
     /** What planning a scan with a pushed filter reads: the newest version, then the indexes of that version. */
     private List<String> indexesOfTheNewestVersion(long expectedVersion) {
         LanceMetadataMetrics metrics = new LanceMetadataMetrics();
-        long version = client.loadTableMetadata("default", "recreated", OptionalLong.empty(), metrics).getVersion();
-        Assertions.assertEquals(expectedVersion, version);
-        return client.loadIndexMetadata("default", "recreated", version, metrics).getIndexes().stream()
+        LanceTableMetadata metadata = client.loadTableMetadata("default", "recreated", LanceRefSelector.latest(),
+                metrics);
+        Assertions.assertEquals(expectedVersion, metadata.getVersion());
+        return indexNames("recreated", metadata, metrics);
+    }
+
+    /** The names of the indexes a scan of {@code metadata} plans with. */
+    private List<String> indexNames(String table, LanceTableMetadata metadata, LanceMetadataMetrics metrics) {
+        return client.loadIndexMetadata("default", table, metadata, metrics).getIndexes().stream()
                 .map(LanceIndexSegmentGroup::getName).collect(Collectors.toList());
+    }
+
+    /** Commits three rows as version 1 of a new dataset at {@code uri}, and as version 2 a BTREE index on them. */
+    private static void commitIndexedRows(String uri, String index) {
+        commitRows(uri, 0);
+        try (Dataset writer = Dataset.open(uri)) {
+            writer.createIndex(Collections.singletonList("id"), IndexType.BTREE, Optional.of(index),
+                    IndexParams.builder().setScalarIndexParams(ScalarIndexParams.create("btree")).build(), true);
+        }
     }
 
     /** Commits three rows from {@code first} on as version 1 of a new dataset at {@code uri}. */

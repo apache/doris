@@ -25,6 +25,10 @@
 #include "format_v2/column_data.h"
 #include "format_v2/parquet/parquet_type.h"
 
+namespace doris::format {
+struct FileColumnReadBinding;
+}
+
 namespace doris::format::parquet {
 
 class NativeFieldDescriptor;
@@ -83,6 +87,9 @@ struct ParquetColumnSchema {
 
 Status build_parquet_column_schema(const NativeFieldDescriptor& schema,
                                    std::vector<std::unique_ptr<ParquetColumnSchema>>* fields);
+
+Status apply_output_bindings(const std::vector<format::FileColumnReadBinding>& bindings,
+                             std::vector<std::unique_ptr<ParquetColumnSchema>>* fields);
 
 Status apply_variant_schema_overrides(
         const NativeFieldDescriptor& native_schema,

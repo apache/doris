@@ -26,5 +26,15 @@ public interface Authenticator {
 
     boolean canDeal(String qualifiedUser);
 
+    /** Whether this authenticator can consume a request without its MySQL password resolver. */
+    default boolean acceptsSingleStepRequest() {
+        return false;
+    }
+
+    /** Whether the selected authenticator requires a protected connection before resolving credentials. */
+    default boolean requiresSecureTransport() {
+        return false;
+    }
+
     PasswordResolver getPasswordResolver();
 }

@@ -104,7 +104,10 @@ enum TPrimitiveType {
   VARBINARY = 43, // represent varbinary type
   TIMESTAMPTZ = 44, // timestamp with time zone
   TIMESTAMP_NS = 45, // signed nanoseconds since the Unix epoch
-  UUID = 46
+  UUID = 46,
+  FILE = 47,
+  GEOMETRY = 48,
+  GEOGRAPHY = 49
 }
 
 enum TTypeNodeType {
@@ -113,6 +116,8 @@ enum TTypeNodeType {
     MAP = 2,
     STRUCT = 3,
     VARIANT = 4,
+    FILE = 5,
+    AGG_STATE = 6,
 }
 
 enum TStorageBackendType {
@@ -151,6 +156,10 @@ struct TScalarType {
     6: optional bool variant_enable_doc_mode = false;
     // Execution-only ColumnVariantV2 marker. Table metadata never sets this field.
     7: optional bool variant_is_v2 = false;
+    // Only set for Iceberg GEOMETRY/GEOGRAPHY types.
+    8: optional string spatial_crs;
+    // Only set for Iceberg GEOGRAPHY type.
+    9: optional string spatial_algorithm;
 }
 
 // Represents a field in a STRUCT type.
@@ -167,7 +176,7 @@ struct TTypeNode {
     // only set for scalar types
     2: optional TScalarType scalar_type
 
-    // only used for structs; has struct_fields.size() corresponding child types
+    // used for STRUCT and FILE; has struct_fields.size() corresponding child types
     3: optional list<TStructField> struct_fields
 
     // old version used for array
@@ -175,6 +184,7 @@ struct TTypeNode {
 
     // update for map/struct type
     5: optional list<bool> contains_nulls
+    6: optional TAggStateSignature &agg_state
 }
 
 // A flattened representation of a tree of column types obtained by depth-first
@@ -193,6 +203,14 @@ struct TTypeDesc {
     5: optional bool result_is_nullable
     6: optional string function_name
     7: optional i32 be_exec_version
+}
+
+struct TAggStateSignature {
+    1: optional string function_name
+    2: optional list<TTypeDesc> sub_types
+    3: optional bool result_is_nullable
+    4: optional i32 be_exec_version
+    5: optional TTypeDesc result_type
 }
 
 enum TAggregationType {
@@ -282,6 +300,14 @@ enum TRuntimeFilterMode {
   GLOBAL = 3
 }
 
+// How a VARIANT column shreds its paths. It only changes what variant_max_subcolumns_count == 0
+// means: V1 materializes every dynamic path, V2 none and keeps them in the sparse column.
+// Mirrors VariantSerializeTypePB in olap_file.proto.
+enum TVariantSerializeType {
+  V1 = 0,
+  V2 = 1
+}
+
 struct TColumnType {
   1: required TPrimitiveType type
   // Only set if type == CHAR_ARRAY
@@ -291,6 +317,10 @@ struct TColumnType {
   5: optional i32 scale
   6: optional i32 variant_max_subcolumns_count = 0;
   7: optional bool variant_enable_doc_mode = false;
+  // Only set for Iceberg GEOMETRY/GEOGRAPHY types.
+  8: optional string spatial_crs;
+  // Only set for Iceberg GEOGRAPHY type.
+  9: optional string spatial_algorithm;
 }
 
 // A TNetworkAddress is the standard host, port representation of a
@@ -676,6 +706,8 @@ enum TMetadataType {
   // Keep the value aligned across maintained branches. Do not renumber.
   LANCE_INDEX_ENTRIES = 15,
   INDEX_DISK_USAGE = 16,
+  // A metadata table function a connector plugin declares; see TConnectorTableFunctionParams.
+  CONNECTOR_TABLE_FUNCTION = 17,
 }
 
 // deprecated

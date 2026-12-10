@@ -115,17 +115,17 @@ void HttpStreamAction::handle(HttpRequest* req) {
 
     // status already set to fail
     if (ctx->status.ok()) {
-        ctx->status = _handle(req, ctx);
-        if (!ctx->status.ok() && !ctx->status.is<PUBLISH_TIMEOUT>()) {
+        ctx->status.update(_handle(req, ctx));
+        if (!ctx->status.ok() && !ctx->status.status().is<PUBLISH_TIMEOUT>()) {
             LOG(WARNING) << "handle streaming load failed, id=" << ctx->id
-                         << ", errmsg=" << ctx->status;
+                         << ", errmsg=" << ctx->status.status();
         }
     }
     ctx->load_cost_millis = UnixMillis() - ctx->start_millis;
 
-    if (!ctx->status.ok() && !ctx->status.is<PUBLISH_TIMEOUT>()) {
+    if (!ctx->status.ok() && !ctx->status.status().is<PUBLISH_TIMEOUT>()) {
         if (ctx->body_sink != nullptr) {
-            ctx->body_sink->cancel(ctx->status.to_string());
+            ctx->body_sink->cancel(ctx->status.status().to_string());
         }
     }
 
@@ -197,9 +197,9 @@ int HttpStreamAction::on_header(HttpRequest* req) {
         st = _on_header(req, ctx);
     }
     if (!st.ok()) {
-        ctx->status = std::move(st);
+        ctx->status.update(st);
         if (ctx->body_sink != nullptr) {
-            ctx->body_sink->cancel(ctx->status.to_string());
+            ctx->body_sink->cancel(ctx->status.status().to_string());
         }
         auto str = ctx->to_json();
         // add new line at end
@@ -272,7 +272,7 @@ void HttpStreamAction::on_chunk_data(HttpRequest* req) {
     if (!wal_id_str.empty()) {
         auto wal_id = safe_stoll(wal_id_str, HTTP_WAL_ID_KY);
         if (!wal_id.has_value()) {
-            ctx->status = std::move(wal_id).error();
+            ctx->status.update(std::move(wal_id).error());
             return;
         }
         ctx->wal_id = wal_id.value();
@@ -290,14 +290,14 @@ void HttpStreamAction::on_chunk_data(HttpRequest* req) {
     int64_t start_read_data_time = MonotonicNanos();
     Status st = ctx->allocate_schema_buffer();
     if (!st.ok()) {
-        ctx->status = st;
+        ctx->status.update(st);
         return;
     }
     while (evbuffer_get_length(evbuf) > 0) {
         ByteBufferPtr bb;
         st = ByteBuffer::allocate(128 * 1024, &bb);
         if (!st.ok()) {
-            ctx->status = st;
+            ctx->status.update(st);
             return;
         }
         auto remove_bytes = evbuffer_remove(evbuf, bb->ptr, bb->capacity);
@@ -312,12 +312,12 @@ void HttpStreamAction::on_chunk_data(HttpRequest* req) {
             } else {
                 LOG(INFO) << "use a portion of data to request fe to obtain column information";
                 ctx->is_read_schema = false;
-                ctx->status = process_put(req, ctx);
+                ctx->status.update(process_put(req, ctx));
             }
         }
         if (!st.ok()) {
             LOG(WARNING) << "append body content failed. errmsg=" << st << ", " << ctx->brief();
-            ctx->status = st;
+            ctx->status.update(st);
             return;
         }
         ctx->receive_bytes += remove_bytes;
@@ -327,7 +327,7 @@ void HttpStreamAction::on_chunk_data(HttpRequest* req) {
         LOG(INFO) << "after all the data has been read and it has not reached 1M, it will execute "
                   << "here";
         ctx->is_read_schema = false;
-        ctx->status = process_put(req, ctx);
+        ctx->status.update(process_put(req, ctx));
     }
     ctx->read_data_cost_nanos += (MonotonicNanos() - start_read_data_time);
 }
@@ -356,16 +356,15 @@ Status HttpStreamAction::process_put(HttpRequest* http_req,
             request.__set_memtable_on_sink_node(value);
         }
     } else {
-        request.__set_token(ctx->auth.token);
         request.__set_load_sql(ctx->sql_str);
-        ctx->auth.token = "";
+        // WAL replay reuses this context for commit or rollback, so keep its token.
     }
     set_request_auth(&request, ctx->auth);
     request.__set_loadId(ctx->id.to_thrift());
     request.__set_label(ctx->label);
     if (ctx->group_commit) {
-        if (!http_req->header(HTTP_GROUP_COMMIT).empty()) {
-            request.__set_group_commit_mode(http_req->header(HTTP_GROUP_COMMIT));
+        if (http_req != nullptr && !http_req->header(HTTP_GROUP_COMMIT).empty()) {
+            request.__set_group_commit_mode(to_lower(http_req->header(HTTP_GROUP_COMMIT)));
         } else {
             // used for wait_internal_group_commit_finish
             request.__set_group_commit_mode("sync_mode");
@@ -403,7 +402,7 @@ Status HttpStreamAction::process_put(HttpRequest* http_req,
     ctx->txn_id = ctx->put_result.pipeline_params.txn_conf.txn_id;
     ctx->label = ctx->put_result.pipeline_params.import_label;
     ctx->put_result.pipeline_params.__set_wal_id(ctx->wal_id);
-    if (http_req != nullptr && http_req->header(HTTP_GROUP_COMMIT) == "async_mode") {
+    if (http_req != nullptr && iequal(http_req->header(HTTP_GROUP_COMMIT), "async_mode")) {
         // FIXME find a way to avoid chunked stream load write large WALs
         size_t content_length = 0;
         if (!http_req->header(HttpHeaders::CONTENT_LENGTH).empty()) {

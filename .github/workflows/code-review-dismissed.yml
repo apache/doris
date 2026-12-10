@@ -11,7 +11,9 @@ permissions: {}
 
 jobs:
   notify:
-    if: github.event.review.user.login == 'github-actions[bot]'
-    runs-on: ubuntu-latest
+    if: >-
+      github.event.review.user.login == 'github-actions[bot]' ||
+      (vars.DORIS_REVIEW_APP_BOT != '' && github.event.review.user.login == vars.DORIS_REVIEW_APP_BOT)
+    runs-on: ubuntu-24.04
     steps:
       - run: echo 'Requesting a code review status update.'

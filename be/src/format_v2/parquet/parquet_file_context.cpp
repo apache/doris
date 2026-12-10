@@ -61,12 +61,12 @@ NativeParquetMetadata::~NativeParquetMetadata() {
     ExecEnv::GetInstance()->parquet_meta_tracker()->release(get_mem_size());
 }
 
-Status NativeParquetMetadata::init_schema(bool enable_mapping_varbinary,
-                                          bool enable_mapping_timestamp_tz,
-                                          bool preserve_binary_uuid) {
-    _schema.set_enable_mapping_varbinary(enable_mapping_varbinary);
+Status NativeParquetMetadata::init_schema(bool enable_mapping_timestamp_tz,
+                                          bool preserve_binary_uuid,
+                                          bool spatial_annotations_as_bytes) {
     _schema.set_enable_mapping_timestamp_tz(enable_mapping_timestamp_tz);
     _schema.set_preserve_binary_uuid(preserve_binary_uuid);
+    _schema.set_spatial_annotations_as_bytes(spatial_annotations_as_bytes);
     RETURN_IF_ERROR(_schema.parse_from_thrift(_metadata.schema));
     // Native readers address projected leaves by stable DFS IDs. Assign them only on the private
     // v2 schema object so v1's cached schema lifecycle and numbering remain untouched.
@@ -214,9 +214,9 @@ constexpr size_t V2_INITIAL_FOOTER_READ_SIZE = 48 * 1024;
 Status parse_native_parquet_footer(io::FileReaderSPtr file,
                                    std::unique_ptr<NativeParquetMetadata>* metadata,
                                    size_t* footer_size, io::IOContext* io_ctx,
-                                   bool enable_mapping_varbinary, bool enable_mapping_timestamp_tz,
-                                   bool preserve_binary_uuid,
-                                   const TFileEncryptionInfo* encryption_info) {
+                                   bool enable_mapping_timestamp_tz, bool preserve_binary_uuid,
+                                   const TFileEncryptionInfo* encryption_info,
+                                   bool spatial_annotations_as_bytes) {
     DORIS_CHECK(file != nullptr);
     DORIS_CHECK(metadata != nullptr);
     DORIS_CHECK(footer_size != nullptr);
@@ -242,16 +242,14 @@ Status parse_native_parquet_footer(io::FileReaderSPtr file,
     if (encrypted && encryption_info == nullptr) {
         return Status::InvalidArgument("File encryption [MISSING_KEY]");
     }
-    if (!encrypted && encryption_info != nullptr) {
-        return Status::NotSupported("File encryption [ENCRYPTED_FOOTER_REQUIRED]");
-    }
 
     const uint32_t serialized_size =
             decode_fixed32_le(tail.data() + tail.size() - V2_PARQUET_FOOTER_SIZE);
     // Keep the dedicated metadata limit independent of RPC serialization limits, and enforce it
     // before allocation so file-controlled footer sizes cannot create unbounded memory pressure.
     RETURN_IF_ERROR(detail::validate_native_footer_size(serialized_size, file_size));
-    if (encrypted && serialized_size > MAX_ENCRYPTED_PARQUET_MODULE_BYTES) {
+    if ((encrypted || encryption_info != nullptr) &&
+        serialized_size > MAX_ENCRYPTED_PARQUET_MODULE_BYTES) {
         return Status::Corruption("File encryption [INVALID_METADATA_SIZE]");
     }
     std::vector<uint8_t> serialized_metadata(serialized_size);
@@ -284,25 +282,47 @@ Status parse_native_parquet_footer(io::FileReaderSPtr file,
         uint32_t consumed = 0;
         RETURN_IF_ERROR(deserialize_crypto_metadata(plaintext, &consumed, &thrift_metadata));
         RETURN_IF_ERROR(validate_crypto_metadata_padding(plaintext, consumed));
-        for (size_t row = 0; row < thrift_metadata.row_groups.size(); ++row) {
-            const auto& group = thrift_metadata.row_groups[row];
-            const int ordinal = group.__isset.ordinal ? group.ordinal : static_cast<int>(row);
-            for (size_t column = 0; column < group.columns.size(); ++column) {
-                RETURN_IF_ERROR(ParquetFileCrypto::validate_column(group.columns[column], ordinal,
-                                                                   static_cast<int>(column)));
-            }
+    } else if (encryption_info != nullptr) {
+        // Parse with bounded containers even before signature verification. A forged plaintext footer
+        // must not allocate arbitrary native structures or supply statistics used by pruning.
+        uint32_t consumed = 0;
+        RETURN_IF_ERROR(
+                deserialize_crypto_metadata(serialized_metadata, &consumed, &thrift_metadata));
+        if (!thrift_metadata.__isset.encryption_algorithm) {
+            return Status::InvalidArgument("File encryption [ENCRYPTED_FOOTER_REQUIRED]");
         }
+        tparquet::FileCryptoMetaData crypto_metadata;
+        crypto_metadata.__set_encryption_algorithm(thrift_metadata.encryption_algorithm);
+        RETURN_IF_ERROR(ParquetFileCrypto::create(*encryption_info, crypto_metadata, &crypto));
+        RETURN_IF_ERROR(
+                crypto->verify_plaintext_footer(std::span(serialized_metadata).first(consumed),
+                                                std::span(serialized_metadata).subspan(consumed)));
     } else {
         RETURN_IF_ERROR(deserialize_thrift_msg(serialized_metadata.data(), &thrift_size, true,
                                                &thrift_metadata));
         if (thrift_metadata.__isset.encryption_algorithm) {
-            return Status::NotSupported("File encryption [PLAINTEXT_FOOTER_UNSUPPORTED]");
+            return Status::InvalidArgument("File encryption [MISSING_KEY]");
         }
+    }
+    if (crypto != nullptr) {
+        size_t column_keys = 0;
+        for (size_t row = 0; row < thrift_metadata.row_groups.size(); ++row) {
+            auto& group = thrift_metadata.row_groups[row];
+            const int ordinal = group.__isset.ordinal ? group.ordinal : static_cast<int>(row);
+            for (size_t column = 0; column < group.columns.size(); ++column) {
+                column_keys +=
+                        group.columns[column].__isset.crypto_metadata &&
+                        group.columns[column].crypto_metadata.__isset.ENCRYPTION_WITH_COLUMN_KEY;
+                RETURN_IF_ERROR(crypto->decrypt_column_metadata(&group.columns[column], ordinal,
+                                                                static_cast<int>(column)));
+            }
+        }
+        RETURN_IF_ERROR(crypto->validate_column_key_count(column_keys));
     }
     auto parsed = std::make_unique<NativeParquetMetadata>(std::move(thrift_metadata),
                                                           serialized_size, std::move(crypto));
-    RETURN_IF_ERROR(parsed->init_schema(enable_mapping_varbinary, enable_mapping_timestamp_tz,
-                                        preserve_binary_uuid));
+    RETURN_IF_ERROR(parsed->init_schema(enable_mapping_timestamp_tz, preserve_binary_uuid,
+                                        spatial_annotations_as_bytes));
     *footer_size = V2_PARQUET_FOOTER_SIZE + serialized_size;
     *metadata = std::move(parsed);
     return Status::OK();
@@ -327,10 +347,10 @@ bool ParquetFileContext::can_refine_physical_splits() const {
 
 Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOContext* io_ctx,
                                 bool enable_page_cache, const io::FileDescription& file_description,
-                                bool enable_mapping_timestamp_tz, bool enable_mapping_varbinary,
-                                bool preserve_binary_uuid,
+                                bool enable_mapping_timestamp_tz, bool preserve_binary_uuid,
                                 const TFileEncryptionInfo* encryption_info,
-                                std::shared_ptr<const FileContext> file_context) {
+                                std::shared_ptr<const FileContext> file_context,
+                                bool spatial_annotations_as_bytes) {
     DORIS_CHECK(input_file_reader != nullptr);
     contains_variant = false;
     if (detail::should_stage_small_http_file(input_file_reader->path().native(),
@@ -359,9 +379,9 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
         // The discriminator prevents a v1 metadata value from being cast as the v2-owned type;
         // schema mapping flags participate because they change the cached native schema tree.
         meta_cache_key.append("\0v2", 3);
-        meta_cache_key.push_back(static_cast<char>(enable_mapping_varbinary));
         meta_cache_key.push_back(static_cast<char>(enable_mapping_timestamp_tz));
         meta_cache_key.push_back(static_cast<char>(preserve_binary_uuid));
+        meta_cache_key.push_back(static_cast<char>(spatial_annotations_as_bytes));
     }
     // A child must never consume a context from another physical file. Normalize optional FE
     // identity fields with reader values before validating the parent-provided context.
@@ -372,11 +392,11 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
                                                : cast_set<int64_t>(native_file->size());
     const auto identity_path = native_file->path().native();
     const std::string file_identity = fmt::format(
-            "fs[{}]={}::path[{}]={}::mtime={}::size={}::immutable={}::varbinary={}::timestamp_tz={"
-            "}::preserve_uuid={}",
+            "fs[{}]={}::path[{}]={}::mtime={}::size={}::immutable={}::timestamp_tz={"
+            "}::preserve_uuid={}::spatial_as_bytes={}",
             file_description.fs_name.size(), file_description.fs_name, identity_path.size(),
             identity_path, identity_mtime, identity_file_size, file_description.is_immutable,
-            enable_mapping_varbinary, enable_mapping_timestamp_tz, preserve_binary_uuid);
+            enable_mapping_timestamp_tz, preserve_binary_uuid, spatial_annotations_as_bytes);
     auto load_context = [&](std::shared_ptr<const FileContext>* result) -> Status {
         auto loaded = std::make_shared<ParquetSharedFileContext>();
         loaded->adaptive_scan_context = std::make_shared<ParquetAdaptiveContext>();
@@ -390,8 +410,8 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
             size_t native_footer_size = 0;
             auto footer_status = parse_native_parquet_footer(
                     native_file, &loaded->metadata_owner, &native_footer_size, io_ctx,
-                    enable_mapping_varbinary, enable_mapping_timestamp_tz, preserve_binary_uuid,
-                    encryption_info);
+                    enable_mapping_timestamp_tz, preserve_binary_uuid, encryption_info,
+                    spatial_annotations_as_bytes);
             if (!footer_status.ok()) {
                 return footer_status.prepend(fmt::format("Failed to read Parquet footer for '{}': ",
                                                          native_file->path().native()));
@@ -448,6 +468,24 @@ Status parse_native_index(std::span<const uint8_t> bytes, ParquetColumnCrypto* c
     RETURN_IF_ERROR(validate_crypto_metadata_padding(plaintext, consumed));
     *parsed = true;
     return Status::OK();
+}
+bool page_index_matches_encoding_stats(const tparquet::OffsetIndex& index,
+                                       const tparquet::ColumnMetaData& metadata) {
+    if (!metadata.__isset.encoding_stats) {
+        return false;
+    }
+    auto remaining_pages = index.page_locations.size();
+    for (const auto& statistics : metadata.encoding_stats) {
+        if (statistics.page_type == tparquet::PageType::DATA_PAGE ||
+            statistics.page_type == tparquet::PageType::DATA_PAGE_V2) {
+            // Negative or excess counts cannot independently confirm the indexed page count.
+            if (statistics.count < 0 || std::cmp_greater(statistics.count, remaining_pages)) {
+                return false;
+            }
+            remaining_pages -= static_cast<size_t>(statistics.count);
+        }
+    }
+    return remaining_pages == 0;
 }
 } // namespace
 
@@ -714,6 +752,17 @@ Status ParquetFileContext::load_native_page_indexes(
                 return Status::Corruption("File encryption [INVALID_INDEX]");
             }
             continue;
+        }
+        // Byte coverage is insufficient: an entry can absorb an omitted page's bytes while
+        // both indexes still agree. Require independent footer page counts before pruning.
+        // Writers without these optional counts retain candidates without scanning every header;
+        // retain OffsetIndex navigation and clear only unproven ColumnIndex statistics.
+        if (!page_index_matches_encoding_stats(indexes.offset_index, chunk.meta_data)) {
+            // Explicit authenticated counts must agree; genuinely absent counts stay optional.
+            if (pending.crypto != nullptr && chunk.meta_data.__isset.encoding_stats) {
+                return Status::Corruption("File encryption [INVALID_INDEX]");
+            }
+            indexes.column_index = {};
         }
         page_indexes->emplace(leaf_column_id, std::move(indexes));
     }

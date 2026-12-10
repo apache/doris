@@ -286,13 +286,18 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                         ? null : tracked.retainLease();
                 this.table = loaded;
                 try {
+                    IcebergEncryptionRead.checkWrite(loaded);
+                    IcebergEncryptionRead.checkRestWrite(loaded, catalogFlavor, context);
                     validateBoundWriteGeneration(ctx, loaded);
+                    IcebergWriterHelper.validateWriteFormat(loaded);
                     IcebergSchemaUtils.validateNoUnknownForWrite(loaded.schema());
                     if (writeSchemaContext != null) {
                         writeSchemaContext.validateCurrentSchema(loaded, ctx.isOverwrite());
                     }
                     applyBeginGuards(ctx, tableName);
                     Transaction opened = openTransaction(loaded, ctx.isOverwrite());
+                    IcebergEncryptionRead.checkWrite(opened.table());
+                    IcebergEncryptionRead.checkRestWrite(opened.table(), catalogFlavor, context);
                     // BaseTable.newTransaction refreshes metadata. Fence that second load too, closing the
                     // drop/recreate race between the initial generation check and transaction construction.
                     validateBoundWriteGeneration(ctx, loaded);
@@ -359,8 +364,8 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
 
     /**
      * Opens the SDK transaction for {@code loaded}. On a Kerberos catalog the table's {@link FileIO} is wrapped
-     * in a plugin-side Kerberos {@code doAs} ({@link IcebergAuthenticatedFileIO}); otherwise this is byte-for-byte
-     * {@code loaded.newTransaction()}.
+     * in a plugin-side Kerberos {@code doAs} ({@link IcebergAuthenticatedFileIO}). Every native write also
+     * validates plaintext metadata through SDK refreshes and the final CAS.
      *
      * <p><b>Why (worker-pool split-brain).</b> {@link #commit()} runs {@code transaction.commitTransaction()} under
      * the caller-thread {@code doAs} ({@code context.executeAuthenticated}), but iceberg fans the parallel manifest
@@ -374,7 +379,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
      * the transaction from ops whose {@code io()} is the auth-wrapping FileIO makes every manifest write capture the
      * plugin Kerberos {@code FileSystem} at factory time, so the deferred stream I/O on the worker thread inherits
      * it. The wrap mirrors {@code BaseTable.newTransaction()} exactly (same name + {@code MetricsReporter}); only
-     * {@code io()} differs. Non-Kerberos catalogs ({@code getPluginAuthenticator() == null}) keep the legacy path.
+     * {@code io()} differs. Non-Kerberos catalogs keep their original FileIO.
      */
     private Transaction openTransaction(Table loaded, boolean requireCurrentPartitionSpec) {
         return openTransaction(loaded, context, writeSchemaContext, requireCurrentPartitionSpec, null, null);
@@ -388,13 +393,16 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
     static Transaction openTransaction(Table loaded, ConnectorContext context,
             IcebergWriteSchemaContext writeSchemaContext, boolean requireCurrentPartitionSpec,
             String boundWriteMetadataIdentity, Long requiredSnapshotId) {
+        IcebergEncryptionRead.checkWrite(loaded);
         HadoopAuthenticator auth = context instanceof TcclPinningConnectorContext
                 ? ((TcclPinningConnectorContext) context).getPluginAuthenticator()
                 : null;
         if (!(loaded instanceof HasTableOperations)) {
             Preconditions.checkState(writeSchemaContext == null,
                     "Iceberg write table %s does not expose table operations", loaded.name());
-            return loaded.newTransaction();
+            Transaction opened = loaded.newTransaction();
+            IcebergEncryptionRead.checkWrite(opened.table());
+            return opened;
         }
         TableOperations realOps = ((HasTableOperations) loaded).operations();
         TableOperations writeOps = realOps;
@@ -402,14 +410,10 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             FileIO authIo = new IcebergAuthenticatedFileIO(realOps.io(), auth);
             writeOps = new IcebergAuthenticatedTableOperations(realOps, authIo);
         }
-        if (writeSchemaContext != null || boundWriteMetadataIdentity != null || requiredSnapshotId != null) {
-            writeOps = new ValidatingTableOperations(
-                    writeOps, writeSchemaContext, requireCurrentPartitionSpec, loaded.name(),
-                    boundWriteMetadataIdentity, requiredSnapshotId);
-        }
-        if (writeOps == realOps) {
-            return loaded.newTransaction();
-        }
+        // Ordinary writes also need the refresh/CAS fence: encryption may be enabled after sink planning.
+        writeOps = new ValidatingTableOperations(
+                writeOps, writeSchemaContext, requireCurrentPartitionSpec, loaded.name(),
+                boundWriteMetadataIdentity, requiredSnapshotId, realOps.current().formatVersion());
         return loaded instanceof BaseTable
                 ? Transactions.newTransaction(loaded.name(), writeOps, ((BaseTable) loaded).reporter())
                 : Transactions.newTransaction(loaded.name(), writeOps);
@@ -429,6 +433,8 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
      */
     private static final class ValidatingTableOperations implements TableOperations {
         private final TableOperations delegate;
+        // Distributed rewrite has no schema context; its admitted format must still survive every retry.
+        private final int admittedFormat;
         private final IcebergWriteSchemaContext writeSchemaContext;
         private final boolean requireCurrentPartitionSpec;
         private final String tableName;
@@ -442,54 +448,80 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         private ValidatingTableOperations(TableOperations delegate,
                 IcebergWriteSchemaContext writeSchemaContext,
                 boolean requireCurrentPartitionSpec, String tableName,
-                String boundWriteMetadataIdentity, Long requiredSnapshotId) {
+                String boundWriteMetadataIdentity, Long requiredSnapshotId, int admittedFormat) {
             this.delegate = delegate;
             this.writeSchemaContext = writeSchemaContext;
             this.requireCurrentPartitionSpec = requireCurrentPartitionSpec;
             this.tableName = tableName;
             this.boundWriteMetadataIdentity = boundWriteMetadataIdentity;
             this.requiredSnapshotId = requiredSnapshotId;
+            IcebergWriterHelper.validateWriteFormat(admittedFormat);
+            this.admittedFormat = admittedFormat;
         }
 
         @Override
         public TableMetadata current() {
-            return delegate.current();
+            TableMetadata current = delegate.current();
+            IcebergEncryptionRead.checkWrite(current);
+            checkFormat(current);
+            return current;
         }
 
         @Override
         public TableMetadata refresh() {
             TableMetadata refreshed = delegate.refresh();
+            IcebergEncryptionRead.checkWrite(refreshed);
+            checkFormat(refreshed);
             checkRequiredSnapshot(refreshed);
             return refreshed;
         }
 
         @Override
         public void commit(TableMetadata base, TableMetadata metadata) {
-            TableMetadata refreshedMetadata = Preconditions.checkNotNull(
-                    delegate.refresh(), "Iceberg table %s no longer exists", tableName);
-            String metadataFileLocation = Preconditions.checkNotNull(
-                    refreshedMetadata.metadataFileLocation(),
-                    "Iceberg table %s has no current metadata file", tableName);
-            // A Hadoop V1 metadata filename can be reused after DROP/CREATE. Re-reading the current file makes
-            // the table-identity fence observe the replacement UUID instead of trusting a cached object.
-            TableMetadata currentMetadata =
-                    TableMetadataParser.read(delegate.io(), metadataFileLocation);
-            Table currentTable = new BaseTable(
-                    new StaticTableOperations(
-                            currentMetadata, delegate.io(), delegate.locationProvider()),
-                    tableName);
-            if (writeSchemaContext != null) {
-                writeSchemaContext.validateCurrentSchema(
-                        currentTable, requireCurrentPartitionSpec);
+            IcebergEncryptionRead.checkWrite(base);
+            IcebergEncryptionRead.checkWrite(metadata);
+            checkFormat(base);
+            checkFormat(metadata);
+            if (writeSchemaContext != null || boundWriteMetadataIdentity != null || requiredSnapshotId != null) {
+                // Context-free rewrites reuse the SDK's refresh/CAS retry; these extra fences need current metadata.
+                TableMetadata refreshedMetadata = Preconditions.checkNotNull(
+                        delegate.refresh(), "Iceberg table %s no longer exists", tableName);
+                IcebergEncryptionRead.checkWrite(refreshedMetadata);
+                checkFormat(refreshedMetadata);
+                String metadataFileLocation = Preconditions.checkNotNull(
+                        refreshedMetadata.metadataFileLocation(),
+                        "Iceberg table %s has no current metadata file", tableName);
+                // A Hadoop V1 metadata filename can be reused after DROP/CREATE. Re-reading the current file makes
+                // the table-identity fence observe the replacement UUID instead of trusting a cached object.
+                TableMetadata currentMetadata =
+                        TableMetadataParser.read(delegate.io(), metadataFileLocation);
+                IcebergEncryptionRead.checkWrite(currentMetadata);
+                checkFormat(currentMetadata);
+                Table currentTable = new BaseTable(
+                        new StaticTableOperations(
+                                currentMetadata, delegate.io(), delegate.locationProvider()),
+                        tableName);
+                if (writeSchemaContext != null) {
+                    writeSchemaContext.validateCurrentSchema(
+                            currentTable, requireCurrentPartitionSpec);
+                }
+                if (boundWriteMetadataIdentity != null
+                        && !boundWriteMetadataIdentity.equals(
+                                IcebergWritePlanProvider.writeMetadataIdentity(currentTable))) {
+                    throw new DorisConnectorException(
+                            "Iceberg write metadata changed after the write was bound; retry the statement");
+                }
+                checkRequiredSnapshot(currentMetadata);
             }
-            if (boundWriteMetadataIdentity != null
-                    && !boundWriteMetadataIdentity.equals(
-                            IcebergWritePlanProvider.writeMetadataIdentity(currentTable))) {
-                throw new DorisConnectorException(
-                        "Iceberg write metadata changed after the write was bound; retry the statement");
+            IcebergRestSchemaCompatibility.commitWithFormatFence(delegate, base, metadata, admittedFormat);
+        }
+
+        private void checkFormat(TableMetadata metadata) {
+            if (metadata.formatVersion() != admittedFormat) {
+                // A definite precommit refusal must be CleanableFailure so the SDK deletes staged metadata.
+                throw new ValidationException("Iceberg table format changed during write for %s: admitted %s, found %s",
+                        tableName, admittedFormat, metadata.formatVersion());
             }
-            checkRequiredSnapshot(currentMetadata);
-            delegate.commit(base, metadata);
         }
 
         /** Aborts a retry replay that would apply the delete to a snapshot other than the preflighted one. */
@@ -526,7 +558,10 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
 
         @Override
         public TableOperations temp(TableMetadata metadata) {
-            return delegate.temp(metadata);
+            checkFormat(metadata);
+            // Interim snapshots skip final schema/snapshot fences, but must retain the transaction's format.
+            return new ValidatingTableOperations(delegate.temp(metadata), null, false, tableName,
+                    null, null, admittedFormat);
         }
 
         @Override
@@ -1356,7 +1391,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                 return Optional.empty();
             }
 
-            List<String> partitionValues = extractPartitionValues(data);
+            List<String> partitionValues = IcebergWriterHelper.extractPartitionValues(data);
             if (partitionValues.isEmpty() || partitionValues.size() != spec.fields().size()) {
                 return Optional.empty();
             }
@@ -1391,9 +1426,6 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                 return null;
             }
             String valueStr = partitionValues.get(i);
-            if ("null".equals(valueStr)) {
-                valueStr = null;
-            }
             Object value = IcebergPartitionUtils.parsePartitionValueFromString(valueStr, sourceField.type(), zone);
             // Conflict detection may widen, but must never miss files with retained DATE metrics.
             if (value != null && unsafeNanosFields.contains(sourceField.fieldId())) {
@@ -1403,19 +1435,6 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             expression = expression == null ? predicate : Expressions.and(expression, predicate);
         }
         return expression;
-    }
-
-    private List<String> extractPartitionValues(TIcebergCommitData commitData) {
-        if (commitData == null) {
-            return Collections.emptyList();
-        }
-        if (commitData.getPartitionValues() != null && !commitData.getPartitionValues().isEmpty()) {
-            return commitData.getPartitionValues();
-        }
-        if (commitData.getPartitionDataJson() != null && !commitData.getPartitionDataJson().isEmpty()) {
-            return IcebergPartitionUtils.parsePartitionValuesFromJson(commitData.getPartitionDataJson());
-        }
-        return Collections.emptyList();
     }
 
     IsolationLevel resolveIsolationLevel(Table icebergTable, WriteOperation operation) {

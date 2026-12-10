@@ -105,8 +105,18 @@ protected:
     RuntimeProfile profile;
 };
 
+TEST_F(HiveV2ReaderTest, AvroUsesEmbeddedFieldNamesIndependentlyOfPositionalOptions) {
+    query_options.hive_orc_use_column_names = false;
+    query_options.hive_parquet_use_column_names = false;
+    state.set_query_options(query_options);
+    TFileScanRangeParams params;
+    HiveReader reader;
+    ASSERT_TRUE(init_hive_reader(FileFormat::AVRO, &params, &state, &profile, &reader).ok());
+    EXPECT_EQ(reader.mapping_mode(), TableColumnMappingMode::BY_NAME);
+}
+
 // Scenario: Hive tables using OpenCSVSerde are planned as table_format=hive with CSV file format.
-// HiveReader must allow that file format so TableReader can create the v2 CsvReader.
+// HiveReader must allow that file format so NativeTableReader can create the v2 CsvReader.
 TEST_F(HiveV2ReaderTest, InitSupportsCsvFileFormat) {
     TFileScanRangeParams params;
     params.__set_format_type(TFileFormatType::FORMAT_CSV_PLAIN);
@@ -473,7 +483,7 @@ protected:
                     annotation_reader.annotate_projected_column(slot_info, &context, &column).ok());
             ASSERT_TRUE(AccessPathParser::build_nested_children(&column, &slot, nullptr).ok());
             // FE prunes slot types together with access paths. Keep the target type and selected
-            // children aligned before TableReader materializes the projected STRUCTs.
+            // children aligned before NativeTableReader materializes the projected STRUCTs.
             prune_column_type(&column);
             columns->push_back(std::move(column));
         }

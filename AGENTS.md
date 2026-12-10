@@ -90,6 +90,8 @@ You must use the preset scripts in the codebase with their correct parameters to
 
 Key utility functions in BE code, as well as the core logic of complete features, must have corresponding unit tests. If it is inconvenient to add unit tests, revisit the module design and function decomposition to ensure high cohesion and low coupling.
 
+BE unit tests run in several processes at once, in an order that changes from run to run, and compile in unity batches. Read `be/test/AGENTS.md` before adding, changing, reviewing, or running them.
+
 Added regression tests must comply with the following standards:
 
 1. Use `order_qt` prefix or manually add `order by` to ensure ordered results

@@ -17,8 +17,6 @@
 
 package org.apache.doris.connector.lance;
 
-import org.apache.doris.connector.spi.DorisConnectorException;
-
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.lance.namespace.model.DescribeTableResponse;
@@ -89,19 +87,20 @@ class LanceTableAccessCacheTest {
         Assertions.assertEquals(2, namespace.describes.size());
     }
 
-    /** A table the connector refuses is described, and refused, again on every read: no refusal is cached. */
+    /**
+     * A managed table is described on every read even without vended options: the version list a read asks for
+     * next is the namespace's current one, and must be checked against the location the namespace reports now.
+     */
     @Test
-    void namespaceManagedTableIsRefusedOnEveryRead() {
+    void namespaceManagedTableIsDescribedOnEveryRead() {
         FakeLanceNamespace namespace = new FakeLanceNamespace().describing(new DescribeTableResponse()
                 .location("s3://example-bucket/items.lance").tableUri("s3://example-bucket/items.lance")
                 .managedVersioning(true));
         LanceNamespaceClient client = client(namespace, true, 60, new AtomicLong(1_000_000));
-        for (int read = 0; read < 2; read++) {
-            Assertions.assertEquals("Lance table default.items has its versions managed by the namespace"
-                    + " (managed_versioning), which is not supported yet", Assertions.assertThrows(
-                    DorisConnectorException.class, () -> client.resolveTableAccess("default", "items"))
-                    .getMessage());
-        }
+        LanceTableAccess access = client.resolveTableAccess("default", "items");
+        Assertions.assertTrue(access.isManagedVersioning());
+        Assertions.assertEquals("s3://example-bucket/items.lance", access.getDatasetUri());
+        client.resolveTableAccess("default", "items");
         Assertions.assertEquals(2, namespace.describes.size());
     }
 

@@ -31,6 +31,7 @@
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_spatial.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/data_type/primitive_type.h"
@@ -46,6 +47,118 @@
 #include "util/thrift_util.h"
 
 namespace doris::format::parquet {
+
+TEST(ParquetSchemaTest, RawByteArraysAlwaysPreserveBinarySemantics) {
+    for (bool nullable : {false, true}) {
+        tparquet::SchemaElement field;
+        field.__set_type(tparquet::Type::BYTE_ARRAY);
+        FieldDescriptor legacy;
+        NativeFieldDescriptor native;
+        for (const auto& type : {legacy.get_doris_type(field, nullable).first,
+                                 native.get_doris_type(field, nullable).first}) {
+            EXPECT_EQ(type->is_nullable(), nullable);
+            EXPECT_EQ(remove_nullable(type)->get_primitive_type(), TYPE_VARBINARY);
+        }
+
+        tparquet::LogicalType string_type;
+        string_type.__set_STRING(tparquet::StringType {});
+        field.__set_logicalType(string_type);
+        EXPECT_EQ(
+                remove_nullable(native.get_doris_type(field, nullable).first)->get_primitive_type(),
+                TYPE_STRING);
+    }
+}
+
+TEST(ParquetSchemaTest, SpatialAnnotationsRetainTypedAndRawReadModes) {
+    tparquet::GeometryType geometry;
+    geometry.__set_crs("EPSG:3857");
+    tparquet::GeographyType geography;
+    geography.__set_crs("OGC:CRS84");
+    geography.__set_algorithm(tparquet::EdgeInterpolationAlgorithm::KARNEY);
+    tparquet::LogicalType geometry_logical;
+    geometry_logical.__set_GEOMETRY(geometry);
+    tparquet::LogicalType geography_logical;
+    geography_logical.__set_GEOGRAPHY(geography);
+    const DataTypes expected {
+            std::make_shared<DataTypeSpatial>(TYPE_GEOMETRY, "EPSG:3857"),
+            std::make_shared<DataTypeSpatial>(TYPE_GEOGRAPHY, "OGC:CRS84", "karney")};
+    size_t index = 0;
+    for (const auto& logical : {geometry_logical, geography_logical}) {
+        tparquet::SchemaElement field;
+        field.__set_type(tparquet::Type::BYTE_ARRAY);
+        field.__set_logicalType(logical);
+        NativeFieldDescriptor typed;
+        NativeFieldDescriptor raw;
+        raw.set_spatial_annotations_as_bytes(true);
+        for (bool nullable : {false, true}) {
+            const auto spatial = typed.get_doris_type(field, nullable).first;
+            EXPECT_EQ(spatial->is_nullable(), nullable);
+            EXPECT_TRUE(expected[index]->equals(*remove_nullable(spatial)));
+            const auto bytes = raw.get_doris_type(field, nullable).first;
+            EXPECT_EQ(bytes->is_nullable(), nullable);
+            EXPECT_EQ(remove_nullable(bytes)->get_primitive_type(), TYPE_VARBINARY);
+        }
+        ++index;
+    }
+}
+
+TEST(ParquetSchemaTest, ExplicitGeographyAlgorithmsPreserveCanonicalMetadata) {
+    const std::pair<tparquet::EdgeInterpolationAlgorithm::type, const char*> algorithms[] = {
+            {tparquet::EdgeInterpolationAlgorithm::SPHERICAL, "spherical"},
+            {tparquet::EdgeInterpolationAlgorithm::VINCENTY, "vincenty"},
+            {tparquet::EdgeInterpolationAlgorithm::THOMAS, "thomas"},
+            {tparquet::EdgeInterpolationAlgorithm::ANDOYER, "andoyer"},
+            {tparquet::EdgeInterpolationAlgorithm::KARNEY, "karney"}};
+    for (const auto& [algorithm, name] : algorithms) {
+        tparquet::GeographyType geography;
+        geography.__set_crs("OGC:CRS84");
+        geography.__set_algorithm(algorithm);
+        tparquet::LogicalType logical;
+        logical.__set_GEOGRAPHY(geography);
+        const DataTypeSpatial expected(TYPE_GEOGRAPHY, "OGC:CRS84", name);
+        FieldDescriptor legacy;
+        NativeFieldDescriptor native;
+        const auto legacy_type = legacy.convert_to_doris_type(logical, false).first;
+        const auto native_type = native.convert_to_doris_type(logical, false).first;
+        EXPECT_TRUE(expected.equals(*legacy_type));
+        EXPECT_TRUE(expected.equals(*native_type));
+        EXPECT_EQ(assert_cast<const DataTypeSpatial&>(*legacy_type).algorithm(), name);
+        EXPECT_EQ(assert_cast<const DataTypeSpatial&>(*native_type).algorithm(), name);
+    }
+}
+
+static void expect_spatial_count_definition_level(const tparquet::LogicalType& logical,
+                                                  bool nullable) {
+    FieldDescriptor legacy;
+    EXPECT_EQ(legacy.convert_to_doris_type(logical, nullable).first->is_nullable(), nullable);
+    tparquet::SchemaElement root;
+    root.__set_name("schema");
+    root.__set_num_children(1);
+    tparquet::SchemaElement field;
+    field.__set_name("shape");
+    field.__set_type(tparquet::Type::BYTE_ARRAY);
+    field.__set_logicalType(logical);
+    field.__set_repetition_type(nullable ? tparquet::FieldRepetitionType::OPTIONAL
+                                         : tparquet::FieldRepetitionType::REQUIRED);
+    NativeFieldDescriptor native;
+    ASSERT_TRUE(native.parse_from_thrift({root, field}).ok());
+    EXPECT_EQ(native.get_column(0)->data_type->is_nullable(), nullable);
+    std::vector<std::unique_ptr<ParquetColumnSchema>> columns;
+    ASSERT_TRUE(build_parquet_column_schema(native, &columns).ok());
+    ASSERT_EQ(columns.size(), 1);
+    EXPECT_EQ(columns[0]->nullable_definition_level, nullable ? 1 : 0);
+}
+
+TEST(ParquetSchemaTest, SpatialNullabilitySetsCountDefinitionLevel) {
+    tparquet::LogicalType geometry;
+    geometry.__set_GEOMETRY(tparquet::GeometryType {});
+    tparquet::LogicalType geography;
+    geography.__set_GEOGRAPHY(tparquet::GeographyType {});
+    for (const auto& logical : {geometry, geography}) {
+        expect_spatial_count_definition_level(logical, false);
+        expect_spatial_count_definition_level(logical, true);
+    }
+}
 
 TEST(ParquetSchemaTest, UnannotatedInt96DoesNotAcquireTimezoneFromMappingFlag) {
     tparquet::SchemaElement root;
@@ -271,7 +384,7 @@ Status open_diagnostic_footer(const std::vector<tparquet::SchemaElement>& schema
     bytes.append("PAR1");
     auto file = std::make_shared<FooterDiagnosticFileReader>(std::move(bytes));
     ParquetFileContext context;
-    return context.open(file, nullptr, false, io::FileDescription(), false, false, false);
+    return context.open(file, nullptr, false, io::FileDescription(), false, false);
 }
 
 } // namespace
@@ -333,8 +446,7 @@ TEST(ParquetSchemaTest, FooterContextPreservesUnsupportedAndCorruptionCodes) {
 
     auto file = std::make_shared<FooterDiagnosticFileReader>("PAR1");
     ParquetFileContext context;
-    const auto corrupt =
-            context.open(file, nullptr, false, io::FileDescription(), false, false, false);
+    const auto corrupt = context.open(file, nullptr, false, io::FileDescription(), false, false);
     ASSERT_TRUE(corrupt.is<ErrorCode::CORRUPTION>()) << corrupt;
     EXPECT_NE(corrupt.to_string().find("s3://example-bucket/nested.parquet"), std::string::npos);
     EXPECT_NE(corrupt.to_string().find("too small for a footer"), std::string::npos);
@@ -620,6 +732,45 @@ TEST(ParquetSchemaTest, NativeSchemaRejectsUnsupportedVariantVersionAndMalformed
     EXPECT_NE(repetition_status.to_string().find("required BYTE_ARRAY"), std::string::npos);
 }
 
+static void check_variant_date_storage(bool annotated) {
+    auto schema = unshredded_variant_schema();
+    schema[1].__set_num_children(3);
+    schema[1].__isset.logicalType = annotated;
+    schema[3].__set_repetition_type(tparquet::FieldRepetitionType::OPTIONAL);
+    tparquet::SchemaElement date;
+    date.__set_name("typed_value");
+    date.__set_type(tparquet::Type::INT32);
+    date.__set_repetition_type(tparquet::FieldRepetitionType::OPTIONAL);
+    date.__set_converted_type(tparquet::ConvertedType::DATE);
+    schema.push_back(std::move(date));
+    NativeFieldDescriptor descriptor;
+    ASSERT_TRUE(descriptor.parse_from_thrift(schema).ok());
+    std::vector<std::unique_ptr<ParquetColumnSchema>> fields;
+    ASSERT_TRUE(build_parquet_column_schema(descriptor, &fields).ok());
+    if (!annotated) {
+        ASSERT_TRUE(apply_variant_schema_overrides(
+                            descriptor,
+                            {format::LocalColumnIndex::top_level(format::LocalColumnId(0))},
+                            &fields)
+                            .ok());
+    }
+    const auto& leaf = *fields[0]->children[2];
+    EXPECT_TRUE(leaf.type_descriptor.is_variant_date);
+    EXPECT_EQ(remove_nullable(leaf.type)->get_primitive_type(), TYPE_INT);
+    const auto& physical =
+            assert_cast<const DataTypeStruct&>(*remove_nullable(fields[0]->variant_physical_type));
+    EXPECT_EQ(remove_nullable(physical.get_element(2))->get_primitive_type(), TYPE_INT);
+    auto native = *descriptor.get_column(0);
+    ASSERT_TRUE(detail::sync_native_field_types(*fields[0], &native).ok());
+    EXPECT_EQ(remove_nullable(native.children[2].data_type)->get_primitive_type(), TYPE_INT);
+}
+
+TEST(ParquetSchemaTest, VariantDateStorageSurvivesAnnotationsAndTableOverrides) {
+    for (const bool annotated : {false, true}) {
+        check_variant_date_storage(annotated);
+    }
+}
+
 TEST(ParquetSchemaTest, NativeVariantPreservesUtcTimestampInstant) {
     auto schema = unshredded_variant_schema();
     schema[1].__set_num_children(3);
@@ -832,7 +983,7 @@ TEST(ParquetSchemaTest, NativeMetadataAcceptsRequiredRootWithoutColumns) {
     NativeParquetMetadata metadata(std::move(thrift_metadata), 0);
     // An empty physical tree remains useful for metadata-only COUNT(*); rejecting it here changes
     // the compatibility contract before request planning can select that path.
-    EXPECT_TRUE(metadata.init_schema(false, false).ok());
+    EXPECT_TRUE(metadata.init_schema(false).ok());
     EXPECT_EQ(metadata.schema().size(), 0);
 }
 
@@ -1058,7 +1209,7 @@ TEST(ParquetSchemaTest, NativeFlatLeafValueCountMustMatchRowCount) {
     thrift_metadata.__set_row_groups({row_group});
 
     NativeParquetMetadata metadata(std::move(thrift_metadata), 0);
-    const auto status = metadata.init_schema(false, false);
+    const auto status = metadata.init_schema(false);
     EXPECT_TRUE(status.is<ErrorCode::CORRUPTION>()) << status;
 }
 
@@ -1472,7 +1623,7 @@ TEST(ParquetSchemaTest, NativeMetadataRejectsRowGroupChunkCardinalityAndMissingM
 
     {
         NativeParquetMetadata metadata(make_metadata(), 0);
-        EXPECT_FALSE(metadata.init_schema(true, false).ok());
+        EXPECT_FALSE(metadata.init_schema(false).ok());
     }
     {
         auto thrift = make_metadata();
@@ -1481,7 +1632,7 @@ TEST(ParquetSchemaTest, NativeMetadataRejectsRowGroupChunkCardinalityAndMissingM
         first_meta.__set_type(tparquet::Type::INT32);
         thrift.row_groups[0].columns[0].__set_meta_data(first_meta);
         NativeParquetMetadata metadata(std::move(thrift), 0);
-        EXPECT_FALSE(metadata.init_schema(true, false).ok());
+        EXPECT_FALSE(metadata.init_schema(false).ok());
     }
 }
 
@@ -1593,7 +1744,7 @@ TEST(ParquetSchemaTest, NativeListPreservesLegacyMapKeyValueElement) {
     EXPECT_EQ(remove_nullable(column->children[0].children[0].data_type)->get_primitive_type(),
               TYPE_INT);
     EXPECT_EQ(remove_nullable(column->children[0].children[1].data_type)->get_primitive_type(),
-              TYPE_STRING);
+              TYPE_VARBINARY);
 }
 
 } // namespace doris::format::parquet

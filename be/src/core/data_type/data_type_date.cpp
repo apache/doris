@@ -20,6 +20,8 @@
 
 #include "core/data_type/data_type_date.h"
 
+#include <gen_cpp/Exprs_types.h>
+
 #include <typeinfo>
 #include <utility>
 

@@ -26,13 +26,17 @@
 #     --run --filter=xx  build and run specified ut
 #     --gdb              debug with gdb, does not take effect if --run is not specified
 #     --coverage         generate coverage report, does not take effect if --gdb is specified
-#     -j                 build parallel
+#     --compile-bench    time a cold, cache-free build of the unit tests (see
+#                        build-support/compile-bench/README.md); does not run the tests
+#     -j                 build parallel; with --run, also the number of test processes
+#                        that run at the same time
 #     -h                 print this help message
 #
 # All BE tests must use "_test" as the file suffix, and add the file
 # to be/test/CMakeLists.txt.
 #
-# GTest result xml files will be in "be/ut_build_ASAN/gtest_output/"
+# GTest result xml files will be in "be/ut_build_ASAN/gtest_output/"; a parallel
+# run also keeps the console log of every test process in its parallel/ subdir.
 #####################################################################
 
 set -eo pipefail
@@ -124,11 +128,21 @@ Usage: $0 <options>
      --run --gen_regression_case    generate regression test cases corrresponding to ut cases for ut cases that support it
      --gdb              debug with gdb, DOES NOT take effect if --run is not specified
      --coverage         generage coverage after run ut, DOES NOT take effect if --gdb is specified
-     -j                 build parallel
+     --compile-bench    time a cold, cache-free build of the unit tests in be/ut_build_<type>_compile_bench
+                        and write a report to be/compile-bench-results/; DOES NOT run the tests
+     -j                 build parallel; with --run, also the number of test processes that run at the
+                        same time, each one a batch of whole test suites (see
+                        build-support/run-be-ut-parallel.py). One process runs every test, as before,
+                        with -j 1, --gdb, --coverage, --gen_out, --gen_regression_case, GTEST_REPEAT,
+                        or a filter that names a single test suite
      -h                 print this help message
 
   Environment:
-    DORIS_BE_UT_EXECUTABLE  Existing test binary to run after the build, for benchmark comparisons.
+    ENABLE_BE_UT_PCH          Set to ON to build doris_be_test with a private Clang PCH (default OFF).
+    ENABLE_BE_UT_UNITY        Set to OFF to compile doris_be_test sources separately (default ON).
+    DORIS_BE_UT_EXECUTABLE    Existing test binary to run after the build, for benchmark comparisons.
+    DORIS_BE_UT_TEST_TIMEOUT  Parallel runs: kill a test process that starts or ends no test for this
+                              many seconds (default 1200) and report the test as timed out.
 
   Eg.
     $0                                                              build tests
@@ -143,11 +157,12 @@ Usage: $0 <options>
     $0 --clean --run                                                clean, build and run all tests
     $0 --clean --run --coverage                                     clean, build, run all tests and generate coverage report
     $0 --clean --run --gdb --filter=FooTest.*-FooTest.Bar           clean, build, run all tests and debug FooTest with gdb
+    $0 --compile-bench -j 6                                         benchmark a cold build of the tests and report the slowest files
   "
     exit 1
 }
 
-if ! OPTS="$(getopt -n "$0" -o vhj:f: -l gen_out,gen_regression_case,coverage,benchmark,run,gdb,clean,jemalloc-hook,filter: -- "$@")"; then
+if ! OPTS="$(getopt -n "$0" -o vhj:f: -l gen_out,gen_regression_case,coverage,benchmark,run,gdb,clean,jemalloc-hook,compile-bench,filter: -- "$@")"; then
     usage
 fi
 
@@ -156,10 +171,12 @@ eval set -- "${OPTS}"
 CLEAN=0
 RUN=0
 JEMALLOC_HOOK=0
+COMPILE_BENCH=0
 GDB=0
 DENABLE_CLANG_COVERAGE='OFF'
 BUILD_AZURE='ON'
 FILTER=""
+FILTER_PATTERN=""
 GEN_OUT=""
 GEN_REGRESSION_CASE=""
 if [[ "$#" != 1 ]]; then
@@ -175,6 +192,10 @@ if [[ "$#" != 1 ]]; then
             ;;
         --jemalloc-hook)
             JEMALLOC_HOOK=1
+            shift
+            ;;
+        --compile-bench)
+            COMPILE_BENCH=1
             shift
             ;;
         --gdb)
@@ -195,6 +216,7 @@ if [[ "$#" != 1 ]]; then
             ;;
         -f | --filter)
             FILTER="--gtest_filter=$2"
+            FILTER_PATTERN="$2"
             shift 2
             ;;
         -j)
@@ -221,7 +243,7 @@ fi
 # unrelated submodules or configuring the sanitizer build.
 if [[ "${JEMALLOC_HOOK}" -eq 1 ]]; then
     # These modes belong to the sanitizer BE UT, not the native allocator test.
-    if [[ "${GDB}" -eq 1 || "${DENABLE_CLANG_COVERAGE}" == 'ON' || -n "${GEN_OUT}${GEN_REGRESSION_CASE}" ]]; then
+    if [[ "${GDB}" -eq 1 || "${DENABLE_CLANG_COVERAGE}" == 'ON' || -n "${GEN_OUT}${GEN_REGRESSION_CASE}" || "${COMPILE_BENCH}" -eq 1 ]]; then
         echo "--jemalloc-hook supports --run, --filter, --clean and -j"
         exit 1
     fi
@@ -242,6 +264,31 @@ fi
 CMAKE_BUILD_TYPE="${BUILD_TYPE_UT:-ASAN}"
 CMAKE_BUILD_TYPE="$(echo "${CMAKE_BUILD_TYPE}" | awk '{ print(toupper($0)) }')"
 
+# The UT build is a compile-and-run loop, not a debugger session: line tables
+# keep stack traces, perf and addr2line working, and drop the variable-level
+# DWARF that dominates the object files (sampled be/test TUs: -6% compile cpu,
+# objects -91%). Ask for the full DWARF back with DORIS_DEV_DEBUG_INFO=full.
+# Only default it in under clang -- gcc has no -gline-tables-only.
+# Settled before the benchmark starts so that its record carries the real value.
+if [[ -z "${DORIS_DEV_DEBUG_INFO}" ]] && [[ "${DORIS_TOOLCHAIN}" == 'clang' ]]; then
+    DORIS_DEV_DEBUG_INFO='line-tables'
+fi
+
+COMPILE_BENCH_CMAKE_ARGS=()
+if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
+    # Running the tests would mix their run time into a build benchmark.
+    if [[ "${RUN}" -eq 1 ]]; then
+        echo "--compile-bench times the build only; run the tests in a separate invocation"
+        exit 1
+    fi
+    # Same benchmark as build.sh --compile-bench: ccache off, the timing
+    # wrapper as compiler and linker launcher, an always-cold build dir.
+    # shellcheck source=build-support/compile-bench/bench-lib.sh
+    . "${DORIS_HOME}/build-support/compile-bench/bench-lib.sh"
+    compile_bench_init "${DORIS_HOME}" "${CMAKE_BUILD_TYPE}" \
+        "${DORIS_HOME}/be/ut_build_${CMAKE_BUILD_TYPE}_compile_bench" "be-ut"
+fi
+
 EXTRA_BE_MODULES="${EXTRA_BE_MODULES:-}"
 parse_extra_be_modules "${EXTRA_BE_MODULES}"
 
@@ -256,6 +303,8 @@ echo "Get params:
     PARALLEL            -- ${PARALLEL}
     CLEAN               -- ${CLEAN}
     ENABLE_PCH          -- ${ENABLE_PCH}
+    ENABLE_BE_UT_PCH    -- ${ENABLE_BE_UT_PCH:-OFF}
+    ENABLE_BE_UT_UNITY  -- ${ENABLE_BE_UT_UNITY:-ON}
     ENABLE_UNITY_BUILD  -- ${ENABLE_UNITY_BUILD:-ON}
     EXTRA_BE_MODULES    -- ${EXTRA_BE_MODULES}
 "
@@ -266,15 +315,11 @@ update_submodule() {
     local submodule_name=$2
     local archive_url=$3
 
-    set +e
-    cd "${DORIS_HOME}"
     echo "Update ${submodule_name} submodule ..."
-    git submodule update --init --recursive "${submodule_path}"
-    exit_code=$?
-    set -e
-    if [[ "${exit_code}" -ne 0 ]]; then
+    if ! git -C "${DORIS_HOME}" submodule update --init --recursive "${submodule_path}"; then
+        local submodule_commit commit_specific_url
         # try to get submodule's current commit
-        submodule_commit=$(git ls-tree HEAD "${submodule_path}" | awk '{print $3}')
+        submodule_commit=$(git -C "${DORIS_HOME}" ls-tree HEAD "${submodule_path}" | awk '{print $3}')
 
         commit_specific_url=$(echo "${archive_url}" | sed "s/refs\/heads/${submodule_commit}/")
         echo "Update ${submodule_name} submodule failed, start to download and extract ${commit_specific_url}"
@@ -288,22 +333,39 @@ update_submodule() {
 # unconditionally, and its cmake-protect target add_subdirectory()s both faiss and openblas,
 # so the configure step fails outright when either is missing. The H3 wrapper also
 # requires its submodule to be initialized before configuring BE.
-update_submodule "contrib/datasketches-cpp" "datasketches-cpp" "https://github.com/apache/datasketches-cpp/archive/refs/heads/master.tar.gz"
-update_submodule "contrib/apache-orc" "apache-orc" "https://github.com/apache/doris-thirdparty/archive/refs/heads/orc.tar.gz"
-update_submodule "contrib/clucene" "clucene" "https://github.com/apache/doris-thirdparty/archive/refs/heads/clucene.tar.gz"
-update_submodule "contrib/openblas" "openblas" "https://github.com/apache/doris-thirdparty/archive/refs/heads/openblas.tar.gz"
-update_submodule "contrib/faiss" "faiss" "https://github.com/apache/doris-thirdparty/archive/refs/heads/faiss.tar.gz"
-update_submodule "contrib/h3" "h3" "https://github.com/uber/h3/archive/refs/tags/v4.5.0.tar.gz"
+contrib_modules=(
+    "datasketches-cpp https://github.com/apache/datasketches-cpp/archive/refs/heads/master.tar.gz"
+    "apache-orc https://github.com/apache/doris-thirdparty/archive/refs/heads/orc.tar.gz"
+    "clucene https://github.com/apache/doris-thirdparty/archive/refs/heads/clucene.tar.gz"
+    "openblas https://github.com/apache/doris-thirdparty/archive/refs/heads/openblas.tar.gz"
+    "faiss https://github.com/apache/doris-thirdparty/archive/refs/heads/faiss.tar.gz"
+    "h3 https://github.com/uber/h3/archive/refs/tags/v4.5.0.tar.gz"
+)
+contrib_paths=()
+for module in "${contrib_modules[@]}"; do
+    contrib_paths+=("contrib/${module%% *}")
+done
+
+read_contrib_status() {
+    contrib_status="$(git -C "${DORIS_HOME}" submodule status --recursive -- "${contrib_paths[@]}")" &&
+        [[ -n "${contrib_status}" ]] && ! grep -qE '^[-+U]' <<<"${contrib_status}"
+}
 
 if [[ "_${DENABLE_CLANG_COVERAGE}" == "_ON" ]]; then
-    echo "export DORIS_TOOLCHAIN=clang" >>custom_env.sh
+    echo "export DORIS_TOOLCHAIN=clang" >>"${DORIS_HOME}/custom_env.sh"
 fi
 
 if [[ "$(echo "${DISABLE_BUILD_AZURE}" | tr '[:lower:]' '[:upper:]')" == "ON" ]]; then
     BUILD_AZURE='OFF'
 fi
 
-if [[ -z ${CMAKE_BUILD_DIR} ]]; then
+if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
+    # Dedicated always-cold build dir: no reused objects, no reused CMake
+    # cache, and the developer's normal build dir stays untouched.
+    CMAKE_BUILD_DIR="${COMPILE_BENCH_BUILD_DIR}"
+    echo "Compile-bench: recreating build dir ${CMAKE_BUILD_DIR} from scratch"
+    rm -rf "${CMAKE_BUILD_DIR}"
+elif [[ -z ${CMAKE_BUILD_DIR} ]]; then
     CMAKE_BUILD_DIR="${DORIS_HOME}/be/ut_build_${CMAKE_BUILD_TYPE}"
 fi
 if [[ "${CLEAN}" -eq 1 ]]; then
@@ -347,15 +409,6 @@ if [[ -z "${ENABLE_INJECTION_POINT}" ]]; then
     ENABLE_INJECTION_POINT='ON'
 fi
 
-# The UT build is a compile-and-run loop, not a debugger session: line tables
-# keep stack traces, perf and addr2line working, and drop the variable-level
-# DWARF that dominates the object files (sampled be/test TUs: -6% compile cpu,
-# objects -91%). Ask for the full DWARF back with DORIS_DEV_DEBUG_INFO=full.
-# Only default it in under clang -- gcc has no -gline-tables-only.
-if [[ -z "${DORIS_DEV_DEBUG_INFO}" ]] && [[ "${DORIS_TOOLCHAIN}" == 'clang' ]]; then
-    DORIS_DEV_DEBUG_INFO='line-tables'
-fi
-
 MAKE_PROGRAM="$(command -v "${BUILD_SYSTEM}")"
 echo "-- Make program: ${MAKE_PROGRAM}"
 echo "-- Use ccache: ${CMAKE_USE_CCACHE_CXX} and ${CMAKE_USE_CCACHE_C}"
@@ -368,30 +421,115 @@ else
     BUILD_TYPE="${CMAKE_BUILD_TYPE}"
 fi
 
-cd "${CMAKE_BUILD_DIR}"
-"${CMAKE_CMD}" -G "${GENERATOR}" \
-    -DCMAKE_MAKE_PROGRAM="${MAKE_PROGRAM}" \
-    -DCMAKE_BUILD_TYPE="${BUILD_TYPE}" \
-    -DMAKE_TEST=ON \
-    -DGLIBC_COMPATIBILITY="${GLIBC_COMPATIBILITY}" \
-    -DUSE_LIBCPP="${USE_LIBCPP}" \
-    -DBUILD_META_TOOL=OFF \
-    -DBUILD_FILE_CACHE_MICROBENCH_TOOL=OFF \
-    -DUSE_JEMALLOC=OFF \
-    -DUSE_AVX2="${USE_AVX2}" \
-    -DARM_MARCH="${ARM_MARCH}" \
-    -DEXTRA_CXX_FLAGS="${EXTRA_CXX_FLAGS}" \
-    -DENABLE_CLANG_COVERAGE="${DENABLE_CLANG_COVERAGE}" \
-    -DENABLE_INJECTION_POINT="${ENABLE_INJECTION_POINT}" \
-    ${CMAKE_USE_CCACHE_CXX:+${CMAKE_USE_CCACHE_CXX}} \
-    ${CMAKE_USE_CCACHE_C:+${CMAKE_USE_CCACHE_C}} \
-    -DENABLE_PCH="${ENABLE_PCH}" \
-    -DENABLE_UNITY_BUILD="${ENABLE_UNITY_BUILD:-ON}" \
-    -DDORIS_DEV_DEBUG_INFO="${DORIS_DEV_DEBUG_INFO}" \
-    -DDORIS_JAVA_HOME="${JAVA_HOME}" \
-    -DBUILD_AZURE="${BUILD_AZURE}" \
-    "${BE_EXTRA_CMAKE_ARGS[@]}" \
+cmake_args=(
+    -G "${GENERATOR}"
+    -DCMAKE_MAKE_PROGRAM="${MAKE_PROGRAM}"
+    -DCMAKE_BUILD_TYPE="${BUILD_TYPE}"
+    -DMAKE_TEST=ON
+    -DGLIBC_COMPATIBILITY="${GLIBC_COMPATIBILITY}"
+    -DUSE_LIBCPP="${USE_LIBCPP}"
+    -DBUILD_META_TOOL=OFF
+    -DBUILD_FILE_CACHE_MICROBENCH_TOOL=OFF
+    -DUSE_JEMALLOC=OFF
+    -DUSE_AVX2="${USE_AVX2}"
+    -DARM_MARCH="${ARM_MARCH}"
+    -DEXTRA_CXX_FLAGS="${EXTRA_CXX_FLAGS}"
+    -DENABLE_CLANG_COVERAGE="${DENABLE_CLANG_COVERAGE}"
+    -DENABLE_INJECTION_POINT="${ENABLE_INJECTION_POINT}"
+    ${CMAKE_USE_CCACHE_CXX:+"${CMAKE_USE_CCACHE_CXX}"}
+    ${CMAKE_USE_CCACHE_C:+"${CMAKE_USE_CCACHE_C}"}
+    -DENABLE_PCH="${ENABLE_PCH}"
+    -DENABLE_BE_UT_PCH="${ENABLE_BE_UT_PCH:-OFF}"
+    -DENABLE_BE_UT_UNITY="${ENABLE_BE_UT_UNITY:-ON}"
+    -DENABLE_UNITY_BUILD="${ENABLE_UNITY_BUILD:-ON}"
+    -DDORIS_DEV_DEBUG_INFO="${DORIS_DEV_DEBUG_INFO}"
+    -DDORIS_JAVA_HOME="${JAVA_HOME}"
+    -DBUILD_AZURE="${BUILD_AZURE}"
+    "${BE_EXTRA_CMAKE_ARGS[@]}"
+    "${COMPILE_BENCH_CMAKE_ARGS[@]}"
     "${DORIS_HOME}/be"
+)
+
+cd "${CMAKE_BUILD_DIR}"
+
+# Ninja tracks CMake inputs and glob changes in the generated build. Keep the
+# explicit configure for clean or benchmark builds and non-default regeneration
+# or hygiene settings. The warm path below performs the two configure-time
+# checks that also depend on files outside Ninja's CMake inputs.
+can_reuse_configure() {
+    [[ "${GENERATOR}" == Ninja && -f build.ninja && -f CMakeCache.txt && -f CMakeFiles/rules.ninja ]] &&
+        grep -Fxq 'ENABLE_BUILD_HYGIENE:BOOL=ON' CMakeCache.txt &&
+        grep -Fxq 'rule RERUN_CMAKE' CMakeFiles/rules.ninja
+}
+
+configure_fingerprint() {
+    {
+        printf '%s\0' 'be-ut-configure-v1' "${PWD}" "${CMAKE_CMD}" "${cmake_args[@]}" "${contrib_status}"
+        # CMake and its helpers read environment variables in addition to -D
+        # arguments. Omit shell bookkeeping and persist only the digest.
+        (
+            unset OLDPWD SHLVL _
+            export -p
+        )
+        cat CMakeCache.txt
+    } | git hash-object --stdin
+}
+
+configure_stamp=.doris-be-ut-configure
+if [[ "${COMPILE_BENCH}" -eq 0 && -s "${configure_stamp}" ]] &&
+    can_reuse_configure && read_contrib_status &&
+    [[ "$(configure_fingerprint)" == "$(<"${configure_stamp}")" ]]; then
+    echo "Reusing BE UT CMake configuration"
+    bash "${DORIS_HOME}/build-support/check-build-hygiene.sh"
+    # The CMake configure step runs this Makefile before collecting generated
+    # sources. Keep it up to date when schema inputs change between invocations.
+    if ! make -C "${DORIS_HOME}/gensrc" && [[ "${TARGET_SYSTEM}" != Darwin ]]; then
+        exit 1
+    fi
+else
+    rm -f "${configure_stamp}"
+    if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
+        compile_bench_phase_begin "contrib_submodules"
+    fi
+    for module in "${contrib_modules[@]}"; do
+        name="${module%% *}"
+        update_submodule "contrib/${name}" "${name}" "${module#* }"
+    done
+    if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
+        compile_bench_phase_end
+        compile_bench_phase_begin "cmake_configure"
+    fi
+
+    configure_input=''
+    if [[ "${COMPILE_BENCH}" -eq 0 && "${GENERATOR}" == Ninja && -f CMakeCache.txt ]] &&
+        read_contrib_status; then
+        configure_input="$(configure_fingerprint)"
+    fi
+    "${CMAKE_CMD}" "${cmake_args[@]}"
+    if [[ -n "${configure_input}" ]] && can_reuse_configure; then
+        # Record the cache read by CMake. A configure can write options after
+        # a subproject has already read their old values, as OpenBLAS does
+        # with NO_AVX2. Such a cache change requires another configure.
+        stamp_tmp="$(mktemp "${configure_stamp}.XXXXXX")"
+        printf '%s\n' "${configure_input}" >"${stamp_tmp}"
+        mv -f "${stamp_tmp}" "${configure_stamp}"
+    fi
+fi
+
+if [[ "${COMPILE_BENCH}" -eq 1 ]]; then
+    compile_bench_phase_end
+
+    compile_bench_phase_begin "build"
+    set +e
+    "${BUILD_SYSTEM}" -j "${PARALLEL}"
+    compile_bench_build_rc=$?
+    set -e
+    compile_bench_phase_end
+
+    # Report even a failed build, then stop: --compile-bench never runs tests.
+    compile_bench_finish "${CMAKE_BUILD_DIR}" "${compile_bench_build_rc}"
+    exit "${compile_bench_build_rc}"
+fi
 "${BUILD_SYSTEM}" -j "${PARALLEL}"
 
 if [[ "${RUN}" -ne 1 ]]; then
@@ -424,11 +562,6 @@ done < <(sed 's/[[:space:]]*\(=\)[[:space:]]*/\1/' "${DORIS_TEST_BINARY_DIR}/con
 mkdir -p "${LOG_DIR}"
 mkdir -p "${UDF_RUNTIME_DIR}"
 rm -f "${UDF_RUNTIME_DIR}"/*
-
-# clean all gcda file
-while read -r gcda_file; do
-    rm "${gcda_file}"
-done < <(find "${CMAKE_BUILD_DIR}" -name "*gcda")
 
 setup_java_env() {
     local java_version
@@ -608,9 +741,53 @@ if [[ ${GDB} -ge 1 ]]; then
     exit
 fi
 
+# True when every positive pattern of the gtest filter names the same test suite
+# literally: such a run is one process either way, and listing the tests to
+# schedule them would only add a process start.
+filter_names_one_suite() {
+    local pattern suite=""
+    local -a patterns=()
+    IFS=':' read -r -a patterns <<<"${1%%-*}"
+    for pattern in "${patterns[@]}"; do
+        if [[ "${pattern}" != *.* || "${pattern%%.*}" == *[*?]* ]]; then
+            return 1
+        fi
+        if [[ -n "${suite}" && "${suite}" != "${pattern%%.*}" ]]; then
+            return 1
+        fi
+        suite="${pattern%%.*}"
+    done
+    [[ -n "${suite}" ]]
+}
+
+# Whether to spread the tests over -j processes (build-support/run-be-ut-parallel.py).
+# (--gdb never gets here: it runs the debugger and exits above.)
+run_in_parallel() {
+    [[ "${PARALLEL}" -gt 1 && "_${DENABLE_CLANG_COVERAGE}" != "_ON" ]] || return 1
+    [[ -z "${GEN_OUT}${GEN_REGRESSION_CASE}" && "${GTEST_REPEAT:-1}" == 1 ]] || return 1
+    ! filter_names_one_suite "${FILTER_PATTERN:-${GTEST_FILTER:-}}"
+}
+
 file_name="${test##*/}"
 if [[ -f "${test}" ]]; then
-    if [[ "_${DENABLE_CLANG_COVERAGE}" == "_ON" ]]; then
+    if run_in_parallel; then
+        if ! command -v python3 >/dev/null; then
+            echo "Running the tests in parallel needs python3; -j 1 runs them in one process"
+            exit 1
+        fi
+        runner_args=(--binary "${test}" --jobs "${PARALLEL}" --root "${ROOT}"
+            --test-dir "${DORIS_TEST_BINARY_DIR}" --output "${GTEST_OUTPUT_DIR}/${file_name}.xml")
+        if [[ -n "${FILTER_PATTERN}" ]]; then
+            runner_args+=(--filter "${FILTER_PATTERN}")
+        fi
+        if [[ -n "${DORIS_BE_UT_TEST_TIMEOUT}" ]]; then
+            runner_args+=(--test-timeout "${DORIS_BE_UT_TEST_TIMEOUT}")
+        fi
+        # SIP strips DYLD_* from a protected interpreter such as /usr/bin/python3:
+        # hand the test processes their library path (libjvm) under another name.
+        DORIS_BE_UT_DYLD_LIBRARY_PATH="${DYLD_LIBRARY_PATH}" \
+            python3 "${ROOT}/build-support/run-be-ut-parallel.py" "${runner_args[@]}"
+    elif [[ "_${DENABLE_CLANG_COVERAGE}" == "_ON" ]]; then
         LLVM_PROFILE_FILE="${profraw}" "${test}" --gtest_output="xml:${GTEST_OUTPUT_DIR}/${file_name}.xml" --gtest_print_time=true "${FILTER}" "${GEN_OUT}" "${GEN_REGRESSION_CASE}"
         if [[ -d "${DORIS_TEST_BINARY_DIR}"/report ]]; then
             rm -rf "${DORIS_TEST_BINARY_DIR}"/report

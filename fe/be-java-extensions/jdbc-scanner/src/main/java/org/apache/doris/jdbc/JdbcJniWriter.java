@@ -95,6 +95,8 @@ public class JdbcJniWriter extends JniWriter {
     private Connection conn = null;
     private PreparedStatement preparedStatement = null;
     private ClassLoader classLoader = null;
+    private boolean commitPending = false;
+    private boolean connectionUnusable = false;
 
     // Statistics
     private long writtenRows = 0;
@@ -125,20 +127,28 @@ public class JdbcJniWriter extends JniWriter {
     @Override
     protected void openInternal() throws IOException {
         ClassLoader oldClassLoader = Thread.currentThread().getContextClassLoader();
+        boolean transactionStarted = false;
         try {
             initializeClassLoaderAndDataSource();
 
             conn = hikariDataSource.getConnection();
+            connectionUnusable = false;
             typeHandler.initializeWriteConnection(conn);
 
             if (useTransaction) {
                 conn.setAutoCommit(false);
+                transactionStarted = true;
             }
 
             LOG.debug("JdbcJniWriter: Preparing insert statement: " + insertSql);
             preparedStatement = conn.prepareStatement(insertSql);
+            commitPending = useTransaction;
         } catch (Exception e) {
-            throw new JdbcIOException("JdbcJniWriter open failed", e, jdbcPassword, jdbcUrl);
+            // Initialization must release resources without committing an incomplete open.
+            if (transactionStarted) {
+                JdbcCleanup.attempt(e, conn::rollback);
+            }
+            throw new JdbcIOException("JdbcJniWriter open failed", closeResources(e), jdbcPassword, jdbcUrl);
         } finally {
             Thread.currentThread().setContextClassLoader(oldClassLoader);
         }
@@ -169,41 +179,50 @@ public class JdbcJniWriter extends JniWriter {
 
     @Override
     protected void closeInternal() throws IOException {
-        try {
-            // Commit transaction before closing if useTransaction is enabled.
-            // autoCommit was set to false in open(), so without explicit commit()
-            // the JDBC driver will roll back all writes on connection close.
-            if (useTransaction && conn != null && !conn.isClosed()) {
-                conn.commit();
-            }
-            if (preparedStatement != null && !preparedStatement.isClosed()) {
-                preparedStatement.close();
-            }
-            if (conn != null && !conn.isClosed()) {
-                conn.close();
-            }
-        } catch (SQLException e) {
-            // If commit or close fails, attempt rollback before rethrowing
+        // Consume commitPending before commit: a failed attempt must never be committed again.
+        Exception failure = null;
+        if (commitPending) {
+            commitPending = false;
             try {
-                if (useTransaction && conn != null && !conn.isClosed()) {
-                    conn.rollback();
-                }
-            } catch (SQLException rollbackEx) {
-                String diagnostic = JdbcExceptionUtils.format("JdbcJniWriter rollback on close failure also failed",
-                        rollbackEx, jdbcPassword, jdbcUrl);
-                LOG.warn("{}", diagnostic);
-            }
-            throw new JdbcIOException("JdbcJniWriter close failed", e, jdbcPassword, jdbcUrl);
-        } finally {
-            preparedStatement = null;
-            conn = null;
-            if (connectionPoolMinSize == 0 && hikariDataSource != null) {
-                hikariDataSource.close();
-                JdbcDataSource.getDataSource().getSourcesMap()
-                        .remove(createCacheKey());
-                hikariDataSource = null;
+                conn.commit();
+            } catch (Exception e) {
+                failure = JdbcCleanup.attempt(e, conn::rollback);
             }
         }
+        failure = closeResources(failure);
+        if (failure != null) {
+            throw new JdbcIOException("JdbcJniWriter close failed", failure, jdbcPassword, jdbcUrl);
+        }
+    }
+
+    private Exception closeResources(Exception failure) {
+        if (preparedStatement != null) {
+            failure = JdbcCleanup.attempt(failure, () -> {
+                preparedStatement.close();
+                preparedStatement = null;
+            });
+        }
+        connectionUnusable |= failure != null;
+        if (conn != null) {
+            failure = JdbcCleanup.attempt(failure, () -> {
+                // Nonfatal driver errors do not guarantee Hikari will discard a dirty borrow.
+                // Evict before proxy close; if eviction fails, do not return it normally.
+                // Preserve zero-idle per-borrow retirement without shutting down the shared pool:
+                // Hikari can recycle before an unrecognized proxy-close error escapes.
+                if (connectionUnusable || connectionPoolMinSize == 0) {
+                    hikariDataSource.evictConnection(conn);
+                }
+                // Eviction ends a zero-idle borrow; do not reset its detached pool entry.
+                if (connectionPoolMinSize != 0) {
+                    conn.close();
+                }
+                conn = null;
+                preparedStatement = null;
+            });
+        }
+        connectionUnusable |= failure != null;
+        // The cached pool is shared, even with minimumIdle=0; its owner manages shutdown.
+        return failure;
     }
 
     @Override
@@ -375,8 +394,7 @@ public class JdbcJniWriter extends JniWriter {
                     if (connectionPoolKeepAlive) {
                         ds.setKeepaliveTime(connectionPoolMaxLifeTime / 5L);
                     }
-                    hikariDataSource = ds;
-                    JdbcDataSource.getDataSource().putSource(cacheKey, hikariDataSource);
+                    hikariDataSource = JdbcDataSource.getDataSource().putSourceIfAbsent(cacheKey, ds);
                     String safeJdbcUrl = JdbcExceptionUtils.redact(jdbcUrl, jdbcPassword, jdbcUrl);
                     LOG.info("JdbcJniWriter: Created connection pool for " + safeJdbcUrl);
                 }

@@ -184,6 +184,7 @@ Status AnnIndexReader::query(io::IOContext* io_ctx, AnnTopNParam* param, AnnInde
                     ivf_search_params.rows_of_segment = param->rows_of_segment;
                     ivf_search_params.io_ctx = io_ctx;
                     ivf_search_params.nprobe = param->_user_params.ivf_nprobe;
+                    ivf_search_params.nprobe_ratio = param->_user_params.ivf_nprobe_ratio;
                     RETURN_IF_ERROR(_vector_index->ann_topn_search(
                             query_vec, limit, ivf_search_params, index_search_result));
                     // Accumulate detailed engine timings
@@ -285,6 +286,7 @@ Status AnnIndexReader::range_search(const AnnRangeSearchParams& params,
                            _index_type == AnnIndexType::IVF_ON_DISK) {
                     auto ivf_param = std::make_unique<segment_v2::IVFSearchParameters>();
                     ivf_param->nprobe = custom_params.ivf_nprobe;
+                    ivf_param->nprobe_ratio = custom_params.ivf_nprobe_ratio;
                     search_param = std::move(ivf_param);
                 } else {
                     throw Exception(Status::NotSupported("Unsupported index type: {}",
@@ -292,7 +294,9 @@ Status AnnIndexReader::range_search(const AnnRangeSearchParams& params,
                 }
 
                 search_param->is_le_or_lt = params.is_le_or_lt;
+                search_param->include_boundary = params.include_boundary;
                 search_param->roaring = params.roaring;
+                search_param->rows_of_segment = _rows_of_segment;
                 search_param->io_ctx = io_ctx;
                 DCHECK(search_param->roaring != nullptr);
 
@@ -373,6 +377,10 @@ Status AnnIndexReader::range_search(const AnnRangeSearchParams& params,
 
 size_t AnnIndexReader::get_dimension() const {
     return _dim;
+}
+
+Int64 AnnIndexReader::get_num_rows_in_index() const {
+    return _vector_index->get_num_rows_in_index();
 }
 
 } // namespace doris::segment_v2

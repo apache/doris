@@ -101,8 +101,7 @@ class FlushToken : public std::enable_shared_from_this<FlushToken> {
 public:
     FlushToken(ThreadPool* thread_pool, std::shared_ptr<WorkloadGroup> wg_sptr,
                std::shared_ptr<AtomicStatus> load_cancel_status = nullptr)
-            : _flush_status(Status::OK()),
-              _load_cancel_status(std::move(load_cancel_status)),
+            : _load_cancel_status(std::move(load_cancel_status)),
               _thread_pool(thread_pool),
               _wg_wptr(wg_sptr) {}
 
@@ -158,8 +157,7 @@ private:
 
     // Records the current flush status of the tablet.
     // Note: Once its value is set to Failed, it cannot return to SUCCESS.
-    std::shared_mutex _flush_status_lock;
-    Status _flush_status;
+    AtomicStatus _flush_status;
     const std::shared_ptr<AtomicStatus> _load_cancel_status;
 
     FlushStatistic _stats;
