@@ -190,7 +190,11 @@ Status ColumnMetaAccessor::init(const SegmentFooterPB& footer, io::FileReaderSPt
     if (footer.version() >= SEGMENT_FOOTER_VERSION_V3_EXT_COL_META) {
         ExternalColMetaUtil::ExternalMetaPointers ptrs;
         RETURN_IF_ERROR(ExternalColMetaUtil::parse_external_meta_pointers(footer, &ptrs));
-        _impl = std::make_unique<ColumnMetaAccessorV3>(std::move(file_reader), ptrs);
+        // ptrs owns the offset table (std::vector<Entry>); ColumnMetaAccessorV3 takes it by
+        // value and moves it into _ptrs. Passing an rvalue makes the by-value parameter
+        // move-constructed, so construction does not allocate/copy the table. An lvalue here
+        // would copy-construct the whole vector on the serialized first-init (call_once) path.
+        _impl = std::make_unique<ColumnMetaAccessorV3>(std::move(file_reader), std::move(ptrs));
     } else {
         _impl = std::make_unique<ColumnMetaAccessorV2>(std::move(file_reader));
     }
