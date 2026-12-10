@@ -134,10 +134,9 @@ Status build_segment_zonemap_context(Segment* segment, const ReadSchema& schema,
         }
         RETURN_IF_ERROR(st);
         DORIS_CHECK(reader != nullptr);
-        if (reader->has_zone_map()) {
-            ZoneMap zone_map;
-            RETURN_IF_ERROR(reader->get_segment_zone_map(&zone_map));
-            slot_zone_map.zone_map = std::make_shared<ZoneMap>(std::move(zone_map));
+        if (reader->has_segment_zone_map()) {
+            slot_zone_map.zone_map =
+                    std::shared_ptr<const ZoneMap>(reader, &reader->get_segment_zone_map());
         }
         ctx->slots.emplace(slot_index, std::move(slot_zone_map));
     }
@@ -168,15 +167,14 @@ Status segment_zone_maps_can_answer_agg(Segment* segment, const ReadSchema& sche
         }
         RETURN_IF_ERROR(st);
         DORIS_CHECK(reader != nullptr);
-        if (!reader->has_zone_map()) {
+        if (!reader->has_segment_zone_map()) {
             // For example, a VARIANT root is deliberately written without a zone map. Selecting
             // the statistics iterator would make next_batch_of_zone_map() fail instead of scanning
             // the column normally.
             *usable = false;
             return Status::OK();
         }
-        ZoneMap zone_map;
-        RETURN_IF_ERROR(reader->get_segment_zone_map(&zone_map));
+        const auto& zone_map = reader->get_segment_zone_map();
 
         // The zone map gave up its range, so it has no min/max left to answer with.
         if (zone_map.pass_all) {
@@ -443,21 +441,16 @@ Status Segment::new_iterator(ReadSchemaSPtr schema, const StorageReadOptions& re
         }
         RETURN_IF_ERROR(st);
         DORIS_CHECK(reader != nullptr);
-        if (!reader->has_zone_map()) {
+        if (!reader->has_segment_zone_map()) {
             continue;
         }
-        if (read_options.col_id_to_predicates.contains(column_id) &&
-            can_apply_predicate_safely(column_id, *schema,
-                                       read_options.target_cast_type_for_variants, read_options)) {
-            bool matched = true;
-            RETURN_IF_ERROR(reader->match_condition(entry.second.get(), &matched));
-            if (!matched) {
-                // any condition not satisfied, return.
-                *iter = std::make_unique<EmptySegmentIterator>(*schema);
-                read_options.stats->filtered_segment_number++;
-                read_options.stats->rows_stats_filtered += num_rows();
-                return Status::OK();
-            }
+        if (can_apply_predicate_safely(column_id, *schema,
+                                       read_options.target_cast_type_for_variants, read_options) &&
+            !reader->match_condition(entry.second.get())) {
+            *iter = std::make_unique<EmptySegmentIterator>(*schema);
+            read_options.stats->filtered_segment_number++;
+            read_options.stats->rows_stats_filtered += num_rows();
+            return Status::OK();
         }
     }
 

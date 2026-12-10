@@ -63,6 +63,7 @@ enum PageTypePB {
     DICTIONARY_PAGE = 3;
     SHORT_KEY_PAGE = 4;
     PRIMARY_KEY_INDEX_PAGE = 5;
+    ZONE_MAP_PAGE = 6;
 }
 
 message DataPageFooterPB {
@@ -124,6 +125,25 @@ message PageFooterPB {
     optional DictPageFooterPB dict_page_footer = 9;
     // present only when type == SHORT_KEY_PAGE
     optional ShortKeyFooterPB short_key_page_footer = 10;
+}
+
+// V4 binary bounds use the column's storage type. Flag bits 0 through 5
+// are has_null, has_not_null, pass_all, +Inf, -Inf, and NaN.
+message SegmentZoneMapPB {
+    optional bytes min_value = 1;
+    optional bytes max_value = 2;
+    optional uint32 flags = 3;
+}
+
+// One message per column. Slot i describes data page i, including null-only
+// pages. Fixed-width bounds occupy one slot per page. Variable-width bounds
+// have one more offset than there are pages.
+message PageZoneMapPB {
+    optional bytes min_values = 1;
+    optional bytes max_values = 2;
+    optional bytes flags = 3;
+    repeated fixed32 min_offsets = 4 [packed = true];
+    repeated fixed32 max_offsets = 5 [packed = true];
 }
 
 message ZoneMapPB {
@@ -234,6 +254,9 @@ message ColumnMetaPB {
     optional bool variant_enable_doc_mode = 27 [default = false];
     // Variant root only: 0 is the legacy namespace, 1 escapes object-key components.
     optional uint32 variant_path_encoding = 28 [default = 0];
+    optional SegmentZoneMapPB segment_zone_map = 30;
+    // Location of this column's PageZoneMapPB in a ZONE_MAP_PAGE.
+    optional PagePointerPB page_zone_map = 31;
 }
 
 // External column meta entry describing one top-level column's externalized
@@ -262,6 +285,7 @@ enum SegmentFooterVersionPB {
     SEGMENT_FOOTER_VERSION_V2_BASELINE = 1;
     // 2 = V3 (externalized ColumnMetaPB region + CMO present)
     SEGMENT_FOOTER_VERSION_V3_EXT_COL_META = 2;
+    SEGMENT_FOOTER_VERSION_V4 = 3;
 }
 
 message SegmentFooterPB {

@@ -177,13 +177,11 @@ public:
 
     const EncodingInfo* encoding_info() const { return _encoding_info; }
 
-    virtual bool has_zone_map() const { return _zone_map_index != nullptr; }
+    bool has_segment_zone_map() const { return _segment_zone_map != nullptr; }
+    bool has_page_zone_map() const { return _zone_map_index != nullptr; }
     bool has_bloom_filter_index(bool ngram) const;
-    // Check if this column could match `cond' using segment zone map.
-    // Since segment zone map is stored in metadata, this function is fast without I/O.
-    // set matched to true if segment zone map is absent or `cond' could be satisfied, false otherwise.
-    virtual Status match_condition(const AndBlockColumnPredicate* col_predicates,
-                                   bool* matched) const;
+    // Keep the segment if its bounds cannot rule out the predicates.
+    bool match_condition(const AndBlockColumnPredicate* col_predicates) const;
 
     Status next_batch_of_zone_map(size_t* n, MutableColumnPtr& dst) const;
 
@@ -207,9 +205,13 @@ public:
     Status prune_predicates_by_zone_map(std::vector<std::shared_ptr<ColumnPredicate>>& predicates,
                                         const int column_id, bool* pruned) const;
 
-    virtual Status get_segment_zone_map(segment_v2::ZoneMap* zone_map) const;
+    // The reader owns both the segment map and the lazily loaded page maps.
+    const ZoneMap& get_segment_zone_map() const {
+        DCHECK(_segment_zone_map);
+        return *_segment_zone_map;
+    }
     Status get_page_zone_maps(const ColumnIteratorOptions& iter_opts,
-                              const std::vector<ZoneMapPB>** zone_maps);
+                              const std::vector<ZoneMap>** zone_maps);
     Status get_row_range_for_page(uint32_t page_index, const ColumnIteratorOptions& iter_opts,
                                   RowRange* row_range);
 
@@ -239,6 +241,7 @@ public:
 #endif
 
 private:
+    friend class ConstantColumnReader;
     friend class VariantColumnReader;
     friend class FileColumnIterator;
     friend class SegmentPrefetcher;
@@ -280,9 +283,6 @@ private:
     [[nodiscard]] Status _load_bloom_filter_index(bool use_page_cache, bool kept_in_memory,
                                                   const ColumnIteratorOptions& iter_opts);
 
-    bool _zone_map_match_condition(const segment_v2::ZoneMap& zone_map,
-                                   const AndBlockColumnPredicate* col_predicates) const;
-
     Status _get_filtered_pages(
             const AndBlockColumnPredicate* col_predicates,
             const std::vector<std::shared_ptr<const ColumnPredicate>>* delete_predicates,
@@ -317,7 +317,7 @@ private:
             nullptr; // initialized in init(), used for create PageDecoder
 
     // meta for various column indexes (null if the index is absent)
-    std::unique_ptr<ZoneMapPB> _segment_zone_map;
+    std::unique_ptr<ZoneMap> _segment_zone_map;
 
     mutable std::shared_mutex _load_index_lock;
     std::unique_ptr<ZoneMapIndexReader> _zone_map_index;
@@ -1099,8 +1099,7 @@ private:
 // uses [Paris, Paris] as its zonemap and produces "Paris" without caching that request's reader.
 class ConstantColumnReader : public ColumnReader {
 public:
-    explicit ConstantColumnReader(Field value, FieldType meta_type)
-            : _value(std::move(value)), _schema_type(meta_type) {
+    explicit ConstantColumnReader(Field value, FieldType meta_type) : _schema_type(meta_type) {
         // A null Field still needs its schema type. For example, an old segment after adding a
         // nullable BIGINT column has value NULL but must report BIGINT to the read pipeline.
         if (_schema_type == FieldType::OLAP_FIELD_TYPE_UNKNOWN ||
@@ -1108,8 +1107,8 @@ public:
             throw Exception(ErrorCode::INTERNAL_ERROR, "constant field type {} is not valid",
                             static_cast<int>(_schema_type));
         }
-        if (!_value.is_null()) {
-            const auto field_type = primitive_type_to_storage_field_type(_value.get_type());
+        if (!value.is_null()) {
+            const auto field_type = primitive_type_to_storage_field_type(value.get_type());
             // String SerDe stores CHAR/VARCHAR defaults in a TYPE_STRING Field. For example,
             // VARCHAR DEFAULT 'Paris' is represented as STRING even though the schema remains
             // VARCHAR, so validate the compatible string family instead of exact enum identity.
@@ -1118,26 +1117,25 @@ public:
             if (field_type != _schema_type && !compatible_string_types) {
                 throw Exception(ErrorCode::INTERNAL_ERROR,
                                 "constant field type {} does not match schema type {}",
-                                static_cast<int>(_value.get_type()),
-                                static_cast<int>(_schema_type));
+                                static_cast<int>(value.get_type()), static_cast<int>(_schema_type));
             }
         }
+        // A NULL default in an old segment represents all NULL rows, not an empty zone.
+        _segment_zone_map = std::make_unique<ZoneMap>();
+        _segment_zone_map->has_null = value.is_null();
+        _segment_zone_map->has_not_null = !value.is_null();
+        _segment_zone_map->min_value = value;
+        _segment_zone_map->max_value = std::move(value);
+        update_metadata_size();
     }
-
-    bool has_zone_map() const override { return true; }
 
     FieldType get_meta_type() override { return _schema_type; }
 
-    Status match_condition(const AndBlockColumnPredicate* col_predicates,
-                           bool* matched) const override;
-
     Status new_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* /*col*/,
                         const StorageReadOptions* /*opt*/) override {
-        *iterator = std::make_unique<ConstantColumnIterator>(_value);
+        *iterator = std::make_unique<ConstantColumnIterator>(get_segment_zone_map().min_value);
         return Status::OK();
     }
-
-    Status get_segment_zone_map(segment_v2::ZoneMap* zone_map) const override;
 
     // For example, an index added together with `city DEFAULT 'Paris'` has no index file in an old
     // segment; nullptr tells the caller to evaluate the constant value instead.
@@ -1149,7 +1147,6 @@ public:
     }
 
 private:
-    Field _value;
     FieldType _schema_type;
 };
 

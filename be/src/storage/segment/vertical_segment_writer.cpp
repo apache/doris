@@ -891,7 +891,7 @@ Status VerticalSegmentWriter::_write_footer() {
     _footer.set_num_rows(_row_count);
     // Decide whether to externalize ColumnMetaPB by tablet default, and stamp footer version
     if (_tablet_schema->storage_format() == TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3) {
-        _footer.set_version(SEGMENT_FOOTER_VERSION_V3_EXT_COL_META);
+        _footer.set_version(SEGMENT_FOOTER_VERSION_V4);
         VLOG_DEBUG << "use external column meta";
         // External ColumnMetaPB writing (optional)
         RETURN_IF_ERROR(ExternalColMetaUtil::write_external_column_meta(
