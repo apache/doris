@@ -585,47 +585,49 @@ void Recycler::recycle_task_callback(DecoupledTaskType task_type) {
 
 void Recycler::lease_recycle_jobs() {
     while (!stopped()) {
-        std::vector<std::pair<std::string, std::shared_ptr<InstanceRecycler>>> instances;
-        std::vector<
-                std::pair<std::pair<std::string, std::string>, std::shared_ptr<InstanceRecycler>>>
-                recycling_tasks;
         {
-            std::lock_guard lock(mtx_);
-            instances.reserve(recycling_instance_map_.size());
-            for (const auto& [id, recycler] : recycling_instance_map_) {
-                instances.emplace_back(id, recycler);
-            }
-            recycling_tasks.reserve(recycling_task_map_.size());
-            for (const auto& [entry_key, recycler] : recycling_task_map_) {
-                recycling_tasks.emplace_back(entry_key, recycler);
-            }
-        }
-        for (const auto& [id, recycler] : instances) {
-            std::string recycle_job_key;
-            job_recycle_key({id}, &recycle_job_key);
-            int ret = lease_instance_recycle_job(txn_kv_.get(), recycle_job_key, id, ip_port_);
-            if (ret == 1) {
-                TEST_SYNC_POINT_CALLBACK("Recycler::lease_recycle_jobs.before_stop_instance");
+            std::vector<std::pair<std::string, std::shared_ptr<InstanceRecycler>>> instances;
+            std::vector<std::pair<std::pair<std::string, std::string>,
+                                  std::shared_ptr<InstanceRecycler>>>
+                    recycling_tasks;
+            {
                 std::lock_guard lock(mtx_);
-                if (auto it = recycling_instance_map_.find(id);
-                    it != recycling_instance_map_.end() && it->second == recycler) {
-                    it->second->stop();
+                instances.reserve(recycling_instance_map_.size());
+                for (const auto& [id, recycler] : recycling_instance_map_) {
+                    instances.emplace_back(id, recycler);
+                }
+                recycling_tasks.reserve(recycling_task_map_.size());
+                for (const auto& [entry_key, recycler] : recycling_task_map_) {
+                    recycling_tasks.emplace_back(entry_key, recycler);
                 }
             }
-        }
-        for (const auto& [entry_key, recycler] : recycling_tasks) {
-            const auto& [instance_id, task_name] = entry_key;
-            std::string fdb_key;
-            recycle_task_key({instance_id, task_name}, &fdb_key);
-            int ret = lease_instance_recycle_job<TaskRecyclePB>(txn_kv_.get(), fdb_key, instance_id,
-                                                                ip_port_,
-                                                                /*require_normal_instance=*/true);
-            if (ret == 1) {
-                TEST_SYNC_POINT_CALLBACK("Recycler::lease_recycle_jobs.before_stop_task");
-                std::lock_guard lock(mtx_);
-                if (auto it = recycling_task_map_.find(entry_key);
-                    it != recycling_task_map_.end() && it->second == recycler) {
-                    it->second->stop();
+            for (const auto& [id, recycler] : instances) {
+                std::string recycle_job_key;
+                job_recycle_key({id}, &recycle_job_key);
+                int ret = lease_instance_recycle_job(txn_kv_.get(), recycle_job_key, id, ip_port_);
+                if (ret == 1) {
+                    TEST_SYNC_POINT_CALLBACK("Recycler::lease_recycle_jobs.before_stop_instance");
+                    std::lock_guard lock(mtx_);
+                    if (auto it = recycling_instance_map_.find(id);
+                        it != recycling_instance_map_.end() && it->second == recycler) {
+                        it->second->stop();
+                    }
+                }
+            }
+            for (const auto& [entry_key, recycler] : recycling_tasks) {
+                const auto& [instance_id, task_name] = entry_key;
+                std::string fdb_key;
+                recycle_task_key({instance_id, task_name}, &fdb_key);
+                int ret = lease_instance_recycle_job<TaskRecyclePB>(
+                        txn_kv_.get(), fdb_key, instance_id, ip_port_,
+                        /*require_normal_instance=*/true);
+                if (ret == 1) {
+                    TEST_SYNC_POINT_CALLBACK("Recycler::lease_recycle_jobs.before_stop_task");
+                    std::lock_guard lock(mtx_);
+                    if (auto it = recycling_task_map_.find(entry_key);
+                        it != recycling_task_map_.end() && it->second == recycler) {
+                        it->second->stop();
+                    }
                 }
             }
         }
@@ -640,19 +642,22 @@ void Recycler::lease_recycle_jobs() {
 
 void Recycler::check_recycle_tasks() {
     while (!stopped()) {
-        std::unordered_map<std::string, std::shared_ptr<InstanceRecycler>> recycling_instance_map;
-        std::map<std::pair<std::string, std::string>, std::shared_ptr<InstanceRecycler>>
-                recycling_task_map;
         {
-            std::lock_guard lock(mtx_);
-            recycling_instance_map = recycling_instance_map_;
-            recycling_task_map = recycling_task_map_;
-        }
-        for (auto& entry : recycling_instance_map) {
-            entry.second->check_recycle_tasks();
-        }
-        for (auto& entry : recycling_task_map) {
-            entry.second->check_recycle_tasks();
+            std::unordered_map<std::string, std::shared_ptr<InstanceRecycler>>
+                    recycling_instance_map;
+            std::map<std::pair<std::string, std::string>, std::shared_ptr<InstanceRecycler>>
+                    recycling_task_map;
+            {
+                std::lock_guard lock(mtx_);
+                recycling_instance_map = recycling_instance_map_;
+                recycling_task_map = recycling_task_map_;
+            }
+            for (auto& entry : recycling_instance_map) {
+                entry.second->check_recycle_tasks();
+            }
+            for (auto& entry : recycling_task_map) {
+                entry.second->check_recycle_tasks();
+            }
         }
 
         std::unique_lock lock(mtx_);
@@ -1084,11 +1089,6 @@ int InstanceRecycler::do_recycle() {
     }
 }
 
-/**
-* 1. delete all remote data
-* 2. delete all kv
-* 3. remove instance kv depend on config::retain_deleted_instance_tombstone
-*/
 int InstanceRecycler::has_active_recycle_tasks(bool* any) {
     *any = false;
     std::string key0 = recycle_task_key({instance_id_, ""});
@@ -1144,6 +1144,11 @@ int InstanceRecycler::has_active_recycle_tasks(bool* any) {
 
     return 0;
 }
+/**
+* 1. delete all remote data
+* 2. delete all kv
+* 3. remove instance kv depend on config::retain_deleted_instance_tombstone
+*/
 
 int InstanceRecycler::recycle_deleted_instance() {
     LOG_WARNING("begin to recycle deleted instance").tag("instance_id", instance_id_);
