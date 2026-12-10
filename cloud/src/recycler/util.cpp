@@ -98,7 +98,6 @@ static int check_instance_normal(Transaction* txn, const std::string& instance_i
     return 0;
 }
 
-template <typename RecyclePB>
 int prepare_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
                                  const std::string& instance_id, const std::string& ip_port,
                                  int64_t interval_ms, bool require_normal_instance) {
@@ -109,6 +108,9 @@ int prepare_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
         LOG(WARNING) << "failed to create txn";
         return -1;
     }
+    // For jobs restricted to NORMAL instances (e.g., distributed recycle tasks), check instance
+    // status in the same transaction so a new lease cannot be acquired once the instance is no
+    // longer NORMAL (e.g., deleted or missing).
     if (require_normal_instance) {
         int check_ret = check_instance_normal(txn.get(), instance_id);
         if (check_ret != 0) {
@@ -122,17 +124,16 @@ int prepare_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
     }
     using namespace std::chrono;
     auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
-    RecyclePB job_info;
+    JobRecyclePB job_info;
 
     auto is_expired = [&]() {
         if (!job_info.ParseFromString(val)) {
-            LOG(WARNING) << "failed to parse " << RecyclePB::descriptor()->name()
-                         << ", key=" << hex(key);
+            LOG(WARNING) << "failed to parse JobRecyclePB, key=" << hex(key);
             // if failed to parse, just recycle it.
             return true;
         }
         DCHECK(job_info.instance_id() == instance_id);
-        if (job_info.status() == RecyclePB::BUSY) {
+        if (job_info.status() == JobRecyclePB::BUSY) {
             if (now < job_info.expiration_time_ms()) {
                 LOG(INFO) << "job is busy. host=" << job_info.ip_port()
                           << " expiration=" << job_info.expiration_time_ms()
@@ -141,8 +142,6 @@ int prepare_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
             }
         }
 
-        // TODO:(wyxxxcat) If last_finish_time_ms - last_ctime_ms exceeds a threshold (slow task with high cost)
-        // allow acquiring the lock immediately without waiting for interval_ms.
         bool finish_expired = now - job_info.last_ctime_ms() > interval_ms;
         if (!finish_expired) {
             LOG(INFO) << "the time since last finished job is too short. host="
@@ -154,7 +153,7 @@ int prepare_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
     };
 
     if (err == TxnErrorCode::TXN_KEY_NOT_FOUND || is_expired()) {
-        job_info.set_status(RecyclePB::BUSY);
+        job_info.set_status(JobRecyclePB::BUSY);
         job_info.set_instance_id(instance_id);
         job_info.set_ip_port(ip_port);
         job_info.set_expiration_time_ms(now + config::recycle_job_lease_expired_ms);
@@ -170,7 +169,6 @@ int prepare_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
     return 1;
 }
 
-template <typename RecyclePB>
 void finish_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
                                  const std::string& instance_id, const std::string& ip_port,
                                  bool success, int64_t ctime_ms) {
@@ -191,10 +189,9 @@ void finish_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
 
         using namespace std::chrono;
         auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
-        RecyclePB job_info;
+        JobRecyclePB job_info;
         if (!job_info.ParseFromString(val)) {
-            LOG(WARNING) << "failed to parse " << RecyclePB::descriptor()->name()
-                         << ", key=" << hex(key);
+            LOG(WARNING) << "failed to parse JobRecyclePB, key=" << hex(key);
             return;
         }
         DCHECK(job_info.instance_id() == instance_id);
@@ -203,11 +200,11 @@ void finish_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
                          << " key=" << hex(key);
             return;
         }
-        if (job_info.status() != RecyclePB::BUSY) {
+        if (job_info.status() != JobRecyclePB::BUSY) {
             LOG(WARNING) << "job is not busy, key=" << hex(key);
             return;
         }
-        job_info.set_status(RecyclePB::IDLE);
+        job_info.set_status(JobRecyclePB::IDLE);
         job_info.set_instance_id(instance_id);
         job_info.set_last_finish_time_ms(now);
         job_info.set_last_ctime_ms(ctime_ms);
@@ -228,7 +225,6 @@ void finish_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
     LOG(WARNING) << "finally failed to commit to finish recycle job, key=" << hex(key);
 }
 
-template <typename RecyclePB>
 int lease_instance_recycle_job(TxnKv* txn_kv, std::string_view key, const std::string& instance_id,
                                const std::string& ip_port, bool require_normal_instance) {
     std::string val;
@@ -238,6 +234,9 @@ int lease_instance_recycle_job(TxnKv* txn_kv, std::string_view key, const std::s
         LOG(WARNING) << "failed to create txn";
         return -1;
     }
+    // For jobs restricted to NORMAL instances (e.g., distributed recycle tasks), verify the
+    // instance is still NORMAL in the same transaction; if not, stop renewing and return 1 to
+    // abort the in-flight task so deleted-instance cleanup can proceed.
     if (require_normal_instance) {
         int check_ret = check_instance_normal(txn.get(), instance_id);
         if (check_ret != 0) {
@@ -252,10 +251,9 @@ int lease_instance_recycle_job(TxnKv* txn_kv, std::string_view key, const std::s
 
     using namespace std::chrono;
     auto now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
-    RecyclePB job_info;
+    JobRecyclePB job_info;
     if (!job_info.ParseFromString(val)) {
-        LOG(WARNING) << "failed to parse " << RecyclePB::descriptor()->name()
-                     << ", key=" << hex(key);
+        LOG(WARNING) << "failed to parse JobRecyclePB, key=" << hex(key);
         return 1;
     }
     DCHECK(job_info.instance_id() == instance_id);
@@ -264,7 +262,7 @@ int lease_instance_recycle_job(TxnKv* txn_kv, std::string_view key, const std::s
                      << " key=" << hex(key);
         return 1;
     }
-    if (job_info.status() != RecyclePB::BUSY) {
+    if (job_info.status() != JobRecyclePB::BUSY) {
         LOG(WARNING) << "job is not busy, key=" << hex(key);
         return 1;
     }
@@ -279,25 +277,6 @@ int lease_instance_recycle_job(TxnKv* txn_kv, std::string_view key, const std::s
     }
     return 0;
 }
-
-template int prepare_instance_recycle_job<JobRecyclePB>(TxnKv*, std::string_view,
-                                                        const std::string&, const std::string&,
-                                                        int64_t, bool);
-template int prepare_instance_recycle_job<TaskRecyclePB>(TxnKv*, std::string_view,
-                                                         const std::string&, const std::string&,
-                                                         int64_t, bool);
-
-template void finish_instance_recycle_job<JobRecyclePB>(TxnKv*, std::string_view,
-                                                        const std::string&, const std::string&,
-                                                        bool, int64_t);
-template void finish_instance_recycle_job<TaskRecyclePB>(TxnKv*, std::string_view,
-                                                         const std::string&, const std::string&,
-                                                         bool, int64_t);
-
-template int lease_instance_recycle_job<JobRecyclePB>(TxnKv*, std::string_view, const std::string&,
-                                                      const std::string&, bool);
-template int lease_instance_recycle_job<TaskRecyclePB>(TxnKv*, std::string_view, const std::string&,
-                                                       const std::string&, bool);
 
 // ret: 0: success, 1: tablet not found, -1: failed
 int get_tablet_idx(TxnKv* txn_kv, const std::string& instance_id, int64_t tablet_id,

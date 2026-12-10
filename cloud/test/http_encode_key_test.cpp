@@ -505,7 +505,7 @@ merged_stats: {"idx":{"table_id":"10086","index_id":"100010","partition_id":"100
         "instance_id=gavin-instance&task_name=recycle_packed_files",
         {"01106a6f62000110676176696e2d696e7374616e636500011072656379636c655f7461736b00011072656379636c655f7061636b65645f66696c65730001"},
         []() -> std::vector<std::string> {
-            TaskRecyclePB pb;
+            JobRecyclePB pb;
             pb.set_instance_id("gavin-instance");
             pb.set_ip_port("host_1");
             return {pb.SerializeAsString()};

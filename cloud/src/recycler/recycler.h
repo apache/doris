@@ -86,19 +86,19 @@ struct RecyclerThreadPoolGroup {
 
 class Recycler {
 public:
-    enum class DecoupledTaskType : size_t {
+    enum class RecycleTaskType : size_t {
         RECYCLE_PACKED_FILES = 0,
         COUNT,
     };
 
-    struct DecoupledTaskDesc {
-        DecoupledTaskType type = DecoupledTaskType::COUNT;
+    struct RecycleTaskDesc {
+        RecycleTaskType type = RecycleTaskType::COUNT;
         std::string_view name;
         int (InstanceRecycler::*run)() = nullptr;
     };
 
-    constinit static const std::array<DecoupledTaskDesc, static_cast<size_t>(DecoupledTaskType::COUNT)>
-            kDecoupledRecycleTasks;
+    static const std::array<RecycleTaskDesc, static_cast<size_t>(RecycleTaskType::COUNT)>
+            kRecycleTasks;
 
     explicit Recycler(std::shared_ptr<TxnKv> txn_kv);
     ~Recycler();
@@ -117,9 +117,9 @@ public:
 private:
     void recycle_callback();
 
-    void recycle_task_callback(DecoupledTaskType task_type);
+    void recycle_task_callback(RecycleTaskType task_type);
 
-    void enqueue_decoupled_tasks_locked(const InstanceInfoPB& instance);
+    void enqueue_recycle_tasks_locked(const InstanceInfoPB& instance);
 
     void instance_scanner_callback();
 
@@ -141,10 +141,9 @@ private:
     std::deque<InstanceInfoPB> pending_instance_queue_;
     std::unordered_set<std::string> pending_instance_set_;
     std::unordered_map<std::string, std::shared_ptr<InstanceRecycler>> recycling_instance_map_;
-    // notify decoupled task workers
+    // notify recycle task workers
     std::condition_variable pending_task_cond_;
-    std::array<std::deque<InstanceInfoPB>,
-               std::tuple_size_v<decltype(kDecoupledRecycleTasks)>>
+    std::array<std::deque<InstanceInfoPB>, std::tuple_size_v<decltype(kRecycleTasks)>>
             pending_task_queue_;
     // (instance_id, task_name)
     std::set<std::pair<std::string, std::string>> pending_task_set_;
@@ -645,7 +644,7 @@ private:
     // Whether the instance has any snapshots, return 0 for success otherwise error.
     int has_cluster_snapshots(bool* any);
 
-    // Whether the instance has any active decoupled recycle tasks, return 0 for success otherwise error.
+    // Whether the instance has any active recycle tasks, return 0 for success otherwise error.
     int has_active_recycle_tasks(bool* any);
 
     // Whether need to recycle versioned keys

@@ -46,12 +46,10 @@ int get_all_instances(TxnKv* txn_kv, std::vector<InstanceInfoPB>& res);
  *
  * @return 0 for success
  */
-template <typename RecyclePB = JobRecyclePB>
 int prepare_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
                                  const std::string& instance_id, const std::string& ip_port,
                                  int64_t interval_ms, bool require_normal_instance = false);
 
-template <typename RecyclePB = JobRecyclePB>
 void finish_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
                                  const std::string& instance_id, const std::string& ip_port,
                                  bool success, int64_t ctime_ms);
@@ -60,7 +58,6 @@ void finish_instance_recycle_job(TxnKv* txn_kv, std::string_view key,
  *
  * @return 0 for success, 1 if job should be aborted, negative for other errors
  */
-template <typename RecyclePB = JobRecyclePB>
 int lease_instance_recycle_job(TxnKv* txn_kv, std::string_view key, const std::string& instance_id,
                                const std::string& ip_port, bool require_normal_instance = false);
 

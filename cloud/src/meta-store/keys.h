@@ -70,7 +70,7 @@
 //
 // 0x01 "job" ${instance_id} "tablet" ${table_id} ${index_id} ${partition_id} ${tablet_id} -> TabletJobInfoPB
 // 0x01 "job" ${instance_id} "recycle"                                                     -> JobRecyclePB
-// 0x01 "job" ${instance_id} "recycle_task" ${task_name}                                  -> TaskRecyclePB
+// 0x01 "job" ${instance_id} "recycle_task" ${task_name}                                  -> JobRecyclePB
 // 0x01 "job" ${instance_id} "check"                                                       -> JobRecyclePB
 // 0x01 "job" ${instance_id} "snapshot_data_migrator"                                      -> JobRecyclePB
 // 0x01 "job" ${instance_id} "snapshot_chain_compactor"                                    -> JobRecyclePB

@@ -966,7 +966,7 @@ TEST(KeysTest, JobKeysTest) {
         EXPECT_EQ(instance_id, dec_instance_id);
     }
 
-    // 0x01 "job" ${instance_id} "recycle_task" ${task_name}                                   -> TaskRecyclePB
+    // 0x01 "job" ${instance_id} "recycle_task" ${task_name}                                   -> JobRecyclePB
     {
         std::string task_name = "recycle_packed_files";
         RecycleTaskKeyInfo task_key {instance_id, task_name};

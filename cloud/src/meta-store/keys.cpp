@@ -127,7 +127,7 @@ constexpr static bool not_all_types_distinct() { return std::is_same_v<T, U>; }
  * Checks if there are 2 types are the same in the given type list
  */
 template <typename T, typename U, typename... R>
-constexpr static typename std::enable_if_t<0 < sizeof...(R), bool> 
+constexpr static typename std::enable_if_t<0 < sizeof...(R), bool>
 not_all_types_distinct() {
     // The last part of this expr is a `for` loop
     return is_one_of<T, U>() || is_one_of<T, R...>() || not_all_types_distinct<U, R...>();
@@ -505,9 +505,9 @@ void job_recycle_key(const JobRecycleKeyInfo& in, std::string* out) {
 }
 
 void recycle_task_key(const RecycleTaskKeyInfo& in, std::string* out) {
-    encode_prefix(in, out);                         // 0x01 "job" ${instance_id}
+    encode_prefix(in, out);                        // 0x01 "job" ${instance_id}
     encode_bytes(JOB_KEY_INFIX_RECYCLE_TASK, out); // "recycle_task"
-    encode_bytes(std::get<1>(in), out);             // task_name
+    encode_bytes(std::get<1>(in), out);            // task_name
 }
 
 void job_check_key(const JobRecycleKeyInfo& in, std::string* out) {

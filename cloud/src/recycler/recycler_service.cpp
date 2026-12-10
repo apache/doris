@@ -347,7 +347,7 @@ void RecyclerServiceImpl::recycle_instance(const brpc::Controller& ctrl,
     {
         std::lock_guard lock(recycler_->mtx_);
         for (auto& i : instances) {
-            recycler_->enqueue_decoupled_tasks_locked(i);
+            recycler_->enqueue_recycle_tasks_locked(i);
             auto [_, success] = recycler_->pending_instance_set_.insert(i.instance_id());
             // skip instance already in pending queue
             if (success) {
