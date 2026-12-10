@@ -62,9 +62,9 @@ Modules are refreshed incrementally: only modules whose content SHA changed are 
 | `view` | `scripts/create_view_scripts/create_view.hql` | View definitions |
 
 Each Paimon HMS provider has its own P2 suite, `test_paimon_hms_catalog_<provider>`.
-Use the same `PAIMON_HMS_PROVIDERS` list for the External regression job and Docker launcher.
-The default is `hdfs,oss,obs,cos,s3,gcs`. Add `kerberos` to the list to run the authenticated
-suite and prepare its fixture on the separate Kerberos stack. Provision its keytab at
+The External regression job uses `PAIMON_HMS_PROVIDERS` for suite selection. The default is
+`hdfs,oss,obs,cos,s3,gcs`. Add `kerberos` for the authenticated suite, which creates its
+table through the separate Kerberos HMS and HDFS stack. Provision its keytab at
 `/keytabs` or set `paimonHmsKerberosKeytabDir` in the regression configuration to its path
 on Doris nodes. Doris prepares ordinary provider tables at run-scoped locations under
 `ci/paimon-hms/`. Use the existing `-s` option with a provider's suite name for targeted

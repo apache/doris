@@ -62,8 +62,8 @@ Hive 启动被拆分为三层互相独立的抽象：
 | `view` | `scripts/create_view_scripts/create_view.hql` | View 定义 |
 
 每个 Paimon HMS provider 对应独立的 P2 用例 `test_paimon_hms_catalog_<provider>`。
-External 回归和 Docker 启动共用 `PAIMON_HMS_PROVIDERS`，默认选择 `hdfs,oss,obs,cos,s3,gcs`。
-列表包含 `kerberos` 时，独立 Kerberos 组件会注册认证样本，回归会选择对应的用例。
+External 回归通过 `PAIMON_HMS_PROVIDERS` 选择用例，默认选择 `hdfs,oss,obs,cos,s3,gcs`。
+加入 `kerberos` 后，对应的用例通过独立的 Kerberos HMS 和 HDFS 环境建表写入。
 在 Doris 节点上将 keytab 放在 `/keytabs`，也可以用回归配置 `paimonHmsKerberosKeytabDir` 指定目录。
 普通 HDFS 和对象存储测试表由 Doris 在 `ci/paimon-hms/` 的本轮独立目录创建。
 可用现有的 `-s` 选项指定单个 provider 的 suite 名。

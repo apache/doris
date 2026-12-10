@@ -29,7 +29,6 @@ for file in \
     juicefs-helpers.sh custom_settings.env \
     docker-compose/hive/scripts/bootstrap/bootstrap-groups.sh \
     docker-compose/hive/scripts/bootstrap/hive-fixture-artifacts.sh \
-    docker-compose/hive/scripts/bootstrap/paimon-hms-fixtures.sh \
     docker-compose/hive/hive-3x_settings.env \
     docker-compose/hive/hadoop-hive.env.tpl \
     docker-compose/hive/hadoop-hive-3x.env.tpl \
@@ -82,10 +81,9 @@ grep -q ' down$' "${STOP_TEST_DOCKER_LOG}"
 bash "${fixture}/run-thirdparties-docker.sh" -c fluss --stop \
     >"${test_dir}/fluss-stop.log" 2>&1
 grep -q '/fluss/fluss.yaml ' "${STOP_TEST_DOCKER_LOG}"
-PAIMON_HMS_PROVIDERS='' \
-    bash "${fixture}/run-thirdparties-docker.sh" -c kerberos --stop \
+bash "${fixture}/run-thirdparties-docker.sh" -c kerberos --stop \
     >"${test_dir}/kerberos-stop.log" 2>&1
 grep -q '/kerberos/kerberos.yaml .*down --remove-orphans$' "${STOP_TEST_DOCKER_LOG}"
 echo "Hive stop bypasses data preparation and only tears down compose"
 echo "Fluss stop needs no network-address discovery"
-echo "Kerberos stop bypasses Paimon provider selection"
+echo "Kerberos stop tears down the compose stack"

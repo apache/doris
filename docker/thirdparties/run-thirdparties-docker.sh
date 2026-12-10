@@ -39,7 +39,6 @@ docker_cli() {
 
 . "${ROOT}/custom_settings.env"
 . "${ROOT}/juicefs-helpers.sh"
-. "${ROOT}/docker-compose/hive/scripts/bootstrap/paimon-hms-fixtures.sh"
 . "${ROOT}/docker-compose/hive/scripts/bootstrap/hive-fixture-artifacts.sh"
 . "${ROOT}/docker-health.sh"
 . "${ROOT}/docker-compose/hive/scripts/bootstrap/bootstrap-groups.sh"
@@ -1654,29 +1653,6 @@ validate_kerberos_container() {
     fi
 }
 
-# Aux jar for the Paimon fixture in the kerberized metastore: the Paimon storage
-# handler the metastore loads to derive the fixture table's schema. Same source
-# and same skip-if-present caching the Hive3 stack uses in prepare-hive-data.sh.
-# (branch-4.0 also stages the jindo/aliyun jars for its ali_db-over-OSS case;
-# master has no such case in this metastore.)
-download_kerberos_paimon_jars() {
-    local auxlib_dir="$1"
-    local fixture_url="https://${s3BucketName}.${s3Endpoint}"
-    local jars=(
-        paimon-hive-connector-3.1-1.3-SNAPSHOT.jar
-    )
-    local jar
-
-    for jar in "${jars[@]}"; do
-        if [[ -s "${auxlib_dir}/${jar}" ]]; then
-            echo "Reuse cached kerberos aux jar ${jar}"
-            continue
-        fi
-        echo "Download kerberos aux jar ${jar}"
-        install_hive_aux_jar "${fixture_url}" "${jar}" "${auxlib_dir}/${jar}" || return
-    done
-}
-
 start_kerberos() {
     echo "RUN_KERBEROS"
     local KERBEROS_DIR="${ROOT}/docker-compose/kerberos"
@@ -1691,18 +1667,8 @@ start_kerberos() {
 
     export CONTAINER_UID=${CONTAINER_UID}
     envsubst <"${KERBEROS_DIR}/kerberos.yaml.tpl" >"${KERBEROS_DIR}/kerberos.yaml"
-    # auxlib must exist even when the fixture is off: kerberos1 mounts it read-only.
     mkdir -p "${KERBEROS_DIR}/conf/kerberos1" "${KERBEROS_DIR}/conf/kerberos2" \
-        "${KERBEROS_DIR}/two-kerberos-hives" "${KERBEROS_DIR}/auxlib"
-    local -x PAIMON_HMS_KERBEROS_SELECTED=false
-    if [[ "${STOP}" -ne 1 ]]; then
-        local providers
-        providers="$(paimon_hms_providers)" || return
-        if [[ $'\n'"${providers}"$'\n' == *$'\nkerberos\n'* ]]; then
-            PAIMON_HMS_KERBEROS_SELECTED=true
-            download_kerberos_paimon_jars "${KERBEROS_DIR}/auxlib" || return
-        fi
-    fi
+        "${KERBEROS_DIR}/two-kerberos-hives"
     for i in {1..2}; do
         . "${KERBEROS_DIR}/kerberos${i}_settings.env"
         envsubst <"${KERBEROS_DIR}/hadoop-hive.env.tpl" >"${KERBEROS_DIR}/hadoop-hive-${i}.env"

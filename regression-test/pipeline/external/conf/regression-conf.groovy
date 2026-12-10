@@ -204,7 +204,7 @@ exportMinioAccessKey = "minioadmin"
 exportMinioSecretKey = "minioadmin"
 
 enablePaimonTest=true
-// Keep the default and allowed providers aligned with paimon-hms-fixtures.sh.
+// The provider list selects suites. Each suite prepares its own Paimon table.
 def paimonHmsProviders = ["hdfs", "oss", "obs", "cos", "s3", "gcs"]
 def allPaimonHmsProviders = paimonHmsProviders + ["kerberos"]
 def configuredPaimonHmsProviders = System.getenv("PAIMON_HMS_PROVIDERS")

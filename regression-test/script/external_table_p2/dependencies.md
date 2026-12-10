@@ -38,12 +38,12 @@ configuration. Check enable flags and unconditional skip guards before provision
 | Elasticsearch | ES 5/6/7/8 and version-specific mappings/documents | Replay repository scripts and JSON under `docker/thirdparties/docker-compose/elasticsearch/` |
 | JDBC and CDC | DB2, OceanBase, SQLServer and matching drivers; OceanBase CDC service for CDC suites | Reuse thirdparties initialization scripts; many cases create rows themselves |
 | Trino connector | Doris embedded connector artifacts plus Hive TPC-H ORC/Parquet or SQLServer fixtures | Hive suites read eight tables in `tpch1_orc` and `tpch1_parquet`; these suites do not require a standalone Trino server |
-| Paimon filesystem | OSS/COS/OBS warehouses with `db1.all_table`, including snapshot 1 | Preserve table metadata and history, not just Parquet or ORC files |
-| Paimon HMS | HMS and the selected HDFS or object-storage provider | The provider-specific suites create their own data. Include `kerberos` in `PAIMON_HMS_PROVIDERS` to stage the authenticated fixture and run its separate suite. |
+| Paimon filesystem | Configured OSS/COS/OBS/GCS containers and Azure ADLS container | Doris creates the tables and any required snapshots during the suites. Azure validates both `abfs` and `abfss`. |
+| Paimon HMS | HMS and the selected HDFS or object-storage provider | The provider-specific suites create their own data. Include `kerberos` in `PAIMON_HMS_PROVIDERS` to run its separate suite with the authenticated HMS and HDFS services. |
 | Iceberg V3 row lineage | Docker Iceberg REST catalog and storage | Use the matching Docker bootstrap and Iceberg version |
 | Glue and S3Tables | AWS Glue, S3Tables namespace/buckets and permissions | Active Glue-backed variants need AWS resources; Aliyun OSS does not exercise this path |
 | Multi-cloud storage | AWS, COS, OBS, Azure Blob/ADLS and GCS access, endpoints and buckets | Storage parameter, TVF and export suites generally create their own files; preserve the transport-specific variants |
-| OSS-HDFS | Actual OSS-HDFS service and configured Paimon query fixtures | Ordinary OSS is insufficient; see `refactor_catalog_param/oss_hdfs_catalog_test.groovy` |
+| OSS-HDFS | Actual OSS-HDFS service and a registered DLF Paimon table | The filesystem variant creates its own table. The DLF variant uses the configured catalog registration. |
 | Ranger | Ranger service, policies and Hive fixtures | Row migration alone cannot provision authorization behavior |
 
 ## Reuse published bootstrap data

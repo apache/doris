@@ -159,21 +159,41 @@ suite("oss_hdfs_catalog_test", "p2,external") {
     testQuery("paimon_dlf_oss_hdfs_new_catalog2",paimon_dlf_new_catalog_properties2 ,query_table_paimon_dlf,query_count_paimon_dlf,true)
     testQuery("paimon_dlf_oss_hdfs_new_catalog2",paimon_dlf_new_catalog_properties2 ,query_table_paimon_dlf,query_count_paimon_dlf,false)
 
-    //**************** Paimon FILESYSTEM ON OSS_HDFS *******************/
-    String paimon_fs_warehouse = context.config.otherConfigs.get("paimonFsWarehouseOnOssHdfs")
-    String query_table_paimon_fs = context.config.otherConfigs.get("paimonFsWarehouseOnOssHdfsQueryTable")
-    String query_count_paimon_fs = context.config.otherConfigs.get("paimonFsWarehouseOnOssHdfsQueryCount")
-    String paimon_file_system_catalog_properties = """
-     'type'='paimon',
-     'paimon.catalog.type'='filesystem',
-     'warehouse'='${paimon_fs_warehouse}',
+    // All three property variants read the same table created for this run.
+    String runId = UUID.randomUUID().toString().replace("-", "")
+    String paimonFileSystemProperties = """
+        'type' = 'paimon',
+        'paimon.catalog.type' = 'filesystem',
+        'warehouse' = 'oss://${oss_hdfs_bucket}/ci/paimon-oss-hdfs/${runId}',
     """
-    testQuery("paimon_fs_oss_hdfs_catalog",paimon_file_system_catalog_properties + old_oss_hdfs_storage_properties,query_table_paimon_fs,query_count_paimon_fs,true)
-    testQuery("paimon_fs_oss_hdfs_catalog",paimon_file_system_catalog_properties + old_oss_hdfs_storage_properties,query_table_paimon_fs,query_count_paimon_fs,false)
-    testQuery("paimon_fs_oss_hdfs_region_catalog",paimon_file_system_catalog_properties + usingOSSHDFSProps + old_oss_hdfs_storage_properties,query_table_paimon_fs,query_count_paimon_fs,true)
-    testQuery("paimon_fs_oss_hdfs_region_catalog",paimon_file_system_catalog_properties + usingOSSHDFSProps + old_oss_hdfs_storage_properties,query_table_paimon_fs,query_count_paimon_fs,false)
-    testQuery("paimon_fs_oss_hdfs_new_catalog",paimon_file_system_catalog_properties + new_oss_hdfs_storage_properties,query_table_paimon_fs,query_count_paimon_fs,true)
-    testQuery("paimon_fs_oss_hdfs_new_catalog",paimon_file_system_catalog_properties + new_oss_hdfs_storage_properties,query_table_paimon_fs,query_count_paimon_fs,false)
+    String paimonWriter = "paimon_oss_hdfs_writer_${runId}"
+    sql """
+        CREATE CATALOG ${paimonWriter} PROPERTIES (
+            ${paimonFileSystemProperties + new_oss_hdfs_storage_properties}
+        )
+    """
+    try {
+        sql "CREATE DATABASE ${paimonWriter}.paimon_oss_hdfs"
+        sql """
+            CREATE TABLE ${paimonWriter}.paimon_oss_hdfs.external_test_table (id INT, label STRING)
+            ENGINE=paimon PROPERTIES ("bucket" = "-1")
+        """
+        sql "INSERT INTO ${paimonWriter}.paimon_oss_hdfs.external_test_table VALUES (1, 'oss-hdfs')"
+    } finally {
+        sql "DROP CATALOG ${paimonWriter}"
+    }
+
+    def paimonReaders = [
+        legacy: old_oss_hdfs_storage_properties,
+        enabled: usingOSSHDFSProps + old_oss_hdfs_storage_properties,
+        explicit: new_oss_hdfs_storage_properties,
+    ]
+    paimonReaders.each { variant, storageProperties ->
+        for (boolean forceJniScanner : [true, false]) {
+            testQuery("paimon_oss_hdfs_${variant}_${runId}", paimonFileSystemProperties + storageProperties,
+                    "paimon_oss_hdfs.external_test_table", "1", forceJniScanner)
+        }
+    }
 
     //**************** ICEBERG FILESYSTEM ON OSS_HDFS *******************/
     String iceberg_file_system_catalog_properties = """
