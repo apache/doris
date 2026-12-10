@@ -46,7 +46,7 @@ suite("ann_topn_large_limit", "nonConcurrent") {
             for (def batch : [0, 1]) {
                 sql """INSERT INTO ann_topn_large_limit
                     SELECT number + ${batch * 64},
-                           [CAST(number + ${batch * 64} AS FLOAT), CAST(0 AS FLOAT)]
+                           array(CAST(number + ${batch * 64} AS FLOAT), CAST(0 AS FLOAT))
                     FROM numbers("number"="64")"""
                 sql "sync"
                 // Every segment has 64 candidates. Cover both sides of that boundary as well
