@@ -58,6 +58,7 @@ import org.apache.doris.statistics.model.StatisticsBuilder;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Range;
 import com.google.common.collect.Sets;
 import org.apache.commons.math3.util.Precision;
 import org.jetbrains.annotations.NotNull;
@@ -155,6 +156,9 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             throw new IllegalArgumentException("or expression abnormal: " + or);
         }
         Set<Slot> leftInputSlots = Sets.newHashSet(children.get(0).getInputSlots());
+        boolean atWorkCap = context.orEvaluationMultiplier >= MAX_OR_EVALUATION_MULTIPLIER;
+        Map<Slot, Range<ComparableLiteral>> leftBounds = atWorkCap
+                ? collectSlotBounds(children.get(0)) : null;
         Statistics leftStats = children.get(0).accept(this, context);
         // A predicate can return key column statistics whose ndv is larger than its output row count.
         // For example `a = b` on 1000 rows with ndv 1000 estimates one row but keeps ndv 1000 from the
@@ -167,6 +171,7 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
         for (int i = 1; i < children.size(); i++) {
             Expression child = children.get(i);
             Set<Slot> rightInputSlots = child.getInputSlots();
+            Map<Slot, Range<ComparableLiteral>> rightBounds = atWorkCap ? collectSlotBounds(child) : null;
             Statistics rightStats;
             double andStatsRowCount;
             if (leftStats.getRowCount() == 0) {
@@ -174,11 +179,11 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
                 // or consume the repeated-evaluation budget for its normal estimate.
                 andStatsRowCount = 0;
                 rightStats = child.accept(this, context);
-            } else if (context.orEvaluationMultiplier >= MAX_OR_EVALUATION_MULTIPLIER) {
+            } else if (atWorkCap) {
                 // This path has exhausted the repeated-evaluation budget. Estimate the branch once.
                 // Preserve a proven empty intersection before assuming independent selectivities.
                 rightStats = child.accept(this, context);
-                if (hasDisjointRanges(leftStats, rightStats, leftInputSlots, rightInputSlots)) {
+                if (hasDisjointRanges(leftStats, rightStats, leftBounds, rightBounds)) {
                     andStatsRowCount = 0;
                 } else {
                     double leftRows = leftStats.getRowCount();
@@ -230,22 +235,77 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             leftStats = orStats;
             outputStats = orStats;
             leftInputSlots.addAll(rightInputSlots);
+            if (atWorkCap) {
+                // An accumulated OR constrains a slot only if every preceding branch constrains it.
+                leftBounds.keySet().retainAll(rightBounds.keySet());
+                leftBounds.replaceAll((slot, range) -> range.span(rightBounds.get(slot)));
+            }
         }
         return outputStats;
     }
 
+    // Column statistics are estimates, not necessarily conservative bounds on the original slot
+    // (for example, reversing CAST(s AS INT) = 1 cannot constrain s to the string '1').
+    // Use only necessary constraints from direct, null-rejecting slot-to-literal comparisons.
+    private static Map<Slot, Range<ComparableLiteral>> collectSlotBounds(Expression expression) {
+        Map<Slot, Range<ComparableLiteral>> bounds = new HashMap<>();
+        for (Expression conjunct : ExpressionUtils.extractConjunction(expression)) {
+            if (!(conjunct instanceof ComparisonPredicate)) {
+                continue;
+            }
+            ComparisonPredicate comparison = (ComparisonPredicate) conjunct;
+            if (comparison.left() instanceof Literal) {
+                comparison = comparison.commute();
+            }
+            if (!(comparison.left() instanceof SlotReference)
+                    || !(comparison.right() instanceof ComparableLiteral)) {
+                continue;
+            }
+            Slot slot = (Slot) comparison.left();
+            DataType type = slot.getDataType();
+            // Require matching types and exact ordering. In particular, floating-point ordering
+            // of signed zero is not SQL comparison ordering.
+            if (!type.equals(comparison.right().getDataType())
+                    || !(type.isIntegralType() || type.isDecimalLikeType() || type.isDateLikeType())) {
+                continue;
+            }
+            ComparableLiteral literal = (ComparableLiteral) comparison.right();
+            Range<ComparableLiteral> range;
+            if (comparison instanceof LessThan) {
+                range = Range.lessThan(literal);
+            } else if (comparison instanceof LessThanEqual) {
+                range = Range.atMost(literal);
+            } else if (comparison instanceof GreaterThan) {
+                range = Range.greaterThan(literal);
+            } else if (comparison instanceof GreaterThanEqual) {
+                range = Range.atLeast(literal);
+            } else if (comparison instanceof EqualPredicate) {
+                range = Range.singleton(literal);
+            } else {
+                continue;
+            }
+            // Either constraint alone is still necessary if the conjuncts are contradictory.
+            bounds.merge(slot, range, (first, second) ->
+                    first.isConnected(second) ? first.intersection(second) : first);
+        }
+        return bounds;
+    }
+
     private static boolean hasDisjointRanges(Statistics leftStats, Statistics rightStats,
-            Set<Slot> leftInputSlots, Set<Slot> rightInputSlots) {
-        for (Slot slot : rightInputSlots) {
-            if (!leftInputSlots.contains(slot)) {
+            Map<Slot, Range<ComparableLiteral>> leftBounds, Map<Slot, Range<ComparableLiteral>> rightBounds) {
+        for (Map.Entry<Slot, Range<ComparableLiteral>> entry : rightBounds.entrySet()) {
+            Slot slot = entry.getKey();
+            Range<ComparableLiteral> leftRange = leftBounds.get(slot);
+            if (leftRange == null) {
                 continue;
             }
             ColumnStatistic left = leftStats.findColumnStatistics(slot);
             ColumnStatistic right = rightStats.findColumnStatistics(slot);
-            // Disjoint non-null ranges do not prove that the predicates are disjoint if both
-            // branches can contain NULL in this column. Unknown or invalid ranges are not proof either.
+            Range<ComparableLiteral> rightRange = entry.getValue();
+            // Retain the known-statistics guard, but prove disjointness from predicate bounds,
+            // including whether their endpoints are open or closed.
             if (hasKnownFiniteRange(left) && hasKnownFiniteRange(right)
-                    && (left.numNulls == 0 || right.numNulls == 0) && !left.hasIntersect(right)) {
+                    && (!leftRange.isConnected(rightRange) || leftRange.intersection(rightRange).isEmpty())) {
                 return true;
             }
         }

@@ -48,6 +48,7 @@ import org.apache.doris.nereids.types.DateTimeType;
 import org.apache.doris.nereids.types.DateType;
 import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.statistics.model.ColumnStatistic;
 import org.apache.doris.statistics.model.ColumnStatisticBuilder;
@@ -202,6 +203,74 @@ class FilterEstimationTest {
     }
 
     @Test
+    public void testNonInjectiveCastOrRangesAtCap() {
+        double rowCount = 375_000;
+        SlotReference s = new SlotReference("s", StringType.INSTANCE, false);
+        StringLiteral min = new StringLiteral("01");
+        StringLiteral max = new StringLiteral("02");
+        ColumnStatistic stringStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(2).setNumNulls(0)
+                .setMinValue(min.getDouble()).setMinExpr(min.toLegacyLiteral())
+                .setMaxValue(max.getDouble()).setMaxExpr(max.toLegacyLiteral()).build();
+        ColumnStatistic guardStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setNumNulls(0).setMinValue(0).setMaxValue(100).build();
+        StatisticsBuilder builder = new StatisticsBuilder().setRowCount(rowCount)
+                .putColumnStatistics(s, stringStats);
+        // CAST reverses the equality to a string bound of '1', but '01' also matches.
+        // Do not infer zero overlap from those back-propagated statistics.
+        assertOrEstimateAtCap(new EqualTo(s, min), new EqualTo(new Cast(s, IntegerType.INSTANCE),
+                new IntegerLiteral(1)), builder, guardStats, 0.75);
+    }
+
+    @Test
+    public void testStrictTouchingOrRangesAtCap() {
+        double rowCount = 400_000;
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE, false);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE, false);
+        SlotReference c = new SlotReference("c", IntegerType.INSTANCE, false);
+        ColumnStatistic columnStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setNumNulls(0).setMinValue(0).setMaxValue(100).build();
+        StatisticsBuilder builder = new StatisticsBuilder().setRowCount(rowCount)
+                .putColumnStatistics(a, columnStats).putColumnStatistics(b, columnStats)
+                .putColumnStatistics(c, columnStats);
+        Expression left = new And(new LessThan(a, new IntegerLiteral(50)),
+                new GreaterThan(b, new IntegerLiteral(10)));
+        ComparisonPredicate target = new LessThan(new IntegerLiteral(50), a);
+        Expression right = new And(target, new GreaterThan(c, new IntegerLiteral(10)));
+        // Both branches exclude 50; their shared endpoint in min/max statistics is not overlap.
+        assertPredicateEstimateAtCap(new Or(left, right), target, builder, columnStats, 0.9);
+        // A strict endpoint on just one side is enough; AND must intersect bounds on the same slot.
+        assertOrEstimateAtCap(new And(new GreaterThan(a, new IntegerLiteral(10)),
+                new LessThan(a, new IntegerLiteral(50))), new GreaterThanEqual(a, new IntegerLiteral(50)),
+                builder, columnStats, 0.9);
+        assertOrEstimateAtCap(new EqualTo(a, new IntegerLiteral(40)),
+                new EqualTo(a, new IntegerLiteral(60)), builder, columnStats, 0.02);
+    }
+
+    @Test
+    public void testAccumulatedOrBoundsAtCap() {
+        double rowCount = 1_000_000;
+        SlotReference a = new SlotReference("a", IntegerType.INSTANCE, false);
+        SlotReference b = new SlotReference("b", IntegerType.INSTANCE, false);
+        ColumnStatistic columnStats = new ColumnStatisticBuilder(rowCount)
+                .setNdv(100).setNumNulls(0).setMinValue(0).setMaxValue(100).build();
+        StatisticsBuilder builder = new StatisticsBuilder().setRowCount(rowCount)
+                .putColumnStatistics(a, columnStats).putColumnStatistics(b, columnStats);
+        ComparisonPredicate first = new LessThan(a, new IntegerLiteral(20));
+        ComparisonPredicate second = new GreaterThan(a, new IntegerLiteral(80));
+        ComparisonPredicate third = new GreaterThan(a, new IntegerLiteral(60));
+        // The accumulated left includes both ranges, so the third branch can overlap.
+        assertPredicateEstimateAtCap(new Or(Lists.newArrayList(first, second, third)), third,
+                builder, columnStats, 0.4 + 0.4 - 0.4 * 0.4);
+        // The second branch does not constrain a, so no bound on a survives their union.
+        assertPredicateEstimateAtCap(new Or(Lists.newArrayList(first, new LessThan(b, new IntegerLiteral(20)), third)),
+                third, builder, columnStats, 0.36 + 0.4 - 0.36 * 0.4);
+        // Both preceding branches constrain a below 40; the third range is disjoint.
+        assertPredicateEstimateAtCap(new Or(Lists.newArrayList(first, new LessThan(a, new IntegerLiteral(40)), third)),
+                third, builder, columnStats, 0.2 + 0.4 - 0.2 * 0.4 + 0.4);
+    }
+
+    @Test
     public void testUnknownOrInvalidRangesAtCap() {
         double rowCount = 1_000_000;
         SlotReference a = new SlotReference("a", IntegerType.INSTANCE, false);
@@ -237,7 +306,12 @@ class FilterEstimationTest {
 
     private static void assertOrEstimateAtCap(Expression left, ComparisonPredicate right,
             StatisticsBuilder builder, ColumnStatistic columnStats, double selectivity) {
-        Expression predicate = new Or(left, right);
+        assertPredicateEstimateAtCap(new Or(left, right), right, builder, columnStats, selectivity);
+    }
+
+    private static void assertPredicateEstimateAtCap(Expression predicate, ComparisonPredicate target,
+            StatisticsBuilder builder, ColumnStatistic columnStats, double selectivity) {
+        builder = new StatisticsBuilder(builder.build());
         for (int i = 0; i < 3; i++) {
             SlotReference x = new SlotReference("x" + i, IntegerType.INSTANCE, false);
             SlotReference y = new SlotReference("y" + i, IntegerType.INSTANCE, false);
@@ -248,7 +322,7 @@ class FilterEstimationTest {
             selectivity = 0.1 + 0.81 * selectivity;
         }
         Statistics input = builder.build();
-        CountingFilterEstimation estimator = new CountingFilterEstimation(right);
+        CountingFilterEstimation estimator = new CountingFilterEstimation(target);
         Assertions.assertEquals(input.getRowCount() * selectivity, estimator.estimate(predicate, input).getRowCount(),
                 0.01);
         // The inner OR runs at the cap; its right branch must not be re-estimated for overlap.
