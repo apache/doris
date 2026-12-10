@@ -25,6 +25,7 @@
 #include <string_view>
 #include <utility>
 
+#include "cloud/config.h"
 #include "common/cast_set.h"
 #include "common/config.h"
 #include "cpp/sync_point.h"
@@ -462,9 +463,24 @@ Status check_bkd_data(const doris::snii::bkd::BkdReader& reader, uint32_t crc32c
             cache_block_size);
 }
 
-// Checks bkd_data unless it passed through `check`, the index has no bkd_data,
-// snii_bkd_data_crc_check_max_bytes is 0, or bkd_data is above that limit, which keeps a cold
-// 100 MiB read off the first answer.
+// How the check of a query reads a bkd_data block that is not cached, and the passes that let the
+// query skip its check. A query that reads such a block remote-only reads the cached copy or the
+// remote copy, which every check reads too, so any pass covers it. Another query takes a remote-only
+// pass only while enable_cache_read_from_peer is off. Otherwise its read of such a block can come
+// from a peer's cache, a copy that check did not read.
+doris::snii::bkd::BkdDataCheckPolicy bkd_data_check_policy(const io::IOContext* io_ctx) {
+    using Policy = doris::snii::bkd::BkdDataCheckPolicy;
+    if (snii_doris::DorisSniiFileReader::remote_only_on_cache_miss(io_ctx)) {
+        return {.reads = Policy::kReadsRemoteOnly, .accepted = Policy::kAnyPass};
+    }
+    return {.reads = Policy::kReadsThroughCache,
+            .accepted = config::enable_cache_read_from_peer ? Policy::kReadsThroughCache
+                                                            : Policy::kAnyPass};
+}
+
+// Checks bkd_data unless a pass through `check` covers the query's reads, the index has no
+// bkd_data, snii_bkd_data_crc_check_max_bytes is 0, or bkd_data is above that limit, which keeps a
+// cold 100 MiB read off the first answer.
 // Concurrent callers share one check through `check`, and only a pass is remembered, so a skipped,
 // failed or cancelled check runs again next time. A caller waiting for another query's check stops
 // waiting once its own query is cancelled. A query cancelled by the time its check or its wait ends
@@ -475,9 +491,10 @@ Status check_bkd_data_once(const doris::snii::bkd::BkdReader& reader,
                            std::optional<uint32_t> crc32c, const io::IOContext* io_ctx,
                            RuntimeState* runtime_state, doris::snii::bkd::BkdDataCheck* check) {
     const int64_t limit = config::get_snii_bkd_data_crc_check_max_bytes();
+    const doris::snii::bkd::BkdDataCheckPolicy policy = bkd_data_check_policy(io_ctx);
     // A limit of 0 turns the check off. The size test alone would still check the 0-byte bkd_data
     // of an all-NULL column, since 0 <= 0.
-    if (check->passed() || !crc32c.has_value() || limit == 0 ||
+    if (check->passed(policy) || !crc32c.has_value() || limit == 0 ||
         !std::cmp_less_equal(reader.data_length(), limit)) {
         return Status::OK();
     }
@@ -493,7 +510,8 @@ Status check_bkd_data_once(const doris::snii::bkd::BkdReader& reader,
                 Status reason = query_cancel_reason(runtime_state);
                 cancelled = !reason.ok();
                 return reason;
-            });
+            },
+            policy);
     if (cancelled) {
         return status;
     }
@@ -591,11 +609,9 @@ Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> IndexFileReader::open_sni
                 fmt::format("SNII BKD index {} in {}: ", index_meta->index_id(),
                             InvertedIndexDescriptor::get_index_file_path_v2(_index_path_prefix)))));
     }
-    // The searcher reads the file this segment's reader saw pass, so once cached it does not
-    // check that file again.
-    if (bkd_data_check->passed()) {
-        searcher->data_check.mark_passed();
-    }
+    // The searcher reads the file whose checks this segment's reader saw pass, so once cached it
+    // keeps those passes.
+    searcher->data_check.mark_passed(bkd_data_check->passes());
     return searcher;
 }
 

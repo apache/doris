@@ -45,6 +45,7 @@
 #include "common/exception.h"
 #include "common/status.h"
 #include "cpp/sync_point.h"
+#include "io/cache/remote_scan_cache_write_limiter.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
 #include "runtime/memory/cache_manager.h"
@@ -515,6 +516,8 @@ public:
     }
     const IndexQueryContextPtr& context() { return _context; }
     const OlapReaderStatistics& stats() const { return _stats; }
+    // The IO context of the query's reads.
+    io::IOContext& io_ctx() { return _io_ctx; }
     // Cancels the query with `reason`, as the fragment does.
     void cancel(const Status& reason) { _runtime_state.cancel(reason); }
 
@@ -1680,6 +1683,110 @@ TEST_F(SniiBkdAdapterTest, CancelledQueryStopsTheCheckOfACachedSearcher) {
     EXPECT_TRUE(answered.rows == brute_force(rows, 0, std::numeric_limits<int64_t>::max()));
 }
 
+// Makes the SNII reads of `fixture`'s query skip the file cache write on a miss, as the session
+// variable inverted_index_snii_read_no_write_file_cache does.
+void read_without_writing_the_file_cache(QueryContextFixture* fixture) {
+    fixture->io_ctx().reader_type = ReaderType::READER_QUERY;
+    fixture->io_ctx().inverted_index_snii_read_no_write_file_cache = true;
+}
+
+// A query that reads uncached blocks remote-only checks bkd_data without filling the file cache.
+// While peer reads are on, another query's read of such a block can come from a peer's cache, a copy
+// that check did not read, so that query checks bkd_data again. Its pass, read through the cache,
+// covers both kinds of query.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, RemoteOnlyPassDoesNotCoverAQueryThatMayReadAPeerCache) {
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_remote_only_peer_reads");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+
+    test::set_config(config::enable_cache_read_from_peer, true);
+    QueryContextFixture remote_only;
+    read_without_writing_the_file_cache(&remote_only);
+    QueryContextFixture through_cache;
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    EXPECT_FALSE(bkd_data_check_reads(reader, &remote_only, data).empty());
+    EXPECT_TRUE(bkd_data_check_reads(reader, &remote_only, data).empty());
+    EXPECT_FALSE(bkd_data_check_reads(reader, &through_cache, data).empty());
+    EXPECT_TRUE(bkd_data_check_reads(reader, &through_cache, data).empty());
+    EXPECT_TRUE(bkd_data_check_reads(reader, &remote_only, data).empty());
+}
+
+// While peer reads are off, a query that writes the file cache also reads an uncached block from
+// remote storage, so a remote-only pass covers it. Once peer reads are turned on, such a query checks
+// bkd_data again.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, RemoteOnlyPassCoversOtherQueriesUntilPeerReadsAreOn) {
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_remote_only_no_peer_reads");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+
+    test::set_config(config::enable_cache_read_from_peer, false);
+    QueryContextFixture remote_only;
+    read_without_writing_the_file_cache(&remote_only);
+    QueryContextFixture through_cache;
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    EXPECT_FALSE(bkd_data_check_reads(reader, &remote_only, data).empty());
+    EXPECT_TRUE(bkd_data_check_reads(reader, &through_cache, data).empty());
+
+    test::set_config(config::enable_cache_read_from_peer, true);
+    EXPECT_FALSE(bkd_data_check_reads(reader, &through_cache, data).empty());
+    EXPECT_TRUE(bkd_data_check_reads(reader, &through_cache, data).empty());
+}
+
+// A query whose scan has spent its file cache write budget reads uncached blocks remote-only too, so
+// its pass does not cover a query that may read a peer's cache.
+TEST_F(SniiBkdAdapterTest, CheckAfterTheCacheWriteBudgetIsSpentIsARemoteOnlyPass) {
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_spent_cache_write_budget");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+
+    test::set_config(config::enable_cache_read_from_peer, true);
+    io::RemoteScanCacheWriteLimiter spent_budget(TUniqueId(), /*threshold_bytes=*/0);
+    ASSERT_TRUE(spent_budget.remote_only_on_miss());
+    QueryContextFixture budgeted;
+    budgeted.io_ctx().remote_scan_cache_write_limiter = &spent_budget;
+    QueryContextFixture through_cache;
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    EXPECT_FALSE(bkd_data_check_reads(reader, &budgeted, data).empty());
+    EXPECT_FALSE(bkd_data_check_reads(reader, &through_cache, data).empty());
+}
+
+// A searcher cached by a remote-only query keeps that query's pass, so its first use by a query that
+// may read a peer's cache checks bkd_data at the cache hit, and later uses do not.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, CachedSearcherKeepsHowItsCheckRead) {
+    ScopedSearcherCache searcher_cache;
+    const std::vector<Row> rows = sample_rows(3000, 500);
+    const std::string path = test_path("crc_cached_remote_only_pass");
+    write_segment(path, _meta, rows);
+    NamedBlobFileRef data;
+    ASSERT_NO_FATAL_FAILURE(sealed_bkd_file(path, "bkd_data", &data));
+    ASSERT_GT(data.length, 0U);
+
+    test::set_config(config::enable_cache_read_from_peer, true);
+    QueryContextFixture remote_only(/*enable_searcher_cache=*/true);
+    read_without_writing_the_file_cache(&remote_only);
+    QueryContextFixture through_cache(/*enable_searcher_cache=*/true);
+    auto reader = SniiBkdIndexReader::create_shared(&_meta, open_file_reader(path), rows.size());
+    EXPECT_FALSE(bkd_data_check_reads(reader, &remote_only, data).empty());
+    ASSERT_TRUE(searcher_cached(reader));
+    EXPECT_TRUE(bkd_data_check_reads(reader, &remote_only, data).empty());
+    EXPECT_FALSE(bkd_data_check_reads(reader, &through_cache, data).empty());
+    EXPECT_TRUE(bkd_data_check_reads(reader, &through_cache, data).empty());
+    EXPECT_EQ(through_cache.stats().inverted_index_searcher_cache_hit, 2);
+    EXPECT_EQ(through_cache.stats().inverted_index_searcher_cache_miss, 0);
+}
+
 // Bounds every wait of the concurrency tests below, so a failing test stops instead of hanging.
 constexpr auto kProbeWaitLimit = std::chrono::seconds(60);
 constexpr size_t kConcurrentOpens = 4;
@@ -2377,6 +2484,79 @@ TEST_F(SniiBkdAdapterTest, WaiterCancelledAsTheCheckPassesReturnsItsCancelReason
     EXPECT_FALSE(checked);
     EXPECT_TRUE(leader_status.ok()) << leader_status.to_string();
     EXPECT_TRUE(check.passed());
+}
+
+// A caller that may read a peer's cache waits for a remote-only check instead of checking beside it,
+// then checks bkd_data after that check passes, since that pass does not cover it.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST_F(SniiBkdAdapterTest, WaiterThatCannotTakeAPassChecksAfterTheCheckItWaitedFor) {
+    using Policy = ::doris::snii::bkd::BkdDataCheckPolicy;
+    ::doris::snii::bkd::BkdDataCheck check;
+    const auto deadline = std::chrono::steady_clock::now() + kProbeWaitLimit;
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool first_check_started = false;
+    bool pass_first_check = false;
+    bool first_check_ended = false;
+    bool waiter_waiting = false;
+    size_t second_checks = 0;
+    bool second_checked_after_the_first = false;
+
+    const auto remote_only_check = [&](bool* /*stopped*/) {
+        std::unique_lock lock(mutex);
+        first_check_started = true;
+        changed.notify_all();
+        changed.wait_until(lock, deadline, [&] { return pass_first_check; });
+        first_check_ended = true;
+        return Status::OK();
+    };
+    const auto through_cache_check = [&](bool* /*stopped*/) {
+        std::scoped_lock lock(mutex);
+        ++second_checks;
+        second_checked_after_the_first = first_check_ended;
+        return Status::OK();
+    };
+    // Stops the waiter at the deadline, so a check that never ends fails the test instead of hanging.
+    const auto note_waiting = [&] {
+        std::scoped_lock lock(mutex);
+        waiter_waiting = true;
+        changed.notify_all();
+        return std::chrono::steady_clock::now() < deadline
+                       ? Status::OK()
+                       : Status::TimedOut("the test stopped waiting for the check");
+    };
+
+    Status leader_status;
+    std::thread leader([&] {
+        SCOPED_INIT_THREAD_CONTEXT();
+        leader_status =
+                check.run(remote_only_check, [] { return Status::OK(); },
+                          {.reads = Policy::kReadsRemoteOnly, .accepted = Policy::kAnyPass});
+    });
+    std::unique_lock lock(mutex);
+    EXPECT_TRUE(changed.wait_until(lock, deadline, [&] { return first_check_started; }));
+    lock.unlock();
+    Status waiter_status;
+    std::thread waiter([&] {
+        SCOPED_INIT_THREAD_CONTEXT();
+        waiter_status = check.run(
+                through_cache_check, note_waiting,
+                {.reads = Policy::kReadsThroughCache, .accepted = Policy::kReadsThroughCache});
+    });
+    lock.lock();
+    EXPECT_TRUE(changed.wait_until(lock, deadline, [&] { return waiter_waiting; }));
+    EXPECT_EQ(second_checks, 0U);
+    pass_first_check = true;
+    changed.notify_all();
+    lock.unlock();
+    leader.join();
+    waiter.join();
+
+    EXPECT_TRUE(leader_status.ok()) << leader_status.to_string();
+    EXPECT_TRUE(waiter_status.ok()) << waiter_status.to_string();
+    EXPECT_EQ(second_checks, 1U);
+    EXPECT_TRUE(second_checked_after_the_first);
+    EXPECT_EQ(check.passes(), Policy::kAnyPass);
 }
 
 // A hand-made BKD of kCraftedRows rows, kCraftedPointsPerLeaf points per leaf:

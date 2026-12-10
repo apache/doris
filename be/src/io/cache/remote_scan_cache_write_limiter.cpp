@@ -20,12 +20,21 @@
 #include <bvar/bvar.h>
 
 #include "common/logging.h"
+#include "io/io_common.h"
 #include "util/uid_util.h"
 
 namespace doris::io {
 
 bvar::Adder<uint64_t> g_remote_scan_no_write_file_cache_query_total(
         "remote_scan_no_write_file_cache_query_total");
+
+bool use_remote_only_on_cache_miss(const IOContext* io_ctx) {
+    if (io_ctx->file_cache_miss_policy == FileCacheMissPolicy::REMOTE_ONLY_ON_MISS) {
+        return true;
+    }
+    auto* limiter = io_ctx->remote_scan_cache_write_limiter;
+    return limiter != nullptr && limiter->remote_only_on_miss();
+}
 
 RemoteScanCacheWriteLimiter::RemoteScanCacheWriteLimiter(TUniqueId query_id,
                                                          int64_t threshold_bytes)

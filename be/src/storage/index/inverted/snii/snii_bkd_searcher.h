@@ -38,6 +38,20 @@
 // metadata, so it rides along.
 namespace doris::snii::bkd {
 
+// How a caller's check of bkd_data reads a file cache block that is not cached, and the passes of
+// other checks that let the caller skip its own. Each way of reading is one bit of a set of passes.
+struct BkdDataCheckPolicy {
+    // Through the cache, which then holds the copy the check read.
+    static constexpr uint8_t kReadsThroughCache = 1;
+    // From remote storage without writing the cache.
+    static constexpr uint8_t kReadsRemoteOnly = 2;
+    static constexpr uint8_t kAnyPass = kReadsThroughCache | kReadsRemoteOnly;
+
+    uint8_t reads = kReadsThroughCache;
+    // Always includes `reads`.
+    uint8_t accepted = kReadsThroughCache;
+};
+
 // Lets the opens and cache hits of one index check its bkd_data one at a time, and remembers a
 // pass. A caller that arrives during another caller's check waits for it, then returns OK if it
 // passed and its status if the checksum did not match. Any other result belongs to the query that
@@ -49,26 +63,40 @@ namespace doris::snii::bkd {
 // ended before the waiter woke. A failure is not remembered: a caller that arrives after a check
 // ended checks again.
 //
+// A pass also records how its check read the file cache blocks that were not cached, which decides
+// the callers it covers. A caller that waited for a pass it cannot take checks bkd_data next, as a
+// caller arriving after that check would.
+//
 // Example: opens A, B and C of one index arrive together. A checks while B and C wait. If A's query
 // is cancelled, A returns its cancel reason, B checks bkd_data, and C takes B's pass. If A's read
-// fails instead, B and C check bkd_data at the same time.
+// fails instead, B and C check bkd_data at the same time. If A reads remote-only and passes, B, a
+// query that may read a peer's cache, checks bkd_data next, and C, another remote-only query, takes
+// A's pass.
 class BkdDataCheck {
 public:
     // Checks bkd_data once, and sets `*stopped` if it stopped early for its caller's query, as
     // `stop` would.
     using Check = std::function<Status(bool* stopped)>;
+    using Policy = BkdDataCheckPolicy;
 
-    bool passed() const { return _passed.load(std::memory_order_acquire); }
+    // Whether a pass lets a caller with `policy` skip its check.
+    bool passed(const Policy& policy = {}) const {
+        return (_passes.load(std::memory_order_acquire) & policy.accepted) != 0;
+    }
 
-    // Records a pass of the same file seen through another BkdDataCheck, before this one is shared.
-    void mark_passed() { _passed.store(true, std::memory_order_release); }
+    // The passes recorded so far, as a set of the ways of reading above.
+    uint8_t passes() const { return _passes.load(std::memory_order_acquire); }
 
-    // Runs `check` unless bkd_data passed already. While another caller's check runs, calls `stop`
-    // when it starts waiting, then every few milliseconds and once more when that check ends, and
-    // returns the first non-OK status it gives, such as the cancel reason of the caller's query.
-    Status run(const Check& check, const std::function<Status()>& stop) {
+    // Records passes of the same file seen through another BkdDataCheck, before this one is shared.
+    void mark_passed(uint8_t passes) { _passes.fetch_or(passes, std::memory_order_release); }
+
+    // Runs `check` unless a pass lets this caller skip it. While another caller's check runs, calls
+    // `stop` when it starts waiting, then every few milliseconds and once more when that check ends,
+    // and returns the first non-OK status it gives, such as the cancel reason of the caller's query.
+    Status run(const Check& check, const std::function<Status()>& stop, const Policy& policy = {}) {
+        DCHECK((policy.accepted & policy.reads) != 0);
         std::unique_lock lock(_mutex);
-        while (!passed()) {
+        while (!passed(policy)) {
             if (_running == nullptr) {
                 auto attempt = std::make_shared<Attempt>();
                 _running = attempt;
@@ -81,10 +109,10 @@ public:
                     // A check that throws, such as at a memory limit, ends without an answer, so a
                     // waiter checks bkd_data instead of waiting forever. Ending it allocates
                     // nothing, so a second allocation failure cannot leave it running for good.
-                    _end_check(attempt.get(), /*answer=*/nullptr);
+                    _end_check(attempt.get(), /*answer=*/nullptr, policy.reads);
                     throw;
                 }
-                _end_check(attempt.get(), stopped ? nullptr : &status);
+                _end_check(attempt.get(), stopped ? nullptr : &status, policy.reads);
                 return status;
             }
             // Keeps the check this caller waits for: how it ended decides what this caller does,
@@ -106,8 +134,10 @@ public:
             }
             if (attempt->waiters_check_at_once) {
                 lock.unlock();
-                return _check_without_waiting(check);
+                return _check_without_waiting(check, policy.reads);
             }
+            // A pass this caller cannot take, such as a remote-only pass for a query that may read
+            // a peer's cache, leaves passed(policy) false, so the loop has this caller check next.
         }
         return Status::OK();
     }
@@ -124,12 +154,13 @@ private:
         bool waiters_check_at_once = false;
     };
 
-    // Checks bkd_data beside the other waiters released by the same failure, and remembers a pass.
-    Status _check_without_waiting(const Check& check) {
+    // Checks bkd_data beside the other waiters released by the same failure, and remembers a pass
+    // made with `reads`.
+    Status _check_without_waiting(const Check& check, uint8_t reads) {
         bool stopped = false;
         Status status = check(&stopped);
         if (status.ok()) {
-            _passed.store(true, std::memory_order_release);
+            _passes.fetch_or(reads, std::memory_order_release);
         }
         return status;
     }
@@ -138,8 +169,9 @@ private:
     // OK is a pass, and INVERTED_INDEX_FILE_CORRUPTED is a checksum mismatch, the answer of the
     // waiters too. A stopped check gives no answer even with that code: a query cancelled because
     // another of its indexes is corrupt must not fail the waiters on this healthy one. Without an
-    // answer one waiter checks bkd_data, and after any other failure they all do.
-    void _end_check(Attempt* attempt, const Status* answer) {
+    // answer one waiter checks bkd_data, and after any other failure they all do. A pass is
+    // recorded with `reads`, how the check read.
+    void _end_check(Attempt* attempt, const Status* answer, uint8_t reads) {
         std::scoped_lock guard(_mutex);
         // DORIS_CHECK's streaming failure branch deliberately expands to an unbraced else.
         // NOLINTNEXTLINE(readability-inconsistent-ifelse-braces)
@@ -150,7 +182,7 @@ private:
         attempt->ended = true;
         if (answer != nullptr) {
             if (answer->ok()) {
-                _passed.store(true, std::memory_order_release);
+                _passes.fetch_or(reads, std::memory_order_release);
             } else if (answer->is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) {
                 attempt->mismatch = *answer;
             } else {
@@ -160,7 +192,8 @@ private:
         _ended.notify_all();
     }
 
-    std::atomic<bool> _passed {false};
+    // The ways of reading of the checks that passed.
+    std::atomic<uint8_t> _passes {0};
     std::mutex _mutex;
     std::condition_variable _ended;
     // The check running now, null when none runs. Guarded by _mutex.

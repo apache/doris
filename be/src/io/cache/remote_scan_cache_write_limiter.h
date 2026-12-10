@@ -25,6 +25,13 @@
 
 namespace doris::io {
 
+struct IOContext;
+
+// Whether a read under `io_ctx` reads a file cache block that is not cached from remote storage
+// without writing it to the cache: by its miss policy, or because the scan spent its cache write
+// budget.
+bool use_remote_only_on_cache_miss(const IOContext* io_ctx);
+
 class RemoteScanCacheWriteLimiter {
 public:
     RemoteScanCacheWriteLimiter(TUniqueId query_id, int64_t threshold_bytes);

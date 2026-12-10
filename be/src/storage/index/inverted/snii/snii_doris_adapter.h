@@ -83,6 +83,10 @@ public:
                       index_query::IoReadResult* outs) override;
     uint64_t size() const override;
 
+    // Whether an SNII read under `io_ctx` reads a file cache block that is not cached from remote
+    // storage without writing it to the cache.
+    static bool remote_only_on_cache_miss(const io::IOContext* io_ctx);
+
     // Test-only: inject (or clear with nullptr) the thread pool used to fan out
     // batch segment reads. nullptr (default) routes to the BE buffered-reader
     // prefetch pool when ExecEnv is ready, otherwise a serial fallback.
