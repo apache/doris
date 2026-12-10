@@ -6389,7 +6389,15 @@ TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_1) {
         };
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    // The monitor thread corrects the config on its first round, which a loaded machine may not
+    // schedule within a fixed short sleep: wait for the correction instead. It sets enter, then
+    // exit, so wait for the exit value.
+    for (int i = 0; i < 10000; i++) {
+        if (config::file_cache_exit_disk_resource_limit_mode_percent == 80) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
     EXPECT_EQ(config::file_cache_enter_disk_resource_limit_mode_percent, 88);
     EXPECT_EQ(config::file_cache_exit_disk_resource_limit_mode_percent, 80);
     if (fs::exists(cache_base_path)) {

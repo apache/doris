@@ -238,22 +238,15 @@ Status FSFileCacheStorage::get_or_create_file_writer(const FileCacheKey& key, Fi
     std::string tmp_file = get_path_in_local_cache_v3(dir, key.offset, true);
     FileWriterPtr file_writer;
     FileWriterOptions opts {.sync_file_data = false};
-    // The removal of the last block of another offset under this hash may rmdir the directory
-    // between create_directory and create_file. Removals run concurrently, outside the cache
-    // lock, so two of them can do that in a row; recreate the directory a few times.
-    constexpr int kMaxAttempts = 4;
-    for (int attempt = 1;; ++attempt) {
+    {
+        // The removal of the last block of another offset under this hash removes the directory
+        // once it is empty. Hold the key directory lock until the tmp file makes it non-empty.
+        std::lock_guard dir_lock(key_dir_lock_of(key.hash));
         auto st = fs->create_directory(dir, false);
         if (!st.ok() && !st.is<ErrorCode::ALREADY_EXIST>()) {
             return st;
         }
-        st = fs->create_file(tmp_file, &file_writer, &opts);
-        if (st.ok()) {
-            break;
-        }
-        if (attempt == kMaxAttempts || !st.is<ErrorCode::NOT_FOUND>()) {
-            return st;
-        }
+        RETURN_IF_ERROR(fs->create_file(tmp_file, &file_writer, &opts));
     }
     *writer = file_writer.get();
     shard.map.emplace(file_writer_map_key, std::move(file_writer));
@@ -461,6 +454,9 @@ Status FSFileCacheStorage::remove(const FileCacheKey& key) {
     BlockMetaKey mkey(key.meta.tablet_id, UInt128Wrapper(key.hash), key.offset);
     _meta_store->delete_key(mkey);
 
+    // A writer of another offset under this hash may be between creating the directory and its
+    // tmp file: see key_dir_lock_of().
+    std::lock_guard dir_lock(key_dir_lock_of(key.hash));
     remove_directory_if_empty(fs, v3_dir);
     if (v2_dir != v3_dir) {
         remove_directory_if_empty(fs, v2_dir);
