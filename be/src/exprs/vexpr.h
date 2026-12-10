@@ -39,6 +39,7 @@
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_ipv6.h"
 #include "core/data_type/define_primitive_type.h"
+#include "core/data_type/primitive_type_thrift.h"
 #include "core/extended_types.h"
 #include "core/string_view.h"
 #include "core/types.h"

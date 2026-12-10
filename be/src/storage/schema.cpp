@@ -36,7 +36,9 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/data_type/primitive_type.h"
+#include "core/data_type/primitive_type_thrift.h"
 #include "runtime/descriptors.h"
+#include "storage/tablet/tablet_schema_thrift.h"
 
 namespace doris {
 
@@ -112,8 +114,8 @@ void set_type_from_data_type(const DataTypePtr& data_type, TabletColumn* column)
     default:
         break;
     }
-    column->set_length(cast_set<int32_t>(
-            TabletColumn::get_field_length_by_type(to_thrift(primitive_type), string_length)));
+    column->set_length(
+            cast_set<int32_t>(get_field_length_by_type(to_thrift(primitive_type), string_length)));
 }
 
 } // namespace

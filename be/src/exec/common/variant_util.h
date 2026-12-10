@@ -17,7 +17,6 @@
 
 #pragma once
 
-#include <gen_cpp/Descriptors_types.h>
 #include <parallel_hashmap/phmap.h>
 
 #include <cstddef>

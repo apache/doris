@@ -19,7 +19,6 @@
 
 #include <gen_cpp/Metrics_types.h>
 #include <gen_cpp/Opcodes_types.h>
-#include <gen_cpp/Types_types.h>
 #include <glog/logging.h>
 
 #include <cstdint>
@@ -272,11 +271,7 @@ constexpr bool is_number(PrimitiveType type) {
     return is_int_or_bool(type) || is_float_or_double(type) || is_decimal(type);
 }
 
-PrimitiveType thrift_to_type(TPrimitiveType::type ttype);
-TPrimitiveType::type to_thrift(PrimitiveType ptype);
 std::string type_to_string(PrimitiveType t);
-TTypeDesc gen_type_desc(const TPrimitiveType::type val);
-TTypeDesc gen_type_desc(const TPrimitiveType::type val, const std::string& name);
 
 template <PrimitiveType type>
 constexpr PrimitiveType PredicateEvaluateType = is_variant_string_type(type) ? TYPE_STRING : type;
@@ -526,19 +521,5 @@ struct PrimitiveTypeTraits<TYPE_UINT64> {
     using DataType = DataTypeUInt64;
     using ColumnType = ColumnOffset64;
 };
-
-inline TTypeDesc create_type_desc(PrimitiveType type, int precision = 0, int scale = 0) {
-    TTypeDesc type_desc;
-    std::vector<TTypeNode> node_type;
-    node_type.emplace_back();
-    TScalarType scalarType;
-    scalarType.__set_type(to_thrift(type));
-    scalarType.__set_len(-1);
-    scalarType.__set_precision(precision);
-    scalarType.__set_scale(scale);
-    node_type.back().__set_scalar_type(scalarType);
-    type_desc.__set_types(node_type);
-    return type_desc;
-}
 
 } // namespace doris

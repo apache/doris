@@ -70,6 +70,7 @@
 #include "exprs/vslot_ref.h"
 #include "io/fs/file_reader.h"
 #include "io/fs/read_ahead_io_resources.h"
+#include "io/fs/read_ahead_metrics.h"
 #include "io/io_common.h"
 #include "runtime/exec_env.h"
 #include "runtime/query_context.h"
