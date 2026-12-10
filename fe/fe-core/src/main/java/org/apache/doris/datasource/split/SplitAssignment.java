@@ -551,6 +551,10 @@ public class SplitAssignment {
         return queue == null ? null : queue.awaitSplit(waitNanos, this);
     }
 
+    void bindBlobReadResources(List<TScanRangeLocations> ranges) {
+        splitGenerator.bindBlobReadResources(ranges);
+    }
+
     AssignmentQueue getAssignedSplits(Backend backend) throws UserException {
         synchronized (readinessLock) {
             if (exception != null) {

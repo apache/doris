@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include "exec/operator/nested_loop_join_probe_operator.h"
+
 #include <gtest/gtest.h>
 
 #include <cstddef>
@@ -26,8 +28,82 @@
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "exec/operator/join_test_helper.h"
+#include "exprs/vslot_ref.h"
+#include "runtime/descriptor_helper.h"
+#include "testutil/mock/mock_operators.h"
 
 namespace doris {
+
+class PreparedBlockableNLJExpr final : public VSlotRef {
+public:
+    explicit PreparedBlockableNLJExpr(bool blockable)
+            : VSlotRef(0, 0, 0, std::make_shared<DataTypeInt32>(), "value"), _blocks(blockable) {}
+
+    bool is_blockable() const override { return _blocks && _prepare_finished; }
+
+private:
+    bool _blocks;
+};
+
+class NLJPredicateBlockableTest : public testing::Test {
+protected:
+    void SetUp() override { helper.SetUp(); }
+    void TearDown() override { helper.TearDown(); }
+    JoinTestHelper helper;
+};
+
+TEST_F(NLJPredicateBlockableTest, ClassifiesPreparedJoinAndMarkPredicates) {
+    TDescriptorTableBuilder descriptors;
+    for (int child = 0; child < 2; ++child) {
+        TTupleDescriptorBuilder()
+                .add_slot(TSlotDescriptorBuilder().type(TYPE_INT).nullable(false).build())
+                .build(&descriptors);
+    }
+    TTupleDescriptorBuilder()
+            .add_slot(TSlotDescriptorBuilder().type(TYPE_BOOLEAN).nullable(true).build())
+            .build(&descriptors);
+    DescriptorTbl* desc_tbl = nullptr;
+    ASSERT_TRUE(
+            DescriptorTbl::create(helper.obj_pool.get(), descriptors.desc_tbl(), &desc_tbl).ok());
+    auto* state = helper.runtime_state.get();
+    state->set_desc_tbl(desc_tbl);
+    DummySinkOperatorX sink(0, 0, 0);
+    state->emplace_sink_local_state(0, DummySinkLocalState::create_unique(&sink, state));
+    ASSERT_FALSE(state->get_sink_local_state()->is_blockable());
+    for (bool join_blocks : {false, true}) {
+        for (bool mark_blocks : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "join=" << join_blocks << ", mark=" << mark_blocks);
+            TPlanNode node;
+            node.__set_node_id(0);
+            node.__set_node_type(TPlanNodeType::CROSS_JOIN_NODE);
+            node.__set_num_children(2);
+            node.__set_limit(-1);
+            node.__set_row_tuples({0, 1, 2});
+            TNestedLoopJoinNode join;
+            join.__set_join_op(TJoinOp::LEFT_SEMI_JOIN);
+            join.__set_is_mark(true);
+            join.__set_vintermediate_tuple_id_list({0, 1, 2});
+            node.__set_nested_loop_join_node(join);
+            auto probe = std::make_shared<NestedLoopJoinProbeOperatorX>(helper.obj_pool.get(), node,
+                                                                        0, *desc_tbl);
+            auto left = std::make_shared<MockSourceOperator>();
+            left->_row_descriptor = RowDescriptor(*desc_tbl, {0});
+            auto right = std::make_shared<MockSourceOperator>();
+            right->_row_descriptor = RowDescriptor(*desc_tbl, {1});
+            ASSERT_TRUE(probe->set_child(left).ok());
+            ASSERT_TRUE(probe->set_child(right).ok());
+            ASSERT_TRUE(probe->init(node, state).ok());
+            probe->_join_conjuncts = {VExprContext::create_shared(
+                    std::make_shared<PreparedBlockableNLJExpr>(join_blocks))};
+            probe->_mark_join_conjuncts = {VExprContext::create_shared(
+                    std::make_shared<PreparedBlockableNLJExpr>(mark_blocks))};
+            ASSERT_FALSE(probe->is_blockable(state));
+            ASSERT_TRUE(probe->prepare(state).ok());
+            EXPECT_EQ(join_blocks || mark_blocks, probe->is_blockable(state));
+        }
+    }
+}
 
 class NLJAppendProbeDataWithNullTest : public testing::Test {};
 

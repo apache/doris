@@ -31,6 +31,35 @@ import org.junit.jupiter.api.Test;
 import java.util.Arrays;
 
 public class PaimonReadTypeProjectionTest {
+    @Test
+    public void detectsBlobInCollectionOnlyAndNestedProjections() {
+        DataType[] blobTypes = {DataTypes.BLOB(), DataTypes.ARRAY(DataTypes.BLOB()),
+                DataTypes.MAP(DataTypes.STRING(), DataTypes.BLOB()),
+                DataTypes.ROW(new DataField(7, "payload", DataTypes.BLOB())),
+                DataTypes.ARRAY(DataTypes.ROW(new DataField(8, "payload", DataTypes.BLOB()))),
+                DataTypes.MAP(DataTypes.STRING(), DataTypes.ARRAY(DataTypes.BLOB()))};
+        for (DataType type : blobTypes) {
+            Assertions.assertTrue(PaimonTypeUtils.containsBlob(type), type.toString());
+        }
+        DataType[] ordinaryTypes = {DataTypes.BYTES(), DataTypes.STRING(),
+                DataTypes.ARRAY(DataTypes.BYTES()), DataTypes.MAP(DataTypes.STRING(), DataTypes.BYTES()),
+                DataTypes.ROW(new DataField(7, "payload", DataTypes.BYTES()))};
+        for (DataType type : ordinaryTypes) {
+            Assertions.assertFalse(PaimonTypeUtils.containsBlob(type), type.toString());
+        }
+    }
+
+    @Test
+    public void fileProjectionRetainsLogicalBlobInsideCollections() {
+        DataType[] sources = {DataTypes.BLOB(), DataTypes.ARRAY(DataTypes.BLOB()),
+                DataTypes.MAP(DataTypes.STRING(), DataTypes.BLOB()),
+                DataTypes.ROW(new DataField(7, "payload", DataTypes.BLOB()))};
+        String[] types = {"file", "array<file>", "map<string,file>", "struct<payload:file>"};
+        for (int i = 0; i < sources.length; i++) {
+            Assertions.assertEquals(sources[i], PaimonReadTypeProjection.project(
+                    sources[i], ColumnType.parseType("payload", types[i])));
+        }
+    }
 
     @Test
     public void projectNestedRowArrayAndMapKeepingPaimonIdentity() {

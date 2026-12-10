@@ -1118,6 +1118,10 @@ Status NestedLoopJoinProbeOperatorX::prepare(RuntimeState* state) {
     for (auto& conjunct : _mark_join_conjuncts) {
         RETURN_IF_ERROR(conjunct->prepare(state, join_row_desc()));
     }
+    // A mixed-input ON predicate can retain fl_get_binary(IF(left.id > right.id, ...))
+    // inside the join. These prepared predicates execute here, outside base projections.
+    _blockable |= VExpr::contains_blockable_function(_join_conjuncts) ||
+                  VExpr::contains_blockable_function(_mark_join_conjuncts);
     _num_probe_side_columns = _child->operator_row_desc_after_projection().num_slots();
     _num_build_side_columns = _build_side_child->operator_row_desc_after_projection().num_slots();
     for (const auto& conjunct : _join_conjuncts) {

@@ -469,6 +469,10 @@ struct TPaimonFileDesc {
     23: optional i64 anchor_row_count
     // Reserved for the per-split Paimon primary-key vector search payload in #69493.
     24: optional TPaimonVectorPayload vector_payload;
+    // Physical BLOB descriptors in primary-key Parquet files, aligned with branch-4.1.
+    25: optional list<i32> blob_descriptor_field_ids;
+    // Query-scoped BLOB resource selected by FE for this split's cache policy.
+    26: optional i32 blob_read_source_id;
 }
 
 struct TTrinoConnectorFileDesc {
@@ -668,10 +672,12 @@ union TExternalSearchQuery {
 // A catalog/S3 range reads fragments from a fixed snapshot. A local TVF range uses version zero
 // without fragment_ids to open the latest snapshot and scan the whole dataset on its selected BE.
 struct TLanceFileDesc {
+    // Deprecated: use TLanceScanParams.dataset_uri. Kept for legacy readers and old-FE plans.
     // URI of the Lance dataset (s3://..., file:///..., etc.)
     1: optional string dataset_uri
     // Specific fragment IDs to read (for split-level parallelism)
     2: optional list<i64> fragment_ids
+    // Deprecated: use TLanceScanParams.version. Kept for legacy readers and old-FE plans.
     // Dataset version for time travel
     3: optional i64 version
     // Per-split row limit pushed down from the query LIMIT. Each scanner returns at
@@ -884,6 +890,41 @@ struct TLanceScanParams {
     // with a static option set, so credentials that expire mid-scan are not re-vended. Renewal
     // needs a refresh channel of its own, which this field is not.
     3: optional map<string, string> lance_storage_options
+    // Common dataset identity and fixed snapshot used by query-scoped BLOB resources.
+    4: optional string dataset_uri
+    5: optional i64 version
+}
+
+// Query-local BLOB read configuration, sent to every participating BE.
+struct TLanceBlobResource {
+    1: optional string dataset_uri
+    2: optional i64 version
+    3: optional string column_name
+    4: optional map<string, string> storage_options
+}
+
+// Native and JNI Paimon descriptors read raw payload ranges through FileFactory.
+struct TPaimonBlobResource {
+    1: optional Types.TFileType file_type
+    2: optional map<string, string> properties
+    3: optional THdfsParams hdfs_params
+    4: optional list<Types.TNetworkAddress> broker_addresses
+    6: optional bool file_cache_admission = true
+}
+
+enum TBlobReadProvider {
+    LANCE = 1,
+    PAIMON = 2
+}
+
+// A connector declares resources in its scan params; FE assigns query-wide IDs before serialization.
+// Exactly one provider must be set. The public FILE fields carry Paimon ranges, while Lance uses
+// the existing internal row-ID column. Access configuration never travels in FILE values.
+struct TBlobReadResource {
+    1: optional i32 source_id
+    2: optional TBlobReadProvider provider
+    3: optional TLanceBlobResource lance_resource
+    4: optional TPaimonBlobResource paimon_resource
 }
 
 struct TFileScanRangeParams {
@@ -986,6 +1027,8 @@ struct TFileScanRangeParams {
     42: optional TExternalSearchRequest external_search_request
     // FE-pinned Paimon table, shared by all Rust splits in this scan node.
     43: optional Descriptors.TPaimonTableDesc paimon_table_desc
+    // Provider-owned keys (e.g. a column name); values receive query-wide source IDs from FE.
+    44: optional map<string, TBlobReadResource> blob_read_resources
 }
 
 struct TFileRangeDesc {

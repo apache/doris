@@ -279,6 +279,13 @@ Status OperatorXBase::prepare(RuntimeState* state) {
         (has_projection() && VExpr::contains_blockable_function(_projection->projections))) {
         _blockable = true;
     }
+    if (has_projection()) {
+        // CSE can put fl_get_binary(payload) in an intermediate layer while the final
+        // layer only computes length(b) and md5(b). These layers execute synchronously too.
+        for (const auto& projections : _projection->intermediate_projections) {
+            _blockable |= VExpr::contains_blockable_function(projections);
+        }
+    }
 
     return Status::OK();
 }

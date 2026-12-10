@@ -19,6 +19,7 @@ package org.apache.doris.connector.paimon;
 
 import org.apache.doris.connector.metastore.paimon.jdbc.PaimonJdbcMetaStoreProperties;
 import org.apache.doris.connector.metastore.spi.JdbcDriverSupport;
+import org.apache.doris.connector.spi.ConnectorBrokerAddress;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
@@ -36,10 +37,17 @@ import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.filesystem.properties.StorageProperties;
+import org.apache.doris.rpc.HdfsParams;
+import org.apache.doris.thrift.TBlobReadProvider;
+import org.apache.doris.thrift.TBlobReadResource;
 import org.apache.doris.thrift.TColumnType;
 import org.apache.doris.thrift.TExpr;
 import org.apache.doris.thrift.TExternalSearchRequest;
+import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRangeParams;
+import org.apache.doris.thrift.TFileType;
+import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.thrift.TPaimonBlobResource;
 import org.apache.doris.thrift.TPaimonDeletionFileDesc;
 import org.apache.doris.thrift.TPaimonFileDesc;
 import org.apache.doris.thrift.TPaimonTableDesc;
@@ -78,6 +86,7 @@ import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.FormatTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.BucketVectorSearchSplit;
 import org.apache.paimon.table.source.DataSplit;
@@ -169,6 +178,7 @@ import java.util.stream.Collectors;
  * {@code PluginDrivenScanNode.resolveRequiredPartitions}. None of this affects read-row correctness.
  */
 public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
+    static final String BLOB_READ_RESOURCE = "paimon.blob.read_resource";
 
     private static final Logger LOG = LogManager.getLogger(PaimonScanPlanProvider.class);
 
@@ -1027,6 +1037,15 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                         c.getName().toLowerCase()))
                 .filter(i -> optionsPin || i >= 0)
                 .toArray();
+        Set<String> projectedNames = columns.stream().map(PaimonColumnHandle.class::cast)
+                .map(PaimonColumnHandle::getName)
+                .map(name -> name.toLowerCase(Locale.ROOT)).collect(Collectors.toSet());
+        boolean hasBlobProjection = rowType.getFields().stream().anyMatch(field ->
+                projectedNames.contains(field.name().toLowerCase(Locale.ROOT))
+                        && PaimonBlobScanPlanner.containsBlob(field.type()));
+        List<Integer> blobDescriptorFieldIds = hasBlobProjection && !paimonHandle.isForceJni()
+                && !isForceJniScannerEnabled(session) && !usesFallbackRead(table, paimonHandle)
+                ? PaimonBlobScanPlanner.descriptorFieldIds(table, projectedNames) : Collections.emptyList();
         boolean hasVariantProjection = Arrays.stream(projected)
                 .filter(index -> index >= 0)
                 .anyMatch(index -> containsVariant(rowType.getTypeAt(index)));
@@ -1100,7 +1119,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         boolean incrementalRead = pinnedOptions.containsKey("incremental-between")
                 || pinnedOptions.containsKey("incremental-between-timestamp");
         PaimonRustReaderSelector rustReaderSelector = table instanceof FileStoreTable
-                && !requiresMetadataColumns
+                && !requiresMetadataColumns && !hasBlobProjection
                 ? new PaimonRustReaderSelector(session, backendsSupportRust,
                         (FileStoreTable) table, columns, backendStorageProperties(),
                         usesFallbackRead(table, paimonHandle), incrementalRead, hasVariantProjection)
@@ -1154,6 +1173,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         // lazily ONCE on the first native split (legacy hasDeterminedTargetFileSplitSize parity).
         long targetSplitSize = -1;
         long coarseTargetSplitSize = -1;
+        long blobTargetSplitSize = hasBlobProjection
+                ? resolveTargetSplitSize(session, dataSplits, coarseSplitSize) : -1;
 
         Set<Long> physicalVariantSchemaIds = hasVariantProjection
                 ? physicalVariantSchemaIds(table, paimonHandle, rowType, columns, dataSplits)
@@ -1163,6 +1184,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         Map<FileStoreTable, Map<Long, Boolean>> legacyOrcTimestampSchemas = new java.util.IdentityHashMap<>();
         Map<FileStoreTable, Map<Long, Boolean>> crossFamilyTimestampSchemas = new java.util.IdentityHashMap<>();
         Set<Integer> readFieldIds = scanReadFieldIds(rowType, columns, filter);
+        RowType blobReadType = new RowType(rowType.getFields().stream()
+                .filter(field -> readFieldIds.contains(field.id())).collect(Collectors.toList()));
         // Native INT96/ORC materialization currently narrows these values to microseconds.
         // JNI retains the source precision, including nested and filter-only timestamp fields.
         boolean needsNanosecondReader = rowType.getFields().stream()
@@ -1196,11 +1219,33 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             Map<String, String> partitionValues = getPartitionInfoMap(
                     table, dataSplit.partition(), session.getTimeZone());
 
+            if (hasBlobProjection && table instanceof FileStoreTable
+                    && !paimonHandle.isForceJni() && !isForceJniScannerEnabled(session)
+                    && !needsNanosecondReader && !usesFallbackRead(table, paimonHandle)) {
+                Optional<List<PaimonScanRange>> blobRanges = withSchemaHistoryAuthentication(() ->
+                        new PaimonBlobScanPlanner((FileStoreTable) table, path -> normalizeUri(path, vendedToken),
+                                anchor -> supportsBlobAnchor((FileStoreTable) table, blobReadType, anchor,
+                                        crossFamilyTimestampSchemas.computeIfAbsent((FileStoreTable) table,
+                                                ignored -> new HashMap<>())))
+                                .planAppend(dataSplit, projectedNames, partitionValues,
+                                        blobTargetSplitSize, weightDenominator));
+                if (blobRanges.isPresent()) {
+                    if (!ignoreNative) {
+                        ranges.addAll(blobRanges.get());
+                    }
+                    continue;
+                }
+            }
+
             Optional<List<RawFile>> optRawFiles = dataSplit.convertToRawFiles();
             Optional<List<DeletionFile>> optDeletionFiles = dataSplit.deletionFiles();
 
-            boolean nativeEligible = shouldUseNativeReader(paimonHandle.isForceJni() || needsNanosecondReader,
+            boolean nativeEligible = (!hasBlobProjection || !blobDescriptorFieldIds.isEmpty())
+                    && shouldUseNativeReader(paimonHandle.isForceJni() || needsNanosecondReader,
                     isForceJniScannerEnabled(session), hasVariantProjection, physicalVariantSchemaIds, optRawFiles);
+            if (hasBlobProjection && nativeEligible) {
+                nativeEligible = optRawFiles.get().stream().allMatch(file -> file.path().endsWith(".parquet"));
+            }
             boolean rustEligible = rustReaderSelector != null && rustReaderSelector.canRead(dataSplit);
             boolean legacyOrcTimestamp = false;
             if (nativeEligible && containsTimestampType(rowType) && (!rustEligible || aggregatePushdown)) {
@@ -1260,7 +1305,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                                     ? optDeletionFiles.get().get(i) : null;
                     ranges.addAll(buildNativeRanges(file, deletionFile, defaultFileFormat,
                             partitionValues, vendedToken, effectiveSplitSize, nativeWeightTarget,
-                            dataSplit.bucket()));
+                            dataSplit.bucket(), blobDescriptorFieldIds));
                 }
             } else {
                 // Logical fallback after Rust/native eligibility checks.
@@ -1291,6 +1336,14 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         }
 
         return ranges;
+    }
+
+    private static boolean supportsBlobAnchor(FileStoreTable table, RowType readType, DataFileMeta anchor,
+            Map<Long, Boolean> schemaTimestamps) {
+        // Companion-file planning bypasses convertToRawFiles. Preserve the same timestamp fallback
+        // as ordinary native files when a historical timestamp changes family and narrows precision.
+        return !containsTimestampType(readType) || !schemaTimestamps.computeIfAbsent(anchor.schemaId(), id ->
+                hasTimestampPrecisionNarrowing(table.schemaManager().schema(id).logicalRowType(), readType, 0, true));
     }
 
     private static boolean supportsJniPhysicalMetadata(Table table, DataSplit split) {
@@ -1332,6 +1385,14 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             String defaultFileFormat, Map<String, String> partitionValues,
             Map<String, String> vendedToken, long start, long length, long weightDenominator,
             int bucket) {
+        return buildNativeRange(file, deletionFile, defaultFileFormat, partitionValues, vendedToken,
+                start, length, weightDenominator, bucket, Collections.emptyList());
+    }
+
+    private PaimonScanRange buildNativeRange(RawFile file, DeletionFile deletionFile,
+            String defaultFileFormat, Map<String, String> partitionValues,
+            Map<String, String> vendedToken, long start, long length, long weightDenominator,
+            int bucket, List<Integer> blobDescriptorFieldIds) {
         String fileFormat = getFileFormatBySuffix(file.path()).orElse(defaultFileFormat);
         // FIX-A1: native sub-split FE weight = the sub-range byte length, + the deletion-vector length when
         // attached (legacy PaimonSplit(LocationPath,...).selfSplitWeight = length, setDeletionFile += DV).
@@ -1349,6 +1410,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 .selfSplitWeight(selfSplitWeight)
                 .targetSplitSize(weightDenominator)
                 .schemaId(file.schemaId())
+                .blobDescriptorFieldIds(blobDescriptorFieldIds)
                 .bucket(bucket);
         if (deletionFile != null) {
             builder.deletionFile(
@@ -1373,10 +1435,19 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             String defaultFileFormat, Map<String, String> partitionValues,
             Map<String, String> vendedToken, long targetSplitSize, long weightDenominator,
             int bucket) {
+        return buildNativeRanges(file, deletionFile, defaultFileFormat, partitionValues, vendedToken,
+                targetSplitSize, weightDenominator, bucket, Collections.emptyList());
+    }
+
+    private List<PaimonScanRange> buildNativeRanges(RawFile file, DeletionFile deletionFile,
+            String defaultFileFormat, Map<String, String> partitionValues,
+            Map<String, String> vendedToken, long targetSplitSize, long weightDenominator,
+            int bucket, List<Integer> blobDescriptorFieldIds) {
         List<PaimonScanRange> result = new ArrayList<>();
         for (long[] offset : computeFileSplitOffsets(file.length(), targetSplitSize)) {
             result.add(buildNativeRange(file, deletionFile, defaultFileFormat,
-                    partitionValues, vendedToken, offset[0], offset[1], weightDenominator, bucket));
+                    partitionValues, vendedToken, offset[0], offset[1], weightDenominator, bucket,
+                    blobDescriptorFieldIds));
         }
         return result;
     }
@@ -1414,9 +1485,17 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
 
         Map<String, String> props = new LinkedHashMap<>();
 
-        if (requiresMetadataColumns(columns)) {
+        boolean hasBlobProjection = table.rowType().getFields().stream().anyMatch(field ->
+                PaimonBlobScanPlanner.containsBlob(field.type()) && columns.stream().anyMatch(column ->
+                        ((PaimonColumnHandle) column).getName().equalsIgnoreCase(field.name())));
+        boolean blobDescriptorReading = hasBlobProjection
+                && new Options(table.options()).get(CoreOptions.BLOB_AS_DESCRIPTOR);
+        if (hasBlobProjection && !paimonHandle.isForceJni() && !isForceJniScannerEnabled(session)) {
+            props.put("paimon.blob.reading", "true");
+        }
+        if (requiresMetadataColumns(columns) || hasBlobProjection) {
             props.put(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS,
-                    "Current Paimon metadata column semantics");
+                    hasBlobProjection ? "Paimon BLOB reading" : "Current Paimon metadata column semantics");
         }
 
         // File format type (default)
@@ -1464,6 +1543,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
 
         // Paimon JDBC metastore options for BE (if applicable)
         Map<String, String> backendOptions = new LinkedHashMap<>(getBackendPaimonOptions());
+        backendOptions.put(CoreOptions.BLOB_AS_DESCRIPTOR.key(),
+                String.valueOf(new Options(table.options()).get(CoreOptions.BLOB_AS_DESCRIPTOR)));
         Set<Integer> readFieldIds = scanReadFieldIds(table.rowType(), columns, filter);
         boolean readsTimestamp = table.rowType().getFields().stream().anyMatch(field ->
                 readFieldIds.contains(field.id())
@@ -1526,6 +1607,12 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             for (Map.Entry<String, String> e : backendStorageProperties().entrySet()) {
                 props.put(ScanNodePropertyKeys.LOCATION_PREFIX + e.getKey(), e.getValue());
             }
+            if (hasBlobProjection && storage().getStorageProperties().stream()
+                    .anyMatch(storageProperties -> "OSS".equals(storageProperties.providerName()))) {
+                // Canonical AWS_* properties lose the provider identity. Preserve it for BLOB
+                // descriptors, whose embedded URIs cannot pass through FE path normalization.
+                props.put(ScanNodePropertyKeys.LOCATION_PREFIX + "doris.paimon.blob.oss_uri", "true");
+            }
         }
 
         // FIX-REST-VENDED: overlay per-table vended cloud-storage credentials (REST catalogs).
@@ -1533,11 +1620,16 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         // SDK only), then normalized to BE-facing AWS_* keys by the engine (the connector cannot
         // import fe-core's StorageProperties). Vended overlays static (legacy precedence). Skipped
         // when no context (offline unit tests) or the table is non-REST (empty token -> no-op).
+        Map<String, String> vendedToken = context == null ? Collections.emptyMap() : extractVendedToken(table);
         if (context != null) {
-            Map<String, String> vendedBeProps = storage().vendStorageCredentials(extractVendedToken(table));
+            Map<String, String> vendedBeProps = storage().vendStorageCredentials(vendedToken);
             for (Map.Entry<String, String> e : vendedBeProps.entrySet()) {
                 props.put(ScanNodePropertyKeys.LOCATION_PREFIX + e.getKey(), e.getValue());
             }
+        }
+
+        if (blobDescriptorReading) {
+            props.put(BLOB_READ_RESOURCE, encodeBlobReadResource(table, paimonHandle, props, vendedToken));
         }
 
         // FIX-SCHEMA-EVOLUTION (B-1a): emit the native-reader schema dictionary so BE matches file<->table
@@ -2931,6 +3023,25 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             }
         }
 
+        params.unsetBlobReadResources();
+        String encodedBlobResource = properties.get(BLOB_READ_RESOURCE);
+        if (encodedBlobResource != null) {
+            // A nonempty JNI-only scan has no physical split path or file_type. Its BLOB resource
+            // was resolved from the real table and catalog binding before split dispatch.
+            TPaimonBlobResource paimonBlobResource = new TPaimonBlobResource();
+            try {
+                new TDeserializer(new TBinaryProtocol.Factory()).deserialize(paimonBlobResource,
+                        Base64.getDecoder().decode(encodedBlobResource));
+            } catch (org.apache.thrift.TException | IllegalArgumentException e) {
+                throw new DorisConnectorException("Failed to deserialize Paimon BLOB read resource", e);
+            }
+            params.putToBlobReadResources("raw", new TBlobReadResource()
+                    .setProvider(TBlobReadProvider.PAIMON).setPaimonResource(paimonBlobResource));
+            params.putToBlobReadResources("raw.no-cache", new TBlobReadResource()
+                    .setProvider(TBlobReadProvider.PAIMON)
+                    .setPaimonResource(paimonBlobResource.deepCopy().setFileCacheAdmission(false)));
+        }
+
         // FIX-SCHEMA-EVOLUTION (B-1a): apply the schema dictionary built in getScanNodeProperties. Fail
         // loud on a decode error — this prop is produced by us, so a failure is a real bug, and silently
         // dropping it would re-introduce the silent wrong-rows BLOCKER on schema-evolved native reads.
@@ -2938,6 +3049,70 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         if (schemaEvolution != null && !schemaEvolution.isEmpty()) {
             applySchemaEvolutionParam(params, schemaEvolution);
         }
+    }
+
+    private String encodeBlobReadResource(Table table, PaimonTableHandle handle,
+            Map<String, String> properties, Map<String, String> vendedToken) {
+        Table source = table;
+        if (handle.isSystemTable()) {
+            source = handle.getSystemTableSource();
+            if (source == null) {
+                source = handle.getSysBaseTable();
+            }
+            if (source == null) {
+                source = reloadBaseTable(handle);
+            }
+        }
+        String location;
+        if (source instanceof FileStoreTable) {
+            location = ((FileStoreTable) source).location().toString();
+        } else if (source instanceof FormatTable) {
+            location = ((FormatTable) source).location();
+        } else {
+            throw new DorisConnectorException("Cannot resolve the table location for Paimon BLOB reads");
+        }
+        ConnectorStorageContext storageContext = context == null ? ConnectorStorageContext.NOOP : storage();
+        TFileType fileType = TFileType.valueOf(storageContext.getBackendFileType(location, vendedToken));
+        Map<String, String> backendProperties = new HashMap<>();
+        properties.forEach((key, value) -> {
+            if (key.startsWith(ScanNodePropertyKeys.LOCATION_PREFIX)) {
+                backendProperties.put(key.substring(ScanNodePropertyKeys.LOCATION_PREFIX.length()), value);
+            }
+        });
+        TPaimonBlobResource paimonBlobResource = new TPaimonBlobResource()
+                .setFileType(fileType).setProperties(backendProperties);
+        if (fileType == TFileType.FILE_HDFS || fileType == TFileType.FILE_BROKER) {
+            paimonBlobResource.setHdfsParams(HdfsParams.fromProperties(backendProperties));
+        }
+        if (fileType == TFileType.FILE_BROKER) {
+            List<ConnectorBrokerAddress> addresses = storageContext.getBrokerAddresses();
+            if (addresses.isEmpty()) {
+                throw new DorisConnectorException("No alive broker for Paimon BLOB reads");
+            }
+            for (ConnectorBrokerAddress address : addresses) {
+                paimonBlobResource.addToBrokerAddresses(new TNetworkAddress(address.getHost(), address.getPort()));
+            }
+        }
+        try {
+            return Base64.getEncoder().encodeToString(
+                    new TSerializer(new TBinaryProtocol.Factory()).serialize(paimonBlobResource));
+        } catch (org.apache.thrift.TException e) {
+            throw new DorisConnectorException("Failed to serialize Paimon BLOB read resource", e);
+        }
+    }
+
+    @Override
+    public void bindBlobReadResources(TFileRangeDesc range, Map<String, TBlobReadResource> resources) {
+        TPaimonFileDesc split = range.getTableFormatParams().getPaimonParams();
+        String key = "raw";
+        if (range.isSetFileCacheAdmission() && !range.isFileCacheAdmission()) {
+            key += ".no-cache";
+        }
+        TBlobReadResource resource = resources.get(key);
+        if (resource == null || !resource.isSetSourceId() || resource.getSourceId() <= 0) {
+            throw new DorisConnectorException("Missing Paimon FILE read resource: " + key);
+        }
+        split.setBlobReadSourceId(resource.getSourceId());
     }
 
     /**

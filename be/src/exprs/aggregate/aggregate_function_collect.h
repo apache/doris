@@ -37,6 +37,7 @@
 #include "core/column/column_string.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_file.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/pod_array_fwd.h"
 #include "core/string_buffer.hpp"
@@ -479,11 +480,58 @@ public:
     }
 
     void serialize(ConstAggregateDataPtr __restrict place, BufferWritable& buf) const override {
+        if constexpr (requires { this->data(place).column_data; }) {
+            if (contains_file_type(this->argument_types[0])) {
+                // JSON exposes only FILE's six public fields. A partial collect_list state
+                // must also carry private Blob IDs, including FILE values nested in arrays.
+                const auto& data = this->data(place);
+                const auto& type = this->argument_types[0];
+                // A 33-row BIGINT child can use streamvbyte, so its size estimate is only
+                // an allocation bound. Frame the actual bytes, as array_agg does.
+                const auto max_serialized_bytes =
+                        cast_set<size_t>(type->get_uncompressed_serialized_bytes(
+                                *data.column_data, IAggregateFunction::version));
+                buf.resize(sizeof(UInt64) + max_serialized_bytes);
+                auto* serialized_data = buf.data() + sizeof(UInt64);
+                const char* end = nullptr;
+                try {
+                    end = type->serialize(*data.column_data, serialized_data,
+                                          IAggregateFunction::version);
+                } catch (...) {
+                    buf.resize(0);
+                    throw;
+                }
+                DORIS_CHECK_LE(end, serialized_data + max_serialized_bytes);
+                const auto serialized_bytes = static_cast<UInt64>(end - serialized_data);
+                memcpy(buf.data(), &serialized_bytes, sizeof(serialized_bytes));
+                const auto frame_bytes =
+                        sizeof(serialized_bytes) + cast_set<size_t>(serialized_bytes);
+                buf.resize(frame_bytes);
+                buf.add_offset(frame_bytes);
+                write_var_int(data.max_size, buf);
+                return;
+            }
+        }
         this->data(place).write(buf);
     }
 
     void deserialize(AggregateDataPtr __restrict place, BufferReadable& buf,
                      Arena&) const override {
+        if constexpr (requires { this->data(place).column_data; }) {
+            if (contains_file_type(this->argument_types[0])) {
+                auto& data = this->data(place);
+                const auto& type = this->argument_types[0];
+                UInt64 serialized_bytes = 0;
+                buf.read_binary(serialized_bytes);
+                data.column_data = type->create_column();
+                const auto* end = type->deserialize(buf.data(), &data.column_data,
+                                                    IAggregateFunction::version);
+                DORIS_CHECK_EQ(end, buf.data() + serialized_bytes);
+                buf.add_offset(serialized_bytes);
+                read_var_int(data.max_size, buf);
+                return;
+            }
+        }
         this->data(place).read(buf);
     }
 

@@ -277,6 +277,84 @@ struct TableFunctionOperatorTest : public ::testing::Test {
     ObjectPool pool;
 };
 
+// Function calls such as fl_get_binary resolve their blocking policy during prepare().
+class PreparedBlockableTableFunctionExpr final : public VSlotRef {
+public:
+    explicit PreparedBlockableTableFunctionExpr(bool blockable)
+            : VSlotRef(0, 0, 0, std::make_shared<DataTypeInt32>(), "value"),
+              _blockable(blockable) {}
+
+    bool is_blockable() const override { return _blockable && _prepare_finished; }
+
+private:
+    bool _blockable;
+};
+
+TEST_F(TableFunctionOperatorTest, classifies_blockable_expressions_before_scheduling) {
+    DummySinkOperatorX sink(0, 0, 0);
+    state->emplace_sink_local_state(0, DummySinkLocalState::create_unique(&sink, state.get()));
+    ASSERT_FALSE(state->get_sink_local_state()->is_blockable());
+
+    for (bool blockable_argument : {false, true}) {
+        for (bool blockable_expand_conjunct : {false, true}) {
+            SCOPED_TRACE(testing::Message() << "argument=" << blockable_argument
+                                            << ", expand conjunct=" << blockable_expand_conjunct);
+            auto table_op = std::make_shared<MockTableFunctionOperatorX>();
+            auto fn = std::make_shared<MockTableFunction>();
+            table_op->_fns = {fn.get()};
+            table_op->_fn_num = 1;
+            auto child = std::make_shared<MockTableFunctionChildOperator>();
+            child->set_mock_row_desc(std::make_unique<MockRowDescriptor>(
+                    std::vector<DataTypePtr> {std::make_shared<DataTypeInt32>()}, &pool));
+            table_op->_child = child;
+            table_op->set_mock_row_desc(std::make_unique<MockRowDescriptor>(
+                    std::vector<DataTypePtr> {std::make_shared<DataTypeInt32>()}, &pool));
+            table_op->_output_slot_ids = {true};
+            table_op->_vfn_ctxs = {VExprContext::create_shared(
+                    std::make_shared<PreparedBlockableTableFunctionExpr>(blockable_argument))};
+            table_op->_expand_conjuncts_ctxs = {VExprContext::create_shared(
+                    std::make_shared<PreparedBlockableTableFunctionExpr>(
+                            blockable_expand_conjunct))};
+
+            ASSERT_FALSE(table_op->is_blockable(state.get()));
+            ASSERT_TRUE(table_op->prepare(state.get()).ok());
+            EXPECT_EQ(blockable_argument || blockable_expand_conjunct,
+                      table_op->is_blockable(state.get()));
+        }
+    }
+}
+
+TEST(OperatorProjectionBlockableTest, checks_each_intermediate_layer_before_scheduling) {
+    OperatorContext ctx;
+    DummySinkOperatorX sink(0, 0, 0);
+    ctx.state.emplace_sink_local_state(0, DummySinkLocalState::create_unique(&sink, &ctx.state));
+    ASSERT_FALSE(ctx.state.get_sink_local_state()->is_blockable());
+    const DataTypes types {std::make_shared<DataTypeInt32>()};
+    for (bool first_layer_blocks : {false, true}) {
+        for (bool second_layer_blocks : {false, true}) {
+            SCOPED_TRACE(testing::Message()
+                         << "first=" << first_layer_blocks << ", second=" << second_layer_blocks);
+            MockTableFunctionChildOperator op;
+            op.set_mock_row_desc(std::make_unique<MockRowDescriptor>(types, &ctx.pool));
+            op._projection.emplace(MockRowDescriptor(types, &ctx.pool));
+            op._projection->projections = MockSlotRef::create_mock_contexts(types);
+            op._projection->intermediate_projections = {
+                    {VExprContext::create_shared(
+                            std::make_shared<PreparedBlockableTableFunctionExpr>(
+                                    first_layer_blocks))},
+                    {VExprContext::create_shared(
+                            std::make_shared<PreparedBlockableTableFunctionExpr>(
+                                    second_layer_blocks))}};
+            op._projection->intermediate_output_row_descriptors = {
+                    MockRowDescriptor(types, &ctx.pool), MockRowDescriptor(types, &ctx.pool)};
+
+            ASSERT_FALSE(op.is_blockable(&ctx.state));
+            ASSERT_TRUE(op.prepare(&ctx.state).ok());
+            EXPECT_EQ(first_layer_blocks || second_layer_blocks, op.is_blockable(&ctx.state));
+        }
+    }
+}
+
 TEST_F(TableFunctionOperatorTest, single_fn_test) {
     {
         op->_vfn_ctxs =

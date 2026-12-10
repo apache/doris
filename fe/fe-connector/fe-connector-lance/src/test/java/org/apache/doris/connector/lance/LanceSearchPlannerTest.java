@@ -317,7 +317,7 @@ class LanceSearchPlannerTest {
         Assertions.assertTrue(strict.getMessage().contains("1 unindexed fragments"), strict.getMessage());
         LanceTableMetadata branch = new LanceTableMetadata(metadata.getAccess().onBranch("dev",
                 metadata.getDatasetUri() + "/tree/dev"),
-                metadata.getVersion(), metadata.getSchema(), metadata.getFragments());
+                metadata.getVersion(), metadata.getSchema(), metadata.getFragments(), Collections.emptyList());
         DorisConnectorException branchError = Assertions.assertThrows(DorisConnectorException.class,
                 () -> LanceScanPlanner.planSearch(branch,
                         search(fullTextRequest(10, 0, TFtsCoverageMode.STRICT), TEXT_FIELD_ID), () -> indexes));
@@ -491,7 +491,7 @@ class LanceSearchPlannerTest {
 
     private static LanceTableMetadata metadata(Schema schema, LanceFragmentInfo... fragments) {
         return new LanceTableMetadata(new LanceTableAccess(URI, Collections.emptyMap(), false), 42, schema,
-                Arrays.asList(fragments));
+                Arrays.asList(fragments), Collections.emptyList());
     }
 
     private static Supplier<LanceIndexMetadata> noIndexes() {
