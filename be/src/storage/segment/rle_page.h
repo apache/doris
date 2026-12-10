@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <butil/macros.h>
+
 #include "common/cast_set.h"
 #include "core/assert_cast.h"
 #include "core/column/column_vector.h"
@@ -73,10 +75,23 @@ public:
 
     ~RlePageBuilder() { delete _rle_encoder; }
 
-    bool is_page_full() override { return _rle_encoder->len() >= _options.data_page_size; }
+    bool is_page_full() override {
+        if constexpr (Type == FieldType::OLAP_FIELD_TYPE_BOOL) {
+            // Bound the seek distance even when RLE compresses the values into a few bytes.
+            if (_count == _options.data_page_size) {
+                return true;
+            }
+        }
+        return _rle_encoder->len() >= _options.data_page_size;
+    }
 
     Status add(const uint8_t* vals, size_t* count) override {
         DCHECK(!_finished);
+        if constexpr (Type == FieldType::OLAP_FIELD_TYPE_BOOL) {
+            DCHECK_GT(_options.data_page_size, 0);
+            DCHECK_LE(_count, _options.data_page_size);
+            *count = std::min(*count, _options.data_page_size - _count);
+        }
         auto new_vals = reinterpret_cast<const CppType*>(vals);
         for (int i = 0; i < *count; ++i) {
             // note: vals is not guaranteed to be aligned for now, thus memcpy here
@@ -174,15 +189,21 @@ public:
         if (_cur_index == pos) {
             // No need to seek.
             return Status::OK();
-        } else if (_cur_index < pos) {
-            size_t nskip = pos - _cur_index;
-            _rle_decoder.Skip(nskip);
-        } else {
-            _rle_decoder = RleDecoder<CppType>((uint8_t*)_data.data + RLE_PAGE_HEADER_SIZE,
-                                               cast_set<int>(_data.size - RLE_PAGE_HEADER_SIZE),
-                                               RLE_PAGE_BIT_WIDTH<Type>);
-            _rle_decoder.Skip(pos);
         }
+        auto decoder = _rle_decoder;
+        size_t start = _cur_index;
+        if (pos < start) {
+            decoder = RleDecoder<CppType>((uint8_t*)_data.data + RLE_PAGE_HEADER_SIZE,
+                                          cast_set<int>(_data.size - RLE_PAGE_HEADER_SIZE),
+                                          RLE_PAGE_BIT_WIDTH<Type>);
+            start = 0;
+        }
+        RETURN_IF_CATCH_EXCEPTION({
+            if (!decoder.SkipValues(pos - start)) [[unlikely]] {
+                return Status::Corruption("Truncated RLE page while seeking to position {}", pos);
+            }
+        });
+        _rle_decoder = decoder;
         _cur_index = pos;
         return Status::OK();
     }
@@ -223,7 +244,6 @@ public:
         }
 
         auto total = *n;
-        bool result = false;
         size_t read_count = 0;
         CppType value;
         for (size_t i = 0; i < total; ++i) {
@@ -233,12 +253,14 @@ public:
                 return Status::OK();
             }
 
-            _rle_decoder.Skip(ord - _cur_index);
-            _cur_index = ord;
+            RETURN_IF_ERROR(seek_to_position_in_page(ord));
 
-            result = _rle_decoder.Get(&value);
+            RETURN_IF_CATCH_EXCEPTION({
+                if (!_rle_decoder.Get(&value)) [[unlikely]] {
+                    return Status::Corruption("Truncated RLE page at position {}", ord);
+                }
+            });
             _cur_index++;
-            DCHECK(result);
             dst->insert_data((char*)(&value), SIZE_OF_TYPE);
             read_count++;
         }
