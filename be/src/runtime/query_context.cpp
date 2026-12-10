@@ -259,7 +259,9 @@ void QueryContext::record_spill_data_dir(SpillDataDir* data_dir) {
 
 Status QueryContext::init_blob_read_resources(
         std::map<int32_t, TBlobReadResource> resources_by_source_id) {
-    RETURN_IF_ERROR(BlobReader::validate_resources(resources_by_source_id));
+    for (const auto& [source_id, resource] : resources_by_source_id) {
+        RETURN_IF_ERROR(validate_blob_read_resource(source_id, resource));
+    }
     _blob_read_resources = std::move(resources_by_source_id);
     return Status::OK();
 }

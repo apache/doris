@@ -30,7 +30,6 @@
 #include "io/file_factory.h"
 #include "io/io_common.h"
 #include "runtime/blob_reader.h"
-#include "runtime/file_read_io_context.h"
 #include "runtime/runtime_state.h"
 
 namespace doris::format::paimon {
@@ -53,6 +52,13 @@ Status validate_blob_read_request(const BlobReadRequest& blob_read_request,
 }
 } // namespace
 
+Status PaimonBlobReader::validate_resource(const TPaimonBlobResource& resource) {
+    if (!resource.__isset.file_type) {
+        return Status::InvalidArgument("Paimon FILE resource requires a filesystem type");
+    }
+    return Status::OK();
+}
+
 Status PaimonBlobReader::read_blob(RuntimeState* runtime_state,
                                    const TBlobReadResource& blob_read_resource,
                                    const std::vector<BlobReadRequest>& blob_read_requests,
@@ -66,7 +72,7 @@ Status PaimonBlobReader::read_blob(RuntimeState* runtime_state,
     filesystem_properties.hdfs_params = paimon_resource.hdfs_params;
     filesystem_properties.broker_addresses = paimon_resource.broker_addresses;
     io::IOContext io_context;
-    init_file_read_io_context(runtime_state, &io_context);
+    runtime_state->init_file_read_io_context(&io_context);
     io_context.is_disposable = runtime_state->query_options().disable_file_cache;
     const std::string filesystem_name;
     const auto max_payload_size = runtime_state->query_options().paimon_blob_max_size;

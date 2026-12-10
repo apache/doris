@@ -30,6 +30,7 @@ import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ScanNodePropertiesResult;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
+import org.apache.doris.thrift.TBlobReadProvider;
 import org.apache.doris.thrift.TBlobReadResource;
 import org.apache.doris.thrift.TExternalSearchRequest;
 import org.apache.doris.thrift.TFileScanRangeParams;
@@ -299,7 +300,8 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
             TLanceBlobResource lanceBlobResource = new TLanceBlobResource()
                     .setDatasetUri(lanceScanParams.getDatasetUri()).setVersion(lanceScanParams.getVersion())
                     .setColumnName(column).setStorageOptions(new TreeMap<>(storageOptions));
-            params.putToBlobReadResources(column, new TBlobReadResource().setLanceResource(lanceBlobResource));
+            params.putToBlobReadResources(column, new TBlobReadResource()
+                    .setProvider(TBlobReadProvider.LANCE).setLanceResource(lanceBlobResource));
         }
     }
 

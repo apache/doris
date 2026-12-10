@@ -19,11 +19,16 @@
 
 #include "runtime/blob_reader.h"
 
+namespace doris {
+class TPaimonBlobResource;
+}
+
 namespace doris::format::paimon {
 // Content entry point: read FILE locations through PaimonBlobStorageReader.
 // Native Append, PK and JNI descriptors share raw payload-range semantics.
 class PaimonBlobReader final : public BlobReader {
 public:
+    static Status validate_resource(const TPaimonBlobResource& resource);
     Status read_blob(RuntimeState* runtime_state, const TBlobReadResource& blob_read_resource,
                      const std::vector<BlobReadRequest>& blob_read_requests,
                      ColumnVarbinary* payload_column) override;

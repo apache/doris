@@ -42,6 +42,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
@@ -360,9 +361,11 @@ public class PaimonColumnValue implements ColumnValue {
     }
 
     private byte[] readBlobPayload(Blob blob) {
+        long expectedLength = -1;
         if (blob instanceof BlobRef) {
             // Managed .blob references carry their length, so reject before opening the payload.
-            checkBlobSize(blob.toDescriptor().length());
+            expectedLength = blob.toDescriptor().length();
+            checkBlobSize(expectedLength);
         }
         // External descriptors can have length -1. Read at most limit + 1 bytes,
         // checking before retaining each chunk instead of materializing the whole object.
@@ -374,6 +377,12 @@ public class PaimonColumnValue implements ColumnValue {
                 int request = (int) Math.min(buffer.length, blobMaxSize - total + 1);
                 int read = input.read(buffer, 0, request);
                 if (read < 0) {
+                    // BlobRef's stream forwards an underlying EOF even when its declared range
+                    // is incomplete, for example length 11 with only 5 bytes left in the object.
+                    if (expectedLength >= 0 && total != expectedLength) {
+                        throw new EOFException("Incomplete Paimon BLOB: expected " + expectedLength
+                                + " bytes but read " + total);
+                    }
                     return output.toByteArray();
                 }
                 total += read;

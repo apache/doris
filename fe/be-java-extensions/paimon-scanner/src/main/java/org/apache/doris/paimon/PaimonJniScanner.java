@@ -99,6 +99,11 @@ public class PaimonJniScanner extends JniScanner {
     private static final String ASYNC_READER_THREAD_NAME_PREFIX = "paimon-reader-async-thread";
     private static final String FILE_READER_ASYNC_THRESHOLD = "file-reader-async-threshold";
     private static final String SERIALIZED_TABLE = "serialized_table";
+    private static final String PAIMON_SPLIT = "paimon_split";
+    private static final String PAIMON_PREDICATE = "paimon_predicate";
+    private static final String SERIALIZED_TABLE_CACHE_KEY = "serialized_table_cache_key";
+    private static final String PAIMON_BLOB_MAX_SIZE = "paimon_blob_max_size";
+    private static final String TIME_ZONE = "time_zone";
     private static final String VARIANT_ACCESS_PATH_PREFIX = "variant_access_path.";
     private static final int MAX_MANIFEST_PARALLELISM = 256;
     static final String DORIS_MANIFEST_PARALLELISM_CAP =
@@ -166,14 +171,14 @@ public class PaimonJniScanner extends JniScanner {
             // values derived from a fixed non-sensitive whitelist.
             LOG.debug(buildDebugSummary(batchSize, requiredFields.length));
         }
-        paimonSplit = params.get("paimon_split");
-        paimonPredicate = params.get("paimon_predicate");
-        tableCacheKey = params.get("serialized_table_cache_key");
+        paimonSplit = params.get(PAIMON_SPLIT);
+        paimonPredicate = params.get(PAIMON_PREDICATE);
+        tableCacheKey = params.get(SERIALIZED_TABLE_CACHE_KEY);
         Preconditions.checkState(tableCacheKey != null && !tableCacheKey.isEmpty(),
                 "Missing required Paimon scanner parameter: serialized_table_cache_key");
-        timeZone = params.getOrDefault("time_zone", TimeZone.getDefault().getID());
+        timeZone = params.getOrDefault(TIME_ZONE, TimeZone.getDefault().getID());
         columnValue.setTimeZone(timeZone);
-        columnValue.setBlobMaxSize(Long.parseLong(params.getOrDefault("paimon_blob_max_size",
+        columnValue.setBlobMaxSize(Long.parseLong(params.getOrDefault(PAIMON_BLOB_MAX_SIZE,
                 Long.toString(PaimonColumnValue.DEFAULT_BLOB_MAX_SIZE))));
         variantAccessPathsByColumn = variantAccessPathsByColumn(params, requiredFields.length);
         initTableInfo(columnTypes, requiredFields, batchSize);

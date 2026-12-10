@@ -483,6 +483,13 @@ suite("test_paimon_blob_jni", "p0,external,doris,external_docker,external_docker
 
         // Keep the smaller boundary cases for NULL, empty and multiple BLOB columns.
         sql "set paimon_blob_max_size = 8"
+        test {
+            // Read the FILE itself in content mode: only the JNI scanner enforces this limit.
+            // A misspelled C++/Java parameter key would silently allow the 9-byte payload.
+            sql """select image from blob_size_limit@options('blob-as-descriptor'='false')
+                   where id = 13"""
+            exception "paimon_blob_max_size=8"
+        }
         qt_limit_allowed """
             select id, length(fl_get_binary(image)),
                    hex(cast(fl_get_binary(image) as string))

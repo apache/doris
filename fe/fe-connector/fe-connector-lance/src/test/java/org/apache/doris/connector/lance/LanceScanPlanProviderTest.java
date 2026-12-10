@@ -122,6 +122,8 @@ class LanceScanPlanProviderTest {
         Assertions.assertEquals(URI, params.getLanceScanParams().getDatasetUri());
         Assertions.assertEquals(3, params.getLanceScanParams().getVersion());
         Assertions.assertEquals(Collections.singleton("Image"), params.getBlobReadResources().keySet());
+        Assertions.assertEquals(org.apache.doris.thrift.TBlobReadProvider.LANCE,
+                params.getBlobReadResources().get("Image").getProvider());
         Assertions.assertEquals("Image", params.getBlobReadResources().get("Image").getLanceResource().getColumnName());
         Assertions.assertEquals(3, params.getBlobReadResources().get("Image").getLanceResource().getVersion());
         Assertions.assertEquals("http://minio:9000", params.getBlobReadResources().get("Image")

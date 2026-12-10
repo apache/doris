@@ -36,6 +36,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.data.serializer.InternalRowSerializer;
 import org.apache.paimon.data.variant.GenericVariant;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.BigIntType;
 import org.apache.paimon.types.BlobType;
@@ -51,11 +52,16 @@ import org.apache.paimon.types.VarCharType;
 import org.apache.paimon.types.VariantType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.io.EOFException;
+import java.io.UncheckedIOException;
 import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -144,6 +150,49 @@ public class PaimonColumnValueTest {
         PaimonColumnValue value = createBlobValue(descriptorBlob(11));
         value.setBlobMaxSize(10);
         Assertions.assertThrows(IllegalArgumentException.class, value::getFile);
+    }
+
+    @Test
+    public void testKnownLengthBlobRejectsPrematureEof(@TempDir Path directory) throws Exception {
+        for (long offset : new long[] {0, 7}) {
+            Path file = directory.resolve("truncated-" + offset + ".blob");
+            Files.write(file, ((offset == 0 ? "" : "prefix:") + "12345").getBytes(StandardCharsets.UTF_8));
+            PaimonColumnValue value = createBlobValue(Blob.fromFile(
+                    LocalFileIO.create(), file.toUri().toString(), offset, 11));
+            value.setBlobMaxSize(11);
+            UncheckedIOException error = Assertions.assertThrows(UncheckedIOException.class, value::getFile);
+            Assertions.assertInstanceOf(EOFException.class, error.getCause());
+            Assertions.assertTrue(error.getCause().getMessage().contains("expected 11"));
+            Assertions.assertTrue(error.getCause().getMessage().contains("read 5"));
+        }
+    }
+
+    @Test
+    public void testKnownLengthBlobPreservesEmptyAndBoundedRanges(@TempDir Path directory) throws Exception {
+        Path file = directory.resolve("ranges.blob");
+        Files.write(file, "prefix:12345:tail".getBytes(StandardCharsets.UTF_8));
+        for (int length : new int[] {0, 3, 5}) {
+            PaimonColumnValue value = createBlobValue(Blob.fromFile(
+                    LocalFileIO.create(), file.toUri().toString(), 7, length));
+            value.setBlobMaxSize(5);
+            Assertions.assertArrayEquals("12345".substring(0, length).getBytes(StandardCharsets.UTF_8),
+                    value.getFile().getInline());
+        }
+    }
+
+    @Test
+    public void testUnknownLengthBlobReadsToEofWithinLimit(@TempDir Path directory) throws Exception {
+        Path file = directory.resolve("unknown-length.blob");
+        Files.write(file, "prefix:12345".getBytes(StandardCharsets.UTF_8));
+        PaimonColumnValue value = createBlobValue(Blob.fromFile(
+                LocalFileIO.create(), file.toUri().toString(), 7, -1));
+        value.setBlobMaxSize(5);
+        Assertions.assertArrayEquals("12345".getBytes(StandardCharsets.UTF_8), value.getFile().getInline());
+        value.setBlobMaxSize(4);
+        Assertions.assertThrows(IllegalArgumentException.class, value::getFile);
+        value.setOffsetRow(GenericRow.of(Blob.fromFile(
+                LocalFileIO.create(), file.toUri().toString(), Files.size(file), -1)));
+        Assertions.assertArrayEquals(new byte[0], value.getFile().getInline());
     }
 
     @Test

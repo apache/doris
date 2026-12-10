@@ -20,12 +20,12 @@
 #include <memory>
 
 #include "io/io_common.h"
-#include "runtime/file_read_io_context.h"
+#include "runtime/runtime_state.h"
 
 namespace doris {
 
 inline void init_file_scan_io_context(RuntimeState* state, io::IOContext* io_ctx) {
-    init_file_read_io_context(state, io_ctx);
+    state->init_file_read_io_context(io_ctx);
 }
 
 inline std::shared_ptr<io::IOContext> create_file_scan_io_context(RuntimeState* state) {

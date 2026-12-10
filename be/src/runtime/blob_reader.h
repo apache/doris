@@ -19,7 +19,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <string_view>
 #include <vector>
@@ -31,6 +30,10 @@ class ColumnFile;
 class ColumnVarbinary;
 class RuntimeState;
 class TBlobReadResource;
+
+// Validate one resource before QueryContext publishes the query's resource map.
+Status validate_blob_read_resource(int32_t source_id, const TBlobReadResource& resource);
+
 // Call-local views into a FILE column; providers must not retain them after read_blob().
 struct BlobReadRequest {
     uint32_t source_id;
@@ -45,13 +48,8 @@ struct BlobReadRequest {
 // Resource definitions stay query-owned; read_blob() borrows them only for the current call.
 class BlobReader {
 public:
-    enum class Type { LANCE, PAIMON };
-
     virtual ~BlobReader() = default;
-    static Type get_type(const TBlobReadResource& blob_read_resource);
-    static std::unique_ptr<BlobReader> create(Type blob_reader_type);
-    static Status validate_resources(
-            const std::map<int32_t, TBlobReadResource>& resources_by_source_id);
+    static std::unique_ptr<BlobReader> create(const TBlobReadResource& blob_read_resource);
     virtual Status read_blob(RuntimeState* runtime_state,
                              const TBlobReadResource& blob_read_resource,
                              const std::vector<BlobReadRequest>& blob_read_requests,
