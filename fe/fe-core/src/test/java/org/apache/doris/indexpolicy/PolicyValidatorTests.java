@@ -42,6 +42,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class PolicyValidatorTests {
 
@@ -274,6 +275,26 @@ public class PolicyValidatorTests {
 
         Assertions.assertEquals("1",
                 policyMgr.getPolicyByName("new_ngram").getProperties().get("max_ngram_diff"));
+    }
+
+    @Test
+    public void testPolicyCountIsNotCapped() throws Exception {
+        Env env = Mockito.mock(Env.class);
+        AtomicLong nextId = new AtomicLong(1);
+        Mockito.when(env.getNextId()).thenAnswer(invocation -> nextId.getAndIncrement());
+        Mockito.when(env.getEditLog()).thenReturn(Mockito.mock(EditLog.class));
+        IndexPolicyMgr policyMgr = new IndexPolicyMgr();
+
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            for (int i = 0; i < 150; i++) {
+                Map<String, String> props = new HashMap<>();
+                props.put(IndexPolicy.PROP_TYPE, "keyword");
+                policyMgr.createIndexPolicy(false, "keyword_tok_" + i, IndexPolicyTypeEnum.TOKENIZER, props);
+            }
+        }
+
+        Assertions.assertEquals(150, policyMgr.getCopiedIndexPolicies().size());
     }
 
     @Test
