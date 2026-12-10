@@ -17,7 +17,17 @@
 
 #pragma once
 
+#include <string_view>
+
 namespace doris {
+
+// Whether a comma-separated protocol list config, such as tls_excluded_protocols, names
+// `protocol`. Entries match ignoring ASCII case and surrounding whitespace.
+bool tls_protocol_list_contains(std::string_view protocols, std::string_view protocol);
+
+// Whether unified TLS covers HTTP between Doris nodes: enable_tls is on and tls_excluded_protocols
+// does not name http.
+bool is_internal_http_tls_enabled();
 
 // Returns the effective scheme, including "://", for HTTP requests between Doris nodes.
 const char* get_internal_http_scheme();

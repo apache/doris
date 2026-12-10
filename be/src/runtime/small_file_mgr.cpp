@@ -33,7 +33,6 @@
 #include <utility>
 #include <vector>
 
-#include "common/config.h"
 #include "common/metrics/doris_metrics.h"
 #include "common/metrics/metrics.h"
 #include "common/status.h"
@@ -171,6 +170,8 @@ Status SmallFileMgr::_download_file(int64_t file_id, const std::string& md5,
     }
 
     ClusterInfo* cluster_info = _exec_env->cluster_info();
+    // master_fe_http_port is set to https_port when enable_https=true (see HeartbeatMgr).
+    // The ~1ms fallback overhead is acceptable; small file downloads are infrequent.
     const std::string host_port = cluster_info->master_fe_addr.hostname + ":" +
                                   std::to_string(cluster_info->master_fe_http_port);
     const std::string query = "/api/get_small_file?file_id=" + std::to_string(file_id) +
@@ -196,10 +197,11 @@ Status SmallFileMgr::_download_file(int64_t file_id, const std::string& md5,
     RETURN_IF_ERROR(client.init_internal(url));
     Status execute_status = client.execute(download_cb);
 
-    // Preserve the legacy FE-only HTTPS fallback when unified TLS is disabled. With unified TLS,
-    // the configured protocol is authoritative: do not downgrade, retry another protocol, or
-    // bypass certificate validation after a failed request.
-    if (!execute_status.ok() && !config::enable_tls) {
+    // Keep the legacy HTTPS retry whenever the first request used plain HTTP: the FE may still
+    // advertise its legacy enable_https port, also when unified TLS is on with http excluded. When
+    // unified TLS covers HTTP, the first request already used HTTPS with verification, so a
+    // failure is final: never retry another protocol or skip certificate validation.
+    if (!execute_status.ok() && !is_internal_http_tls_enabled()) {
         rewind(fp.get());
         if (ftruncate(fileno(fp.get()), 0) != 0) {
             LOG(WARNING) << "fail to truncate temp file for https retry, errno=" << errno;

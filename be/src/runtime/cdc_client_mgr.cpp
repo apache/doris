@@ -32,9 +32,7 @@
 #include <sys/prctl.h>
 #endif
 
-#include <algorithm>
 #include <atomic>
-#include <cctype>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -43,50 +41,23 @@
 #include <mutex>
 #include <sstream>
 #include <string>
-#include <string_view>
 #include <thread>
 #include <vector>
 
 #include "common/config.h"
 #include "common/logging.h"
 #include "common/status.h"
+#include "common/tls_protocol_config.h"
 #include "runtime/exec_env.h"
 #include "service/http/http_client.h"
-#include "util/string_util.h"
 
 namespace doris {
 
 namespace {
-bool comma_separated_protocols_contains(const std::string& raw, std::string_view protocol) {
-    size_t start = 0;
-    while (start <= raw.size()) {
-        size_t pos = raw.find(',', start);
-        if (pos == std::string::npos) {
-            pos = raw.size();
-        }
-        std::string token = std::string(trim(raw.substr(start, pos - start)));
-        std::ranges::transform(token, token.begin(),
-                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-        if (token == protocol) {
-            return true;
-        }
-        if (pos == raw.size()) {
-            break;
-        }
-        start = pos + 1;
-    }
-    return false;
-}
-
-bool is_http_tls_included() {
-    return config::enable_tls &&
-           !comma_separated_protocols_contains(config::tls_excluded_protocols, "http");
-}
-
 bool is_http_hostname_verification_skipped() {
-    return is_http_tls_included() &&
-           comma_separated_protocols_contains(
-                   config::tls_client_skip_hostname_verification_protocols, "http");
+    return is_internal_http_tls_enabled() &&
+           tls_protocol_list_contains(config::tls_client_skip_hostname_verification_protocols,
+                                      "http");
 }
 
 // The identity of the cdc client this process forked, published for handle_sigchld(). A signal
@@ -657,7 +628,7 @@ Status CdcClientMgr::start_cdc_client(PRequestCdcClientResult* result) {
             "--backend.http.port=" + std::to_string(config::webserver_port);
     const std::string cluster_token = "--cluster.token=" + ExecEnv::GetInstance()->token();
     const std::string backend_http_tls_enabled =
-            fmt::format("--backend.http.tls.enabled={}", is_http_tls_included());
+            fmt::format("--backend.http.tls.enabled={}", is_internal_http_tls_enabled());
     const std::string backend_http_skip_hostname_verification =
             fmt::format("--backend.http.skip-hostname-verification={}",
                         is_http_hostname_verification_skipped());

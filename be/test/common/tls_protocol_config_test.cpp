@@ -66,4 +66,24 @@ TEST_F(TlsProtocolConfigTest, UsesUnifiedTlsUnlessHttpIsExcluded) {
     EXPECT_STREQ("https://", get_internal_http_scheme());
 }
 
+TEST_F(TlsProtocolConfigTest, InternalHttpTlsFollowsUnifiedTlsAndHttpExclusion) {
+    EXPECT_FALSE(is_internal_http_tls_enabled());
+
+    config::enable_tls = true;
+    EXPECT_TRUE(is_internal_http_tls_enabled());
+
+    // SmallFileMgr keeps its legacy HTTPS retry in this configuration: the first request is plain
+    // HTTP while the FE may still advertise its legacy enable_https port.
+    config::tls_excluded_protocols = "thrift, Http";
+    EXPECT_FALSE(is_internal_http_tls_enabled());
+}
+
+TEST_F(TlsProtocolConfigTest, ProtocolListMatchesWholeEntries) {
+    EXPECT_TRUE(tls_protocol_list_contains("http", "http"));
+    EXPECT_TRUE(tls_protocol_list_contains(" brpc ,HTTP", "http"));
+    EXPECT_FALSE(tls_protocol_list_contains("", "http"));
+    EXPECT_FALSE(tls_protocol_list_contains("https,http2", "http"));
+    EXPECT_FALSE(tls_protocol_list_contains("ht tp", "http"));
+}
+
 } // namespace doris

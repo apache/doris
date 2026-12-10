@@ -386,7 +386,9 @@ public class GenericPoolTest {
     }
 
     @Test
-    public void testTlsReopenOrClearSkipsReopenAndClearsPool() {
+    public void testReopenOrClearReopensUnderThriftTls() {
+        // The built-in TLS transport (TlsThriftSocket) opens a fresh authenticated socket on every open(),
+        // so a stale pooled client is reopened in place under TLS exactly as it is in plaintext.
         boolean oldEnableTls = Config.enable_tls;
         String oldExcludedProtocols = Config.tls_excluded_protocols;
         try {
@@ -395,21 +397,14 @@ public class GenericPoolTest {
             Config.enable_tls = true;
             Config.tls_excluded_protocols = "";
 
-            Assertions.assertFalse(pool.reopenOrClear(address, null, 60000));
-            Assertions.assertSame(address, pool.clearedAddress);
-            Assertions.assertFalse(pool.reopenCalled);
-
-            pool.reset();
-            Assertions.assertFalse(pool.reopenOrClear(address, null));
-            Assertions.assertSame(address, pool.clearedAddress);
-            Assertions.assertFalse(pool.reopenCalled);
-
-            // Excluding Thrift from TLS keeps the normal plaintext reopen behavior.
-            pool.reset();
-            Config.tls_excluded_protocols = "thrift";
             Assertions.assertTrue(pool.reopenOrClear(address, null, 60000));
-            Assertions.assertNull(pool.clearedAddress);
             Assertions.assertTrue(pool.reopenCalled);
+            Assertions.assertNull(pool.clearedAddress);
+
+            pool.reset();
+            Assertions.assertTrue(pool.reopenOrClear(address, null));
+            Assertions.assertTrue(pool.reopenCalled);
+            Assertions.assertNull(pool.clearedAddress);
         } finally {
             Config.enable_tls = oldEnableTls;
             Config.tls_excluded_protocols = oldExcludedProtocols;

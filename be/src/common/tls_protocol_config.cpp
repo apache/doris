@@ -44,29 +44,29 @@ bool equals_ignore_ascii_case(std::string_view lhs, std::string_view rhs) {
                       });
 }
 
-bool comma_separated_protocols_contains(std::string_view raw, std::string_view protocol) {
+} // namespace
+
+bool tls_protocol_list_contains(std::string_view protocols, std::string_view protocol) {
     while (true) {
-        size_t separator = raw.find(',');
-        std::string_view token = trim_ascii_whitespace(raw.substr(0, separator));
+        size_t separator = protocols.find(',');
+        std::string_view token = trim_ascii_whitespace(protocols.substr(0, separator));
         if (equals_ignore_ascii_case(token, protocol)) {
             return true;
         }
         if (separator == std::string_view::npos) {
             return false;
         }
-        raw.remove_prefix(separator + 1);
+        protocols.remove_prefix(separator + 1);
     }
 }
 
-bool is_tls_protocol_enabled(std::string_view protocol) {
+bool is_internal_http_tls_enabled() {
     return config::enable_tls &&
-           !comma_separated_protocols_contains(config::tls_excluded_protocols, protocol);
+           !tls_protocol_list_contains(config::tls_excluded_protocols, "http");
 }
 
-} // namespace
-
 const char* get_internal_http_scheme() {
-    return is_tls_protocol_enabled("http") ? "https://" : "http://";
+    return is_internal_http_tls_enabled() ? "https://" : "http://";
 }
 
 } // namespace doris

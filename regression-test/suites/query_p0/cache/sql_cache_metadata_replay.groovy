@@ -27,7 +27,7 @@ suite("sql_cache_metadata_replay") {
         }
         def database = (sql "SELECT DATABASE()")[0][0]
         def url = "jdbc:mysql://${follower.Host}:${follower.QueryPort}/${database}?useLocalSessionState=true"
-        connect(context.config.jdbcUser, context.config.jdbcPassword, url) {
+        connectToDoris(context.config.jdbcUser, context.config.jdbcPassword, url) {
             def originalInterval = (sql "ADMIN SHOW FRONTEND CONFIG LIKE 'cache_last_version_interval_second'")[0][1]
             sql "ADMIN SET FRONTEND CONFIG ('cache_last_version_interval_second'='0')"
             try {
