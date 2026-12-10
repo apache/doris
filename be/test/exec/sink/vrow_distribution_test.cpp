@@ -234,6 +234,55 @@ TEST(VRowDistributionTest, TimestampTzAutomaticRequestsUseUtc) {
     }
 }
 
+TEST(VRowDistributionTest, TimestampTzExplicitRangesUseOriginalInstant) {
+    OperatorContext ctx;
+    ctx.state.set_timezone("Asia/Shanghai");
+    ctx.state._query_options.__set_be_exec_version(ctx.state._query_options.be_exec_version);
+    TOlapTableSchemaParam schema;
+    TTupleId tuple_id = 0;
+    int64_t index_id = 0;
+    _build_timestamp_tz_schema(ctx, schema, tuple_id, index_id);
+    auto partition = sink_test_utils::build_auto_partition_param(index_id, tuple_id,
+                                                                 schema.slot_descs[0].id);
+    partition.__set_partition_function_exprs(
+            {_timestamp_tz_partition_expr(schema.slot_descs[0].id, tuple_id, true)});
+    const auto bound = [](const char* value) {
+        TExprNode node;
+        node.__set_node_type(TExprNodeType::DATE_LITERAL);
+        node.__set_type(DataTypeTimeStampTz(6).to_thrift());
+        TDateLiteral literal;
+        literal.__set_value(value);
+        node.__set_date_literal(literal);
+        return node;
+    };
+    partition.partitions[0].__set_start_keys({bound("2024-01-03 16:00:00+00:00")});
+    partition.partitions[0].__set_end_keys({bound("2024-01-04 16:00:00+00:00")});
+    partition.partitions[1].__set_start_keys({bound("2024-01-04 16:00:00+00:00")});
+    partition.partitions[1].__set_end_keys({bound("2024-01-05 16:00:00+00:00")});
+    auto h = _build_vrow_distribution_harness(ctx, schema, partition,
+                                              sink_test_utils::build_location_param(), tuple_id, 1);
+
+    // Two adjacent explicit ranges and one row are sufficient: 20:00Z belongs to partition 2,
+    // but its UTC day floor (00:00Z) belongs to partition 1. The old +08:00 day floor (16:00Z)
+    // happened to select partition 2. UTC boundary generation must not change the row's owner.
+    // Exercise the real expression and tablet finder, and check the physical destination,
+    // the unchanged timestamp, and that reusing a range does not request another partition.
+    auto input = _timestamp_tz_block({make_timestamptz(2024, 1, 4, 20, 0, 0, 0)});
+    std::shared_ptr<Block> converted;
+    std::vector<RowPartTabletIds> rows;
+    int64_t count = input.rows();
+    auto status = h->row_distribution.generate_rows_distribution(input, converted, rows, count);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(rows.size(), 1);
+    ASSERT_EQ(rows[0].row_ids.size(), 1);
+    EXPECT_EQ(rows[0].row_ids[0], 0);
+    EXPECT_EQ(rows[0].partition_ids[0], 2);
+    EXPECT_EQ(rows[0].tablet_ids[0], 200);
+    EXPECT_EQ(converted->get_by_position(0).column->get_data_at(0),
+              input.get_by_position(0).column->get_data_at(0));
+    EXPECT_TRUE(h->row_distribution._partitions_need_create.empty());
+}
+
 TEST(VRowDistributionTest, GenerateRowsDistributionNonAutoPartitionBasic) {
     OperatorContext ctx;
     constexpr int64_t txn_id = 1;
