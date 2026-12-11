@@ -45,8 +45,9 @@ suite("test_variant_lead_lag") {
         ) AS w
         ORDER BY id
     """
+    // A V1 cast to VARIANT keeps this object in the root value.
     qt_variant_default """
-        SELECT id, next_v['a'], JSON_TYPE(next_v, '\$')
+        SELECT id, JSON_EXTRACT_INT(CAST(next_v AS JSON), '\$.a'), JSON_TYPE(next_v, '\$')
         FROM (
             SELECT id, LEAD(v, 1, CAST(JSON_PARSE('{"a":9}') AS VARIANT)) OVER (ORDER BY id) AS next_v
             FROM test_variant_lead_lag_src
