@@ -16,7 +16,9 @@
 // under the License.
 #include <gen_cpp/segment_v2.pb.h>
 #include <glog/logging.h>
+#include <zlib.h>
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstddef>
@@ -26,6 +28,8 @@
 #include <string>
 #include <utility>
 
+#include "common/cast_set.h"
+#include "common/exception.h"
 #include "common/status.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
@@ -39,11 +43,13 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/field.h"
 #include "core/types.h"
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/function/function.h"
 #include "exprs/function/simple_function_factory.h"
 #include "util/block_compression.h"
+#include "util/defer_op.h"
 #include "util/faststring.h"
 
 namespace doris {
@@ -132,19 +138,36 @@ public:
 
     size_t get_number_of_arguments() const override { return 1; }
 
+    bool use_default_implementation_for_nulls() const override { return false; }
+
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
         return make_nullable(std::make_shared<DataTypeString>());
     }
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
-        // Get the compression algorithm object
-        BlockCompressionCodec* compression_codec;
-        RETURN_IF_ERROR(get_block_compression_codec(segment_v2::CompressionTypePB::ZLIB,
-                                                    &compression_codec));
+        const auto& argument = block.get_by_position(arguments[0]);
+        auto null_column = ColumnUInt8::create(input_rows_count, 0);
+        auto& null_map = null_column->get_data();
+        NullableColumnInfo nullable_info;
+        // IF can leave nonempty bytes under a logical NULL. Preserve its null map
+        // so those bytes never reach header parsing or decompression.
+        if (argument.type->is_nullable()) {
+            nullable_info = argument.get_nullable_column_info();
+            // The default constant wrapper has already unwrapped this unary argument.
+            DCHECK(!nullable_info.is_const);
+            // A NULL literal can have a Nothing nested column instead of String.
+            if (nullable_info.only_null) {
+                auto& result_column = block.get_by_position(result);
+                result_column.column =
+                        result_column.type->create_column_const(input_rows_count, Field());
+                return Status::OK();
+            }
+            null_map.assign(argument.get_nullable_null_map_column()->get_data());
+        }
 
-        const auto& arg_column =
-                assert_cast<const ColumnString&>(*block.get_by_position(arguments[0]).column);
+        const auto nested_argument = argument.unnest_nullable(nullable_info, false);
+        const auto& arg_column = assert_cast<const ColumnString&>(*nested_argument.column);
 
         auto& arg_data = arg_column.get_chars();
         auto& arg_offset = arg_column.get_offsets();
@@ -155,14 +178,14 @@ public:
         auto& col_offset = result_column->get_offsets();
         col_offset.resize(input_rows_count);
 
-        auto null_column = ColumnUInt8::create(input_rows_count);
-        auto& null_map = null_column->get_data();
-
         Slice data;
-        Slice uncompressed_slice;
 
         for (size_t row = 0; row < input_rows_count; row++) {
-            null_map[row] = false;
+            // A NULL row contributes no bytes, regardless of its nested payload.
+            if (null_map[row]) {
+                col_offset[row] = col_offset[row - 1];
+                continue;
+            }
             data = Slice(arg_begin + arg_offset[row - 1], arg_offset[row] - arg_offset[row - 1]);
             size_t data_length = arg_offset[row] - arg_offset[row - 1];
 
@@ -186,12 +209,8 @@ public:
             std::memcpy(length.bytes, data.data, COMPRESS_STR_LENGTH);
 
             size_t idx = col_data.size();
-            ColumnString::check_chars_length(idx + length.value, row + 1, input_rows_count);
-            col_data.resize(idx + length.value);
-            uncompressed_slice = Slice(col_data.data() + idx, length.value);
-
             Slice compressed_data(data.data + COMPRESS_STR_LENGTH, data.size - COMPRESS_STR_LENGTH);
-            auto st = compression_codec->decompress(compressed_data, &uncompressed_slice);
+            auto st = decompress(compressed_data, length.value, col_data, row, input_rows_count);
 
             if (!st.ok()) { // is not a legal compressed string
                 col_data.resize(idx);
@@ -199,15 +218,60 @@ public:
                 null_map[row] = true;
                 continue;
             }
-            // The prefix is an output capacity, not the number of bytes zlib produced.
-            // For example, a capacity of 4096 can decode to just "a". Trim the unwritten
-            // tail before publishing this row and before appending the next row.
-            col_data.resize(idx + uncompressed_slice.size);
             col_offset[row] = cast_set<UInt32>(col_data.size());
         }
 
         block.replace_by_position(
                 result, ColumnNullable::create(std::move(result_column), std::move(null_column)));
+        return Status::OK();
+    }
+
+private:
+    static Status decompress(const Slice& input, uint32_t declared_size,
+                             ColumnString::Chars& output, size_t row, size_t rows) {
+        z_stream stream {};
+        int zres = inflateInit(&stream);
+        // Initialization can fail when zlib cannot allocate its stream state.
+        if (zres == Z_OK) {
+            Defer end_stream {[&] { (void)inflateEnd(&stream); }};
+            stream.next_in = reinterpret_cast<Bytef*>(input.data);
+            stream.avail_in = cast_set<uInt>(input.size);
+
+            // Keep uncompress2's zero-capacity semantics: it uses a one-byte scratch
+            // buffer and reports an empty result if the stream fits in that buffer.
+            size_t remaining = std::max<uint32_t>(declared_size, 1);
+            std::array<Bytef, 4096> buffer;
+            do {
+                const auto capacity = std::min(remaining, buffer.size());
+                stream.next_out = buffer.data();
+                stream.avail_out = cast_set<uInt>(capacity);
+                zres = inflate(&stream, Z_NO_FLUSH);
+                // Decoder errors include corrupt/truncated streams and exhausted
+                // declared capacity. The caller discards partial output and returns NULL.
+                if (zres != Z_OK && zres != Z_STREAM_END) {
+                    break;
+                }
+                const auto produced = capacity - stream.avail_out;
+                remaining -= produced;
+                // A zero prefix discards the scratch byte, as uncompress2 does.
+                // Empty streams and trailer-only steps have no bytes to append.
+                if (declared_size != 0 && produced != 0) {
+                    // Check only bytes actually decoded. For example, a UINT32_MAX
+                    // prefix for "a" needs one byte, even after another nonempty row.
+                    ColumnString::check_chars_length(output.size() + produced, row + 1, rows);
+                    output.insert(buffer.data(), buffer.data() + produced);
+                }
+            } while (zres == Z_OK);
+        }
+        // Allocation failure is a query error, not an invalid-input NULL.
+        if (zres == Z_MEM_ERROR) {
+            throw Exception(Status::MemoryLimitExceeded("Fail to do ZLib decompress, error={}",
+                                                        zError(zres)));
+        }
+        // Only a complete zlib stream is a valid result, including its checksum.
+        if (zres != Z_STREAM_END) {
+            return Status::InvalidArgument("Fail to do ZLib decompress, error={}", zError(zres));
+        }
         return Status::OK();
     }
 };
