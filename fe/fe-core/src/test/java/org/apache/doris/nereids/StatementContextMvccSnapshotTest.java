@@ -21,10 +21,12 @@ import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.analysis.TableSnapshot;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
@@ -68,6 +70,38 @@ public class StatementContextMvccSnapshotTest {
         Mockito.when(database.getFullName()).thenReturn("db");
         Mockito.when(database.getCatalog()).thenReturn(catalog);
         Mockito.when(catalog.getName()).thenReturn("ctl");
+    }
+
+    @Test
+    void externalSplitRetryKeepsThePinOnlyForTheSameTableObject() {
+        MvccTable original = mockMvccTable("t");
+        MvccTable replacement = mockMvccTable("t");
+        PluginDrivenMvccSnapshot snapshot = new PluginDrivenMvccSnapshot(
+                ConnectorMvccSnapshot.builder().snapshotId(7L).build(), Map.of(), Map.of());
+        MvccSnapshot refreshedView = Mockito.mock(MvccSnapshot.class);
+        MvccSnapshot replacementSnapshot = Mockito.mock(MvccSnapshot.class);
+        Mockito.when(original.loadSnapshot(Optional.empty(), Optional.empty())).thenReturn(snapshot);
+        Mockito.when(replacement.loadSnapshot(Optional.empty(), Optional.empty())).thenReturn(replacementSnapshot);
+        Mockito.doAnswer(invocation -> {
+            Optional<MvccSnapshot> fence = invocation.getArgument(2);
+            PluginDrivenMvccSnapshot pin = (PluginDrivenMvccSnapshot) fence.orElseThrow();
+            Assertions.assertEquals(7L, pin.getConnectorSnapshot().getSnapshotId());
+            return refreshedView;
+        }).when(original).loadSnapshot(Mockito.eq(Optional.empty()), Mockito.eq(Optional.empty()), Mockito.any());
+
+        StatementContext initial = newStatementContext();
+        initial.setTables(Map.of(ImmutableList.of("ctl", "db", "t"), original));
+        initial.loadSnapshots(original, Optional.empty(), Optional.empty());
+
+        StatementContext retry = newStatementContext();
+        retry.retainExternalSplitRetrySnapshotFences(initial);
+        retry.loadSnapshots(original, Optional.empty(), Optional.empty());
+        Assertions.assertSame(refreshedView, retry.getSnapshot(original).orElseThrow());
+
+        StatementContext retryAfterReplacement = newStatementContext();
+        retryAfterReplacement.retainExternalSplitRetrySnapshotFences(initial);
+        retryAfterReplacement.loadSnapshots(replacement, Optional.empty(), Optional.empty());
+        Assertions.assertSame(replacementSnapshot, retryAfterReplacement.getSnapshot(replacement).orElseThrow());
     }
 
     private static TableScanParams branch(String name) {

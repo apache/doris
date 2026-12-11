@@ -46,6 +46,7 @@ import org.apache.doris.datasource.mvcc.MvccReadSelector;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenSchemaCacheValue;
@@ -138,6 +139,7 @@ import java.util.Set;
 import java.util.Stack;
 import java.util.TreeMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import javax.annotation.concurrent.GuardedBy;
 
@@ -377,6 +379,7 @@ public class StatementContext implements Closeable {
     private final Map<MvccTableInfo, MvccSnapshot> snapshots = Maps.newHashMap();
     private final Map<MvccTableInfo, MvccSnapshot> latestSnapshots = Maps.newHashMap();
     private final Map<MvccTableInfo, MvccSnapshot> latestSnapshotFences = Maps.newHashMap();
+    private final Map<TableIf, MvccSnapshot> retrySnapshotFences = new IdentityHashMap<>();
     private final Map<MvccTableInfo, Map<String, String>> resolvedSnapshotScanParams = Maps.newHashMap();
     // Record external tables that can be preloaded before internal table locks are acquired.
     private final Map<Long, ExternalTablePreloadInfo> externalTablePreloadInfos = new LinkedHashMap<>();
@@ -1601,7 +1604,11 @@ public class StatementContext implements Closeable {
     /**
      * lock all table collect by TableCollector
      */
-    public synchronized void lock() {
+    public void lock() {
+        lock(table -> table.tryReadLock(1, TimeUnit.MINUTES));
+    }
+
+    synchronized void lock(Predicate<TableIf> tryReadLock) {
         requirePartitionPolicyPlanning();
         if (!needLockTables
                 || (tables.isEmpty() && mtmvRelatedTables.isEmpty() && insertTargetTables.isEmpty())
@@ -1619,7 +1626,7 @@ public class StatementContext implements Closeable {
             if (!tableIf.needReadLockWhenPlan()) {
                 continue;
             }
-            if (!tableIf.tryReadLock(1, TimeUnit.MINUTES)) {
+            if (!tryReadLock.test(tableIf)) {
                 close();
                 throw new RuntimeException("Failed to get read lock on table:" + tableIf.getName());
             }
@@ -1633,6 +1640,15 @@ public class StatementContext implements Closeable {
 
     /** releasePlannerResources */
     public synchronized void releasePlannerResources() {
+        try {
+            releasePlannerTableLocks();
+        } finally {
+            // Finalization can temporarily release table locks before it is done with connector planning.
+            endConnectorPlanning();
+        }
+    }
+
+    synchronized void releasePlannerTableLocks() {
         Throwable throwable = null;
         while (!plannerResources.isEmpty()) {
             try {
@@ -1643,10 +1659,6 @@ public class StatementContext implements Closeable {
                 }
             }
         }
-        // NereidsPlanner.planWithLock runs this once its plan is translated and the scans are finalized, so what
-        // connectors kept only for planning, such as the ranges identical scans share, can go, also when a resource
-        // failed to close.
-        endConnectorPlanning();
         if (throwable != null) {
             Throwables.throwIfInstanceOf(throwable, RuntimeException.class);
             throw new IllegalStateException("Release resource failed", throwable);
@@ -1706,6 +1718,17 @@ public class StatementContext implements Closeable {
     }
     // CHECKSTYLE ON
 
+    /** Close a discarded plan and start releasing its connector scope after its producers exit. */
+    public void closeAbandonedPlan() {
+        try {
+            close();
+        } finally {
+            if (connectorStatementScope != null) {
+                connectorStatementScope.cleanupAbandonedScans();
+            }
+        }
+    }
+
     @Override
     public void close() {
         releasePlannerResources();
@@ -1758,6 +1781,23 @@ public class StatementContext implements Closeable {
     }
 
     /**
+     * Preserve a retry's snapshot pins for the same table objects. The retry materializes new
+     * partition views from these fences in its own connector scope.
+     */
+    public void retainExternalSplitRetrySnapshotFences(StatementContext discardedAttempt) {
+        for (TableIf table : discardedAttempt.tables.values()) {
+            if (table instanceof MvccTable) {
+                MvccSnapshot fence = discardedAttempt.latestSnapshotFences.get(new MvccTableInfo(table));
+                if (fence instanceof PluginDrivenMvccSnapshot) {
+                    PluginDrivenMvccSnapshot snapshot = (PluginDrivenMvccSnapshot) fence;
+                    retrySnapshotFences.put(table, new PluginDrivenMvccSnapshot(snapshot.getConnectorSnapshot(),
+                            Map.of(), Map.of()));
+                }
+            }
+        }
+    }
+
+    /**
      * Load snapshot information of mvcc for a specific table.
      *
      * @param specificTable specific table to load snapshot for.
@@ -1767,6 +1807,10 @@ public class StatementContext implements Closeable {
     public void loadSnapshots(TableIf specificTable, Optional<TableSnapshot> tableSnapshot,
             Optional<TableScanParams> scanParams) {
         if (specificTable instanceof MvccTable) {
+            MvccSnapshot retryFence = retrySnapshotFences.remove(specificTable);
+            if (retryFence != null) {
+                latestSnapshotFences.putIfAbsent(new MvccTableInfo(specificTable), retryFence);
+            }
             MvccTableInfo mvccTableInfo = new MvccTableInfo(specificTable,
                     versionKeyOf(tableSnapshot, scanParams));
             if (!snapshots.containsKey(mvccTableInfo)) {
@@ -1812,6 +1856,7 @@ public class StatementContext implements Closeable {
         snapshots.clear();
         latestSnapshots.clear();
         latestSnapshotFences.clear();
+        retrySnapshotFences.clear();
         resolvedSnapshotScanParams.clear();
         // A recorded scan partition view belongs to ONE execution: carrying it into the next one would pin a
         // stale partition set and, because the recorded value is what the warmup checks, also suppress warming

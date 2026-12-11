@@ -133,6 +133,11 @@ public class HiveScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     @Override
+    public boolean supportsSplitPlanningOutsideLocks(ConnectorTableHandle handle, boolean hasPinnedSnapshot) {
+        return handle instanceof HiveTableHandle hive && !hive.isTransactional();
+    }
+
+    @Override
     public List<ConnectorScanRange> planScan(ConnectorSession session, ConnectorScanRequest request) {
         HiveTableHandle hiveHandle = (HiveTableHandle) request.getTableHandle();
         rejectTransactionalRead(hiveHandle);
