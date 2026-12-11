@@ -101,6 +101,9 @@ public class SummaryProfile {
     public static final String INIT_SCAN_NODE_TIME = "Init Scan Node Time";
     public static final String FINALIZE_SCAN_NODE_TIME = "Finalize Scan Node Time";
     public static final String GET_SPLITS_TIME = "Get Splits Time";
+    public static final String EXTERNAL_SPLIT_OUTSIDE_LOCK_TIME = "External Scan Preparation Outside Lock Time";
+    public static final String OLAP_READ_LOCK_REACQUIRE_TIME = "OLAP Read Lock Reacquisition Time";
+    public static final String EXTERNAL_SPLIT_OUTSIDE_LOCK_FALLBACK = "External Scan Preparation Fallback";
     public static final String EXTERNAL_TABLE_META_TIME = "External Table Meta Time";
     public static final String EXTERNAL_TABLE_GET_TABLE_META_TIME = "External Table Get Table Meta Time";
     public static final String EXTERNAL_TABLE_GET_PARTITION_VALUES_TIME = "External Table Get Partition Values Time";
@@ -278,6 +281,9 @@ public class SummaryProfile {
             .put(INIT_SCAN_NODE_TIME, 2)
             .put(FINALIZE_SCAN_NODE_TIME, 2)
             .put(GET_SPLITS_TIME, 3)
+            .put(EXTERNAL_SPLIT_OUTSIDE_LOCK_TIME, 3)
+            .put(OLAP_READ_LOCK_REACQUIRE_TIME, 3)
+            .put(EXTERNAL_SPLIT_OUTSIDE_LOCK_FALLBACK, 3)
             .put(EXTERNAL_TABLE_META_TIME, 4)
             .put(EXTERNAL_TABLE_GET_TABLE_META_TIME, 5)
             .put(EXTERNAL_TABLE_GET_PARTITION_VALUES_TIME, 5)
@@ -387,6 +393,15 @@ public class SummaryProfile {
     @SerializedName(value = "getSplitsStartTime")
     @ResetOnRetry(ResetScope.PLAN)
     private long getSplitsStartTime = -1;
+    @SerializedName("externalSplitOutsideLockTime")
+    @ResetOnRetry(ResetScope.PLAN)
+    private long externalSplitOutsideLockTime = -1;
+    @SerializedName("olapReadLockReacquireTimeMs")
+    @ResetOnRetry(ResetScope.PLAN)
+    private long olapReadLockReacquireTimeMs = -1;
+    @SerializedName("externalSplitOutsideLockFallback")
+    @ResetOnRetry(ResetScope.PLAN)
+    private String externalSplitOutsideLockFallback;
     @SerializedName(value = "getPartitionsFinishTime")
     @ResetOnRetry(ResetScope.PLAN)
     private long getPartitionsFinishTime = -1;
@@ -827,6 +842,21 @@ public class SummaryProfile {
                 getPrettyTime(finalizeScanNodeFinishTime, finalizeScanNodeStartTime, TUnit.TIME_MS));
         executionSummaryProfile.addInfoString(GET_SPLITS_TIME,
                 getPrettyTime(getSplitsFinishTime, getSplitsStartTime, TUnit.TIME_MS));
+        if (externalSplitOutsideLockTime >= 0
+                || executionSummaryProfile.getInfoStrings().containsKey(EXTERNAL_SPLIT_OUTSIDE_LOCK_TIME)) {
+            executionSummaryProfile.addInfoString(EXTERNAL_SPLIT_OUTSIDE_LOCK_TIME,
+                    getPrettyTime(externalSplitOutsideLockTime, 0, TUnit.TIME_MS));
+        }
+        if (olapReadLockReacquireTimeMs >= 0
+                || executionSummaryProfile.getInfoStrings().containsKey(OLAP_READ_LOCK_REACQUIRE_TIME)) {
+            executionSummaryProfile.addInfoString(OLAP_READ_LOCK_REACQUIRE_TIME,
+                    getPrettyTime(olapReadLockReacquireTimeMs, 0, TUnit.TIME_MS));
+        }
+        if (externalSplitOutsideLockFallback != null
+                || executionSummaryProfile.getInfoStrings().containsKey(EXTERNAL_SPLIT_OUTSIDE_LOCK_FALLBACK)) {
+            executionSummaryProfile.addInfoString(EXTERNAL_SPLIT_OUTSIDE_LOCK_FALLBACK,
+                    externalSplitOutsideLockFallback == null ? "N/A" : externalSplitOutsideLockFallback);
+        }
         executionSummaryProfile.addInfoString(EXTERNAL_TABLE_META_TIME,
                 getPrettyAccumulatedTime(externalCatalogMetaTime));
         executionSummaryProfile.addInfoString(EXTERNAL_TABLE_GET_TABLE_META_TIME,
@@ -1004,6 +1034,26 @@ public class SummaryProfile {
 
     public void setGetSplitsStartTime() {
         this.getSplitsStartTime = TimeUtils.getStartTimeMs();
+    }
+
+    public void setExternalSplitOutsideLockTime(long elapsedMs) {
+        this.externalSplitOutsideLockTime = elapsedMs;
+    }
+
+    public long getExternalSplitOutsideLockTime() {
+        return externalSplitOutsideLockTime;
+    }
+
+    public void setOlapReadLockReacquireTimeMs(long elapsedMs) {
+        this.olapReadLockReacquireTimeMs = elapsedMs;
+    }
+
+    public long getOlapReadLockReacquireTimeMs() {
+        return olapReadLockReacquireTimeMs;
+    }
+
+    public void setExternalSplitOutsideLockFallback(String reason) {
+        this.externalSplitOutsideLockFallback = reason;
     }
 
     public void setGetPartitionsFinishTime() {
@@ -1599,6 +1649,8 @@ public class SummaryProfile {
                 + "\"garbage_collect\"" + ":" + this.getNereidsGarbageCollectionTimeMs() + ","
                 + "\"wait_change_visible\"" + ":" + this.getWaitChangeVisibleTimeMs() + ","
                 + "\"lock_tables\"" + ":" + this.getNereidsLockTableTimeMs() + ","
+                + (olapReadLockReacquireTimeMs >= 0
+                        ? "\"reacquire_olap_read_locks\":" + olapReadLockReacquireTimeMs + "," : "")
                 + "\"analyze\"" + ":" + this.getNereidsAnalysisTimeMs() + ","
                 + "\"rewrite\"" + ":" + this.getNereidsRewriteTimeMs() + ","
                 + "\"fold_const_by_be\"" + ":" + this.getNereidsBeFoldConstTimeMs() + ","

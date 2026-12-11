@@ -385,6 +385,19 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         return cached.provider;
     }
 
+    /** Determine eligibility from the already-resolved read binding. */
+    public boolean supportsSplitPlanningOutsideLocks(StatementContext statement) {
+        if (currentHandle == null || getQueryTableSnapshot() != null || getScanParams() != null || vectorSearch != null
+                || desc.getTable().getDatabase() == null) {
+            return false;
+        }
+        ConnectorScanPlanProvider provider = resolveScanProvider();
+        boolean hasPinnedSnapshot = statement.getSnapshot(desc.getTable(), Optional.empty(), Optional.empty())
+                .isPresent();
+        return provider != null && onPluginClassLoader(provider,
+                () -> provider.supportsSplitPlanningOutsideLocks(currentHandle, hasPinnedSnapshot));
+    }
+
     @Override
     protected String getHiveParquetTimeZone() throws UserException {
         ConnectorScanPlanProvider scanProvider = resolveScanProvider();
@@ -1090,15 +1103,22 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         private final String queryId;
         private final ConnectorStatementScope statementScope;
         private volatile ConnectorScanPlanProvider scanProvider;
+        private final AtomicReference<Runnable> stopScan;
         private CompletableFuture<Void> termination;
         private Runnable releaseScope = () -> { };
         private final AtomicBoolean finished = new AtomicBoolean();
+        private final AtomicBoolean scopeReleased = new AtomicBoolean();
 
-        private QueryFinishCleanup(ConnectorSession connectorSession) {
+        private QueryFinishCleanup(ConnectorSession connectorSession, Runnable stopScan) {
             this.queryId = connectorSession.getQueryId();
             this.statementScope = connectorSession.getStatementScope();
+            this.stopScan = new AtomicReference<>(stopScan);
             if (statementScope instanceof ConnectorStatementScopeImpl) {
-                releaseScope = ((ConnectorStatementScopeImpl) statementScope).retain();
+                ConnectorStatementScopeImpl scope = (ConnectorStatementScopeImpl) statementScope;
+                synchronized (scope) {
+                    releaseScope = scope.retain();
+                    scope.registerAbandonedScanCleanup(this::abandon);
+                }
             }
         }
 
@@ -1113,17 +1133,33 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             }
         }
 
+        private void abandon() {
+            // The discarded plan has already stopped its scans.
+            stopScan.set(null);
+            afterSplits(this::releaseStatementScope);
+        }
+
         @Override
         public void run() {
-            if (!finished.compareAndSet(false, true)) {
-                return;
+            if (finished.compareAndSet(false, true)) {
+                Runnable stop = stopScan.getAndSet(null);
+                try {
+                    if (stop != null) {
+                        stop.run();
+                    }
+                } finally {
+                    afterSplits(this::release);
+                }
             }
+        }
+
+        private void afterSplits(Runnable cleanup) {
             CompletableFuture<Void> allSplits = statementScope instanceof ConnectorStatementScopeImpl
                     ? ((ConnectorStatementScopeImpl) statementScope).getSplitTerminationFuture() : termination;
             if (allSplits == null) {
-                release();
+                cleanup.run();
             } else {
-                allSplits.thenRunAsync(this::release, SplitTaskCleanup.executor()).whenComplete((ignored, failure) -> {
+                allSplits.thenRunAsync(cleanup, SplitTaskCleanup.executor()).whenComplete((ignored, failure) -> {
                     if (failure != null) {
                         LOG.warn("Failed to release split resources for query {}", queryId, failure);
                     }
@@ -1138,17 +1174,33 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                     buildReadTransactionReleaseCallback(provider, queryId).run();
                 }
             } finally {
+                releaseStatementScope();
+                scanProvider = null;
+            }
+        }
+
+        // The provider cleanup is keyed by query ID, which the replacement attempt shares.
+        // The statement scope owns only this attempt's metadata and can be released independently.
+        private void releaseStatementScope() {
+            if (scopeReleased.compareAndSet(false, true)) {
                 releaseScope.run();
                 if (statementScope != ConnectorStatementScope.NONE) {
                     statementScope.closeAll();
                 }
-                scanProvider = null;
             }
         }
     }
 
     static QueryFinishCleanup registerQueryFinishCleanup(ConnectorSession connectorSession) {
-        QueryFinishCleanup cleanup = new QueryFinishCleanup(connectorSession);
+        return registerQueryFinishCleanup(connectorSession, null, null);
+    }
+
+    static QueryFinishCleanup registerQueryFinishCleanup(ConnectorSession connectorSession,
+            SplitAssignment assignment, Runnable stopScan) {
+        QueryFinishCleanup cleanup = new QueryFinishCleanup(connectorSession, stopScan);
+        if (assignment != null) {
+            cleanup.waitFor(assignment);
+        }
         QeProcessorImpl.INSTANCE.registerQueryFinishCallback(connectorSession.getQueryId(), cleanup);
         return cleanup;
     }
@@ -2353,9 +2405,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     @Override
     public void startSplit(int numBackends) {
         // EXPLAIN also initializes batch scans, but has no BE to drain their bounded queues.
-        QeProcessorImpl.INSTANCE.registerQueryFinishCallback(connectorSession.getQueryId(), this::stop);
-        QueryFinishCleanup queryFinishCleanup = registerQueryFinishCleanup(connectorSession);
-        queryFinishCleanup.waitFor(splitAssignment);
+        QueryFinishCleanup queryFinishCleanup = registerQueryFinishCleanup(connectorSession,
+                splitAssignment, this::stop);
         try {
             checkSysTableScanConstraints();
         } catch (UserException e) {

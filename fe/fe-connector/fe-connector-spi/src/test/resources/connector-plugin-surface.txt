@@ -33,6 +33,7 @@ org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_SAMPLE_ANALYZE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_SCAN_PARAM_OPTIONS
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_SHOW_CREATE_DDL
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_SORT_ORDER
+org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_STATEMENT_SCAN_METADATA_PRELOAD
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_STORAGE_PREDICATE_PRUNING
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_SYS_TABLE_NESTED_COLUMN_PRUNE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_TOPN_LAZY_MATERIALIZE
@@ -310,6 +311,7 @@ org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#streamSplits(org.a
 org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#streamingSplitEstimate(org.apache.doris.connector.spi.ConnectorSession,org.apache.doris.connector.spi.handle.ConnectorTableHandle,java.util.Optional,boolean):long
 org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#supportsBatchScan(org.apache.doris.connector.spi.ConnectorSession,org.apache.doris.connector.spi.handle.ConnectorTableHandle):boolean
 org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#supportsFileCache():boolean
+org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#supportsSplitPlanningOutsideLocks(org.apache.doris.connector.spi.handle.ConnectorTableHandle,boolean):boolean
 org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#supportsSystemTableIncrementalRead(java.lang.String):boolean
 org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#supportsSystemTableOptions(java.lang.String):boolean
 org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider#supportsSystemTableTimeTravel():boolean

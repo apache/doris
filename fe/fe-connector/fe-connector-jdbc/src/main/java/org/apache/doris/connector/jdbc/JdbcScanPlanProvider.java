@@ -75,6 +75,11 @@ public class JdbcScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     @Override
+    public boolean supportsSplitPlanningOutsideLocks(ConnectorTableHandle handle, boolean hasPinnedSnapshot) {
+        return handle instanceof JdbcTableHandle;
+    }
+
+    @Override
     public List<ConnectorScanRange> planScan(ConnectorSession session, ConnectorScanRequest request) {
         ConnectorTableHandle handle = request.getTableHandle();
         List<ConnectorColumnHandle> columns = request.getColumns();

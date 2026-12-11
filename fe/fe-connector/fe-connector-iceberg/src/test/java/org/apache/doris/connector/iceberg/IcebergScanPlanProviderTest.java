@@ -954,6 +954,17 @@ public class IcebergScanPlanProviderTest {
     // --- T01 capability + seam/auth tests (unchanged contract; now backed by a real empty table) ---
 
     @Test
+    public void onlyPinnedDataReadsCanPlanSplitsOutsideLocks() {
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(IcebergCatalogProperties.of(Map.of()),
+                new RecordingIcebergCatalogOps());
+        IcebergTableHandle table = new IcebergTableHandle("db", "t");
+        IcebergTableHandle system = IcebergTableHandle.forSystemTable("db", "t", "files", 1, null, 0);
+        Assertions.assertTrue(provider.supportsSplitPlanningOutsideLocks(table, true));
+        Assertions.assertFalse(provider.supportsSplitPlanningOutsideLocks(table, false));
+        Assertions.assertFalse(provider.supportsSplitPlanningOutsideLocks(system, true));
+    }
+
+    @Test
     public void ignorePartitionPruneShortCircuitIsTrue() {
         IcebergScanPlanProvider provider =
                 new IcebergScanPlanProvider(IcebergCatalogProperties.of(Collections.emptyMap()), new RecordingIcebergCatalogOps());

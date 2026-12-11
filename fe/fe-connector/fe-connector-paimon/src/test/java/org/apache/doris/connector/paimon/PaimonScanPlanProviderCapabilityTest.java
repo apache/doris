@@ -41,6 +41,18 @@ import java.util.OptionalLong;
 public class PaimonScanPlanProviderCapabilityTest {
 
     @Test
+    public void onlyPinnedDataReadsCanPlanSplitsOutsideLocks() {
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), null);
+        PaimonTableHandle table = new PaimonTableHandle("db", "t", List.of(), List.of());
+        PaimonTableHandle system = PaimonTableHandle.forSystemTable("db", "t", "snapshots", false);
+        ConnectorScanPlanProvider defaultProvider = (session, request) -> List.of();
+        Assertions.assertTrue(provider.supportsSplitPlanningOutsideLocks(table, true));
+        Assertions.assertFalse(provider.supportsSplitPlanningOutsideLocks(table, false));
+        Assertions.assertFalse(provider.supportsSplitPlanningOutsideLocks(system, true));
+        Assertions.assertFalse(defaultProvider.supportsSplitPlanningOutsideLocks(table, true));
+    }
+
+    @Test
     public void paimonOptsOutOfPruneToZeroShortCircuit() {
         PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Collections.emptyMap()), null);
         Assertions.assertTrue(provider.ignorePartitionPruneShortCircuit(),

@@ -43,6 +43,16 @@ import java.util.Set;
  * which are then converted to Thrift structures and dispatched to BE.</p>
  */
 public interface ConnectorScanPlanProvider {
+    /**
+     * Whether ordinary scan finalization for this handle can run outside internal planning locks.
+     * An opted-in scan may be discarded and planned again after an internal table changes.
+     * The engine reports whether it has already pinned a statement snapshot for this read.
+     * Implementations must decide without loading metadata or opening transactions.
+     */
+    default boolean supportsSplitPlanningOutsideLocks(ConnectorTableHandle handle, boolean hasPinnedSnapshot) {
+        return false;
+    }
+
 
     /**
      * Admit a vector search against this handle's pinned schema and snapshot. Empty keeps ordinary SQL
@@ -618,7 +628,8 @@ public interface ConnectorScanPlanProvider {
      * the shared read lock leaks for the metastore's lifetime. Best-effort: an implementation should log and
      * swallow a commit failure rather than propagate (the callback registry isolates exceptions anyway).
      * {@code queryId} is the engine query id string ({@link ConnectorSession#getQueryId()}), the same key the
-     * provider registered the transaction under.</p>
+     * provider registered the transaction under. Release must be idempotent per query ID because scans
+     * from the same query, including attempts that share the query ID, can each register a callback.</p>
      *
      * <p><b>Where that transaction may be kept.</b> This method releases state opened by a DIFFERENT call, yet
      * a provider instance cannot carry it: providers are built fresh per acquisition ({@code

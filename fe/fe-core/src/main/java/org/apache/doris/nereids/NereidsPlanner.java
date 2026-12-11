@@ -69,6 +69,7 @@ import org.apache.doris.nereids.trees.plans.distribute.FragmentIdMapping;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSqlCache;
 import org.apache.doris.nereids.trees.plans.physical.AbstractPhysicalJoin;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalDistribute;
@@ -94,6 +95,7 @@ import org.apache.doris.planner.normalize.QueryCacheNormalizer;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ResultSet;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.SessionVariable.ExternalScanSplitOutsideLockMode;
 import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.TimeBasedChangeVisibleWaiter;
 import org.apache.doris.qe.VariableMgr;
@@ -141,6 +143,8 @@ public class NereidsPlanner extends Planner {
 
     private CascadesContext cascadesContext;
     private final StatementContext statementContext;
+    private final boolean allowExternalSplitOutsideLocks;
+    private final boolean externalSplitFallback;
     private final List<ScanNode> scanNodeList = Lists.newArrayList();
     private final List<PhysicalRelation> physicalRelations = Lists.newArrayList();
     private DescriptorTable descTable;
@@ -152,7 +156,30 @@ public class NereidsPlanner extends Planner {
     private LogicalPlanAdapter logicalPlanAdapter;
 
     public NereidsPlanner(StatementContext statementContext) {
+        this(statementContext, false);
+    }
+
+    public NereidsPlanner(StatementContext statementContext, boolean allowExternalSplitOutsideLocks) {
+        this(statementContext, allowExternalSplitOutsideLocks, false);
+    }
+
+    private NereidsPlanner(StatementContext statementContext, boolean allowExternalSplitOutsideLocks,
+            boolean externalSplitFallback) {
         this.statementContext = statementContext;
+        this.allowExternalSplitOutsideLocks = allowExternalSplitOutsideLocks;
+        this.externalSplitFallback = externalSplitFallback;
+    }
+
+    /** Retry under the original query deadline, with fresh preloaded metadata and locked scan finalization. */
+    public static NereidsPlanner forExternalSplitFallback(StatementContext statementContext) {
+        return new NereidsPlanner(statementContext, false, true);
+    }
+
+    /** A read binding was invalidated while its external scans were being finalized. */
+    public static final class RetryExternalSplitPlanning extends RuntimeException {
+        RetryExternalSplitPlanning() {
+            super("OLAP table binding or write lock version changed during external split planning");
+        }
     }
 
     void pinBeExecVersion(org.apache.doris.thrift.TQueryOptions queryOptions) {
@@ -289,6 +316,8 @@ public class NereidsPlanner extends Planner {
             initCascadesContext(plan, requireProperties);
             // collect table and lock them in the order of table id
             boolean willExecute = explainLevel == ExplainLevel.NONE;
+            statementContext.setPrepareStatementScanMetadata((allowExternalSplitOutsideLocks || externalSplitFallback)
+                    && isExternalSplitPlanningEligible(logicalPlanAdapter));
             collectAndLockTable(showAnalyzeProcess(explainLevel, showPlanProcess),
                     willExecute, willFinalizePhysicalPlan);
             // after table collector, we should use a new context.
@@ -449,6 +478,10 @@ public class NereidsPlanner extends Planner {
         if (LOG.isDebugEnabled()) {
             LOG.debug("Start collect and lock table");
         }
+        if (externalSplitFallback) {
+            // Collection can issue synchronous metadata reads before the fallback takes table locks.
+            ExternalSplitPlanning.remainingQueryMillis(statementContext.getConnectContext());
+        }
         keepOrShowPlanProcess(showPlanProcess, () -> cascadesContext.newTableCollector(true, true).collect());
         if (statementContext.isChangelogReferenceTsoRequired()) {
             statementContext.getOrRegisterChangelogReferenceTso(
@@ -490,7 +523,11 @@ public class NereidsPlanner extends Planner {
             statementContext.getConnectContext().getExecutor().getSummaryProfile()
                     .setNereidsLockTableStartTime(TimeUtils.getStartTimeMs());
         }
-        statementContext.lock();
+        if (externalSplitFallback) {
+            ExternalSplitPlanning.lockWithinQueryDeadline(statementContext);
+        } else {
+            statementContext.lock();
+        }
         cascadesContext.setCteContext(new CTEContext());
         if (LOG.isDebugEnabled()) {
             LOG.debug("End collect and lock table");
@@ -842,7 +879,13 @@ public class NereidsPlanner extends Planner {
         PhysicalPlanTranslator physicalPlanTranslator = new PhysicalPlanTranslator(planTranslatorContext,
                 statementContext.getConnectContext().getStatsErrorEstimator());
         SessionVariable sessionVariable = cascadesContext.getConnectContext().getSessionVariable();
-        PlanFragment root = physicalPlanTranslator.translatePlan(physicalPlan);
+        PlanFragment root;
+        if (allowExternalSplitOutsideLocks && isExternalSplitPlanningEligible(logicalPlanAdapter)) {
+            root = physicalPlanTranslator.translatePlan(physicalPlan,
+                    scans -> ExternalSplitPlanning.finalizeScans(statementContext, scans));
+        } else {
+            root = physicalPlanTranslator.translatePlan(physicalPlan);
+        }
         if (statementContext.getConnectContext().getExecutor() != null) {
             statementContext.getConnectContext().getExecutor().getSummaryProfile()
                     .setNereidsTranslateTime(TimeUtils.getStartTimeMs());
@@ -940,6 +983,18 @@ public class NereidsPlanner extends Planner {
         } catch (UserException ue) {
             throw new NereidsException(ue.getMessage(), ue);
         }
+    }
+
+    private boolean isExternalSplitPlanningEligible(LogicalPlanAdapter plan) {
+        ConnectContext context = statementContext.getConnectContext();
+        return !Config.isCloudMode() && getExplainLevel(plan.getExplainOptions()) == ExplainLevel.NONE
+                && context.getExecutor() != null
+                && context.getSessionVariable().isEnablePreloadExternalMetadata()
+                && context.getSessionVariable().getExternalScanSplitOutsideLockMode()
+                        != ExternalScanSplitOutsideLockMode.OFF
+                && !statementContext.isPrepareStage() && statementContext.getPlaceholders().isEmpty()
+                && statementContext.getPlannerHooks().isEmpty()
+                && !plan.getLogicalPlan().anyMatch(LogicalSelectHint.class::isInstance);
     }
 
     protected void distribute(PhysicalPlan physicalPlan, ExplainLevel explainLevel) {

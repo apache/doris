@@ -32,11 +32,14 @@ public class HiveUnsupportedReadsTest {
     public void rejectTransactionalTablesBeforePlanningOrCountPushdown() {
         HiveScanPlanProvider provider = new HiveScanPlanProvider(null, HiveTestProperties.minimal(),
                 null, null);
+        HiveTableHandle ordinary = new HiveTableHandle.Builder("db", "ordinary", HiveTableType.HIVE).build();
+        Assertions.assertTrue(provider.supportsSplitPlanningOutsideLocks(ordinary, false));
         for (String mode : new String[] {"default", "insert_only"}) {
             HiveTableHandle handle = new HiveTableHandle.Builder("db", "tbl", HiveTableType.HIVE)
                     .inputFormat("org.apache.hadoop.hive.ql.io.orc.OrcInputFormat")
                     .tableParameters(Map.of("transactional", "true", "transactional_properties", mode))
                     .build();
+            Assertions.assertFalse(provider.supportsSplitPlanningOutsideLocks(handle, true));
             DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
                     () -> provider.getScanNodeProperties(new ScopeSession(1L, "q",
                             new TestStatementScope()), handle, Collections.emptyList(), Optional.empty()));

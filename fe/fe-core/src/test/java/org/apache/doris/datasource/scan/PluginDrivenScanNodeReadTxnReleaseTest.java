@@ -27,7 +27,9 @@ import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
 import org.apache.doris.connector.spi.scan.ConnectorSplitSource;
 import org.apache.doris.datasource.split.SplitAssignment;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.system.SystemInfoService;
@@ -267,6 +269,56 @@ public class PluginDrivenScanNodeReadTxnReleaseTest {
         Assertions.assertEquals(2, step.get());
         QeProcessorImpl.INSTANCE.unregisterQuery(queryId);
         Mockito.verify(provider).releaseReadTransaction(DebugUtil.printId(queryId));
+    }
+
+    @Test
+    public void abandonedAttemptReleasesOnlyItsScopeAfterItsProducerTerminates() throws Exception {
+        TUniqueId queryId = new TUniqueId(17L, 31L);
+        StatementContext abandonedPlan = new StatementContext(new ConnectContext(),
+                new OriginStatement("select 1", 0));
+        ConnectorStatementScope abandonedScope = abandonedPlan.getOrCreateConnectorStatementScope();
+        ConnectorStatementScopeImpl replacementScope = new ConnectorStatementScopeImpl();
+        CountDownLatch abandonedMetadataClosed = new CountDownLatch(1);
+        AtomicInteger abandonedCloseCount = new AtomicInteger();
+        abandonedScope.computeIfAbsent("metadata", () -> (AutoCloseable) () -> {
+            abandonedCloseCount.incrementAndGet();
+            abandonedMetadataClosed.countDown();
+        });
+        CountDownLatch replacementMetadataClosed = new CountDownLatch(1);
+        replacementScope.computeIfAbsent("metadata", () -> (AutoCloseable) replacementMetadataClosed::countDown);
+        ConnectorSession session = Mockito.mock(ConnectorSession.class);
+        Mockito.when(session.getQueryId()).thenReturn(DebugUtil.printId(queryId));
+        Mockito.when(session.getStatementScope()).thenReturn(abandonedScope, replacementScope);
+
+        ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
+        Runnable abandonedStop = Mockito.mock(Runnable.class);
+        Runnable replacementStop = Mockito.mock(Runnable.class);
+        CompletableFuture<Void> producerTerminated = new CompletableFuture<>();
+        SplitAssignment assignment = Mockito.mock(SplitAssignment.class);
+        Mockito.when(assignment.getTerminationFuture()).thenReturn(producerTerminated);
+        PluginDrivenScanNode.QueryFinishCleanup abandoned =
+                PluginDrivenScanNode.registerQueryFinishCleanup(session, assignment, abandonedStop);
+        abandoned.bind(provider);
+
+        try {
+            abandonedPlan.closeAbandonedPlan();
+            PluginDrivenScanNode.registerQueryFinishCleanup(session, null, replacementStop);
+
+            Assertions.assertEquals(0, abandonedCloseCount.get());
+            producerTerminated.complete(null);
+            Assertions.assertTrue(abandonedMetadataClosed.await(5, TimeUnit.SECONDS));
+            Assertions.assertEquals(1, abandonedCloseCount.get());
+            Assertions.assertFalse(replacementScope.isClosed());
+            Mockito.verifyNoInteractions(provider);
+        } finally {
+            producerTerminated.complete(null);
+            QeProcessorImpl.INSTANCE.unregisterQuery(queryId);
+        }
+        Assertions.assertTrue(replacementMetadataClosed.await(5, TimeUnit.SECONDS));
+        Mockito.verify(provider, Mockito.timeout(5000).times(1)).releaseReadTransaction(DebugUtil.printId(queryId));
+        Mockito.verifyNoInteractions(abandonedStop);
+        Mockito.verify(replacementStop).run();
+        Assertions.assertEquals(1, abandonedCloseCount.get());
     }
 
     @Test

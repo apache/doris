@@ -191,6 +191,12 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
         return true;
     }
 
+    @Override
+    public boolean supportsSplitPlanningOutsideLocks(ConnectorTableHandle handle, boolean hasPinnedSnapshot) {
+        return handle instanceof HudiTableHandle hudi
+                && hudi.getQueryInstant() == null && hudi.getBeginInstant() == null;
+    }
+
     /**
      * Plans inside {@link #executor}: the metaClient, the timeline, the file-system view and the
      * partition listing all open filesystems, and where those are cached is decided by the UGI current

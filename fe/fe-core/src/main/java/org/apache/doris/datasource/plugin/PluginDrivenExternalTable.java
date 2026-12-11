@@ -35,6 +35,7 @@ import org.apache.doris.connector.spi.ConnectorColumnStatistics;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorTableNotFoundException;
 import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
@@ -61,6 +62,7 @@ import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.systable.PartitionsSysTable;
 import org.apache.doris.datasource.systable.PluginDrivenSysTable;
 import org.apache.doris.datasource.systable.SysTable;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.GlobalVariable;
@@ -90,6 +92,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -130,6 +133,10 @@ public class PluginDrivenExternalTable extends ExternalTable {
      */
     public Optional<ConnectorTableHandle> resolveConnectorTableHandle(
             ConnectorSession session, ConnectorMetadata metadata) {
+        StatementScanMetadata prepared = getStatementScanMetadata(session.getStatementScope());
+        if (prepared != null) {
+            return prepared.handle();
+        }
         Connector connector = ((PluginDrivenExternalCatalog) catalog).getConnector();
         Optional<Runnable> observation = observeConnectorTableLookup(connector);
         String dbName = db != null ? db.getRemoteName() : "";
@@ -745,6 +752,77 @@ public class PluginDrivenExternalTable extends ExternalTable {
         Connector connector = ((PluginDrivenExternalCatalog) catalog).getConnector();
         return connector != null
                 && connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_METADATA_PRELOAD);
+    }
+
+    /**
+     * Load a fresh table handle and schema for each eligible statement, bypassing the shared schema cache.
+     * Binding, scan translation, and table descriptors use this statement's schema. The connector
+     * populates its raw column memo in getTableSchema and reuses it in getColumnHandles.
+     */
+    public boolean preloadStatementScanMetadata(boolean waitForRowCount) {
+        if (getClass() != PluginDrivenExternalTable.class) {
+            return false;
+        }
+        PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
+        Connector connector = pluginCatalog.getConnector();
+        if (connector == null || !connector.getCapabilities()
+                .contains(ConnectorCapability.SUPPORTS_STATEMENT_SCAN_METADATA_PRELOAD)) {
+            return false;
+        }
+        makeSureInitialized();
+        ConnectorSession session = pluginCatalog.buildConnectorSession();
+        ConnectorStatementScope scope = session.getStatementScope();
+        if (scope == ConnectorStatementScope.NONE) {
+            return false;
+        }
+        if (getStatementScanMetadata(scope) == null) {
+            ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+            MetadataRead read = observeConnectorMetadata(session, metadata);
+            Optional<ConnectorTableHandle> handle = resolveConnectorTableHandle(session, metadata);
+            Optional<SchemaCacheValue> schema = handle.map(tableHandle -> {
+                ConnectorTableSchema tableSchema = read.execute(() -> metadata.getTableSchema(session, tableHandle));
+                return toSchemaCacheValue(metadata, session, db.getRemoteName(), getRemoteName(), tableSchema);
+            });
+            // The asynchronous CBO path can keep observing the shared cache without waiting.
+            OptionalLong rowCount = waitForRowCount && handle.isPresent()
+                    ? OptionalLong.of(super.getRowCount()) : OptionalLong.empty();
+            StatementScanMetadata prepared = new StatementScanMetadata(this, handle, schema, rowCount);
+            // Coordinator descriptor serialization also uses this binding after planning ends.
+            scope.computeIfAbsent(statementScanMetadataKey(), () -> prepared);
+        }
+        return true;
+    }
+
+    private String statementScanMetadataKey() {
+        return "engine.statement-scan-metadata:" + catalog.getId() + ":" + getId();
+    }
+
+    private StatementScanMetadata getStatementScanMetadata(ConnectorStatementScope scope) {
+        if (scope == ConnectorStatementScope.NONE) {
+            return null;
+        }
+        StatementScanMetadata prepared = scope.getIfPresent(statementScanMetadataKey());
+        if (prepared != null && prepared.source() == this) {
+            return prepared;
+        }
+        return null;
+    }
+
+    private StatementScanMetadata getStatementScanMetadata() {
+        ConnectContext connect = ConnectContext.get();
+        StatementContext statement = connect == null ? null : connect.getStatementContext();
+        return statement != null && statement.shouldPrepareStatementScanMetadata()
+                ? getStatementScanMetadata(statement.getConnectorStatementScopeIfPresent()) : null;
+    }
+
+    private record StatementScanMetadata(PluginDrivenExternalTable source, Optional<ConnectorTableHandle> handle,
+            Optional<SchemaCacheValue> schema, OptionalLong rowCount) {
+    }
+
+    @Override
+    public Optional<SchemaCacheValue> getSchemaCacheValue() {
+        StatementScanMetadata prepared = getStatementScanMetadata();
+        return prepared == null ? super.getSchemaCacheValue() : prepared.schema();
     }
 
     @Override
@@ -1932,6 +2010,10 @@ public class PluginDrivenExternalTable extends ExternalTable {
 
     @Override
     public long getRowCount() {
+        StatementScanMetadata prepared = getStatementScanMetadata();
+        if (prepared != null && prepared.rowCount().isPresent()) {
+            return prepared.rowCount().getAsLong();
+        }
         // Time-travel row count: the shared cross-statement row-count cache is keyed by table only and
         // computes at the LATEST snapshot, so a FOR VERSION/TIME AS OF (or @branch/@tag) read would get the
         // latest cardinality while its scan reads the pinned snapshot -> skewed CBO estimate (estimate-only;
@@ -2049,16 +2131,21 @@ public class PluginDrivenExternalTable extends ExternalTable {
         ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
 
         String dbName = db != null ? db.getRemoteName() : "";
-        List<Column> schema = getFullSchema();
+        StatementScanMetadata prepared = getStatementScanMetadata(session.getStatementScope());
+        int numColumns = prepared == null
+                ? getFullSchema().size()
+                : prepared.schema().orElseThrow(() -> new IllegalStateException(
+                        "Prepared schema missing for " + catalog.getName() + "." + getDbName() + "." + getName()))
+                        .getSchema().size();
         TTableDescriptor desc = metadata.buildTableDescriptor(session,
                 getId(), getName(), dbName, getRemoteName(),
-                schema.size(), pluginCatalog.getId());
+                numColumns, pluginCatalog.getId());
         if (desc != null) {
             return desc;
         }
         LOG.warn("Connector returned null table descriptor for plugin table {}.{}, "
                 + "using generic fallback", dbName, getName());
         return new TTableDescriptor(getId(), TTableType.SCHEMA_TABLE,
-                schema.size(), 0, getName(), dbName);
+                numColumns, 0, getName(), dbName);
     }
 }

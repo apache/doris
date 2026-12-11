@@ -261,6 +261,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -297,6 +298,11 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
      * @return Stale Planner PlanFragment tree
      */
     public PlanFragment translatePlan(PhysicalPlan physicalPlan) {
+        return translatePlan(physicalPlan, PhysicalPlanTranslator::finalizeScanNodes);
+    }
+
+    /** Translate the plan and let the planner choose the lock scope of scan finalization. */
+    public PlanFragment translatePlan(PhysicalPlan physicalPlan, Consumer<List<ScanNode>> finalizeScans) {
         PlanFragment rootFragment = physicalPlan.accept(this, context);
         boolean canTranslateRootOutput = physicalPlan.getOutput().stream()
                 .allMatch(slot -> context.findSlotRef(slot.getExprId()) != null);
@@ -315,13 +321,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 throw new AnalysisException("tables with unknown column stats: " + builder);
             }
         }
-        for (ScanNode scanNode : context.getScanNodes()) {
-            try {
-                scanNode.finalizeForNereids();
-            } catch (Exception e) {
-                throw new RuntimeException(e.getMessage(), e);
-            }
-        }
+        finalizeScans.accept(context.getScanNodes());
 
         if (isSimpleQuery(physicalPlan)) {
             // the simple query maybe has two fragments or one fragment
@@ -331,6 +331,17 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             }
         }
         return rootFragment;
+    }
+
+    /** Finalize scans in the given order. */
+    public static void finalizeScanNodes(List<ScanNode> scans) {
+        for (ScanNode scan : scans) {
+            try {
+                scan.finalizeForNereids();
+            } catch (Exception e) {
+                throw new RuntimeException(e.getMessage(), e);
+            }
+        }
     }
 
     /* ********************************************************************************************

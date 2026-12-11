@@ -64,6 +64,7 @@ public class ConnectorStatementScopeImpl implements ConnectorStatementScope {
     private boolean closeRequested;
     private int users;
     private final List<CompletableFuture<Void>> splitTasks = new ArrayList<>();
+    private final List<Runnable> abandonedScanCleanups = new ArrayList<>();
 
     /** Retain metadata while asynchronous split work (including read-transaction release) uses it. */
     public synchronized Runnable retain() {
@@ -75,6 +76,27 @@ public class ConnectorStatementScopeImpl implements ConnectorStatementScope {
     public synchronized void registerSplitTask(CompletableFuture<Void> termination) {
         Preconditions.checkState(!closeRequested, "Cannot register work in a closing connector statement scope");
         splitTasks.add(termination);
+    }
+
+    public synchronized void registerAbandonedScanCleanup(Runnable cleanup) {
+        Preconditions.checkState(!closeRequested, "Cannot register cleanup in a closing connector statement scope");
+        abandonedScanCleanups.add(cleanup);
+    }
+
+    /** Starts cleanup after the owner has stopped the abandoned plan's split tasks. */
+    public void cleanupAbandonedScans() {
+        List<Runnable> cleanups;
+        synchronized (this) {
+            cleanups = List.copyOf(abandonedScanCleanups);
+            abandonedScanCleanups.clear();
+        }
+        for (Runnable cleanup : cleanups) {
+            try {
+                cleanup.run();
+            } catch (RuntimeException e) {
+                LOG.warn("Failed to start cleanup for an abandoned connector scan", e);
+            }
+        }
     }
 
     /** Read transactions may be shared by all scans of the statement, so join every producer first. */
@@ -172,6 +194,7 @@ public class ConnectorStatementScopeImpl implements ConnectorStatementScope {
             }
             closed = true;
             splitTasks.clear();
+            abandonedScanCleanups.clear();
         }
         // Pass 1: finalize the statement's write transaction(s) first, so a transaction aborted mid-flight is
         // rolled back / released before pass 2 closes the shared metadata instance it was minted from. On every

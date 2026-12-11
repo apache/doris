@@ -75,7 +75,9 @@ import org.apache.doris.mysql.FieldInfo;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.NereidsPlanner;
+import org.apache.doris.nereids.NereidsPlanner.RetryExternalSplitPlanning;
 import org.apache.doris.nereids.PlanProcess;
+import org.apache.doris.nereids.SqlCacheContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundBaseExternalTableSink;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
@@ -1130,10 +1132,9 @@ public class StmtExecutor {
             //     plan phase.
             // t3: observer fe receive editlog creating the table from the master fe
             syncJournalIfNeeded(context);
-            planner = new NereidsPlanner(statementContext);
             try {
                 checkBlockRulesByRegex(originStmt);
-                planner.plan(parsedStmt, context.getSessionVariable().toThrift());
+                planQueryWithExternalSplitFallback();
                 checkBlockRulesByScan(planner);
             } catch (Exception e) {
                 ExceptionDiagnosticUtils.log(LOG, Level.WARN, "Nereids plan query failed:\n{}",
@@ -1228,6 +1229,57 @@ public class StmtExecutor {
     public void checkSqlBlocked(Class<?> clazz) throws UserException {
         if (blockSqlAstNames.contains(clazz.getSimpleName())) {
             throw new UserException("SQL is blocked with AST name: " + clazz.getSimpleName());
+        }
+    }
+
+    private void planQueryWithExternalSplitFallback() throws UserException {
+        SessionVariable sessionVariable = context.getSessionVariable();
+        int runtimeFilterWaitTimeMs = sessionVariable.getRuntimeFilterWaitTimeMs();
+        boolean allowExternalSplits = originStmt != null && originStmt.originStmt != null
+                && !isProxy && !isComStmtExecute && context.getCommand() == MysqlCommand.COM_QUERY
+                && context.isReturnResultFromLocal() && !context.isTxnModel();
+        planner = new NereidsPlanner(statementContext, allowExternalSplits);
+        try {
+            planner.plan(parsedStmt, sessionVariable.toThrift());
+        } catch (RetryExternalSplitPlanning e) {
+            StatementContext discardedAttempt = statementContext;
+            try {
+                scanTaskScope.close();
+            } finally {
+                discardedAttempt.closeAbandonedPlan();
+            }
+            Status cancelReason = getPendingCancelReason();
+            if (cancelReason != null && cancelReason.getErrorCode() == TStatusCode.TIMEOUT) {
+                throw new AnalysisException("Query timed out during external split planning");
+            }
+            if (context.isKilled() || cancelReason != null || Thread.currentThread().isInterrupted()) {
+                throw new AnalysisException("Query cancelled during external split planning");
+            }
+            scanTaskScope = new QueryScanTaskScope();
+            SummaryProfile summary = profile.getSummaryProfile();
+            long outsideLockTime = summary.getExternalSplitOutsideLockTime();
+            long reacquireTime = summary.getOlapReadLockReacquireTimeMs();
+            summary.clearPlanDetails();
+            summary.setExternalSplitOutsideLockTime(outsideLockTime);
+            summary.setOlapReadLockReacquireTimeMs(reacquireTime);
+            summary.setExternalSplitOutsideLockFallback(e.getMessage());
+
+            // Recompute an automatically chosen wait time from the replacement plan's statistics.
+            sessionVariable.setRuntimeFilterWaitTimeMs(runtimeFilterWaitTimeMs);
+            // A fresh parse also resets CTEs, optimizer state, privileges and statement-scoped metadata.
+            Optional<SqlCacheContext.CacheKeyType> cacheKeyType =
+                    discardedAttempt.getSqlCacheContext().map(SqlCacheContext::getCacheKeyType);
+            parsedStmt = null;
+            parseByNereids();
+            LogicalPlanAdapter adapter = (LogicalPlanAdapter) parsedStmt;
+            adapter.setOrigStmt(originStmt);
+            setStatementContext(adapter.getStatementContext());
+            statementContext.setParsedStatement(adapter);
+            statementContext.retainExternalSplitRetrySnapshotFences(discardedAttempt);
+            cacheKeyType.ifPresent(type -> statementContext.getSqlCacheContext()
+                    .ifPresent(cache -> cache.setCacheKeyType(type)));
+            planner = NereidsPlanner.forExternalSplitFallback(statementContext);
+            planner.plan(adapter, context.getSessionVariable().toThrift());
         }
     }
 

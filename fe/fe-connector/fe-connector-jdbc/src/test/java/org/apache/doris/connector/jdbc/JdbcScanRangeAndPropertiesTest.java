@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.jdbc;
 
+import org.apache.doris.connector.spi.handle.PassthroughQueryTableHandle;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
@@ -26,6 +27,15 @@ import org.junit.jupiter.api.Test;
 import java.util.Map;
 
 class JdbcScanRangeAndPropertiesTest {
+
+    @Test
+    void onlyOrdinaryJdbcReadsOptIntoScanFinalizationOutsideLocks() {
+        JdbcCatalogProperties properties = JdbcCatalogProperties.of(Map.of("jdbc_url", "jdbc:mysql://localhost/db"));
+        JdbcScanPlanProvider provider = new JdbcScanPlanProvider(JdbcDbType.MYSQL, properties, 12L);
+        Assertions.assertTrue(provider.supportsSplitPlanningOutsideLocks(new JdbcTableHandle("db", "table"), false));
+        Assertions.assertFalse(provider.supportsSplitPlanningOutsideLocks(new PassthroughQueryTableHandle("SELECT 1"),
+                false));
+    }
 
     // === JdbcScanRange Builder ===
 

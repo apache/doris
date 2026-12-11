@@ -557,6 +557,11 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
      * read path — it is predicate-driven and re-plans through the SDK from the filter.
      */
     @Override
+    public boolean supportsSplitPlanningOutsideLocks(ConnectorTableHandle handle, boolean hasPinnedSnapshot) {
+        return hasPinnedSnapshot && handle instanceof PaimonTableHandle paimon && !paimon.isSystemTable();
+    }
+
+    @Override
     public List<ConnectorScanRange> planScan(ConnectorSession session, ConnectorScanRequest request) {
         PaimonTableHandle paimonHandle = (PaimonTableHandle) request.getTableHandle();
         if (request.getVectorSearch().isPresent()) {

@@ -444,6 +444,7 @@ public class SessionVariable implements Serializable, Writable {
 
     public static final String ENABLE_NEREIDS_PLANNER = "enable_nereids_planner";
     public static final String ENABLE_PRELOAD_EXTERNAL_METADATA = "enable_preload_external_metadata";
+    public static final String EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE = "external_scan_split_outside_lock_mode";
     public static final String ENABLE_NEREIDS_DISTRIBUTE_PLANNER = "enable_nereids_distribute_planner";
     public static final String DISABLE_NEREIDS_RULES = "disable_nereids_rules";
     public static final String ENABLE_NEREIDS_RULES = "enable_nereids_rules";
@@ -2253,6 +2254,21 @@ public class SessionVariable implements Serializable, Writable {
                     + "table "
                     + "plan-time read locks are acquired")
     private boolean enablePreloadExternalMetadata = false;
+
+    @VarAttrDef.VarAttr(name = EXTERNAL_SCAN_SPLIT_OUTSIDE_LOCK_MODE,
+            needForward = true, fuzzy = false, varType = VariableAnnotation.EXPERIMENTAL,
+            checker = "checkExternalScanSplitOutsideLockMode",
+            description = "Plan eligible external scan splits outside OLAP planning read locks. "
+                    + "Allowed values are OFF (default) and ON. "
+                    + "Only Hive, Paimon, Iceberg, Hudi, and ordinary JDBC tables are currently supported. "
+                    + "With ON, eligible JDBC queries load a fresh schema per statement. "
+                    + "Requires enable_preload_external_metadata.")
+    private String externalScanSplitOutsideLockMode = ExternalScanSplitOutsideLockMode.OFF.name();
+
+    public enum ExternalScanSplitOutsideLockMode {
+        OFF,
+        ON
+    }
 
     @VarAttrDef.VarAttr(name = DISABLE_NEREIDS_RULES, needForward = true)
     private String disableNereidsRules = "";
@@ -4974,6 +4990,18 @@ public class SessionVariable implements Serializable, Writable {
 
     public boolean isEnablePreloadExternalMetadata() {
         return enablePreloadExternalMetadata;
+    }
+
+    public ExternalScanSplitOutsideLockMode getExternalScanSplitOutsideLockMode() {
+        return parseExternalScanSplitOutsideLockMode(externalScanSplitOutsideLockMode);
+    }
+
+    public void checkExternalScanSplitOutsideLockMode(String mode) {
+        parseExternalScanSplitOutsideLockMode(mode);
+    }
+
+    private static ExternalScanSplitOutsideLockMode parseExternalScanSplitOutsideLockMode(String mode) {
+        return ExternalScanSplitOutsideLockMode.valueOf(mode.trim().toUpperCase(Locale.ROOT));
     }
 
     public void setEnablePreloadExternalMetadata(boolean enablePreload) {

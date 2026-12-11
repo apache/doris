@@ -83,6 +83,8 @@ public abstract class Table extends MetaObject implements Writable, TableIf, Gso
     @SerializedName(value = "createTime")
     protected long createTime;
     protected MonitoredReentrantReadWriteLock rwLock;
+    private transient volatile boolean trackPlanningWriteLockVersion;
+    private transient long planningWriteLockVersion;
     // Used for queuing commit transactifon tasks to avoid fdb transaction conflicts,
     // especially to reduce conflicts when obtaining delete bitmap update locks for
     // MoW table
@@ -200,24 +202,26 @@ public abstract class Table extends MetaObject implements Writable, TableIf, Gso
 
     public boolean tryReadLock(long timeout, TimeUnit unit) {
         try {
-            boolean res = this.rwLock.readLock().tryLock(timeout, unit);
-            if (res) {
-                if (this.readLockThreads != null && this.rwLock.getReadHoldCount() == 1) {
-                    Thread thread = Thread.currentThread();
-                    this.readLockThreads.put(thread.getId(),
-                            "(" + thread.toString() + ", time " + System.currentTimeMillis() + ")");
-                }
-            } else {
-                if (unit.toSeconds(timeout) >= 1) {
-                    LOG.warn("Failed to try table {}'s read lock. timeout {} {}. Current owner: {}",
-                            name, timeout, unit.name(), rwLock.getOwner());
-                }
-            }
-            return res;
+            return tryReadLockInterruptibly(timeout, unit);
         } catch (InterruptedException e) {
             LOG.warn("failed to try read lock at table[" + name + "]", e);
             return false;
         }
+    }
+
+    public boolean tryReadLockInterruptibly(long timeout, TimeUnit unit) throws InterruptedException {
+        boolean acquired = rwLock.readLock().tryLock(timeout, unit);
+        if (acquired) {
+            if (readLockThreads != null && rwLock.getReadHoldCount() == 1) {
+                Thread thread = Thread.currentThread();
+                readLockThreads.put(thread.getId(),
+                        "(" + thread.toString() + ", time " + System.currentTimeMillis() + ")");
+            }
+        } else if (unit.toSeconds(timeout) >= 1) {
+            LOG.warn("Failed to try table {}'s read lock. timeout {} {}. Current owner: {}",
+                    name, timeout, unit.name(), rwLock.getOwner());
+        }
+        return acquired;
     }
 
     public void readUnlock() {
@@ -264,7 +268,21 @@ public abstract class Table extends MetaObject implements Writable, TableIf, Gso
     }
 
     public void writeUnlock() {
+        if (trackPlanningWriteLockVersion && rwLock.getWriteHoldCount() == 1) {
+            planningWriteLockVersion++;
+        }
         this.rwLock.writeLock().unlock();
+    }
+
+    /** Capture or compare the table's write lock version while holding its planning read lock. */
+    public long observePlanningWriteLockVersion() {
+        Preconditions.checkState(rwLock.getReadHoldCount() > 0);
+        trackPlanningWriteLockVersion = true;
+        return planningWriteLockVersion;
+    }
+
+    public int getPlanningReadLockHoldCount() {
+        return rwLock.getReadHoldCount();
     }
 
     public boolean isWriteLockHeldByCurrentThread() {

@@ -92,6 +92,23 @@ public class HudiScanPlanProviderScopeTest {
     }
 
     @Test
+    public void onlyLatestReadsCanPlanSplitsOutsideLocks() {
+        RecordingExecutor executor = new RecordingExecutor();
+        HudiScanPlanProvider provider = new HudiScanPlanProvider(recordingFilesystem(), null, executor);
+        HudiTableHandle cow = handle(warehouse.toUri().toString());
+        HudiTableHandle mor = new HudiTableHandle.Builder("db", "mor", warehouse.toUri().toString(),
+                "MERGE_ON_READ").build();
+        String instant = "20261210010000";
+        Assertions.assertTrue(provider.supportsSplitPlanningOutsideLocks(cow, false));
+        Assertions.assertTrue(provider.supportsSplitPlanningOutsideLocks(mor, false));
+        Assertions.assertFalse(provider.supportsSplitPlanningOutsideLocks(cow.toBuilder().queryInstant(instant)
+                .build(), true));
+        Assertions.assertFalse(provider.supportsSplitPlanningOutsideLocks(cow.toBuilder().beginInstant(instant)
+                .endInstant("20261210020000").build(), true));
+        Assertions.assertEquals(0, executor.calls);
+    }
+
+    @Test
     public void planScanOpensItsFilesystemsInsideTheExecutor() throws Exception {
         String basePath = emptyCopyOnWriteTable();
         RecordingExecutor executor = new RecordingExecutor();

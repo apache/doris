@@ -82,7 +82,8 @@ public class JdbcDorisConnector implements Connector {
         // Passthrough SQL is NOT declared here: JdbcConnectorMetadata implements
         // ConnectorPassthroughSqlOps, and implementing that interface IS the declaration.
         return EnumSet.of(
-                ConnectorCapability.SUPPORTS_METADATA_PRELOAD
+                ConnectorCapability.SUPPORTS_METADATA_PRELOAD,
+                ConnectorCapability.SUPPORTS_STATEMENT_SCAN_METADATA_PRELOAD
         );
     }
 
