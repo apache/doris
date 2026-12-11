@@ -1017,6 +1017,30 @@ Status Tablet::capture_rs_readers(const Version& spec_version, std::vector<RowSe
     return Status::OK();
 }
 
+void Tablet::rebuild_schema_change_max_missing_version_unlocked() {
+    Versions existing_versions;
+    const auto& all_rs_metas = _tablet_meta->all_rs_metas();
+    existing_versions.reserve(all_rs_metas.size());
+    for (const auto& [ver, _] : all_rs_metas) {
+        existing_versions.emplace_back(ver);
+    }
+    std::sort(existing_versions.begin(), existing_versions.end(),
+              [](const Version& a, const Version& b) {
+                  return a.first < b.first || (a.first == b.first && a.second < b.second);
+              });
+    int64_t last_end = -1;
+    int64_t max_missing = -1;
+    for (const auto& ver : existing_versions) {
+        if (ver.first > last_end + 1) {
+            max_missing = ver.first - 1;
+        }
+        last_end = std::max(last_end, ver.second);
+    }
+    if (max_missing >= 0) {
+        update_schema_change_max_missing_version_unlocked(max_missing);
+    }
+}
+
 Versions Tablet::calc_missed_versions(int64_t spec_version, Versions existing_versions) const {
     DCHECK(spec_version > 0) << "invalid spec_version: " << spec_version;
 
