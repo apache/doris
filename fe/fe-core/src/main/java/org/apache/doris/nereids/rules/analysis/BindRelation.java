@@ -46,6 +46,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.IdGenerator;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.connector.spi.ConnectorViewDefinition;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.ExternalView;
 import org.apache.doris.datasource.doris.RemoteDorisExternalTable;
@@ -63,6 +64,7 @@ import org.apache.doris.nereids.analyzer.Unbound;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.analyzer.UnboundResultSink;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.analyzer.UnboundStar;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.exceptions.ParseException;
 import org.apache.doris.nereids.hint.LeadingHint;
@@ -906,9 +908,13 @@ public class BindRelation extends OneAnalysisRuleFactory {
                         isView = true;
                         String pluginCatalog = pluginViewTable.getCatalog().getName();
                         String pluginDb = pluginViewTable.getDatabase().getFullName();
-                        String ddlSql = pluginViewTable.getViewText();
-                        Plan pluginViewPlan = parseAndAnalyzeExternalView(pluginViewTable,
-                                pluginCatalog, pluginDb, ddlSql, cascadesContext);
+                        ConnectorViewDefinition definition = pluginViewTable.getViewDefinition();
+                        ExternalView view = definition.getColumns().isEmpty()
+                                ? new ExternalView(pluginViewTable, definition.getSql())
+                                : new ExternalView(pluginViewTable, definition.getSql(),
+                                        pluginViewTable.getViewSchema(definition));
+                        Plan pluginViewPlan = parseAndAnalyzeExternalView(view, pluginCatalog, pluginDb,
+                                !definition.getColumns().isEmpty(), cascadesContext);
                         return new LogicalSubQueryAlias<>(qualifiedTableName, pluginViewPlan);
                     }
                     return new LogicalFileScan(unboundRelation.getRelationId(), (ExternalTable) table,
@@ -1028,18 +1034,42 @@ public class BindRelation extends OneAnalysisRuleFactory {
     }
 
     private Plan parseAndAnalyzeExternalView(
-            ExternalTable table, String externalCatalog, String externalDb,
-            String ddlSql, CascadesContext cascadesContext) {
+            ExternalView view, String externalCatalog, String externalDb,
+            boolean hasDeclaredColumns, CascadesContext cascadesContext) {
         ConnectContext ctx = cascadesContext.getConnectContext();
         NameSpaceContext previousNamespace = ctx.getNameSpaceContext();
-        String convertedSql = SqlDialectHelper.convertSqlByDialect(ddlSql, ctx.getSessionVariable());
+        String convertedSql = SqlDialectHelper.convertSqlByDialect(view.getViewText(), ctx.getSessionVariable());
         // change catalog and db to external catalog and db,
         // so that we can parse and analyze the view sql in external context.
         try {
             ctx.changeDefaultCatalog(externalCatalog);
             ctx.setDatabase(externalDb);
-            return new LogicalView<>(new ExternalView(table, ddlSql),
-                    parseAndAnalyzeView(table, convertedSql, cascadesContext));
+            LogicalPlan parsedView = new NereidsParser().parseSingle(convertedSql);
+            Plan body = analyzeView(view.getExternalTable(), convertedSql, parsedView, cascadesContext);
+            if (hasDeclaredColumns) {
+                List<Column> schema = view.getFullSchema();
+                List<Slot> output = body.getOutput();
+                if (schema.size() != output.size()) {
+                    throw new AnalysisException("View '" + view.getName() + "' declares " + schema.size()
+                            + " columns but its query returns " + output.size());
+                }
+                // A wildcard can expand in a different order after the source schema changes.
+                boolean hasWildcard = parsedView.anyMatch(node -> node instanceof LogicalProject
+                        && ((LogicalProject<?>) node).getProjects().stream().anyMatch(UnboundStar.class::isInstance));
+                List<NamedExpression> aliases = new ArrayList<>(output.size());
+                for (int i = 0; i < output.size(); i++) {
+                    String declaredName = schema.get(i).getName();
+                    if (hasWildcard && !declaredName.equalsIgnoreCase(output.get(i).getName())) {
+                        throw new AnalysisException("View '" + view.getName()
+                                + "' has a wildcard output that does not match its declared column '"
+                                + declaredName + "'");
+                    }
+                    aliases.add(new Alias(output.get(i), declaredName));
+                }
+                // Keep the independently named slots inside the view for view policy binding.
+                body = new LogicalProject<>(aliases, body);
+            }
+            return new LogicalView<>(view, body);
         } finally {
             // Also restore failed namespace entry without masking analysis errors with metadata IO.
             ctx.restoreNameSpaceContext(previousNamespace);
@@ -1054,7 +1084,8 @@ public class BindRelation extends OneAnalysisRuleFactory {
                 parentContext.getConnectContext().getSessionVariable().getAffectQueryResultInPlanVariables();
         try (AutoCloseSessionVariable autoClose = new AutoCloseSessionVariable(parentContext.getConnectContext(),
                 viewInfo.second)) {
-            analyzedPlan = parseAndAnalyzeView(view, viewInfo.first, parentContext);
+            analyzedPlan = analyzeView(view, viewInfo.first, new NereidsParser().parseSingle(viewInfo.first),
+                    parentContext);
             if (!SessionVarGuardRewriter.checkSessionVariablesMatch(currentSessionVars, viewInfo.second)) {
                 SessionVarGuardRewriter exprRewriter = new SessionVarGuardRewriter(viewInfo.second, parentContext);
                 analyzedPlan = SessionVarGuardRewriter.rewritePlanTree(exprRewriter, analyzedPlan);
@@ -1063,7 +1094,8 @@ public class BindRelation extends OneAnalysisRuleFactory {
         return analyzedPlan;
     }
 
-    private Plan parseAndAnalyzeView(TableIf view, String ddlSql, CascadesContext parentContext) {
+    private Plan analyzeView(TableIf view, String ddlSql, LogicalPlan parsedViewPlan,
+            CascadesContext parentContext) {
         parentContext.getStatementContext().addViewDdlSql(ddlSql);
         Optional<SqlCacheContext> sqlCacheContextOpt = parentContext.getStatementContext().getSqlCacheContext();
         if (sqlCacheContextOpt.isPresent()) {
@@ -1082,7 +1114,6 @@ public class BindRelation extends OneAnalysisRuleFactory {
                 sqlCacheContext.setHasUnsupportedTables(true);
             }
         }
-        LogicalPlan parsedViewPlan = new NereidsParser().parseSingle(ddlSql);
         // TODO: use a good to do this, such as eliminate UnboundResultSink
         if (parsedViewPlan instanceof UnboundResultSink) {
             parsedViewPlan = (LogicalPlan) ((UnboundResultSink<?>) parsedViewPlan).child();
