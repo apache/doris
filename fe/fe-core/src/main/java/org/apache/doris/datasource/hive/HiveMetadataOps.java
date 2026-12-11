@@ -45,6 +45,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableSet;
 import org.apache.hadoop.hive.conf.HiveConf;
+import org.apache.hadoop.hive.metastore.api.Table;
 import org.apache.hadoop.hive.ql.io.AcidUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -318,7 +319,9 @@ public class HiveMetadataOps implements ExternalMetadataOps {
                         dorisTable.getRemoteName(), dorisTable.getRemoteDbName());
             }
         }
-        if (AcidUtils.isTransactionalTable(client.getTable(dorisTable.getRemoteDbName(), dorisTable.getRemoteName()))) {
+        Table remoteTable = client.getTable(dorisTable.getRemoteDbName(), dorisTable.getRemoteName());
+        checkPaimonReadOnly(remoteTable);
+        if (AcidUtils.isTransactionalTable(remoteTable)) {
             throw new DdlException("Not support drop hive transactional table.");
         }
 
@@ -347,9 +350,17 @@ public class HiveMetadataOps implements ExternalMetadataOps {
     public void truncateTableImpl(ExternalTable dorisTable, List<String> partitions)
             throws DdlException {
         try {
+            checkPaimonReadOnly(client.getTable(dorisTable.getRemoteDbName(), dorisTable.getRemoteName()));
             client.truncateTable(dorisTable.getRemoteDbName(), dorisTable.getRemoteName(), partitions);
         } catch (Exception e) {
             throw new DdlException(e.getMessage(), e);
+        }
+    }
+
+    private static void checkPaimonReadOnly(Table remoteTable) throws DdlException {
+        // Hive DDL can remove Paimon data files without committing a Paimon snapshot.
+        if (PaimonDlaTable.matches(remoteTable)) {
+            throw new DdlException("Use a Paimon catalog to modify Paimon tables");
         }
     }
 

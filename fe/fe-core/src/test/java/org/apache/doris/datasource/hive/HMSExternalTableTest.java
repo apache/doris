@@ -31,8 +31,11 @@ import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.iceberg.IcebergSchemaCacheValue;
 import org.apache.doris.datasource.iceberg.IcebergSnapshotCacheValue;
 import org.apache.doris.datasource.iceberg.IcebergUtils;
+import org.apache.doris.datasource.paimon.PaimonExternalTable;
+import org.apache.doris.datasource.paimon.PaimonSysExternalTable;
 import org.apache.doris.fs.FileSystemDirectoryLister;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.HashBiMap;
@@ -60,6 +63,62 @@ import java.util.function.Function;
  * Test class for HMSExternalTable, focusing on view-related functionality
  */
 public class HMSExternalTableTest {
+    @Test
+    public void testPaimonTableInHiveCatalog() throws Exception {
+        HMSExternalCatalog catalog = Mockito.mock(HMSExternalCatalog.class);
+        HMSExternalDatabase db = Mockito.mock(HMSExternalDatabase.class);
+        HMSCachedClient client = Mockito.mock(HMSCachedClient.class);
+        Mockito.when(db.getFullName()).thenReturn("local_db");
+        Mockito.when(db.getRemoteName()).thenReturn("remote_db");
+        Mockito.doReturn(db).when(catalog).getDbOrAnalysisException("local_db");
+        Mockito.when(catalog.getClient()).thenReturn(client);
+        Table remote = new Table();
+        StorageDescriptor descriptor = new StorageDescriptor();
+        descriptor.setInputFormat("org.apache.paimon.hive.mapred.PaimonInputFormat");
+        descriptor.setOutputFormat("org.apache.paimon.hive.mapred.PaimonOutputFormat");
+        remote.setSd(descriptor);
+        Mockito.when(client.getTable("remote_db", "remote_table")).thenReturn(remote);
+
+        HMSExternalTable table = new HMSExternalTable(2L, "local_table", "remote_table", catalog, db);
+        Assertions.assertEquals(HMSExternalTable.DLAType.PAIMON, table.getDlaType());
+        Assertions.assertEquals("paimon", table.getMetaCacheEngine());
+        PaimonExternalTable reader = (PaimonExternalTable) table.getReadTable();
+        Assertions.assertSame(reader, table.getReadTable());
+        Assertions.assertSame(catalog, reader.getCatalog());
+        Assertions.assertSame(db, reader.getDatabase());
+        Assertions.assertEquals(table.getId(), reader.getId());
+        Assertions.assertEquals("local_table", GsonUtils.GSON.toJsonTree(reader).getAsJsonObject().get("name")
+                .getAsString());
+        Assertions.assertEquals("remote_table", reader.getRemoteName());
+        Assertions.assertEquals("remote_db", reader.getRemoteDbName());
+        Assertions.assertEquals("hms", reader.getPaimonCatalogType());
+        Assertions.assertTrue(table.supportsLatestSnapshotPreload());
+        Assertions.assertSame(reader, new PaimonSysExternalTable(reader, "snapshots").getSourceTable());
+
+        Mockito.clearInvocations(db);
+        reader.withMissingTableRepair(() -> true);
+        Mockito.verify(db).observeTableLookup(Mockito.same(table));
+        Mockito.verify(db, Mockito.never()).observeTableLookup(Mockito.same(reader));
+    }
+
+    @Test
+    public void testPaimonRecognitionRequiresBothFormatsOnADataTable() {
+        Table remote = new Table();
+        remote.putToParameters("table_type", "PAIMON");
+        Assertions.assertFalse(PaimonDlaTable.matches(remote));
+        StorageDescriptor sd = new StorageDescriptor();
+        remote.setSd(sd);
+        sd.setInputFormat("org.apache.paimon.hive.mapred.PaimonInputFormat");
+        Assertions.assertFalse(PaimonDlaTable.matches(remote));
+        sd.setOutputFormat("org.apache.paimon.hive.mapred.PaimonOutputFormat");
+        Assertions.assertTrue(PaimonDlaTable.matches(remote));
+        remote.setViewExpandedText("select 1");
+        Assertions.assertFalse(PaimonDlaTable.matches(remote));
+        remote.unsetViewExpandedText();
+        sd.setInputFormat("org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat");
+        Assertions.assertFalse(PaimonDlaTable.matches(remote));
+    }
+
     @Test
     public void testPreloadInitializationAndShowCreateRepairOutsideTableMonitor() throws Exception {
         HMSExternalCatalog catalog = Mockito.mock(HMSExternalCatalog.class);

@@ -18,6 +18,7 @@
 package org.apache.doris.datasource.systable;
 
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.datasource.paimon.PaimonSysExternalTable;
 
@@ -59,6 +60,9 @@ public class PaimonSysTable extends NativeSysTable {
 
     @Override
     public ExternalTable createSysExternalTable(ExternalTable sourceTable) {
+        if (sourceTable instanceof HMSExternalTable) {
+            sourceTable = ((HMSExternalTable) sourceTable).getReadTable();
+        }
         if (!(sourceTable instanceof PaimonExternalTable)) {
             throw new IllegalArgumentException(
                     "Expected PaimonExternalTable but got " + sourceTable.getClass().getSimpleName());

@@ -32,6 +32,7 @@ import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.InitCatalogLog;
+import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.SessionContext;
 import org.apache.doris.datasource.hudi.HudiExternalMetaCache;
 import org.apache.doris.datasource.iceberg.IcebergCatalogResourceTracker;
@@ -40,8 +41,11 @@ import org.apache.doris.datasource.iceberg.IcebergMetadataOps;
 import org.apache.doris.datasource.iceberg.IcebergUtils;
 import org.apache.doris.datasource.metacache.CacheSpec;
 import org.apache.doris.datasource.operations.ExternalMetadataOperations;
+import org.apache.doris.datasource.paimon.PaimonCatalogAccess;
+import org.apache.doris.datasource.paimon.PaimonExternalMetaCache;
 import org.apache.doris.datasource.property.metastore.AbstractHiveProperties;
 import org.apache.doris.datasource.property.metastore.HMSBaseProperties;
+import org.apache.doris.datasource.property.metastore.HiveHMSProperties;
 import org.apache.doris.datasource.property.metastore.MetastoreProperties;
 import org.apache.doris.datasource.property.storage.StorageProperties;
 import org.apache.doris.fs.FileSystemProvider;
@@ -53,11 +57,18 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.net.HostAndPort;
 import org.apache.commons.lang3.math.NumberUtils;
+import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.hive.HiveCatalog;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
+import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.hive.HiveCatalogFactory;
+import org.apache.paimon.hive.HiveCatalogOptions;
+import org.apache.paimon.options.CatalogOptions;
+import org.apache.paimon.options.Options;
 
 import java.io.IOException;
 import java.net.URI;
@@ -68,11 +79,12 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 
 /**
  * External catalog for hive metastore compatible data sources.
  */
-public class HMSExternalCatalog extends ExternalCatalog {
+public class HMSExternalCatalog extends ExternalCatalog implements PaimonCatalogAccess {
     private static final Logger LOG = LogManager.getLogger(HMSExternalCatalog.class);
 
     public static final String FILE_META_CACHE_TTL_SECOND = "file.meta.cache.ttl-second";
@@ -105,6 +117,9 @@ public class HMSExternalCatalog extends ExternalCatalog {
     //for "type" = "hms" , but is iceberg table.
     private IcebergMetadataOps icebergMetadataOps;
     private IcebergCatalogResourceTracker icebergResourceTracker = new IcebergCatalogResourceTracker();
+
+    private org.apache.paimon.catalog.Catalog paimonCatalog;
+    private ReentrantReadWriteLock paimonClientLock = new ReentrantReadWriteLock();
 
     private volatile AbstractHiveProperties hmsProperties;
     private AtomicLong runtimeGeneration = new AtomicLong();
@@ -176,6 +191,7 @@ public class HMSExternalCatalog extends ExternalCatalog {
         super.gsonPostProcess();
         icebergResourceTracker = new IcebergCatalogResourceTracker();
         runtimeGeneration = new AtomicLong();
+        paimonClientLock = new ReentrantReadWriteLock();
     }
 
     @Override
@@ -372,8 +388,19 @@ public class HMSExternalCatalog extends ExternalCatalog {
         // lock stack.
         ExternalMetaCacheMgr cacheMgr = Env.getCurrentEnv().getExtMetaCacheMgr();
         cacheMgr.removeCatalogByEngine(getId(), IcebergExternalMetaCache.ENGINE);
-
+        cacheMgr.removeCatalogByEngine(getId(), PaimonExternalMetaCache.ENGINE);
         synchronized (this) {
+            paimonClientLock.writeLock().lock();
+            try {
+                if (paimonCatalog != null) {
+                    paimonCatalog.close();
+                }
+            } catch (Exception e) {
+                LOG.warn("Failed to close HMS Paimon catalog {}", getName(), e);
+            } finally {
+                paimonCatalog = null;
+                paimonClientLock.writeLock().unlock();
+            }
             ThreadPoolExecutor retiredExecutor = threadPoolWithPreAuth;
             threadPoolWithPreAuth = null;
             IcebergMetadataOps retiredIcebergMetadataOps = icebergMetadataOps;
@@ -517,6 +544,62 @@ public class HMSExternalCatalog extends ExternalCatalog {
             // always allow fallback to simple auth, so to support both kerberos and simple auth
             catalogProperty.addProperty(DFSFileSystem.PROP_ALLOW_FALLBACK_TO_SIMPLE_AUTH, "true");
         }
+    }
+
+    @Override
+    public org.apache.paimon.table.Table reloadPaimonTable(NameMapping nameMapping) {
+        return getPaimonTable(nameMapping, null, null);
+    }
+
+    @Override
+    public org.apache.paimon.table.Table getPaimonTable(NameMapping nameMapping, String branch, String queryType) {
+        Identifier identifier = new Identifier(nameMapping.getRemoteDbName(), nameMapping.getRemoteTblName(),
+                branch, queryType);
+        try {
+            ExecutionAuthenticator authenticator;
+            org.apache.paimon.catalog.Catalog client;
+            synchronized (this) {
+                makeSureInitialized();
+                authenticator = executionAuthenticator;
+                if (paimonCatalog == null) {
+                    paimonCatalog = authenticator.execute(this::createPaimonHiveCatalog);
+                }
+                client = paimonCatalog;
+                paimonClientLock.readLock().lock();
+            }
+            try {
+                return authenticator.execute(() -> client.getTable(identifier));
+            } finally {
+                paimonClientLock.readLock().unlock();
+            }
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to load Paimon table " + identifier + " from " + getName(), e);
+        }
+    }
+
+    org.apache.paimon.catalog.Catalog createPaimonHiveCatalog() {
+        if (!(hmsProperties instanceof HiveHMSProperties)) {
+            throw new IllegalArgumentException("Reading Paimon tables requires a Hive Metastore thrift endpoint");
+        }
+        Configuration conf = new Configuration(hmsProperties.getHiveConf());
+        Options options = new Options();
+        catalogProperty.getHadoopProperties().forEach((key, value) -> {
+            conf.set(key, value);
+            if (key.startsWith("fs.s3a.")) {
+                options.set(key, value);
+            }
+        });
+        String warehouse = getProperties().get("warehouse");
+        if (warehouse != null) {
+            options.set(CatalogOptions.WAREHOUSE, warehouse);
+        }
+        options.set(CatalogOptions.METASTORE, HiveCatalogOptions.IDENTIFIER);
+        options.set(CatalogOptions.URI, hmsProperties.getHiveConf().get(HMSBaseProperties.HIVE_METASTORE_URIS));
+        options.set(HiveCatalogOptions.LOCATION_IN_PROPERTIES,
+                Boolean.parseBoolean(getProperties().get("location-in-properties")));
+        // The Doris cache owns REFRESH and snapshot generations for this catalog. A raw HiveCatalog
+        // loads the current table on each Doris cache miss without a second SDK table cache.
+        return new HiveCatalogFactory().create(CatalogContext.create(options, conf));
     }
 
     public synchronized IcebergMetadataOps getIcebergMetadataOps() {
