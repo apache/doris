@@ -64,6 +64,14 @@ public class CTEInlineTest extends TestWithFeService implements MemoPatternMatch
                 + "DUPLICATE KEY(id)\n"
                 + "DISTRIBUTED BY HASH(id) BUCKETS 1\n"
                 + "PROPERTIES (\"replication_num\" = \"1\", \"inverted_index_storage_format\" = \"V3\")");
+        createTable("CREATE TABLE cte_inline_varchar (\n"
+                + "  id int NULL,\n"
+                + "  msg varchar(100) NULL,\n"
+                + "  INDEX idx_msg (msg) USING INVERTED PROPERTIES (\"parser\" = \"english\")\n"
+                + ") ENGINE=OLAP\n"
+                + "DUPLICATE KEY(id)\n"
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1\n"
+                + "PROPERTIES (\"replication_num\" = \"1\")");
         createTable("CREATE TABLE cte_inline_ann (\n"
                 + "  id int NOT NULL,\n"
                 + "  embedding array<float> NOT NULL,\n"
@@ -227,6 +235,86 @@ public class CTEInlineTest extends TestWithFeService implements MemoPatternMatch
                 + "select id from c where msg match 'hello' "
                 + "union all select id from c where id > 1 "
                 + "union all select id from base where id = 1");
+    }
+
+    @Test
+    public void keepComputedMatchOperandMaterialized() {
+        Plan plan = rewriteMatchCteQuery("with c as (select id, concat(c1, ' suffix') as msg from cte_inline_text) "
+                + "select id from c where msg match 'hello suffix' or id = 1 "
+                + "union all select id from c where id = 2");
+        assertMaterializedConsumers(plan, "c");
+    }
+
+    @Test
+    public void ignoreMatchInUnusedProducer() {
+        for (String tableSample : new String[] {"", " tablesample(1 rows)"}) {
+            Plan plan = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text" + tableSample + "), "
+                    + "unused as (select id from c where c1 match 'hello') "
+                    + "select count(*) from c l join c r on l.id = r.id");
+            assertMaterializedConsumers(plan, "c");
+        }
+    }
+
+    @Test
+    public void discoverMatchInReachableProducer() {
+        assertMatchCteInlined("with c as (select id, c1 from cte_inline_text), "
+                + "used as (select id from c where c1 match 'hello') "
+                + "select id from used union all select id from c where id > 1");
+    }
+
+    @Test
+    public void keepUnseededSampleMaterialized() {
+        Plan plan = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text tablesample(1 rows)) "
+                + "select id from c where c1 match 'hello' or id = 1 "
+                + "union all select id from c where id = 2");
+        assertMaterializedConsumers(plan, "c");
+    }
+
+    @Test
+    public void inlineMatchThroughSetOutput() {
+        assertMatchCteInlined("with c as (select id, c1 from cte_inline_text) "
+                + "select id from (select id, c1 from c union all select id, c1 from c) u "
+                + "where u.c1 match 'hello'");
+        // Different producers on the two set branches must both be traced.
+        assertMatchCteInlined("with c as (select id, c1 from cte_inline_text), "
+                + "d as (select id, c1 from cte_inline_text) "
+                + "select id from (select id, c1 from c union all select id, c1 from d) u "
+                + "where u.c1 match 'hello' "
+                + "union all select id from c where id > 1 union all select id from d where id > 1");
+    }
+
+    @Test
+    public void keepSetOutputWithComputedMatchBranchMaterialized() {
+        Plan plan = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text), "
+                + "d as (select id, concat(c1, ' suffix') as c1 from cte_inline_text) "
+                + "select id from (select id, c1 from c union all select id, c1 from d) u "
+                + "where u.c1 match 'hello' or id = 1 "
+                + "union all select id from c where id > 1 union all select id from d where id > 1");
+        List<LogicalCTEConsumer> consumers = plan.collectToList(p -> p instanceof LogicalCTEConsumer);
+        Assertions.assertEquals(4, consumers.size(), plan::treeString);
+        Assertions.assertEquals(2, consumers.stream().filter(c -> c.getName().equals("c")).count(), plan::treeString);
+        Assertions.assertEquals(2, consumers.stream().filter(c -> c.getName().equals("d")).count(), plan::treeString);
+    }
+
+    @Test
+    public void inlineMatchThroughCastAlias() {
+        assertMatchCteInlined("with c as (select id, msg from cte_inline_varchar) "
+                + "select id from (select id, cast(msg as string) as renamed_msg from c) s "
+                + "where renamed_msg match 'hello' union all select id from c where id > 1");
+        assertMatchCteInlined("with c as (select id, cast(msg as string) as renamed_msg from cte_inline_varchar) "
+                + "select id from c where renamed_msg match 'hello' union all select id from c where id > 1");
+    }
+
+    @Test
+    public void inlineMatchInPushableJoinCondition() {
+        for (String join : new String[] {"join c r on l.id = r.id and l.c1 match 'hello'",
+                "join c r on l.id = r.id and r.c1 match 'hello'",
+                "left join c r on l.id = r.id and r.c1 match 'hello'"}) {
+            assertMatchCteInlined("with c as (select id, c1 from cte_inline_text) select l.id from c l " + join);
+        }
+        Plan plan = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text) "
+                + "select l.id from c l left join c r on l.id = r.id and (l.c1 match 'hello' or l.id = 1)");
+        assertMaterializedConsumers(plan, "c");
     }
 
     @Test

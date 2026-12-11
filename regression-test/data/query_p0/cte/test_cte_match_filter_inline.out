@@ -21,3 +21,27 @@
 1
 2
 
+-- !computed_operand --
+1
+2
+2
+
+-- !reachable_producer --
+1
+2
+
+-- !set_output_match --
+1
+1
+
+-- !cast_alias_match --
+1
+2
+
+-- !join_condition_match --
+1
+
+-- !nonpushable_join_match --
+1
+2
+

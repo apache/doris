@@ -78,13 +78,10 @@ public class PushDownJoinOtherCondition extends OneRewriteRuleFactory {
                         // child changes their evaluation granularity from per joined row to per
                         // input row. Repeated volatile occurrences are materialized later by
                         // AddProjectForVolatileExpression.
-                        if (otherConjunct.containsVolatileOrNoneMovableExpression()) {
-                            remainingOther.add(otherConjunct);
-                        } else if (PUSH_DOWN_LEFT_VALID_TYPE.contains(join.getJoinType())
-                                && allCoveredBy(otherConjunct, join.left().getOutputSet())) {
+                        Plan child = getPushDownChild(join, otherConjunct);
+                        if (child == join.left()) {
                             leftConjuncts.add(otherConjunct);
-                        } else if (PUSH_DOWN_RIGHT_VALID_TYPE.contains(join.getJoinType())
-                                && allCoveredBy(otherConjunct, join.right().getOutputSet())) {
+                        } else if (child == join.right()) {
                             rightConjuncts.add(otherConjunct);
                         } else {
                             remainingOther.add(otherConjunct);
@@ -110,6 +107,23 @@ public class PushDownJoinOtherCondition extends OneRewriteRuleFactory {
      */
     public static boolean needRewrite(LogicalJoin<Plan, Plan> join) {
         return !join.isMarkJoin();
+    }
+
+    // Return the child on which this ON conjunct can become a filter,
+    // or null if it must remain on the join.
+    static Plan getPushDownChild(LogicalJoin<?, ?> join, Expression conjunct) {
+        if (join.isMarkJoin() || conjunct.containsVolatileOrNoneMovableExpression()) {
+            return null;
+        }
+        if (PUSH_DOWN_LEFT_VALID_TYPE.contains(join.getJoinType())
+                && allCoveredBy(conjunct, join.left().getOutputSet())) {
+            return join.left();
+        }
+        if (PUSH_DOWN_RIGHT_VALID_TYPE.contains(join.getJoinType())
+                && allCoveredBy(conjunct, join.right().getOutputSet())) {
+            return join.right();
+        }
+        return null;
     }
 
     private static boolean allCoveredBy(Expression predicate, Set<Slot> inputSlotSet) {

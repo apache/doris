@@ -49,22 +49,29 @@ public class CheckMatchExpression extends OneRewriteRuleFactory {
         List<Expression> expressions = filter.getExpressions();
         List<Match> matchExpressions = ExpressionUtils.collectToList(expressions, Match.class::isInstance);
         for (Match matchExpression : matchExpressions) {
+            if (isValidForScan(matchExpression)) {
+                continue;
+            }
             SlotReference slotReference = getSlotFromSlotCastOrAliasChain(matchExpression.left());
             if (slotReference == null
                     || !(matchExpression.right() instanceof Literal)) {
                 throw new AnalysisException(String.format("Only support match left operand is SlotRef,"
                         + " right operand is Literal. But meet expression %s", matchExpression));
             }
-            if (Match.isVariantRootSlot(slotReference) && !Match.hasVariantValuesIndex(matchExpression.left())) {
-                throw new AnalysisException(String.format("VARIANT root column does not support MATCH predicates. "
-                                + "Please query a subcolumn instead, for example %s['field'] MATCH 'xxx'",
-                        slotReference.getName()));
-            }
+            throw new AnalysisException(String.format("VARIANT root column does not support MATCH predicates. "
+                            + "Please query a subcolumn instead, for example %s['field'] MATCH 'xxx'",
+                    slotReference.getName()));
         }
         return filter;
     }
 
-    private SlotReference getSlotFromSlotCastOrAliasChain(Expression expression) {
+    static boolean isValidForScan(Match match) {
+        SlotReference slot = getSlotFromSlotCastOrAliasChain(match.left());
+        return slot != null && match.right() instanceof Literal
+                && (!Match.isVariantRootSlot(slot) || Match.hasVariantValuesIndex(match.left()));
+    }
+
+    static SlotReference getSlotFromSlotCastOrAliasChain(Expression expression) {
         Expression current = expression;
         while (current instanceof Cast || current instanceof Alias) {
             current = current.child(0);

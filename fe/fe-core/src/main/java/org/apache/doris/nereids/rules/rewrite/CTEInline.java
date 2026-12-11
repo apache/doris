@@ -27,13 +27,20 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Match;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
+import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSetOperation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.trees.plans.visitor.CustomRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.NondeterministicFunctionCollector;
@@ -41,10 +48,13 @@ import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -85,58 +95,164 @@ public class CTEInline extends DefaultPlanRewriter<LogicalCTEProducer<?>> implem
         if (!plan.containsType(LogicalCTEConsumer.class)) {
             return ImmutableSet.of();
         }
-        Set<ExprId> matchInputs = new HashSet<>();
-        plan.foreach(p -> {
-            if (p instanceof LogicalFilter) {
-                List<Match> matches = ExpressionUtils.collectToList(
-                        ((LogicalFilter<?>) p).getConjuncts(), Match.class::isInstance);
-                for (Match match : matches) {
-                    for (Slot slot : match.left().getInputSlots()) {
-                        matchInputs.add(slot.getExprId());
+
+        List<Plan> reachablePlans = collectReachablePlans(plan);
+        List<Expression> matchPredicates = new ArrayList<>();
+        for (Plan node : reachablePlans) {
+            if (node instanceof LogicalFilter) {
+                for (Expression conjunct : ((LogicalFilter<?>) node).getConjuncts()) {
+                    if (conjunct.containsType(Match.class)) {
+                        matchPredicates.add(conjunct);
+                    }
+                }
+            } else if (node instanceof LogicalJoin) {
+                LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) node;
+                for (Expression conjunct : join.getOtherJoinConjuncts()) {
+                    if (conjunct.containsType(Match.class)
+                            && PushDownJoinOtherCondition.getPushDownChild(join, conjunct) != null) {
+                        matchPredicates.add(conjunct);
                     }
                 }
             }
-        });
-        if (matchInputs.isEmpty()) {
+        }
+        if (matchPredicates.isEmpty()) {
             return ImmutableSet.of();
         }
 
-        // Follow only column identity and simple renames, not computed projections.
-        // Include consumer-to-producer mappings to resolve nested CTE dependencies
-        // before an outer anchor makes its materialization decision.
-        Map<ExprId, CTEId> consumerSlots = new HashMap<>();
-        Map<ExprId, ExprId> slotSources = new HashMap<>();
-        plan.foreach(p -> {
-            if (p instanceof LogicalCTEConsumer) {
-                LogicalCTEConsumer consumer = (LogicalCTEConsumer) p;
-                consumer.getConsumerToProducerOutputMap().forEach((consumerSlot, producerSlot) -> {
-                    consumerSlots.put(consumerSlot.getExprId(), consumer.getCteId());
-                    slotSources.put(consumerSlot.getExprId(), producerSlot.getExprId());
-                });
-            } else if (p instanceof LogicalProject) {
-                for (NamedExpression projection : ((LogicalProject<?>) p).getProjects()) {
-                    if (projection instanceof Alias && ((Alias) projection).child() instanceof Slot) {
-                        ExprId source = ((Slot) ((Alias) projection).child()).getExprId();
-                        if (!projection.getExprId().equals(source)) {
-                            slotSources.put(projection.getExprId(), source);
-                        }
-                    }
-                }
-            }
-        });
-
+        MatchLineage lineage = new MatchLineage();
+        reachablePlans.forEach(lineage::collect);
         Set<CTEId> result = new HashSet<>();
-        Set<ExprId> visited = new HashSet<>();
-        for (ExprId input : matchInputs) {
-            // Shared portions of the lineage need to be visited only once.
-            for (ExprId id = input; id != null && visited.add(id); id = slotSources.get(id)) {
-                CTEId cteId = consumerSlots.get(id);
-                if (cteId != null) {
-                    result.add(cteId);
-                }
+        for (Expression predicate : matchPredicates) {
+            List<Match> matches = predicate.collectToList(Match.class::isInstance);
+            Set<CTEId> candidates = new HashSet<>();
+            // Do not inline only part of an OR or a set-output lineage whose
+            // remaining MATCH operands cannot be evaluated on the scans.
+            if (matches.stream().allMatch(match -> lineage.trace(match, candidates))) {
+                result.addAll(candidates);
             }
         }
         return result;
+    }
+
+    private List<Plan> collectReachablePlans(Plan plan) {
+        Map<CTEId, LogicalCTEProducer<?>> producers = new HashMap<>();
+        List<LogicalCTEProducer<?>> allProducers = plan.collectToList(p -> p instanceof LogicalCTEProducer);
+        allProducers.forEach(producer -> producers.put(producer.getCteId(), producer));
+
+        List<Plan> reachable = new ArrayList<>();
+        Set<CTEId> visitedProducers = new HashSet<>();
+        Deque<Plan> pending = new ArrayDeque<>();
+        pending.add(plan);
+        while (!pending.isEmpty()) {
+            Plan node = pending.removeFirst();
+            if (node instanceof LogicalCTEAnchor) {
+                // Start on the query side; a producer is live only when a
+                // reachable consumer refers to it.
+                pending.addFirst(node.child(1));
+                continue;
+            }
+            reachable.add(node);
+            if (node instanceof LogicalCTEConsumer) {
+                CTEId cteId = ((LogicalCTEConsumer) node).getCteId();
+                LogicalCTEProducer<?> producer = producers.get(cteId);
+                // A subtree can reference a producer outside this rewrite.
+                if (producer != null && visitedProducers.add(cteId)) {
+                    pending.addFirst(producer.child());
+                }
+            } else {
+                pending.addAll(node.children());
+            }
+        }
+        return reachable;
+    }
+
+    private static class MatchLineage {
+        private final Map<ExprId, CTEId> consumerSlots = new HashMap<>();
+        private final Map<ExprId, List<Expression>> slotSources = new HashMap<>();
+        private final Map<ExprId, Slot> scanSlots = new HashMap<>();
+
+        private void collect(Plan plan) {
+            if (plan instanceof LogicalCTEConsumer) {
+                LogicalCTEConsumer consumer = (LogicalCTEConsumer) plan;
+                consumer.getConsumerToProducerOutputMap().forEach((consumerSlot, producerSlot) -> {
+                    consumerSlots.put(consumerSlot.getExprId(), consumer.getCteId());
+                    slotSources.put(consumerSlot.getExprId(), ImmutableList.of(producerSlot));
+                });
+            } else if (plan instanceof LogicalProject) {
+                for (NamedExpression projection : ((LogicalProject<?>) plan).getProjects()) {
+                    if (projection instanceof Alias) {
+                        Expression source = ((Alias) projection).child();
+                        SlotReference slot = CheckMatchExpression.getSlotFromSlotCastOrAliasChain(source);
+                        if (slot != null && !projection.getExprId().equals(slot.getExprId())) {
+                            slotSources.put(projection.getExprId(), ImmutableList.of(source));
+                        }
+                    }
+                }
+            } else if (plan instanceof LogicalSetOperation) {
+                LogicalSetOperation setOperation = (LogicalSetOperation) plan;
+                if (setOperation instanceof LogicalUnion
+                        && !((LogicalUnion) setOperation).getConstantExprsList().isEmpty()) {
+                    // Constant branches have no scan on which to evaluate MATCH.
+                    return;
+                }
+                // Use the same positional mapping as PushDownFilterThroughSetOperation.
+                for (int i = 0; i < setOperation.getOutputs().size(); i++) {
+                    List<Expression> sources = new ArrayList<>();
+                    for (List<SlotReference> childOutput : setOperation.getRegularChildrenOutputs()) {
+                        sources.add(childOutput.get(i));
+                    }
+                    slotSources.put(setOperation.getOutputs().get(i).getExprId(), sources);
+                }
+            } else if (plan instanceof LogicalOlapScan) {
+                for (Slot slot : plan.getOutput()) {
+                    scanSlots.put(slot.getExprId(), slot);
+                }
+            }
+        }
+
+        private boolean trace(Match match, Set<CTEId> candidates) {
+            if (!(match.right() instanceof Literal)) {
+                return false;
+            }
+            Deque<Expression> pending = new ArrayDeque<>();
+            Set<Expression> visited = new HashSet<>();
+            pending.add(match.left());
+            while (!pending.isEmpty()) {
+                Expression left = pending.removeFirst();
+                if (!visited.add(left)) {
+                    continue;
+                }
+                SlotReference slot = CheckMatchExpression.getSlotFromSlotCastOrAliasChain(left);
+                if (slot == null) {
+                    return false;
+                }
+                ExprId id = slot.getExprId();
+                Slot scanSlot = scanSlots.get(id);
+                if (scanSlot != null) {
+                    // Preserve the cast chain and validate using the actual scan
+                    // column (including its type and index metadata).
+                    Expression scanLeft = ExpressionUtils.replace(left, ImmutableMap.of(slot, scanSlot));
+                    if (!CheckMatchExpression.isValidForScan(
+                            match.withChildren(ImmutableList.of(scanLeft, match.right())))) {
+                        return false;
+                    }
+                    continue;
+                }
+                List<Expression> sources = slotSources.get(id);
+                if (sources == null || sources.isEmpty()) {
+                    // An unsupported/computed projection cannot establish a scan operand.
+                    return false;
+                }
+                CTEId cteId = consumerSlots.get(id);
+                if (cteId != null) {
+                    candidates.add(cteId);
+                }
+                for (Expression source : sources) {
+                    pending.add(ExpressionUtils.replace(left, ImmutableMap.of(slot, source)));
+                }
+            }
+            return true;
+        }
     }
 
     private void collectRecursiveCteDependencies(Plan plan) {
@@ -186,7 +302,8 @@ public class CTEInline extends DefaultPlanRewriter<LogicalCTEProducer<?>> implem
                 LogicalCTEProducer<?> cteProducer = (LogicalCTEProducer<?>) cteAnchor.left();
                 if (connectContext.getSessionVariable().enableCTEMaterialize
                         && ((consumers.size() > connectContext.getSessionVariable().inlineCTEReferencedThreshold
-                                && !matchInlineCTEs.contains(cteAnchor.getCteId()))
+                                && (!matchInlineCTEs.contains(cteAnchor.getCteId())
+                                        || containsUnseededTableSample(cteProducer)))
                                 || containsNondeterministicFunction(cteProducer))) {
                     // not inline
                     Plan right = cteAnchor.right().accept(this, null);
@@ -226,5 +343,14 @@ public class CTEInline extends DefaultPlanRewriter<LogicalCTEProducer<?>> implem
         List<Expression> nondeterministicFunctions = new ArrayList<>();
         producer.accept(NondeterministicFunctionCollector.INSTANCE, nondeterministicFunctions);
         return !nondeterministicFunctions.isEmpty();
+    }
+
+    private boolean containsUnseededTableSample(LogicalCTEProducer<?> producer) {
+        // MATCH-driven inlining must not turn one shared random sample into
+        // independently sampled scans. Keep the normal reference-count policy.
+        return producer.anyMatch(p -> (p instanceof LogicalOlapScan
+                && ((LogicalOlapScan) p).getTableSample().filter(sample -> sample.seek == -1).isPresent())
+                || (p instanceof LogicalFileScan
+                && ((LogicalFileScan) p).getTableSample().filter(sample -> sample.seek == -1).isPresent()));
     }
 }

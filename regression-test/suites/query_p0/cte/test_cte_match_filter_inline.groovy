@@ -69,4 +69,57 @@ suite("test_cte_match_filter_inline") {
         UNION ALL
         SELECT k1 FROM cte_match_filter_inline_tbl WHERE msg MATCH_PHRASE 'hello world'
     """
+
+    order_qt_computed_operand """
+        WITH c AS (
+            SELECT k1, CONCAT(msg, ' suffix') AS derived_msg FROM cte_match_filter_inline_tbl
+        )
+        SELECT k1 FROM c WHERE derived_msg MATCH 'hello suffix' OR k1 = 1
+        UNION ALL
+        SELECT k1 FROM c WHERE k1 = 2
+    """
+
+    // An unused producer must not change the materialization of its dependencies.
+    explain {
+        sql """
+            shape plan
+            WITH c AS (SELECT k1, msg FROM cte_match_filter_inline_tbl TABLESAMPLE(1 ROWS)),
+                 unused AS (SELECT k1 FROM c WHERE msg MATCH 'hello')
+            SELECT COUNT(*) FROM c l JOIN c r ON l.k1 = r.k1
+        """
+        contains("PhysicalCteProducer")
+    }
+
+    order_qt_reachable_producer """
+        WITH c AS (SELECT k1, msg FROM cte_match_filter_inline_tbl),
+             used AS (SELECT k1 FROM c WHERE msg MATCH 'hello')
+        SELECT k1 FROM used
+        UNION ALL
+        SELECT k1 FROM c WHERE k1 = 2
+    """
+
+    order_qt_set_output_match """
+        WITH c AS (SELECT k1, msg FROM cte_match_filter_inline_tbl)
+        SELECT k1 FROM (SELECT k1, msg FROM c UNION ALL SELECT k1, msg FROM c) u
+        WHERE u.msg MATCH 'hello'
+    """
+
+    order_qt_cast_alias_match """
+        WITH c AS (SELECT k1, msg FROM cte_match_filter_inline_tbl)
+        SELECT k1 FROM (SELECT k1, CAST(msg AS STRING) AS renamed_msg FROM c) s
+        WHERE renamed_msg MATCH 'hello'
+        UNION ALL
+        SELECT k1 FROM c WHERE k1 = 2
+    """
+
+    order_qt_join_condition_match """
+        WITH c AS (SELECT k1, msg FROM cte_match_filter_inline_tbl)
+        SELECT l.k1 FROM c l JOIN c r ON l.k1 = r.k1 AND l.msg MATCH 'hello'
+    """
+
+    order_qt_nonpushable_join_match """
+        WITH c AS (SELECT k1, msg FROM cte_match_filter_inline_tbl)
+        SELECT l.k1 FROM c l LEFT JOIN c r
+        ON l.k1 = r.k1 AND (l.msg MATCH 'hello' OR l.k1 = 1)
+    """
 }
