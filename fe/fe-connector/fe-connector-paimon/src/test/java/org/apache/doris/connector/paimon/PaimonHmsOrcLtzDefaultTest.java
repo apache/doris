@@ -29,12 +29,14 @@ import org.apache.hadoop.hive.metastore.api.Table;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.client.ClientPool;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.format.OrcOptions;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.hive.HiveCatalog;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.table.FormatTable;
 import org.apache.paimon.types.DataTypes;
 import org.apache.thrift.TException;
 import org.junit.jupiter.api.Assertions;
@@ -156,6 +158,45 @@ class PaimonHmsOrcLtzDefaultTest {
         }
     }
 
+    @Test
+    void hmsFormatTablePreservesLegacyOrcInstantOnReopen(@TempDir Path warehouse) throws Exception {
+        PaimonOrcLtzDefaultTest.runJvm(warehouse, "Asia/Shanghai", "register-legacy-hms");
+    }
+
+    static void verifyLegacyRegistration(Path warehouse) throws Exception {
+        Path location = Files.createDirectory(warehouse.resolve("raw"));
+        Timestamp instant = PaimonOrcLtzDefaultTest.writeLegacyOrc(location, LocalFileIO.create());
+        for (String catalogPolicy : Arrays.asList(null, "true")) {
+            for (String tablePolicy : Arrays.asList(null, "false")) {
+                AtomicReference<Table> created = new AtomicReference<>();
+                Map<String, String> defaults = new HashMap<>(Map.of("format-table.enabled", "true"));
+                if (catalogPolicy != null) {
+                    defaults.put("table-default." + LEGACY, catalogPolicy);
+                }
+                Map<String, String> properties = new HashMap<>(Map.of("type", "format-table",
+                        "file.format", "orc", "location", location.toUri().toString()));
+                if (tablePolicy != null) {
+                    properties.put(LEGACY, tablePolicy);
+                }
+                try (HiveCatalog catalog = catalog(warehouse.resolve("db"), defaults, created)) {
+                    Schema schema = PaimonSchemaBuilder.build(ConnectorCreateTableRequest.builder()
+                            .dbName("db").tableName("events")
+                            .columns(List.of(new ConnectorColumn("ltz", ConnectorType.of("TIMESTAMPTZ", 6, 0),
+                                    null, true, null)))
+                            .properties(properties).build());
+                    new PaimonCatalogOps.CatalogBackedPaimonCatalogOps(catalog).createTable(TABLE, schema, false);
+                    String expected = tablePolicy == null ? catalogPolicy : tablePolicy;
+                    FormatTable reopened = (FormatTable) catalog.getTable(TABLE);
+                    Assertions.assertEquals(expected, created.get().getParameters().get(LEGACY));
+                    Assertions.assertEquals(expected, reopened.options().get(LEGACY));
+                    if (expected == null) {
+                        PaimonOrcLtzDefaultTest.assertLegacyInstant(reopened, instant);
+                    }
+                }
+            }
+        }
+    }
+
     private static Schema schema(Map<String, String> options) {
         return PaimonSchemaBuilder.build(ConnectorCreateTableRequest.builder()
                 .dbName("db").tableName("events")
@@ -188,9 +229,13 @@ class PaimonHmsOrcLtzDefaultTest {
                         case "getDatabase":
                             return new Database("db", null, database.toUri().toString(), Map.of());
                         case "getTable":
-                            throw new NoSuchObjectException("Table has not been registered");
+                            Table registered = created.get();
+                            if (registered == null) {
+                                throw new NoSuchObjectException("Table has not been registered");
+                            }
+                            return registered.deepCopy();
                         case "tableExists":
-                            return false;
+                            return created.get() != null;
                         case "createTable":
                             created.set((Table) args[0]);
                             return null;

@@ -311,15 +311,7 @@ class PaimonOrcLtzDefaultTest {
     private static void verifyLegacyRegistration(Path warehouse) throws Exception {
         Path directory = Files.createDirectory(warehouse.resolve("raw"));
         FileIO io = LocalFileIO.create();
-        RowType rowType = RowType.of(new DataType[] {DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6)},
-                new String[] {"ltz"});
-        Timestamp instant = Timestamp.fromInstant(Instant.parse("2024-07-15T02:30:00.123456Z"));
-        org.apache.paimon.fs.Path file = new org.apache.paimon.fs.Path(directory.resolve("events.orc").toUri());
-        FileFormat legacy = FileFormat.fromIdentifier("orc", Options.fromMap(Collections.singletonMap(LEGACY, "true")));
-        try (PositionOutputStream out = io.newOutputStream(file, false);
-                FormatWriter writer = legacy.createWriterFactory(rowType).create(out, "NONE")) {
-            writer.addElement(GenericRow.of(instant));
-        }
+        Timestamp instant = writeLegacyOrc(directory, io);
         try (RestProbe probe = new RestProbe(); RESTCatalog catalog = probe.catalog(Collections.emptyMap())) {
             Schema schema = Schema.newBuilder().column("ltz", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6))
                     .option("path", directory.toUri().toString()).option("type", "format-table")
@@ -329,21 +321,38 @@ class PaimonOrcLtzDefaultTest {
             FormatTable table = FormatTable.builder().fileIO(io).identifier(TABLE).rowType(registered.rowType())
                     .partitionKeys(registered.partitionKeys()).location(registered.options().get("path"))
                     .format(FormatTable.Format.ORC).options(registered.options()).build();
-            ReadBuilder builder = table.newReadBuilder();
-            List<Split> splits = builder.newScan().plan().splits();
-            Assertions.assertEquals(1, splits.size());
-            try (RecordReader<InternalRow> reader = builder.newRead().createReader(splits.get(0))) {
-                RecordReader.RecordIterator<InternalRow> batch = reader.readBatch();
-                try {
-                    Assertions.assertEquals(instant.toMicros(), batch.next().getTimestamp(0, 6).toMicros());
-                } finally {
-                    batch.releaseBatch();
-                }
+            assertLegacyInstant(table, instant);
+        }
+    }
+
+    static Timestamp writeLegacyOrc(Path directory, FileIO io) throws Exception {
+        RowType rowType = RowType.of(new DataType[] {DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6)},
+                new String[] {"ltz"});
+        Timestamp instant = Timestamp.fromInstant(Instant.parse("2024-07-15T02:30:00.123456Z"));
+        org.apache.paimon.fs.Path file = new org.apache.paimon.fs.Path(directory.resolve("events.orc").toUri());
+        FileFormat legacy = FileFormat.fromIdentifier("orc", Options.fromMap(Collections.singletonMap(LEGACY, "true")));
+        try (PositionOutputStream out = io.newOutputStream(file, false);
+                FormatWriter writer = legacy.createWriterFactory(rowType).create(out, "NONE")) {
+            writer.addElement(GenericRow.of(instant));
+        }
+        return instant;
+    }
+
+    static void assertLegacyInstant(FormatTable table, Timestamp instant) throws Exception {
+        ReadBuilder builder = table.newReadBuilder();
+        List<Split> splits = builder.newScan().plan().splits();
+        Assertions.assertEquals(1, splits.size());
+        try (RecordReader<InternalRow> reader = builder.newRead().createReader(splits.get(0))) {
+            RecordReader.RecordIterator<InternalRow> batch = reader.readBatch();
+            try {
+                Assertions.assertEquals(instant.toMicros(), batch.next().getTimestamp(0, 6).toMicros());
+            } finally {
+                batch.releaseBatch();
             }
         }
     }
 
-    private static void runJvm(Path warehouse, String zone, String action) throws Exception {
+    static void runJvm(Path warehouse, String zone, String action) throws Exception {
         Path log = warehouse.resolve(action + ".log");
         Process process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
                 "-Duser.timezone=" + zone, "-cp",
@@ -362,6 +371,10 @@ class PaimonOrcLtzDefaultTest {
         Path warehouse = Path.of(args[1]);
         if ("register-legacy".equals(args[0])) {
             verifyLegacyRegistration(warehouse);
+            return;
+        }
+        if ("register-legacy-hms".equals(args[0])) {
+            PaimonHmsOrcLtzDefaultTest.verifyLegacyRegistration(warehouse);
             return;
         }
         Options catalogOptions = new Options();

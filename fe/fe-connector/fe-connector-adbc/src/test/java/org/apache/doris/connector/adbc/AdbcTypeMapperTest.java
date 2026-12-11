@@ -243,6 +243,22 @@ class AdbcTypeMapperTest {
     }
 
     @Test
+    void runEndEncodedUuidIsRejectedDuringSchemaMapping() {
+        Field runEnds = leaf("run_ends", new ArrowType.Int(32, true));
+        Field annotated = new Field("values", new FieldType(true, new ArrowType.FixedSizeBinary(16), null,
+                Map.of("ARROW:extension:name", "arrow.uuid")), List.of());
+        Field extension = leaf("values", org.apache.arrow.vector.extension.UuidType.INSTANCE);
+        for (Field values : List.of(annotated, extension, nested("values", ArrowType.Struct.INSTANCE,
+                List.of(extension)))) {
+            Field encoded = nested("encoded", new ArrowType.RunEndEncoded(), List.of(runEnds, values));
+            String message = rejectionOf("encoded", encoded);
+            Assertions.assertTrue(message.contains("run-end encoded UUID"), message);
+            Assertions.assertTrue(rejectionOf("outer",
+                    nested("outer", ArrowType.Struct.INSTANCE, List.of(encoded))).contains("outer.encoded"));
+        }
+    }
+
+    @Test
     void typesWithNoDorisEquivalentAreRejectedByName() {
         // The message must carry the column name: without it a user facing a wide table has no way to tell
         // which column to cast or drop on the remote side.

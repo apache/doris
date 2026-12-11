@@ -20,6 +20,14 @@ suite("test_hudi_uuid", "p0,external,hudi,external_docker,external_docker_hudi")
         logger.info("disable hudi test")
         return
     }
+    // General Hudi coverage can use a shared metastore or a restricted CI fixture bridge.
+    // This writer needs a dedicated, writable Spark fixture explicitly selected by its operator.
+    String container = context.config.otherConfigs.get("hudiSparkContainer")?.trim()
+    if (!container) {
+        logger.info("Skipping Hudi UUID fixture creation because hudiSparkContainer is unset")
+        return
+    }
+    assertTrue(container ==~ /[a-zA-Z0-9][a-zA-Z0-9_.-]*/, "hudiSparkContainer must be a Docker container name or ID")
     String dockerCommand = context.config.otherConfigs.get("externalDockerCommand") ?: "docker"
     def executeCommand = { String command ->
         StringBuilder stdout = new StringBuilder()
@@ -39,20 +47,7 @@ suite("test_hudi_uuid", "p0,external,hudi,external_docker,external_docker_hudi")
     def publishesPort = { String service, int internal, String external ->
         executeCommand("${dockerCommand} port ${service} ${internal}/tcp").readLines().any { it.endsWith(":${external}") }
     }
-    String container = context.config.otherConfigs.get("hudiSparkContainer")
-    if (!container) {
-        // Several Hudi stacks can share one Docker daemon. Select the HMS used by this SQL catalog.
-        def names = executeCommand("${dockerCommand} ps --filter 'name=hudi-metastore\$' --format '{{.Names}}'")
-        def matches = names.readLines().findAll { publishesPort(it, 9083, hmsPort) }
-        if (matches.isEmpty()) {
-            logger.info("Skipping Hudi UUID fixture creation: no Hudi Docker metastore publishes port ${hmsPort}")
-            return
-        }
-        assertEquals(1, matches.size(), "Ambiguous Hudi Docker fixture for metastore port ${hmsPort}")
-        container = matches.first().replaceFirst(/hudi-metastore$/, "hudi-spark")
-    }
-    assertTrue(container ==~ /[a-zA-Z0-9][a-zA-Z0-9_.-]*/)
-    // Validate explicit containers too, before the fixture writer changes either external service.
+    // Check ports before constructing a fixture so Spark and SQL use the same stack.
     def endpoints = executeCommand("${dockerCommand} exec ${container} printenv HIVE_METASTORE_URIS S3_ENDPOINT").readLines()
     assertEquals(2, endpoints.size())
     def hms = new URI(endpoints[0])
@@ -60,20 +55,20 @@ suite("test_hudi_uuid", "p0,external,hudi,external_docker,external_docker_hudi")
     assertTrue(publishesPort(hms.host, hms.port, hmsPort), "Spark and Doris must use the same Hudi metastore")
     assertTrue(publishesPort(minio.host, minio.port, minioPort), "Spark and Doris must use the same Hudi MinIO")
     executeCommand("${dockerCommand} exec ${container} test -f /opt/hudi-scripts/SUCCESS")
-    String database = "uuid_transport"
-    String catalog = "hudi_uuid_transport"
+    // A dedicated Spark stack can still serve concurrent regression invocations.
+    String database = "uuid_transport_" + UUID.randomUUID().toString().replace("-", "")
+    String catalog = "hudi_" + database
     String fixtureDir = "/tmp/${database}"
     String source = new File(context.file.parentFile, "uuid_data/CreateHudiUuidFixtures.java").getText("UTF-8")
     String encoded = source.getBytes("UTF-8").encodeBase64().toString()
     String javaCommand = "java --add-opens=java.base/java.net=ALL-UNNAMED -cp \"${fixtureDir}:/opt/spark/conf:/opt/spark/jars/*\" CreateHudiUuidFixtures"
-    executeCommand("${dockerCommand} exec ${container} bash -lc 'mkdir -p ${fixtureDir} && " +
-            "echo ${encoded} | base64 -d >${fixtureDir}/CreateHudiUuidFixtures.java && " +
-            "javac -cp \"/opt/spark/jars/*\" ${fixtureDir}/CreateHudiUuidFixtures.java'")
-    sql "DROP CATALOG IF EXISTS ${catalog}"
-    executeCommand("${dockerCommand} exec ${container} bash -lc '${javaCommand} env ${database} cleanup'")
     def originalStrict = sql "SELECT @@enable_strict_cast"
     def originalJni = sql "SELECT @@force_jni_scanner"
     def originalBatch = sql "SELECT @@batch_size"
+    executeCommand("${dockerCommand} exec ${container} bash -lc 'mkdir -p ${fixtureDir} && " +
+            "echo ${encoded} | base64 -d >${fixtureDir}/CreateHudiUuidFixtures.java && " +
+            "javac -cp \"/opt/spark/jars/*\" ${fixtureDir}/CreateHudiUuidFixtures.java " +
+            "|| { rm -rf ${fixtureDir}; exit 1; }'")
     try {
         String output = executeCommand("${dockerCommand} exec ${container} bash -lc " +
                 "'${javaCommand} env ${database} register'")
@@ -178,8 +173,14 @@ suite("test_hudi_uuid", "p0,external,hudi,external_docker,external_docker_hudi")
             }
         }
     } finally {
-        sql "SET enable_strict_cast = ${originalStrict[0][0]}"
-        sql "SET force_jni_scanner = ${originalJni[0][0]}"
-        sql "SET batch_size = ${originalBatch[0][0]}"
+        try {
+            sql "SET enable_strict_cast = ${originalStrict[0][0]}"
+            sql "SET force_jni_scanner = ${originalJni[0][0]}"
+            sql "SET batch_size = ${originalBatch[0][0]}"
+            sql "DROP CATALOG IF EXISTS ${catalog}"
+        } finally {
+            executeCommand("${dockerCommand} exec ${container} bash -lc " +
+                    "'${javaCommand} env ${database} cleanup; status=\$?; rm -rf ${fixtureDir}; exit \$status'")
+        }
     }
 }

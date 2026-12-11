@@ -135,11 +135,20 @@ public final class AdbcTypeMapper {
             case Map:
                 return mapType(columnName, field);
             case RunEndEncoded:
-                // Children are (run_ends, values); only the value type reaches Doris.
-                return childType(columnName, field, field.getChildren().size() - 1);
+                // Arrow's cast cannot expand runs into the fixed-size binary UUID storage.
+                ConnectorType valueType = childType(columnName, field, field.getChildren().size() - 1);
+                if (containsUuid(valueType)) {
+                    throw new DorisConnectorException("Column '" + columnName
+                            + "' contains a run-end encoded UUID. Decode the runs on the remote side.");
+                }
+                return valueType;
             default:
                 throw unsupported(columnName, arrowType);
         }
+    }
+
+    private static boolean containsUuid(ConnectorType type) {
+        return "UUID".equals(type.getTypeName()) || type.getChildren().stream().anyMatch(AdbcTypeMapper::containsUuid);
     }
 
     private static ConnectorType intType(String columnName, ArrowType.Int type) {
