@@ -3268,6 +3268,12 @@ void MetaServiceImpl::get_instance(google::protobuf::RpcController* controller,
     }
 
     response->mutable_instance()->CopyFrom(instance);
+    for (auto& cluster : *response->mutable_instance()->mutable_clusters()) {
+        for (auto& node : *cluster.mutable_nodes()) {
+            node.clear_previous_cloud_unique_id();
+            node.clear_cloud_unique_id_mtime();
+        }
+    }
 }
 
 std::pair<MetaServiceCode, std::string> MetaServiceImpl::alter_instance(

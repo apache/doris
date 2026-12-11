@@ -4470,6 +4470,7 @@ TEST(MetaServiceHttpTest, RotateCloudUniqueIdCiReviewFixes) {
         auto* no_id_cluster = inst1.add_clusters();
         no_id_cluster->set_cluster_name("legacy_no_id_cluster");
         no_id_cluster->set_type(ClusterPB::COMPUTE);
+        no_id_cluster->set_mtime(123456);
         auto* be_no_id = no_id_cluster->add_nodes();
         be_no_id->set_ip("10.0.0.1");
         be_no_id->set_heartbeat_port(9050);
@@ -4548,6 +4549,23 @@ TEST(MetaServiceHttpTest, RotateCloudUniqueIdCiReviewFixes) {
         InstanceInfoPB persisted = ctx.get_instance_info("inst1");
         ASSERT_EQ(persisted.clusters(1).nodes(0).previous_cloud_unique_id(), "legacy-be-no-id");
         ASSERT_TRUE(persisted.clusters(1).nodes(0).has_cloud_unique_id_mtime());
+        // Credential rotation must not reset cluster.mtime (used by compaction takeover delay).
+        EXPECT_EQ(persisted.clusters(1).mtime(), 123456);
+
+        // get_instance RPC must also omit previous credentials.
+        GetInstanceRequest get_inst_req;
+        get_inst_req.set_cloud_unique_id("1:inst1:fe-1");
+        get_inst_req.set_instance_id("inst1");
+        GetInstanceResponse get_inst_resp;
+        brpc::Controller inst_cntl;
+        meta_service->get_instance(&inst_cntl, &get_inst_req, &get_inst_resp, nullptr);
+        ASSERT_EQ(get_inst_resp.status().code(), MetaServiceCode::OK);
+        for (const auto& c : get_inst_resp.instance().clusters()) {
+            for (const auto& n : c.nodes()) {
+                EXPECT_FALSE(n.has_previous_cloud_unique_id());
+                EXPECT_FALSE(n.has_cloud_unique_id_mtime());
+            }
+        }
 
         // Get-all-clusters path (used by FE CloudClusterChecker).
         GetClusterRequest get_all_req;
@@ -4635,6 +4653,28 @@ TEST(MetaServiceHttpTest, RotateCloudUniqueIdCiReviewFixes) {
         EXPECT_EQ(get_instance_id(meta_service->resource_mgr(), "1:inst_mod:be-direct"),
                   "inst_mod");
         EXPECT_EQ(get_instance_id(meta_service->resource_mgr(), "spoofed-direct-prev"), "");
+
+        // Superseded instances must reject rotation.
+        InstanceInfoPB superseded;
+        superseded.set_instance_id("inst_superseded");
+        superseded.set_status(InstanceInfoPB::NORMAL);
+        superseded.set_successor_instance_id("inst1");
+        auto* sc = superseded.add_clusters();
+        sc->set_cluster_id("sup_cid");
+        sc->set_cluster_name("sup_cname");
+        sc->set_type(ClusterPB::COMPUTE);
+        auto* snode = sc->add_nodes();
+        snode->set_ip("10.0.0.101");
+        snode->set_heartbeat_port(9050);
+        snode->set_cloud_unique_id("1:inst_superseded:be-1");
+        seed_instance("inst_superseded", superseded);
+
+        auto [sup_code, sup_body] = send_rotate(
+                R"({"nodes":[{"instance_id":"inst_superseded","cluster_id":"sup_cid","host":"10.0.0.101","port":9050,"new_cloud_unique_id":"opaque-superseded"}]})");
+        ASSERT_EQ(sup_code, 400) << sup_body;
+        rapidjson::Document sup_resp;
+        ASSERT_FALSE(sup_resp.Parse(sup_body.c_str()).HasParseError());
+        EXPECT_STREQ(sup_resp["code"].GetString(), "INVALID_ARGUMENT");
     }
 }
 

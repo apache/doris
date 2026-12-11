@@ -198,7 +198,8 @@ std::pair<MetaServiceCode, std::string> check_cross_instance_id_occupancy(
     };
 
     for (const auto& [inst_id, inst_pb] : all_instances) {
-        if (inst_pb.has_status() && inst_pb.status() == InstanceInfoPB::DELETED) {
+        if ((inst_pb.has_status() && inst_pb.status() == InstanceInfoPB::DELETED) ||
+            (inst_pb.has_successor_instance_id() && !inst_pb.successor_instance_id().empty())) {
             continue;
         }
         for (const auto& cluster : inst_pb.clusters()) {
@@ -287,8 +288,8 @@ std::pair<MetaServiceCode, std::string> locate_rotation_target_node(
 }
 
 std::pair<MetaServiceCode, std::string> apply_node_cloud_unique_id_rotation(
-        ClusterPB& target_cluster, NodeInfoPB& matched_node, const std::string& new_id,
-        int64_t cur_ms, int64_t* effective_mtime_ms, bool* changed) {
+        NodeInfoPB& matched_node, const std::string& new_id, int64_t cur_ms,
+        int64_t* effective_mtime_ms, bool* changed) {
     *changed = false;
     if (matched_node.cloud_unique_id() == new_id) {
         // Idempotent retry: preserve existing mtime and expiry without reviving expired IDs.
@@ -315,7 +316,6 @@ std::pair<MetaServiceCode, std::string> apply_node_cloud_unique_id_rotation(
     matched_node.set_cloud_unique_id(new_id);
     matched_node.set_cloud_unique_id_mtime(cur_ms);
     matched_node.set_mtime(cur_ms / 1000);
-    target_cluster.set_mtime(cur_ms / 1000);
     *effective_mtime_ms = cur_ms;
     *changed = true;
     return {MetaServiceCode::OK, ""};
@@ -2034,6 +2034,12 @@ std::pair<MetaServiceCode, std::string> ResourceManager::rotate_cloud_unique_id(
             return {MetaServiceCode::CLUSTER_NOT_FOUND,
                     fmt::format("instance has been deleted, instance_id={}", inst_id)};
         }
+        if (it->second.has_successor_instance_id() && !it->second.successor_instance_id().empty()) {
+            return {MetaServiceCode::INVALID_ARGUMENT,
+                    fmt::format("instance has been superseded, instance_id={} "
+                                "successor_instance_id={}",
+                                inst_id, it->second.successor_instance_id())};
+        }
     }
 
     // 3. Check cross-instance occupancy authoritatively against all instances read in this txn.
@@ -2064,9 +2070,8 @@ std::pair<MetaServiceCode, std::string> ResourceManager::rotate_cloud_unique_id(
 
         int64_t effective_mtime_ms = 0;
         bool changed = false;
-        if (auto [code, msg] = apply_node_cloud_unique_id_rotation(*target.cluster, *target.node,
-                                                                   req.new_cloud_unique_id, cur_ms,
-                                                                   &effective_mtime_ms, &changed);
+        if (auto [code, msg] = apply_node_cloud_unique_id_rotation(
+                    *target.node, req.new_cloud_unique_id, cur_ms, &effective_mtime_ms, &changed);
             code != MetaServiceCode::OK) {
             return {code, std::move(msg)};
         }
