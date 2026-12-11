@@ -465,7 +465,7 @@ public class PaimonExternalMetaCache extends AbstractExternalMetaCache {
                     catalog.getExecutionAuthenticator();
             Table table = tableLoader.load(nameMapping);
             ensureCatalogGenerationStable(catalog, authenticator, nameMapping);
-            return new PaimonTableCacheValue(table, authenticator);
+            return new PaimonTableCacheValue(table, PaimonHmsReadCatalog.fileAuthenticator(table, authenticator));
         } catch (java.io.IOException e) {
             throw new CacheException("failed to load paimon table %s.%s.%s: %s",
                     e, nameMapping.getCtlId(), nameMapping.getLocalDbName(),

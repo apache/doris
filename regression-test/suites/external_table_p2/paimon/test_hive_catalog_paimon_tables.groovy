@@ -57,12 +57,23 @@ suite("test_hive_catalog_paimon_tables", "p2,external,paimon") {
         sql "INSERT INTO ${dimension} VALUES (1)"
         sql "REFRESH DATABASE ${mixed}.${db}"
 
+        sql "SET enable_paimon_rust_reader=false"
         [false, true].each { forceJni ->
             sql "SET force_jni_scanner=${forceJni}"
             assertEquals([[1, "new"], [2, "other"]], sql("SELECT * FROM ${events} ORDER BY id"))
             assertEquals([[1, "old"], [2, "other"]],
                     sql("SELECT * FROM ${events} FOR VERSION AS OF 1 ORDER BY id"))
-            assertEquals([[1], [3]], sql("SELECT id FROM ${mixed}.${db}.append_events WHERE region='east' ORDER BY id"))
+            def east = "SELECT id FROM ${mixed}.${db}.append_events WHERE region='east' ORDER BY id"
+            explain {
+                verbose true
+                sql east
+                check { plan ->
+                    def splits = plan =~ /paimonNativeReadSplits=(\d+)\/(\d+)/
+                    return splits.find() && splits.group(2).toInteger() > 0
+                            && splits.group(1) == (forceJni ? "0" : splits.group(2))
+                }
+            }
+            assertEquals([[1], [3]], sql(east))
         }
         assertEquals([["new"]], sql("""SELECT p.payload FROM ${events} p JOIN ${facts} h ON p.id=h.id
                                       JOIN ${mixed}.${db}.dimension i ON p.id=i.id"""))

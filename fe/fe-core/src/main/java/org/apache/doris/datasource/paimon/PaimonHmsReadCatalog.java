@@ -1,0 +1,119 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.datasource.paimon;
+
+import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
+import org.apache.doris.common.security.authentication.HadoopAuthenticator;
+import org.apache.doris.common.security.authentication.HadoopExecutionAuthenticator;
+import org.apache.doris.common.util.LocationPath;
+import org.apache.doris.datasource.property.storage.StorageProperties;
+
+import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.hive.conf.HiveConf;
+import org.apache.paimon.catalog.CatalogContext;
+import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.hadoop.HadoopFileIO;
+import org.apache.paimon.hive.HiveCatalog;
+import org.apache.paimon.hive.HiveCatalogOptions;
+import org.apache.paimon.options.CatalogOptions;
+import org.apache.paimon.options.Options;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.Table;
+
+import java.io.IOException;
+import java.util.UUID;
+
+public final class PaimonHmsReadCatalog extends HiveCatalog {
+    private static final String CLIENT_GENERATION = "doris.paimon.hms.client-generation";
+
+    private final HadoopAuthenticator storageAuthenticator;
+
+    private PaimonHmsReadCatalog(FileIO io, HiveConf hiveConf, CatalogContext context, String warehouse,
+            HadoopAuthenticator storageAuthenticator) {
+        super(io, hiveConf, context.options().get(HiveCatalogOptions.METASTORE_CLIENT_CLASS), context, warehouse);
+        this.storageAuthenticator = storageAuthenticator;
+    }
+
+    public static PaimonHmsReadCatalog create(Options options, HiveConf metastoreConf, Configuration storageConf,
+            HadoopAuthenticator storageAuthenticator) throws IOException {
+        // The SDK pools Thrift connections process-wide. A catalog refresh must retire the old credentials
+        // even when the metastore URI and principal stay the same.
+        options.set(HiveCatalogOptions.CLIENT_POOL_CACHE_KEYS, "ugi,conf:" + CLIENT_GENERATION);
+        HiveConf hiveConf = HiveCatalog.createHiveConf(CatalogContext.create(options, metastoreConf));
+        hiveConf.set(CLIENT_GENERATION, UUID.randomUUID().toString());
+        CatalogContext context = CatalogContext.create(options, storageConf);
+        String warehouse = options.get(CatalogOptions.WAREHOUSE);
+        if (warehouse == null) {
+            warehouse = hiveConf.getVar(HiveConf.ConfVars.METASTOREWAREHOUSE);
+        }
+        // The writable SDK factory creates the warehouse. Metadata lookup needs only its location.
+        Path path = new Path(warehouse);
+        Path ioPath = path.toUri().getScheme() == null ? new Path(FileSystem.getDefaultUri(storageConf)) : path;
+        return new PaimonHmsReadCatalog(FileIO.get(ioPath, context), hiveConf, context, path.toString(),
+                storageAuthenticator);
+    }
+
+    @Override
+    protected FileIO fileIO(Path path) {
+        String scheme = path.toUri().getScheme();
+        if (storageAuthenticator != null && scheme != null
+                && LocationPath.fromSchemaWithContext(path.toString(), scheme) == StorageProperties.Type.HDFS) {
+            return new StorageFileIO(path, context, storageAuthenticator);
+        }
+        return super.fileIO(path);
+    }
+
+    static ExecutionAuthenticator fileAuthenticator(Table table, ExecutionAuthenticator fallback) {
+        if (table instanceof FileStoreTable) {
+            FileIO io = ((FileStoreTable) table).fileIO();
+            if (io instanceof StorageFileIO) {
+                return new HadoopExecutionAuthenticator(((StorageFileIO) io).authenticator);
+            }
+        }
+        return fallback;
+    }
+
+    private static final class StorageFileIO extends HadoopFileIO {
+        private final transient HadoopAuthenticator authenticator;
+        private final Path tablePath;
+        private final transient CatalogContext context;
+
+        private StorageFileIO(Path path, CatalogContext context, HadoopAuthenticator authenticator) {
+            super(path);
+            this.authenticator = authenticator;
+            this.tablePath = path;
+            this.context = context;
+            configure(context);
+        }
+
+        @Override
+        protected FileSystem createFileSystem(org.apache.hadoop.fs.Path path) throws IOException {
+            // Schema loading interleaves filesystem calls with HMS RPCs on the metastore thread.
+            return authenticator.doAs(() -> super.createFileSystem(path));
+        }
+
+        private Object writeReplace() {
+            // BE initializes its own authenticated filesystem. Its classpath contains the SDK only.
+            HadoopFileIO backendIO = new HadoopFileIO(tablePath);
+            backendIO.configure(context);
+            return backendIO;
+        }
+    }
+}

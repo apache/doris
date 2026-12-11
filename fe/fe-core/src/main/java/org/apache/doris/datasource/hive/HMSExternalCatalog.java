@@ -43,10 +43,12 @@ import org.apache.doris.datasource.metacache.CacheSpec;
 import org.apache.doris.datasource.operations.ExternalMetadataOperations;
 import org.apache.doris.datasource.paimon.PaimonCatalogAccess;
 import org.apache.doris.datasource.paimon.PaimonExternalMetaCache;
+import org.apache.doris.datasource.paimon.PaimonHmsReadCatalog;
 import org.apache.doris.datasource.property.metastore.AbstractHiveProperties;
 import org.apache.doris.datasource.property.metastore.HMSBaseProperties;
 import org.apache.doris.datasource.property.metastore.HiveHMSProperties;
 import org.apache.doris.datasource.property.metastore.MetastoreProperties;
+import org.apache.doris.datasource.property.storage.HdfsProperties;
 import org.apache.doris.datasource.property.storage.StorageProperties;
 import org.apache.doris.fs.FileSystemProvider;
 import org.apache.doris.fs.FileSystemProviderImpl;
@@ -63,9 +65,7 @@ import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.hive.HiveCatalog;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
-import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.Identifier;
-import org.apache.paimon.hive.HiveCatalogFactory;
 import org.apache.paimon.hive.HiveCatalogOptions;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
@@ -577,7 +577,7 @@ public class HMSExternalCatalog extends ExternalCatalog implements PaimonCatalog
         }
     }
 
-    org.apache.paimon.catalog.Catalog createPaimonHiveCatalog() {
+    org.apache.paimon.catalog.Catalog createPaimonHiveCatalog() throws IOException {
         if (!(hmsProperties instanceof HiveHMSProperties)) {
             throw new IllegalArgumentException("Reading Paimon tables requires a Hive Metastore thrift endpoint");
         }
@@ -599,7 +599,10 @@ public class HMSExternalCatalog extends ExternalCatalog implements PaimonCatalog
                 Boolean.parseBoolean(getProperties().get("location-in-properties")));
         // The Doris cache owns REFRESH and snapshot generations for this catalog. A raw HiveCatalog
         // loads the current table on each Doris cache miss without a second SDK table cache.
-        return new HiveCatalogFactory().create(CatalogContext.create(options, conf));
+        HdfsProperties hdfs = (HdfsProperties) catalogProperty.getStoragePropertiesMap()
+                .get(StorageProperties.Type.HDFS);
+        return PaimonHmsReadCatalog.create(options, hmsProperties.getHiveConf(), conf,
+                hdfs == null ? null : hdfs.getHadoopAuthenticator());
     }
 
     public synchronized IcebergMetadataOps getIcebergMetadataOps() {
