@@ -966,6 +966,34 @@ TEST(KeysTest, JobKeysTest) {
         EXPECT_EQ(instance_id, dec_instance_id);
     }
 
+    // 0x01 "job" ${instance_id} "recycle_task" ${task_name}                                   -> TaskRecyclePB
+    {
+        std::string task_name = "recycle_packed_files";
+        RecycleTaskKeyInfo task_key {instance_id, task_name};
+        std::string encoded_task_key0;
+        recycle_task_key(task_key, &encoded_task_key0);
+        std::cout << hex(encoded_task_key0) << std::endl;
+        EXPECT_EQ(encoded_task_key0, recycle_task_key(task_key));
+
+        std::string dec_instance_id;
+        std::string dec_job_prefix;
+        std::string dec_job_infix;
+        std::string dec_task_name;
+
+        std::string_view key_sv(encoded_task_key0);
+        remove_user_space_prefix(&key_sv);
+        ASSERT_EQ(decode_bytes(&key_sv, &dec_job_prefix), 0);
+        ASSERT_EQ(decode_bytes(&key_sv, &dec_instance_id), 0);
+        ASSERT_EQ(decode_bytes(&key_sv, &dec_job_infix), 0);
+        ASSERT_EQ(decode_bytes(&key_sv, &dec_task_name), 0);
+        ASSERT_TRUE(key_sv.empty());
+
+        EXPECT_EQ("job", dec_job_prefix);
+        EXPECT_EQ(instance_id, dec_instance_id);
+        EXPECT_EQ("recycle_task", dec_job_infix);
+        EXPECT_EQ(task_name, dec_task_name);
+    }
+
     // 0x01 "job" ${instance_id} "check"                                                       -> JobRecyclePB
     {
         JobRecycleKeyInfo job_key {instance_id};
