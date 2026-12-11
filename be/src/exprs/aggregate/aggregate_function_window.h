@@ -26,13 +26,13 @@
 #include <boost/iterator/iterator_facade.hpp>
 #include <cstdint>
 #include <memory>
+#include <utility>
 
 #include "core/assert_cast.h"
 #include "core/column/column.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
-#include "core/string_ref.h"
 #include "core/types.h"
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/aggregate/aggregate_function_reader_first_last.h"
@@ -418,66 +418,45 @@ public:
     int64_t _frame_total_rows = 0;
 };
 
-template <bool arg_is_nullable>
-struct BaseValue : public Value<arg_is_nullable> {
-public:
-    bool is_null() const { return this->_ptr == nullptr; }
-    // because _ptr pointer to first_argument or third argument, so it's difficult to cast ptr
-    // so here will call virtual function
-    StringRef get_value() const { return this->_ptr->get_data_at(this->_offset); }
-};
-
 template <bool result_is_nullable, bool arg_is_nullable>
 struct LeadLagData {
 public:
     static constexpr bool result_nullable = result_is_nullable;
+
     void reset() {
-        _data_value.reset();
+        _value.reset();
         _is_inited = false;
         _offset_value = 0;
     }
 
     void insert_result_into(IColumn& to) const {
         if constexpr (result_is_nullable) {
-            if (_data_value.is_null()) {
-                auto& col = assert_cast<ColumnNullable&>(to);
-                col.insert_default();
-            } else {
-                auto& col = assert_cast<ColumnNullable&>(to);
-                StringRef value = _data_value.get_value();
-                col.insert_data(value.data, value.size);
+            auto& nullable = assert_cast<ColumnNullable&>(to);
+            if (!_value) {
+                nullable.insert_default();
+                return;
             }
+            nullable.get_nested_column().insert_from(*_value, 0);
+            nullable.push_false_to_nullmap(1);
         } else {
-            StringRef value = _data_value.get_value();
-            to.insert_data(value.data, value.size);
+            DCHECK(_value);
+            to.insert_from(*_value, 0);
         }
     }
 
     void set_value(const IColumn** columns, size_t pos) {
         if constexpr (arg_is_nullable) {
-            if (assert_cast<const ColumnNullable*, TypeCheckOnRelease::DISABLE>(columns[0])
-                        ->is_null_at(pos)) {
-                // ptr == nullptr means nullable
-                _data_value.reset();
-                return;
-            }
+            set_nullable_value(assert_cast<const ColumnNullable&>(*columns[0]), pos);
+        } else {
+            copy_value(*columns[0], pos);
         }
-        // here ptr is pointer to nullable column or not null column from first
-        _data_value.set_value(columns[0], pos);
     }
 
     void set_value_from_default(const IColumn* column, size_t pos) {
-        DCHECK_GE(pos, 0);
         if (is_column_nullable(*column)) {
-            const auto* nullable_column =
-                    assert_cast<const ColumnNullable*, TypeCheckOnRelease::DISABLE>(column);
-            if (nullable_column->is_null_at(pos)) {
-                this->_data_value.reset();
-            } else {
-                this->_data_value.set_value(nullable_column->get_nested_column_ptr().get(), pos);
-            }
+            set_nullable_value(assert_cast<const ColumnNullable&>(*column), pos);
         } else {
-            this->_data_value.set_value(column, pos);
+            copy_value(*column, pos);
         }
     }
 
@@ -492,7 +471,22 @@ public:
     int64_t get_offset_value() const { return _offset_value; }
 
 private:
-    BaseValue<arg_is_nullable> _data_value;
+    void set_nullable_value(const ColumnNullable& column, size_t pos) {
+        if (column.is_null_at(pos)) {
+            _value.reset();
+        } else {
+            copy_value(column.get_nested_column(), pos);
+        }
+    }
+
+    void copy_value(const IColumn& column, size_t pos) {
+        // Keep the selected row alive when the analytic operator releases the source column.
+        auto value = column.clone_empty();
+        value->insert_from(column, pos);
+        _value = std::move(value);
+    }
+
+    ColumnPtr _value;
     bool _is_inited = false;
     int64_t _offset_value = 0;
 };
