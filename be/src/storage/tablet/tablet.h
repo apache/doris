@@ -202,6 +202,9 @@ public:
     void set_schema_change_conversion_started_unlocked() {
         _schema_change_conversion_started = true;
     }
+    // Rebuild _schema_change_max_missing_version from recovered rowset intervals
+    // without materializing per-version gaps. Caller holds the exclusive header lock.
+    void rebuild_schema_change_max_missing_version_unlocked();
 
     /// Delete stale rowset by timing. This delete policy uses now() minutes
     /// config::tablet_rowset_expired_stale_sweep_time_sec to compute the deadline of expired rowset

@@ -331,14 +331,7 @@ Status StorageEngine::_open() {
         if (tablet->tablet_state() != TABLET_NOTREADY || tablet->tablet_meta()->in_restore_mode()) {
             return;
         }
-        int64_t max_version = tablet->max_version_unlocked();
-        if (max_version > 0) {
-            auto missing_versions = tablet->get_missed_versions_unlocked(max_version);
-            if (!missing_versions.empty()) {
-                tablet->update_schema_change_max_missing_version_unlocked(
-                        missing_versions.back().second);
-            }
-        }
+        tablet->rebuild_schema_change_max_missing_version_unlocked();
     });
 
     _disk_num = cast_set<int>(dirs.size());
