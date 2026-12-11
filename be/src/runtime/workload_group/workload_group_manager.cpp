@@ -193,8 +193,10 @@ void WorkloadGroupMgr::delete_workload_group_by_ids(std::set<uint64_t> used_wg_i
     // Using cgdelete has no such issue.
     {
         if (!config::doris_cgroup_cpu_path.empty()) {
-            std::set<uint64_t> cgroup_ids_in_use = cgroup_ids_in_use_(used_wg_id);
             std::lock_guard<std::shared_mutex> write_lock(_clear_cgroup_lock);
+            // Collect the ids under the lock: ids collected before another publish's cleanup can
+            // still include a group that publish dropped, and would keep the group's directory.
+            std::set<uint64_t> cgroup_ids_in_use = cgroup_ids_in_use_(used_wg_id);
             Status ret = CgroupCpuCtl::delete_unused_cgroup_path(cgroup_ids_in_use);
             if (!ret.ok()) {
                 LOG(WARNING) << "[topic_publish_wg]" << ret.to_string();
