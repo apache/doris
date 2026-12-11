@@ -62,6 +62,17 @@ struct DecoderScenario {
     ValueType value_type;
 };
 
+enum class NullLayout {
+    ORIGINAL,
+    SPREAD,
+    SHUFFLED,
+    BATCH_HEAD,
+    BATCH_MIDDLE,
+    BATCH_TAIL,
+    FILE_CLUSTER,
+    SHORT_CLUSTERS
+};
+
 struct ReaderScenario {
     ReaderOperation operation;
     Encoding encoding;
@@ -72,6 +83,8 @@ struct ReaderScenario {
     int schema_width;
     int predicate_position;
     ValueType value_type = ValueType::INT32;
+    NullLayout null_layout = NullLayout::ORIGINAL;
+    size_t null_rows = 0;
 };
 
 struct KernelScenario {

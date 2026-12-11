@@ -26,8 +26,26 @@
 #include <string>
 #include <tuple>
 
+#include "../../../benchmark/parquet/parquet_reader_null_layout.h"
+
 namespace doris::parquet_benchmark {
 namespace {
+
+TEST(ParquetBenchmarkScenariosTest, FlatNumericLayoutsHaveUniqueNamesAndExactNullCounts) {
+    const auto cases = reader_detail::null_layout_scenarios();
+    ASSERT_EQ(cases.size(), 428);
+    std::set<std::tuple<Encoding, size_t, NullLayout>> unique;
+    for (const auto& scenario : cases) {
+        ASSERT_TRUE(
+                unique.emplace(scenario.encoding, scenario.null_rows, scenario.null_layout).second);
+        size_t count = 0;
+        for (size_t row = 0; row < reader_detail::READER_ROWS; ++row) {
+            count += reader_detail::is_null_row(row, scenario);
+        }
+        EXPECT_EQ(count, scenario.null_rows)
+                << reader_detail::null_layout_name(scenario.null_layout);
+    }
+}
 
 TEST(ParquetBenchmarkScenariosTest, DecoderMatrixCoversNativeEncodingAndTypeFamilies) {
     const auto scenarios = decoder_scenarios();
