@@ -85,10 +85,11 @@ class VariantEqualityContextTest extends TestWithFeService {
                     "SELECT parse_to_variant(CAST(k AS STRING)) FROM t1 UNION "
                             + "SELECT parse_to_variant(CAST(k AS STRING)) FROM t2");
 
+            assertAccepted("SELECT parse_to_variant(CAST(k AS STRING)) = k FROM t1");
+
             assertVariantComparisonRejected("SELECT parse_to_variant('1') = parse_to_variant('1.0')");
             assertVariantComparisonRejected("SELECT parse_to_variant('1') != parse_to_variant('1.0')");
             assertVariantComparisonRejected("SELECT parse_to_variant('1') <=> parse_to_variant('1.0')");
-            assertVariantComparisonRejected("SELECT parse_to_variant(CAST(k AS STRING)) = k FROM t1");
         } finally {
             Config.enable_variant_v2 = originalEnableVariantV2;
         }
