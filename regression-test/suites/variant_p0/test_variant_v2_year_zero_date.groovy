@@ -19,7 +19,8 @@ suite("test_variant_v2_year_zero_date", "p0") {
     sql "DROP TABLE IF EXISTS test_variant_v2_year_zero_date"
     sql """
         CREATE TABLE test_variant_v2_year_zero_date (
-            id INT, v VARIANT<'d': DATE, 'a': ARRAY<DATE>>
+            id INT,
+            v VARIANT<'d': DATE, 'a': ARRAY<DATE>, PROPERTIES ("variant_enable_doc_mode" = "false")>
         ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES ("replication_num" = "1", "disable_auto_compaction" = "true")
     """
