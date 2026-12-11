@@ -58,6 +58,21 @@ public class ExternalViewDialectTest {
     }
 
     @Test
+    public void storedDorisReadsTheDorisSqlUnderTheSelectionRules() {
+        // ALTER VIEW ... ADD/MODIFY DIALECT asks what Doris SQL a view stores, under the same rules as a read.
+        ExternalViewDialect.Selection stored = ExternalViewDialect.storedDoris(view(List.of(SPARK, DORIS)));
+        Assertions.assertEquals("DoRiS", stored.label());
+        Assertions.assertEquals("SELECT 42", stored.sql());
+        Assertions.assertNull(stored.diagnostic());
+        // None stored: no diagnostic, unlike select, and no translator is considered.
+        ExternalViewDialect.Selection none = ExternalViewDialect.storedDoris(view(List.of(SPARK)));
+        Assertions.assertNull(none.sql());
+        Assertions.assertNull(none.diagnostic());
+        Assertions.assertEquals("View v: duplicate SQL dialect Spark", ExternalViewDialect.storedDoris(
+                view(List.of(SPARK, new Representation("sql", "Spark", "SELECT 8")))).diagnostic());
+    }
+
+    @Test
     public void legacyDefinitionStillWorks() {
         ConnectorViewMetadata legacy = ConnectorViewMetadata.unversioned(ConnectorViewMetadata.Kind.LEGACY, "db",
                 "v", new ConnectorViewDefinition("SELECT 7", "spark", List.of()));

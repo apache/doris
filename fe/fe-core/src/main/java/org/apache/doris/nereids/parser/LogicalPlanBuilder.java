@@ -63,6 +63,7 @@ import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.PropertyAnalyzer;
+import org.apache.doris.connector.spi.ConnectorViewDialectChange;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.scan.FileCacheAdmissionManager;
 import org.apache.doris.dictionary.LayoutType;
@@ -124,6 +125,7 @@ import org.apache.doris.nereids.DorisParser.AlterTableClauseContext;
 import org.apache.doris.nereids.DorisParser.AlterTableContext;
 import org.apache.doris.nereids.DorisParser.AlterTableDropRollupContext;
 import org.apache.doris.nereids.DorisParser.AlterViewContext;
+import org.apache.doris.nereids.DorisParser.AlterViewDialectContext;
 import org.apache.doris.nereids.DorisParser.AlterWorkloadGroupContext;
 import org.apache.doris.nereids.DorisParser.AlterWorkloadPolicyContext;
 import org.apache.doris.nereids.DorisParser.ArithmeticBinaryContext;
@@ -678,6 +680,7 @@ import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableStatsCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterUserCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterViewCommand;
+import org.apache.doris.nereids.trees.plans.commands.AlterViewDialectCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterWorkloadGroupCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterWorkloadPolicyCommand;
 import org.apache.doris.nereids.trees.plans.commands.AnalyzeDatabaseCommand;
@@ -2071,6 +2074,14 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                     ctx.cols == null ? Lists.newArrayList() : visitSimpleColumnDefs(ctx.cols));
         }
         return new AlterViewCommand(info);
+    }
+
+    @Override
+    public LogicalPlan visitAlterViewDialect(AlterViewDialectContext ctx) {
+        return new AlterViewDialectCommand(new TableNameInfo(visitMultipartIdentifier(ctx.name)),
+                ctx.operation.getType() == DorisParser.ADD
+                        ? ConnectorViewDialectChange.Operation.ADD : ConnectorViewDialectChange.Operation.MODIFY,
+                getOriginSql(ctx.query()));
     }
 
     @Override

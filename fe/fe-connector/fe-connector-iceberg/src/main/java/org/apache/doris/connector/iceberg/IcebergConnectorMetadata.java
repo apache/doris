@@ -37,6 +37,7 @@ import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.ConnectorViewDefinition;
+import org.apache.doris.connector.spi.ConnectorViewDialectChange;
 import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.BranchChange;
@@ -593,6 +594,37 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         } catch (Exception e) {
             throw new DorisConnectorException("Failed to drop Iceberg view "
                     + dbName + "." + viewName + ": " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Writes Doris SQL into an Iceberg view for ALTER VIEW ... ADD/MODIFY DIALECT ({@link IcebergViewDialectWriter}).
+     * Only an HMS catalog in dialect mode writes, and the engine calls this only for one, which declares
+     * SUPPORTS_VIEW_DIALECT_WRITE. The check stays here too, because the commit is what protects a REST view from an
+     * overwrite: its commit asserts only the view's UUID, so a statement that reached a REST catalog would replace a
+     * version another engine committed meanwhile.
+     */
+    @Override
+    public void alterViewDialect(ConnectorSession session, String dbName, String viewName,
+            ConnectorViewDialectChange change) {
+        String name = dbName + "." + viewName;
+        if (!catalogProps.viewDialectWritesEnabled()) {
+            throw new DorisConnectorException("ALTER VIEW ... DIALECT on " + name + " requires an Iceberg catalog with "
+                    + "iceberg.catalog.type=hms and iceberg.view.dialect-mode=true");
+        }
+        try {
+            executeAuthenticated(() -> {
+                IcebergViewDialectWriter.write(catalogOps.loadView(dbName, viewName), name, change);
+                return null;
+            });
+        } catch (DorisConnectorException e) {
+            throw e;
+        } catch (Exception e) {
+            if (ExceptionUtils.indexOfType(e, NoSuchViewException.class) >= 0) {
+                throw new DorisConnectorException("View " + name + " changed after the query was validated: it is no "
+                        + "longer an Iceberg view. Run the statement again", e);
+            }
+            throw new DorisConnectorException("Failed to change Iceberg view " + name + ": " + e.getMessage(), e);
         }
     }
 

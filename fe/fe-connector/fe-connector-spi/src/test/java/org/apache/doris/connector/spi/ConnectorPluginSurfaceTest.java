@@ -95,8 +95,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 48 adds the versioned view metadata read API.
-        Assertions.assertEquals("48.0", version.getProperty("api.version"));
+        // Major 49 adds the view dialect write API (ALTER VIEW ... ADD/MODIFY DIALECT).
+        Assertions.assertEquals("49.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
@@ -130,6 +130,7 @@ public class ConnectorPluginSurfaceTest {
             ConnectorViewMetadata.class,
             ConnectorViewMetadata.Representation.class,
             ConnectorViewMetadata.Version.class,
+            ConnectorViewDialectChange.class,
             ConnectorType.class,
             ConnectorTableSchema.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.class,
@@ -158,6 +159,7 @@ public class ConnectorPluginSurfaceTest {
                     ConnectorSearchFunction.class, ConnectorSearchLazyMaterialization.class,
                     ConnectorSearchFilter.Placement.class,
                     ConnectorViewMetadata.Kind.class,
+                    ConnectorViewDialectChange.Operation.class,
                     org.apache.doris.connector.spi.write.ConnectorRowChangeStyle.class,
                     org.apache.doris.connector.spi.write.ConnectorWriteDistribution.Mode.class,
                     org.apache.doris.connector.spi.write.ConnectorWriteDistribution.WriterAssignment.class);

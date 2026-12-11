@@ -52,6 +52,7 @@ import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTestResult;
+import org.apache.doris.connector.spi.ConnectorViewDialectChange;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
@@ -972,6 +973,27 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         }
         finishDropTable(db, dorisTable);
         LOG.info("finished to drop table {}.{}.{}", getName(), dbName, tableName);
+    }
+
+    /**
+     * Writes Doris SQL into an external view for {@code ALTER VIEW ... ADD/MODIFY DIALECT} through the SPI's
+     * {@code ConnectorViewOps.alterViewDialect}, which commits it only if the view is still at the version the caller
+     * validated the SQL against. On success the view is refreshed here and, through the edit log, on the other FEs,
+     * as after the other external DDL ({@link #afterExternalDdl}). A failure changes nothing here: a commit that
+     * Iceberg rejected or cannot account for is reported to the caller, who reads the view again before retrying.
+     */
+    public void alterViewDialect(ExternalTable view, ConnectorViewDialectChange change) throws DdlException {
+        ConnectorSession session = buildConnectorSession();
+        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+        long updateTime = System.currentTimeMillis();
+        try {
+            metadata.alterViewDialect(session, view.getRemoteDbName(), view.getRemoteName(), change);
+        } catch (DorisConnectorException e) {
+            throw new DdlException(e.getMessage(), e);
+        }
+        afterExternalDdl(view, updateTime);
+        LOG.info("finished to {} dialect {} of view {}.{}.{} on version {}", change.operation(), change.dialect(),
+                getName(), view.getDbName(), view.getName(), change.base().versionId());
     }
 
     /**
