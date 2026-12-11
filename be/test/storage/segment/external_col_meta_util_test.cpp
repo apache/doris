@@ -389,6 +389,32 @@ TEST(ExternalColMetaUtilTest, VariantExtMetaWriterAndReaderInteropAndCompatibili
     ASSERT_TRUE(st.ok()) << st.to_json();
     ASSERT_TRUE(reader_new.available());
 
+    // A reader can adopt the accessor's pre-parsed offset table instead of re-parsing its own
+    // copy: both must reference the same underlying table (shared ownership, use_count >= 2).
+    // This test's footer is written without an explicit version (for legacy-reader coverage),
+    // so build a V3-versioned copy to exercise the accessor's shared-table path.
+    SegmentFooterPB v3_footer;
+    v3_footer.CopyFrom(footer);
+    v3_footer.set_version(SEGMENT_FOOTER_VERSION_V3_EXT_COL_META);
+    ColumnMetaAccessor accessor;
+    ASSERT_TRUE(accessor.init(v3_footer, fr).ok());
+    const auto& shared_ptrs = accessor.external_meta_pointers();
+    ASSERT_NE(shared_ptrs, nullptr);
+    // The accessor holds two references: its own _external_meta_ptrs member and V3's _ptrs.
+    EXPECT_EQ(shared_ptrs.use_count(), 2L);
+
+    VariantExternalMetaReader reader_shared;
+    st = reader_shared.init_from_footer(footer_sp, fr, root_uid, nullptr, nullptr, shared_ptrs);
+    ASSERT_TRUE(st.ok()) << st.to_json();
+    ASSERT_TRUE(reader_shared.available());
+    EXPECT_EQ(reader_shared.meta_ptrs_for_test().get(), shared_ptrs.get());
+    // Adopting the shared table adds a third reference (reader survives cache eviction).
+    EXPECT_EQ(shared_ptrs.use_count(), 3L);
+    ColumnMetaPB shared_meta;
+    st = reader_shared.lookup_meta_by_path("key0", &shared_meta);
+    ASSERT_TRUE(st.ok()) << st.to_json();
+    EXPECT_EQ(shared_meta.none_null_size(), 123);
+
     // 6. Lookup meta by relative path and verify content.
     ColumnMetaPB loaded_meta;
     st = reader_new.lookup_meta_by_path("key0", &loaded_meta);

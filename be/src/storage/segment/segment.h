@@ -217,12 +217,13 @@ public:
 
     // Including the column reader memory.
     // another method `get_metadata_size` not include the column reader, only the segment object itself.
-    int64_t meta_mem_usage() const { return _meta_mem_usage; }
+    int64_t meta_mem_usage() const { return _meta_mem_usage.load(std::memory_order_relaxed); }
 
     // PK pages are tracked by PKIndexPageCache, but their pinned bytes must also
     // count toward SegmentCache eviction. Do not add these bytes to metadata tracking.
     size_t cache_charge() const {
-        return _meta_mem_usage + _pk_index_cache_bytes.load(std::memory_order_relaxed);
+        return _meta_mem_usage.load(std::memory_order_relaxed) +
+               _pk_index_cache_bytes.load(std::memory_order_relaxed);
     }
 
     // Install before publishing this segment in SegmentCache; immutable afterwards.
@@ -329,7 +330,11 @@ private:
     // 1. Tracking memory use by segment meta data such as footer or index page.
     // 2. Tracking memory use by segment column reader
     // The memory consumed by querying is tracked in segment iterator.
-    int64_t _meta_mem_usage;
+    // Written during _open() (pre-publish, single-threaded) and again lazily in
+    // _create_column_meta() (post-publish) for the external-meta offset table; read
+    // concurrently by load_index() via cache_charge() on a separate DorisCallOnce.
+    // Must be atomic to avoid a C++ data race (mirrors _pk_index_cache_bytes below).
+    std::atomic<int64_t> _meta_mem_usage;
     int64_t _tracked_meta_mem_usage = 0;
     std::atomic<size_t> _pk_index_cache_bytes {0};
     std::function<void(size_t)> _cache_charge_callback;

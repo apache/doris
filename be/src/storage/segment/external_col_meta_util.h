@@ -69,6 +69,11 @@ public:
         // One entry per column_meta_entries element, so reading meta i is a table lookup.
         // entries.size() == num_columns; both are filled by parse_external_meta_pointers().
         std::vector<Entry> entries;
+
+        // Resident heap bytes of the offset table (the allocated capacity, not just size).
+        // This is the quantity billed into the segment cache weight; one shared copy per
+        // segment is held by ColumnMetaAccessor and adopted by variant root readers.
+        size_t bytes_used() const { return entries.capacity() * sizeof(Entry); }
     };
 
     // Parse three external meta pointers from Footer.

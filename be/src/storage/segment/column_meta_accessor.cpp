@@ -101,22 +101,22 @@ private:
 class ColumnMetaAccessorV3 : public ColumnMetaAccessor::Impl {
 public:
     ColumnMetaAccessorV3(io::FileReaderSPtr file_reader,
-                         ExternalColMetaUtil::ExternalMetaPointers ptrs)
+                         std::shared_ptr<const ExternalColMetaUtil::ExternalMetaPointers> ptrs)
             : _file_reader(std::move(file_reader)), _ptrs(std::move(ptrs)) {}
 
     Status build_uid_to_colid_map(
             const SegmentFooterPB& footer,
             std::unordered_map<int32_t, size_t>* uid_to_colid) const override {
         uid_to_colid->clear();
-        return ExternalColMetaUtil::parse_uid_to_colid_map(footer, _ptrs, uid_to_colid);
+        return ExternalColMetaUtil::parse_uid_to_colid_map(footer, *_ptrs, uid_to_colid);
     }
 
     Status get_column_meta_by_column_ordinal_id(const SegmentFooterPB&, uint32_t column_ordinal_id,
                                                 ColumnMetaPB* out, OlapReaderStatistics* stats,
                                                 const io::IOContext* source_io_ctx) const override {
         // Prefer external Column Meta Region first.
-        if (column_ordinal_id < _ptrs.num_columns) {
-            return ExternalColMetaUtil::read_col_meta(_file_reader, _ptrs, column_ordinal_id, out,
+        if (column_ordinal_id < _ptrs->num_columns) {
+            return ExternalColMetaUtil::read_col_meta(_file_reader, *_ptrs, column_ordinal_id, out,
                                                       stats, source_io_ctx);
         }
         return Status::Corruption(
@@ -128,8 +128,8 @@ public:
                           const std::function<void(const ColumnMetaPB&)>& visitor,
                           OlapReaderStatistics* stats,
                           const io::IOContext* source_io_ctx) const override {
-        const uint64_t region_size = (_ptrs.region_end > _ptrs.region_start)
-                                             ? (_ptrs.region_end - _ptrs.region_start)
+        const uint64_t region_size = (_ptrs->region_end > _ptrs->region_start)
+                                             ? (_ptrs->region_end - _ptrs->region_start)
                                              : 0;
         if (region_size == 0) {
             return Status::Corruption("invalid external meta region size");
@@ -148,24 +148,25 @@ public:
         if (stats != nullptr) {
             io_ctx.file_cache_stats = &stats->file_cache_stats;
         }
-        RETURN_IF_ERROR(_file_reader->read_at(_ptrs.region_start, Slice(region_buf), &br, &io_ctx));
+        RETURN_IF_ERROR(
+                _file_reader->read_at(_ptrs->region_start, Slice(region_buf), &br, &io_ctx));
         if (br != region_size) {
             return Status::Corruption("short read on meta region");
         }
 
-        if (footer.column_meta_entries_size() != _ptrs.num_columns) {
+        if (footer.column_meta_entries_size() != _ptrs->num_columns) {
             return Status::Corruption("column_meta_entries size mismatch");
         }
 
-        uint64_t offset = _ptrs.region_start;
-        for (uint32_t i = 0; i < _ptrs.num_columns; ++i) {
+        uint64_t offset = _ptrs->region_start;
+        for (uint32_t i = 0; i < _ptrs->num_columns; ++i) {
             const auto& entry = footer.column_meta_entries(static_cast<int>(i));
             const auto sz = static_cast<uint64_t>(entry.length());
             const uint64_t pos = offset;
-            if (!ExternalColMetaUtil::is_valid_meta_slice(pos, sz, _ptrs)) {
+            if (!ExternalColMetaUtil::is_valid_meta_slice(pos, sz, *_ptrs)) {
                 return Status::Corruption("external meta entry out of region bounds");
             }
-            const uint64_t rel = pos - _ptrs.region_start;
+            const uint64_t rel = pos - _ptrs->region_start;
             ColumnMetaPB meta;
             if (!meta.ParseFromArray(region_buf.data() + rel, static_cast<int>(sz))) {
                 return Status::Corruption("failed parse ColumnMetaPB from region");
@@ -178,7 +179,7 @@ public:
 
 private:
     io::FileReaderSPtr _file_reader;
-    ExternalColMetaUtil::ExternalMetaPointers _ptrs;
+    std::shared_ptr<const ExternalColMetaUtil::ExternalMetaPointers> _ptrs;
 };
 
 ColumnMetaAccessor::ColumnMetaAccessor() = default;
@@ -188,14 +189,17 @@ Status ColumnMetaAccessor::init(const SegmentFooterPB& footer, io::FileReaderSPt
     // First check footer version to see if external Column Meta Region might exist,
     // then try to parse external layout; if parsing fails, fall back to V2.
     if (footer.version() >= SEGMENT_FOOTER_VERSION_V3_EXT_COL_META) {
-        ExternalColMetaUtil::ExternalMetaPointers ptrs;
-        RETURN_IF_ERROR(ExternalColMetaUtil::parse_external_meta_pointers(footer, &ptrs));
-        // ptrs owns the offset table (std::vector<Entry>); ColumnMetaAccessorV3 takes it by
-        // value and moves it into _ptrs. Passing an rvalue makes the by-value parameter
-        // move-constructed, so construction does not allocate/copy the table. An lvalue here
-        // would copy-construct the whole vector on the serialized first-init (call_once) path.
+        auto ptrs = std::make_shared<ExternalColMetaUtil::ExternalMetaPointers>();
+        RETURN_IF_ERROR(ExternalColMetaUtil::parse_external_meta_pointers(footer, ptrs.get()));
+        // Allocate the offset table once and share it: the accessor keeps a copy in
+        // _external_meta_ptrs and V3 holds the same shared_ptr. Variant root readers adopt
+        // this shared table instead of re-parsing their own copy (see
+        // VariantExternalMetaReader::init_from_footer), so only one copy is resident per
+        // segment and it is billed into the segment cache weight.
+        _external_meta_ptrs = ptrs;
         _impl = std::make_unique<ColumnMetaAccessorV3>(std::move(file_reader), std::move(ptrs));
     } else {
+        _external_meta_ptrs.reset();
         _impl = std::make_unique<ColumnMetaAccessorV2>(std::move(file_reader));
     }
     // Build inner uid -> column ordinal id mapping once during init.
