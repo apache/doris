@@ -5413,13 +5413,12 @@ TEST_F(NewParquetReaderTest, AllFixedWidthDictionaryTypesDecodeThroughDictionary
     EXPECT_EQ(profile.get_counter("DictFilterReadFailures")->value(), 0);
 }
 
-DORIS_TEST_CONFIG(NewParquetReaderTest, DictionaryPredicateReaderIsSharedOutsideMergeRangeReader) {
-    // Small HTTP files normally stage in memory, which also bypasses row-group merge reads.
-    config::in_memory_file_size = 0;
-}
-
 TEST_F(NewParquetReaderTest, DictionaryPredicateReaderIsSharedOutsideMergeRangeReader) {
     using namespace format::parquet;
+    // Small HTTP files normally stage in memory, which also bypasses row-group merge reads.
+    const int32_t previous_size = config::in_memory_file_size;
+    Defer restore_size {[&] { config::in_memory_file_size = previous_size; }};
+    config::in_memory_file_size = 0;
     write_dictionary_filter_with_trailing_column_parquet_file(_file_path);
 
     RuntimeProfile profile("new_parquet_reader_dictionary_filter_merge_profile");
