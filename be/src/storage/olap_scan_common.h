@@ -527,8 +527,10 @@ ColumnValueRange<primitive_type>::get_range_split_plan(int32_t max_scan_key_num)
                 return (int128_t)value;
             }
         };
-        const int128_t distance = cast(max_value) - min_value;
-        const int128_t step = distance / max_scan_key_num;
+        // IPv6/UUID distances can exceed signed int128 (e.g. the whole [0, 2^128-1]
+        // scope). Keep the native arithmetic domain until the large-step check below.
+        const auto distance = cast(max_value) - min_value;
+        const auto step = distance / max_scan_key_num;
         // A whole BIGINT scope stays a single pair even with a very large cap.
         if (step > (1 << 20)) {
             return {};

@@ -346,3 +346,45 @@
 -- !unsplit_null --
 \N	abc0	0
 
+-- !ipv6_whole --
+\N	abc-null	0
+8000::	abc-high	3
+::	abc-zero	1
+::1	zzz	2
+ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff	abc-max	4
+
+-- !ipv6_prefix --
+\N	abc-null	0
+8000::	abc-high	3
+::	abc-zero	1
+ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff	abc-max	4
+
+-- !ipv6_nonnull --
+8000::	abc-high	3
+::	abc-zero	1
+ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff	abc-max	4
+
+-- !ipv6_null --
+\N	abc-null	0
+
+-- !uuid_whole --
+\N	abc-null	0
+00000000-0000-0000-0000-000000000000	abc-zero	1
+00000000-0000-0000-0000-000000000001	zzz	2
+80000000-0000-0000-0000-000000000000	abc-high	3
+ffffffff-ffff-ffff-ffff-ffffffffffff	abc-max	4
+
+-- !uuid_prefix --
+\N	abc-null	0
+00000000-0000-0000-0000-000000000000	abc-zero	1
+80000000-0000-0000-0000-000000000000	abc-high	3
+ffffffff-ffff-ffff-ffff-ffffffffffff	abc-max	4
+
+-- !uuid_nonnull --
+00000000-0000-0000-0000-000000000000	abc-zero	1
+80000000-0000-0000-0000-000000000000	abc-high	3
+ffffffff-ffff-ffff-ffff-ffffffffffff	abc-max	4
+
+-- !uuid_null --
+\N	abc-null	0
+

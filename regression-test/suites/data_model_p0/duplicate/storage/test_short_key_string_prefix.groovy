@@ -202,4 +202,40 @@ suite("test_short_key_string_prefix", "p0") {
         sql "SET exec_mem_limit = default"
     }
 
+    // Wide unsigned128 leading keys must keep their single unsplit scope, with
+    // and without an inferred VARCHAR suffix range and query memory admission.
+    sql "DROP TABLE IF EXISTS short_key_prefix_ipv6"
+    sql """CREATE TABLE short_key_prefix_ipv6 (k0 IPV6 NULL, k VARCHAR(16), id INT)
+        DUPLICATE KEY(k0,k) DISTRIBUTED BY HASH(k0) BUCKETS 1
+        PROPERTIES('replication_num'='1','short_key'='2')"""
+    sql """INSERT INTO short_key_prefix_ipv6 VALUES
+        (NULL,'abc-null',0),('::','abc-zero',1),('::1','zzz',2),
+        ('8000::','abc-high',3),('ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff','abc-max',4)"""
+    sql "DROP TABLE IF EXISTS short_key_prefix_uuid"
+    sql """CREATE TABLE short_key_prefix_uuid (k0 UUID NULL, k VARCHAR(16), id INT)
+        DUPLICATE KEY(k0,k) DISTRIBUTED BY HASH(k0) BUCKETS 1
+        PROPERTIES('replication_num'='1','short_key'='2')"""
+    sql """INSERT INTO short_key_prefix_uuid VALUES
+        (NULL,'abc-null',0),('00000000-0000-0000-0000-000000000000','abc-zero',1),
+        ('00000000-0000-0000-0000-000000000001','zzz',2),
+        ('80000000-0000-0000-0000-000000000000','abc-high',3),
+        ('ffffffff-ffff-ffff-ffff-ffffffffffff','abc-max',4)"""
+    sql "SET max_scan_key_num = 48"
+    try {
+        order_qt_ipv6_whole "SELECT k0,k,id FROM short_key_prefix_ipv6"
+        order_qt_ipv6_prefix "SELECT k0,k,id FROM short_key_prefix_ipv6 WHERE k LIKE 'abc%'"
+        order_qt_ipv6_nonnull """SELECT k0,k,id FROM short_key_prefix_ipv6
+            WHERE k0 IS NOT NULL AND starts_with(k,'abc')"""
+        order_qt_ipv6_null """SELECT k0,k,id FROM short_key_prefix_ipv6
+            WHERE k0 IS NULL AND starts_with(k,'abc')"""
+        order_qt_uuid_whole "SELECT k0,k,id FROM short_key_prefix_uuid"
+        order_qt_uuid_prefix "SELECT k0,k,id FROM short_key_prefix_uuid WHERE k LIKE 'abc%'"
+        order_qt_uuid_nonnull """SELECT k0,k,id FROM short_key_prefix_uuid
+            WHERE k0 IS NOT NULL AND starts_with(k,'abc')"""
+        order_qt_uuid_null """SELECT k0,k,id FROM short_key_prefix_uuid
+            WHERE k0 IS NULL AND starts_with(k,'abc')"""
+    } finally {
+        sql "SET max_scan_key_num = default"
+    }
+
 }

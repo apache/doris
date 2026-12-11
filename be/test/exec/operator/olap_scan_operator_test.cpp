@@ -22,6 +22,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -38,6 +39,7 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/string_ref.h"
+#include "core/types.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/pipeline/thrift_builder.h"
 #include "exec/scan/olap_scanner.h"
@@ -1080,6 +1082,98 @@ TEST_F(OlapScanPrefixRangeTest, SplitPlanMatchesMaterializedPairs) {
         EXPECT_EQ(begins.size(), plan.count);
         EXPECT_EQ(ends.size(), plan.count);
     }
+}
+
+TEST_F(OlapScanPrefixRangeTest, Unsigned128SplitPlanMatchesMaterializedPairs) {
+    auto check = [this]<PrimitiveType type>() {
+        const uint128_t max = ~uint128_t(0);
+        struct Case {
+            uint128_t low;
+            uint128_t high;
+            int cap;
+            size_t count;
+            bool no_split;
+            bool nullable = false;
+            bool only_null = false;
+        };
+        const std::vector<Case> cases {{0, max, 48, 1, true},
+                                       {0, max, 1000000, 1, true},
+                                       {0, max, 48, 1, true, true},
+                                       {0, max, 1, 1, true, true},
+                                       {0, max, 48, 1, true, true, true},
+                                       {1, (uint128_t(1) << 127) + 1, 48, 1, true},
+                                       {0, (uint128_t(1) << 127) - 1, 48, 1, true},
+                                       {max - 9, max, 4, 4, false},
+                                       {0, 3, 48, 4, false}};
+        for (const auto& c : cases) {
+            SCOPED_TRACE(testing::Message()
+                         << "type=" << type << ",cap=" << c.cap << ",count=" << c.count
+                         << ",nullable=" << c.nullable << ",null_only=" << c.only_null);
+            ColumnValueRange<type> source("k0", c.nullable, 0, 0);
+            if (c.only_null) {
+                source.set_contain_null(true);
+            } else if (c.low != 0 || c.high != max) {
+                ASSERT_TRUE(source.add_range(SQLFilterOp::FILTER_LARGER_OR_EQUAL, c.low).ok());
+                ASSERT_TRUE(source.add_range(SQLFilterOp::FILTER_LESS_OR_EQUAL, c.high).ok());
+            }
+            auto range = source;
+            std::vector<OlapTuple> begins, ends;
+            bool begin_include = false, end_include = false;
+            ASSERT_FALSE(range.convert_to_close_range(begins, ends, begin_include, end_include));
+            const auto plan = range.get_range_split_plan(c.cap);
+            // Verify the bounded plan before constructing any tuples from a wide domain.
+            ASSERT_EQ(plan.no_split, c.no_split);
+            ASSERT_EQ(plan.count, c.count);
+            range.convert_to_avg_range_value(begins, ends, begin_include, end_include, plan);
+            ASSERT_EQ(begins.size(), plan.count);
+            ASSERT_EQ(ends.size(), plan.count);
+            EXPECT_TRUE(begin_include);
+            EXPECT_TRUE(end_include);
+            if (c.nullable) {
+                EXPECT_TRUE(begins.front().get_field(0).is_null());
+            } else {
+                EXPECT_EQ(begins.front().get_field(0).template get<type>(), c.low);
+            }
+            if (c.only_null) {
+                EXPECT_TRUE(ends.back().get_field(0).is_null());
+            } else {
+                EXPECT_EQ(ends.back().get_field(0).template get<type>(), c.high);
+            }
+            // Exercise both ordinary callers and the prefix caller's reservation path.
+            for (bool with_prefix : {false, true}) {
+                reset();
+                if (with_prefix) {
+                    ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
+                }
+                auto key_range = source;
+                OlapScanKeys keys;
+                keys.set_is_convertible(true);
+                bool exact = true, eos = false, stop = false, called = false;
+                std::function<Status(int64_t)> reserve;
+                if (with_prefix) {
+                    reserve = [&](int64_t bytes) {
+                        EXPECT_EQ(keys.size(), 0);
+                        EXPECT_GT(bytes, 0);
+                        called = true;
+                        return Status::OK();
+                    };
+                }
+                ASSERT_TRUE(
+                        keys.extend_scan_key(key_range, c.cap, &exact, &eos, &stop, reserve).ok());
+                EXPECT_EQ(called, with_prefix);
+                EXPECT_FALSE(eos);
+                EXPECT_FALSE(stop);
+                EXPECT_EQ(keys.size(), plan.count);
+                if (with_prefix) {
+                    ASSERT_TRUE(
+                            keys.extend_scan_key(this->range(), c.cap, &exact, &eos, &stop).ok());
+                    EXPECT_EQ(keys.size(), plan.count);
+                }
+            }
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(check.template operator()<TYPE_IPV6>());
+    ASSERT_NO_FATAL_FAILURE(check.template operator()<TYPE_UUID>());
 }
 
 TEST_F(OlapScanPrefixRangeTest, KeyReservationFailurePrecedesTupleCopies) {
