@@ -17,12 +17,139 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <iterator>
+#include <optional>
+#include <sstream>
+#include <vector>
 
+#include "common/config.h"
+#include "testutil/scoped_temp_dir.h"
 #include "util/jni-util.h"
 
 namespace doris {
+
+namespace Jni {
+const std::string GetDorisJNIDefaultClasspath();
+void SetEnvIfNecessary();
+} // namespace Jni
+
+class JniClasspathTest : public testing::Test {
+protected:
+    void SetUp() override {
+        _old_cache = config::user_function_dir;
+        if (const auto* value = getenv("DORIS_HOME")) {
+            _old_home = value;
+        }
+        if (const auto* value = getenv("HADOOP_CONF_DIR")) {
+            _old_hadoop_conf = value;
+        }
+        if (const auto* value = getenv("LIBHDFS_OPTS")) {
+            _old_hdfs_opts = value;
+        }
+        _home = _directory.path() / "home";
+        for (const auto* file : {"lib/java_extensions/framework.jar", "lib/udf/legacy.jar",
+                                 "lib/moved-cache/user.jar", "custom_lib/preinstalled.jar"}) {
+            const auto path = _home / file;
+            std::filesystem::create_directories(path.parent_path());
+            std::ofstream archive(path);
+            ASSERT_TRUE(archive.good());
+        }
+        setenv("DORIS_HOME", _home.c_str(), 1);
+        unsetenv("HADOOP_CONF_DIR");
+        config::user_function_dir = (_home / "lib/moved-cache").string();
+    }
+
+    void TearDown() override {
+        config::user_function_dir = _old_cache;
+        restore("DORIS_HOME", _old_home);
+        restore("HADOOP_CONF_DIR", _old_hadoop_conf);
+        restore("LIBHDFS_OPTS", _old_hdfs_opts);
+    }
+
+    static void restore(const char* name, const std::optional<std::string>& value) {
+        if (value.has_value()) {
+            setenv(name, value->c_str(), 1);
+        } else {
+            unsetenv(name);
+        }
+    }
+
+    static void check_exclusions(const std::string& classpath) {
+        EXPECT_NE(classpath.find("framework.jar"), std::string::npos);
+        EXPECT_EQ(classpath.find("legacy.jar"), std::string::npos);
+        EXPECT_EQ(classpath.find("user.jar"), std::string::npos);
+        EXPECT_EQ(classpath.find("preinstalled.jar"), std::string::npos);
+    }
+
+    test::ScopedTempDirectory _directory {"jni_classpath"};
+    std::filesystem::path _home;
+    std::string _old_cache;
+    std::optional<std::string> _old_home;
+    std::optional<std::string> _old_hadoop_conf;
+    std::optional<std::string> _old_hdfs_opts;
+};
+
+TEST_F(JniClasspathTest, ExcludesUserArchivesWithoutStartingAJvm) {
+    check_exclusions(Jni::GetDorisJNIDefaultClasspath());
+}
+
+TEST_F(JniClasspathTest, EmptyCacheSettingRetainsLegacyCacheExclusion) {
+    config::user_function_dir.clear();
+    const auto classpath = Jni::GetDorisJNIDefaultClasspath();
+    EXPECT_NE(classpath.find("framework.jar"), std::string::npos);
+    EXPECT_EQ(classpath.find("legacy.jar"), std::string::npos);
+    EXPECT_EQ(classpath.find("preinstalled.jar"), std::string::npos);
+}
+
+TEST_F(JniClasspathTest, AliasedHomeAndTrailingCacheSeparators) {
+    const auto alias = _directory.path() / "alias";
+    std::filesystem::create_directory_symlink(_home, alias);
+    setenv("DORIS_HOME", alias.c_str(), 1);
+    for (const auto* suffix : {"", "/", "//", "/./"}) {
+        config::user_function_dir = (_home / "lib/moved-cache").string() + suffix;
+        check_exclusions(Jni::GetDorisJNIDefaultClasspath());
+    }
+}
+
+TEST_F(JniClasspathTest, CacheAtScanRootIsExcluded) {
+    const auto conf = _home / "conf";
+    std::filesystem::create_directory(conf);
+    setenv("HADOOP_CONF_DIR", conf.c_str(), 1);
+    config::user_function_dir = (_home / "lib").string();
+    EXPECT_EQ(Jni::GetDorisJNIDefaultClasspath(), conf.string());
+}
+
+TEST_F(JniClasspathTest, NativeStartupDefaultsPreserveConfiguredFactory) {
+    const std::string key = "-Djava.util.concurrent.ForkJoinPool.common.threadFactory=";
+    const auto factory =
+            key + "org.apache.doris.common.classloader.DorisForkJoinWorkerThreadFactory";
+    auto options = [] {
+        std::istringstream stream(getenv("LIBHDFS_OPTS"));
+        return std::vector<std::string>(std::istream_iterator<std::string> {stream}, {});
+    };
+    setenv("LIBHDFS_OPTS", "-Xmx512m", 1);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        Jni::SetEnvIfNecessary();
+        const auto configured = options();
+        EXPECT_EQ(std::count(configured.begin(), configured.end(), factory), 1);
+        for (const auto* package : {"java.lang", "java.net", "java.util.concurrent"}) {
+            const auto open = std::string("--add-opens=java.base/") + package + "=ALL-UNNAMED";
+            EXPECT_EQ(std::count(configured.begin(), configured.end(), open), 1);
+        }
+    }
+    const auto custom = key + "operator.Factory";
+    setenv("LIBHDFS_OPTS", custom.c_str(), 1);
+    Jni::SetEnvIfNecessary();
+    const auto configured = options();
+    EXPECT_EQ(std::count(configured.begin(), configured.end(), custom), 1);
+    EXPECT_EQ(std::count(configured.begin(), configured.end(), factory), 0);
+}
 
 struct JavaMemInfo {
     jlong used;

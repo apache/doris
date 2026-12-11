@@ -19,6 +19,7 @@ package org.apache.doris.udf;
 
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.classloader.ThreadClassLoaderContext;
 import org.apache.doris.common.exception.InternalException;
 import org.apache.doris.common.exception.UdfRuntimeException;
 import org.apache.doris.common.jni.utils.JavaUdfDataType;
@@ -61,7 +62,7 @@ public class UdfExecutor extends BaseExecutor {
     }
 
     public long evaluate(Map<String, String> inputParams, Map<String, String> outputParams) throws UdfRuntimeException {
-        try {
+        try (ThreadClassLoaderContext ignored = new ThreadClassLoaderContext(udfClassLoader())) {
             VectorTable inputTable = VectorTable.createReadableTable(inputParams);
             int numRows = inputTable.getNumRows();
             int numColumns = inputTable.getNumColumns();
@@ -112,9 +113,10 @@ public class UdfExecutor extends BaseExecutor {
         super.init(request, jarPath, funcRetType, parameterTypes);
         Method prepareMethod = objCache.allMethods.get(UDF_PREPARE_FUNCTION_NAME);
         if (prepareMethod != null) {
-            try {
+            try (ThreadClassLoaderContext ignored = new ThreadClassLoaderContext(udfClassLoader())) {
                 prepareMethod.invoke(udf);
             } catch (IllegalAccessException | IllegalArgumentException | InvocationTargetException e) {
+                closeOnInitializationFailure();
                 throw new UdfRuntimeException("Unable to call UDF prepare function.", e);
             }
         }

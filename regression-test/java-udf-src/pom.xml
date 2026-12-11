@@ -38,6 +38,12 @@ under the License.
     </repositories>
 
     <dependencies>
+        <!-- User JARs cannot borrow business dependencies from the Doris system classpath. -->
+        <dependency>
+            <groupId>org.apache.commons</groupId>
+            <artifactId>commons-lang3</artifactId>
+            <version>3.19.0</version>
+        </dependency>
         <!-- https://mvnrepository.com/artifact/org.apache.hive/hive-exec -->
         <dependency>
             <groupId>org.apache.hive</groupId>

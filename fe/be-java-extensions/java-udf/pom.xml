@@ -60,6 +60,16 @@ under the License.
         <plugins>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <argLine>@{argLine} --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.net=ALL-UNNAMED --add-opens=java.base/java.util.concurrent=ALL-UNNAMED -Djava.util.concurrent.ForkJoinPool.common.threadFactory=org.apache.doris.common.classloader.DorisForkJoinWorkerThreadFactory</argLine>
+                    <environmentVariables>
+                        <DORIS_HOME>${project.basedir}/src/test/resources/udf-permissions-home</DORIS_HOME>
+                    </environmentVariables>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-assembly-plugin</artifactId>
                 <configuration>
                     <descriptors>
