@@ -90,6 +90,9 @@ add_executable(http_encode_key_test http_encode_key_test.cpp)
 
 add_executable(fdb_injection_test fdb_injection_test.cpp)
 
+add_executable(fdb_multi_client_test fdb_multi_client_test.cpp)
+set_target_properties(fdb_multi_client_test PROPERTIES COMPILE_FLAGS "-fno-access-control")
+
 # This object supplies a process-local getentropy implementation for an ASAN
 # build/runtime glibc mismatch in CloudUT. Keep it test-only and Linux-ASAN-only
 # so production binaries and non-affected test configurations are unchanged.
@@ -251,6 +254,10 @@ target_link_libraries(fdb_injection_test
     ${FDB_LINKER_FLAGS}
     ${TEST_LINK_LIBS})
 
+target_link_libraries(fdb_multi_client_test
+    ${FDB_LINKER_FLAGS}
+    ${TEST_LINK_LIBS})
+
 target_link_libraries(versioned_value_test
     ${FDB_LINKER_FLAGS}
     ${TEST_LINK_LIBS})
@@ -270,6 +277,7 @@ set(FDB_NETWORK_TEST_TARGETS
     document_message_test
     doris_txn_test
     fdb_injection_test
+    fdb_multi_client_test
     mem_txn_kv_test
     meta_service_test
     recycler_test
