@@ -1,0 +1,73 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+suite("test_sql_block_rule_set", "nonConcurrent") {
+    String user = "test_sql_block_rule_set_user"
+    String password = "Test_1234"
+    String blockedSql = "SET sql_select_limit=501"
+    String sqlHash = java.security.MessageDigest.getInstance("MD5")
+            .digest(blockedSql.getBytes("UTF-8")).encodeHex().toString()
+
+    sql "DROP SQL_BLOCK_RULE IF EXISTS test_set_regex_rule, test_set_hash_rule"
+    sql "DROP USER IF EXISTS '${user}'"
+    sql "CREATE USER '${user}' IDENTIFIED BY '${password}'"
+    try {
+        sql "GRANT SELECT_PRIV ON regression_test TO ${user}"
+        if (isCloudMode()) {
+            def clusters = sql "SHOW CLUSTERS"
+            sql "GRANT USAGE_PRIV ON CLUSTER `${clusters[0][0]}` TO ${user}"
+        }
+        sql 'CREATE SQL_BLOCK_RULE test_set_regex_rule PROPERTIES ("sql"="SET sql_select_limit=501", "global"="true", "enable"="true")'
+        order_qt_show_regex_rule "SHOW SQL_BLOCK_RULE FOR test_set_regex_rule"
+
+        connect(user, password, context.config.jdbcUrl) {
+            sql "SET sql_select_limit=100"
+            test {
+                sql blockedSql
+                exception "sql match regex sql block rule: test_set_regex_rule"
+            }
+            order_qt_regex_unchanged "SELECT @@sql_select_limit"
+
+            sql "SET sql_select_limit=200"
+            order_qt_unmatched_set "SELECT @@sql_select_limit"
+        }
+
+        sql 'ALTER SQL_BLOCK_RULE test_set_regex_rule PROPERTIES ("enable"="false")'
+        sql """CREATE SQL_BLOCK_RULE test_set_hash_rule
+            PROPERTIES ("sqlHash"="${sqlHash}", "global"="false", "enable"="true")"""
+        order_qt_show_hash_rule "SHOW SQL_BLOCK_RULE FOR test_set_hash_rule"
+
+        // Disabled global rule and unbound user rule must not prevent normal SET.
+        connect(user, password, context.config.jdbcUrl) {
+            sql blockedSql
+            order_qt_disabled_unbound "SELECT @@sql_select_limit"
+        }
+
+        sql "SET PROPERTY FOR '${user}' 'sql_block_rules' = 'test_set_hash_rule'"
+        connect(user, password, context.config.jdbcUrl) {
+            sql "SET sql_select_limit=100"
+            test {
+                sql blockedSql
+                exception "sql match hash sql block rule: test_set_hash_rule"
+            }
+            order_qt_hash_unchanged "SELECT @@sql_select_limit"
+        }
+    } finally {
+        sql "DROP SQL_BLOCK_RULE IF EXISTS test_set_regex_rule, test_set_hash_rule"
+        sql "DROP USER IF EXISTS '${user}'"
+    }
+}

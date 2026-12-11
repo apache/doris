@@ -45,6 +45,7 @@ import org.apache.doris.utframe.UtFrameUtils;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
+import org.apache.commons.codec.digest.DigestUtils;
 import org.json.simple.JSONObject;
 import org.json.simple.JSONValue;
 import org.junit.jupiter.api.Assertions;
@@ -64,9 +65,50 @@ import java.util.Optional;
 
 public class VariableMgrTest extends TestWithFeService {
 
+    // Direct command tests exercise variable validation and assignment, not statement-level rules.
+    private final StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+
     @Override
     protected void runBeforeAll() throws Exception {
         createDatabase("db1");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSetChecksSqlBlockRules(boolean hashRule) throws Exception {
+        String blockedSql = "SET sql_select_limit=501";
+        String ruleName = "test_set_block_rule";
+        String sqlHash = DigestUtils.md5Hex(blockedSql);
+        String originalHash = connectContext.getSqlHash();
+        long originalLimit = VariableMgr.getVarContext(SessionVariable.SQL_SELECT_LIMIT).getField()
+                .getLong(connectContext.getSessionVariable());
+        boolean originalIgnoreAdmin = Config.sql_block_rule_ignore_admin;
+        try {
+            Config.sql_block_rule_ignore_admin = false;
+            executeSql("SET sql_select_limit=100");
+            String property = hashRule ? "sqlHash" : "sql";
+            String value = hashRule ? sqlHash : blockedSql;
+            executeSql("CREATE SQL_BLOCK_RULE " + ruleName + " PROPERTIES (\"" + property + "\"=\"" + value
+                    + "\", \"global\"=\"true\", \"enable\"=\"true\")");
+
+            connectContext.setSqlHash(sqlHash);
+            IllegalStateException error = Assertions.assertThrows(IllegalStateException.class,
+                    () -> executeSql(blockedSql));
+            Assertions.assertTrue(error.getMessage().contains("sql match " + (hashRule ? "hash" : "regex")
+                    + " sql block rule: " + ruleName));
+            Assertions.assertEquals(100, connectContext.getSessionVariable().getSqlSelectLimit());
+
+            String allowedSql = "SET sql_select_limit=200";
+            connectContext.setSqlHash(DigestUtils.md5Hex(allowedSql));
+            executeSql(allowedSql);
+            Assertions.assertEquals(200, connectContext.getSessionVariable().getSqlSelectLimit());
+        } finally {
+            executeSql("DROP SQL_BLOCK_RULE IF EXISTS " + ruleName);
+            connectContext.setSqlHash(originalHash);
+            Config.sql_block_rule_ignore_admin = originalIgnoreAdmin;
+            VariableMgr.setVar(connectContext.getSessionVariable(),
+                    new SetVar(SetType.SESSION, SessionVariable.SQL_SELECT_LIMIT, new IntLiteral(originalLimit)));
+        }
     }
 
     @Test
@@ -74,14 +116,14 @@ public class VariableMgrTest extends TestWithFeService {
         Config.edit_log_roll_num = 1;
         SetOptionsCommand stmt = (SetOptionsCommand) UtFrameUtils.parseStmt(
                 "set global exec_mem_limit=5678", connectContext);
-        stmt.run(connectContext, null);
+        stmt.run(connectContext, executor);
         Assertions.assertEquals(5678, VariableMgr.newSessionVariable().getMaxExecMemByte());
         // the session var is also changed.
         Assertions.assertEquals(5678, connectContext.getSessionVariable().getMaxExecMemByte());
 
         Config.edit_log_roll_num = 100;
         stmt = (SetOptionsCommand) UtFrameUtils.parseStmt("set global exec_mem_limit=7890", connectContext);
-        stmt.run(connectContext, null);
+        stmt.run(connectContext, executor);
         Assertions.assertEquals(7890, VariableMgr.newSessionVariable().getMaxExecMemByte());
 
         // Get currentCatalog first
@@ -317,7 +359,7 @@ public class VariableMgrTest extends TestWithFeService {
         withAuditVariablesRestored(false, () -> {
             String sql = "SET GLOBAL audit_plugin_max_sql_length = 65536";
             SetOptionsCommand statement = (SetOptionsCommand) UtFrameUtils.parseStmt(sql, connectContext);
-            statement.run(connectContext, null);
+            statement.run(connectContext, executor);
             Assertions.assertEquals(65536, GlobalVariable.auditPluginMaxSqlLength);
 
             // The receiving FE's journal has already applied the master's successful change.
@@ -334,7 +376,7 @@ public class VariableMgrTest extends TestWithFeService {
         withAuditVariablesRestored(false, () -> {
             String sql = "SET GLOBAL audit_plugin_max_sql_length = 4096, GLOBAL audit_plugin_max_sql_length = 8192";
             SetOptionsCommand statement = (SetOptionsCommand) UtFrameUtils.parseStmt(sql, connectContext);
-            statement.run(connectContext, null);
+            statement.run(connectContext, executor);
             Assertions.assertEquals(8192, GlobalVariable.auditPluginMaxSqlLength);
 
             SetOptionsCommand forwarded = (SetOptionsCommand) UtFrameUtils.parseStmt(sql, connectContext);
@@ -389,7 +431,7 @@ public class VariableMgrTest extends TestWithFeService {
     }
 
     private void runSet(String sql) throws Exception {
-        ((SetOptionsCommand) UtFrameUtils.parseStmt(sql, connectContext)).run(connectContext, null);
+        ((SetOptionsCommand) UtFrameUtils.parseStmt(sql, connectContext)).run(connectContext, executor);
     }
 
     // Runs body with query_audit_always_on set as given, then restores it and every audit variable body may change.
@@ -438,7 +480,7 @@ public class VariableMgrTest extends TestWithFeService {
             try {
                 SetOptionsCommand stmt = (SetOptionsCommand) UtFrameUtils.parseStmt(
                         "set global " + name + "=" + sample[1], connectContext);
-                stmt.run(connectContext, null);
+                stmt.run(connectContext, executor);
                 Assertions.assertEquals(sample[2], VariableMgr.getVarContext(name).getField()
                         .get(VariableMgr.newSessionVariable()).toString());
                 Assertions.assertEquals(sample[2], VariableMgr.getVarContext(name).getField()
@@ -512,7 +554,7 @@ public class VariableMgrTest extends TestWithFeService {
 
             SetOptionsCommand sessionStmt = (SetOptionsCommand) UtFrameUtils.parseStmt(
                     "set enable_dynamic_partition_drop_protection=true", connectContext);
-            Assertions.assertThrows(DdlException.class, () -> sessionStmt.run(connectContext, null));
+            Assertions.assertThrows(DdlException.class, () -> sessionStmt.run(connectContext, executor));
 
             VariableMgr.setGlobalSessionVariableForImage(
                     SessionVariable.ENABLE_DYNAMIC_PARTITION_DROP_PROTECTION, "true");
@@ -521,7 +563,7 @@ public class VariableMgrTest extends TestWithFeService {
 
             SetOptionsCommand globalStmt = (SetOptionsCommand) UtFrameUtils.parseStmt(
                     "set global enable_dynamic_partition_drop_protection=false", connectContext);
-            globalStmt.run(connectContext, null);
+            globalStmt.run(connectContext, executor);
             Assertions.assertFalse(VariableMgr.isDynamicPartitionDropProtectionEnabled());
         } finally {
             VariableMgr.setGlobalSessionVariableForImage(
@@ -544,7 +586,7 @@ public class VariableMgrTest extends TestWithFeService {
     public void testVariableCallback() throws Exception {
         SetOptionsCommand stmt = (SetOptionsCommand) UtFrameUtils.parseStmt(
                 "set session_context='trace_id:123'", connectContext);
-        stmt.run(connectContext, null);
+        stmt.run(connectContext, executor);
         Assertions.assertEquals("123", connectContext.traceId());
     }
 
@@ -553,7 +595,7 @@ public class VariableMgrTest extends TestWithFeService {
         // Set global variable with default value
         SetOptionsCommand stmt = (SetOptionsCommand) UtFrameUtils.parseStmt(
                 "set global enable_profile = default", connectContext);
-        stmt.run(connectContext, null);
+        stmt.run(connectContext, executor);
         SessionVariable defaultSessionVar = new SessionVariable();
         Assertions.assertEquals(defaultSessionVar.enableProfile(), VariableMgr.newSessionVariable().enableProfile());
     }
