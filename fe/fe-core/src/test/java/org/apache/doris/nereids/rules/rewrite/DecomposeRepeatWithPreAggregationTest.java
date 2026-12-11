@@ -101,12 +101,15 @@ public class DecomposeRepeatWithPreAggregationTest extends TestWithFeService imp
                 "grouping sets ((a,b,c), (a,b,c), (a,b), (), ())")) {
             Plan plan = PlanChecker.from(connectContext)
                     .analyze("select a,b,c,avg(d),sum(d),count(*),count(d),min(d),max(d),"
-                            + "sum0(d),any_value(d),grouping(a),grouping_id(a,b,c) from t1 group by " + grouping)
+                            + "sum0(d),any_value(d),bool_and(d>0),bool_or(d>0),group_bit_and(a),"
+                            + "group_bit_or(a),group_bit_xor(a),grouping(a),grouping_id(a,b,c) from t1 group by "
+                            + grouping)
                     .rewrite().getPlan();
             String shape = plan.treeString();
             Assertions.assertTrue(shape.contains("avg_combine"), shape);
             Assertions.assertTrue(shape.contains("avg_merge"), shape);
-            for (String function : ImmutableList.of("sum", "sum0", "count", "min", "max", "any_value")) {
+            for (String function : ImmutableList.of("sum", "sum0", "count", "min", "max", "any_value",
+                    "bool_and", "bool_or", "group_bit_and", "group_bit_or", "group_bit_xor")) {
                 Assertions.assertFalse(shape.contains(function + "_combine"), shape);
                 Assertions.assertFalse(shape.contains(function + "_merge"), shape);
                 Assertions.assertFalse(shape.contains(function + "_finalize"), shape);
@@ -194,8 +197,7 @@ public class DecomposeRepeatWithPreAggregationTest extends TestWithFeService imp
                 "avg_weighted(d,a)", "corr(d,a)", "corr_welford(d,a)", "sem(d)", "skew(d)", "kurt(d)",
                 "regr_avgx(d,a)", "regr_avgy(d,a)", "regr_count(d,a)", "regr_intercept(d,a)",
                 "regr_r2(d,a)", "regr_slope(d,a)", "regr_sxx(d,a)", "regr_syy(d,a)", "regr_sxy(d,a)",
-                "bool_and(d>0)", "bool_or(d>0)", "bool_xor(d>0)",
-                "group_bit_and(a)", "group_bit_or(a)", "group_bit_xor(a)",
+                "bool_xor(d>0)",
                 "retention(d>0,a>0)", "exponential_moving_average(5,d,a)")) {
             String sql = "select a,b,c,sum(d),count(*)," + expression + " from t1 group by rollup(a,b,c)";
             PlanChecker.from(connectContext).checkExplain(sql, planner -> {

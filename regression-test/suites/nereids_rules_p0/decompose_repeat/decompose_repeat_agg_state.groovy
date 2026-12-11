@@ -26,7 +26,12 @@ suite("decompose_repeat_agg_state") {
         (2,2,2,null,7),(2,2,2,null,8)"""
 
     // Differential checks use the original execution as the runtime oracle.
+    def bitwiseRollup = """select a,b,c,avg(v),bool_and(v>15),bool_or(v>15),bool_xor(v>0),
+                                  group_bit_and(cast(v as int)),group_bit_or(cast(v as int)),
+                                  group_bit_xor(cast(v as int)),grouping_id(a,b,c)
+                           from decompose_repeat_agg_state group by rollup(a,b,c)"""
     def queries = [
+        bitwiseRollup,
         """select label,b,c,avg(v),count(*),grouping_id(label,b,c)
            from decompose_repeat_agg_state group by rollup(label,b,c)""",
         """select n,b,c,avg(v),count(*),grouping_id(n,b,c)
@@ -96,6 +101,16 @@ suite("decompose_repeat_agg_state") {
         notContains "sum_finalize"
         notContains "count_combine"
         notContains "count_finalize"
+    }
+    explain {
+        sql bitwiseRollup
+        contains "avg_combine"
+        contains "bool_xor_combine"
+        notContains "bool_and_combine"
+        notContains "bool_or_combine"
+        notContains "group_bit_and_combine"
+        notContains "group_bit_or_combine"
+        notContains "group_bit_xor_combine"
     }
     // An unsupported aggregate must prevent rewriting the whole query, including AVG.
     for (expression in ["ndv(v)", "percentile(cast(v as double),0.5)",

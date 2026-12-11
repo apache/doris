@@ -37,8 +37,13 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunctio
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregatePhase;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
+import org.apache.doris.nereids.trees.expressions.functions.agg.BoolAnd;
+import org.apache.doris.nereids.trees.expressions.functions.agg.BoolOr;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.FixedLengthAggregateState;
+import org.apache.doris.nereids.trees.expressions.functions.agg.GroupBitAnd;
+import org.apache.doris.nereids.trees.expressions.functions.agg.GroupBitOr;
+import org.apache.doris.nereids.trees.expressions.functions.agg.GroupBitXor;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
 import org.apache.doris.nereids.trees.expressions.functions.agg.NotSupportAggState;
@@ -81,9 +86,8 @@ import java.util.TreeMap;
 
 /**
  * Pre-aggregate the grouping set that contains all other grouping sets and share it through a CTE.
- * SUM, SUM0, MIN, MAX, ANY_VALUE and COUNT use their final results for further aggregation;
- * COUNT results are rolled up by SUM;
- * other eligible built-in aggregates use combine/merge/finalize to preserve their intermediate states.
+ * Functions in {@link #RESULT_ROLLUP_FUNCTIONS} aggregate their own results, except COUNT, which uses SUM.
+ * Other eligible built-in aggregates use combine/merge/finalize to preserve their intermediate states.
  * Both kinds of aggregate can share the same producer, Repeat and union.
  *
  * For example, SUM(d), COUNT(d) and AVG(d) over ROLLUP(a,b,c) are rewritten as:
@@ -107,8 +111,14 @@ import java.util.TreeMap;
 public class DecomposeRepeatWithPreAggregation extends DefaultPlanRewriter<DistinctSelectorContext>
         implements CustomRewriter {
     public static final DecomposeRepeatWithPreAggregation INSTANCE = new DecomposeRepeatWithPreAggregation();
+    // BOOL_XOR needs to distinguish zero true values from multiple true values. Its result loses that distinction.
     private static final Set<Class<? extends AggregateFunction>> RESULT_ROLLUP_FUNCTIONS =
-            ImmutableSet.of(Sum.class, Sum0.class, Min.class, Max.class, AnyValue.class, Count.class);
+            ImmutableSet.of(Sum.class, Sum0.class, Min.class, Max.class, AnyValue.class, Count.class,
+                    BoolAnd.class, BoolOr.class, GroupBitAnd.class, GroupBitOr.class, GroupBitXor.class);
+    private static final Set<Class<? extends AggregateFunction>> BUILTIN_AGGREGATE_FUNCTIONS =
+            BuiltinAggregateFunctions.INSTANCE.aggregateFunctions.stream()
+                    .map(builtin -> builtin.functionClass)
+                    .collect(ImmutableSet.toImmutableSet());
     private static final int DECOMPOSE_REPEAT_THRESHOLD = 3;
     private static final int BALANCE_MULTIPLIER = 128;
 
@@ -475,11 +485,10 @@ public class DecomposeRepeatWithPreAggregation extends DefaultPlanRewriter<Disti
             if (aggFunction instanceof Avg && aggFunction.child(0).getDataType().isDecimalV2Type()) {
                 return -1;
             }
-            if (!RESULT_ROLLUP_FUNCTIONS.contains(aggFunction.getClass())
-                    && !(aggFunction instanceof FixedLengthAggregateState)) {
-                return -1;
+            if (RESULT_ROLLUP_FUNCTIONS.contains(aggFunction.getClass())) {
+                continue;
             }
-            if (!RESULT_ROLLUP_FUNCTIONS.contains(aggFunction.getClass()) && !supportsAggState(aggFunction)) {
+            if (!supportsAggState(aggFunction)) {
                 return -1;
             }
         }
@@ -500,8 +509,8 @@ public class DecomposeRepeatWithPreAggregation extends DefaultPlanRewriter<Disti
         // Rejecting those combinators also ensures that getDirectChild only finalizes states introduced
         // by this rule. The remaining checks require state support, arguments without ORDER BY, and
         // two-phase aggregation support.
-        return BuiltinAggregateFunctions.INSTANCE.aggregateFunctions.stream()
-                .anyMatch(builtin -> builtin.functionClass.equals(function.getClass()))
+        return function instanceof FixedLengthAggregateState
+                && BUILTIN_AGGREGATE_FUNCTIONS.contains(function.getClass())
                 && !(function instanceof NotSupportAggState)
                 && !function.children().isEmpty()
                 && function.children().stream().noneMatch(OrderExpression.class::isInstance)
