@@ -26,6 +26,7 @@ import org.eclipse.jetty.ee11.webapp.WebAppContext;
 import org.eclipse.jetty.ee11.websocket.server.config.JettyWebSocketServletContainerInitializer;
 import org.eclipse.jetty.server.HttpConfiguration;
 import org.eclipse.jetty.server.HttpConnectionFactory;
+import org.eclipse.jetty.server.SecureRequestCustomizer;
 import org.eclipse.jetty.server.ServerConnector;
 import org.springframework.boot.jetty.ConfigurableJettyWebServerFactory;
 import org.springframework.boot.jetty.servlet.JettyServletWebServerFactory;
@@ -66,6 +67,7 @@ public class WebServerFactoryCustomizerConfig implements WebServerFactoryCustomi
                         // Apply the unconsumed request content read limit to every HTTP connector.
                         httpConfig.setMaxUnconsumedRequestContentReads(
                                 Config.jetty_server_max_unconsumed_request_content_reads);
+                        applySniHostCheck(httpConfig, Config.https_sni_host_check);
                     }
                 }
             }
@@ -87,6 +89,23 @@ public class WebServerFactoryCustomizerConfig implements WebServerFactoryCustomi
                     }
                 }
             });
+        }
+    }
+
+    // Spring Boot's SslServerCustomizer builds the https connector with a SecureRequestCustomizer, whose sniHostCheck
+    // is true by default, before the server customizers run. A plain http connector has no SecureRequestCustomizer.
+    // In Jetty 12 the check also runs when the client sends no SNI (Jetty 9.4 skipped it): the Host is matched
+    // against the server certificate, so a request by IP gets "400 Invalid SNI" when the certificate names only a
+    // host name.
+    // "default" leaves the connector untouched, so a policy set by Jetty or by a custom HttpServerTlsProvider is
+    // inherited; only an explicit true/false overrides it. The value is already validated by OptionsConfHandler.
+    static void applySniHostCheck(HttpConfiguration httpConfig, String sniHostCheck) {
+        if (!"true".equalsIgnoreCase(sniHostCheck) && !"false".equalsIgnoreCase(sniHostCheck)) {
+            return;
+        }
+        SecureRequestCustomizer secureCustomizer = httpConfig.getCustomizer(SecureRequestCustomizer.class);
+        if (secureCustomizer != null) {
+            secureCustomizer.setSniHostCheck(Boolean.parseBoolean(sniHostCheck));
         }
     }
 }
