@@ -39,6 +39,8 @@
 #include "cpp/sync_point.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/pipeline/pipeline_tracing.h"
+#include "exec/scan/scanner_scheduler.h"
+#include "exec/spill/local_spill_data_dir.h"
 #include "exec/spill/spill_file_manager.h"
 #include "runtime/exec_env.h"
 #include "runtime/query_context.h"
@@ -47,6 +49,7 @@
 #include "runtime/workload_group/workload_group.h"
 #include "storage/adaptive_thread_pool_controller.h"
 #include "storage/olap_define.h"
+#include "storage/options.h"
 #include "storage/storage_engine.h"
 #include "testutil/mock/mock_query_task_controller.h"
 #include "util/defer_op.h"
@@ -86,8 +89,8 @@ protected:
         for (const auto& spill_path : spill_paths) {
             spill_store_map.emplace(
                     spill_path.path,
-                    std::make_unique<SpillDataDir>(spill_path.path, spill_path.capacity_bytes,
-                                                   spill_path.storage_medium));
+                    std::make_unique<LocalSpillDataDir>(spill_path.path, spill_path.capacity_bytes,
+                                                        spill_path.storage_medium));
         }
 
         ExecEnv::GetInstance()->_runtime_query_statistics_mgr = new RuntimeQueryStatisticsMgr();

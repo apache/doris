@@ -26,10 +26,14 @@ import org.apache.doris.system.SystemInfoService.HostInfo;
 import org.apache.doris.thrift.TGroupCommitInfo;
 import org.apache.doris.thrift.TMasterOpRequest;
 import org.apache.doris.thrift.TMasterOpResult;
+import org.apache.doris.thrift.TUniqueId;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import org.junit.After;
 import org.junit.Assert;
 import org.junit.Test;
+import org.junit.jupiter.api.Assertions;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -127,6 +131,66 @@ public class MasterOpExecutorBackendSelectionTest {
     }
 
     @Test
+    public void testForwardResultExposesExternalDmlAuditBackendIds() throws Exception {
+        TMasterOpResult result = new TMasterOpResult();
+        result.setMaxJournalId(0L);
+        result.setAuditStatisticsBackendIds(ImmutableList.of(10001L, 10002L));
+        ConnectContext context = mockConnectContext();
+        Env env = context.getEnv();
+        Mockito.when(env.getSelfNode()).thenReturn(new HostInfo("127.0.0.1", 9010));
+        TestingMasterOpExecutor executor = new TestingMasterOpExecutor(context, result);
+
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+
+            executor.installForwardResult();
+
+            Assertions.assertEquals(ImmutableSet.of(10001L, 10002L), executor.getAuditStatisticsBackendIds());
+        }
+    }
+
+    @Test
+    public void testCancelDoesNotEraseForwardedAuditBackendIds() throws Exception {
+        TMasterOpResult queryResult = new TMasterOpResult();
+        queryResult.setAuditStatisticsBackendIds(ImmutableList.of(10001L, 10002L));
+        ConnectContext context = mockConnectContext();
+        Mockito.when(context.queryId()).thenReturn(new TUniqueId(1L, 2L));
+        Mockito.when(context.getDatabase()).thenReturn("db");
+        Mockito.when(context.getQualifiedUser()).thenReturn("user");
+        Env env = context.getEnv();
+        Mockito.when(env.getSelfNode()).thenReturn(new HostInfo("127.0.0.1", 9010));
+        TestingMasterOpExecutor executor = new TestingMasterOpExecutor(context, queryResult);
+        executor.cancelResult = new TMasterOpResult();
+        executor.installForwardResult();
+
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            executor.cancel();
+        }
+
+        Assertions.assertEquals(ImmutableSet.of(10001L, 10002L), executor.getAuditStatisticsBackendIds());
+    }
+
+    @Test
+    public void testOldPeerWithoutAuditBackendIds() {
+        TestingMasterOpExecutor executor = new TestingMasterOpExecutor(mockConnectContext(), new TMasterOpResult());
+        executor.installForwardResult();
+        Assertions.assertTrue(executor.getAuditStatisticsBackendIds().isEmpty());
+    }
+
+    @Test
+    public void testFailedNextExecutionDoesNotReusePreviousAuditBackendIds() {
+        TMasterOpResult previous = new TMasterOpResult();
+        previous.setAuditStatisticsBackendIds(ImmutableList.of(10001L));
+        TestingMasterOpExecutor executor = new TestingMasterOpExecutor(mockConnectContext(), previous);
+        executor.installForwardResult();
+        Assertions.assertEquals(ImmutableSet.of(10001L), executor.getAuditStatisticsBackendIds());
+        executor.failForward = true;
+        Assertions.assertThrows(IllegalStateException.class, executor::execute);
+        Assertions.assertTrue(executor.getAuditStatisticsBackendIds().isEmpty());
+    }
+
+    @Test
     public void testDisabledLoadSelectionDoesNotPopulateForwardedInfo() {
         ConnectContext context = new ConnectContext();
         TGroupCommitInfo info = new TGroupCommitInfo();
@@ -200,7 +264,9 @@ public class MasterOpExecutorBackendSelectionTest {
 
     private static final class TestingMasterOpExecutor extends MasterOpExecutor {
         private final TMasterOpResult forwardResult;
+        private TMasterOpResult cancelResult;
         private TMasterOpRequest capturedRequest;
+        private boolean failForward;
 
         private TestingMasterOpExecutor(ConnectContext context, TMasterOpResult forwardResult) {
             super(context);
@@ -208,9 +274,21 @@ public class MasterOpExecutorBackendSelectionTest {
         }
 
         @Override
+        protected TMasterOpRequest buildStmtForwardParams() {
+            return new TMasterOpRequest();
+        }
+
+        @Override
         protected TMasterOpResult forward(TMasterOpRequest params) {
+            if (failForward) {
+                throw new IllegalStateException("forward failure");
+            }
             capturedRequest = params;
-            return forwardResult;
+            return params.isCancelQeury() && cancelResult != null ? cancelResult : forwardResult;
+        }
+
+        private void installForwardResult() {
+            result = forwardResult;
         }
     }
 }

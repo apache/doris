@@ -20,11 +20,26 @@ package org.apache.doris.common.proc;
 import org.junit.Assert;
 import org.junit.Test;
 
+import java.util.List;
+
 /**
  * Unit test for CurrentQueryStatisticsProcDir progress formatting.
  * Tests the formatProgress method directly — no mocking or reflection required.
  */
 public class CurrentQueryStatisticsProcDirTest {
+
+    @Test
+    public void testRemoteSpillColumnsPreserveLegacyColumnPositions() {
+        List<String> titles = CurrentQueryStatisticsProcDir.TITLE_NAMES;
+        int n = titles.size();
+        Assert.assertEquals("Progress", titles.get(n - 3));
+        Assert.assertEquals("SpillWriteBytesToRemoteStorage", titles.get(n - 2));
+        Assert.assertEquals("SpillReadBytesFromRemoteStorage", titles.get(n - 1));
+        // A pre-upgrade FE uses these positions even for rows returned by an upgraded peer.
+        Assert.assertEquals("SpillReadBytesFromLocalStorage", titles.get(20));
+        Assert.assertEquals("BytesWriteIntoCache", titles.get(21));
+        Assert.assertEquals("TotalTasks", titles.get(22));
+    }
 
     @Test
     public void testProgressNormal() {

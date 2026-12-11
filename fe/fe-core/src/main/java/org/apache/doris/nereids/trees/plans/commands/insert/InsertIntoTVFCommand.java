@@ -158,6 +158,7 @@ public class InsertIntoTVFCommand extends Command implements ForwardWithSync, Ex
             ctx.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR,
                     e.getMessage() == null ? "unknown error" : e.getMessage());
         } finally {
+            executor.rememberDispatchedAuditBackends(coordinator);
             QeProcessorImpl.INSTANCE.unregisterQuery(queryId);
             coordinator.close();
         }

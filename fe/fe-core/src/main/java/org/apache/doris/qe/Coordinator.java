@@ -141,6 +141,7 @@ import com.google.common.base.Strings;
 import com.google.common.collect.HashMultiset;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Multiset;
@@ -238,6 +239,8 @@ public class Coordinator implements CoordInterface {
     private final Map<PlanFragmentId, FragmentExecParams> fragmentExecParamsMap = Maps.newHashMap();
 
     private final List<PlanFragment> fragments;
+
+    private final Set<Long> dispatchedBackendIdsForAudit = Sets.newConcurrentHashSet();
 
     private Map<Long, PipelineExecContexts> beToPipelineExecCtxs = Maps.newHashMap();
 
@@ -528,6 +531,7 @@ public class Coordinator implements CoordInterface {
     }
 
     public void clearExportStatus() {
+        dispatchedBackendIdsForAudit.clear();
         lock.lock();
         try {
             this.pipelineExecContexts.clear();
@@ -793,6 +797,7 @@ public class Coordinator implements CoordInterface {
     // A call to Exec() must precede all other member function calls.
     @Override
     public void exec() throws Exception {
+        dispatchedBackendIdsForAudit.clear();
         Status status = getQueryStatus();
         if (!status.ok()) {
             throw new UserException(status.getErrorMsg());
@@ -1089,6 +1094,8 @@ public class Coordinator implements CoordInterface {
                 if (LOG.isDebugEnabled()) {
                     LOG.debug(ctxs.debugInfo());
                 }
+                // The RPC may have been delivered even if sending throws or waiting fails.
+                dispatchedBackendIdsForAudit.add(ctxs.backend.getId());
                 futures.add(Pair.of(DateTime.now().getMillis(),
                         ImmutableTriple.of(ctxs, proxy, ctxs.execRemoteFragmentsAsync(proxy))));
             }
@@ -3912,6 +3919,10 @@ public class Coordinator implements CoordInterface {
     public List<TNetworkAddress> getBackendBrpcAddresses() {
         return beToPipelineExecCtxs.values().stream().map(ctx -> ctx.brpcAddr.deepCopy())
                 .collect(Collectors.toList());
+    }
+
+    public Set<Long> getDispatchedBackendIdsForAudit() {
+        return ImmutableSet.copyOf(dispatchedBackendIdsForAudit);
     }
 
     @Override

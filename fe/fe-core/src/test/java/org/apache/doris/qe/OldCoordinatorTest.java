@@ -153,6 +153,7 @@ public class OldCoordinatorTest extends TestWithFeService {
 
         UserException exception = Assertions.assertThrows(UserException.class, coordinator::exec);
         Assertions.assertTrue(exception.getMessage().contains("terminate before fragment dispatch"));
+        Assertions.assertTrue(coordinator.getDispatchedBackendIdsForAudit().isEmpty());
     }
 
     @Test

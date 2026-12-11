@@ -21,18 +21,28 @@ import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
+import org.apache.doris.proto.InternalService.PExecPlanFragmentResult;
+import org.apache.doris.proto.Types.PStatus;
 import org.apache.doris.qe.CoordinatorContext;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.system.Backend;
+import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.thrift.TQueryOptions;
 import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.thrift.TUniqueId;
 
+import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentMatchers;
 import org.mockito.Mockito;
 
 import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
 
 class PipelineExecutionTaskTest {
@@ -55,6 +65,7 @@ class PipelineExecutionTaskTest {
 
         Assertions.assertTrue(exception.getMessage().contains("timeout before fragment dispatch"));
         Mockito.verify(fragmentsTask, Mockito.never()).sendPhaseOneRpc(ArgumentMatchers.anyBoolean());
+        Assertions.assertTrue(executionTask.getDispatchedBackendIdsForAudit().isEmpty());
     }
 
     @Test
@@ -71,12 +82,71 @@ class PipelineExecutionTaskTest {
                 processor.cancel(new Status(TStatusCode.TIMEOUT, "cancel during publication")));
     }
 
+    @Test
+    void auditBackendsTrackActualDispatchAndSurvivePhaseTwo() throws Exception {
+        CoordinatorContext context = mockDispatchContext();
+        Mockito.when(context.twoPhaseExecution()).thenReturn(true);
+        MultiFragmentsPipelineTask first = mockFragmentTask(101L);
+        MultiFragmentsPipelineTask second = mockFragmentTask(102L);
+        PipelineExecutionTask task = executionTask(context, first, second);
+        task.execute();
+        Set<Long> snapshot = task.getDispatchedBackendIdsForAudit();
+        Assertions.assertEquals(ImmutableSet.of(101L, 102L), snapshot);
+        Assertions.assertThrows(UnsupportedOperationException.class, () -> snapshot.add(103L));
+        Mockito.verify(first).sendPhaseOneRpc(true);
+        Mockito.verify(second).sendPhaseTwoRpc();
+
+        Mockito.when(context.readCloneStatus()).thenReturn(new Status(TStatusCode.TIMEOUT, "new execution"));
+        Assertions.assertThrows(UserException.class, task::execute);
+        Assertions.assertTrue(task.getDispatchedBackendIdsForAudit().isEmpty());
+        Assertions.assertEquals(ImmutableSet.of(101L, 102L), snapshot);
+    }
+
+    @Test
+    void auditBackendsIncludeThrowingDispatchButNotUnattemptedBackends() throws Exception {
+        CoordinatorContext context = mockDispatchContext();
+        MultiFragmentsPipelineTask first = mockFragmentTask(101L);
+        MultiFragmentsPipelineTask second = mockFragmentTask(102L);
+        MultiFragmentsPipelineTask third = mockFragmentTask(103L);
+        Mockito.when(second.sendPhaseOneRpc(false)).thenThrow(new IllegalStateException("send failure"));
+        PipelineExecutionTask task = executionTask(context, first, second, third);
+        Assertions.assertThrows(IllegalStateException.class, task::execute);
+        Assertions.assertEquals(ImmutableSet.of(101L, 102L), task.getDispatchedBackendIdsForAudit());
+        Mockito.verify(third, Mockito.never()).sendPhaseOneRpc(ArgumentMatchers.anyBoolean());
+    }
+
+    private static CoordinatorContext mockDispatchContext() throws Exception {
+        CoordinatorContext context = Mockito.mock(CoordinatorContext.class);
+        Deencapsulation.setField(context, "timeoutDeadline", (Supplier<Long>) () -> Long.MAX_VALUE);
+        Deencapsulation.setField(context, "queryOptions", new TQueryOptions());
+        Deencapsulation.setField(context, "queryId", new TUniqueId(1L, 2L));
+        Mockito.when(context.withLock(ArgumentMatchers.<Callable<Object>>any()))
+                .thenAnswer(invocation -> invocation.<Callable<Object>>getArgument(0).call());
+        Mockito.when(context.readCloneStatus()).thenReturn(Status.OK);
+        return context;
+    }
+
+    private static PipelineExecutionTask executionTask(CoordinatorContext context,
+            MultiFragmentsPipelineTask... fragments) {
+        Map<BackendWorker, MultiFragmentsPipelineTask> tasks = new LinkedHashMap<>();
+        for (MultiFragmentsPipelineTask fragment : fragments) {
+            tasks.put(Mockito.mock(BackendWorker.class), fragment);
+        }
+        return new PipelineExecutionTask(context, Mockito.mock(BackendServiceProxy.class), tasks);
+    }
+
     private static MultiFragmentsPipelineTask mockFragmentTask(long backendId) {
         MultiFragmentsPipelineTask task = Mockito.mock(MultiFragmentsPipelineTask.class);
         Backend backend = Mockito.mock(Backend.class);
         Mockito.when(backend.getId()).thenReturn(backendId);
         Mockito.when(task.getBackend()).thenReturn(backend);
         Mockito.when(task.getChildrenTasks()).thenReturn(Collections.emptyMap());
+        Mockito.when(backend.getBrpcAddress()).thenReturn(new TNetworkAddress("127.0.0.1", (int) backendId));
+        PExecPlanFragmentResult result = PExecPlanFragmentResult.newBuilder()
+                .setStatus(PStatus.newBuilder().setStatusCode(TStatusCode.OK.getValue())).build();
+        Mockito.when(task.sendPhaseOneRpc(ArgumentMatchers.anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(result));
+        Mockito.when(task.sendPhaseTwoRpc()).thenReturn(CompletableFuture.completedFuture(result));
         return task;
     }
 }

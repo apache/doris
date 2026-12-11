@@ -68,6 +68,7 @@ import org.apache.doris.thrift.TTabletCommitInfo;
 import org.apache.doris.thrift.TUniqueId;
 
 import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import org.apache.logging.log4j.LogManager;
@@ -388,6 +389,11 @@ public class NereidsCoordinator extends Coordinator {
     public List<TNetworkAddress> getBackendBrpcAddresses() {
         return executionTask.getChildrenTasks().values().stream()
                 .map(task -> task.getBackend().getBrpcAddress().deepCopy()).collect(Collectors.toList());
+    }
+
+    @Override
+    public Set<Long> getDispatchedBackendIdsForAudit() {
+        return executionTask == null ? ImmutableSet.of() : executionTask.getDispatchedBackendIdsForAudit();
     }
 
     @Override

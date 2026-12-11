@@ -45,7 +45,10 @@ public class CurrentQueryStatisticsProcDir implements ProcDirInterface {
             .add("ScanBytesFromLocalStorage").add("ScanBytesFromRemoteStorage")
             .add("SpillWriteBytesToLocalStorage").add("SpillReadBytesFromLocalStorage")
             .add("BytesWriteIntoCache")
-            .add("TotalTasks").add("FinishedTasks").add("Progress").build();
+            .add("TotalTasks").add("FinishedTasks").add("Progress")
+            // Keep legacy positions: old FE aggregators concatenate remote rows by position.
+            // Only new aggregators normalize by name, so inserting columns would mislabel old FE results.
+            .add("SpillWriteBytesToRemoteStorage").add("SpillReadBytesFromRemoteStorage").build();
 
     private static final int EXEC_TIME_INDEX = 5;
 
@@ -97,6 +100,8 @@ public class CurrentQueryStatisticsProcDir implements ProcDirInterface {
             values.add(String.valueOf(total));
             values.add(String.valueOf(finished));
             values.add(formatProgress(total, finished));
+            values.add(QueryStatisticsFormatter.getScanBytes(queryStatistics.getSpillWriteBytesToRemoteStorage()));
+            values.add(QueryStatisticsFormatter.getScanBytes(queryStatistics.getSpillReadBytesFromRemoteStorage()));
 
             sortedRowData.add(values);
         }
