@@ -780,6 +780,23 @@ inline bool register_reader_benchmarks() {
             run_reader(state, scenario);
         })->Unit(benchmark::kNanosecond);
     }
+    for (auto scenario : reader_scenarios()) {
+        if (scenario.encoding != Encoding::PLAIN ||
+            (scenario.operation != ReaderOperation::FULL_SCAN &&
+             scenario.operation != ReaderOperation::OPEN_TO_FIRST_BLOCK &&
+             scenario.operation != ReaderOperation::LIMIT_1 &&
+             scenario.operation != ReaderOperation::LIMIT_1000)) {
+            continue;
+        }
+        for (int width : {2, 8, 64}) {
+            scenario.schema_width = width;
+            auto name = "ParquetReaderLocal/" + to_string(scenario.operation) + "/width_" +
+                        std::to_string(width);
+            benchmark::RegisterBenchmark(name.c_str(), [scenario](benchmark::State& state) {
+                run_reader(state, scenario);
+            })->Unit(benchmark::kMicrosecond);
+        }
+    }
     benchmark::RegisterBenchmark(
             "ParquetReader/multi_column_or/page_index_off",
             [](benchmark::State& state) { run_multi_column_or_reader(state, false); })

@@ -36,6 +36,7 @@
 #include "io/fs/buffered_reader.h"
 #include "io/fs/file_meta_cache.h"
 #include "io/fs/file_reader.h"
+#include "io/fs/local_file_reader.h"
 #include "io/fs/tracing_file_reader.h"
 #include "io/io_common.h"
 #include "runtime/exec_env.h"
@@ -790,7 +791,12 @@ bool ParquetFileContext::set_native_random_access_ranges(
         const std::vector<ParquetPageCacheRange>& ranges, size_t avg_io_size,
         RuntimeProfile* profile, int64_t merge_read_slice_size) {
     DORIS_CHECK(native_file != nullptr);
-    if (!detail::should_use_merge_range_reader(
+    // A local column stream can read straight into its own buffer. Merging it first
+    // copies the same page through both the merge cache and the column buffer.
+    auto* tracing = typeid_cast<io::TracingFileReader*>(native_file.get());
+    auto* underlying = tracing ? tracing->inner_reader().get() : native_file.get();
+    if (typeid_cast<io::LocalFileReader*>(underlying) ||
+        !detail::should_use_merge_range_reader(
                 ranges, avg_io_size,
                 typeid_cast<io::InMemoryFileReader*>(native_file.get()) != nullptr)) {
         native_row_group_file = native_file;
