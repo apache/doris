@@ -41,9 +41,14 @@ import org.apache.doris.nereids.pattern.GeneratedMemoPatterns;
 import org.apache.doris.nereids.rules.RulePromise;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Lower;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -261,6 +266,63 @@ public class TestCheckPrivileges extends TestWithFeService implements GeneratedM
                             }));
                 }
         });
+
+        // The function names in a data mask and in a row filter are resolved the same way in every session: the
+        // built-in function of the name first, whatever prefer_udf_over_builtin and the current database are.
+        // The statement's own call of the same name follows the session, which shows the user function is
+        // reachable in this fixture.
+        String userLower = "zz_user_lower";
+        useUser("root");
+        createFunction("CREATE ALIAS FUNCTION internal_db.lower(VARCHAR(64)) WITH PARAMETER(a)"
+                + " AS concat('" + userLower + "', left(a, 0))");
+        useUser(user);
+        withPrivileges(ImmutableList.of(MakePrivileges.table(catalog, db, "test_tbl3").allowSelectTable(user)
+                .addRowPolicy(user, "lower(name) <> 'x'")
+                .addDataMasking(user, "name", "lower(name)")), () -> {
+                String databaseBefore = connectContext.getDatabase();
+                boolean preferUdfBefore = connectContext.getSessionVariable().preferUdfOverBuiltin;
+                connectContext.setThreadLocalInfo();
+                connectContext.setDatabase("internal_db");
+                connectContext.getSessionVariable().preferUdfOverBuiltin = true;
+                try {
+                    Plan plan = PlanChecker.from(connectContext)
+                            .analyze("select name, lower(name) as own from custom_catalog.test_db.test_tbl3")
+                            .getPlan();
+                    Expression own = null;
+                    boolean maskCallsBuiltin = false;
+                    for (Object node : plan.<Plan>collectToList(LogicalProject.class::isInstance)) {
+                        for (NamedExpression output : ((LogicalProject<?>) node).getProjects()) {
+                            if (!(output instanceof Alias)) {
+                                continue;
+                            }
+                            if (output.getName().equals("own")) {
+                                own = output.child(0);
+                            } else if (output.getName().equals("name")) {
+                                Assertions.assertFalse(output.child(0).toSql().contains(userLower),
+                                        "the data mask's lower is not the built-in: " + output.toSql());
+                                maskCallsBuiltin |= output.child(0).anyMatch(Lower.class::isInstance);
+                            }
+                        }
+                    }
+                    boolean filterCallsBuiltin = false;
+                    for (Object node : plan.<Plan>collectToList(LogicalFilter.class::isInstance)) {
+                        for (Expression conjunct : ((LogicalFilter<?>) node).getConjuncts()) {
+                            Assertions.assertFalse(conjunct.toSql().contains(userLower),
+                                    "the row filter's lower is not the built-in: " + conjunct.toSql());
+                            filterCallsBuiltin |= conjunct.anyMatch(Lower.class::isInstance);
+                        }
+                    }
+                    Assertions.assertTrue(own != null && own.toSql().contains(userLower),
+                            "the statement's own call was not resolved with the session: " + plan.treeString());
+                    Assertions.assertTrue(maskCallsBuiltin,
+                            "no data mask calling the built-in lower reached the plan: " + plan.treeString());
+                    Assertions.assertTrue(filterCallsBuiltin,
+                            "no row filter calling the built-in lower reached the plan: " + plan.treeString());
+                } finally {
+                    connectContext.getSessionVariable().preferUdfOverBuiltin = preferUdfBefore;
+                    connectContext.setDatabase(databaseBefore);
+                }
+            });
     }
 
     private void query(String sql) {

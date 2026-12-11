@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.trees.expressions.visitor;
 
+import org.apache.doris.nereids.analyzer.PolicyExpressionScope;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
@@ -587,6 +588,10 @@ public abstract class ExpressionVisitor<R, C>
 
     public R visitUnboundVariable(UnboundVariable unboundVariable, C context) {
         return visit(unboundVariable, context);
+    }
+
+    public R visitPolicyExpressionScope(PolicyExpressionScope policyExpressionScope, C context) {
+        return visit(policyExpressionScope, context);
     }
 
     public R visitDereferenceExpression(DereferenceExpression dereferenceExpression, C context) {
