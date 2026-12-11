@@ -19,8 +19,13 @@ package org.apache.doris.mysql.authenticate;
 
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.authentication.AuthenticationFailureType;
+import org.apache.doris.authentication.AuthenticationIntegrationMeta;
+import org.apache.doris.authentication.AuthenticationIntegrationMgr;
+import org.apache.doris.authentication.AuthenticationIntegrationRuntime;
 import org.apache.doris.authentication.BasicPrincipal;
 import org.apache.doris.authentication.CredentialType;
+import org.apache.doris.authentication.handler.AuthenticationPluginManager;
+import org.apache.doris.authentication.spi.AuthenticationPlugin;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AuthenticationException;
 import org.apache.doris.common.Config;
@@ -41,6 +46,7 @@ import org.apache.doris.mysql.authenticate.password.NativePasswordResolver;
 import org.apache.doris.mysql.authenticate.password.PasswordResolver;
 import org.apache.doris.mysql.authenticate.plugin.AuthenticationPluginAuthenticator;
 import org.apache.doris.mysql.privilege.Auth;
+import org.apache.doris.mysql.privilege.User;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QueryState;
 
@@ -57,6 +63,7 @@ import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -91,6 +98,117 @@ class AuthenticatorManagerTest {
             envMockedStatic.close();
         }
         resetAuthenticatorManagerState();
+    }
+
+    @Test
+    void testSingleStepOidcRequiresSecureTransportBeforeCallingAuthenticator() throws Exception {
+        AuthenticatorManager manager = Mockito.spy(new AuthenticatorManager("default"));
+        Authenticator primary = Mockito.mock(Authenticator.class);
+        Mockito.when(primary.acceptsSingleStepRequest()).thenReturn(true);
+        Mockito.doReturn(primary).when(manager).chooseAuthenticator(USER_NAME, REMOTE_IP);
+        AuthenticateRequest request = AuthenticateRequest.builder()
+                .userName(USER_NAME)
+                .remoteHost(REMOTE_IP)
+                .clientType("arrow-flight-sql")
+                .credentialType(CredentialType.OIDC_ID_TOKEN)
+                .credential(new byte[] {1})
+                .build();
+
+        AuthenticateResponse result = manager.authenticate(request, false);
+
+        Assertions.assertFalse(result.isSuccess());
+        Assertions.assertTrue(result.getFailureSummary().getClientVisibleMessage().contains("secure transport"));
+        Mockito.verify(primary, Mockito.never()).authenticate(Mockito.any());
+        Mockito.verify(manager, Mockito.never()).getAuthenticationChainAuthenticator();
+    }
+
+    @Test
+    void testBoundIamRequiresTlsByIntegrationType() throws Exception {
+        AuthenticationPlugin plugin = installIamIntegration();
+        User binding = Mockito.mock(User.class);
+        Mockito.when(binding.getAuthIntegration()).thenReturn("company_login");
+        Mockito.when(auth.getAuthenticationBinding(USER_NAME, REMOTE_IP)).thenReturn(binding);
+
+        AuthenticateResponse result = new AuthenticatorManager("default").authenticate(clearCredential(), false);
+
+        Assertions.assertFalse(result.isSuccess());
+        Assertions.assertTrue(result.getFailureSummary().getClientVisibleMessage().contains("secure transport"));
+        Mockito.verify(plugin, Mockito.never()).authenticate(Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    void testUnboundIamChainRequiresTlsForPasswordTypedCredential() throws Exception {
+        AuthenticationPlugin plugin = installIamIntegration();
+        Config.authentication_chain = "company_login";
+        AuthenticatorManager manager = Mockito.spy(new AuthenticatorManager("default"));
+        Authenticator primary = Mockito.mock(Authenticator.class);
+        Mockito.when(primary.acceptsSingleStepRequest()).thenReturn(true);
+        Mockito.when(primary.authenticate(Mockito.any())).thenReturn(AuthenticateResponse.failedResponse);
+        Mockito.doReturn(primary).when(manager).chooseAuthenticator(USER_NAME, REMOTE_IP);
+
+        AuthenticateResponse result = manager.authenticate(clearCredential(), false);
+
+        Assertions.assertFalse(result.isSuccess());
+        Assertions.assertTrue(result.getFailureSummary().getClientVisibleMessage().contains("secure transport"));
+        Mockito.verify(plugin).supports(Mockito.argThat(request ->
+                CredentialType.CLEAR_TEXT_PASSWORD.equals(request.getCredentialType())));
+        Mockito.verify(plugin, Mockito.never()).authenticate(Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    void testOrdinaryMysqlPasswordIsNotClassifiedByJwtShape() throws Exception {
+        AuthenticatorManager manager = Mockito.spy(new AuthenticatorManager("default"));
+        Authenticator primary = Mockito.mock(Authenticator.class);
+        PasswordResolver resolver = Mockito.mock(PasswordResolver.class);
+        Mockito.when(primary.getPasswordResolver()).thenReturn(resolver);
+        Mockito.doReturn(primary).when(manager).chooseAuthenticator(USER_NAME, REMOTE_IP);
+        Mockito.when(resolver.resolveAuthenticateRequest(Mockito.eq(USER_NAME), Mockito.any(), Mockito.any(),
+                Mockito.any(), Mockito.any(), Mockito.any())).thenReturn(authenticateRequest(
+                        new ClearPassword("eyJsynthetic.password.shape")));
+        Mockito.when(primary.authenticate(Mockito.any())).thenReturn(new AuthenticateResponse(true,
+                UserIdentity.createAnalyzedUserIdentWithIp(USER_NAME, REMOTE_IP), false));
+        ConnectContext context = mockContext(new QueryState());
+
+        Assertions.assertTrue(manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
+                Mockito.mock(MysqlSerializer.class), Mockito.mock(MysqlAuthPacket.class),
+                Mockito.mock(MysqlHandshakePacket.class)));
+        Mockito.verify(primary).authenticate(Mockito.any());
+    }
+
+    private AuthenticationPlugin installIamIntegration() throws Exception {
+        AuthenticationIntegrationMeta meta = new AuthenticationIntegrationMeta("company_login", "aws_iam",
+                Map.of(), "", USER_NAME, 1, USER_NAME, 1);
+        AuthenticationIntegrationMgr integrations = Mockito.mock(AuthenticationIntegrationMgr.class);
+        Mockito.when(integrations.getAuthenticationIntegration("company_login")).thenReturn(meta);
+        Mockito.when(env.getAuthenticationIntegrationMgr()).thenReturn(integrations);
+        AuthenticationPluginManager plugins = Mockito.mock(AuthenticationPluginManager.class);
+        AuthenticationPlugin plugin = Mockito.mock(AuthenticationPlugin.class);
+        Mockito.when(plugins.hasFactory("aws_iam")).thenReturn(true);
+        Mockito.when(plugins.getPlugin(Mockito.any())).thenReturn(plugin);
+        Mockito.when(plugin.supports(Mockito.any())).thenReturn(true);
+        Mockito.when(env.getAuthenticationIntegrationRuntime()).thenReturn(new AuthenticationIntegrationRuntime(plugins));
+        return plugin;
+    }
+
+    private static AuthenticateRequest clearCredential() {
+        return AuthenticateRequest.builder().userName(USER_NAME).remoteHost(REMOTE_IP).clientType("arrow-flight-sql")
+                .credentialType(CredentialType.CLEAR_TEXT_PASSWORD)
+                .credential(new byte[] {1}).build();
+    }
+
+    @Test
+    void testSingleStepDoesNotInvokeHandshakeOnlyAuthenticator() throws Exception {
+        AuthenticatorManager manager = Mockito.spy(new AuthenticatorManager("default"));
+        Authenticator legacy = Mockito.mock(Authenticator.class);
+        Mockito.doReturn(legacy).when(manager).chooseAuthenticator(USER_NAME, REMOTE_IP);
+
+        AuthenticateRequest request = authenticateRequest(new ClearPassword("secret")).orElseThrow();
+        AuthenticateResponse result = manager.authenticate(request, false);
+
+        Assertions.assertFalse(result.isSuccess());
+        Assertions.assertTrue(result.getFailureSummary().getClientVisibleMessage().contains("unavailable"));
+        Mockito.verify(legacy, Mockito.never()).authenticate(Mockito.any());
+        Mockito.verify(legacy, Mockito.never()).getPasswordResolver();
     }
 
     @Test
@@ -567,6 +685,7 @@ class AuthenticatorManagerTest {
 
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
+        Mockito.when(context.getMysqlChannel().isSslMode()).thenReturn(true);
         MysqlChannel channel = context.getMysqlChannel();
         Mockito.when(channel.fetchOnePacket()).thenReturn(clearTextResponse("oidc-token"));
 
@@ -610,7 +729,7 @@ class AuthenticatorManagerTest {
         ConnectContext context = mockContext(state);
         MysqlAuthPacket authPacket = Mockito.mock(MysqlAuthPacket.class);
         Mockito.when(authPacket.getPluginName()).thenReturn(MysqlHandshakePacket.AUTH_PLUGIN_NAME);
-        Mockito.when(authPacket.getCapability()).thenReturn(org.apache.doris.mysql.MysqlCapability.DEFAULT_CAPABILITY);
+        Mockito.when(authPacket.getCapability()).thenReturn(org.apache.doris.mysql.MysqlCapability.SSL_CAPABILITY);
         Mockito.when(authPacket.getAuthResponse()).thenReturn(OIDC_ID_TOKEN.getBytes(StandardCharsets.UTF_8));
 
         boolean result = manager.authenticate(context, USER_NAME, context.getMysqlChannel(),
@@ -748,6 +867,7 @@ class AuthenticatorManagerTest {
 
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
+        Mockito.when(context.getMysqlChannel().isSslMode()).thenReturn(true);
         MysqlChannel channel = context.getMysqlChannel();
         Mockito.when(channel.fetchOnePacket())
                 .thenReturn(ByteBuffer.wrap(nativePasswordResponse))
@@ -811,6 +931,7 @@ class AuthenticatorManagerTest {
 
         QueryState state = new QueryState();
         ConnectContext context = mockContext(state);
+        Mockito.when(context.getMysqlChannel().isSslMode()).thenReturn(true);
         MysqlAuthPacket authPacket = Mockito.mock(MysqlAuthPacket.class);
         Mockito.when(authPacket.getCapability()).thenReturn(org.apache.doris.mysql.MysqlCapability.SSL_CAPABILITY);
 

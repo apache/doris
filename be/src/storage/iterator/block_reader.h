@@ -22,6 +22,7 @@
 #include <sys/types.h>
 
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -37,11 +38,14 @@
 #include "storage/tablet/tablet_reader.h"
 
 namespace doris {
+class BlockIterator;
 class ColumnPredicate;
 class RuntimeProfile;
 
 class BlockReader final : public TabletReader {
 public:
+    // Out of line, as the destructor: the header only declares BlockIterator.
+    BlockReader();
     ~BlockReader() override;
 
     // Initialize BlockReader with tablet, data version and fetch range.
@@ -49,9 +53,7 @@ public:
 
     Status next_block_with_aggregation(Block* block, bool* eof) override;
 
-    void update_profile(RuntimeProfile* profile) override {
-        return _vcollect_iter.update_profile(profile);
-    }
+    void update_profile(RuntimeProfile* profile) override;
 
     // Returns the configured preferred output block byte budget; 0 when adaptive is disabled.
     size_t preferred_block_size_bytes() const override {
@@ -64,6 +66,8 @@ private:
     Status _direct_next_block(Block* block, bool* eof);
     // For normal AGGREGATE KEY tables, read data by a merge heap.
     Status _agg_key_next_block(Block* block, bool* eof);
+    // For reads served by `_block_iter` when enable_new_block_iterator is enabled.
+    Status _block_iter_next_block(Block* block, bool* eof);
     // For UNIQUE KEY tables, read data by a merge heap.
     // The difference from _agg_key_next_block is that it will read the data from high version to low version,
     // to minimize the comparison time in merge heap.
@@ -72,10 +76,6 @@ private:
     Status _min_delta_next_block(Block* block, bool* eof);
 
     Status _detail_change_next_block(Block* block, bool* eof);
-
-    ChangelogOp _read_changelog_op(const IColumn& col, size_t row) const;
-
-    Status _write_changelog_op(IColumn& col, changelog::StreamChangeOp op) const;
 
     uint32_t _resolve_source_column_ordinal(uint32_t ordinal, bool use_before) const;
 
@@ -90,6 +90,9 @@ private:
     Status _init_collect_iter(const ReaderParams& read_params);
 
     Status _init_agg_state(const ReaderParams& read_params);
+
+    Status _init_legacy_next_block(const ReaderParams& read_params, bool merge_by_sequence_mapping);
+    Status _init_block_iter(const ReaderParams& read_params, bool merge_by_sequence_mapping);
 
     Status _insert_data_normal(MutableColumns& columns);
 
@@ -125,6 +128,8 @@ private:
 
     std::vector<int> _agg_data_counters;
     int _last_agg_data_counter = 0;
+
+    std::unique_ptr<BlockIterator> _block_iter;
 
     // Buffer of consecutive rows that share the same primary key, used by
     // _min_delta_next_block to fold INSERT/UPDATE/DELETE into a single net change.

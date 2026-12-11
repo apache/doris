@@ -218,8 +218,8 @@ class LanceScanPlanProviderTest {
         StringBuilder explain = new StringBuilder();
         provider.appendExplainInfo(explain, "  ", provider.getScanNodePropertiesResult(session, handle,
                 Collections.emptyList(), Optional.empty()).getProperties());
-        Assertions.assertEquals("  lanceCatalogType=filesystem\n  lanceVersion=3\n  lanceFragments=2\n"
-                + "  lanceFragmentGrouping=FRAGMENT\n", explain.toString());
+        Assertions.assertEquals("  lanceCatalogType=filesystem\n  lanceVersion=3\n  lanceManagedVersioning=false\n"
+                + "  lanceFragments=2\n  lanceFragmentGrouping=FRAGMENT\n", explain.toString());
     }
 
     @Test

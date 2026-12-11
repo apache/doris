@@ -84,6 +84,7 @@
 #include "runtime/runtime_state.h"
 #include "storage/utils.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/timezone_utils.h"
 #include "util/url_coding.h"
@@ -100,6 +101,7 @@ using Columns = std::vector<ColumnDefinition>;
 class LanceDataCacheEnvironment : public ::testing::Environment {
 public:
     void SetUp() override {
+        // A global environment: what it sets is part of the baseline every test starts from.
         config::lance_data_cache_path = "./ut_dir/lance_data_cache";
         config::lance_data_cache_disk_capacity_bytes = 64L * 1024 * 1024;
     }
@@ -1269,6 +1271,204 @@ TEST(LanceTableReaderVectorSearchTest, RejectsIndexSegmentsWhenUseIndexIsFalse) 
     }
 }
 
+TEST(LanceTableReaderSnapshotTest, RejectsFragmentIdsMissingFromTheSnapshot) {
+    // lance-c silently skips a fragment id its snapshot lacks, which would drop rows.
+    const std::filesystem::path dataset_uri =
+            "./be/test/format_v2/table/lance/data/all_types.lance";
+    LanceFixtureInfo fixture;
+    ASSERT_TRUE(get_fixture_info(dataset_uri, &fixture).ok());
+    TQueryGlobals query_globals;
+    RuntimeState state(TQueryOptions(), query_globals);
+    const Columns search_columns {projected_column("row_id", TYPE_BIGINT, false),
+                                  projected_column("_distance", TYPE_FLOAT, true)};
+    const Columns scan_columns {projected_column("row_id", TYPE_BIGINT, false)};
+    for (const bool search : {true, false}) {
+        SCOPED_TRACE(search ? "vector search" : "normal scan");
+        RuntimeProfile profile("lance_missing_fragment");
+        auto scan_params = search ? make_float32_vector_search_params({0.0F, 0.0F, 0.0F}, 2, 0)
+                                  : TFileScanRangeParams {};
+        LanceTableReader reader;
+        ASSERT_TRUE(init_reader(&reader, search ? search_columns : scan_columns, &state, &profile,
+                                &scan_params)
+                            .ok());
+        const auto status =
+                prepare_fixture(&reader, dataset_uri, fixture, {fixture.fragment_ids[0], 999});
+        ASSERT_FALSE(status.ok());
+        EXPECT_NE(status.to_string().find(
+                          "references fragment ids [999] that Lance dataset version " +
+                          std::to_string(fixture.version) + " at " + dataset_uri.string() +
+                          " does not contain"),
+                  std::string::npos)
+                << status.to_string();
+        EXPECT_TRUE(reader.close().ok());
+    }
+
+    // Full-text search installs no fragment filter, but its fragment ids still describe the
+    // planned coverage of this snapshot.
+    const std::filesystem::path fts_uri = "./be/test/format_v2/table/lance/data/fts_indexed.lance";
+    LanceFixtureInfo fts_fixture;
+    ASSERT_TRUE(get_fixture_info(fts_uri, &fts_fixture).ok());
+    RuntimeProfile fts_profile("lance_missing_fragment_fts");
+    auto fts_params = make_full_text_search_params("lance", 2, 0);
+    const Columns fts_columns {projected_column("row_id", TYPE_BIGINT, false),
+                               projected_column("_score", TYPE_FLOAT, true)};
+    LanceTableReader fts_reader;
+    ASSERT_TRUE(init_reader(&fts_reader, fts_columns, &state, &fts_profile, &fts_params).ok());
+    auto fts_range = make_full_text_search_range(fts_uri, fts_fixture, "body_fts");
+    fts_range.table_format_params.lance_params.fragment_ids.push_back(999);
+    const auto fts_status = prepare_range(&fts_reader, fts_range);
+    ASSERT_FALSE(fts_status.ok());
+    EXPECT_NE(fts_status.to_string().find("references fragment ids [999]"), std::string::npos)
+            << fts_status.to_string();
+    EXPECT_TRUE(fts_reader.close().ok());
+}
+
+TEST(LanceTableReaderSnapshotTest, RejectsSearchSplitsAndRowIdFetchesWithoutFixedVersion) {
+    // Version 0 opens the latest version, which is not the snapshot FE planned.
+    const std::filesystem::path dataset_uri =
+            "./be/test/format_v2/table/lance/data/all_types.lance";
+    LanceFixtureInfo fixture;
+    ASSERT_TRUE(get_fixture_info(dataset_uri, &fixture).ok());
+    TQueryGlobals query_globals;
+    RuntimeState state(TQueryOptions(), query_globals);
+    const Columns columns {projected_column("row_id", TYPE_BIGINT, false),
+                           projected_column("_distance", TYPE_FLOAT, true)};
+    for (const int64_t version : {int64_t {0}, int64_t {-1}, int64_t {-2}}) {
+        // -2 stands for a version FE never set.
+        const bool unset = version == -2;
+        RuntimeProfile profile("lance_unpinned_search");
+        auto scan_params = make_float32_vector_search_params({0.0F, 0.0F, 0.0F}, 2, 0);
+        LanceTableReader reader;
+        ASSERT_TRUE(init_reader(&reader, columns, &state, &profile, &scan_params).ok());
+        auto range = make_lance_range(dataset_uri, version, fixture.fragment_ids);
+        if (unset) {
+            range.table_format_params.lance_params.__isset.version = false;
+        }
+        const auto status = prepare_range(&reader, range);
+        ASSERT_FALSE(status.ok());
+        EXPECT_NE(status.to_string().find(std::string("Lance search split requires a fixed "
+                                                      "positive dataset version, but got ") +
+                                          (unset ? std::string("none") : std::to_string(version))),
+                  std::string::npos)
+                << status.to_string();
+        EXPECT_TRUE(reader.close().ok());
+    }
+
+    RuntimeProfile fetch_profile("lance_unpinned_fetch");
+    TFileScanRangeParams scan_params;
+    const Columns payload_columns {projected_column("row_id", TYPE_BIGINT, false)};
+    LanceTableReader reader;
+    ASSERT_TRUE(init_reader(&reader, payload_columns, &state, &fetch_profile, &scan_params).ok());
+    Block block;
+    add_output_columns(&block, payload_columns);
+    const auto status = reader.read_by_row_ids(
+            make_lance_range(dataset_uri, 0, fixture.fragment_ids), {0}, &block);
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find(
+                      "Lance row-id fetch requires a fixed positive dataset version, but got 0"),
+              std::string::npos)
+            << status.to_string();
+    EXPECT_TRUE(reader.close().ok());
+}
+
+TEST(LanceTableReaderSnapshotTest, ProfileShowsTheSnapshotRead) {
+    const std::filesystem::path dataset_uri =
+            "./be/test/format_v2/table/lance/data/all_types.lance";
+    LanceFixtureInfo fixture;
+    ASSERT_TRUE(get_fixture_info(dataset_uri, &fixture).ok());
+    TQueryGlobals query_globals;
+    RuntimeState state(TQueryOptions(), query_globals);
+    RuntimeProfile profile("lance_snapshot_profile");
+    auto scan_params = make_float32_vector_search_params({0.0F, 0.0F, 0.0F}, 2, 0);
+    const Columns columns {projected_column("row_id", TYPE_BIGINT, false),
+                           projected_column("_distance", TYPE_FLOAT, true)};
+    LanceTableReader reader;
+    ASSERT_TRUE(init_reader(&reader, columns, &state, &profile, &scan_params).ok());
+    // A query string may carry credentials, so the profile leaves it out.
+    auto range = make_lance_range(dataset_uri, fixture.version, fixture.fragment_ids);
+    ASSERT_TRUE(prepare_range(&reader, range).ok());
+    const auto* version = profile.get_info_string("LanceDatasetVersion");
+    ASSERT_NE(nullptr, version);
+    EXPECT_EQ(std::to_string(fixture.version), *version);
+    const auto* uri = profile.get_info_string("LanceDatasetUri");
+    ASSERT_NE(nullptr, uri);
+    EXPECT_EQ(dataset_uri.string(), *uri);
+    EXPECT_TRUE(reader.close().ok());
+
+    // A scan of version 0 opens the latest version, and the profile shows which one that was.
+    RuntimeProfile latest_profile("lance_snapshot_profile_latest");
+    TFileScanRangeParams normal_params;
+    const Columns normal_columns {projected_column("row_id", TYPE_BIGINT, false)};
+    LanceTableReader latest_reader;
+    ASSERT_TRUE(init_reader(&latest_reader, normal_columns, &state, &latest_profile, &normal_params)
+                        .ok());
+    ASSERT_TRUE(prepare_range(&latest_reader, make_latest_lance_range(dataset_uri)).ok());
+    const auto* latest_version = latest_profile.get_info_string("LanceDatasetVersion");
+    ASSERT_NE(nullptr, latest_version);
+    EXPECT_EQ(std::to_string(fixture.version), *latest_version);
+    EXPECT_TRUE(latest_reader.close().ok());
+}
+
+TEST(LanceTableReaderSnapshotTest, OpenErrorsNameTheVersionWithoutTheQueryString) {
+    const std::filesystem::path dataset_uri =
+            "./be/test/format_v2/table/lance/data/all_types.lance";
+    LanceFixtureInfo fixture;
+    ASSERT_TRUE(get_fixture_info(dataset_uri, &fixture).ok());
+    TQueryGlobals query_globals;
+    RuntimeState state(TQueryOptions(), query_globals);
+    RuntimeProfile profile("lance_open_error");
+    auto scan_params = make_float32_vector_search_params({0.0F, 0.0F, 0.0F}, 2, 0);
+    const Columns columns {projected_column("row_id", TYPE_BIGINT, false),
+                           projected_column("_distance", TYPE_FLOAT, true)};
+    LanceTableReader reader;
+    ASSERT_TRUE(init_reader(&reader, columns, &state, &profile, &scan_params).ok());
+    // The query string stands for credentials a URI may carry; Doris's own prefix leaves it out.
+    // What lance-c reports after the prefix is its own message.
+    auto range = make_lance_range(dataset_uri, 999, fixture.fragment_ids);
+    range.table_format_params.lance_params.__set_dataset_uri(dataset_uri.string() +
+                                                             "?secret=hidden");
+    const auto status = prepare_range(&reader, range);
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(
+            status.to_string().find("Lance dataset version 999 at " + dataset_uri.string() + ": "),
+            std::string::npos)
+            << status.to_string();
+    EXPECT_TRUE(reader.close().ok());
+}
+
+TEST(LanceTableReaderSnapshotTest, OpenErrorsShowTheUriWithoutItsPassword) {
+    // A password in the user information may carry a credential and is removed; a user part
+    // without a password stays, since Azure URIs name the container there. Lance parses a
+    // memory:// URI as a URL and names only the object path in its own error text, so the whole
+    // error must be free of the password and the query string. (A file:// URI with user
+    // information is not a valid URL; Lance would open it as a relative local path and echo it.)
+    TQueryGlobals query_globals;
+    RuntimeState state(TQueryOptions(), query_globals);
+    const Columns columns {projected_column("row_id", TYPE_BIGINT, false),
+                           projected_column("_distance", TYPE_FLOAT, true)};
+    for (const auto& [uri, shown] : std::vector<std::pair<std::string, std::string>> {
+                 {"memory://doris:secret@localhost/open_error.lance?token=hidden",
+                  "memory://localhost/open_error.lance"},
+                 {"memory://container@localhost/open_error.lance?token=hidden",
+                  "memory://container@localhost/open_error.lance"}}) {
+        SCOPED_TRACE(uri);
+        RuntimeProfile profile("lance_open_error_uri");
+        auto scan_params = make_float32_vector_search_params({0.0F, 0.0F, 0.0F}, 2, 0);
+        LanceTableReader reader;
+        ASSERT_TRUE(init_reader(&reader, columns, &state, &profile, &scan_params).ok());
+        auto range = make_lance_range("open_error.lance", 999, {0});
+        range.table_format_params.lance_params.__set_dataset_uri(uri);
+        const auto status = prepare_range(&reader, range);
+        ASSERT_FALSE(status.ok());
+        const std::string message = status.to_string();
+        EXPECT_NE(message.find("Lance dataset version 999 at " + shown + ": "), std::string::npos)
+                << message;
+        EXPECT_EQ(message.find("secret"), std::string::npos) << message;
+        EXPECT_EQ(message.find("hidden"), std::string::npos) << message;
+        EXPECT_TRUE(reader.close().ok());
+    }
+}
+
 TEST(LanceTableReaderVectorSearchTest, MultiVectorTopOnePreservesPrecisionAndBatchIndependence) {
     const std::filesystem::path uri = "./be/test/format_v2/table/lance/data/multivector.lance";
     LanceFixtureInfo fixture;
@@ -2097,88 +2297,98 @@ TEST(LanceTableReaderFilterTest, CombinesStaticSubstraitFilterWithRuntimeFilter)
 }
 
 TEST(LanceTableReaderScalarSegmentTest, FiltersIndexedAndUncoveredDomainsWithoutLosingRows) {
-    const auto unique_suffix = std::chrono::steady_clock::now().time_since_epoch().count();
-    for (const auto index_type : {LANCE_SCALAR_BTREE, LANCE_SCALAR_BITMAP}) {
-        SCOPED_TRACE(index_type == LANCE_SCALAR_BTREE ? "BTREE" : "BITMAP");
-        const doris::test::ScopedTempDirectory scoped_dataset_uri("lance_reader_test");
-        const auto dataset_uri = scoped_dataset_uri.path() /
-                                 ("doris_lance_scalar_segment_" + std::to_string(unique_suffix) +
-                                  "_" + std::to_string(index_type) + ".lance");
-        Defer cleanup {[&] {
-            std::error_code error;
-            std::filesystem::remove_all(dataset_uri, error);
-        }};
-        const auto schema = arrow::schema({arrow::field("row_id", arrow::int64(), false)});
-        for (int64_t first_id : {1, 3}) {
-            arrow::Int64Builder values;
-            ASSERT_TRUE(values.AppendValues({first_id, first_id + 1}).ok());
-            auto array = values.Finish();
-            ASSERT_TRUE(array.ok());
-            auto batch = arrow::RecordBatch::Make(schema, 2, {std::move(array).ValueUnsafe()});
-            auto batches = arrow::RecordBatchReader::Make({batch}, schema);
-            ASSERT_TRUE(batches.ok());
-            ArrowArrayStream stream {};
-            ASSERT_TRUE(
-                    arrow::ExportRecordBatchReader(std::move(batches).ValueUnsafe(), &stream).ok());
-            auto dataset = ::lance::Dataset::write(
-                    dataset_uri.string(), &stream,
-                    first_id == 1 ? ::lance::WriteMode::Create : ::lance::WriteMode::Append);
-            if (first_id == 1) {
-                // The second append remains uncovered by this index segment.
-                dataset.create_scalar_index("row_id", index_type, "row_id_idx");
-            }
-        }
-        LanceFixtureInfo fixture;
-        ASSERT_TRUE(get_fixture_info(dataset_uri, &fixture).ok());
-        ASSERT_EQ(2, fixture.fragment_ids.size());
-        std::vector<std::string> segments;
-        ASSERT_TRUE(get_index_segment_uuids(dataset_uri, "row_id_idx", &segments).ok());
-        ASSERT_EQ(1, segments.size());
-
-        const auto read_domain = [&](const std::vector<int64_t>& fragments, bool use_segment,
-                                     const std::vector<int64_t>& expected) {
-            SCOPED_TRACE(::testing::PrintToString(fragments));
-            SCOPED_TRACE(use_segment ? "selected segment" : "scalar index disabled");
-            TQueryGlobals globals;
-            RuntimeState state(TQueryOptions(), globals);
-            RuntimeProfile profile("lance_scalar_segment");
-            TFileScanRangeParams scan_params;
-            const Columns columns {projected_column("row_id", TYPE_BIGINT, false)};
-            LanceTableReader reader;
-            auto filter = create_int64_runtime_in_conjunct("row_id", {2, 4}, 41);
-            ASSERT_TRUE(
-                    init_reader(&reader, columns, &state, &profile, &scan_params, {filter}).ok());
-            auto range = make_lance_range(dataset_uri, fixture.version, fragments);
-            if (use_segment) {
-                range.table_format_params.lance_params.__set_index_segment_uuids(segments);
-            } else {
-                range.table_format_params.lance_params.__set_use_scalar_index(false);
-            }
-            ASSERT_TRUE(prepare_range(&reader, std::move(range)).ok());
-            Block block;
-            add_output_columns(&block, columns);
-            std::vector<int64_t> actual;
-            bool eos = false;
-            while (!eos) {
-                auto status = reader.get_block(&block, &eos);
-                ASSERT_TRUE(status.ok()) << status.to_string();
-                if (!eos) {
-                    const auto& ids =
-                            assert_cast<const ColumnInt64&>(*block.get_by_position(0).column);
-                    actual.insert(actual.end(), ids.get_data().begin(), ids.get_data().end());
+    for (const bool auto_selection : {false, true}) {
+        test::set_config(config::enable_lance_scalar_index_auto_selection, auto_selection);
+        const auto unique_suffix = std::chrono::steady_clock::now().time_since_epoch().count();
+        for (const auto index_type : {LANCE_SCALAR_BTREE, LANCE_SCALAR_BITMAP}) {
+            SCOPED_TRACE(index_type == LANCE_SCALAR_BTREE ? "BTREE" : "BITMAP");
+            const doris::test::ScopedTempDirectory scoped_dataset_uri("lance_reader_test");
+            const auto dataset_uri =
+                    scoped_dataset_uri.path() /
+                    ("doris_lance_scalar_segment_" + std::to_string(unique_suffix) + "_" +
+                     std::to_string(index_type) + ".lance");
+            Defer cleanup {[&] {
+                std::error_code error;
+                std::filesystem::remove_all(dataset_uri, error);
+            }};
+            const auto schema = arrow::schema({arrow::field("row_id", arrow::int64(), false)});
+            for (int64_t first_id : {1, 3}) {
+                arrow::Int64Builder values;
+                ASSERT_TRUE(values.AppendValues({first_id, first_id + 1}).ok());
+                auto array = values.Finish();
+                ASSERT_TRUE(array.ok());
+                auto batch = arrow::RecordBatch::Make(schema, 2, {std::move(array).ValueUnsafe()});
+                auto batches = arrow::RecordBatchReader::Make({batch}, schema);
+                ASSERT_TRUE(batches.ok());
+                ArrowArrayStream stream {};
+                ASSERT_TRUE(
+                        arrow::ExportRecordBatchReader(std::move(batches).ValueUnsafe(), &stream)
+                                .ok());
+                auto dataset = ::lance::Dataset::write(
+                        dataset_uri.string(), &stream,
+                        first_id == 1 ? ::lance::WriteMode::Create : ::lance::WriteMode::Append);
+                if (first_id == 1) {
+                    // The second append remains uncovered by this index segment.
+                    dataset.create_scalar_index("row_id", index_type, "row_id_idx");
                 }
             }
-            std::ranges::sort(actual);
-            EXPECT_EQ(expected, actual);
-            EXPECT_TRUE(reader.close().ok());
-        };
-        read_domain({fixture.fragment_ids[0]}, true, {2});
-        read_domain({fixture.fragment_ids[1]}, false, {4});
-        // A segment which cannot cover the whole task must filter the entire explicit domain.
-        read_domain(fixture.fragment_ids, true, {2, 4});
-        // Disabling the index must produce the same rows in each read domain.
-        read_domain({fixture.fragment_ids[0]}, false, {2});
-        read_domain(fixture.fragment_ids, false, {2, 4});
+            LanceFixtureInfo fixture;
+            ASSERT_TRUE(get_fixture_info(dataset_uri, &fixture).ok());
+            ASSERT_EQ(2, fixture.fragment_ids.size());
+            std::vector<std::string> segments;
+            ASSERT_TRUE(get_index_segment_uuids(dataset_uri, "row_id_idx", &segments).ok());
+            ASSERT_EQ(1, segments.size());
+
+            const auto read_domain = [&](const std::vector<int64_t>& fragments, bool use_segment,
+                                         const std::vector<int64_t>& expected) {
+                SCOPED_TRACE(::testing::PrintToString(fragments));
+                SCOPED_TRACE(use_segment ? "selected segment" : "scalar index disabled");
+                TQueryGlobals globals;
+                RuntimeState state(TQueryOptions(), globals);
+                RuntimeProfile profile("lance_scalar_segment");
+                TFileScanRangeParams scan_params;
+                const Columns columns {projected_column("row_id", TYPE_BIGINT, false)};
+                LanceTableReader reader;
+                auto filter = create_int64_runtime_in_conjunct("row_id", {2, 4}, 41);
+                ASSERT_TRUE(init_reader(&reader, columns, &state, &profile, &scan_params, {filter})
+                                    .ok());
+                auto range = make_lance_range(dataset_uri, fixture.version, fragments);
+                if (use_segment) {
+                    range.table_format_params.lance_params.__set_index_segment_uuids(segments);
+                } else {
+                    range.table_format_params.lance_params.__set_use_scalar_index(false);
+                }
+                ASSERT_TRUE(prepare_range(&reader, std::move(range)).ok());
+                Block block;
+                add_output_columns(&block, columns);
+                std::vector<int64_t> actual;
+                bool eos = false;
+                while (!eos) {
+                    auto status = reader.get_block(&block, &eos);
+                    ASSERT_TRUE(status.ok()) << status.to_string();
+                    if (!eos) {
+                        const auto& ids =
+                                assert_cast<const ColumnInt64&>(*block.get_by_position(0).column);
+                        actual.insert(actual.end(), ids.get_data().begin(), ids.get_data().end());
+                    }
+                }
+                std::ranges::sort(actual);
+                EXPECT_EQ(expected, actual);
+                EXPECT_TRUE(reader.close().ok());
+                auto* candidates = profile.get_counter("LanceScalarIndexAutoCandidates");
+                ASSERT_NE(nullptr, candidates);
+                const bool estimable = auto_selection && use_segment &&
+                                       index_type == LANCE_SCALAR_BTREE && fragments.size() == 1;
+                EXPECT_EQ(estimable ? 1 : 0, candidates->value());
+            };
+            read_domain({fixture.fragment_ids[0]}, true, {2});
+            read_domain({fixture.fragment_ids[1]}, false, {4});
+            // A segment which cannot cover the whole task must filter the entire explicit domain.
+            read_domain(fixture.fragment_ids, true, {2, 4});
+            // Disabling the index must produce the same rows in each read domain.
+            read_domain({fixture.fragment_ids[0]}, false, {2});
+            read_domain(fixture.fragment_ids, false, {2, 4});
+        }
     }
 }
 
@@ -3764,10 +3974,11 @@ TEST(LanceTableReaderTypeTest, KeepsOrdinaryNestedArrayUnchangedDuringNormalizat
 // an offset, which the Doris SerDes reject under Arrow input validation. Lance's legacy decoder
 // returns this layout for a batch that starts mid-byte in a Boolean bitmap: rows 3..5 of
 // STRUCT<b: BOOLEAN> are a zero-offset struct over Booleans at offset 3.
-TEST(LanceTableReaderTypeTest, CompactsOffsetDescendantsOfTightNestedArrays) {
-    const bool old_validation = config::enable_arrow_input_validation;
+DORIS_TEST_CONFIG(LanceTableReaderTypeTest, CompactsOffsetDescendantsOfTightNestedArrays) {
     config::enable_arrow_input_validation = true;
-    Defer cleanup {[&] { config::enable_arrow_input_validation = old_validation; }};
+}
+
+TEST(LanceTableReaderTypeTest, CompactsOffsetDescendantsOfTightNestedArrays) {
     arrow::BooleanBuilder builder;
     ASSERT_TRUE(
             builder.AppendValues(std::vector<bool> {true, false, true, false, true, false}).ok());
@@ -5338,6 +5549,102 @@ TEST(LanceTableReaderTypeTest, ReadsTemporalTypesFromAllTypesFixture) {
     EXPECT_TRUE(seen_rows[3]);
     EXPECT_TRUE(seen_rows[4]);
     EXPECT_TRUE(reader.close().ok());
+}
+
+TEST(LanceTableReaderSnapshotTest, ProfileReportsObservedSessionCacheMisses) {
+    LanceSessionManager::CacheStatistics before;
+    ASSERT_TRUE(LanceSessionManager::instance().get_cache_statistics(&before).ok());
+    const std::filesystem::path dataset_uri =
+            "./be/test/format_v2/table/lance/data/all_types.lance";
+    TQueryGlobals query_globals;
+    RuntimeState state(TQueryOptions(), query_globals);
+    RuntimeProfile profile("lance_session_cache_profile");
+    TFileScanRangeParams scan_params;
+    const Columns columns {projected_column("row_id", TYPE_BIGINT, false)};
+    LanceTableReader reader;
+    ASSERT_TRUE(init_reader(&reader, columns, &state, &profile, &scan_params).ok());
+    ASSERT_TRUE(prepare_range(&reader, make_latest_lance_range(dataset_uri)).ok());
+    TRuntimeProfileTree saved;
+    profile.to_thrift(&saved);
+    ASSERT_EQ("true", saved.nodes[0].info_strings.at("LanceSessionCacheStatsAvailable"));
+    LanceSessionManager::CacheStatistics after;
+    ASSERT_TRUE(LanceSessionManager::instance().get_cache_statistics(&after).ok());
+    for (const char* name : {"LanceSessionIndexCacheMisses", "LanceSessionMetadataCacheMisses"}) {
+        auto* counter = profile.get_counter(name);
+        ASSERT_NE(counter, nullptr) << name;
+        EXPECT_GE(counter->value(), 0) << name;
+    }
+    EXPECT_EQ(profile.get_counter("LanceSessionIndexCacheMisses")->value(),
+              after.index_cache_misses - before.index_cache_misses);
+    EXPECT_EQ(profile.get_counter("LanceSessionMetadataCacheMisses")->value(),
+              after.metadata_cache_misses - before.metadata_cache_misses);
+    const auto* scope = profile.get_info_string("LanceSessionCacheStatsScope");
+    ASSERT_NE(scope, nullptr);
+    EXPECT_NE(scope->find("concurrent"), std::string::npos);
+    const auto* available = profile.get_info_string("LanceSessionCacheStatsAvailable");
+    ASSERT_NE(available, nullptr);
+    EXPECT_EQ(*available, "true");
+    auto* misses = profile.get_counter("LanceSessionMetadataCacheMisses");
+    const auto before_close = misses->value();
+    ASSERT_TRUE(reader.close().ok());
+    EXPECT_EQ(misses->value(), before_close);
+}
+
+TEST(LanceTableReaderVectorSearchTest, ValidatesApproxModeBeforeOpeningDataset) {
+    TQueryGlobals globals;
+    RuntimeState state(TQueryOptions(), globals);
+    const Columns columns {projected_column("_distance", TYPE_FLOAT, true)};
+    for (const int value : {0, 1, 2, 3}) {
+        SCOPED_TRACE(value);
+        RuntimeProfile profile("lance_approx_mode_validation");
+        auto params = make_float32_vector_search_params({0.0F, 0.0F, 0.0F}, 2, 0);
+        params.lance_scan_params.external_search_request.vector_search_options.__set_approx_mode(
+                static_cast<TVectorApproxMode::type>(value));
+        LanceTableReader reader;
+        const auto status = init_reader(&reader, columns, &state, &profile, &params);
+        const bool valid = value >= 0 && value <= 2;
+        EXPECT_EQ(valid, status.ok()) << status.to_string();
+        if (!valid) {
+            EXPECT_NE(std::string::npos, status.to_string().find("approx_mode"));
+        }
+    }
+}
+
+TEST(LanceTableReaderVectorSearchTest, ApproxModesExecuteTheNativeScanner) {
+    const std::filesystem::path uri = "./be/test/format_v2/table/lance/data/all_types.lance";
+    LanceFixtureInfo fixture;
+    ASSERT_TRUE(get_fixture_info(uri, &fixture).ok());
+    const Columns columns {projected_column("row_id", TYPE_BIGINT, false),
+                           projected_column("_distance", TYPE_FLOAT, true)};
+    std::vector<std::pair<int64_t, float>> baseline;
+    for (int mode : {-1, static_cast<int>(TVectorApproxMode::FAST),
+                     static_cast<int>(TVectorApproxMode::NORMAL),
+                     static_cast<int>(TVectorApproxMode::ACCURATE)}) {
+        TQueryGlobals globals;
+        RuntimeState state(TQueryOptions(), globals);
+        RuntimeProfile profile("lance_approx_mode_scan");
+        auto params = make_float32_vector_search_params({0, 0, 0}, 2, 0);
+        if (mode >= 0) {
+            params.lance_scan_params.external_search_request.vector_search_options
+                    .__set_approx_mode(static_cast<TVectorApproxMode::type>(mode));
+        }
+        LanceTableReader reader;
+        ASSERT_TRUE(init_reader(&reader, columns, &state, &profile, &params).ok());
+        ASSERT_TRUE(
+                prepare_range(&reader, make_lance_range(uri, fixture.version, fixture.fragment_ids))
+                        .ok());
+        Block block;
+        add_output_columns(&block, columns);
+        const auto rows = read_vector_search_rows(&reader, &block);
+        ASSERT_EQ(2, rows.size());
+        // Approximation tunes ANN traversal, so a flat split must retain its exact candidates in every mode.
+        if (mode < 0) {
+            baseline = rows;
+        } else {
+            EXPECT_EQ(baseline, rows);
+        }
+        ASSERT_TRUE(reader.close().ok());
+    }
 }
 
 } // namespace doris::format::lance

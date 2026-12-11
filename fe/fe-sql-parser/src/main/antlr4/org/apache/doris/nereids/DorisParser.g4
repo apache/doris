@@ -694,6 +694,7 @@ showStatement
     | SHOW STORAGE POLICY (USING (FOR policy=identifierOrText)?)?                   #showStoragePolicy   
     | SHOW SQL_BLOCK_RULE (FOR ruleName=identifier)?                                #showSqlBlockRule
     | SHOW CREATE VIEW name=multipartIdentifier                                     #showCreateView
+    | SHOW VIEW DIALECTS FROM name=multipartIdentifier                              #showViewDialects
     | SHOW CREATE STORAGE VAULT identifier                                          #showCreateStorageVault
     | SHOW DATA TYPES                                                               #showDataTypes
     | SHOW DATA (ALL)? (FROM tableName=multipartIdentifier)?
@@ -2188,6 +2189,8 @@ dataType
     | AGG_STATE LT functionNameIdentifier
         LEFT_PAREN dataTypes+=dataTypeWithNullable
         (COMMA dataTypes+=dataTypeWithNullable)* RIGHT_PAREN GT     #aggStateDataType
+    | spatialType=(GEOMETRY | GEOGRAPHY) (LEFT_PAREN crs=STRING_LITERAL
+      (COMMA algorithm=STRING_LITERAL)? RIGHT_PAREN)?              #spatialDataType
     | primitiveColType (LEFT_PAREN (INTEGER_VALUE | ASTERISK)
       (COMMA INTEGER_VALUE)* RIGHT_PAREN)?                          #primitiveDataType
     ;
@@ -2227,6 +2230,7 @@ primitiveColType
     | type=IPV6
     | type=UUID
     | type=VARBINARY
+    | type=FILE
     | type=VARIANT
     | type=ALL
     ;
@@ -2463,6 +2467,8 @@ nonReserved
     | FUNCTION
     | GENERATED
     | GENERIC
+    | GEOGRAPHY
+    | GEOMETRY
     | GLOBAL
     | GRAPH
     | GROUPING
@@ -2710,6 +2716,7 @@ nonReserved
     | VERSIONS
     | VIEW
     | VIEWS
+    | DIALECTS
     | WARM
     | WARNINGS
     | WEEK

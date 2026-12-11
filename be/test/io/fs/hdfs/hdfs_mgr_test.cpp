@@ -28,6 +28,7 @@
 #include "common/kerberos/kerberos_ticket_mgr.h"
 #include "common/status.h"
 #include "io/fs/hdfs.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris::io {
@@ -164,9 +165,7 @@ TEST_F(HdfsMgrTest, GetOrCreateFsFailure) {
 // neither a connection nor a JVM. A plain HdfsMgr rather than the fixture's, because the mock
 // replaces exactly the method that carries the gate.
 TEST_F(HdfsMgrTest, GetOrCreateFsRefusesWhenJavaSupportIsDisabled) {
-    const bool old_enable_java_support = config::enable_java_support;
-    config::enable_java_support = false;
-    Defer defer {[&]() { config::enable_java_support = old_enable_java_support; }};
+    test::set_config(config::enable_java_support, false);
 
     HdfsMgr hdfs_mgr;
     THdfsParams params;

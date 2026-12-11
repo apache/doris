@@ -34,12 +34,33 @@ import java.util.Optional;
 import java.util.Set;
 
 public class ExternalView implements ViewIf {
-    private String viewText;
-    private ExternalTable externalTable;
+    private final String viewText;
+    private final ExternalTable externalTable;
+    private final boolean invokerPrivileges;
+    // The declared columns of the view version the statement binds; null when the table's schema applies.
+    private final List<Column> declaredColumns;
 
     public ExternalView(ExternalTable externalTable, String viewText) {
         this.viewText = viewText;
         this.externalTable = externalTable;
+        this.invokerPrivileges = false;
+        this.declaredColumns = null;
+    }
+
+    /**
+     * A view read through its connector's view metadata. The caller's privileges apply to what it reads, and its
+     * schema is the declared columns of the version this statement binds, not the table's cached schema, which
+     * can still describe an earlier version.
+     */
+    public ExternalView(ExternalTable externalTable, String viewText, List<Column> declaredColumns) {
+        this.viewText = viewText;
+        this.externalTable = externalTable;
+        this.invokerPrivileges = true;
+        this.declaredColumns = List.copyOf(declaredColumns);
+    }
+
+    public boolean usesInvokerPrivileges() {
+        return invokerPrivileges;
     }
 
     @Override
@@ -68,17 +89,17 @@ public class ExternalView implements ViewIf {
 
     @Override
     public List<Column> getFullSchema() {
-        return externalTable.getFullSchema();
+        return declaredColumns != null ? declaredColumns : externalTable.getFullSchema();
     }
 
     @Override
     public List<Column> getBaseSchema() {
-        return externalTable.getBaseSchema();
+        return declaredColumns != null ? declaredColumns : externalTable.getBaseSchema();
     }
 
     @Override
     public List<Column> getBaseSchema(boolean full) {
-        return externalTable.getBaseSchema();
+        return getBaseSchema();
     }
 
     @Override
@@ -88,7 +109,11 @@ public class ExternalView implements ViewIf {
 
     @Override
     public Column getColumn(String name) {
-        return externalTable.getColumn(name);
+        if (declaredColumns == null) {
+            return externalTable.getColumn(name);
+        }
+        return declaredColumns.stream().filter(column -> name.equalsIgnoreCase(column.getName()))
+                .findFirst().orElse(null);
     }
 
     @Override

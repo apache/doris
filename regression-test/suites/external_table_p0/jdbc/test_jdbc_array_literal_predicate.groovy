@@ -45,7 +45,7 @@ suite("test_jdbc_array_literal_predicate", "p0,external") {
         "type" = "jdbc",
         "user" = "${jdbcUser}",
         "password" = "${jdbcPassword}",
-        "jdbc_url" = "${context.config.jdbcUrl}",
+        "jdbc_url" = "${context.config.catalogJdbcUrl}",
         "driver_url" = "${driver_prefix}/mysql-connector-j-8.4.0.jar",
         "driver_class" = "com.mysql.cj.jdbc.Driver"
     )"""

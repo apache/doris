@@ -55,7 +55,8 @@ under the License.
           of the latter two means bumping this property as well (and fe-extension-spi means bumping
           all five families).
         -->
-        <connector.plugin.api.version>37.0</connector.plugin.api.version>
+        <!-- Add the versioned view metadata read API. -->
+        <connector.plugin.api.version>48.0</connector.plugin.api.version>
     </properties>
 
     <modules>

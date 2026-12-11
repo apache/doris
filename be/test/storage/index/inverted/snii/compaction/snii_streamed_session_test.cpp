@@ -52,6 +52,7 @@
 #include "storage/index/inverted/snii/writer/spimi_term_buffer.h"
 #include "storage/index/inverted/snii/writer/term_posting_source.h"
 #include "storage/index/inverted/snii/writer/term_posting_test_utils.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace {
@@ -395,22 +396,16 @@ Status begin_scoring_session_from_local_input(SniiCompoundWriter* compound,
 // unconditionally -- yet it was the one write path with no padding coverage. Both paths share
 // write_tail(), and the point of the test is to keep it that way: a divergence here would mean
 // compaction and load produce different images for the same input.
-TEST(SniiStreamedWriterSessionTest, StreamedContainerPadsIdenticallyToOrdinary) {
-    const int64_t saved_block = doris::config::file_cache_each_block_size;
-    const std::string saved_deploy_mode = doris::config::deploy_mode;
-    const std::string saved_cloud_unique_id = doris::config::cloud_unique_id;
-    doris::Defer restore {[&] {
-        doris::config::file_cache_each_block_size = saved_block;
-        doris::config::deploy_mode = saved_deploy_mode;
-        doris::config::cloud_unique_id = saved_cloud_unique_id;
-    }};
+DORIS_TEST_CONFIG(SniiStreamedWriterSessionTest, StreamedContainerPadsIdenticallyToOrdinary) {
     doris::config::cloud_unique_id.clear();
-
     // Measure the unpadded size first, outside cloud mode where nothing is padded, then pick a
     // block the gate must accept: the container spans at least kMinPaddingLeverage blocks (we start
     // the search at 2x that leverage and walk the block size up), and pad is asserted to be both due
     // and worth paying.
     doris::config::deploy_mode = "";
+}
+
+TEST(SniiStreamedWriterSessionTest, StreamedContainerPadsIdenticallyToOrdinary) {
     MemoryFile unpadded_file;
     assert_ok(write_streamed_index(representative_input(), &unpadded_file));
     const size_t unpadded = unpadded_file.data().size();
@@ -430,8 +425,8 @@ TEST(SniiStreamedWriterSessionTest, StreamedContainerPadsIdenticallyToOrdinary) 
     ASSERT_LT(2 * pad, block_size) << "the gate would decline this padding as not worth its cost";
     const auto block = static_cast<int64_t>(block_size);
 
-    doris::config::deploy_mode = "cloud";
-    doris::config::file_cache_each_block_size = block;
+    doris::test::set_config(doris::config::deploy_mode, "cloud");
+    doris::test::set_config(doris::config::file_cache_each_block_size, block);
     MemoryFile ordinary;
     MemoryFile streamed;
     assert_ok(write_ordinary_index(representative_input(), &ordinary));

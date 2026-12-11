@@ -50,6 +50,17 @@
 namespace doris::format {
 namespace {
 
+Status init_metadata_reader(hudi::HudiReader* reader, TFileScanRangeParams* scan_params = nullptr) {
+    // Schema and immutability tests prepare real splits, so init must establish filesystem state.
+    return reader->init({.projected_columns = {},
+                         .conjuncts = {},
+                         .format = FileFormat::PARQUET,
+                         .scan_params = scan_params,
+                         .io_ctx = nullptr,
+                         .runtime_state = nullptr,
+                         .scanner_profile = nullptr});
+}
+
 schema::external::TFieldPtr external_schema_field(std::string name, int32_t id,
                                                   std::vector<std::string> aliases = {}) {
     auto field = std::make_shared<schema::external::TField>();
@@ -127,10 +138,10 @@ TTableFormatFileDesc hudi_table_format_desc(std::optional<int64_t> schema_id) {
     return table_format_params;
 }
 
-class SlowInitTableReader final : public TableReader {
+class SlowInitTableReader final : public NativeTableReader {
 public:
     Status init(TableReadOptions&& options) override {
-        RETURN_IF_ERROR(TableReader::init(std::move(options)));
+        RETURN_IF_ERROR(NativeTableReader::init(std::move(options)));
         SCOPED_TIMER(_profile.total_timer);
         SCOPED_TIMER(_profile.init_timer);
         std::this_thread::sleep_for(std::chrono::milliseconds(30));
@@ -144,7 +155,7 @@ public:
     }
 };
 
-class RefreshTrackingTableReader final : public TableReader {
+class RefreshTrackingTableReader final : public NativeTableReader {
 public:
     Status prepare_split(const SplitReadOptions&) override { return Status::OK(); }
 
@@ -154,9 +165,9 @@ public:
                              std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot =
                                      nullptr) override {
         ++refresh_count;
-        return TableReader::refresh_conjuncts(std::move(conjuncts), condition_cache_digest,
-                                              all_runtime_filters_applied,
-                                              std::move(predicate_snapshot));
+        return NativeTableReader::refresh_conjuncts(std::move(conjuncts), condition_cache_digest,
+                                                    all_runtime_filters_applied,
+                                                    std::move(predicate_snapshot));
     }
 
     int refresh_count = 0;
@@ -187,7 +198,8 @@ TEST(HudiReaderTest, CustomParquetFactoryReusesScannerCounters) {
                              .io_ctx = nullptr,
                              .runtime_state = &state,
                              .scanner_profile = &profile,
-                             .parquet_profile_cache = &cache})
+                             .file_reader_services = std::make_shared<FileReaderServices>(
+                                     FileReaderServices {.parquet_profile_cache = &cache})})
                         .ok());
     reader._current_task = std::make_unique<ScanTask>();
     for (int i = 0; i < 2; ++i) {
@@ -219,7 +231,7 @@ TEST(HudiReaderTest, AnnotatesFileSchemaFromSplitHistorySchema) {
     });
 
     hudi::HudiReader reader;
-    reader.TEST_set_scan_params(&scan_params);
+    ASSERT_TRUE(init_metadata_reader(&reader, &scan_params).ok());
 
     SplitReadOptions split_options;
     split_options.current_range.__set_table_format_params(hudi_table_format_desc(100));
@@ -257,7 +269,7 @@ TEST(HudiReaderTest, FallsBackToByNameWhenSplitHistorySchemaIsMissing) {
     });
 
     hudi::HudiReader reader;
-    reader.TEST_set_scan_params(&scan_params);
+    ASSERT_TRUE(init_metadata_reader(&reader, &scan_params).ok());
 
     SplitReadOptions split_options;
     split_options.current_range.__set_table_format_params(hudi_table_format_desc(100));
@@ -302,7 +314,7 @@ TEST(HudiReaderTest, ResetsSplitSchemaIdBeforePreparingNextSplit) {
     });
 
     hudi::HudiReader reader;
-    reader.TEST_set_scan_params(&scan_params);
+    ASSERT_TRUE(init_metadata_reader(&reader, &scan_params).ok());
 
     SplitReadOptions split_with_schema_id;
     split_with_schema_id.current_range.__set_table_format_params(hudi_table_format_desc(100));
@@ -318,6 +330,7 @@ TEST(HudiReaderTest, ResetsSplitSchemaIdBeforePreparingNextSplit) {
 
 TEST(HudiReaderTest, NativeBaseFilesAreMarkedImmutableForPageCache) {
     hudi::HudiReader reader;
+    ASSERT_TRUE(init_metadata_reader(&reader).ok());
 
     for (const auto format : {FileFormat::PARQUET, FileFormat::ORC}) {
         SplitReadOptions split_options;
@@ -358,7 +371,7 @@ TEST(HudiHybridReaderTest, ForwardsLatePredicatesToActiveChild) {
                 child = tracking.get();
                 return tracking;
             },
-            [] { return std::make_unique<TableReader>(); });
+            [] { return std::make_unique<NativeTableReader>(); });
     ASSERT_TRUE(reader.init({
                                     .projected_columns = {},
                                     .conjuncts = {},
@@ -434,7 +447,7 @@ TEST(HudiHybridReaderTest, NativeCountStarReportsMetadataRowsThroughHybridReader
     bool eos = false;
     ASSERT_TRUE(reader.get_block(&block, &eos).ok());
     EXPECT_EQ(block.rows(), 3);
-    EXPECT_TRUE(reader.current_split_uses_metadata_count());
+    EXPECT_TRUE(reader.current_split_uses_aggregate_pushdown());
 
     ASSERT_TRUE(reader.close().ok());
     std::filesystem::remove_all(test_dir);

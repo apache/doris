@@ -111,13 +111,17 @@ std::shared_ptr<FileReader> FDCache::get_file_reader(const AccessKeyAndOffset& k
 
 void FDCache::insert_file_reader(const AccessKeyAndOffset& key,
                                  std::shared_ptr<FileReader> file_reader) {
-    if (config::file_cache_max_file_reader_cache_size == 0) [[unlikely]] {
+    // Read once: the capacity is a mutable config.
+    const int64_t capacity = config::file_cache_max_file_reader_cache_size;
+    if (capacity == 0) [[unlikely]] {
         return;
     }
     std::lock_guard wlock(_mtx);
 
     if (auto iter = _file_name_to_reader.find(key); iter == _file_name_to_reader.end()) {
-        if (config::file_cache_max_file_reader_cache_size == _file_reader_list.size()) {
+        // Evict down to the capacity rather than one reader: the capacity may have been lowered
+        // since the cache last filled up.
+        while (_file_reader_list.size() >= static_cast<size_t>(capacity)) {
             _file_name_to_reader.erase(_file_reader_list.back().first);
             _file_reader_list.pop_back();
         }
@@ -156,7 +160,14 @@ Status FSFileCacheStorage::init(BlockFileCache* mgr) {
             metrics_prefix, "file_cache_leak_removed_files_cnt");
     _cache_base_path = mgr->_cache_base_path;
     _mgr = mgr;
-    _meta_store = std::make_unique<CacheBlockMetaStore>(_cache_base_path + "/meta", 10000);
+    _meta_store = std::make_unique<CacheBlockMetaStore>(_cache_base_path + "/meta");
+    // The policies known before the restart, so the blocks below are judged by them as they load.
+    auto* policy_registry = TabletCachePolicyRegistry::instance();
+    _meta_store->for_each_tablet_policy(
+            [policy_registry](int64_t tablet_id, const TabletCachePolicy& policy) {
+                policy_registry->restore(tablet_id, policy);
+            });
+    policy_registry->add_store(_meta_store.get());
     _cache_background_load_thread = std::thread([this, mgr]() {
         try {
             auto mem_tracker = MemTrackerLimiter::create_shared(
@@ -302,11 +313,8 @@ Status FSFileCacheStorage::finalize(const FileCacheKey& key, const size_t size) 
         std::lock_guard lock(shard.mtx);
         auto iter = shard.map.find(file_writer_map_key);
         if (iter == shard.map.end()) {
-            return Status::InternalError(
-                    "file cache finalize missing writer, hash={}, offset={}, type={}, "
-                    "expiration={}",
-                    key.hash.to_string(), key.offset, cache_type_to_string(key.meta.type),
-                    key.meta.expiration_time);
+            return Status::InternalError("file cache finalize missing writer, hash={}, offset={}",
+                                         key.hash.to_string(), key.offset);
         }
         file_writer = std::move(iter->second);
         shard.map.erase(iter);
@@ -322,7 +330,9 @@ Status FSFileCacheStorage::finalize(const FileCacheKey& key, const size_t size) 
     }
 
     BlockMetaKey mkey(key.meta.tablet_id, UInt128Wrapper(key.hash), key.offset);
-    BlockMeta meta(key.meta.type, size, key.meta.expiration_time);
+    // The class, not the queue: whether the block is protected is recomputed from its tablet.
+    // The deadline it was written with is still recorded for a downgraded BE, which goes by it.
+    BlockMeta meta(key.meta.cache_class, size, key.meta.expiration_time);
     _meta_store->put(mkey, meta);
 
     return Status::OK();
@@ -386,7 +396,14 @@ Status FSFileCacheStorage::get_or_open_file_reader(const FileCacheKey& key,
         return st;
     }
     if (!st.ok()) {
-        const std::string v2_dir = get_path_in_local_cache_v2(key.hash, key.meta.expiration_time);
+        uint64_t expiration_time;
+        {
+            // Startup recovery can still be filling in a restored block's deadline.
+            SCOPED_CACHE_LOCK(_mgr->_mutex, _mgr);
+            expiration_time = key.meta.expiration_time;
+            TEST_SYNC_POINT_CALLBACK("FSFileCacheStorage::v2_deadline_snapshot");
+        }
+        const std::string v2_dir = get_path_in_local_cache_v2(key.hash, expiration_time);
         auto candidates = get_path_in_local_cache_all_candidates(v2_dir, key.offset);
         for (auto& candidate : candidates) {
             st = fs->open_file(candidate, file_reader);
@@ -415,22 +432,25 @@ Status FSFileCacheStorage::remove(const FileCacheKey& key) {
     RETURN_IF_ERROR(fs->delete_file(v3_file));
     // return OK not means the file is deleted, it may be not exist
 
-    std::string v2_dir;
-    { // try to detect the file with old v2 format
-        v2_dir = get_path_in_local_cache_v2(key.hash, key.meta.expiration_time);
-        const std::string v2_file = get_path_in_local_cache_v2(v2_dir, key.offset, key.meta.type);
-        RETURN_IF_ERROR(fs->delete_file(v2_file));
-    }
-
     BlockMetaKey mkey(key.meta.tablet_id, UInt128Wrapper(key.hash), key.offset);
     _meta_store->delete_key(mkey);
+
+    // A block left in the old v2 layout. Its file name suffix records the type it was written
+    // as, which need not be the queue it is in now, so every suffix is tried.
+    const std::string v2_dir = get_path_in_local_cache_v2(key.hash, key.meta.expiration_time);
     std::vector<FileInfo> files;
     bool exists {false};
-    RETURN_IF_ERROR(fs->list(v2_dir, true, &files, &exists));
-    if (exists && files.empty()) {
-        auto st = fs->delete_empty_directory(v2_dir);
-        if (!st.ok()) {
-            LOG_WARNING("failed to remove cache directory {}", v2_dir).error(st);
+    RETURN_IF_ERROR(fs->exists(v2_dir, &exists));
+    if (exists) {
+        for (const auto& v2_file : get_path_in_local_cache_all_candidates(v2_dir, key.offset)) {
+            RETURN_IF_ERROR(fs->delete_file(v2_file));
+        }
+        RETURN_IF_ERROR(fs->list(v2_dir, true, &files, &exists));
+        if (exists && files.empty()) {
+            auto st = fs->delete_empty_directory(v2_dir);
+            if (!st.ok()) {
+                LOG_WARNING("failed to remove cache directory {}", v2_dir).error(st);
+            }
         }
     }
 
@@ -442,17 +462,6 @@ Status FSFileCacheStorage::remove(const FileCacheKey& key) {
         if (!st.ok()) {
             LOG_WARNING("failed to remove cache directory {}", v3_dir).error(st);
         }
-    }
-    return Status::OK();
-}
-
-Status FSFileCacheStorage::change_key_meta_type(const FileCacheKey& key, const FileCacheType type,
-                                                const size_t size) {
-    // file operation
-    if (key.meta.type != type) {
-        BlockMetaKey mkey(key.meta.tablet_id, UInt128Wrapper(key.hash), key.offset);
-        BlockMeta meta(type, size, key.meta.expiration_time);
-        _meta_store->put(mkey, meta);
     }
     return Status::OK();
 }
@@ -778,7 +787,7 @@ Status FSFileCacheStorage::parse_filename_suffix_to_cache_type(
 
 bool FSFileCacheStorage::handle_already_loaded_block(
         BlockFileCache* mgr, const UInt128Wrapper& hash, size_t offset, size_t new_size,
-        int64_t tablet_id, std::lock_guard<std::mutex>& cache_lock) const {
+        const CacheContext& loaded, std::lock_guard<std::mutex>& cache_lock) const {
     auto file_it = mgr->_files.find(hash);
     if (file_it == mgr->_files.end()) {
         return false;
@@ -790,8 +799,11 @@ bool FSFileCacheStorage::handle_already_loaded_block(
     }
 
     auto block = cell_it->second.file_block;
-    if (tablet_id != 0 && block->tablet_id() == 0) {
-        block->set_tablet_id(tablet_id);
+    if (loaded.tablet_id != 0 && block->tablet_id() == 0) {
+        // Restored from an LRU dump, which records neither the tablet nor the class; the queue
+        // the dump put it in is only a guess until both are known.
+        mgr->complete_loaded_cell(cell_it->second, loaded.tablet_id, loaded.cache_type,
+                                  static_cast<uint64_t>(loaded.expiration_time), cache_lock);
     }
 
     size_t old_size = block->range().size();
@@ -810,8 +822,8 @@ void FSFileCacheStorage::load_cache_info_into_memory_from_fs(BlockFileCache* mgr
 
         auto f = [&](const BatchLoadArgs& args) {
             // in async load mode, a cell may be added twice.
-            if (handle_already_loaded_block(_mgr, args.hash, args.offset, args.size,
-                                            args.ctx.tablet_id, cache_lock)) {
+            if (handle_already_loaded_block(_mgr, args.hash, args.offset, args.size, args.ctx,
+                                            cache_lock)) {
                 return;
             }
             // if the file is tmp, it means it is the old file and it should be removed
@@ -1001,8 +1013,8 @@ void FSFileCacheStorage::load_cache_info_into_memory_from_db(BlockFileCache* mgr
 
         auto f = [&](const BatchLoadArgs& args) {
             // in async load mode, a cell may be added twice.
-            if (handle_already_loaded_block(_mgr, args.hash, args.offset, args.size,
-                                            args.ctx.tablet_id, cache_lock)) {
+            if (handle_already_loaded_block(_mgr, args.hash, args.offset, args.size, args.ctx,
+                                            cache_lock)) {
                 return;
             }
             mgr->add_cell(args.hash, args.ctx, args.offset, args.size, FileBlock::State::DOWNLOADED,
@@ -1236,6 +1248,9 @@ FSFileCacheStorage::~FSFileCacheStorage() {
         _cache_background_load_thread.join();
     }
     stop_leak_cleaner();
+    if (_meta_store) {
+        TabletCachePolicyRegistry::instance()->remove_store(_meta_store.get());
+    }
 }
 
 size_t FSFileCacheStorage::estimate_file_count_from_inode() const {
@@ -1542,8 +1557,16 @@ void FSFileCacheStorage::start_leak_cleaner(BlockFileCache* mgr) {
 }
 
 void FSFileCacheStorage::stop_leak_cleaner() {
-    _stop_leak_cleaner.store(true, std::memory_order_relaxed);
+    {
+        // The loop checks the flag under this mutex right before it waits. Setting the flag
+        // without the mutex could land, with the notification, between that check and the wait:
+        // the loop would miss the notification and sleep a whole scan interval, and so would the
+        // join() below.
+        std::lock_guard<std::mutex> lock(_leak_cleaner_mutex);
+        _stop_leak_cleaner.store(true, std::memory_order_relaxed);
+    }
     _leak_cleaner_cv.notify_all();
+    TEST_SYNC_POINT("FSFileCacheStorage::stop_leak_cleaner::notified");
     if (_cache_leak_cleaner_thread.joinable()) {
         _cache_leak_cleaner_thread.join();
     }
@@ -1561,11 +1584,15 @@ void FSFileCacheStorage::leak_cleaner_loop() {
     int64_t initial_delay = dist(rng);
     TEST_SYNC_POINT_CALLBACK("FSFileCacheStorage::leak_cleaner_loop::initial_delay",
                              &initial_delay);
+    // Called with _leak_cleaner_mutex held, before each wait.
+    auto stop_requested = [this]() {
+        bool stop = _stop_leak_cleaner.load(std::memory_order_relaxed);
+        TEST_SYNC_POINT_CALLBACK("FSFileCacheStorage::leak_cleaner_loop::stop_checked", &stop);
+        return stop;
+    };
     if (initial_delay > 0) {
         std::unique_lock<std::mutex> lock(_leak_cleaner_mutex);
-        _leak_cleaner_cv.wait_for(lock, std::chrono::seconds(initial_delay), [this]() {
-            return _stop_leak_cleaner.load(std::memory_order_relaxed);
-        });
+        _leak_cleaner_cv.wait_for(lock, std::chrono::seconds(initial_delay), stop_requested);
         lock.unlock();
         if (_stop_leak_cleaner.load(std::memory_order_relaxed)) {
             return;
@@ -1577,9 +1604,7 @@ void FSFileCacheStorage::leak_cleaner_loop() {
         TEST_SYNC_POINT_CALLBACK("FSFileCacheStorage::leak_cleaner_loop::interval", &interval_s);
         auto interval = std::chrono::seconds(interval_s);
         std::unique_lock<std::mutex> lock(_leak_cleaner_mutex);
-        _leak_cleaner_cv.wait_for(lock, interval, [this]() {
-            return _stop_leak_cleaner.load(std::memory_order_relaxed);
-        });
+        _leak_cleaner_cv.wait_for(lock, interval, stop_requested);
         lock.unlock();
         if (_stop_leak_cleaner.load(std::memory_order_relaxed)) {
             break;

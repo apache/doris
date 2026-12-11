@@ -18,6 +18,9 @@
 #pragma once
 
 #include "common/cast_set.h"
+#include "core/assert_cast.h"
+#include "core/column/column_vector.h"
+#include "core/data_type/storage_field_type.h"
 #include "storage/field_type.h"           // for FieldType
 #include "storage/segment/options.h"      // for PageBuilderOptions/PageDecoderOptions
 #include "storage/segment/page_builder.h" // for PageBuilder
@@ -31,6 +34,10 @@ namespace doris {
 namespace segment_v2 {
 
 static constexpr size_t RLE_PAGE_HEADER_SIZE = 4;
+
+template <FieldType Type>
+inline constexpr int RLE_PAGE_BIT_WIDTH =
+        Type == FieldType::OLAP_FIELD_TYPE_BOOL ? 1 : TypeTraits<Type>::size * 8;
 
 // RLE builder for generic integer and bool types. What is missing is some way
 // to enforce that this can only be instantiated for INT and BOOL types.
@@ -60,17 +67,7 @@ public:
     friend class PageBuilderHelper<Self>;
 
     Status init() override {
-        switch (Type) {
-        case FieldType::OLAP_FIELD_TYPE_BOOL: {
-            _bit_width = 1;
-            break;
-        }
-        default: {
-            _bit_width = SIZE_OF_TYPE * 8;
-            break;
-        }
-        }
-        _rle_encoder = new RleEncoder<CppType>(&_buf, _bit_width);
+        _rle_encoder = new RleEncoder<CppType>(&_buf, RLE_PAGE_BIT_WIDTH<Type>);
         return reset();
     }
 
@@ -123,11 +120,7 @@ public:
 
 private:
     RlePageBuilder(const PageBuilderOptions& options)
-            : _options(options),
-              _count(0),
-              _finished(false),
-              _bit_width(0),
-              _rle_encoder(nullptr) {}
+            : _options(options), _count(0), _finished(false), _rle_encoder(nullptr) {}
 
     typedef typename TypeTraits<Type>::CppType CppType;
     static constexpr size_t SIZE_OF_TYPE = TypeTraits<Type>::size;
@@ -135,7 +128,6 @@ private:
     PageBuilderOptions _options;
     size_t _count;
     bool _finished;
-    int _bit_width;
     RleEncoder<CppType>* _rle_encoder = nullptr;
     faststring _buf;
     uint64_t _raw_data_size = 0;
@@ -145,12 +137,7 @@ template <FieldType Type>
 class RlePageDecoder : public PageDecoder {
 public:
     RlePageDecoder(Slice slice, const PageDecoderOptions& options)
-            : _data(slice),
-              _options(options),
-              _parsed(false),
-              _num_elements(0),
-              _cur_index(0),
-              _bit_width(0) {}
+            : _data(slice), _options(options), _parsed(false), _num_elements(0), _cur_index(0) {}
 
     Status init() override {
         CHECK(!_parsed);
@@ -162,20 +149,9 @@ public:
 
         _parsed = true;
 
-        switch (Type) {
-        case FieldType::OLAP_FIELD_TYPE_BOOL: {
-            _bit_width = 1;
-            break;
-        }
-        default: {
-            _bit_width = SIZE_OF_TYPE * 8;
-            break;
-        }
-        }
-
-        _rle_decoder =
-                RleDecoder<CppType>((uint8_t*)_data.data + RLE_PAGE_HEADER_SIZE,
-                                    cast_set<int>(_data.size - RLE_PAGE_HEADER_SIZE), _bit_width);
+        _rle_decoder = RleDecoder<CppType>((uint8_t*)_data.data + RLE_PAGE_HEADER_SIZE,
+                                           cast_set<int>(_data.size - RLE_PAGE_HEADER_SIZE),
+                                           RLE_PAGE_BIT_WIDTH<Type>);
 
         RETURN_IF_ERROR(seek_to_position_in_page(0));
         return Status::OK();
@@ -204,7 +180,7 @@ public:
         } else {
             _rle_decoder = RleDecoder<CppType>((uint8_t*)_data.data + RLE_PAGE_HEADER_SIZE,
                                                cast_set<int>(_data.size - RLE_PAGE_HEADER_SIZE),
-                                               _bit_width);
+                                               RLE_PAGE_BIT_WIDTH<Type>);
             _rle_decoder.Skip(pos);
         }
         _cur_index = pos;
@@ -219,16 +195,20 @@ public:
         }
 
         size_t to_fetch = std::min(*n, static_cast<size_t>(_num_elements - _cur_index));
-        size_t remaining = to_fetch;
-        bool result = false;
-        CppType value;
-        while (remaining > 0) {
-            result = _rle_decoder.Get(&value);
-            DCHECK(result);
-            dst->insert_data((char*)(&value), SIZE_OF_TYPE);
-            remaining--;
-        }
-
+        using Column = ColumnVector<storage_field_type_to_primitive_type(Type)>;
+        auto& data = assert_cast<Column&>(*dst).get_data();
+        const size_t new_size = data.size() + to_fetch;
+        auto decoder = _rle_decoder;
+        RETURN_IF_CATCH_EXCEPTION({
+            data.reserve(new_size);
+            const size_t decoded = decoder.get_values(data.end(), to_fetch);
+            if (UNLIKELY(decoded != to_fetch)) {
+                return Status::Corruption("Truncated RLE page: expected {} values, got {}",
+                                          to_fetch, decoded);
+            }
+        });
+        data.resize_assume_reserved(new_size);
+        _rle_decoder = decoder;
         _cur_index += to_fetch;
         *n = to_fetch;
         return Status::OK();
@@ -279,7 +259,6 @@ private:
     bool _parsed;
     uint32_t _num_elements;
     size_t _cur_index;
-    int _bit_width;
     RleDecoder<CppType> _rle_decoder;
 };
 

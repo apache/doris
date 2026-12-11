@@ -19,6 +19,7 @@ package org.apache.doris.connector.paimon;
 
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
+import org.apache.doris.thrift.TPaimonTableDesc;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.BinaryRow;
@@ -38,6 +39,7 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.JsonSerdeUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -238,13 +240,38 @@ public class PaimonRustReaderSelectorTest {
         options.put(CoreOptions.SCAN_MODE.key(), "from-snapshot");
         options.put(CoreOptions.SCAN_MANIFEST_PARALLELISM.key(), "17");
         FileStoreTable table = table(fileLocation("branch-metadata"), options, DataTypes.INT());
-        PaimonScanPlanProvider.RustScanMetadata metadata = PaimonScanPlanProvider.RustScanMetadata.from(table);
-        TableSchema schema = org.apache.paimon.utils.JsonSerdeUtil.fromJson(metadata.schemaJson, TableSchema.class);
-        Assertions.assertEquals("audit", metadata.branch);
-        Assertions.assertEquals(table.location().toString(), metadata.tableLocation);
+        TPaimonTableDesc metadata =
+                PaimonTableDescriptor.describeForScan(table, "db", "t", Collections.emptyMap());
+        TableSchema schema = JsonSerdeUtil.fromJson(metadata.getSchemaJson(), TableSchema.class);
+        Assertions.assertEquals("audit", metadata.getBranch());
+        Assertions.assertEquals(table.location().toString(), metadata.getTablePath());
         Assertions.assertEquals("17", schema.options().get(CoreOptions.SCAN_MANIFEST_PARALLELISM.key()));
         Assertions.assertFalse(schema.options().containsKey(CoreOptions.SCAN_SNAPSHOT_ID.key()));
         Assertions.assertFalse(schema.options().containsKey(CoreOptions.SCAN_MODE.key()));
+    }
+
+    @Test
+    public void exactVectorReadOverridesFastOnlyInTheTransportedSchema() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put("vector-index.search-mode", "fast");
+        options.put(CoreOptions.BRANCH.key(), "audit");
+        options.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), "7");
+        FileStoreTable table = table(fileLocation("exact-vector-metadata"), options, DataTypes.INT());
+        TPaimonTableDesc original =
+                PaimonTableDescriptor.describeForScan(table, "db", "t", Collections.emptyMap());
+        TPaimonTableDesc exact =
+                PaimonScanPlanProvider.vectorTableDescriptor(original, false);
+        TableSchema schema = JsonSerdeUtil.fromJson(exact.getSchemaJson(), TableSchema.class);
+        Assertions.assertEquals("full", schema.options().get("vector-index.search-mode"));
+        Assertions.assertEquals("audit", exact.getBranch());
+        Assertions.assertEquals(table.schema().id(), schema.id());
+        Assertions.assertFalse(schema.options().containsKey(CoreOptions.SCAN_SNAPSHOT_ID.key()));
+        Assertions.assertEquals("fast", table.options().get("vector-index.search-mode"));
+        TableSchema ordinary = JsonSerdeUtil.fromJson(
+                original.getSchemaJson(), TableSchema.class);
+        Assertions.assertEquals("fast", ordinary.options().get("vector-index.search-mode"));
+        Assertions.assertSame(original, PaimonScanPlanProvider.vectorTableDescriptor(original, true));
+        Assertions.assertEquals(original.getStorageOptions(), exact.getStorageOptions());
     }
 
     private String fileLocation(String name) throws Exception {

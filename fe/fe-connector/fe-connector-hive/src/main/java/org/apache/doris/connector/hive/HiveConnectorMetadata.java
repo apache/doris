@@ -30,7 +30,9 @@ import org.apache.doris.connector.hms.HmsPartitionBatchStats;
 import org.apache.doris.connector.hms.HmsPartitionFilterSaturatedException;
 import org.apache.doris.connector.hms.HmsPartitionInfo;
 import org.apache.doris.connector.hms.HmsTableInfo;
+import org.apache.doris.connector.hms.HmsTableInfo.RelationKind;
 import org.apache.doris.connector.hms.HmsTypeMapping;
+import org.apache.doris.connector.hms.HmsViewText;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorColumn;
@@ -46,6 +48,7 @@ import org.apache.doris.connector.spi.ConnectorTableNotFoundException;
 import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
 import org.apache.doris.connector.spi.ConnectorViewDefinition;
+import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.BranchChange;
 import org.apache.doris.connector.spi.ddl.ConnectorBucketSpec;
@@ -79,20 +82,17 @@ import org.apache.doris.thrift.THiveTable;
 import org.apache.doris.thrift.TTableDescriptor;
 import org.apache.doris.thrift.TTableType;
 
-import com.google.gson.Gson;
-import com.google.gson.JsonObject;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.math.BigDecimal;
-import java.nio.charset.StandardCharsets;
 import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Base64;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -211,14 +211,6 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     // a Hive view carries tableType VIRTUAL_VIEW.
     private static final String VIRTUAL_VIEW_TABLE_TYPE = "VIRTUAL_VIEW";
 
-    // Presto/Trino view markers, replicating legacy HMSExternalTable.getViewText / parseTrinoViewDefinition. A
-    // Presto/Trino-authored hive view stores the bare sentinel as its expanded text (skipped) and the real
-    // definition as base64-encoded JSON inside the original text ("/* Presto View: <base64> */").
-    private static final String PRESTO_VIEW_EXPANDED_SENTINEL = "/* Presto View */";
-    private static final String PRESTO_VIEW_PREFIX = "/* Presto View: ";
-    private static final String PRESTO_VIEW_SUFFIX = " */";
-    private static final String PRESTO_VIEW_ORIGINAL_SQL_KEY = "originalSql";
-
     // Placeholder SQL dialect for a hive view. fe-core never reads ConnectorViewDefinition.getDialect() (the
     // view body is converted by the session dialect in BindRelation.parseAndAnalyzeExternalView), but the DTO
     // requires a non-null value; legacy getSqlDialect was likewise never consumed by the query path.
@@ -264,13 +256,17 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     };
 
     private final HmsClient hmsClient;
+    // iceberg.view.dialect-mode=true: classify HMS objects by their markers and read Iceberg views through the
+    // Iceberg sibling. Off keeps the original rule, under which any object carrying view text is a Hive view.
+    private final boolean viewDialectMode;
     // Carries the fe-core-injected environment (getEnvironment()) with the FE-global CREATE TABLE defaults
     // (hive_default_file_format / enable_create_hive_bucket_table / doris_version) that the plugin cannot
     // read from FE Config. The default getEnvironment() is an empty map, so direct-construction tests that
     // pass a bare context degrade to the hard-coded fallbacks in createTable.
     private final ConnectorContext context;
-    // Supplies the embedded iceberg SIBLING connector BY TYPE, for the getTableHandle ICEBERG divert only (an
-    // iceberg-detected table has no handle yet to route by, so the sibling is force-built and asked directly).
+    // Supplies the embedded iceberg SIBLING connector BY TYPE, for the getTableHandle ICEBERG divert (an
+    // iceberg-detected table has no handle yet to route by, so the sibling is force-built and asked directly) and,
+    // with iceberg.view.dialect-mode, for reading and dropping Iceberg views through their Iceberg metadata.
     // Lazy: HiveConnector.getOrCreateIcebergSibling builds it only on first use, so a pure-hive query never
     // triggers it. Used ONLY through the parent-first Connector / ConnectorMetadata interfaces — its concrete
     // iceberg types are never cast here (cross-loader CCE).
@@ -337,6 +333,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
             HiveFileListingCache fileListingCache,
             ConnectorMetadataCache<List<ConnectorPartitionInfo>> partitionViewCache) {
         this.hmsClient = hmsClient;
+        this.viewDialectMode = properties.viewDialectModeEnabled();
         this.context = context;
         this.icebergSiblingSupplier = icebergSiblingSupplier;
         this.hudiSiblingSupplier = hudiSiblingSupplier;
@@ -366,8 +363,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     }
 
     /**
-     * The embedded iceberg sibling's metadata resolved BY TYPE, for the getTableHandle ICEBERG divert only (an
-     * iceberg-detected table has no handle yet, so the sibling is force-built and asked directly). Routed through
+     * The embedded Iceberg sibling's metadata for HMS relations identified before handle resolution. Routed through
      * {@link #memoizedSiblingMetadata} under {@link SiblingOwner#ICEBERG_LABEL}, so the divert and the same
      * statement's later per-handle forwards share ONE iceberg metadata instance. The returned metadata and any
      * handle it produces are used ONLY through the parent-first SPI interfaces and MUST NOT be cast.
@@ -467,7 +463,13 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
         if (tableInfo == null) {
             return Optional.empty();
         }
-        HiveTableType tableType = HiveTableFormatDetector.detect(tableInfo);
+        RelationKind relationKind = relationKind(tableInfo);
+        if (relationKind == RelationKind.ICEBERG_VIEW) {
+            // Read through its Iceberg metadata, never scanned.
+            return Optional.empty();
+        }
+        HiveTableType tableType = viewDialectMode && relationKind != RelationKind.TABLE
+                ? HiveTableType.UNKNOWN : HiveTableFormatDetector.detect(tableInfo);
         // Foreign-handle divert: an iceberg-on-HMS or hudi-on-HMS table registered in this HMS catalog is served by
         // the embedded iceberg / hudi SIBLING connector, not by hive. Return the sibling's OWN table handle (the
         // raw foreign iceberg/hudi handle) verbatim — NOT a HiveTableHandle stamped ICEBERG/HUDI — so the sibling's
@@ -490,7 +492,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
         // short-circuits: legacy returns true for a view before the format check — a view has no data files so
         // its (usually null) input format is irrelevant, and it is served through the view SPI, not the scan
         // path, so its handle keeps the UNKNOWN type (never scanned) rather than being rejected here.
-        if (tableType == HiveTableType.UNKNOWN && !isViewTable(tableInfo)) {
+        if (tableType == HiveTableType.UNKNOWN && relationKind == RelationKind.TABLE) {
             String inputFormat = tableInfo.getInputFormat();
             throw new DorisConnectorException(inputFormat == null
                     ? "remote table's storage input format is null"
@@ -521,6 +523,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
                 .sdParameters(tableInfo.getSdParameters())
                 .tableParameters(tableInfo.getParameters())
                 .firstColumnIsString(firstColumnIsString(tableInfo))
+                .avroStringCoercionColumns(HiveAvroSchemaPolicy.stringCoercionColumns(tableInfo.getColumns()))
                 .build();
         return Optional.of(handle);
     }
@@ -746,72 +749,136 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
         return desc;
     }
 
-    // ========== ConnectorTableOps: Views ==========
+    // ========== ConnectorViewOps ==========
 
     /**
-     * Whether {@code dbName.viewName} is a hive VIEW, a connector-side port of legacy
-     * {@code HMSExternalTable.isView}: the authoritative signal is the PRESENCE OF VIEW TEXT
-     * ({@code viewOriginalText} or {@code viewExpandedText} set), not the {@code tableType} — a hive view
-     * always carries view text and a base table never does. Consumed by {@code PluginDrivenExternalTable}
-     * to resolve {@code isView()} (only when the connector declares {@link ConnectorCapability#SUPPORTS_VIEW})
-     * and by {@code PluginDrivenExternalCatalog.dropTable} to route a DROP onto {@link #dropView}; returning
-     * {@code false} for a base table is exactly what keeps a normal DROP TABLE on the table-handle path. This
-     * uses the same single {@code getTable} the caller path needs and does NOT wrap in an auth context
-     * (ThriftHmsClient authenticates internally, unlike the iceberg connector). A missing table is not a view.
-     *
-     * <p>Distinct from the {@code tableType}-based {@link #isView(HmsTableInfo)} the Top-N gate uses: that gate
-     * only excludes views from an optimization (a tableType proxy is adequate there and its unit test relies on
-     * it), whereas this view signal must be the legacy-exact text predicate so {@link #getViewDefinition} is
-     * only reached when the text needed to build the view SQL exists.
+     * Whether {@code dbName.viewName} is a view. Without {@code iceberg.view.dialect-mode} this is the original
+     * port of legacy {@code HMSExternalTable.isView}: an object carrying view text is a view, and any metastore
+     * failure, including a missing object, answers {@code false}. In dialect mode the HMS markers classify the
+     * object, an Iceberg view counts as a view with or without a copy of its SQL, and only a missing object
+     * answers {@code false}; other failures propagate and fail the statement instead of answering {@code false}.
      */
     @Override
     public boolean viewExists(ConnectorSession session, String dbName, String viewName) {
+        if (!viewDialectMode) {
+            try {
+                return relationKind(hmsClient.getTable(dbName, viewName)) != RelationKind.TABLE;
+            } catch (HmsClientException e) {
+                LOG.debug("View existence check: '{}.{}' not found: {}", dbName, viewName, e.getMessage());
+                return false;
+            }
+        }
         try {
-            return isViewTable(hmsClient.getTable(dbName, viewName));
+            return loadViewRelation(session, dbName, viewName).getRelationKind() != RelationKind.TABLE;
         } catch (HmsClientException e) {
-            LOG.debug("View existence check: '{}.{}' not found: {}", dbName, viewName, e.getMessage());
-            return false;
+            if (ExceptionUtils.indexOfType(e, ConnectorTableNotFoundException.class) >= 0) {
+                return false;
+            }
+            throw e;
         }
     }
 
     /**
-     * Loads the stored definition of a hive view, a connector-side port of legacy
-     * {@code HMSExternalTable.getViewText} plus the view-column half of {@code initHiveSchema}. ONE
-     * {@code hmsClient.getTable} supplies both the SQL body (via {@link #resolveViewText}) and the view's
-     * columns — a hive view exposes ordinary columns from its StorageDescriptor, built exactly like a base
-     * table's data columns. fe-core ({@code PluginDrivenExternalTable.initSchema}) takes a view's columns
-     * SOLELY from here (it never calls {@code getTableSchema} for a view), so the column list is non-empty for
-     * a real view. The {@code dialect} is a required-non-null placeholder fe-core never reads. Callers gate on
-     * {@link #viewExists}, so the view text is present; a defensive fail-loud guards the pathological
-     * empty-text case rather than letting the DTO constructor NPE.
+     * Loads a view's stored definition. Without dialect mode every view is read as a Hive view: its SQL is the
+     * view text in the metastore (for an Iceberg view, the copy Iceberg keeps there) and its columns are the
+     * metastore columns, a port of legacy {@code HMSExternalTable.getViewText} plus the view half of
+     * {@code initHiveSchema}. In dialect mode an Iceberg view is read through the Iceberg sibling instead.
      */
     @Override
     public ConnectorViewDefinition getViewDefinition(ConnectorSession session, String dbName, String viewName) {
-        HmsTableInfo tableInfo = hmsClient.getTable(dbName, viewName);
-        String sql = resolveViewText(tableInfo);
-        if (sql == null) {
-            throw new DorisConnectorException(
-                    "Hive view " + dbName + "." + viewName + " has no view definition text");
+        if (!viewDialectMode) {
+            HmsTableInfo tableInfo = hmsClient.getTable(dbName, viewName);
+            String sql = HmsViewText.resolveViewText(tableInfo);
+            if (sql == null) {
+                throw new DorisConnectorException(
+                        "Hive view " + dbName + "." + viewName + " has no view definition text");
+            }
+            return new ConnectorViewDefinition(sql, HIVE_VIEW_DIALECT, buildColumns(tableInfo));
         }
-        List<ConnectorColumn> columns = buildColumns(tableInfo);
-        return new ConnectorViewDefinition(sql, HIVE_VIEW_DIALECT, columns);
+        HmsTableInfo relation = loadViewRelation(session, dbName, viewName);
+        return switch (relation.getRelationKind()) {
+            case ICEBERG_VIEW -> withIcebergViewMetadata(session,
+                    metadata -> metadata.getViewDefinition(session, dbName, viewName));
+            case HIVE_VIEW -> readHiveViewDefinition(relation);
+            case TABLE -> throw new DorisConnectorException(dbName + "." + viewName + " is not a view");
+        };
+    }
+
+    @Override
+    public ConnectorViewMetadata getViewMetadata(ConnectorSession session, String dbName, String viewName) {
+        if (!viewDialectMode) {
+            return ConnectorMetadata.super.getViewMetadata(session, dbName, viewName);
+        }
+        HmsTableInfo relation = loadViewRelation(session, dbName, viewName);
+        return switch (relation.getRelationKind()) {
+            case ICEBERG_VIEW -> withIcebergViewMetadata(session,
+                    metadata -> metadata.getViewMetadata(session, dbName, viewName));
+            case HIVE_VIEW -> ConnectorViewMetadata.unversioned(ConnectorViewMetadata.Kind.HIVE_VIEW,
+                    dbName, viewName, readHiveViewDefinition(relation));
+            case TABLE -> throw new DorisConnectorException(dbName + "." + viewName + " is not a view");
+        };
     }
 
     /**
-     * Drops a hive view, a connector-side port of the way legacy {@code HiveMetadataOps.dropTableImpl} dropped a
-     * view: hive has no separate drop-view, a view is deleted through the same metastore {@code dropTable}. This
-     * is reached only via {@code PluginDrivenExternalCatalog.dropTable} after {@link #viewExists} confirmed the
-     * target is a view; a view is never transactional, so the transactional-table guard the table drop applies
-     * is unnecessary here. Failures are normalized into a {@link DorisConnectorException} (not a bare
-     * RuntimeException) so {@code PluginDrivenExternalCatalog.dropTable} rewraps them as a {@code DdlException}.
+     * Drops a view. Without dialect mode a view, Iceberg views included, is deleted the way legacy
+     * {@code HiveMetadataOps.dropTableImpl} did: one metastore {@code dropTable}, which leaves an Iceberg view's
+     * metadata files in storage. In dialect mode an Iceberg view is dropped through the Iceberg sibling, which also
+     * deletes its current metadata file. Failures become a {@link DorisConnectorException} so
+     * {@code PluginDrivenExternalCatalog.dropTable} rewraps them as a {@code DdlException}.
      */
     @Override
     public void dropView(ConnectorSession session, String dbName, String viewName) {
         try {
+            if (viewDialectMode) {
+                RelationKind kind = loadViewRelation(session, dbName, viewName).getRelationKind();
+                if (kind == RelationKind.ICEBERG_VIEW) {
+                    withIcebergViewMetadata(session, metadata -> {
+                        metadata.dropView(session, dbName, viewName);
+                        return null;
+                    });
+                    return;
+                }
+                if (kind != RelationKind.HIVE_VIEW) {
+                    throw new DorisConnectorException(dbName + "." + viewName + " is not a view");
+                }
+            }
             hmsClient.dropTable(dbName, viewName);
         } catch (HmsClientException e) {
             throw new DorisConnectorException("Failed to drop Hive view "
                     + dbName + "." + viewName + ": " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Classifies an HMS object for the view paths. In dialect mode the markers decide; without it the original
+     * rule applies, under which only view text marks a view and an Iceberg view with a SQL copy is a Hive view.
+     */
+    private RelationKind relationKind(HmsTableInfo tableInfo) {
+        if (viewDialectMode) {
+            return tableInfo.getRelationKind();
+        }
+        return tableInfo.getViewOriginalText() != null || tableInfo.getViewExpandedText() != null
+                ? RelationKind.HIVE_VIEW : RelationKind.TABLE;
+    }
+
+    private HmsTableInfo loadViewRelation(ConnectorSession session, String dbName, String viewName) {
+        return ConnectorStatementScopes.resolveInStatement(session, TABLE_INFO_NAMESPACE, dbName, viewName,
+                () -> hmsClient.getTable(dbName, viewName));
+    }
+
+    private ConnectorViewDefinition readHiveViewDefinition(HmsTableInfo relation) {
+        return HmsViewText.toViewDefinition(relation, HIVE_VIEW_DIALECT, buildColumns(relation));
+    }
+
+    private <T> T withIcebergViewMetadata(ConnectorSession session, Function<ConnectorMetadata, T> operation) {
+        Connector sibling = icebergSiblingSupplier.get();
+        Thread thread = Thread.currentThread();
+        ClassLoader previous = thread.getContextClassLoader();
+        thread.setContextClassLoader(sibling.getClass().getClassLoader());
+        try {
+            return operation.apply(memoizedSiblingMetadata(session, sibling, SiblingOwner.ICEBERG_LABEL));
+        } finally {
+            thread.setContextClassLoader(previous);
         }
     }
 
@@ -831,7 +898,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
         } catch (HmsClientException e) {
             // The engine owns lookup cleanup and still degrades this display failure to an empty comment.
             Optional<ConnectorTableNotFoundException> missing =
-                    org.apache.commons.lang3.exception.ExceptionUtils.getThrowableList(e).stream()
+                    ExceptionUtils.getThrowableList(e).stream()
                             .filter(ConnectorTableNotFoundException.class::isInstance)
                             .map(ConnectorTableNotFoundException.class::cast).findFirst();
             if (missing.isPresent()) {
@@ -847,54 +914,6 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     // SHOW TABLES with a plain addAll (no dedup). Returning view names here would DOUBLE-list every hive view;
     // the SPI default (empty) keeps SHOW TABLES listing each view exactly once, matching legacy. This is the
     // opposite of iceberg, whose listTableNames subtracts views and whose listViewNames re-supplies them.
-
-    /**
-     * Whether the metastore table carries view text, the exact predicate of legacy
-     * {@code HMSExternalTable.isView} ({@code isSetViewOriginalText() || isSetViewExpandedText()}).
-     */
-    private static boolean isViewTable(HmsTableInfo tableInfo) {
-        return tableInfo.getViewOriginalText() != null || tableInfo.getViewExpandedText() != null;
-    }
-
-    /**
-     * Resolves a hive view's SQL body, a byte-faithful port of legacy {@code HMSExternalTable.getViewText}:
-     * prefer {@code viewExpandedText} unless it is empty or the bare {@code "/* Presto View *}{@code /"}
-     * sentinel, otherwise parse the base64 Presto/Trino definition out of {@code viewOriginalText}.
-     */
-    private static String resolveViewText(HmsTableInfo tableInfo) {
-        String expanded = tableInfo.getViewExpandedText();
-        if (expanded != null && !expanded.isEmpty() && !PRESTO_VIEW_EXPANDED_SENTINEL.equals(expanded)) {
-            return expanded;
-        }
-        return parseTrinoViewDefinition(tableInfo.getViewOriginalText());
-    }
-
-    /**
-     * Extracts the SQL out of a Presto/Trino view definition stored in {@code originalText}, a port of legacy
-     * {@code HMSExternalTable.parseTrinoViewDefinition}. The format is
-     * {@code "/* Presto View: <base64-json> *}{@code /"} where the JSON carries an {@code originalSql} field.
-     * Returns {@code originalText} unchanged when it is not a Presto view, and falls back to the raw
-     * {@code originalText} on ANY decode/parse failure (legacy parity).
-     */
-    private static String parseTrinoViewDefinition(String originalText) {
-        if (originalText == null || !originalText.contains(PRESTO_VIEW_PREFIX)) {
-            return originalText;
-        }
-        try {
-            String base64String = originalText.substring(
-                    originalText.indexOf(PRESTO_VIEW_PREFIX) + PRESTO_VIEW_PREFIX.length(),
-                    originalText.lastIndexOf(PRESTO_VIEW_SUFFIX)).trim();
-            byte[] decodedBytes = Base64.getDecoder().decode(base64String);
-            String decodedString = new String(decodedBytes, StandardCharsets.UTF_8);
-            JsonObject jsonObject = new Gson().fromJson(decodedString, JsonObject.class);
-            if (jsonObject.has(PRESTO_VIEW_ORIGINAL_SQL_KEY)) {
-                return jsonObject.get(PRESTO_VIEW_ORIGINAL_SQL_KEY).getAsString();
-            }
-        } catch (Exception e) {
-            LOG.warn("Decoding Presto view definition failed", e);
-        }
-        return originalText;
-    }
 
     // ========== ConnectorStatisticsOps ==========
 
@@ -1120,7 +1139,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
         } catch (RuntimeException e) {
             // Let the engine retire the stale lookup before degrading this estimate to UNKNOWN.
             Optional<ConnectorTableNotFoundException> missing =
-                    org.apache.commons.lang3.exception.ExceptionUtils.getThrowableList(e).stream()
+                    ExceptionUtils.getThrowableList(e).stream()
                             .filter(ConnectorTableNotFoundException.class::isInstance)
                             .map(ConnectorTableNotFoundException.class::cast).findFirst();
             if (missing.isPresent()) {
@@ -2407,13 +2426,13 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
      * property, replicating legacy {@code SessionVariable.hiveTextCompression()} (the "uncompressed" alias maps
      * to "plain"). The value rides on the request; the write converter only consults it for a text table.
      */
-    private static String resolveTextCompressionDefault(ConnectorSession session) {
+    static String resolveTextCompressionDefault(ConnectorSession session) {
         String textCompression = session.getSessionProperties()
                 .get(SESSION_HIVE_TEXT_COMPRESSION);
-        if (TEXT_COMPRESSION_UNCOMPRESSED.equals(textCompression)) {
+        if (TEXT_COMPRESSION_UNCOMPRESSED.equalsIgnoreCase(textCompression)) {
             return TEXT_COMPRESSION_PLAIN;
         }
-        return textCompression;
+        return textCompression == null ? null : textCompression.toLowerCase(Locale.ROOT);
     }
 
     // ========== Internal helpers ==========

@@ -129,6 +129,7 @@ import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Optional;
@@ -220,6 +221,48 @@ public class IcebergScanPlanProviderTest {
             Assertions.assertEquals(64 * mb, ranges.get(1).getStart());
             Assertions.assertEquals(32 * mb, ranges.get(1).getLength());
             Assertions.assertTrue(ranges.get(0).supportsBeSplitRefinement());
+        }
+    }
+
+    @Test
+    public void avroSplitCountIsBoundedWithAndWithoutSdkOffsets() throws Exception {
+        long mb = 1024L * 1024L;
+        for (List<Long> offsets : Arrays.asList(Collections.<Long>emptyList(), List.of(64L, 256 * mb, 768 * mb))) {
+            Table table = createTable("bounded_avro_" + offsets.size(), SCHEMA, PartitionSpec.unpartitioned());
+            DataFiles.Builder file = DataFiles.builder(table.spec()).withPath("s3://b/db/bounded.avro")
+                    .withFormat(FileFormat.AVRO).withFileSizeInBytes(1024 * mb).withRecordCount(100);
+            if (!offsets.isEmpty()) {
+                file.withSplitOffsets(offsets);
+            }
+            table.newAppend().appendFile(file.build()).commit();
+            for (IcebergScanPlanProvider provider : Arrays.asList(
+                    new IcebergScanPlanProvider(IcebergCatalogProperties.of(Map.of()), opsReturning(table)),
+                    manifestProvider(manifestCacheProps(), table, new IcebergManifestCache()))) {
+                for (long target : new long[] {64 * mb, 768 * mb, 2048 * mb}) {
+                    ConnectorSession session = new FakeScanSession("UTC", Map.of("file_split_size", "" + target));
+                    ConnectorScanRequest request = ConnectorScanRequest.builder(
+                            new IcebergTableHandle("db1", "bounded_avro_" + offsets.size()), List.of()).backendCapabilities(Collections.singleton("native-avro-reader")).build();
+                    List<ConnectorScanRange> synchronous = provider.planScan(session, request);
+                    List<ConnectorScanRange> streaming = drain(provider.streamSplits(session, request));
+                    for (List<ConnectorScanRange> ranges : Arrays.asList(synchronous, streaming)) {
+                        Assertions.assertTrue(ranges.size() >= 1 && ranges.size() <= 2,
+                                "Avro prefix traversal must be bounded independently of SDK offsets");
+                        if (!offsets.isEmpty()) {
+                            Assertions.assertEquals(1, ranges.size());
+                        } else if (target < 1024 * mb) {
+                            Assertions.assertEquals(2, ranges.size());
+                        }
+                        // Manifest planning uses its table-size heuristic instead of the explicit
+                        // file_split_size; both it and streaming must obey the same per-file cap.
+                        long end = 0;
+                        for (ConnectorScanRange range : ranges) {
+                            Assertions.assertEquals(end, range.getStart());
+                            end += range.getLength();
+                        }
+                        Assertions.assertEquals(1024 * mb, end);
+                    }
+                }
+            }
         }
     }
 
@@ -401,6 +444,17 @@ public class IcebergScanPlanProviderTest {
                         .withReferencedDataFile("s3://bucket/data.parquet");
             }
             DeleteFile delete = builder.build();
+            if (format == FileFormat.PUFFIN || format == FileFormat.AVRO) {
+                TIcebergDeleteFileDesc encoded = provider().convertDelete(delete, UnaryOperator.identity()).toThrift();
+                Assertions.assertTrue(encoded.isSetEncryptionInfo());
+                if (format == FileFormat.PUFFIN) {
+                    Assertions.assertEquals(16L, encoded.getContentOffset());
+                    Assertions.assertEquals(64L, encoded.getContentSizeInBytes());
+                } else {
+                    Assertions.assertEquals(TFileFormatType.FORMAT_AVRO, encoded.getFileFormat());
+                }
+                continue;
+            }
             IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
                     () -> provider().convertDelete(delete, UnaryOperator.identity()));
             Assertions.assertEquals("Iceberg encryption [UNSUPPORTED_FILE_FORMAT]", error.getMessage());
@@ -429,6 +483,160 @@ public class IcebergScanPlanProviderTest {
         DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
                 () -> planCount(countProvider, countSession, true));
         Assertions.assertEquals("Iceberg encryption [COUNT_READ_UNAVAILABLE]", error.getMessage());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"PARQUET,false,false", "PARQUET,true,false", "PUFFIN,false,false", "PUFFIN,true,false",
+            "PARQUET,false,true", "PARQUET,true,true", "PUFFIN,false,true", "PUFFIN,true,true"})
+    public void orcDataWithEncryptedDeletesRetainsItsPhysicalReader(FileFormat deleteFormat,
+            boolean streaming, boolean encryptedData) throws Exception {
+        Table table = createTable("orc_encrypted_deletes", SCHEMA, PartitionSpec.unpartitioned(),
+                Map.of("format-version", deleteFormat == FileFormat.PUFFIN ? "3" : "2"));
+        byte[] metadata = new byte[22];
+        metadata[0] = 1;
+        metadata[1] = 32;
+        Arrays.fill(metadata, 2, 18, (byte) 13);
+        metadata[18] = 2;
+        metadata[19] = 2;
+        metadata[20] = 9;
+        String dataPath = "s3://bucket/data.orc";
+        DataFiles.Builder data = DataFiles.builder(table.spec()).withPath(dataPath).withFormat(FileFormat.ORC)
+                .withFileSizeInBytes(100).withRecordCount(4);
+        if (encryptedData) {
+            data.withEncryptionKeyMetadata(ByteBuffer.wrap(metadata));
+        }
+        table.newAppend().appendFile(data.build()).commit();
+        FileMetadata.Builder delete = FileMetadata.deleteFileBuilder(table.spec()).ofPositionDeletes()
+                .withPath("s3://bucket/delete." + deleteFormat.name().toLowerCase(Locale.ROOT))
+                .withFormat(deleteFormat).withFileSizeInBytes(100).withRecordCount(1)
+                .withEncryptionKeyMetadata(ByteBuffer.wrap(metadata));
+        if (deleteFormat == FileFormat.PUFFIN) {
+            delete.withReferencedDataFile(dataPath).withContentOffset(4L).withContentSizeInBytes(40L);
+        }
+        table.newRowDelta().addDeletes(delete.build()).commit();
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
+            IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                    IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")),
+                    opsReturning(fixture.importedTable(table)), EncryptedManifestFixture.verifiedContext());
+            ConnectorScanRequest request = ConnectorScanRequest.builder(
+                    new IcebergTableHandle("db1", "orc_encrypted_deletes"), List.of()).build();
+            org.junit.jupiter.api.function.ThrowingSupplier<List<ConnectorScanRange>> plan = () -> {
+                if (!streaming) {
+                    return provider.planScan(emptySession(), request);
+                }
+                try (ConnectorSplitSource source = provider.streamSplits(emptySession(), request)) {
+                    return drain(source);
+                }
+            };
+            if (encryptedData) {
+                RuntimeException failure = Assertions.assertThrows(RuntimeException.class, plan::get);
+                Assertions.assertTrue(failure.getMessage().contains("UNSUPPORTED_FILE_FORMAT"));
+                return;
+            }
+            List<ConnectorScanRange> ranges = Assertions.assertDoesNotThrow(plan);
+            Assertions.assertEquals(1, ranges.size());
+            TFileRangeDesc range = populate(ranges.get(0));
+            Assertions.assertEquals(TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES, range.getFormatType());
+            Assertions.assertFalse(range.getTableFormatParams().getIcebergParams().isSetEncryptionInfo());
+            Assertions.assertTrue(range.getTableFormatParams().getIcebergParams()
+                    .getDeleteFiles().get(0).isSetEncryptionInfo());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"AVRO,false", "AVRO,true", "PARQUET,false", "PARQUET,true", "PUFFIN,false", "PUFFIN,true"})
+    public void avroEncryptionKeepsItsPhysicalFormatAndIndependentKeys(FileFormat deleteFormat,
+            boolean streaming) throws Exception {
+        for (int mode = 0; mode < 4; mode++) {
+            Table table = createTable("avro_encryption_" + mode, SCHEMA, PartitionSpec.unpartitioned(),
+                    Map.of("format-version", deleteFormat == FileFormat.PUFFIN ? "3" : "2"));
+            // Synthetic StandardKeyMetadata V1 with distinct data and delete keys/AADs.
+            byte[] metadata = new byte[22];
+            metadata[0] = 1;
+            metadata[1] = 32;
+            Arrays.fill(metadata, 2, 18, (byte) 7);
+            metadata[18] = 2;
+            metadata[19] = 2;
+            metadata[20] = 9;
+            byte[] deleteMetadata = metadata.clone();
+            Arrays.fill(deleteMetadata, 2, 18, (byte) 13);
+            deleteMetadata[20] = 11;
+            String path = "s3://bucket/data.avro";
+            DataFiles.Builder data = DataFiles.builder(table.spec()).withPath(path).withFormat(FileFormat.AVRO)
+                    .withFileSizeInBytes(100).withRecordCount(4);
+            if ((mode & 1) != 0) {
+                data.withEncryptionKeyMetadata(ByteBuffer.wrap(metadata));
+            }
+            table.newAppend().appendFile(data.build()).commit();
+            FileMetadata.Builder delete = FileMetadata.deleteFileBuilder(table.spec()).ofPositionDeletes()
+                    .withPath("s3://bucket/delete." + deleteFormat.name().toLowerCase(Locale.ROOT))
+                    .withFormat(deleteFormat).withFileSizeInBytes(100).withRecordCount(1);
+            if ((mode & 2) != 0) {
+                delete.withEncryptionKeyMetadata(ByteBuffer.wrap(deleteMetadata));
+            }
+            if (deleteFormat == FileFormat.PUFFIN) {
+                delete.withReferencedDataFile(path).withContentOffset(4L).withContentSizeInBytes(40L);
+            }
+            table.newRowDelta().addDeletes(delete.build()).commit();
+            try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
+                IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                        IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")),
+                        opsReturning(fixture.importedTable(table)), EncryptedManifestFixture.verifiedContext());
+                ConnectorScanRequest request = ConnectorScanRequest.builder(
+                        new IcebergTableHandle("db1", "avro_encryption_" + mode), List.of())
+                        .backendCapabilities(Collections.singleton("native-avro-reader")).build();
+                List<ConnectorScanRange> ranges;
+                if (streaming) {
+                    try (ConnectorSplitSource source = provider.streamSplits(emptySession(), request)) {
+                        ranges = drain(source);
+                    }
+                } else {
+                    ranges = provider.planScan(emptySession(), request);
+                }
+                Assertions.assertEquals(1, ranges.size());
+                TFileRangeDesc range = populate(ranges.get(0));
+                Assertions.assertEquals(mode == 0 ? TFileFormatType.FORMAT_AVRO
+                        : TFileFormatType.FORMAT_AVRO_ENCRYPTED, range.getFormatType());
+                org.apache.doris.thrift.TIcebergFileDesc iceberg = range.getTableFormatParams().getIcebergParams();
+                Assertions.assertEquals((mode & 1) != 0, iceberg.isSetEncryptionInfo());
+                TIcebergDeleteFileDesc encoded = iceberg.getDeleteFiles().get(0);
+                Assertions.assertEquals((mode & 2) != 0, encoded.isSetEncryptionInfo());
+                if ((mode & 1) != 0) {
+                    Assertions.assertArrayEquals(new byte[] {9}, iceberg.getEncryptionInfo().getAadPrefix());
+                }
+                if ((mode & 2) != 0) {
+                    Assertions.assertArrayEquals(new byte[] {11}, encoded.getEncryptionInfo().getAadPrefix());
+                    Assertions.assertEquals((byte) 13, encoded.getEncryptionInfo().getKey()[0]);
+                }
+                Assertions.assertEquals(-1L, range.getTableFormatParams().getTableLevelRowCount());
+            }
+        }
+    }
+
+    @Test
+    public void encryptedAvroPositionSystemTableKeepsItsProtectedPhysicalMarker() {
+        Table table = createTable("encrypted_avro_position_system", SCHEMA, PartitionSpec.unpartitioned());
+        byte[] metadata = new byte[22];
+        metadata[0] = 1;
+        metadata[1] = 32;
+        Arrays.fill(metadata, 2, 18, (byte) 13);
+        metadata[18] = 2;
+        metadata[19] = 2;
+        metadata[20] = 9;
+        DeleteFile delete = FileMetadata.deleteFileBuilder(table.spec()).ofPositionDeletes()
+                .withPath("s3://bucket/delete.avro").withFormat(FileFormat.AVRO)
+                .withFileSizeInBytes(100).withRecordCount(1)
+                .withEncryptionKeyMetadata(ByteBuffer.wrap(metadata)).build();
+        List<ConnectorScanRange> ranges = planEncryptedPositionDeletes(tableWithPositionDelete(delete));
+        Assertions.assertFalse(ranges.isEmpty());
+        for (ConnectorScanRange scan : ranges) {
+            TFileRangeDesc range = populate(scan);
+            Assertions.assertEquals(TFileFormatType.FORMAT_AVRO_ENCRYPTED, range.getFormatType());
+            TIcebergDeleteFileDesc file = range.getTableFormatParams().getIcebergParams().getDeleteFiles().get(0);
+            Assertions.assertEquals(TFileFormatType.FORMAT_AVRO, file.getFileFormat());
+            Assertions.assertTrue(file.isSetEncryptionInfo());
+            Assertions.assertEquals((byte) 13, file.getEncryptionInfo().getKey()[0]);
+        }
     }
 
     @Test
@@ -1104,7 +1312,7 @@ public class IcebergScanPlanProviderTest {
                 () -> provider.planScan(session, ConnectorScanRequest.builder(handle,
                         Collections.singletonList(new IcebergColumnHandle("_file", -1))).build()));
         Assertions.assertEquals(
-                "Iceberg metadata columns are only supported by FileScannerV2 native Parquet/ORC reader; "
+                "Iceberg metadata columns are only supported by FileScannerV2 native Parquet/ORC/Avro reader; "
                         + "actual reader is JNI",
                 ex.getMessage());
     }
@@ -2008,7 +2216,7 @@ public class IcebergScanPlanProviderTest {
                 () -> provider.planScan(session, ConnectorScanRequest.builder(
                         new IcebergTableHandle("db1", "t1"), columns).build()));
         Assertions.assertEquals(
-                "Iceberg metadata columns are only supported by FileScannerV2 native Parquet/ORC reader; "
+                "Iceberg metadata columns are only supported by FileScannerV2 native Parquet/ORC/Avro reader; "
                         + "actual reader is JNI",
                 ex.getMessage());
     }
@@ -2053,7 +2261,7 @@ public class IcebergScanPlanProviderTest {
                         ConnectorScanRequest.builder(new IcebergTableHandle("db1", "stream_metadata"), columns)
                                 .filter(Optional.empty()).limit(-1L).build()));
         Assertions.assertEquals(
-                "Iceberg metadata columns are only supported by FileScannerV2 native Parquet/ORC reader; "
+                "Iceberg metadata columns are only supported by FileScannerV2 native Parquet/ORC/Avro reader; "
                         + "actual reader is JNI",
                 ex.getMessage());
     }
@@ -3674,7 +3882,8 @@ public class IcebergScanPlanProviderTest {
                     opsReturning(fixture.importedTable(table)), EncryptedManifestFixture.verifiedContext());
             return provider.planScan(new FakeScanSession("UTC", Collections.emptyMap()),
                     ConnectorScanRequest.builder(IcebergTableHandle.forSystemTable(
-                            "db1", "t1", "position_deletes", -1L, null, -1L), List.of()).build());
+                            "db1", "t1", "position_deletes", -1L, null, -1L), List.of())
+                            .backendCapabilities(Collections.singleton("native-avro-reader")).build());
         }
     }
 
@@ -3684,7 +3893,7 @@ public class IcebergScanPlanProviderTest {
                 ConnectorScanRequest.builder(
                         IcebergTableHandle.forSystemTable("db1", "t1", "position_deletes", -1L, null, -1L),
                         cols)
-                .build());
+                .backendCapabilities(Collections.singleton("native-avro-reader")).build());
     }
 
     @Test
@@ -3773,17 +3982,75 @@ public class IcebergScanPlanProviderTest {
     }
 
     @Test
-    public void planScanPositionDeletesRejectsAvroDeleteFile() {
-        // WHY: there is no native AVRO position-delete reader. Failing loud beats mis-routing the range to
-        // the parquet reader, which would fault or return garbage. Message text is pinned by upstream's own
-        // unit test (assertEquals, not contains). MUTATION: defaulting an unknown format to FORMAT_PARQUET
-        // -> no throw -> red.
+    public void positionDeleteAvroSplitCountIsBoundedIncludingStoredOffsets() {
+        long mb = 1024L * 1024L;
+        List<Long> storedOffsets = new ArrayList<>();
+        for (int i = 0; i < 16; i++) {
+            storedOffsets.add(64L + i * 64 * mb);
+        }
+        for (List<Long> offsets : Arrays.asList(Collections.<Long>emptyList(), storedOffsets)) {
+            FileMetadata.Builder builder = FileMetadata.deleteFileBuilder(PartitionSpec.unpartitioned())
+                    .ofPositionDeletes().withPath("s3://b/db/t1/bounded-pos.avro").withFormat(FileFormat.AVRO)
+                    .withFileSizeInBytes(1024 * mb).withRecordCount(100);
+            if (!offsets.isEmpty()) {
+                builder.withSplitOffsets(offsets);
+            }
+            Table table = tableWithPositionDelete(builder.build());
+            for (long target : new long[] {64 * mb, 2048 * mb}) {
+                IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                        IcebergCatalogProperties.of(Map.of()), opsReturning(table));
+                ConnectorSession session = new FakeScanSession("UTC", Map.of("file_split_size", "" + target));
+                ConnectorScanRequest request = ConnectorScanRequest.builder(
+                        IcebergTableHandle.forSystemTable("db1", "t1", "position_deletes", -1L, null, -1L),
+                        Collections.emptyList()).backendCapabilities(Collections.singleton("native-avro-reader")).build();
+                Assertions.assertEquals(-1, provider.streamingSplitEstimate(
+                        session, request.getTableHandle(), Optional.empty(), false));
+                List<ConnectorScanRange> ranges = provider.planScan(session, request);
+                Assertions.assertTrue(ranges.size() >= 1 && ranges.size() <= 2,
+                        "Avro metadata delete scans must share the data-file prefix traversal limit");
+                long end = 0;
+                for (ConnectorScanRange range : ranges) {
+                    Assertions.assertEquals(end, range.getStart());
+                    end += range.getLength();
+                    TFileRangeDesc descriptor = new TFileRangeDesc();
+                    TTableFormatFileDesc format = new TTableFormatFileDesc();
+                    ((IcebergScanRange) range).populateRangeParams(format, descriptor);
+                    Assertions.assertEquals(TFileFormatType.FORMAT_AVRO, descriptor.getFormatType());
+                }
+                Assertions.assertEquals(1024 * mb, end);
+                Assertions.assertEquals(offsets.isEmpty() && target < 1024 * mb ? 2 : 1, ranges.size());
+            }
+        }
+    }
+
+    @Test
+    public void positionDeleteParquetRetainsOffsetBasedSplits() {
+        long mb = 1024L * 1024L;
+        List<Long> offsets = new ArrayList<>();
+        for (int i = 0; i < 16; i++) {
+            offsets.add(64L + i * 64 * mb);
+        }
+        Table table = tableWithPositionDelete(FileMetadata.deleteFileBuilder(PartitionSpec.unpartitioned())
+                .ofPositionDeletes().withPath("s3://b/db/t1/offset-pos.parquet").withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(1024 * mb).withRecordCount(100).withSplitOffsets(offsets).build());
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Map.of()), opsReturning(table));
+        List<ConnectorScanRange> ranges = provider.planScan(
+                new FakeScanSession("UTC", Map.of("file_split_size", "" + 2048 * mb)),
+                ConnectorScanRequest.builder(
+                        IcebergTableHandle.forSystemTable("db1", "t1", "position_deletes", -1L, null, -1L),
+                        Collections.emptyList()).build());
+        Assertions.assertEquals(16, ranges.size());
+    }
+
+    @Test
+    public void planScanPositionDeletesPreservesAvroFileFormat() {
         Table table = tableWithPositionDelete(
                 positionDeleteFile("s3://b/db/t1/pos.avro", FileFormat.AVRO, null, null));
-
-        UnsupportedOperationException e = Assertions.assertThrows(UnsupportedOperationException.class,
-                () -> planPositionDeletes(table, Collections.emptyList()));
-        Assertions.assertEquals("Unsupported Iceberg position delete file format: AVRO", e.getMessage());
+        TFileRangeDesc range = positionDeleteRangeDesc(planPositionDeletes(table, Collections.emptyList()));
+        Assertions.assertEquals(TFileFormatType.FORMAT_AVRO, range.getFormatType());
+        Assertions.assertEquals(TFileFormatType.FORMAT_AVRO,
+                range.getTableFormatParams().getIcebergParams().getDeleteFiles().get(0).getFileFormat());
     }
 
     @Test
@@ -4706,22 +4973,103 @@ public class IcebergScanPlanProviderTest {
     }
 
     @Test
-    public void planScanRejectsUnsupportedFileFormatFailLoud() {
-        // Legacy IcebergScanNode.getFileFormatType() throws DdlException("Unsupported format name: <fmt> ...") at plan
-        // start for a non-orc/parquet table; the connector must keep that fail-loud guard instead of silently
-        // shipping the file to BE's iceberg JNI reader (which expects a serialized system-table split).
-        Table table = createTable("t1", SCHEMA, PartitionSpec.unpartitioned());
+    public void planScanPreservesAvroAndMixedDataFileFormats() {
+        Table table = createTable("avro_data", SCHEMA, PartitionSpec.unpartitioned());
         table.newAppend()
-                .appendFile(dataFile(table.spec(), "s3://b/db/t1/f.avro", 512, null, null, FileFormat.AVRO))
+                .appendFile(dataFile(table.spec(), "s3://b/db/avro_data/f.avro", 512, null, null, FileFormat.AVRO))
+                .appendFile(dataFile(table.spec(), "s3://b/db/avro_data/f.parquet", 512, null, null, FileFormat.PARQUET))
                 .commit();
-        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(IcebergCatalogProperties.of(Collections.emptyMap()), opsReturning(table));
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Collections.emptyMap()), opsReturning(table));
+        List<ConnectorScanRange> ranges = provider.planScan(null,
+                ConnectorScanRequest.builder(new IcebergTableHandle("db1", "avro_data"), Collections.emptyList())
+                        .backendCapabilities(Collections.singleton("native-avro-reader")).build());
+        Assertions.assertEquals(2, ranges.size());
+        Assertions.assertEquals("avro", byPath(ranges, ".avro").getFileFormat());
+        Assertions.assertEquals("parquet", byPath(ranges, ".parquet").getFileFormat());
+        for (ConnectorScanRange range : ranges) {
+            TFileRangeDesc descriptor = new TFileRangeDesc();
+            descriptor.setFormatType(TFileFormatType.FORMAT_PARQUET);
+            range.populateRangeParams(new TTableFormatFileDesc(), descriptor);
+            Assertions.assertEquals("avro".equals(range.getFileFormat())
+                    ? TFileFormatType.FORMAT_AVRO : TFileFormatType.FORMAT_PARQUET,
+                    descriptor.getFormatType());
+        }
+    }
 
-        // MUTATION: leaving the else-branch silent (FORMAT_JNI default) -> no throw -> red.
-        IllegalStateException ex = Assertions.assertThrows(IllegalStateException.class, () -> provider.planScan(null,
-                ConnectorScanRequest.builder(new IcebergTableHandle("db1", "t1"), Collections.emptyList())
-                .build()));
-        Assertions.assertTrue(ex.getMessage().contains("Unsupported format name: avro"),
-                "message should mirror legacy: " + ex.getMessage());
+    @Test
+    public void avroAdmissionChecksEveryPublishedResourceInEagerAndStreamingPlans() throws Exception {
+        for (FileFormat format : Arrays.asList(FileFormat.AVRO, FileFormat.PARQUET, FileFormat.ORC)) {
+            for (boolean equality : Arrays.asList(false, true)) {
+                Table table = createTable("avro_admission", SCHEMA, PartitionSpec.unpartitioned(),
+                        Map.of("format-version", "2"));
+                table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db/t1/data." + format.name(),
+                        512, null, null, format)).commit();
+                if (format != FileFormat.AVRO) {
+                    org.apache.iceberg.FileMetadata.Builder delete = FileMetadata.deleteFileBuilder(table.spec());
+                    if (equality) {
+                        delete.ofEqualityDeletes(1);
+                    } else {
+                        delete.ofPositionDeletes();
+                    }
+                    table.newRowDelta().addDeletes(delete.withPath("s3://b/db/t1/delete.avro")
+                            .withFormat(FileFormat.AVRO).withFileSizeInBytes(100).withRecordCount(1).build()).commit();
+                }
+                IcebergScanPlanProvider provider = providerOver(table);
+                for (boolean supported : Arrays.asList(false, true)) {
+                    ConnectorScanRequest request = ConnectorScanRequest.builder(
+                            new IcebergTableHandle("db1", "avro_admission"), Collections.emptyList())
+                            .backendCapabilities(supported ? Collections.singleton("native-avro-reader")
+                                    : Collections.emptySet()).build();
+                    if (supported) {
+                        Assertions.assertEquals(1, provider.planScan(emptySession(), request).size());
+                        try (ConnectorSplitSource source = provider.streamSplits(emptySession(), request)) {
+                            Assertions.assertTrue(source.hasNext());
+                            source.next();
+                            Assertions.assertFalse(source.hasNext());
+                        }
+                    } else {
+                        Assertions.assertThrows(DorisConnectorException.class,
+                                () -> provider.planScan(emptySession(), request));
+                        try (ConnectorSplitSource source = provider.streamSplits(emptySession(), request)) {
+                            Assertions.assertThrows(DorisConnectorException.class, source::hasNext);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void cachedAvroRangesAreRevalidatedForTheCurrentEligibleBackends() {
+        Table table = createTable("cached_avro", SCHEMA, PartitionSpec.unpartitioned());
+        table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db/t1/data.avro", 512, null, null,
+                FileFormat.AVRO)).commit();
+        IcebergScanPlanProvider provider = providerOver(table);
+        ConnectorSession session = new FakeScanSession("UTC", Map.of("enable_external_scan_task_reuse", "true"))
+                .withScope(new TestStatementScope());
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "cached_avro");
+        ConnectorScanRequest supported = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                .backendCapabilities(Collections.singleton("native-avro-reader")).build();
+        Assertions.assertEquals(1, provider.planScan(session, supported).size());
+        Assertions.assertThrows(DorisConnectorException.class, () -> provider.planScan(session,
+                ConnectorScanRequest.builder(handle, Collections.emptyList()).build()));
+        Assertions.assertEquals(1, provider.planScan(session, supported).size());
+    }
+
+    @Test
+    public void avroPositionDeleteSystemTableRequiresBackendSupport() {
+        DeleteFile delete = FileMetadata.deleteFileBuilder(PartitionSpec.unpartitioned()).ofPositionDeletes()
+                .withPath("s3://b/db/t1/positions.avro").withFormat(FileFormat.AVRO)
+                .withFileSizeInBytes(100).withRecordCount(1).build();
+        IcebergScanPlanProvider provider = providerOver(tableWithPositionDelete(delete,
+                Map.of("format-version", "2")));
+        IcebergTableHandle handle = IcebergTableHandle.forSystemTable("db1", "t1", "position_deletes", -1, null, -1);
+        Assertions.assertThrows(DorisConnectorException.class, () -> provider.planScan(emptySession(),
+                ConnectorScanRequest.builder(handle, Collections.emptyList()).build()));
+        Assertions.assertEquals(1, provider.planScan(emptySession(), ConnectorScanRequest.builder(handle,
+                Collections.emptyList()).backendCapabilities(Collections.singleton("native-avro-reader"))
+                .build()).size());
     }
 
     // --- FIX-M3 streaming (file-count) split generation ---------------------------------------------------
@@ -4848,7 +5196,8 @@ public class IcebergScanPlanProviderTest {
             IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
                     IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")),
                     opsReturning(fixture.importedTable(table)), EncryptedManifestFixture.verifiedContext());
-            Assertions.assertEquals(-1, provider.streamingSplitEstimate(session,
+            // Encrypted COUNT reads physical rows and may stream without probing delete payloads.
+            Assertions.assertEquals(1, provider.streamingSplitEstimate(session,
                     new IcebergTableHandle("db1", "t1"), Optional.empty(), true));
             List<ConnectorScanRange> ranges = planCount(provider, session, true);
             Assertions.assertFalse(ranges.isEmpty());
@@ -6651,6 +7000,62 @@ public class IcebergScanPlanProviderTest {
         Assertions.assertEquals(cacheEnabled ? 3 : 0, cache.size());
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"equality_fields", "count_capability", "position_count", "streaming_estimate",
+            "data_key_probe"})
+    public void v4DirectManifestProbesHandleExpiredPartitionSources(String operation) throws IOException {
+        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "p", Types.IntegerType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("p").build();
+        Table table = createPersistedTable("v4_direct_probes", schema, spec,
+                Map.of(TableProperties.FORMAT_VERSION, "4"));
+        DataFile original = dataFile(spec, "s3://example-bucket/data/first.parquet", 1000, null, "p=7");
+        table.newFastAppend().appendFile(original).commit();
+        boolean equality = operation.equals("equality_fields");
+        if (!operation.equals("data_key_probe")) {
+            FileMetadata.Builder delete = FileMetadata.deleteFileBuilder(spec);
+            if (equality) {
+                delete.ofEqualityDeletes(1).withPath("s3://example-bucket/data/equality.parquet")
+                        .withFormat(FileFormat.PARQUET);
+            } else {
+                delete.ofPositionDeletes().withPath("s3://example-bucket/data/vector.puffin")
+                        .withFormat(FileFormat.PUFFIN).withReferencedDataFile(original.location())
+                        .withContentOffset(16).withContentSizeInBytes(64);
+            }
+            table.newRowDelta().addDeletes(delete.withFileSizeInBytes(128).withRecordCount(1)
+                    .withPartitionPath("p=7").build()).commit();
+        }
+        table.updateSpec().removeField("p").commit();
+        table.updateSchema().deleteColumn("p").commit();
+        table.newFastAppend().appendFile(dataFile(table.spec(), "s3://example-bucket/data/new.parquet",
+                1000, null, null)).commit();
+        table.expireSnapshots().expireOlderThan(System.currentTimeMillis() + 1000).retainLast(1)
+                .cleanExpiredMetadata(true).cleanExpiredFiles(false).commit();
+        table = reloadPersistedTable(table);
+        Assertions.assertEquals(Type.TypeID.UNKNOWN, table.specs().get(0).rawPartitionType().fields().get(0)
+                .type().typeId());
+        Assertions.assertTrue(table.currentSnapshot().allManifests(table.io()).stream()
+                .allMatch(manifest -> FileFormat.fromFileName(manifest.path()) == FileFormat.PARQUET));
+        IcebergScanPlanProvider provider = manifestProvider(manifestCacheProps(), table, new IcebergManifestCache());
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "v4_direct_probes");
+        ConnectorSession session = new FakeScanSession("UTC", Map.of("ignore_iceberg_dangling_delete", "true"));
+        if (equality) {
+            Table view = provider.wrapTableForScan(table);
+            Assertions.assertEquals(Set.of(1), IcebergScanPlanProvider.applicableEqualityDeleteFieldIds(
+                    view, view.newScan()));
+            Assertions.assertFalse(provider.getScanNodeProperties(session, handle, Collections.emptyList(),
+                    Optional.empty()).isEmpty());
+        } else if (operation.equals("streaming_estimate")) {
+            Assertions.assertEquals(-1, provider.streamingSplitEstimate(session, handle, Optional.empty(), true));
+        } else if (operation.equals("position_count")) {
+            List<ConnectorScanRange> ranges = provider.planScan(session, scanOf(handle).countPushdown(true).build());
+            Assertions.assertEquals(1, ranges.size());
+            Assertions.assertEquals(19, ranges.get(0).getPushDownRowCount());
+        } else {
+            Assertions.assertTrue(provider.canServeMetadataOnlyCount(session, handle, Optional.empty()));
+        }
+    }
+
     @Test
     public void uncachedStreamingManifestFailurePropagatesWithoutRetryingSdk() throws IOException {
         Table table = createTable("uncached_failure", SCHEMA, PartitionSpec.unpartitioned());
@@ -7473,8 +7878,8 @@ public class IcebergScanPlanProviderTest {
     // --- T09: vended credentials (extractVendedToken + static/vended location.* + URI threading) ---
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    public void extractVendedTokenMergesIoPropsAndStorageCredentials(boolean encryptedRest) {
+    @CsvSource({"false, false", "true, false", "false, true", "true, true"})
+    public void extractVendedTokenMergesIoPropsAndStorageCredentials(boolean encryptedRest, boolean v4) {
         FakeIcebergTable table = fakeTable("t1");
         Map<String, String> ioProps = new HashMap<>();
         ioProps.put("s3.endpoint", "ep");
@@ -7484,7 +7889,8 @@ public class IcebergScanPlanProviderTest {
         if (encryptedRest) {
             io = new IcebergRestEncryptionFileIO(io, new java.util.concurrent.atomic.AtomicReference<>(), false);
         }
-        table.setIo(io);
+        table.setIo(new IcebergScanFileIO(v4 ? new IcebergV4FileIO(io, "s3://example-bucket/table") : io,
+                () -> { }));
 
         Map<String, String> token = IcebergScanPlanProvider.extractVendedToken(table, true);
 

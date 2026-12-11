@@ -414,33 +414,32 @@ function check_and_modify_fqdn_config()
 
 function add_cluster_info_to_conf()
 {
-    echo "" >> ${DORIS_HOME}/conf/fe.conf
-    echo "########## doris-operator automatically adds ##########" >> ${DORIS_HOME}/conf/fe.conf
-    echo "meta_service_endpoint=$MS_ENDPOINT" >> ${DORIS_HOME}/conf/fe.conf
-    echo "cluster_id=$CLUSTER_ID" >> ${DORIS_HOME}/conf/fe.conf
-    echo "deploy_mode=cloud" >> ${DORIS_HOME}/conf/fe.conf
+    local config="${DORIS_HOME}/conf/fe.conf"
+    # Apply the cloud assignments to the effective file, including on restart.
+    sed -i -E '/^[[:space:]]*(meta_service_endpoint|cluster_id|deploy_mode)[[:space:]]*=/d; /^########## doris-operator automatically adds ##########$/d' "${config}" || return 1
+    if [[ -n "$(tail -c 1 -- "${config}")" ]]; then
+        printf '\n' >> "${config}"
+    fi
+    printf '########## doris-operator automatically adds ##########\nmeta_service_endpoint=%s\ncluster_id=%s\ndeploy_mode=cloud\n' \
+        "${MS_ENDPOINT:-}" "${CLUSTER_ID}" >> "${config}"
 }
 
 function link_config_files()
 {
-    if [[ -d $CONFIGMAP_MOUNT_PATH ]]; then
-        #backup files want to replace
-        for file in `ls $CONFIGMAP_MOUNT_PATH`;
-        do
-            if [[ -f $DORIS_HOME/conf/$file ]]; then
-                mv $DORIS_HOME/conf/$file $DORIS_HOME/conf/$file.bak
+    if [[ -d "${CONFIGMAP_MOUNT_PATH:-}" ]]; then
+        local source target file
+        for source in "${CONFIGMAP_MOUNT_PATH}"/*; do
+            [[ -e "${source}" ]] || continue
+            file=${source##*/}
+            target="${DORIS_HOME}/conf/${file}"
+            if [[ -e "${target}" || -L "${target}" ]]; then
+                mv -fT -- "${target}" "${target}.bak" || return 1
             fi
-        done
-
-        for file in `ls $CONFIGMAP_MOUNT_PATH`;
-        do
-            if [[ "$file" == "fe.conf" ]]; then
-                cp $CONFIGMAP_MOUNT_PATH/$file $DORIS_HOME/conf/$file
-                add_cluster_info_to_conf
-                continue
+            if [[ "${file}" == fe.conf ]]; then
+                cp -- "${source}" "${target}" && chmod u+w "${target}" || return 1
+            else
+                ln -sfT -- "${source}" "${target}" || return 1
             fi
-
-            ln -sfT $CONFIGMAP_MOUNT_PATH/$file $DORIS_HOME/conf/$file
         done
     fi
 }
@@ -532,15 +531,37 @@ create_account()
     fi
 }
 
+# fe_disaggregated_prestop.sh writes its PID to this file before it stops the FE. The container
+# ends when this script exits, and kubelet then kills a hook that is still running and reports
+# FailedPreStopHook (exit code 137), although the FE stopped gracefully. stop_fe.sh notices the
+# exit within 2 seconds, so wait for the hook, but not longer than PRESTOP_WAIT_SECONDS.
+wait_for_prestop_hook()
+{
+    local hook_pid deadline
+    hook_pid=$(cat "$DORIS_HOME/bin/prestop.pid" 2>/dev/null)
+    if [[ ! "$hook_pid" =~ ^[0-9]+$ ]]; then
+        return 0
+    fi
+    deadline=$(($(date +%s) + ${PRESTOP_WAIT_SECONDS:-30}))
+    while kill -0 "$hook_pid" 2>/dev/null; do
+        if [[ $(date +%s) -ge $deadline ]]; then
+            log_stderr "[warn] the preStop hook (pid $hook_pid) is still running, exit anyway."
+            return 0
+        fi
+        sleep 0.2
+    done
+    log_stderr "[info] the preStop hook (pid $hook_pid) has finished."
+}
+
 fe_addrs=$1
 if [[ "x$fe_addrs" == "x" ]]; then
     echo "need fe address as parameter!"
     exit
 fi
 
-add_cluster_info_to_conf
-check_and_modify_fqdn_config
-link_config_files
+link_config_files || exit 1
+add_cluster_info_to_conf || exit 1
+check_and_modify_fqdn_config || exit 1
 # resolve password for root to manage nodes in doris.
 resolve_password_from_secret
 #parse tls connection config
@@ -560,3 +581,7 @@ else
     create_account
     start_fe_no_meta
 fi
+fe_exit_code=$?
+wait_for_prestop_hook
+log_stderr "[info] start_fe.sh exited with code $fe_exit_code."
+exit $fe_exit_code

@@ -316,6 +316,29 @@ public enum ConnectorCapability {
      */
     SUPPORTS_SCAN_PARAM_OPTIONS,
     /**
+     * Indicates the connector resolves {@code FOR VERSION AS OF} / {@code FOR TIME AS OF} inside the branch that
+     * an {@code @branch('name')} on the same relation names, as in {@code t@branch('dev') FOR VERSION AS OF 2}:
+     * for a source whose branches are chains of versions of their own (e.g. Lance).
+     *
+     * <p>fe-core rejects a relation that carries both a {@code FOR ... AS OF} clause and a scan param, unless the
+     * scan param is {@code @branch} and the table's connector declares this; it then hands the connector the
+     * snapshot spec qualified with the branch ({@code ConnectorTimeTravelSpec#getBranch}). The rejection is
+     * REQUIRED for every other connector: one that did not read the qualifier would answer with a version of
+     * its main chain.</p>
+     *
+     * <p><b>Scope: catalog-wide only.</b> fe-core checks it before reading anything of the table, whose latest
+     * schema a relation that selects a branch may not be able to read.</p>
+     */
+    SUPPORTS_BRANCH_TIME_TRAVEL,
+    /**
+     * Admits spatial leaves inside ARRAY elements, MAP values and STRUCT fields in column DDL.
+     * The connector still validates table format/version and spatial identity before mutations.
+     *
+     * <p><b>Scope: catalog-wide only.</b> CREATE needs this answer before the target table exists.
+     * This does not admit spatial MAP keys, Variant fields, or Doris internal-table storage.</p>
+     */
+    SUPPORTS_NESTED_SPATIAL_TYPES,
+    /**
      * Indicates the connector's column defaults apply to writes only: they are carried by the
      * request-scoped writer schema ({@code ConnectorWritePlanProvider.getWriteColumns}), not by the read
      * schema (e.g. Iceberg {@code write-default}).
@@ -329,5 +352,20 @@ public enum ConnectorCapability {
      * <p><b>Scope: catalog-wide OR per-table.</b> An iceberg-on-HMS table inherits it through the per-table
      * set the gateway reflects from its sibling, exactly like {@link #SUPPORTS_NESTED_COLUMN_PRUNE}.</p>
      */
-    SUPPORTS_WRITE_ONLY_DEFAULTS
+    SUPPORTS_WRITE_ONLY_DEFAULTS,
+    /**
+     * Indicates the engine reads this catalog's views through {@link ConnectorViewOps#getViewMetadata} and serves
+     * SHOW CREATE VIEW for them. For a view read through its SQL representations it picks the representation itself,
+     * binds it in the namespace saved in the view, checks the result against the declared columns, and checks the
+     * caller's privileges on the relations the view reads (invoker rights). A view whose snapshot carries a stored
+     * definition ({@link ConnectorViewMetadata#legacyDefinition()}), such as a traditional Hive view, is analyzed in
+     * the catalog and database that hold it and keeps the view-level privilege contract, which then also covers what
+     * it reads, views read through representations included. Without the capability the engine keeps the original
+     * contract for every view: one {@link ConnectorViewOps#getViewDefinition} per read, analyzed in the catalog and
+     * database that hold the view. Only meaningful together with {@link #SUPPORTS_VIEW}.
+     *
+     * <p><b>Scope: catalog-wide only.</b> It follows the catalog's configuration (Iceberg declares it for
+     * {@code iceberg.view.dialect-mode=true}), and the engine needs the answer before it reads any view.</p>
+     */
+    SUPPORTS_VIEW_METADATA
 }

@@ -30,11 +30,14 @@
 #include <cstring>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "common/status.h"
 #include "storage/index/inverted/snii/common/slice.h"
+#include "storage/index/inverted/snii/encoding/byte_sink.h"
+#include "storage/index/inverted/snii/encoding/section_framer.h"
 #include "storage/index/inverted/snii/format/format_constants.h"
 #include "storage/index/inverted/snii/io/file_reader.h"
 #include "storage/index/inverted/snii/io/file_writer.h"
@@ -160,6 +163,27 @@ inline std::vector<PostingDoc> docs_with_one_position(uint32_t begin, uint32_t e
 
 inline void assert_ok(const Status& status) {
     ASSERT_TRUE(status.ok()) << status.to_string();
+}
+
+// Frames `terms` as a sampled term index section in the given order, which the builder would
+// refuse unless it ascends. Keys are stored whole (shared prefix 0) and the checksum is valid.
+inline std::vector<uint8_t> frame_sampled_terms(const std::vector<std::string>& terms) {
+    ByteSink payload;
+    const auto put_key = [&payload](std::string_view term) {
+        payload.put_varint32(0);
+        payload.put_varint32(static_cast<uint32_t>(term.size()));
+        payload.put_bytes(Slice(term));
+    };
+    payload.put_varint32(static_cast<uint32_t>(terms.size()));
+    put_key(terms.front()); // min_term
+    put_key(terms.back());  // max_term
+    for (const std::string& term : terms) {
+        put_key(term);
+    }
+    ByteSink frame;
+    SectionFramer::write(frame, static_cast<uint8_t>(format::SectionType::kSampledTermIndex),
+                         payload.view());
+    return frame.buffer();
 }
 
 // The standard reader-side fixture: a 9000-doc kDocsPositions index whose

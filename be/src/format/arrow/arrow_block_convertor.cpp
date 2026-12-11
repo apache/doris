@@ -323,6 +323,27 @@ bool is_declared_plain_arrow_binding(const DataTypePtr& type,
                is_declared_plain_arrow_binding(array.get_nested_type(), plain_list.value_type(),
                                                target_list.value_type());
     }
+    if (primitive == TYPE_MAP && plain_arrow_type->id() == arrow::Type::LIST &&
+        target_type->id() == arrow::Type::LIST) {
+        const auto& map = assert_cast<const DataTypeMap&>(*remove_nullable(type));
+        const auto& plain_entries = plain_arrow_type->field(0);
+        const auto& target_entries = target_type->field(0);
+        if (!plain_entries->WithType(target_entries->type())->Equals(target_entries) ||
+            target_entries->type()->id() != arrow::Type::STRUCT ||
+            target_entries->type()->num_fields() != 2) {
+            return false;
+        }
+        for (int i = 0; i < 2; ++i) {
+            const auto& plain_field = plain_entries->type()->field(i);
+            const auto& target_field = target_entries->type()->field(i);
+            if (!plain_field->WithType(target_field->type())->Equals(target_field) ||
+                !is_declared_plain_arrow_binding(i == 0 ? map.get_key_type() : map.get_value_type(),
+                                                 plain_field->type(), target_field->type())) {
+                return false;
+            }
+        }
+        return true;
+    }
     if (primitive == TYPE_MAP && plain_arrow_type->id() == arrow::Type::MAP &&
         target_type->id() == arrow::Type::MAP) {
         const auto& map = assert_cast<const DataTypeMap&>(*remove_nullable(type));
@@ -470,6 +491,13 @@ Status ArrowFlightArrowBlockConvertor::write_column(const std::shared_ptr<const 
     // Check the extension identity and its complete nested shape before allowing the
     // Variant SerDe to write binary storage. An arbitrary STRUCT is not a Variant binding.
     // Timestamp labels may differ for equivalent fixed offsets, including inside containers.
+    if (is_declared_plain_arrow_binding(type, native_type, field->type())) {
+        return serde.write_column_to_arrow(column, null_map, array_builder, start, end, ctz);
+    }
+    // MAP-as-LIST is a schema policy, including nested MAPs. Validate the whole shape
+    // before using the nullable-key writer; arbitrary LIST/STRUCT bindings remain invalid.
+    RETURN_IF_ERROR(
+            ArrowFlightSchemaConvertor(ctz.name(), true).convert_to_arrow_type(type, &native_type));
     if (is_declared_plain_arrow_binding(type, native_type, field->type())) {
         return serde.write_column_to_arrow(column, null_map, array_builder, start, end, ctz);
     }

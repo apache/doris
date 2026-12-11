@@ -237,7 +237,9 @@ TEST_F(RowIdStorageReaderTest, ExternalFetchPartitionSlotsPreserveHivePositionMa
                 }
             }
             EXPECT_EQ(context.next_file_column_idx, file_indices.size());
-            EXPECT_TRUE(reader.validate_projected_columns(context).ok());
+#ifndef NDEBUG
+            reader.validate_projected_columns(context);
+#endif
         }
     }
 }

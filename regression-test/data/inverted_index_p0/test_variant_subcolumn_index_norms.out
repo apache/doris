@@ -11,6 +11,9 @@
 1	0.5754
 3	0.8714
 
+-- !config_explicit_norms_score --
+1	0.6931
+
 -- !mixed_match --
 1
 2

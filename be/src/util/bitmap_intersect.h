@@ -243,9 +243,11 @@ public:
         for (int32_t i = 0; i < bitmaps_size; i++) {
             T key;
             detail::Helper::read_from(&reader, &key);
-            BitmapValue bitmap(reader);
-            reader += bitmap.getSizeInBytes();
-            _bitmaps[key] = bitmap;
+            BitmapValue bitmap;
+            const size_t consumed = bitmap.deserialize_with_size(reader);
+            DCHECK_GT(consumed, 0);
+            reader += consumed;
+            _bitmaps[key] = std::move(bitmap);
         }
     }
 
@@ -342,9 +344,11 @@ public:
         for (int32_t i = 0; i < bitmaps_size; i++) {
             std::string key;
             detail::Helper::read_from(&reader, &key);
-            BitmapValue bitmap(reader);
-            reader += bitmap.getSizeInBytes();
-            _bitmaps[key] = bitmap;
+            BitmapValue bitmap;
+            const size_t consumed = bitmap.deserialize_with_size(reader);
+            DCHECK_GT(consumed, 0);
+            reader += consumed;
+            _bitmaps[key] = std::move(bitmap);
         }
     }
 

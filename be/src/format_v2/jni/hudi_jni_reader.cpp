@@ -21,6 +21,7 @@
 
 #include "core/block/block.h"
 #include "exprs/vexpr_context.h"
+#include "format_v2/column_mapper.h"
 #include "util/string_util.h"
 #include "util/uid_util.h"
 

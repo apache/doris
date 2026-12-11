@@ -20,14 +20,14 @@
 #include <functional>
 #include <utility>
 
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 
 namespace doris {
 struct DeleteFileDesc;
 }
 namespace doris::format::paimon {
 
-class PaimonReader final : public format::TableReader {
+class PaimonReader final : public format::NativeTableReader {
 public:
     ENABLE_FACTORY_CREATOR(PaimonReader);
     ~PaimonReader() final = default;
@@ -53,14 +53,21 @@ public:
 #endif
 
 protected:
-    void configure_mapper_options(format::TableColumnMapperOptions* options) const override {
+    Status plan_file_mapping(format::TableFileMappingPlan* plan) override {
+        RETURN_IF_ERROR(annotate_file_schema(&plan->schema));
+        plan->options.mode = mapping_mode();
+        configure_mapper_options(&plan->options);
+        return Status::OK();
+    }
+
+    void configure_mapper_options(format::TableColumnMapperOptions* options) const {
         options->enable_paimon_metadata_virtual_columns = true;
         options->truncate_datetimev2_precision_for_paimon = true;
     }
-    format::TableColumnMappingMode mapping_mode() const override;
-    Status annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema) override;
+    format::TableColumnMappingMode mapping_mode() const;
+    Status annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema);
     Status customize_file_scan_request(format::FileScanRequest* file_request) override;
-    Status materialize_virtual_columns(Block* table_block) override;
+    Status fill_virtual_columns(Block* table_block) override;
 
     Status _parse_deletion_vector_file(const TTableFormatFileDesc& t_desc, DeleteFileDesc* desc,
                                        bool* has_delete_file) override;
@@ -81,7 +88,7 @@ private:
 // Paimon scans can contain both native data-file splits and serialized JNI splits in the same
 // SplitSource. FileScannerV2 owns one table reader for the scanner lifetime, so this reader keeps
 // native and JNI child readers internally and dispatches each split to the matching child reader.
-class PaimonHybridReader final : public format::TableReader {
+class PaimonHybridReader final : public format::TableReaderRuntime {
 public:
     ~PaimonHybridReader() override = default;
 
@@ -96,7 +103,7 @@ public:
             std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot = nullptr) override;
     Status get_block(Block* block, bool* eos) override;
     bool current_split_pruned() const override;
-    bool current_split_uses_metadata_count() const override;
+    bool current_split_uses_aggregate_pushdown() const override;
     Status abort_split() override;
     Status close() override;
     void set_batch_size(size_t batch_size) override;
@@ -110,24 +117,28 @@ public:
         return _to_file_format(range, file_format);
     }
     void TEST_install_batch_size_children() {
-        _native_reader = std::make_unique<format::TableReader>();
-        _jni_reader = std::make_unique<format::TableReader>();
-        _rust_reader = std::make_unique<format::TableReader>();
+        _native_reader = std::make_unique<format::NativeTableReader>();
+        _jni_reader = std::make_unique<format::NativeTableReader>();
+        _rust_reader = std::make_unique<format::NativeTableReader>();
     }
     std::tuple<size_t, size_t, size_t> TEST_child_batch_sizes() const {
-        return {_native_reader->TEST_batch_size(), _jni_reader->TEST_batch_size(),
-                _rust_reader->TEST_batch_size()};
+        return {static_cast<format::TableReaderRuntime*>(_native_reader.get())->TEST_batch_size(),
+                static_cast<format::TableReaderRuntime*>(_jni_reader.get())->TEST_batch_size(),
+                static_cast<format::TableReaderRuntime*>(_rust_reader.get())->TEST_batch_size()};
     }
     void TEST_set_child_condition_cache_hits(int64_t native_hits, int64_t jni_hits,
                                              int64_t rust_hits) {
-        _native_reader->TEST_set_condition_cache_hit_count(native_hits);
-        _jni_reader->TEST_set_condition_cache_hit_count(jni_hits);
-        _rust_reader->TEST_set_condition_cache_hit_count(rust_hits);
+        static_cast<format::TableReaderRuntime*>(_native_reader.get())
+                ->TEST_set_condition_cache_hit_count(native_hits);
+        static_cast<format::TableReaderRuntime*>(_jni_reader.get())
+                ->TEST_set_condition_cache_hit_count(jni_hits);
+        static_cast<format::TableReaderRuntime*>(_rust_reader.get())
+                ->TEST_set_condition_cache_hit_count(rust_hits);
     }
     void TEST_set_child_reader_factories(
-            std::function<std::unique_ptr<format::TableReader>()> native_factory,
-            std::function<std::unique_ptr<format::TableReader>()> jni_factory,
-            std::function<std::unique_ptr<format::TableReader>()> rust_factory) {
+            std::function<std::unique_ptr<format::ITableReader>()> native_factory,
+            std::function<std::unique_ptr<format::ITableReader>()> jni_factory,
+            std::function<std::unique_ptr<format::ITableReader>()> rust_factory) {
         _test_native_reader_factory = std::move(native_factory);
         _test_jni_reader_factory = std::move(jni_factory);
         _test_rust_reader_factory = std::move(rust_factory);
@@ -136,20 +147,20 @@ public:
 
 private:
     Status _ensure_current_split_reader(const format::SplitReadOptions& options);
-    Status _init_child_reader(format::TableReader* reader, format::FileFormat file_format);
+    Status _init_child_reader(format::ITableReader* reader, format::FileFormat file_format);
     Status _clone_conjuncts(VExprContextSPtrs* conjuncts) const;
     static bool _is_jni_split(const TFileRangeDesc& range);
     static bool _is_rust_split(const TFileRangeDesc& range);
     static Status _to_file_format(const TFileRangeDesc& range, format::FileFormat* file_format);
 
-    std::unique_ptr<format::TableReader> _native_reader; // handle parquet/orc native splits
-    std::unique_ptr<format::TableReader> _jni_reader;    // handle serialized JNI splits
-    std::unique_ptr<format::TableReader> _rust_reader;   // handle serialized rust splits
-    format::TableReader* _current_split_reader = nullptr;
+    std::unique_ptr<format::ITableReader> _native_reader; // handle parquet/orc native splits
+    std::unique_ptr<format::ITableReader> _jni_reader;    // handle serialized JNI splits
+    std::unique_ptr<format::ITableReader> _rust_reader;   // handle serialized rust splits
+    format::ITableReader* _current_split_reader = nullptr;
 #ifdef BE_TEST
-    std::function<std::unique_ptr<format::TableReader>()> _test_native_reader_factory;
-    std::function<std::unique_ptr<format::TableReader>()> _test_jni_reader_factory;
-    std::function<std::unique_ptr<format::TableReader>()> _test_rust_reader_factory;
+    std::function<std::unique_ptr<format::ITableReader>()> _test_native_reader_factory;
+    std::function<std::unique_ptr<format::ITableReader>()> _test_jni_reader_factory;
+    std::function<std::unique_ptr<format::ITableReader>()> _test_rust_reader_factory;
 #endif
 };
 

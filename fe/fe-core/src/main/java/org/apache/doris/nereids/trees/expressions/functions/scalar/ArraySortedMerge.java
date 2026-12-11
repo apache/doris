@@ -103,6 +103,12 @@ public class ArraySortedMerge extends ScalarFunction
                     + " requires both arrays to have the same element type, but got "
                     + left.getItemType().toSql() + " and " + right.getItemType().toSql());
         }
+        // Byte comparison cannot order positions: equivalent points with opposite WKB
+        // byte orders can select different first elements. Nested spatial leaves do too.
+        if (left.getItemType().toCatalogDataType().typeContainsSpatialType()) {
+            throw new AnalysisException(getName() + " does not support spatial keys");
+        }
+        left.getItemType().checkKeyUse(DataType.KeyUse.ORDERING, getName());
         if (!lambda.getRetType().equals(left.getItemType())) {
             throw new AnalysisException(getName()
                     + " requires the merge lambda to return the element type "

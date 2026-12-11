@@ -19,6 +19,8 @@ package org.apache.doris.connector.hive;
 
 import org.apache.doris.connector.cache.CacheSpec;
 import org.apache.doris.connector.hms.HmsClientConfig;
+import org.apache.doris.connector.hms.IcebergViewProperties;
+import org.apache.doris.connector.metastore.spi.MetaStoreProviders;
 import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
 import org.apache.doris.foundation.property.ConnectorProperty;
 import org.apache.doris.foundation.property.ParamRules;
@@ -178,7 +180,7 @@ public final class HiveCatalogProperties {
 
     public static HiveCatalogProperties of(Map<String, String> properties) {
         // Before anything else: a catalog naming a removed metastore type must be told so by name. This
-        // has to precede the required-URI rule because a glue/dlf catalog carries no
+        // has to precede the required-URI rule because a glue catalog carries no
         // hive.metastore.uris, and the URI message would shadow the one that explains what happened.
         String removedType = HmsClientConfig.removedMetastoreTypeError(properties);
         if (removedType != null) {
@@ -187,10 +189,17 @@ public final class HiveCatalogProperties {
 
         HiveCatalogProperties p = new HiveCatalogProperties(properties);
         ConnectorPropertiesUtils.bindConnectorProperties(p, properties);
-        new ParamRules()
-                .require(p.metastoreUri, "HMS URI ('" + HIVE_METASTORE_URIS + "') is required")
-                .validate();
-        p.hmsClientProperties = withCanonicalMetastoreUri(p.raw, p.metastoreUri);
+        // DLF uses signed metadata API requests instead of a Hive metastore Thrift URI.
+        if (HmsClientConfig.isDlfMetastore(properties)) {
+            MetaStoreProviders.bindForType(HmsClientConfig.METASTORE_TYPE_HMS,
+                    properties, Collections.emptyMap()).validate();
+        } else {
+            new ParamRules()
+                    .require(p.metastoreUri, "HMS URI ('" + HIVE_METASTORE_URIS + "') is required")
+                    .validate();
+        }
+        p.hmsClientProperties = HmsClientConfig.isDlfMetastore(properties)
+                ? p.raw : withCanonicalMetastoreUri(p.raw, p.metastoreUri);
         new HmsClientConfig(p.hmsClientProperties, p.hmsClientPoolSize);
         return p;
     }
@@ -225,7 +234,15 @@ public final class HiveCatalogProperties {
                 FILE_LISTING_CACHE_ENTRY_MAX_BYTES);
         CacheSpec.checkLongProperty(raw.get(FILE_LISTING_CACHE_PENDING_MAX_BYTES), 0L,
                 FILE_LISTING_CACHE_PENDING_MAX_BYTES);
+        // The embedded Iceberg connector reads these for the Iceberg views in this metastore. Dialect mode needs a
+        // Hive Metastore; reading traditional Hive views is what a Hive catalog does anyway.
+        IcebergViewProperties.validate(raw, !HmsClientConfig.isDlfMetastore(raw), false);
         return this;
+    }
+
+    /** Whether the Iceberg views in this metastore are read by dialect ({@code iceberg.view.dialect-mode}). */
+    public boolean viewDialectModeEnabled() {
+        return !HmsClientConfig.isDlfMetastore(raw) && IcebergViewProperties.dialectModeEnabled(raw);
     }
 
     public long getFileListingCacheEntryMaxBytes() {
