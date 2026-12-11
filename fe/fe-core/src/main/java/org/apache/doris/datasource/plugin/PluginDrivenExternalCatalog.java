@@ -980,7 +980,8 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
      * {@code ConnectorViewOps.alterViewDialect}, which commits it only if the view is still at the version the caller
      * validated the SQL against. On success the view is refreshed here and, through the edit log, on the other FEs,
      * as after the other external DDL ({@link #afterExternalDdl}). A failure changes nothing here: a commit that
-     * Iceberg rejected or cannot account for is reported to the caller, who reads the view again before retrying.
+     * the connector rejected or cannot account for is reported to the caller, who reads the view again before
+     * retrying.
      */
     public void alterViewDialect(ExternalTable view, ConnectorViewDialectChange change) throws DdlException {
         ConnectorSession session = buildConnectorSession();
