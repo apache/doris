@@ -955,15 +955,18 @@ public class PluginDrivenExternalTable extends ExternalTable {
      * connector already uses the view's own dialect internally to pick the SQL representation.)
      */
     public String getViewText() {
+        return getViewDefinition().getSql();
+    }
+
+    /** Loads one connector definition with the same statement identity as the query. */
+    public ConnectorViewDefinition getViewDefinition() {
         PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
         Connector connector = pluginCatalog.getConnector();
         ConnectorSession session = pluginCatalog.buildConnectorSession();
         ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
         String dbName = db != null ? db.getRemoteName() : "";
-        ConnectorViewDefinition definition = readConnectorMetadata(
-                observeConnectorTableLookup(connector), session, metadata,
+        return readConnectorMetadata(observeConnectorTableLookup(connector), session, metadata,
                 () -> metadata.getViewDefinition(session, dbName, getRemoteName()));
-        return definition.getSql();
     }
 
     /**

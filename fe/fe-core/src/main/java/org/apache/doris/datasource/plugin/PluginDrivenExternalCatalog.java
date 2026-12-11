@@ -1641,6 +1641,12 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         }
     }
 
+    /** Resolves the local spelling of a saved physical view database. */
+    public String localDatabaseNameForView(String remoteName) {
+        makeSureInitialized();
+        return canonicalLocalDatabaseNameFromRemote(remoteName);
+    }
+
     /**
      * Builds a {@link ConnectorSession} from the current thread's {@link ConnectContext}.
      */

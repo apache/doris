@@ -47,6 +47,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 public class ExternalCatalogNamespaceFailureTest extends TestWithFeService {
     private static final String DATABASE = "db_old";
@@ -215,7 +216,7 @@ public class ExternalCatalogNamespaceFailureTest extends TestWithFeService {
         CascadesContext cascadesContext = CascadesContext.initContext(statement,
                 new NereidsParser().parseSingle("SELECT 1"), PhysicalProperties.ANY);
         return Deencapsulation.invoke(new BindRelation(), "parseAndAnalyzeExternalView", viewTable,
-                viewCatalog.getName(), DATABASE, sql, cascadesContext);
+                viewCatalog.getName(), DATABASE, sql, cascadesContext, Optional.empty());
     }
 
     private void assertNamespace(NameSpaceContext saved) {

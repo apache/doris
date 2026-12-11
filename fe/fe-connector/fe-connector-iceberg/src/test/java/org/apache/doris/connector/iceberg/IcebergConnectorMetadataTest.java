@@ -764,6 +764,33 @@ public class IcebergConnectorMetadataTest {
     }
 
     @Test
+    public void getViewDefinitionMapsTheSavedDatabaseInItsOwningCatalog() {
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        IcebergCatalogProperties properties = IcebergCatalogProperties.of(
+                Collections.singletonMap(IcebergCatalogProperties.EXTERNAL_CATALOG_NAME, "root"));
+        IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(ops, properties,
+                new RecordingConnectorContext());
+        ViewVersion version = viewVersionWith("doris", "doris", "SELECT id FROM t");
+        for (Namespace namespace : Arrays.asList(Namespace.of("source", "root"),
+                Namespace.of("source", "other_root"), Namespace.of("source.db", "root"), Namespace.empty())) {
+            ops.view = viewWithMetadata(ImmutableViewVersion.builder().from(version)
+                    .defaultNamespace(namespace).build(), idNameSchema());
+            ConnectorViewDefinition definition = metadata.getViewDefinition(null, "store", "v");
+            Assertions.assertEquals(Optional.of(namespace.equals(Namespace.of("source", "root")) ? "source" : ""),
+                    definition.getDefaultDatabase());
+            Assertions.assertEquals("SELECT id FROM t", definition.getSql());
+        }
+        ViewVersion sameCatalog = ImmutableViewVersion.builder().from(version)
+                .defaultCatalog("test").defaultNamespace(Namespace.of("source", "root")).build();
+        ops.view = viewWithMetadata(sameCatalog, idNameSchema());
+        Assertions.assertEquals(Optional.of("source"), metadata.getViewDefinition(null, "store", "v")
+                .getDefaultDatabase());
+        ops.view = viewWithMetadata(ImmutableViewVersion.builder().from(sameCatalog)
+                .defaultCatalog("writer_catalog").build(), idNameSchema());
+        Assertions.assertEquals(Optional.empty(), metadata.getViewDefinition(null, "store", "v").getDefaultDatabase());
+    }
+
+    @Test
     public void getViewDefinitionReturnsSqlDialectAndColumns() {
         RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
         Schema viewSchema = new Schema(
@@ -776,11 +803,12 @@ public class IcebergConnectorMetadataTest {
 
         // WHY (H8): ONE loadView yields the sql/dialect (BindRelation / SHOW CREATE) AND the column schema
         // (DESC / SHOW COLUMNS / information_schema.columns). SQL and dialect come from the selected
-        // representation, while columns come from parseSchema(view.schema()).
+        // representation, while columns come from the schema of the selected view version.
         Assertions.assertEquals("SELECT 1", def.getSql());
         Assertions.assertEquals("spark", def.getDialect());
+        Assertions.assertEquals(Optional.of("db1"), def.getDefaultDatabase());
         List<ConnectorColumn> cols = def.getColumns();
-        Assertions.assertEquals(2, cols.size(), "the view columns must come from parseSchema(view.schema())");
+        Assertions.assertEquals(2, cols.size(), "the view columns must come from the selected view version's schema");
         Assertions.assertEquals("id", cols.get(0).getName());
         Assertions.assertEquals("name", cols.get(1).getName());
         Assertions.assertEquals("db1", ops.lastLoadViewDb);

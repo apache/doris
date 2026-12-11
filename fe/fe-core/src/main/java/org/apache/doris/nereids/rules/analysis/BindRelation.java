@@ -46,10 +46,12 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.IdGenerator;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.connector.spi.ConnectorViewDefinition;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.ExternalView;
 import org.apache.doris.datasource.doris.RemoteDorisExternalTable;
 import org.apache.doris.datasource.mvcc.MvccReadSelector;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenSysExternalTable;
 import org.apache.doris.datasource.systable.SysTableResolver;
@@ -63,6 +65,7 @@ import org.apache.doris.nereids.analyzer.Unbound;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.analyzer.UnboundResultSink;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.analyzer.ViewDefaultDatabase;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.exceptions.ParseException;
 import org.apache.doris.nereids.hint.LeadingHint;
@@ -221,10 +224,13 @@ public class BindRelation extends OneAnalysisRuleFactory {
                     cascadesContext.getRecursiveCteContext().get().getCteId(),
                     cascadesContext.getRecursiveCteOutputs(), unboundRelation.getNameParts());
         } else {
-            List<String> tableQualifier = RelationUtil.getQualifierName(
-                    cascadesContext.getConnectContext(), unboundRelation.getNameParts());
+            Optional<ViewDefaultDatabase> viewDatabase = cascadesContext.getViewDefaultDatabase();
+            List<String> tableQualifier = viewDatabase.map(database -> database.qualify(tableName))
+                    .orElseGet(() -> RelationUtil.getQualifierName(
+                            cascadesContext.getConnectContext(), unboundRelation.getNameParts()));
             TableIf table = cascadesContext.getStatementContext().getAndCacheTable(tableQualifier, TableFrom.QUERY,
                     Optional.of(unboundRelation));
+            viewDatabase.ifPresent(database -> database.checkTable(table));
 
             plan = getLogicalPlan(table, unboundRelation, tableQualifier, cascadesContext);
             if (cascadesContext.isLeadingJoin()) {
@@ -904,11 +910,14 @@ public class BindRelation extends OneAnalysisRuleFactory {
                                 "view not supported with snapshot time/version travel");
                         }
                         isView = true;
-                        String pluginCatalog = pluginViewTable.getCatalog().getName();
+                        PluginDrivenExternalCatalog pluginCatalog =
+                                (PluginDrivenExternalCatalog) pluginViewTable.getCatalog();
+                        ConnectorViewDefinition definition = pluginViewTable.getViewDefinition();
                         String pluginDb = pluginViewTable.getDatabase().getFullName();
-                        String ddlSql = pluginViewTable.getViewText();
+                        Optional<ViewDefaultDatabase> bindingDb = definition.getDefaultDatabase()
+                                .map(db -> new ViewDefaultDatabase(pluginCatalog, db));
                         Plan pluginViewPlan = parseAndAnalyzeExternalView(pluginViewTable,
-                                pluginCatalog, pluginDb, ddlSql, cascadesContext);
+                                pluginCatalog.getName(), pluginDb, definition.getSql(), cascadesContext, bindingDb);
                         return new LogicalSubQueryAlias<>(qualifiedTableName, pluginViewPlan);
                     }
                     return new LogicalFileScan(unboundRelation.getRelationId(), (ExternalTable) table,
@@ -1029,17 +1038,23 @@ public class BindRelation extends OneAnalysisRuleFactory {
 
     private Plan parseAndAnalyzeExternalView(
             ExternalTable table, String externalCatalog, String externalDb,
-            String ddlSql, CascadesContext cascadesContext) {
+            String ddlSql, CascadesContext cascadesContext, Optional<ViewDefaultDatabase> bindingDb) {
         ConnectContext ctx = cascadesContext.getConnectContext();
         NameSpaceContext previousNamespace = ctx.getNameSpaceContext();
         String convertedSql = SqlDialectHelper.convertSqlByDialect(ddlSql, ctx.getSessionVariable());
         // change catalog and db to external catalog and db,
         // so that we can parse and analyze the view sql in external context.
         try {
-            ctx.changeDefaultCatalog(externalCatalog);
-            ctx.setDatabase(externalDb);
+            if (bindingDb.isPresent()) {
+                // Only bare relation names use the saved database. Other expressions keep the view's scope.
+                ctx.restoreNameSpaceContext(new NameSpaceContext(externalCatalog, externalDb,
+                        table.getDatabase().getId()));
+            } else {
+                ctx.changeDefaultCatalog(externalCatalog);
+                ctx.setDatabase(externalDb);
+            }
             return new LogicalView<>(new ExternalView(table, ddlSql),
-                    parseAndAnalyzeView(table, convertedSql, cascadesContext));
+                    parseAndAnalyzeView(table, convertedSql, cascadesContext, bindingDb));
         } finally {
             // Also restore failed namespace entry without masking analysis errors with metadata IO.
             ctx.restoreNameSpaceContext(previousNamespace);
@@ -1054,7 +1069,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
                 parentContext.getConnectContext().getSessionVariable().getAffectQueryResultInPlanVariables();
         try (AutoCloseSessionVariable autoClose = new AutoCloseSessionVariable(parentContext.getConnectContext(),
                 viewInfo.second)) {
-            analyzedPlan = parseAndAnalyzeView(view, viewInfo.first, parentContext);
+            analyzedPlan = parseAndAnalyzeView(view, viewInfo.first, parentContext, Optional.empty());
             if (!SessionVarGuardRewriter.checkSessionVariablesMatch(currentSessionVars, viewInfo.second)) {
                 SessionVarGuardRewriter exprRewriter = new SessionVarGuardRewriter(viewInfo.second, parentContext);
                 analyzedPlan = SessionVarGuardRewriter.rewritePlanTree(exprRewriter, analyzedPlan);
@@ -1063,7 +1078,8 @@ public class BindRelation extends OneAnalysisRuleFactory {
         return analyzedPlan;
     }
 
-    private Plan parseAndAnalyzeView(TableIf view, String ddlSql, CascadesContext parentContext) {
+    private Plan parseAndAnalyzeView(TableIf view, String ddlSql, CascadesContext parentContext,
+            Optional<ViewDefaultDatabase> bindingDb) {
         parentContext.getStatementContext().addViewDdlSql(ddlSql);
         Optional<SqlCacheContext> sqlCacheContextOpt = parentContext.getStatementContext().getSqlCacheContext();
         if (sqlCacheContextOpt.isPresent()) {
@@ -1089,6 +1105,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
         }
         CascadesContext viewContext = CascadesContext.initContext(
                 parentContext.getStatementContext(), parsedViewPlan, PhysicalProperties.ANY);
+        viewContext.setViewDefaultDatabase(bindingDb);
         viewContext.keepOrShowPlanProcess(parentContext.showPlanProcess(), () -> {
             viewContext.newAnalyzer().analyze();
         });
