@@ -67,10 +67,14 @@ public class AlterViewDialectCommandTest {
     }
 
     private static ConnectorViewMetadata versionedView(Representation... representations) {
+        return versionedView(false, representations);
+    }
+
+    private static ConnectorViewMetadata versionedView(boolean definerRights, Representation... representations) {
         return new ConnectorViewMetadata(ConnectorViewMetadata.Kind.ICEBERG_VIEW, "v", List.of("lake_db"),
                 List.of(), List.of(representations), new ConnectorViewMetadata.Version("uuid-1", 1, 0,
                         "revision-1", Map.of()),
-                null, List.of("lake_db"), null, Map.of(), List.of("spark"), null, false);
+                null, List.of("lake_db"), null, Map.of(), List.of("spark"), null, definerRights);
     }
 
     @Test
@@ -151,5 +155,19 @@ public class AlterViewDialectCommandTest {
 
         add.checkStoredDialects(sparkOnly);
         modify.checkStoredDialects(withDoris);
+    }
+
+    @Test
+    public void viewThatRequiresDefinerRightsIsNotChanged() {
+        // WHY: a read refuses a view that requires definer rights, so Doris SQL stored in one would never run, while
+        // the statement reported success. MUTATION: drop the check -> both statements pass the checks -> red.
+        String refused = "View lake.lake_db.v requires definer rights, which Doris does not support, so it cannot "
+                + "read Doris SQL stored in it";
+        Assertions.assertEquals(refused, Assertions.assertThrows(AnalysisException.class,
+                () -> command(Operation.ADD).checkStoredDialects(versionedView(true, SPARK))).getMessage());
+        ConnectorViewMetadata withDoris = versionedView(true, SPARK,
+                new Representation("sql", "doris", "SELECT 42 AS c"));
+        Assertions.assertEquals(refused, Assertions.assertThrows(AnalysisException.class,
+                () -> command(Operation.MODIFY).checkStoredDialects(withDoris)).getMessage());
     }
 }
