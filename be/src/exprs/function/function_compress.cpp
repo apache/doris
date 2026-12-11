@@ -18,7 +18,6 @@
 #include <glog/logging.h>
 #include <zlib.h>
 
-#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstddef>
@@ -202,15 +201,11 @@ public:
                 continue;
             }
 
-            union {
-                char bytes[COMPRESS_STR_LENGTH];
-                uint32_t value;
-            } length;
-            std::memcpy(length.bytes, data.data, COMPRESS_STR_LENGTH);
-
             size_t idx = col_data.size();
+            // Keep the four-byte COMPRESS header, but ignore its declared length.
+            // For example, a prefix of 0 or 1 followed by zlib("aa") must return "aa".
             Slice compressed_data(data.data + COMPRESS_STR_LENGTH, data.size - COMPRESS_STR_LENGTH);
-            auto st = decompress(compressed_data, length.value, col_data, row, input_rows_count);
+            auto st = decompress(compressed_data, col_data, row, input_rows_count);
 
             if (!st.ok()) { // is not a legal compressed string
                 col_data.resize(idx);
@@ -227,8 +222,8 @@ public:
     }
 
 private:
-    static Status decompress(const Slice& input, uint32_t declared_size,
-                             ColumnString::Chars& output, size_t row, size_t rows) {
+    static Status decompress(const Slice& input, ColumnString::Chars& output, size_t row,
+                             size_t rows) {
         z_stream stream {};
         int zres = inflateInit(&stream);
         // Initialization can fail when zlib cannot allocate its stream state.
@@ -237,25 +232,19 @@ private:
             stream.next_in = reinterpret_cast<Bytef*>(input.data);
             stream.avail_in = cast_set<uInt>(input.size);
 
-            // Keep uncompress2's zero-capacity semantics: it uses a one-byte scratch
-            // buffer and reports an empty result if the stream fits in that buffer.
-            size_t remaining = std::max<uint32_t>(declared_size, 1);
             std::array<Bytef, 4096> buffer;
             do {
-                const auto capacity = std::min(remaining, buffer.size());
                 stream.next_out = buffer.data();
-                stream.avail_out = cast_set<uInt>(capacity);
+                stream.avail_out = cast_set<uInt>(buffer.size());
                 zres = inflate(&stream, Z_NO_FLUSH);
-                // Decoder errors include corrupt/truncated streams and exhausted
-                // declared capacity. The caller discards partial output and returns NULL.
+                // Corrupt or truncated streams must not return partial results.
+                // The caller discards partial output and returns NULL.
                 if (zres != Z_OK && zres != Z_STREAM_END) {
                     break;
                 }
-                const auto produced = capacity - stream.avail_out;
-                remaining -= produced;
-                // A zero prefix discards the scratch byte, as uncompress2 does.
+                const auto produced = buffer.size() - stream.avail_out;
                 // Empty streams and trailer-only steps have no bytes to append.
-                if (declared_size != 0 && produced != 0) {
+                if (produced != 0) {
                     // Check only bytes actually decoded. For example, a UINT32_MAX
                     // prefix for "a" needs one byte, even after another nonempty row.
                     ColumnString::check_chars_length(output.size() + produced, row + 1, rows);
