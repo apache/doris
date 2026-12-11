@@ -152,21 +152,31 @@ Status LazyLeafCompiler::compile(const logical::Node& leaf, const SearchLeafCont
                                   out);
 }
 
-Status LazyLeafCompiler::compile_phrase_set(const std::vector<const logical::Phrase*>& phrases,
-                                            query_v2::QueryPtr* out) {
+// Each phrase is also compiled as its own query, which the set runs when it is read through a
+// scorer or its phrases keep too many rows.
+Status LazyLeafCompiler::compile_phrase_set(const std::vector<const logical::Node*>& phrases,
+                                            const SearchLeafContext& ctx, query_v2::QueryPtr* out) {
     std::vector<std::string> terms;
     std::vector<query_v2::PhraseSetPhrase> specs;
+    std::vector<query_v2::QueryPtr> each_phrase;
     specs.reserve(phrases.size());
-    for (const logical::Phrase* phrase : phrases) {
+    each_phrase.reserve(phrases.size());
+    for (const logical::Node* node : phrases) {
+        const auto* phrase = node->as<logical::Phrase>();
+        DORIS_CHECK(phrase != nullptr);
         for (const auto& slot : phrase->slots) {
             terms.push_back(slot.get_single_term());
         }
         specs.push_back({.clauses = phrase->slots,
                          .slop = static_cast<uint32_t>(phrase->slop),
                          .ordered = phrase->ordered});
+        RETURN_IF_ERROR(segment_v2::plan_query(*node, ctx.context, _field, _binding_key,
+                                               /*candidates=*/nullptr,
+                                               &each_phrase.emplace_back()));
     }
     RETURN_IF_ERROR(_source->prepare_terms(terms));
-    *out = std::make_shared<query_v2::PhraseSetQuery>(_field, std::move(specs));
+    *out = std::make_shared<query_v2::PhraseSetQuery>(_field, std::move(specs),
+                                                      std::move(each_phrase));
     return Status::OK();
 }
 

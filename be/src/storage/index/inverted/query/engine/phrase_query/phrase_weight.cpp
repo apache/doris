@@ -85,18 +85,20 @@ bool SlotPhraseWeight::lists_rows(const QueryExecutionContext& ctx,
     return source != nullptr && !_enable_scoring && _lists(*source);
 }
 
-// A phrase matches only rows holding a term of each slot: the fewest documents of the slots
-// whose terms are known, which the dictionary gives without reading postings.
-std::optional<uint64_t> SlotPhraseWeight::listed_rows_bound(const QueryExecutionContext& ctx,
-                                                            const std::string& binding_key) const {
+// What the phrase's scorer costs (PhraseScorer::cost), from the documents of each slot, which the
+// dictionary gives without reading postings. A slot expanding a pattern reads the dictionary to
+// know its terms, so such a phrase has no estimate.
+std::optional<uint64_t> SlotPhraseWeight::estimated_cost(const QueryExecutionContext& ctx,
+                                                         const std::string& binding_key) const {
     auto source = lookup_source(_field, ctx, binding_key);
-    if (source == nullptr || !_lists(*source)) {
-        return std::nullopt;
+    if (source == nullptr) {
+        return 0;
     }
-    std::optional<uint64_t> bound;
-    for (const PhraseSlot& slot : _slots()) {
+    const std::vector<PhraseSlot> slots = _slots();
+    std::vector<uint32_t> sizes;
+    for (const PhraseSlot& slot : slots) {
         if (slot.expand.has_value()) {
-            continue;
+            return std::nullopt;
         }
         uint64_t rows = 0;
         for (const std::string& term : slot.terms) {
@@ -104,9 +106,9 @@ std::optional<uint64_t> SlotPhraseWeight::listed_rows_bound(const QueryExecution
             THROW_IF_ERROR(source->doc_freq(term, &docs));
             rows += docs;
         }
-        bound = std::min(bound.value_or(rows), rows);
+        sizes.push_back(static_cast<uint32_t>(std::min<uint64_t>(rows, ctx.segment_num_rows)));
     }
-    return bound;
+    return phrase_cost(sizes, ctx.segment_num_rows);
 }
 
 index_query::TruthSet SlotPhraseWeight::listed_rows(const QueryExecutionContext& ctx,

@@ -123,9 +123,11 @@ public:
         return _inner->lists_rows(context, binding_key);
     }
 
-    std::optional<uint64_t> listed_rows_bound(const QueryExecutionContext& context,
-                                              const std::string& binding_key) const override {
-        return _inner->listed_rows_bound(context, binding_key);
+    bool is_disjunction() const override { return _inner->is_disjunction(); }
+
+    std::optional<uint64_t> estimated_cost(const QueryExecutionContext& context,
+                                           const std::string& binding_key) const override {
+        return _inner->estimated_cost(context, binding_key);
     }
 
     index_query::TruthSet listed_rows(const QueryExecutionContext& context,

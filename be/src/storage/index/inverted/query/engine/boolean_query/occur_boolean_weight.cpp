@@ -17,10 +17,12 @@
 
 #include "storage/index/inverted/query/engine/boolean_query/occur_boolean_weight.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <optional>
 
+#include "common/logging.h"
 #include "storage/index/inverted/query/engine/all_query/all_query.h"
 #include "storage/index/inverted/query/engine/complete_null_bitmap.h"
 #include "storage/index/inverted/query/engine/disjunction_scorer.h"
@@ -405,28 +407,61 @@ bool OccurBooleanWeight<ScoreCombinerPtrT>::lists_rows(const QueryExecutionConte
     return false;
 }
 
-// Each clause with what reading it costs: a scorer's cost, or for a clause listing its rows the
-// bound it gives on them in an AND, or else nothing, which puts it after the others. An AND reads
-// the cheapest first, as each leaves fewer rows to the next; an OR reads its scorers cheapest
-// first and then the clauses listing their rows, in the order written.
+// The estimates of the scorers complex_scorer builds: a union costs its clauses together, an
+// intersection its cheapest MUST clause.
+template <typename ScoreCombinerPtrT>
+std::optional<uint64_t> OccurBooleanWeight<ScoreCombinerPtrT>::estimated_cost(
+        const QueryExecutionContext& context, const std::string& binding_key) const {
+    const bool any_must = std::ranges::any_of(
+            _sub_weights, [](const auto& clause) { return clause.first == Occur::MUST; });
+    std::optional<uint64_t> cost;
+    for (size_t i = 0; i < _sub_weights.size(); ++i) {
+        const auto& [occur, weight] = _sub_weights[i];
+        if (occur == Occur::MUST_NOT || (any_must && occur != Occur::MUST)) {
+            continue;
+        }
+        const std::optional<uint64_t> clause =
+                weight->estimated_cost(context, clause_key(i, binding_key));
+        if (any_must) {
+            if (clause.has_value()) {
+                cost = std::min(cost.value_or(*clause), *clause);
+            }
+        } else if (!clause.has_value()) {
+            return std::nullopt;
+        } else {
+            cost = cost.value_or(0) + *clause;
+        }
+    }
+    return cost;
+}
+
+// Each clause with what reading it costs. An OR reads its scorers cheapest first and then the
+// clauses listing their rows, in the order written. An AND reads the clauses listing their rows
+// by their estimates, on the scale of Scorer::cost, and the others, with any such clause that
+// cannot estimate itself, as one step: the intersection complex_scorer builds of their scorers,
+// which leapfrogs them as before and costs what that intersection costs. The cheapest step runs
+// first, as the clause leading that intersection did, and the others only on the rows it kept.
 template <typename ScoreCombinerPtrT>
 std::optional<std::vector<typename OccurBooleanWeight<ScoreCombinerPtrT>::ListedStep>>
 OccurBooleanWeight<ScoreCombinerPtrT>::listed_steps(const QueryExecutionContext& context,
                                                     const std::string& binding_key,
                                                     bool conjunction) {
     std::vector<ListedStep> steps;
+    std::vector<ScorerPtr> intersected;
     for (size_t i = 0; i < _sub_weights.size(); ++i) {
         const WeightPtr& weight = _sub_weights[i].second;
         const std::string& key = clause_key(i, binding_key);
         if (weight->lists_rows(context, key)) {
-            std::optional<uint64_t> bound;
-            if (conjunction) {
-                bound = weight->listed_rows_bound(context, key);
+            if (!conjunction) {
+                steps.push_back({.clause = i,
+                                 .cost = std::numeric_limits<uint64_t>::max(),
+                                 .scorer = nullptr});
+                continue;
             }
-            steps.push_back({.clause = i,
-                             .cost = bound.value_or(std::numeric_limits<uint64_t>::max()),
-                             .scorer = nullptr});
-            continue;
+            if (const auto cost = weight->estimated_cost(context, key); cost.has_value()) {
+                steps.push_back({.clause = i, .cost = *cost, .scorer = nullptr});
+                continue;
+            }
         }
         auto scorer = weight->scorer(context, key);
         if (scorer == nullptr) {
@@ -437,12 +472,32 @@ OccurBooleanWeight<ScoreCombinerPtrT>::listed_steps(const QueryExecutionContext&
         if (conjunction ? no_row : every_row) {
             return std::nullopt;
         }
-        if (!every_row && !no_row) {
+        if (every_row || no_row) {
+            continue;
+        }
+        if (conjunction) {
+            intersected.push_back(std::move(scorer));
+        } else {
             const uint64_t cost = scorer->cost();
             steps.push_back({.clause = i, .cost = cost, .scorer = std::move(scorer)});
         }
     }
+    if (!intersected.empty()) {
+        auto scorer = intersected.size() == 1 ? std::move(intersected.front())
+                                              : make_intersect_scorers(std::move(intersected),
+                                                                       context.segment_num_rows);
+        const uint64_t cost = scorer->cost();
+        steps.push_back({.clause = 0, .cost = cost, .scorer = std::move(scorer)});
+    }
     std::ranges::stable_sort(steps, {}, &ListedStep::cost);
+    if (VLOG_DEBUG_IS_ON) {
+        for (const ListedStep& step : steps) {
+            VLOG_DEBUG << "search: a lucene " << (conjunction ? "AND" : "OR") << " reads "
+                       << (step.scorer != nullptr ? "its scorers" : "its clause ")
+                       << (step.scorer != nullptr ? "" : std::to_string(step.clause))
+                       << " estimated at " << step.cost;
+        }
+    }
     return steps;
 }
 
@@ -489,7 +544,10 @@ index_query::TruthSet OccurBooleanWeight<ScoreCombinerPtrT>::listed_rows(
         if (open.isEmpty()) {
             break;
         }
-        const roaring::Roaring* asked = every_row_open ? nullptr : &open;
+        // Rows holding most of the segment narrow nothing worth a list of them; the rows read are
+        // kept to them after.
+        const bool narrows = !every_row_open && open.cardinality() * 2 < context.segment_num_rows;
+        const roaring::Roaring* asked = narrows ? &open : nullptr;
         if (step.scorer != nullptr) {
             narrow(collect_truth_set(step.scorer, context.null_resolver, asked).true_rows);
         } else {

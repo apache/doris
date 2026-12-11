@@ -55,10 +55,11 @@ public:
     virtual bool compiles_phrase_sets() const { return false; }
 
     // Compiles unscored OR'ed phrases of the field, each of single terms, as one phrase set.
-    virtual Status compile_phrase_set(
-            const std::vector<const index_query::logical::Phrase*>& phrases,
-            segment_v2::inverted_index::query_v2::QueryPtr* out) {
+    virtual Status compile_phrase_set(const std::vector<const index_query::logical::Node*>& phrases,
+                                      const SearchLeafContext& ctx,
+                                      segment_v2::inverted_index::query_v2::QueryPtr* out) {
         (void)phrases;
+        (void)ctx;
         (void)out;
         return Status::NotSupported("this index does not run phrase sets");
     }
@@ -77,7 +78,8 @@ public:
     // A source that batches its reads runs each phrase as its own query.
     bool compiles_phrase_sets() const override { return !_source->batches_reads(); }
 
-    Status compile_phrase_set(const std::vector<const index_query::logical::Phrase*>& phrases,
+    Status compile_phrase_set(const std::vector<const index_query::logical::Node*>& phrases,
+                              const SearchLeafContext& ctx,
                               segment_v2::inverted_index::query_v2::QueryPtr* out) override;
 
 private:

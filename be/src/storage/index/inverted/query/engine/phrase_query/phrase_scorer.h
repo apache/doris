@@ -20,11 +20,22 @@
 #include "storage/index/inverted/query/engine/intersection.h"
 #include "storage/index/inverted/query/engine/scorer.h"
 #include "storage/index/inverted/query/engine/segment_postings.h"
+#include "storage/index/inverted/query/engine/size_hint.h"
 #include "storage/index/inverted/query/phrase/phrase_verifier.h"
 #include "storage/index/inverted/query/phrase/position_stream.h"
 #include "storage/index/inverted/query/spi/scoring_context.h"
 
 namespace doris::segment_v2::inverted_index::query_v2 {
+
+// What checking one row's positions costs a phrase per clause, in the units of Scorer::cost.
+inline constexpr uint64_t kPhrasePositionCost = 10;
+
+// What a phrase scorer costs over clauses holding `sizes` documents of `num_docs`: checking
+// positions on the rows they are estimated to share (PhraseScorer::cost).
+inline uint64_t phrase_cost(const std::vector<uint32_t>& sizes, uint32_t num_docs) {
+    return static_cast<uint64_t>(estimate_intersection(sizes, num_docs)) * kPhrasePositionCost *
+           sizes.size();
+}
 
 template <typename TPostings>
 class PhraseScorer;

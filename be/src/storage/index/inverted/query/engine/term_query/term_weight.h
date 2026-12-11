@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <cstdint>
+#include <optional>
 #include <string>
 #include <variant>
 
@@ -68,6 +70,17 @@ public:
                     }
                 },
                 std::move(result));
+    }
+
+    // The scorer reads the documents holding the term.
+    std::optional<uint64_t> estimated_cost(const QueryExecutionContext& ctx,
+                                           const std::string& binding_key) const override {
+        auto source = lookup_source(_field, ctx, binding_key);
+        uint64_t docs = 0;
+        if (source != nullptr) {
+            THROW_IF_ERROR(source->doc_freq(_term, &docs));
+        }
+        return docs;
     }
 
     const std::wstring& field() const { return _field; }

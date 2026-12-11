@@ -173,4 +173,50 @@ suite("test_search_phrase_set") {
             }
         }
     }
+
+    // Rows holding one word over a hundred times, around a phrase early or late in the row: an
+    // exact phrase reads such a word's positions only as far as it looks, sharing what it read
+    // with the other phrases, over postings spanning several blocks.
+    formats.each { fmt ->
+        def table = "test_search_phrase_set_long_${fmt.toLowerCase()}"
+        sql "DROP TABLE IF EXISTS ${table}"
+        sql """
+            CREATE TABLE ${table} (
+                id INT,
+                body TEXT,
+                INDEX idx_body (body) ${textIndex}
+            ) ENGINE=OLAP
+            DUPLICATE KEY(id)
+            DISTRIBUTED BY HASH(id) BUCKETS 1
+            PROPERTIES (
+                "replication_allocation" = "tag.location.default: 1",
+                "inverted_index_storage_format" = "${fmt}"
+            )
+        """
+        sql """
+            INSERT INTO ${table}
+            SELECT number,
+                   concat(repeat('anchor ', number * 7 % 90),
+                          if(number % 3 = 0, 'marker tail ', 'tail marker '),
+                          repeat('anchor ', number * 13 % 70),
+                          if(number % 5 = 0, 'anchor marker', 'tail'))
+            FROM numbers("number" = "1000")
+        """
+        sql "sync"
+        def rows = { where ->
+            "SELECT count(*), group_concat(cast(id AS STRING) ORDER BY id) FROM ${table} WHERE ${where}"
+        }
+        [
+            'body:"anchor marker" OR body:"marker tail"',
+            'body:"tail anchor" OR body:"marker anchor" OR body:"anchor tail"',
+            'body:"marker tail" OR body:"anchor anchor marker"',
+        ].eachWithIndex { dsl, i ->
+            modes.each { modeName, mode ->
+                def search = "search('${dsl}', '${mode}')"
+                def tag = "${fmt.toLowerCase()}_long_${modeName}_${i}"
+                "qt_${tag}_rows"(rows(search))
+                "qt_${tag}_range"(rows("id < 300 AND ${search}"))
+            }
+        }
+    }
 }

@@ -576,7 +576,7 @@ public:
     index_query::TruthSet listed_rows(const QueryExecutionContext& /*context*/,
                                       const std::string& /*binding_key*/,
                                       const roaring::Roaring* candidates) override {
-        EXPECT_NE(candidates, nullptr);
+        // Asked about every row (no candidates), it records nothing.
         index_query::TruthSet result {*_rows.true_rows, *_rows.null_rows};
         if (candidates != nullptr) {
             _listed->push_back(*candidates);
@@ -653,61 +653,101 @@ TEST(BooleanTruthContractTest, CollectionWithinCandidatesKeepsTheirMatches) {
     EXPECT_EQ(work->seeks, 0U);
 }
 
+// The truth of a row for a clause TRUE every `period`th row and UNKNOWN on the next one.
+ScalarTruth periodic_truth(uint32_t row, uint32_t period) {
+    if (row % period == 0) {
+        return ScalarTruth::True;
+    }
+    if (row % period == 1) {
+        return ScalarTruth::Unknown;
+    }
+    return ScalarTruth::False;
+}
+
+constexpr uint32_t kOrRows = 512;
+
+// An unscored standard OR of a scored clause (TRUE every 4th row) and a clause listing its rows
+// (TRUE every 3rd row), recording the candidates the listing clause gets.
+struct ScoredOrListing {
+    TruthRows scored;
+    TruthRows listing;
+    std::shared_ptr<std::vector<roaring::Roaring>> listed =
+            std::make_shared<std::vector<roaring::Roaring>>();
+    QueryPtr query;
+
+    ScoredOrListing() {
+        for (uint32_t row = 0; row < kOrRows; ++row) {
+            scored.add(row, periodic_truth(row, 4));
+            listing.add(row, periodic_truth(row, 3));
+        }
+        auto builder = create_operator_boolean_query_builder(OperatorType::OP_OR);
+        builder->add(std::make_shared<ForwardOnlyQuery>(scored, 1.0F));
+        builder->add(std::make_shared<ListingQuery>(listing, listed));
+        query = builder->build();
+    }
+
+    // The rows of the three-valued OR among `candidates`.
+    static index_query::TruthSet expected(const roaring::Roaring& candidates) {
+        index_query::TruthSet result;
+        for (const uint32_t row : candidates) {
+            const ScalarTruth value = evaluate_binary(OperatorType::OP_OR, periodic_truth(row, 4),
+                                                      periodic_truth(row, 3));
+            if (value == ScalarTruth::True) {
+                result.true_rows.add(row);
+            } else if (value == ScalarTruth::Unknown) {
+                result.null_rows.add(row);
+            }
+        }
+        return result;
+    }
+};
+
 // An unscored standard OR with a clause listing its rows lists its own: each clause reads only the
 // candidates the ones before it left undecided, UNKNOWN ones included as a later clause can still
 // make them TRUE, and the rows come out as the three-valued OR gives them.
 TEST(BooleanTruthContractTest, AStandardOrReadsEachClauseOnTheCandidatesLeftUndecided) {
-    constexpr uint32_t row_count = 512;
-    TruthRows scored;
-    TruthRows listing;
+    ScoredOrListing input;
     roaring::Roaring candidates;
-    index_query::TruthSet expected;
-    const auto truth = [](uint32_t row, uint32_t period) {
-        if (row % period == 0) {
-            return ScalarTruth::True;
-        }
-        if (row % period == 1) {
-            return ScalarTruth::Unknown;
-        }
-        return ScalarTruth::False;
-    };
-    for (uint32_t row = 0; row < row_count; ++row) {
-        scored.add(row, truth(row, 4));
-        listing.add(row, truth(row, 3));
-        if (row % 5 == 0) {
-            continue;
-        }
+    for (uint32_t row = 1; row < kOrRows; row += 5) {
         candidates.add(row);
-        const ScalarTruth value =
-                evaluate_binary(OperatorType::OP_OR, truth(row, 4), truth(row, 3));
-        if (value == ScalarTruth::True) {
-            expected.true_rows.add(row);
-        } else if (value == ScalarTruth::Unknown) {
-            expected.null_rows.add(row);
-        }
     }
-    auto listed = std::make_shared<std::vector<roaring::Roaring>>();
-    auto builder = create_operator_boolean_query_builder(OperatorType::OP_OR);
-    builder->add(std::make_shared<ForwardOnlyQuery>(scored, 1.0F));
-    builder->add(std::make_shared<ListingQuery>(listing, listed));
-    const QueryPtr query = builder->build();
-    auto weight = query->weight(false);
+    auto weight = input.query->weight(false);
     QueryExecutionContext context;
-    context.segment_num_rows = row_count;
+    context.segment_num_rows = kOrRows;
     ASSERT_TRUE(weight->lists_rows(context, ""));
 
     const auto rows = weight->listed_rows(context, "", &candidates);
+    const auto expected = ScoredOrListing::expected(candidates);
     EXPECT_EQ(rows.true_rows, expected.true_rows);
     EXPECT_EQ(rows.null_rows, expected.null_rows);
-    ASSERT_EQ(listed->size(), 1U);
-    EXPECT_EQ(listed->front(), candidates - *scored.true_rows);
+    ASSERT_EQ(input.listed->size(), 1U);
+    EXPECT_EQ(input.listed->front(), candidates - *input.scored.true_rows);
 
     // A standard OR whose clauses are all read through scorers, and a scored one, keep the scorer.
     auto scorers = create_operator_boolean_query_builder(OperatorType::OP_OR);
-    scorers->add(std::make_shared<ForwardOnlyQuery>(scored, 1.0F));
-    scorers->add(std::make_shared<ForwardOnlyQuery>(listing, 1.0F));
+    scorers->add(std::make_shared<ForwardOnlyQuery>(input.scored, 1.0F));
+    scorers->add(std::make_shared<ForwardOnlyQuery>(input.listing, 1.0F));
     EXPECT_FALSE(scorers->build()->weight(false)->lists_rows(context, ""));
-    EXPECT_FALSE(query->weight(true)->lists_rows(context, ""));
+    EXPECT_FALSE(input.query->weight(true)->lists_rows(context, ""));
+}
+
+// Undecided rows holding most of the segment are not listed for the clause, which reads every
+// row; its rows are kept to them after.
+TEST(BooleanTruthContractTest, AStandardOrLeftMostRowsReadsEveryRow) {
+    ScoredOrListing input;
+    roaring::Roaring most;
+    for (uint32_t row = 0; row < kOrRows; ++row) {
+        if (row % 5 != 0) {
+            most.add(row);
+        }
+    }
+    QueryExecutionContext context;
+    context.segment_num_rows = kOrRows;
+    const auto rows = input.query->weight(false)->listed_rows(context, "", &most);
+    const auto expected = ScoredOrListing::expected(most);
+    EXPECT_EQ(rows.true_rows, expected.true_rows);
+    EXPECT_EQ(rows.null_rows, expected.null_rows);
+    EXPECT_TRUE(input.listed->empty());
 }
 
 } // namespace

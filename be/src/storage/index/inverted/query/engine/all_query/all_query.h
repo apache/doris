@@ -18,7 +18,9 @@
 #pragma once
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "storage/index/inverted/query/engine/bit_set_query/bit_set_scorer.h"
@@ -93,6 +95,11 @@ public:
 
     AllWeight(std::wstring field, bool nullable, bool enable_scoring)
             : _field(std::move(field)), _nullable(nullable), _enable_scoring(enable_scoring) {}
+
+    std::optional<uint64_t> estimated_cost(const QueryExecutionContext& context,
+                                           const std::string& /*binding_key*/) const override {
+        return context.segment_num_rows;
+    }
 
     ~AllWeight() override = default;
 

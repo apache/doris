@@ -105,11 +105,15 @@ public:
         return false;
     }
 
-    // At least as many rows as listed_rows can hold TRUE, found without listing them, for a
-    // conjunction to read a rare listing clause before common scored ones; none when the weight
-    // cannot tell, and such a clause runs after the others.
-    virtual std::optional<uint64_t> listed_rows_bound(const QueryExecutionContext& context,
-                                                      const std::string& binding_key) const {
+    // Whether the weight is an OR of clauses. A standard AND reads such a clause listing its rows
+    // before its others, as it built its scorer, which read every row, before them.
+    virtual bool is_disjunction() const { return false; }
+
+    // What reading the weight's rows costs, on the scale of Scorer::cost, estimated from the
+    // dictionary without reading a posting: a standard AND orders its clauses listing their rows
+    // by it. None when the weight cannot tell.
+    virtual std::optional<uint64_t> estimated_cost(const QueryExecutionContext& context,
+                                                   const std::string& binding_key) const {
         (void)context;
         (void)binding_key;
         return std::nullopt;

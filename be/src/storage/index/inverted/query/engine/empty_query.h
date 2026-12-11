@@ -17,7 +17,9 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -37,6 +39,11 @@ public:
         return make_nullable_scorer(std::make_shared<EmptyScorer>(),
                                     logical_field_or_fallback(context, binding_key, _field),
                                     context.null_resolver);
+    }
+
+    std::optional<uint64_t> estimated_cost(const QueryExecutionContext& /*context*/,
+                                           const std::string& /*binding_key*/) const override {
+        return 0;
     }
 
 private:

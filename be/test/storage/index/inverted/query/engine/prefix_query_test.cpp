@@ -427,6 +427,66 @@ TEST_F(PrefixQueryV2Test, ExpandedTermsOfABatchingSourceOpenTogether) {
     }
 }
 
+namespace {
+
+// A source of "app" expansions on 8 rows, batching its reads or not, and the context reading it.
+struct ExpansionSource {
+    std::shared_ptr<index_query::testing::FakeIndexSource> source;
+    QueryExecutionContext exec_ctx;
+
+    explicit ExpansionSource(bool batches)
+            : source(std::make_shared<index_query::testing::FakeIndexSource>()) {
+        source->batches = batches;
+        source->set_doc_count(8);
+        source->add("apple", {0, 4});
+        source->add("application", {1});
+        source->add("apply", {2, 5});
+        exec_ctx.segment_num_rows = 8;
+        exec_ctx.field_sources.emplace(StringHelper::to_wstring("content"), source);
+    }
+
+    ExpandWeight weight() const {
+        return {std::make_shared<IndexQueryContext>(), StringHelper::to_wstring("content"),
+                index_query::TermPatternKind::kPrefix, "app"};
+    }
+};
+
+} // namespace
+
+// Asked about some rows, an expansion gives them to a source batching its reads to read ahead
+// for; another skips each posting to the rows, so it gets no list of them.
+TEST_F(PrefixQueryV2Test, OnlyABatchingSourceGetsTheRowsAskedAbout) {
+    const roaring::Roaring asked = roaring::Roaring::bitmapOf(3, 1U, 2U, 4U);
+    for (const bool batches : {false, true}) {
+        ExpansionSource input(batches);
+        EXPECT_EQ(input.weight().listed_rows(input.exec_ctx, "", &asked).true_rows, asked)
+                << batches;
+        if (batches) {
+            ASSERT_EQ(input.source->prefetches["apply"].size(), 1U);
+            EXPECT_EQ(input.source->prefetches["apply"][0].candidates,
+                      (std::vector<uint32_t> {1, 2, 4}));
+        } else {
+            EXPECT_TRUE(input.source->prefetches["apply"].empty());
+        }
+    }
+}
+
+// Candidates holding most rows across the segment leave no block to skip: the postings are
+// collected whole, with no list of the rows, and then kept to them.
+TEST_F(PrefixQueryV2Test, CandidatesHoldingMostRowsCollectTheExpansionWhole) {
+    const roaring::Roaring most = roaring::Roaring::bitmapOf(6, 0U, 1U, 2U, 3U, 5U, 7U);
+    for (const bool batches : {false, true}) {
+        ExpansionSource input(batches);
+        EXPECT_EQ(input.weight().listed_rows(input.exec_ctx, "", &most).true_rows,
+                  roaring::Roaring::bitmapOf(4, 0U, 1U, 2U, 5U))
+                << batches;
+        if (batches) {
+            ASSERT_EQ(input.source->prefetches["apply"].size(), 1U);
+            EXPECT_TRUE(input.source->prefetches["apply"].front().whole);
+        }
+    }
+}
+
 // More expansions than one wave read a wave at a time after one dictionary pass, each wave's
 // cursors released before the next opens.
 TEST_F(PrefixQueryV2Test, ManyExpandedTermsOfABatchingSourceReadAWaveAtATime) {

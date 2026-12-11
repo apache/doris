@@ -357,16 +357,19 @@ std::vector<std::vector<size_t>> phrase_sets(const logical::Bool& boolean, const
 
 // Compiles the phrases `set` of `clauses` as one phrase set, kept at the set's first clause.
 Status compile_phrase_set(const Clauses& clauses, const std::vector<size_t>& set,
-                          FieldReaderResolver& resolver, std::vector<query_v2::QueryPtr>* queries,
+                          const SearchLeafContext& ctx, FieldReaderResolver& resolver,
+                          std::vector<query_v2::QueryPtr>* queries,
                           std::vector<std::string>* keys) {
-    std::vector<const logical::Phrase*> phrases;
+    std::vector<const logical::Node*> phrases;
     for (size_t clause : set) {
-        phrases.push_back(clauses[clause].second->as<logical::Phrase>());
+        phrases.push_back(clauses[clause].second.get());
     }
-    const logical::FieldRef& field = phrases.front()->field;
+    const logical::FieldRef& field = phrases.front()->as<logical::Phrase>()->field;
     const FieldReaderBinding* binding = resolver.find_binding(field.binding);
+    SearchLeafContext leaf_ctx = ctx;
+    RETURN_IF_ERROR(resolver.leaf_num_rows(field.name, &leaf_ctx.num_rows));
     query_v2::QueryPtr query;
-    RETURN_IF_ERROR(binding->leaf_compiler->compile_phrase_set(phrases, &query));
+    RETURN_IF_ERROR(binding->leaf_compiler->compile_phrase_set(phrases, leaf_ctx, &query));
     RETURN_IF_ERROR(mask_null_rows(resolver, field.name, &query));
     RETURN_IF_ERROR(resolver.map_leaf_query(field.name, &query));
     (*queries)[set.front()] = std::move(query);
@@ -390,7 +393,7 @@ Status compile_bool(const logical::Bool& boolean, const SearchLeafContext& ctx,
     std::vector<bool> in_set(clauses.size(), false);
     std::vector<bool> dropped(clauses.size(), false);
     for (const auto& set : phrase_sets(boolean, clauses, ctx.scoring, resolver)) {
-        RETURN_IF_ERROR(compile_phrase_set(clauses, set, resolver, &queries, &keys));
+        RETURN_IF_ERROR(compile_phrase_set(clauses, set, ctx, resolver, &queries, &keys));
         for (size_t k = 0; k < set.size(); ++k) {
             in_set[set[k]] = true;
             dropped[set[k]] = k > 0;
@@ -401,13 +404,22 @@ Status compile_bool(const logical::Bool& boolean, const SearchLeafContext& ctx,
             RETURN_IF_ERROR(compile_node(*clauses[i].second, ctx, resolver, &queries[i], &keys[i]));
         }
     }
-    for (size_t i = clauses.size(); i-- > 0;) {
+    // The clauses kept move forward in one pass, so a wide OR of many sets stays linear.
+    size_t kept = 0;
+    for (size_t i = 0; i < clauses.size(); ++i) {
         if (dropped[i]) {
-            clauses.erase(clauses.begin() + static_cast<ptrdiff_t>(i));
-            queries.erase(queries.begin() + static_cast<ptrdiff_t>(i));
-            keys.erase(keys.begin() + static_cast<ptrdiff_t>(i));
+            continue;
         }
+        if (kept != i) {
+            clauses[kept] = std::move(clauses[i]);
+            queries[kept] = std::move(queries[i]);
+            keys[kept] = std::move(keys[i]);
+        }
+        ++kept;
     }
+    clauses.erase(clauses.begin() + static_cast<ptrdiff_t>(kept), clauses.end());
+    queries.erase(queries.begin() + static_cast<ptrdiff_t>(kept), queries.end());
+    keys.erase(keys.begin() + static_cast<ptrdiff_t>(kept), keys.end());
     if (queries.size() == 1 && boolean.clauses.size() > 1) {
         *out = std::move(queries.front());
         if (binding_key != nullptr) {

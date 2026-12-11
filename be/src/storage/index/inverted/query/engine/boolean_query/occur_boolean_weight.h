@@ -67,12 +67,13 @@ public:
 
     // Unscored, a Boolean of two or more clauses, one of which lists its rows, lists its own
     // among a set of candidates when it is an OR of SHOULD clauses one match satisfies, or an
-    // AND of MUST clauses. It reads the clauses cheapest first, each only on the rows still
-    // undecided: those no clause before matched for an OR, those every clause before kept for an
-    // AND. A clause that lists its rows reads only those, after the others unless an AND has a
-    // bound on its rows below their costs; any other seeks its scorer to them.
+    // AND of MUST clauses. It reads its clauses each only on the rows still undecided: those no
+    // clause before matched for an OR, those every clause before kept for an AND (see
+    // listed_steps for the order).
     bool lists_rows(const QueryExecutionContext& context,
                     const std::string& binding_key) const override;
+    std::optional<uint64_t> estimated_cost(const QueryExecutionContext& context,
+                                           const std::string& binding_key) const override;
     index_query::TruthSet listed_rows(const QueryExecutionContext& context,
                                       const std::string& binding_key,
                                       const roaring::Roaring* candidates) override;

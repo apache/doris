@@ -35,6 +35,7 @@
 #include "storage/index/inverted/query/engine/boolean_query/boolean_query_builder.h"
 #include "storage/index/inverted/query/engine/complete_null_bitmap.h"
 #include "storage/index/inverted/query/engine/phrase_query/phrase_query.h"
+#include "storage/index/inverted/query/engine/phrase_query/phrase_scorer.h"
 #include "storage/index/inverted/query/spi/fake_index_source.h"
 
 namespace doris::segment_v2 {
@@ -48,15 +49,16 @@ const std::wstring kField = L"content";
 const std::vector<std::string> kWords = {"hr",     "human", "resources", "coordinator",
                                          "intern", "co",    "ordinator", "payroll"};
 
-// Rows of 2 to 24 words drawn mostly from the first few, so phrases share words and their words
-// often meet without forming the phrase.
-std::shared_ptr<FakeIndexSource> random_source(uint32_t seed, uint32_t rows) {
+// Rows of 2 to `max_length` words drawn mostly from the first few, so phrases share words and
+// their words often meet without forming the phrase.
+std::shared_ptr<FakeIndexSource> random_source(uint32_t seed, uint32_t rows,
+                                               uint32_t max_length = 24) {
     std::mt19937 random(seed);
     std::map<std::string, std::vector<FakeIndexSource::Posting>> postings;
     auto source = std::make_shared<FakeIndexSource>();
     source->set_doc_count(rows);
     for (uint32_t doc = 0; doc < rows; ++doc) {
-        const uint32_t length = 2 + random() % 23;
+        const uint32_t length = 2 + random() % (max_length - 1);
         std::map<std::string, std::vector<uint32_t>> positions;
         for (uint32_t position = 0; position < length; ++position) {
             const double r = std::uniform_real_distribution<double>(0, 1)(random);
@@ -154,8 +156,22 @@ private:
     std::shared_ptr<roaring::Roaring> _rows;
 };
 
-query_v2::WeightPtr set_weight(const std::vector<query_v2::PhraseSetPhrase>& phrases) {
-    return query_v2::PhraseSetQuery(kField, phrases).weight(false);
+query_v2::WeightPtr set_weight(const std::vector<query_v2::PhraseSetPhrase>& phrases,
+                               size_t max_row_bytes = query_v2::PhraseSetEngine::kMaxRowBytes) {
+    const auto context = std::make_shared<IndexQueryContext>();
+    std::vector<query_v2::QueryPtr> each_phrase;
+    for (const auto& phrase : phrases) {
+        each_phrase.push_back(phrase_query(context, phrase));
+    }
+    return query_v2::PhraseSetQuery(kField, phrases, std::move(each_phrase), max_row_bytes)
+            .weight(false);
+}
+
+// The rows the set lists, asked about every row.
+std::vector<uint32_t> listed(const query_v2::WeightPtr& weight,
+                             const std::shared_ptr<FakeIndexSource>& source,
+                             const roaring::Roaring* candidates = nullptr) {
+    return to_vector(weight->listed_rows(exec_context(source), "", candidates).true_rows);
 }
 
 } // namespace
@@ -255,7 +271,7 @@ TEST(PhraseSetTest, ACommonWordSeeksToTheRowsOfTheRareOnes) {
     EXPECT_EQ(expected, roaring::Roaring::bitmapOf(3, 10, 20, 900));
     source->opened.clear();
     auto weight = set_weight(phrases);
-    EXPECT_EQ(docs_of(weight->scorer(exec_context(source))), to_vector(expected));
+    EXPECT_EQ(listed(weight, source), to_vector(expected));
     std::map<std::string, size_t> opens;
     for (const auto& term : source->opened) {
         ++opens[term];
@@ -323,11 +339,9 @@ TEST(PhraseSetTest, RefusesASourceThatBatchesItsReads) {
     source->batches = true;
     auto weight = set_weight(test_phrases());
 #ifndef NDEBUG
-    EXPECT_DEATH(static_cast<void>(weight->scorer(exec_context(source))), "batches_reads");
     EXPECT_DEATH(static_cast<void>(weight->listed_rows(exec_context(source), "", nullptr)),
                  "batches_reads");
 #else
-    EXPECT_THROW(weight->scorer(exec_context(source)), Exception);
     EXPECT_THROW(weight->listed_rows(exec_context(source), "", nullptr), Exception);
 #endif
 }
@@ -337,7 +351,7 @@ TEST(PhraseSetTest, RefusesASourceThatBatchesItsReads) {
 TEST(PhraseSetTest, OpensEachWordAtMostTwice) {
     auto source = random_source(5, 300);
     const auto phrases = test_phrases();
-    EXPECT_FALSE(docs_of(set_weight(phrases)->scorer(exec_context(source))).empty());
+    EXPECT_FALSE(listed(set_weight(phrases), source).empty());
     std::map<std::string, size_t> opens;
     for (const auto& term : source->opened) {
         ++opens[term];
@@ -345,9 +359,9 @@ TEST(PhraseSetTest, OpensEachWordAtMostTwice) {
     for (const auto& [term, count] : opens) {
         EXPECT_LE(count, 2) << term;
     }
-    // A word the segment lacks is looked up once, and the other words of its phrase are not
-    // read for it.
-    EXPECT_EQ(opens["absent"], 1);
+    // A word the segment lacks is only looked up in the dictionary, and the other words of its
+    // phrase are not read for it.
+    EXPECT_EQ(opens["absent"], 0);
 }
 
 // Asked about a few rows, the set seeks a word much more common than them to each of them, and
@@ -409,6 +423,112 @@ TEST(PhraseSetTest, ARowRuledOutReadsNoPositions) {
                         ->listed_rows(exec_context(source), "", nullptr)
                         .true_rows.isEmpty());
     EXPECT_EQ(source->positions_read, 0);
+}
+
+// Rows of hundreds of words hold the common words many times, more than a word reads at once:
+// the phrases read further into them, sharing what one read, and match as their phrase queries.
+TEST(PhraseSetTest, LongRowsMatchTheRowsOfTheirPhrases) {
+    auto phrases = test_phrases();
+    // Every order of three words, exact: phrases of the same words share their rows.
+    std::vector<std::string> words = {"coordinator", "hr", "intern"};
+    do {
+        phrases.push_back({.clauses = clauses(words)});
+    } while (std::ranges::next_permutation(words).found);
+    phrases.push_back({.clauses = clauses({"hr", "intern"}), .slop = 1});
+    for (uint32_t seed = 1; seed <= 10; ++seed) {
+        auto source = random_source(seed, 120, 400);
+        const roaring::Roaring expected = expected_rows(source, phrases);
+        const auto weight = set_weight(phrases);
+        EXPECT_EQ(to_vector(expected), listed(weight, source)) << seed;
+        EXPECT_EQ(source->positions_reopened, 0) << seed;
+        roaring::Roaring some;
+        for (uint32_t row = seed % 3; row < 120; row += 3) {
+            some.add(row);
+        }
+        EXPECT_EQ(weight->listed_rows(exec_context(source), "", &some).true_rows, expected & some)
+                << seed;
+    }
+}
+
+// An exact phrase that matches early in a row leaves the rest of a long position list unread,
+// as its phrase query streams it, while the other phrases of the set share what was read.
+TEST(PhraseSetTest, AnEarlyMatchLeavesALongPositionListUnread) {
+    auto source = std::make_shared<FakeIndexSource>();
+    source->set_doc_count(2);
+    std::vector<uint32_t> anchors = {0};
+    for (uint32_t position = 3; position < 100003; ++position) {
+        anchors.push_back(position);
+    }
+    source->add("anchor", std::vector<FakeIndexSource::Posting> {{.doc = 0, .positions = anchors},
+                                                                 {.doc = 1, .positions = {5}}});
+    source->add("marker", std::vector<FakeIndexSource::Posting> {{.doc = 0, .positions = {1}},
+                                                                 {.doc = 1, .positions = {1}}});
+    source->add("tail", std::vector<FakeIndexSource::Posting> {{.doc = 0, .positions = {2}}});
+    const std::vector<query_v2::PhraseSetPhrase> phrases = {
+            {.clauses = clauses({"anchor", "marker"})}, {.clauses = clauses({"marker", "tail"})}};
+    EXPECT_EQ(listed(set_weight(phrases), source), (std::vector<uint32_t> {0}));
+    EXPECT_LT(source->positions_read, 100);
+}
+
+// Read through a scorer, as a reader that seeks it does, the set runs its phrase queries, which
+// read only the rows sought, instead of listing every row of its words first.
+TEST(PhraseSetTest, AScorerRunsThePhraseQueries) {
+    auto source = random_source(5, 300);
+    const auto phrases = test_phrases();
+    const roaring::Roaring expected = expected_rows(source, phrases);
+    source->opened.clear();
+    EXPECT_EQ(docs_of(set_weight(phrases)->scorer(exec_context(source))), to_vector(expected));
+    std::map<std::string, size_t> opens;
+    for (const auto& term : source->opened) {
+        ++opens[term];
+    }
+    // Each phrase opens its own words: "hr" is in five phrases, one of them repeating it.
+    EXPECT_GE(opens["hr"], 4);
+}
+
+// Phrases keeping more rows at once than the set allows run as their phrase queries, each on
+// the candidates the ones before left unmatched.
+TEST(PhraseSetTest, TooManyRowsRunThePhraseQueries) {
+    for (uint32_t seed = 1; seed <= 5; ++seed) {
+        auto source = random_source(seed, 400);
+        const auto phrases = test_phrases();
+        const roaring::Roaring expected = expected_rows(source, phrases);
+        EXPECT_EQ(query_v2::PhraseSetEngine::open(*source, phrases, nullptr, 1), nullptr);
+        const auto weight = set_weight(phrases, /*max_row_bytes=*/1);
+        EXPECT_EQ(listed(weight, source), to_vector(expected)) << seed;
+        roaring::Roaring some;
+        for (uint32_t row = seed % 3; row < 400; row += 3) {
+            some.add(row);
+        }
+        EXPECT_EQ(listed(weight, source, &some), to_vector(expected & some)) << seed;
+    }
+}
+
+// The set estimates what its phrase queries cost together, as each phrase's scorer estimates
+// the rows its words share (PhraseScorer::cost).
+TEST(PhraseSetTest, EstimatesWhatItsPhraseQueriesCost) {
+    auto source = std::make_shared<FakeIndexSource>();
+    source->set_doc_count(4);
+    source->add("a", std::vector<uint32_t> {1, 2, 3});
+    source->add("b", std::vector<uint32_t> {1});
+    source->add("c", std::vector<uint32_t> {1, 2});
+    const std::vector<query_v2::PhraseSetPhrase> phrases = {{.clauses = clauses({"a", "b"})},
+                                                            {.clauses = clauses({"a", "c", "a"})}};
+    // "a b": 3 * 1/4 * 1.2 rounds to one row, of two clauses; "a c a": 3 * 2/4 * 1.2 * 3/4 * 1.1
+    // also one row, of three clauses.
+    EXPECT_EQ(set_weight(phrases)->estimated_cost(exec_context(source), ""),
+              query_v2::phrase_cost({3, 1}, 4) + query_v2::phrase_cost({3, 2, 3}, 4));
+    EXPECT_EQ(query_v2::phrase_cost({3, 1}, 4) + query_v2::phrase_cost({3, 2, 3}, 4), 50U);
+}
+
+// Each row's positions of a word are opened once and in order, as CLucene requires.
+TEST(PhraseSetTest, OpensEachRowsPositionsOnceInOrder) {
+    for (uint32_t seed = 1; seed <= 10; ++seed) {
+        auto source = random_source(seed, 400);
+        const auto weight = set_weight(test_phrases());
+        EXPECT_EQ(listed(weight, source), to_vector(expected_rows(source, test_phrases()))) << seed;
+        EXPECT_EQ(source->positions_reopened, 0) << seed;
+    }
 }
 
 } // namespace doris::segment_v2
