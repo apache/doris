@@ -782,7 +782,8 @@ void init_column_meta(ColumnMetaPB* meta, const TabletColumn& column) {
 // Appends the rows block by block to a ScalarColumnWriter, or to the OffsetColumnWriter of array
 // and map offsets, the way a Segment writer does, and keeps the pages it writes.
 Result<WrittenColumn> write_column(const PageFormatCase& page_case, const CaseInput& input,
-                                   const std::string& path) {
+                                   const std::string& path,
+                                   CompressionTypePB compression = NO_COMPRESSION) {
     io::FileWriterPtr file;
     RETURN_IF_ERROR_RESULT(io::global_local_filesystem()->create_file(path, &file));
     PageRecordingFileWriter file_writer(std::move(file));
@@ -790,6 +791,7 @@ Result<WrittenColumn> write_column(const PageFormatCase& page_case, const CaseIn
     ColumnWriterOptions options;
     options.meta = &written.meta;
     init_column_meta(options.meta, input.column);
+    options.meta->set_compression(compression);
     options.meta->set_encoding(page_case.encoding);
     options.storage_format = page_case.storage_format;
     options.data_page_size = page_case.encoding == RLE ? kRlePageSize : kDataPageSize;
@@ -1236,6 +1238,68 @@ TEST_F(PageFormatTest, RegisteredEncodingsKeepTheirPageBytes) {
     } else {
         const auto compared = compare_goldens(goldens);
         EXPECT_TRUE(compared.ok()) << compared;
+    }
+}
+
+// New defaults and explicitly encoded legacy columns must both read through persisted metadata.
+TEST_F(PageFormatTest, BoolDefaultAndLegacyEncodingReadBack) {
+    constexpr size_t rows = 2049;
+    enum Distribution { Constant, LongRuns, Sparse, Alternating, Random, NotNull, AllNull };
+    constexpr std::array<std::string_view, 7> distributions {
+            "constant", "long_runs", "sparse", "alternating", "random", "not_null", "all_null"};
+    for (size_t distribution = 0; distribution < distributions.size(); ++distribution) {
+        const TypeSpec spec {"bool", "BOOLEAN", 1, 0, 0, distribution != NotNull, {}, {}, 0};
+        CaseInput input;
+        input.column.init_from_pb(column_pb(spec));
+        auto data_type = DataTypeFactory::instance().create_data_type(input.column);
+        MutableColumnPtr column = ColumnUInt8::create();
+        append_values<TYPE_BOOLEAN>(*column, rows, [&](size_t row) -> UInt8 {
+            switch (distribution) {
+            case Constant:
+                return 1;
+            case LongRuns:
+                return (row / 128) & 1;
+            case Sparse:
+                return row % 97 == 0;
+            case Random:
+                return mix(row) & 1;
+            default:
+                return row & 1;
+            }
+        });
+        if (spec.nullable) {
+            auto null_map = ColumnUInt8::create();
+            for (size_t row = 0; row < rows; ++row) {
+                null_map->insert_value(distribution == AllNull || is_null_at(row, rows));
+            }
+            column = ColumnNullable::create(std::move(column), std::move(null_map));
+        }
+        input.data = {std::move(column), data_type, "v"};
+        EXPECT_EQ(PLAIN_ENCODING,
+                  EncodingInfo::resolve_default_encoding(TABLET_STORAGE_FORMAT_V1, input.column));
+        for (const auto format : {TABLET_STORAGE_FORMAT_V2, TABLET_STORAGE_FORMAT_V3}) {
+            const auto default_encoding =
+                    EncodingInfo::resolve_default_encoding(format, input.column);
+            ASSERT_EQ(PLAIN_ENCODING, default_encoding);
+            for (const auto encoding : {default_encoding, RLE}) {
+                const PageFormatCase page_case {
+                        fmt::format("bool_{}_{}_{}", distributions[distribution],
+                                    TabletStorageFormatPB_Name(format), encoding_name(encoding)),
+                        encoding, format};
+                SCOPED_TRACE(page_case.name);
+                const auto path = fmt::format("{}/{}.dat", kTestDir, page_case.name);
+                auto written = write_column(page_case, input, path, ZSTD);
+                ASSERT_TRUE(written.has_value()) << written.error();
+                EXPECT_EQ(encoding, written.value().meta.encoding());
+                EXPECT_EQ(rows, written.value().meta.num_rows());
+                if (encoding == PLAIN_ENCODING && distribution != AllNull) {
+                    EXPECT_GE(written.value().data_pages.size(), 2U);
+                }
+                const auto read_back =
+                        verify_read_back(input, written.value(), path, *input.data.column);
+                EXPECT_TRUE(read_back.ok()) << read_back;
+            }
+        }
     }
 }
 
