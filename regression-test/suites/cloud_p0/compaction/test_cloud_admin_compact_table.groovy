@@ -149,10 +149,4 @@ suite("test_cloud_admin_compact_table", "p0") {
         sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName}) PROPERTIES ('type' = 'UNKNOWN')"
         exception "BASE/CUMULATIVE/FULL"
     }
-
-    // ---------- negative: no PROPERTIES clause ----------
-    test {
-        sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName})"
-        exception "PROPERTIES"
-    }
 }

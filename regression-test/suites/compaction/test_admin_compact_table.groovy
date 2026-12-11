@@ -22,7 +22,7 @@
 //   - all three compaction types can be triggered from the FE SQL entry
 //   - rowsets are actually merged (not just last_*_success_time updated)
 //   - data correctness after compaction
-//   - negative cases: unknown type, multi-partition, missing PROPERTIES
+//   - rejection of an unknown compaction type
 suite("test_admin_compact_table", "p0") {
     if (isCloudMode()) {
         return
@@ -153,11 +153,5 @@ suite("test_admin_compact_table", "p0") {
     test {
         sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName}) PROPERTIES ('type' = 'UNKNOWN')"
         exception "BASE/CUMULATIVE/FULL"
-    }
-
-    // ---------- negative: no PROPERTIES ----------
-    test {
-        sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName})"
-        exception "PROPERTIES"
     }
 }

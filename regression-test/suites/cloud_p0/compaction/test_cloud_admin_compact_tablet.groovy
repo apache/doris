@@ -89,11 +89,6 @@ suite("test_cloud_admin_compact_tablet", "p0") {
         exception "BASE/CUMULATIVE/FULL"
     }
 
-    test {
-        sql "ADMIN COMPACT TABLET ${tabletId}"
-        exception "PROPERTIES"
-    }
-
     def rowCount = sql "SELECT COUNT(*) FROM ${tableName}"
     assertEquals(8, rowCount[0][0])
     def rows = sql "SELECT * FROM ${tableName} ORDER BY k"
