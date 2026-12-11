@@ -29,6 +29,9 @@ import java.util.concurrent.Callable;
  */
 public interface ExecutionAuthenticator {
 
+    // A stable, stateless identity lets callers avoid authentication wrappers and duplicate caches.
+    ExecutionAuthenticator NO_OP = new ExecutionAuthenticator() {};
+
     /**
      * Executes the given task, optionally within an authenticated context.
      * <p>

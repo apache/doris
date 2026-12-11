@@ -110,6 +110,7 @@ public class IcebergExternalMetaCache extends AbstractExternalMetaCache {
     private final EntryHandle<NameMapping, View> viewEntry;
     private final EntryHandle<IcebergManifestEntryKey, ManifestCacheValue> manifestEntry;
     private final EntryHandle<IcebergSchemaCacheKey, SchemaCacheValue> schemaEntry;
+    private final IcebergFileIOTracker fileIoTracker = new IcebergFileIOTracker();
 
     public IcebergExternalMetaCache(ExecutorService refreshExecutor) {
         this(refreshExecutor, new ExternalMetaCacheBudgetManager(java.util.OptionalLong.empty()));
@@ -224,6 +225,7 @@ public class IcebergExternalMetaCache extends AbstractExternalMetaCache {
         Table table = execute(authenticator, () -> ops.loadTable(
                 nameMapping.getRemoteDbName(), nameMapping.getRemoteTblName()));
         ensureCatalogGenerationStable(catalog, ops, authenticator, nameMapping);
+        trackManifestFileIo(nameMapping, ops, table);
         return table;
     }
 
@@ -267,6 +269,7 @@ public class IcebergExternalMetaCache extends AbstractExternalMetaCache {
                     WritableTableLease lease = new WritableTableLease(
                             table, ops, runtimeContext, context.isEnableMappingVarbinary(),
                             context.isEnableMappingTimestampTz(), owner.cleanup());
+                    trackManifestFileIo(nameMapping, ops, table);
                     owner.transfer();
                     return lease;
                 }
@@ -300,6 +303,7 @@ public class IcebergExternalMetaCache extends AbstractExternalMetaCache {
                     WritableTableLease lease = new WritableTableLease(
                             table, ops, runtimeContext, enableMappingVarbinary,
                             enableMappingTimestampTz, owner.cleanup());
+                    trackManifestFileIo(nameMapping, ops, table);
                     owner.transfer();
                     return lease;
                 }
@@ -615,6 +619,12 @@ public class IcebergExternalMetaCache extends AbstractExternalMetaCache {
     }
 
     @Override
+    public boolean supportsInvalidationWithoutCatalogEntries() {
+        // Retained writers can refill SDK caches after refresh retires the Doris entry group.
+        return true;
+    }
+
+    @Override
     public void invalidateCatalog(long catalogId) {
         // Collect while the entries are still enumerable, drop only after the entries are
         // detached: a load racing a pre-detach drop could repopulate the SDK content cache
@@ -712,6 +722,7 @@ public class IcebergExternalMetaCache extends AbstractExternalMetaCache {
                     org.apache.doris.datasource.property.storage.StorageProperties> storageProperties,
             boolean enableMappingVarbinary, boolean enableMappingTimestampTz,
             TableResourceOwner tableOwner, Runnable cleanup) {
+        trackManifestFileIo(nameMapping, ops, table);
         IcebergTableCacheValue loaded = new IcebergTableCacheValue(
                 table, planningExecutor, () -> null, tableOwner.cleanup(), cleanup);
         try {
@@ -1286,14 +1297,25 @@ public class IcebergExternalMetaCache extends AbstractExternalMetaCache {
         return builder.build();
     }
 
+    private void trackManifestFileIo(NameMapping nameMapping, IcebergMetadataOps ops, Table table) {
+        try {
+            fileIoTracker.track(nameMapping.getCtlId(), ops, table.io());
+        } catch (Exception e) {
+            // Cache bookkeeping must not reject a custom metadata-only table whose IO is unavailable.
+            LOG.warn("Failed to track iceberg FileIO for manifest cache cleanup", e);
+        }
+    }
+
     /**
-     * Collect every FileIO a catalog's cached values still retain. A snapshot value can outlive
+     * Collect tracked catalog IO as well as IO still retained by cached values. A snapshot value can outlive
      * its weighted/expired/collected table entry while retaining the same frozen table graph, so
      * both entries are enumerated; identity de-duplication keeps the later drop pass bounded.
      */
     private List<FileIO> collectManifestFileIos(long catalogId) {
         IdentityHashMap<FileIO, Boolean> seen = new IdentityHashMap<>();
-        List<FileIO> fileIos = new ArrayList<>();
+        // Writes can outlive every read-cache entry while the captured catalog generation still owns IO.
+        List<FileIO> fileIos = fileIoTracker.snapshot(catalogId);
+        fileIos.forEach(fileIO -> seen.put(fileIO, Boolean.TRUE));
         MetaCacheEntry<NameMapping, IcebergTableCacheValue> tables = tableEntry.getIfInitialized(catalogId);
         if (tables != null) {
             tables.forEach((key, value) -> collectManifestFileIo(seen, fileIos,
@@ -1332,6 +1354,7 @@ public class IcebergExternalMetaCache extends AbstractExternalMetaCache {
     private void dropManifestFileIoCache(FileIO fileIo) {
         try {
             ManifestFiles.dropCache(fileIo);
+            IcebergAuthenticatedFileIO.dropCache(fileIo);
         } catch (Exception e) {
             LOG.warn("Failed to drop iceberg manifest files cache", e);
         }

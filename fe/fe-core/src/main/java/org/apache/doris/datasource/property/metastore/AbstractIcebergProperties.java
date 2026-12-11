@@ -122,7 +122,7 @@ public abstract class AbstractIcebergProperties extends MetastoreProperties {
     private String gcsDecryptionKey;
 
     @Getter
-    protected ExecutionAuthenticator executionAuthenticator = new ExecutionAuthenticator(){};
+    protected ExecutionAuthenticator executionAuthenticator = ExecutionAuthenticator.NO_OP;
 
     public abstract String getIcebergCatalogType();
 
