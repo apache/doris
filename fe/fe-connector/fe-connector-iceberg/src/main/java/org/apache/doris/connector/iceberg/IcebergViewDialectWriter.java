@@ -46,8 +46,12 @@ import java.util.Objects;
  *
  * <p>The new version is built from the {@link ViewMetadata} the view was just loaded with, and only when that is the
  * version the engine validated the SQL against ({@link ConnectorViewDialectChange#base()}: its UUID, version id and
- * metadata location). It is committed with {@link ViewOperations#commit}, which in a Hive Metastore replaces the
- * metadata location only while it is still that version's. The SDK's {@code View.replaceVersion()} is not used: it
+ * metadata location). It is committed with {@link ViewOperations#commit}. Iceberg's Hive Metastore commit replaces the
+ * metadata location only while it is still that version's, checked under a metastore lock by default, so it cannot
+ * overwrite a version that another writer taking the lock committed meanwhile. With
+ * {@code iceberg.engine.hive.lock-enabled=false} it takes no lock and leaves the check to a metastore that supports
+ * HIVE-26882, which Hive 3 does not; this holds for every Iceberg commit to the metastore, of tables too, and of other
+ * engines. The SDK's {@code View.replaceVersion()} is not used: it
  * reloads the view and retries a rejected commit on whatever version is current then, which would store SQL that
  * nobody validated against that version. Here a rejected commit fails the statement.</p>
  *
@@ -76,9 +80,7 @@ final class IcebergViewDialectWriter {
         if (!base.uuid().equals(validated.uuid()) || base.currentVersionId() != validated.versionId()
                 || !Objects.equals(base.metadataFileLocation(), validated.revision())) {
             throw new DorisConnectorException("View " + viewName + " changed after the query was validated against "
-                    + "its version " + validated.versionId() + " (" + validated.revision() + "): it is now at version "
-                    + base.currentVersionId() + " (" + base.metadataFileLocation() + ")"
-                    + (base.uuid().equals(validated.uuid()) ? "" : " of a view that was created again")
+                    + "its version " + validated.versionId() + ": " + describeChange(base, validated)
                     + ". Run the statement again");
         }
         ViewVersion current = base.currentVersion();
@@ -109,6 +111,20 @@ final class IcebergViewDialectWriter {
                     + " was committed: " + e.getMessage() + ". Check its current version with SHOW VIEW DIALECTS "
                     + "before running the statement again", e);
         }
+    }
+
+    /**
+     * How a view that is no longer at the validated version changed. The metadata locations are compared but not
+     * named: the SPI keeps a version's revision out of what users read.
+     */
+    private static String describeChange(ViewMetadata base, ConnectorViewMetadata.Version validated) {
+        if (!base.uuid().equals(validated.uuid())) {
+            return "it is now at version " + base.currentVersionId() + " of a view that was created again";
+        }
+        if (base.currentVersionId() != validated.versionId()) {
+            return "it is now at version " + base.currentVersionId();
+        }
+        return "another commit replaced its metadata, which is also at version " + base.currentVersionId();
     }
 
     /**
