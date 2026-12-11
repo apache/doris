@@ -19,6 +19,7 @@ package org.apache.doris.statistics.repository;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.statistics.model.ColumnStatistic;
 import org.apache.doris.statistics.util.StatisticsUtil;
 
@@ -171,6 +172,12 @@ public class ColStatsDataTest {
             Assertions.assertEquals(Double.POSITIVE_INFINITY, columnStatistic.maxValue);
             Assertions.assertEquals(400, columnStatistic.dataSize);
             Assertions.assertEquals("500", columnStatistic.updatedTime);
+            Assertions.assertNull(columnStatistic.original.analyzedSnapshot);
+
+            ColStatsData measured = new ColStatsData(row, "table:1:2");
+            ColStatsData follower = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(measured), ColStatsData.class);
+            Assertions.assertEquals("table:1:2", follower.toColumnStatistic().original.analyzedSnapshot);
+            Assertions.assertEquals(data.toSQL(true), measured.toSQL(true));
         }
     }
 

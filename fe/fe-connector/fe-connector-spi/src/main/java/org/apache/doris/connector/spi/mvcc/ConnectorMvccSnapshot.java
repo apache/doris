@@ -21,6 +21,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Immutable description of a point-in-time snapshot taken from an MVCC-capable
@@ -39,6 +40,8 @@ public final class ConnectorMvccSnapshot {
 
     private final long snapshotId;
     private final long schemaId;
+    private final long rowCount;
+    private final String statisticsVersion;
     private final Map<String, String> properties;
     private final boolean lastModifiedFreshness;
     private final boolean retainSchema;
@@ -46,6 +49,8 @@ public final class ConnectorMvccSnapshot {
     private ConnectorMvccSnapshot(Builder b) {
         this.snapshotId = b.snapshotId;
         this.schemaId = b.schemaId;
+        this.rowCount = b.rowCount;
+        this.statisticsVersion = b.statisticsVersion;
         this.properties = b.properties.isEmpty()
                 ? Collections.emptyMap()
                 : Collections.unmodifiableMap(new HashMap<>(b.properties));
@@ -56,6 +61,16 @@ public final class ConnectorMvccSnapshot {
     /** Connector-assigned snapshot identifier (e.g. Iceberg snapshot id). */
     public long getSnapshotId() {
         return snapshotId;
+    }
+
+    /** Opaque identity of the table, data and schema read by a column analysis, when available. */
+    public Optional<String> getStatisticsVersion() {
+        return Optional.ofNullable(statisticsVersion);
+    }
+
+    /** Estimated rows in this snapshot before scan predicates, or -1 when unavailable. */
+    public long getRowCount() {
+        return rowCount;
     }
 
     /**
@@ -108,6 +123,8 @@ public final class ConnectorMvccSnapshot {
         ConnectorMvccSnapshot that = (ConnectorMvccSnapshot) o;
         return snapshotId == that.snapshotId
                 && schemaId == that.schemaId
+                && rowCount == that.rowCount
+                && Objects.equals(statisticsVersion, that.statisticsVersion)
                 && retainSchema == that.retainSchema
                 && lastModifiedFreshness == that.lastModifiedFreshness
                 && properties.equals(that.properties);
@@ -115,13 +132,16 @@ public final class ConnectorMvccSnapshot {
 
     @Override
     public int hashCode() {
-        return Objects.hash(snapshotId, schemaId, lastModifiedFreshness, retainSchema, properties);
+        return Objects.hash(snapshotId, schemaId, rowCount, statisticsVersion,
+                lastModifiedFreshness, retainSchema, properties);
     }
 
     @Override
     public String toString() {
         return "ConnectorMvccSnapshot{snapshotId=" + snapshotId
                 + ", schemaId=" + schemaId
+                + ", rowCount=" + rowCount
+                + ", statisticsVersion=" + statisticsVersion
                 + ", retainSchema=" + retainSchema
                 + ", lastModifiedFreshness=" + lastModifiedFreshness
                 + ", properties=" + properties + "}";
@@ -135,9 +155,18 @@ public final class ConnectorMvccSnapshot {
 
         private long snapshotId;
         private long schemaId = -1;
+        private long rowCount = -1;
+        private String statisticsVersion;
         private final Map<String, String> properties = new HashMap<>();
         private boolean lastModifiedFreshness;
         private boolean retainSchema;
+
+        /** Records the population and statistics version of the pinned table, data and schema. */
+        public Builder statistics(long rowCount, String statisticsVersion) {
+            this.rowCount = rowCount;
+            this.statisticsVersion = statisticsVersion;
+            return this;
+        }
 
         public Builder snapshotId(long snapshotId) {
             this.snapshotId = snapshotId;

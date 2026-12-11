@@ -550,15 +550,18 @@ public class HiveConnectorMetadataSiblingDelegationTest {
                 ConnectorCapability.SUPPORTS_FIELD_ID_ACCESS_PATH,
                 ConnectorCapability.SUPPORTS_STORAGE_PREDICATE_PRUNING,
                 ConnectorCapability.SUPPORTS_WRITE_ONLY_DEFAULTS);
+        CapabilityDeclaringSiblingConnector sibling = new CapabilityDeclaringSiblingConnector(siblingCaps);
+        sibling.metadata.tableCapabilities = EnumSet.of(ConnectorCapability.SUPPORTS_BLOCK_AGGREGATION);
         HiveConnectorMetadata md = new HiveConnectorMetadata(null, HiveTestProperties.minimal(), new FakeConnectorContext(),
                 SUPPLIER_MUST_NOT_BE_USED, SUPPLIER_MUST_NOT_BE_USED,
-                handle -> new SiblingOwner(new CapabilityDeclaringSiblingConnector(siblingCaps),
-                        SiblingOwner.ICEBERG_LABEL));
+                handle -> new SiblingOwner(sibling, SiblingOwner.ICEBERG_LABEL));
 
         for (Map.Entry<String, ConnectorTableSchema> entry : schemasFromBothOverloads(md).entrySet()) {
             String overload = entry.getKey();
             ConnectorTableSchema schema = entry.getValue();
             Set<ConnectorCapability> reflected = schema.getTableCapabilities();
+            Assertions.assertTrue(reflected.contains(ConnectorCapability.SUPPORTS_BLOCK_AGGREGATION),
+                    overload + ": preserve the capability declared on the sibling table schema");
             Assertions.assertTrue(reflected.contains(ConnectorCapability.SUPPORTS_WRITE_ONLY_DEFAULTS),
                     overload + ": an iceberg-on-HMS table must inherit write-only defaults, or DEFAULT(column) on "
                             + "it answers NULL from the read schema");
@@ -828,6 +831,7 @@ public class HiveConnectorMetadataSiblingDelegationTest {
                 "deleteUsingMetadata"));
 
         final List<String> calls = new ArrayList<>();
+        Set<ConnectorCapability> tableCapabilities = Collections.emptySet();
         ConnectorMvccSnapshot lastSchemaSnapshot;
         ConnectorExpression lastDeletePredicate;
         String lastBoundWriteMetadataIdentity;
@@ -839,7 +843,7 @@ public class HiveConnectorMetadataSiblingDelegationTest {
         public ConnectorTableSchema getTableSchema(ConnectorSession session, ConnectorTableHandle handle) {
             calls.add("getTableSchema");
             return new ConnectorTableSchema("sibling", Collections.emptyList(), "iceberg", Collections.emptyMap(),
-                    Collections.emptySet(), "sibling-generation");
+                    tableCapabilities, "sibling-generation");
         }
 
         @Override
@@ -848,7 +852,7 @@ public class HiveConnectorMetadataSiblingDelegationTest {
             calls.add("getTableSchemaAtSnapshot");
             lastSchemaSnapshot = snapshot;
             return new ConnectorTableSchema("sibling", Collections.emptyList(), "iceberg", Collections.emptyMap(),
-                    Collections.emptySet(), "sibling-generation");
+                    tableCapabilities, "sibling-generation");
         }
 
         @Override

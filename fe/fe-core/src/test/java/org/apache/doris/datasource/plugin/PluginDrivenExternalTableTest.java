@@ -85,6 +85,62 @@ public class PluginDrivenExternalTableTest {
     private static final ConnectorColumn SYNTHETIC =
             new ConnectorColumn("__syn_write_col__", ConnectorType.of("BIGINT"), "", false, null, false).invisible();
 
+    @Test
+    public void blockAggregationRequiresOptInOnThePinnedDataSchema() {
+        PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class, Mockito.CALLS_REAL_METHODS);
+        StatementContext statement = Mockito.mock(StatementContext.class);
+        ConnectContext connect = new ConnectContext();
+        connect.setStatementContext(statement);
+        connect.setThreadLocalInfo();
+        Assertions.assertFalse(table.getBlockAggregationSnapshot().isPresent());
+
+        ConnectorMvccSnapshot connectorPin = ConnectorMvccSnapshot.builder()
+                .snapshotId(12L).statistics(4096L, "example-generation").build();
+        PluginDrivenMvccSnapshot snapshot = Mockito.mock(PluginDrivenMvccSnapshot.class);
+        Mockito.when(snapshot.getConnectorSnapshot()).thenReturn(connectorPin);
+        Mockito.when(statement.getSnapshot(table, Optional.empty(), Optional.empty()))
+                .thenReturn(Optional.of(snapshot));
+        Assertions.assertFalse(table.getBlockAggregationSnapshot().isPresent());
+
+        ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
+        ConnectorTableSchema unmarked = new ConnectorTableSchema("t", List.of(), "ICEBERG", Map.of());
+        PluginDrivenSchemaCacheValue noCapability = table.toSchemaCacheValue(metadata, null, "db", "t", unmarked);
+        Mockito.when(snapshot.getPinnedSchema()).thenReturn(noCapability);
+        Assertions.assertFalse(table.getBlockAggregationSnapshot().isPresent());
+        ConnectorTableSchema optedIn = new ConnectorTableSchema("t", List.of(), "custom", Map.of(),
+                EnumSet.of(ConnectorCapability.SUPPORTS_BLOCK_AGGREGATION));
+        PluginDrivenSchemaCacheValue converted = table.toSchemaCacheValue(metadata, null, "db", "t", optedIn);
+        Mockito.when(snapshot.getPinnedSchema()).thenReturn(converted);
+        Assertions.assertSame(connectorPin, table.getBlockAggregationSnapshot().orElseThrow());
+        Mockito.verify(table, Mockito.never()).getSchemaCacheValue();
+
+        PluginDrivenSysExternalTable system = Mockito.mock(PluginDrivenSysExternalTable.class,
+                Mockito.CALLS_REAL_METHODS);
+        Mockito.when(statement.getSnapshot(system, Optional.empty(), Optional.empty()))
+                .thenReturn(Optional.of(snapshot));
+        Assertions.assertFalse(system.getBlockAggregationSnapshot().isPresent());
+    }
+
+    @Test
+    public void analysisColumnChecksCapabilityFromTheColumnSchema() {
+        PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class, Mockito.CALLS_REAL_METHODS);
+        ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
+        Mockito.when(metadata.fromRemoteColumnName(null, "db", "t", "id")).thenReturn("id");
+        List<ConnectorColumn> columns = List.of(
+                new ConnectorColumn("id", ConnectorType.of("BIGINT"), "", false, null, false));
+        for (boolean optedIn : new boolean[] {false, true}) {
+            Set<ConnectorCapability> capabilities = optedIn
+                    ? EnumSet.of(ConnectorCapability.SUPPORTS_BLOCK_AGGREGATION) : Collections.emptySet();
+            ConnectorTableSchema schema = new ConnectorTableSchema("t", columns, "custom", Map.of(), capabilities);
+            Mockito.doReturn(Optional.of(table.toSchemaCacheValue(metadata, null, "db", "t", schema)))
+                    .when(table).getSchemaCacheValue();
+            var column = table.getBlockAggregationAnalysisColumn("ID");
+            Assertions.assertEquals("id", column.first.getName());
+            Assertions.assertEquals(optedIn, column.second);
+        }
+        Mockito.verify(table, Mockito.times(2)).getSchemaCacheValue();
+    }
+
     @AfterEach
     public void clearCtx() {
         ConnectContext.remove();

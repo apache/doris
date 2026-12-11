@@ -28,7 +28,9 @@ import org.apache.doris.analysis.JoinOperator;
 import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.SortInfo;
+import org.apache.doris.catalog.Function;
 import org.apache.doris.common.Pair;
+import org.apache.doris.datasource.scan.FileQueryScanNode;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeType;
 import org.apache.doris.planner.LocalExchangeNode.LocalExchangeTypeRequire;
@@ -40,11 +42,13 @@ import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TExpr;
 import org.apache.doris.thrift.TNormalizedAggregateNode;
 import org.apache.doris.thrift.TNormalizedPlanNode;
+import org.apache.doris.thrift.TPartitionType;
 import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TPlanNodeType;
 import org.apache.doris.thrift.TSortInfo;
 
 import com.google.common.base.Preconditions;
+import com.google.common.base.Supplier;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
 import org.apache.commons.lang3.StringUtils;
@@ -56,6 +60,13 @@ import java.util.stream.Collectors;
  * Aggregation computation.
  */
 public class AggregationNode extends PlanNode {
+    private static final long MIN_PARTIAL_AGG_INPUT_ROWS = 2_097_152L;
+    private static final long MIN_PARTIAL_AGG_INPUT_ROWS_PER_TASK = 524_288L;
+
+    // The exchange producer carries the estimate only until local exchanges are planned.
+    private transient Supplier<Double> blockAggregationInputRows;
+    private boolean useBlockAggregation;
+
     private final AggregateInfo aggInfo;
 
     // Set to true if this aggregation node needs to run the Finalize step. This
@@ -320,6 +331,9 @@ public class AggregationNode extends PlanNode {
                     && sessionVariable.enableStreamingAggHashJoinForcePassthrough) {
                 requireChild = LocalExchangeTypeRequire.requirePassthrough();
             } else if (!sessionVariable.enableLocalExchangeBeforeStreamingAgg
+                    && parent == null && useBlockAggregation) {
+                requireChild = LocalExchangeTypeRequire.requirePassthrough();
+            } else if (!sessionVariable.enableLocalExchangeBeforeStreamingAgg
                     && !childBreaksLocalKeyDistribution(connectContext)) {
                 // PR #66222: keep the inherited distribution by default, but still reshuffle
                 // after a child that breaks the grouping-key distribution.
@@ -489,6 +503,76 @@ public class AggregationNode extends PlanNode {
         // down via inheritedShuffled. A solo finalize agg satisfies hash distribution
         // through its own child requirement.
         return needsFinalize && !getLocalExchangeDistributeExprs(0, false).isEmpty();
+    }
+
+    public void setBlockAggregationInputRows(Supplier<Double> estimate) {
+        blockAggregationInputRows = estimate;
+    }
+
+    Supplier<Double> takeBlockAggregationInputRows() {
+        Supplier<Double> estimate = blockAggregationInputRows;
+        blockAggregationInputRows = null;
+        return estimate;
+    }
+
+    void planBlockAggregation(ConnectContext context, int parallelism, Supplier<Double> estimate) {
+        double rows = canDistributePartialGroups(context) ? estimate.get() : -1;
+        long minRows = Math.max(MIN_PARTIAL_AGG_INPUT_ROWS, MIN_PARTIAL_AGG_INPUT_ROWS_PER_TASK * parallelism);
+        useBlockAggregation = Double.isFinite(rows) && rows >= minRows;
+    }
+
+    private boolean canDistributePartialGroups(ConnectContext context) {
+        if (queryCacheCandidate || needsFinalize || !aggInfo.isFirstPhase() || sortByGroupKey != null || hasLimit()
+                || (projectList != null && !projectList.isEmpty())
+                || !(getChild(0) instanceof FileQueryScanNode) || getChild(0).hasLimit()
+                || !getChild(0).isSerialOperatorOnBe(context)
+                || getFragment() == null || getFragment().getPlanRoot() != this
+                || !(getFragment().getSink() instanceof DataStreamSink)) {
+            return false;
+        }
+
+        FileQueryScanNode scan = (FileQueryScanNode) getChild(0);
+        // Grouping NDVs are cached by table and column, without a snapshot or scan selector.
+        if (scan.getQueryTableSnapshot() != null || scan.getScanParams() != null
+                || !getFragment().getTargetRuntimeFilterIds().isEmpty()) {
+            return false;
+        }
+        DataPartition partition = getFragment().getSink().getOutputPartition();
+        List<Expr> keys = aggInfo.getGroupingExprs();
+        if (partition == null || partition.getType() != TPartitionType.HASH_PARTITIONED
+                || keys.isEmpty() || partition.getPartitionExprs().size() != keys.size()
+                || aggInfo.getOutputTupleDesc().getSlots().size() < keys.size()) {
+            return false;
+        }
+        for (int i = 0; i < keys.size(); i++) {
+            Expr output = partition.getPartitionExprs().get(i);
+            SlotDescriptor group = aggInfo.getOutputTupleDesc().getSlots().get(i);
+            if (!(keys.get(i) instanceof SlotRef) || !keys.get(i).getType().isStringType()
+                    || !(output instanceof SlotRef) || ((SlotRef) output).getDesc() == null
+                    || !group.getId().equals(((SlotRef) output).getSlotId())
+                    || !aggInfo.getOutputTupleId().equals(((SlotRef) output).getDesc().getParentId())) {
+                return false;
+            }
+        }
+
+        List<FunctionCallExpr> aggregates = aggInfo.getAggregateExprs();
+        return !aggregates.isEmpty()
+                && aggregates.stream().allMatch(AggregationNode::isBlockDistributionAggregate);
+    }
+
+    private static boolean isBlockDistributionAggregate(FunctionCallExpr call) {
+        Function fn = call.getFn();
+        if (fn == null || fn.getBinaryType() != Function.BinaryType.BUILTIN
+                || call.getParams().isDistinct() || !call.getOrderByElements().isEmpty()) {
+            return false;
+        }
+        String name = call.getFnName().getFunction();
+        if ("count".equals(name)) {
+            return true;
+        }
+        return ("sum".equals(name) || "avg".equals(name)) && call.getChildren().size() == 1
+                && call.getChild(0).getType().isDecimalV3()
+                && call.getChild(0).getType().getPrecision() <= 38;
     }
 
     private boolean canUseDistinctStreamingAgg(SessionVariable sessionVariable) {

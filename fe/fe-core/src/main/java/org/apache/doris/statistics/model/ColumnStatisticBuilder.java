@@ -191,11 +191,15 @@ public class ColumnStatisticBuilder {
     }
 
     public ColumnStatistic build() {
+        return build(null);
+    }
+
+    public ColumnStatistic build(String analyzedSnapshot) {
         dataSize = dataSize > 0 ? dataSize : Math.max((count - numNulls + 1) * avgSizeByte, 0);
         if (original == null && !isUnknown) {
             original = new ColumnStatistic(count, ndv, null, avgSizeByte, numNulls,
                     dataSize, minValue, maxValue, minExpr, maxExpr,
-                    isUnknown, updatedTime, hotValues);
+                    isUnknown, updatedTime, hotValues, analyzedSnapshot);
         }
         ColumnStatistic colStats = new ColumnStatistic(count, ndv, original, avgSizeByte, numNulls,
                 dataSize, minValue, maxValue, minExpr, maxExpr,

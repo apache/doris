@@ -19,6 +19,7 @@ org.apache.doris.connector.spi.Connector#ownsHandle(org.apache.doris.connector.s
 org.apache.doris.connector.spi.Connector#preCreateValidation(org.apache.doris.connector.spi.ConnectorValidationContext):void
 org.apache.doris.connector.spi.Connector#schemaCacheTtlSecondOverride():java.util.OptionalLong
 org.apache.doris.connector.spi.Connector#testConnection(org.apache.doris.connector.spi.ConnectorSession):org.apache.doris.connector.spi.ConnectorTestResult
+org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_BLOCK_AGGREGATION
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_BRANCH_TIME_TRAVEL
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_COLUMN_AUTO_ANALYZE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_CONNECTOR_PARTITION_PRUNING
@@ -261,8 +262,10 @@ org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableOps#listMetad
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#builder():org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#equals(java.lang.Object):boolean
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#getProperties():java.util.Map
+org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#getRowCount():long
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#getSchemaId():long
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#getSnapshotId():long
+org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#getStatisticsVersion():java.util.Optional
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#hashCode():int
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#isLastModifiedFreshness():boolean
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot#isSchemaRetained():boolean
@@ -274,6 +277,7 @@ org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder#property(java.
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder#retainSchema(boolean):org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder#schemaId(long):org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder
 org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder#snapshotId(long):org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder
+org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder#statistics(long,java.lang.String):org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot$Builder
 org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion#getUpdateTimeMillis():long
 org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion#getVersion():java.lang.String
 org.apache.doris.connector.spi.scan.ConnectorScanContext#cancel():void

@@ -48,6 +48,7 @@ import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 import org.apache.doris.connector.spi.write.ConnectorWriteSortColumn;
 import org.apache.doris.datasource.ExternalTable;
@@ -81,10 +82,12 @@ import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.implementation.LogicalWindowToPhysicalWindow.WindowFrameGroup;
 import org.apache.doris.nereids.rules.rewrite.MergeLimits;
+import org.apache.doris.nereids.stats.FilterEstimation;
 import org.apache.doris.nereids.stats.StatsErrorEstimator;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CTEId;
+import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualPredicate;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -99,6 +102,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunctio
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateParam;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GroupingScalarFunction;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.AggMode;
 import org.apache.doris.nereids.trees.plans.AggPhase;
@@ -168,6 +172,7 @@ import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.JsonType;
 import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.StructType;
+import org.apache.doris.nereids.types.coercion.RangeScalable;
 import org.apache.doris.nereids.util.AggregateUtils;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.JoinUtils;
@@ -218,6 +223,8 @@ import org.apache.doris.planner.UnionNode;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.statistics.StatisticConstants;
+import org.apache.doris.statistics.model.ColumnStatistic;
+import org.apache.doris.statistics.model.Statistics;
 import org.apache.doris.tablefunction.FileTableValuedFunction;
 import org.apache.doris.tablefunction.HdfsTableValuedFunction;
 import org.apache.doris.tablefunction.HttpTableValuedFunction;
@@ -274,6 +281,8 @@ import java.util.stream.Stream;
 public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, PlanTranslatorContext> {
 
     private static final Logger LOG = LogManager.getLogger(PhysicalPlanTranslator.class);
+    // Marginal NDVs of three and two bound the joint groups at six.
+    private static final double MAX_BLOCK_AGGREGATION_GROUPS = 6;
     private final StatsErrorEstimator statsErrorEstimator;
     private final PlanTranslatorContext context;
 
@@ -361,6 +370,9 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                     && hashAggregate.getAggMode() == AggMode.INPUT_TO_BUFFER) {
                 AggregationNode aggregationNode = (AggregationNode) upstreamFragment.getPlanRoot();
                 aggregationNode.setUseStreamingPreagg(hashAggregate.isMaybeUsingStream());
+                if (hashAggregate.isMaybeUsingStream() && !(upstreamFragment instanceof MultiCastPlanFragment)) {
+                    registerBlockAggregation(aggregationNode, hashAggregate, context.getSessionVariable());
+                }
             }
         }
         // all PhysicalDistribute translate to ExchangeNode. upstream as input.
@@ -1332,6 +1344,136 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         }
 
         return inputPlanFragment;
+    }
+
+    private void registerBlockAggregation(AggregationNode node, PhysicalHashAggregate<?> aggregate,
+            SessionVariable session) {
+        Plan input = aggregate.child();
+        List<Expression> keys = aggregate.getGroupByExpressions();
+        if (session == null || !session.isEnableLocalShufflePlanner() || !session.isEnableLocalShuffle()
+                || session.enableLocalExchangeBeforeStreamingAgg || aggregate.getStats() == null
+                || input.getStats() == null || keys.isEmpty()
+                || !(node.getChild(0) instanceof FileQueryScanNode scan)
+                || !(scan.getTableIf() instanceof PluginDrivenExternalTable)) {
+            return;
+        }
+        double groups = partialAggGroupNdv(input.getStats(), keys);
+        if (groups > 0 && groups <= MAX_BLOCK_AGGREGATION_GROUPS && keys.stream().allMatch(
+                key -> key instanceof SlotReference && ((SlotReference) key).getOriginalColumn().isPresent())) {
+            node.setBlockAggregationInputRows(() -> partialAggInputRows(input, keys));
+        }
+    }
+
+    @VisibleForTesting
+    static double partialAggGroupNdv(Statistics input, List<? extends Expression> keys) {
+        double groups = 1;
+        for (Expression key : keys) {
+            ColumnStatistic column = input.findColumnStatistics(key);
+            if (column == null || column.isUnKnown || !Double.isFinite(column.ndv) || column.ndv < 0
+                    || !Double.isFinite(column.numNulls) || column.numNulls < 0) {
+                return -1;
+            }
+            double groupsForColumn = column.ndv + (column.numNulls > 0 ? 1 : 0);
+            if (groupsForColumn == 0) {
+                return -1;
+            }
+            groups *= Math.max(1, groupsForColumn);
+        }
+        return groups;
+    }
+
+    // Use the filtered cardinality seen by the aggregate. A table-level scan estimate can
+    // still be large after a highly selective filter.
+    @VisibleForTesting
+    static double partialAggInputRows(Plan input, List<Expression> groupingKeys) {
+        Statistics inputStats = input.getStats();
+        if (inputStats == null) {
+            return -1;
+        }
+
+        Plan node = input;
+        PhysicalFilter<?> filter = null;
+        while (node instanceof PhysicalProject || node instanceof PhysicalFilter) {
+            if (node instanceof PhysicalFilter) {
+                PhysicalFilter<?> current = (PhysicalFilter<?>) node;
+                if (filter != null || current.getConjuncts().size() != 1) {
+                    return -1;
+                }
+                filter = current;
+            }
+            node = node.child(0);
+        }
+        if (!(node instanceof PhysicalFileScan) || ((PhysicalFileScan) node).getTableSample().isPresent()
+                || node.getStats() == null) {
+            return -1;
+        }
+        ExternalTable table = ((PhysicalFileScan) node).getTable();
+        if (!(table instanceof PluginDrivenExternalTable)) {
+            return -1;
+        }
+        Optional<ConnectorMvccSnapshot> pin = ((PluginDrivenExternalTable) table).getBlockAggregationSnapshot();
+        Statistics scanStats = node.getStats();
+        if (!pin.isPresent() || pin.get().getRowCount() < 0
+                || pin.get().getRowCount() != scanStats.getRowCount()) {
+            return -1;
+        }
+        String version = pin.get().getStatisticsVersion().orElse(null);
+        if (version == null || groupingKeys.stream().anyMatch(
+                key -> !analyzedOnSnapshot(inputStats.findColumnStatistics(key), version))) {
+            return -1;
+        }
+        if (filter == null) {
+            return inputStats.getRowCount();
+        }
+
+        Expression predicate = filter.getPredicate();
+        // A projection may preserve the scan column, but a projected expression has no scan statistics.
+        if (!hasStatsBasedFilterEstimate(predicate, scanStats, version)) {
+            return -1;
+        }
+        Statistics analyzed = new Statistics(scanStats);
+        analyzed.setDeltaRowCount(0);
+        double filteredRows = new FilterEstimation().estimate(predicate, analyzed).getRowCount();
+        // The range estimator applies a positive costing floor before removing nulls. A result
+        // at or below that floor cannot establish enough input for block distribution.
+        if (!(predicate instanceof EqualPredicate)
+                && filteredRows <= scanStats.getRowCount() * FilterEstimation.RANGE_SELECTIVITY_THRESHOLD) {
+            return -1;
+        }
+        return Math.min(inputStats.getRowCount(), filteredRows);
+    }
+
+    private static boolean analyzedOnSnapshot(ColumnStatistic column, String version) {
+        return column != null && !column.isUnKnown && column.original != null
+                && version.equals(column.original.analyzedSnapshot);
+    }
+
+    private static boolean hasStatsBasedFilterEstimate(Expression predicate, Statistics inputStats, String version) {
+        if (!(predicate instanceof ComparisonPredicate)) {
+            return false;
+        }
+        Expression left = predicate.child(0);
+        Expression right = predicate.child(1);
+        if (left.isLiteral()) {
+            left = right;
+            right = predicate.child(0);
+        }
+        // Some computed slots (e.g. LEAST) inherit only their first operand's column statistics.
+        if (!(left instanceof SlotReference) || !((SlotReference) left).getOriginalColumn().isPresent()
+                || !(right instanceof Literal) || right.isNullLiteral()
+                || ColumnStatistic.isUnsupportedType(right.getDataType().toCatalogDataType())
+                || !Double.isFinite(((Literal) right).getDouble())) {
+            return false;
+        }
+        // FilterEstimation uses NDV for equality, but needs a scalable type to interpolate a range.
+        // In particular, finite bounds on a string column do not rule out the default 50% estimate.
+        if (!(predicate instanceof EqualPredicate) && !(left.getDataType() instanceof RangeScalable)) {
+            return false;
+        }
+        ColumnStatistic column = inputStats.findColumnStatistics(left);
+        return analyzedOnSnapshot(column, version) && Double.isFinite(column.ndv) && column.ndv >= 1
+                && Double.isFinite(column.minValue) && Double.isFinite(column.maxValue)
+                && column.minValue <= column.maxValue;
     }
 
     /** Match only row-count aggregates over an unfiltered external file TVF. */

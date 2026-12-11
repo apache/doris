@@ -70,6 +70,9 @@ public class ColStatsData {
     public final String updateTime;
     @SerializedName("hotValues")
     public final String hotValues;
+    // Travels with this ANALYZE result in the stats cache and its follower update. Stored rows have no pin.
+    @SerializedName("analyzedSnapshot")
+    public final String analyzedSnapshot;
 
     @VisibleForTesting
     public ColStatsData() {
@@ -82,6 +85,7 @@ public class ColStatsData {
         dataSizeInBytes = 0;
         updateTime = null;
         hotValues = null;
+        analyzedSnapshot = null;
     }
 
     public ColStatsData(StatsId statsId) {
@@ -94,9 +98,15 @@ public class ColStatsData {
         dataSizeInBytes = 0;
         updateTime = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss"));
         hotValues = null;
+        analyzedSnapshot = null;
     }
 
     public ColStatsData(ResultRow row) {
+        this(row, null);
+    }
+
+    public ColStatsData(ResultRow row, String analyzedSnapshot) {
+        this.analyzedSnapshot = analyzedSnapshot;
         this.statsId = new StatsId(row);
         this.count = (long) Double.parseDouble(row.getWithDefault(7, "0"));
         this.ndv = (long) Double.parseDouble(row.getWithDefault(8, "0"));
@@ -119,6 +129,7 @@ public class ColStatsData {
         this.dataSizeInBytes = Math.round(columnStatistic.dataSize);
         this.updateTime = columnStatistic.updatedTime;
         this.hotValues = hotValues;
+        this.analyzedSnapshot = null;
     }
 
     public String toSQL(boolean roundByParentheses) {
@@ -188,7 +199,7 @@ public class ColStatsData {
             }
             columnStatisticBuilder.setUpdatedTime(updateTime);
             columnStatisticBuilder.setHotValues(StatisticsUtil.getHotValues(hotValues, col.getType()));
-            return columnStatisticBuilder.build();
+            return columnStatisticBuilder.build(analyzedSnapshot);
         } catch (Exception e) {
             LOG.warn("Failed to convert column statistics.", e);
             return ColumnStatistic.UNKNOWN;

@@ -20,6 +20,7 @@ package org.apache.doris.connector.iceberg;
 import org.apache.doris.connector.cache.ConnectorMetadataCache;
 import org.apache.doris.connector.cache.ConnectorTableKey;
 import org.apache.doris.connector.metastore.iceberg.rest.IcebergRestMetaStoreProperties;
+import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorDatabaseMetadata;
@@ -127,6 +128,7 @@ import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.Callable;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.Predicate;
 
 /**
@@ -595,13 +597,13 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      * latest and at-snapshot paths share ONE assembly.
      */
     private ConnectorTableSchema buildTableSchema(String tableName, Table table, Schema schema,
-            boolean appendDataFileMetadataColumns) {
+            boolean dataTable) {
         List<ConnectorColumn> columns = parseSchema(schema);
 
         // Iceberg file metadata columns are always available for data tables, but are hidden from
         // SELECT * / DESCRIBE unless explicitly requested. They are synthesized by the native BE
         // reader and are not part of the Iceberg schema or physical file projection.
-        if (appendDataFileMetadataColumns) {
+        if (dataTable) {
             rejectReservedMetadataColumns(schema);
             columns.add(new ConnectorColumn(ICEBERG_FILE_PATH_COL, ConnectorType.of("STRING"),
                     "Iceberg data file path", false, null, false).invisible());
@@ -677,7 +679,9 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         // Capture the write identity from this exact Table object so the schema-cache generation and the
         // later beginWrite fence cannot straddle a drop/recreate or metadata commit.
         return new ConnectorTableSchema(tableName, columns, "ICEBERG", tableProps,
-                Collections.emptySet(), IcebergWritePlanProvider.writeMetadataIdentity(table));
+                dataTable ? Collections.singleton(ConnectorCapability.SUPPORTS_BLOCK_AGGREGATION)
+                        : Collections.emptySet(),
+                IcebergWritePlanProvider.writeMetadataIdentity(table));
     }
 
     /**
@@ -1006,6 +1010,9 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         // overwrite snapshots may omit one — the pre-fix Long.parseLong(null) NPE-d), or any equality delete
         // (total-equality-deletes != "0"), makes the summary row count unsafe -> -1 (caller maps to UNKNOWN),
         // because equality deletes re-project at read time and the summary cannot net them out.
+        if (summary == null) {
+            return -1;
+        }
         String equalityDeletes = summary.get(TOTAL_EQUALITY_DELETES);
         String totalRecords = summary.get(TOTAL_RECORDS);
         String positionDeletes = summary.get(TOTAL_POSITION_DELETES);
@@ -1015,7 +1022,13 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         if (!equalityDeletes.equals("0")) {
             return -1;
         }
-        return Long.parseLong(totalRecords) - Long.parseLong(positionDeletes);
+        try {
+            long records = Long.parseLong(totalRecords);
+            long deletes = Long.parseLong(positionDeletes);
+            return deletes >= 0 && deletes <= records ? records - deletes : -1;
+        } catch (NumberFormatException e) {
+            return -1;
+        }
     }
 
     /**
@@ -2731,8 +2744,11 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         if (location == null) {
             return Optional.empty();
         }
-        return Optional.of(metadata.uuid() + ":" + handle.getSnapshotId() + ":"
-                + handle.getSchemaId() + ":" + location);
+        return Optional.of(snapshotVersion(metadata, handle.getSnapshotId(), handle.getSchemaId()) + ":" + location);
+    }
+
+    private static String snapshotVersion(TableMetadata metadata, long snapshotId, long schemaId) {
+        return metadata.uuid() + ":" + snapshotId + ":" + schemaId;
     }
 
     @Override
@@ -2838,25 +2854,26 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         // per-user loadTable authorization) reads live per-user every call, so authorization runs every time (no
         // stale-authz window); mirrors resolveTableForRead's tableCache null-fallback. A disabled cache (the table
         // entry turned off) is a non-null cache that reads live internally.
+        ConnectorMvccSnapshot.Builder snapshot = ConnectorMvccSnapshot.builder();
         IcebergLatestSnapshotCache.CachedSnapshot pin;
         if (IcebergStatementScope.hasReadTable(session, iceHandle.getDbName(), iceHandle.getTableName())) {
             // Handle/schema resolution may have frozen an older generation before another query's REFRESH.
             // A newer shared pin must not point outside that frozen metadata, nor may this reader publish its
             // old pin over the refreshed cache entry.
-            pin = latestSnapshotPin(loadTable(session, iceHandle));
+            pin = latestSnapshotPin(loadTable(session, iceHandle), snapshot);
         } else if (tableCache != null) {
             // The table cache owns this generation. Its capacity eviction must evict the latest pin as well;
             // the independently sized latestSnapshotCache cannot establish that relationship.
-            pin = loadLatestSnapshotPin(session, iceHandle);
+            pin = loadLatestSnapshotPin(session, iceHandle, snapshot);
         } else {
-            pin = latestSnapshotCache != null
-                    ? latestSnapshotCache.getOrLoad(id, () -> loadLatestSnapshotPin(session, iceHandle))
-                    : loadLatestSnapshotPin(session, iceHandle);
+            // Cache entries have no statement-owned Table. Leave the optional statistics unset on this path.
+            pin = latestSnapshotCache != null && latestSnapshotCache.isEnabled()
+                    ? latestSnapshotCache.getOrLoad(id, () -> loadLatestSnapshotPin(session, iceHandle, null))
+                    : loadLatestSnapshotPin(session, iceHandle, snapshot);
         }
         // SQL result-cache identity and column binding must describe the same read generation. The engine
         // must not combine this snapshot/schema pin with an independently expiring name-keyed schema cache.
-        ConnectorMvccSnapshot.Builder snapshot = ConnectorMvccSnapshot.builder()
-                .snapshotId(pin.snapshotId).schemaId(pin.schemaId).retainSchema(true);
+        snapshot.snapshotId(pin.snapshotId).schemaId(pin.schemaId).retainSchema(true);
         if (pin.snapshotId < 0) {
             snapshot.property(EMPTY_PARTITION_STYLE_PROPERTY, pin.emptyPartitionStyle.name());
         }
@@ -2869,7 +2886,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      * the exact same pin logic without a cache round-trip.
      */
     private IcebergLatestSnapshotCache.CachedSnapshot loadLatestSnapshotPin(
-            ConnectorSession session, IcebergTableHandle iceHandle) {
+            ConnectorSession session, IcebergTableHandle iceHandle, ConnectorMvccSnapshot.Builder snapshot) {
+        Function<Table, IcebergLatestSnapshotCache.CachedSnapshot> read = table -> latestSnapshotPin(table, snapshot);
         try {
             return executeAuthenticated(() -> {
                 if (tableCache != null) {
@@ -2879,17 +2897,17 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                                     TableIdentifier.of(iceHandle.getDbName(), iceHandle.getTableName()),
                                     () -> catalogOps.loadTable(iceHandle.getDbName(), iceHandle.getTableName())),
                             () -> catalogOps.loadTable(iceHandle.getDbName(), iceHandle.getTableName()),
-                            this::latestSnapshotPin);
+                            read);
                 }
                 if (resourceTracker != null) {
                     return IcebergStatementScope.withTrackedTable(
                             session, iceHandle.getDbName(), iceHandle.getTableName(), resourceTracker,
                             () -> catalogOps.loadTable(iceHandle.getDbName(), iceHandle.getTableName()),
                             table -> IcebergConnector.cachedTableCleanup(table, catalogProps.getFlavor()),
-                            this::latestSnapshotPin);
+                            read);
                 }
                 return catalogOps.withTable(iceHandle.getDbName(), iceHandle.getTableName(),
-                        this::latestSnapshotPin);
+                        read);
             });
         } catch (Exception e) {
             throw IcebergExceptionUtils.wrapTableLoadFailure(
@@ -2897,14 +2915,24 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         }
     }
 
-    private IcebergLatestSnapshotCache.CachedSnapshot latestSnapshotPin(Table table) {
+    private IcebergLatestSnapshotCache.CachedSnapshot latestSnapshotPin(
+            Table table, ConnectorMvccSnapshot.Builder snapshot) {
         IcebergEncryptionRead.check(table, catalogProps, context);
         Snapshot current = table.currentSnapshot();
         ConnectorMvccPartitionView.Style emptyPartitionStyle = IcebergPartitionUtils.isValidRelatedTable(table)
                 ? ConnectorMvccPartitionView.Style.RANGE
                 : ConnectorMvccPartitionView.Style.UNPARTITIONED;
-        return new IcebergLatestSnapshotCache.CachedSnapshot(
-                current == null ? -1L : current.snapshotId(), table.schema().schemaId(), emptyPartitionStyle);
+        long snapshotId = current == null ? -1L : current.snapshotId();
+        int schemaId = table.schema().schemaId();
+        if (snapshot != null) {
+            // V1 metadata can omit the UUID, which BaseTable.uuid() attempts to parse.
+            TableMetadata metadata = current != null && table instanceof BaseTable
+                    ? ((BaseTable) table).operations().current() : null;
+            String version = metadata == null || metadata.uuid() == null
+                    ? null : snapshotVersion(metadata, snapshotId, schemaId);
+            snapshot.statistics(computeRowCount(current), version);
+        }
+        return new IcebergLatestSnapshotCache.CachedSnapshot(snapshotId, schemaId, emptyPartitionStyle);
     }
 
     /**

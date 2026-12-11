@@ -26,6 +26,7 @@ import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.connector.spi.Connector;
@@ -57,6 +58,7 @@ import org.apache.doris.datasource.SchemaCacheValue;
 import org.apache.doris.datasource.TablePartitionValues;
 import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
+import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.systable.PartitionsSysTable;
 import org.apache.doris.datasource.systable.PluginDrivenSysTable;
@@ -585,6 +587,33 @@ public class PluginDrivenExternalTable extends ExternalTable {
             return false;
         }
         return connector.getCapabilities().contains(capability) || tableCapabilities().contains(capability);
+    }
+
+    /** Resolve the analysis column and its schema's block aggregation capability with one schema lookup. */
+    public Pair<Column, Boolean> getBlockAggregationAnalysisColumn(String name) {
+        return getSchemaCacheValue().map(schema -> {
+            Column column = appendSyntheticWriteColumns(schema.getSchema()).stream()
+                    .filter(value -> name.equalsIgnoreCase(value.getName())).findFirst().orElse(null);
+            return Pair.of(column, supportsBlockAggregation(schema));
+        }).orElseGet(() -> Pair.of(null, false));
+    }
+
+    /** Only an already materialized per-table capability can opt the selected data scan into this cost rule. */
+    public Optional<ConnectorMvccSnapshot> getBlockAggregationSnapshot() {
+        if (this instanceof PluginDrivenSysExternalTable) {
+            return Optional.empty();
+        }
+        return MvccUtil.getSnapshotFromContext(this, Optional.empty(), Optional.empty())
+                .filter(PluginDrivenMvccSnapshot.class::isInstance)
+                .map(PluginDrivenMvccSnapshot.class::cast)
+                .filter(pin -> supportsBlockAggregation(pin.getPinnedSchema()))
+                .map(PluginDrivenMvccSnapshot::getConnectorSnapshot);
+    }
+
+    private static boolean supportsBlockAggregation(SchemaCacheValue schema) {
+        return schema instanceof PluginDrivenSchemaCacheValue
+                && ((PluginDrivenSchemaCacheValue) schema).getTableCapabilities()
+                        .contains(ConnectorCapability.SUPPORTS_BLOCK_AGGREGATION);
     }
 
     /** The connector-declared per-table capability set, from the cached schema; empty on any miss. */
