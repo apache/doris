@@ -21,7 +21,9 @@
 suite("test_variant_index_filter_only_read") {
     def table = "test_variant_index_filter_only_read"
     sql "DROP TABLE IF EXISTS ${table}"
-    // Pin how v is stored, so fuzzy defaults cannot move its paths out of the subcolumns.
+    // Pin how v is stored, doc mode off and a subcolumn per path, so fuzzy defaults cannot move
+    // its paths out of the subcolumns.
+    sql "set default_variant_enable_doc_mode = false"
     sql """
         CREATE TABLE ${table} (
             id INT,

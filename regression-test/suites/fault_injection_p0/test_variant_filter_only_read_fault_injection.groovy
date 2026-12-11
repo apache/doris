@@ -20,8 +20,9 @@
 suite("test_variant_filter_only_read_fault_injection", "nonConcurrent") {
     def table = "test_variant_filter_only_read_fault_injection"
     sql "DROP TABLE IF EXISTS ${table}"
-    // Pin how the variants are stored, so fuzzy defaults cannot move desc out of the subcolumn
-    // v.desc that the debug point watches.
+    // Pin how the variants are stored, doc mode off and a subcolumn per path, so fuzzy defaults
+    // cannot move desc out of the subcolumn v.desc that the debug point watches.
+    sql "set default_variant_enable_doc_mode = false"
     sql """
         CREATE TABLE ${table} (
             id INT,
