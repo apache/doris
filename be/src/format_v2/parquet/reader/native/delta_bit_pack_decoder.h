@@ -797,9 +797,13 @@ Status DeltaBitPackDecoder<T>::_get_internal(T* buffer, uint32_t num_values,
                 !_bit_reader->Advance(static_cast<int64_t>(values_decode) * _delta_bit_width)) {
                 return Status::IOError("Get batch EOF");
             }
-        } else if (_bit_reader->GetValues(_delta_bit_width, buffer + i, values_decode) !=
-                   values_decode) {
-            return Status::IOError("Get batch EOF");
+        } else {
+            // Short or unaligned reads must resume at the current bit offset.
+            for (uint32_t j = 0; j < values_decode; ++j) {
+                if (!_bit_reader->GetValue(_delta_bit_width, buffer + i + j)) {
+                    return Status::IOError("Get batch EOF");
+                }
+            }
         }
         // Parquet defines this recurrence with wrapping integer arithmetic. The SIMD kernel keeps
         // the same unsigned-overflow invariant while resolving the prefix dependency in batches.
