@@ -66,12 +66,11 @@ SlotDescriptor create_int_slot_descriptor() {
     return slot_desc;
 }
 
-VExprContextSPtr prepare_topn_target(MockRuntimeState* state, const DataTypePtr& data_type,
-                                     int target_node_id) {
+VExprContextSPtr prepare_topn_target(MockRuntimeState* state, const DataTypePtr& data_type) {
     TExprNode node;
     node.__set_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
     node.__set_is_nullable(data_type->is_nullable());
-    auto expr = VTopNPred::create_shared(node, SOURCE_NODE_ID, target_node_id, nullptr);
+    auto expr = VTopNPred::create_shared(node, SOURCE_NODE_ID, nullptr);
     expr->add_child(VSlotRef::create_shared(SLOT_ID, 0, -1, data_type, "topn_column"));
     auto context = VExprContext::create_shared(std::move(expr));
     DORIS_CHECK(context->prepare(state, RowDescriptor()).ok());
@@ -99,7 +98,7 @@ VExprContextSPtr create_prepared_topn_expr(MockRuntimeState* state, const DataTy
         DORIS_CHECK(predicate.update(top_value).ok());
     }
 
-    return prepare_topn_target(state, data_type, TARGET_NODE_ID);
+    return prepare_topn_target(state, data_type);
 }
 
 void check_topn_uuid_scanner_predicate(bool is_asc, bool nulls_first) {
@@ -347,7 +346,7 @@ Status prepare_source_target_expressions(
     auto slot = create_int_slot_descriptor();
     for (const auto target : {20, 30}) {
         RETURN_IF_ERROR(predicate.init_target(target, &slot, 0));
-        auto expression = prepare_topn_target(&state, type, target);
+        auto expression = prepare_topn_target(&state, type);
         VExprContextSPtr clone;
         RETURN_IF_ERROR(expression->clone(&state, clone));
         expressions.emplace_back(target, expression);
