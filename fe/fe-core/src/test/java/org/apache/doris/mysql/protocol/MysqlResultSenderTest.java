@@ -18,6 +18,7 @@
 package org.apache.doris.mysql.protocol;
 
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.TableIf;
@@ -25,9 +26,12 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Status;
 import org.apache.doris.mysql.MysqlChannel;
+import org.apache.doris.mysql.MysqlProto;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.qe.CommonResultSet;
 import org.apache.doris.qe.CommonResultSet.CommonResultSetMetaData;
 import org.apache.doris.qe.ConnectContext;
@@ -275,6 +279,39 @@ public class MysqlResultSenderTest {
         List<byte[]> packets = payloads(channel);
         Assertions.assertEquals(2, packets.size()); // prepare OK + one column definition
         Assertions.assertEquals(0, fieldFlags(packets.get(1)) & 1);
+    }
+
+    @Test
+    public void testPrepareMetadataPreservesColumnAliases() throws IOException {
+        RecordingMysqlChannel channel = newChannel(true);
+        ConnectContext ctx = newContext(channel);
+        Column column = new Column("id", PrimitiveType.INT);
+        DatabaseIf database = Mockito.mock(DatabaseIf.class);
+        Mockito.when(database.getFullName()).thenReturn("db1");
+        TableIf table = Mockito.mock(TableIf.class);
+        Mockito.when(table.getName()).thenReturn("tbl1");
+        Mockito.when(table.getDatabase()).thenReturn(database);
+        SlotReference output = SlotReference.fromColumn(new ExprId(1), table, column, Lists.newArrayList("tbl1"));
+
+        MysqlProtocolAdapter.of(ctx).resultSender(ctx).sendStmtPrepareOK(1, Collections.emptyList(),
+                Lists.newArrayList(new Alias(new ExprId(2), output, "first_alias").toSlot(), output,
+                        new Alias(new ExprId(3), new IntegerLiteral(1), "expr_alias").toSlot(),
+                        new Alias(new ExprId(4), output, "second_alias").toSlot()));
+
+        List<byte[]> packets = payloads(channel);
+        Assertions.assertEquals(5, packets.size()); // prepare OK + four column definitions
+        Assertions.assertEquals(4, packets.get(0)[5]); // num_columns
+        assertFieldNames(packets.get(1), "def", "db1", "tbl1", "tbl1", "first_alias", "id");
+        assertFieldNames(packets.get(2), "def", "db1", "tbl1", "tbl1", "id", "id");
+        assertFieldNames(packets.get(3), "def", "", "", "", "expr_alias");
+        assertFieldNames(packets.get(4), "def", "db1", "tbl1", "tbl1", "second_alias", "id");
+    }
+
+    private static void assertFieldNames(byte[] payload, String... names) {
+        ByteBuffer buffer = ByteBuffer.wrap(payload);
+        for (String name : names) {
+            Assertions.assertEquals(name, new String(MysqlProto.readLenEncodedString(buffer), StandardCharsets.UTF_8));
+        }
     }
 
     /** The 2-byte flags of a ColumnDefinition41 packet; all fixtures here use one-byte length-encoded names. */

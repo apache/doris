@@ -207,7 +207,9 @@ public class MysqlResultSender implements ResultSender {
                     Column column = slotReference.getOriginalColumn().get();
                     DatabaseIf database = table.getDatabase();
                     String dbName = database == null ? "" : database.getFullName();
-                    serializer.writeField(dbName, table.getName(), column, false);
+                    FieldInfo fieldInfo = new FieldInfo(dbName, table.getName(), table.getName(),
+                            slot.getName(), column.getName());
+                    serializer.writeField(fieldInfo, column.getType());
                 } else {
                     serializer.writeField(slot.getName(), slot.getDataType().toCatalogDataType());
                 }

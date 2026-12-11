@@ -206,8 +206,9 @@ public class MysqlSerializer {
     /**
      * @param encodeNotNull whether ColumnDefinition41's NOT_NULL flag follows {@code column.isAllowNull()}.
      *        COM_FIELD_LIST passes true (the column is the display schema column this packet describes);
-     *        prepared-statement metadata passes false because its packet describes an OUTPUT slot whose
-     *        nullability can differ from the original column (e.g. the nullable side of an outer join).
+     *        prepared-statement output metadata does not encode this flag because its packet describes an
+     *        OUTPUT slot whose nullability can differ from the original column (e.g. the nullable side of
+     *        an outer join).
      */
     public void writeField(String db, String table, Column column, boolean sendDefault, boolean encodeNotNull) {
         // Catalog Name: length encoded string
