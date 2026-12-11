@@ -250,7 +250,7 @@ under the License.
         <dependency>
             <groupId>org.apache.thrift</groupId>
             <artifactId>libthrift</artifactId>
-            <version>0.9.3</version>
+            <version>0.24.0</version>
             <!-- optional: shaded+relocated in; must NOT propagate (original-package 0.9.3 thrift in the
                  plugin would re-break the RC-1 doris-gen TBase 0.16.0 parent-first path). -->
             <optional>true</optional>
