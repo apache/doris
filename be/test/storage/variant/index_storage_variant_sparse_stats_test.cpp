@@ -19,6 +19,7 @@
 
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "exec/common/variant_util.h"
@@ -27,10 +28,11 @@
 namespace doris::index_storage_test {
 namespace {
 
-std::string sparse_filler_for_bucket(uint32_t bucket_num, uint32_t bucket) {
+std::string sparse_filler_for_bucket(uint32_t bucket_num, uint32_t bucket,
+                                     std::string_view prefix = "aa_filler_") {
     for (uint32_t candidate_id = 0; candidate_id < 10000; ++candidate_id) {
         std::string candidate =
-                "aa_filler_" + std::to_string(bucket) + "_" + std::to_string(candidate_id);
+                std::string(prefix) + std::to_string(bucket) + "_" + std::to_string(candidate_id);
         const StringRef path {candidate.data(), candidate.size()};
         if (variant_util::variant_binary_shard_of(path, bucket_num) == bucket) {
             return candidate;
@@ -552,6 +554,9 @@ TEST_F(IndexStorageVariantSparseStatsTest, SubtreeSkipsUnrelatedCompleteSparseSh
     const std::string filler = sparse_filler_for_bucket(shard_count, child_bucket);
     const std::string unrelated =
             sparse_filler_for_bucket(shard_count, (child_bucket + 1) % shard_count);
+    const std::string known_child =
+            sparse_filler_for_bucket(shard_count, (child_bucket + 2) % shard_count, "a.known_");
+    const std::string known_key = known_child.substr(2);
     const std::string unrelated_value(4096, 'x');
 
     VariantColumnSpec variant;
@@ -568,8 +573,8 @@ TEST_F(IndexStorageVariantSparseStatsTest, SubtreeSkipsUnrelatedCompleteSparseSh
             R"({"a":1,")" + filler + R"(":10,")" + unrelated + R"(":")" + unrelated_value + R"("})";
     IndexRowsetSpec rowset;
     rowset.version = 0;
-    rowset.batches.push_back(
-            IndexBatch::single_variant({first_row, R"({"a":2})", R"({"a":{"child":30}})"}, 0));
+    const std::string last_row = R"({"a":{"child":30,")" + known_key + R"(":40}})";
+    rowset.batches.push_back(IndexBatch::single_variant({first_row, R"({"a":2})", last_row}, 0));
     auto rowsets = write_rowsets({rowset});
     ASSERT_TRUE(rowsets.has_value()) << rowsets.error();
     auto reloaded = reload_rowsets(rowsets.value());
@@ -581,6 +586,7 @@ TEST_F(IndexStorageVariantSparseStatsTest, SubtreeSkipsUnrelatedCompleteSparseSh
     ASSERT_FALSE(has_variant_layout(probe.value(), 2, "a.child"));
     ASSERT_TRUE(has_sparse_path_stat(probe.value(), filler));
     ASSERT_TRUE(has_sparse_path_stat(probe.value(), unrelated));
+    ASSERT_TRUE(has_sparse_path_stat(probe.value(), known_child));
     ASSERT_FALSE(has_sparse_path_stat(probe.value(), "a.child"));
 
     auto read_schema = build_schema_with_variant_path_column(*tablet_schema(), 2, "v.a",
@@ -601,10 +607,10 @@ TEST_F(IndexStorageVariantSparseStatsTest, SubtreeSkipsUnrelatedCompleteSparseSh
     ASSERT_EQ(result->rows_read, 3);
     ASSERT_TRUE(result->variant_values_by_uid.contains(uid));
     EXPECT_EQ(canonical_variant_values(result->variant_values_by_uid.at(uid)),
-              canonical_variant_values({"1", "2", R"({"child":30})"}));
+              canonical_variant_values({"1", "2", R"({"child":30,")" + known_key + R"(":40})"}));
     EXPECT_GT(result->stats.variant_subtree_hierarchical_iter_count, 0);
-    // The subtree needs a.child from the truncated shard. The complete shard holds only the
-    // unrelated string, which by itself exceeds all bytes needed to read this subtree.
+    // Read the unrecorded child and the known child from their respective shards. The
+    // unrelated string alone is larger than all the bytes needed for those children.
     EXPECT_GT(result->stats.variant_scan_sparse_column_bytes, 0);
     EXPECT_LT(result->stats.variant_scan_sparse_column_bytes, unrelated_value.size());
 }
