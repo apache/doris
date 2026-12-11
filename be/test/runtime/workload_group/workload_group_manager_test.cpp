@@ -28,15 +28,18 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <limits>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
 
+#include "agent/cgroup_cpu_ctl.h"
 #include "common/config.h"
 #include "common/status.h"
 #include "cpp/sync_point.h"
@@ -356,6 +359,41 @@ private:
 TEST_F(WorkloadGroupManagerTest, get_or_create_workload_group) {
     auto wg = _wg_manager->get_or_create_workload_group({});
     ASSERT_EQ(wg->id(), 0);
+}
+
+// The BE creates the internal normal group as id 1 at startup, and its threads join the cgroup
+// directory query/1. When FE publishes its normal group, the group takes FE's id but stays in
+// query/1, which FE never publishes. The cleanup after a publish must keep that directory instead
+// of failing to remove it on every publish.
+TEST_F(WorkloadGroupManagerTest, cgroup_cleanup_keeps_directory_of_internal_normal_group) {
+    auto normal = _wg_manager->get_or_create_workload_group({.id = 1, .name = "normal"});
+    normal->_cgroup_cpu_ctl = std::make_shared<CgroupV2CpuCtl>(1);
+    const uint64_t fe_normal_wg_id = 1765432100001;
+    ASSERT_EQ(_wg_manager->get_or_create_workload_group({.id = fe_normal_wg_id, .name = "normal"}),
+              normal);
+    ASSERT_EQ(normal->id(), fe_normal_wg_id);
+
+    // rmdir fails on the busy directory of the normal group, like on a cgroup with threads,
+    // and succeeds on the empty directory that a dropped group left behind.
+    const auto query_path = std::filesystem::absolute(_test_dir) / "cgroup" / "query";
+    ASSERT_TRUE(std::filesystem::create_directories(query_path / "1"));
+    std::ofstream(query_path / "1" / "cgroup.threads") << "1\n";
+    ASSERT_TRUE(std::filesystem::create_directories(query_path / "12345"));
+    const std::string original_query_path = CgroupCpuCtl::_doris_cgroup_cpu_query_path;
+    const bool original_query_path_valid = CgroupCpuCtl::_is_cgroup_query_path_valid;
+    Defer restore_query_path {[&]() {
+        CgroupCpuCtl::_doris_cgroup_cpu_query_path = original_query_path;
+        CgroupCpuCtl::_is_cgroup_query_path_valid = original_query_path_valid;
+    }};
+    CgroupCpuCtl::_doris_cgroup_cpu_query_path = query_path.string();
+    CgroupCpuCtl::_is_cgroup_query_path_valid = true;
+
+    const std::set<uint64_t> cgroup_ids_in_use = _wg_manager->cgroup_ids_in_use_({fe_normal_wg_id});
+    EXPECT_EQ(cgroup_ids_in_use, (std::set<uint64_t> {1, fe_normal_wg_id}));
+    const Status st = CgroupCpuCtl::delete_unused_cgroup_path(cgroup_ids_in_use);
+    EXPECT_TRUE(st.ok()) << st.to_string();
+    EXPECT_TRUE(std::filesystem::exists(query_path / "1"));
+    EXPECT_FALSE(std::filesystem::exists(query_path / "12345"));
 }
 
 TEST_F(WorkloadGroupManagerTest, refresh_memory_usage_updates_memory_limits) {
