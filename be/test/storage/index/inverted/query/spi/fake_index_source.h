@@ -286,6 +286,13 @@ public:
         return Status::OK();
     }
 
+    // Records the terms read whole, then reads them as any source does.
+    Status collect_terms(std::span<const std::string> terms, DocIdSink& sink,
+                         bool* any_present = nullptr) override {
+        collected.insert(collected.end(), terms.begin(), terms.end());
+        return IndexSource::collect_terms(terms, sink, any_present);
+    }
+
     Status doc_freq(std::string_view term, uint64_t* out) override {
         const auto it = _terms.find(std::string(term));
         *out = it == _terms.end() ? 0 : it->second.size();
@@ -350,6 +357,8 @@ public:
     // enumeration prefix, every prefetch by term and the rounds fetched, in order.
     std::vector<std::vector<std::string>> prepared;
     std::vector<std::string> opened;
+    // Every term read whole through collect_terms, in order.
+    std::vector<std::string> collected;
     std::vector<std::vector<std::string>> opened_together;
     std::vector<std::string> expanded;
     std::map<std::string, std::vector<Prefetch>> prefetches;

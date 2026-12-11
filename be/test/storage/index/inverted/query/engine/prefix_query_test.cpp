@@ -461,6 +461,7 @@ TEST_F(PrefixQueryV2Test, OnlyABatchingSourceGetsTheRowsAskedAbout) {
         ExpansionSource input(batches);
         EXPECT_EQ(input.weight().listed_rows(input.exec_ctx, "", &asked).true_rows, asked)
                 << batches;
+        EXPECT_TRUE(input.source->collected.empty()) << batches;
         if (batches) {
             ASSERT_EQ(input.source->prefetches["apply"].size(), 1U);
             EXPECT_EQ(input.source->prefetches["apply"][0].candidates,
@@ -479,6 +480,9 @@ TEST_F(PrefixQueryV2Test, CandidatesHoldingMostRowsCollectTheExpansionWhole) {
         ExpansionSource input(batches);
         EXPECT_EQ(input.weight().listed_rows(input.exec_ctx, "", &most).true_rows,
                   roaring::Roaring::bitmapOf(4, 0U, 1U, 2U, 5U))
+                << batches;
+        EXPECT_EQ(input.source->collected,
+                  (std::vector<std::string> {"apple", "application", "apply"}))
                 << batches;
         if (batches) {
             ASSERT_EQ(input.source->prefetches["apply"].size(), 1U);

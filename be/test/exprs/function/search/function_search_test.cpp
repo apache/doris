@@ -3066,7 +3066,7 @@ TEST_F(FunctionSearchTest, TestOccurOfShouldPhrasesRunsAsAPhraseSet) {
     expect_bitmap_eq(rows, {0, 1});
 }
 
-// Under an AND, a set lists its rows among those the term keeps; an AND of phrases keeps them.
+// Under an AND, the set stands for the OR of its phrases; an AND of phrases keeps them.
 TEST_F(FunctionSearchTest, TestPhraseSetUnderAnAnd) {
     using inverted_index::query_v2::OperatorBooleanQuery;
     using inverted_index::query_v2::PhraseQuery;

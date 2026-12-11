@@ -270,6 +270,7 @@ TEST(PhraseSetTest, ACommonWordSeeksToTheRowsOfTheRareOnes) {
     const roaring::Roaring expected = expected_rows(source, phrases);
     EXPECT_EQ(expected, roaring::Roaring::bitmapOf(3, 10, 20, 900));
     source->opened.clear();
+    source->collected.clear();
     auto weight = set_weight(phrases);
     EXPECT_EQ(listed(weight, source), to_vector(expected));
     std::map<std::string, size_t> opens;
@@ -279,6 +280,8 @@ TEST(PhraseSetTest, ACommonWordSeeksToTheRowsOfTheRareOnes) {
     EXPECT_EQ(opens["the"], 2);
     EXPECT_EQ(opens["zebra"], 2);
     EXPECT_EQ(opens["yak"], 2);
+    // The rare words are read whole; "the" is sought to their rows.
+    EXPECT_EQ(source->collected, (std::vector<std::string> {"yak", "zebra"}));
 }
 
 // A set no row holds the words of matches nothing, as its phrases do.
@@ -380,6 +383,7 @@ TEST(PhraseSetTest, AFewCandidatesSeekACommonWord) {
         }
     }
     source->opened.clear();
+    source->collected.clear();
     EXPECT_EQ(set_weight(phrases)->listed_rows(exec_context(source), "", &few).true_rows,
               expected & few);
     std::map<std::string, size_t> opens;
@@ -388,8 +392,11 @@ TEST(PhraseSetTest, AFewCandidatesSeekACommonWord) {
     }
     size_t common = 0;
     for (const auto& [term, count] : opens) {
-        // More than twice as common as the rows asked about.
-        common += rows[term] > few.cardinality() * 2 ? 1 : 0;
+        // More than twice as common as the rows asked about: sought, not read whole.
+        if (rows[term] > few.cardinality() * 2) {
+            ++common;
+            EXPECT_EQ(std::ranges::count(source->collected, term), 0) << term;
+        }
         EXPECT_LE(count, 2) << term;
     }
     EXPECT_GT(common, 0);
@@ -504,21 +511,21 @@ TEST(PhraseSetTest, TooManyRowsRunThePhraseQueries) {
     }
 }
 
-// The set estimates what its phrase queries cost together, as each phrase's scorer estimates
-// the rows its words share (PhraseScorer::cost).
+// The set estimates what its phrase queries cost together: the costs their scorers report.
 TEST(PhraseSetTest, EstimatesWhatItsPhraseQueriesCost) {
-    auto source = std::make_shared<FakeIndexSource>();
-    source->set_doc_count(4);
-    source->add("a", std::vector<uint32_t> {1, 2, 3});
-    source->add("b", std::vector<uint32_t> {1});
-    source->add("c", std::vector<uint32_t> {1, 2});
-    const std::vector<query_v2::PhraseSetPhrase> phrases = {{.clauses = clauses({"a", "b"})},
-                                                            {.clauses = clauses({"a", "c", "a"})}};
-    // "a b": 3 * 1/4 * 1.2 rounds to one row, of two clauses; "a c a": 3 * 2/4 * 1.2 * 3/4 * 1.1
-    // also one row, of three clauses.
-    EXPECT_EQ(set_weight(phrases)->estimated_cost(exec_context(source), ""),
-              query_v2::phrase_cost({3, 1}, 4) + query_v2::phrase_cost({3, 2, 3}, 4));
-    EXPECT_EQ(query_v2::phrase_cost({3, 1}, 4) + query_v2::phrase_cost({3, 2, 3}, 4), 50U);
+    for (uint32_t seed = 1; seed <= 5; ++seed) {
+        auto source = random_source(seed, 300);
+        const auto phrases = test_phrases();
+        const auto context = std::make_shared<IndexQueryContext>();
+        uint64_t cost = 0;
+        for (const auto& phrase : phrases) {
+            cost += phrase_query(context, phrase)
+                            ->weight(false)
+                            ->scorer(exec_context(source))
+                            ->cost();
+        }
+        EXPECT_EQ(set_weight(phrases)->estimated_cost(exec_context(source), ""), cost) << seed;
+    }
 }
 
 // Each row's positions of a word are opened once and in order, as CLucene requires.

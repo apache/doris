@@ -132,6 +132,8 @@ private:
 struct ListedCalls {
     std::vector<roaring::Roaring> candidates;
     std::vector<bool> unrestricted;
+    // When set, each call also appends its calls object here, to tell clauses' order apart.
+    std::shared_ptr<std::vector<const ListedCalls*>> sequence;
 };
 
 class ListedWeight : public Weight {
@@ -155,6 +157,9 @@ public:
                                       const std::string& /*binding_key*/,
                                       const roaring::Roaring* candidates) override {
         _calls->unrestricted.push_back(candidates == nullptr);
+        if (_calls->sequence != nullptr) {
+            _calls->sequence->push_back(_calls.get());
+        }
         roaring::Roaring asked;
         if (candidates != nullptr) {
             asked = *candidates;
@@ -1511,13 +1516,23 @@ TEST_F(OccurBooleanQueryTest, AStandardOrLeftMostRowsReadsEveryRow) {
     _ctx.segment_num_rows = 1000;
     const auto wide = generate_random_docs(600, 1000, 1);
     const auto some = generate_random_docs(300, 1000, 2);
+    auto sequence = std::make_shared<std::vector<const ListedCalls*>>();
     auto wide_calls = std::make_shared<ListedCalls>();
     auto some_calls = std::make_shared<ListedCalls>();
+    wide_calls->sequence = sequence;
+    some_calls->sequence = sequence;
     auto dense = create_operator_boolean_query_builder(OperatorType::OP_AND);
     dense->add(listing_or(some, some_calls, 900));
     dense->add(listing_or(wide, wide_calls, 40));
     EXPECT_EQ(collect_docs(dense->build()->weight(false)->scorer(_ctx)),
               set_intersection(wide, some));
+    // The cheaper "wide" OR runs first, on every row; "some" then on every row too, as "wide"
+    // left most of the segment.
+    ASSERT_FALSE(sequence->empty());
+    EXPECT_EQ(sequence->front(), wide_calls.get());
+    EXPECT_EQ(sequence->back(), some_calls.get());
+    ASSERT_FALSE(wide_calls->unrestricted.empty());
+    EXPECT_TRUE(wide_calls->unrestricted.front());
     ASSERT_FALSE(some_calls->unrestricted.empty());
     EXPECT_TRUE(some_calls->unrestricted.front());
 }
