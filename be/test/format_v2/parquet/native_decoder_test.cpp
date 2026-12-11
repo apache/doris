@@ -20,6 +20,7 @@
 #include <parquet/schema.h>
 #include <parquet/types.h>
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cstring>
@@ -2974,6 +2975,25 @@ TEST(ParquetV2NativeDecoderTest, DeltaPackedBatchesMatchScalarValuesAtEveryBitWi
     check_delta_batch_widths<int64_t>();
 }
 
+TEST(ParquetV2NativeDecoderTest, DeltaShortBatchIsRejectedBeforeUnpacking) {
+    // One complete initial value followed by only one byte of a one-bit miniblock.
+    std::array<uint8_t, 9> page {128, 1, 1, 129, 1, 0, 0, 1, 0};
+    Slice input(page.data(), page.size());
+    DeltaBitPackDecoder<int32_t> decoder;
+    decoder.set_expected_values(129);
+    ASSERT_TRUE(decoder.set_data(&input).ok());
+    int32_t first = -1;
+    uint32_t count = 0;
+    ASSERT_TRUE(decoder.decode(&first, 1, &count).ok());
+    ASSERT_EQ(count, 1);
+    ASSERT_EQ(first, 0);
+    std::array<int32_t, 32> output;
+    output.fill(-1);
+    EXPECT_FALSE(decoder.decode(output.data(), output.size(), &count).ok());
+    EXPECT_TRUE(
+            std::all_of(output.begin(), output.end(), [](int32_t value) { return value == -1; }));
+}
+
 TEST(ParquetV2NativeDecoderTest, FlatNullsHandleLiteralLookaheadAndRewind) {
     std::array<char, 6> encoded {3, 0x66, 10, 1, 6, 0};
     Slice slice(encoded.data(), encoded.size());
@@ -3212,13 +3232,10 @@ TEST(ParquetV2NativeDecoderTest, CompactDeltaSkipKeepsScratchBounded) {
     EXPECT_LE(decoder->retained_scratch_bytes(), 4096 * sizeof(int32_t) + 1);
 }
 
-TEST(ParquetV2NativeDecoderTest, DeltaPaddingBitCountIsWidenedBeforeCursorAdvance) {
-    int64_t padding_bits = 0;
-    ASSERT_TRUE(detail::checked_delta_padding_bits(64, std::numeric_limits<uint32_t>::max(),
-                                                   &padding_bits)
-                        .ok());
-    EXPECT_EQ(padding_bits, 64LL * std::numeric_limits<uint32_t>::max());
-    EXPECT_GT(padding_bits, std::numeric_limits<uint32_t>::max());
+TEST(ParquetV2NativeDecoderTest, DeltaBitCountIsWidenedForPayloadAndPadding) {
+    constexpr auto max_count = std::numeric_limits<uint32_t>::max();
+    EXPECT_EQ(detail::delta_bit_count(64, max_count), 64LL * max_count);
+    EXPECT_EQ(detail::delta_bit_count(0, max_count), 0);
 }
 
 TEST(ParquetV2NativeDecoderTest, DeltaByteArraySkipsKeepScratchBounded) {

@@ -25,24 +25,29 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 #include "../../../benchmark/parquet/parquet_reader_null_layout.h"
 
 namespace doris::parquet_benchmark {
 namespace {
 
-TEST(ParquetBenchmarkScenariosTest, FlatNumericLayoutsHaveUniqueNamesAndExactNullCounts) {
+TEST(ParquetBenchmarkScenariosTest, FlatNumericLayoutsHaveUniqueNamesAndMasksAndExactNullCounts) {
     const auto cases = reader_detail::null_layout_scenarios();
-    ASSERT_EQ(cases.size(), 428);
+    EXPECT_EQ(cases.size(), 388);
+    std::set<std::pair<Encoding, std::vector<bool>>> unique_masks;
     std::set<std::tuple<Encoding, size_t, NullLayout>> unique;
     for (const auto& scenario : cases) {
         ASSERT_TRUE(
                 unique.emplace(scenario.encoding, scenario.null_rows, scenario.null_layout).second);
-        size_t count = 0;
+        std::vector<bool> mask;
         for (size_t row = 0; row < reader_detail::READER_ROWS; ++row) {
-            count += reader_detail::is_null_row(row, scenario);
+            mask.push_back(reader_detail::is_null_row(row, scenario));
         }
-        EXPECT_EQ(count, scenario.null_rows)
+        EXPECT_EQ(std::count(mask.begin(), mask.end(), true), scenario.null_rows)
+                << reader_detail::null_layout_name(scenario.null_layout);
+        EXPECT_TRUE(unique_masks.emplace(scenario.encoding, std::move(mask)).second)
                 << reader_detail::null_layout_name(scenario.null_layout);
     }
 }

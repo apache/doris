@@ -45,15 +45,9 @@
 namespace doris::format::parquet::native {
 namespace detail {
 
-inline Status checked_delta_padding_bits(uint32_t bit_width, uint32_t remaining_values,
-                                         int64_t* padding_bits) {
-    DORIS_CHECK(padding_bits != nullptr);
-    const uint64_t widened_bits = static_cast<uint64_t>(bit_width) * remaining_values;
-    if (UNLIKELY(widened_bits > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))) {
-        return Status::Corruption("Parquet delta miniblock padding is too large");
-    }
-    *padding_bits = static_cast<int64_t>(widened_bits);
-    return Status::OK();
+// Miniblock widths are validated against the physical type before payload or padding is consumed.
+constexpr int64_t delta_bit_count(int32_t bit_width, uint32_t num_values) {
+    return static_cast<int64_t>(bit_width) * num_values;
 }
 
 } // namespace detail
@@ -787,14 +781,16 @@ Status DeltaBitPackDecoder<T>::_get_internal(T* buffer, uint32_t num_values,
             std::fill_n(buffer + i, values_decode, 0);
         } else if (values_decode >= 32 && _values_remaining_current_mini_block % 8 == 0) {
             // Mini-blocks start on a byte boundary and contain a multiple of 32 values.
-            // Advance by the exact bit count: a caller can stop midway through this mini-block.
             const auto available = _bit_reader->bytes_left();
             const auto* input = _bit_reader->buffer() + (_bit_reader->max_bytes() - available);
+            // Validate the full 64-bit extent before the unpacker can read from the saved cursor.
+            if (!_bit_reader->Advance(detail::delta_bit_count(_delta_bit_width, values_decode))) {
+                return Status::IOError("Get batch EOF");
+            }
             const auto unpacked =
                     BitPacking::UnpackValues(_delta_bit_width, input, available, values_decode,
                                              reinterpret_cast<UT*>(buffer + i));
-            if (unpacked.second != values_decode ||
-                !_bit_reader->Advance(static_cast<int64_t>(values_decode) * _delta_bit_width)) {
+            if (unpacked.second != values_decode) {
                 return Status::IOError("Get batch EOF");
             }
         } else if (_bit_reader->GetValues(_delta_bit_width, buffer + i, values_decode) !=
@@ -810,12 +806,8 @@ Status DeltaBitPackDecoder<T>::_get_internal(T* buffer, uint32_t num_values,
     _total_values_remaining -= num_values;
 
     if (_total_values_remaining == 0) [[unlikely]] {
-        int64_t padding_bits = 0;
-        // Footer-controlled miniblock counts can exceed 32-bit products. Widen before multiplying;
-        // BitReader::Advance then verifies that the full declared padding exists in the stream.
-        RETURN_IF_ERROR(detail::checked_delta_padding_bits(cast_set<uint32_t>(_delta_bit_width),
-                                                           _values_remaining_current_mini_block,
-                                                           &padding_bits));
+        const auto padding_bits =
+                detail::delta_bit_count(_delta_bit_width, _values_remaining_current_mini_block);
         if (!_bit_reader->Advance(padding_bits)) {
             return Status::IOError("Skip padding EOF");
         }

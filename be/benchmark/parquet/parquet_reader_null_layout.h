@@ -18,9 +18,11 @@
 #pragma once
 
 #include <array>
+#include <bitset>
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
 #include "parquet_benchmark_scenarios.h"
@@ -104,15 +106,20 @@ inline std::vector<ReaderScenario> null_layout_scenarios() {
         }
         for (size_t count : {0, 1, 8, 16, 164, 819, 1638, 4096, 8192, 12288, 14746, 15565, 16220,
                              16368, 16376, 16383, 16384}) {
+            std::unordered_set<std::bitset<READER_ROWS>> masks;
             for (auto layout : {NullLayout::SPREAD, NullLayout::SHUFFLED, NullLayout::BATCH_HEAD,
                                 NullLayout::BATCH_MIDDLE, NullLayout::BATCH_TAIL,
                                 NullLayout::FILE_CLUSTER, NullLayout::SHORT_CLUSTERS}) {
-                if ((count == 0 || count == READER_ROWS) && layout != NullLayout::SPREAD) {
-                    continue;
-                }
                 scenario.null_rows = count;
                 scenario.null_layout = layout;
-                cases.push_back(scenario);
+                std::bitset<READER_ROWS> mask;
+                for (size_t row = 0; row < READER_ROWS; ++row) {
+                    mask[row] = is_null_row(row, scenario);
+                }
+                // Some layouts coincide at a given density. Register the first name for each mask.
+                if (masks.insert(mask).second) {
+                    cases.push_back(scenario);
+                }
             }
         }
     }

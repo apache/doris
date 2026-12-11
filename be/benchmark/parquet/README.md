@@ -171,9 +171,9 @@ be/output/lib/benchmark_test \
 These cases do not execute `FileScannerV2`, schedule splits, or read Parquet files. They isolate the
 expression lifecycle visible in scanner profiles so it can be compared without I/O noise.
 
-Use `--benchmark_filter='^ParquetReaderNullLayout/'` for the 428 no-predicate local full scans.
+Use `--benchmark_filter='^ParquetReaderNullLayout/'` for the 388 no-predicate local full scans.
 Each case reads 16,384 rows from 32 nullable columns at a batch size of 2,048. Names encode
 the physical encoding, exact NULL count per column and layout. The four encodings are PLAIN,
-dictionary, DELTA_BINARY_PACKED (INT32) and BYTE_STREAM_SPLIT (FLOAT). At each interior count,
-the suite tests evenly spaced, seeded shuffled, batch head/middle/tail, one file-wide cluster
-and short clusters. The all-valid and all-NULL endpoints each need just one layout.
+dictionary, DELTA_BINARY_PACKED (INT32) and BYTE_STREAM_SPLIT (FLOAT). For each encoding and NULL count,
+the suite keeps one case per distinct NULL mask across evenly spaced, seeded shuffled,
+batch head/middle/tail, file-wide cluster and short-cluster layouts.
