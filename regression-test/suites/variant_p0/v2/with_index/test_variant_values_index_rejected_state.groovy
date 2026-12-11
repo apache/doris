@@ -20,6 +20,8 @@ suite("test_variant_values_index_rejected_state", "p0,nonConcurrent") {
     sql "SET enable_add_index_for_new_data=true"
     sql "SET debug_variant_enable_nested_group=false"
     sql "SET debug_variant_enable_doc_mode=false"
+    sql "SET debug_variant_doc_materialization_min_rows=0"
+    sql "SET debug_variant_enable_typed_paths_to_sparse=false"
     sql "SET debug_variant_max_subcolumns_count=10"
     sql "SET enable_sql_cache=false"
     sql "SET enable_query_cache=false"
@@ -58,7 +60,7 @@ suite("test_variant_values_index_rejected_state", "p0,nonConcurrent") {
         ['ALTER TABLE vvi_rejected_state ADD INDEX new_template(v) USING INVERTED PROPERTIES("field_pattern"="tag*","parser"="chinese")', 'Can not create index with field pattern'],
         ['DROP INDEX tag_idx ON vvi_rejected_state', 'Can not drop index with field pattern'],
         ['ALTER TABLE vvi_rejected_state MODIFY COLUMN v VARIANT<\'tag*\':INT>', 'Can not change variant schema templates'],
-        ['ALTER TABLE vvi_rejected_state MODIFY COLUMN v VARIANT<PROPERTIES("variant_enable_doc_mode"="true")>', 'Can not change variant max subcolumns count']
+        ['ALTER TABLE vvi_rejected_state MODIFY COLUMN v VARIANT<PROPERTIES("variant_enable_doc_mode"="true")>', 'Can not change variant enable doc snapshot mode']
     ]
     rejected.eachWithIndex { attempt, i ->
         def before = state()

@@ -447,11 +447,10 @@ Status RowIdStorageReader::read_by_rowids(const PMultiGetRequest& request,
         if (!tablet) {
             continue;
         }
-        if (tablet->tablet_schema()->variant_escape_dots_in_keys() &&
-            checked_tablets.insert(tablet->tablet_id()).second) {
+        if (checked_tablets.insert(tablet->tablet_id()).second) {
             for (const auto& slot : slots) {
                 RETURN_IF_ERROR(variant_util::check_variant_execution(
-                        tablet->tablet_schema()->variant_escape_dots_in_keys(), slot.type()));
+                        *tablet->tablet_schema(), slot.col_unique_id(), slot.type()));
             }
         }
         // We ensured it's rowset is not released when init Tablet reader param, rowset->update_delayed_expired_timestamp();
@@ -1500,7 +1499,7 @@ Status RowIdStorageReader::read_doris_format_row(
 
         for (const auto& slot : slots) {
             RETURN_IF_ERROR(variant_util::check_variant_execution(
-                    tablet->tablet_schema()->variant_escape_dots_in_keys(), slot.type()));
+                    *tablet->tablet_schema(), slot.col_unique_id(), slot.type()));
         }
         rowset = std::static_pointer_cast<BetaRowset>(scope_timer_run(
                 [&]() { return id_file_map->get_temp_rowset(tablet_id, rowset_id); },

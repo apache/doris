@@ -28,11 +28,13 @@ import org.apache.doris.common.util.SqlUtils;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.proto.OlapFile;
 import org.apache.doris.proto.OlapFile.PatternTypePB;
+import org.apache.doris.proto.OlapFile.VariantSerializeTypePB;
 import org.apache.doris.thrift.TAggregationType;
 import org.apache.doris.thrift.TColumn;
 import org.apache.doris.thrift.TColumnType;
 import org.apache.doris.thrift.TPatternType;
 import org.apache.doris.thrift.TPrimitiveType;
+import org.apache.doris.thrift.TVariantSerializeType;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
@@ -684,6 +686,7 @@ public class Column implements GsonPostProcessable {
         }
         tColumn.setClusterKeyId(this.clusterKeyId);
         tColumn.setVariantEnableTypedPathsToSparse(this.getVariantEnableTypedPathsToSparse());
+        tColumn.setVariantSerializeType(this.getVariantSerializeType());
         tColumn.setVariantMaxSparseColumnStatisticsSize(this.getVariantMaxSparseColumnStatisticsSize());
         tColumn.setVariantSparseHashShardCount(this.getVariantSparseHashShardCount());
         tColumn.setVariantEnableDocMode(this.getVariantEnableDocMode());
@@ -926,6 +929,8 @@ public class Column implements GsonPostProcessable {
             builder.setVariantDocMaterializationMinRows(this.getvariantDocMaterializationMinRows());
             builder.setVariantDocHashShardCount(this.getVariantDocShardCount());
             builder.setVariantEnableNestedGroup(this.getVariantEnableNestedGroup());
+            builder.setVariantSerializeType(this.getVariantSerializeType() == TVariantSerializeType.V2
+                    ? VariantSerializeTypePB.VARIANT_SERIALIZE_V2 : VariantSerializeTypePB.VARIANT_SERIALIZE_V1);
             // variant may contain predefined structured fields
             addChildren(builder);
         }
@@ -943,6 +948,7 @@ public class Column implements GsonPostProcessable {
         if (!ColumnType.isSchemaChangeAllowed(type, other.type)) {
             throw new DdlException("Can not change " + getDataType() + " to " + other.getDataType());
         }
+
 
         if (type.isNumericType() && other.type.isStringType()) {
             try {
@@ -996,23 +1002,47 @@ public class Column implements GsonPostProcessable {
         }
 
         if (type.isVariantType() && other.type.isVariantType()) {
+            // A restated VARIANT that changes a property parses as the serialize type Config.enable_variant_v2
+            // selects, which a schema change cannot give the column: its segments keep the layout of the serialize
+            // type they were written with.
+            if (this.getVariantSerializeType() != other.getVariantSerializeType()) {
+                throw new DdlException("Can not change variant serialize type from " + this.getVariantSerializeType()
+                        + " to " + other.getVariantSerializeType() + ": a VARIANT column in the DDL is V2 when"
+                        + " enable_variant_v2 is true and V1 when it is false");
+            }
             if (this.getVariantMaxSubcolumnsCount() != other.getVariantMaxSubcolumnsCount()) {
                 throw new DdlException("Can not change variant max subcolumns count");
             }
             if (this.getVariantEnableTypedPathsToSparse() != other.getVariantEnableTypedPathsToSparse()) {
                 throw new DdlException("Can not change variant enable typed paths to sparse");
             }
-            if (this.getVariantMaxSparseColumnStatisticsSize() != other.getVariantMaxSparseColumnStatisticsSize()) {
-                throw new DdlException("Can not change variant max sparse column statistics size");
-            }
-            if (this.getVariantSparseHashShardCount() != other.getVariantSparseHashShardCount()) {
-                throw new DdlException("Can not change variant sparse bucket num");
-            }
             if (this.getVariantEnableDocMode() != other.getVariantEnableDocMode()) {
                 throw new DdlException("Can not change variant enable doc snapshot mode");
             }
-            if (this.getVariantDocShardCount() != other.getVariantDocShardCount()) {
-                throw new DdlException("Can not change variant doc snapshot shard count");
+            if (!this.getVariantEnableNestedGroup()) {
+                if (this.getVariantEnableDocMode()) {
+                    if (Math.max(1, this.getVariantDocShardCount())
+                            != Math.max(1, other.getVariantDocShardCount())) {
+                        throw new DdlException("Can not change variant doc snapshot shard count");
+                    }
+                } else {
+                    if (this.getVariantMaxSparseColumnStatisticsSize()
+                            != other.getVariantMaxSparseColumnStatisticsSize()) {
+                        throw new DdlException("Can not change variant max sparse column statistics size");
+                    }
+                    if (Math.max(1, this.getVariantSparseHashShardCount())
+                            != Math.max(1, other.getVariantSparseHashShardCount())) {
+                        throw new DdlException("Can not change variant sparse bucket num");
+                    }
+                }
+            }
+            // Without doc mode a V1 column takes no row threshold, as before the serialize type: with a count
+            // of 0 it extracts every path, which a threshold would break.
+            if (!this.getVariantEnableDocMode() && !this.getVariantEnableNestedGroup()
+                    && this.getVariantSerializeType() == TVariantSerializeType.V1
+                    && other.getvariantDocMaterializationMinRows() != 0) {
+                throw new DdlException("Can not set variant_doc_materialization_min_rows on a VARIANT column of "
+                        + "serialize type V1 without doc mode");
             }
             if (this.getVariantEnableNestedGroup() != other.getVariantEnableNestedGroup()) {
                 throw new DdlException("Can not change variant enable nested group");
@@ -1105,6 +1135,12 @@ public class Column implements GsonPostProcessable {
             sb.append(type.hideVersionForVersionColumn(true, true));
         } else {
             sb.append(typeStr);
+        }
+        if (isCompatible && type.isVariantType()) {
+            // The DDL of an internal table shows the serialize type in a comment, which the parser skips: a newly
+            // created column follows Config.enable_variant_v2 (V2 when true, V1 when false) whatever it says.
+            sb.append(" /* variant_serialize_type = ")
+                    .append(getVariantSerializeType() == TVariantSerializeType.V2 ? "v2" : "v1").append(" */");
         }
         if (aggregationType != null && aggregationType != AggregateType.NONE && !isUniqueTable
                 && !isAggregationTypeImplicit) {
@@ -1381,6 +1417,28 @@ public class Column implements GsonPostProcessable {
 
     public boolean getVariantEnableNestedGroup() {
         return type.isVariantType() ? ((ScalarType) type).getVariantEnableNestedGroup() : false;
+    }
+
+    public TVariantSerializeType getVariantSerializeType() {
+        return type.isVariantType() && ((ScalarType) type).getVariantSerializeType() == TVariantSerializeType.V2
+                ? TVariantSerializeType.V2 : TVariantSerializeType.V1;
+    }
+
+    /**
+     * Preserves variant_enable_typed_paths_to_sparse of the existing column on MODIFY COLUMN, which a restated DDL
+     * cannot set. The restated DDL parses as the serialize type Config.enable_variant_v2 selects; when it states
+     * every other property of the column, as a DDL that changes only the comment or the position does, it keeps the
+     * serialize type of the column. Otherwise {@link #checkSchemaChangeAllowed} refuses the other serialize type.
+     */
+    public void inheritImmutableVariantProperties(Column originalColumn) {
+        if (originalColumn != null && originalColumn.getType().isVariantType() && this.type.isVariantType()) {
+            VariantType restated = ((VariantType) this.type)
+                    .withEnableTypedPathsToSparse(originalColumn.getVariantEnableTypedPathsToSparse());
+            VariantType withOriginalSerializeType =
+                    restated.withSerializeType(originalColumn.getVariantSerializeType());
+            this.type = withOriginalSerializeType.equals(originalColumn.getType())
+                    ? withOriginalSerializeType : restated;
+        }
     }
 
     public void setFieldPatternType(TPatternType type) {

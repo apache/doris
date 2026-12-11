@@ -32,13 +32,14 @@ suite("test_variant_external_meta_integration", "nonConcurrent") {
 
     sql "set enable_match_without_inverted_index = false"
     sql "set enable_segment_limit_pushdown = true"
+    sql "set debug_variant_doc_materialization_min_rows = 0"
 
     // Test 1: External meta with inverted index on extracted columns
     sql "DROP TABLE IF EXISTS test_inverted_index_extracted"
     sql """
         CREATE TABLE test_inverted_index_extracted (
             k bigint,
-            v variant<'name':string, 'age':int, PROPERTIES ("variant_doc_materialization_min_rows" = "0")>,
+            v variant<'name':string, 'age':int${variantV2Function ? ', PROPERTIES ("variant_doc_materialization_min_rows" = "0")' : ''}>,
             INDEX idx_v (v) USING INVERTED PROPERTIES("parser" = "english")
         )
         DUPLICATE KEY(`k`)
@@ -66,7 +67,7 @@ suite("test_variant_external_meta_integration", "nonConcurrent") {
     sql """
         CREATE TABLE test_parent_index (
             k bigint,
-            v variant<properties("variant_max_subcolumns_count" = "5", "variant_doc_materialization_min_rows" = "0")>,
+            v variant<properties("variant_max_subcolumns_count" = "5"${variantV2Function ? ', "variant_doc_materialization_min_rows" = "0"' : ""})>,
             INDEX idx_v (v) USING INVERTED PROPERTIES("parser" = "english")
         )
         DUPLICATE KEY(`k`)

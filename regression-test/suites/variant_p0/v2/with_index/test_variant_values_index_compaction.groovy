@@ -27,7 +27,7 @@ suite("test_variant_values_index_compaction", "p0,nonConcurrent") {
     sql "SET enable_prune_nested_column=false"
     sql "SET enable_common_expr_pushdown=true"
     sql "SET debug_variant_enable_doc_mode=false"
-    sql "SET debug_variant_max_subcolumns_count=0"
+    sql "SET debug_variant_doc_materialization_min_rows=0"
     sql "SET debug_variant_enable_typed_paths_to_sparse=false"
     sql "SET debug_variant_enable_nested_group=false"
     sql "SET debug_variant_max_subcolumns_count=1"

@@ -21,9 +21,11 @@ suite("test_variant_desc_completeness", "nonConcurrent") {
     }
     sql "SET debug_variant_enable_doc_mode = false"
     def variantV2Function = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant" : ""
+    // V1 refuses a doc mode property on a column without doc mode
+    def docMinRows = getFeConfig("enable_variant_v2").toBoolean() ? '"variant_doc_materialization_min_rows" = "0",' : ""
     sql "DROP TABLE IF EXISTS variant_desc_completeness"
     sql """CREATE TABLE variant_desc_completeness (id INT, payload VARIANT<PROPERTIES(
-            "variant_doc_materialization_min_rows" = "0",
+            ${docMinRows}
             "variant_max_subcolumns_count" = "8")>)
         DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES ("replication_num" = "1", "disable_auto_compaction" = "true",

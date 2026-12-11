@@ -255,7 +255,8 @@ suite("check_before_quit", "nonConcurrent,p0") {
     // origin re-render with PROPERTIES and break the round-trip comparison.
     sql "set debug_variant_enable_doc_mode = false;"
     sql "set debug_variant_max_subcolumns_count = 0;"
-    sql "set debug_variant_sparse_hash_shard_count = 0;"
+    sql "set debug_variant_doc_hash_shard_count = 0;"
+    sql "set debug_variant_doc_materialization_min_rows = 0;"
     sql """
         ADMIN SET ALL FRONTENDS CONFIG ('enable_inverted_index_v1_for_variant' = 'true');
     """
@@ -339,6 +340,7 @@ suite("check_before_quit", "nonConcurrent,p0") {
                             def result = sql.replaceAll(/(,\s*)?"replication_allocation"\s*=\s*"tag\.location\.default:\s*[^"]*"(,\s*|\s*\))/, '$2')
                             result = result.replaceAll(/PROPERTIES\s*\(\s*,/, 'PROPERTIES (')
                             result = result.replaceAll(/,(\s*,)+/, ',')
+                            result = result.replaceAll(/\s*\/\*\s*variant_serialize_type\s*=\s*v[12]\s*\*\//, '')
                             return result.trim()
                         }
                         createTableSql = eraseReplicationAllocationProperty(createTableSql[0][1])

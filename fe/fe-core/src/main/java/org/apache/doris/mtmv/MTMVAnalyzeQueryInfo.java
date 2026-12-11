@@ -17,20 +17,30 @@
 
 package org.apache.doris.mtmv;
 
+import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 
 import java.util.List;
+import javax.annotation.Nullable;
 
 public class MTMVAnalyzeQueryInfo {
     private MTMVRelation relation;
     private MTMVPartitionInfo mvPartitionInfo;
     private List<ColumnDefinition> columnDefinitions;
+    @Nullable
+    private Plan analyzedPlan;
 
     public MTMVAnalyzeQueryInfo(List<ColumnDefinition> columnDefinitions, MTMVPartitionInfo mvPartitionInfo,
             MTMVRelation relation) {
+        this(columnDefinitions, mvPartitionInfo, relation, null);
+    }
+
+    public MTMVAnalyzeQueryInfo(List<ColumnDefinition> columnDefinitions, MTMVPartitionInfo mvPartitionInfo,
+            MTMVRelation relation, @Nullable Plan analyzedPlan) {
         this.columnDefinitions = columnDefinitions;
         this.mvPartitionInfo = mvPartitionInfo;
         this.relation = relation;
+        this.analyzedPlan = analyzedPlan;
     }
 
     public List<ColumnDefinition> getColumnDefinitions() {
@@ -43,5 +53,10 @@ public class MTMVAnalyzeQueryInfo {
 
     public MTMVRelation getRelation() {
         return relation;
+    }
+
+    @Nullable
+    public Plan getAnalyzedPlan() {
+        return analyzedPlan;
     }
 }

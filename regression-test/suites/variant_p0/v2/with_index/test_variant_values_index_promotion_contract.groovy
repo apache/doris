@@ -19,6 +19,7 @@ suite("test_variant_values_index_promotion_contract", "p0,nonConcurrent") {
     setFeConfigTemporary([enable_variant_v2: true]) {
     sql "SET debug_variant_enable_doc_mode=false"
     sql "SET debug_variant_enable_nested_group=false"
+    sql "SET debug_variant_doc_materialization_min_rows=0"
     sql "SET debug_variant_max_subcolumns_count=10"
     sql "SET enable_sql_cache=false"
     sql "SET enable_query_cache=false"

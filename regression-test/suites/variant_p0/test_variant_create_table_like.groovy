@@ -20,16 +20,19 @@
 // failed. The properties the text leaves out, such as a disabled doc mode, come from the debug_variant_*
 // session variables, which take effect only with debug points enabled, as in the tests; the fuzzy runs pick
 // them at random, so set them to their defaults.
-suite("test_variant_create_table_like", "p0") {
+suite("test_variant_create_table_like", "p0,nonConcurrent") {
+    setFeConfigTemporary([enable_variant_v2: false]) {
+    assertFalse(getFeConfig("enable_variant_v2").toBoolean())
     sql """ set debug_variant_enable_doc_mode = false """
     sql """ set debug_variant_enable_nested_group = false """
+    sql """ set debug_variant_max_subcolumns_count = 2048 """
+    sql """ set debug_variant_doc_materialization_min_rows = 0 """
     sql """ DROP TABLE IF EXISTS variant_create_like_src """
     sql """
         CREATE TABLE variant_create_like_src (
             id INT,
             v VARIANT<MATCH_NAME 'a.b':INT, PROPERTIES(
                 "variant_max_subcolumns_count" = "3",
-                "variant_enable_typed_paths_to_sparse" = "false",
                 "variant_max_sparse_column_statistics_size" = "10000",
                 "variant_sparse_hash_shard_count" = "1")>,
             d VARIANT<PROPERTIES(
@@ -47,4 +50,5 @@ suite("test_variant_create_table_like", "p0") {
     sql """ DROP TABLE IF EXISTS variant_create_like_dst """
     sql """ CREATE TABLE variant_create_like_dst LIKE variant_create_like_src """
     qt_desc_dst """ desc variant_create_like_dst """
+    }
 }

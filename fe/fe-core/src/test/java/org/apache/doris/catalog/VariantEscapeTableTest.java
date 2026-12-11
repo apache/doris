@@ -380,7 +380,10 @@ public class VariantEscapeTableTest extends TestWithFeService {
         assertV2Required(() -> createTable("CREATE TABLE v1_true(k INT,v VARIANT) DUPLICATE KEY(k) "
                 + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES('replication_num'='1',"
                 + "'variant_escape_dots_in_keys'='true')"));
-        assertV2Required(() -> createLike("CREATE TABLE v1_like LIKE v2_source"));
+        // the DDL of a V2 column states the row threshold and the doc shard count, which a V1 column refuses
+        // without doc mode
+        assertFailsWith(() -> createLike("CREATE TABLE v1_like LIKE v2_source"),
+                "variant_doc_materialization_min_rows cannot be set");
         assertV2Required(() -> createTable("CREATE TABLE v1_ctas DISTRIBUTED BY HASH(k) BUCKETS 1 "
                 + "PROPERTIES('replication_num'='1') AS SELECT k,v FROM v2_source"));
         assertV2Required(() -> createTable("CREATE TABLE v1_ctas_explicit DISTRIBUTED BY HASH(k) BUCKETS 1 "
@@ -396,11 +399,9 @@ public class VariantEscapeTableTest extends TestWithFeService {
         assertV2Required(() -> createMv("CREATE MATERIALIZED VIEW v1_sync "
                 + "AS SELECT k AS kk, element_at(v,'obj') AS sub FROM v2_source"));
         assertV2Required(() -> alterTableSync("ALTER TABLE v2_source ADD ROLLUP v1_rollup(k,v)"));
-        alterTableSync("ALTER TABLE v2_source ADD COLUMN added VARIANT");
-        Assertions.assertTrue(table("v2_source").getVariantEscapeDotsInKeys());
-        alterTableSync("ALTER TABLE v2_source DROP COLUMN added");
-        alterTableSync("ALTER TABLE v2_source ADD COLUMN ordinary INT DEFAULT '0'");
-        alterTableSync("ALTER TABLE v2_source DROP COLUMN ordinary");
+        // enable_variant_v2 must stay true once set, so the escaped table refuses every ALTER
+        assertV2Required(() -> alterTableSync("ALTER TABLE v2_source ADD COLUMN added VARIANT"));
+        assertV2Required(() -> alterTableSync("ALTER TABLE v2_source ADD COLUMN ordinary INT DEFAULT '0'"));
         Assertions.assertTrue(table("v2_source").getVariantEscapeDotsInKeys());
         createLike("CREATE TABLE v1_like_false LIKE v1_false");
         createTable("CREATE TABLE v1_ctas_false DISTRIBUTED BY HASH(k) BUCKETS 1 "
@@ -435,6 +436,17 @@ public class VariantEscapeTableTest extends TestWithFeService {
     private void createLike(String sql) throws Exception {
         CreateTableLikeCommand command = (CreateTableLikeCommand) new NereidsParser().parseSingle(sql);
         command.run(connectContext, new org.apache.doris.qe.StmtExecutor(connectContext, sql));
+    }
+
+    private void assertFailsWith(org.junit.jupiter.api.function.Executable action, String message) {
+        org.apache.doris.nereids.StatementContext previous = connectContext.getStatementContext();
+        connectContext.setStatementContext(new org.apache.doris.nereids.StatementContext(connectContext, null));
+        try {
+            Exception error = Assertions.assertThrows(Exception.class, action);
+            Assertions.assertTrue(error.getMessage().contains(message), error.getMessage());
+        } finally {
+            connectContext.setStatementContext(previous);
+        }
     }
 
     private void assertV2Required(org.junit.jupiter.api.function.Executable action) {

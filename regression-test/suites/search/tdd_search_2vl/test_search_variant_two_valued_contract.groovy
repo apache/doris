@@ -65,7 +65,9 @@ suite("test_search_variant_two_valued_contract", "p0") {
                 s VARCHAR(16),
                 n INT,
                 v VARIANT<PROPERTIES(
-                    "variant_enable_doc_mode"="false"
+                    "variant_enable_doc_mode"="false",
+                    "variant_max_subcolumns_count"="2048"
+                    ${variantV2Function ? ', "variant_doc_materialization_min_rows"="0"' : ""}
                 )>,
                 INDEX idx_s(s) USING INVERTED PROPERTIES("parser"="none"),
                 INDEX idx_n(n) USING INVERTED,

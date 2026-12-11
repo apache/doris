@@ -23,6 +23,9 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
     def backendId_to_backendHttpPort = [:]
     getBackendIpHttpPort(backendId_to_backendIP, backendId_to_backendHttpPort);
 
+    // The baseline .out expects V1 JSON-string inserts (including nested array [[[1]]]).
+    // Run the legacy V1 assertions with enable_variant_v2=false, then cover V2 count=0 below.
+    setFeConfigTemporary([enable_variant_v2: false]) {
     try {
         String backend_id = backendId_to_backendIP.keySet()[0]
         def (code, out, err) = show_be_config(backendId_to_backendIP.get(backend_id), backendId_to_backendHttpPort.get(backend_id))
@@ -43,9 +46,11 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
         int max_subcolumns_count = Math.floor(Math.random() * 5)
         int max_sparse_column_statistics_size = 2
         if (max_subcolumns_count == 1) {
-            max_subcolumns_count = 0
+            max_subcolumns_count = 20
         }
         sql """ set debug_variant_enable_doc_mode = false """
+        sql """ set debug_variant_doc_materialization_min_rows = 0 """
+        sql """ set debug_variant_enable_nested_group = false """
         def create_table = { tableName, buckets="auto", key_type="DUPLICATE" ->
             sql "DROP TABLE IF EXISTS ${tableName}"
             def var_def = "variant <properties(\"variant_max_subcolumns_count\" = \"${max_subcolumns_count}\", \"variant_max_sparse_column_statistics_size\" = \"${max_sparse_column_statistics_size}\")>"
@@ -62,20 +67,23 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
                 properties("replication_num" = "1", "disable_auto_compaction" = "true");
             """
         }
-        // check the sparse column must not be read if max_subcolumns_count is 0
-        def check_sparse_column_must_not_be_read = { tableName ->
-            if (max_subcolumns_count == 0) {
+        // Under enable_variant_v2=false (V1), count=0 extracts all paths as subcolumns, same as budget >= 20;
+        // budgets 2..4 exceed max_sparse_column_statistics_size=2 once segments hold >= budget+2 paths.
+        def check_sparse_column_must_not_be_read = { tableName, boolean compacted ->
+            if (max_subcolumns_count == 0 || max_subcolumns_count >= 20) {
                 try {
                     GetDebugPoint().enableDebugPointForAllBEs("exist_in_sparse_column_must_be_false")
                     sql """ select v['a'], v['b'], v['c'], v['x'], v['y'], v['z'], v['m'], v['l'], v['g'], v['z'], v['sala'], v['dddd'] from ${tableName}"""
                 } finally {
                     GetDebugPoint().disableDebugPointForAllBEs("exist_in_sparse_column_must_be_false")
                 }
-            } else if (max_subcolumns_count > 1) {
-                // here will aways false
+            } else if (compacted || max_subcolumns_count == 2) {
                 try {
                     GetDebugPoint().enableDebugPointForAllBEs("exceeded_sparse_column_limit_must_be_false")
-                    sql """ select v['mmm'] from ${tableName} where k = 30"""
+                    test {
+                        sql """ select v['mmm'] from ${tableName}"""
+                        exception "exceeded_sparse_column_limit_must_be_false"
+                    }
                 } finally {
                     GetDebugPoint().disableDebugPointForAllBEs("exceeded_sparse_column_limit_must_be_false")
                 }
@@ -103,7 +111,7 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
             }
             insert.call();
             insert.call();
-            check_sparse_column_must_not_be_read.call(tableName)
+            check_sparse_column_must_not_be_read.call(tableName, false)
             qt_sql_1 "SELECT * FROM ${tableName} ORDER BY k, cast(v as string); "
             qt_sql_2 "select k, cast(v['a'] as array<int>) from  ${tableName} where  size(cast(v['a'] as array<int>)) > 0 order by k"
             qt_sql_3 "select k, v['a'], cast(v['b'] as string) from  ${tableName} where  length(cast(v['b'] as string)) > 4 order  by k"
@@ -128,7 +136,7 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
                     rowCount += Integer.parseInt(rowset.split(" ")[1])
                 }
             }
-            check_sparse_column_must_not_be_read.call(tableName)
+            check_sparse_column_must_not_be_read.call(tableName, true)
             // assert (rowCount < 8)
             qt_sql_11 "SELECT * FROM ${tableName} ORDER BY k, cast(v as string); "
             qt_sql_22 "select k, cast(v['a'] as array<int>) from  ${tableName} where  size(cast(v['a'] as array<int>)) > 0 order by k"
@@ -136,8 +144,6 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
             qt_sql_55 "select cast(v['b'] as string), cast(v['b']['c'] as string) from  ${tableName} where cast(v['b'] as string) != 'null' and cast(v['b'] as string) != '{}' order by k desc limit 10;"
         }
 
-    } catch (e) {
-        logger.info("catch exception: ${e}")
     } finally {
         sql "DROP TABLE IF EXISTS simple_variant_DUPLICATE"
         sql "DROP TABLE IF EXISTS simple_variant_UNIQUE"
@@ -172,5 +178,35 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
     }
 
     GetDebugPoint().disableDebugPointForAllBEs("exceeded_sparse_column_limit_must_be_false")
-    
+    }
+
+    // Cover V2 count=0 keeping dynamic paths in the sparse column with parse_to_variant.
+    setFeConfigTemporary([enable_variant_v2: true]) {
+        sql "SET debug_variant_enable_doc_mode = false"
+        sql "SET debug_variant_doc_materialization_min_rows = 0"
+        sql "SET debug_variant_enable_nested_group = false"
+        sql "DROP TABLE IF EXISTS v2_count_zero_sparse_limit"
+        sql """
+            CREATE TABLE v2_count_zero_sparse_limit (
+                k bigint,
+                v variant <properties("variant_max_subcolumns_count" = "0", "variant_max_sparse_column_statistics_size" = "2")>
+            )
+            DUPLICATE KEY(`k`)
+            DISTRIBUTED BY HASH(k) BUCKETS 1
+            properties("replication_num" = "1", "disable_auto_compaction" = "true");
+        """
+        try {
+            sql """insert into v2_count_zero_sparse_limit values
+                (1, parse_to_variant('{"a": 1, "b": 2, "c": 3}')),
+                (2, parse_to_variant('{"d": 4, "e": 5, "f": 6}'));"""
+            GetDebugPoint().enableDebugPointForAllBEs("exist_in_sparse_column_must_be_false")
+            test {
+                sql """ select v['a'], v['b'], v['c'], v['d'] from v2_count_zero_sparse_limit"""
+                exception "exist_in_sparse_column_must_be_false"
+            }
+        } finally {
+            GetDebugPoint().disableDebugPointForAllBEs("exist_in_sparse_column_must_be_false")
+            sql "DROP TABLE IF EXISTS v2_count_zero_sparse_limit"
+        }
+    }
 }
