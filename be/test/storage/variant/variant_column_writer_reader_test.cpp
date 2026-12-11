@@ -4828,6 +4828,9 @@ TEST_F(VariantColumnWriterReaderTest, test_write_data_normal) {
         (*capped_shard.mutable_sparse_column_non_null_size())["key10" + std::to_string(i)] = 10000;
     }
     variant_stats->merge_sparse_from_pb(capped_shard);
+    // The synthetic statistics have no footer to account for the bucket's persisted keys.
+    ASSERT_TRUE(variant_column_reader->_incomplete_sparse_buckets.empty());
+    variant_column_reader->_incomplete_sparse_buckets.push_back(0);
     EXPECT_TRUE(variant_column_reader->is_exceeded_sparse_column_limit());
 
     ColumnIteratorUPtr it2;
@@ -5032,6 +5035,7 @@ TEST_F(VariantColumnWriterReaderTest, test_write_data_normal) {
     }
 
     *variant_stats = std::move(uncapped_stats);
+    variant_column_reader->_incomplete_sparse_buckets.clear();
 
     // 18. check compacton sparse extract column
     ColumnIteratorUPtr it6;
