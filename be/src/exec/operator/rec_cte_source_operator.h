@@ -259,7 +259,8 @@ private:
         RETURN_IF_ERROR(state->get_query_ctx()->next_recursive_cte_round(node_id(), &target));
         RETURN_IF_ERROR(_send_rerun_fragments(state, PRerunFragmentParams::WAIT_FOR_DESTROY));
         RETURN_IF_ERROR(_send_reset_global_rf(state, target));
-        RETURN_IF_ERROR(_send_rerun_fragments(state, PRerunFragmentParams::REBUILD, target));
+        RETURN_IF_ERROR(
+                _send_rerun_fragments_with_target(state, PRerunFragmentParams::REBUILD, target));
         RETURN_IF_ERROR(_send_rerun_fragments(state, PRerunFragmentParams::SUBMIT));
         RETURN_IF_ERROR(get_local_state(state)._shared_state->send_data_to_targets(
                 state, last_round_offset));
@@ -303,9 +304,12 @@ private:
         return Status::create(result.status());
     }
 
-    Status _send_rerun_fragments(
-            RuntimeState* state, PRerunFragmentParams_Opcode stage,
-            const std::optional<RecursiveCteRound>& target = std::nullopt) const {
+    Status _send_rerun_fragments(RuntimeState* state, PRerunFragmentParams_Opcode stage) const {
+        return _send_rerun_fragments_with_target(state, stage, std::nullopt);
+    }
+
+    Status _send_rerun_fragments_with_target(RuntimeState* state, PRerunFragmentParams_Opcode stage,
+                                             const std::optional<RecursiveCteRound>& target) const {
         for (auto fragment : _fragments_to_reset) {
             auto stub =
                     state->get_query_ctx()->exec_env()->brpc_internal_client_cache()->get_client(

@@ -183,9 +183,13 @@ TEST_F(RecursiveCteRoundRpcTest, SameIdentityForResetAndRebuildAcrossSourceRecon
     for (uint32_t i = 0; i < 2; ++i) {
         EXPECT_EQ(service.resets[i].target_round().controller_node_id(), 0);
         EXPECT_EQ(service.resets[i].target_round().round(), i + 1);
+        EXPECT_EQ(service.reruns[i * 3].stage(), PRerunFragmentParams::WAIT_FOR_DESTROY);
         EXPECT_FALSE(service.reruns[i * 3].has_target_round());
+        EXPECT_EQ(service.reruns[i * 3 + 1].stage(), PRerunFragmentParams::REBUILD);
+        EXPECT_TRUE(service.reruns[i * 3 + 1].has_target_round());
         EXPECT_EQ(service.reruns[i * 3 + 1].target_round().controller_node_id(), 0);
         EXPECT_EQ(service.reruns[i * 3 + 1].target_round().round(), i + 1);
+        EXPECT_EQ(service.reruns[i * 3 + 2].stage(), PRerunFragmentParams::SUBMIT);
         EXPECT_FALSE(service.reruns[i * 3 + 2].has_target_round());
     }
 }
