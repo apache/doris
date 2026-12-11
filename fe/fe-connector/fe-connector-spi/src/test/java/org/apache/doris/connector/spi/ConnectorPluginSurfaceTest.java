@@ -96,7 +96,7 @@ public class ConnectorPluginSurfaceTest {
             version.load(in);
         }
         // Major 48 adds the scan provider's opt-in for planning splits outside internal locks.
-        Assertions.assertEquals("48.0", version.getProperty("api.version"));
+        Assertions.assertEquals("49.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */

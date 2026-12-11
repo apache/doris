@@ -275,7 +275,7 @@ public class StatementContext implements Closeable {
     // NOT cleared on close()/releasePlannerResources -- it survives to statement GC. A reused
     // prepared-statement context drops it per execution via resetConnectorStatementScope() (see
     // ExecuteCommand) so one execution's cached tables never leak into the next.
-    private ConnectorStatementScopeImpl connectorStatementScope;
+    private volatile ConnectorStatementScopeImpl connectorStatementScope;
     // Connector exports are shared per SessionVariable instance until invalidation or an execution reset,
     // avoiding repeated reflection while observing hints parsed after a view metadata session was created.
     private Map<String, String> connectorSessionProperties;
@@ -384,6 +384,7 @@ public class StatementContext implements Closeable {
     // Record external tables that can be preloaded before internal table locks are acquired.
     private final Map<Long, ExternalTablePreloadInfo> externalTablePreloadInfos = new LinkedHashMap<>();
     private ExternalMetadataPreloadResult externalMetadataPreloadResult;
+    private boolean prepareStatementScanMetadata;
 
     private boolean privChecked;
 
@@ -1242,7 +1243,13 @@ public class StatementContext implements Closeable {
      */
     public synchronized ConnectorStatementScope getConnectorStatementScopeForNewSession() {
         getOrCreateConnectorStatementScope();
-        return connectorStatementScope.isClosed() ? ConnectorStatementScope.NONE : connectorStatementScope;
+        return getConnectorStatementScopeIfPresent();
+    }
+
+    /** Returns the already opened scope for metadata lookups. */
+    public ConnectorStatementScope getConnectorStatementScopeIfPresent() {
+        ConnectorStatementScopeImpl scope = connectorStatementScope;
+        return scope == null || scope.isClosed() ? ConnectorStatementScope.NONE : scope;
     }
 
     /**
@@ -1977,6 +1984,14 @@ public class StatementContext implements Closeable {
         // relation and its option projections must not perform a newer live latest lookup.
         latestSnapshots.put(mvccTableInfo, snapshot);
         snapshots.put(mvccTableInfo, snapshot);
+    }
+
+    public void setPrepareStatementScanMetadata(boolean prepareStatementScanMetadata) {
+        this.prepareStatementScanMetadata = prepareStatementScanMetadata;
+    }
+
+    public boolean shouldPrepareStatementScanMetadata() {
+        return prepareStatementScanMetadata;
     }
 
     public Collection<ExternalTablePreloadInfo> getExternalTablePreloadInfos() {

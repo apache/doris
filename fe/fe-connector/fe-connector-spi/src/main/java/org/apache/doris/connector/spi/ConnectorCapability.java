@@ -233,6 +233,14 @@ public enum ConnectorCapability {
      */
     SUPPORTS_METADATA_PRELOAD,
     /**
+     * Allows Nereids to resolve an ordinary table handle and schema in the query's connector
+     * scope before taking OLAP planning read locks. The connector must reuse that schema's raw
+     * metadata for its scan column handles in the same scope.
+     *
+     * <p>Scope: catalog-wide. Only ordinary reads of collected base tables use this capability.</p>
+     */
+    SUPPORTS_STATEMENT_SCAN_METADATA_PRELOAD,
+    /**
      * Indicates the connector projects the querying user's per-connection delegated credential (OIDC/JWT/SAML)
      * onto the remote metadata source, so metadata reads are authorized as that user rather than a single shared
      * catalog identity (the Iceberg REST {@code iceberg.rest.session=user} model).

@@ -2259,7 +2259,8 @@ public class SessionVariable implements Serializable, Writable {
             checker = "checkExternalScanSplitOutsideLockMode",
             description = "Plan eligible external scan splits outside OLAP planning read locks. "
                     + "Allowed values are OFF (default) and ON. "
-                    + "Only Hive, Paimon, Iceberg, and Hudi external tables are currently supported. "
+                    + "Only Hive, Paimon, Iceberg, Hudi, and ordinary JDBC tables are currently supported. "
+                    + "With ON, eligible JDBC queries load a fresh schema per statement. "
                     + "Requires enable_preload_external_metadata.")
     private String externalScanSplitOutsideLockMode = ExternalScanSplitOutsideLockMode.OFF.name();
 

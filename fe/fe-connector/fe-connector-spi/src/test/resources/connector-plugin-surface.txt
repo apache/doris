@@ -33,6 +33,7 @@ org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_SAMPLE_ANALYZE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_SCAN_PARAM_OPTIONS
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_SHOW_CREATE_DDL
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_SORT_ORDER
+org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_STATEMENT_SCAN_METADATA_PRELOAD
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_STORAGE_PREDICATE_PRUNING
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_SYS_TABLE_NESTED_COLUMN_PRUNE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_TOPN_LAZY_MATERIALIZE

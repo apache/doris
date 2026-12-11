@@ -88,8 +88,9 @@ class ExternalSplitPlanningTest extends TestWithFeService {
             PluginDrivenScanNode paimon = createScan(statement, "paimon", true);
             PluginDrivenScanNode iceberg = createScan(statement, "iceberg", true);
             PluginDrivenScanNode hudi = createScan(statement, "hudi", true);
-            List<PluginDrivenScanNode> externalScans = List.of(hive, paimon, iceberg, hudi);
-            List<ScanNode> mixedScans = List.of(internal, hive, paimon, iceberg, hudi);
+            PluginDrivenScanNode jdbc = createScan(statement, "jdbc", true);
+            List<PluginDrivenScanNode> externalScans = List.of(hive, paimon, iceberg, hudi, jdbc);
+            List<ScanNode> mixedScans = List.of(internal, hive, paimon, iceberg, hudi, jdbc);
 
             Assertions.assertEquals(SessionVariable.ExternalScanSplitOutsideLockMode.OFF,
                     connectContext.getSessionVariable().getExternalScanSplitOutsideLockMode());
@@ -111,7 +112,7 @@ class ExternalSplitPlanningTest extends TestWithFeService {
                     connectContext.getSessionVariable().getExternalScanSplitOutsideLockMode());
             PluginDrivenScanNode unsupported = createScan(statement, "unsupported", false);
             expectLockState(unsupported, statement, true);
-            ExternalSplitPlanning.finalizeScans(statement, List.of(internal, hive, paimon, iceberg, hudi, unsupported));
+            ExternalSplitPlanning.finalizeScans(statement, List.of(internal, hive, paimon, iceberg, hudi, jdbc, unsupported));
             Assertions.assertEquals(-1, profile.getExternalSplitOutsideLockTime());
 
             fact.readLock();

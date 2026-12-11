@@ -170,7 +170,7 @@ public class NereidsPlanner extends Planner {
         this.externalSplitFallback = externalSplitFallback;
     }
 
-    /** Retry locked scan finalization under the original query deadline. */
+    /** Retry under the original query deadline, with fresh preloaded metadata and locked scan finalization. */
     public static NereidsPlanner forExternalSplitFallback(StatementContext statementContext) {
         return new NereidsPlanner(statementContext, false, true);
     }
@@ -316,6 +316,8 @@ public class NereidsPlanner extends Planner {
             initCascadesContext(plan, requireProperties);
             // collect table and lock them in the order of table id
             boolean willExecute = explainLevel == ExplainLevel.NONE;
+            statementContext.setPrepareStatementScanMetadata((allowExternalSplitOutsideLocks || externalSplitFallback)
+                    && isExternalSplitPlanningEligible(logicalPlanAdapter));
             collectAndLockTable(showAnalyzeProcess(explainLevel, showPlanProcess),
                     willExecute, willFinalizePhysicalPlan);
             // after table collector, we should use a new context.

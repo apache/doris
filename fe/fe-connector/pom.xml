@@ -56,7 +56,7 @@ under the License.
           all five families).
         -->
         <!-- Scan providers can opt into split planning outside internal planning locks. -->
-        <connector.plugin.api.version>48.0</connector.plugin.api.version>
+        <connector.plugin.api.version>49.0</connector.plugin.api.version>
     </properties>
 
     <modules>

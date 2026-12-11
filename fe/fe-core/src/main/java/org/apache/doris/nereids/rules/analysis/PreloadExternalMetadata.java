@@ -19,6 +19,7 @@ package org.apache.doris.nereids.rules.analysis;
 
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.ExternalMetadataPreloadResult;
 import org.apache.doris.nereids.ExternalTablePreloadInfo;
 import org.apache.doris.nereids.StatementContext;
@@ -107,7 +108,14 @@ public class PreloadExternalMetadata implements AnalysisRuleFactory {
             statementContext.loadSnapshots(table, Optional.empty(), Optional.empty());
         }
         if (preloadSchema) {
-            table.getBaseSchema();
+            boolean prepared = statementContext.shouldPrepareStatementScanMetadata()
+                    && latestOnlyRelation && !preloadInfo.hasNonLatestRelation()
+                    && table instanceof PluginDrivenExternalTable pluginTable
+                    && pluginTable.preloadStatementScanMetadata(
+                            statementContext.getConnectContext().getSessionVariable().fetchHiveRowCountSync);
+            if (!prepared) {
+                table.getBaseSchema();
+            }
         }
         if (preloadPartition) {
             table.initSelectedPartitions(statementContext.getSnapshot(table));
