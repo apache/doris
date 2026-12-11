@@ -111,6 +111,12 @@ BinaryColumnType SingleSparseColumnReader::get_type() const {
 }
 
 Status MultipleBinaryColumnReader::new_binary_column_iterator(ColumnIteratorUPtr* iter) const {
+    return new_binary_column_iterator(iter, {});
+}
+
+Status MultipleBinaryColumnReader::new_binary_column_iterator(
+        ColumnIteratorUPtr* iter, std::span<const uint8_t> selected_buckets) const {
+    DCHECK(selected_buckets.empty() || selected_buckets.size() == _multiple_column_readers.size());
     // Single bucket can be read directly without cross-bucket merge/sort.
     if (_multiple_column_readers.size() == 1) {
         DCHECK(!_multiple_column_readers.empty());
@@ -124,6 +130,10 @@ Status MultipleBinaryColumnReader::new_binary_column_iterator(ColumnIteratorUPtr
     std::vector<std::unique_ptr<ColumnIterator>> iters;
     iters.reserve(_multiple_column_readers.size());
     for (const auto& [index, reader] : _multiple_column_readers) {
+        DCHECK(selected_buckets.empty() || index < selected_buckets.size());
+        if (!selected_buckets.empty() && !selected_buckets[index]) {
+            continue;
+        }
         if (!reader) {
             return Status::NotFound("No column reader available, binary column index is: ", index);
         }
@@ -131,7 +141,12 @@ Status MultipleBinaryColumnReader::new_binary_column_iterator(ColumnIteratorUPtr
         RETURN_IF_ERROR(reader->new_iterator(&it, nullptr));
         iters.emplace_back(std::move(it));
     }
-    *iter = std::make_unique<CombineMultipleBinaryColumnIterator>(std::move(iters));
+    DCHECK(!iters.empty());
+    if (iters.size() == 1) {
+        *iter = std::move(iters.front());
+    } else {
+        *iter = std::make_unique<CombineMultipleBinaryColumnIterator>(std::move(iters));
+    }
     return Status::OK();
 }
 

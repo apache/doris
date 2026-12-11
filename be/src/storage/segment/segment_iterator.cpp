@@ -2181,7 +2181,8 @@ Status SegmentIterator::_init_index_iterators() {
                     data_type->get_primitive_type() == PrimitiveType::TYPE_VARIANT) {
                     DataTypePtr inferred_type;
                     Status st = variant_reader->infer_data_type_for_path(
-                            &inferred_type, column, _opts, _segment->_column_reader_cache.get());
+                            &inferred_type, column, _opts, _segment->_column_reader_cache.get(),
+                            /*for_index_binding=*/true);
                     if (st.ok() && inferred_type != nullptr) {
                         data_type = inferred_type;
                     }

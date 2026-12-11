@@ -254,9 +254,7 @@ bool VariantColumnReader::is_exceeded_sparse_column_limit() const {
 bool VariantColumnReader::_is_exceeded_sparse_column_limit_unlocked() const {
     // The writer applies the limit to each shard, so the merged path count can reach it
     // even when every shard recorded all its paths.
-    const bool exceeded_sparse_column_limit =
-            !_capped_sparse_shards_are_complete &&
-            _statistics->has_capped_sparse_statistics(_variant_sparse_column_statistics_size);
+    const bool exceeded_sparse_column_limit = !_incomplete_sparse_buckets.empty();
     DBUG_EXECUTE_IF("exceeded_sparse_column_limit_must_be_false", {
         if (exceeded_sparse_column_limit) {
             throw doris::Exception(ErrorCode::INTERNAL_ERROR,
@@ -289,6 +287,36 @@ int64_t VariantColumnReader::get_metadata_size() const {
     return size;
 }
 
+std::vector<uint8_t> VariantColumnReader::_select_sparse_buckets(
+        const std::string& relative_path) const {
+    const uint32_t bucket_count = _binary_column_reader->num_buckets();
+    std::vector<uint8_t> selected(bucket_count);
+    size_t remaining = bucket_count - _incomplete_sparse_buckets.size();
+    for (uint32_t bucket : _incomplete_sparse_buckets) {
+        DCHECK_LT(bucket, bucket_count);
+        selected[bucket] = 1;
+    }
+
+    // Incomplete shards can contain unrecorded paths. For complete shards the ordered
+    // statistics already list all exact and descendant keys, so hash only that matching range.
+    auto select_key_bucket = [&](const std::string& key) {
+        const uint32_t bucket =
+                variant_util::variant_binary_shard_of({key.data(), key.size()}, bucket_count);
+        remaining -= !selected[bucket];
+        selected[bucket] = 1;
+    };
+    const auto& stats = _statistics->sparse_column_non_null_size;
+    if (stats.contains(relative_path)) {
+        select_key_bucket(relative_path);
+    }
+    const std::string prefix = relative_path + ".";
+    for (auto it = stats.lower_bound(prefix);
+         remaining > 0 && it != stats.end() && it->first.starts_with(prefix); ++it) {
+        select_key_bucket(it->first);
+    }
+    return selected;
+}
+
 Status VariantColumnReader::_create_hierarchical_reader(
         ColumnIteratorUPtr* reader, int32_t col_uid, PathInData path,
         const SubcolumnColumnMetaInfo::Node* node, const SubcolumnColumnMetaInfo::Node* root,
@@ -315,6 +343,14 @@ Status VariantColumnReader::_create_hierarchical_reader(
             _binary_column_reader->get_type() == BinaryColumnType::MULTIPLE_DOC_VALUE) {
             DummyBinaryColumnReader dummy_binary_column_reader;
             RETURN_IF_ERROR(dummy_binary_column_reader.new_binary_column_iterator(&iter));
+        } else if (read_type == HierarchicalDataIterator::ReadType::SUBCOLUMNS_AND_SPARSE &&
+                   !path.empty() && !_incomplete_sparse_buckets.empty() &&
+                   _binary_column_reader->get_type() == BinaryColumnType::MULTIPLE_SPARSE &&
+                   _incomplete_sparse_buckets.size() < _binary_column_reader->num_buckets()) {
+            auto selected = _select_sparse_buckets(path.get_path());
+            const auto* sparse_reader =
+                    assert_cast<const MultipleSparseColumnReader*>(_binary_column_reader.get());
+            RETURN_IF_ERROR(sparse_reader->new_binary_column_iterator(&iter, selected));
         } else {
             RETURN_IF_ERROR(_binary_column_reader->new_binary_column_iterator(&iter));
         }
@@ -884,7 +920,8 @@ Status VariantColumnReader::_try_build_external_leaf_plan(ReadPlan* plan, int32_
 Status VariantColumnReader::_build_read_plan(ReadPlan* plan, const TabletColumn& target_col,
                                              const StorageReadOptions* opt,
                                              ColumnReaderCache* column_reader_cache,
-                                             PathToBinaryColumnCache* binary_column_cache_ptr) {
+                                             PathToBinaryColumnCache* binary_column_cache_ptr,
+                                             bool for_index_binding) {
     const int32_t col_uid = variant_root_uid(target_col);
     auto relative_path = target_col.path_info_ptr()->copy_pop_front();
 
@@ -955,10 +992,7 @@ Status VariantColumnReader::_build_read_plan(ReadPlan* plan, const TabletColumn&
         return Status::OK();
     }
 
-    // At the statistics limit, even a materialized leaf 'a' can have an unrecorded sparse
-    // descendant 'a.child'. Reconstruct the subtree before considering a single leaf reader.
-    if (exceeded_sparse_column_limit ||
-        _has_prefix_path_unlocked(relative_path, opt->stats, &opt->io_ctx)) {
+    auto build_hierarchical_plan = [&] {
         plan->kind = ReadKind::HIERARCHICAL;
         plan->type = create_variant_storage_type(target_col);
         plan->relative_path = relative_path;
@@ -966,6 +1000,17 @@ Status VariantColumnReader::_build_read_plan(ReadPlan* plan, const TabletColumn&
         plan->root = root;
         plan->needs_root_merge = _needs_root_nested_group_merge(relative_path);
         return Status::OK();
+    };
+    // Data reads must reconstruct possible unrecorded descendants. An inherited index
+    // describes the exact physical leaf, so preserve its original binding when only the cap
+    // forced the data read to use a subtree.
+    const bool sparse_may_hide_children =
+            exceeded_sparse_column_limit &&
+            (!for_index_binding || existed_in_sparse_column ||
+             _tablet_schema->inverted_indexs(target_col.parent_unique_id()).empty());
+    if (sparse_may_hide_children ||
+        _has_prefix_path_unlocked(relative_path, opt->stats, &opt->io_ctx)) {
+        return build_hierarchical_plan();
     }
 
     // if path exists in sparse column, read sparse column with extract reader
@@ -996,6 +1041,10 @@ Status VariantColumnReader::_build_read_plan(ReadPlan* plan, const TabletColumn&
                 plan, col_uid, relative_path, column_reader_cache, opt->stats, &opt->io_ctx));
         if (plan->kind == ReadKind::LEAF) {
             return Status::OK();
+        }
+        if (exceeded_sparse_column_limit) {
+            // Index binding found no exact leaf. Keep the query's subtree type.
+            return build_hierarchical_plan();
         }
 
         if (_statistics->has_prefix_path_in_doc_value_column(dot_prefix)) {
@@ -1243,13 +1292,11 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
     std::map<uint32_t, std::shared_ptr<ColumnReader>> tmp_sparse_readers;
     std::map<uint32_t, std::shared_ptr<ColumnReader>> tmp_doc_value_readers;
 
-    bool capped_shards_complete = true;
-    auto merge_sparse_stats = [&](const ColumnMetaPB& column) {
+    auto merge_sparse_stats = [&](const ColumnMetaPB& column, uint32_t bucket) {
         const auto& stats = column.variant_statistics();
         _statistics->merge_sparse_from_pb(stats);
-        if (!capped_shards_complete ||
-            static_cast<size_t>(stats.sparse_column_non_null_size_size()) <
-                    _variant_sparse_column_statistics_size) {
+        if (static_cast<size_t>(stats.sparse_column_non_null_size_size()) <
+            _variant_sparse_column_statistics_size) {
             return;
         }
         // A shard at the cap may still have counted every key. The MAP key child records the
@@ -1257,14 +1304,16 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
         if (!column.has_variant_statistics() ||
             column.type() != static_cast<int>(FieldType::OLAP_FIELD_TYPE_MAP) ||
             column.children_columns_size() == 0 || !column.children_columns(0).has_num_rows()) {
-            capped_shards_complete = false;
+            _incomplete_sparse_buckets.push_back(bucket);
             return;
         }
         uint64_t counted_keys = 0;
         for (const auto& [path, count] : stats.sparse_column_non_null_size()) {
             counted_keys += count;
         }
-        capped_shards_complete = counted_keys == column.children_columns(0).num_rows();
+        if (counted_keys != column.children_columns(0).num_rows()) {
+            _incomplete_sparse_buckets.push_back(bucket);
+        }
     };
 
     // helper to handle sparse meta (single or bucket) from a ColumnMetaPB
@@ -1288,7 +1337,7 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
                 // Always load sparse stats from the sparse column's own meta.
                 // This is the authoritative source; root stats may duplicate these
                 // but the sparse column meta is canonical.
-                merge_sparse_stats(col);
+                merge_sparse_stats(col, 0);
             }
             std::shared_ptr<ColumnReader> single_reader;
             RETURN_IF_ERROR(ColumnReader::create(opts, col, footer->num_rows(), file_reader,
@@ -1312,7 +1361,7 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
             DCHECK(col.has_variant_statistics()) << col.DebugString();
             if (should_record_path_stats) {
                 // Additively merge per-bucket sparse stats into the unified statistics.
-                merge_sparse_stats(col);
+                merge_sparse_stats(col, idx);
             }
             std::shared_ptr<ColumnReader> reader;
             RETURN_IF_ERROR(ColumnReader::create(opts, col, num_rows, file_reader, &reader));
@@ -1415,10 +1464,6 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
                         .file_column_type = DataTypeFactory::instance().create_data_type(column_pb),
                         .footer_ordinal = ordinal});
     }
-
-    _capped_sparse_shards_are_complete =
-            capped_shards_complete &&
-            _statistics->has_capped_sparse_statistics(_variant_sparse_column_statistics_size);
 
     // finalize bucket readers if any
     // Stats have already been merged additively as each bucket column was processed.
@@ -1683,10 +1728,12 @@ void VariantColumnReader::get_nested_paths(
 
 Status VariantColumnReader::infer_data_type_for_path(DataTypePtr* type, const TabletColumn& column,
                                                      const StorageReadOptions& opts,
-                                                     ColumnReaderCache* column_reader_cache) {
+                                                     ColumnReaderCache* column_reader_cache,
+                                                     bool for_index_binding) {
     DCHECK(column.has_path_info());
     ReadPlan plan;
-    RETURN_IF_ERROR(_build_read_plan(&plan, column, &opts, column_reader_cache, nullptr));
+    RETURN_IF_ERROR(_build_read_plan(&plan, column, &opts, column_reader_cache, nullptr,
+                                     for_index_binding));
     *type = plan.type;
     return Status::OK();
 }

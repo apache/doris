@@ -513,10 +513,10 @@ Status emit_merged_row(
     auto advance_materialized = [&] {
         while (candidate_index < candidate_slots.size()) {
             materialized_index = candidate_slots[candidate_index++];
+            // The exact materialized path retains its direct value, including an empty array.
             if (variant_assembler_detail::is_materialized_value_visible(
                         materialized[materialized_index], row,
-                        reads_whole_variant &&
-                                materialized_slots[materialized_index].relative_path.empty())) {
+                        materialized_slots[materialized_index].relative_path.empty())) {
                 return true;
             }
         }
