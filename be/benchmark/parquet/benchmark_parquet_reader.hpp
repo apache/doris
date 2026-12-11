@@ -51,7 +51,7 @@
 #include "format_v2/parquet/parquet_reader.h"
 #include "gen_cpp/Types_types.h"
 #include "io/io_common.h"
-#include "parquet_benchmark_scenarios.h"
+#include "parquet_reader_null_layout.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
 #include "storage/index/zone_map/zonemap_eval_context.h"
@@ -60,8 +60,6 @@
 namespace doris::parquet_benchmark {
 namespace reader_detail {
 
-constexpr size_t READER_ROWS = 1UL << 14;
-constexpr size_t READER_ROW_GROUP_ROWS = 1UL << 12;
 constexpr size_t MULTI_COLUMN_OR_ROWS = 1UL << 20;
 constexpr size_t MULTI_COLUMN_OR_ROW_GROUP_ROWS = 1UL << 18;
 
@@ -82,40 +80,15 @@ inline void throw_if_error(const Status& status) {
     }
 }
 
-inline bool is_null_row(size_t row, int null_percent, Pattern pattern) {
-    if (null_percent <= 0) {
-        return false;
-    }
-    if (pattern == Pattern::ALTERNATING) {
-        constexpr size_t NULL_PERIOD = 101;
-        const size_t null_slots = (static_cast<size_t>(null_percent) * NULL_PERIOD + 99) / 100;
-        return (row * 37) % NULL_PERIOD < null_slots;
-    }
-    constexpr size_t CLUSTER_ROWS = 1024;
-    return row % CLUSTER_ROWS < CLUSTER_ROWS * static_cast<size_t>(null_percent) / 100;
-}
-
-inline std::shared_ptr<arrow::Array> build_int32_array(int null_percent, Pattern pattern) {
-    arrow::Int32Builder builder;
+template <class Builder, class T>
+inline std::shared_ptr<arrow::Array> build_numeric_array(const ReaderScenario& scenario) {
+    Builder builder;
     PARQUET_THROW_NOT_OK(builder.Reserve(READER_ROWS));
     for (size_t row = 0; row < READER_ROWS; ++row) {
-        if (is_null_row(row, null_percent, pattern)) {
+        if (is_null_row(row, scenario)) {
             PARQUET_THROW_NOT_OK(builder.AppendNull());
         } else {
-            PARQUET_THROW_NOT_OK(builder.Append(static_cast<int32_t>(row % 100)));
-        }
-    }
-    return builder.Finish().ValueOrDie();
-}
-
-inline std::shared_ptr<arrow::Array> build_int64_array(int null_percent, Pattern pattern) {
-    arrow::Int64Builder builder;
-    PARQUET_THROW_NOT_OK(builder.Reserve(READER_ROWS));
-    for (size_t row = 0; row < READER_ROWS; ++row) {
-        if (is_null_row(row, null_percent, pattern)) {
-            PARQUET_THROW_NOT_OK(builder.AppendNull());
-        } else {
-            PARQUET_THROW_NOT_OK(builder.Append(static_cast<int64_t>(row % 100)));
+            PARQUET_THROW_NOT_OK(builder.Append(static_cast<T>(row % 100)));
         }
     }
     return builder.Finish().ValueOrDie();
@@ -143,9 +116,11 @@ inline std::shared_ptr<arrow::Array> build_string_array(int null_percent, Patter
 inline std::shared_ptr<arrow::Array> build_value_array(const ReaderScenario& scenario) {
     switch (scenario.value_type) {
     case ValueType::INT32:
-        return build_int32_array(scenario.null_percent, scenario.null_pattern);
+        return build_numeric_array<arrow::Int32Builder, int32_t>(scenario);
     case ValueType::INT64:
-        return build_int64_array(scenario.null_percent, scenario.null_pattern);
+        return build_numeric_array<arrow::Int64Builder, int64_t>(scenario);
+    case ValueType::FLOAT:
+        return build_numeric_array<arrow::FloatBuilder, float>(scenario);
     case ValueType::BYTE_ARRAY:
         return build_string_array(scenario.null_percent, scenario.null_pattern);
     default:
@@ -159,6 +134,8 @@ inline std::shared_ptr<arrow::DataType> arrow_value_type(ValueType value_type) {
         return arrow::int32();
     case ValueType::INT64:
         return arrow::int64();
+    case ValueType::FLOAT:
+        return arrow::float32();
     case ValueType::BYTE_ARRAY:
         return arrow::utf8();
     default:
@@ -185,6 +162,12 @@ inline ::parquet::Encoding::type file_encoding(Encoding encoding) {
 }
 
 inline std::string fixture_name(const ReaderScenario& scenario) {
+    if (scenario.null_layout != NullLayout::ORIGINAL) {
+        return "null_layout_v1_" + to_string(scenario.encoding) + "_" +
+               to_string(scenario.value_type) + "_" + std::to_string(scenario.null_rows) + "_" +
+               null_layout_name(scenario.null_layout) + "_w" +
+               std::to_string(scenario.schema_width) + ".parquet";
+    }
     return "v2_" + to_string(scenario.encoding) + "_" + to_string(scenario.value_type) + "_null" +
            std::to_string(scenario.null_percent) + "_" + to_string(scenario.null_pattern) + "_w" +
            std::to_string(scenario.schema_width) + "_p" +
@@ -516,7 +499,9 @@ inline std::unique_ptr<ReaderSession> open_reader(const std::filesystem::path& p
         }
     }
 
-    if (scenario.operation == ReaderOperation::LIMIT_1) {
+    if (scenario.null_layout != NullLayout::ORIGINAL) {
+        session->reader->set_batch_size(LAYOUT_BATCH_ROWS);
+    } else if (scenario.operation == ReaderOperation::LIMIT_1) {
         session->reader->set_batch_size(1);
     } else if (scenario.operation == ReaderOperation::LIMIT_1000) {
         session->reader->set_batch_size(1000);
@@ -774,11 +759,36 @@ inline void run_multi_column_or_reader(benchmark::State& state, bool enable_page
 }
 
 inline bool register_reader_benchmarks() {
+    for (const auto& scenario : null_layout_scenarios()) {
+        auto name = "ParquetReaderNullLayout/" + to_string(scenario.encoding) + "/" +
+                    std::to_string(scenario.null_rows) + "/" +
+                    null_layout_name(scenario.null_layout);
+        benchmark::RegisterBenchmark(name.c_str(), [scenario](benchmark::State& state) {
+            run_reader(state, scenario);
+        })->Unit(benchmark::kMicrosecond);
+    }
     for (const auto& scenario : reader_scenarios()) {
         std::string name = "ParquetReader/" + reader_scenario_name(scenario);
         benchmark::RegisterBenchmark(name.c_str(), [=](benchmark::State& state) {
             run_reader(state, scenario);
         })->Unit(benchmark::kNanosecond);
+    }
+    for (auto scenario : reader_scenarios()) {
+        if (scenario.encoding != Encoding::PLAIN ||
+            (scenario.operation != ReaderOperation::FULL_SCAN &&
+             scenario.operation != ReaderOperation::OPEN_TO_FIRST_BLOCK &&
+             scenario.operation != ReaderOperation::LIMIT_1 &&
+             scenario.operation != ReaderOperation::LIMIT_1000)) {
+            continue;
+        }
+        for (int width : {2, 8, 64}) {
+            scenario.schema_width = width;
+            auto name = "ParquetReaderLocal/" + to_string(scenario.operation) + "/width_" +
+                        std::to_string(width);
+            benchmark::RegisterBenchmark(name.c_str(), [scenario](benchmark::State& state) {
+                run_reader(state, scenario);
+            })->Unit(benchmark::kMicrosecond);
+        }
     }
     benchmark::RegisterBenchmark(
             "ParquetReader/multi_column_or/page_index_off",

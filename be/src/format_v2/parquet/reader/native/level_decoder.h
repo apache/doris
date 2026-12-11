@@ -44,6 +44,8 @@ public:
 
     size_t get_levels(level_t* levels, size_t n);
 
+    Status read_flat_nulls(uint8_t* nulls, size_t count, size_t* null_count);
+
     size_t get_next_run(level_t* val, size_t max_run);
 
     level_t get_next();

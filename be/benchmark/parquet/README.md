@@ -27,6 +27,10 @@ List the split-local runtime-filter expression lifecycle cases:
 be/output/lib/benchmark_test --benchmark_list_tests | grep '^FileScannerExpr/'
 ```
 
+The `ParquetReaderLocal/` cases vary the file width (2, 8 or 64 columns) for a
+PLAIN INT32 local scan, open to first block, LIMIT 1 and LIMIT 1000. Full scans project every
+column. The latency cases project two. Use `--benchmark_filter='^ParquetReaderLocal/'`.
+
 ## Decoder cases
 
 `ParquetDecoder` measures the native decoder with data generation and encoder setup outside the
@@ -170,3 +174,10 @@ be/output/lib/benchmark_test \
 
 These cases do not execute `FileScannerV2`, schedule splits, or read Parquet files. They isolate the
 expression lifecycle visible in scanner profiles so it can be compared without I/O noise.
+
+Use `--benchmark_filter='^ParquetReaderNullLayout/'` for the 428 no-predicate local full scans.
+Each case reads 16,384 rows from 32 nullable columns at a batch size of 2,048. Names encode
+the physical encoding, exact NULL count per column and layout. The four encodings are PLAIN,
+dictionary, DELTA_BINARY_PACKED (INT32) and BYTE_STREAM_SPLIT (FLOAT). At each interior count,
+the suite tests evenly spaced, seeded shuffled, batch head/middle/tail, one file-wide cluster
+and short clusters. The all-valid and all-NULL endpoints each need just one layout.

@@ -144,8 +144,8 @@ struct ParquetFileContext {
     // Native metadata, index, and data-page paths share Doris' FileReader without transferring
     // ownership to an external metadata tree.
     io::FileReaderSPtr native_file;
-    // Row-group-scoped view of native_file. Small projected chunks use MergeRangeFileReader;
-    // large chunks and in-memory files keep native_file.
+    // Row-group-scoped view of native_file. Small remote chunks can use MergeRangeFileReader;
+    // local files, in-memory files and large chunks keep native_file.
     io::FileReaderSPtr native_row_group_file;
     io::IOContext* native_io_ctx = nullptr;
     // V2-owned Thrift footer/schema used to construct native page/encoding readers. The shared
