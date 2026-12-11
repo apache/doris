@@ -248,17 +248,9 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
 
     private static Map<String, ConnectorColumnHandle> columnHandlesFromSchema(
             HudiTableHandle hudiHandle, ConnectorTableSchema schema) {
-        List<String> partKeyNames = hudiHandle.getPartitionKeyNames();
         Map<String, ConnectorColumnHandle> handles = new LinkedHashMap<>();
         for (ConnectorColumn col : schema.getColumns()) {
-            boolean isPartKey = partKeyNames != null
-                    && partKeyNames.contains(col.getName());
-            // Thread the Hudi InternalSchema field id (set by getSchemaFromMetaClient) onto the handle so
-            // schema-evolution reads match old files BY FIELD ID (HD-C4b). UNSET (-1) when unresolved -> the
-            // scan-level dict is gated OFF for the whole scan (per-file BY_NAME), not per-column.
-            handles.put(col.getName(),
-                    new HudiColumnHandle(col.getName(),
-                            col.getType(), isPartKey, col.getUniqueId()));
+            handles.put(col.getName(), hudiHandle.bindColumn(col.getName(), col.getType(), col.getUniqueId()));
         }
         return handles;
     }

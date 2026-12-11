@@ -94,6 +94,13 @@ suite("test_hudi_uuid", "p0,external,hudi,external_docker,external_docker_hudi")
                 }
             }
         }
+        // Reuse the populated schema cache with different final projections of the same table.
+        for (boolean jni : [false, true]) {
+            sql "SET force_jni_scanner = ${jni}"
+            "qt_cached_id_jni_${jni}" "SELECT id FROM ${catalog}.${database}.uuid_fixed_cow ORDER BY id"
+            "qt_cached_uuid_jni_${jni}" """SELECT id,CAST(element_at(ids, 1) AS STRING)
+                FROM ${catalog}.${database}.uuid_fixed_cow ORDER BY id"""
+        }
         // Equivalent UUID spellings are distinct physical paths, not distinct typed values.
         for (boolean hiveSync : [false, true]) {
             sql "ALTER CATALOG ${catalog} SET PROPERTIES ('use_hive_sync_partition'='${hiveSync}')"

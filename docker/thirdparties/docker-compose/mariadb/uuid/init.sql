@@ -29,3 +29,6 @@ CREATE TABLE uuid_ordering(id INT PRIMARY KEY, u UUID NOT NULL);
 INSERT INTO uuid_ordering VALUES
 (1,'ffffffff-0000-1000-8000-000000000000'),
 (2,'00000000-ffff-1fff-8000-ffffffffffff');
+CREATE OR REPLACE VIEW uuid_case_ordering AS
+SELECT x.id, x.u, y.u AS v, 10 AS a, 20 AS b, 30 AS c, 10 AS d
+FROM uuid_ordering x JOIN uuid_ordering y ON x.id <> y.id;

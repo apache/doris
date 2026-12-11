@@ -55,8 +55,8 @@ under the License.
           of the latter two means bumping this property as well (and fe-extension-spi means bumping
           all five families).
         -->
-        <!-- Add the versioned view metadata read API. -->
-        <connector.plugin.api.version>48.0</connector.plugin.api.version>
+        <!-- Allow table handles to derive projected column handles from the bound scan tuple. -->
+        <connector.plugin.api.version>49.0</connector.plugin.api.version>
     </properties>
 
     <modules>

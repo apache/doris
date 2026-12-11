@@ -19,12 +19,19 @@ package org.apache.doris.datasource.scan;
 
 import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.TupleDescriptor;
+import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.connector.hudi.HudiColumnHandle;
+import org.apache.doris.connector.hudi.HudiScanPlanProvider;
+import org.apache.doris.connector.hudi.HudiTableHandle;
 import org.apache.doris.connector.spi.ConnectorMetadata;
+import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
+import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -106,6 +113,33 @@ public class PluginDrivenScanNodeColumnPruningTest {
             map.put(name, Mockito.mock(ConnectorColumnHandle.class, "handle:" + name));
         }
         return map;
+    }
+
+    @Test
+    public void cachedHudiProjectionSurvivesAnEmptyLiveHandleSchema() {
+        Column bound = new Column("values", ArrayType.create(Type.UUID));
+        bound.setUniqueId(17);
+        SlotDescriptor slot = Mockito.mock(SlotDescriptor.class);
+        Mockito.when(slot.getColumn()).thenReturn(bound);
+        Mockito.when(slot.getType()).thenReturn(bound.getType());
+        PluginDrivenScanNode node = nodeWith(Collections.emptyMap(), slot);
+        HudiTableHandle table = new HudiTableHandle.Builder("db", "t", "s3://bucket/t", "COPY_ON_WRITE").build();
+        Deencapsulation.setField(node, "currentHandle", table);
+
+        List<ConnectorColumnHandle> selected = Deencapsulation.invoke(node, "buildColumnHandles");
+        Assertions.assertEquals(1, selected.size(), "the BE tuple still contains the cached UUID slot");
+        HudiColumnHandle handle = (HudiColumnHandle) selected.get(0);
+        Assertions.assertTrue(handle.requiresUuidReader());
+        Assertions.assertEquals(17, handle.getFieldId());
+        Assertions.assertEquals("values", handle.getName());
+
+        HudiScanPlanProvider provider = Mockito.mock(HudiScanPlanProvider.class, Mockito.CALLS_REAL_METHODS);
+        ConnectorScanRequest request = ConnectorScanRequest.builder(table, selected).build();
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> provider.planScan(null, request));
+        Assertions.assertTrue(error.getMessage().contains("hudi-uuid-reader"));
+        ConnectorMetadata metadata = Deencapsulation.getField(node, "cachedMetadata");
+        Mockito.verifyNoInteractions(metadata);
     }
 
     @Test

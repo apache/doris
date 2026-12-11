@@ -17,6 +17,7 @@
 
 package org.apache.doris.datasource.scan;
 
+import org.apache.doris.analysis.CaseExpr;
 import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.ColumnAccessPath;
 import org.apache.doris.analysis.Expr;
@@ -50,6 +51,7 @@ import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorTaskScheduler;
+import org.apache.doris.connector.spi.handle.BoundColumnHandleProvider;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.PassthroughQueryTableHandle;
@@ -70,6 +72,7 @@ import org.apache.doris.connector.spi.scan.ScanNodePropertiesResult;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.SchemaCacheValue;
+import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
 import org.apache.doris.datasource.connector.converter.ConnectorComputeVariantType;
 import org.apache.doris.datasource.connector.converter.ExprToConnectorExpressionConverter;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
@@ -2956,6 +2959,21 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
      * enabling optimized column selection (e.g., SELECT col1, col2 instead of SELECT *).
      */
     private List<ConnectorColumnHandle> buildColumnHandles() throws UserException {
+        if (currentHandle instanceof BoundColumnHandleProvider) {
+            // A fresh metadata read can fail or describe a later schema. Reader admission must see
+            // the same projected types as the BE, including slots bound from a cached schema.
+            BoundColumnHandleProvider provider = (BoundColumnHandleProvider) currentHandle;
+            List<ConnectorColumnHandle> selected = new ArrayList<>();
+            for (SlotDescriptor slot : desc.getSlots()) {
+                Column column = slot.getColumn();
+                if (column != null) {
+                    ConnectorColumnHandle handle = provider.bindColumn(column.getName(),
+                            ConnectorColumnConverter.toConnectorType(slot.getType()), column.getUniqueId());
+                    selected.add(withProjectedFieldIds(handle, slot));
+                }
+            }
+            return selected;
+        }
         ConnectorMetadata metadata = metadata();
         // Resolve THIS scan's pinned snapshot with the SAME version-aware selector as pinMvccSnapshot.
         // When the reference pins a DISTINCT historical schema (getPinnedSchema() != null, i.e. a
@@ -3108,7 +3126,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             // timezone, and a cast into or out of a complex type changes the shape of the value, so in
             // both cases the predicate and its LIMIT must stay local before type information is lost.
             if ((!supportsCast && containsCastExpr(conjunct)) || containsTimestampTzCast(conjunct)
-                    || containsComplexKindCast(conjunct) || containsUuidValueCast(conjunct)) {
+                    || containsComplexKindCast(conjunct) || containsUuidValueCast(conjunct)
+                    || containsUuidCase(conjunct)) {
                 continue;
             }
             pushableConjuncts.add(conjunct);
@@ -3121,6 +3140,13 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             return Optional.empty();
         }
         return Optional.of(ExprToConnectorExpressionConverter.convertConjuncts(pushableConjuncts));
+    }
+
+    private static boolean containsUuidCase(Expr expr) {
+        // CASE becomes an opaque SQL fragment. Its result type alone cannot reveal a UUID
+        // comparison with different remote ordering, so keep the whole conjunct and LIMIT local.
+        return expr.contains((Expr node) -> node instanceof CaseExpr
+                && node.contains((Expr child) -> containsUuidType(child.getType())));
     }
 
     static boolean containsUuidValueCast(Expr expr) {

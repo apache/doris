@@ -33,6 +33,11 @@ suite("test_mariadb_uuid", "p0,external") {
     // These two v1 UUIDs sort by timestamp in MariaDB and by canonical unsigned bytes in Doris.
     qt_range """SELECT id,u FROM uuid_mariadb.uuid_transport.uuid_ordering
         WHERE u > CAST('00000000-ffff-1fff-8000-ffffffffffff' AS UUID) ORDER BY id LIMIT 1"""
+    // The integer CASE result hides the two UUID operands from a pre-rendered remote predicate.
+    qt_case_range """SELECT id FROM uuid_mariadb.uuid_transport.uuid_case_ordering
+        WHERE (CASE WHEN u > v THEN a WHEN id < 0 THEN b ELSE c END) = d ORDER BY id"""
+    qt_case_range_limit """SELECT id FROM uuid_mariadb.uuid_transport.uuid_case_ordering
+        WHERE id > 0 AND (CASE WHEN u < v THEN a WHEN id < 0 THEN b ELSE c END) = d LIMIT 1"""
     qt_between """SELECT id,u FROM uuid_mariadb.uuid_transport.uuid_ordering
         WHERE u BETWEEN CAST('00000000-ffff-1fff-8000-ffffffffffff' AS UUID)
         AND CAST('ffffffff-ffff-1fff-8000-ffffffffffff' AS UUID) ORDER BY id LIMIT 1"""

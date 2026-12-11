@@ -12,6 +12,12 @@ u	uuid	Yes	true	\N
 -- !range --
 1	ffffffff-0000-1000-8000-000000000000
 
+-- !case_range --
+1
+
+-- !case_range_limit --
+2
+
 -- !between --
 1	ffffffff-0000-1000-8000-000000000000
 
