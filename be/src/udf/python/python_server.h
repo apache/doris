@@ -20,6 +20,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -32,9 +33,112 @@
 #include "udf/python/python_udf_runtime.h"
 
 namespace doris {
+struct UserFunctionCacheEntry;
+class PythonUDFClient;
+class PythonUDAFClient;
+class PythonUDTFClient;
+
+class PythonFunctionRuntime : public std::enable_shared_from_this<PythonFunctionRuntime> {
+public:
+    enum class State { ACTIVE, RETIRED, STOPPED };
+
+    struct ProcessSlot {
+        ProcessPtr process;
+        size_t active_clients = 0;
+        std::chrono::steady_clock::time_point idle_since = std::chrono::steady_clock::now();
+    };
+
+    struct EvictionCandidate {
+        bool is_resident = false;
+        bool has_idle = false;
+        std::chrono::steady_clock::time_point oldest_idle_since {};
+    };
+
+    using ColdStartSlotAcquirer = std::function<Result<ProcessPermit>(
+            const PythonFunctionRuntime*, std::chrono::steady_clock::time_point)>;
+
+    PythonFunctionRuntime(const PythonUDFMeta& meta, PythonVersion version,
+                          std::shared_ptr<UserFunctionCacheEntry> package_cache_entry,
+                          std::shared_ptr<ProcessQuota> quota);
+
+    int64_t function_id() const { return _function_id; }
+    int32_t pool_size() const { return _pool_size; }
+    int64_t auto_suspend() const { return _auto_suspend; }
+    bool is_stopped() const;
+    bool is_empty() const;
+
+    // Acquire a usable worker: reuse idle, expand by 1 O(1) if quota available, or cold-start.
+    Status acquire_process(ProcessPtr* process,
+                           const ColdStartSlotAcquirer& acquire_cold_start_slot = {});
+
+    // Decrement active_clients for the given process and retire it if pool is RETIRED or process died.
+    void release_process(ProcessPtr process);
+
+    // Construct a typed Arrow Flight client backed by a process from this pool.
+    template <typename ClientType>
+    Status create_client(const PythonUDFMeta& func_meta, std::shared_ptr<ClientType>* client,
+                         const std::shared_ptr<arrow::Schema>& data_schema,
+                         const ColdStartSlotAcquirer& acquire_cold_start_slot);
+
+    // Return idle summary for cross-pool LRU eviction without exposing ProcessPtr.
+    EvictionCandidate get_eviction_info();
+
+    // Detach and shut down the least-recently-used idle process in this pool.
+    bool evict_one_idle_process();
+
+    // Suspend all idle processes whose idle duration exceeds _auto_suspend.
+    void suspend_expired_processes();
+
+#ifdef BE_TEST
+    void suspend_expired_processes_for_test(std::chrono::steady_clock::time_point now);
+#endif
+
+    // Probe and remove dead processes so their quota permits are released immediately.
+    void cleanup_dead_processes();
+
+    // Sum RSS bytes across all alive processes in this pool without holding _mutex during /proc reads.
+    int64_t collect_rss_bytes();
+
+    // Mark RETIRED (for DROP FUNCTION) and immediately shut down all idle processes.
+    void retire();
+
+    // Mark STOPPED (for BE shutdown), drain in-flight creators/cleanups, and shut down all processes.
+    void stop_and_detach_for_shutdown();
+
+private:
+    void _suspend_expired_processes_at(std::chrono::steady_clock::time_point now);
+    void _shutdown_detached_process(ProcessPtr detached);
+    void _shutdown_detached_processes(std::vector<ProcessPtr> detached);
+    ProcessSlot* _select_best_alive_slot_locked();
+
+#ifdef BE_TEST
+    static constexpr std::chrono::milliseconds PROCESS_POOL_INIT_TIMEOUT {4000};
+#else
+    // Keep initialization below FE's default 30s send-fragments RPC timeout.
+    static constexpr std::chrono::milliseconds PROCESS_POOL_INIT_TIMEOUT {20000};
+#endif
+
+    const PythonVersion _version;
+    const int64_t _function_id = 0;
+    const int32_t _pool_size = 3;
+    const int64_t _auto_suspend = PythonUDFMeta::DEFAULT_AUTO_SUSPEND_SECONDS;
+
+    std::shared_ptr<UserFunctionCacheEntry> _package_cache_entry;
+    std::shared_ptr<ProcessQuota> _quota;
+
+    mutable std::mutex _mutex;
+    std::condition_variable _cv;
+    std::vector<ProcessSlot> _processes;
+    State _state = State::ACTIVE;
+    bool _is_creating = false;
+    uint64_t _create_epoch = 0;
+    Status _last_create_status;
+    size_t _in_cleanups = 0;
+};
+
 class PythonServerManager {
 public:
-    PythonServerManager() = default;
+    PythonServerManager() : _quota(ProcessQuota::create()) {}
 
     ~PythonServerManager() { shutdown(); }
 
@@ -43,140 +147,93 @@ public:
         return instance;
     }
 
+    // Acquire an Arrow Flight client backed by a function-isolated worker pool.
     template <typename T>
     Status get_client(const PythonUDFMeta& func_meta, const PythonVersion& version,
                       std::shared_ptr<T>* client,
+                      const std::shared_ptr<arrow::Schema>& data_schema = nullptr,
+                      std::shared_ptr<UserFunctionCacheEntry> package_cache_entry = nullptr);
+
+    template <typename T>
+    Status get_client(const std::shared_ptr<PythonFunctionRuntime>& runtime,
+                      const PythonUDFMeta& func_meta, std::shared_ptr<T>* client,
                       const std::shared_ptr<arrow::Schema>& data_schema = nullptr);
 
-    static Status fork(const PythonVersion& version, ProcessPtr* process);
+    // Look up or register a function's runtime after validating meta and pending-deletion status.
+    Result<std::shared_ptr<PythonFunctionRuntime>> get_runtime(
+            const PythonUDFMeta& meta, const PythonVersion& version,
+            std::shared_ptr<UserFunctionCacheEntry> package_cache_entry);
 
-    // Clear Python module cache for a specific UDF location across all processes
-    Status clear_module_cache(const std::string& location);
+    // Retire the function's pool. Existing queries retain their runtime until they close.
+    void drop_function(int64_t function_id);
 
-    // Clear Python UDAF runtime state after DROP FUNCTION
-    void clear_udaf_state_cache(int64_t function_id);
-
+    // Stop all pools, drain in-flight operations, and join the health-check thread.
     void shutdown();
 
-#ifdef BE_TEST
-    // For unit testing only.
-    void check_and_recreate_processes_for_test() { _check_and_recreate_processes(); }
-
-    void set_process_pool_for_test(const PythonVersion& version, std::vector<ProcessPtr> processes,
-                                   bool initialized = true);
-
-    std::vector<ProcessPtr> process_pool_snapshot_for_test(const PythonVersion& version);
-
-    bool process_pool_is_initialized_for_test(const PythonVersion& version);
-
-    bool wait_for_process_pool_initialized_for_test(const PythonVersion& version,
-                                                    std::chrono::milliseconds timeout);
-
-    bool wait_for_process_pool_initialization_finished_for_test(const PythonVersion& version,
-                                                                std::chrono::milliseconds timeout);
-
-    Status broadcast_action_to_processes_for_test(const std::string& action_type,
-                                                  const std::string& body,
-                                                  const std::string& log_name) {
-        return _broadcast_action_to_processes(action_type, body, log_name);
-    }
-#endif
-
 private:
-    enum class PoolState {
-        UNINITIALIZED,
-        INITIALIZING,
-        // `Initialized` means:
-        // 1. All process slots have attempted initialization.
-        // 2. At least one live process is available for requests.
-        // 3. The health-check thread has been started.
-        INITIALIZED,
-        // Prevent the pool from being incorrectly reused after `shutdown()`
-        STOPPED,
-    };
-
-    struct VersionedProcessPool {
-        std::mutex mutex;
-        // Coordinates initialization and repair workers with foreground requests.
-        std::condition_variable cv;
-        std::vector<ProcessPtr> processes;
-        PoolState state = PoolState::UNINITIALIZED;
-        // True when at least one process in the pool can serve requests.
-        bool has_available_process = false;
-        // True while a background repair is recreating dead or missing processes.
-        bool repairing = false;
-    };
-
-    /** 
-     * Lazily initialize and return the process pool for specific Python version. 
-     */
-    Result<std::shared_ptr<VersionedProcessPool>> _ensure_pool_initialized(
-            const PythonVersion& version);
-
-    /**
-     * Pick an available process from specific pool, recreating one on demand if needed.
-     */
-    Status _get_process(const PythonVersion& version,
-                        const std::shared_ptr<VersionedProcessPool>& versioned_pool,
-                        ProcessPtr* process);
-
-    /**
-     * Start health check background thread (called once by ensure_pool_initialized)
-     * Thread periodically checks process health and refreshes memory stats
-     */
     void _start_health_check_thread();
-
-    /**
-     * Check process health and recreate dead processes
-     */
-    void _check_and_recreate_processes();
-
+    void _cleanup_dead_processes();
+    void _reclaim_idle_pools();
 #ifdef BE_TEST
-    static constexpr std::chrono::milliseconds PROCESS_START_TIMEOUT {2000};
-    static constexpr std::chrono::milliseconds PROCESS_TERMINATE_TIMEOUT {300};
-    static constexpr std::chrono::milliseconds PROCESS_POOL_INIT_TIMEOUT {4000};
-    static constexpr std::chrono::milliseconds PROCESS_REPAIR_WAIT_TIMEOUT {500};
-#else
-    static constexpr std::chrono::milliseconds PROCESS_START_TIMEOUT {5000};
-    static constexpr std::chrono::milliseconds PROCESS_TERMINATE_TIMEOUT {1000};
-    // FE's default send-fragments RPC timeout is 30s. Keep BE's Python pool wait below it so the
-    // caller sees SERVICE_UNAVAILABLE with Python context instead of a generic RPC deadline error.
-    static constexpr std::chrono::milliseconds PROCESS_POOL_INIT_TIMEOUT {20000};
-    static constexpr std::chrono::milliseconds PROCESS_REPAIR_WAIT_TIMEOUT {1000};
+    void _reclaim_idle_pools(std::chrono::steady_clock::time_point now);
 #endif
-    static int _repair_process_pool(const PythonVersion& version,
-                                    const std::shared_ptr<VersionedProcessPool>& versioned_pool);
-
-    /**
-     * Read resident set size (RSS) for a single process from /proc/{pid}/statm (on macOS, from
-     * proc_pidinfo())
-     */
-    Status _read_process_memory(pid_t pid, size_t* rss_bytes);
-
-    /**
-     * Refresh memory statistics for all Python processes
-     */
+    void _reconcile_quota_limit();
     void _refresh_memory_stats();
+    void _evict_empty_runtime(int64_t function_id);
+    void _evict_empty_runtimes();
 
-    Result<std::shared_ptr<VersionedProcessPool>> _get_or_create_process_pool(
-            const PythonVersion& version);
-    std::vector<std::pair<PythonVersion, std::shared_ptr<VersionedProcessPool>>>
-    _snapshot_process_pools();
-    Status _broadcast_action_to_processes(const std::string& action_type, const std::string& body,
-                                          const std::string& log_name);
-    static bool _select_alive_process_from_pool(const std::vector<ProcessPtr>& pool,
-                                                ProcessPtr* process);
+    std::vector<std::shared_ptr<PythonFunctionRuntime>> _snapshot_process_pools(
+            bool include_dropped = false);
 
-    std::unordered_map<PythonVersion, std::shared_ptr<VersionedProcessPool>> _process_pools;
-    // Protects the version -> pool handle map only. Per-version process operations are guarded
-    // by VersionedProcessPool::mutex.
+    // Evict one idle process from the highest-priority candidate pool (Normal LRU -> Resident LRU).
+    bool _evict_one_idle_pool_process(const PythonFunctionRuntime* exclude);
+
+    // Acquire 1 global process permit for cold start, evicting idle processes when at capacity.
+    Result<ProcessPermit> _acquire_slot_for_cold_start(
+            const PythonFunctionRuntime* requester, std::chrono::steady_clock::time_point deadline);
+
+    // function_id -> process_pool, plus weak references to dropped pools still serving active queries.
+    std::unordered_map<int64_t, std::shared_ptr<PythonFunctionRuntime>> _process_pools;
+    std::vector<std::weak_ptr<PythonFunctionRuntime>> _dropped_pools;
+    std::shared_ptr<ProcessQuota> _quota;
     std::mutex _pools_mutex;
+
     // Health check background thread
     std::unique_ptr<std::thread> _health_check_thread;
+    std::once_flag _shutdown_once;
     std::atomic<bool> _shutdown_flag {false};
     std::condition_variable _health_check_cv;
     std::mutex _health_check_mutex;
     MemTracker _mem_tracker {"PythonUDFProcesses"};
 };
+
+extern template Status PythonFunctionRuntime::create_client<PythonUDFClient>(
+        const PythonUDFMeta&, std::shared_ptr<PythonUDFClient>*,
+        const std::shared_ptr<arrow::Schema>&, const ColdStartSlotAcquirer&);
+extern template Status PythonFunctionRuntime::create_client<PythonUDAFClient>(
+        const PythonUDFMeta&, std::shared_ptr<PythonUDAFClient>*,
+        const std::shared_ptr<arrow::Schema>&, const ColdStartSlotAcquirer&);
+extern template Status PythonFunctionRuntime::create_client<PythonUDTFClient>(
+        const PythonUDFMeta&, std::shared_ptr<PythonUDTFClient>*,
+        const std::shared_ptr<arrow::Schema>&, const ColdStartSlotAcquirer&);
+
+extern template Status PythonServerManager::get_client<PythonUDFClient>(
+        const PythonUDFMeta&, const PythonVersion&, std::shared_ptr<PythonUDFClient>*,
+        const std::shared_ptr<arrow::Schema>&, std::shared_ptr<UserFunctionCacheEntry>);
+extern template Status PythonServerManager::get_client<PythonUDAFClient>(
+        const PythonUDFMeta&, const PythonVersion&, std::shared_ptr<PythonUDAFClient>*,
+        const std::shared_ptr<arrow::Schema>&, std::shared_ptr<UserFunctionCacheEntry>);
+extern template Status PythonServerManager::get_client<PythonUDTFClient>(
+        const PythonUDFMeta&, const PythonVersion&, std::shared_ptr<PythonUDTFClient>*,
+        const std::shared_ptr<arrow::Schema>&, std::shared_ptr<UserFunctionCacheEntry>);
+extern template Status PythonServerManager::get_client<PythonUDFClient>(
+        const std::shared_ptr<PythonFunctionRuntime>&, const PythonUDFMeta&,
+        std::shared_ptr<PythonUDFClient>*, const std::shared_ptr<arrow::Schema>&);
+extern template Status PythonServerManager::get_client<PythonUDAFClient>(
+        const std::shared_ptr<PythonFunctionRuntime>&, const PythonUDFMeta&,
+        std::shared_ptr<PythonUDAFClient>*, const std::shared_ptr<arrow::Schema>&);
+extern template Status PythonServerManager::get_client<PythonUDTFClient>(
+        const std::shared_ptr<PythonFunctionRuntime>&, const PythonUDFMeta&,
+        std::shared_ptr<PythonUDTFClient>*, const std::shared_ptr<arrow::Schema>&);
 
 } // namespace doris
