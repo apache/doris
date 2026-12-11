@@ -98,13 +98,14 @@ struct SortOperatorTest : public ::testing::Test {
         }
         runtime_state.get_query_ctx()->init_runtime_predicates({filter_desc});
         auto& predicate = runtime_state.get_query_ctx()->get_runtime_predicate(source_node_id);
-        ASSERT_TRUE(predicate.init_target(target_node_id, {}, -1).ok());
-        EXPECT_EQ(predicate.is_strict(target_node_id), expected_strict);
-        EXPECT_STREQ(predicate.comparison_function(target_node_id), expected_strict ? "lt" : "le");
+        ASSERT_TRUE(predicate.init_target(target_node_id, nullptr, -1).ok());
+        const auto expected_opcode = expected_strict ? TExprOpcode::LT : TExprOpcode::LE;
+        EXPECT_EQ(predicate.comparison_opcode(), expected_opcode);
+        EXPECT_STREQ(predicate.comparison_function(), expected_strict ? "lt" : "le");
         ASSERT_TRUE(sort_sink.init(plan_node, &runtime_state).ok());
 
         EXPECT_EQ(predicate.enable(), actual_algorithm == TSortAlgorithm::HEAP_SORT);
-        EXPECT_EQ(predicate.is_strict(target_node_id), expected_strict);
+        EXPECT_EQ(predicate.comparison_opcode(), expected_opcode);
     }
 
     void create_operator(TSortAlgorithm::type type, int64_t limit, int64_t offset) {
@@ -251,9 +252,8 @@ TEST_F(SortOperatorTest, QueryContextPreservesEachFilterDescriptorMode) {
     std::ranges::reverse(filters);
     state->get_query_ctx()->init_runtime_predicates(filters);
     for (const auto source_id : {10, 20, 30}) {
-        EXPECT_EQ(
-                state->get_query_ctx()->get_runtime_predicate(source_id).is_strict(source_id + 100),
-                source_id == 20);
+        EXPECT_EQ(state->get_query_ctx()->get_runtime_predicate(source_id).comparison_opcode(),
+                  source_id == 20 ? TExprOpcode::LT : TExprOpcode::LE);
     }
 }
 

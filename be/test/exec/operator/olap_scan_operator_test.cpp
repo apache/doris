@@ -410,7 +410,7 @@ protected:
         _state->get_query_ctx()->init_runtime_predicates({desc});
         _runtime_predicate = &_state->get_query_ctx()->get_runtime_predicate(10);
         _runtime_predicate->set_detected_source();
-        ASSERT_TRUE(_runtime_predicate->init_target(0, {{_slot->id(), _slot}}, 0).ok());
+        ASSERT_TRUE(_runtime_predicate->init_target(0, _slot, 0).ok());
         _shared_predicate = _runtime_predicate->get_predicate(0);
         if (std::get<1>(GetParam())) {
             ASSERT_TRUE(_runtime_predicate
@@ -428,8 +428,7 @@ protected:
         }
         _local_state->_slot_id_to_value_range[_slot->id()] = std::move(range);
         VExprSPtr expr;
-        ASSERT_TRUE(
-                VTopNPred::create_vtopn_pred(_runtime_predicate->get_texpr(0), 10, 0, expr).ok());
+        ASSERT_TRUE(VTopNPred::create_vtopn_pred(_runtime_predicate->get_texpr(0), 10, expr).ok());
         PushDownType push_down = PushDownType::UNACCEPTABLE;
         ASSERT_TRUE(
                 _local_state->_normalize_topn_filter(nullptr, expr, _slot, predicates, &push_down)
