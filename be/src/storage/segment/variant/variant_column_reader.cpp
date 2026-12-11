@@ -371,9 +371,18 @@ Status VariantColumnReader::_create_hierarchical_reader(
                 std::make_unique<FileColumnIterator>(_root_column_reader),
                 root->data.file_column_type);
     }
+    // A capped shard can move an exact array leaf into the subtree reader. Preserve the
+    // leaf's empty array in that case, while keeping legacy subtree placeholder semantics.
+    const bool preserve_exact_empty_array =
+            read_type == HierarchicalDataIterator::ReadType::SUBCOLUMNS_AND_SPARSE &&
+            !_incomplete_sparse_buckets.empty() && node != nullptr && node->is_leaf_node() &&
+            node->data.file_column_type->get_primitive_type() == PrimitiveType::TYPE_ARRAY &&
+            !path.empty() && !_statistics->existed_in_sparse_column(path.get_path()) &&
+            !_statistics->has_prefix_path_in_sparse_column(path.get_path() + ".");
     RETURN_IF_ERROR(HierarchicalDataIterator::create(
             reader, col_uid, path, node, std::move(sparse_iter), std::move(root_column_reader),
-            column_reader_cache, stats, read_type, io_ctx, _path_encoding));
+            column_reader_cache, stats, read_type, io_ctx, _path_encoding,
+            preserve_exact_empty_array));
     return Status::OK();
 }
 

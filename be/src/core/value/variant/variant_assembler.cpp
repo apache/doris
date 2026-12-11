@@ -513,10 +513,11 @@ Status emit_merged_row(
     auto advance_materialized = [&] {
         while (candidate_index < candidate_slots.size()) {
             materialized_index = candidate_slots[candidate_index++];
-            // The exact materialized path retains its direct value, including an empty array.
+            const auto& slot = materialized_slots[materialized_index];
             if (variant_assembler_detail::is_materialized_value_visible(
                         materialized[materialized_index], row,
-                        materialized_slots[materialized_index].relative_path.empty())) {
+                        slot.preserve_empty_array ||
+                                (reads_whole_variant && slot.relative_path.empty()))) {
                 return true;
             }
         }
@@ -705,7 +706,8 @@ DorisVector<MaterializedSlot> build_materialized_slots(const VariantAssemblerOpt
         slots.push_back({.relative_path = source.path.copy_pop_nfront(
                                  options.requested_path.get_parts().size()),
                          .type = source.type,
-                         .batch_index = source_index});
+                         .batch_index = source_index,
+                         .preserve_empty_array = source.preserve_empty_array});
     }
     std::ranges::sort(slots, [](const MaterializedSlot& left, const MaterializedSlot& right) {
         const std::string& left_raw = left.relative_path.get_path();
