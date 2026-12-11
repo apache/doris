@@ -170,3 +170,44 @@ be/output/lib/benchmark_test \
 
 These cases do not execute `FileScannerV2`, schedule splits, or read Parquet files. They isolate the
 expression lifecycle visible in scanner profiles so it can be compared without I/O noise.
+
+## Reader phase, projection and predicate LIMIT cases
+
+Run the native reader boundary suite with a Release benchmark binary:
+
+```shell
+be/output/lib/benchmark_test --benchmark_filter='^ParquetReaderBoundary/' \
+  --benchmark_min_time=0.1s --benchmark_out=reader-boundaries.json --benchmark_out_format=json
+```
+
+| Group | Cases on Linux | Timed work |
+|---|---:|---|
+| `phase` | 4 | Open through schema and request setup, first 2,048 rows, second batch in the same row group, or first batch of the next row group. Each sample starts a fresh reader and primes it to the named position. |
+| `null_boundary` | 20 | Full 32-column PLAIN INT32 scan at 127, 128, 129, 256 or 2,048 rows per batch. The same files contain zero NULLs, one NULL per column, 819 NULLs at the tails of 2,048-row regions, or exactly 50% alternating NULLs. |
+| `projection` | 8 | Scan two or eight adjacent or spread columns in one 64-column file. Compare warm reads and Linux file-local eviction hints. |
+| `codec` | 12 | Read the first batch or scan all batches of two projected columns. Compare PLAIN INT64 and BYTE_STREAM_SPLIT DOUBLE under uncompressed, Snappy and ZSTD settings. |
+| `predicate_limit` | 91 | Evaluate a nullable INT32 predicate, project its value and a row-ID payload, and stop after the batch that satisfies LIMIT 1000 or at EOF. |
+
+All fixtures have 16,384 rows and four equal row groups. The predicate column's NULL
+percentage (0, 1, 10, 50, 90 or 100) and the fraction of **non-NULL** values passing the
+predicate (0, 1, 10, 50, 90 or 100 percent) are independent inputs. Counts round down.
+NULLs can be spread across the file or clustered at the start of each row group.
+Matching valid rows can occur first or be spread evenly. Equivalent endpoint layouts run
+once. For example, `predicate_limit/null_50_cluster/pass_10_spread` has 8,192 NULLs
+and 819 passing rows, so it must reach EOF. `effective_filter_pct` counts all rejected
+rows, including NULLs, over the entire fixture.
+
+Use the manual **Time** column for elapsed time and `thread_cpu_us` for CPU time inside
+the same region. Reader close, fixture generation, correctness checks and cache preparation
+are outside timing. Except for the open case, reader setup is also outside timing. An
+untimed run checks materialized values and order and records `read_at_calls`, `read_at_bytes`
+and pre-filter `input_rows` from the Doris file reader. The predicate cases also report
+fixture match and NULL counts, logical `output_rows` capped at LIMIT, and physical
+`materialized_rows` including the rest of the final batch. `input_row_groups` is derived
+from consumed input rows for these sequential, equal-sized groups with pruning statistics
+and dictionary encoding disabled.
+
+On Linux, each `evict_hint` sample syncs and advises eviction of the fixture file before
+open. `resident_pages_after_hint` reports the observed resident page count in the untimed
+validation run. The OS may retain pages and reader open can warm the footer. Interpret these
+as file-local eviction hints. The other four projection cases are available on all platforms.

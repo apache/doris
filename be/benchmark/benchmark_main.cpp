@@ -54,6 +54,7 @@
 #include "parquet/benchmark_parquet_decoder.hpp"
 #include "parquet/benchmark_parquet_kernels.hpp"
 #include "parquet/benchmark_parquet_reader.hpp"
+#include "parquet/benchmark_parquet_reader_boundaries.hpp"
 #include "parquet/benchmark_parquet_selection.hpp"
 #include "variant/benchmark_variant_segment.hpp"
 #endif
