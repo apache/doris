@@ -668,9 +668,13 @@ public class PaimonScanNode extends FileQueryScanNode {
             return Collections.emptyList();
         }
         ExternalTable externalTable = source.getExternalTable();
-        if (externalTable instanceof PaimonSysExternalTable
-                && !((PaimonSysExternalTable) externalTable).isDataTable()) {
-            return Collections.emptyList();
+        if (externalTable instanceof PaimonSysExternalTable) {
+            PaimonSysExternalTable systemTable = (PaimonSysExternalTable) externalTable;
+            // Binlog exposes before/after arrays. Its split still carries the base table's scalar
+            // partition values, so only the logical reader can materialize these columns.
+            if (!systemTable.isDataTable() || "binlog".equalsIgnoreCase(systemTable.getSysTableType())) {
+                return Collections.emptyList();
+            }
         }
         Table paimonTable = source.getPaimonTable();
         return paimonTable == null ? Collections.emptyList() : paimonTable.partitionKeys();

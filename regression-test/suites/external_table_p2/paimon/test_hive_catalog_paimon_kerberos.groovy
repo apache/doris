@@ -65,6 +65,19 @@ suite("test_hive_catalog_paimon_kerberos", "p2,external,paimon,kerberos") {
         }
         checkRows("${select} FOR VERSION AS OF 1")
         assertEquals([[1L]], sql("SELECT MAX(snapshot_id) FROM ${snapshots}"))
+        checkRows("${select}@tag(first_snapshot)")
+        checkRows("SELECT a, branch_payload FROM ${table}@branch(regression_branch)")
+        assertEquals([["first_snapshot"]], sql("SELECT tag_name FROM ${table}\$tags"))
+        assertEquals([["regression_branch"]], sql("SELECT branch_name FROM ${table}\$branches"))
+
+        // A short-lived KDC fixture can exercise renewal in the same catalog runtime.
+        def ticketLifetime = context.config.otherConfigs.get("paimonKerberosTicketLifetimeSeconds")
+        if (ticketLifetime) {
+            sleep((ticketLifetime.toLong() + 5) * 1000)
+            checkRows(select)
+            sql "REFRESH TABLE ${table}"
+            checkRows(select)
+        }
 
         sql "CREATE USER '${user}'@'%'"
         // The regression JDBC URL selects the internal regression database at connection time.
@@ -94,6 +107,15 @@ suite("test_hive_catalog_paimon_kerberos", "p2,external,paimon,kerberos") {
             'hdfs.authentication.kerberos.principal'='${hive}',
             'hdfs.authentication.kerberos.keytab'='${keytabs}/hive-presto-master.keytab')"""
         sql "REFRESH TABLE ${table}"
+        checkRows(select)
+
+        sql """ALTER CATALOG ${catalog} SET PROPERTIES ('hive.metastore.client.keytab'='${keytabs}/presto-server.keytab')"""
+        test {
+            sql "SELECT * FROM ${table}"
+            exception "does not exist"
+        }
+        sql """ALTER CATALOG ${catalog} SET PROPERTIES ('hive.metastore.client.keytab'='${keytabs}/hive-presto-master.keytab')"""
+        sql "REFRESH CATALOG ${catalog}"
         checkRows(select)
 
         sql """CREATE CATALOG ${legacy} PROPERTIES (${connection},

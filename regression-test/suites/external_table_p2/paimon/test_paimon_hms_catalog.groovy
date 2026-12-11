@@ -17,45 +17,42 @@
 
 suite("test_paimon_hms_catalog", "p2,external,paimon,new_catalog_property") {
 
-    def testQuery = { String catalogProperties, String prefix, String dbName ->
-        def catalog_name = "test_paimon_on_hms_${prefix}_catalog"
-        sql """
-            DROP CATALOG IF EXISTS ${catalog_name};
-        """
-        sql """
-            CREATE CATALOG IF NOT EXISTS ${catalog_name} PROPERTIES (
-                ${catalogProperties}
-            );
-        """
-        sql """
-            switch ${catalog_name};
-        """
-        sql """
-            show databases;
-        """
-        sql """
-            use ${dbName};
-        """
-        sql """
-            show tables;
-        """
-        sql """set force_jni_scanner=false"""
-        "order_qt_${prefix}" """
-            SELECT * FROM external_test_table;
-        """
-        sql """set force_jni_scanner=true"""
-        "order_qt_${prefix}" """
-            SELECT * FROM external_test_table;
-        """
-        // 3.1 new features
-        // batch incremental
-        sql """SELECT * FROM external_test_table @incr('startTimestamp'='876488912')"""
-        // time travel
-        sql """SELECT * FROM external_test_table FOR VERSION AS OF 1;"""
-        // branch/tag
-        // TODO(zgx): add branch/tag
-        // system table
-        sql """SELECT * FROM external_test_table\$snapshots;"""
+    def testQuery = { String connection, String storage, String warehouse, String prefix, String dbName ->
+        def suffix = UUID.randomUUID().toString().replace("-", "")
+        def dedicated = "phms_${prefix}_${suffix}"
+        def mixed = "mhms_${prefix}_${suffix}"
+        def dedicatedTable = "${dedicated}.${dbName}.external_test_table"
+        def mixedTable = "${mixed}.${dbName}.external_test_table"
+        try {
+            sql """CREATE CATALOG ${dedicated} PROPERTIES (
+                'type'='paimon', 'paimon.catalog.type'='hms', ${warehouse} ${connection} ${storage})"""
+            sql """CREATE CATALOG ${mixed} PROPERTIES ('type'='hms', ${connection} ${storage})"""
+            [dedicated, mixed].each { catalog ->
+                assertTrue(sql("SHOW DATABASES FROM ${catalog}").any { it[0] == dbName })
+                assertTrue(sql("SHOW TABLES FROM ${catalog}.${dbName}").any { it[0] == "external_test_table" })
+            }
+            sql "SET enable_paimon_rust_reader=false"
+            def expected = [["11111111", "${dbName}_test".toString()]]
+            [false, true].each { forceJni ->
+                sql "SET force_jni_scanner=${forceJni}"
+                [dedicatedTable, mixedTable].each { table ->
+                    assertEquals(expected, sql("SELECT * FROM ${table} ORDER BY 1, 2")
+                            .collect { row -> row.collect { it.toString() } })
+                }
+            }
+            ["FOR VERSION AS OF 1", "@incr('startTimestamp'='876488912')"].each { scanParams ->
+                assertEquals(sql("SELECT * FROM ${dedicatedTable} ${scanParams} ORDER BY 1, 2"),
+                        sql("SELECT * FROM ${mixedTable} ${scanParams} ORDER BY 1, 2"))
+            }
+            assertEquals(sql("SELECT snapshot_id, schema_id FROM ${dedicatedTable}\$snapshots ORDER BY snapshot_id"),
+                    sql("SELECT snapshot_id, schema_id FROM ${mixedTable}\$snapshots ORDER BY snapshot_id"))
+        } finally {
+            try {
+                sql "DROP CATALOG IF EXISTS ${mixed}"
+            } finally {
+                sql "DROP CATALOG IF EXISTS ${dedicated}"
+            }
+        }
     }
     String enabled = context.config.otherConfigs.get("enablePaimonTest")
     if (enabled == null || !enabled.equalsIgnoreCase("true")) {
@@ -64,7 +61,11 @@ suite("test_paimon_hms_catalog", "p2,external,paimon,new_catalog_property") {
     String extHiveHmsHost = context.config.otherConfigs.get("externalEnvIp")
     String extHiveHmsPort = context.config.otherConfigs.get("hive3HmsPort")
     String extHiveHdfsHost = context.config.otherConfigs.get("hive3HdfsPort")
-    String keytab_root_dir = "/keytabs"
+    String keytab_root_dir = context.config.otherConfigs.get("kerberosKeytabDir") ?: "/keytabs"
+    String kerberosHost = context.config.otherConfigs.get("paimonKerberosHost") ?: extHiveHmsHost
+    boolean kerberosEnabled = "true".equalsIgnoreCase(context.config.otherConfigs.get("enableKerberosTest"))
+    def getConfigOrDefault = { name, fallback -> context.config.otherConfigs.get(name) ?: fallback }
+    def hasCredentials = { values -> values.every { it?.trim() && !it.contains("*") } }
 
     /****************OSS*******************/
     String oss_ak = context.config.otherConfigs.get("aliYunAk")
@@ -121,7 +122,7 @@ suite("test_paimon_hms_catalog", "p2,external,paimon,new_catalog_property") {
 
     // Both Kerberos property forms must match the DataNode SASL protection to allow writes.
     String hdfs_kerberos_properties = """
-                "fs.defaultFS" = "hdfs://${extHiveHmsHost}:8520",
+                "fs.defaultFS" = "hdfs://${kerberosHost}:8520",
                 "dfs.namenode.kerberos.principal" = "hdfs/hadoop-master@LABS.TERADATA.COM",
                 "dfs.client.use.datanode.hostname" = "true",
                 "dfs.data.transfer.protection" = "authentication",
@@ -132,7 +133,7 @@ suite("test_paimon_hms_catalog", "p2,external,paimon,new_catalog_property") {
     """
 
     String hdfs_new_kerberos_properties = """
-                "fs.defaultFS" = "hdfs://${extHiveHmsHost}:8520",
+                "fs.defaultFS" = "hdfs://${kerberosHost}:8520",
                 "dfs.namenode.kerberos.principal" = "hdfs/hadoop-master@LABS.TERADATA.COM",
                 "dfs.client.use.datanode.hostname" = "true",
                 "dfs.data.transfer.protection" = "authentication",
@@ -142,7 +143,7 @@ suite("test_paimon_hms_catalog", "p2,external,paimon,new_catalog_property") {
                 "hdfs.authentication.kerberos.keytab" = "${keytab_root_dir}/hive-presto-master.keytab"
     """
     String hms_kerberos_new_prop = """
-                "hive.metastore.uris" = "thrift://${extHiveHmsHost}:9583",
+                "hive.metastore.uris" = "thrift://${kerberosHost}:9583",
                 "hive.metastore.client.principal"="hive/presto-master.docker.cluster@LABS.TERADATA.COM",
                 "hive.metastore.client.keytab" = "${keytab_root_dir}/hive-presto-master.keytab",
                 "hive.metastore.service.principal" = "hive/hadoop-master@LABS.TERADATA.COM",
@@ -187,51 +188,40 @@ suite("test_paimon_hms_catalog", "p2,external,paimon,new_catalog_property") {
         's3.endpoint' = '${gcs_endpoint}'
     """
 
-    /*--------HMS START -----------*/
-    String paimon_hms_type_prop = """
-        'type'='paimon',
-        'paimon.catalog.type'='hms',
-    """
-    String paimon_hms_catalog_properties = paimon_hms_type_prop + """
-     'hive.metastore.uris' = 'thrift://${extHiveHmsHost}:${extHiveHmsPort}',
-    """
-    testQuery(paimon_hms_catalog_properties + hdfs_warehouse_properties + hdfs_storage_properties, "hdfs", "hdfs_db")
-    testQuery(paimon_hms_type_prop + hdfs_warehouse_properties + hms_kerberos_new_prop + hdfs_kerberos_properties, "hdfs_kerberos", "hdfs_db")
-    testQuery(paimon_hms_type_prop + hdfs_warehouse_properties + hms_kerberos_new_prop + hdfs_new_kerberos_properties, "hdfs_new_kerberos", "hdfs_db")
-    testQuery(paimon_hms_type_prop + hms_kerberos_new_prop + oss_warehouse_properties + oss_storage_properties, "oss_hms_kerberos", "ali_db")
-    testQuery(paimon_hms_catalog_properties + oss_warehouse_properties + oss_storage_properties, "oss", "ali_db")
-    testQuery(paimon_hms_catalog_properties + obs_warehouse_properties + obs_storage_properties, "obs", "hw_db")
-    testQuery(paimon_hms_catalog_properties + cos_warehouse_properties + cos_storage_properties, "cos", "tx_db")
-    testQuery(paimon_hms_catalog_properties + s3_warehouse_properties + s3_storage_properties, "s3", "aws_db")
-    testQuery(paimon_hms_catalog_properties + gcs_warehouse_properties + gcs_storage_properties, "gcs", "gcs_db")
-    testQuery(paimon_hms_catalog_properties + gcs_warehouse_properties + gcs_storage_s3_properties, "gcs_s3", "gcs_db")
-
-    String paimon_fs_hdfs_support = """
-        'fs.hdfs.support' = 'true',
-    """
-    String paimon_fs_oss_support = """
-        'fs.oss.support' = 'true',
-    """
-    String paimon_fs_obs_support = """
-        'fs.obs.support' = 'true',
-    """
-    String paimon_fs_cos_support = """
-        'fs.cos.support' = 'true',
-    """
-    String paimon_fs_s3_support = """
-        'fs.s3.support' = 'true',
-    """
-    String paimon_fs_gcs_support = """
-        'fs.gs.support' = 'true',
-    """
-    testQuery(paimon_hms_catalog_properties + paimon_fs_hdfs_support + hdfs_warehouse_properties + hdfs_storage_properties, "support_hdfs", "hdfs_db")
-    testQuery(paimon_hms_type_prop + paimon_fs_hdfs_support + hdfs_warehouse_properties + hms_kerberos_new_prop + hdfs_kerberos_properties, "support_hdfs_kerberos", "hdfs_db")
-    testQuery(paimon_hms_type_prop + paimon_fs_hdfs_support + hdfs_warehouse_properties + hms_kerberos_new_prop + hdfs_new_kerberos_properties, "support_hdfs_new_kerberos", "hdfs_db")
-    testQuery(paimon_hms_catalog_properties + paimon_fs_oss_support + oss_warehouse_properties + oss_storage_properties, "support_oss", "ali_db")
-    testQuery(paimon_hms_catalog_properties + paimon_fs_obs_support + obs_warehouse_properties + obs_storage_properties, "support_obs", "hw_db")
-    testQuery(paimon_hms_catalog_properties + paimon_fs_cos_support + cos_warehouse_properties + cos_storage_properties, "support_cos", "tx_db")
-    testQuery(paimon_hms_catalog_properties + paimon_fs_s3_support + s3_warehouse_properties + s3_storage_properties, "support_s3", "aws_db")
-    testQuery(paimon_hms_catalog_properties + paimon_fs_gcs_support + gcs_warehouse_properties + gcs_storage_properties, "support_gcs", "gcs_db")
-    testQuery(paimon_hms_catalog_properties + paimon_fs_gcs_support + gcs_warehouse_properties + gcs_storage_s3_properties, "support_gcs_s3", "gcs_db")
-
+    String hms = "'hive.metastore.uris' = 'thrift://${extHiveHmsHost}:${extHiveHmsPort}',"
+    String kerberosWarehouse = "'warehouse' = 'hdfs://${kerberosHost}:8520/user/hive/warehouse',"
+    def cases = [
+        [type: "hdfs", fs: "hdfs", db: "hdfs_db", warehouse: hdfs_warehouse_properties,
+                connection: hms, storage: hdfs_storage_properties, available: true],
+        [type: "hdfs_kerberos", fs: "hdfs", db: "hdfs_db", warehouse: kerberosWarehouse,
+                connection: hms_kerberos_new_prop, storage: hdfs_kerberos_properties, available: kerberosEnabled],
+        [type: "hdfs_new_kerberos", fs: "hdfs", db: "hdfs_db", warehouse: kerberosWarehouse,
+                connection: hms_kerberos_new_prop, storage: hdfs_new_kerberos_properties, available: kerberosEnabled],
+        [type: "oss_hms_kerberos", db: "ali_db", warehouse: oss_warehouse_properties,
+                connection: hms_kerberos_new_prop, storage: oss_storage_properties,
+                available: kerberosEnabled && hasCredentials([oss_ak, oss_sk])],
+        [type: "oss", fs: "oss", db: "ali_db", warehouse: oss_warehouse_properties,
+                connection: hms, storage: oss_storage_properties, available: hasCredentials([oss_ak, oss_sk])],
+        [type: "obs", fs: "obs", db: "hw_db", warehouse: obs_warehouse_properties,
+                connection: hms, storage: obs_storage_properties, available: hasCredentials([obs_ak, obs_sk])],
+        [type: "cos", fs: "cos", db: "tx_db", warehouse: cos_warehouse_properties,
+                connection: hms, storage: cos_storage_properties, available: hasCredentials([cos_ak, cos_sk])],
+        [type: "s3", fs: "s3", db: "aws_db", warehouse: s3_warehouse_properties,
+                connection: hms, storage: s3_storage_properties, available: hasCredentials([aws_ak, aws_sk])],
+        [type: "gcs", fs: "gs", db: "gcs_db", warehouse: gcs_warehouse_properties,
+                connection: hms, storage: gcs_storage_properties, available: hasCredentials([gcs_ak, gcs_sk])],
+        [type: "gcs_s3", fs: "gs", db: "gcs_db", warehouse: gcs_warehouse_properties,
+                connection: hms, storage: gcs_storage_s3_properties, available: hasCredentials([gcs_ak, gcs_sk])]
+    ]
+    cases.each { entry ->
+        if (!entry.available) {
+            logger.info("Skipping Paimon HMS case ${entry.type}: fixture or credentials are unavailable")
+            return
+        }
+        testQuery(entry.connection, entry.storage, entry.warehouse, entry.type, entry.db)
+        if (entry.fs) {
+            testQuery(entry.connection, "'fs.${entry.fs}.support'='true', ${entry.storage}",
+                    entry.warehouse, "support_${entry.type}", entry.db)
+        }
+    }
 }

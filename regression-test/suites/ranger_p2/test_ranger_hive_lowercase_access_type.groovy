@@ -29,11 +29,14 @@ suite("test_ranger_hive_lowercase_access_type", "p2,ranger,external") {
         return
     }
 
+    boolean paimonEnabled = "true".equalsIgnoreCase(context.config.otherConfigs.get("enablePaimonTest"))
+    String hdfsPort = context.config.otherConfigs.get("hive3HdfsPort")
     String rangerEndpoint = context.config.otherConfigs.get("rangerEndpoint")
     String rangerUser = context.config.otherConfigs.get("rangerUser")
     String rangerPassword = context.config.otherConfigs.get("rangerPassword")
     String rangerServiceName = context.config.otherConfigs.get("rangerServiceName")
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
+    String paimonFsProperty = paimonEnabled ? "'fs.defaultFS'='hdfs://${externalEnvIp}:${hdfsPort}'," : ""
     String hmsPort = context.config.otherConfigs.get("hive3HmsPort")
     String hiveServerPort = context.config.otherConfigs.get("hive3ServerPort")
     String rangerHiveServiceName = "${rangerServiceName}_hive"
@@ -41,12 +44,19 @@ suite("test_ranger_hive_lowercase_access_type", "p2,ranger,external") {
     String catalog = "ranger_hive_lowercase_catalog"
     String database = "ranger_hive_lowercase_db"
     String table = "ranger_hive_lowercase_tbl"
+    String paimonTable = "ranger_hive_paimon_tbl"
+    String paimonWriter = "ranger_hive_paimon_writer"
+    String deniedUser = "ranger_hive_paimon_denied"
     String user = "ranger_hive_lowercase_user"
     String password = "C123_567p"
     String accessPolicyName = "doris_ranger_hive_lowercase_access"
     String rowFilterPolicyName = "doris_ranger_hive_lowercase_row_filter"
     String dataMaskPolicyName = "doris_ranger_hive_lowercase_data_mask"
+    String paimonPolicyName = "doris_ranger_hive_paimon_access"
     List<String> policyNames = [accessPolicyName, rowFilterPolicyName, dataMaskPolicyName]
+    if (paimonEnabled) {
+        policyNames.add(paimonPolicyName)
+    }
 
     RangerClient rangerClient = new RangerClient(
             "http://${rangerEndpoint}", "simple", rangerUser, rangerPassword, null)
@@ -153,10 +163,34 @@ suite("test_ranger_hive_lowercase_access_type", "p2,ranger,external") {
         dataMaskPolicy.setDataMaskPolicyItems([dataMaskPolicyItem])
         rangerClient.createPolicy(dataMaskPolicy)
 
+        if (paimonEnabled) {
+            sql "DROP CATALOG IF EXISTS ${paimonWriter}"
+            sql """CREATE CATALOG ${paimonWriter} PROPERTIES (
+                'type'='paimon', 'paimon.catalog.type'='hms',
+                'hive.metastore.uris'='thrift://${externalEnvIp}:${hmsPort}',
+                'fs.defaultFS'='hdfs://${externalEnvIp}:${hdfsPort}',
+                'warehouse'='hdfs://${externalEnvIp}:${hdfsPort}/user/hive/warehouse')"""
+            sql "DROP TABLE IF EXISTS ${paimonWriter}.${database}.${paimonTable}"
+            sql "CREATE TABLE ${paimonWriter}.${database}.${paimonTable} (id INT) ENGINE=paimon"
+            sql "INSERT INTO ${paimonWriter}.${database}.${paimonTable} VALUES (1), (2)"
+            sql "DROP USER IF EXISTS '${deniedUser}'"
+            sql "CREATE USER '${deniedUser}' IDENTIFIED BY '${password}'"
+
+            RangerPolicy paimonPolicy = new RangerPolicy()
+            paimonPolicy.setService(rangerHiveServiceName)
+            paimonPolicy.setName(paimonPolicyName)
+            def paimonResources = accessResources()
+            paimonResources.put("table", new RangerPolicy.RangerPolicyResource(paimonTable))
+            paimonPolicy.setResources(paimonResources)
+            paimonPolicy.setPolicyItems([accessPolicyItem])
+            rangerClient.createPolicy(paimonPolicy)
+        }
+
         // Recreate the catalog with Ranger-Hive enabled after policies are ready.
         sql """CREATE CATALOG `${catalog}` PROPERTIES (
                 'type' = 'hms',
                 'hive.metastore.uris' = 'thrift://${externalEnvIp}:${hmsPort}',
+                ${paimonFsProperty}
                 'access_controller.properties.ranger.service.name' = '${rangerHiveServiceName}',
                 'access_controller.class' =
                         'org.apache.doris.catalog.authorizer.ranger.hive.RangerHiveAccessControllerFactory'
@@ -172,8 +206,30 @@ suite("test_ranger_hive_lowercase_access_type", "p2,ranger,external") {
             // that lowercase Hive access types still match after that evaluator has been warmed up.
             order_qt_lowercase_access_type_first(query)
             order_qt_lowercase_access_type_warmed_up(query)
+            if (paimonEnabled) {
+                def base = "${catalog}.${database}.${paimonTable}"
+                assertEquals([[1], [2]], sql("SELECT id FROM ${base} ORDER BY id"))
+                assertEquals([[1L]], sql("SELECT MAX(snapshot_id) FROM ${base}\$snapshots"))
+                assertTrue(sql("SELECT * FROM ${base}\$files").size() > 0)
+            }
+        }
+        if (paimonEnabled) {
+            connect(deniedUser, password, defaultJdbcUrl) {
+                def base = "${catalog}.${database}.${paimonTable}"
+                [base, "${base}\$snapshots", "${base}\$files"].each { name ->
+                    test {
+                        sql "SELECT * FROM ${name}"
+                        exception "denied"
+                    }
+                }
+            }
         }
     } finally {
+        if (paimonEnabled) {
+            try_sql "DROP USER IF EXISTS '${deniedUser}'"
+            try_sql "DROP TABLE IF EXISTS ${paimonWriter}.${database}.${paimonTable}"
+            try_sql "DROP CATALOG IF EXISTS ${paimonWriter}"
+        }
         try_sql "DROP CATALOG IF EXISTS `${catalog}`"
         policyNames.each { deletePolicyIfExists(it) }
         try_sql "DROP USER IF EXISTS '${user}'"

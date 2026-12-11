@@ -28,7 +28,10 @@ import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.hive.conf.HiveConf;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.fs.FileIO;
+import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.RemoteIterator;
+import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.hadoop.HadoopFileIO;
 import org.apache.paimon.hive.HiveCatalog;
 import org.apache.paimon.hive.HiveCatalogOptions;
@@ -107,6 +110,38 @@ public final class PaimonHmsReadCatalog extends HiveCatalog {
         protected FileSystem createFileSystem(org.apache.hadoop.fs.Path path) throws IOException {
             // Schema loading interleaves filesystem calls with HMS RPCs on the metastore thread.
             return authenticator.doAs(() -> super.createFileSystem(path));
+        }
+
+        // HadoopFileIO caches the filesystem, so later metadata reads may never call createFileSystem.
+        // Refresh the shared UGI before each read that can open a new HDFS connection.
+        @Override
+        public SeekableInputStream newInputStream(Path path) throws IOException {
+            authenticator.getUGI();
+            return super.newInputStream(path);
+        }
+
+        @Override
+        public FileStatus getFileStatus(Path path) throws IOException {
+            authenticator.getUGI();
+            return super.getFileStatus(path);
+        }
+
+        @Override
+        public FileStatus[] listStatus(Path path) throws IOException {
+            authenticator.getUGI();
+            return super.listStatus(path);
+        }
+
+        @Override
+        public RemoteIterator<FileStatus> listFilesIterative(Path path, boolean recursive) throws IOException {
+            authenticator.getUGI();
+            return super.listFilesIterative(path, recursive);
+        }
+
+        @Override
+        public boolean exists(Path path) throws IOException {
+            authenticator.getUGI();
+            return super.exists(path);
         }
 
         private Object writeReplace() {

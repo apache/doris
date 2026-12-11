@@ -43,6 +43,7 @@ import java.io.File;
 import java.io.IOException;
 import java.net.URI;
 import java.security.PrivilegedExceptionAction;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public class PaimonHmsReadCatalogTest {
     @Rule
@@ -110,6 +111,43 @@ public class PaimonHmsReadCatalogTest {
             Assert.assertEquals(HadoopFileIO.class, SerializationUtils.clone(io).getClass());
             Mockito.when(table.fileIO()).thenReturn(catalog.fileIO(new Path(folder.getRoot().toURI())));
             Assert.assertSame(fallback, PaimonHmsReadCatalog.fileAuthenticator(table, fallback));
+        }
+    }
+
+    @Test
+    public void testCachedFilesystemReadsStillRefreshCredentials() throws Exception {
+        HiveConf conf = new HiveConf();
+        Configuration storage = new Configuration(false);
+        storage.setClass("fs.hdfs.impl", CachedFileSystem.class, org.apache.hadoop.fs.FileSystem.class);
+        storage.setBoolean("fs.hdfs.impl.disable.cache", true);
+        Options options = new Options();
+        options.set(CatalogOptions.WAREHOUSE, folder.getRoot().toURI().toString());
+        UserGroupInformation reader = UserGroupInformation.createRemoteUser("storage-reader");
+        AtomicBoolean expired = new AtomicBoolean(false);
+        HadoopAuthenticator authenticator = () -> {
+            if (expired.get()) {
+                throw new IOException("expired storage credentials");
+            }
+            return reader;
+        };
+        try (PaimonHmsReadCatalog catalog = PaimonHmsReadCatalog.create(options, conf, storage, authenticator)) {
+            Path path = new Path("hdfs://namenode/table");
+            FileIO io = catalog.fileIO(path);
+            Assert.assertTrue(io.exists(path));
+            expired.set(true);
+            Assert.assertEquals("expired storage credentials",
+                    Assert.assertThrows(IOException.class, () -> io.exists(path)).getMessage());
+        }
+    }
+
+    public static final class CachedFileSystem extends RawLocalFileSystem {
+        @Override
+        public void initialize(URI name, Configuration conf) {
+        }
+
+        @Override
+        public boolean exists(org.apache.hadoop.fs.Path path) {
+            return true;
         }
     }
 
