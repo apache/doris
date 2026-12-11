@@ -21,6 +21,7 @@
 
 #include <chrono>
 #include <memory>
+#include <mutex>
 #include <thread>
 
 #include "core/block/block.h"
@@ -347,6 +348,10 @@ TEST_F(ExchangeRuntimeFilterTest, WaitsAfterPipelinePrerequisitesWithBoundedTime
         exec_env->_runtime_filter_timer_queue = previous_queue;
     });
 
+    // Hold the worker at its condition mutex while checking prerequisites explicitly.
+    // Enqueue under this mutex too, so its first notification cannot be missed.
+    std::unique_lock<std::mutex> worker_lock(exec_env->runtime_filter_timer_queue()->cv_m);
+
     auto start = Dependency::create_shared(1, 1, "execution");
     auto build = Dependency::create_shared(2, 2, "build");
     ASSERT_TRUE(_local_state->init_runtime_filters(state, {start, build}).ok());
@@ -356,12 +361,38 @@ TEST_F(ExchangeRuntimeFilterTest, WaitsAfterPipelinePrerequisitesWithBoundedTime
     auto consumers = state->local_runtime_filter_mgr()->get_consume_filters(0);
     ASSERT_EQ(consumers.size(), 1);
     ASSERT_EQ(consumers[0]->_filter_timer.size(), 1);
-    EXPECT_EQ(consumers[0]->_filter_timer[0]->wait_time_ms(), 20);
+    const auto& timer = consumers[0]->_filter_timer[0];
+    EXPECT_EQ(timer->wait_time_ms(), 20);
 
+    // An old registration time must not expire the RF while either prerequisite is blocked.
+    timer->_wait_start_time = MonotonicMillis() - timer->wait_time_ms() - 1;
+    EXPECT_FALSE(timer->ready_to_check_timeout());
     start->set_ready();
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    EXPECT_FALSE(timer->ready_to_check_timeout());
+
+    // This already-expired timer follows the RF in the queue. Its release proves the worker
+    // checked the RF while the build prerequisite was still blocked.
+    auto poll_dependency = Dependency::create_shared(3, 3, "timer_poll");
+    auto poll_timer =
+            std::make_shared<RuntimeFilterTimer>(MonotonicMillis() - 1, 0, poll_dependency);
+    exec_env->runtime_filter_timer_queue()->push_filter_timer({poll_timer});
+    worker_lock.unlock();
+    const auto poll_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (!poll_dependency->ready() && std::chrono::steady_clock::now() < poll_deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    ASSERT_TRUE(poll_dependency->ready());
+    worker_lock.lock();
     EXPECT_FALSE(filter_dependency->ready());
+    const auto ready_at = MonotonicMillis();
     build->set_ready();
+    ASSERT_TRUE(timer->ready_to_check_timeout());
+    EXPECT_GE(timer->wait_start_time(), ready_at);
+    EXPECT_FALSE(filter_dependency->ready());
+
+    // Advance the timer past its budget, then let the real queue release the dependency.
+    timer->_wait_start_time = MonotonicMillis() - timer->wait_time_ms() - 1;
+    worker_lock.unlock();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (!filter_dependency->ready() && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
@@ -381,12 +412,14 @@ TEST_F(ExchangeRuntimeFilterTest, WaitsAfterPipelinePrerequisitesWithBoundedTime
     EXPECT_EQ(block.get_by_position(1).column->get_int(0), 2);
 }
 
-TEST_F(ExchangeRuntimeFilterTest, FilterReadyBeforeOpenAndProfile) {
+TEST_F(ExchangeRuntimeFilterTest, QueuedProbeBlockIsFilteredAfterPublicationAndProfile) {
     ASSERT_NO_FATAL_FAILURE(init_op());
+    // The probe has already queued an unfiltered block before the build publishes its RF.
+    // This controls the ordering that the SQL regression cannot guarantee with sleep().
+    feed({1, 2, 3});
     ASSERT_NO_FATAL_FAILURE(publish_filter({2}));
     auto* state = _runtime_states[0].get();
     ASSERT_TRUE(_local_state->open(state).ok());
-    feed({1, 2, 3});
     bool eos = false;
     Block block;
     ASSERT_TRUE(_op->get_block_after_projects(state, &block, &eos).ok());
