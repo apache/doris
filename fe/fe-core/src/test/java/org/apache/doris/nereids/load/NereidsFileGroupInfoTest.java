@@ -34,6 +34,7 @@ import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TFileType;
 import org.apache.doris.thrift.TScanRangeLocations;
 
+import com.google.common.collect.Iterators;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -45,9 +46,11 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Stream;
 
 class NereidsFileGroupInfoTest {
     @Test
@@ -114,12 +117,59 @@ class NereidsFileGroupInfoTest {
         Assertions.assertEquals(fileSize - splitOffset, secondRange.getSize());
     }
 
+    @Test
+    void loadSkipsEmptyWholeFileAssignmentsAcrossFileGroups() throws Exception {
+        long minBytes = Config.min_bytes_per_broker_scanner;
+        List<TBrokerFileStatus> firstFiles = List.of(
+                new TBrokerFileStatus("s3://bucket/data.csv", false, 4 * minBytes, true),
+                new TBrokerFileStatus("s3://bucket/empty1.csv", false, 0, true),
+                new TBrokerFileStatus("s3://bucket/empty2.csv", false, 0, true),
+                new TBrokerFileStatus("s3://bucket/empty3.csv", false, 0, true));
+        List<TBrokerFileStatus> laterFiles = List.of(
+                new TBrokerFileStatus("s3://bucket/later1.csv", false, minBytes, true),
+                new TBrokerFileStatus("s3://bucket/later2.csv", false, minBytes, true),
+                new TBrokerFileStatus("s3://bucket/later3.csv", false, minBytes, true),
+                new TBrokerFileStatus("s3://bucket/later4.csv", false, minBytes, true));
+        FederationBackendPolicy backendPolicy = Mockito.mock(FederationBackendPolicy.class);
+        Iterator<Long> backendIds = Iterators.cycle(1L, 2L, 3L, 4L);
+        Mockito.when(backendPolicy.numBackends()).thenReturn(4);
+        Mockito.when(backendPolicy.getNextBe())
+                .thenAnswer(invocation -> new Backend(backendIds.next(), "127.0.0.1", 9050));
+
+        String format = FileFormatProperties.FORMAT_CSV;
+        Map<String, String> properties = Map.of(CsvFileFormatProperties.PROP_ENCLOSE, "\"");
+        List<TScanRangeLocations> locations = planCsvRanges(format, properties, firstFiles, List.of(), 1,
+                backendPolicy);
+        locations.addAll(planCsvRanges(format, properties, laterFiles, List.of(), 1, backendPolicy));
+
+        List<String> plannedPaths = new ArrayList<>();
+        for (TScanRangeLocations location : locations) {
+            List<TFileRangeDesc> ranges = rangesOf(location);
+            Assertions.assertTrue(ranges != null && !ranges.isEmpty(), "empty whole-file scan assignment");
+            for (TFileRangeDesc range : ranges) {
+                plannedPaths.add(range.getPath());
+            }
+        }
+        List<String> expectedPaths = Stream.concat(firstFiles.stream(), laterFiles.stream())
+                .map(TBrokerFileStatus::getPath).sorted().toList();
+        Assertions.assertEquals(expectedPaths, plannedPaths.stream().sorted().toList());
+    }
+
     private static List<TFileRangeDesc> rangesOf(TScanRangeLocations location) {
         return location.getScanRange().getExtScanRange().getFileScanRange().getRanges();
     }
 
     private static List<TScanRangeLocations> planCsvRanges(String formatName, Map<String, String> properties,
             List<TBrokerFileStatus> files, List<String> pathColumns, int loadParallelism) throws Exception {
+        FederationBackendPolicy backendPolicy = Mockito.mock(FederationBackendPolicy.class);
+        Mockito.when(backendPolicy.getNextBe()).thenReturn(new Backend(1L, "127.0.0.1", 9050));
+        Mockito.when(backendPolicy.numBackends()).thenReturn(1);
+        return planCsvRanges(formatName, properties, files, pathColumns, loadParallelism, backendPolicy);
+    }
+
+    private static List<TScanRangeLocations> planCsvRanges(String formatName, Map<String, String> properties,
+            List<TBrokerFileStatus> files, List<String> pathColumns, int loadParallelism,
+            FederationBackendPolicy backendPolicy) throws Exception {
         FileFormatProperties format = FileFormatProperties.createFileFormatPropertiesOrDeferred(formatName);
         format.analyzeFileFormatProperties(new HashMap<>(properties), true);
         if (format instanceof DeferredFileFormatProperties deferred) {
@@ -131,9 +181,6 @@ class NereidsFileGroupInfoTest {
         BrokerDesc brokerDesc = Mockito.mock(BrokerDesc.class);
         Mockito.when(brokerDesc.getFileType()).thenReturn(TFileType.FILE_S3);
         Mockito.when(brokerDesc.getStorageType()).thenReturn(StorageBackend.StorageType.S3);
-        FederationBackendPolicy backendPolicy = Mockito.mock(FederationBackendPolicy.class);
-        Mockito.when(backendPolicy.getNextBe()).thenReturn(new Backend(1L, "127.0.0.1", 9050));
-        Mockito.when(backendPolicy.numBackends()).thenReturn(1);
 
         NereidsFileGroupInfo fileGroupInfo = new NereidsFileGroupInfo(1L, 2L, Mockito.mock(OlapTable.class),
                 brokerDesc, fileGroup, files, files.size(), false, loadParallelism);
