@@ -995,6 +995,7 @@ public class StmtExecutor {
         context.getState().setNereids(true);
         LogicalPlanAdapter parsedPlan = (LogicalPlanAdapter) parsedStmt;
         LogicalPlan logicalPlan = parsedPlan.getLogicalPlan();
+        BootstrapPasswordGuard.check(context, logicalPlan);
         checkSqlBlocked(logicalPlan.getClass());
         if (context.getCommand() == MysqlCommand.COM_STMT_PREPARE) {
             if (isForwardToMaster()) {

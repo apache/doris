@@ -41,6 +41,7 @@ import org.apache.doris.mysql.authenticate.password.ClearPassword;
 import org.apache.doris.mysql.authenticate.password.Password;
 import org.apache.doris.mysql.authenticate.plugin.AuthenticationPluginAuthenticator;
 import org.apache.doris.mysql.privilege.Auth;
+import org.apache.doris.mysql.privilege.AuthenticationProtocol;
 import org.apache.doris.mysql.privilege.User;
 import org.apache.doris.plugin.PropertiesUtils;
 import org.apache.doris.qe.ConnectContext;
@@ -268,6 +269,15 @@ public class AuthenticatorManager {
             LOG.warn("Single-step authentication rejected from '{}': CLIENT_CERTIFICATE_REQUIRED", result.remoteIp());
             return AuthenticateResponse.failedResponse;
         }
+        if (Env.getCurrentEnv().getAuth().isSecureInitialization()) {
+            try {
+                Env.getCurrentEnv().getAuth().checkBootstrapAuthentication(
+                        response.getUserIdentity(), result.remoteIp(), AuthenticationProtocol.OTHER);
+            } catch (AuthenticationException e) {
+                LOG.warn("Single-step authentication rejected from '{}': {}", result.remoteIp(), e.errorCode);
+                return AuthenticateResponse.failedResponse;
+            }
+        }
         return response;
     }
 
@@ -363,6 +373,7 @@ public class AuthenticatorManager {
     public static void applyAuthenticateResponse(ConnectContext context, String remoteIp,
             AuthenticateResponse response) {
         context.setCurrentUserIdentity(response.getUserIdentity());
+        context.setPasswordResetRequired(response.isPasswordResetRequired());
         context.setRemoteIP(remoteIp);
         context.setIsTempUser(response.isTemp());
         context.setAuthenticatedPrincipal(response.getPrincipal());
@@ -473,6 +484,21 @@ public class AuthenticatorManager {
         if (error == ErrorCode.ERR_ACCOUNT_HAS_BEEN_LOCKED) {
             reportAccountLocked(context, response.getUserIdentity());
             return false;
+        }
+        if (Env.getCurrentEnv().getAuth().isSecureInitialization()) {
+            try {
+                AuthenticationProtocol protocol = AuthenticationProtocol.MYSQL;
+                if (context.getMysqlChannel().hasProxyProtocol()) {
+                    protocol = AuthenticationProtocol.PROXIED_MYSQL;
+                }
+                boolean resetRequired = Env.getCurrentEnv().getAuth().checkBootstrapAuthentication(
+                        response.getUserIdentity(), remoteIp, protocol);
+                response.setPasswordResetRequired(response.isPasswordResetRequired() || resetRequired);
+            } catch (AuthenticationException e) {
+                context.getState().setError(e.errorCode, e.getMessage());
+                MysqlProto.sendResponsePacket(context);
+                return false;
+            }
         }
         if (setOkState) {
             context.getState().setOk();
