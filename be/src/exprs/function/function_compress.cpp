@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -44,6 +45,7 @@
 #include "core/data_type/data_type_string.h"
 #include "core/field.h"
 #include "core/types.h"
+#include "cpp/sync_point.h"
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/function/function.h"
 #include "exprs/function/simple_function_factory.h"
@@ -224,6 +226,8 @@ public:
 private:
     static Status decompress(const Slice& input, ColumnString::Chars& output, size_t row,
                              size_t rows) {
+        size_t output_size = output.size();
+        constexpr size_t max_output_size = std::numeric_limits<UInt32>::max();
         z_stream stream {};
         int zres = inflateInit(&stream);
         // Initialization can fail when zlib cannot allocate its stream state.
@@ -243,12 +247,23 @@ private:
                     break;
                 }
                 const auto produced = buffer.size() - stream.avail_out;
-                // Empty streams and trailer-only steps have no bytes to append.
-                if (produced != 0) {
-                    // Check only bytes actually decoded. For example, a UINT32_MAX
-                    // prefix for "a" needs one byte, even after another nonempty row.
-                    ColumnString::check_chars_length(output.size() + produced, row + 1, rows);
-                    output.insert(buffer.data(), buffer.data() + produced);
+                // Keep the first size above the column limit and stop appending.
+                // For example, a 4096-byte chunk can exceed 4095 remaining bytes
+                // before a later step finds a bad checksum. Finish validation so
+                // that row still returns NULL instead of a column-size exception.
+                // Empty streams and trailer-only steps have nothing to append.
+                if (produced != 0 && output_size <= max_output_size) {
+                    output_size += produced;
+                    TEST_SYNC_POINT_CALLBACK("FunctionUncompress::decompress:output_size",
+                                             &output_size);
+                    // Do not allocate the chunk that would exceed the limit.
+                    if (output_size <= max_output_size) {
+                        const auto offset = output.size();
+                        // resize rounds once after adding padding; insert rounds
+                        // the element count first and can double the allocation.
+                        output.resize(output_size);
+                        std::memcpy(output.data() + offset, buffer.data(), produced);
+                    }
                 }
             } while (zres == Z_OK);
         }
@@ -261,6 +276,8 @@ private:
         if (zres != Z_STREAM_END) {
             return Status::InvalidArgument("Fail to do ZLib decompress, error={}", zError(zres));
         }
+        // Only a valid, complete stream can make the result column too large.
+        ColumnString::check_chars_length(output_size, row + 1, rows);
         return Status::OK();
     }
 };
