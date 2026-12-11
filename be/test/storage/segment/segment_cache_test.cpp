@@ -21,17 +21,22 @@
 #include <gen_cpp/internal_service.pb.h>
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
+#include <gtest/gtest.h>
 #include <stdlib.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "common/config.h"
 #include "common/object_pool.h"
@@ -50,18 +55,23 @@
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/cache_manager.h"
 #include "storage/data_dir.h"
+#include "storage/index/bloom_filter/bloom_filter.h"
 #include "storage/iterators.h"
 #include "storage/olap_define.h"
 #include "storage/options.h"
 #include "storage/row_cursor.h"
 #include "storage/rowset/beta_rowset.h"
+#include "storage/rowset/rowset_writer_context.h"
 #include "storage/schema.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_loader.h"
+#include "storage/segment/vertical_segment_writer.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_manager.h"
+#include "storage/tablet/tablet_schema_helper.h"
 #include "storage/tablet_info.h"
 #include "storage/task/engine_publish_version_task.h"
 #include "storage/txn/txn_manager.h"
@@ -474,6 +484,270 @@ TEST_F(SegmentCacheTest, vec_sequence_col) {
 
     res = engine_ref->tablet_manager()->drop_tablet(request.tablet_id, request.replica_id, false);
     ASSERT_TRUE(res.ok());
+}
+
+TabletSchemaSPtr create_schema(const std::vector<TabletColumnPtr>& columns, KeysType keys_type);
+void build_segment(segment_v2::VerticalSegmentWriterOptions opts, TabletSchemaSPtr build_schema,
+                   size_t segment_id, TabletSchemaSPtr query_schema, size_t nrows,
+                   std::function<void(size_t rid, int cid, Field& field)> generator,
+                   std::shared_ptr<segment_v2::Segment>* res, std::string segment_dir);
+
+namespace {
+
+// Under BE_TEST, CacheManager::register_cache() overwrites same-type entries and
+// unregister_cache() is a no-op, so constructing a local SegmentCache leaves
+// CacheManager's SEGMENT_CACHE entry dangling once that local cache is destroyed.
+// Declare this guard before any local SegmentCache so the local cache is destroyed
+// first and the global SegmentLoader cache registration is restored afterwards.
+class ScopedGlobalSegmentCacheRegistration {
+public:
+    ScopedGlobalSegmentCacheRegistration() = default;
+    ~ScopedGlobalSegmentCacheRegistration() {
+        auto* global_cache = SegmentLoader::instance()->_segment_cache.get();
+        if (global_cache != nullptr) {
+            CacheManager::instance()->register_cache(global_cache);
+        }
+    }
+
+    ScopedGlobalSegmentCacheRegistration(const ScopedGlobalSegmentCacheRegistration&) = delete;
+    ScopedGlobalSegmentCacheRegistration& operator=(const ScopedGlobalSegmentCacheRegistration&) =
+            delete;
+};
+
+} // namespace
+
+class SegmentCacheMetaMemUsageTest : public ::testing::Test {
+protected:
+    static constexpr size_t kNumRows = 16384;
+
+    void SetUp() override {
+        auto fs = io::global_local_filesystem();
+        ASSERT_TRUE(fs->delete_directory(_dir).ok());
+        ASSERT_TRUE(fs->create_directory(_dir).ok());
+        ExecEnv::GetInstance()->set_storage_engine(
+                std::make_unique<StorageEngine>(EngineOptions {}));
+    }
+
+    void TearDown() override {
+        ExecEnv::GetInstance()->set_storage_engine(nullptr);
+        EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_dir).ok());
+    }
+
+    std::shared_ptr<segment_v2::Segment> build_int_segment(KeysType keys_type,
+                                                           FieldAggregationMethod agg_method,
+                                                           bool enable_mow, size_t segment_id) {
+        auto schema = create_schema(
+                {create_int_key(0, false), create_int_value(1, agg_method, false)}, keys_type);
+        schema->_num_short_key_columns = 1;
+
+        segment_v2::VerticalSegmentWriterOptions opts;
+        opts.enable_unique_key_merge_on_write = enable_mow;
+
+        auto generator = [](size_t rid, int cid, Field& field) {
+            field = Field::create_field<TYPE_INT>(static_cast<int32_t>(cid == 0 ? rid : rid * 10));
+        };
+
+        std::shared_ptr<segment_v2::Segment> seg;
+        build_segment(opts, schema, segment_id, schema, kNumRows, generator, &seg, _dir);
+        EXPECT_NE(seg, nullptr);
+        return seg;
+    }
+
+    static int64_t expected_base_estimate(const TabletSchemaSPtr& schema) {
+        return static_cast<int64_t>(sizeof(segment_v2::Segment)) +
+               std::min(static_cast<int>(schema->num_columns()),
+                        config::max_segment_partial_column_cache_size) *
+                       config::estimated_mem_per_column_reader;
+    }
+
+    static int64_t expected_short_key_estimate(size_t nrows) {
+        return static_cast<int64_t>((nrows + 1023) / 1024 * (36 + 4));
+    }
+
+    static int64_t expected_pk_bf_estimate(size_t nrows) {
+        return static_cast<int64_t>(segment_v2::BloomFilter::optimal_bit_num(nrows, 0.01) / 8);
+    }
+
+    static void expect_global_segment_cache_registered() {
+        auto* global_cache = SegmentLoader::instance()->_segment_cache.get();
+        ASSERT_NE(global_cache, nullptr);
+        EXPECT_EQ(CacheManager::instance()->_caches[CachePolicy::CacheType::SEGMENT_CACHE],
+                  global_cache);
+    }
+
+    const std::string _dir = "./ut_dir/segment_cache_meta_mem_usage_test";
+};
+
+TEST_F(SegmentCacheMetaMemUsageTest, NonMowSegmentsExcludePkBloomFilterCharge) {
+    struct Case {
+        KeysType keys_type;
+        FieldAggregationMethod agg_method;
+        size_t segment_id;
+    };
+    const std::vector<Case> cases = {
+            {DUP_KEYS, FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE, 0},
+            {AGG_KEYS, FieldAggregationMethod::OLAP_FIELD_AGGREGATION_SUM, 1},
+            {UNIQUE_KEYS, FieldAggregationMethod::OLAP_FIELD_AGGREGATION_REPLACE, 2},
+    };
+
+    const int64_t pk_bf_bytes = expected_pk_bf_estimate(kNumRows);
+    ASSERT_GT(pk_bf_bytes, 16384);
+
+    for (const auto& tc : cases) {
+        auto seg =
+                build_int_segment(tc.keys_type, tc.agg_method, /*enable_mow=*/false, tc.segment_id);
+        ASSERT_NE(seg, nullptr);
+        EXPECT_EQ(seg->_pk_index_meta, nullptr);
+
+        std::shared_ptr<segment_v2::SegmentFooterPB> footer;
+        ASSERT_TRUE(seg->_get_segment_footer(footer, nullptr, nullptr).ok());
+        EXPECT_TRUE(footer->has_short_key_index_page());
+
+        const int64_t expected = expected_base_estimate(seg->tablet_schema()) +
+                                 expected_short_key_estimate(kNumRows);
+        EXPECT_EQ(seg->meta_mem_usage(), expected);
+        EXPECT_LT(seg->meta_mem_usage(), pk_bf_bytes);
+
+        {
+            ScopedGlobalSegmentCacheRegistration restore_registration;
+            SegmentCache cache(1024 * 1024 * 1024, 10000);
+            SegmentCacheHandle handle;
+            const SegmentCache::CacheKey key(seg->rowset_id(), seg->id());
+            const size_t handle_bytes = sizeof(LRUHandle) - 1 + key.encode().size();
+            cache.insert(key, *new SegmentCache::CacheValue(seg), &handle);
+            EXPECT_EQ(cache.get_element_count(), 1);
+            EXPECT_EQ(cache.get_usage(), static_cast<int64_t>(handle_bytes + seg->cache_charge()));
+            EXPECT_EQ(cache.mem_consumption(),
+                      static_cast<int64_t>(handle_bytes + seg->meta_mem_usage()));
+        }
+        expect_global_segment_cache_registered();
+    }
+}
+
+TEST_F(SegmentCacheMetaMemUsageTest, MowSegmentKeepsPkBloomFilterAndSkipsUnusedShortKey) {
+    auto seg =
+            build_int_segment(UNIQUE_KEYS, FieldAggregationMethod::OLAP_FIELD_AGGREGATION_REPLACE,
+                              /*enable_mow=*/true, 3);
+    ASSERT_NE(seg, nullptr);
+    ASSERT_NE(seg->_pk_index_meta, nullptr);
+
+    std::shared_ptr<segment_v2::SegmentFooterPB> footer;
+    ASSERT_TRUE(seg->_get_segment_footer(footer, nullptr, nullptr).ok());
+    EXPECT_FALSE(footer->has_short_key_index_page());
+
+    const int64_t expected = expected_base_estimate(seg->tablet_schema()) +
+                             static_cast<int64_t>(seg->_pk_index_meta->ByteSizeLong()) +
+                             expected_pk_bf_estimate(kNumRows);
+    EXPECT_EQ(seg->meta_mem_usage(), expected);
+
+    ASSERT_TRUE(seg->load_pk_index_and_bf(nullptr).ok());
+    EXPECT_EQ(seg->meta_mem_usage(), expected);
+
+    {
+        ScopedGlobalSegmentCacheRegistration restore_registration;
+        SegmentCache cache(1024 * 1024 * 1024, 10000);
+        SegmentCacheHandle handle;
+        const SegmentCache::CacheKey key(seg->rowset_id(), seg->id());
+        const size_t handle_bytes = sizeof(LRUHandle) - 1 + key.encode().size();
+        cache.insert(key, *new SegmentCache::CacheValue(seg), &handle);
+        EXPECT_EQ(cache.get_element_count(), 1);
+        EXPECT_EQ(cache.get_usage(), static_cast<int64_t>(handle_bytes + seg->cache_charge()));
+        EXPECT_EQ(cache.mem_consumption(),
+                  static_cast<int64_t>(handle_bytes + seg->meta_mem_usage()));
+    }
+    expect_global_segment_cache_registered();
+}
+
+TEST_F(SegmentCacheMetaMemUsageTest, MowWithClusterKeyKeepsBothPkBloomFilterAndShortKey) {
+    auto schema = create_schema(
+            {create_int_key(0, false),
+             create_int_value(1, FieldAggregationMethod::OLAP_FIELD_AGGREGATION_REPLACE, false)},
+            UNIQUE_KEYS);
+    schema->_num_short_key_columns = 1;
+    schema->_cluster_key_uids = {1};
+
+    Block block = schema->create_storage_block();
+    auto col0 = block.get_by_position(0).column->assert_mutable();
+    auto col1 = block.get_by_position(1).column->assert_mutable();
+    for (size_t rid = 0; rid < kNumRows; ++rid) {
+        auto k = static_cast<int32_t>(rid);
+        auto v = static_cast<int32_t>(rid * 10);
+        col0->insert_data(reinterpret_cast<const char*>(&k), sizeof(k));
+        col1->insert_data(reinterpret_cast<const char*>(&v), sizeof(v));
+    }
+    block.replace_by_position(0, std::move(col0));
+    block.replace_by_position(1, std::move(col1));
+
+    RowsetId rowset_id;
+    rowset_id.init(10003);
+    const size_t segment_id = 5;
+    const std::string path = fmt::format("{}/{}_{}.dat", _dir, rowset_id.to_string(), segment_id);
+    io::FileWriterPtr file_writer;
+    ASSERT_TRUE(io::global_local_filesystem()->create_file(path, &file_writer).ok());
+
+    RowsetWriterContext rowset_ctx;
+    rowset_ctx.tablet_id = 100;
+    rowset_ctx.tablet_schema = schema;
+    segment_v2::VerticalSegmentWriterOptions opts;
+    opts.enable_unique_key_merge_on_write = true;
+    opts.rowset_ctx = &rowset_ctx;
+
+    segment_v2::VerticalSegmentWriter writer(file_writer.get(), segment_id, schema, nullptr,
+                                             nullptr, opts, nullptr);
+    ASSERT_TRUE(writer.write_block(&block, 0, block.rows()).ok());
+    uint64_t index_size = 0;
+    uint64_t file_size = 0;
+    ASSERT_TRUE(writer.finalize_columns(&index_size).ok());
+    ASSERT_TRUE(writer.finalize_footer(&file_size).ok());
+    ASSERT_TRUE(file_writer->close().ok());
+
+    std::shared_ptr<segment_v2::Segment> seg;
+    ASSERT_TRUE(segment_v2::Segment::open(io::global_local_filesystem(), path, 100, segment_id,
+                                          rowset_id, schema, io::FileReaderOptions {}, &seg)
+                        .ok());
+    ASSERT_NE(seg, nullptr);
+    ASSERT_NE(seg->_pk_index_meta, nullptr);
+
+    std::shared_ptr<segment_v2::SegmentFooterPB> footer;
+    ASSERT_TRUE(seg->_get_segment_footer(footer, nullptr, nullptr).ok());
+    EXPECT_TRUE(footer->has_short_key_index_page());
+
+    const int64_t expected = expected_base_estimate(seg->tablet_schema()) +
+                             static_cast<int64_t>(seg->_pk_index_meta->ByteSizeLong()) +
+                             expected_pk_bf_estimate(kNumRows) +
+                             expected_short_key_estimate(kNumRows);
+    EXPECT_EQ(seg->meta_mem_usage(), expected);
+}
+
+TEST_F(SegmentCacheMetaMemUsageTest, NonMowSegmentRetainedUnderTightCacheBudget) {
+    auto seg = build_int_segment(DUP_KEYS, FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
+                                 /*enable_mow=*/false, 4);
+    ASSERT_NE(seg, nullptr);
+
+    const SegmentCache::CacheKey key(seg->rowset_id(), seg->id());
+    const size_t handle_bytes = sizeof(LRUHandle) - 1 + key.encode().size();
+    const int64_t pk_bf_bytes = expected_pk_bf_estimate(kNumRows);
+    // Compute the per-shard budget independently of seg->cache_charge() so that a
+    // regression adding the phantom PK bloom filter estimate fails admission under
+    // the exact same cache capacity rather than inflating the budget.
+    const size_t shard_budget = static_cast<size_t>(expected_base_estimate(seg->tablet_schema()) +
+                                                    expected_short_key_estimate(kNumRows)) +
+                                handle_bytes + 4096;
+    ASSERT_LT(static_cast<int64_t>(shard_budget), pk_bf_bytes);
+
+    {
+        ScopedGlobalSegmentCacheRegistration restore_registration;
+        SegmentCache cache(shard_budget * 64, 10000);
+        SegmentCacheHandle handle;
+        cache.insert(key, *new SegmentCache::CacheValue(seg), &handle);
+        EXPECT_EQ(cache.get_element_count(), 1);
+
+        SegmentCacheHandle lookup_handle;
+        EXPECT_TRUE(cache.lookup(key, &lookup_handle));
+        ASSERT_EQ(lookup_handle.get_segments().size(), 1);
+        EXPECT_EQ(lookup_handle.get_segments().front().get(), seg.get());
+    }
+    expect_global_segment_cache_registered();
 }
 
 } // namespace doris
