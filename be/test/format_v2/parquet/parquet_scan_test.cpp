@@ -3194,9 +3194,6 @@ TEST_F(ParquetScanTest, SparseRowIdsAvoidCachedRemoteChunkPrefetch) {
     settings.query_queue_size = settings.capacity;
     settings.query_queue_elements = 1024;
     settings.max_file_block_size = 64 * 1024;
-    // The TTL workers sleep between iterations, so bound the fixture's shutdown latency.
-    test::set_config(config::file_cache_background_ttl_gc_interval_ms, 100);
-    test::set_config(config::file_cache_background_ttl_info_update_interval_ms, 100);
     test::set_config(config::parquet_column_max_buffer_mb, 1);
     test::set_config(config::file_cache_each_block_size, settings.max_file_block_size);
     auto old_fd_cache = std::move(env->_file_cache_open_fd_cache);

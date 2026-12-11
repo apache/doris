@@ -30,11 +30,14 @@ namespace doris::io {
 // Kept apart from file_cache_common.h: the query id is held by value, which needs the generated
 // Types_types.h, and file_cache_common.h is included by most of the backend.
 struct CacheContext {
-    CacheContext(const IOContext* io_context) {
-        if (io_context->expiration_time != 0) {
-            cache_type = FileCacheType::TTL;
-            expiration_time = io_context->expiration_time;
-        } else if (io_context->is_index_data) {
+    // Every reader-side context has to say which tablet the blocks belong to (0 for data outside
+    // any Doris tablet). Taking it here rather than assigning it afterwards keeps a new call site
+    // from silently caching blocks under tablet 0.
+    CacheContext(const IOContext* io_context, int64_t tablet_id_) : tablet_id(tablet_id_) {
+        // The class only; whether the blocks go to the TTL queue is the cache's decision, see
+        // TabletCachePolicyRegistry.
+        expiration_time = io_context->expiration_time;
+        if (io_context->is_index_data) {
             cache_type = FileCacheType::INDEX;
         } else if (io_context->is_disposable) {
             cache_type = FileCacheType::DISPOSABLE;

@@ -21,6 +21,7 @@
 #pragma once
 #include <cstdint>
 #include <list>
+#include <optional>
 #include <vector>
 
 #include "common/config.h"
@@ -49,6 +50,11 @@ enum FileCacheType {
 
 inline size_t file_cache_type_index(FileCacheType type) {
     return static_cast<size_t>(type);
+}
+
+// Older TTL records do not identify the original queue and fall back to NORMAL.
+inline FileCacheType cache_class_of(FileCacheType type) {
+    return type == FileCacheType::TTL ? FileCacheType::NORMAL : type;
 }
 
 std::string cache_type_to_surfix(FileCacheType type);
@@ -150,9 +156,15 @@ struct KeyAndOffsetHash {
 };
 
 struct KeyMeta {
-    uint64_t expiration_time; // absolute time
-    FileCacheType type;
+    // The TTL deadline the block was written with (absolute time). Whether the block is protected
+    // is decided by its tablet's current policy (TabletCachePolicyRegistry); this is only the
+    // fallback for a tablet whose policy is not known, and what an older version reads back.
+    uint64_t expiration_time;
+    // Current in-memory LRU queue.
+    FileCacheType lru_queue_type;
     int64_t tablet_id {0};
+    // Persisted block class assigned at admission (NORMAL, INDEX or DISPOSABLE).
+    FileCacheType cache_class {FileCacheType::NORMAL};
 };
 
 struct FileCacheKey {
@@ -234,9 +246,14 @@ public:
 
     Iterator add(const UInt128Wrapper& hash, size_t offset, size_t size,
                  std::lock_guard<std::mutex>& cache_lock);
+    // Adds at the cold end, for an entry moved in from another queue that is not known to be
+    // any warmer than what is already there.
+    Iterator add_front(const UInt128Wrapper& hash, size_t offset, size_t size,
+                       std::lock_guard<std::mutex>& cache_lock);
     template <class T>
         requires IsXLock<T>
     void remove(Iterator queue_it, T& /* cache_lock */) {
+        skip_sweep_cursor(queue_it);
         cache_size -= queue_it->size;
         map.erase(std::make_pair(queue_it->hash, queue_it->offset));
         queue.erase(queue_it);
@@ -255,8 +272,6 @@ public:
 
     Iterator end() { return queue.end(); }
 
-    void remove_all(std::lock_guard<std::mutex>& cache_lock);
-
     bool pop_front(std::lock_guard<std::mutex>& cache_lock);
 
     Iterator get(const UInt128Wrapper& hash, size_t offset,
@@ -265,9 +280,18 @@ public:
     int64_t get_hot_data_interval() const { return hot_data_interval; }
 
     void clear(std::lock_guard<std::mutex>& cache_lock) {
+        sweep_cursor.reset();
         queue.clear();
         map.clear();
         cache_size = 0;
+    }
+
+    // Moves the sweep cursor past `queue_it` if it points there, before the entry leaves its
+    // place in the queue.
+    void skip_sweep_cursor(Iterator queue_it) {
+        if (sweep_cursor == queue_it) {
+            ++*sweep_cursor;
+        }
     }
 
     size_t levenshtein_distance_from(LRUQueue& base, std::lock_guard<std::mutex>& cache_lock);
@@ -276,6 +300,9 @@ public:
     size_t max_element_size;
     std::list<FileKeyAndOffset> queue;
     std::unordered_map<std::pair<UInt128Wrapper, size_t>, Iterator, HashFileKeyAndOffset> map;
+    // Where the background queue sweep resumes, kept across releases of the cache lock. An
+    // entry that leaves its place moves the cursor past itself first, so it never dangles.
+    std::optional<Iterator> sweep_cursor;
     size_t cache_size = 0;
     int64_t hot_data_interval {0};
 };

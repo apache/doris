@@ -92,7 +92,7 @@ protected:
     void setup_storage(FSFileCacheStorage& storage, BlockFileCache& mgr, const fs::path& dir) {
         storage._cache_base_path = dir.string();
         storage._mgr = &mgr;
-        storage._meta_store = std::make_unique<CacheBlockMetaStore>(dir.string() + "/meta", 10000);
+        storage._meta_store = std::make_unique<CacheBlockMetaStore>(dir.string() + "/meta");
         EXPECT_TRUE(storage._meta_store->init().ok());
         EXPECT_TRUE(storage.write_file_cache_version().ok());
     }
@@ -283,14 +283,14 @@ TEST_F(FSFileCacheLeakCleanerTest, remove_cleans_empty_v2_and_v3_key_directories
     key.hash = BlockFileCache::hash("remove_empty_v3_dir");
     key.offset = 0;
     key.meta.expiration_time = 123456789;
-    key.meta.type = FileCacheType::NORMAL;
+    key.meta.lru_queue_type = FileCacheType::NORMAL;
     key.meta.tablet_id = 0;
 
     auto key_dir = storage.get_path_in_local_cache_v3(key.hash);
     auto block_path = FSFileCacheStorage::get_path_in_local_cache_v3(key_dir, key.offset);
     auto old_key_dir = storage.get_path_in_local_cache_v2(key.hash, key.meta.expiration_time);
-    auto old_block_path =
-            FSFileCacheStorage::get_path_in_local_cache_v2(old_key_dir, key.offset, key.meta.type);
+    auto old_block_path = FSFileCacheStorage::get_path_in_local_cache_v2(old_key_dir, key.offset,
+                                                                         key.meta.lru_queue_type);
     create_regular_file(block_path, 'r');
     create_regular_file(old_block_path, 'o');
 
@@ -313,7 +313,7 @@ TEST_F(FSFileCacheLeakCleanerTest, remove_v3_block_when_v2_directory_missing) {
     key.hash = BlockFileCache::hash("remove_v3_without_v2_dir");
     key.offset = 0;
     key.meta.expiration_time = 123456789;
-    key.meta.type = FileCacheType::NORMAL;
+    key.meta.lru_queue_type = FileCacheType::NORMAL;
     key.meta.tablet_id = 0;
 
     auto key_dir = storage.get_path_in_local_cache_v3(key.hash);
