@@ -19,11 +19,16 @@ package org.apache.doris.nereids.rules.rewrite;
 
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.CTEId;
+import org.apache.doris.nereids.trees.expressions.Match;
+import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.MemoTestUtils;
@@ -198,6 +203,96 @@ public class CTEInlineTest extends TestWithFeService implements MemoPatternMatch
             }
         } finally {
             connectContext.getSessionVariable().setDisableNereidsRules("");
+        }
+    }
+
+    @Test
+    public void inlineCteWithMatchFilter() {
+        assertMatchCteInlined("with c as (select id, c1 from cte_inline_text) "
+                + "select id from c where c1 match_phrase 'hello world' "
+                + "union all select id from c where id > 1");
+    }
+
+    @Test
+    public void inlineCteWithMatchOnRenamedColumn() {
+        assertMatchCteInlined("with c as (select id, c1 from cte_inline_text) "
+                + "select id from (select id, c1 as msg from c) s where msg match 'hello' "
+                + "union all select id from c where id > 1");
+    }
+
+    @Test
+    public void inlineTransitiveMatchDependencies() {
+        assertMatchCteInlined("with base as (select id, c1 from cte_inline_text), "
+                + "c as (select id, c1 as msg from base) "
+                + "select id from c where msg match 'hello' "
+                + "union all select id from c where id > 1 "
+                + "union all select id from base where id = 1");
+    }
+
+    @Test
+    public void keepUnrelatedMaterializedCte() {
+        String cte = "with c as (select id, c1 from cte_inline_text) ";
+        String consumers = "select id from c where id = 1 union all select id from c where id = 2";
+        // MATCH on another scan of the same table, even with the same column name,
+        // must not force the CTE to be inlined.
+        assertMaterializedConsumers(rewriteMatchCteQuery(cte + consumers
+                + " union all select id from cte_inline_text where c1 match 'hello'"), "c");
+        assertMaterializedConsumers(rewriteMatchCteQuery(cte + consumers), "c");
+        assertMaterializedConsumers(rewriteMatchCteQuery(
+                "with c as (select id, c1 from cte_inline_text where c1 match 'hello') " + consumers), "c");
+        // Only the CTE whose output column is used by MATCH should be inlined.
+        Plan plan = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text), "
+                + "other as (select id, c1 from cte_inline_text) "
+                + "select id from c where c1 match 'hello' union all select id from c where id > 1 "
+                + "union all select id from other where id = 1 union all select id from other where id = 2");
+        assertMaterializedConsumers(plan, "other");
+        assertMatchOnOlapScan(plan);
+    }
+
+    @Test
+    public void keepNondeterministicCteWithMatch() {
+        String sql = "with c as (select id, c1, rand() as r from cte_inline_text) "
+                + "select id, r from c where c1 match 'hello' "
+                + "union all select id, r from c where id > 1";
+        // Inlining would evaluate RAND independently on each consumer instead of
+        // sharing the value; the existing materialization restriction still applies.
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class,
+                () -> rewriteMatchCteQuery(sql));
+        Assertions.assertTrue(exception.getMessage().contains("Not support match in LogicalCteConsumer"),
+                exception.getMessage());
+    }
+
+    private void assertMatchCteInlined(String sql) {
+        Plan plan = rewriteMatchCteQuery(sql);
+        Assertions.assertFalse(plan.containsType(LogicalCTEConsumer.class), plan::treeString);
+        assertMatchOnOlapScan(plan);
+    }
+
+    private void assertMatchOnOlapScan(Plan plan) {
+        Assertions.assertTrue(plan.anyMatch(p -> p instanceof LogicalFilter && p.child(0) instanceof LogicalOlapScan
+                && ((LogicalFilter<?>) p).getConjuncts().stream().anyMatch(Match.class::isInstance)), plan::treeString);
+    }
+
+    private void assertMaterializedConsumers(Plan plan, String name) {
+        List<LogicalCTEConsumer> consumers = plan.collectToList(p -> p instanceof LogicalCTEConsumer);
+        Assertions.assertEquals(2, consumers.size(), plan::treeString);
+        Assertions.assertTrue(consumers.stream().allMatch(c -> c.getName().equals(name)), plan::treeString);
+    }
+
+    private Plan rewriteMatchCteQuery(String sql) {
+        boolean oldEnableCteMaterialize = connectContext.getSessionVariable().enableCTEMaterialize;
+        int oldThreshold = connectContext.getSessionVariable().inlineCTEReferencedThreshold;
+        String oldDisabledRules = String.join(",", connectContext.getSessionVariable().getDisableNereidsRuleNames());
+        connectContext.getSessionVariable().enableCTEMaterialize = true;
+        connectContext.getSessionVariable().inlineCTEReferencedThreshold = 1;
+        // These FE UT tables have no data; retain the scans for plan assertions.
+        connectContext.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
+        try {
+            return PlanChecker.from(connectContext).analyze(sql).rewrite().getPlan();
+        } finally {
+            connectContext.getSessionVariable().enableCTEMaterialize = oldEnableCteMaterialize;
+            connectContext.getSessionVariable().inlineCTEReferencedThreshold = oldThreshold;
+            connectContext.getSessionVariable().setDisableNereidsRules(oldDisabledRules);
         }
     }
 }

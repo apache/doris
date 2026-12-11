@@ -24,24 +24,31 @@ import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Match;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.visitor.CustomRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.NondeterministicFunctionCollector;
+import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -53,6 +60,8 @@ import java.util.Set;
 public class CTEInline extends DefaultPlanRewriter<LogicalCTEProducer<?>> implements CustomRewriter {
     // all cte used by recursive cte's recursive child should be inline
     private Set<CTEId> mustInlineCTEs;
+    // MATCH filters need to reach their underlying OLAP scans.
+    private Set<CTEId> matchInlineCTEs;
 
     @Override
     public Plan rewriteRoot(Plan plan, JobContext jobContext) {
@@ -60,6 +69,7 @@ public class CTEInline extends DefaultPlanRewriter<LogicalCTEProducer<?>> implem
         if (!mustInlineCTEs.isEmpty()) {
             collectRecursiveCteDependencies(plan);
         }
+        matchInlineCTEs = collectMatchInlineCTEs(plan);
 
         Plan root = plan.accept(this, null);
         // collect cte id to consumer
@@ -69,6 +79,64 @@ public class CTEInline extends DefaultPlanRewriter<LogicalCTEProducer<?>> implem
             }
         });
         return root;
+    }
+
+    private Set<CTEId> collectMatchInlineCTEs(Plan plan) {
+        if (!plan.containsType(LogicalCTEConsumer.class)) {
+            return ImmutableSet.of();
+        }
+        Set<ExprId> matchInputs = new HashSet<>();
+        plan.foreach(p -> {
+            if (p instanceof LogicalFilter) {
+                List<Match> matches = ExpressionUtils.collectToList(
+                        ((LogicalFilter<?>) p).getConjuncts(), Match.class::isInstance);
+                for (Match match : matches) {
+                    for (Slot slot : match.left().getInputSlots()) {
+                        matchInputs.add(slot.getExprId());
+                    }
+                }
+            }
+        });
+        if (matchInputs.isEmpty()) {
+            return ImmutableSet.of();
+        }
+
+        // Follow only column identity and simple renames, not computed projections.
+        // Include consumer-to-producer mappings to resolve nested CTE dependencies
+        // before an outer anchor makes its materialization decision.
+        Map<ExprId, CTEId> consumerSlots = new HashMap<>();
+        Map<ExprId, ExprId> slotSources = new HashMap<>();
+        plan.foreach(p -> {
+            if (p instanceof LogicalCTEConsumer) {
+                LogicalCTEConsumer consumer = (LogicalCTEConsumer) p;
+                consumer.getConsumerToProducerOutputMap().forEach((consumerSlot, producerSlot) -> {
+                    consumerSlots.put(consumerSlot.getExprId(), consumer.getCteId());
+                    slotSources.put(consumerSlot.getExprId(), producerSlot.getExprId());
+                });
+            } else if (p instanceof LogicalProject) {
+                for (NamedExpression projection : ((LogicalProject<?>) p).getProjects()) {
+                    if (projection instanceof Alias && ((Alias) projection).child() instanceof Slot) {
+                        ExprId source = ((Slot) ((Alias) projection).child()).getExprId();
+                        if (!projection.getExprId().equals(source)) {
+                            slotSources.put(projection.getExprId(), source);
+                        }
+                    }
+                }
+            }
+        });
+
+        Set<CTEId> result = new HashSet<>();
+        Set<ExprId> visited = new HashSet<>();
+        for (ExprId input : matchInputs) {
+            // Shared portions of the lineage need to be visited only once.
+            for (ExprId id = input; id != null && visited.add(id); id = slotSources.get(id)) {
+                CTEId cteId = consumerSlots.get(id);
+                if (cteId != null) {
+                    result.add(cteId);
+                }
+            }
+        }
+        return result;
     }
 
     private void collectRecursiveCteDependencies(Plan plan) {
@@ -117,7 +185,8 @@ public class CTEInline extends DefaultPlanRewriter<LogicalCTEProducer<?>> implem
                 ConnectContext connectContext = ConnectContext.get();
                 LogicalCTEProducer<?> cteProducer = (LogicalCTEProducer<?>) cteAnchor.left();
                 if (connectContext.getSessionVariable().enableCTEMaterialize
-                        && (consumers.size() > connectContext.getSessionVariable().inlineCTEReferencedThreshold
+                        && ((consumers.size() > connectContext.getSessionVariable().inlineCTEReferencedThreshold
+                                && !matchInlineCTEs.contains(cteAnchor.getCteId()))
                                 || containsNondeterministicFunction(cteProducer))) {
                     // not inline
                     Plan right = cteAnchor.right().accept(this, null);
