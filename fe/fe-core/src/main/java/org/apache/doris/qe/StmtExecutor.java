@@ -1225,8 +1225,12 @@ public class StmtExecutor {
         }
     }
 
+    static boolean isSqlAstBlocked(Class<?> clazz) {
+        return blockSqlAstNames.contains(clazz.getSimpleName());
+    }
+
     public void checkSqlBlocked(Class<?> clazz) throws UserException {
-        if (blockSqlAstNames.contains(clazz.getSimpleName())) {
+        if (isSqlAstBlocked(clazz)) {
             throw new UserException("SQL is blocked with AST name: " + clazz.getSimpleName());
         }
     }

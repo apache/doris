@@ -219,6 +219,12 @@ public class SqlBlockRuleMgr implements Writable {
      * Match SQL according to rules.
      **/
     public void matchSql(String originSql, String sqlHash, String user) throws AnalysisException {
+        matchSql(originSql, sqlHash, user, true);
+    }
+
+    /** A speculative check defers rule-hit accounting to normal execution if it rejects the statement. */
+    public void matchSql(String originSql, String sqlHash, String user, boolean recordMetrics)
+            throws AnalysisException {
         if (originSql == null) {
             return;
         }
@@ -233,7 +239,7 @@ public class SqlBlockRuleMgr implements Writable {
         List<SqlBlockRule> globalRules =
                 nameToSqlBlockRuleMap.values().stream().filter(SqlBlockRule::getGlobal).collect(Collectors.toList());
         for (SqlBlockRule rule : globalRules) {
-            matchSql(rule, originSql, sqlHash);
+            matchSql(rule, originSql, sqlHash, recordMetrics);
         }
         // match user rule
         String[] bindSqlBlockRules = Env.getCurrentEnv().getAuth().getSqlBlockRules(user);
@@ -242,27 +248,34 @@ public class SqlBlockRuleMgr implements Writable {
             if (rule == null) {
                 continue;
             }
-            matchSql(rule, originSql, sqlHash);
+            matchSql(rule, originSql, sqlHash, recordMetrics);
         }
     }
 
-    private void matchSql(SqlBlockRule rule, String originSql, String sqlHash) throws AnalysisException {
+    private void matchSql(SqlBlockRule rule, String originSql, String sqlHash, boolean recordMetrics)
+            throws AnalysisException {
         if (rule.getEnable()) {
-            long startAt = System.currentTimeMillis();
+            long startAt = recordMetrics ? System.currentTimeMillis() : 0;
             try {
+                String match;
                 if (StringUtils.isNotEmpty(rule.getSqlHash()) && !SqlBlockUtil.STRING_DEFAULT.equals(rule.getSqlHash())
                         && rule.getSqlHash().equals(sqlHash)) {
-                    MetricRepo.COUNTER_HIT_SQL_BLOCK_RULE.increase(1L);
-                    rule.getBlockCount().increase(1L);
-                    throw new AnalysisException("sql match hash sql block rule: " + rule.getName());
+                    match = "hash";
                 } else if (StringUtils.isNotEmpty(rule.getSql()) && !SqlBlockUtil.STRING_DEFAULT.equals(rule.getSql())
                         && rule.getSqlPattern() != null && rule.getSqlPattern().matcher(originSql).find()) {
+                    match = "regex";
+                } else {
+                    return;
+                }
+                if (recordMetrics) {
                     MetricRepo.COUNTER_HIT_SQL_BLOCK_RULE.increase(1L);
                     rule.getBlockCount().increase(1L);
-                    throw new AnalysisException("sql match regex sql block rule: " + rule.getName());
                 }
+                throw new AnalysisException("sql match " + match + " sql block rule: " + rule.getName());
             } finally {
-                rule.getTryBlockHistogram().update(System.currentTimeMillis() - startAt);
+                if (recordMetrics) {
+                    rule.getTryBlockHistogram().update(System.currentTimeMillis() - startAt);
+                }
             }
         }
     }

@@ -236,6 +236,12 @@ public abstract class ConnectProcessor {
 
     // only throw an exception when there is a problem interacting with the requesting client
     protected void handleQuery(String originStmt) throws ConnectionException {
+        if (admitQuery(originStmt)) {
+            executeAdmittedQuery(originStmt);
+        }
+    }
+
+    protected boolean admitQuery(String originStmt) {
         // Before executing the query, the queryId should be set to empty.
         // Otherwise, if SQL parsing fails, the audit log will record the queryId from the previous query.
         ctx.resetQueryId();
@@ -249,9 +255,13 @@ public abstract class ConnectProcessor {
                 } catch (ConnectionException ignore) {
                     // ignore, should not happen
                 }
-                return;
+                return false;
             }
         }
+        return true;
+    }
+
+    protected void executeAdmittedQuery(String originStmt) throws ConnectionException {
         try {
             executeQuery(originStmt);
         } catch (ConnectionException exception) {
@@ -263,7 +273,7 @@ public abstract class ConnectProcessor {
         }
     }
 
-    public void executeQuery(String originStmt) throws Exception {
+    protected void countRequest() {
         if (MetricRepo.isInit && !ctx.getState().isInternal()) {
             MetricRepo.COUNTER_REQUEST_ALL.increase(1L);
             if (Config.isCloudMode()) {
@@ -284,7 +294,10 @@ public abstract class ConnectProcessor {
                 }
             }
         }
+    }
 
+    public void executeQuery(String originStmt) throws Exception {
+        countRequest();
         String convertedStmt = SqlDialectHelper.convertSqlByDialect(originStmt, ctx.getSessionVariable());
         String sqlHash = DigestUtils.md5Hex(convertedStmt);
         ctx.setSqlHash(sqlHash);
