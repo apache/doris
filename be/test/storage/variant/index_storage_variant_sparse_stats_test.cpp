@@ -545,4 +545,68 @@ TEST_F(IndexStorageVariantSparseStatsTest, CombinedSparseStatsDoNotCapIndividual
             110073, 2, 3, true, VariantSerializeTypePB::VARIANT_SERIALIZE_V2));
 }
 
+TEST_F(IndexStorageVariantSparseStatsTest, SubtreeSkipsUnrelatedCompleteSparseShard) {
+    constexpr uint32_t shard_count = 3;
+    const uint32_t child_bucket =
+            variant_util::variant_binary_shard_of(StringRef("a.child", 7), shard_count);
+    const std::string filler = sparse_filler_for_bucket(shard_count, child_bucket);
+    const std::string unrelated =
+            sparse_filler_for_bucket(shard_count, (child_bucket + 1) % shard_count);
+    const std::string unrelated_value(4096, 'x');
+
+    VariantColumnSpec variant;
+    variant.max_subcolumns_count = 1;
+    variant.max_sparse_column_statistics_size = 1;
+    variant.sparse_hash_shard_count = shard_count;
+
+    IndexTabletOptions options;
+    options.tablet_id = 110074;
+    options.variant_columns = {std::move(variant)};
+    ASSERT_TRUE(create_tablet(options).ok());
+
+    const std::string first_row =
+            R"({"a":1,")" + filler + R"(":10,")" + unrelated + R"(":")" + unrelated_value + R"("})";
+    IndexRowsetSpec rowset;
+    rowset.version = 0;
+    rowset.batches.push_back(
+            IndexBatch::single_variant({first_row, R"({"a":2})", R"({"a":{"child":30}})"}, 0));
+    auto rowsets = write_rowsets({rowset});
+    ASSERT_TRUE(rowsets.has_value()) << rowsets.error();
+    auto reloaded = reload_rowsets(rowsets.value());
+    ASSERT_TRUE(reloaded.has_value()) << reloaded.error();
+
+    auto probe = probe_rowset(reloaded->front());
+    ASSERT_TRUE(probe.has_value()) << probe.error();
+    ASSERT_TRUE(has_variant_layout(probe.value(), 2, "a"));
+    ASSERT_FALSE(has_variant_layout(probe.value(), 2, "a.child"));
+    ASSERT_TRUE(has_sparse_path_stat(probe.value(), filler));
+    ASSERT_TRUE(has_sparse_path_stat(probe.value(), unrelated));
+    ASSERT_FALSE(has_sparse_path_stat(probe.value(), "a.child"));
+
+    auto read_schema = build_schema_with_variant_path_column(*tablet_schema(), 2, "v.a",
+                                                             FieldType::OLAP_FIELD_TYPE_VARIANT);
+    ASSERT_NE(read_schema, nullptr);
+    auto readable = inject_reader_schema_for_rowsets(reloaded.value(), std::move(read_schema));
+    ASSERT_TRUE(readable.has_value()) << readable.error();
+
+    const int32_t column_id = column_id_by_path("v.a");
+    ASSERT_GE(column_id, 0) << dump_schema_paths(*tablet_schema());
+    const int32_t uid = tablet_schema()->column(column_id).unique_id();
+    IndexReadOptions read_options;
+    read_options.need_ordered_result = true;
+    read_options.return_columns = {0, static_cast<uint32_t>(column_id)};
+    read_options.collect_variant_values = true;
+    auto result = read_rowsets(readable.value(), std::move(read_options));
+    ASSERT_TRUE(result.has_value()) << result.error();
+    ASSERT_EQ(result->rows_read, 3);
+    ASSERT_TRUE(result->variant_values_by_uid.contains(uid));
+    EXPECT_EQ(canonical_variant_values(result->variant_values_by_uid.at(uid)),
+              canonical_variant_values({"1", "2", R"({"child":30})"}));
+    EXPECT_GT(result->stats.variant_subtree_hierarchical_iter_count, 0);
+    // The subtree needs a.child from the truncated shard. The complete shard holds only the
+    // unrelated string, which by itself exceeds all bytes needed to read this subtree.
+    EXPECT_GT(result->stats.variant_scan_sparse_column_bytes, 0);
+    EXPECT_LT(result->stats.variant_scan_sparse_column_bytes, unrelated_value.size());
+}
+
 } // namespace doris::index_storage_test
