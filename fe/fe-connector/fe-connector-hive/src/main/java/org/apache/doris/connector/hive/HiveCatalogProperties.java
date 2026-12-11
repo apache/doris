@@ -19,6 +19,7 @@ package org.apache.doris.connector.hive;
 
 import org.apache.doris.connector.cache.CacheSpec;
 import org.apache.doris.connector.hms.HmsClientConfig;
+import org.apache.doris.connector.hms.IcebergViewProperties;
 import org.apache.doris.connector.metastore.spi.MetaStoreProviders;
 import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
 import org.apache.doris.foundation.property.ConnectorProperty;
@@ -233,7 +234,15 @@ public final class HiveCatalogProperties {
                 FILE_LISTING_CACHE_ENTRY_MAX_BYTES);
         CacheSpec.checkLongProperty(raw.get(FILE_LISTING_CACHE_PENDING_MAX_BYTES), 0L,
                 FILE_LISTING_CACHE_PENDING_MAX_BYTES);
+        // The embedded Iceberg connector reads these for the Iceberg views in this metastore. Dialect mode needs a
+        // Hive Metastore; reading traditional Hive views is what a Hive catalog does anyway.
+        IcebergViewProperties.validate(raw, !HmsClientConfig.isDlfMetastore(raw), false);
         return this;
+    }
+
+    /** Whether the Iceberg views in this metastore are read by dialect ({@code iceberg.view.dialect-mode}). */
+    public boolean viewDialectModeEnabled() {
+        return !HmsClientConfig.isDlfMetastore(raw) && IcebergViewProperties.dialectModeEnabled(raw);
     }
 
     public long getFileListingCacheEntryMaxBytes() {

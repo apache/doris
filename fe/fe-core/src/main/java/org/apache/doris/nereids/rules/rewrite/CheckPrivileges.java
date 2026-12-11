@@ -19,6 +19,7 @@ package org.apache.doris.nereids.rules.rewrite;
 
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.UserException;
+import org.apache.doris.datasource.ExternalView;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.SqlCacheContext;
 import org.apache.doris.nereids.StatementContext;
@@ -85,7 +86,10 @@ public class CheckPrivileges extends ColumnPruning {
     public Plan visitLogicalView(LogicalView<? extends Plan> view, PruneContext context) {
         checkColumnPrivileges(view.getView(), computeUsedColumns(view, context.requiredSlotsIds));
 
-        // stop check privilege in the view
+        if (view.getView() instanceof ExternalView external && external.usesInvokerPrivileges()) {
+            return super.visitLogicalView(view, context);
+        }
+        // Internal views and legacy connector views keep their existing privilege contract.
         return view;
     }
 

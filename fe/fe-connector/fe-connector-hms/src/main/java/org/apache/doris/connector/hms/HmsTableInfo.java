@@ -18,6 +18,7 @@
 package org.apache.doris.connector.hms;
 
 import org.apache.doris.connector.spi.ConnectorColumn;
+import org.apache.doris.connector.spi.DorisConnectorException;
 
 import java.util.Collections;
 import java.util.List;
@@ -31,6 +32,18 @@ import java.util.Objects;
  * a Hive-compatible table without depending on fe-core types.</p>
  */
 public final class HmsTableInfo {
+
+    public enum RelationKind {
+        TABLE,
+        HIVE_VIEW,
+        ICEBERG_VIEW
+    }
+
+    private static final String TABLE_TYPE_PARAMETER = "table_type";
+    private static final String METADATA_LOCATION_PARAMETER = "metadata_location";
+    private static final String VIRTUAL_VIEW = "VIRTUAL_VIEW";
+    private static final String ICEBERG_TABLE = "ICEBERG";
+    private static final String ICEBERG_VIEW = "ICEBERG-VIEW";
 
     private final String dbName;
     private final String tableName;
@@ -107,6 +120,63 @@ public final class HmsTableInfo {
         return tableType;
     }
 
+    /**
+     * Classifies an existing HMS relation. Iceberg's versioned metadata takes precedence over
+     * the optional SQL text it mirrors into the HMS record.
+     */
+    public RelationKind getRelationKind() {
+        String marker = parameters.get(TABLE_TYPE_PARAMETER);
+        boolean virtualView = VIRTUAL_VIEW.equalsIgnoreCase(tableType);
+        if (ICEBERG_VIEW.equalsIgnoreCase(marker)) {
+            if (!virtualView) {
+                throw new DorisConnectorException("Conflicting HMS types for " + dbName + "." + tableName
+                        + ": " + marker + " requires " + VIRTUAL_VIEW + ", found " + tableType);
+            }
+            String metadataLocation = parameters.get(METADATA_LOCATION_PARAMETER);
+            if (metadataLocation == null || metadataLocation.isBlank()) {
+                throw new DorisConnectorException("Iceberg view " + dbName + "." + tableName
+                        + " has no HMS " + METADATA_LOCATION_PARAMETER);
+            }
+            return RelationKind.ICEBERG_VIEW;
+        }
+        if (ICEBERG_TABLE.equalsIgnoreCase(marker)) {
+            if (virtualView) {
+                throw new DorisConnectorException("Conflicting HMS types for " + dbName + "." + tableName
+                        + ": " + VIRTUAL_VIEW + " carries table_type=" + marker);
+            }
+            return RelationKind.TABLE;
+        }
+        if (virtualView || viewOriginalText != null || viewExpandedText != null) {
+            return RelationKind.HIVE_VIEW;
+        }
+        return RelationKind.TABLE;
+    }
+
+    /**
+     * Whether this entry is a traditional Hive view by its markers alone: a {@code VIRTUAL_VIEW} that carries no
+     * Iceberg {@code table_type}. Unlike {@link #getRelationKind} it never throws, so that one malformed entry
+     * cannot fail a whole listing; {@link #getRelationKind} still validates a relation when it is opened or dropped.
+     */
+    public boolean isMarkedHiveView() {
+        return isMarkedHiveView(tableType, parameters);
+    }
+
+    /** {@link #isMarkedHiveView()} on the raw metastore fields, so a listing need not convert an entry's columns. */
+    public static boolean isMarkedHiveView(String tableType, Map<String, String> parameters) {
+        String marker = parameters == null ? null : parameters.get(TABLE_TYPE_PARAMETER);
+        return VIRTUAL_VIEW.equalsIgnoreCase(tableType)
+                && !ICEBERG_VIEW.equalsIgnoreCase(marker) && !ICEBERG_TABLE.equalsIgnoreCase(marker);
+    }
+
+    /**
+     * Whether the raw metastore fields mark an Iceberg view, by the rule Iceberg's {@code HiveCatalog.listViews}
+     * applies: a {@code VIRTUAL_VIEW} whose {@code table_type} is {@code ICEBERG-VIEW}, in any case.
+     */
+    public static boolean isMarkedIcebergView(String tableType, Map<String, String> parameters) {
+        return VIRTUAL_VIEW.equalsIgnoreCase(tableType) && parameters != null
+                && ICEBERG_VIEW.equalsIgnoreCase(parameters.get(TABLE_TYPE_PARAMETER));
+    }
+
     public String getLocation() {
         return location;
     }
@@ -126,8 +196,7 @@ public final class HmsTableInfo {
     /**
      * Raw {@code viewOriginalText} of a view ({@code null} for a base table). For a Presto/Trino-authored hive
      * view this carries the {@code "/* Presto View: <base64> *}{@code /"} definition; for a native hive view it
-     * is the original CREATE VIEW SQL. Presence of this (or {@link #getViewExpandedText()}) is the hive
-     * view signal (legacy {@code HMSExternalTable.isView}).
+     * is the original CREATE VIEW SQL. Some catalogs also mirror a versioned view representation here.
      */
     public String getViewOriginalText() {
         return viewOriginalText;
