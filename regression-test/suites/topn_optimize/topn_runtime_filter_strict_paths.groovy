@@ -147,7 +147,11 @@ suite("topn_runtime_filter_strict_paths") {
     // Two distinct rows with the same ordering key must survive INTERSECT's set
     // membership check. Reuse the same two stored rows for both inputs. Only the
     // first input is a filter target; filtering the membership side is not permitted.
-    checkQuery("intersect", checkedTop1("""SELECT k,id FROM (
+    // Keep native INTERSECT coverage when spill enables its aggregate/join rewrite.
+    // Scope the rule hint to this query and retain the existing TopN pushdown guards.
+    checkQuery("intersect", checkedTop1("""SELECT /*+ SET_VAR(disable_nereids_rules=
+        'PUSH_DOWN_TOP_N_THROUGH_JOIN,PUSH_DOWN_TOP_N_THROUGH_UNION,REWRITE_INTERSECT_TO_JOIN_WHEN_SPILL') */
+        k,id FROM (
         SELECT k,id FROM topn_strict_probe INTERSECT SELECT k,id FROM topn_strict_probe
         ) u""", "id IN (1,2)"), ["VINTERSECT"], "<=")
 
@@ -213,8 +217,11 @@ suite("topn_runtime_filter_strict_paths") {
 
     // EXCEPT needs three distinct input rows: removing one set member still leaves
     // two boundary ties. Reusing that table for the membership side avoids extra data.
+    // Keep the native EXCEPT path when spill is enabled, preserving the current rule guards.
     sql "INSERT INTO topn_strict_probe VALUES (3,1)"
-    checkQuery("except", checkedTop1("""SELECT k,id FROM (
+    checkQuery("except", checkedTop1("""SELECT /*+ SET_VAR(disable_nereids_rules=
+        'PUSH_DOWN_TOP_N_THROUGH_JOIN,PUSH_DOWN_TOP_N_THROUGH_UNION,ELIMINATE_SORT,
+        PUSH_DOWN_FILTER_THROUGH_SET_OPERATION,REWRITE_EXCEPT_TO_JOIN_WHEN_SPILL') */ k,id FROM (
         SELECT k,id FROM topn_strict_probe EXCEPT
         SELECT k,id FROM topn_strict_probe WHERE id=1) u""", "id IN (2,3)"), ["VEXCEPT"], "<=")
     // LIMIT 1 OFFSET 1 needs two heap candidates plus one later tie: exactly three
