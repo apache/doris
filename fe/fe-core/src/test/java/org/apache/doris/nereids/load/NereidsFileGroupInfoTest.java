@@ -21,7 +21,10 @@ import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.analysis.StorageBackend;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
+import org.apache.doris.datasource.property.fileformat.DeferredFileFormatProperties;
+import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
 import org.apache.doris.datasource.scan.FederationBackendPolicy;
 import org.apache.doris.load.loadv2.LoadTask;
 import org.apache.doris.system.Backend;
@@ -33,6 +36,9 @@ import org.apache.doris.thrift.TScanRangeLocations;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
@@ -50,7 +56,8 @@ class NereidsFileGroupInfoTest {
         for (boolean splittable : new boolean[] {false, true}) {
             TBrokerFileStatus fileStatus = new TBrokerFileStatus("s3://bucket/table/p=\\N/data.csv", false, 10,
                     splittable);
-            List<TScanRangeLocations> locations = planCsvRanges(Map.of(), List.of(fileStatus), List.of("p"), 1);
+            List<TScanRangeLocations> locations = planCsvRanges(FileFormatProperties.FORMAT_CSV,
+                    Map.of(), List.of(fileStatus), List.of("p"), 1);
 
             Assertions.assertEquals(1, locations.size());
             List<TFileRangeDesc> ranges = rangesOf(locations.get(0));
@@ -61,15 +68,17 @@ class NereidsFileGroupInfoTest {
         }
     }
 
-    @Test
-    void loadKeepsEnclosedCsvFilesWholeAndParallel() throws Exception {
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = FileFormatProperties.FORMAT_CSV)
+    void loadKeepsEnclosedCsvFilesWholeAndParallel(String formatName) throws Exception {
         long fileSize = 3 * Config.min_bytes_per_broker_scanner;
         String firstPath = "s3://bucket/data1.csv";
         String secondPath = "s3://bucket/data2.csv";
         List<TBrokerFileStatus> files = List.of(new TBrokerFileStatus(firstPath, false, fileSize, true),
                 new TBrokerFileStatus(secondPath, false, fileSize, true));
 
-        List<TScanRangeLocations> locations = planCsvRanges(
+        List<TScanRangeLocations> locations = planCsvRanges(formatName,
                 Map.of(CsvFileFormatProperties.PROP_ENCLOSE, "\""), files, List.of(), 3);
 
         Assertions.assertEquals(2, locations.size());
@@ -85,12 +94,15 @@ class NereidsFileGroupInfoTest {
         Assertions.assertEquals(Set.of(firstPath, secondPath), paths);
     }
 
-    @Test
-    void loadSplitsLargeCsvWithoutEnclose() throws Exception {
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(strings = FileFormatProperties.FORMAT_CSV)
+    void loadSplitsLargeCsvWithoutEnclose(String formatName) throws Exception {
         long fileSize = 3 * Config.min_bytes_per_broker_scanner;
         TBrokerFileStatus file = new TBrokerFileStatus("s3://bucket/data.csv", false, fileSize, true);
 
-        List<TScanRangeLocations> locations = planCsvRanges(Map.of(), List.of(file), List.of(), 2);
+        List<TScanRangeLocations> locations = planCsvRanges(formatName,
+                Map.of(CsvFileFormatProperties.PROP_TRIM_DOUBLE_QUOTES, "true"), List.of(file), List.of(), 2);
 
         Assertions.assertEquals(2, locations.size());
         long splitOffset = fileSize / 2 + 1;
@@ -106,10 +118,13 @@ class NereidsFileGroupInfoTest {
         return location.getScanRange().getExtScanRange().getFileScanRange().getRanges();
     }
 
-    private static List<TScanRangeLocations> planCsvRanges(Map<String, String> properties,
+    private static List<TScanRangeLocations> planCsvRanges(String formatName, Map<String, String> properties,
             List<TBrokerFileStatus> files, List<String> pathColumns, int loadParallelism) throws Exception {
-        CsvFileFormatProperties format = new CsvFileFormatProperties("csv");
+        FileFormatProperties format = FileFormatProperties.createFileFormatPropertiesOrDeferred(formatName);
         format.analyzeFileFormatProperties(new HashMap<>(properties), true);
+        if (format instanceof DeferredFileFormatProperties deferred) {
+            deferred.deferInit(Util.getFileFormatTypeFromPath(files.get(0).getPath()));
+        }
         NereidsBrokerFileGroup fileGroup = new NereidsBrokerFileGroup(1L, false, null,
                 files.stream().map(TBrokerFileStatus::getPath).toList(), null, null, pathColumns, List.of(),
                 null, null, null, null, LoadTask.MergeType.APPEND, null, -1L, false, false, format);
@@ -126,6 +141,7 @@ class NereidsFileGroupInfoTest {
         NereidsParamCreateContext context = new NereidsParamCreateContext();
         context.fileGroup = fileGroup;
         context.params = new TFileScanRangeParams();
+        context.params.setFileAttributes(format.toTFileAttributes());
         List<TScanRangeLocations> locations = new ArrayList<>();
         fileGroupInfo.createScanRangeLocations(context, backendPolicy, locations);
         return locations;

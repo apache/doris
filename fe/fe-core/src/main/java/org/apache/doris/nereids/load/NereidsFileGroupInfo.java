@@ -28,7 +28,6 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.LocationPath;
 import org.apache.doris.common.util.Util;
-import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
 import org.apache.doris.datasource.scan.FederationBackendPolicy;
 import org.apache.doris.datasource.scan.FileGroupInfo;
@@ -235,8 +234,7 @@ public class NereidsFileGroupInfo {
         FileFormatProperties formatProperties = context.fileGroup.getFileFormatProperties();
         // A non-first range cannot recover the quote state of an enclosed CSV record.
         boolean requiresWholeCsvFile = jobType == FileGroupInfo.JobType.BULK_LOAD
-                && formatProperties instanceof CsvFileFormatProperties csvFormat
-                && csvFormat.getEnclose() != 0;
+                && formatProperties.getEnclose() != 0;
         boolean isSplittable = true;
         for (TBrokerFileStatus fileStatus : fileStatuses) {
             TFileFormatType formatType = formatType(formatProperties.getFormatName(), fileStatus.path);
