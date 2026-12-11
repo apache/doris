@@ -17,8 +17,6 @@
 
 #pragma once
 
-#include <butil/macros.h>
-
 #include "common/cast_set.h"
 #include "core/assert_cast.h"
 #include "core/column/column_vector.h"
@@ -176,21 +174,15 @@ public:
         if (_cur_index == pos) {
             // No need to seek.
             return Status::OK();
+        } else if (_cur_index < pos) {
+            size_t nskip = pos - _cur_index;
+            _rle_decoder.SkipValues(nskip);
+        } else {
+            _rle_decoder = RleDecoder<CppType>((uint8_t*)_data.data + RLE_PAGE_HEADER_SIZE,
+                                               cast_set<int>(_data.size - RLE_PAGE_HEADER_SIZE),
+                                               RLE_PAGE_BIT_WIDTH<Type>);
+            _rle_decoder.SkipValues(pos);
         }
-        auto decoder = _rle_decoder;
-        size_t start = _cur_index;
-        if (pos < start) {
-            decoder = RleDecoder<CppType>((uint8_t*)_data.data + RLE_PAGE_HEADER_SIZE,
-                                          cast_set<int>(_data.size - RLE_PAGE_HEADER_SIZE),
-                                          RLE_PAGE_BIT_WIDTH<Type>);
-            start = 0;
-        }
-        RETURN_IF_CATCH_EXCEPTION({
-            if (!decoder.SkipValues(pos - start)) [[unlikely]] {
-                return Status::Corruption("Truncated RLE page while seeking to position {}", pos);
-            }
-        });
-        _rle_decoder = decoder;
         _cur_index = pos;
         return Status::OK();
     }
@@ -231,6 +223,7 @@ public:
         }
 
         auto total = *n;
+        bool result = false;
         size_t read_count = 0;
         CppType value;
         for (size_t i = 0; i < total; ++i) {
@@ -240,14 +233,12 @@ public:
                 return Status::OK();
             }
 
-            RETURN_IF_ERROR(seek_to_position_in_page(ord));
+            _rle_decoder.SkipValues(ord - _cur_index);
+            _cur_index = ord;
 
-            RETURN_IF_CATCH_EXCEPTION({
-                if (!_rle_decoder.Get(&value)) [[unlikely]] {
-                    return Status::Corruption("Truncated RLE page at position {}", ord);
-                }
-            });
+            result = _rle_decoder.Get(&value);
             _cur_index++;
+            DCHECK(result);
             dst->insert_data((char*)(&value), SIZE_OF_TYPE);
             read_count++;
         }

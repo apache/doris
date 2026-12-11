@@ -219,18 +219,20 @@ TEST_F(RlePageTest, BooleanBatchReadAcrossRuns) {
     ASSERT_EQ(1, data[0]);
     EXPECT_TRUE(std::equal(values.begin(), values.end(), data.begin() + 1));
 
-    ASSERT_TRUE(decoder.seek_to_position_in_page(135).ok());
-    const segment_v2::rowid_t rowids[] = {135, 137, 167};
+    ASSERT_TRUE(decoder.seek_to_position_in_page(126).ok());
+    const segment_v2::rowid_t rowids[] = {126, 127, 134, 135, 1390};
     size_t n = std::size(rowids);
     ASSERT_TRUE(decoder.read_by_rowids(rowids, 0, &n, column).ok());
     ASSERT_EQ(std::size(rowids), n);
     for (size_t i = 0; i < n; ++i) {
         EXPECT_EQ(values[rowids[i]], data[values.size() + 1 + i]);
     }
+    const auto next_row = rowids[n - 1] + 1;
     n = 133;
     ASSERT_TRUE(decoder.next_batch(&n, column).ok());
     ASSERT_EQ(133, n);
-    EXPECT_TRUE(std::equal(values.begin() + 168, values.begin() + 168 + n, data.end() - n));
+    EXPECT_TRUE(
+            std::equal(values.begin() + next_row, values.begin() + next_row + n, data.end() - n));
 }
 
 TEST_F(RlePageTest, SignedIntegerBatchReadAcrossRuns) {
