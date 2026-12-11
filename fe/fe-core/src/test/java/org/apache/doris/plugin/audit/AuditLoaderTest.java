@@ -17,20 +17,25 @@
 
 package org.apache.doris.plugin.audit;
 
+import org.apache.doris.analysis.ColumnDef;
+import org.apache.doris.catalog.InternalSchema;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.plugin.AuditEvent;
 import org.apache.doris.qe.GlobalVariable;
 
+import com.google.common.base.Splitter;
 import org.junit.Assert;
 import org.junit.Test;
 import org.junit.jupiter.api.Assertions;
 
+import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.stream.Collectors;
 
 public class AuditLoaderTest {
 
@@ -170,5 +175,35 @@ public class AuditLoaderTest {
             }
         }
         return n;
+    }
+
+    @Test
+    public void testRowHasTheColumnsOfTheAuditSchemaInOrder() {
+        AuditLoader auditLoader = new AuditLoader();
+        StringBuilder buffer = new StringBuilder();
+        Deencapsulation.invoke(auditLoader, "fillLogBuffer",
+                new AuditEvent.AuditEventBuilder()
+                        .setUser("alice").setCloudCluster("cg1")
+                        .setSpillWriteBytesToLocalStorage(11L)
+                        .setSpillReadBytesFromLocalStorage(12L)
+                        .setSpillWriteBytesToRemoteStorage(13L)
+                        .setSpillReadBytesFromRemoteStorage(14L)
+                        .setStmt("select 1").build(),
+                buffer);
+        String row = buffer.toString();
+        Assert.assertEquals(AuditLoader.AUDIT_TABLE_LINE_DELIMITER, row.charAt(row.length() - 1));
+        List<String> columns = Splitter.on(AuditLoader.AUDIT_TABLE_COL_SEPARATOR)
+                .splitToList(row.substring(0, row.length() - 1));
+        List<String> names = InternalSchema.AUDIT_SCHEMA.stream().map(ColumnDef::getName)
+                .collect(Collectors.toList());
+        Assert.assertEquals("columns of the row: " + columns, names.size(), columns.size());
+        Assert.assertEquals("alice", columns.get(names.indexOf("user")));
+        Assert.assertEquals("cg1", columns.get(names.indexOf("compute_group")));
+        Assert.assertEquals("11", columns.get(names.indexOf("spill_write_bytes_from_local_storage")));
+        Assert.assertEquals("12", columns.get(names.indexOf("spill_read_bytes_from_local_storage")));
+        Assert.assertEquals("13", columns.get(names.indexOf("spill_write_bytes_to_remote_storage")));
+        Assert.assertEquals("14", columns.get(names.indexOf("spill_read_bytes_from_remote_storage")));
+        Assert.assertEquals("select 1", columns.get(names.indexOf("stmt")));
+        Assert.assertEquals(names.size() - 1, names.indexOf("stmt"));
     }
 }

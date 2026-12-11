@@ -17,40 +17,63 @@
 
 #include "exec/spill/spill_file.h"
 
+#include <bvar/bvar.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <numeric>
 #include <set>
 #include <string>
+#include <typeinfo>
+#include <unordered_map>
 #include <vector>
 
 #include "common/config.h"
+#include "common/metrics/doris_metrics.h"
+#include "common/metrics/metrics.h"
 #include "core/block/block.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "exec/pipeline/pipeline_fragment_context.h"
+#include "exec/spill/local_spill_data_dir.h"
 #include "exec/spill/spill_file_manager.h"
 #include "exec/spill/spill_file_reader.h"
 #include "exec/spill/spill_file_writer.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
+#include "runtime/fragment_mgr.h"
 #include "runtime/runtime_profile.h"
+#include "runtime/workload_management/io_context.h"
+#include "storage/olap_define.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/uid_util.h"
+#include "vec/spill/spill_log_sink.h"
 
 namespace doris::vectorized {
+
+namespace {
+Status create_empty_spill_test_file(const std::string& path) {
+    auto* fs = io::global_local_filesystem().get();
+    RETURN_IF_ERROR(fs->create_directory(std::filesystem::path(path).parent_path(), false));
+    io::FileWriterPtr writer;
+    RETURN_IF_ERROR(fs->create_file(path, &writer));
+    return writer->close();
+}
+} // namespace
 
 class SpillFileTest : public testing::Test {
 protected:
     void SetUp() override {
+        _saved_spill_file_manager = ExecEnv::GetInstance()->_spill_file_mgr;
         _runtime_state = std::make_unique<MockRuntimeState>();
 
         _profile = std::make_unique<RuntimeProfile>("test");
@@ -60,7 +83,7 @@ protected:
         _common_profile->AddHighWaterMarkCounter("MemoryUsage", TUnit::BYTES, "", 1);
         ADD_TIMER_WITH_LEVEL(_common_profile.get(), "ExecTime", 1);
 
-        ADD_TIMER_WITH_LEVEL(_custom_profile.get(), "SpillTotalTime", 1);
+        // Match the target spill operators, including the deserialize timer and remote counters.
         ADD_TIMER_WITH_LEVEL(_custom_profile.get(), "SpillWriteTime", 1);
         ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillWriteTaskWaitInQueueCount", TUnit::UNIT,
                                1);
@@ -70,30 +93,43 @@ protected:
         ADD_TIMER_WITH_LEVEL(_custom_profile.get(), "SpillWriteSerializeBlockTime", 1);
         ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillWriteBlockCount", TUnit::UNIT, 1);
         ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillWriteBlockBytes", TUnit::BYTES, 1);
-        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillWriteFileBytes", TUnit::BYTES, 1);
         ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillWriteRows", TUnit::UNIT, 1);
+        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillRemoteUploadBytes", TUnit::BYTES, 1);
+        ADD_TIMER_WITH_LEVEL(_custom_profile.get(), "SpillRemoteUploadTime", 1);
+        ADD_TIMER_WITH_LEVEL(_custom_profile.get(), "SpillRemoteUploadWaitTime", 1);
+        ADD_TIMER_WITH_LEVEL(_custom_profile.get(), "SpillRecoverTime", 1);
+        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillReadTaskWaitInQueueCount", TUnit::UNIT,
+                               1);
+        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillReadTaskCount", TUnit::UNIT, 1);
+        ADD_TIMER_WITH_LEVEL(_custom_profile.get(), "SpillReadTaskWaitInQueueTime", 1);
         ADD_TIMER_WITH_LEVEL(_custom_profile.get(), "SpillReadFileTime", 1);
         ADD_TIMER_WITH_LEVEL(_custom_profile.get(), "SpillReadDeserializeBlockTime", 1);
         ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillReadBlockCount", TUnit::UNIT, 1);
-        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillReadBlockBytes", TUnit::UNIT, 1);
-        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillReadFileBytes", TUnit::UNIT, 1);
+        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillReadBlockBytes", TUnit::BYTES, 1);
+        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillReadFileBytes", TUnit::BYTES, 1);
         ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillReadRows", TUnit::UNIT, 1);
         ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillReadFileCount", TUnit::UNIT, 1);
+        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillRemoteReadRequests", TUnit::UNIT, 1);
+
+        // Source-only extras, see PipelineXSpillLocalState::init_spill_{write,read}_counters.
+        ADD_TIMER_WITH_LEVEL(_custom_profile.get(), "SpillTotalTime", 1);
+        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillWriteFileBytes", TUnit::BYTES, 1);
         ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillWriteFileTotalCount", TUnit::UNIT, 1);
-        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillWriteFileCurrentCount", TUnit::UNIT, 1);
-        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillWriteFileCurrentBytes", TUnit::UNIT, 1);
+        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillWriteFileCurrentBytes", TUnit::BYTES,
+                               1);
 
         _profile->add_child(_custom_profile.get(), true);
         _profile->add_child(_common_profile.get(), true);
 
-        _spill_dir = "./ut_dir/spill_file_test";
-        _second_spill_dir = "./ut_dir/spill_file_test_second";
-        auto spill_data_dir =
-                std::make_unique<SpillDataDir>(_spill_dir, 1024L * 1024 * 128, TStorageMedium::SSD);
+        const auto root = "./ut_dir/SpillFileTest/" + UniqueId::gen_uid().to_string();
+        _spill_dir = root + "/first";
+        _second_spill_dir = root + "/second";
+        auto spill_data_dir = std::make_unique<LocalSpillDataDir>(_spill_dir, 1024L * 1024 * 128,
+                                                                  TStorageMedium::SSD);
         auto st = io::global_local_filesystem()->create_directory(spill_data_dir->path(), false);
         ASSERT_TRUE(st.ok()) << "create directory failed: " << st.to_string();
-        auto second_spill_data_dir = std::make_unique<SpillDataDir>(
-                _second_spill_dir, 1024L * 1024 * 128, TStorageMedium::SSD);
+        auto second_spill_data_dir = std::make_unique<LocalSpillDataDir>(
+                _second_spill_dir, 1024L * 1024 * 128, TStorageMedium::HDD);
         st = io::global_local_filesystem()->create_directory(second_spill_data_dir->path(), false);
         ASSERT_TRUE(st.ok()) << "create directory failed: " << st.to_string();
 
@@ -102,16 +138,25 @@ protected:
         _second_data_dir_ptr = second_spill_data_dir.get();
         data_map.emplace("test", std::move(spill_data_dir));
         data_map.emplace("test_second", std::move(second_spill_data_dir));
-        auto* spill_file_manager = new SpillFileManager(std::move(data_map));
-        ExecEnv::GetInstance()->_spill_file_mgr = spill_file_manager;
-        st = spill_file_manager->init();
+        _owned_spill_file_manager = new SpillFileManager(std::move(data_map));
+        ExecEnv::GetInstance()->_spill_file_mgr = _owned_spill_file_manager;
+        st = _owned_spill_file_manager->init();
         ASSERT_TRUE(st.ok()) << "init spill file manager failed: " << st.to_string();
+        _owned_spill_file_manager->stop();
     }
 
     void TearDown() override {
-        ExecEnv::GetInstance()->spill_file_mgr()->stop();
+        // SetUp can fail before this fixture installs its manager. Never stop or delete a
+        // pre-existing ExecEnv manager on that failure path.
+        if (_owned_spill_file_manager != nullptr) {
+            _owned_spill_file_manager->stop();
+        }
         _runtime_state.reset();
-        SAFE_DELETE(ExecEnv::GetInstance()->_spill_file_mgr);
+        if (_owned_spill_file_manager != nullptr) {
+            _owned_spill_file_manager->gc(10000);
+            SAFE_DELETE(_owned_spill_file_manager);
+        }
+        ExecEnv::GetInstance()->_spill_file_mgr = _saved_spill_file_manager;
         // Clean up test directory
         auto st = io::global_local_filesystem()->delete_directory(_spill_dir);
         (void)st;
@@ -131,7 +176,8 @@ protected:
     }
 
     void _write_and_release_spill_file(const TUniqueId& query_id, QueryContext* query_ctx,
-                                       SpillDataDir* data_dir, const std::string& relative_path) {
+                                       LocalSpillDataDir* data_dir,
+                                       const std::string& relative_path) {
         TQueryGlobals query_globals;
         auto runtime_state = std::make_unique<MockRuntimeState>(
                 query_id, 0, query_ctx->query_options(), query_globals, ExecEnv::GetInstance(),
@@ -153,17 +199,11 @@ protected:
     }
 
     void _create_residual_file(const std::string& file_path) {
-        auto st = io::global_local_filesystem()->create_directory(
-                std::filesystem::path(file_path).parent_path(), false);
-        ASSERT_TRUE(st.ok()) << st.to_string();
-        io::FileWriterPtr writer;
-        st = io::global_local_filesystem()->create_file(file_path, &writer);
-        ASSERT_TRUE(st.ok()) << st.to_string();
-        st = writer->close();
-        ASSERT_TRUE(st.ok()) << st.to_string();
+        auto status = create_empty_spill_test_file(file_path);
+        ASSERT_TRUE(status.ok()) << status;
     }
 
-    std::set<std::string> _gc_subdirectories(SpillDataDir* data_dir) {
+    std::set<std::string> _gc_subdirectories(LocalSpillDataDir* data_dir) {
         std::set<std::string> subdirectories;
         for (const auto& entry :
              std::filesystem::directory_iterator(data_dir->get_spill_data_gc_path())) {
@@ -174,14 +214,16 @@ protected:
         return subdirectories;
     }
 
+    SpillFileManager* _saved_spill_file_manager = nullptr;
+    SpillFileManager* _owned_spill_file_manager = nullptr;
     std::unique_ptr<MockRuntimeState> _runtime_state;
     std::unique_ptr<RuntimeProfile> _profile;
     std::unique_ptr<RuntimeProfile> _custom_profile;
     std::unique_ptr<RuntimeProfile> _common_profile;
     std::string _spill_dir;
     std::string _second_spill_dir;
-    SpillDataDir* _data_dir_ptr = nullptr;
-    SpillDataDir* _second_data_dir_ptr = nullptr;
+    LocalSpillDataDir* _data_dir_ptr = nullptr;
+    LocalSpillDataDir* _second_data_dir_ptr = nullptr;
 };
 
 // ═══════════════════════════════════════════════════════════════════════
@@ -208,6 +250,8 @@ TEST_F(SpillFileTest, CreateWriterAndReader) {
     st = spill_file->create_writer(_runtime_state.get(), _profile.get(), writer);
     ASSERT_TRUE(st.ok()) << st.to_string();
     ASSERT_TRUE(writer != nullptr);
+    SpillFileWriter* raw_writer = writer.get();
+    ASSERT_EQ(typeid(*raw_writer), typeid(SpillFileWriter));
 
     // Close writer with no data written
     st = writer->close();
@@ -217,6 +261,8 @@ TEST_F(SpillFileTest, CreateWriterAndReader) {
     // Create reader on empty file (0 parts)
     auto reader = spill_file->create_reader(_runtime_state.get(), _profile.get());
     ASSERT_TRUE(reader != nullptr);
+    SpillFileReader* raw_reader = reader.get();
+    ASSERT_EQ(typeid(*raw_reader), typeid(SpillFileReader));
 
     st = reader->open();
     ASSERT_TRUE(st.ok()) << st.to_string();
@@ -234,6 +280,77 @@ TEST_F(SpillFileTest, CreateWriterAndReader) {
 // ═══════════════════════════════════════════════════════════════════════
 // SpillFileWriter tests
 // ═══════════════════════════════════════════════════════════════════════
+
+TEST_F(SpillFileTest, LocalLifecycleCountsWrittenAndUnwrittenFilesOnce) {
+    ExecEnv::GetInstance()->spill_file_mgr()->stop();
+    SpillLogSink logs;
+    const int64_t created = _data_dir_ptr->spill_file_created_total->value();
+    const int64_t deleted = _data_dir_ptr->spill_file_deleted_total->value();
+    auto file = std::make_shared<SpillFile>(_data_dir_ptr, "query_local_lifecycle/sort-1");
+    SpillFileWriterSPtr writer;
+    ASSERT_TRUE(file->create_writer(_runtime_state.get(), _profile.get(), writer).ok());
+    ASSERT_TRUE(writer->write_block(_runtime_state.get(), _create_int_block({1, 2, 3})).ok());
+    EXPECT_EQ(logs.count(google::INFO, "[spill][close] query_id=query_local_lifecycle,"), 0);
+    ASSERT_TRUE(writer->close().ok());
+    EXPECT_EQ(logs.count(google::INFO, "[spill][close] query_id=query_local_lifecycle,"), 1);
+    file->gc();
+    file->gc();
+    file.reset();
+    writer.reset();
+    auto unwritten = std::make_shared<SpillFile>(_data_dir_ptr, "query_local_lifecycle/sort-2");
+    unwritten->gc();
+    unwritten.reset();
+    ExecEnv::GetInstance()->spill_file_mgr()->gc(10000);
+    EXPECT_EQ(_data_dir_ptr->spill_file_created_total->value(), created + 2);
+    EXPECT_EQ(_data_dir_ptr->spill_file_deleted_total->value(), deleted + 2);
+    EXPECT_EQ(logs.count(google::INFO, "[spill][create] query_id=query_local_lifecycle,"), 2);
+    EXPECT_EQ(logs.count(google::INFO, "[spill][delete] query_id=query_local_lifecycle,"), 2);
+    EXPECT_NE(logs.text().find("storage=local,"), std::string::npos);
+    EXPECT_NE(logs.text().find("path=" + _data_dir_ptr->get_spill_data_path() +
+                               "/query_local_lifecycle/sort-1"),
+              std::string::npos);
+    EXPECT_NE(logs.text().find("cleanup=unwritten, status=OK"), std::string::npos);
+}
+
+TEST_F(SpillFileTest, LocalFailedDeletionCountsOnlySuccessfulRetry) {
+    auto* manager = ExecEnv::GetInstance()->spill_file_mgr();
+    manager->stop();
+    SpillLogSink logs;
+    const int64_t deleted = _data_dir_ptr->spill_file_deleted_total->value();
+    auto file = std::make_shared<SpillFile>(_data_dir_ptr, "query_local_retry/sort-1");
+    SpillFileWriterSPtr writer;
+    ASSERT_TRUE(file->create_writer(_runtime_state.get(), _profile.get(), writer).ok());
+    ASSERT_TRUE(writer->write_block(_runtime_state.get(), _create_int_block({1, 2, 3})).ok());
+    ASSERT_TRUE(writer->close().ok());
+    const bool saved_debug_points = config::enable_debug_points;
+    constexpr auto gc_error = "fault_inject::spill_file::gc";
+    Defer restore {[&]() {
+        DebugPoints::instance()->remove(gc_error);
+        config::enable_debug_points = saved_debug_points;
+    }};
+    config::enable_debug_points = true;
+    auto debug_point = std::make_shared<DebugPoint>();
+    debug_point->execute_limit = 1;
+    DebugPoints::instance()->add(gc_error, debug_point);
+    file->gc();
+    file->gc();
+    manager->gc(1000);
+    EXPECT_EQ(_data_dir_ptr->spill_file_deleted_total->value(), deleted);
+    EXPECT_EQ(manager->pending_delete_dir_count(), 1);
+    // Retry warnings share a process-wide rate limit; the retained path and counters prove
+    // the failed deletion even when another store used this warning's log slot first.
+    EXPECT_TRUE(std::filesystem::exists(_data_dir_ptr->get_spill_data_path() +
+                                        "/query_local_retry/sort-1"));
+    EXPECT_LE(logs.count(google::WARNING, "[spill][delete_retry] query_id=query_local_retry,"), 1);
+    DebugPoints::instance()->remove(gc_error);
+    manager->gc(1000);
+    file.reset();
+    writer.reset();
+    EXPECT_EQ(_data_dir_ptr->spill_file_deleted_total->value(), deleted + 1);
+    EXPECT_EQ(logs.count(google::INFO, "[spill][delete] query_id=query_local_retry,"), 1);
+    EXPECT_EQ(manager->pending_delete_dir_count(), 0);
+    EXPECT_NE(logs.text().find("cleanup=directory, retry_count=1, status=OK"), std::string::npos);
+}
 
 TEST_F(SpillFileTest, WriteSingleBlock) {
     SpillFileSPtr spill_file;
@@ -956,11 +1073,86 @@ TEST_F(SpillFileTest, GCCleansUpFiles) {
         // spill_file goes out of scope here, destructor calls gc()
     }
 
-    // After SpillFile is destroyed, the directory should be cleaned up
+    ExecEnv::GetInstance()->spill_file_mgr()->gc(10000);
+    // GC deletes the directory after the file has been released
     bool exists = false;
     auto st = io::global_local_filesystem()->exists(spill_file_dir, &exists);
     ASSERT_TRUE(st.ok());
     ASSERT_FALSE(exists);
+}
+
+// spill_storage_limit_bytes caps every local spill path on top of spill_storage_limit; the
+// smaller limit wins and 0 leaves the percentage limit alone.
+TEST_F(SpillFileTest, StorageLimitBytesCapsLocalPath) {
+    const auto saved_limit = config::spill_storage_limit;
+    const auto saved_limit_bytes = config::spill_storage_limit_bytes;
+    Defer restore {[&]() {
+        config::spill_storage_limit = saved_limit;
+        config::spill_storage_limit_bytes = saved_limit_bytes;
+        static_cast<void>(_data_dir_ptr->update_capacity());
+    }};
+    config::spill_storage_limit = "20%";
+
+    config::spill_storage_limit_bytes = 0;
+    ASSERT_TRUE(_data_dir_ptr->update_capacity().ok());
+    const int64_t percent_limit = _data_dir_ptr->get_spill_data_limit();
+    ASSERT_GT(percent_limit, 1024);
+
+    // A byte limit below the percentage limit takes effect.
+    config::spill_storage_limit_bytes = 1024;
+    ASSERT_TRUE(_data_dir_ptr->update_capacity().ok());
+    EXPECT_EQ(_data_dir_ptr->get_spill_data_limit(), 1024);
+    EXPECT_TRUE(_data_dir_ptr->reach_capacity_limit(1025));
+
+    // A byte limit above the percentage limit does not raise it.
+    config::spill_storage_limit_bytes = percent_limit + 1;
+    ASSERT_TRUE(_data_dir_ptr->update_capacity().ok());
+    EXPECT_EQ(_data_dir_ptr->get_spill_data_limit(), percent_limit);
+
+    // The smaller of an absolute spill_storage_limit and the byte limit wins as well.
+    config::spill_storage_limit = "4096";
+    config::spill_storage_limit_bytes = 2048;
+    ASSERT_TRUE(_data_dir_ptr->update_capacity().ok());
+    EXPECT_EQ(_data_dir_ptr->get_spill_data_limit(), 2048);
+    config::spill_storage_limit_bytes = 8192;
+    ASSERT_TRUE(_data_dir_ptr->update_capacity().ok());
+    EXPECT_EQ(_data_dir_ptr->get_spill_data_limit(), 4096);
+}
+
+TEST_F(SpillFileTest, GCCleansUpGcRootBacklog) {
+    ExecEnv::GetInstance()->spill_file_mgr()->stop();
+
+    // A query directory holding both an operator directory with a part file and a loose file,
+    // plus an already empty query directory, mirror what init() and SpillFile::gc() leave behind.
+    const auto gc_root = _data_dir_ptr->get_spill_data_gc_path();
+    const auto pending_query_dir = _data_dir_ptr->get_spill_data_gc_path("pending-query");
+    const auto empty_query_dir = _data_dir_ptr->get_spill_data_gc_path("empty-query");
+    _create_residual_file(pending_query_dir + "/sort-1-2-3/0");
+    _create_residual_file(pending_query_dir + "/loose-file");
+    auto st = io::global_local_filesystem()->create_directory(empty_query_dir, false);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+
+    ExecEnv::GetInstance()->spill_file_mgr()->gc(10000);
+
+    bool exists = false;
+    st = io::global_local_filesystem()->exists(pending_query_dir + "/sort-1-2-3", &exists);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    EXPECT_FALSE(exists);
+    st = io::global_local_filesystem()->exists(pending_query_dir + "/loose-file", &exists);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    EXPECT_FALSE(exists);
+    st = io::global_local_filesystem()->exists(empty_query_dir, &exists);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    EXPECT_FALSE(exists);
+
+    // The emptied query directory is removed by the next round, the gc root itself stays.
+    ExecEnv::GetInstance()->spill_file_mgr()->gc(10000);
+    st = io::global_local_filesystem()->exists(pending_query_dir, &exists);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    EXPECT_FALSE(exists);
+    st = io::global_local_filesystem()->exists(gc_root, &exists);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    EXPECT_TRUE(exists);
 }
 
 TEST_F(SpillFileTest, QueryContextDeletesEmptySpillDirectory) {
@@ -982,6 +1174,7 @@ TEST_F(SpillFileTest, QueryContextDeletesEmptySpillDirectory) {
     ASSERT_TRUE(exists);
 
     query_ctx.reset();
+    ExecEnv::GetInstance()->spill_file_mgr()->gc(10000);
 
     st = io::global_local_filesystem()->exists(query_dir, &exists);
     ASSERT_TRUE(st.ok());
@@ -1013,6 +1206,7 @@ TEST_F(SpillFileTest, QueryContextCleansUpNestedSpillDirectory) {
     ASSERT_TRUE(exists);
 
     query_ctx.reset();
+    ExecEnv::GetInstance()->spill_file_mgr()->gc(10000);
 
     st = io::global_local_filesystem()->exists(query_dir, &exists);
     ASSERT_TRUE(st.ok());
@@ -1041,6 +1235,7 @@ TEST_F(SpillFileTest, QueryContextDeletesResidualSpillDirectory) {
     ASSERT_TRUE(exists);
 
     query_ctx.reset();
+    ExecEnv::GetInstance()->spill_file_mgr()->gc(10000);
 
     st = io::global_local_filesystem()->exists(query_dir, &exists);
     ASSERT_TRUE(st.ok());
@@ -1073,6 +1268,7 @@ TEST_F(SpillFileTest, QueryContextCleansUpAllTouchedSpillDirectories) {
     ASSERT_TRUE(second_exists);
 
     query_ctx.reset();
+    ExecEnv::GetInstance()->spill_file_mgr()->gc(10000);
 
     st = io::global_local_filesystem()->exists(first_query_dir, &first_exists);
     ASSERT_TRUE(st.ok());
@@ -1128,6 +1324,7 @@ TEST_F(SpillFileTest, QueryContextContinuesCleanupAfterRootFailure) {
     DebugPoints::instance()->add(debug_point_name, debug_point);
 
     query_ctx.reset();
+    ExecEnv::GetInstance()->spill_file_mgr()->gc(10000);
 
     st = io::global_local_filesystem()->exists(first_query_dir, &first_exists);
     ASSERT_TRUE(st.ok());
@@ -1187,7 +1384,7 @@ TEST_F(SpillFileTest, QueryContextRetriesSpillDirectoryDeletionUntilSuccess) {
     ASSERT_TRUE(st.ok());
     ASSERT_TRUE(exists);
 
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 5; ++i) {
         ExecEnv::GetInstance()->spill_file_mgr()->gc(10000);
         st = io::global_local_filesystem()->exists(query_dir, &exists);
         ASSERT_TRUE(st.ok());
@@ -1227,7 +1424,7 @@ TEST_F(SpillFileTest, RetryPreservesDirectoryQueuedAfterPendingDrain) {
     constexpr auto delete_debug_point_name =
             "fault_inject::spill_file_manager::delete_query_spill_directory";
     constexpr auto after_drain_debug_point_name =
-            "fault_inject::spill_file_manager::retry_pending_query_spill_directories_after_drain";
+            "fault_inject::spill_file_manager::retry_pending_spill_directories_after_drain";
     Defer restore_debug_points([&] {
         DebugPoints::instance()->remove(after_drain_debug_point_name);
         DebugPoints::instance()->remove(delete_debug_point_name);
@@ -1267,6 +1464,97 @@ TEST_F(SpillFileTest, RetryPreservesDirectoryQueuedAfterPendingDrain) {
     EXPECT_FALSE(second_exists);
 }
 
+TEST_F(SpillFileTest, FinalCloseReleasesRerunnableQueryContextAndDeletesSpillDirectory) {
+    ExecEnv::GetInstance()->spill_file_mgr()->stop();
+
+    auto* exec_env = ExecEnv::GetInstance();
+    auto* previous_fragment_mgr = exec_env->_fragment_mgr;
+    auto* fragment_mgr = new FragmentMgr(exec_env);
+    exec_env->_fragment_mgr = fragment_mgr;
+
+    TUniqueId query_id;
+    query_id.hi = 13;
+    query_id.lo = 14;
+    constexpr int first_fragment_id = 1;
+    constexpr int second_fragment_id = 2;
+    Defer restore_fragment_mgr([&] {
+        fragment_mgr->remove_query_context(query_id);
+        fragment_mgr->remove_pipeline_context({query_id, first_fragment_id});
+        fragment_mgr->remove_pipeline_context({query_id, second_fragment_id});
+        fragment_mgr->stop();
+        delete fragment_mgr;
+        exec_env->_fragment_mgr = previous_fragment_mgr;
+    });
+
+    auto query_ctx = MockQueryContext::create(query_id);
+    std::weak_ptr<QueryContext> weak_query_ctx = query_ctx;
+    const auto query_id_str = print_id(query_id);
+    const auto query_dir = _data_dir_ptr->get_spill_data_path(query_id_str);
+    const auto gc_subdirectories_before = _gc_subdirectories(_data_dir_ptr);
+    _write_and_release_spill_file(query_id, query_ctx.get(), _data_dir_ptr, "recursive_cte");
+    _create_residual_file(query_dir + "/residual/temporary-data");
+
+    auto create_fragment_context = [&](int fragment_id) {
+        TPipelineFragmentParams params;
+        params.__set_query_id(query_id);
+        params.__set_fragment_id(fragment_id);
+        params.__set_need_notify_close(true);
+        auto context = std::make_shared<PipelineFragmentContext>(
+                query_id, params, query_ctx, exec_env, [](RuntimeState*, Status*) {});
+        fragment_mgr->_pipeline_map.insert({query_id, fragment_id}, context);
+        // Mirror the registration bookkeeping for the context inserted by this fixture.
+        g_fragment_executing_count << 1;
+        query_ctx->set_pipeline_context(fragment_id, context);
+        {
+            std::lock_guard lock(fragment_mgr->_rerunnable_params_lock);
+            auto& info = fragment_mgr->_rerunnable_params_map[{query_id, fragment_id}];
+            info.params = params;
+            info.query_ctx = query_ctx;
+        }
+        return context;
+    };
+
+    auto first_fragment_ctx = create_fragment_context(first_fragment_id);
+    auto second_fragment_ctx = create_fragment_context(second_fragment_id);
+    query_ctx.reset();
+    first_fragment_ctx.reset();
+    second_fragment_ctx.reset();
+
+    ASSERT_FALSE(weak_query_ctx.expired());
+    auto st = fragment_mgr->rerun_fragment({}, query_id, first_fragment_id,
+                                           PRerunFragmentParams::FINAL_CLOSE);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    EXPECT_EQ(fragment_mgr->_pipeline_map.num_items(), 1);
+    {
+        std::lock_guard lock(fragment_mgr->_rerunnable_params_lock);
+        EXPECT_FALSE(fragment_mgr->_rerunnable_params_map.contains({query_id, first_fragment_id}));
+        EXPECT_TRUE(fragment_mgr->_rerunnable_params_map.contains({query_id, second_fragment_id}));
+    }
+    EXPECT_FALSE(weak_query_ctx.expired());
+
+    bool exists = false;
+    st = io::global_local_filesystem()->exists(query_dir, &exists);
+    ASSERT_TRUE(st.ok());
+    EXPECT_TRUE(exists);
+
+    st = fragment_mgr->rerun_fragment({}, query_id, second_fragment_id,
+                                      PRerunFragmentParams::FINAL_CLOSE);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    EXPECT_EQ(fragment_mgr->_pipeline_map.num_items(), 0);
+    {
+        std::lock_guard lock(fragment_mgr->_rerunnable_params_lock);
+        EXPECT_TRUE(fragment_mgr->_rerunnable_params_map.empty());
+    }
+    EXPECT_TRUE(weak_query_ctx.expired());
+    ExecEnv::GetInstance()->spill_file_mgr()->gc(10000);
+
+    st = io::global_local_filesystem()->exists(query_dir, &exists);
+    ASSERT_TRUE(st.ok());
+    EXPECT_FALSE(exists);
+
+    EXPECT_EQ(_gc_subdirectories(_data_dir_ptr), gc_subdirectories_before);
+}
+
 TEST_F(SpillFileTest, QueryContextSkipsCleanupWithoutSpill) {
     TUniqueId query_id;
     query_id.hi = 7;
@@ -1287,7 +1575,7 @@ TEST_F(SpillFileTest, QueryContextSkipsCleanupWithoutSpill) {
     ASSERT_TRUE(exists);
 }
 
-TEST_F(SpillFileTest, DeleteSpillFileThroughManagerSynchronously) {
+TEST_F(SpillFileTest, DeleteSpillFileThroughManagerAsynchronously) {
     SpillFileSPtr spill_file;
     auto st = ExecEnv::GetInstance()->spill_file_mgr()->create_spill_file("test_query/mgr_delete",
                                                                           spill_file);
@@ -1318,6 +1606,10 @@ TEST_F(SpillFileTest, DeleteSpillFileThroughManagerSynchronously) {
     ASSERT_TRUE(exists);
 
     ExecEnv::GetInstance()->spill_file_mgr()->delete_spill_file(spill_file);
+    st = io::global_local_filesystem()->exists(spill_file_dir, &exists);
+    ASSERT_TRUE(st.ok());
+    ASSERT_TRUE(exists); // Query teardown only queues work; it does no filesystem I/O.
+    ExecEnv::GetInstance()->spill_file_mgr()->gc(10000);
 
     st = io::global_local_filesystem()->exists(spill_file_dir, &exists);
     ASSERT_TRUE(st.ok());
@@ -1372,6 +1664,9 @@ TEST_F(SpillFileTest, ManagerAllocatesExternalSpillSessionOnManagedRoot) {
             selected_data_dir == _data_dir_ptr ? _second_data_dir_ptr : _data_dir_ptr;
     ASSERT_EQ(selected_data_dir->get_spill_data_bytes(), 1024);
     ASSERT_EQ(unselected_data_dir->get_spill_data_bytes(), 0);
+    st = spill_session->reserve(channel, selected_data_dir->get_spill_data_limit());
+    ASSERT_FALSE(st.ok());
+    ASSERT_EQ(selected_data_dir->get_spill_data_bytes(), 1024);
     spill_session->update_accounting(channel, -256, 0, 0);
     ASSERT_EQ(selected_data_dir->get_spill_data_bytes(), 768);
     _create_residual_file(channel);
@@ -1408,8 +1703,8 @@ TEST_F(SpillFileTest, ExternalSpillSessionSkipsFullManagedRoot) {
     auto query_ctx = MockQueryContext::create(query_id);
 
     const int64_t unavailable_bytes = _data_dir_ptr->get_spill_data_limit() + 1;
-    _data_dir_ptr->update_spill_data_usage(unavailable_bytes);
-    Defer release_full_root([&]() { _data_dir_ptr->update_spill_data_usage(-unavailable_bytes); });
+    _data_dir_ptr->reserve(unavailable_bytes);
+    Defer release_full_root([&]() { _data_dir_ptr->release(unavailable_bytes); });
 
     std::unique_ptr<ExternalSpillSession> spill_session;
     auto st = ExecEnv::GetInstance()->spill_file_mgr()->create_external_spill_session(
@@ -1479,12 +1774,13 @@ TEST_F(SpillFileTest, ExternalSpillSessionIsLazyWhenNoRootAvailable) {
     query_id.lo = 26;
     auto query_ctx = MockQueryContext::create(query_id);
 
-    _data_dir_ptr->update_spill_data_usage(_data_dir_ptr->get_spill_data_limit());
-    _second_data_dir_ptr->update_spill_data_usage(_second_data_dir_ptr->get_spill_data_limit());
+    const int64_t first_unavailable_bytes = _data_dir_ptr->get_spill_data_limit() + 1;
+    const int64_t second_unavailable_bytes = _second_data_dir_ptr->get_spill_data_limit() + 1;
+    _data_dir_ptr->reserve(first_unavailable_bytes);
+    _second_data_dir_ptr->reserve(second_unavailable_bytes);
     Defer release_full_roots([&]() {
-        _data_dir_ptr->update_spill_data_usage(-_data_dir_ptr->get_spill_data_limit());
-        _second_data_dir_ptr->update_spill_data_usage(
-                -_second_data_dir_ptr->get_spill_data_limit());
+        _data_dir_ptr->release(first_unavailable_bytes);
+        _second_data_dir_ptr->release(second_unavailable_bytes);
     });
 
     std::unique_ptr<ExternalSpillSession> spill_session;
@@ -1492,6 +1788,11 @@ TEST_F(SpillFileTest, ExternalSpillSessionIsLazyWhenNoRootAvailable) {
             "paimon", query_ctx.get(), &spill_session);
     ASSERT_TRUE(st.ok()) << st.to_string();
     ASSERT_NE(spill_session, nullptr);
+
+    std::vector<std::string> paths;
+    st = spill_session->get_paths(&paths);
+    ASSERT_FALSE(st.ok());
+    ASSERT_TRUE(paths.empty());
 }
 
 TEST_F(SpillFileTest, ManagerCreateMultipleFiles) {
@@ -1622,6 +1923,11 @@ TEST_F(SpillFileTest, ReadCounters) {
     auto* read_file_size = _custom_profile->get_counter("SpillReadFileBytes");
     ASSERT_TRUE(read_file_size != nullptr);
     ASSERT_GT(read_file_size->value(), 0);
+    auto* io_ctx = _runtime_state->get_query_ctx()->resource_ctx()->io_context();
+    ASSERT_EQ(io_ctx->spill_read_bytes_from_local_storage(), read_file_size->value());
+    ASSERT_EQ(io_ctx->spill_read_bytes_from_remote_storage(), 0);
+    ASSERT_EQ(io_ctx->spill_remote_read_requests(), 0);
+    ASSERT_EQ(_custom_profile->get_counter("SpillRemoteReadRequests")->value(), 0);
 }
 
 // Regression test: SpillFileReader used to look up the deserialize timer under a
@@ -1646,10 +1952,11 @@ TEST_F(SpillFileTest, ReadDeserializeTimerIsRecorded) {
         ASSERT_TRUE(st.ok());
     }
 
-    // The timer is registered under the canonical name and must still be untouched
-    // before any read happens.
+    // The timer is registered under the same name as the production spill operator and
+    // must still be untouched before any read happens.
     auto* deserialize_timer = _custom_profile->get_counter("SpillReadDeserializeBlockTime");
-    ASSERT_TRUE(deserialize_timer != nullptr);
+    ASSERT_TRUE(deserialize_timer != nullptr) << "counter name drifted from "
+                                              << "SpillReadDeserializeBlockTime";
     ASSERT_EQ(deserialize_timer->value(), 0);
 
     auto reader = spill_file->create_reader(_runtime_state.get(), _profile.get());
@@ -1704,6 +2011,80 @@ TEST_F(SpillFileTest, DataDirCapacityTracking) {
     auto after_write_bytes =
             _data_dir_ptr->get_spill_data_bytes() + _second_data_dir_ptr->get_spill_data_bytes();
     ASSERT_GT(after_write_bytes, initial_bytes);
+}
+
+TEST_F(SpillFileTest, QueryTeardownOnlyQueuesCleanup) {
+    const TUniqueId query_id = UniqueId::gen_uid().to_thrift();
+    auto query = MockQueryContext::create(query_id);
+    std::weak_ptr<QueryContext> weak_query = query;
+    const auto query_dir = _data_dir_ptr->get_spill_data_path(print_id(query_id));
+    _write_and_release_spill_file(query_id, query.get(), _data_dir_ptr, "sort-1");
+    _create_residual_file(query_dir + "/residual");
+    const auto charged = _data_dir_ptr->get_spill_data_bytes();
+    ASSERT_GT(charged, 0);
+    query.reset();
+    EXPECT_TRUE(weak_query.expired());
+    EXPECT_TRUE(std::filesystem::exists(query_dir + "/sort-1"));
+    EXPECT_TRUE(std::filesystem::exists(query_dir + "/residual"));
+    EXPECT_EQ(_data_dir_ptr->get_spill_data_bytes(), charged);
+    auto* manager = ExecEnv::GetInstance()->spill_file_mgr();
+    manager->stop();
+    EXPECT_TRUE(std::filesystem::exists(query_dir));
+    manager->gc(10000);
+    EXPECT_FALSE(std::filesystem::exists(query_dir));
+    EXPECT_EQ(_data_dir_ptr->get_spill_data_bytes(), 0);
+}
+
+TEST(SpillFileManagerTest, ShutdownLeavesPendingLocalDirectoriesForStartupGc) {
+    const std::string root = "./ut_dir/spill_shutdown_test";
+    Defer cleanup {[&]() {
+        WARN_IF_ERROR(io::global_local_filesystem()->delete_directory(root), "clean shutdown test");
+    }};
+    auto make_manager = [&]() {
+        std::unordered_map<std::string, std::unique_ptr<SpillDataDir>> stores;
+        stores.emplace(root, std::make_unique<LocalSpillDataDir>(root, 128L * 1024 * 1024));
+        return std::make_unique<SpillFileManager>(std::move(stores));
+    };
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(root, false).ok());
+    auto manager = make_manager();
+    ASSERT_TRUE(manager->init().ok());
+    manager->stop();
+    auto* store = manager->_local_stores.front();
+    const auto directory = store->get_spill_data_path("shutdown_query");
+    ASSERT_TRUE(create_empty_spill_test_file(directory + "/data").ok());
+    manager->delete_query_spill_directory("shutdown_query", store);
+    manager->stop();
+    EXPECT_TRUE(std::filesystem::exists(directory + "/data"));
+    manager.reset();
+    EXPECT_TRUE(std::filesystem::exists(directory + "/data"));
+    manager = make_manager();
+    ASSERT_TRUE(manager->init().ok());
+    manager->stop();
+    EXPECT_FALSE(std::filesystem::exists(directory));
+    const auto gc_root = manager->_local_stores.front()->get_spill_data_gc_path();
+    EXPECT_FALSE(std::filesystem::is_empty(gc_root));
+    manager->gc(10000);
+    // The first pass removes query directories; the next prunes their now-empty GC parent.
+    manager->gc(10000);
+    EXPECT_TRUE(std::filesystem::is_empty(gc_root));
+}
+
+TEST(SpillFileManagerTest, StartupDoesNotReuseRootWhenQuarantineFails) {
+    const std::string root = "./ut_dir/spill_startup_rename_failure";
+    auto* fs = io::global_local_filesystem().get();
+    ASSERT_TRUE(fs->delete_directory(root).ok());
+    ASSERT_TRUE(fs->create_directory(root + "/spill", false).ok());
+    Defer cleanup {
+            [&]() { WARN_IF_ERROR(fs->delete_directory(root), "clean rename failure test"); }};
+    // spill_gc is a file, so renaming the active root underneath it must fail with ENOTDIR.
+    ASSERT_TRUE(create_empty_spill_test_file(root + "/spill_gc").ok());
+    std::unordered_map<std::string, std::unique_ptr<SpillDataDir>> stores;
+    stores.emplace(root, std::make_unique<LocalSpillDataDir>(root, 128L * 1024 * 1024));
+    auto manager = std::make_unique<SpillFileManager>(std::move(stores));
+    auto status = manager->init();
+    EXPECT_FALSE(status.ok())
+            << "startup must not silently reuse a spill root it could not quarantine";
+    EXPECT_TRUE(std::filesystem::exists(root + "/spill"));
 }
 
 } // namespace doris::vectorized
