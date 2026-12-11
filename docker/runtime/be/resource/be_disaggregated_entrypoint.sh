@@ -608,6 +608,26 @@ function post_exit() {
 # scripts start position.
 exit_if_terminating_sentinel_exists
 
+# The preStop hook (*_prestop.sh) creates this marker before it stops the main
+# process and removes it when it is done. Once the main process has exited, wait
+# (bounded) for a running hook to finish so the container does not exit underneath
+# it: kubelet would SIGKILL the hook and record "PreStopHook failed" (exit 137)
+# even though the stop itself succeeded.
+PRESTOP_MARKER=${DORIS_PRESTOP_MARKER:-/tmp/.doris_prestop_running}
+PRESTOP_WAIT_TIMEOUT=${PRESTOP_WAIT_TIMEOUT:-10}
+wait_for_prestop_hook()
+{
+    local ticks=0
+    local max_ticks=$((PRESTOP_WAIT_TIMEOUT * 2))
+    while [[ -e "$PRESTOP_MARKER" && $ticks -lt $max_ticks ]]; do
+        sleep 0.5
+        ticks=$((ticks + 1))
+    done
+    if [[ -e "$PRESTOP_MARKER" ]]; then
+        log_stderr "[warn] preStop hook still running after ${PRESTOP_WAIT_TIMEOUT}s, exit anyway."
+    fi
+}
+
 fe_addrs=$1
 if [[ "x$fe_addrs" == "x" ]]; then
     echo "need fe address as paramter!"
@@ -645,5 +665,6 @@ ulimit -c unlimited
 log_stderr "run start_be.sh"
 # the server will start in the current terminal session, and the log output and console interaction will be printed to that terminal
 $DORIS_HOME/bin/start_be.sh --console
+wait_for_prestop_hook
 log_stderr "run post_exit"
 post_exit

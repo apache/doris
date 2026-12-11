@@ -56,4 +56,9 @@ eval echo "[be_disaggregated_prestop.sh] ${kill_time} kubelet kill call the be_d
 #eval echo "[be_disaggregated_prestop.sh] ${kill_time} kubelet kill call the be_prestop.sh to stop be service." 2>&1
 eval echo "[be_disaggregated_prestop.sh] ${kill_time} kubelet kill call the be_disaggregated_prestop.sh to stop be service ." >> "/proc/1/fd/1"
 
+# Mark the hook as running so the entrypoint (PID 1) waits for us once the main
+# process exits, instead of the container going away and SIGKILLing this hook.
+PRESTOP_MARKER=${DORIS_PRESTOP_MARKER:-/tmp/.doris_prestop_running}
+touch "$PRESTOP_MARKER" 2>/dev/null
+trap 'rm -f "$PRESTOP_MARKER"' EXIT
 $DORIS_HOME/bin/stop_be.sh --grace
