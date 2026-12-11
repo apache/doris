@@ -25,7 +25,6 @@ import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.properties.PhysicalProperties;
-import org.apache.doris.nereids.rules.rewrite.CheckPrivileges;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
@@ -43,8 +42,9 @@ import java.util.stream.Collectors;
  * stored SQL reads the way it was validated. The query is analyzed as {@link BindRelation} analyzes the Doris SQL of a
  * view read through its metadata: parsed under the default SQL mode, a query and nothing else, its names resolved in
  * the view's saved namespace ({@link BindRelation#qualifyConnectorView}), with the view itself on the expansion path,
- * so that a query that reads the view, directly or through other views, fails as a cycle. The caller's privileges are
- * checked on what it reads, as a read of the view checks them.
+ * so that a query that reads the view, directly or through other views, fails as a cycle. It is then rewritten as a
+ * read is before it runs, which checks the caller's privileges on what it reads, as a read of the view checks them, and
+ * refuses what a read refuses there, such as an IN subquery over a bitmap that refers to the outer query.
  *
  * <p>Its output must then match the view's declared columns: as many columns, each named like the declared column at
  * its position (ignoring case), each of a type that is the declared one or widens to it by the rule of the read
@@ -76,17 +76,18 @@ public final class ExternalViewDialectValidator {
         statement.enterExternalView(identity);
         Function<List<String>, List<String>> previous = statement.exchangeExternalViewQualifier(
                 names -> BindRelation.qualifyConnectorView(metadata, viewName, currentCatalog, names));
-        Plan analyzed;
+        Plan rewritten;
         try {
-            NereidsPlanner planner = new NereidsPlanner(statement);
-            analyzed = planner.planWithLock(parsed, PhysicalProperties.ANY, ExplainLevel.ANALYZED_PLAN);
-            new CheckPrivileges().rewriteRoot(analyzed, planner.getCascadesContext().getCurrentJobContext());
+            // Rewritten, not only analyzed: the rewrite checks privileges after it unnests subqueries, as for a read,
+            // so the left operand of an IN subquery, which the analyzed plan keeps only in its apply node, is checked.
+            rewritten = new NereidsPlanner(statement).planWithLock(parsed, PhysicalProperties.ANY,
+                    ExplainLevel.REWRITTEN_PLAN);
         } finally {
             statement.exchangeExternalViewQualifier(previous);
             statement.leaveExternalView(identity);
         }
         checkDeclaredColumns(viewName, ConnectorColumnConverter.convertColumns(metadata.columns()),
-                analyzed.getOutput());
+                rewritten.getOutput());
     }
 
     /** Checks the output of the query against the declared columns, as {@link #validate} describes. */

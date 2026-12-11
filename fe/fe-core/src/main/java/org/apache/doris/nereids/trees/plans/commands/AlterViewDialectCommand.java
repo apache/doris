@@ -106,12 +106,17 @@ public class AlterViewDialectCommand extends Command implements ForwardWithSync 
 
     /**
      * Checks that the view is versioned, that it stores Doris SQL for a MODIFY and none for an ADD, and that its SQL
-     * can be read. A view read as its single stored definition has no version to base the new one on.
+     * can be read. A view read as its single stored definition has no version to base the new one on, and a read
+     * refuses a view that requires definer rights, so Doris SQL stored in one would never run.
      */
     void checkStoredDialects(ConnectorViewMetadata metadata) {
         if (metadata.version() == null) {
             throw new AnalysisException("View " + displayName() + " is not versioned, so it cannot store SQL per "
                     + "dialect");
+        }
+        if (metadata.requiresDefinerRights()) {
+            throw new AnalysisException("View " + displayName() + " requires definer rights, which Doris does not "
+                    + "support, so it cannot read Doris SQL stored in it");
         }
         ExternalViewDialect.Selection stored = ExternalViewDialect.storedDoris(metadata);
         if (stored.diagnostic() != null) {

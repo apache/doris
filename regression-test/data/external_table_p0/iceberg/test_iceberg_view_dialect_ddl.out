@@ -38,6 +38,9 @@ ddl_refused	ICEBERG_VIEW	1	spark	false	SELECT CAST(7 AS INT) AS declared_col	Vie
 -- !refused_metadata --
 1	1	1	1	0	1	1 declared_col	spark: SELECT CAST(7 AS INT) AS declared_col	spark		doris_iceberg_view_ddl_p0
 
+-- !definer_metadata --
+1	1	1	1	0	1	1 declared_col	spark: SELECT CAST(7 AS INT) AS declared_col	spark		doris_iceberg_view_ddl_p0
+
 -- !priv_select --
 1	15.00
 2	3.00

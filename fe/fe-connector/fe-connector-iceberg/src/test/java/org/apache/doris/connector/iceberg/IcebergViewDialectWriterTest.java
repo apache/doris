@@ -236,9 +236,9 @@ public class IcebergViewDialectWriterTest {
 
         DorisConnectorException e = Assertions.assertThrows(DorisConnectorException.class,
                 () -> metadata().alterViewDialect(null, "db1", "v1", change(Operation.ADD, DORIS_SQL, validated)));
-        Assertions.assertEquals("View db1.v1 changed after the query was validated against its version 1 ("
-                + validated.revision() + "): it is now at version 2 (" + spark.metadataFileLocation()
-                + "). Run the statement again", e.getMessage());
+        // The message names versions, not the metadata locations: the SPI keeps a revision out of what users read.
+        Assertions.assertEquals("View db1.v1 changed after the query was validated against its version 1: it is now at "
+                + "version 2. Run the statement again", e.getMessage());
         Assertions.assertEquals(spark.metadataFileLocation(), current().metadataFileLocation());
     }
 
@@ -258,9 +258,8 @@ public class IcebergViewDialectWriterTest {
 
         DorisConnectorException e = Assertions.assertThrows(DorisConnectorException.class,
                 () -> metadata().alterViewDialect(null, "db1", "v1", change(Operation.ADD, DORIS_SQL, validated)));
-        Assertions.assertEquals("View db1.v1 changed after the query was validated against its version 2 ("
-                + validated.revision() + "): it is now at version 2 (" + rolledBack.metadataFileLocation()
-                + "). Run the statement again", e.getMessage());
+        Assertions.assertEquals("View db1.v1 changed after the query was validated against its version 2: another "
+                + "commit replaced its metadata, which is also at version 2. Run the statement again", e.getMessage());
         Assertions.assertEquals(rolledBack.metadataFileLocation(), current().metadataFileLocation());
     }
 
@@ -277,8 +276,8 @@ public class IcebergViewDialectWriterTest {
         createView(sql("spark", SPARK_SQL), sql("trino", TRINO_SQL));
         DorisConnectorException recreated = Assertions.assertThrows(DorisConnectorException.class,
                 () -> metadata().alterViewDialect(null, "db1", "v1", change(Operation.ADD, DORIS_SQL, validated)));
-        Assertions.assertTrue(recreated.getMessage().endsWith(" of a view that was created again. Run the statement "
-                + "again"), recreated.getMessage());
+        Assertions.assertEquals("View db1.v1 changed after the query was validated against its version 1: it is now at "
+                + "version 1 of a view that was created again. Run the statement again", recreated.getMessage());
         Assertions.assertEquals(List.of("spark: " + SPARK_SQL, "trino: " + TRINO_SQL),
                 sqlOf(current().currentVersion()));
     }

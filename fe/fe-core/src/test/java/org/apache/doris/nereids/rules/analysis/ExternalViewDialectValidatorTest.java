@@ -52,6 +52,9 @@ class ExternalViewDialectValidatorTest extends TestWithFeService {
         createDatabase("db2");
         createTable("CREATE TABLE db1.orders (customer_id BIGINT, amount DECIMAL(10, 2)) ENGINE=OLAP "
                 + "DISTRIBUTED BY HASH(customer_id) BUCKETS 1 PROPERTIES (\"replication_num\" = \"1\")");
+        createTable("CREATE TABLE db1.customer_tags (customer_id BIGINT, tags BITMAP BITMAP_UNION) ENGINE=OLAP "
+                + "AGGREGATE KEY(customer_id) DISTRIBUTED BY HASH(customer_id) BUCKETS 1 "
+                + "PROPERTIES (\"replication_num\" = \"1\")");
         connectContext.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
     }
 
@@ -136,6 +139,12 @@ class ExternalViewDialectValidatorTest extends TestWithFeService {
         // Names compare ignoring case, and a type that widens to the declared one is accepted.
         createStatementCtx("ALTER VIEW lake.lake_db.v ADD DIALECT AS SELECT 1");
         validate(view(SPARK), "SELECT CAST(customer_id AS INT) AS CUSTOMER_ID, amount AS Amount FROM orders");
+
+        // The output is read from the rewritten plan, which keeps the names the query gives it, also through a CTE
+        // that the rewrite inlines.
+        createStatementCtx("ALTER VIEW lake.lake_db.v ADD DIALECT AS SELECT 1");
+        validate(view(SPARK), "WITH s AS (SELECT customer_id, amount FROM orders) SELECT customer_id, "
+                + "CAST(SUM(amount) AS DECIMAL(20, 2)) AS amount FROM s GROUP BY customer_id");
     }
 
     @Test
@@ -198,5 +207,46 @@ class ExternalViewDialectValidatorTest extends TestWithFeService {
         } finally {
             useUser("root");
         }
+    }
+
+    @Test
+    void theCallerNeedsSelectOnTheColumnAnInSubqueryCompares() throws Exception {
+        // WHY: a read checks privileges after it unnests subqueries, where the left operand of IN has become a join
+        // condition; the analyzed plan keeps that operand only in its apply node, whose compared expression the
+        // column check does not visit. MUTATION: check privileges on the analyzed plan -> amount is not checked -> red.
+        addUser("view_dialect_column_editor", true);
+        try {
+            grantPriv("GRANT SELECT_PRIV(customer_id) ON internal.db1.orders TO view_dialect_column_editor");
+            useUser("view_dialect_column_editor");
+            String probe = "SELECT customer_id, CAST(0 AS DECIMAL(20, 2)) AS amount FROM orders "
+                    + "WHERE amount IN (SELECT CAST(4.50 AS DECIMAL(10, 2)))";
+            createStatementCtx("ALTER VIEW lake.lake_db.v ADD DIALECT AS " + probe);
+            AnalysisException denied = Assertions.assertThrows(AnalysisException.class,
+                    () -> validate(view(SPARK), probe));
+            Assertions.assertTrue(denied.getMessage().contains("[internal].[db1].[orders].[amount]"),
+                    denied.getMessage());
+
+            // The same shape over the column the caller may read passes.
+            String granted = "SELECT customer_id, CAST(0 AS DECIMAL(20, 2)) AS amount FROM orders "
+                    + "WHERE customer_id IN (SELECT 1)";
+            createStatementCtx("ALTER VIEW lake.lake_db.v ADD DIALECT AS " + granted);
+            validate(view(SPARK), granted);
+        } finally {
+            useUser("root");
+        }
+    }
+
+    @Test
+    void queryThatAReadRefusesInItsRewriteIsRefused() {
+        // WHY: some queries pass the analysis and fail only when a read rewrites them, such as an IN subquery over a
+        // bitmap that refers to the outer query; stored, such SQL would fail every read. MUTATION: validate only the
+        // analyzed plan -> the query passes -> red.
+        String correlated = "SELECT customer_id, CAST(0 AS DECIMAL(20, 2)) AS amount FROM orders o "
+                + "WHERE customer_id IN (SELECT tags FROM customer_tags t WHERE t.customer_id = o.customer_id)";
+        createStatementCtx("ALTER VIEW lake.lake_db.v ADD DIALECT AS " + correlated);
+        AnalysisException refused = Assertions.assertThrows(AnalysisException.class,
+                () -> validate(view(SPARK), correlated));
+        Assertions.assertTrue(refused.getMessage().contains("In bitmap does not support correlated subquery"),
+                refused.getMessage());
     }
 }

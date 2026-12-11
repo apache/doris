@@ -82,7 +82,9 @@ suite("test_iceberg_view_dialect_ddl", "p0,external,iceberg,external_docker,exte
 
     // An Iceberg view registered the way Iceberg's HiveCatalog does: a VIRTUAL_VIEW entry whose view text is a copy of
     // one SQL, marked ICEBERG-VIEW and pointing to the view's metadata file, which Spark wrote. Returns its UUID.
-    def icebergHmsView = { String name, String hiveSql, List representations, Map viewSchema, Map extra = [:] ->
+    // extra goes into the view's version, metadataExtra into its metadata, such as its properties.
+    def icebergHmsView = { String name, String hiveSql, List representations, Map viewSchema, Map extra = [:],
+            Map metadataExtra = [:] ->
         hive_docker "DROP VIEW IF EXISTS ${viewDb}.${name}"
         hive_docker "CREATE VIEW ${viewDb}.${name} AS ${hiveSql}"
         String warehouse = "/user/hive/warehouse/${viewDb}.db"
@@ -91,7 +93,7 @@ suite("test_iceberg_view_dialect_ddl", "p0,external,iceberg,external_docker,exte
         def version = viewVersion(representations, extra)
         def viewMetadata = ["format-version": 1, "view-uuid": uuid, location: "${hdfs}${warehouse}/${name}",
                             schemas: [viewSchema], "current-version-id": 1, versions: [version],
-                            "version-log": [["version-id": 1, "timestamp-ms": version["timestamp-ms"]]]]
+                            "version-log": [["version-id": 1, "timestamp-ms": version["timestamp-ms"]]]] + metadataExtra
         String destination = request("PUT", "${webHdfs}${metadataPath}?op=CREATE&overwrite=true&user.name=hive",
                 null, [307])
         request("PUT", destination, viewMetadata, [201])
@@ -157,6 +159,11 @@ suite("test_iceberg_view_dialect_ddl", "p0,external,iceberg,external_docker,exte
         DUPLICATE KEY(customer_id) DISTRIBUTED BY HASH(customer_id) BUCKETS 1 PROPERTIES ('replication_num' = '1')
     """
     sql "INSERT INTO internal.${internalDb}.orders VALUES (1, 10.50), (1, 4.50), (2, 3.00)"
+    sql "DROP TABLE IF EXISTS internal.${internalDb}.customer_tags"
+    sql """
+        CREATE TABLE internal.${internalDb}.customer_tags (customer_id BIGINT, tags BITMAP BITMAP_UNION)
+        AGGREGATE KEY(customer_id) DISTRIBUTED BY HASH(customer_id) BUCKETS 1 PROPERTIES ('replication_num' = '1')
+    """
     sql "DROP VIEW IF EXISTS internal.${internalDb}.doris_view"
     sql "CREATE VIEW internal.${internalDb}.doris_view AS SELECT CAST(1 AS INT) AS declared_col"
 
@@ -176,6 +183,8 @@ suite("test_iceberg_view_dialect_ddl", "p0,external,iceberg,external_docker,exte
             ["default-catalog": "spark_cat", "default-namespace": [internalDb]])
     icebergHmsView("ddl_priv", "SELECT CAST(1 AS BIGINT) AS customer_id, CAST(0 AS DECIMAL(20, 2)) AS amount",
             [sparkOrders], ordersSchema, ["default-catalog": "spark_cat", "default-namespace": [internalDb]])
+    String definerUuid = icebergHmsView("ddl_definer", "SELECT CAST(7 AS INT) AS declared_col", [sparkSql],
+            schemaOf("declared_col"), [:], [properties: [security: "definer"]])
     hive_docker "CREATE VIEW ${viewDb}.traditional_view AS SELECT CAST(9 AS INT) AS hive_value"
 
     String hmsProps = "'type' = 'iceberg', 'iceberg.catalog.type' = 'hms', 'hive.metastore.uris' = '${hmsUri}', " +
@@ -251,7 +260,11 @@ suite("test_iceberg_view_dialect_ddl", "p0,external,iceberg,external_docker,exte
             ["SELECT CAST(1 AS BIGINT) AS declared_col", "which does not widen to its type INT"],
             ["SELECT declared_col FROM ddl_refused", "Circular external view reference"],
             ["SELECT declared_col FROM ddl_reader", "Circular external view reference"],
-            ["SELECT declared_col FROM missing_view", "does not exist"]]
+            ["SELECT declared_col FROM missing_view", "does not exist"],
+            // Passes the analysis; a read's rewrite refuses it, and so does the statement.
+            ["SELECT CAST(1 AS INT) AS declared_col FROM spark_cat.${internalDb}.orders o WHERE customer_id IN " +
+                     "(SELECT tags FROM spark_cat.${internalDb}.customer_tags t WHERE t.customer_id = o.customer_id)",
+             "In bitmap does not support correlated subquery"]]
     for (def query : refused) {
         test {
             sql "ALTER VIEW ${v}.ddl_refused ADD DIALECT AS ${query[0]}"
@@ -262,6 +275,12 @@ suite("test_iceberg_view_dialect_ddl", "p0,external,iceberg,external_docker,exte
     metadataProbe("refused_metadata", "ddl_refused", refusedUuid)
 
     // ---------- Refused targets ----------
+    // A read refuses a view that requires definer rights, so Doris SQL stored in it would never run.
+    test {
+        sql "ALTER VIEW ${v}.ddl_definer ADD DIALECT AS SELECT CAST(1 AS INT) AS declared_col"
+        exception "View ${v}.ddl_definer requires definer rights, which Doris does not support"
+    }
+    metadataProbe("definer_metadata", "ddl_definer", definerUuid)
     // A traditional Hive view is read as its single stored definition, without versions.
     test {
         sql "ALTER VIEW ${v}.traditional_view ADD DIALECT AS SELECT CAST(9 AS INT) AS hive_value"
@@ -321,6 +340,15 @@ suite("test_iceberg_view_dialect_ddl", "p0,external,iceberg,external_docker,exte
         test {
             sql privSql
             exception "orders"
+        }
+    }
+    // SELECT on one column: a query that compares another column in an IN subquery is checked on it as well.
+    sql "GRANT SELECT_PRIV(customer_id) ON internal.${internalDb}.orders TO ${editor}"
+    connect(editor, password, context.config.jdbcUrl) {
+        test {
+            sql "ALTER VIEW ${v}.ddl_priv ADD DIALECT AS SELECT customer_id, CAST(0 AS DECIMAL(20, 2)) AS amount " +
+                    "FROM orders WHERE amount IN (SELECT CAST(4.50 AS DECIMAL(10, 2)))"
+            exception "[internal].[${internalDb}].[orders].[amount]"
         }
     }
     sql "GRANT SELECT_PRIV ON internal.${internalDb}.orders TO ${editor}"
