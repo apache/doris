@@ -19,6 +19,7 @@ package org.apache.doris.nereids.rules.exploration.mv;
 
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.Pair;
+import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.PlannerHook;
 import org.apache.doris.nereids.StatementContext;
@@ -205,16 +206,35 @@ public class MaterializedViewUtils {
     }
 
     /**
-     * Check the partition expression date_trunc num is valid or not
+     * Check that each partition expression has at most one date_trunc, all tracked base partition
+     * columns with date_trunc use the same time unit, and multiple references to the same base table
+     * agree on whether and how they truncate.
      */
     private static boolean checkPartitionRefExpression(Collection<RelatedTableColumnInfo> refExpressions) {
+        String expectedDateTruncUnit = null;
+        Map<BaseTableInfo, Optional<String>> originalTableUnits = new HashMap<>();
         for (RelatedTableColumnInfo tableColumnInfo : refExpressions) {
-            if (tableColumnInfo.getPartitionExpression().isPresent()) {
-                // If partition ref up expression is empty, return false directly
-                List<DateTrunc> dateTruncs =
-                        tableColumnInfo.getPartitionExpression().get().collectToList(DateTrunc.class::isInstance);
-                if (dateTruncs.size() > 1) {
+            Optional<String> unit = PartitionIncrementMaintainer.extractDateTruncUnit(tableColumnInfo);
+            if (unit == null) {
+                return false;
+            }
+            if (!tableColumnInfo.isFromTablePartitionColumn()) {
+                continue;
+            }
+            if (unit.isPresent()) {
+                if (expectedDateTruncUnit == null) {
+                    expectedDateTruncUnit = unit.get();
+                } else if (!expectedDateTruncUnit.equals(unit.get())) {
                     return false;
+                }
+            }
+            if (tableColumnInfo.isOriginalPartition()) {
+                BaseTableInfo tableInfo = tableColumnInfo.getTableInfo();
+                if (tableInfo != null) {
+                    Optional<String> previousUnit = originalTableUnits.putIfAbsent(tableInfo, unit);
+                    if (previousUnit != null && !previousUnit.equals(unit)) {
+                        return false;
+                    }
                 }
             }
         }

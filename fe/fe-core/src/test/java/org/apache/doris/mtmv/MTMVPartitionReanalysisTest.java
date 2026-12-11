@@ -212,6 +212,143 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
                 () -> MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false)));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRejectInconsistentDateTruncUnitsInUnion(boolean sameTable) throws Exception {
+        String left = "union_unit_left_" + sameTable;
+        String right = sameTable ? left : "union_unit_right_false";
+        createDateSource(left);
+        if (!sameTable) {
+            createDateSource(right);
+        }
+        String view = "union_unit_view_" + sameTable;
+        String mvName = "union_unit_mv_" + sameTable;
+        String firstBranch = "SELECT date_trunc(dt, 'day') AS q, v FROM " + left;
+        createView("CREATE VIEW " + view + " AS " + firstBranch
+                + " UNION ALL SELECT date_trunc(dt, 'day') AS q, v FROM " + right);
+        MTMV mv = createPartitionedMv(mvName, "q", "SELECT q, v FROM " + view);
+
+        // Matching unit across both branches still reanalyzes cleanly.
+        MTMVPartitionInfo ok = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false)).getMvPartitionInfo();
+        Assertions.assertEquals("q", ok.getPartitionCol());
+
+        // Changing one branch to MONTH must be rejected during both reanalysis and CREATE.
+        executeNereidsSql("ALTER VIEW " + view + " AS " + firstBranch
+                + " UNION ALL SELECT date_trunc(dt, 'month') AS q, v FROM " + right);
+        Assertions.assertThrows(JobException.class,
+                () -> MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false)));
+        Assertions.assertThrows(Exception.class,
+                () -> createPartitionedMv(mvName + "_create_fail", "q", "SELECT q, v FROM " + view));
+
+        // Mixing bare DATETIME with date_trunc('day') across UNION ALL branches must also be rejected.
+        executeNereidsSql("ALTER VIEW " + view + " AS " + firstBranch
+                + " UNION ALL SELECT dt AS q, v FROM " + right);
+        Assertions.assertThrows(JobException.class,
+                () -> MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false)));
+        Assertions.assertThrows(Exception.class,
+                () -> createPartitionedMv(mvName + "_bare_fail", "q", "SELECT q, v FROM " + view));
+    }
+
+    @Test
+    void testRejectInconsistentDateTruncUnitsInSharedCteUnion() throws Exception {
+        createDateSource("cte_union_source");
+        String view = "cte_union_view";
+        createView("CREATE VIEW " + view + " AS WITH c AS (SELECT dt, v FROM cte_union_source) "
+                + "SELECT date_trunc(dt, 'day') AS q, v FROM c "
+                + "UNION ALL SELECT date_trunc(dt, 'day') AS q, v FROM c");
+        MTMV mv = createPartitionedMv("cte_union_mv", "q", "SELECT q, v FROM " + view);
+        executeNereidsSql("ALTER VIEW " + view + " AS WITH c AS (SELECT dt, v FROM cte_union_source) "
+                + "SELECT date_trunc(dt, 'day') AS q, v FROM c "
+                + "UNION ALL SELECT date_trunc(dt, 'month') AS q, v FROM c");
+        Assertions.assertThrows(JobException.class,
+                () -> MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false)));
+    }
+
+    @Test
+    void testRejectConflictingDateTruncInCteSelfJoin() throws Exception {
+        createDateSource("cte_join_source");
+        String view = "cte_join_view";
+        createView("CREATE VIEW " + view + " AS WITH c AS ("
+                + "SELECT date_trunc(dt, 'day') AS m, date_trunc(dt, 'day') AS d, v "
+                + "FROM cte_join_source GROUP BY dt, v) "
+                + "SELECT a.d AS q, a.v FROM c a JOIN c b ON a.d = b.m");
+        MTMV mv = createPartitionedMv("cte_join_mv", "q", "SELECT q, v FROM " + view);
+
+        // Consistent DAY truncations across both CTE consumers still pass reanalysis.
+        MTMVPartitionInfo ok = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false)).getMvPartitionInfo();
+        Assertions.assertEquals("q", ok.getPartitionCol());
+
+        // Altering m to MONTH conflicts with d's DAY truncation on the shared CTE producer slot.
+        executeNereidsSql("ALTER VIEW " + view + " AS WITH c AS ("
+                + "SELECT date_trunc(dt, 'month') AS m, date_trunc(dt, 'day') AS d, v "
+                + "FROM cte_join_source GROUP BY dt, v) "
+                + "SELECT a.d AS q, a.v FROM c a JOIN c b ON a.d = b.m");
+        Assertions.assertThrows(JobException.class,
+                () -> MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false)));
+    }
+
+    @Test
+    void testUnionWithInnerJoinDerivedPartitionKey() throws Exception {
+        createDateSource("union_join_a");
+        createDateSource("union_join_b");
+        createDateSource("union_join_c");
+        MTMV mv = createPartitionedMv("union_join_mv", "q",
+                "SELECT a.q, b.v FROM (SELECT date_trunc(dt, 'day') AS q FROM union_join_a) a "
+                        + "JOIN union_join_b b ON b.dt = a.q "
+                        + "UNION ALL SELECT date_trunc(c.dt, 'day') AS q, c.v FROM union_join_c c");
+        MTMVPartitionInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false))
+                .getMvPartitionInfo();
+        Assertions.assertEquals("q", analyzed.getPartitionCol());
+        Assertions.assertEquals(3, analyzed.getPctInfos().size());
+    }
+
+    @Test
+    void testDateV2DayTruncIdentityInUnion() throws Exception {
+        for (String table : ImmutableList.of("datev2_union_a", "datev2_union_b")) {
+            createTable("CREATE TABLE " + table + " (d DATE NOT NULL, v VARCHAR(10)) "
+                    + "DUPLICATE KEY(d) PARTITION BY RANGE(d) "
+                    + "(PARTITION p1 VALUES [('2024-01-01'), ('2024-01-02'))) "
+                    + "DISTRIBUTED BY HASH(d) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        }
+        MTMV mv = createPartitionedMv("datev2_union_mv", "q",
+                "SELECT date_trunc(d, 'day') AS q, v FROM datev2_union_a "
+                        + "UNION ALL SELECT d AS q, v FROM datev2_union_b");
+        MTMVPartitionInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false))
+                .getMvPartitionInfo();
+        Assertions.assertEquals("q", analyzed.getPartitionCol());
+        Assertions.assertEquals(2, analyzed.getPctInfos().size());
+    }
+
+    @Test
+    void testJoinWithEqualDayAndBarePartitionKeys() throws Exception {
+        createDateSource("eq_join_a");
+        createDateSource("eq_join_b");
+        MTMV mv = createPartitionedMv("eq_join_mv", "q",
+                "SELECT a.q, a.dt, b.v FROM (SELECT date_trunc(dt, 'day') AS q, dt FROM eq_join_a) a "
+                        + "JOIN eq_join_b b ON a.q = b.dt AND a.dt = b.dt");
+        MTMVPartitionInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false))
+                .getMvPartitionInfo();
+        Assertions.assertEquals("q", analyzed.getPartitionCol());
+        Assertions.assertEquals(2, analyzed.getPctInfos().size());
+    }
+
+    @Test
+    void testJoinOfDayUnionAndBareUnionOverSameTables() throws Exception {
+        createDateSource("same_tbl_union_t");
+        createDateSource("same_tbl_union_u");
+        MTMV mv = createPartitionedMv("same_tbl_union_join_mv", "q",
+                "SELECT a.q, b.v FROM ("
+                        + "SELECT date_trunc(dt, 'day') AS q FROM same_tbl_union_t "
+                        + "UNION ALL SELECT date_trunc(dt, 'day') AS q FROM same_tbl_union_u) a "
+                        + "JOIN ("
+                        + "SELECT dt, v FROM same_tbl_union_t "
+                        + "UNION ALL SELECT dt, v FROM same_tbl_union_u) b ON a.q = b.dt");
+        MTMVPartitionInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, false))
+                .getMvPartitionInfo();
+        Assertions.assertEquals("q", analyzed.getPartitionCol());
+        Assertions.assertEquals(2, analyzed.getPctInfos().size());
+    }
+
     private void createDateSource(String table) throws Exception {
         createTable("CREATE TABLE " + table + " (dt DATETIME NOT NULL, v VARCHAR(10)) "
                 + "DUPLICATE KEY(dt) PARTITION BY RANGE(dt) "
