@@ -73,22 +73,19 @@ suite("test_runtime_filter_on_exchange", "p0") {
         }
     }
 
-    // Delay the one-row build input while the probe scan fills the exchange queues.
-    // Scan RFs remain enabled: positive receiver counters prove that rows which escaped
-    // scan filtering are pruned at the exchange, rather than only checking the final join.
-    String delayedBuildQuery = """select count(*), sum(f.id), sum(f.v)
-            from rf_exchange_fact f join [shuffle]
-                 (select k + cast(sleep(2) as bigint) as k from rf_exchange_dim) d on f.k = d.k"""
+    // Check SQL results and receiver wait/profile wiring without assuming probe startup time.
+    // QueuedProbeBlockIsFilteredAfterPublicationAndProfile controls probe output before RF
+    // publication and verifies positive receiver input/filter counters in the BE unit fixture.
+    String profileQuery = """select count(*), sum(f.id), sum(f.v)
+            from rf_exchange_fact f join [shuffle] rf_exchange_dim d on f.k = d.k"""
     sql "set enable_profile = true"
     sql "set profile_level = 2"
     sql "set runtime_filter_type = 'IN'"
-    // Let the scan's budget expire during the delayed build. The receiver starts its wait
-    // once the build dependency is ready, so it can filter probe blocks already queued.
     sql "set runtime_filter_wait_time_ms = 1500"
     for (boolean enabled : [false, true]) {
         sql "set enable_runtime_filter_on_exchange = ${enabled}"
         String token = "rf_exchange_${enabled}_${UUID.randomUUID()}"
-        order_qt_delayed "/* ${token} */ ${delayedBuildQuery}"
+        order_qt_delayed "/* ${token} */ ${profileQuery}"
         String profile = new ProfileAction(context).getProfileBySql(token, ['EXCHANGE_OPERATOR'])
         boolean receiver = false
         boolean receiverWaitEnabled = false
@@ -117,8 +114,10 @@ suite("test_runtime_filter_on_exchange", "p0") {
             if (!receiverWaitEnabled) {
                 throw new IllegalStateException("Receiver RF did not wait: ${profile}")
             }
-            if (!inputRows.any { it > 0 } || !filteredRows.any { it > 0 }) {
-                throw new IllegalStateException("Receiver RF did not prune received rows: ${profile}")
+            // Early scan filtering can legitimately leave zero rows for the receiver to prune.
+            // Positive receiver pruning is checked with controlled input in the BE fixture.
+            if (inputRows.isEmpty() || filteredRows.isEmpty()) {
+                throw new IllegalStateException("Receiver RF counters are missing: ${profile}")
             }
         } else if (!inputRows.isEmpty() || !filteredRows.isEmpty()) {
             throw new IllegalStateException("Receiver RF counters exist with the option disabled: ${profile}")

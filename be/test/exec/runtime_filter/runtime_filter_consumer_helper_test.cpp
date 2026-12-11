@@ -21,6 +21,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <mutex>
 #include <thread>
 
 #include "common/object_pool.h"
@@ -298,6 +299,9 @@ TEST_F(RuntimeFilterConsumerHelperTest, ScanConsumerFiltersUnmarkedBlocksAndSkip
 }
 
 TEST_F(RuntimeFilterConsumerHelperTest, BoundedWaitStartsLocalAndGlobalFiltersTogether) {
+    // Keep enqueue and the explicit prerequisite polls ahead of the worker's first poll.
+    std::unique_lock<std::mutex> worker_lock(
+            ExecEnv::GetInstance()->runtime_filter_timer_queue()->cv_m);
     auto local = TRuntimeFilterDescBuilder(1).set_mode(true).add_planId_to_target_expr(0).build();
     auto global = TRuntimeFilterDescBuilder(2).set_mode(false).add_planId_to_target_expr(0).build();
     auto nonblocking =
@@ -317,7 +321,22 @@ TEST_F(RuntimeFilterConsumerHelperTest, BoundedWaitStartsLocalAndGlobalFiltersTo
     EXPECT_TRUE(dependencies[2]->ready());
     EXPECT_FALSE(dependencies[1]->ready());
 
+    const auto& local_timer = helper._consumers[0]->_filter_timer[0];
+    const auto& global_timer = helper._consumers[1]->_filter_timer[0];
+    EXPECT_FALSE(local_timer->ready_to_check_timeout());
+    EXPECT_FALSE(global_timer->ready_to_check_timeout());
+    const auto ready_at = MonotonicMillis();
     startup->set_ready();
+    ASSERT_TRUE(local_timer->ready_to_check_timeout());
+    // The global budget starts while the local dependency is still blocked.
+    ASSERT_TRUE(global_timer->ready_to_check_timeout());
+    EXPECT_GE(local_timer->wait_start_time(), ready_at);
+    EXPECT_GE(global_timer->wait_start_time(), ready_at);
+    EXPECT_FALSE(dependencies[0]->ready());
+    EXPECT_FALSE(dependencies[1]->ready());
+
+    global_timer->_wait_start_time = MonotonicMillis() - global_timer->wait_time_ms() - 1;
+    worker_lock.unlock();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (!dependencies[1]->ready() && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
