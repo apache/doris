@@ -39,11 +39,9 @@ class VTopNPred : public VExpr {
     ENABLE_FACTORY_CREATOR(VTopNPred);
 
 public:
-    VTopNPred(const TExprNode& node, int source_node_id, int target_node_id,
-              VExprContextSPtr target_ctx)
+    VTopNPred(const TExprNode& node, int source_node_id, VExprContextSPtr target_ctx)
             : VExpr(node),
               _source_node_id(source_node_id),
-              _target_node_id(target_node_id),
               _expr_name(fmt::format("VTopNPred(source_node_id={})", _source_node_id)),
               _target_ctx(std::move(target_ctx)) {}
     bool is_topn_filter() const override { return true; }
@@ -74,8 +72,7 @@ public:
 
     Status clone_node(VExprSPtr* cloned_expr) const override {
         DORIS_CHECK(cloned_expr != nullptr);
-        *cloned_expr = VTopNPred::create_shared(clone_texpr_node(), _source_node_id,
-                                                _target_node_id, nullptr);
+        *cloned_expr = VTopNPred::create_shared(clone_texpr_node(), _source_node_id, nullptr);
         return Status::OK();
     }
 
@@ -306,7 +303,6 @@ private:
     }
 
     int _source_node_id;
-    int _target_node_id;
     std::string _expr_name;
     RuntimePredicate* _predicate = nullptr;
     FunctionBasePtr _function;
