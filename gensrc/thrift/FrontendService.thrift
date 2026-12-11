@@ -438,6 +438,8 @@ struct TMasterOpRequest {
     34: optional set<string> reserved_field_34
     35: optional bool reserved_field_35
     36: optional string connectingFeLocalResourceGroup
+    // Hash of the effective statement selected by the forwarding FE (including SQL conversion).
+    37: optional string sqlHash
 
     // selectdb cloud
     1000: optional string cloud_cluster

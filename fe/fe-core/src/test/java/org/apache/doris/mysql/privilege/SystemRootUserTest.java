@@ -21,10 +21,12 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.Command;
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 /**
  * Only the full identity root@'%' is the system root user. An account created as root@'<host>' is an
@@ -34,6 +36,7 @@ import org.junit.jupiter.api.Test;
 public class SystemRootUserTest extends TestWithFeService {
 
     private static final String HOST = "8.8.20.39";
+    private final StmtExecutor executor = Mockito.mock(StmtExecutor.class);
 
     @Override
     protected void runBeforeAll() throws Exception {
@@ -49,7 +52,7 @@ public class SystemRootUserTest extends TestWithFeService {
     }
 
     private void run(String sql) throws Exception {
-        ((Command) new NereidsParser().parseSingle(sql)).run(connectContext, null);
+        ((Command) new NereidsParser().parseSingle(sql)).run(connectContext, executor);
     }
 
     private void assertRejected(String sql, String expectedMessage) {

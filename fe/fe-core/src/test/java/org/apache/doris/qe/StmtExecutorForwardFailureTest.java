@@ -25,6 +25,7 @@ import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.SetOptionsCommand;
 import org.apache.doris.utframe.TestWithFeService;
 
+import org.apache.commons.codec.digest.DigestUtils;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedConstruction;
@@ -67,7 +68,9 @@ public class StmtExecutorForwardFailureTest extends TestWithFeService {
     @Test
     public void testSuccessfulForwardUpdatesSessionVariable() throws Exception {
         int originalTimeout = connectContext.getSessionVariable().getQueryTimeoutS();
+        String originalHash = connectContext.getSqlHash();
         String sql = "set global query_timeout = 123";
+        String sqlHash = DigestUtils.md5Hex(sql);
         StatementBase statement = new NereidsParser().parseSQL(sql).get(0);
         statement.setOrigStmt(new OriginStatement(sql, 0));
         StmtExecutor executor = new StmtExecutor(connectContext, statement);
@@ -75,13 +78,16 @@ public class StmtExecutorForwardFailureTest extends TestWithFeService {
         try (MockedConstruction<MasterOpExecutor> masters = Mockito.mockConstruction(MasterOpExecutor.class,
                 (master, construction) -> Mockito.when(master.getProxyStatus())
                         .thenReturn(QueryState.MysqlStateType.OK.name()))) {
+            connectContext.setSqlHash(sqlHash);
             Deencapsulation.invoke(executor, "forwardToMaster");
 
             Assertions.assertEquals(1, masters.constructed().size());
+            Mockito.verify(masters.constructed().get(0)).setSqlHash(sqlHash);
             Assertions.assertEquals(123, connectContext.getSessionVariable().getQueryTimeoutS());
             Assertions.assertEquals(QueryState.MysqlStateType.OK.name(), executor.getProxyStatus());
         } finally {
             connectContext.getSessionVariable().setQueryTimeoutS(originalTimeout);
+            connectContext.setSqlHash(originalHash);
         }
     }
 }

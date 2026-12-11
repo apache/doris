@@ -66,6 +66,28 @@ suite("test_sql_block_rule_set", "nonConcurrent") {
             }
             order_qt_hash_unchanged "SELECT @@sql_select_limit"
         }
+
+        // Exercise real COM_STMT_PREPARE / COM_STMT_EXECUTE, not client-side substitution.
+        String preparedUrl = getServerPrepareJdbcUrl(context.config.jdbcUrl, "regression_test", false) +
+                "&emulateUnsupportedPstmts=false"
+        connect(user, password, preparedUrl) {
+            sql "SET sql_select_limit=100"
+            def connection = context.getConnection()
+            connection.prepareStatement(blockedSql).withCloseable { blocked ->
+                assertTrue(blocked instanceof com.mysql.cj.jdbc.ServerPreparedStatement)
+                sql "SET query_timeout=300"
+                // TestAction accepts SQL text only; use the binary prepared-statement API for this error.
+                def error = org.junit.jupiter.api.Assertions.assertThrows(java.sql.SQLException.class,
+                        { blocked.execute() } as org.junit.jupiter.api.function.Executable)
+                assertTrue(error.message.contains("sql match hash sql block rule: test_set_hash_rule"))
+                order_qt_prepared_hash_unchanged "SELECT @@sql_select_limit"
+            }
+            connection.prepareStatement("SET sql_select_limit=200").withCloseable { allowed ->
+                assertTrue(allowed instanceof com.mysql.cj.jdbc.ServerPreparedStatement)
+                allowed.execute()
+                order_qt_prepared_unmatched_set "SELECT @@sql_select_limit"
+            }
+        }
     } finally {
         sql "DROP SQL_BLOCK_RULE IF EXISTS test_set_regex_rule, test_set_hash_rule"
         sql "DROP USER IF EXISTS '${user}'"

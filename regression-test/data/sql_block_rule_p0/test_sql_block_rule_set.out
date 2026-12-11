@@ -17,3 +17,9 @@ test_set_hash_rule	NULL	cff4b31b9ac3418eb56a6459783f442d	0	0	0	false	true	false
 -- !hash_unchanged --
 100
 
+-- !prepared_hash_unchanged --
+100
+
+-- !prepared_unmatched_set --
+200
+
