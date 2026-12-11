@@ -262,27 +262,28 @@ suite("test_iceberg_view_dialect_ddl", "p0,external,iceberg,external_docker,exte
     metadataProbe("refused_metadata", "ddl_refused", refusedUuid)
 
     // ---------- Refused targets ----------
+    // A traditional Hive view is read as its single stored definition, without versions.
     test {
         sql "ALTER VIEW ${v}.traditional_view ADD DIALECT AS SELECT CAST(9 AS INT) AS hive_value"
-        exception "is a Hive view; only Iceberg views store dialects"
+        exception "View ${v}.traditional_view is not versioned, so it cannot store SQL per dialect"
     }
     test {
         sql "ALTER VIEW ${v}.ddl_table ADD DIALECT AS SELECT CAST(1 AS INT) AS k"
-        exception "is not an Iceberg view"
+        exception "${v}.ddl_table is not a view"
     }
     test {
         sql "ALTER VIEW internal.${internalDb}.doris_view ADD DIALECT AS SELECT CAST(1 AS INT) AS declared_col"
         exception "is a Doris view; use ALTER VIEW ... AS to change its query"
     }
-    String requires = "requires an Iceberg catalog with 'iceberg.catalog.type' = 'hms' and " +
-            "'iceberg.view.dialect-mode' = 'true'"
+    // Only an Iceberg HMS catalog in dialect mode declares that it writes view dialects.
+    String unsupported = "does not support ALTER VIEW ... ADD DIALECT"
     test {
         sql "ALTER VIEW ${hmsOff}.${viewDb}.ddl_refused ADD DIALECT AS SELECT CAST(1 AS INT) AS declared_col"
-        exception "${requires}; catalog ${hmsOff} is not one"
+        exception "Catalog ${hmsOff} ${unsupported}"
     }
     test {
         sql "ALTER VIEW ${hive}.${viewDb}.ddl_refused ADD DIALECT AS SELECT CAST(1 AS INT) AS declared_col"
-        exception "use an Iceberg catalog on the same Hive Metastore"
+        exception "Catalog ${hive} ${unsupported}"
     }
     // An Iceberg REST commit asserts only the view's UUID, so a REST catalog is refused even in dialect mode.
     String restViews = "${rest}/namespaces/${viewDb}/views"
@@ -298,7 +299,7 @@ suite("test_iceberg_view_dialect_ddl", "p0,external,iceberg,external_docker,exte
             'iceberg.view.dialect-mode' = 'true')"""
     test {
         sql "ALTER VIEW ${restCatalog}.${viewDb}.ddl_rest ADD DIALECT AS SELECT CAST(1 AS INT) AS declared_col"
-        exception "${requires}; catalog ${restCatalog} is not one"
+        exception "Catalog ${restCatalog} ${unsupported}"
     }
 
     // ---------- Privileges: ALTER on the view, and SELECT on what the query reads ----------

@@ -39,8 +39,7 @@ import java.util.List;
 import java.util.Map;
 
 public class AlterViewDialectCommandTest {
-    private static final String REQUIRES = "ALTER VIEW ... ADD DIALECT requires an Iceberg catalog with "
-            + "'iceberg.catalog.type' = 'hms' and 'iceberg.view.dialect-mode' = 'true'; catalog lake is not one";
+    private static final String UNSUPPORTED = "Catalog lake does not support ALTER VIEW ... ADD DIALECT";
     private static final Representation SPARK = new Representation("sql", "spark", "SELECT 7 AS c");
 
     private static AlterViewDialectCommand parse(String sql) {
@@ -53,9 +52,8 @@ public class AlterViewDialectCommandTest {
         return new AlterViewDialectCommand(new TableNameInfo("lake", "lake_db", "v"), operation, "SELECT 42 AS c");
     }
 
-    private static PluginDrivenExternalCatalog catalog(String type, boolean writesDialects) {
+    private static PluginDrivenExternalCatalog catalog(boolean writesDialects) {
         PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
-        Mockito.when(catalog.getType()).thenReturn(type);
         Mockito.when(catalog.hasConnectorCapability(ConnectorCapability.SUPPORTS_VIEW_DIALECT_WRITE))
                 .thenReturn(writesDialects);
         return catalog;
@@ -68,10 +66,10 @@ public class AlterViewDialectCommandTest {
         return table;
     }
 
-    private static ConnectorViewMetadata icebergView(Representation... representations) {
+    private static ConnectorViewMetadata versionedView(Representation... representations) {
         return new ConnectorViewMetadata(ConnectorViewMetadata.Kind.ICEBERG_VIEW, "v", List.of("lake_db"),
                 List.of(), List.of(representations), new ConnectorViewMetadata.Version("uuid-1", 1, 0,
-                        "hdfs://warehouse/lake_db/v/metadata/00001-a.metadata.json", Map.of()),
+                        "revision-1", Map.of()),
                 null, List.of("lake_db"), null, Map.of(), List.of("spark"), null, false);
     }
 
@@ -100,29 +98,28 @@ public class AlterViewDialectCommandTest {
     @Test
     public void onlyAViewThatACatalogWritingDialectsReadsThroughItsMetadataIsChanged() {
         // WHY: every other object fails with its own reason before the query is analyzed or anything is written.
-        // MUTATION: drop a branch -> the object reaches the connector, which throws or, for REST, could overwrite a
-        // version another engine committed -> red.
+        // MUTATION: drop a branch -> the object reaches the connector, which throws, or whose commit may not protect
+        // a version another engine committed meanwhile -> red.
         AlterViewDialectCommand add = command(Operation.ADD);
-        PluginDrivenExternalCatalog writes = catalog("iceberg", true);
+        PluginDrivenExternalCatalog writes = catalog(true);
         AnalysisException dorisView = Assertions.assertThrows(AnalysisException.class,
                 () -> add.checkTarget(writes, Mockito.mock(View.class)));
         Assertions.assertEquals("lake.lake_db.v is a Doris view; use ALTER VIEW ... AS to change its query",
                 dorisView.getMessage());
-        Assertions.assertEquals("lake.lake_db.v is not an Iceberg view", Assertions.assertThrows(
+        Assertions.assertEquals("lake.lake_db.v is not a view", Assertions.assertThrows(
                 AnalysisException.class, () -> add.checkTarget(writes, Mockito.mock(OlapTable.class))).getMessage());
-        Assertions.assertEquals("lake.lake_db.v is not an Iceberg view", Assertions.assertThrows(
+        Assertions.assertEquals("lake.lake_db.v is not a view", Assertions.assertThrows(
                 AnalysisException.class, () -> add.checkTarget(writes, externalTable(false, true))).getMessage());
 
-        // REST, or an HMS catalog without dialect mode: the catalog does not declare the capability.
+        // A catalog whose connector does not declare the capability; the message names the operation.
         PluginDrivenExternalTable view = externalTable(true, true);
-        Assertions.assertEquals(REQUIRES, Assertions.assertThrows(AnalysisException.class,
-                () -> add.checkTarget(catalog("iceberg", false), view)).getMessage());
-        // A Hive catalog is told where an Iceberg view of its metastore can be changed.
-        Assertions.assertEquals(REQUIRES + ". To change an Iceberg view of a Hive catalog, use an Iceberg catalog on "
-                + "the same Hive Metastore", Assertions.assertThrows(AnalysisException.class,
-                        () -> add.checkTarget(catalog("hms", false), view)).getMessage());
+        Assertions.assertEquals(UNSUPPORTED, Assertions.assertThrows(AnalysisException.class,
+                () -> add.checkTarget(catalog(false), view)).getMessage());
+        Assertions.assertEquals("Catalog lake does not support ALTER VIEW ... MODIFY DIALECT",
+                Assertions.assertThrows(AnalysisException.class,
+                        () -> command(Operation.MODIFY).checkTarget(catalog(false), view)).getMessage());
         // A view this statement reads without its metadata has no version to validate against.
-        Assertions.assertEquals(REQUIRES, Assertions.assertThrows(AnalysisException.class,
+        Assertions.assertEquals(UNSUPPORTED, Assertions.assertThrows(AnalysisException.class,
                 () -> add.checkTarget(writes, externalTable(true, false))).getMessage());
 
         Assertions.assertSame(view, add.checkTarget(writes, view));
@@ -132,22 +129,23 @@ public class AlterViewDialectCommandTest {
     public void whatTheViewStoresDecidesBetweenAddAndModify() {
         AlterViewDialectCommand add = command(Operation.ADD);
         AlterViewDialectCommand modify = command(Operation.MODIFY);
-        ConnectorViewMetadata hiveView = ConnectorViewMetadata.unversioned(ConnectorViewMetadata.Kind.HIVE_VIEW,
+        // A view read as its single stored definition has no version to base a new one on.
+        ConnectorViewMetadata unversioned = ConnectorViewMetadata.unversioned(ConnectorViewMetadata.Kind.HIVE_VIEW,
                 "lake_db", "v", new ConnectorViewDefinition("SELECT 9 AS c", "hive", List.of()));
-        Assertions.assertEquals("lake.lake_db.v is a Hive view; only Iceberg views store dialects",
-                Assertions.assertThrows(AnalysisException.class, () -> add.checkStoredDialects(hiveView))
+        Assertions.assertEquals("View lake.lake_db.v is not versioned, so it cannot store SQL per dialect",
+                Assertions.assertThrows(AnalysisException.class, () -> add.checkStoredDialects(unversioned))
                         .getMessage());
 
-        ConnectorViewMetadata withDoris = icebergView(SPARK, new Representation("sql", "DoRiS", "SELECT 42 AS c"));
+        ConnectorViewMetadata withDoris = versionedView(SPARK, new Representation("sql", "DoRiS", "SELECT 42 AS c"));
         Assertions.assertEquals("View lake.lake_db.v already has Doris SQL (dialect 'DoRiS'); use MODIFY DIALECT",
                 Assertions.assertThrows(AnalysisException.class, () -> add.checkStoredDialects(withDoris))
                         .getMessage());
-        ConnectorViewMetadata sparkOnly = icebergView(SPARK);
+        ConnectorViewMetadata sparkOnly = versionedView(SPARK);
         Assertions.assertEquals("View lake.lake_db.v has no Doris SQL; use ADD DIALECT",
                 Assertions.assertThrows(AnalysisException.class, () -> modify.checkStoredDialects(sparkOnly))
                         .getMessage());
         // SQL a read cannot use is not written into: the new version would keep the defect.
-        ConnectorViewMetadata duplicate = icebergView(SPARK, new Representation("sql", "Spark", "SELECT 8 AS c"));
+        ConnectorViewMetadata duplicate = versionedView(SPARK, new Representation("sql", "Spark", "SELECT 8 AS c"));
         Assertions.assertEquals("View v: duplicate SQL dialect Spark", Assertions.assertThrows(
                 AnalysisException.class, () -> add.checkStoredDialects(duplicate)).getMessage());
 
