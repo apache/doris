@@ -76,6 +76,30 @@ suite("decompose_repeat_agg_state") {
                    from decompose_repeat_agg_state where ${predicate} group by ${grouping}""")
         }
     }
+    // v includes NULLs and is entirely NULL for a=2. n is NOT NULL.
+    // Use n*n as the second input so the regression pairs vary even for n.
+    for (value in ["v", "n"]) {
+        def stateRollup = """
+            select a,b,c,grouping_id(a,b,c),
+                   round(corr(${value},n*n),6),round(corr_welford(${value},n*n),6),
+                   round(sem(${value}),6),round(skew(${value}),6),round(kurt(${value}),6),
+                   round(regr_avgx(${value},n*n),6),round(regr_avgy(${value},n*n),6),regr_count(${value},n*n),
+                   round(regr_intercept(${value},n*n),6),round(regr_r2(${value},n*n),6),
+                   round(regr_slope(${value},n*n),6),round(regr_sxx(${value},n*n),6),
+                   round(regr_sxy(${value},n*n),6),round(regr_syy(${value},n*n),6),
+                   retention(${value}<=10,${value}>=50,${value}>=5),
+                   round(exponential_moving_average(5,${value},n),6)
+            from decompose_repeat_agg_state group by rollup(a,b,c)
+        """
+        queries.add(stateRollup)
+        explain {
+            sql stateRollup
+            contains "corr_welford_combine"
+            contains "regr_count_combine"
+            contains "retention_combine"
+            contains "exponential_moving_average_combine"
+        }
+    }
     for (query in queries) {
         sql "set disable_nereids_rules='DECOMPOSE_REPEAT'"
         def baseline = order_sql(query)
