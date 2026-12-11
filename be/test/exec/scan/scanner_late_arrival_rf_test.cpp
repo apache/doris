@@ -229,8 +229,20 @@ public:
         RuntimeFilterTest::SetUp();
         // The runtime filter helper schedules a timer on the global queue when
         // it initialises, so the queue must exist before init() is called.
+        _previous_timer_queue = ExecEnv::GetInstance()->runtime_filter_timer_queue();
         ExecEnv::GetInstance()->_init_runtime_filter_timer_queue();
     }
+
+    void TearDown() override {
+        auto* exec_env = ExecEnv::GetInstance();
+        exec_env->runtime_filter_timer_queue()->stop();
+        delete exec_env->runtime_filter_timer_queue();
+        exec_env->_runtime_filter_timer_queue = _previous_timer_queue;
+        RuntimeFilterTest::TearDown();
+    }
+
+private:
+    RuntimeFilterTimerQueue* _previous_timer_queue = nullptr;
 };
 
 namespace {
@@ -308,6 +320,9 @@ protected:
                              .shared_state_map = {},
                              .task_idx = 0};
         ASSERT_TRUE(_scan->init(_state, info).ok());
+        // Direct local-state callers also perform the RF initialization normally done by
+        // PipelineTask::prepare(), before either early publication or open().
+        ASSERT_TRUE(_scan->init_runtime_filters(_state, {}).ok());
     }
 
     void open_scan() {
