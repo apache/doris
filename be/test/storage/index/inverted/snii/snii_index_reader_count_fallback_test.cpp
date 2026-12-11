@@ -30,6 +30,7 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "common/check.h"
@@ -62,9 +63,11 @@
 #include "storage/index/inverted/snii/format/dict_block.h"
 #include "storage/index/inverted/snii/format/dict_block_directory.h"
 #include "storage/index/inverted/snii/format/dict_entry.h"
+#include "storage/index/inverted/snii/format/metadata_directory.h"
 #include "storage/index/inverted/snii/format/null_bitmap.h"
 #include "storage/index/inverted/snii/format/prx_pod.h"
 #include "storage/index/inverted/snii/format/sampled_term_index.h"
+#include "storage/index/inverted/snii/format/tail_pointer.h"
 #include "storage/index/inverted/snii/io/local_file.h"
 #include "storage/index/inverted/snii/query/bm25_scorer.h"
 #include "storage/index/inverted/snii/snii_doris_adapter.h"
@@ -1595,6 +1598,203 @@ TEST_F(SniiIndexReaderCountFallback, KeywordLaneWarmQueryCacheHitSkipsSegmentOpe
     EXPECT_EQ(warm.stats.inverted_index_query_cache_hit, 1);
     EXPECT_EQ(searcher_opens.load(std::memory_order_relaxed), 1U)
             << "warm keyword-lane query re-opened the segment before the query-cache hit";
+}
+
+// Rows of the segment write_sampled_term_image() lays down: banana in rows 1 and 3, bananas in 2.
+constexpr uint32_t kSampledTermRows = 6;
+
+// Writes five terms with a DICT block each, so the sampled term index keeps all five, in order.
+Status write_sampled_term_image(std::vector<uint8_t>* image) {
+    doris::snii::writer::SniiIndexInput input;
+    input.index_id = kIndexId;
+    input.index_suffix = "";
+    input.config = doris::snii::format::IndexConfig::kDocsPositions;
+    input.doc_count = kSampledTermRows;
+    input.terms = {
+            make_term("apple", {{.docid = 0, .positions = {0}}}),
+            make_term("banana", {{.docid = 1, .positions = {0}}, {.docid = 3, .positions = {0}}}),
+            make_term("bananas", {{.docid = 2, .positions = {0}}}),
+            make_term("cherry", {{.docid = 4, .positions = {0}}}),
+            make_term("date", {{.docid = 5, .positions = {0}}})};
+    input.target_dict_block_bytes = 1;
+
+    MemoryFile memory_file;
+    doris::snii::writer::SniiCompoundWriter compound(&memory_file);
+    RETURN_IF_ERROR(compound.add_logical_index(input));
+    RETURN_IF_ERROR(compound.finish());
+    *image = memory_file.data();
+    return Status::OK();
+}
+
+// Puts `samples` in place of the sampled term index of the image's only index. The new section,
+// metadata directory and tail pointer all carry valid checksums.
+Status replace_sampled_terms(const std::vector<uint8_t>& image,
+                             const std::vector<std::string>& samples, std::vector<uint8_t>* out) {
+    namespace format = doris::snii::format;
+    const size_t footer_size = format::tail_pointer_size();
+    format::TailPointer tail;
+    RETURN_IF_ERROR(format::decode_tail_pointer(
+            doris::snii::Slice(image.data() + image.size() - footer_size, footer_size), &tail));
+    format::MetadataDirectory directory;
+    RETURN_IF_ERROR(format::MetadataDirectory::decode(
+            doris::snii::Slice(image.data() + tail.directory_offset, tail.directory_length),
+            &directory));
+    DORIS_CHECK_EQ(directory.size(), 1U);
+    format::LogicalIndexMetadataRef entry = directory.entries().front();
+    // Core, the sampled term index and the block directory lie back to back before the directory.
+    const auto sampled_offset = static_cast<std::ptrdiff_t>(entry.sampled_term_index.offset);
+    const auto dbd_offset = static_cast<std::ptrdiff_t>(entry.dict_block_directory.offset);
+    const auto directory_offset = static_cast<std::ptrdiff_t>(tail.directory_offset);
+    DORIS_CHECK_EQ(dbd_offset + static_cast<std::ptrdiff_t>(entry.dict_block_directory.length),
+                   directory_offset);
+
+    const std::vector<uint8_t> sampled = frame_sampled_terms(samples);
+    out->assign(image.begin(), image.begin() + sampled_offset);
+    out->insert(out->end(), sampled.begin(), sampled.end());
+    out->insert(out->end(), image.begin() + dbd_offset, image.begin() + directory_offset);
+    entry.sampled_term_index.length = sampled.size();
+    entry.dict_block_directory.offset = entry.sampled_term_index.offset + sampled.size();
+
+    doris::snii::ByteSink directory_bytes;
+    RETURN_IF_ERROR(format::encode_metadata_directory({entry}, &directory_bytes));
+    const format::TailPointer new_tail {
+            .directory_offset = out->size(),
+            .directory_length = directory_bytes.size(),
+            .directory_crc32c = doris::snii::crc32c(directory_bytes.view())};
+    out->insert(out->end(), directory_bytes.buffer().begin(), directory_bytes.buffer().end());
+    doris::snii::ByteSink tail_bytes;
+    RETURN_IF_ERROR(format::encode_tail_pointer(new_tail, &tail_bytes));
+    out->insert(out->end(), tail_bytes.buffer().begin(), tail_bytes.buffer().end());
+    return Status::OK();
+}
+
+// What a logical index over `image` answers about banana, which only the queries of an index that
+// opens can tell.
+struct SampledTermAnswers {
+    Status open;
+    uint32_t n_dict_blocks = 0;
+    bool banana_found = false;
+    std::vector<std::string> prefix_terms;
+    std::vector<std::string> range_terms;
+};
+
+Status answer_banana_queries(const std::vector<uint8_t>& image, SampledTermAnswers* answers) {
+    MemoryFile file;
+    RETURN_IF_ERROR(file.append(doris::snii::Slice(image.data(), image.size())));
+    doris::snii::reader::SniiSegmentReader segment;
+    RETURN_IF_ERROR(doris::snii::reader::SniiSegmentReader::open(&file, &segment));
+    doris::snii::reader::LogicalIndexReader index;
+    answers->open = segment.open_index(kIndexId, "", &index);
+    if (!answers->open.ok()) {
+        return Status::OK();
+    }
+    answers->n_dict_blocks = index.n_dict_blocks();
+    doris::snii::format::DictEntry entry;
+    uint64_t frq_base = 0;
+    uint64_t prx_base = 0;
+    RETURN_IF_ERROR(index.lookup("banana", &answers->banana_found, &entry, &frq_base, &prx_base));
+    const auto collect_into = [](std::vector<std::string>* terms) {
+        return [terms](doris::snii::reader::LogicalIndexReader::PrefixHit&& hit, bool* /*stop*/) {
+            terms->push_back(std::move(hit.term));
+            return Status::OK();
+        };
+    };
+    RETURN_IF_ERROR(index.visit_prefix_terms("banana", collect_into(&answers->prefix_terms)));
+    return index.visit_term_range("banana", std::string_view("bananaz"),
+                                  collect_into(&answers->range_terms));
+}
+
+// Writes `image` as the index file of `path_prefix` and returns a reader that opens it on its
+// first query, as a scan does.
+Status open_sampled_term_reader(const TabletIndex* meta, const std::string& path_prefix,
+                                const std::vector<uint8_t>& image,
+                                std::shared_ptr<SniiIndexReader>* out) {
+    doris::snii::io::LocalFileWriter file;
+    RETURN_IF_ERROR(file.open(InvertedIndexDescriptor::get_index_file_path_v2(path_prefix)));
+    RETURN_IF_ERROR(file.append(doris::snii::Slice(image.data(), image.size())));
+    RETURN_IF_ERROR(file.finalize());
+    auto file_reader = std::make_shared<IndexFileReader>(io::global_local_filesystem(), path_prefix,
+                                                         InvertedIndexStorageFormatPB::SNII);
+    RETURN_IF_ERROR(file_reader->init());
+    *out = SniiIndexReader::create_shared(meta, file_reader, InvertedIndexReaderType::FULLTEXT,
+                                          kSampledTermRows, /*column_is_array=*/false);
+    return Status::OK();
+}
+
+// locate() binary-searches the sampled term index for the last sample not above a term, so the
+// samples must strictly ascend. Swapped or repeated, they route banana to the bananas block: the
+// lookup misses it and a prefix expansion or term range starting at it skips its block, all with
+// an OK status. Such an index must fail to open instead.
+TEST_F(SniiIndexReaderCountFallback, SampledTermsThatDoNotAscendFailTheOpen) {
+    std::vector<uint8_t> intact;
+    ASSERT_NO_FATAL_FAILURE(assert_ok(write_sampled_term_image(&intact)));
+    SampledTermAnswers intact_answers;
+    ASSERT_NO_FATAL_FAILURE(assert_ok(answer_banana_queries(intact, &intact_answers)));
+    ASSERT_TRUE(intact_answers.open.ok()) << intact_answers.open;
+    ASSERT_EQ(intact_answers.n_dict_blocks, 5U);
+    EXPECT_TRUE(intact_answers.banana_found);
+    EXPECT_EQ(intact_answers.prefix_terms, (std::vector<std::string> {"banana", "bananas"}));
+    EXPECT_EQ(intact_answers.range_terms, (std::vector<std::string> {"banana", "bananas"}));
+
+    const std::vector<std::pair<std::string, std::vector<std::string>>> cases {
+            {"swapped", {"apple", "bananas", "banana", "cherry", "date"}},
+            {"repeated", {"apple", "banana", "banana", "cherry", "date"}},
+    };
+    for (const auto& [name, samples] : cases) {
+        std::vector<uint8_t> damaged;
+        ASSERT_NO_FATAL_FAILURE(assert_ok(replace_sampled_terms(intact, samples, &damaged)));
+        SampledTermAnswers answers;
+        ASSERT_NO_FATAL_FAILURE(assert_ok(answer_banana_queries(damaged, &answers)));
+        EXPECT_TRUE(answers.open.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>())
+                << name << ": " << answers.open << "; banana found " << answers.banana_found
+                << ", prefix " << testing::PrintToString(answers.prefix_terms) << ", range "
+                << testing::PrintToString(answers.range_terms);
+        EXPECT_NE(answers.open.to_string().find("not strictly ascending"), std::string::npos)
+                << name << ": " << answers.open;
+    }
+}
+
+// The swapped samples under MATCH: the query must fail with INVERTED_INDEX_FILE_CORRUPTED, which
+// makes the segment iterator evaluate the predicate on the rows, before any row is cached.
+TEST_F(SniiIndexReaderCountFallback, SampledTermsThatDoNotAscendFailBeforeTheQueryCache) {
+    std::vector<uint8_t> intact;
+    ASSERT_NO_FATAL_FAILURE(assert_ok(write_sampled_term_image(&intact)));
+    std::vector<uint8_t> swapped;
+    ASSERT_NO_FATAL_FAILURE(assert_ok(replace_sampled_terms(
+            intact, {"apple", "bananas", "banana", "cherry", "date"}, &swapped)));
+    std::shared_ptr<SniiIndexReader> intact_reader;
+    std::shared_ptr<SniiIndexReader> swapped_reader;
+    ASSERT_NO_FATAL_FAILURE(assert_ok(open_sampled_term_reader(
+            &_meta, std::string(kTestDir) + "/sampled_terms_intact", intact, &intact_reader)));
+    ASSERT_NO_FATAL_FAILURE(assert_ok(open_sampled_term_reader(
+            &_meta, std::string(kTestDir) + "/sampled_terms_swapped", swapped, &swapped_reader)));
+
+    // The one-term phrase prefix expands to banana and bananas.
+    const std::vector<std::pair<InvertedIndexQueryType, std::vector<uint32_t>>> queries {
+            {InvertedIndexQueryType::MATCH_ANY_QUERY, {1, 3}},
+            {InvertedIndexQueryType::MATCH_PHRASE_PREFIX_QUERY, {1, 2, 3}},
+    };
+    const Field query_value = Field::create_field<TYPE_STRING>(std::string("banana"));
+    for (const auto& [query_type, rows] : queries) {
+        const std::string name = query_type_to_string(query_type);
+        QueryExecutionContext intact_query(/*enable_query_cache=*/true);
+        std::shared_ptr<roaring::Roaring> intact_rows;
+        ASSERT_NO_FATAL_FAILURE(assert_ok(intact_reader->query(
+                intact_query.context, "content", query_value, query_type, intact_rows)));
+        ASSERT_NE(intact_rows, nullptr) << name;
+        EXPECT_EQ(bitmap_docids(*intact_rows), rows) << name;
+        EXPECT_EQ(intact_query.stats.inverted_index_query_cache_insert, 1) << name;
+
+        QueryExecutionContext swapped_query(/*enable_query_cache=*/true);
+        std::shared_ptr<roaring::Roaring> swapped_rows;
+        const Status status = swapped_reader->query(swapped_query.context, "content", query_value,
+                                                    query_type, swapped_rows);
+        EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>())
+                << name << ": " << status << "; rows "
+                << testing::PrintToString(swapped_rows == nullptr ? std::vector<uint32_t> {}
+                                                                  : bitmap_docids(*swapped_rows));
+        EXPECT_EQ(swapped_query.stats.inverted_index_query_cache_insert, 0) << name;
+    }
 }
 
 } // namespace
