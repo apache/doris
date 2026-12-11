@@ -2304,6 +2304,39 @@ TEST_F(ColumnMapperCastTest, NullableFileRootsKeepRequiredPredicatesAboveReader)
     }
 }
 
+TEST_F(ColumnMapperCastTest, StrictProjectedStringToUuidPrecedesFileFiltering) {
+    const auto id = name_col("id", i32());
+    const auto uuid = make_nullable(std::make_shared<DataTypeUUID>());
+    const auto table_value = name_col("u", uuid);
+    const auto file_id = name_col("id", i32(), 0);
+    TableFilter filter {.conjunct = VExprContext::create_shared(binary_predicate(
+                                TExprOpcode::EQ, table_slot(0, 0, id.type, "id"),
+                                literal(id.type, Field::create_field<TYPE_INT>(1)))),
+                        .global_indices = {GlobalIndex(0)}};
+    auto missing = name_col("missing", i32());
+    missing.default_expr =
+            VExprContext::create_shared(literal(i32(), Field::create_field<TYPE_INT>(0)));
+    TableFilter constant_filter {
+            .conjunct = VExprContext::create_shared(int_gt(table_slot(2, 2, i32(), "missing"), 1)),
+            .global_indices = {GlobalIndex(2)}};
+    const std::vector<ColumnDefinition> projected = {id, table_value, missing};
+    for (bool strict : {false, true}) {
+        state.set_enable_strict_cast(strict);
+        for (const auto& carrier : {make_nullable(str()), uuid}) {
+            const auto file_value = name_col("u", carrier, 1);
+            TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
+            ASSERT_TRUE(mapper.create_mapping(projected, {}, {file_id, file_value}).ok());
+            FileScanRequest request;
+            ASSERT_TRUE(mapper.create_scan_request({constant_filter, filter}, projected, &request,
+                                                   &state)
+                                .ok());
+            const bool must_validate = strict && !carrier->equals(*uuid);
+            EXPECT_EQ(must_validate, request.conjuncts.empty());
+            EXPECT_EQ(must_validate ? 0 : 2, request.constant_pruning_safe_table_filter_count);
+        }
+    }
+}
+
 TEST_F(ColumnMapperCastTest, ProjectedRequiredRootBlocksFilteringOnAnotherColumn) {
     const auto id = name_col("id", i32());
     for (const auto& value_type : {DataTypePtr(std::make_shared<DataTypeUUID>()), varbinary()}) {

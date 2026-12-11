@@ -390,8 +390,11 @@ public interface PaimonCatalogOps {
             Options effectiveOptions = Options.fromMap(effective);
             String location = effectiveOptions.get(CoreOptions.PATH);
             // HMS registers both ordinary and materialized tables through the same storage path.
-            // REST only registers ordinary tables, and format-table sidecars are unrelated.
             TableType type = effectiveOptions.get(CoreOptions.TYPE);
+            if (rootCatalog instanceof RESTCatalog && type == TableType.FORMAT_TABLE && location != null) {
+                // A format table can wrap existing raw ORC files without a Paimon schema directory.
+                return true;
+            }
             if (type != TableType.TABLE && !(rootCatalog instanceof HiveCatalog
                     && type == TableType.MATERIALIZED_TABLE)) {
                 return false;

@@ -30,6 +30,8 @@ suite("test_mariadb_uuid", "p0,external") {
     sql "CALL execute_stmt('uuid_mariadb', 'DELETE FROM uuid_transport.uuid_values WHERE id IN (10,11)')"
     qt_desc "DESC uuid_mariadb.uuid_transport.uuid_values"
     qt_values "SELECT id,u FROM uuid_mariadb.uuid_transport.uuid_values ORDER BY id"
+    qt_version """SELECT id FROM uuid_mariadb.uuid_transport.uuid_ordering
+        WHERE UUID_VERSION(u) = 1 ORDER BY id"""
     // These two v1 UUIDs sort by timestamp in MariaDB and by canonical unsigned bytes in Doris.
     qt_range """SELECT id,u FROM uuid_mariadb.uuid_transport.uuid_ordering
         WHERE u > CAST('00000000-ffff-1fff-8000-ffffffffffff' AS UUID) ORDER BY id LIMIT 1"""

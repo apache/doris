@@ -983,7 +983,8 @@ static bool can_filter_before_table_nullability_alignment(
 
 static bool projected_mapping_allows_file_filtering(const ColumnMapping& mapping,
                                                     const LocalColumnIndex* projection,
-                                                    bool required_only = false);
+                                                    bool required_only = false,
+                                                    bool strict_cast = false);
 
 static const ColumnMapping* find_projected_child_mapping(const ColumnMapping& mapping,
                                                          int32_t file_local_id) {
@@ -996,7 +997,7 @@ static const ColumnMapping* find_projected_child_mapping(const ColumnMapping& ma
 
 static bool projected_mapping_allows_file_filtering(const ColumnMapping& mapping,
                                                     const LocalColumnIndex* projection,
-                                                    bool required_only) {
+                                                    bool required_only, bool strict_cast) {
     if (!can_filter_before_table_nullability_alignment(mapping.file_type, mapping.table_type,
                                                        mapping.decoded_nullable)) {
         return false;
@@ -1011,6 +1012,11 @@ static bool projected_mapping_allows_file_filtering(const ColumnMapping& mapping
 
     const auto file_primitive_type = file_type->get_primitive_type();
     const auto table_primitive_type = table_type->get_primitive_type();
+    // Even a nullable UUID rejects malformed text in strict mode. Filtering another column
+    // first could hide a conversion error from this projected value.
+    if (strict_cast && is_string_type(file_primitive_type) && table_primitive_type == TYPE_UUID) {
+        return false;
+    }
     const bool preserve_cast = !required_only || (mapping.file_type->is_nullable() &&
                                                   !mapping.table_type->is_nullable());
     if (is_complex_type(file_primitive_type) || is_complex_type(table_primitive_type)) {
@@ -1032,7 +1038,8 @@ static bool projected_mapping_allows_file_filtering(const ColumnMapping& mapping
     if (is_full_projection(projection)) {
         for (const auto& child : mapping.child_mappings) {
             if (child.file_local_id.has_value() &&
-                !projected_mapping_allows_file_filtering(child, nullptr, required_only)) {
+                !projected_mapping_allows_file_filtering(child, nullptr, required_only,
+                                                         strict_cast)) {
                 return false;
             }
         }
@@ -1040,8 +1047,8 @@ static bool projected_mapping_allows_file_filtering(const ColumnMapping& mapping
     }
     for (const auto& child_projection : projection->children) {
         const auto* child = find_projected_child_mapping(mapping, child_projection.local_id());
-        if (child == nullptr ||
-            !projected_mapping_allows_file_filtering(*child, &child_projection, required_only)) {
+        if (child == nullptr || !projected_mapping_allows_file_filtering(
+                                        *child, &child_projection, required_only, strict_cast)) {
             return false;
         }
     }
@@ -3000,7 +3007,8 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
             return projected_mapping_allows_file_filtering(
                     mapping,
                     find_mapping_scan_projection(*file_request, mapping, predicate_mapping),
-                    /*required_only=*/true);
+                    /*required_only=*/true,
+                    runtime_state != nullptr && runtime_state->enable_strict_mode());
         });
     };
     const bool roots_allow_file_filtering =
@@ -3083,7 +3091,7 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
     }
 
     bool in_metadata_pruning_safe_prefix = true;
-    bool in_constant_pruning_safe_prefix = true;
+    bool in_constant_pruning_safe_prefix = roots_allow_file_filtering;
     for (size_t table_filter_idx = 0; table_filter_idx < table_filters.size(); ++table_filter_idx) {
         const auto& table_filter = table_filters[table_filter_idx];
         const bool constant_filter =

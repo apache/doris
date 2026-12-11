@@ -36,14 +36,20 @@ import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.FileRecordIterator;
 import org.apache.paimon.reader.FileRecordReader;
 import org.apache.paimon.reader.ReadBatchSizer;
+import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.rest.RESTCatalog;
+import org.apache.paimon.rest.requests.CreateTableRequest;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FormatTable;
+import org.apache.paimon.table.source.ReadBuilder;
+import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.utils.JsonSerdeUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -57,6 +63,7 @@ import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -240,10 +247,8 @@ class PaimonOrcLtzDefaultTest {
                         Assertions.assertEquals(1, probe.posts.get());
                         if (effectiveType.equals("format-table")) {
                             Assertions.assertEquals("unrelated format table sidecar", Files.readString(sidecar));
-                            Assertions.assertTrue(probe.body.get().contains(LEGACY));
-                        } else {
-                            Assertions.assertFalse(probe.body.get().contains(LEGACY));
                         }
+                        Assertions.assertFalse(probe.body.get().contains(LEGACY));
                     }
                 }
             }
@@ -298,6 +303,46 @@ class PaimonOrcLtzDefaultTest {
         runJvm(warehouse, "Asia/Shanghai", "read");
     }
 
+    @Test
+    void restFormatTablePreservesLegacyOrcInstant(@TempDir Path warehouse) throws Exception {
+        runJvm(warehouse, "Asia/Shanghai", "register-legacy");
+    }
+
+    private static void verifyLegacyRegistration(Path warehouse) throws Exception {
+        Path directory = Files.createDirectory(warehouse.resolve("raw"));
+        FileIO io = LocalFileIO.create();
+        RowType rowType = RowType.of(new DataType[] {DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6)},
+                new String[] {"ltz"});
+        Timestamp instant = Timestamp.fromInstant(Instant.parse("2024-07-15T02:30:00.123456Z"));
+        org.apache.paimon.fs.Path file = new org.apache.paimon.fs.Path(directory.resolve("events.orc").toUri());
+        FileFormat legacy = FileFormat.fromIdentifier("orc", Options.fromMap(Collections.singletonMap(LEGACY, "true")));
+        try (PositionOutputStream out = io.newOutputStream(file, false);
+                FormatWriter writer = legacy.createWriterFactory(rowType).create(out, "NONE")) {
+            writer.addElement(GenericRow.of(instant));
+        }
+        try (RestProbe probe = new RestProbe(); RESTCatalog catalog = probe.catalog(Collections.emptyMap())) {
+            Schema schema = Schema.newBuilder().column("ltz", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(6))
+                    .option("path", directory.toUri().toString()).option("type", "format-table")
+                    .option("file.format", "orc").option("format-type", "orc").build();
+            new PaimonCatalogOps.CatalogBackedPaimonCatalogOps(catalog).createTable(TABLE, schema, false);
+            Schema registered = JsonSerdeUtil.fromJson(probe.body.get(), CreateTableRequest.class).getSchema();
+            FormatTable table = FormatTable.builder().fileIO(io).identifier(TABLE).rowType(registered.rowType())
+                    .partitionKeys(registered.partitionKeys()).location(registered.options().get("path"))
+                    .format(FormatTable.Format.ORC).options(registered.options()).build();
+            ReadBuilder builder = table.newReadBuilder();
+            List<Split> splits = builder.newScan().plan().splits();
+            Assertions.assertEquals(1, splits.size());
+            try (RecordReader<InternalRow> reader = builder.newRead().createReader(splits.get(0))) {
+                RecordReader.RecordIterator<InternalRow> batch = reader.readBatch();
+                try {
+                    Assertions.assertEquals(instant.toMicros(), batch.next().getTimestamp(0, 6).toMicros());
+                } finally {
+                    batch.releaseBatch();
+                }
+            }
+        }
+    }
+
     private static void runJvm(Path warehouse, String zone, String action) throws Exception {
         Path log = warehouse.resolve(action + ".log");
         Process process = new ProcessBuilder(Path.of(System.getProperty("java.home"), "bin", "java").toString(),
@@ -315,6 +360,10 @@ class PaimonOrcLtzDefaultTest {
 
     public static void main(String[] args) throws Exception {
         Path warehouse = Path.of(args[1]);
+        if ("register-legacy".equals(args[0])) {
+            verifyLegacyRegistration(warehouse);
+            return;
+        }
         Options catalogOptions = new Options();
         catalogOptions.set("warehouse", warehouse.resolve("catalog").toUri().toString());
         Instant[] instants = {Instant.parse("2024-01-15T02:30:00.123456Z"),

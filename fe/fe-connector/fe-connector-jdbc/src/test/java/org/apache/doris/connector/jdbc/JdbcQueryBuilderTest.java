@@ -993,6 +993,23 @@ class JdbcQueryBuilderTest {
     }
 
     @Test
+    void mysqlUuidVersionIsEvaluatedBeforeLimitInDoris() {
+        JdbcFunctionPushdownConfig config = JdbcFunctionPushdownConfig.create(JdbcDbType.MYSQL, null, true);
+        JdbcQueryBuilder builder = new JdbcQueryBuilder(JdbcDbType.MYSQL, config, Collections.emptyMap());
+        ConnectorType tinyint = ConnectorType.of("TINYINT");
+        ConnectorColumnRef uuid = new ConnectorColumnRef("u", ConnectorType.of("UUID"));
+        ConnectorFunctionCall version = new ConnectorFunctionCall("UUID_VERSION", tinyint,
+                Collections.singletonList(uuid));
+        ConnectorComparison versionOne = new ConnectorComparison(ConnectorComparison.Operator.EQ, version,
+                new ConnectorLiteral(tinyint, 1));
+        String sql = builder.buildQuery(DB, TABLE, columns("id", "u"), Optional.of(
+                new ConnectorAnd(Arrays.asList(versionOne, simpleComparison("id", 1)))), 1);
+        Assertions.assertFalse(sql.toLowerCase(java.util.Locale.ROOT).contains("uuid_version"), sql);
+        Assertions.assertTrue(sql.contains(" WHERE "), sql);
+        Assertions.assertFalse(sql.contains(" LIMIT "), sql);
+    }
+
+    @Test
     void mysqlUuidMinMaxCannotFilterOrLimitRemotely() {
         JdbcFunctionPushdownConfig config = JdbcFunctionPushdownConfig.create(JdbcDbType.MYSQL, null, true);
         JdbcQueryBuilder builder = new JdbcQueryBuilder(JdbcDbType.MYSQL, config, Collections.emptyMap());

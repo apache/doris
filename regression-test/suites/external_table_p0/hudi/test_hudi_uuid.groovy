@@ -25,23 +25,41 @@ suite("test_hudi_uuid", "p0,external,hudi,external_docker,external_docker_hudi")
         StringBuilder stdout = new StringBuilder()
         StringBuilder stderr = new StringBuilder()
         def process = new ProcessBuilder("/bin/bash", "-c", command).start()
-        process.consumeProcessOutput(stdout, stderr)
+        Thread outputReader = process.consumeProcessOutputStream(stdout)
+        Thread errorReader = process.consumeProcessErrorStream(stderr)
         process.waitForOrKill(300000)
+        // Short Docker commands can exit before their output consumer has read the port or name.
+        outputReader.join()
+        errorReader.join()
         assertEquals(0, process.exitValue(), "Command failed: ${stderr}\n${stdout}")
         stdout.toString()
     }
+    String hmsPort = context.config.otherConfigs.get("hudiHmsPort")
+    String minioPort = context.config.otherConfigs.get("hudiMinioPort")
+    def publishesPort = { String service, int internal, String external ->
+        executeCommand("${dockerCommand} port ${service} ${internal}/tcp").readLines().any { it.endsWith(":${external}") }
+    }
     String container = context.config.otherConfigs.get("hudiSparkContainer")
     if (!container) {
-        def matches = executeCommand("${dockerCommand} ps --format '{{.ID}}'").readLines().findAll { String id ->
-            def probe = new ProcessBuilder("/bin/bash", "-c", "${dockerCommand} exec ${id} " +
-                    "test -f /opt/hudi-scripts/SUCCESS").start()
-            probe.consumeProcessOutput(new StringBuilder(), new StringBuilder())
-            probe.waitForOrKill(30000)
-            probe.exitValue() == 0
+        // Several Hudi stacks can share one Docker daemon. Select the HMS used by this SQL catalog.
+        def names = executeCommand("${dockerCommand} ps --filter 'name=hudi-metastore\$' --format '{{.Names}}'")
+        def matches = names.readLines().findAll { publishesPort(it, 9083, hmsPort) }
+        if (matches.isEmpty()) {
+            logger.info("Skipping Hudi UUID fixture creation: no Hudi Docker metastore publishes port ${hmsPort}")
+            return
         }
-        assertEquals(1, matches.size(), "Set hudiSparkContainer to the initialized Hudi Spark container")
-        container = matches[0]
+        assertEquals(1, matches.size(), "Ambiguous Hudi Docker fixture for metastore port ${hmsPort}")
+        container = matches.first().replaceFirst(/hudi-metastore$/, "hudi-spark")
     }
+    assertTrue(container ==~ /[a-zA-Z0-9][a-zA-Z0-9_.-]*/)
+    // Validate explicit containers too, before the fixture writer changes either external service.
+    def endpoints = executeCommand("${dockerCommand} exec ${container} printenv HIVE_METASTORE_URIS S3_ENDPOINT").readLines()
+    assertEquals(2, endpoints.size())
+    def hms = new URI(endpoints[0])
+    def minio = new URI(endpoints[1])
+    assertTrue(publishesPort(hms.host, hms.port, hmsPort), "Spark and Doris must use the same Hudi metastore")
+    assertTrue(publishesPort(minio.host, minio.port, minioPort), "Spark and Doris must use the same Hudi MinIO")
+    executeCommand("${dockerCommand} exec ${container} test -f /opt/hudi-scripts/SUCCESS")
     String database = "uuid_transport"
     String catalog = "hudi_uuid_transport"
     String fixtureDir = "/tmp/${database}"
@@ -61,8 +79,6 @@ suite("test_hudi_uuid", "p0,external,hudi,external_docker,external_docker_hudi")
                 "'${javaCommand} env ${database} register'")
         assertEquals(10, output.readLines().count { it.startsWith("HUDI_UUID_VERIFIED ") })
         String ip = context.config.otherConfigs.get("externalEnvIp")
-        String hmsPort = context.config.otherConfigs.get("hudiHmsPort")
-        String minioPort = context.config.otherConfigs.get("hudiMinioPort")
         String accessKey = context.config.otherConfigs.get("hudiMinioAccessKey")
         String secretKey = context.config.otherConfigs.get("hudiMinioSecretKey")
         sql """CREATE CATALOG ${catalog} PROPERTIES (
@@ -104,10 +120,20 @@ suite("test_hudi_uuid", "p0,external,hudi,external_docker,external_docker_hudi")
             sql "SET enable_strict_cast = false"
             "qt_text_spellings_jni_${jni}" """SELECT id, CAST(u AS STRING), CAST(element_at(ids, 1) AS STRING)
                 FROM ${textTable} ORDER BY id"""
+            assertEquals([[1, "fedcba98-7654-3210-8123-456789abcdef"]],
+                    sql("SELECT id, CAST(u AS STRING) FROM ${textTable} WHERE id = 1"))
             sql "SET enable_strict_cast = true"
+            assertEquals([[1]], sql("SELECT id FROM ${textTable} WHERE id = 1"))
             test {
                 sql "SELECT u FROM ${textTable}"
                 exception(jni ? "Invalid UUID string" : "parse uuid failed")
+            }
+            // Both readers materialize projected UUIDs before applying an independent filter.
+            for (String projection : ["id,u", "id,ids"]) {
+                test {
+                    sql "SELECT ${projection} FROM ${textTable} WHERE id = 1"
+                    exception(jni ? "Invalid UUID string" : "parse uuid failed")
+                }
             }
             sql "SET enable_strict_cast = ${originalStrict[0][0]}"
             "qt_cached_id_jni_${jni}" "SELECT id FROM ${catalog}.${database}.uuid_fixed_cow ORDER BY id"

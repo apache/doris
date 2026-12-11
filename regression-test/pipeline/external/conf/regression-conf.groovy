@@ -271,6 +271,8 @@ if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
         "test_single_hive_kerberos",
         // sudo/Docker fixture; requires case changes for rootless CI
         "test_two_hive_kerberos",
+        // The pristine component list omits the Hudi Spark, HMS and MinIO fixture.
+        "test_hudi_uuid",
         // root SSH/SCP or remote filesystem prerequisite
         "test_parquet_meta_tvf"
     ].join(",")
