@@ -44,14 +44,14 @@ import java.util.Objects;
 
 /**
  * {@code ALTER VIEW view ADD DIALECT AS query} and {@code ALTER VIEW view MODIFY DIALECT AS query}: stores the query as
- * the Doris SQL of an Iceberg view in a new version of the view, for a catalog whose connector declares
+ * the Doris SQL of an external view in a new version of the view, for a catalog whose connector declares
  * {@link ConnectorCapability#SUPPORTS_VIEW_DIALECT_WRITE}. ADD requires that the view stores no Doris SQL and appends
  * it; MODIFY requires that it stores some and replaces it in place. The query is stored as it was written, and is
  * validated against the view's current version first ({@link ExternalViewDialectValidator}); the connector writes the
  * new version only if the view is still at that version. Doris views keep {@code ALTER VIEW ... AS}.
  */
 public class AlterViewDialectCommand extends Command implements ForwardWithSync {
-    /** The engine-name a version written by this command records. */
+    /** The engine name that a version written by this command records. */
     static final String ENGINE_NAME = "doris";
 
     private final TableNameInfo viewName;
@@ -93,25 +93,25 @@ public class AlterViewDialectCommand extends Command implements ForwardWithSync 
             throw new AnalysisException(displayName() + " is a Doris view; use ALTER VIEW ... AS to change its query");
         }
         if (!(table instanceof PluginDrivenExternalTable) || !((PluginDrivenExternalTable) table).isView()) {
-            throw new AnalysisException(displayName() + " is not an Iceberg view");
+            throw new AnalysisException(displayName() + " is not a view");
         }
         PluginDrivenExternalTable view = (PluginDrivenExternalTable) table;
         if (!view.usesViewMetadata() || !((PluginDrivenExternalCatalog) catalog)
                 .hasConnectorCapability(ConnectorCapability.SUPPORTS_VIEW_DIALECT_WRITE)) {
-            throw new AnalysisException("ALTER VIEW ... " + operation + " DIALECT requires an Iceberg catalog with "
-                    + "'iceberg.catalog.type' = 'hms' and 'iceberg.view.dialect-mode' = 'true'; catalog "
-                    + viewName.getCtl() + " is not one"
-                    + ("hms".equalsIgnoreCase(catalog.getType())
-                            ? ". To change an Iceberg view of a Hive catalog, use an Iceberg catalog on the same Hive "
-                                    + "Metastore" : ""));
+            throw new AnalysisException("Catalog " + viewName.getCtl() + " does not support ALTER VIEW ... "
+                    + operation + " DIALECT");
         }
         return view;
     }
 
-    /** Checks that the view stores Doris SQL for a MODIFY and none for an ADD, and that its SQL can be read. */
+    /**
+     * Checks that the view is versioned, that it stores Doris SQL for a MODIFY and none for an ADD, and that its SQL
+     * can be read. A view read as its single stored definition has no version to base the new one on.
+     */
     void checkStoredDialects(ConnectorViewMetadata metadata) {
-        if (metadata.kind() != ConnectorViewMetadata.Kind.ICEBERG_VIEW) {
-            throw new AnalysisException(displayName() + " is a Hive view; only Iceberg views store dialects");
+        if (metadata.version() == null) {
+            throw new AnalysisException("View " + displayName() + " is not versioned, so it cannot store SQL per "
+                    + "dialect");
         }
         ExternalViewDialect.Selection stored = ExternalViewDialect.storedDoris(metadata);
         if (stored.diagnostic() != null) {

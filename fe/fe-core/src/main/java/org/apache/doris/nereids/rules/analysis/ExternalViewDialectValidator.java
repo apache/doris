@@ -50,8 +50,8 @@ import java.util.stream.Collectors;
  * its position (ignoring case), each of a type that is the declared one or widens to it by the rule of the read
  * ({@link ExternalViewTypes#widens}). The names are compared, unlike a read, which names the output by the declared
  * columns whatever the query calls them, so that two columns of one type in the wrong order are caught here.
- * Top-level nullability is not compared: Doris reads every top-level column of an Iceberg table as nullable, so a
- * query over a required column could never match a required declared column.</p>
+ * Top-level nullability is not compared: a connector may read a column as nullable although its table declares it
+ * required, so a query over such a column could never match a required declared column.</p>
  */
 public final class ExternalViewDialectValidator {
 
