@@ -53,9 +53,6 @@ public:
         env->set_file_cache_factory(_factory.get());
         env->set_file_cache_open_fd_cache(std::make_unique<io::FDCache>());
         config::enable_file_cache = true;
-        // Disk cache shutdown joins TTL workers that sleep for a full interval.
-        config::file_cache_background_ttl_gc_interval_ms = 2000;
-        config::file_cache_background_ttl_info_update_interval_ms = 2000;
     }
 
     ~ScopedFileCache() {
@@ -64,8 +61,6 @@ public:
         auto* env = ExecEnv::GetInstance();
         env->set_file_cache_factory(_old_factory);
         env->set_file_cache_open_fd_cache(std::move(_old_fd_cache));
-        config::file_cache_background_ttl_info_update_interval_ms = _old_ttl_update;
-        config::file_cache_background_ttl_gc_interval_ms = _old_ttl_gc;
         config::enable_file_cache = _old_enabled;
     }
 
@@ -76,8 +71,6 @@ private:
     io::FileCacheFactory* _old_factory;
     std::unique_ptr<io::FDCache> _old_fd_cache;
     const bool _old_enabled = config::enable_file_cache;
-    const int64_t _old_ttl_update = config::file_cache_background_ttl_info_update_interval_ms;
-    const int64_t _old_ttl_gc = config::file_cache_background_ttl_gc_interval_ms;
 };
 
 } // namespace doris::test

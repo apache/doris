@@ -24,14 +24,6 @@
 
 namespace doris::io {
 
-namespace {
-
-size_t file_cache_type_index(FileCacheType type) {
-    return static_cast<size_t>(type);
-}
-
-} // namespace
-
 void LRUQueueRecorder::record_queue_event(FileCacheType type, CacheLRULogType log_type,
                                           const UInt128Wrapper hash, const size_t offset,
                                           const size_t size) {
@@ -70,6 +62,11 @@ size_t LRUQueueRecorder::replay_queue_event(FileCacheType type) {
                 switch (log->type) {
                 case CacheLRULogType::ADD: {
                     shadow_queue.add(log->hash, log->offset, log->size, lru_log_lock);
+                    limit_shadow_queue_size(shadow_queue, lru_log_lock);
+                    break;
+                }
+                case CacheLRULogType::ADDTOFRONT: {
+                    shadow_queue.add_front(log->hash, log->offset, log->size, lru_log_lock);
                     limit_shadow_queue_size(shadow_queue, lru_log_lock);
                     break;
                 }
