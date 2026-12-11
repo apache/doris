@@ -33,6 +33,7 @@
 #include "common/logging.h"
 #include "common/metrics/doris_metrics.h"
 #include "common/metrics/metrics.h"
+#include "cpp/sync_point.h"
 #include "load/channel/load_channel.h"
 #include "runtime/exec_env.h"
 #include "util/thread.h"
@@ -62,6 +63,13 @@ LoadChannelMgr::LoadChannelMgr() : _stop_background_threads_latch(1) {
         // std::lock_guard<std::mutex> l(_lock);
         return _load_channels.size();
     });
+}
+
+size_t LoadChannelMgr::num_active_channels() {
+    // Construction can release the last QueryContext and block on spill cleanup.
+    // A busy manager counts as pending work so shutdown can still check its deadline.
+    std::unique_lock<std::mutex> lock(_lock, std::try_to_lock);
+    return lock.owns_lock() ? _load_channels.size() : 1;
 }
 
 void LoadChannelMgr::stop() {
@@ -113,7 +121,16 @@ Status LoadChannelMgr::open(const PTabletWriterOpenRequest& params) {
         }
     }
 
-    RETURN_IF_ERROR(channel->open(params));
+    TEST_SYNC_POINT_CALLBACK("LoadChannelMgr::open:before_open", &params);
+    auto status = channel->open(params);
+    if (!status.ok()) {
+        // open() cancels a never-opened receiver under its own open lock. A failed
+        // duplicate of an accepted receiver must leave that receiver registered.
+        if (channel->is_cancelled()) {
+            RETURN_IF_ERROR(_cancel_load_channel(channel, status));
+        }
+        return status;
+    }
 
     return Status::OK();
 }
