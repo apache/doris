@@ -26,9 +26,10 @@ import org.apache.doris.regression.util.JdbcUtils
 
 import java.util.concurrent.TimeUnit
 
-// arrow_flight_fe_result_empty_location: with it on, a result only the FE can serve (a SHOW, a metadata
-// request) is handed out with no location and redeemed on the connection that issued the ticket, while a
-// query's result keeps its BE address. setFeConfigTemporary changes every FE, so the suite runs alone.
+// arrow_flight_fe_result_empty_location: with it on (the default), a result only the FE can serve (a SHOW, a
+// metadata request) is handed out with no location and redeemed on the connection that issued the ticket,
+// while a query's result keeps its BE address; with it off, the FE-held result names the FE's address.
+// setFeConfigTemporary changes every FE, so the suite runs alone.
 suite("test_fe_result_empty_location", "arrow_flight_sql,nonConcurrent") {
     sql "DROP TABLE IF EXISTS test_fe_result_empty_location_t"
     sql """CREATE TABLE test_fe_result_empty_location_t (id INT)
@@ -104,13 +105,13 @@ suite("test_fe_result_empty_location", "arrow_flight_sql,nonConcurrent") {
         }
     }
 
-    setFeConfigTemporary([arrow_flight_fe_result_empty_location: true]) {
-        assertEquals("true", getFeConfig("arrow_flight_fe_result_empty_location"))
-        checkPlainClient(true)
+    setFeConfigTemporary([arrow_flight_fe_result_empty_location: false]) {
+        assertEquals("false", getFeConfig("arrow_flight_fe_result_empty_location"))
+        checkPlainClient(false)
         checkJdbcDriver()
     }
-    // Back to the default: the same requests name the FE's address again.
-    assertEquals("false", getFeConfig("arrow_flight_fe_result_empty_location"))
-    checkPlainClient(false)
+    // Back to the default: the same requests carry no location again.
+    assertEquals("true", getFeConfig("arrow_flight_fe_result_empty_location"))
+    checkPlainClient(true)
     checkJdbcDriver()
 }

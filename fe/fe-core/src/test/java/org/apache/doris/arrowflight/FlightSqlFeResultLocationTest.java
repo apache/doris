@@ -47,10 +47,10 @@ import java.util.concurrent.TimeUnit;
 
 public class FlightSqlFeResultLocationTest {
     // The defect this setting fixes, end to end through a real Flight SQL server: the FE advertises an
-    // address its client cannot reach, as an FE behind a load balancer or a proxy does. A metadata
-    // result's endpoint names that address by default, so a client that follows endpoint locations
-    // cannot fetch it; with arrow_flight_fe_result_empty_location the endpoint carries no location and
-    // the same client reads it over the connection that issued the ticket.
+    // address its client cannot reach, as an FE behind a load balancer or a proxy does. By default a
+    // metadata result's endpoint carries no location and a client that follows endpoint locations reads
+    // it over the connection that issued the ticket; with arrow_flight_fe_result_empty_location turned
+    // off the endpoint names that address, and the same client cannot fetch it.
     @Test
     public void locationFollowingClientReadsAnFeHeldResultOnlyWithoutALocation() throws Exception {
         boolean previousRunningUnitTest = FeConstants.runningUnitTest;
@@ -74,6 +74,12 @@ public class FlightSqlFeResultLocationTest {
                             Location.forGrpcInsecure("127.0.0.1", server.getPort())).build()) {
                 FlightSqlClient sql = new FlightSqlClient(client);
 
+                // The setting as the FE starts with it (this test class runs in a JVM of its own).
+                FlightEndpoint byDefault = sql.getTableTypes().getEndpoints().get(0);
+                Assertions.assertTrue(byDefault.getLocations().isEmpty(), "locations " + byDefault.getLocations());
+                Assertions.assertEquals(Arrays.asList("BASE TABLE", "SYSTEM VIEW", "VIEW"),
+                        readTableTypes(allocator, client, byDefault));
+
                 Config.arrow_flight_fe_result_empty_location = false;
                 FlightEndpoint byAddress = sql.getTableTypes().getEndpoints().get(0);
                 Assertions.assertEquals(Collections.singletonList(advertised), byAddress.getLocations());
@@ -81,12 +87,6 @@ public class FlightSqlFeResultLocationTest {
                         () -> readTableTypes(allocator, client, byAddress));
                 Assertions.assertEquals(FlightStatusCode.UNAVAILABLE, unreachable.status().code(),
                         unreachable.getMessage());
-
-                Config.arrow_flight_fe_result_empty_location = true;
-                FlightEndpoint noLocation = sql.getTableTypes().getEndpoints().get(0);
-                Assertions.assertTrue(noLocation.getLocations().isEmpty(), "locations " + noLocation.getLocations());
-                Assertions.assertEquals(Arrays.asList("BASE TABLE", "SYSTEM VIEW", "VIEW"),
-                        readTableTypes(allocator, client, noLocation));
             }
         } finally {
             ctx.getFlightSqlChannel().close();
