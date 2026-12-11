@@ -47,9 +47,15 @@ public:
     // for log
     void get_cgroup_cpu_info(uint64_t* cpu_shares, int* cpu_hard_limit);
 
+    // The id of the workload group the controller was created for. It names the cgroup
+    // directory, which stays the same when the group takes another id later.
+    uint64_t wg_id() const { return _wg_id; }
+
     static void init_doris_cgroup_path();
 
-    static Status delete_unused_cgroup_path(std::set<uint64_t>& used_wg_ids);
+    // Removes the workload group directories under the query path whose id is not in
+    // cgroup_ids_in_use.
+    static Status delete_unused_cgroup_path(const std::set<uint64_t>& cgroup_ids_in_use);
 
     static std::shared_ptr<CgroupCpuCtl> create_cgroup_cpu_ctl(uint64_t wg_id);
 

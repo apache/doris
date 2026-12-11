@@ -193,8 +193,9 @@ void WorkloadGroupMgr::delete_workload_group_by_ids(std::set<uint64_t> used_wg_i
     // Using cgdelete has no such issue.
     {
         if (!config::doris_cgroup_cpu_path.empty()) {
+            std::set<uint64_t> cgroup_ids_in_use = cgroup_ids_in_use_(used_wg_id);
             std::lock_guard<std::shared_mutex> write_lock(_clear_cgroup_lock);
-            Status ret = CgroupCpuCtl::delete_unused_cgroup_path(used_wg_id);
+            Status ret = CgroupCpuCtl::delete_unused_cgroup_path(cgroup_ids_in_use);
             if (!ret.ok()) {
                 LOG(WARNING) << "[topic_publish_wg]" << ret.to_string();
             }
@@ -206,6 +207,16 @@ void WorkloadGroupMgr::delete_workload_group_by_ids(std::set<uint64_t> used_wg_i
                   << time_cost_ms << " ms, deleted group size:" << deleted_task_groups.size()
                   << ", before wg size=" << old_wg_size << ", after wg size=" << new_wg_size;
     }
+}
+
+std::set<uint64_t> WorkloadGroupMgr::cgroup_ids_in_use_(std::set<uint64_t> published_wg_ids) {
+    std::shared_lock<std::shared_mutex> r_lock(_group_mutex);
+    for (const auto& [wg_id, wg] : _workload_groups) {
+        if (auto cgroup_cpu_ctl = wg->get_cgroup_cpu_ctl_wptr().lock()) {
+            published_wg_ids.insert(cgroup_cpu_ctl->wg_id());
+        }
+    }
+    return published_wg_ids;
 }
 
 void WorkloadGroupMgr::do_sweep() {
