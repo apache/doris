@@ -1281,6 +1281,7 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
         RecycleRowsetPB recycle_rowset;
         recycle_rowset.set_creation_time(now);
         recycle_rowset.mutable_rowset_meta()->CopyFrom(rs);
+        recycle_rowset.mutable_rowset_meta()->clear_variant_desc_fingerprint();
         if (config::enable_recycle_rowset_strip_key_bounds) {
             // Strip key bounds to shrink operation log for ts compaction recycle entries
             recycle_rowset.mutable_rowset_meta()->clear_segments_key_bounds();
@@ -1410,7 +1411,7 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
             duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
     rs_meta.set_visible_ts_ms(rowset_visible_time);
     std::string rowset_val;
-    if (!rs_meta.SerializeToString(&rowset_val)) {
+    if (!serialize_rowset_meta_for_storage(rs_meta, &rowset_val)) {
         code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
         SS << "failed to serialize rowset meta, tablet_id=" << tablet_id
            << " rowset_id=" << rowset_id;
@@ -1843,6 +1844,7 @@ void process_schema_change_job(MetaServiceCode& code, std::string& msg, std::str
         RecycleRowsetPB recycle_rowset;
         recycle_rowset.set_creation_time(now);
         recycle_rowset.mutable_rowset_meta()->CopyFrom(rs);
+        recycle_rowset.mutable_rowset_meta()->clear_variant_desc_fingerprint();
         if (config::enable_recycle_rowset_strip_key_bounds) {
             // Strip key bounds to shrink schema change recycle operation log entries
             recycle_rowset.mutable_rowset_meta()->clear_segments_key_bounds();
@@ -2001,7 +2003,7 @@ void process_schema_change_job(MetaServiceCode& code, std::string& msg, std::str
                 duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
         tmp_rowset_meta.set_visible_ts_ms(rowset_visible_time);
         std::string rowset_val;
-        if (!tmp_rowset_meta.SerializeToString(&rowset_val)) {
+        if (!serialize_rowset_meta_for_storage(tmp_rowset_meta, &rowset_val)) {
             code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
             SS << "failed to serialize rowset meta, tablet_id=" << new_tablet_id
                << " rowset_id=" << tmp_rowset_meta.rowset_id_v2();

@@ -232,6 +232,11 @@ public:
     Status get_column_reader(int32_t col_uid, std::shared_ptr<ColumnReader>* column_reader,
                              OlapReaderStatistics* stats, const io::IOContext* io_ctx = nullptr);
 
+    // NOT_FOUND means the root has no physical column in this segment.
+    Status get_variant_root_reader_for_desc(const TabletColumn& column,
+                                            std::shared_ptr<ColumnReader>* reader,
+                                            OlapReaderStatistics* stats);
+
     Status traverse_column_meta_pbs(const std::function<void(const ColumnMetaPB&)>& visitor);
 
     static StoragePageCache::CacheKey get_segment_footer_cache_key(

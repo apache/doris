@@ -256,6 +256,7 @@ Status SegmentFlusher::_flush_segment_writer(
     segstat.data_size = segment_file_size;
     segstat.index_size = inverted_index_file_size;
     segstat.key_bounds = key_bounds;
+    segstat.variant_desc_fingerprint = writer->variant_desc_fingerprint();
 
     writer.reset();
     _record_segment_index_file_cache_preload(segment_id, index_file_cache_info);
@@ -340,6 +341,7 @@ Status SegmentFlusher::_flush_segment_writer(std::unique_ptr<segment_v2::Segment
     segstat.data_size = segment_file_size;
     segstat.index_size = inverted_index_file_size;
     segstat.key_bounds = key_bounds;
+    segstat.variant_desc_fingerprint = writer->variant_desc_fingerprint();
 
     writer.reset();
     _record_segment_index_file_cache_preload(segment_id, index_file_cache_info);

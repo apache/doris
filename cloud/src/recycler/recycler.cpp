@@ -2391,11 +2391,13 @@ int batch_mark_rowsets_as_recycled(TxnKv* txn_kv, const std::string& instance_id
             }
             mutable_rowset_meta(rowset_meta_pb)->set_is_recycled(true);
             if constexpr (std::is_same_v<T, RecycleRowsetPB>) {
+                rowset_meta_pb.mutable_rowset_meta()->clear_variant_desc_fingerprint();
                 [[maybe_unused]] auto type = rowset_meta_pb.type();
                 TEST_SYNC_POINT_CALLBACK("InstanceRecycler::batch_mark_rowsets_as_recycled", &type);
+                rowset_meta_pb.SerializeToString(&val);
+            } else {
+                serialize_rowset_meta_for_storage(rowset_meta_pb, &val);
             }
-            val.clear();
-            rowset_meta_pb.SerializeToString(&val);
             txn->put(key, val);
         }
         err = txn->commit();

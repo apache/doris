@@ -978,6 +978,36 @@ Status Segment::get_column_reader(int32_t col_uid, std::shared_ptr<ColumnReader>
     return _column_reader_cache->get_column_reader(col_uid, column_reader, stats, source_io_ctx);
 }
 
+Status Segment::get_variant_root_reader_for_desc(const TabletColumn& column,
+                                                 std::shared_ptr<ColumnReader>* reader,
+                                                 OlapReaderStatistics* stats) {
+    const auto uid = column.unique_id();
+    if (!_tablet_schema->has_column_unique_id(uid)) {
+        return Status::Error<ErrorCode::NOT_FOUND, false>(
+                "VARIANT root {} (uid {}) is absent from segment schema", column.name(), uid);
+    }
+
+    Status status = _create_column_meta_once(stats);
+    if (status.ok()) {
+        SCOPED_RAW_TIMER(&stats->segment_create_column_readers_timer_ns);
+        if (!_column_meta_accessor->has_column_uid(uid)) {
+            const auto& root = _tablet_schema->column_by_uid(uid);
+            if (!root.has_default_value() && !root.is_nullable()) {
+                return Status::Corruption("Required VARIANT root {} (uid {}) is missing",
+                                          root.name(), uid);
+            }
+            return Status::Error<ErrorCode::NOT_FOUND, false>(
+                    "VARIANT root {} (uid {}) has no segment metadata", root.name(), uid);
+        }
+        status = _column_reader_cache->get_column_reader(uid, reader, stats, nullptr);
+    }
+    if (status.is<ErrorCode::NOT_FOUND>()) {
+        return Status::IOError("Could not read segment metadata for VARIANT root {} (uid {}): {}",
+                               column.name(), uid, status.to_string());
+    }
+    return status;
+}
+
 Status Segment::traverse_column_meta_pbs(const std::function<void(const ColumnMetaPB&)>& visitor) {
     // Ensure column meta accessor and reader cache are initialized once.
     OlapReaderStatistics dummy_stats;
