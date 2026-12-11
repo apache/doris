@@ -53,8 +53,11 @@ protected:
                 std::unordered_map<std::string, std::unique_ptr<SpillDataDir>> {});
     }
 
-    static PendingList _coalesce(PendingList entries) {
-        return SpillFileManager::_coalesce_pending_directories(std::move(entries));
+    static PendingList _coalesce(
+            PendingList entries,
+            const std::unordered_map<std::string, size_t>& external_directory_leases = {}) {
+        return SpillFileManager::_coalesce_pending_directories(std::move(entries),
+                                                               external_directory_leases);
     }
 
     PendingList _parent_batch(bool parent_first) {
@@ -149,6 +152,40 @@ TEST_F(SpillGcQueueTest, DifferentStoresAndFileSystemObjectsStaySeparate) {
     EXPECT_EQ((++it)->data_dir, &other_store);
     EXPECT_EQ((++it)->fs, other_fs);
     EXPECT_EQ(it->charged_bytes, 1);
+}
+
+TEST_F(SpillGcQueueTest, LeasedParentDoesNotAbsorbDeletableSubtrees) {
+    for (bool parent_first : {true, false}) {
+        PendingList batch;
+        if (parent_first) {
+            batch.emplace_back(_entry("query"));
+        }
+        batch.emplace_back(_entry("query/run-1/part"));
+        batch.emplace_back(_entry("query/run-1"));
+        batch.emplace_back(_entry("query/run-10"));
+        batch.emplace_back(_entry("query"));
+        if (!parent_first) {
+            batch.emplace_back(_entry("query"));
+        }
+        batch = _coalesce(std::move(batch), {{"query", 1}});
+        ASSERT_EQ(batch.size(), 3);
+        for (const auto& entry : batch) {
+            if (entry.dir == "query" || entry.dir == "query/run-1") {
+                EXPECT_EQ(entry.charged_bytes, 2);
+                EXPECT_EQ(entry.persisted_bytes, 4);
+                EXPECT_EQ(entry.file_log_contexts.size(), 2);
+            } else {
+                EXPECT_EQ(entry.dir, "query/run-10");
+                EXPECT_EQ(entry.charged_bytes, 1);
+            }
+        }
+        // A lease no longer in the next snapshot must not prevent normal coalescing.
+        batch = _coalesce(std::move(batch));
+        ASSERT_EQ(batch.size(), 1);
+        EXPECT_EQ(batch.front().dir, "query");
+        EXPECT_EQ(batch.front().charged_bytes, 5);
+        EXPECT_EQ(batch.front().persisted_bytes, 10);
+    }
 }
 
 TEST_F(SpillGcQueueTest, EmptyAndDuplicateBatches) {

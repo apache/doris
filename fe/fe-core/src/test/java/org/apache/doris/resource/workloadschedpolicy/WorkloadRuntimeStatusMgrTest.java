@@ -19,6 +19,7 @@ package org.apache.doris.resource.workloadschedpolicy;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.plugin.AuditEvent;
 import org.apache.doris.qe.AuditEventProcessor;
@@ -376,6 +377,139 @@ public class WorkloadRuntimeStatusMgrTest {
     }
 
     @Test
+    public void testPendingAuditRetainsFinalReportFromExpiredBackend() {
+        verifyPendingAuditSurvivesReportAging(true, false);
+    }
+
+    @Test
+    public void testPendingAuditRetainsExpiredQueryOnActiveBackend() {
+        verifyPendingAuditSurvivesReportAging(false, false);
+    }
+
+    @Test
+    public void testLateBackendFinalCompletesAuditAfterEarlierFinalHasAged() {
+        verifyPendingAuditSurvivesReportAging(true, true);
+    }
+
+    private void verifyPendingAuditSurvivesReportAging(boolean backendIdle, boolean lateFinal) {
+        int originalAuditTimeout = Config.query_audit_log_timeout_ms;
+        int originalReportTimeout = Config.be_report_query_statistics_timeout_ms;
+        try {
+            Config.query_audit_log_timeout_ms = 5000;
+            Config.be_report_query_statistics_timeout_ms = 60000;
+            TQueryStatistics stats = buildStats(2, 2);
+            stats.setScanRows(123);
+            stats.setCpuMs(45);
+            stats.setSpillWriteBytesToLocalStorage(100);
+            stats.setSpillReadBytesFromLocalStorage(90);
+            stats.setSpillWriteBytesToRemoteStorage(1000);
+            stats.setSpillReadBytesFromRemoteStorage(900);
+            mgr.updateBeQueryStats(buildParams(10001L, "q1", stats, true));
+            if (!backendIdle) {
+                mgr.updateBeQueryStats(buildParams(10001L, "other-query", buildStats(1, 0)));
+            }
+            // A's final predates audit enqueue and has already exceeded report retention.
+            // B never reports, so readiness cannot consume the event until the deadline.
+            ageQueryReport(10001L, "q1", backendIdle);
+            AuditEvent event = new AuditEvent.AuditEventBuilder().setQueryId("q1").build();
+            mgr.submitFinishQueryToAudit(event, ImmutableSet.of(10001L, 10002L));
+            event.pushToAuditLogQueueTime = System.currentTimeMillis() - 10000;
+
+            AuditEventProcessor processor = Mockito.mock(AuditEventProcessor.class);
+            Mockito.when(processor.handleAuditEvent(event)).thenReturn(true);
+            try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+                mockedEnv.when(Env::getCurrentAuditEventProcessor).thenReturn(processor);
+                for (int tick = 0; tick < 3; tick++) {
+                    mgr.runAfterCatalogReady();
+                    Assertions.assertEquals(1, mgr.getQueryStatistics("q1").size());
+                    Assertions.assertEquals(1000,
+                            mgr.getQueryStatisticsMap().get("q1").getSpillWriteBytesToRemoteStorage());
+                }
+                Mockito.verify(processor, Mockito.never()).handleAuditEvent(event);
+                if (lateFinal) {
+                    mgr.updateBeQueryStats(buildParams(10002L, "q1", buildStats(1, 1), true));
+                    ageQueryReport(10002L, "q1", true);
+                } else {
+                    event.pushToAuditLogQueueTime = System.currentTimeMillis() - 70000;
+                }
+                mgr.runAfterCatalogReady();
+            }
+            Mockito.verify(processor).handleAuditEvent(event);
+            Assertions.assertEquals(123, event.scanRows);
+            Assertions.assertEquals(45, event.cpuTimeMs);
+            Assertions.assertEquals(100, event.spillWriteBytesToLocalStorage);
+            Assertions.assertEquals(90, event.spillReadBytesFromLocalStorage);
+            Assertions.assertEquals(1000, event.spillWriteBytesToRemoteStorage);
+            Assertions.assertEquals(900, event.spillReadBytesFromRemoteStorage);
+            Assertions.assertTrue(mgr.getQueryStatistics("q1").isEmpty());
+            Map<String, Integer> pending = Deencapsulation.getField(mgr, "pendingAuditQueryCounts");
+            Assertions.assertTrue(pending.isEmpty());
+            Map<Long, ?> backends = Deencapsulation.getField(mgr, "beToQueryStatsMap");
+            Assertions.assertEquals(backendIdle, backends.isEmpty());
+            Assertions.assertEquals(backendIdle, mgr.getQueryStatistics("other-query").isEmpty());
+        } finally {
+            Config.query_audit_log_timeout_ms = originalAuditTimeout;
+            Config.be_report_query_statistics_timeout_ms = originalReportTimeout;
+        }
+    }
+
+    @Test
+    public void testMultiplePendingEventsRetainQueryUntilLastEventIsConsumed() {
+        AuditEvent first = new AuditEvent.AuditEventBuilder().setQueryId("q1").build();
+        AuditEvent second = new AuditEvent.AuditEventBuilder().setQueryId("q1").build();
+        mgr.submitFinishQueryToAudit(first);
+        mgr.submitFinishQueryToAudit(second);
+        first.pushToAuditLogQueueTime = System.currentTimeMillis()
+                - Config.query_audit_log_timeout_ms - 10000L;
+        second.pushToAuditLogQueueTime = System.currentTimeMillis() + 60000;
+        mgr.updateBeQueryStats(buildParams(10001L, "q1", buildStats(2, 2), true));
+        ageQueryReport(10001L, "q1", true);
+
+        List<AuditEvent> events = Deencapsulation.invoke(mgr, "getQueryNeedAudit");
+        Assertions.assertEquals(1, events.size());
+        Assertions.assertSame(first, events.get(0));
+        Deencapsulation.invoke(mgr, "clearReportTimeoutBeStatistics");
+        Assertions.assertEquals(1, mgr.getQueryStatistics("q1").size());
+        second.pushToAuditLogQueueTime = first.pushToAuditLogQueueTime;
+        events = Deencapsulation.invoke(mgr, "getQueryNeedAudit");
+        Assertions.assertEquals(1, events.size());
+        Assertions.assertSame(second, events.get(0));
+        Deencapsulation.invoke(mgr, "clearReportTimeoutBeStatistics");
+        Assertions.assertTrue(mgr.getQueryStatistics("q1").isEmpty());
+        Map<String, Integer> pending = Deencapsulation.getField(mgr, "pendingAuditQueryCounts");
+        Assertions.assertTrue(pending.isEmpty());
+    }
+
+    @Test
+    public void testOverflowAuditEventDoesNotPinReports() {
+        int originalQueueSize = Config.audit_event_log_queue_size;
+        try {
+            Config.audit_event_log_queue_size = 0;
+            AuditEvent accepted = new AuditEvent.AuditEventBuilder().setQueryId("q1").build();
+            AuditEvent overflow = new AuditEvent.AuditEventBuilder().setQueryId("q2").build();
+            mgr.submitFinishQueryToAudit(accepted);
+            AuditEventProcessor processor = Mockito.mock(AuditEventProcessor.class);
+            try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+                mockedEnv.when(Env::getCurrentAuditEventProcessor).thenReturn(processor);
+                mgr.submitFinishQueryToAudit(overflow, ImmutableSet.of(10001L));
+            }
+            Mockito.verify(processor).handleAuditEvent(overflow);
+            mgr.updateBeQueryStats(buildParams(10001L, "q1", buildStats(1, 1), true));
+            mgr.updateBeQueryStats(buildParams(10001L, "q2", buildStats(1, 1), true));
+            ageQueryReport(10001L, "q1", true);
+            ageQueryReport(10001L, "q2", true);
+            Deencapsulation.invoke(mgr, "clearReportTimeoutBeStatistics");
+            Assertions.assertEquals(1, mgr.getQueryStatistics("q1").size());
+            Assertions.assertTrue(mgr.getQueryStatistics("q2").isEmpty());
+            Map<String, Integer> pending = Deencapsulation.getField(mgr, "pendingAuditQueryCounts");
+            Assertions.assertEquals(1, pending.size());
+            Assertions.assertEquals(Integer.valueOf(1), pending.get("q1"));
+        } finally {
+            Config.audit_event_log_queue_size = originalQueueSize;
+        }
+    }
+
+    @Test
     public void testExternalDmlAuditUsesFinalCumulativeStatistics() {
         int originalAuditTimeout = Config.query_audit_log_timeout_ms;
         try {
@@ -454,6 +588,17 @@ public class WorkloadRuntimeStatusMgrTest {
     }
 
     // ---- helper methods ----
+
+    private void ageQueryReport(long backendId, String queryId, boolean ageBackend) {
+        Map<Long, Object> backends = Deencapsulation.getField(mgr, "beToQueryStatsMap");
+        Object backend = backends.get(backendId);
+        Map<String, Pair<Long, TQueryStatisticsResult>> queries = Deencapsulation.getField(backend, "queryStatsMap");
+        long expired = System.currentTimeMillis() - Config.be_report_query_statistics_timeout_ms - 10000L;
+        queries.put(queryId, Pair.of(expired, queries.get(queryId).second));
+        if (ageBackend) {
+            Deencapsulation.setField(backend, "beLastReportTime", expired);
+        }
+    }
 
     private TQueryStatistics buildStats(int totalTasks, int finishedTasks) {
         TQueryStatistics stats = new TQueryStatistics();

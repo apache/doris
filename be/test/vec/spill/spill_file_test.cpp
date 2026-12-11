@@ -1676,6 +1676,73 @@ TEST_F(SpillFileTest, ExternalSpillSessionIsLazyWhenNoRootAvailable) {
     ASSERT_TRUE(paths.empty());
 }
 
+TEST_F(SpillFileTest, ExternalLeaseDoesNotRetainOrdinarySpillFiles) {
+    auto* manager = ExecEnv::GetInstance()->spill_file_mgr();
+    for (int order = 0; order < 3; ++order) {
+        for (bool keep_lease : {true, false}) {
+            SCOPED_TRACE(fmt::format("order={}, keep_lease={}", order, keep_lease));
+            TUniqueId query_id;
+            query_id.hi = 35 + order;
+            query_id.lo = keep_lease ? 1 : 2;
+            auto query_ctx = MockQueryContext::create(query_id);
+            std::unique_ptr<ExternalSpillSession> session;
+            ASSERT_TRUE(manager->create_external_spill_session("paimon", query_ctx.get(), &session)
+                                .ok());
+            std::vector<std::string> paths;
+            ASSERT_TRUE(session->get_paths(&paths).ok());
+            ASSERT_EQ(paths.size(), 1);
+            auto* store = paths.front().starts_with(
+                                  _data_dir_ptr->get_spill_data_path(print_id(query_id)))
+                                  ? _data_dir_ptr
+                                  : _second_data_dir_ptr;
+            const auto query_dir = store->get_spill_data_path(print_id(query_id));
+            const auto native_file = paths.front() + "/channel";
+            ASSERT_TRUE(session->reserve(native_file, 1024).ok());
+            _create_residual_file(native_file);
+
+            auto file = std::make_shared<SpillFile>(store, print_id(query_id) + "/sort-run");
+            SpillFileWriterSPtr writer;
+            ASSERT_TRUE(file->create_writer(_runtime_state.get(), _profile.get(), writer).ok());
+            auto block = _create_int_block({1, 2, 3});
+            ASSERT_TRUE(writer->write_block(_runtime_state.get(), block).ok());
+            ASSERT_TRUE(writer->close().ok());
+            writer.reset();
+            const auto spill_dir = query_dir + "/sort-run";
+            ASSERT_TRUE(std::filesystem::exists(spill_dir));
+            ASSERT_GT(store->get_spill_data_bytes(), 1024);
+
+            if (order == 0) {
+                file.reset(); // Child before parent.
+                query_ctx.reset();
+            } else {
+                query_ctx.reset(); // Parent before child, optionally already retried once.
+                if (order == 2) {
+                    manager->gc(10000);
+                    ASSERT_TRUE(std::filesystem::exists(spill_dir));
+                    ASSERT_GT(store->get_spill_data_bytes(), 1024);
+                }
+                file.reset();
+            }
+            if (!keep_lease) {
+                session.reset();
+            }
+            for (int retry = 0; retry < 3; ++retry) {
+                manager->gc(10000);
+                EXPECT_FALSE(std::filesystem::exists(spill_dir));
+                EXPECT_EQ(store->get_spill_data_bytes(), keep_lease ? 1024 : 0);
+                EXPECT_EQ(std::filesystem::exists(native_file), keep_lease);
+                EXPECT_EQ(std::filesystem::exists(query_dir), keep_lease);
+                EXPECT_EQ(manager->pending_delete_dir_count(), keep_lease ? 1 : 0);
+            }
+            session.reset();
+            manager->gc(10000);
+            EXPECT_FALSE(std::filesystem::exists(query_dir));
+            EXPECT_EQ(store->get_spill_data_bytes(), 0);
+            EXPECT_EQ(manager->pending_delete_dir_count(), 0);
+        }
+    }
+}
+
 TEST_F(SpillFileTest, ManagerCreateMultipleFiles) {
     const int num_files = 5;
     std::vector<SpillFileSPtr> files;

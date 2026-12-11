@@ -538,10 +538,12 @@ void SpillFileManager::_add_pending_directory(PendingSpillDirectory pending_dire
 }
 
 std::list<SpillFileManager::PendingSpillDirectory> SpillFileManager::_coalesce_pending_directories(
-        std::list<PendingSpillDirectory> pending_directories) {
+        std::list<PendingSpillDirectory> pending_directories,
+        const std::unordered_map<std::string, size_t>& external_directory_leases) {
     using DirectoryIterator = std::list<PendingSpillDirectory>::iterator;
     struct IndexedDirectory {
         DirectoryIterator entry;
+        bool leased = false;
         bool emitted = false;
     };
     using DirectoryIndex = std::unordered_map<std::string_view, IndexedDirectory>;
@@ -550,7 +552,9 @@ std::list<SpillFileManager::PendingSpillDirectory> SpillFileManager::_coalesce_p
     std::list<PendingSpillDirectory> absorbed;
     std::unordered_map<SpillDataDir*, std::unordered_map<io::FileSystem*, DirectoryIndex>> indices;
     for (auto it = pending_directories.begin(); it != pending_directories.end(); ++it) {
-        indices[it->data_dir][it->fs.get()].try_emplace(it->dir, IndexedDirectory {.entry = it});
+        indices[it->data_dir][it->fs.get()].try_emplace(
+                it->dir, IndexedDirectory {.entry = it,
+                                           .leased = external_directory_leases.contains(it->dir)});
     }
     while (!pending_directories.empty()) {
         auto current = pending_directories.begin();
@@ -562,7 +566,11 @@ std::list<SpillFileManager::PendingSpillDirectory> SpillFileManager::_coalesce_p
         // neither is an ancestor; only an indexed q can absorb both.
         for (auto slash = dir.find('/'); slash != std::string_view::npos;
              slash = dir.find('/', slash + 1)) {
-            if (auto it = index.find(dir.substr(0, slash)); it != index.end()) {
+            if (auto it = index.find(dir.substr(0, slash));
+                it != index.end() && !it->second.leased) {
+                // A native writer may keep the query-directory lease indefinitely after a
+                // failed close. Do not tie independently deletable spill files (and their
+                // charges) to that blocked parent. Exact duplicates can still merge.
                 root = &it->second;
                 break;
             }
@@ -633,15 +641,18 @@ Status SpillFileManager::_try_delete_spill_directory(
 void SpillFileManager::_retry_pending_spill_directories(const MonotonicStopWatch& watch,
                                                         int64_t max_work_time_ns) {
     std::list<PendingSpillDirectory> pending_directories;
+    std::unordered_map<std::string, size_t> external_directory_leases;
     {
         std::lock_guard lock(_pending_spill_directories_mutex);
         pending_directories.swap(_pending_spill_directories);
+        external_directory_leases = _external_spill_directory_leases;
     }
     DBUG_EXECUTE_IF("fault_inject::spill_file_manager::retry_pending_spill_directories_after_drain",
                     { DBUG_RUN_CALLBACK(); });
 
     // Index/coalesce only the owned batch, outside the producer mutex.
-    pending_directories = _coalesce_pending_directories(std::move(pending_directories));
+    pending_directories = _coalesce_pending_directories(std::move(pending_directories),
+                                                        external_directory_leases);
     // Limit repeated warnings for a persistently unavailable directory while retaining it for
     // every subsequent retry.
     std::list<PendingSpillDirectory> untried_directories;

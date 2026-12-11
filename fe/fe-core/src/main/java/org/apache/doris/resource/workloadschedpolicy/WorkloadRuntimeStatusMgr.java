@@ -61,6 +61,9 @@ public class WorkloadRuntimeStatusMgr extends MasterDaemon {
     private final ReentrantLock queryAuditEventLock = new ReentrantLock();
     private List<AuditEvent> queryAuditEventList = Lists.newLinkedList();
     private final Map<AuditEvent, Set<Long>> auditBackendIds = new IdentityHashMap<>();
+    // Guarded by queryAuditEventLock. Keep received reports until every queued event for
+    // the query is consumed, even when another backend never sends its final report.
+    private final Map<String, Integer> pendingAuditQueryCounts = Maps.newHashMap();
     private volatile long lastWarnTime;
 
     private class BeReportInfo {
@@ -161,6 +164,7 @@ public class WorkloadRuntimeStatusMgr extends MasterDaemon {
                 // the worker thread will try best to wait for the statistic info before logging this event.
                 event.pushToAuditLogQueueTime = System.currentTimeMillis();
                 queryAuditEventList.add(event);
+                pendingAuditQueryCounts.merge(event.queryId, 1, Integer::sum);
                 if (expectedBackendIds != null && !expectedBackendIds.isEmpty()) {
                     auditBackendIds.put(event, ImmutableSet.copyOf(expectedBackendIds));
                 }
@@ -214,6 +218,8 @@ public class WorkloadRuntimeStatusMgr extends MasterDaemon {
                     ret.add(ae);
                     iter.remove();
                     auditBackendIds.remove(ae);
+                    pendingAuditQueryCounts.compute(ae.queryId,
+                            (queryId, count) -> count == 1 ? null : count - 1);
                 }
             }
         } finally {
@@ -269,26 +275,35 @@ public class WorkloadRuntimeStatusMgr extends MasterDaemon {
         Long currentTime = System.currentTimeMillis();
         for (Long beId : currentBeIdSet) {
             BeReportInfo beReportInfo = beToQueryStatsMap.get(beId);
-            if (currentTime - beReportInfo.beLastReportTime > Config.be_report_query_statistics_timeout_ms) {
-                beToQueryStatsMap.remove(beId);
-                continue;
-            }
+            boolean beTimeout = currentTime - beReportInfo.beLastReportTime
+                    > Config.be_report_query_statistics_timeout_ms;
             Set<String> queryIdSet = beReportInfo.queryStatsMap.keySet();
             for (String queryId : queryIdSet) {
                 Pair<Long, TQueryStatisticsResult> pair = beReportInfo.queryStatsMap.get(queryId);
                 long queryLastReportTime = pair.first;
                 boolean timeout = currentTime - queryLastReportTime
                         > Config.be_report_query_statistics_timeout_ms;
-                // Remove query statistics only when both conditions are satisfied:
-                // 1) this query statistics is timeout, and
-                // 2) FE no longer has this query in QeProcessorImpl.
+                // While the BE is live, expire a query only after FE has unregistered it.
+                // Even a stale BE must retain reports needed by pending audit events.
                 // Example timeline:
                 // - t0: query q1 is still running, but one periodic BE report is delayed for > timeout.
                 // - t1: clear thread runs. timeout condition is true, but q1 still exists in FE.
                 // - t2: we keep q1 statistics instead of removing it; later reports can update it again.
-                if (timeout && isQueryNotExistInFe(queryId)) {
-                    beReportInfo.queryStatsMap.remove(queryId);
+                if (beTimeout || (timeout && isQueryNotExistInFe(queryId))) {
+                    // Serialize the actual eviction with audit enqueue. A snapshot taken
+                    // before this scan could miss an event submitted while we traverse BEs.
+                    queryAuditEventLogWriteLock();
+                    try {
+                        if (!pendingAuditQueryCounts.containsKey(queryId)) {
+                            beReportInfo.queryStatsMap.remove(queryId);
+                        }
+                    } finally {
+                        queryAuditEventLogWriteUnlock();
+                    }
                 }
+            }
+            if (beTimeout && beReportInfo.queryStatsMap.isEmpty()) {
+                beToQueryStatsMap.remove(beId, beReportInfo);
             }
         }
     }

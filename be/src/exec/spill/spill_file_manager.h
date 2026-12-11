@@ -191,7 +191,8 @@ private:
     /// Append without scanning the backlog; coalescing runs only on a drained GC batch.
     void _add_pending_directory(PendingSpillDirectory pending_directory);
     static std::list<PendingSpillDirectory> _coalesce_pending_directories(
-            std::list<PendingSpillDirectory> pending_directories);
+            std::list<PendingSpillDirectory> pending_directories,
+            const std::unordered_map<std::string, size_t>& external_directory_leases);
     Status _initialize_external_spill_session(ExternalSpillSession* spill_session);
     void _release_external_spill_session(ExternalSpillSession* spill_session);
     std::vector<SpillDataDir*> _get_stores_for_spill(TStorageMedium::type storage_medium);
