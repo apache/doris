@@ -196,6 +196,15 @@ public class VariableMgr {
         return defaultSessionVariable;
     }
 
+    public static long getDefaultSqlMode() {
+        rlock.lock();
+        try {
+            return defaultSessionVariable.getSqlMode();
+        } finally {
+            rlock.unlock();
+        }
+    }
+
     public static boolean isDynamicPartitionDropProtectionEnabled() {
         rlock.lock();
         try {
