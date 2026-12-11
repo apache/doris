@@ -103,11 +103,13 @@ import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.types.TimeV2Type;
 import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.types.VarcharType;
+import org.apache.doris.nereids.types.VariantField;
 import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.types.coercion.AnyDataType;
 import org.apache.doris.nereids.types.coercion.IntegralType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.GlobalVariable;
+import org.apache.doris.thrift.TVariantSerializeType;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
@@ -904,6 +906,31 @@ public class TypeCoercionUtilsTest {
 
             Assertions.assertEquals(v1,
                     TypeCoercionUtils.findWiderTypeForTwo(v1, new VariantType(100), false, true).get());
+            VariantType v1DifferentStats = new VariantType(ImmutableList.of(), 100, false, 222, 2,
+                    false, 0L, 0, false, TVariantSerializeType.V1);
+            Assertions.assertTrue(
+                    TypeCoercionUtils.findWiderTypeForTwo(v1, v1DifferentStats, false, true).isPresent());
+            Assertions.assertTrue(
+                    TypeCoercionUtils.findCommonPrimitiveTypeForCaseWhen(v1, v1DifferentStats).isPresent());
+            VariantType v1Zero = new VariantType(ImmutableList.of(), 0, false, 10000, 0,
+                    false, 0L, 0, false, TVariantSerializeType.V1);
+            VariantType v2Zero = v1Zero.withSerializeType(TVariantSerializeType.V2);
+            Assertions.assertTrue(
+                    TypeCoercionUtils.findWiderTypeForTwo(v1Zero, v2Zero, false, true).isPresent());
+            // the legacy execution compares the fields it compared before the serialize type
+            VariantType v1TypedSparse = new VariantType(ImmutableList.of(), 100, true, 10000, 0,
+                    false, 0L, 0, false, TVariantSerializeType.V1);
+            VariantType v1MinRows = new VariantType(ImmutableList.of(), 100, false, 10000, 0,
+                    false, 10L, 0, false, TVariantSerializeType.V1);
+            VariantType v1Template = new VariantType(ImmutableList.of(new VariantField("a", IntegerType.INSTANCE, "")),
+                    100, false, 10000, 0, false, 0L, 0, false, TVariantSerializeType.V1);
+            for (VariantType other : ImmutableList.of(v1TypedSparse, v1MinRows, v1Template)) {
+                Assertions.assertFalse(
+                        TypeCoercionUtils.findWiderTypeForTwo(v1, other, false, true).isPresent(), other.toSql());
+                Assertions.assertFalse(
+                        TypeCoercionUtils.findCommonPrimitiveTypeForCaseWhen(v1, other).isPresent(), other.toSql());
+                Assertions.assertFalse(TypeCoercionUtils.isNoOpCastCompatible(v1, other), other.toSql());
+            }
 
             Config.enable_variant_v2 = true;
             Assertions.assertEquals(anotherV1,

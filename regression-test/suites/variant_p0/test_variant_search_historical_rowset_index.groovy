@@ -22,10 +22,12 @@ suite("test_variant_search_historical_rowset_index", "p0,nonConcurrent") {
     // V1 INSERT parses JSON with the table's properties; parse_to_variant returns Variant(0),
     // which branch-4.2 cannot cast to the table's Variant(2048). V2 needs explicit JSON parsing.
     def variantV2Function = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant" : ""
+    def shardCountProperty = variantV2Function ? "variant_doc_hash_shard_count" : "variant_sparse_hash_shard_count"
     // Cloud requires this flag and a non-tokenized index for metadata-only creation.
     // A tokenized index uses full schema change and rebuilds the historical rowsets.
     sql "SET enable_add_index_for_new_data = true"
     sql "SET debug_variant_enable_doc_mode = false"
+    sql "SET debug_variant_doc_materialization_min_rows = 0"
     sql "SET group_commit = 'off_mode'"
     sql "SET enable_sql_cache = false"
     sql "SET enable_query_cache = false"
@@ -36,7 +38,7 @@ suite("test_variant_search_historical_rowset_index", "p0,nonConcurrent") {
             title TEXT,
             v VARIANT<PROPERTIES(
                 "variant_max_subcolumns_count"="1",
-                "variant_sparse_hash_shard_count"="3", "variant_enable_nested_group"="false"
+                "${shardCountProperty}"="3", "variant_enable_nested_group"="false"
             )>,
             INDEX idx_title(title) USING INVERTED
                 PROPERTIES("parser"="unicode", "support_phrase"="true")

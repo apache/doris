@@ -35,6 +35,9 @@ suite("variant_stream_load_batch", "variant_type,p2") {
     long SEED = (System.getenv("VARIANT_SEED") ?: "${System.nanoTime()}").toLong()
 
     def tbl = "variant_batch_t5"
+    // V1 shards the sparse column with variant_sparse_hash_shard_count, V2 with variant_doc_hash_shard_count
+    def shardCountProperty = getFeConfig("enable_variant_v2").toBoolean()
+            ? "variant_doc_hash_shard_count" : "variant_sparse_hash_shard_count"
 
     def create_table = { ->
         // allow unlimited variant subcolumns for this test
@@ -47,9 +50,9 @@ suite("variant_stream_load_batch", "variant_type,p2") {
                 id BIGINT NOT NULL,
                 v_map Map<String, String> NULL,
                 v_json JSON NULL,
-                v_variant_1 VARIANT<properties("variant_sparse_hash_shard_count" = "1")> NULL,
-                v_variant_32 VARIANT<properties("variant_sparse_hash_shard_count" = "32")> NULL,
-                v_variant_64 VARIANT<properties("variant_sparse_hash_shard_count" = "64")> NULL
+                v_variant_1 VARIANT<properties("${shardCountProperty}" = "1")> NULL,
+                v_variant_32 VARIANT<properties("${shardCountProperty}" = "32")> NULL,
+                v_variant_64 VARIANT<properties("${shardCountProperty}" = "64")> NULL
             )
             DUPLICATE KEY(`id`)
             DISTRIBUTED BY RANDOM BUCKETS 1

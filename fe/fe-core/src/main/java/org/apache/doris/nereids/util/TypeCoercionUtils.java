@@ -1880,12 +1880,18 @@ public class TypeCoercionUtils {
             boolean stringIsHighPriority, boolean comparison) {
         List<DataType> dataTypes = expressions.stream()
                 .map(Expression::getDataType).collect(Collectors.toList());
-        if (GlobalVariable.enableNewTypeCoercionBehavior) {
-            return findWiderCommonType(dataTypes, overflowToDouble, stringIsHighPriority);
+        Optional<DataType> result = GlobalVariable.enableNewTypeCoercionBehavior
+                ? findWiderCommonType(dataTypes, overflowToDouble, stringIsHighPriority)
+                : (comparison
+                        ? findWiderCommonTypeForComparison(dataTypes, true)
+                        : findWiderCommonTypeForCaseWhen(dataTypes));
+        if (!comparison && result.isPresent() && result.get() instanceof VariantType
+                && ((VariantType) result.get()).isExecutionV2()) {
+            VariantType variantResult = (VariantType) result.get();
+            return Optional.of(variantResult.isComputeV2()
+                    ? VariantType.COMPUTE_V2_INSTANCE : VariantType.INSTANCE);
         }
-        return comparison
-                ? findWiderCommonTypeForComparison(dataTypes, true)
-                : findWiderCommonTypeForCaseWhen(dataTypes);
+        return result;
     }
 
     /** Find an indexed-ANY common type, including nested temporal types. */
@@ -2389,8 +2395,7 @@ public class TypeCoercionUtils {
             return Optional.of(t1);
         }
 
-        if (t1 instanceof VariantType && t2 instanceof VariantType
-                && (((VariantType) t1).isExecutionV2() || ((VariantType) t2).isExecutionV2())) {
+        if (t1 instanceof VariantType && t2 instanceof VariantType) {
             return findCommonVariantType((VariantType) t1, (VariantType) t2);
         }
 

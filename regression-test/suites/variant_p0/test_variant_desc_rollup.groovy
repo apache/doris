@@ -18,12 +18,14 @@
 suite("test_variant_desc_rollup", "p0") {
     sql "SET debug_variant_enable_doc_mode = false"
     def variantV2Function = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant" : ""
+    // V1 refuses a doc mode property on a column without doc mode
+    def docMinRows = getFeConfig("enable_variant_v2").toBoolean() ? '"variant_doc_materialization_min_rows" = "0",' : ""
     sql "DROP TABLE IF EXISTS variant_desc_rollup"
     sql """
         CREATE TABLE variant_desc_rollup (
             id INT, pad INT, v VARIANT<PROPERTIES(
                 "variant_enable_nested_group" = "false",
-                "variant_doc_materialization_min_rows" = "0",
+                ${docMinRows}
                 "variant_max_subcolumns_count" = "8")>
         ) DUPLICATE KEY(id, pad)
         DISTRIBUTED BY HASH(id) BUCKETS 1

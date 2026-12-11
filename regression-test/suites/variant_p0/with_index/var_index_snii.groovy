@@ -21,6 +21,7 @@ suite("regression_test_variant_var_index_snii", "p0, nonConcurrent"){
     // V2 execution keeps a JSON string as a string Variant value; V1 parsed it on insert.
     def variantV2Function = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant" : ""
     sql """ set debug_variant_enable_typed_paths_to_sparse = false """
+    sql """ set debug_variant_doc_materialization_min_rows = 0 """
     sql """ set debug_variant_enable_doc_mode = false """
     // The tables here hold a handful of rows, so a matching row is a large fraction of its segment
     // and the BKD reader would decline the index as unselective (INVERTED_INDEX_BYPASS), leaving
@@ -87,7 +88,7 @@ suite("regression_test_variant_var_index_snii", "p0, nonConcurrent"){
     sql """
         CREATE TABLE IF NOT EXISTS ${dynamic_table} (
             k bigint,
-            v variant,
+            v variant<PROPERTIES("variant_max_subcolumns_count" = "2048")>,
             INDEX idx_var(v) USING INVERTED PROPERTIES("parser" = "english") COMMENT ''
         )
         DUPLICATE KEY(`k`)

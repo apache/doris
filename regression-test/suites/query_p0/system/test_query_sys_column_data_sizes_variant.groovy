@@ -21,6 +21,8 @@ suite("test_query_sys_column_data_sizes_variant", "query,p0") {
     // (V3) embeds the sparse and doc value columns into the root meta. All of them count to the
     // variant column.
     def variantV2Function = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant" : ""
+    // V1 shards the sparse column with variant_sparse_hash_shard_count, V2 with variant_doc_hash_shard_count
+    def shardCountProperty = variantV2Function ? "variant_doc_hash_shard_count" : "variant_sparse_hash_shard_count"
     def checkVariantDataSizes = { String tableName ->
         for (int i = 0; i < 3; i++) {
             sql """
@@ -71,7 +73,7 @@ suite("test_query_sys_column_data_sizes_variant", "query,p0") {
     sql """
         CREATE TABLE test_column_data_sizes_variant_v2 (
             id BIGINT,
-            v VARIANT<PROPERTIES("variant_max_subcolumns_count" = "1", "variant_sparse_hash_shard_count" = "2")>
+            v VARIANT<PROPERTIES("variant_max_subcolumns_count" = "1", "${shardCountProperty}" = "2")>
         )
         DUPLICATE KEY(id)
         DISTRIBUTED BY HASH(id) BUCKETS 1
@@ -83,7 +85,7 @@ suite("test_query_sys_column_data_sizes_variant", "query,p0") {
     sql """
         CREATE TABLE test_column_data_sizes_variant_v3 (
             id BIGINT,
-            v VARIANT<PROPERTIES("variant_max_subcolumns_count" = "1", "variant_sparse_hash_shard_count" = "2")>
+            v VARIANT<PROPERTIES("variant_max_subcolumns_count" = "1", "${shardCountProperty}" = "2")>
         )
         DUPLICATE KEY(id)
         DISTRIBUTED BY HASH(id) BUCKETS 1

@@ -15,8 +15,12 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("test_variant_modify_doc_materialization_min_rows", "p0") {
-    def variantV2Function = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant" : ""
+suite("test_variant_modify_doc_materialization_min_rows", "p0,nonConcurrent") {
+    setFeConfigTemporary([enable_variant_v2: false]) {
+    assertFalse(getFeConfig("enable_variant_v2").toBoolean())
+    // DESC prints the subcolumn count of a doc mode column too, and fuzzy mode picks the default at random
+    sql """ set debug_variant_max_subcolumns_count = 2048 """
+    def variantV2Function = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant" : "" 
     def tableName = "test_variant_modify_doc_min_rows"
 
     sql """ DROP TABLE IF EXISTS ${tableName} """
@@ -96,4 +100,5 @@ suite("test_variant_modify_doc_materialization_min_rows", "p0") {
 
     // Cleanup
     sql """ DROP TABLE IF EXISTS ${tableName} """
+    }
 }

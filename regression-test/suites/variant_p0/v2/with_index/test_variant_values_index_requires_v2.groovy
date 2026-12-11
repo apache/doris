@@ -72,9 +72,11 @@ suite("test_variant_values_index_requires_v2", "p0,nonConcurrent") {
                     sql createIndexed(rejected)
                     exception error
                 }
+                // CREATE TABLE LIKE parses the source DDL as the config says, so its V2 VARIANT is V1 here,
+                // and V1 refuses the row threshold that a V2 DDL prints
                 test {
                     sql "CREATE TABLE ${rejected} LIKE ${indexed}"
-                    exception error
+                    exception "variant_doc_materialization_min_rows cannot be set when variant_enable_doc_mode is false on a VARIANT column of serialize type V1"
                 }
 
                 sql "CREATE TABLE ${plain}(id INT, v VARIANT) ${properties}"

@@ -20,6 +20,7 @@ package org.apache.doris.catalog;
 import org.apache.doris.common.Config;
 import org.apache.doris.thrift.TScalarType;
 import org.apache.doris.thrift.TTypeDesc;
+import org.apache.doris.thrift.TVariantSerializeType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
@@ -71,6 +72,11 @@ public class VariantType extends ScalarType {
     // persisted in Doris table metadata.
     private transient boolean computeV2;
 
+    // Absent from images written before the field existed; Gson reads them through the no-arg constructor,
+    // whose V1 default therefore keeps every existing column on its old layout.
+    @SerializedName(value = "variantSerializeType")
+    private final TVariantSerializeType variantSerializeType;
+
     private Map<String, String> properties = Maps.newHashMap();
 
     public VariantType() {
@@ -82,9 +88,10 @@ public class VariantType extends ScalarType {
         this.variantSparseHashShardCount = 0;
         this.enableVariantDocMode = false;
         this.variantDocMaterializationMinRows = 0L;
-        this.variantDocShardCount = 64;
+        this.variantDocShardCount = 0;
         this.enableNestedGroup = false;
         this.computeV2 = false;
+        this.variantSerializeType = TVariantSerializeType.V1;
     }
 
     private VariantType(boolean computeV2) {
@@ -105,9 +112,10 @@ public class VariantType extends ScalarType {
         this.variantSparseHashShardCount = 0;
         this.enableVariantDocMode = false;
         this.variantDocMaterializationMinRows = 0L;
-        this.variantDocShardCount = 64;
+        this.variantDocShardCount = 0;
         this.enableNestedGroup = false;
         this.computeV2 = false;
+        this.variantSerializeType = TVariantSerializeType.V1;
     }
 
     public VariantType(Map<String, String> properties) {
@@ -120,9 +128,10 @@ public class VariantType extends ScalarType {
         this.variantSparseHashShardCount = 0;
         this.enableVariantDocMode = false;
         this.variantDocMaterializationMinRows = 0L;
-        this.variantDocShardCount = 64;
+        this.variantDocShardCount = 0;
         this.enableNestedGroup = false;
         this.computeV2 = false;
+        this.variantSerializeType = TVariantSerializeType.V1;
     }
 
     public VariantType(ArrayList<VariantField> fields, Map<String, String> properties) {
@@ -139,9 +148,10 @@ public class VariantType extends ScalarType {
         this.variantSparseHashShardCount = 0;
         this.enableVariantDocMode = false;
         this.variantDocMaterializationMinRows = 0L;
-        this.variantDocShardCount = 64;
+        this.variantDocShardCount = 0;
         this.enableNestedGroup = false;
         this.computeV2 = false;
+        this.variantSerializeType = TVariantSerializeType.V1;
     }
 
     public VariantType(ArrayList<VariantField> fields, int variantMaxSubcolumnsCount,
@@ -155,7 +165,7 @@ public class VariantType extends ScalarType {
         this(fields, variantMaxSubcolumnsCount, enableTypedPathsToSparse,
                 variantMaxSparseColumnStatisticsSize, variantSparseHashShardCount,
                 enableVariantDocMode, variantDocMaterializationMinRows, variantDocShardCount,
-                enableNestedGroup, false);
+                enableNestedGroup, false, TVariantSerializeType.V1);
     }
 
     public VariantType(ArrayList<VariantField> fields, int variantMaxSubcolumnsCount,
@@ -167,6 +177,37 @@ public class VariantType extends ScalarType {
                                                         int variantDocShardCount,
                                                         boolean enableNestedGroup,
                                                         boolean computeV2) {
+        this(fields, variantMaxSubcolumnsCount, enableTypedPathsToSparse,
+                variantMaxSparseColumnStatisticsSize, variantSparseHashShardCount,
+                enableVariantDocMode, variantDocMaterializationMinRows, variantDocShardCount,
+                enableNestedGroup, computeV2, TVariantSerializeType.V1);
+    }
+
+    public VariantType(ArrayList<VariantField> fields, int variantMaxSubcolumnsCount,
+                                                        boolean enableTypedPathsToSparse,
+                                                        int variantMaxSparseColumnStatisticsSize,
+                                                        int variantSparseHashShardCount,
+                                                        boolean enableVariantDocMode,
+                                                        long variantDocMaterializationMinRows,
+                                                        int variantDocShardCount,
+                                                        boolean enableNestedGroup,
+                                                        TVariantSerializeType variantSerializeType) {
+        this(fields, variantMaxSubcolumnsCount, enableTypedPathsToSparse,
+                variantMaxSparseColumnStatisticsSize, variantSparseHashShardCount,
+                enableVariantDocMode, variantDocMaterializationMinRows, variantDocShardCount,
+                enableNestedGroup, false, variantSerializeType);
+    }
+
+    public VariantType(ArrayList<VariantField> fields, int variantMaxSubcolumnsCount,
+                                                        boolean enableTypedPathsToSparse,
+                                                        int variantMaxSparseColumnStatisticsSize,
+                                                        int variantSparseHashShardCount,
+                                                        boolean enableVariantDocMode,
+                                                        long variantDocMaterializationMinRows,
+                                                        int variantDocShardCount,
+                                                        boolean enableNestedGroup,
+                                                        boolean computeV2,
+                                                        TVariantSerializeType variantSerializeType) {
         super(PrimitiveType.VARIANT);
         Preconditions.checkNotNull(fields);
         this.predefinedFields = fields;
@@ -182,6 +223,30 @@ public class VariantType extends ScalarType {
         this.variantDocShardCount = variantDocShardCount;
         this.enableNestedGroup = enableNestedGroup;
         this.computeV2 = computeV2;
+        this.variantSerializeType = variantSerializeType;
+    }
+
+    /** This type with the given serialize type, as a new instance. */
+    public VariantType withSerializeType(TVariantSerializeType serializeType) {
+        return new VariantType(predefinedFields, variantMaxSubcolumnsCount, enableTypedPathsToSparse,
+                variantMaxSparseColumnStatisticsSize, variantSparseHashShardCount, enableVariantDocMode,
+                variantDocMaterializationMinRows, variantDocShardCount, enableNestedGroup, computeV2, serializeType);
+    }
+
+    /** This type with the given variant_enable_typed_paths_to_sparse, as a new instance. */
+    public VariantType withEnableTypedPathsToSparse(boolean typedPathsToSparse) {
+        return new VariantType(predefinedFields, variantMaxSubcolumnsCount, typedPathsToSparse,
+                variantMaxSparseColumnStatisticsSize, variantSparseHashShardCount, enableVariantDocMode,
+                variantDocMaterializationMinRows, variantDocShardCount, enableNestedGroup, computeV2,
+                variantSerializeType);
+    }
+
+    /** This type with the given max subcolumns count, as a new instance. */
+    public VariantType withMaxSubcolumnsCount(int maxSubcolumnsCount) {
+        return new VariantType(predefinedFields, maxSubcolumnsCount, enableTypedPathsToSparse,
+                variantMaxSparseColumnStatisticsSize, variantSparseHashShardCount, enableVariantDocMode,
+                variantDocMaterializationMinRows, variantDocShardCount, enableNestedGroup, computeV2,
+                variantSerializeType);
     }
 
     @Override
@@ -199,31 +264,60 @@ public class VariantType extends ScalarType {
         if (enableNestedGroup) {
             // A nested group column has no subcolumn or doc mode settings, the parser clears them.
             sb.append("\"variant_enable_nested_group\" = \"true\"");
+        } else if (variantSerializeType != TVariantSerializeType.V2) {
+            // A V1 column prints the properties of its mode only, as the versions before the serialize type did;
+            // a V1 column refuses the properties of the other mode.
+            appendV1Properties(sb);
         } else if (enableVariantDocMode) {
             sb.append("\"variant_enable_doc_mode\" = \"")
                                     .append(String.valueOf(enableVariantDocMode)).append("\"");
             sb.append(",");
-            sb.append("\"variant_doc_materialization_min_rows\" = \"")
-                                        .append(String.valueOf(variantDocMaterializationMinRows)).append("\"");
-            sb.append(",");
-            sb.append("\"variant_doc_hash_shard_count\" = \"")
-                                        .append(String.valueOf(variantDocShardCount)).append("\"");
+            sb.append("\"variant_max_subcolumns_count\" = \"")
+                                    .append(String.valueOf(variantMaxSubcolumnsCount)).append("\"");
         } else {
             sb.append("\"variant_max_subcolumns_count\" = \"")
                                     .append(String.valueOf(variantMaxSubcolumnsCount)).append("\"");
             sb.append(",");
-            sb.append("\"variant_enable_typed_paths_to_sparse\" = \"")
-                                        .append(String.valueOf(enableTypedPathsToSparse)).append("\"");
-            sb.append(",");
             sb.append("\"variant_max_sparse_column_statistics_size\" = \"")
                                         .append(String.valueOf(variantMaxSparseColumnStatisticsSize)).append("\"");
+        }
+        if (!enableNestedGroup && variantSerializeType == TVariantSerializeType.V2) {
             sb.append(",");
-            // Output at least 1 for backward compatibility: old data without this parameter defaults to 0
-            sb.append("\"variant_sparse_hash_shard_count\" = \"")
-                                        .append(String.valueOf(Math.max(1, variantSparseHashShardCount))).append("\"");
+            sb.append("\"variant_doc_materialization_min_rows\" = \"")
+                                        .append(String.valueOf(variantDocMaterializationMinRows)).append("\"");
+            sb.append(",");
+            // The field of the column's mode holds the shard count. Output at least 1 for backward compatibility:
+            // old data without the parameter defaults to 0.
+            sb.append("\"variant_doc_hash_shard_count\" = \"")
+                    .append(String.valueOf(effectiveShardCount())).append("\"");
         }
         sb.append(")>");
         return sb.toString();
+    }
+
+    private void appendV1Properties(StringBuilder sb) {
+        if (enableVariantDocMode) {
+            sb.append("\"variant_enable_doc_mode\" = \"true\"");
+            sb.append(",");
+            sb.append("\"variant_doc_materialization_min_rows\" = \"")
+                    .append(String.valueOf(variantDocMaterializationMinRows)).append("\"");
+            sb.append(",");
+            sb.append("\"variant_doc_hash_shard_count\" = \"")
+                    .append(String.valueOf(variantDocShardCount)).append("\"");
+        } else {
+            sb.append("\"variant_max_subcolumns_count\" = \"")
+                    .append(String.valueOf(variantMaxSubcolumnsCount)).append("\"");
+            sb.append(",");
+            sb.append("\"variant_enable_typed_paths_to_sparse\" = \"")
+                    .append(String.valueOf(enableTypedPathsToSparse)).append("\"");
+            sb.append(",");
+            sb.append("\"variant_max_sparse_column_statistics_size\" = \"")
+                    .append(String.valueOf(variantMaxSparseColumnStatisticsSize)).append("\"");
+            sb.append(",");
+            // Output at least 1 for backward compatibility: old data without this parameter defaults to 0
+            sb.append("\"variant_sparse_hash_shard_count\" = \"")
+                    .append(String.valueOf(Math.max(1, variantSparseHashShardCount))).append("\"");
+        }
     }
 
     public ArrayList<VariantField> getPredefinedFields() {
@@ -255,8 +349,30 @@ public class VariantType extends ScalarType {
         return false;
     }
 
+    private int effectiveShardCount() {
+        if (enableNestedGroup) {
+            return 0;
+        }
+        return Math.max(1, enableVariantDocMode ? variantDocShardCount : variantSparseHashShardCount);
+    }
+
+    private int effectiveMaxSparseColumnStatisticsSize() {
+        if (enableNestedGroup || enableVariantDocMode) {
+            return 0;
+        }
+        return variantMaxSparseColumnStatisticsSize;
+    }
+
+    private TVariantSerializeType effectiveSerializeType() {
+        // the serialize type only changes what a max subcolumns count of 0 means
+        return (variantMaxSubcolumnsCount != 0 || enableNestedGroup) ? null : variantSerializeType;
+    }
+
     @Override
     public boolean equals(Object other) {
+        if (this == other) {
+            return true;
+        }
         if (!(other instanceof VariantType)) {
             return false;
         }
@@ -264,10 +380,22 @@ public class VariantType extends ScalarType {
         return Objects.equals(otherVariantType.getPredefinedFields(), predefinedFields)
                 && variantMaxSubcolumnsCount == otherVariantType.variantMaxSubcolumnsCount
                 && enableTypedPathsToSparse == otherVariantType.enableTypedPathsToSparse
+                && effectiveMaxSparseColumnStatisticsSize()
+                        == otherVariantType.effectiveMaxSparseColumnStatisticsSize()
+                && effectiveShardCount() == otherVariantType.effectiveShardCount()
                 && enableVariantDocMode == otherVariantType.enableVariantDocMode
                 && variantDocMaterializationMinRows == otherVariantType.variantDocMaterializationMinRows
                 && enableNestedGroup == otherVariantType.enableNestedGroup
-                && computeV2 == otherVariantType.computeV2;
+                && computeV2 == otherVariantType.computeV2
+                && effectiveSerializeType() == otherVariantType.effectiveSerializeType();
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(super.hashCode(), predefinedFields, variantMaxSubcolumnsCount,
+                enableTypedPathsToSparse, effectiveMaxSparseColumnStatisticsSize(),
+                effectiveShardCount(), enableVariantDocMode, variantDocMaterializationMinRows,
+                enableNestedGroup, computeV2, effectiveSerializeType());
     }
 
     @Override
@@ -313,6 +441,10 @@ public class VariantType extends ScalarType {
 
     public boolean isComputeV2() {
         return computeV2;
+    }
+
+    public TVariantSerializeType getVariantSerializeType() {
+        return variantSerializeType;
     }
 
 }

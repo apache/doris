@@ -67,8 +67,11 @@ namespace doris::variant_util {
 using PathToNoneNullValues = std::unordered_map<std::string, int64_t>;
 using PathToDataTypes = std::unordered_map<PathInData, std::vector<DataTypePtr>, PathInData::Hash>;
 
-// Check the requested execution type before a read schema can promote its Variant columns.
-Status check_variant_execution(bool escape_dots_in_keys, const DataTypePtr& type);
+// Check the requested execution type before a read schema can promote its Variant columns. A column
+// that BE executes as V2 (escaped keys, a values index or the serialize type V2) needs a V2 slot, which
+// FE plans only with enable_variant_v2; once set, enable_variant_v2 must stay true.
+Status check_variant_execution(const TabletSchema& tablet_schema, int32_t col_unique_id,
+                               const DataTypePtr& type);
 
 inline bool should_record_variant_path_stats(const TabletColumn& column) {
     return !column.variant_enable_nested_group();
@@ -86,6 +89,8 @@ struct VariantExtendedInfo {
     PathToNoneNullValues path_to_none_null_values; // key: path, value: number of none null values
     std::unordered_set<std::string> sparse_paths;  // sparse paths in this variant column
     std::unordered_set<std::string> typed_paths;   // typed paths in this variant column
+    // dynamic paths that input segments extracted as subcolumns; typed subcolumns record no stats
+    std::unordered_set<std::string> extracted_paths;
     std::unordered_set<PathInData, PathInData::Hash>
             nested_paths;               // nested paths in this variant column
     PathToDataTypes path_to_data_types; // key: path, value: data types
@@ -199,7 +204,8 @@ public:
             const std::set<std::pair<int32_t, int64_t>>& native_indexes, TabletSchemaSPtr& schema);
 
     // get the subpaths and sparse paths for the variant column
-    static void get_subpaths(int32_t max_subcolumns_count, const PathToNoneNullValues& path_stats,
+    static void get_subpaths(int32_t max_subcolumns_count, VariantSerializeTypePB serialize_type,
+                             const PathToNoneNullValues& path_stats,
                              TabletSchema::PathsSetInfo& paths_set_info);
 
     // collect extended info from the variant column
@@ -211,7 +217,7 @@ public:
     static Status aggregate_path_to_stats(
             const RowsetSharedPtr& rs,
             std::unordered_map<int32_t, PathToNoneNullValues>* uid_to_path_stats,
-            bool escaped_paths = false);
+            bool escaped_paths = false, std::unordered_set<int32_t>* capped_uids = nullptr);
 
     // Build the temporary schema for compaction, this will reduce the memory usage of compacting variant columns
     static Status get_extended_compaction_schema(const std::vector<RowsetSharedPtr>& rowsets,

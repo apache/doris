@@ -40,6 +40,7 @@ import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
+import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.GlobalVariable;
@@ -126,8 +127,13 @@ public abstract class LogicalSetOperation extends AbstractLogicalPlan
         for (int i = 0; i < slots.size(); i++) {
             Slot slot = slots.get(i);
             ExprId exprId = i < outputs.size() ? outputs.get(i).getExprId() : StatementScopeIdGenerator.newExprId();
+            DataType outputType = slot.getDataType();
+            if (outputType instanceof VariantType && ((VariantType) outputType).isExecutionV2()) {
+                outputType = ((VariantType) outputType).isComputeV2()
+                        ? VariantType.COMPUTE_V2_INSTANCE : VariantType.INSTANCE;
+            }
             newOutputs.add(
-                    new SlotReference(exprId, slot.toSql(), slot.getDataType(), slot.nullable(), ImmutableList.of())
+                    new SlotReference(exprId, slot.toSql(), outputType, slot.nullable(), ImmutableList.of())
             );
         }
         return newOutputs.build();

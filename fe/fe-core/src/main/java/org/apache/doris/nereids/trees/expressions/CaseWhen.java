@@ -20,6 +20,7 @@ package org.apache.doris.nereids.trees.expressions;
 import org.apache.doris.nereids.exceptions.UnboundException;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.VariantType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.base.Suppliers;
@@ -118,7 +119,12 @@ public class CaseWhen extends Expression implements NeedSessionVarGuard, NullToN
 
     @Override
     public DataType getDataType() {
-        return whenClauses.get(0).getDataType();
+        DataType dataType = whenClauses.get(0).getDataType();
+        if (dataType instanceof VariantType && ((VariantType) dataType).isExecutionV2()) {
+            return ((VariantType) dataType).isComputeV2()
+                    ? VariantType.COMPUTE_V2_INSTANCE : VariantType.INSTANCE;
+        }
+        return dataType;
     }
 
     @Override

@@ -20,10 +20,11 @@ suite("test_variant_empty_key_sparse_bucket", "nonConcurrent") {
     sql "SET debug_variant_enable_doc_mode = false"
     sql "SET use_v3_storage_format = false"
     sql "SET debug_variant_enable_typed_paths_to_sparse = false"
-    sql "SET debug_variant_sparse_hash_shard_count = 3"
+    sql "SET debug_variant_doc_hash_shard_count = 3"
+    sql "SET debug_variant_doc_materialization_min_rows = 0"
     sql "SET enable_rewrite_element_at_to_slot = true"
 
-    sql "SET debug_variant_max_subcolumns_count = 0"
+    sql "SET debug_variant_max_subcolumns_count = 2048"
     sql "DROP TABLE IF EXISTS test_variant_empty_key_no_sparse"
     sql """
         CREATE TABLE test_variant_empty_key_no_sparse (
