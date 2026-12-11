@@ -136,7 +136,8 @@ private:
     std::vector<OlapScanRange*> _key_ranges;
 
     // ReaderParams and RowCursor retain copies even after close(). Release the charge
-    // only after both native owners are destroyed, not when a worker finishes reading.
+    // only after both native owners are destroyed (also on unopened RF pruning),
+    // not when a worker merely finishes reading.
     std::shared_ptr<ScanKeyMemory> _scan_key_memory;
     TabletReader::ReaderParams _tablet_reader_params;
     std::unique_ptr<TabletReader> _tablet_reader;

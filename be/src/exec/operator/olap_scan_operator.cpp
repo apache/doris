@@ -20,6 +20,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -1487,7 +1488,10 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
     if (_has_string_prefix_range) {
         _scan_key_memory = std::make_shared<ScanKeyMemory>(_state->query_mem_tracker());
     }
-    int64_t tuple_copy_bytes = sizeof(OlapTuple);
+    std::function<Status(int64_t)> reserve_key_memory;
+    if (_has_string_prefix_range) {
+        reserve_key_memory = [&](int64_t bytes) { return _scan_key_memory->grow_to(bytes); };
+    }
     if (p._push_down_agg_type == TPushAggOp::NONE ||
         p._push_down_agg_type == TPushAggOp::COUNT_ON_INDEX) {
         const std::vector<std::string>& column_names = p._olap_scan_node.key_column_name;
@@ -1530,24 +1534,16 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
                         std::optional<ScanKeyMemory> temporary_memory;
                         if (_has_string_prefix_range) {
                             temporary_memory.emplace(_state->query_mem_tracker());
-                            int64_t value_bytes =
-                                    sizeof(typename std::decay_t<decltype(range)>::CppType);
                             int64_t range_bytes = sizeof(range);
                             if constexpr (std::is_same_v<
                                                   typename std::decay_t<decltype(range)>::CppType,
                                                   std::string>) {
-                                value_bytes +=
-                                        2 *
-                                        cast_set<int64_t>(
-                                                std::max(range.get_range_min_value_ptr()->size(),
-                                                         range.get_range_max_value_ptr()->size()) +
-                                                1);
-                                range_bytes += value_bytes * 2;
+                                range_bytes +=
+                                        2 * cast_set<int64_t>(
+                                                    range.get_range_min_value_ptr()->size() +
+                                                    range.get_range_max_value_ptr()->size() + 2);
                                 for (const auto& value : range.get_fixed_value_set()) {
                                     const auto bytes = 2 * cast_set<int64_t>(value.size() + 1);
-                                    value_bytes = std::max(
-                                            value_bytes,
-                                            bytes + cast_set<int64_t>(sizeof(std::string)));
                                     range_bytes += bytes;
                                 }
                             }
@@ -1557,33 +1553,15 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
                                     (sizeof(typename std::decay_t<decltype(range)>::CppType) +
                                      5 * sizeof(void*));
                             RETURN_IF_ERROR(temporary_memory->grow_to(range_bytes));
-                            tuple_copy_bytes += 2 * sizeof(Field) + value_bytes;
-                            size_t key_count = std::max<size_t>(_scan_keys.size(), 1);
-                            const auto fixed_count = range.get_fixed_value_size();
-                            if (range.is_fixed_value_range() &&
-                                fixed_count <= p._max_pushdown_conditions_per_column &&
-                                fixed_count <= p._max_scan_key_num / key_count) {
-                                key_count *= fixed_count + range.contain_null();
-                            } else if (_scan_keys.size() == 0 &&
-                                       range.is_fixed_value_convertible() && p.limit() == -1 &&
-                                       !range.is_reject_split_type()) {
-                                // First integer scopes can split into max_scan_key_num pairs
-                                // even when a later prefix never becomes part of the seek.
-                                key_count = std::max<size_t>(p._max_scan_key_num, 1);
-                            }
-                            // Two bounds, builder + cond_ranges, plus extension/reallocation
-                            // temporaries. Per-scanner copies are charged by each scanner.
-                            RETURN_IF_ERROR(_scan_key_memory->grow_for_copies(
-                                    8 * key_count, tuple_copy_bytes + sizeof(OlapScanRange)));
                         }
                         // make a copy or range and pass to extend_scan_key, keep the range unchanged
                         // because extend_scan_key method may change the first parameter.
                         // but the original range may be converted to olap filters, if it's not a exact_range.
                         auto temp_range = range;
                         if (range.get_fixed_value_size() <= p._max_pushdown_conditions_per_column) {
-                            RETURN_IF_ERROR(
-                                    _scan_keys.extend_scan_key(temp_range, p._max_scan_key_num,
-                                                               &exact_range, &eos, &should_break));
+                            RETURN_IF_ERROR(_scan_keys.extend_scan_key(
+                                    temp_range, p._max_scan_key_num, &exact_range, &eos,
+                                    &should_break, reserve_key_memory));
                             if (exact_range) {
                                 key_to_erase = iter->first;
                                 is_fixed_value_range = range.is_fixed_value_range();
@@ -1592,9 +1570,9 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
                             // if exceed max_pushdown_conditions_per_column, use whole_value_rang instead
                             // and will not erase from _slot_id_to_value_range, it must be not exact_range
                             temp_range.set_whole_value_range();
-                            RETURN_IF_ERROR(
-                                    _scan_keys.extend_scan_key(temp_range, p._max_scan_key_num,
-                                                               &exact_range, &eos, &should_break));
+                            RETURN_IF_ERROR(_scan_keys.extend_scan_key(
+                                    temp_range, p._max_scan_key_num, &exact_range, &eos,
+                                    &should_break, reserve_key_memory));
                         }
                         return Status::OK();
                     },

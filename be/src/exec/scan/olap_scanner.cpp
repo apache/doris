@@ -814,6 +814,9 @@ void OlapScanner::release_unopened_resources() {
 
     _tablet_reader.reset();
     _tablet_reader_params = TabletReader::ReaderParams {};
+    // A late RF can prune a prepared scanner while its delegate stays alive.
+    // Both native key owners are gone; siblings must be able to reuse the budget.
+    _scan_key_memory.reset();
     _common_expr_ctxs_push_down.clear();
     _virtual_column_exprs.clear();
     _score_runtime.reset();

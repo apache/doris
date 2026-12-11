@@ -182,4 +182,24 @@ suite("test_short_key_string_prefix", "p0") {
         sql "SET enable_fold_constant_by_be = default"
     }
 
+    // A large split cap must not charge a whole BIGINT or NULL-only scope as
+    // a million pairs: both actually materialize just one pair before the suffix.
+    sql "DROP TABLE IF EXISTS short_key_prefix_unsplit"
+    sql """CREATE TABLE short_key_prefix_unsplit (k0 BIGINT NULL, k VARCHAR(16), id INT)
+        DUPLICATE KEY(k0,k) DISTRIBUTED BY HASH(k0) BUCKETS 1
+        PROPERTIES('replication_num'='1','short_key'='2')"""
+    sql """INSERT INTO short_key_prefix_unsplit VALUES
+        (NULL,'abc0',0),(1,'abc1',1),(2,'zzz',2),(3,'abc3',3)"""
+    sql "SET max_scan_key_num = 1000000"
+    sql "SET exec_mem_limit = 268435456"
+    try {
+        order_qt_unsplit_bigint """SELECT k0,k,id FROM short_key_prefix_unsplit
+            WHERE k LIKE 'abc%'"""
+        order_qt_unsplit_null """SELECT k0,k,id FROM short_key_prefix_unsplit
+            WHERE k0 IS NULL AND starts_with(k,'abc')"""
+    } finally {
+        sql "SET max_scan_key_num = default"
+        sql "SET exec_mem_limit = default"
+    }
+
 }

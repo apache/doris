@@ -888,6 +888,214 @@ TEST_F(OlapScanPrefixRangeTest, PrefixKeyMemoryChargesIntegerRangeSplitting) {
               _local->_scan_keys.size() * 2 * (sizeof(OlapTuple) + sizeof(Field)));
 }
 
+TEST_F(OlapScanPrefixRangeTest, UnsplitLeadingRangeDoesNotChargeConfiguredCap) {
+    _parent->_olap_scan_node.__set_key_column_name({"k0", "k"});
+    _parent->_olap_scan_node.__set_key_column_type(
+            {TPrimitiveType::BIGINT, TPrimitiveType::VARCHAR});
+    _parent->_max_scan_key_num = 1000000;
+    for (bool only_null : {false, true}) {
+        reset();
+        auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                        "UnsplitPrefixKeys", 2 * 1024 * 1024);
+        _state->set_query_mem_tracker(tracker);
+        ColumnValueRange<TYPE_BIGINT> leading("k0", true, 0, 0);
+        if (only_null) {
+            leading.set_contain_null(true);
+        }
+        _local->_slot_id_to_value_range.at(_parent->_output_tuple_desc->slots()[0]->id()) = leading;
+        ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
+        const auto status = _local->_build_key_ranges_and_filters();
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(_local->_scan_keys.size(), 1);
+        EXPECT_LT(_local->_scan_key_memory->bytes(), 64 * 1024);
+        std::vector<std::unique_ptr<OlapScanRange>> keys;
+        ASSERT_TRUE(_local->_scan_keys.get_key_range(&keys).ok());
+        ASSERT_EQ(keys.size(), 1);
+        ASSERT_EQ(keys[0]->begin_scan_range.size(), 1);
+        EXPECT_TRUE(keys[0]->begin_scan_range.get_field(0).is_null());
+        EXPECT_EQ(keys[0]->end_scan_range.get_field(0).is_null(), only_null);
+        _local.reset();
+        EXPECT_EQ(tracker->consumption(), 0);
+    }
+}
+
+TEST_F(OlapScanPrefixRangeTest, MixedLengthCartesianKeysChargeTotalPayload) {
+    _parent->_olap_scan_node.__set_key_column_name({"v", "k0", "k"});
+    _parent->_olap_scan_node.__set_key_column_type(
+            {TPrimitiveType::VARCHAR, TPrimitiveType::INT, TPrimitiveType::VARCHAR});
+    _parent->_max_scan_key_num = 2048;
+    // 2048 three-column pairs need Field-vector capacity too (Field can be 320
+    // bytes). 64 MiB admits that constant headroom, but not longest-value * count.
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "MixedPrefixKeys", 64 * 1024 * 1024);
+    _state->set_query_mem_tracker(tracker);
+    auto& leading = std::get<ColumnValueRange<TYPE_VARCHAR>>(
+            _local->_slot_id_to_value_range.at(_parent->_output_tuple_desc->slots()[2]->id()));
+    const std::string long_value(65500, 'a');
+    ASSERT_TRUE(leading.add_fixed_value(long_value).ok());
+    for (int i = 0; i < 1023; ++i) {
+        ASSERT_TRUE(leading.add_fixed_value(fmt::format("b{:04d}", i)).ok());
+    }
+    auto& middle = std::get<ColumnValueRange<TYPE_INT>>(
+            _local->_slot_id_to_value_range.at(_parent->_output_tuple_desc->slots()[0]->id()));
+    ASSERT_TRUE(middle.add_fixed_value(1).ok());
+    ASSERT_TRUE(middle.add_fixed_value(2).ok());
+    ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
+    const auto status = _local->_build_key_ranges_and_filters();
+    ASSERT_TRUE(status.ok()) << status << "; charge=" << _local->_scan_key_memory->bytes()
+                             << "; keys=" << _local->_scan_keys.size()
+                             << "; field_size=" << sizeof(Field);
+    ASSERT_EQ(_local->_scan_keys.size(), 2048);
+    std::vector<std::unique_ptr<OlapScanRange>> keys;
+    ASSERT_TRUE(_local->_scan_keys.get_key_range(&keys).ok());
+    size_t long_count = 0;
+    for (const auto& key : keys) {
+        ASSERT_EQ(key->begin_scan_range.size(), 3);
+        EXPECT_EQ(key->begin_scan_range.get_field(2).as_string_view(), "abc");
+        EXPECT_EQ(key->end_scan_range.get_field(2).as_string_view(), "abd");
+        long_count += key->begin_scan_range.get_field(0).as_string_view() == long_value;
+    }
+    EXPECT_EQ(long_count, 2);
+    EXPECT_LT(_local->_scan_key_memory->bytes(), 64 * 1024 * 1024);
+    EXPECT_GE(_local->_scan_key_memory->bytes(), 4 * long_value.size());
+    _local.reset();
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
+TEST_F(OlapScanPrefixRangeTest, UnopenedScannerReleasesChargeBeforeSiblingReservation) {
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "PrunedPrefixKeys");
+    _state->set_query_mem_tracker(tracker);
+    auto resource = ResourceContext::create_shared();
+    resource->memory_context()->set_mem_tracker(tracker);
+    const auto id = UniqueId::gen_uid();
+    WorkloadGroupInfo info {.id = static_cast<uint64_t>(id.lo), .name = id.to_string()};
+    auto group = std::make_shared<WorkloadGroup>(info);
+    ASSERT_TRUE(group->add_resource_ctx(TUniqueId {}, resource).ok());
+    ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
+    ASSERT_TRUE(_local->_build_key_ranges_and_filters().ok());
+    ASSERT_TRUE(_local->_scan_keys.get_key_range(&_local->_cond_ranges).ok());
+    std::vector<OlapScanRange*> keys {_local->_cond_ranges.front().get()};
+    auto make_scanner = [&]() {
+        OlapScanner::Params params;
+        params.state = _state.get();
+        params.profile = _local->_custom_profile.get();
+        params.limit = -1;
+        return std::make_unique<OlapScanner>(_local.get(), std::move(params));
+    };
+    const auto before = tracker->consumption();
+    auto first = make_scanner();
+    auto sibling = make_scanner();
+    ASSERT_TRUE(first->_reserve_scan_key_memory(keys).ok());
+    const auto charge = first->_scan_key_memory->bytes();
+    first->_tablet_reader_params.start_key.push_back(keys[0]->begin_scan_range);
+    first->_tablet_reader_params.end_key.push_back(keys[0]->end_scan_range);
+    auto schema = std::make_shared<TabletSchema>();
+    TabletColumn column;
+    column.set_type(FieldType::OLAP_FIELD_TYPE_VARCHAR);
+    column.set_length(32);
+    column.set_is_key(true);
+    column.set_unique_id(0);
+    schema->append_column(column);
+    first->_tablet_reader = std::make_unique<BlockReader>();
+    first->_tablet_reader->_tablet_schema = schema;
+    ASSERT_TRUE(first->_tablet_reader->_init_keys_param(first->_tablet_reader_params).ok());
+    ASSERT_EQ(first->_tablet_reader->_keys_param.start_keys.size(), 1);
+    first->_has_prepared = true;
+    tracker->set_limit(before + charge);
+    EXPECT_TRUE(sibling->_reserve_scan_key_memory(keys).is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    // A late partition/bucket RF discards this prepared scanner before open().
+    // Keep the scanner alive, just as the local state's ScannerDelegate does.
+    first->release_unopened_resources();
+    EXPECT_FALSE(first->_has_prepared);
+    EXPECT_EQ(first->_tablet_reader, nullptr);
+    EXPECT_TRUE(first->_tablet_reader_params.start_key.empty());
+    EXPECT_TRUE(first->_tablet_reader_params.end_key.empty());
+    EXPECT_EQ(first->_scan_key_memory, nullptr);
+    EXPECT_EQ(tracker->consumption(), before);
+    EXPECT_EQ(group->memory_used(), before);
+    ASSERT_TRUE(sibling->_reserve_scan_key_memory(keys).ok());
+    EXPECT_EQ(tracker->consumption(), before + charge);
+    sibling->release_unopened_resources();
+    EXPECT_EQ(tracker->consumption(), before);
+    // Final cleanup must not release the same charge twice.
+    first.reset();
+    sibling.reset();
+    EXPECT_EQ(tracker->consumption(), before);
+}
+
+TEST_F(OlapScanPrefixRangeTest, SplitPlanMatchesMaterializedPairs) {
+    struct Case {
+        int64_t low;
+        int64_t high;
+        int cap;
+        bool exclusive;
+        size_t expected_count;
+    };
+    const std::vector<Case> cases {{1, 10, 1, false, 1},
+                                   {1, 10, 4, false, 4},
+                                   {1, 10, 4, true, 4},
+                                   {0, 3, 1024, false, 4},
+                                   {0, 4 * (1 << 20), 4, false, 4},
+                                   {0, 4 * ((1 << 20) + 1), 4, false, 1},
+                                   {std::numeric_limits<int64_t>::min(),
+                                    std::numeric_limits<int64_t>::max(), 1000000, false, 1}};
+    for (const auto& c : cases) {
+        SCOPED_TRACE(testing::Message() << c.low << "," << c.high << ",cap=" << c.cap);
+        ColumnValueRange<TYPE_BIGINT> range("k0", false, 0, 0);
+        ASSERT_TRUE(range.add_range(c.exclusive ? SQLFilterOp::FILTER_LARGER
+                                                : SQLFilterOp::FILTER_LARGER_OR_EQUAL,
+                                    c.low)
+                            .ok());
+        ASSERT_TRUE(range.add_range(c.exclusive ? SQLFilterOp::FILTER_LESS
+                                                : SQLFilterOp::FILTER_LESS_OR_EQUAL,
+                                    c.high)
+                            .ok());
+        OlapScanKeys keys;
+        keys.set_is_convertible(true);
+        bool exact = true, eos = false, stop = false, called = false;
+        const auto status =
+                keys.extend_scan_key(range, c.cap, &exact, &eos, &stop, [&](int64_t bytes) {
+                    EXPECT_EQ(keys.size(), 0);
+                    EXPECT_GT(bytes, 0);
+                    called = true;
+                    return Status::OK();
+                });
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_TRUE(called);
+        EXPECT_EQ(keys.size(), c.expected_count);
+    }
+    // NULL-inclusive small scope and NULL-only must match the same split plan.
+    for (bool only_null : {false, true}) {
+        ColumnValueRange<TYPE_TINYINT> range("k0", true, 0, 0);
+        if (only_null) {
+            range.set_contain_null(true);
+        }
+        std::vector<OlapTuple> begins, ends;
+        bool begin_include = false, end_include = false;
+        ASSERT_FALSE(range.convert_to_close_range(begins, ends, begin_include, end_include));
+        const auto plan = range.get_range_split_plan(1000000);
+        EXPECT_EQ(plan.count, only_null ? 1 : 257);
+        range.convert_to_avg_range_value(begins, ends, begin_include, end_include, plan);
+        EXPECT_EQ(begins.size(), plan.count);
+        EXPECT_EQ(ends.size(), plan.count);
+    }
+}
+
+TEST_F(OlapScanPrefixRangeTest, KeyReservationFailurePrecedesTupleCopies) {
+    ColumnValueRange<TYPE_VARCHAR> range("k", false, 0, 0);
+    ASSERT_TRUE(range.add_fixed_value(std::string(1024, 'a')).ok());
+    OlapScanKeys keys;
+    bool exact = true, eos = false, stop = false;
+    const auto status = keys.extend_scan_key(range, 1024, &exact, &eos, &stop, [&](int64_t bytes) {
+        EXPECT_GT(bytes, 2 * 1024);
+        EXPECT_EQ(keys.size(), 0);
+        return Status::MemoryLimitExceeded("test budget");
+    });
+    EXPECT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    EXPECT_EQ(keys.size(), 0);
+}
+
 TEST_F(OlapScanPrefixRangeTest, NativeKeyChargeRejectsCopiesBeforeMaterialization) {
     auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
                                                     "SmallPrefixKeys", 1024);
