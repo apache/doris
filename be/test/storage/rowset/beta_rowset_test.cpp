@@ -35,8 +35,11 @@
 #include <algorithm>
 #include <array>
 #include <filesystem>
+#include <initializer_list>
 #include <memory>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -44,6 +47,11 @@
 #include "common/config.h"
 #include "common/status.h"
 #include "core/block/block.h"
+#include "core/column/column.h"
+#include "core/data_type/data_type.h"
+#include "core/data_type_serde/data_type_serde.h"
+#include "core/field.h"
+#include "core/string_ref.h"
 #include "cpp/obj-storage/client/s3_obj_storage_client.h"
 #include "cpp/obj-storage/parser/obj_storage_config.h"
 #include "cpp/sync_point.h"
@@ -54,8 +62,10 @@
 #include "json2pb/json_to_pb.h"
 #include "runtime/exec_env.h"
 #include "storage/data_dir.h"
+#include "storage/key/row_key_encoder.h"
 #include "storage/olap_common.h"
 #include "storage/options.h"
+#include "storage/row_cursor.h"
 #include "storage/rowset/beta_rowset_writer.h"
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_factory.h"
@@ -912,6 +922,357 @@ TEST_F(BetaRowsetTest, WholeKeyMergeKeepsOneRowPerKey) {
 
     auto context = unique_merge_context(*tablet_schema, nullptr);
     EXPECT_EQ(read_keys(rowset.get(), context), expected_keys);
+}
+
+DORIS_TEST_CONFIG(BetaRowsetTest, FirstKeyPruningKeepsSegmentPositions) {
+    config::segments_key_bounds_truncation_threshold = -1;
+    config::random_segments_key_bounds_truncation = false;
+}
+
+TEST_F(BetaRowsetTest, FirstKeyPruningKeepsSegmentPositions) {
+    auto schema = std::make_shared<TabletSchema>();
+    create_tablet_schema(schema);
+    using KeyValues = std::initializer_list<std::optional<int32_t>>;
+    auto make_key = [&](KeyValues values) {
+        OlapTuple tuple;
+        for (auto value : values) {
+            if (value) {
+                tuple.add_field(Field::create_field<TYPE_INT>(*value));
+            } else {
+                tuple.add_null();
+            }
+        }
+        RowCursor key;
+        EXPECT_TRUE(key.init(schema, tuple).ok());
+        return key;
+    };
+    auto segment_bounds = [&](std::optional<int32_t> first) {
+        KeyBoundsPB bounds;
+        make_key({first, 0}).encode_key<true>(bounds.mutable_min_key(), 2);
+        make_key({first, 9}).encode_key<true>(bounds.mutable_max_key(), 2);
+        return bounds;
+    };
+    auto meta = std::make_shared<RowsetMeta>();
+    init_rs_meta(meta, 2, 2);
+    meta->set_tablet_schema(schema);
+    meta->set_num_segments(3);
+    meta->set_segment_ids({10, 20, 30});
+    const std::vector<KeyBoundsPB> bounds {segment_bounds(std::nullopt), segment_bounds(-2),
+                                           segment_bounds(5)};
+
+    auto make_keys = [&](std::initializer_list<KeyValues> keys) {
+        std::vector<std::optional<RowCursor>> result;
+        for (auto key : keys) {
+            if (key.size() == 0) {
+                result.emplace_back();
+            } else {
+                result.emplace_back(make_key(key));
+            }
+        }
+        return result;
+    };
+    auto expect_ids = [&](std::initializer_list<KeyValues> lower_values,
+                          std::initializer_list<KeyValues> upper_values,
+                          const std::vector<bool>& include_lower,
+                          const std::vector<bool>& include_upper,
+                          const std::vector<uint64_t>& expected,
+                          std::pair<int64_t, int64_t> segment_offsets = {0, 0}) {
+        auto lower = make_keys(lower_values);
+        auto upper = make_keys(upper_values);
+        RowsetReaderContext context;
+        OlapReaderStatistics stats;
+        context.stats = &stats;
+        context.read_schema = std::make_shared<ReadSchema>(schema->columns());
+        context.lower_bound_keys = &lower;
+        context.upper_bound_keys = &upper;
+        context.is_lower_keys_included = &include_lower;
+        context.is_upper_keys_included = &include_upper;
+        auto rowset = std::make_shared<BetaRowset>(schema, meta, "");
+        RowsetReaderSharedPtr reader;
+        ASSERT_TRUE(rowset->create_reader(&reader).ok());
+        RowSetSplits split(reader);
+        split.segment_offsets = segment_offsets;
+        ASSERT_TRUE(reader->init(&context, split).ok());
+        std::vector<RowwiseIteratorUPtr> iterators;
+        ASSERT_TRUE(reader->get_segment_iterators(&context, &iterators).ok());
+        std::vector<uint64_t> ids;
+        for (const auto& iter : iterators) {
+            ids.push_back(iter->data_id());
+        }
+        EXPECT_EQ(ids, expected);
+        const auto [start, end] = segment_offsets;
+        const auto candidates = start == end ? meta->num_segments() : end - start;
+        EXPECT_EQ(stats.segments_pruned_by_key_bounds,
+                  candidates - static_cast<int64_t>(expected.size()));
+    };
+
+    // Same non-MoW query: three candidates without pruning, one with complete per-segment bounds.
+    meta->set_segments_key_bounds({}, false);
+    expect_ids({{-2}}, {{-2}}, {true}, {true}, {10, 20, 30});
+    meta->set_segments_key_bounds(bounds, false);
+    expect_ids({{-2}}, {{-2}}, {true}, {true}, {20});
+    expect_ids({{-2}, {std::nullopt}}, {{-2}, {std::nullopt}}, {true, true}, {true, true},
+               {10, 20});
+    expect_ids({{-2}}, {{}}, {false}, {false}, {30});
+    expect_ids({{-2, 5}}, {{}}, {false}, {false}, {20, 30});
+    expect_ids({{}}, {{-2, 5}}, {false}, {false}, {10, 20});
+    expect_ids({}, {}, {}, {}, {10, 20, 30});
+
+    TabletSchemaPB incompatible;
+    schema->to_schema_pb(&incompatible);
+    incompatible.mutable_column(0)->set_unique_id(9);
+    meta->set_tablet_schema(incompatible);
+    expect_ids({{-2}}, {{-2}}, {true}, {true}, {10, 20, 30});
+    meta->set_tablet_schema(schema);
+
+    auto short_prefix = bounds;
+    short_prefix[1].mutable_max_key()->resize(2);
+    meta->set_segments_key_bounds(short_prefix, false);
+    expect_ids({{5}}, {{5}}, {true}, {true}, {20, 30});
+
+    // Aggregate bounds can reject the rowset, but cannot eliminate positions within it.
+    meta->set_segments_key_bounds(bounds, true);
+    expect_ids({{-2}}, {{-2}}, {true}, {true}, {10, 20, 30});
+    expect_ids({{6}}, {{}}, {true}, {false}, {});
+    expect_ids({{6}}, {{}}, {true}, {false}, {}, {1, 2});
+
+    // Five bytes retain the first INT (marker + four bytes), but not the whole key.
+    test::set_config(config::segments_key_bounds_truncation_threshold, 5);
+    meta->set_segments_key_bounds(bounds, false);
+    ASSERT_TRUE(meta->is_segments_key_bounds_truncated());
+    ASSERT_EQ(meta->get_segments_key_bounds().Get(1).max_key().size(), 5);
+    const auto suffix_truncated = meta->get_segments_key_bounds().Get(1);
+    expect_ids({{-2}}, {{-2}}, {true}, {true}, {20});
+    expect_ids({{std::nullopt}}, {{std::nullopt}}, {true}, {true}, {10});
+
+    test::set_config(config::segments_key_bounds_truncation_threshold, -1);
+    meta->set_segments_key_bounds(short_prefix, false);
+    expect_ids({{5}}, {{5}}, {true}, {true}, {20, 30});
+
+    // If 5's maximum was truncated to the normal marker before aggregation, 0's
+    // complete maximum wins the byte comparison. It must not reject a lookup for 5.
+    auto mixed = bounds;
+    mixed[0] = segment_bounds(0);
+    mixed[2].mutable_max_key()->resize(1);
+    meta->set_segments_key_bounds(mixed, true);
+    ASSERT_EQ(meta->get_segments_key_bounds().Get(0).max_key(), mixed[0].max_key());
+    expect_ids({{5}}, {{5}}, {true}, {true}, {10, 20, 30});
+    // The minimum remains a lower bound and can exclude k1 < -2, but not k1 <= -2.
+    expect_ids({{}}, {{-2}}, {false}, {false}, {});
+    expect_ids({{}}, {{-2}}, {false}, {true}, {10, 20, 30});
+
+    // A single-segment aggregate cannot hide a different segment's maximum.
+    meta->set_num_segments(1);
+    meta->set_segment_ids({20});
+    meta->set_segments_key_bounds({suffix_truncated}, true);
+    expect_ids({{-2}}, {{}}, {false}, {false}, {});
+    expect_ids({{-2}}, {{}}, {true}, {false}, {20});
+}
+
+namespace {
+
+struct FirstKeyPruningProbe {
+    const TabletSchemaSPtr& schema;
+    const RowsetMetaSharedPtr& meta;
+    const IColumn& column;
+
+    void expect_ids(std::optional<size_t> lower, std::optional<size_t> upper, bool inclusive,
+                    const std::vector<uint64_t>& expected,
+                    const TabletSchemaSPtr& scan_schema) const {
+        auto endpoint = [&](std::optional<size_t> row,
+                            std::vector<std::optional<RowCursor>>& result) -> Status {
+            if (!row) {
+                return Status::OK();
+            }
+            Field field;
+            column.get(*row, field);
+            return result[0].emplace().init_scan_key(scan_schema, {std::move(field)});
+        };
+        const size_t range_count = lower || upper ? 1 : 0;
+        std::vector<std::optional<RowCursor>> lower_keys(range_count), upper_keys(range_count);
+        ASSERT_TRUE(endpoint(lower, lower_keys).ok());
+        ASSERT_TRUE(endpoint(upper, upper_keys).ok());
+        const std::vector<bool> included(range_count, inclusive);
+        RowsetReaderContext context;
+        context.read_schema = std::make_shared<ReadSchema>(schema->columns());
+        context.lower_bound_keys = &lower_keys;
+        context.upper_bound_keys = &upper_keys;
+        context.is_lower_keys_included = &included;
+        context.is_upper_keys_included = &included;
+        auto rowset = std::make_shared<BetaRowset>(schema, meta, "");
+        RowsetReaderSharedPtr reader;
+        ASSERT_TRUE(rowset->create_reader(&reader).ok());
+        std::vector<RowwiseIteratorUPtr> iterators;
+        ASSERT_TRUE(reader->get_segment_iterators(&context, &iterators).ok());
+        std::vector<uint64_t> ids;
+        for (const auto& iter : iterators) {
+            ids.push_back(iter->data_id());
+        }
+        EXPECT_EQ(ids, expected);
+    }
+};
+
+} // namespace
+
+DORIS_TEST_CONFIG(BetaRowsetTest, FirstKeyPruningWithTypedBounds) {
+    config::segments_key_bounds_truncation_threshold = -1;
+    config::random_segments_key_bounds_truncation = false;
+}
+
+TEST_F(BetaRowsetTest, FirstKeyPruningWithTypedBounds) {
+    struct KeyCase {
+        const char* type;
+        int length;
+        std::string_view low;
+        std::string_view high;
+        int precision = 0;
+        int scale = 0;
+    };
+    constexpr KeyCase cases[] = {
+            {.type = "BOOLEAN", .length = 1, .low = "0", .high = "1"},
+            {.type = "DATE", .length = 3, .low = "1999-12-31", .high = "2000-01-01"},
+            {.type = "DATEV2", .length = 4, .low = "1999-12-31", .high = "2000-01-01"},
+            {.type = "DATETIME",
+             .length = 8,
+             .low = "2000-01-01 00:00:00",
+             .high = "2000-01-01 00:00:01"},
+            {.type = "DATETIMEV2",
+             .length = 8,
+             .low = "2000-01-01 00:00:00.000001",
+             .high = "2000-01-01 00:00:00.000002",
+             .scale = 6},
+            {.type = "DECIMAL",
+             .length = 12,
+             .low = "-0.000000001",
+             .high = "0.000000001",
+             .precision = 27,
+             .scale = 9},
+            {.type = "DECIMAL32",
+             .length = 4,
+             .low = "-1.23",
+             .high = "0.01",
+             .precision = 9,
+             .scale = 2},
+            {.type = "DECIMAL64",
+             .length = 8,
+             .low = "-1234567890123.00001",
+             .high = "0.00001",
+             .precision = 18,
+             .scale = 5},
+            {.type = "DECIMAL128I",
+             .length = 16,
+             .low = "-12345678901234567890123456789012.123456",
+             .high = "0.000001",
+             .precision = 38,
+             .scale = 6},
+            {.type = "DECIMAL256",
+             .length = 32,
+             .low = "-1234567890123456789012345678901234567890.12345678",
+             .high = "1234567890123456789012345678901234567890.12345678",
+             .precision = 76,
+             .scale = 8},
+            {.type = "CHAR", .length = 8, .low = "", .high = "a "},
+    };
+    for (const auto& spec : cases) {
+        SCOPED_TRACE(spec.type);
+        auto schema = std::make_shared<TabletSchema>();
+        create_tablet_schema(schema);
+        TabletSchemaPB pb;
+        schema->to_schema_pb(&pb);
+        auto* first = pb.mutable_column(0);
+        first->set_type(spec.type);
+        first->set_length(spec.length);
+        first->set_index_length(spec.length);
+        first->set_precision(spec.precision);
+        first->set_frac(spec.scale);
+        schema->init_from_pb(pb);
+
+        // Encode metadata from storage columns, not from the query's RowCursor.
+        Block block = schema->create_storage_block();
+        const bool is_char = std::string_view(spec.type) == "CHAR";
+        {
+            auto guard = block.mutate_columns_scoped();
+            auto& cols = guard.mutable_columns();
+            const auto serde = guard.get_datatype_by_position(0)->get_serde();
+            cols[0]->insert_default();
+            for (auto literal : {spec.low, spec.high}) {
+                StringRef value(literal.data(), literal.size());
+                const auto status = serde->from_string_strict_mode(value, *cols[0], {});
+                ASSERT_TRUE(status.ok()) << status;
+            }
+            if (is_char) {
+                cols[0]->insert_data("a\0b", 3);
+                cols[0]->insert_data("a", 1);
+            }
+            cols[1]->insert_many_defaults(cols[0]->size());
+            cols[2]->insert_many_defaults(cols[0]->size());
+        }
+
+        const auto& column = block.get_by_position(0).column;
+        auto encoded = [&](size_t row) {
+            return RowKeyEncoder(*schema, false)
+                    .full_encode({column.get(), block.get_by_position(1).column.get()}, row);
+        };
+        auto bounds_for = [&](size_t row) {
+            KeyBoundsPB bounds;
+            bounds.set_min_key(encoded(row));
+            bounds.set_max_key(bounds.min_key());
+            return bounds;
+        };
+        auto meta = std::make_shared<RowsetMeta>();
+        init_rs_meta(meta, 2, 2);
+        meta->set_tablet_schema(schema);
+        meta->set_num_segments(3);
+        meta->set_segment_ids({10, 20, 30});
+        const std::vector<KeyBoundsPB> bounds {bounds_for(0), bounds_for(1), bounds_for(2)};
+        const FirstKeyPruningProbe probe {.schema = schema, .meta = meta, .column = *column};
+
+        test::set_config(config::segments_key_bounds_truncation_threshold, spec.length + 1);
+        meta->set_segments_key_bounds(bounds, false);
+        ASSERT_TRUE(meta->is_segments_key_bounds_truncated());
+        probe.expect_ids(2, 2, true, {30}, schema);
+        probe.expect_ids(0, 0, true, {10}, schema);
+        probe.expect_ids(std::nullopt, std::nullopt, true, {10, 20, 30}, schema);
+        probe.expect_ids(1, std::nullopt, false,
+                         is_char ? std::vector<uint64_t> {20, 30} : std::vector<uint64_t> {30},
+                         schema);
+        test::set_config(config::segments_key_bounds_truncation_threshold, spec.length);
+        meta->set_segments_key_bounds(bounds, false);
+        probe.expect_ids(2, 2, true, {20, 30}, schema);
+
+        test::set_config(config::segments_key_bounds_truncation_threshold, -1);
+        meta->set_segments_key_bounds(bounds, false);
+        if (spec.scale > 0) {
+            auto scan_schema = std::make_shared<TabletSchema>();
+            const std::string_view type = spec.type;
+            const bool scaled_integer = type.starts_with("DECIMAL") && type != "DECIMAL";
+            auto* column_pb = pb.mutable_column(0);
+            column_pb->set_frac(spec.scale - 1);
+            scan_schema->init_from_pb(pb);
+            probe.expect_ids(2, 2, true,
+                             scaled_integer ? std::vector<uint64_t> {10, 20, 30}
+                                            : std::vector<uint64_t> {30},
+                             scan_schema);
+            if (scaled_integer) {
+                column_pb->set_frac(spec.scale);
+                column_pb->set_precision(spec.precision - 1);
+                scan_schema->init_from_pb(pb);
+                probe.expect_ids(2, 2, true, {30}, scan_schema);
+            }
+        }
+        if (is_char) {
+            // A page that strips at the first NUL can return "a" for the stored "a\0b".
+            // Its bounds therefore cannot rule out equality with "a" or discard a strict
+            // range on a tie: the raw and stripped forms need not compare equal.
+            meta->set_segments_key_bounds({bounds[0], bounds_for(3), bounds[2]}, false);
+            probe.expect_ids(4, 4, true, {20}, schema);
+            probe.expect_ids(4, std::nullopt, false, {20, 30}, schema);
+            probe.expect_ids(std::nullopt, 4, false, {10, 20}, schema);
+        }
+        meta->set_segments_key_bounds({bounds[1], bounds[2], bounds[2]}, true);
+        probe.expect_ids(0, 0, true, {}, schema);
+        probe.expect_ids(2, 2, true, {10, 20, 30}, schema);
+    }
 }
 
 } // namespace doris
