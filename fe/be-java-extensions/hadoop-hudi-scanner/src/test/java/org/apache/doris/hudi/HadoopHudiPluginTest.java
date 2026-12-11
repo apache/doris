@@ -123,7 +123,7 @@ public class HadoopHudiPluginTest {
         for (JniScannerFactory factory : loadPlugin().getScannerFactories()) {
             names.add(factory.getName());
         }
-        Assertions.assertEquals(Collections.singletonList("reader"), names);
+        Assertions.assertEquals(List.of("reader", "reader-uuid-v1"), names);
     }
 
     /** A plugin declares only the kinds it provides; the rest stay empty rather than throwing. */

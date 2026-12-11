@@ -186,6 +186,21 @@ Status finalize_hudi_uuid_transport_for_test(bool nullable, bool physical_null, 
 }
 } // namespace
 
+TEST(JniTableReaderTest, HudiRequiresUuidProtocolOnlyForUuidVectors) {
+    hudi::HudiJniReader reader;
+    for (const auto& type :
+         DataTypes {std::make_shared<DataTypeInt32>(),
+                    std::make_shared<DataTypeArray>(std::make_shared<DataTypeUUID>())}) {
+        ColumnDefinition field;
+        field.name = "value";
+        field.type = type;
+        reader._projected_columns = {field};
+        ASSERT_TRUE(reader.build_jni_columns(&reader._jni_columns).ok());
+        EXPECT_EQ(type->get_primitive_type() == TYPE_INT ? "reader" : "reader-uuid-v1",
+                  reader.plugin_ref().factory);
+    }
+}
+
 TEST(JniTableReaderTest, HudiRequiredUuidRejectsPhysicalNullBeforePublishing) {
     Block result;
     const auto status = finalize_hudi_uuid_transport_for_test(false, true, &result);

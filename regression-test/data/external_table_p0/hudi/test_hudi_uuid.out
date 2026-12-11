@@ -369,6 +369,14 @@ fedcba98-7654-3210-8123-456789abcdef	fedcba98-7654-3210-8123-456789abcdef	2
 -- !annotated_cow_jni_true_nested_null --
 0
 
+-- !abs_id_jni_false --
+2
+
+-- !text_spellings_jni_false --
+1	fedcba98-7654-3210-8123-456789abcdef	fedcba98-7654-3210-8123-456789abcdef
+2	\N	\N
+3	\N	\N
+
 -- !cached_id_jni_false --
 1
 2
@@ -378,6 +386,14 @@ fedcba98-7654-3210-8123-456789abcdef	fedcba98-7654-3210-8123-456789abcdef	2
 1	00112233-4455-6677-8899-aabbccddeeff
 2	fedcba98-7654-3210-8123-456789abcdef
 3	\N
+
+-- !abs_id_jni_true --
+2
+
+-- !text_spellings_jni_true --
+1	fedcba98-7654-3210-8123-456789abcdef	fedcba98-7654-3210-8123-456789abcdef
+2	\N	\N
+3	\N	\N
 
 -- !cached_id_jni_true --
 1

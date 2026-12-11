@@ -968,7 +968,7 @@ static bool collect_struct_element_chain(const VExprSPtr& expr, std::vector<VExp
 
 static bool can_filter_before_table_nullability_alignment(
         const DataTypePtr& file_type, const DataTypePtr& table_type,
-        std::optional<bool> physical_nullable = std::nullopt) {
+        std::optional<bool> decoded_nullable = std::nullopt) {
     DORIS_CHECK(file_type != nullptr);
     DORIS_CHECK(table_type != nullptr);
     // File-local conjuncts run before NativeTableReader validates the materialized table schema. A
@@ -978,7 +978,7 @@ static bool can_filter_before_table_nullability_alignment(
     // NULL first and hide the table-contract violation. The reverse direction is safe: a required
     // file value can always be wrapped as a nullable table value after filtering.
     // Parquet exposes a Nullable runtime carrier even when the file field is REQUIRED.
-    return !physical_nullable.value_or(file_type->is_nullable()) || table_type->is_nullable();
+    return !decoded_nullable.value_or(file_type->is_nullable()) || table_type->is_nullable();
 }
 
 static bool projected_mapping_allows_file_filtering(const ColumnMapping& mapping,
@@ -998,7 +998,7 @@ static bool projected_mapping_allows_file_filtering(const ColumnMapping& mapping
                                                     const LocalColumnIndex* projection,
                                                     bool required_only) {
     if (!can_filter_before_table_nullability_alignment(mapping.file_type, mapping.table_type,
-                                                       mapping.physical_nullable)) {
+                                                       mapping.decoded_nullable)) {
         return false;
     }
     const auto file_type = remove_nullable(mapping.file_type);
@@ -1379,18 +1379,19 @@ static VExprSPtr rewrite_table_expr_to_file_expr(
         runtime_filter->set_impl(std::move(localized_impl));
         return expr;
     }
-    if (rewrite_binary_slot_literal_predicate(expr, global_to_file_slot, rewrite_context)) {
-        return expr;
-    }
-    if (rewrite_in_slot_literal_predicate(expr, global_to_file_slot, rewrite_context)) {
-        return expr;
-    }
-    if (rewrite_binary_struct_literal_predicate(expr, filter_mappings, global_to_file_slot,
-                                                rewrite_context, can_localize)) {
-        return expr;
-    }
-    if (rewrite_in_struct_literal_predicate(expr, filter_mappings, global_to_file_slot,
+    if (rewrite_binary_slot_literal_predicate(expr, global_to_file_slot, rewrite_context) ||
+        rewrite_in_slot_literal_predicate(expr, global_to_file_slot, rewrite_context) ||
+        rewrite_binary_struct_literal_predicate(expr, filter_mappings, global_to_file_slot,
+                                                rewrite_context, can_localize) ||
+        rewrite_in_struct_literal_predicate(expr, filter_mappings, global_to_file_slot,
                                             rewrite_context, can_localize)) {
+        // The vectorized fallback for comparisons and IN propagates nullable file operands too.
+        if (!expr->data_type()->is_nullable() && expr->op() != TExprOpcode::EQ_FOR_NULL &&
+            std::ranges::any_of(expr->children(), [](const auto& child) {
+                return child->data_type()->is_nullable();
+            })) {
+            expr->data_type() = make_nullable(expr->data_type());
+        }
         return expr;
     }
     if (is_struct_element_expr(expr) || expr->is_slot_ref()) {
@@ -1429,8 +1430,19 @@ static VExprSPtr rewrite_table_expr_to_file_expr(
     VExprSPtrs rewritten_children;
     rewritten_children.reserve(expr->children().size());
     for (const auto& child : expr->children()) {
-        rewritten_children.push_back(rewrite_table_expr_to_file_expr(
-                child, global_to_file_slot, filter_mappings, rewrite_context, can_localize));
+        const bool child_was_required = !child->data_type()->is_nullable();
+        auto rewritten = rewrite_table_expr_to_file_expr(
+                child, global_to_file_slot, filter_mappings, rewrite_context, can_localize);
+        // A function such as ABS returns a Nullable column when handed a Nullable file slot.
+        // Keep its bound return type and evaluate after table alignment. Null tests consume the wrapper.
+        const auto& name = expr->fn().name.function_name;
+        if (!expr->data_type()->is_nullable() && child_was_required &&
+            rewritten->data_type()->is_nullable() && name != "is_null_pred" &&
+            name != "is_not_null_pred") {
+            *can_localize = false;
+            return expr;
+        }
+        rewritten_children.push_back(std::move(rewritten));
     }
     expr->set_children(std::move(rewritten_children));
     return expr;
@@ -2075,7 +2087,7 @@ static Status apply_projected_file_definition_to_mapping(const ColumnDefinition&
                                                          ColumnMapping* mapping) {
     DORIS_CHECK(mapping != nullptr);
     mapping->file_type = projected_field.type;
-    mapping->physical_nullable = projected_field.physical_nullable;
+    mapping->decoded_nullable = projected_field.decoded_nullable;
     mapping->projected_file_children = projected_field.children;
     for (auto& child_mapping : mapping->child_mappings) {
         if (!child_mapping.file_local_id.has_value()) {
@@ -2113,7 +2125,7 @@ static Status apply_projection_to_mapping_file_type(const LocalColumnIndex& proj
     }
     ColumnDefinition field;
     field.type = mapping->original_file_type;
-    field.physical_nullable = mapping->physical_nullable;
+    field.decoded_nullable = mapping->decoded_nullable;
     field.children = mapping->original_file_children;
     ColumnDefinition projected_field;
     RETURN_IF_ERROR(project_column_definition(field, projection, &projected_field));
@@ -3192,7 +3204,7 @@ Status TableColumnMapper::_create_direct_mapping(const ColumnDefinition& table_c
     mapping->table_column_name = table_column.name;
     mapping->file_column_name = file_field.name;
     mapping->original_file_type = file_field.type;
-    mapping->physical_nullable = file_field.physical_nullable;
+    mapping->decoded_nullable = file_field.decoded_nullable;
     mapping->original_file_children = file_field.children;
     mapping->projected_file_children = file_field.children;
     mapping->timestamp_is_adjusted_to_utc = file_field.timestamp_is_adjusted_to_utc;

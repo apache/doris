@@ -612,10 +612,14 @@ public final class JdbcQueryBuilder {
         return false;
     }
 
+    private boolean requiresLocalUuidOrdering() {
+        return dbType == JdbcDbType.CLICKHOUSE || dbType == JdbcDbType.SQLSERVER || dbType == JdbcDbType.MYSQL;
+    }
+
     private String comparisonToSql(ConnectorComparison comp, Map<String, String> colMapping) {
         // MariaDB UUIDv1, ClickHouse and SQL Server ordering differs from Doris unsigned UUID order.
         // Representable equality remains pushable, but remote ranges would discard valid rows.
-        if ((dbType == JdbcDbType.CLICKHOUSE || dbType == JdbcDbType.SQLSERVER || dbType == JdbcDbType.MYSQL)
+        if (requiresLocalUuidOrdering()
                 && (isUuidValue(comp.getLeft()) || isUuidValue(comp.getRight()))) {
             switch (comp.getOperator()) {
                 case LT:
@@ -723,7 +727,7 @@ public final class JdbcQueryBuilder {
 
     private String betweenToSql(ConnectorBetween between, Map<String, String> colMapping) {
         // BETWEEN also needs local UUID ordering on MariaDB, ClickHouse and SQL Server.
-        if ((dbType == JdbcDbType.CLICKHOUSE || dbType == JdbcDbType.SQLSERVER || dbType == JdbcDbType.MYSQL)
+        if (requiresLocalUuidOrdering()
                 && (isUuidValue(between.getValue())
                 || isUuidValue(between.getLower()) || isUuidValue(between.getUpper()))) {
             return null;
@@ -772,6 +776,11 @@ public final class JdbcQueryBuilder {
             return null;
         }
         String funcName = func.getFunctionName();
+        // An outer equality can still compare the wrong UUID if the remote function orders its arguments.
+        if (requiresLocalUuidOrdering() && ("least".equalsIgnoreCase(funcName) || "greatest".equalsIgnoreCase(funcName))
+                && func.getArguments().stream().anyMatch(JdbcQueryBuilder::isUuidValue)) {
+            return null;
+        }
 
         // 0. Handle arithmetic operators rendered as infix: (arg1 + arg2)
         if (ARITHMETIC_OPERATORS.contains(funcName) && func.getArguments().size() == 2) {

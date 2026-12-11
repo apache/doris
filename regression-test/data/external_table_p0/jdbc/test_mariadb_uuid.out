@@ -18,6 +18,12 @@ u	uuid	Yes	true	\N
 -- !case_range_limit --
 2
 
+-- !least_uuid --
+1
+
+-- !greatest_uuid --
+2
+
 -- !between --
 1	ffffffff-0000-1000-8000-000000000000
 

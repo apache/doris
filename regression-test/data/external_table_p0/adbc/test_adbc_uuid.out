@@ -69,3 +69,6 @@ m	map<text,uuid>	Yes	true	\N
 3
 4
 
+-- !doris_uuid_range --
+1
+

@@ -2309,11 +2309,11 @@ TEST_F(ColumnMapperCastTest, ProjectedRequiredRootBlocksFilteringOnAnotherColumn
     for (const auto& value_type : {DataTypePtr(std::make_shared<DataTypeUUID>()), varbinary()}) {
         const auto value = name_col("value", value_type);
         auto file_id = name_col("id", make_nullable(i32()), 0);
-        file_id.physical_nullable = false;
+        file_id.decoded_nullable = false;
         for (bool project_value : {false, true}) {
             for (bool physical_optional : {false, true}) {
                 auto file_value = name_col("value", make_nullable(value.type), 1);
-                file_value.physical_nullable = physical_optional;
+                file_value.decoded_nullable = physical_optional;
                 const auto slot = table_slot(0, 0, id.type, "id");
                 TableFilter filter {.conjunct = VExprContext::create_shared(binary_predicate(
                                             TExprOpcode::EQ, slot,
@@ -2338,14 +2338,14 @@ TEST_F(ColumnMapperCastTest, ProjectedRequiredChildBlocksFilteringOnAnotherColum
     auto value = struct_name_col("value", {name_col("child", i32())});
     value.type = make_nullable(value.type);
     auto file_id = name_col("id", make_nullable(i32()), 0);
-    file_id.physical_nullable = false;
+    file_id.decoded_nullable = false;
     for (bool project_value : {false, true}) {
         for (bool physical_optional : {false, true}) {
             auto file_value =
                     struct_name_col("value", {name_col("child", make_nullable(i32()), 0)}, 1);
             file_value.type = make_nullable(file_value.type);
-            file_value.physical_nullable = true;
-            file_value.children[0].physical_nullable = physical_optional;
+            file_value.decoded_nullable = true;
+            file_value.children[0].decoded_nullable = physical_optional;
             const auto slot = table_slot(0, 0, id.type, "id");
             TableFilter filter {.conjunct = VExprContext::create_shared(binary_predicate(
                                         TExprOpcode::EQ, slot,
@@ -2367,7 +2367,7 @@ TEST_F(ColumnMapperCastTest, ProjectedNullableCastRetainsIndependentFiltering) {
     const auto id = name_col("id", i32());
     const auto value = name_col("value", make_nullable(i32()));
     auto file_id = name_col("id", make_nullable(i32()), 0);
-    file_id.physical_nullable = false;
+    file_id.decoded_nullable = false;
     const auto file_value = name_col("value", make_nullable(i64()), 1);
     const auto slot = table_slot(0, 0, id.type, "id");
     TableFilter filter {
@@ -2382,51 +2382,75 @@ TEST_F(ColumnMapperCastTest, ProjectedNullableCastRetainsIndependentFiltering) {
     ASSERT_EQ(1, request.conjuncts.size());
 }
 
-TEST_F(ColumnMapperCastTest, ParquetPhysicalNullabilityControlsRequiredRootLocalization) {
-    for (bool physical_optional : {false, true}) {
-        tparquet::SchemaElement root;
-        root.__set_name("schema");
-        root.__set_num_children(1);
-        tparquet::SchemaElement leaf;
-        leaf.__set_name("value");
-        leaf.__set_type(tparquet::Type::INT32);
-        leaf.__set_repetition_type(physical_optional ? tparquet::FieldRepetitionType::OPTIONAL
-                                                     : tparquet::FieldRepetitionType::REQUIRED);
-        parquet::NativeFieldDescriptor native;
-        ASSERT_TRUE(native.parse_from_thrift({root, leaf}).ok());
-        std::vector<std::unique_ptr<parquet::ParquetColumnSchema>> schema;
-        ASSERT_TRUE(parquet::build_parquet_column_schema(native, &schema).ok());
-        ASSERT_EQ(1, schema.size());
-        EXPECT_EQ(physical_optional, schema[0]->type->is_nullable());
-        std::shared_ptr<io::FileSystemProperties> properties;
-        std::unique_ptr<io::FileDescription> description;
-        parquet::ParquetReader reader(properties, description, nullptr, nullptr);
-        ColumnDefinition file;
-        reader._fill_column_definition(*schema[0], &file);
-        ASSERT_TRUE(file.type->is_nullable());
-        const auto table = name_col("value", i32());
-        for (int kind = 0; kind < 3; ++kind) {
-            const auto slot = table_slot(0, 0, table.type, "value");
-            const auto boundary = literal(table.type, Field::create_field<TYPE_INT>(20));
-            VExprSPtr predicate;
-            if (kind == 0) {
-                predicate = binary_predicate(TExprOpcode::EQ, slot, boundary);
-            } else if (kind == 1) {
-                predicate = create_in_predicate();
-                predicate->add_child(slot);
-                predicate->add_child(boundary);
-            } else {
-                predicate = null_predicate(slot, false);
-            }
-            TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
-            ASSERT_TRUE(mapper.create_mapping({table}, {}, {file}).ok());
-            TableFilter filter {.conjunct = VExprContext::create_shared(predicate),
-                                .global_indices = {GlobalIndex(0)}};
-            FileScanRequest request;
-            ASSERT_TRUE(mapper.create_scan_request({filter}, {table}, &request, &state).ok());
-            EXPECT_EQ(physical_optional, request.conjuncts.empty()) << kind;
+void make_parquet_int_column(bool physical_optional, ColumnDefinition* file) {
+    tparquet::SchemaElement root;
+    root.__set_name("schema");
+    root.__set_num_children(1);
+    tparquet::SchemaElement leaf;
+    leaf.__set_name("value");
+    leaf.__set_type(tparquet::Type::INT32);
+    leaf.__set_repetition_type(physical_optional ? tparquet::FieldRepetitionType::OPTIONAL
+                                                 : tparquet::FieldRepetitionType::REQUIRED);
+    parquet::NativeFieldDescriptor native;
+    ASSERT_TRUE(native.parse_from_thrift({root, leaf}).ok());
+    std::vector<std::unique_ptr<parquet::ParquetColumnSchema>> schema;
+    ASSERT_TRUE(parquet::build_parquet_column_schema(native, &schema).ok());
+    ASSERT_EQ(1, schema.size());
+    EXPECT_EQ(physical_optional, schema[0]->type->is_nullable());
+    std::shared_ptr<io::FileSystemProperties> properties;
+    std::unique_ptr<io::FileDescription> description;
+    parquet::ParquetReader reader(properties, description, nullptr, nullptr);
+    reader._fill_column_definition(*schema[0], file);
+    ASSERT_TRUE(file->type->is_nullable());
+}
+
+void check_localized_equality(const VExprContextSPtr& context, const DataTypePtr& file_type,
+                              RuntimeState* state) {
+    auto column = file_type->create_column();
+    column->insert(Field::create_field<TYPE_INT>(20));
+    Block block {{std::move(column), file_type, "value"}};
+    ASSERT_TRUE(context->prepare(state, RowDescriptor()).ok());
+    ASSERT_TRUE(context->open(state).ok());
+    ColumnPtr result;
+    const auto status = context->root()->execute_column(context.get(), &block, nullptr, 1, result);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_TRUE(result->get_bool(0));
+    context->close();
+}
+
+void check_required_root_localization(bool physical_optional, RuntimeState* state) {
+    SCOPED_TRACE(physical_optional);
+    ColumnDefinition file;
+    ASSERT_NO_FATAL_FAILURE(make_parquet_int_column(physical_optional, &file));
+    const auto table = name_col("value", i32());
+    const auto slot = table_slot(0, 0, table.type, "value");
+    const auto boundary = literal(table.type, Field::create_field<TYPE_INT>(20));
+    const auto equality = executable_binary_predicate(TExprOpcode::EQ, slot, boundary);
+    auto in = create_in_predicate();
+    in->add_child(slot);
+    in->add_child(boundary);
+    auto abs = std::make_shared<TestFunctionExpr>("abs", i64());
+    abs->add_child(slot);
+    const auto abs_equality = binary_predicate(TExprOpcode::EQ, abs,
+                                               literal(i64(), Field::create_field<TYPE_BIGINT>(2)));
+    for (const auto& predicate : {equality, in, null_predicate(slot, false), abs_equality}) {
+        SCOPED_TRACE(predicate->expr_name());
+        TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
+        ASSERT_TRUE(mapper.create_mapping({table}, {}, {file}).ok());
+        TableFilter filter {.conjunct = VExprContext::create_shared(predicate),
+                            .global_indices = {GlobalIndex(0)}};
+        FileScanRequest request;
+        ASSERT_TRUE(mapper.create_scan_request({filter}, {table}, &request, state).ok());
+        ASSERT_EQ(physical_optional || predicate == abs_equality, request.conjuncts.empty());
+        if (!physical_optional && predicate == equality) {
+            check_localized_equality(request.conjuncts.front(), file.type, state);
         }
     }
+}
+
+TEST_F(ColumnMapperCastTest, ParquetPhysicalNullabilityControlsRequiredRootLocalization) {
+    check_required_root_localization(false, &state);
+    check_required_root_localization(true, &state);
 }
 
 TEST_F(ColumnMapperCastTest, PhysicalRequiredCarriersRetainRuntimeNullabilityInLocalizedCasts) {
@@ -2441,7 +2465,7 @@ TEST_F(ColumnMapperCastTest, PhysicalRequiredCarriersRetainRuntimeNullabilityInL
         set_name_identifiers(&table, -1);
         auto file = table;
         file.type = make_nullable(kind == TYPE_BIGINT ? i32() : table.type);
-        file.physical_nullable = false;
+        file.decoded_nullable = false;
         set_name_identifiers(&file, 0);
         TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
         ASSERT_TRUE(mapper.create_mapping({table}, {}, {file}).ok());
@@ -2488,7 +2512,7 @@ TEST_F(ColumnMapperCastTest, RequiredNullableCarriersKeepLossyConversionsAboveRe
     for (bool floating : {false, true}) {
         const auto table = name_col("value", floating ? i64() : i32());
         auto file = name_col("value", make_nullable(floating ? f64() : i64()), 0);
-        file.physical_nullable = false;
+        file.decoded_nullable = false;
         TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
         ASSERT_TRUE(mapper.create_mapping({table}, {}, {file}).ok());
         TableFilter filter {.conjunct = VExprContext::create_shared(

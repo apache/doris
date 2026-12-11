@@ -125,6 +125,22 @@ class PaimonHmsOrcLtzDefaultTest {
     }
 
     @Test
+    void existingHmsMaterializedTableRetainsStoredSchema(@TempDir Path warehouse) throws Exception {
+        Path location = warehouse.resolve("existing");
+        FileSystemSchemaManager manager = manager(location);
+        long schemaId = manager.createTable(Schema.newBuilder().column("id", DataTypes.INT())
+                .option("type", "materialized-table").build()).id();
+        AtomicReference<Table> created = new AtomicReference<>();
+        try (HiveCatalog catalog = catalog(warehouse.resolve("db"), Map.of(), created)) {
+            new PaimonCatalogOps.CatalogBackedPaimonCatalogOps(catalog).createTable(TABLE,
+                    schema(Map.of("type", "materialized-table", "location", location.toUri().toString())), false);
+            Assertions.assertNotNull(created.get());
+            Assertions.assertEquals(schemaId, manager.latest().get().id());
+            Assertions.assertFalse(manager.latest().get().options().containsKey(LEGACY));
+        }
+    }
+
+    @Test
     void hmsFormatTableSkipsUnrelatedPaimonSchemaSidecars(@TempDir Path warehouse) throws Exception {
         Path location = warehouse.resolve("format_table");
         Path sidecar = location.resolve("schema/schema-0");

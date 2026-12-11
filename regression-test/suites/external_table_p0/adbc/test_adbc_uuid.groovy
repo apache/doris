@@ -63,4 +63,28 @@ suite("test_adbc_uuid", "p0,external") {
         assertEquals((sql "SELECT id,u,a,s,m FROM internal.uuid_adbc_db.uuid_source ORDER BY id").toString(),
                 (sql "SELECT id,u,a,s,m FROM ${source} ORDER BY id").toString())
     }
+    sql "DROP TABLE IF EXISTS internal.uuid_adbc_db.uuid_pair"
+    sql """CREATE TABLE internal.uuid_adbc_db.uuid_pair (id INT, u UUID, v UUID)
+        DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')"""
+    sql """INSERT INTO internal.uuid_adbc_db.uuid_pair VALUES
+        (1, 'ffffffff-0000-1000-8000-000000000000', '00000000-ffff-1fff-8000-ffffffffffff')"""
+    sql "DROP CATALOG IF EXISTS uuid_adbc_ansi"
+    sql """CREATE CATALOG uuid_adbc_ansi PROPERTIES(
+        'type'='adbc', 'driver_url'='${driver}', 'sql_dialect'='ansi',
+        'uri'='grpc://127.0.0.1:${arrowPort}', 'user'='${context.config.jdbcUser}',
+        'password'='${context.config.jdbcPassword}', 'partitioned_read'='disabled')"""
+    String range = "SELECT id FROM uuid_adbc_ansi.uuid_adbc_db.uuid_pair WHERE id > 0 AND u > v LIMIT 1"
+    explain {
+        sql(range)
+        check { String plan ->
+            String query = plan.readLines().find { it.trim().startsWith("QUERY: ") }
+            assertNotNull(query)
+            assertTrue(query.contains('"id" > 0'), query)
+            assertFalse(query.contains('"u" > "v"'), query)
+            assertFalse(query.contains("LIMIT"), query)
+            return true
+        }
+    }
+    qt_doris_uuid_range """SELECT id FROM uuid_adbc_disabled.uuid_adbc_db.uuid_pair
+        WHERE id > 0 AND u > v ORDER BY id LIMIT 1"""
 }

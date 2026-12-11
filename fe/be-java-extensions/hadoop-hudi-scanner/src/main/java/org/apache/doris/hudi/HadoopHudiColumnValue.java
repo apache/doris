@@ -53,12 +53,21 @@ public class HadoopHudiColumnValue implements ColumnValue {
     private Object fieldData;
     private final ZoneId zoneId;
 
+    private final boolean strictCast;
+    private UUID parsedUuid;
+
     public HadoopHudiColumnValue(ZoneId zoneId) {
+        this(zoneId, true);
+    }
+
+    HadoopHudiColumnValue(ZoneId zoneId, boolean strictCast) {
+        this.strictCast = strictCast;
         this.zoneId = zoneId;
     }
 
     public void setRow(Object record) {
         this.fieldData = record;
+        parsedUuid = null;
     }
 
     public void setField(ColumnType dorisType, ObjectInspector fieldInspector) {
@@ -112,9 +121,16 @@ public class HadoopHudiColumnValue implements ColumnValue {
 
     @Override
     public UUID getUuid() {
+        if (parsedUuid == null) {
+            parsedUuid = readUuid();
+        }
+        return parsedUuid;
+    }
+
+    private UUID readUuid() {
         // Older log records can still carry Text even when the normalized Hive schema is binary.
         if (fieldData instanceof Text) {
-            return UUID.fromString(fieldData.toString());
+            return parseUuidText(fieldData.toString());
         }
         // A Hive string inspector decodes UUID-annotated FIXED bytes as UTF-8 and loses their identity.
         // The writable's capacity may exceed its logical length, so inspect only the valid bytes.
@@ -127,19 +143,55 @@ public class HadoopHudiColumnValue implements ColumnValue {
             byte[] bytes = (byte[]) value;
             return uuidFromBytes(bytes, bytes.length);
         }
-        return UUID.fromString(value.toString());
+        return parseUuidText(value.toString());
     }
 
-    private static UUID uuidFromBytes(byte[] bytes, int length) {
+    private UUID uuidFromBytes(byte[] bytes, int length) {
         if (length == 16) {
             // Avro FIXED uses network byte order, independently of the JNI vector's native layout.
             ByteBuffer buffer = ByteBuffer.wrap(bytes, 0, length);
             return new UUID(buffer.getLong(), buffer.getLong());
         }
         // A binary Hive inspector may expose an original Parquet STRING as UTF-8 bytes.
-        return UUID.fromString(new String(bytes, 0, length, StandardCharsets.UTF_8));
+        return parseUuidText(new String(bytes, 0, length, StandardCharsets.UTF_8));
     }
 
+
+    private UUID parseUuidText(String text) {
+        // Native UUID casts accept exactly 32 ASCII hex digits, optionally in canonical groups.
+        // UUID.fromString also accepts short groups, and rejects the compact spelling.
+        boolean dashed = text.length() == 36;
+        if (dashed || text.length() == 32) {
+            long high = 0;
+            long low = 0;
+            int digits = 0;
+            for (int i = 0; i < text.length(); i++) {
+                char c = text.charAt(i);
+                if (dashed && (i == 8 || i == 13 || i == 18 || i == 23)) {
+                    if (c != '-') {
+                        break;
+                    }
+                    continue;
+                }
+                int nibble = c < 128 ? Character.digit(c, 16) : -1;
+                if (nibble < 0) {
+                    break;
+                }
+                if (digits++ < 16) {
+                    high = (high << 4) | nibble;
+                } else {
+                    low = (low << 4) | nibble;
+                }
+            }
+            if (digits == 32) {
+                return new UUID(high, low);
+            }
+        }
+        if (strictCast) {
+            throw new IllegalArgumentException("Invalid UUID string");
+        }
+        return null;
+    }
 
     @Override
     public byte getByte() {
@@ -192,7 +244,7 @@ public class HadoopHudiColumnValue implements ColumnValue {
 
     @Override
     public boolean isNull() {
-        return fieldData == null;
+        return fieldData == null || (dorisType.getType() == ColumnType.Type.UUID && getUuid() == null);
     }
 
     @Override
@@ -212,7 +264,7 @@ public class HadoopHudiColumnValue implements ColumnValue {
         ObjectInspector itemInspector = inspector.getListElementObjectInspector();
         for (int i = 0; i < items.size(); i++) {
             Object item = items.get(i);
-            HadoopHudiColumnValue childValue = new HadoopHudiColumnValue(zoneId);
+            HadoopHudiColumnValue childValue = new HadoopHudiColumnValue(zoneId, strictCast);
             childValue.setRow(item);
             childValue.setField(dorisType.getChildTypes().get(0), itemInspector);
             values.add(childValue);
@@ -225,12 +277,12 @@ public class HadoopHudiColumnValue implements ColumnValue {
         ObjectInspector keyObjectInspector = inspector.getMapKeyObjectInspector();
         ObjectInspector valueObjectInspector = inspector.getMapValueObjectInspector();
         for (Map.Entry kv : inspector.getMap(fieldData).entrySet()) {
-            HadoopHudiColumnValue key = new HadoopHudiColumnValue(zoneId);
+            HadoopHudiColumnValue key = new HadoopHudiColumnValue(zoneId, strictCast);
             key.setRow(kv.getKey());
             key.setField(dorisType.getChildTypes().get(0), keyObjectInspector);
             keys.add(key);
 
-            HadoopHudiColumnValue value = new HadoopHudiColumnValue(zoneId);
+            HadoopHudiColumnValue value = new HadoopHudiColumnValue(zoneId, strictCast);
             value.setRow(kv.getValue());
             value.setField(dorisType.getChildTypes().get(1), valueObjectInspector);
             values.add(value);
@@ -243,7 +295,7 @@ public class HadoopHudiColumnValue implements ColumnValue {
         List<? extends StructField> fields = inspector.getAllStructFieldRefs();
         for (int i = 0; i < structFieldIndex.size(); i++) {
             Integer idx = structFieldIndex.get(i);
-            HadoopHudiColumnValue value = new HadoopHudiColumnValue(zoneId);
+            HadoopHudiColumnValue value = new HadoopHudiColumnValue(zoneId, strictCast);
             Object obj = null;
             if (idx != null) {
                 StructField sf = fields.get(idx);

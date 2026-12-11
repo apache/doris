@@ -48,6 +48,11 @@ public final class DorisDialect extends AnsiDialect {
     }
 
     @Override
+    public boolean supportsUuidOrdering() {
+        return true;
+    }
+
+    @Override
     public boolean matchesVendor(String vendorName) {
         return vendorName != null
                 && vendorName.regionMatches(true, 0, VENDOR_PREFIX, 0, VENDOR_PREFIX.length());

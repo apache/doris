@@ -20,6 +20,10 @@ suite("test_paimon_hms_orc_ltz_registration", "p0,external,paimon") {
         logger.info("disable paimon test.")
         return
     }
+    // Registration uses the Hive fixture's metastore in addition to the Paimon services.
+    if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableHiveTest"))) {
+        return
+    }
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
     String minioPort = context.config.otherConfigs.get("iceberg_minio_port")
     String hmsPort = context.config.otherConfigs.get("hive3HmsPort")
@@ -35,9 +39,10 @@ suite("test_paimon_hms_orc_ltz_registration", "p0,external,paimon") {
     sql "CREATE DATABASE paimon_hms_ltz_registration.uuid_ltz_registered"
     spark_paimon "DROP DATABASE IF EXISTS paimon.uuid_ltz_registration_source CASCADE"
     spark_paimon "CREATE DATABASE paimon.uuid_ltz_registration_source"
-    for (String policy : ["implicit", "true", "false"]) {
+    for (String policy : ["implicit", "true", "false", "materialized"]) {
         String table = "encoding_${policy}"
-        String option = policy == "implicit" ? "" : ", '${legacyKey}'='${policy}'"
+        String option = policy == "materialized" ? ", 'type'='materialized-table'" :
+                (policy == "implicit" ? "" : ", '${legacyKey}'='${policy}'")
         // The SDK compares field descriptions too; use identical explicit comments in both engines.
         spark_paimon """CREATE TABLE paimon.uuid_ltz_registration_source.${table}
             (id INT COMMENT 'row identifier', event_time TIMESTAMP COMMENT 'event instant') USING paimon
@@ -51,12 +56,12 @@ suite("test_paimon_hms_orc_ltz_registration", "p0,external,paimon") {
         // LOCATION registers an existing schema; injecting a new false policy would fail SDK validation.
         sql """CREATE TABLE paimon_hms_ltz_registration.uuid_ltz_registered.${table}
             (id INT COMMENT 'row identifier', event_time TIMESTAMPTZ(6) COMMENT 'event instant') ENGINE=paimon
-            PROPERTIES ('location'='${location[1]}', 'file.format'='orc')"""
+            PROPERTIES ('location'='${location[1]}', 'file.format'='orc'${policy == "materialized" ? option : ""})"""
         "qt_registered_${policy}" """SELECT id FROM
             paimon_hms_ltz_registration.uuid_ltz_registered.${table} ORDER BY id"""
         assertEquals(before, spark_paimon("""SHOW TBLPROPERTIES
             paimon.uuid_ltz_registration_source.${table} ('${legacyKey}')"""))
-        if (policy != "implicit") {
+        if (policy in ["true", "false"]) {
             assertEquals([[legacyKey, policy]], before)
         }
     }

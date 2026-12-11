@@ -38,6 +38,10 @@ suite("test_mariadb_uuid", "p0,external") {
         WHERE (CASE WHEN u > v THEN a WHEN id < 0 THEN b ELSE c END) = d ORDER BY id"""
     qt_case_range_limit """SELECT id FROM uuid_mariadb.uuid_transport.uuid_case_ordering
         WHERE id > 0 AND (CASE WHEN u < v THEN a WHEN id < 0 THEN b ELSE c END) = d LIMIT 1"""
+    qt_least_uuid """SELECT id FROM uuid_mariadb.uuid_transport.uuid_case_ordering
+        WHERE LEAST(u,v) = v ORDER BY id LIMIT 1"""
+    qt_greatest_uuid """SELECT id FROM uuid_mariadb.uuid_transport.uuid_case_ordering
+        WHERE id > 0 AND GREATEST(u,v) = v ORDER BY id LIMIT 1"""
     qt_between """SELECT id,u FROM uuid_mariadb.uuid_transport.uuid_ordering
         WHERE u BETWEEN CAST('00000000-ffff-1fff-8000-ffffffffffff' AS UUID)
         AND CAST('ffffffff-ffff-1fff-8000-ffffffffffff' AS UUID) ORDER BY id LIMIT 1"""

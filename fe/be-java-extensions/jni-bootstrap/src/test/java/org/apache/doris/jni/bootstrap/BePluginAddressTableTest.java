@@ -60,7 +60,8 @@ import java.util.regex.Pattern;
 public class BePluginAddressTableTest {
 
     private static final Pattern PLUGIN_REF = Pattern.compile(
-            "inline\\s+constexpr\\s+PluginRef\\s+(\\w+)\\s*\\{\\s*\"([^\"]+)\"\\s*,\\s*\"([^\"]+)\"\\s*\\}");
+            "inline\\s+constexpr\\s+PluginRef\\s+(\\w+)\\s*\\{\\s*(?:\\.plugin\\s*=\\s*)?\"([^\"]+)\""
+                    + "\\s*,\\s*(?:\\.factory\\s*=\\s*)?\"([^\"]+)\"\\s*\\}");
     private static final Pattern PLUGIN_MODULE = Pattern.compile(
             "plugin_modules\\+?=\\(\"([^\":]+):([^\":]+)\"\\)");
     private static final Pattern FACTORY_NAME = Pattern.compile(

@@ -44,6 +44,7 @@
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_uuid.h"
 #include "core/data_type/primitive_type.h"
 #include "core/data_type_serde/data_type_serde.h"
 #include "core/data_type_serde/data_type_variant_v2_serde.h"
@@ -269,23 +270,6 @@ Status validate_arrow_type(const arrow::DataType& arrow_type, const DataTypePtr&
     default:
         return mismatch();
     }
-}
-
-bool contains_uuid_type(const DataTypePtr& type) {
-    const auto nested = remove_nullable(type);
-    if (nested->get_primitive_type() == TYPE_UUID) {
-        return true;
-    }
-    if (const auto* array = typeid_cast<const DataTypeArray*>(nested.get())) {
-        return contains_uuid_type(array->get_nested_type());
-    }
-    if (const auto* map = typeid_cast<const DataTypeMap*>(nested.get())) {
-        return contains_uuid_type(map->get_key_type()) || contains_uuid_type(map->get_value_type());
-    }
-    if (const auto* structure = typeid_cast<const DataTypeStruct*>(nested.get())) {
-        return std::ranges::any_of(structure->get_elements(), contains_uuid_type);
-    }
-    return false;
 }
 
 bool contains_arrow_uuid(const arrow::DataType& type, const arrow::KeyValueMetadata* metadata) {

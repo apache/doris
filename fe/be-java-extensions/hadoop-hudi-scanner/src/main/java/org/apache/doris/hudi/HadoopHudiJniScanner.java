@@ -167,7 +167,7 @@ public class HadoopHudiJniScanner extends JniScanner {
             zoneId = ZoneId.of(params.get("time_zone"));
         }
         // Hudi keeps one session zone for every timestamp encoding to preserve its JNI contract.
-        this.columnValue = new HadoopHudiColumnValue(zoneId);
+        this.columnValue = new HadoopHudiColumnValue(zoneId, Boolean.parseBoolean(params.get("enable_strict_cast")));
         this.fetchSize = fetchSize;
     }
 

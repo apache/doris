@@ -95,6 +95,28 @@ public class HudiUuidTransportTest {
     }
 
     @Test
+    public void testUuidTextUsesNativeCastGrammar() {
+        for (boolean strict : new boolean[] {false, true}) {
+            HadoopHudiColumnValue value = new HadoopHudiColumnValue(ZoneOffset.UTC, strict);
+            value.setField(ColumnType.parseType("id", "uuid"),
+                    PrimitiveObjectInspectorFactory.writableStringObjectInspector);
+            for (String text : Arrays.asList(UUID_VALUE.toString(), UUID_VALUE.toString().replace("-", ""))) {
+                value.setRow(new Text(text));
+                Assertions.assertFalse(value.isNull());
+                Assertions.assertEquals(UUID_VALUE, value.getUuid());
+            }
+            for (String text : Arrays.asList("1-1-1-1-1", UUID_VALUE.toString().replace('0', (char) 0xff10))) {
+                value.setRow(new Text(text));
+                if (strict) {
+                    Assertions.assertThrows(IllegalArgumentException.class, value::isNull);
+                } else {
+                    Assertions.assertTrue(value.isNull());
+                }
+            }
+        }
+    }
+
+    @Test
     public void testBinaryUuidBeforeHiveStringInspection() {
         HadoopHudiColumnValue value = new HadoopHudiColumnValue(ZoneOffset.UTC);
         value.setField(ColumnType.parseType("id", "uuid"),

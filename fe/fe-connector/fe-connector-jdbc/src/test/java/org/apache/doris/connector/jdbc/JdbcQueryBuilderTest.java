@@ -993,6 +993,25 @@ class JdbcQueryBuilderTest {
     }
 
     @Test
+    void mysqlUuidMinMaxCannotFilterOrLimitRemotely() {
+        JdbcFunctionPushdownConfig config = JdbcFunctionPushdownConfig.create(JdbcDbType.MYSQL, null, true);
+        JdbcQueryBuilder builder = new JdbcQueryBuilder(JdbcDbType.MYSQL, config, Collections.emptyMap());
+        for (ConnectorType type : Arrays.asList(ConnectorType.of("UUID"), INT_TYPE)) {
+            ConnectorColumnRef u = new ConnectorColumnRef("u", type);
+            ConnectorColumnRef v = new ConnectorColumnRef("v", type);
+            for (String name : Arrays.asList("least", "greatest")) {
+                ConnectorFunctionCall call = new ConnectorFunctionCall(name, type, Arrays.asList(u, v));
+                ConnectorComparison eq = new ConnectorComparison(ConnectorComparison.Operator.EQ, call, v);
+                String sql = builder.buildQuery(DB, TABLE, columns("id", "u", "v"),
+                        Optional.of(new ConnectorAnd(Arrays.asList(eq, simpleComparison("id", 1)))), 1);
+                Assertions.assertTrue(sql.contains(" WHERE "), sql);
+                Assertions.assertEquals(type == INT_TYPE, sql.toLowerCase(java.util.Locale.ROOT).contains(name), sql);
+                Assertions.assertEquals(type == INT_TYPE, sql.contains(" LIMIT "), sql);
+            }
+        }
+    }
+
+    @Test
     void mariaDbRejectsUnrepresentableUuidLiteralsBeforeFilteringOrLimit() {
         JdbcQueryBuilder builder = new JdbcQueryBuilder(JdbcDbType.MYSQL);
         ConnectorType type = ConnectorType.of("UUID");

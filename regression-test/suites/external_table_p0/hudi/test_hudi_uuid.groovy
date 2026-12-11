@@ -53,6 +53,7 @@ suite("test_hudi_uuid", "p0,external,hudi,external_docker,external_docker_hudi")
             "javac -cp \"/opt/spark/jars/*\" ${fixtureDir}/CreateHudiUuidFixtures.java'")
     sql "DROP CATALOG IF EXISTS ${catalog}"
     executeCommand("${dockerCommand} exec ${container} bash -lc '${javaCommand} env ${database} cleanup'")
+    def originalStrict = sql "SELECT @@enable_strict_cast"
     def originalJni = sql "SELECT @@force_jni_scanner"
     def originalBatch = sql "SELECT @@batch_size"
     try {
@@ -97,6 +98,18 @@ suite("test_hudi_uuid", "p0,external,hudi,external_docker,external_docker_hudi")
         // Reuse the populated schema cache with different final projections of the same table.
         for (boolean jni : [false, true]) {
             sql "SET force_jni_scanner = ${jni}"
+            "qt_abs_id_jni_${jni}" """SELECT id FROM ${catalog}.${database}.uuid_fixed_cow
+                WHERE abs(id) = 2 ORDER BY id"""
+            String textTable = "${catalog}.${database}.uuid_text_spellings_cow"
+            sql "SET enable_strict_cast = false"
+            "qt_text_spellings_jni_${jni}" """SELECT id, CAST(u AS STRING), CAST(element_at(ids, 1) AS STRING)
+                FROM ${textTable} ORDER BY id"""
+            sql "SET enable_strict_cast = true"
+            test {
+                sql "SELECT u FROM ${textTable}"
+                exception(jni ? "Invalid UUID string" : "parse uuid failed")
+            }
+            sql "SET enable_strict_cast = ${originalStrict[0][0]}"
             "qt_cached_id_jni_${jni}" "SELECT id FROM ${catalog}.${database}.uuid_fixed_cow ORDER BY id"
             "qt_cached_uuid_jni_${jni}" """SELECT id,CAST(element_at(ids, 1) AS STRING)
                 FROM ${catalog}.${database}.uuid_fixed_cow ORDER BY id"""
@@ -139,6 +152,7 @@ suite("test_hudi_uuid", "p0,external,hudi,external_docker,external_docker_hudi")
             }
         }
     } finally {
+        sql "SET enable_strict_cast = ${originalStrict[0][0]}"
         sql "SET force_jni_scanner = ${originalJni[0][0]}"
         sql "SET batch_size = ${originalBatch[0][0]}"
     }

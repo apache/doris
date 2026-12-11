@@ -389,8 +389,11 @@ public interface PaimonCatalogOps {
             effective.putAll(schema.options());
             Options effectiveOptions = Options.fromMap(effective);
             String location = effectiveOptions.get(CoreOptions.PATH);
-            // Format Tables can contain unrelated schema sidecars; the SDK never probes those as Paimon storage.
-            if (effectiveOptions.get(CoreOptions.TYPE) != TableType.TABLE) {
+            // HMS registers both ordinary and materialized tables through the same storage path.
+            // REST only registers ordinary tables, and format-table sidecars are unrelated.
+            TableType type = effectiveOptions.get(CoreOptions.TYPE);
+            if (type != TableType.TABLE && !(rootCatalog instanceof HiveCatalog
+                    && type == TableType.MATERIALIZED_TABLE)) {
                 return false;
             }
             if (rootCatalog instanceof HiveCatalog) {

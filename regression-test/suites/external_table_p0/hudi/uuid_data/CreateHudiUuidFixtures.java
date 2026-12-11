@@ -186,6 +186,15 @@ public class CreateHudiUuidFixtures {
             }
             System.out.println("HUDI_UUID_VERIFIED " + name + " 3");
         }
+        String textTable = "uuid_text_spellings_cow";
+        Path textPath = new Path(databasePath, textTable);
+        Configuration textConf = new Configuration(conf);
+        textConf.setBoolean("parquet.avro.write-parquet-uuid", false);
+        createTable(textConf, textPath, textTable, schema(textTable, false), false, false, null,
+                HIGH.replace("-", ""), "1-1-1-1-1");
+        if ("register".equals(args[2])) {
+            register(conf, args[1], databasePath, textTable, textPath, false, false, false);
+        }
         String name = "uuid_required_uuid_null_cow";
         Schema original = schema(name, true);
         Schema required = Schema.createRecord(name, null, null, false);
@@ -338,6 +347,11 @@ public class CreateHudiUuidFixtures {
 
     private static void createTable(Configuration conf, Path path, String name, Schema schema, boolean mor, boolean orc,
             String nullableRoot) throws Exception {
+        createTable(conf, path, name, schema, mor, orc, nullableRoot, NORMAL, HIGH);
+    }
+
+    private static void createTable(Configuration conf, Path path, String name, Schema schema, boolean mor, boolean orc,
+            String nullableRoot, String firstUuid, String secondUuid) throws Exception {
         HoodieTableMetaClient meta = HoodieTableMetaClient.newTableBuilder()
                 .setTableType(mor ? HoodieTableType.MERGE_ON_READ : HoodieTableType.COPY_ON_WRITE)
                 .setTableName(name).setRecordKeyFields("id").setPopulateMetaFields(true).setPartitionFields("")
@@ -369,8 +383,8 @@ public class CreateHudiUuidFixtures {
             }
             try (ParquetWriter<GenericRecord> writer = AvroParquetWriter.<GenericRecord>builder(new Path(path, baseName))
                     .withSchema(fileSchema).withConf(conf).build()) {
-                writer.write(row(fileSchema, 1, NORMAL, FIRST, baseName));
-                writer.write(row(fileSchema, 2, HIGH, FIRST, baseName));
+                writer.write(row(fileSchema, 1, firstUuid, FIRST, baseName));
+                writer.write(row(fileSchema, 2, secondUuid, FIRST, baseName));
                 GenericRecord last = row(fileSchema, 3, null, FIRST, baseName);
                 if (nullableRoot != null) {
                     last.put(nullableRoot, null);

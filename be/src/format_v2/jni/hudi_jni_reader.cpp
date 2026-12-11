@@ -24,6 +24,7 @@
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_uuid.h"
 #include "exprs/vexpr_context.h"
 #include "format_v2/column_mapper.h"
 #include "util/string_util.h"
@@ -110,6 +111,13 @@ Status HudiJniReader::validate_scan_range(const TFileRangeDesc& range) const {
 }
 
 Jni::PluginRef HudiJniReader::plugin_ref() const {
+    // A retained scanner can share the JNI API major but write BINARY offsets instead of inline UUIDs.
+    // Resolve a versioned factory before opening any batch that actually transfers UUID values.
+    for (const auto& column : jni_columns()) {
+        if (contains_uuid_type(column.transfer_type)) {
+            return Jni::plugin::HUDI_UUID_SCANNER;
+        }
+    }
     return Jni::plugin::HUDI_SCANNER;
 }
 
@@ -129,6 +137,7 @@ Status HudiJniReader::build_scanner_params(std::map<std::string, std::string>* p
     (*params)["serde"] = hudi_params.serde;
     (*params)["input_format"] = hudi_params.input_format;
     if (_runtime_state != nullptr) {
+        (*params)["enable_strict_cast"] = _runtime_state->enable_strict_mode() ? "true" : "false";
         (*params)["query_id"] = print_id(_runtime_state->query_id());
     }
 
