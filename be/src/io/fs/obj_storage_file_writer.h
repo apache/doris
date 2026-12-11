@@ -87,6 +87,9 @@ private:
 
     std::atomic_bool _failed = false;
 
+    // Upload workers publish only the first error. Readers take a synchronized snapshot.
+    AtomicStatus _upload_status;
+    // Close result, owned by the closing thread and transferred through the close future.
     Status _st;
     size_t _bytes_appended = 0;
 

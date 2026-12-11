@@ -225,10 +225,9 @@ bool ObjStorageFileWriter::_complete_part_task_callback(Status s) {
     if (!s.ok()) [[unlikely]] {
         VLOG_NOTICE << "failed at key: " << _obj_storage_path_opts.key
                     << ", status: " << s.to_string();
-        std::unique_lock<std::mutex> _lck {_completed_lock};
+        _upload_status.update(s);
         _failed = true;
         ret = true;
-        _st = std::move(s);
     }
     // After the signal, there is a scenario where the previous invocation of _wait_until_finish
     // returns to the caller, and subsequently, the S3 file writer is destructed.
@@ -336,7 +335,7 @@ Status ObjStorageFileWriter::appendv(const Slice* data, size_t data_cnt) {
         size_t data_size = data[i].get_size();
         for (size_t pos = 0, data_size_to_append = 0; pos < data_size; pos += data_size_to_append) {
             if (_failed) {
-                return _st;
+                return _upload_status.status();
             }
             if (!_pending_buf) {
                 RETURN_IF_ERROR(_build_upload_buffer());
@@ -378,7 +377,7 @@ void ObjStorageFileWriter::_upload_one_part(int part_num, UploadFileBuffer& buf)
                << " part=" << part_num;
     if (buf.is_cancelled()) {
         LOG_INFO("file {} skip part {} because previous failure {}",
-                 _obj_storage_path_opts.path.native(), part_num, _st);
+                 _obj_storage_path_opts.path.native(), part_num, _upload_status.status());
         return;
     }
     const auto& client = _obj_client->get();
@@ -461,15 +460,16 @@ Status ObjStorageFileWriter::_complete() {
     }
     if (_failed) {
         _wait_until_finish("early quit");
-        return _st;
+        return _upload_status.status();
     }
     // When the part num is only one, it means the data is less than 5MB so we can just put it.
     if (_cur_part_num == 1) {
         _wait_until_finish("PutObject");
-        return _st;
+        return _upload_status.status();
     }
     // Wait multipart load and finish.
     _wait_until_finish("Complete");
+    RETURN_IF_ERROR(_upload_status.status());
     TEST_SYNC_POINT_CALLBACK("S3FileWriter::_complete:1",
                              std::make_pair(&_failed, &_completed_parts));
     if (_used_by_s3_committer) {    // S3 committer will complete multipart upload file on FE side.
@@ -491,8 +491,9 @@ Status ObjStorageFileWriter::_complete() {
                 "failed to complete multipart upload, error status={} failed={} #complete_parts={} "
                 "#expected_parts={} "
                 "completed_parts_list={} file_path={} file_size={} has left buffer not uploaded={}",
-                _st, _failed, _completed_parts.size(), expected_num_parts1, _dump_completed_part(),
-                _obj_storage_path_opts.path.native(), _bytes_appended, _pending_buf != nullptr);
+                _upload_status.status(), _failed, _completed_parts.size(), expected_num_parts1,
+                _dump_completed_part(), _obj_storage_path_opts.path.native(), _bytes_appended,
+                _pending_buf != nullptr);
         LOG(WARNING) << _st;
         return _st;
     }

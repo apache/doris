@@ -19,6 +19,7 @@ package org.apache.doris.resource.workloadschedpolicy;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.plugin.AuditEvent;
 import org.apache.doris.qe.AuditEventProcessor;
@@ -447,6 +448,80 @@ public class WorkloadRuntimeStatusMgrTest {
             Assertions.assertSame(dueEvent, events.get(0));
         } finally {
             Config.query_audit_log_timeout_ms = originalAuditTimeout;
+        }
+    }
+
+    @Test
+    public void testPendingAuditRetainsExpiredBackendReports() {
+        assertPendingAuditRetainsReports(true);
+    }
+
+    @Test
+    public void testPendingAuditRetainsExpiredQueryReports() {
+        assertPendingAuditRetainsReports(false);
+    }
+
+    private void assertPendingAuditRetainsReports(boolean expireBackend) {
+        int auditTimeout = Config.query_audit_log_timeout_ms;
+        int reportTimeout = Config.be_report_query_statistics_timeout_ms;
+        try {
+            Config.query_audit_log_timeout_ms = 1000;
+            Config.be_report_query_statistics_timeout_ms = 60000;
+            TQueryStatistics first = buildStats(1, 1);
+            first.setScanRows(42);
+            first.setSpillWriteBytesToRemoteStorage(100);
+            first.setSpillReadBytesFromRemoteStorage(10);
+            mgr.updateBeQueryStats(buildParams(10001L, "q1", first, true));
+            mgr.updateBeQueryStats(buildParams(10001L, "unrelated", buildStats(1, 1), true));
+            Map<Long, ?> reports = Deencapsulation.getField(mgr, "beToQueryStatsMap");
+            Object report = reports.get(10001L);
+            Map<String, Pair<Long, TQueryStatisticsResult>> queries =
+                    Deencapsulation.getField(report, "queryStatsMap");
+            long old = System.currentTimeMillis() - 120000;
+            queries.replaceAll((queryId, pair) -> Pair.of(old, pair.second));
+            if (expireBackend) {
+                Deencapsulation.setField(report, "beLastReportTime", old);
+            }
+
+            AuditEvent event = new AuditEvent.AuditEventBuilder().setQueryId("q1").build();
+            mgr.submitFinishQueryToAudit(event, ImmutableSet.of(10001L, 10002L));
+            // A duplicate event must not release the first event's retention ownership.
+            AuditEvent duplicate = new AuditEvent.AuditEventBuilder().setQueryId("q1").build();
+            mgr.submitFinishQueryToAudit(duplicate);
+            event.pushToAuditLogQueueTime = System.currentTimeMillis() - 2000;
+            duplicate.pushToAuditLogQueueTime = System.currentTimeMillis() - 2000;
+            List<AuditEvent> ready = Deencapsulation.invoke(mgr, "getQueryNeedAudit");
+            Assertions.assertEquals(1, ready.size());
+            Assertions.assertSame(duplicate, ready.get(0));
+            Deencapsulation.invoke(mgr, "clearReportTimeoutBeStatistics");
+            Assertions.assertEquals(1, mgr.getQueryStatistics("q1").size());
+            Assertions.assertTrue(mgr.getQueryStatistics("unrelated").isEmpty());
+            ready = Deencapsulation.invoke(mgr, "getQueryNeedAudit");
+            Assertions.assertTrue(ready.isEmpty(), "missing backend must still hold the barrier");
+
+            event.pushToAuditLogQueueTime = System.currentTimeMillis() - 70000;
+            Env env = Mockito.mock(Env.class);
+            AuditEventProcessor processor = Mockito.mock(AuditEventProcessor.class);
+            Mockito.when(env.getAuditEventProcessor()).thenReturn(processor);
+            Mockito.when(processor.handleAuditEvent(event)).thenReturn(true);
+            try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+                mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+                mockedEnv.when(Env::getCurrentAuditEventProcessor).thenReturn(processor);
+                Deencapsulation.invoke(mgr, "runAfterCatalogReady");
+            }
+            Mockito.verify(processor).handleAuditEvent(event);
+            Assertions.assertEquals(42, event.scanRows);
+            Assertions.assertEquals(100, event.spillWriteBytesToRemoteStorage);
+            Assertions.assertEquals(10, event.spillReadBytesFromRemoteStorage);
+            Assertions.assertTrue(mgr.getQueryStatistics("q1").isEmpty(), "consumption must release retention");
+            Map<String, Integer> pending = Deencapsulation.getField(mgr, "pendingAuditQueries");
+            Assertions.assertTrue(pending.isEmpty());
+            if (expireBackend) {
+                Assertions.assertTrue(reports.isEmpty(), "empty expired backend must be evicted");
+            }
+        } finally {
+            Config.query_audit_log_timeout_ms = auditTimeout;
+            Config.be_report_query_statistics_timeout_ms = reportTimeout;
         }
     }
 

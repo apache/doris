@@ -888,8 +888,9 @@ public abstract class ConnectProcessor {
             }
         }
         if (executor != null) {
+            StmtExecutor auditExecutor = request.isSetPrepareExecuteBuffer() ? ctx.getExecutor() : executor;
             List<Long> auditStatisticsBackendIds = Lists.newArrayList(
-                    AuditLogHelper.getAuditStatisticsBackendIds(executor));
+                    AuditLogHelper.getAuditStatisticsBackendIds(auditExecutor));
             if (!auditStatisticsBackendIds.isEmpty()) {
                 result.setAuditStatisticsBackendIds(auditStatisticsBackendIds);
             }
