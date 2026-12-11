@@ -448,3 +448,227 @@ TEST(MetaServerTest, StartAndStop) {
     brpc_server.Stop(1);
     brpc_server.Join();
 }
+
+namespace {
+
+cloud::InstanceInfoPB make_watcher_aba_instance_pb(const std::string& instance_id,
+                                                   const std::vector<std::string>& node_ids) {
+    cloud::InstanceInfoPB pb;
+    pb.set_instance_id(instance_id);
+    pb.set_name(instance_id);
+    auto* cluster = pb.add_clusters();
+    cluster->set_cluster_id("cluster_0");
+    cluster->set_cluster_name("cluster_name_0");
+    cluster->set_type(cloud::ClusterPB::COMPUTE);
+    for (const auto& nid : node_ids) {
+        auto* node = cluster->add_nodes();
+        node->set_cloud_unique_id(nid);
+        node->set_ip("127.0.0.1");
+        node->set_heartbeat_port(9050);
+    }
+    return pb;
+}
+
+void put_instance_and_notify_watch(const std::shared_ptr<cloud::TxnKv>& txn_kv,
+                                   const std::string& inst_key, const std::string& val) {
+    std::unique_ptr<cloud::Transaction> txn;
+    ASSERT_EQ(txn_kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    txn->put(inst_key, val);
+    txn->atomic_add(cloud::system_meta_service_instance_update_key(), 1);
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+}
+
+} // namespace
+
+TEST(MetaServerTest, InstanceWatcherABASnapshotSkew) {
+    auto txn_kv = std::make_shared<cloud::MemTxnKv>();
+    auto resource_mgr = std::make_shared<cloud::ResourceManager>(txn_kv);
+    ASSERT_EQ(resource_mgr->init(), 0);
+
+    const std::string instance_id = "aba_skew_instance";
+    const std::string inst_key = cloud::instance_key({instance_id});
+    const std::string val_a =
+            make_watcher_aba_instance_pb(instance_id, {"node_0"}).SerializeAsString();
+    const std::string val_b =
+            make_watcher_aba_instance_pb(instance_id, {"node_0", "node_1"}).SerializeAsString();
+    ASSERT_NE(val_a, val_b);
+
+    // Initial KV state: A ({node_0}) with watch key bumped.
+    put_instance_and_notify_watch(txn_kv, inst_key, val_a);
+
+    auto* sp = SyncPoint::get_instance();
+    sp->enable_processing();
+
+    std::mutex mu;
+    std::condition_variable cv;
+    int scan_rounds = 0;
+    std::atomic<int> before_refresh_calls {0};
+    std::atomic<int> after_refresh_calls {0};
+
+    DORIS_CLOUD_DEFER {
+        sp->clear_call_back(
+                "MetaServerInstanceWatcher::scan_and_notify_instance_updates:before_refresh");
+        sp->clear_call_back(
+                "MetaServerInstanceWatcher::scan_and_notify_instance_updates:after_refresh");
+        sp->clear_call_back("MetaServerInstanceWatcher::watch_instance:after_scan");
+        sp->disable_processing();
+    };
+
+    // Between full_range_get (Txn 1 reading A) and refresh_instance (Txn 2),
+    // another MS commits B ({node_0, node_1}) so Txn 2 loads B into ResourceManager.
+    sp->set_call_back(
+            "MetaServerInstanceWatcher::scan_and_notify_instance_updates:before_refresh",
+            [&](auto&& args) {
+                auto* id = try_any_cast<const std::string*>(args[0]);
+                if (id != nullptr && *id == instance_id && before_refresh_calls.fetch_add(1) == 0) {
+                    put_instance_and_notify_watch(txn_kv, inst_key, val_b);
+                }
+            });
+
+    // Right after Txn 2 caches B, another MS reverts KV back to identical bytes A ({node_0}).
+    sp->set_call_back(
+            "MetaServerInstanceWatcher::scan_and_notify_instance_updates:after_refresh",
+            [&](auto&& args) {
+                auto* id = try_any_cast<const std::string*>(args[0]);
+                if (id != nullptr && *id == instance_id && after_refresh_calls.fetch_add(1) == 0) {
+                    put_instance_and_notify_watch(txn_kv, inst_key, val_a);
+                }
+            });
+
+    sp->set_call_back("MetaServerInstanceWatcher::watch_instance:after_scan", [&](auto&&) {
+        std::lock_guard<std::mutex> lock(mu);
+        ++scan_rounds;
+        cv.notify_all();
+    });
+
+    auto watcher = std::make_unique<cloud::MetaServerInstanceWatcher>(txn_kv, resource_mgr);
+    ASSERT_EQ(watcher->start(), 0);
+    DORIS_CLOUD_DEFER {
+        watcher->stop();
+    };
+
+    // Wait for both Round 1 (A scanned -> B refreshed) and Round 2 (A scanned after revert).
+    {
+        std::unique_lock<std::mutex> lock(mu);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return scan_rounds >= 2; }))
+                << "Timed out waiting for watcher rounds, scan_rounds=" << scan_rounds;
+    }
+
+    std::vector<cloud::NodeInfo> nodes;
+    EXPECT_EQ(resource_mgr->get_node("node_0", &nodes), "");
+    EXPECT_EQ(nodes.size(), 1);
+
+    nodes.clear();
+    resource_mgr->get_node("node_1", &nodes);
+    EXPECT_TRUE(nodes.empty())
+            << "Stale node_1 permanently stuck in ResourceManager cache after ABA";
+}
+
+TEST(MetaServerTest, InstanceWatcherABAAfterLocalRefresh) {
+    auto txn_kv = std::make_shared<cloud::MemTxnKv>();
+    auto resource_mgr = std::make_shared<cloud::ResourceManager>(txn_kv);
+    ASSERT_EQ(resource_mgr->init(), 0);
+
+    const std::string instance_id = "aba_local_refresh_instance";
+    const std::string inst_key = cloud::instance_key({instance_id});
+    const auto pb_a = make_watcher_aba_instance_pb(instance_id, {"node_0"});
+    const auto pb_b = make_watcher_aba_instance_pb(instance_id, {"node_0", "node_1"});
+    const std::string val_a = pb_a.SerializeAsString();
+    const std::string val_b = pb_b.SerializeAsString();
+
+    put_instance_and_notify_watch(txn_kv, inst_key, val_a);
+
+    auto* sp = SyncPoint::get_instance();
+    sp->enable_processing();
+
+    std::mutex mu;
+    std::condition_variable cv;
+    int scan_rounds = 0;
+    bool pause_round2 = false;
+    bool round2_paused = false;
+    bool allow_round2 = false;
+
+    DORIS_CLOUD_DEFER {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            allow_round2 = true;
+            cv.notify_all();
+        }
+        sp->clear_call_back("MetaServerInstanceWatcher::watch_instance:before_scan");
+        sp->clear_call_back("MetaServerInstanceWatcher::watch_instance:after_scan");
+        sp->disable_processing();
+    };
+
+    sp->set_call_back("MetaServerInstanceWatcher::watch_instance:before_scan", [&](auto&&) {
+        std::unique_lock<std::mutex> lock(mu);
+        if (pause_round2) {
+            round2_paused = true;
+            cv.notify_all();
+            cv.wait_for(lock, std::chrono::seconds(5), [&] { return allow_round2; });
+        }
+    });
+
+    sp->set_call_back("MetaServerInstanceWatcher::watch_instance:after_scan", [&](auto&&) {
+        std::lock_guard<std::mutex> lock(mu);
+        ++scan_rounds;
+        cv.notify_all();
+    });
+
+    auto watcher = std::make_unique<cloud::MetaServerInstanceWatcher>(txn_kv, resource_mgr);
+    ASSERT_EQ(watcher->start(), 0);
+    DORIS_CLOUD_DEFER {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            allow_round2 = true;
+            cv.notify_all();
+        }
+        watcher->stop();
+    };
+
+    // Wait for Round 1 to baseline instance_kvs_[inst] = A and cache {node_0}.
+    {
+        std::unique_lock<std::mutex> lock(mu);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return scan_rounds >= 1; }));
+        pause_round2 = true;
+    }
+
+    // Simulate a local writer / REFRESH RPC updating KV + local ResourceManager cache to B,
+    // followed by another MS reverting KV back to identical bytes A before the watcher scans.
+    put_instance_and_notify_watch(txn_kv, inst_key, val_b);
+    resource_mgr->refresh_instance(instance_id, pb_b);
+    {
+        std::vector<cloud::NodeInfo> nodes;
+        ASSERT_EQ(resource_mgr->get_node("node_1", &nodes), "");
+        ASSERT_EQ(nodes.size(), 1);
+    }
+
+    // Wait until watcher wakes up for the update and pauses right before scanning.
+    {
+        std::unique_lock<std::mutex> lock(mu);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return round2_paused; }));
+    }
+
+    // Revert KV back to A and wake up watcher to scan A.
+    put_instance_and_notify_watch(txn_kv, inst_key, val_a);
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        allow_round2 = true;
+        cv.notify_all();
+    }
+
+    // Wait until watcher finishes catching up to the latest watch_key.
+    {
+        std::unique_lock<std::mutex> lock(mu);
+        ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return scan_rounds >= 3; }))
+                << "Timed out waiting for watcher catch-up, scan_rounds=" << scan_rounds;
+    }
+
+    std::vector<cloud::NodeInfo> nodes;
+    EXPECT_EQ(resource_mgr->get_node("node_0", &nodes), "");
+    EXPECT_EQ(nodes.size(), 1);
+
+    nodes.clear();
+    resource_mgr->get_node("node_1", &nodes);
+    EXPECT_TRUE(nodes.empty())
+            << "Stale node_1 permanently stuck in ResourceManager cache after local refresh ABA";
+}
