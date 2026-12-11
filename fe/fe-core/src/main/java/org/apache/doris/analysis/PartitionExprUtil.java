@@ -268,7 +268,9 @@ public class PartitionExprUtil {
             return PartitionValue.MAX_VALUE;
         }
 
-        if (isMinimumTimeStampNs(dateLiteral)) {
+        // Preserve the UTC offset so partition analysis cannot reinterpret the boundary
+        // in the FE thread's session time zone.
+        if (isMinimumTimeStampNs(dateLiteral) || partitionColumnType.isTimeStampTz()) {
             return new PartitionValue(dateLiteral.getStringValue());
         }
 

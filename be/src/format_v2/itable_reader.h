@@ -151,9 +151,10 @@ public:
     // Report that preparation rejected the whole split without producing rows.
     virtual bool current_split_pruned() const = 0;
 
-    // Report the shortcut actually selected for this split, rather than COUNT eligibility alone.
-    // The scanner uses this to avoid physical refinement of synthetic metadata-count output.
-    virtual bool current_split_uses_metadata_count() const = 0;
+    // Report an aggregate path actually selected for this split, not eligibility or an opcode.
+    // COUNT carriers and MIN/MAX candidates must not train the scanner's physical row-width
+    // predictor. Unsupported aggregates that fall back to ordinary rows report false.
+    virtual bool current_split_uses_aggregate_pushdown() const = 0;
 
     // Optionally refine the prepared source into physical children. was_split=false retains the
     // source unchanged; true with no children means the source was completely pruned.
@@ -184,9 +185,11 @@ public:
                                              ProjectedColumnBuildContext* context,
                                              ColumnDefinition* column) const = 0;
 
-    // Finish validation after all projection annotations, also before init(). The context carries
-    // per-build bookkeeping so this phase does not depend on an initialized or open reader.
-    virtual Status validate_projected_columns(const ProjectedColumnBuildContext& context) const = 0;
+#ifndef NDEBUG
+    // Assert pre-init projection invariants after annotation. FE builds positional indexes from
+    // the same file slots, so unused entries indicate an internal contract violation, not bad data.
+    virtual void validate_projected_columns(const ProjectedColumnBuildContext& context) const = 0;
+#endif
 };
 } // namespace format
 } // namespace doris

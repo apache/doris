@@ -265,7 +265,7 @@ Status PaimonReader::customize_file_scan_request(format::FileScanRequest* file_r
     return Status::OK();
 }
 
-Status PaimonReader::materialize_virtual_columns(Block* table_block) {
+Status PaimonReader::fill_virtual_columns(Block* table_block) {
     DORIS_CHECK(table_block != nullptr);
     for (size_t column_idx = 0; column_idx < _data_reader.column_mapper->mappings().size();
          ++column_idx) {
@@ -436,9 +436,9 @@ bool PaimonHybridReader::current_split_pruned() const {
     return _current_split_reader->current_split_pruned();
 }
 
-bool PaimonHybridReader::current_split_uses_metadata_count() const {
+bool PaimonHybridReader::current_split_uses_aggregate_pushdown() const {
     DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->current_split_uses_metadata_count();
+    return _current_split_reader->current_split_uses_aggregate_pushdown();
 }
 
 Status PaimonHybridReader::abort_split() {

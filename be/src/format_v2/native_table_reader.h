@@ -138,8 +138,8 @@ public:
 
     // Expose shared pruning state through the native execution model.
     bool current_split_pruned() const override;
-    // Expose the table-level metadata shortcut selected for this split.
-    bool current_split_uses_metadata_count() const override;
+    // Report shared COUNT, a retained planning aggregate, or successfully materialized COUNT/MINMAX.
+    bool current_split_uses_aggregate_pushdown() const override;
 
     // Refine a prepared source using physical reader capabilities. A planning reader is closed
     // on failure; when refinement is unavailable, the original split remains readable.
@@ -164,9 +164,6 @@ public:
 
     // Describe native task, mapping and physical-reader state without changing execution.
     std::string debug_string() const override;
-
-    // Accept the common pre-init projection contract; table-specific validation may refine it.
-    Status validate_projected_columns(const ProjectedColumnBuildContext& context) const override;
 
 protected:
     // The prepared resource remains owned by the scan task. Table-format readers mark it when their
@@ -221,12 +218,12 @@ protected:
     // Build file-local block positions and projected types from the completed request.
     // The physical layout remains fixed while compatible late predicates are refreshed.
     Status _prepare_file_block(const FileScanRequest& request);
-    // Prepare consumer-specific state after physical open and condition-cache initialization.
+    // Prepare file-specific output bindings after physical open and condition-cache initialization.
     // The default is empty; Load binds its typed/lexical/JSON destination views here.
-    virtual Status prepare_output_materializer();
+    virtual Status prepare_output();
     // Materialize table-global columns from mapper results, add virtual columns and enforce
     // character bounds before a consumer can change the output schema or row count.
-    // finalize_chunk(); Load overrides it to apply source defaults, filters and destination casts.
+    // Load overrides this stage to apply source defaults, filters and destination casts.
     virtual Status materialize_output(Block* block, size_t rows);
 
     // Describe table-global predicate dependencies and the safe constant-pruning prefix before
@@ -284,12 +281,8 @@ protected:
     // task together. Keep owned resources available if physical close fails.
     Status close_current_reader();
 
-    // Materialize the projected schema. Subclasses may then transform its columns and rows
-    // into their output schema; the active reader remains alive until this hook returns.
-    Status finalize_chunk(Block* block, const size_t rows);
-
     // Fill table-format virtual output columns after ordinary mappings. The default is empty.
-    virtual Status materialize_virtual_columns(Block* table_block);
+    virtual Status fill_virtual_columns(Block* table_block);
 
 #ifndef NDEBUG
     Status _check_file_block_columns(std::string_view stage, size_t rows);

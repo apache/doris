@@ -24,6 +24,7 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <thrift/protocol/TBinaryProtocol.h>
+#include <thrift/server/TThreadedServer.h>
 #include <thrift/transport/TBufferTransports.h>
 #include <thrift/transport/TSSLServerSocket.h>
 #include <thrift/transport/TSSLSocket.h>
@@ -903,6 +904,10 @@ TEST_F(InternalRpcTlsTest, ClientCacheReturnsStatusForTlsConstructionFailuresAnd
     ASSERT_TRUE(rpc_tls::configure_thrift_server(&server, "127.0.0.1", 0).ok());
     ASSERT_TRUE(server.start().ok());
     Defer shutdown {[&] { server.stop_for_testing(); }};
+    const auto* threaded =
+            dynamic_cast<apache::thrift::server::TThreadedServer*>(server._server.get());
+    ASSERT_NE(threaded, nullptr);
+    EXPECT_FALSE(threaded->threadFactory_->isDetached());
     DNSCache dns([](const std::string&, std::string& ip, bool, int* error) {
         ip = "127.0.0.1";
         *error = 0;
@@ -973,9 +978,11 @@ TEST_F(InternalRpcTlsTest, RemoteFrontendCallbacksRetainPlaintextAcrossReopenAnd
             std::make_shared<apache::thrift::transport::TServerSocket>("127.0.0.1", 0));
     second.set_server_socket(
             std::make_shared<apache::thrift::transport::TServerSocket>("127.0.0.1", 0));
-    ASSERT_TRUE(first.start().ok());
+    const auto first_status = first.start();
+    ASSERT_TRUE(first_status.ok()) << first_status;
     Defer stop_first {[&] { first.stop_for_testing(); }};
-    ASSERT_TRUE(second.start().ok());
+    const auto second_status = second.start();
+    ASSERT_TRUE(second_status.ok()) << second_status;
     Defer stop_second {[&] { second.stop_for_testing(); }};
     test::set_config(config::enable_tls, true);
     ClientCache<FrontendServiceClient> remote_cache(2, false);

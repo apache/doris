@@ -1058,7 +1058,9 @@ Status FileScannerV2::_build_projected_columns(const format::ITableReader& table
         _slot_id_to_global_index.emplace(slot_info.slot_id, global_index);
         _projected_columns.push_back(std::move(column));
     }
-    RETURN_IF_ERROR(table_reader.validate_projected_columns(build_context));
+#ifndef NDEBUG
+    table_reader.validate_projected_columns(build_context);
+#endif
     return Status::OK();
 }
 
@@ -1237,15 +1239,14 @@ bool FileScannerV2::_should_enable_adaptive_batch_size(TFileFormatType::type for
 bool FileScannerV2::_should_run_adaptive_batch_size() const {
     DORIS_CHECK(_table_reader != nullptr);
     return _should_run_adaptive_batch_size(_block_size_predictor != nullptr,
-                                           _table_reader->current_split_uses_metadata_count());
+                                           _table_reader->current_split_uses_aggregate_pushdown());
 }
 
 bool FileScannerV2::_should_run_adaptive_batch_size(bool predictor_initialized,
-                                                    bool current_split_uses_metadata_count) {
-    // Metadata COUNT emits synthetic rows and has no physical row width to learn from. A raw COUNT
-    // opcode is not sufficient here: unsupported argument counts, mappings, filters, or deletes
-    // make NativeTableReader fall back to materializing normal rows, which still need adaptive batching.
-    return predictor_initialized && !current_split_uses_metadata_count;
+                                                    bool current_split_uses_aggregate_pushdown) {
+    // COUNT carriers and MIN/MAX candidates are not physical row-width samples. Use the selected
+    // execution path: unsupported aggregates still materialize normal rows and need adaptive batching.
+    return predictor_initialized && !current_split_uses_aggregate_pushdown;
 }
 
 size_t FileScannerV2::_predict_reader_batch_rows() {

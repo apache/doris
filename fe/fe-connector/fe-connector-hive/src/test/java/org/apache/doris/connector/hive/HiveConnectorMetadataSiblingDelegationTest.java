@@ -233,6 +233,10 @@ public class HiveConnectorMetadataSiblingDelegationTest {
         elsewhere.put("beginTransaction",
                 "the two write plans downcast to different concrete transaction types, so the selection is"
                         + " symmetric and needs both directions; covered by HiveConnectorTransactionTest");
+        elsewhere.put("withIcebergViewMetadata",
+                "routes an Iceberg view's getViewDefinition, getViewMetadata and dropView to the iceberg sibling by"
+                        + " relation kind, because a view has no scan handle to carry; covered by"
+                        + " HiveConnectorMetadataViewTest#icebergViewsUseTheSiblingWithOrWithoutMirrorText");
         DELEGATIONS_DRIVEN_ELSEWHERE = Collections.unmodifiableMap(elsewhere);
     }
 

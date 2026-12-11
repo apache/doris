@@ -111,8 +111,6 @@ extern void test_file_cache_memory_storage(io::FileCacheType cache_type);
 // DORIS_TEST_SUITE_CONFIG. Evicting in advance is off, which keeps most cases simple to verify.
 inline void declare_block_file_cache_test_config() {
     config::file_cache_enter_disk_resource_limit_mode_percent = 99;
-    config::file_cache_background_ttl_gc_interval_ms = 2000;
-    config::file_cache_background_ttl_info_update_interval_ms = 2000;
     config::enable_evict_file_cache_in_advance = false;
 }
 

@@ -64,7 +64,7 @@ FileCacheKey normal_key(const UInt128Wrapper& hash, size_t offset) {
     FileCacheKey key {};
     key.hash = hash;
     key.offset = offset;
-    key.meta.type = FileCacheType::NORMAL;
+    key.meta.lru_queue_type = FileCacheType::NORMAL;
     key.meta.expiration_time = 0;
     return key;
 }

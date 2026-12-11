@@ -1334,9 +1334,9 @@ DEFINE_mInt64(file_cache_background_block_lru_update_queue_max_size, "500000");
 DEFINE_mBool(enable_file_cache_async_touch_on_get_or_set, "false");
 DEFINE_mBool(enable_reader_dryrun_when_download_file_cache, "true");
 DEFINE_mInt64(file_cache_background_monitor_interval_ms, "5000");
-DEFINE_mInt64(file_cache_background_ttl_gc_interval_ms, "180000");
-DEFINE_mInt64(file_cache_background_ttl_info_update_interval_ms, "180000");
-DEFINE_mInt64(file_cache_background_tablet_id_flush_interval_ms, "1000");
+DEFINE_mInt64(file_cache_tablet_policy_refresh_interval_s, "1800");
+DEFINE_mInt64(file_cache_tablet_policy_refresh_batch, "64");
+DEFINE_mInt64(file_cache_queue_sweep_batch_blocks, "2000");
 DEFINE_mInt64(file_cache_background_lru_dump_interval_ms, "60000");
 // dump queue only if the queue update specific times through several dump intervals
 DEFINE_mInt64(file_cache_background_lru_dump_update_cnt_threshold, "1000");

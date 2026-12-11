@@ -75,9 +75,9 @@ public:
             std::shared_ptr<const PredicateSnapshot> predicate_snapshot = nullptr) override;
     // Expose the result of the shared partition-pruning phase.
     bool current_split_pruned() const override { return _current_split_pruned; }
-    // Expose whether shared preparation selected table-metadata COUNT for this split.
-    bool current_split_uses_metadata_count() const override {
-        return _current_split_uses_metadata_count;
+    // Shared preparation selects table-metadata COUNT; native readers also report file aggregates.
+    bool current_split_uses_aggregate_pushdown() const override {
+        return _current_split_uses_aggregate_pushdown;
     }
     // Default to no refinement without I/O. Native implementations or wrappers can override it.
     Status build_physical_splits(const FileScanSplit&, std::vector<FileScanSplit>*, bool*) override;
@@ -92,10 +92,10 @@ public:
     // Supply common table-global identities/default metadata using the pre-init build context.
     Status annotate_projected_column(const TFileScanSlotInfo&, ProjectedColumnBuildContext*,
                                      ColumnDefinition*) const override;
-    // Shared annotation imposes no additional whole-projection restriction.
-    Status validate_projected_columns(const ProjectedColumnBuildContext&) const override {
-        return Status::OK();
-    }
+#ifndef NDEBUG
+    // Shared annotation imposes no additional whole-projection invariant.
+    void validate_projected_columns(const ProjectedColumnBuildContext&) const override {}
+#endif
 #ifdef BE_TEST
     void TEST_set_condition_cache_hit_count(int64_t hits) { _condition_cache_hit_count = hits; }
     size_t TEST_batch_size() const { return _batch_size; }
@@ -146,7 +146,7 @@ protected:
     bool _condition_cache_digest_covers_current_split = false;
     int64_t _remaining_table_level_count = -1;
     // This is an executed shortcut, not a format capability or the requested aggregate opcode.
-    bool _current_split_uses_metadata_count = false;
+    bool _current_split_uses_aggregate_pushdown = false;
     // Irreversible synthetic rows are safe only after every assigned filter has arrived.
     bool _all_runtime_filters_applied_for_split = true;
     std::optional<GlobalRowIdContext> _global_rowid_context;

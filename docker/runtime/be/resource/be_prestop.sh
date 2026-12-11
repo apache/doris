@@ -52,4 +52,8 @@ log_replace_var_dir=`eval echo "$log_dir"`
 kill_time=$(date  "+%Y-%m-%d %H:%M:%S")
 eval echo "[be_prestop.sh] ${kill_time} kubelet kill call the be_prestop.sh to stop be service." >> "$log_replace_var_dir/be.out"
 eval echo "[be_prestop.sh] ${kill_time} kubelet kill call the be_prestop.sh to stop be service ." >> "/proc/1/fd/1"
+# be_entrypoint.sh waits for this hook before the container exits; otherwise kubelet kills the
+# hook when the BE stops and reports FailedPreStopHook (exit code 137).
+{ echo $$ > "$DORIS_HOME/bin/prestop.pid"; } 2>/dev/null
+trap 'rm -f "$DORIS_HOME/bin/prestop.pid"' EXIT
 $DORIS_HOME/bin/stop_be.sh --grace

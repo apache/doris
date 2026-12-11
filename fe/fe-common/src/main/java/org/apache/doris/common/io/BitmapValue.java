@@ -297,25 +297,16 @@ public class BitmapValue {
                 }
                 break;
             case BITMAP_VALUE:
-                switch (this.bitmapType) { // CHECKSTYLE IGNORE THIS LINE: missing switch default
-                    case EMPTY:
-                        this.bitmap = other.bitmap;
-                        this.bitmapType = BITMAP_VALUE;
-                        break;
-                    case SINGLE_VALUE:
-                        this.bitmap = other.bitmap;
-                        this.bitmapType = BITMAP_VALUE;
-                        if (this.bitmap.contains(this.singleValue)) {
-                            this.bitmap.removeLong(this.singleValue);
-                        } else {
-                            this.bitmap.add(this.bitmapType);
-                        }
-                        break;
-                    case BITMAP_VALUE:
-                        this.bitmap.xor(other.bitmap);
-                        convertToSmallerType();
-                        break;
+                if (this.bitmapType != BITMAP_VALUE) {
+                    // XOR mutates its receiver, so promote the left operand into its own map.
+                    this.bitmap = new Roaring64Map();
+                    if (this.bitmapType == SINGLE_VALUE) {
+                        this.bitmap.addLong(this.singleValue);
+                    }
+                    this.bitmapType = BITMAP_VALUE;
                 }
+                this.bitmap.xor(other.bitmap);
+                convertToSmallerType();
                 break;
         }
     }

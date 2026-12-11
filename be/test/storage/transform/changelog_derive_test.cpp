@@ -34,6 +34,7 @@
 //
 // Oracle values are ported from the deleted ChangelogSegmentWriter.
 
+#include <gen_cpp/Types_types.h>
 #include <gtest/gtest.h>
 
 #include <string>

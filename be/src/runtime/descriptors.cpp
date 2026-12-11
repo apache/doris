@@ -22,6 +22,7 @@
 
 #include <fmt/format.h>
 #include <gen_cpp/Descriptors_types.h>
+#include <gen_cpp/Exprs_types.h>
 #include <gen_cpp/Types_types.h>
 #include <gen_cpp/descriptors.pb.h>
 #include <stddef.h>
@@ -42,9 +43,12 @@
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/function/function_helpers.h"
 #include "exprs/vexpr.h"
+#include "runtime/schema_table_descriptor.h"
 #include "util/string_util.h"
 
 namespace doris {
+
+SlotDescriptor::~SlotDescriptor() = default;
 
 SlotDescriptor::SlotDescriptor(const TSlotDescriptor& tdesc)
         : _id(tdesc.id),
@@ -214,8 +218,7 @@ std::string SlotDescriptor::debug_string() const {
 }
 
 TableDescriptor::TableDescriptor(const TTableDescriptor& tdesc)
-        : _table_type(tdesc.tableType),
-          _name(tdesc.tableName),
+        : _name(tdesc.tableName),
           _database(tdesc.dbName),
           _table_id(tdesc.id),
           _num_cols(tdesc.numCols),
