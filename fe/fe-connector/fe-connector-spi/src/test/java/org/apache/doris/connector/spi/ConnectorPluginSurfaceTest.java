@@ -95,8 +95,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 51 adds portable partition snapshot fingerprints and restoration.
-        Assertions.assertEquals("51.0", version.getProperty("api.version"));
+        // Major 52 adds the view dialect write API (ALTER VIEW ... ADD/MODIFY DIALECT).
+        Assertions.assertEquals("52.0", version.getProperty("api.version"));
     }
 
     @Test
@@ -139,6 +139,7 @@ public class ConnectorPluginSurfaceTest {
             ConnectorViewMetadata.class,
             ConnectorViewMetadata.Representation.class,
             ConnectorViewMetadata.Version.class,
+            ConnectorViewDialectChange.class,
             ConnectorType.class,
             ConnectorTableSchema.class,
             ConnectorTableSchema.Delegation.class,
@@ -168,6 +169,7 @@ public class ConnectorPluginSurfaceTest {
                     ConnectorSearchFunction.class, ConnectorSearchLazyMaterialization.class,
                     ConnectorSearchFilter.Placement.class,
                     ConnectorViewMetadata.Kind.class,
+                    ConnectorViewDialectChange.Operation.class,
                     org.apache.doris.connector.spi.write.ConnectorRowChangeStyle.class,
                     org.apache.doris.connector.spi.write.ConnectorWriteDistribution.Mode.class,
                     org.apache.doris.connector.spi.write.ConnectorWriteDistribution.WriterAssignment.class);
