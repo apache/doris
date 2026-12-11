@@ -145,6 +145,11 @@ public abstract class FileFormatProperties {
         return compressionType;
     }
 
+    /** Returns the field enclosure byte, or zero when enclosure parsing is disabled. */
+    public byte getEnclose() {
+        return 0;
+    }
+
     public String getFormatName() {
         return formatName;
     }
