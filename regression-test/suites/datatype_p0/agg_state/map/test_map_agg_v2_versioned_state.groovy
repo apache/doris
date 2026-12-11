@@ -67,7 +67,7 @@ suite("test_map_agg_v2_versioned_state", "nonConcurrent") {
         def beforeCount = countDataRowsets(showTabletCompaction())
         assertTrue(beforeCount >= 2)
 
-        sql "ADMIN COMPACT TABLE test_map_agg_v2_versioned_state PARTITION (test_map_agg_v2_versioned_state) WHERE type = 'full'"
+        sql "ADMIN COMPACT TABLE test_map_agg_v2_versioned_state PARTITION (test_map_agg_v2_versioned_state) PROPERTIES ('type' = 'full')"
         def deadline = System.currentTimeMillis() + 60000L
         def afterCompaction
         while (System.currentTimeMillis() < deadline) {

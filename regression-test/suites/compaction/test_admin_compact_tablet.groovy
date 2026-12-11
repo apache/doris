@@ -87,7 +87,7 @@ suite("test_admin_compact_tablet", "p0") {
         ]
     }
 
-    sql "ADMIN COMPACT TABLET ${tabletId} WHERE TYPE = 'CUMULATIVE'"
+    sql "ADMIN COMPACT TABLET ${tabletId} PROPERTIES ('type' = 'cumulative')"
     def afterByBackendId = [:]
     def pendingBackendIds = targets.collect { "${it.backendId}" } as Set
     def deadline = System.currentTimeMillis() + 90 * 1000L
@@ -123,13 +123,13 @@ suite("test_admin_compact_tablet", "p0") {
     }
 
     test {
-        sql "ADMIN COMPACT TABLET ${tabletId} WHERE TYPE = 'UNKNOWN'"
+        sql "ADMIN COMPACT TABLET ${tabletId} PROPERTIES ('type' = 'UNKNOWN')"
         exception "BASE/CUMULATIVE/FULL"
     }
 
     test {
         sql "ADMIN COMPACT TABLET ${tabletId}"
-        exception "WHERE"
+        exception "PROPERTIES"
     }
 
     def rowCount = sql "SELECT COUNT(*) FROM ${tableName}"

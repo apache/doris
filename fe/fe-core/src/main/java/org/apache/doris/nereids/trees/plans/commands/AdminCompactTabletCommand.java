@@ -34,35 +34,12 @@ import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
 
-import java.util.Locale;
-
 /**
  * Command for triggering compaction on one tablet.
  */
 public class AdminCompactTabletCommand extends Command implements ForwardWithSync {
-    private enum CompactionType {
-        CUMULATIVE("cumulative"),
-        BASE("base"),
-        FULL("full");
-
-        private final String value;
-
-        CompactionType(String value) {
-            this.value = value;
-        }
-
-        private static CompactionType fromString(String compactionType) throws AnalysisException {
-            try {
-                return valueOf(compactionType.toUpperCase(Locale.ROOT));
-            } catch (IllegalArgumentException e) {
-                throw new AnalysisException("Where clause should looks like: type = 'BASE/CUMULATIVE/FULL'");
-            }
-        }
-    }
-
     private final long tabletId;
     private final String compactionType;
-    private CompactionType typeFilter;
 
     public AdminCompactTabletCommand(long tabletId, String compactionType) {
         super(PlanType.ADMIN_COMPACT_TABLET_COMMAND);
@@ -76,13 +53,9 @@ public class AdminCompactTabletCommand extends Command implements ForwardWithSyn
 
     @Override
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        validate(ctx);
-        ctx.getEnv().compactTablet(tabletId, typeFilter.value);
-    }
-
-    private void validate(ConnectContext ctx) throws UserException {
         validateTablet(ctx);
-        typeFilter = CompactionType.fromString(compactionType);
+        String type = CompactionType.normalize(compactionType);
+        ctx.getEnv().compactTablet(tabletId, type);
     }
 
     private void validateTablet(ConnectContext ctx) throws UserException {

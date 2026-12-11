@@ -1999,19 +1999,22 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
     @Override
     public AdminCompactTableCommand visitAdminCompactTable(AdminCompactTableContext ctx) {
         TableRefInfo tableRefInfo = visitBaseTableRefContext(ctx.baseTableRef());
-        EqualTo equalTo = null;
-        if (ctx.WHERE() != null) {
-            StringLiteral left = new StringLiteral(stripQuotes(ctx.TYPE().getText()));
-            StringLiteral right = new StringLiteral(stripQuotes(ctx.STRING_LITERAL().getText()));
-            equalTo = new EqualTo(left, right);
-        }
-        return new AdminCompactTableCommand(tableRefInfo, equalTo);
+        return new AdminCompactTableCommand(tableRefInfo, parseCompactionType(ctx.compactionTypeClause()));
     }
 
     @Override
     public AdminCompactTabletCommand visitAdminCompactTablet(AdminCompactTabletContext ctx) {
-        String compactionType = stripQuotes(ctx.STRING_LITERAL().getText());
-        return new AdminCompactTabletCommand(Long.parseLong(ctx.tabletId.getText()), compactionType);
+        return new AdminCompactTabletCommand(Long.parseLong(ctx.tabletId.getText()),
+                parseCompactionType(ctx.compactionTypeClause()));
+    }
+
+    private String parseCompactionType(DorisParser.CompactionTypeClauseContext ctx) {
+        PropertyItemContext property = ctx.propertyItem();
+        String key = parsePropertyKey(property.key);
+        if (!PropertyAnalyzer.PROPERTIES_TYPE.equalsIgnoreCase(key)) {
+            throw new ParseException("Unknown compaction property '" + key + "'. Expected 'type'", ctx);
+        }
+        return parsePropertyValue(property.value);
     }
 
     @Override

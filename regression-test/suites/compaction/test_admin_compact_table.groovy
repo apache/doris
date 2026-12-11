@@ -15,14 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// End-to-end test for `ADMIN COMPACT TABLE ... WHERE type = 'BASE'|'CUMULATIVE'|'FULL'`
+// End-to-end test for ADMIN COMPACT TABLE with PROPERTIES
 // under the non-cloud (local storage) engine.
 //
 // Covers:
 //   - all three compaction types can be triggered from the FE SQL entry
 //   - rowsets are actually merged (not just last_*_success_time updated)
 //   - data correctness after compaction
-//   - negative cases: unknown type, multi-partition, missing WHERE
+//   - negative cases: unknown type, multi-partition, missing PROPERTIES
 suite("test_admin_compact_table", "p0") {
     if (isCloudMode()) {
         return
@@ -103,7 +103,7 @@ suite("test_admin_compact_table", "p0") {
     assertEquals(EPOCH_TIME, beforeCumu["last cumulative success time"])
 
     // ---------- case 1: cumulative ----------
-    sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName}) WHERE type = 'cumulative'"
+    sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName}) PROPERTIES ('type' = 'cumulative')"
     def afterCumu = waitCompaction("cumulative", rowsetsBeforeCumu)
     assertNotEquals(EPOCH_TIME, afterCumu["last cumulative success time"])
     assertEquals("[OK]", afterCumu["last cumulative status"])
@@ -120,7 +120,7 @@ suite("test_admin_compact_table", "p0") {
     assertTrue(rowsetsBeforeFull >= 2,
             "expected >= 2 data rowsets before full, got ${rowsetsBeforeFull}")
 
-    sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName}) WHERE type = 'full'"
+    sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName}) PROPERTIES ('type' = 'Full')"
     def afterFull = waitCompaction("full", rowsetsBeforeFull)
     assertNotEquals(EPOCH_TIME, afterFull["last full success time"])
     assertEquals("[OK]", afterFull["last full status"])
@@ -128,7 +128,7 @@ suite("test_admin_compact_table", "p0") {
             "full did not reduce rowset count: ${afterFull.rowsets}")
 
     // ---------- case 3: base (may be a no-op depending on rowset shape) ----------
-    sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName}) WHERE type = 'base'"
+    sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName}) PROPERTIES ('type' = 'base')"
     // Poll a bit: base may be rejected (initial rowset empty) -> last base status non-empty.
     def afterBase = null
     for (int i = 0; i < 20; i++) {
@@ -151,13 +151,13 @@ suite("test_admin_compact_table", "p0") {
 
     // ---------- negative: unknown type ----------
     test {
-        sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName}) WHERE type = 'UNKNOWN'"
+        sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName}) PROPERTIES ('type' = 'UNKNOWN')"
         exception "BASE/CUMULATIVE/FULL"
     }
 
-    // ---------- negative: no WHERE ----------
+    // ---------- negative: no PROPERTIES ----------
     test {
         sql "ADMIN COMPACT TABLE ${tableName} PARTITION (${partName})"
-        exception "type"
+        exception "PROPERTIES"
     }
 }
