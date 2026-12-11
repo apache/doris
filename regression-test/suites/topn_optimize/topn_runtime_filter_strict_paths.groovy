@@ -43,16 +43,19 @@ suite("topn_runtime_filter_strict_paths") {
     // can finish before the asynchronous bound arrives, so do not assert a filtered-row
     // count here. FE/BE unit tests separately check strict target IDs and LT/GT equality;
     // topn_runtime_filter_safety covers an already-published bound across a rebuild.
-    def checkQuery = { String name, String query, List<String> operators, int targets = 1 ->
+    def checkQuery = { String name, String query, List<String> operators,
+            String boundary = "<", int targets = 1, boolean distributed = false ->
         sql "SET topn_filter_ratio=0"
         "order_qt_${name}_disabled"(query)
         sql "SET topn_filter_ratio=1000000"
         explain {
-            sql query
-            verbose true
+            sql distributed ? "distributed plan ${query}" : query
+            verbose !distributed
             contains "algorithm: heap sort"
             operators.each { contains it }
             multiContains "TOPN OPT:", targets
+            // Include the line ending so a strict '<' cannot match an inclusive '<='.
+            contains "TOPN filter boundary: ${boundary}\n"
         }
         "order_qt_${name}_enabled"(query)
     }
@@ -109,23 +112,19 @@ suite("topn_runtime_filter_strict_paths") {
         force_to_local_shuffle=true,enable_adaptive_pipeline_task_serial_read_on_limit=false) */ a.k
         FROM topn_strict_probe a JOIN [shuffle] topn_strict_build b ON a.k=b.k
         ORDER BY a.k NULLS LAST LIMIT 1"""
-    checkQuery("local_exchange", localExchangeQuery, ["INNER JOIN(PARTITIONED)"])
-    explain {
-        sql "distributed plan ${localExchangeQuery}"
-        contains "VLOCAL-EXCHANGE"
-        contains "TOPN OPT:"
-    }
+    checkQuery("local_exchange", localExchangeQuery,
+            ["INNER JOIN(PARTITIONED)", "VLOCAL-EXCHANGE"], "<", 1, true)
 
     // EXISTS/NOT EXISTS use ordinary left semi/anti mark joins rather than the
     // filtering variants above. Both probe rows survive, carrying different marks;
-    // rejecting a later tie must not change the mark attached to the retained id.
+    // these paths keep inclusive bounds and preserve the mark attached to each id.
     for (String existence : ["EXISTS", "NOT EXISTS"]) {
         String mark = existence == "EXISTS" ? "id=1" : "id=2"
         String kind = existence == "EXISTS" ? "SEMI" : "ANTI"
         checkQuery("left_${kind.toLowerCase()}_mark", checkedTop1("""SELECT a.k,a.id,
             ${existence} (SELECT 1 FROM topn_strict_build b WHERE a.id=b.id) AS m
             FROM topn_strict_probe a""", "m <=> (${mark})"),
-                ["join op: LEFT ${kind} JOIN", "isMarkJoin: true"])
+                ["join op: LEFT ${kind} JOIN", "isMarkJoin: true"], "<=")
     }
 
     // Nullable IN emits a NULL AWARE LEFT SEMI mark join. Its true/false mark is part
@@ -137,26 +136,26 @@ suite("topn_runtime_filter_strict_paths") {
         checkQuery("null_aware_${kind.toLowerCase()}_mark", checkedTop1("""SELECT a.k,a.id,
             a.id ${membership} (SELECT id FROM topn_strict_build) AS m
             FROM topn_strict_probe a""", "m <=> (${mark})"),
-                ["NULL AWARE LEFT ${kind} JOIN", "isMarkJoin: true"])
+                ["NULL AWARE LEFT ${kind} JOIN", "isMarkJoin: true"], "<=")
     }
     // Both 1s are absent from {2}; the nullable schemas retain the null-aware anti
     // implementation even though this particular data set has no NULL values.
     checkQuery("null_aware_anti", """SELECT a.k FROM topn_strict_probe a
         WHERE a.k NOT IN (SELECT k+1 FROM topn_strict_build)
-        ORDER BY a.k NULLS LAST LIMIT 1""", ["NULL AWARE LEFT ANTI JOIN"])
+        ORDER BY a.k NULLS LAST LIMIT 1""", ["NULL AWARE LEFT ANTI JOIN"], "<=")
 
     // Two distinct rows with the same ordering key must survive INTERSECT's set
     // membership check. Reuse the same two stored rows for both inputs. Only the
     // first input is a filter target; filtering the membership side is not permitted.
     checkQuery("intersect", checkedTop1("""SELECT k,id FROM (
         SELECT k,id FROM topn_strict_probe INTERSECT SELECT k,id FROM topn_strict_probe
-        ) u""", "id IN (1,2)"), ["VINTERSECT"])
+        ) u""", "id IN (1,2)"), ["VINTERSECT"], "<=")
 
-    // Each input row expands to one output with its own payload. Dropping a boundary
-    // input may discard its expansion, but cannot change the other input's expansion.
+    // Each input row expands to one output with its own payload. Table functions are
+    // not certified for strict bounds, so this path must retain boundary ties.
     // Two one-element arrays are enough; no large exploded array is needed.
     checkQuery("table_function", checkedTop1("""SELECT k,id,e FROM topn_strict_probe
-        LATERAL VIEW explode(array(id)) x AS e""", "e <=> id"), ["VTABLE FUNCTION NODE"])
+        LATERAL VIEW explode(array(id)) x AS e""", "e <=> id"), ["VTABLE FUNCTION NODE"], "<=")
 
     // Lazy materialization must retain the row id belonging to the chosen key. This
     // tests the lazy scan target; the top materialization node is ABOVE its source TopN.
@@ -175,30 +174,30 @@ suite("topn_runtime_filter_strict_paths") {
     checkQuery("sort_exchange_union", checkedTop1("""SELECT k,id FROM (
         (SELECT k,id FROM topn_strict_probe ORDER BY id DESC)
         UNION ALL SELECT k,id FROM topn_strict_probe) u""", "id IN (1,2)"),
-            ["VSORT", "VEXCHANGE", "VUNION"], 2)
+            ["VSORT", "VEXCHANGE", "VUNION"], "<", 2)
     // Disabling filter pushdown leaves an actual SelectNode above UNION. id>0 keeps
     // both boundary candidates; the strict path must pass through this selection.
     checkQuery("select", checkedTop1("""SELECT k,id FROM (
         SELECT k,id FROM topn_strict_probe UNION ALL SELECT k,id FROM topn_strict_probe
-        ) u WHERE id>0""", "id IN (1,2)"), ["VSELECT", "VUNION"], 2)
+        ) u WHERE id>0""", "id IN (1,2)"), ["VSELECT", "VUNION"], "<", 2)
 
     // ASOF uses timestamps, not integer match conditions. Two probes with equal k
-    // and two build timestamps are the minimum that also distinguish the nearest
-    // match from an older match. For probe id=2, the correct build id is 2, not 1.
+    // and two build timestamps distinguish the nearest match from an older match.
+    // ASOF paths keep inclusive bounds. For probe id=2, the correct build id is 2, not 1.
     sql "INSERT INTO topn_strict_build VALUES (2,1)"
     String asofCondition = """MATCH_CONDITION(
         date_add(CAST('2020-01-01' AS DATE), INTERVAL a.id DAY) >=
         date_add(CAST('2020-01-01' AS DATE), INTERVAL b.id DAY)) ON a.k=b.k"""
     checkQuery("asof_inner", checkedTop1("""SELECT a.k,a.id,b.id AS matched
         FROM topn_strict_probe a ASOF INNER JOIN topn_strict_build b ${asofCondition}""",
-            "matched <=> id"), ["ASOF_LEFT_INNER_JOIN"])
+            "matched <=> id"), ["ASOF_LEFT_INNER_JOIN"], "<=")
     // Replace the build side with its single id=2 row. Probe 1 has no earlier match,
-    // while probe 2 matches exactly: dropping a later tie must not switch either result.
+    // while probe 2 matches exactly. Both rows retain their original match payloads.
     sql "TRUNCATE TABLE topn_strict_build"
     sql "INSERT INTO topn_strict_build VALUES (2,1)"
     checkQuery("asof_left", checkedTop1("""SELECT a.k,a.id,b.id AS matched
         FROM topn_strict_probe a ASOF LEFT JOIN topn_strict_build b ${asofCondition}""",
-            "(id=1 AND matched IS NULL) OR (id=2 AND matched <=> 2)"), ["ASOF_LEFT_OUTER_JOIN"])
+            "(id=1 AND matched IS NULL) OR (id=2 AND matched <=> 2)"), ["ASOF_LEFT_OUTER_JOIN"], "<=")
 
     // A single NULL build value is sufficient to make every nonmatching IN mark
     // UNKNOWN. Check the complete mark rather than only the projected ordering key.
@@ -209,7 +208,7 @@ suite("topn_runtime_filter_strict_paths") {
         checkQuery("null_aware_${kind.toLowerCase()}_unknown", checkedTop1("""SELECT a.k,a.id,
             a.id ${membership} (SELECT id FROM topn_strict_build) AS m
             FROM topn_strict_probe a""", "m IS NULL"),
-                ["NULL AWARE LEFT ${kind} JOIN", "isMarkJoin: true"])
+                ["NULL AWARE LEFT ${kind} JOIN", "isMarkJoin: true"], "<=")
     }
 
     // EXCEPT needs three distinct input rows: removing one set member still leaves
@@ -217,7 +216,7 @@ suite("topn_runtime_filter_strict_paths") {
     sql "INSERT INTO topn_strict_probe VALUES (3,1)"
     checkQuery("except", checkedTop1("""SELECT k,id FROM (
         SELECT k,id FROM topn_strict_probe EXCEPT
-        SELECT k,id FROM topn_strict_probe WHERE id=1) u""", "id IN (2,3)"), ["VEXCEPT"])
+        SELECT k,id FROM topn_strict_probe WHERE id=1) u""", "id IN (2,3)"), ["VEXCEPT"], "<=")
     // LIMIT 1 OFFSET 1 needs two heap candidates plus one later tie: exactly three
     // rows. A prematurely published strict boundary must not leave too few candidates.
     checkQuery("offset", """SELECT k FROM topn_strict_probe

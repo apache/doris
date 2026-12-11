@@ -50,8 +50,8 @@ suite("topn_runtime_filter_strict_file", "p0,external") {
         sql """INSERT INTO topn_strict_file.topn_strict.${format}_ties
             VALUES (1,'a'),(1,'a'),(NULL,NULL)"""
 
-        // Cover fixed-width and binary keys in both file readers. Reader-side binary
-        // predicates must use the same LT/GT and NULL rules as VTopNPred's column path.
+        // Cover fixed-width and binary keys in both file readers. External scans keep
+        // inclusive bounds and must preserve ties and NULL ordering in both readers.
         // The selected column is also the sole ordering key: tied rows are identical,
         // so the entire expected result is deterministic without adding a second key.
         for (String key : ["k", "s"]) {
@@ -69,6 +69,7 @@ suite("topn_runtime_filter_strict_file", "p0,external") {
                         contains "VPluginDrivenScanNode"
                         contains "algorithm: heap sort"
                         contains "TOPN OPT:"
+                        contains "TOPN filter boundary: ${direction == 'ASC' ? '<=' : '>='}\n"
                     }
                     "qt_${tag}_enabled"(query)
                 }

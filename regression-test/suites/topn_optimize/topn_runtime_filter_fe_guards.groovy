@@ -36,7 +36,7 @@ suite("topn_runtime_filter_fe_guards") {
     def validateRow = { String query, String predicate ->
         "SELECT k, (${predicate}) AS valid_row FROM (${query}) selected"
     }
-    def checkQuery = { String name, String query, String operator, int targets ->
+    def checkQuery = { String name, String query, String operator, int targets, String boundary = "<" ->
         sql "SET topn_filter_ratio=0"
         "order_qt_${name}_disabled"(query)
 
@@ -48,6 +48,7 @@ suite("topn_runtime_filter_fe_guards") {
             contains operator
             // Verify the eligible paths, including inclusive aggregate targets.
             multiContains "TOPN OPT:", targets
+            contains "TOPN filter boundary: ${boundary}\n"
         }
         "order_qt_${name}_enabled"(query)
     }
@@ -71,7 +72,7 @@ suite("topn_runtime_filter_fe_guards") {
         SELECT k,v AS s FROM topn_runtime_filter_fe_guards WHERE id=9
     ) u ORDER BY ABS(k) NULLS LAST LIMIT 1"""
     // Separate inputs expose a group that can consume a prefix before a bound arrives.
-    checkQuery("grouped_sum", validateRow(groupedQuery, "s <=> 4 OR s <=> 999"), "AGGREGATE", 3)
+    checkQuery("grouped_sum", validateRow(groupedQuery, "s <=> 4 OR s <=> 999"), "AGGREGATE", 3, "<=")
 
     def antiQuery = """SELECT k,p FROM (
         SELECT b.k,b.v AS p
@@ -117,15 +118,17 @@ suite("topn_runtime_filter_fe_guards") {
     // Retain id in the output expression so the scan must return actual rows.
     checkQuery("volatile", validateRow(volatileQuery, "id IN (1,2)"), "UNION", 1)
     String slotVolatileQuery = volatileQuery.replace("CAST(1 AS INT)) AS k,id", "CAST(1 AS INT))+k-1 AS k,id")
-    checkQuery("volatile_with_slot", validateRow(slotVolatileQuery, "id IN (1,2)"), "UNION", 1)
+    // Arithmetic widens k to BIGINT. UNION casts the control branch too, so its
+    // computed scan probe keeps inclusive bounds even though the volatile target is rejected.
+    checkQuery("volatile_with_slot", validateRow(slotVolatileQuery, "id IN (1,2)"), "UNION", 1, "<=")
 
     // Positive control: a safe join keeps its scan target as well as the UNION sibling.
     String innerQuery = outerQuery.replace("RIGHT OUTER JOIN", "INNER JOIN")
             .replace("SELECT b.k,a.v AS p", "SELECT a.k,a.v AS p")
     checkQuery("inner_control", validateRow(innerQuery, "p <=> 1 OR p <=> 999"), "INNER JOIN", 2)
 
-    // EXISTS can use either mark-join orientation. The FE unit test constructs the
-    // RIGHT SEMI alternative explicitly; this result check does not fix a CBO choice.
+    // Keep the left mark join so its constant probe forces inclusive bounds for the
+    // whole source. The FE unit test covers rejection of the RIGHT SEMI alternative.
     def markQuery = """SELECT k,m FROM (
         SELECT CAST(1 AS INT) AS k,
             EXISTS (SELECT 1 FROM topn_runtime_filter_fe_guards a
@@ -134,7 +137,6 @@ suite("topn_runtime_filter_fe_guards") {
         UNION ALL
         SELECT k,v>0 AS m FROM topn_runtime_filter_fe_guards WHERE id=9
     ) u ORDER BY k NULLS LAST LIMIT 1"""
-    sql "SET disable_join_reorder=false"
     sql "SET topn_filter_ratio=0"
     order_qt_mark_disabled markQuery
     sql "SET topn_filter_ratio=1000000"
@@ -143,7 +145,9 @@ suite("topn_runtime_filter_fe_guards") {
         verbose true
         contains "UNION"
         contains "isMarkJoin: true"
-        contains "TOPN OPT:"
+        contains "join op: LEFT SEMI JOIN"
+        multiContains "TOPN OPT:", 2
+        contains "TOPN filter boundary: <=\n"
     }
     order_qt_mark_enabled markQuery
 }

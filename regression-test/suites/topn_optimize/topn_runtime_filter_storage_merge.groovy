@@ -55,7 +55,7 @@ suite("topn_runtime_filter_storage_merge") {
             for (String direction : ["ASC", "DESC"]) {
                 String tag = "${name}_${key == 'k' ? 'slot' : 'expr'}_${direction.toLowerCase()}"
                 // A second ordering key would disable strict bounds. Accept either complete tie,
-                // but reject partial SUM values, stale unique rows, or invented changelog events.
+                // but reject partial SUM values or stale unique rows.
                 String query = """SELECT k, (${validPayload}) AS valid_row FROM (
                     SELECT k,v FROM (
                         SELECT k,v FROM ${source}
@@ -70,8 +70,11 @@ suite("topn_runtime_filter_storage_merge") {
                     sql query
                     contains "UNION"
                     contains "TOP-N"
-                    // Keep both targets. BE retains ties on the merging scan only.
+                    // A merging scan or computed probe keeps the whole source inclusive.
                     multiContains "TOPN OPT:", 2
+                    String comparison = direction == "ASC" ? "<" : ">"
+                    boolean strict = name == "mow" && key == "k"
+                    contains "TOPN filter boundary: ${comparison}${strict ? '' : '='}\n"
                 }
                 "order_qt_${tag}_enabled"(query)
             }

@@ -105,7 +105,7 @@ suite("topn_runtime_filter_target_mode") {
             explain {
                 sql "SELECT k,v FROM topn_target_control ORDER BY ${orderKey} LIMIT 1"
                 contains "TOPN OPT:"
-                contains "TOPN filter boundary: ${direction == 'ASC' ? '<=' : '>='}"
+                contains "TOPN filter boundary: ${direction == 'ASC' ? '<=' : '>='}\n"
             }
         }
     }
@@ -114,5 +114,6 @@ suite("topn_runtime_filter_target_mode") {
     explain {
         sql "SELECT k,SUM(v) AS s FROM topn_target_input GROUP BY k ORDER BY s LIMIT 1"
         notContains "TOPN OPT:"
+        notContains "TOPN filter boundary:"
     }
 }

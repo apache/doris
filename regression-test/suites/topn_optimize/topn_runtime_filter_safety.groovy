@@ -21,7 +21,8 @@ suite("topn_runtime_filter_safety") {
         id INT NOT NULL, k INT NULL
     ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
     PROPERTIES ('replication_num'='1')"""
-    // One row fills a LIMIT 1 heap and publishes the strict boundary abs(k) < 10.
+    // A direct-column probe lets LIMIT 1 publish the strict boundary k < 10.
+    // A computed probe such as abs(k) would keep inclusive bounds and miss this bug.
     // This is sufficient to reproduce stale-bound reuse: after the fragment is rebuilt,
     // that old boundary would reject the only input of the new, still-empty heap.
     // One recursive step is sufficient to rebuild the source. If reset_bounds() is
@@ -32,11 +33,11 @@ suite("topn_runtime_filter_safety") {
     sql "SET enable_query_cache=false"
 
     def recursiveQuery = """WITH RECURSIVE r(depth, v) AS (
-        SELECT CAST(0 AS INT), CAST(0 AS BIGINT)
+        SELECT CAST(0 AS INT), CAST(0 AS INT)
         UNION ALL
         SELECT CAST(r.depth + 1 AS INT), s.v
         FROM r CROSS JOIN (
-            SELECT abs(k) AS v FROM topn_runtime_filter_safety_a
+            SELECT k AS v FROM topn_runtime_filter_safety_a
             ORDER BY v NULLS FIRST LIMIT 1
         ) s WHERE r.depth < 1
     ) SELECT depth, v FROM r ORDER BY depth"""
@@ -49,6 +50,7 @@ suite("topn_runtime_filter_safety") {
         sql recursiveQuery
         contains "TOPN OPT:"
         contains "TOP-N"
+        contains "TOPN filter boundary: <\n"
     }
     qt_recursive_enabled recursiveQuery
 }

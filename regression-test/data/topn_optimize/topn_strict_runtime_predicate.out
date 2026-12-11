@@ -304,7 +304,7 @@ zulu
 \N	425
 \N	442
 
--- !expr_asc_strict --
+-- !expr_asc_inclusive --
 0
 0
 0
@@ -326,7 +326,7 @@ zulu
 0
 0
 
--- !expr_desc_strict --
+-- !expr_desc_inclusive --
 6
 6
 6
@@ -414,7 +414,7 @@ zulu
 \N	187	7
 \N	204	4
 
--- !right_join_last_strict --
+-- !right_join_last_inclusive --
 
 
 middle
@@ -428,7 +428,7 @@ middle
 
 middle
 
--- !grouped_strict --
+-- !grouped_inclusive --
 	31373
 middle	31372
 zulu	31372
