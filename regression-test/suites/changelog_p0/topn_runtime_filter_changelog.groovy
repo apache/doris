@@ -53,6 +53,7 @@ suite("topn_runtime_filter_changelog") {
                 contains "TOP-N"
                 // Inclusive bounds retain every event at the changelog boundary.
                 multiContains "TOPN OPT:", 2
+                contains "TOPN filter boundary: ${direction == 'ASC' ? '<=' : '>='}\n"
             }
             "order_qt_${tag}_enabled"(query)
         }
