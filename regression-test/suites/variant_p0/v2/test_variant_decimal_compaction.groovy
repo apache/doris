@@ -19,6 +19,7 @@ suite("test_variant_decimal_compaction", "p0,nonConcurrent") {
     // Full compaction keeps the visible version, so both queries must read storage.
     sql "SET enable_sql_cache = false"
     sql "SET enable_query_cache = false"
+    sql "SET enable_decimal256 = true"
     sql "DROP TABLE IF EXISTS test_variant_decimal_compaction"
     sql """
         CREATE TABLE test_variant_decimal_compaction (
@@ -44,10 +45,21 @@ suite("test_variant_decimal_compaction", "p0,nonConcurrent") {
             (3, NULL)
     """
 
-    def query = """
-        SELECT id, v, v['n'], VARIANT_TYPE(v['n']), v['a'], v['wide'], v IS NULL
-        FROM test_variant_decimal_compaction ORDER BY id
-    """
+    // Materialized and sparse paths can render equal decimals with different trailing zeros.
+    // Compare at the maximum input scale, with room for all 36 integer digits of the wide path.
+    def query = '''
+        WITH paths AS (
+            SELECT id, v, CAST(v['n'] AS DECIMAL(16, 6)) AS n, VARIANT_TYPE(v['n']) AS n_type,
+                   CAST(v['a'] AS ARRAY<DECIMAL(16, 6)>) AS a,
+                   CAST(v['wide'] AS DECIMAL(42, 6)) AS wide
+            FROM test_variant_decimal_compaction
+        )
+        SELECT id, JSON_KEYS(v), n, n_type, a, wide, v IS NULL,
+               (CAST(JSON_EXTRACT(v, '$.n') AS DECIMAL(16, 6)) <=> n)
+               AND (CAST(JSON_EXTRACT(v, '$.a') AS ARRAY<DECIMAL(16, 6)>) <=> a)
+               AND (CAST(JSON_EXTRACT(v, '$.wide') AS DECIMAL(42, 6)) <=> wide) AS root_matches_paths
+        FROM paths ORDER BY id
+    '''
     qt_before query
 
     def tablet = sql_return_maparray("SHOW TABLETS FROM test_variant_decimal_compaction")[0]
