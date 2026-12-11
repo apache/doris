@@ -266,6 +266,10 @@ public class NereidsFileGroupInfo {
         List<Long> fileSizes = fileStatuses.stream().map(x -> x.size).collect(Collectors.toList());
         List<List<Integer>> groups = assignFilesToInstances(fileSizes, numInstances);
         for (List<Integer> group : groups) {
+            // An empty assignment can end the BE scan before later file groups.
+            if (group.isEmpty()) {
+                continue;
+            }
             TScanRangeLocations locations = newLocations(context.params, brokerDesc, backendPolicy);
             for (int i : group) {
                 TBrokerFileStatus fileStatus = fileStatuses.get(i);
