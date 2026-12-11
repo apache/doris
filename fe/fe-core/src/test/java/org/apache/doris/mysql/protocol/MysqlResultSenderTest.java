@@ -307,6 +307,25 @@ public class MysqlResultSenderTest {
         assertFieldNames(packets.get(4), "def", "db1", "tbl1", "tbl1", "second_alias", "id");
     }
 
+    @Test
+    public void testPrepareMetadataKeepsTableNameConsistent() throws IOException {
+        RecordingMysqlChannel channel = newChannel(true);
+        ConnectContext ctx = newContext(channel);
+        Column column = new Column("id", PrimitiveType.INT);
+        TableIf table = Mockito.mock(TableIf.class);
+        // Simulate a table rename between successive reads after the planner releases its lock.
+        Mockito.when(table.getName()).thenReturn("tbl1", "renamed_tbl");
+        SlotReference output = SlotReference.fromColumn(new ExprId(1), table, column, Lists.newArrayList("tbl1"));
+
+        MysqlProtocolAdapter.of(ctx).resultSender(ctx)
+                .sendStmtPrepareOK(1, Collections.emptyList(), Collections.singletonList(output));
+
+        List<byte[]> packets = payloads(channel);
+        Assertions.assertEquals(2, packets.size());
+        assertFieldNames(packets.get(1), "def", "", "tbl1", "tbl1", "id", "id");
+        Mockito.verify(table).getName();
+    }
+
     private static void assertFieldNames(byte[] payload, String... names) {
         ByteBuffer buffer = ByteBuffer.wrap(payload);
         for (String name : names) {
