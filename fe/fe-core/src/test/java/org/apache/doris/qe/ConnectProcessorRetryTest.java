@@ -154,6 +154,13 @@ public class ConnectProcessorRetryTest extends TestWithFeService {
     }
 
     @Test
+    public void testAuditBatchAppliesSharedMaskingToEachStatement() {
+        String sql = "CREATE ENCRYPTKEY audit_fixture AS 'synthetic-key'; SELECT 2";
+        Assertions.assertEquals("CREATE ENCRYPTKEY audit_fixture AS \"*XXX\"; SELECT 2",
+                NeedAuditEncryption.maskSqlForAudit(sql));
+    }
+
+    @Test
     public void testAuditBatchUsesIndependentStatementContext() {
         StatementContext previous = connectContext.getStatementContext();
         try (StatementContext callerStatement = new StatementContext(connectContext, null)) {

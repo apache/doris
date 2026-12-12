@@ -32,7 +32,7 @@ import org.apache.doris.qe.StmtExecutor;
 import java.util.List;
 
 /**
- * Represents the command for SHOW COLLATION
+ * Lists visible query profile summaries or selects a specific profile.
  */
 public class ShowQueryProfileCommand extends ShowCommand {
     public static final ShowResultSetMetaData META_DATA_QUERY_IDS;
@@ -48,11 +48,15 @@ public class ShowQueryProfileCommand extends ShowCommand {
         META_DATA_QUERY_IDS = builder.build();
     }
 
-    long limit = 20;
+    private final String profilePath;
+    private final long limit;
+    private final long offset;
 
-    public ShowQueryProfileCommand(String queryIdPath, long limit) {
+    public ShowQueryProfileCommand(String profilePath, long limit, long offset) {
         super(PlanType.SHOW_QUERY_PROFILE_COMMAND);
+        this.profilePath = profilePath;
         this.limit = limit;
+        this.offset = offset;
     }
 
     @Override
@@ -62,7 +66,8 @@ public class ShowQueryProfileCommand extends ShowCommand {
 
     @Override
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
-        List<List<String>> rows = ProfileManager.getInstance().getProfileMetaWithType(ProfileType.QUERY, this.limit);
+        List<List<String>> rows = ProfileManager.getInstance()
+                .getProfileMetaWithType(ctx, ProfileType.QUERY, profilePath, limit, offset);
         return new ShowResultSet(getMetaData(), rows);
     }
 

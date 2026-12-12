@@ -22,7 +22,6 @@ import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.LdapConfig;
 import org.apache.doris.common.util.NetUtils;
-import org.apache.doris.common.util.SymmetricEncryption;
 import org.apache.doris.persist.LdapInfo;
 
 import com.google.common.collect.Lists;
@@ -40,6 +39,7 @@ import org.springframework.ldap.query.LdapQuery;
 import org.springframework.ldap.support.LdapEncoder;
 import org.springframework.ldap.transaction.compensating.manager.TransactionAwareContextSourceProxy;
 
+import java.io.IOException;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -146,8 +146,14 @@ public class LdapClient {
             throw new RuntimeException("LDAP configuration is incorrect or LDAP admin password is not set.");
         }
 
-        String ldapPassword = SymmetricEncryption.decrypt(ldapInfo.getLdapPasswdEncrypted(),
-                ldapInfo.getSecretKey(), ldapInfo.getIv());
+        String ldapPassword;
+        try {
+            ldapPassword = ldapInfo.decryptPassword();
+        } catch (IOException e) {
+            LOG.error("Unable to decrypt the LDAP bind password.", e);
+            ErrorReport.report(ErrorCode.ERROR_LDAP_CONFIGURATION_ERR);
+            throw new IllegalStateException("Unable to decrypt the LDAP bind password.", e);
+        }
         if (clientInfo == null || clientInfo.checkUpdate(ldapPassword)) {
             synchronized (LdapClient.class) {
                 if (clientInfo == null || clientInfo.checkUpdate(ldapPassword)) {

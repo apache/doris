@@ -196,6 +196,7 @@ public class StatementContext implements Closeable {
     private long partitionPolicyEpoch;
 
     private OriginStatement originStatement;
+    private Long parsedSqlMode;
     // NOTICE: we set the plan parsed by DorisParser to parsedStatement and if the
     // plan is command, create a
     // LogicalPlanAdapter with the logical plan in the command.
@@ -1203,6 +1204,15 @@ public class StatementContext implements Closeable {
 
     public OriginStatement getOriginStatement() {
         return originStatement;
+    }
+
+    public void setParsedSqlMode(long sqlMode) {
+        parsedSqlMode = sqlMode;
+    }
+
+    /** Return the lexer mode, with a fallback for contexts created without the Nereids parser. */
+    public long getParsedSqlMode(long fallback) {
+        return parsedSqlMode == null ? fallback : parsedSqlMode;
     }
 
     public Stopwatch getStopwatch() {

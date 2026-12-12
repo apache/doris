@@ -449,13 +449,13 @@ public class ConnectorStatementScopeTest {
         Mockito.when(prepareCommand.getLogicalPlan()).thenReturn(plan);
 
         ConnectContext ctx = Mockito.mock(ConnectContext.class);
-        PreparedStatementContext preparedStmtCtx = new PreparedStatementContext(
-                prepareCommand, ctx, statementContext, "SELECT * FROM ext_catalog.db.t WHERE id = ?");
-        Mockito.when(ctx.getPreparedStementContext("s")).thenReturn(preparedStmtCtx);
         // Force the plain-SELECT path: skip the OLAP group-commit fast path so run() falls to executor.execute().
         SessionVariable sessionVariable = new SessionVariable();
         sessionVariable.enableGroupCommitFullPrepare = false;
         Mockito.when(ctx.getSessionVariable()).thenReturn(sessionVariable);
+        PreparedStatementContext preparedStmtCtx = new PreparedStatementContext(
+                prepareCommand, ctx, statementContext, "SELECT * FROM ext_catalog.db.t WHERE id = ?");
+        Mockito.when(ctx.getPreparedStementContext("s")).thenReturn(preparedStmtCtx);
         Mockito.when(ctx.getStatementContext()).thenReturn(statementContext);
 
         // A no-op executor: we pin the fresh-context wiring, not the planner. execute() is a mock no-op.

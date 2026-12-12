@@ -180,7 +180,20 @@ public class LdapManager {
     public Set<Role> getUserRoles(String fullName) {
         long start = System.currentTimeMillis();
         LdapUserInfo info = getUserInfo(fullName);
-        Set<Role> roles = info == null ? Collections.emptySet() : info.getRoles();
+        if (info == null || !info.isExists()) {
+            return Collections.emptySet();
+        }
+        Set<Role> roles = Sets.newHashSet(info.getDefaultRole());
+        if (!info.getRoleNames().isEmpty()) {
+            // Only current Doris roles can contribute privileges, even when the LDAP cache hits.
+            Auth auth = Env.getCurrentEnv().getAuth();
+            for (String roleName : info.getRoleNames()) {
+                Role role = auth.getRoleByName(roleName);
+                if (role != null) {
+                    roles.add(role);
+                }
+            }
+        }
         long elapsed = System.currentTimeMillis() - start;
         if (LOG.isDebugEnabled()) {
             LOG.debug("LdapManager.getUserRoles: user={}, roles={}, elapsed={}ms",
@@ -204,7 +217,10 @@ public class LdapManager {
         }
         checkTimeoutCleanCache();
 
-        LdapUserInfo ldapUserInfo = new LdapUserInfo(fulName, false, "", getLdapGroupsRoles(userName));
+        Set<String> roleNames = getLdapGroupRoleNames(userName);
+        Role defaultRole = new Role(LDAP_DEFAULT_ROLE);
+        grantDefaultPrivToTempUser(defaultRole);
+        LdapUserInfo ldapUserInfo = new LdapUserInfo(fulName, roleNames, defaultRole);
         writeLock();
         try {
             ldapUserInfoCache.put(ldapUserInfo.getUserName(), ldapUserInfo);
@@ -260,27 +276,23 @@ public class LdapManager {
     /**
      * Step1: get ldap groups from ldap server;
      * Step2: get roles by ldap groups;
-     * Step3: generate default role;
      */
-    private Set<Role> getLdapGroupsRoles(String userName) throws DdlException {
+    private Set<String> getLdapGroupRoleNames(String userName) {
         // get user ldap group. the ldap group name should be the same as the doris role name
         List<String> ldapGroups = ldapClient.getGroups(userName);
-        Set<Role> roles = Sets.newHashSet();
-        addExistingRoles(roles, ldapGroups, false);
-        addExistingRoles(roles, Arrays.asList(LdapConfig.ldap_default_roles), true);
+        Set<String> roleNames = Sets.newHashSet();
+        addExistingRoles(roleNames, ldapGroups, false);
+        addExistingRoles(roleNames, Arrays.asList(LdapConfig.ldap_default_roles), true);
         if (LOG.isDebugEnabled()) {
-            LOG.debug("get user:{} ldap groups:{} and doris roles:{}", userName, ldapGroups, roles);
+            LOG.debug("get user:{} ldap groups:{} and doris roles:{}", userName, ldapGroups, roleNames);
         }
 
-        Role ldapGroupsPrivs = new Role(LDAP_DEFAULT_ROLE);
-        grantDefaultPrivToTempUser(ldapGroupsPrivs);
-        roles.add(ldapGroupsPrivs);
-        return roles;
+        return roleNames;
     }
 
-    private void addExistingRoles(Set<Role> roles, Iterable<String> roleNames, boolean warnIfMissing) {
+    private void addExistingRoles(Set<String> roleNames, Iterable<String> candidateNames, boolean warnIfMissing) {
         Auth auth = null;
-        for (String roleName : roleNames) {
+        for (String roleName : candidateNames) {
             if (Strings.isNullOrEmpty(roleName)) {
                 continue;
             }
@@ -292,7 +304,7 @@ public class LdapManager {
                 auth = Env.getCurrentEnv().getAuth();
             }
             if (auth.doesRoleExist(qualifiedRole)) {
-                roles.add(auth.getRoleByName(qualifiedRole));
+                roleNames.add(qualifiedRole);
             } else if (warnIfMissing) {
                 LOG.warn("LDAP default role {} does not exist in Doris, ignore it.", qualifiedRole);
             }
