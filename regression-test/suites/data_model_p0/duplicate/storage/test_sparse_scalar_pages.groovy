@@ -40,6 +40,8 @@ suite("test_sparse_scalar_pages", "nonConcurrent") {
     """
 
     def insertRows = { generation ->
+        // Keep the first two segments small and make the third span three blocks.
+        def rows = generation == 2 ? 131073 : 32768
         sql """
             INSERT INTO test_sparse_scalar_pages
             SELECT number, ${generation}, crc32(cast(number AS STRING)) % 128 = 0,
@@ -50,7 +52,7 @@ suite("test_sparse_scalar_pages", "nonConcurrent") {
                    IF(crc32(cast(number AS STRING)) % 128 = 0, number / 17.0, NULL),
                    IF(crc32(cast(number AS STRING)) % 128 = 0,
                       concat('value-', cast(number % 17 AS STRING)), NULL)
-            FROM numbers("number" = "32768")
+            FROM numbers("number" = "${rows}")
         """
     }
     def summary = """
@@ -69,6 +71,12 @@ suite("test_sparse_scalar_pages", "nonConcurrent") {
         ORDER BY k, generation LIMIT 30
     """
 
+    def boundaries = """
+        SELECT k, b, nb, i, s FROM test_sparse_scalar_pages
+        WHERE generation = 2 AND k IN (65343, 65535, 65536, 65631, 131036, 131071, 131072)
+        ORDER BY k
+    """
+
     setBeConfigTemporary([enable_sparse_page_encoding: false]) {
         insertRows(0)
         qt_legacy summary
@@ -77,6 +85,7 @@ suite("test_sparse_scalar_pages", "nonConcurrent") {
             insertRows(2)
             qt_mixed summary
             qt_selected selected
+            qt_boundaries boundaries
             qt_nulls """
                 SELECT generation, count(*) FROM test_sparse_scalar_pages
                 WHERE nb IS NULL AND i IS NULL AND s IS NULL
@@ -85,6 +94,7 @@ suite("test_sparse_scalar_pages", "nonConcurrent") {
             trigger_and_wait_compaction("test_sparse_scalar_pages", "full")
             qt_compacted summary
             qt_compacted_selected selected
+            qt_compacted_boundaries boundaries
         }
         qt_read_with_writes_disabled summary
         qt_selected_with_writes_disabled selected

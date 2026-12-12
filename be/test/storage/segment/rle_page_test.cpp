@@ -302,23 +302,22 @@ TEST_F(RlePageTest, TestRleBoolBlockEncoderSize) {
 
 namespace doris::segment_v2 {
 
-TEST(SparsePageTest, PositionWidthsRunsAndSeek) {
-    for (uint32_t rows : {65536, 65537, 100000}) {
-        faststring rle;
-        RleEncoder<bool> encoder(&rle, 1);
-        for (uint32_t i = 0; i < rows; ++i) {
-            encoder.Put(i != 0 && i != 31 && i != 32 && i != rows - 1);
-        }
-        encoder.Flush();
+TEST(SparsePageTest, BlockBoundariesRunsAndSeek) {
+    for (uint32_t rows : {65536, 65537, 100000, 131072, 262145}) {
+        SparsePageBuilder builder(65536);
+        builder.add_non_nulls(0, 1);
+        builder.add_non_nulls(31, 2);
+        builder.add_non_nulls(rows - 1, 1);
+        DataPageFooterPB footer;
+        footer.set_num_values(rows);
         OwnedSlice encoded;
-        bool candidate;
-        ASSERT_TRUE(build_sparse_positions(Slice(rle), rows, true, &encoded, &candidate).ok());
-        ASSERT_TRUE(candidate);
-        ASSERT_EQ(encoded.slice().size, 4 * SparsePositions::width(rows));
+        ASSERT_TRUE(builder.finish(&footer, 64, true, &encoded));
+        ASSERT_EQ(encoded.slice().size, 8 + 4 * ((rows - 1) / 65536));
         SparsePositions positions;
         ASSERT_TRUE(positions.init(encoded.slice(), rows).ok());
-        EXPECT_EQ(positions.at(0), 0);
-        EXPECT_EQ(positions.at(3), rows - 1);
+        ASSERT_EQ(positions.size(), 4);
+        EXPECT_EQ(positions.seek(0), 0);
+        EXPECT_EQ(positions.seek(rows - 1), 3);
         EXPECT_EQ(positions.seek(31), 1);
         bool is_null = true;
         EXPECT_EQ(positions.next_run(&is_null, 10), 2);
@@ -336,18 +335,60 @@ TEST(SparsePageTest, PositionWidthsRunsAndSeek) {
     }
 }
 
+TEST(SparsePageTest, EmptyBlocksAndCrossBlockRun) {
+    constexpr uint32_t rows = 6 * 65536;
+    // Block 0 is empty, a two-row run crosses 1/2, 3 and 5 are empty.
+    SparsePageBuilder builder(65536);
+    builder.add_non_nulls(131071, 2);
+    builder.add_non_nulls(262144, 1);
+    DataPageFooterPB footer;
+    footer.set_num_values(rows);
+    OwnedSlice encoded;
+    ASSERT_TRUE(builder.finish(&footer, 80, true, &encoded));
+    ASSERT_EQ(encoded.slice().size, 26);
+    const auto* data = reinterpret_cast<const uint8_t*>(encoded.slice().data);
+    const uint32_t ends[] = {0, 1, 2, 2, 3};
+    for (size_t i = 0; i < std::size(ends); ++i) {
+        EXPECT_EQ(decode_fixed32_le(data + 4 * i), ends[i]);
+    }
+    EXPECT_EQ(decode_fixed16_le(data + 20), 65535);
+    EXPECT_EQ(decode_fixed16_le(data + 22), 0);
+    EXPECT_EQ(decode_fixed16_le(data + 24), 0);
+    SparsePositions positions;
+    ASSERT_TRUE(positions.init(encoded.slice(), rows).ok());
+    bool is_null = false;
+    EXPECT_EQ(positions.next_run(&is_null, rows), 131071);
+    EXPECT_TRUE(is_null);
+    EXPECT_EQ(positions.next_run(&is_null, rows), 2);
+    EXPECT_FALSE(is_null);
+    EXPECT_EQ(positions.seek(196608), 2);
+    EXPECT_EQ(positions.next_run(&is_null, rows), 65536);
+    EXPECT_TRUE(is_null);
+    EXPECT_EQ(positions.seek(rows), 3);
+    const rowid_t ids[] = {0, 65536, 131071, 131072, 131073, 262144, rows - 1, rows};
+    std::vector<uint8_t> map(std::size(ids) - 1);
+    EXPECT_EQ(positions.gather(ids, 0, std::size(ids), map.data(), true), map.size());
+    EXPECT_EQ(map, (std::vector<uint8_t> {1, 1, 0, 0, 1, 0, 1}));
+    EXPECT_EQ(positions.seek(131072), 1);
+    EXPECT_EQ(positions.seek(131071), 0);
+    EXPECT_FALSE(positions.decode(map.data(), 2, true));
+    EXPECT_EQ(map[0], 0);
+    EXPECT_EQ(map[1], 0);
+}
+
 TEST(SparsePageTest, BoolBatchRowidsAndRewind) {
-    for (uint32_t rows : {4096, 70000}) {
-        faststring rle;
-        RleEncoder<bool> encoder(&rle, 1);
+    for (uint32_t rows : {4096, 70000, 196613}) {
+        SparsePageBuilder builder(65536);
+        std::vector<uint8_t> values_in(rows);
         for (uint32_t row = 0; row < rows; ++row) {
-            encoder.Put(row % 137 == 0);
+            values_in[row] = row % 137 == 0;
         }
-        encoder.Flush();
+        builder.add_bools(0, values_in.data(), 101);
+        builder.add_bools(101, values_in.data() + 101, rows - 101);
+        DataPageFooterPB footer;
+        footer.set_num_values(rows);
         OwnedSlice encoded;
-        bool candidate;
-        ASSERT_TRUE(build_sparse_positions(Slice(rle), rows, false, &encoded, &candidate).ok());
-        ASSERT_TRUE(candidate);
+        ASSERT_TRUE(builder.finish(&footer, rows / 32, false, &encoded));
         std::unique_ptr<PageDecoder> decoder;
         ASSERT_TRUE(create_sparse_bool_decoder(encoded.slice(), rows, &decoder).ok());
         auto column = ColumnUInt8::create();
@@ -380,33 +421,63 @@ TEST(SparsePageTest, BoolBatchRowidsAndRewind) {
     }
 }
 
-TEST(SparsePageTest, EmptyDenseAndCorruptPositions) {
-    for (bool value : {true, false}) {
-        faststring rle;
-        RleEncoder<bool> encoder(&rle, 1);
-        encoder.Put(value, 1024);
-        encoder.Flush();
-        OwnedSlice encoded;
-        bool candidate;
-        ASSERT_TRUE(build_sparse_positions(Slice(rle), 1024, false, &encoded, &candidate).ok());
-        EXPECT_EQ(candidate, !value);
-        if (candidate) {
-            SparsePositions positions;
-            ASSERT_TRUE(positions.init(encoded.slice(), 1024).ok());
-            bool is_default = false;
-            EXPECT_EQ(positions.next_run(&is_default, 1024), 1024);
-            EXPECT_TRUE(is_default);
-            std::unique_ptr<PageDecoder> decoder;
-            ASSERT_TRUE(create_sparse_bool_decoder(encoded.slice(), 1024, &decoder).ok());
-            MutableColumnPtr column = ColumnUInt8::create();
-            size_t count = 1024;
-            ASSERT_TRUE(decoder->next_batch(&count, column).ok());
-            EXPECT_EQ(count, 1024);
-            for (auto bit : assert_cast<ColumnUInt8&>(*column).get_data()) {
-                EXPECT_EQ(bit, 0);
-            }
-        }
+TEST(SparsePageTest, DensePrefixStopsCollection) {
+    SparsePageBuilder builder(65536);
+    DataPageFooterPB footer;
+    footer.set_num_values(131072);
+    OwnedSlice encoded;
+    // A dense prefix exhausts the first block's budget. Don't emit partial
+    // positions even if the rest of the page is all false / NULL.
+    std::vector<uint8_t> dense(3072, 1);
+    builder.add_bools(0, dense.data(), dense.size());
+    EXPECT_LT(builder.size(), dense.size() * sizeof(uint32_t));
+    EXPECT_FALSE(builder.finish(&footer, 8192, false, &encoded));
+    builder.add_non_nulls(0, dense.size());
+    EXPECT_EQ(builder.size(), 0);
+    EXPECT_FALSE(builder.finish(&footer, 8192, true, &encoded));
+    builder.add_bools(100000, dense.data(), dense.size());
+    EXPECT_TRUE(builder.finish(&footer, 8192, false, &encoded));
+}
+
+TEST(SparsePageTest, SelectionAndReset) {
+    SparsePageBuilder builder(1024);
+    DataPageFooterPB footer;
+    footer.set_num_values(4096);
+    OwnedSlice encoded;
+    EXPECT_FALSE(builder.finish(&footer, 3, true, &encoded));
+    builder.add_non_nulls(0, 4096); // exceed the scratch budget
+    EXPECT_FALSE(builder.finish(&footer, 512, true, &encoded));
+    builder.add_non_nulls(0, 129); // more than 1/32
+    EXPECT_FALSE(builder.finish(&footer, 512, true, &encoded));
+    builder.add_non_nulls(0, 100); // one short RLE run
+    EXPECT_FALSE(builder.finish(&footer, 6, true, &encoded));
+    EXPECT_FALSE(footer.has_sparse_layout());
+    for (size_t i = 0; i < 128; ++i) {
+        builder.add_non_nulls(i * 32, 1);
     }
+    EXPECT_TRUE(builder.finish(&footer, 512, true, &encoded));
+    EXPECT_EQ(footer.sparse_layout(), DataPageFooterPB::SPARSE_NULL);
+    EXPECT_EQ(footer.sparse_positions_size(), 256);
+    EXPECT_EQ(builder.size(), 0);
+}
+
+TEST(SparsePageTest, InvalidBlockDirectory) {
+    SparsePositions positions;
+    uint8_t bytes[12] = {};
+    EXPECT_FALSE(positions.init(Slice(bytes, 6), 131073).ok()); // missing directory
+    encode_fixed32_le(bytes, 3);
+    EXPECT_FALSE(positions.init(Slice(bytes, 12), 131073).ok()); // end past size
+    encode_fixed32_le(bytes, 2);
+    encode_fixed32_le(bytes + 4, 1);
+    encode_fixed16_le(bytes + 10, 1);
+    EXPECT_FALSE(positions.init(Slice(bytes, 12), 131073).ok()); // decreasing ends
+    encode_fixed32_le(bytes, 1);
+    EXPECT_FALSE(positions.init(Slice(bytes, 12), 131073).ok()); // last block has only row 0
+    encode_fixed16_le(bytes + 10, 0);
+    EXPECT_TRUE(positions.init(Slice(bytes, 12), 131073).ok());
+}
+
+TEST(SparsePageTest, CorruptPositions) {
     uint8_t bytes[4];
     encode_fixed16_le(bytes, 3);
     encode_fixed16_le(bytes + 2, 3);

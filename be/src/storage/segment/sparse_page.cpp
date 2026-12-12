@@ -17,54 +17,110 @@
 
 #include "storage/segment/sparse_page.h"
 
+#include <gen_cpp/segment_v2.pb.h>
+
 #include <algorithm>
+#include <utility>
 
 #include "common/cast_set.h"
 #include "core/column/column_vector.h"
 #include "storage/segment/page_decoder.h"
-#include "storage/segment/page_io.h"
-#include "storage/segment/rle_page.h"
 #include "util/coding.h"
-#include "util/faststring.h"
-#include "util/rle_encoding.h"
+#include "util/simd/bits.h"
 
 namespace doris::segment_v2 {
 
+namespace {
+
+// The high 16 bits select a block, the low 16 bits are stored verbatim.
+// E.g. [10, 65540, 196610] -> ends [1, 2, 2], offsets [10, 4, 2].
+// The repeated end denotes an empty block. The trailer length implies the last end.
+constexpr uint32_t BLOCK_ROWS = 1U << 16;
+constexpr size_t ROWS_PER_EXCEPTION = 32;
+
+// Stop spending CPU on dense prefixes. Give short prefixes a full block's
+// budget so a few early exceptions don't immediately force RLE.
+size_t candidate_limit(size_t rows) {
+    return std::max<size_t>(BLOCK_ROWS, rows) / ROWS_PER_EXCEPTION;
+}
+
+size_t directory_size(uint32_t rows) {
+    return rows == 0 ? 0 : ((rows - 1) / BLOCK_ROWS) * sizeof(uint32_t);
+}
+
+} // namespace
+
 Status SparsePositions::init(Slice data, uint32_t num_rows) {
-    _data = data;
+    const size_t prefix = directory_size(num_rows);
+    if (data.size < prefix || (data.size - prefix) % sizeof(uint16_t) != 0) {
+        return Status::Corruption("Invalid sparse position trailer size");
+    }
     _num_rows = num_rows;
-    _width = width(num_rows);
+    _directory = reinterpret_cast<const uint8_t*>(data.data);
+    _offsets = _directory + prefix;
+    _size = (data.size - prefix) / sizeof(uint16_t);
+    size_t start = 0;
+    for (uint32_t block = 0; block <= prefix / sizeof(uint32_t); ++block) {
+        const auto end = block_end(block);
+        if (end < start || end > _size) {
+            return Status::Corruption("Invalid sparse block end {} for {} positions", end, _size);
+        }
+        uint32_t previous = 0;
+        for (size_t i = start; i < end; ++i) {
+            const auto pos = offset(i);
+            if ((i != start && previous >= pos) || block * BLOCK_ROWS + pos >= num_rows) {
+                return Status::Corruption(
+                        "Sparse positions must be unique, sorted and within the page");
+            }
+            previous = pos;
+        }
+        start = end;
+    }
     _row = 0;
     _index = 0;
-    if (data.size % _width != 0) {
-        return Status::Corruption("Sparse position trailer is not aligned to its element width");
-    }
-    _size = data.size / _width;
-    uint32_t previous = 0;
-    for (size_t i = 0; i < size(); ++i) {
-        uint32_t position = at(i);
-        if (position >= num_rows || (i != 0 && previous >= position)) {
-            return Status::Corruption(
-                    "Sparse positions must be unique, sorted and within the page");
-        }
-        previous = position;
-    }
+    _block = 0;
+    _block_end = block_end(0);
+    update_position();
     return Status::OK();
 }
 
-uint32_t SparsePositions::at(size_t index) const {
-    DCHECK_LT(index, size());
-    const auto* p = reinterpret_cast<const uint8_t*>(_data.data) + index * _width;
-    return _width == 2 ? decode_fixed16_le(p) : decode_fixed32_le(p);
+size_t SparsePositions::block_end(uint32_t block) const {
+    return static_cast<uint64_t>(block + 1) * BLOCK_ROWS < _num_rows
+                   ? decode_fixed32_le(_directory + block * sizeof(uint32_t))
+                   : _size;
+}
+
+uint32_t SparsePositions::offset(size_t index) const {
+    return decode_fixed16_le(_offsets + index * sizeof(uint16_t));
+}
+
+// Cache the next logical row. Sequential scans touch the directory only when
+// they exhaust a block, even for batches spanning many empty blocks.
+void SparsePositions::update_position() {
+    if (_index == _size) {
+        _next = _num_rows;
+        return;
+    }
+    while (_index == _block_end) {
+        _block_end = block_end(++_block);
+    }
+    _next = _block * BLOCK_ROWS + offset(_index);
+}
+
+void SparsePositions::advance() {
+    ++_index;
+    update_position();
 }
 
 size_t SparsePositions::seek(uint32_t row) {
     DCHECK_LE(row, _num_rows);
-    size_t lo = 0;
-    size_t hi = size();
+    _block = row / BLOCK_ROWS;
+    _block_end = block_end(_block);
+    size_t lo = _block == 0 ? 0 : block_end(_block - 1);
+    size_t hi = _block_end;
     while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (at(mid) < row) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (offset(mid) < row % BLOCK_ROWS) {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -72,6 +128,7 @@ size_t SparsePositions::seek(uint32_t row) {
     }
     _row = row;
     _index = lo;
+    update_position();
     return lo;
 }
 
@@ -80,16 +137,15 @@ size_t SparsePositions::next_run(bool* is_default, size_t limit) {
         return 0;
     }
     size_t end = _row + std::min<size_t>(limit, _num_rows - _row);
-    uint32_t next = _index < size() ? at(_index) : _num_rows;
-    *is_default = next != _row;
+    *is_default = _next != _row;
     size_t start = _row;
     if (*is_default) {
-        _row = cast_set<uint32_t>(std::min<size_t>(end, next));
+        _row = cast_set<uint32_t>(std::min<size_t>(end, _next));
     } else {
         do {
             ++_row;
-            ++_index;
-        } while (_row < end && _index < size() && at(_index) == _row);
+            advance();
+        } while (_row < end && _next == _row);
     }
     return _row - start;
 }
@@ -99,13 +155,9 @@ bool SparsePositions::decode(uint8_t* out, size_t count, bool default_value) {
     const uint32_t end = _row + cast_set<uint32_t>(count);
     const size_t start = _index;
     memset(out, default_value, count);
-    while (_index < _size) {
-        const uint32_t pos = at(_index);
-        if (pos >= end) {
-            break;
-        }
-        out[pos - _row] = !default_value;
-        ++_index;
+    while (_next < end) {
+        out[_next - _row] = !default_value;
+        advance();
     }
     _row = end;
     return _index - start != count;
@@ -123,119 +175,91 @@ size_t SparsePositions::gather(const rowid_t* rowids, ordinal_t first, size_t co
         if (row < _row || (read == 0 && row != _row)) {
             seek(cast_set<uint32_t>(row));
         } else {
-            while (_index < _size && at(_index) < row) {
-                ++_index;
+            while (_next < row) {
+                advance();
             }
         }
-        const bool hit = _index < _size && at(_index) == row;
+        const bool hit = _next == row;
         out[read++] = hit != default_value;
-        _index += hit;
+        if (hit) {
+            advance();
+        }
         _row = cast_set<uint32_t>(row + 1);
     }
     return read;
 }
 
-Status build_sparse_positions(Slice rle, uint32_t num_rows, bool default_value,
-                              OwnedSlice* positions, bool* candidate) {
-    *candidate = false;
-    RleDecoder<bool> decoder(reinterpret_cast<const uint8_t*>(rle.data), cast_set<int>(rle.size),
-                             1);
-    faststring buffer;
-    const size_t width = SparsePositions::width(num_rows);
-    const size_t max_positions = num_rows / (8 * width);
-    size_t count = 0;
-    uint32_t row = 0;
-    while (row < num_rows) {
-        bool value = false;
-        size_t run = decoder.GetNextRun(&value, num_rows - row);
-        if (run == 0) {
-            return Status::Corruption("Truncated RLE stream while building sparse positions");
-        }
-        if (value != default_value) {
-            if (run > max_positions - count) {
-                return Status::OK();
-            }
-            size_t old_size = buffer.size();
-            count += run;
-            buffer.resize(count * width);
-            for (size_t i = 0; i < run; ++i) {
-                auto* p = buffer.data() + old_size + i * width;
-                if (width == 2) {
-                    encode_fixed16_le(p, static_cast<uint16_t>(row + i));
-                } else {
-                    encode_fixed32_le(p, static_cast<uint32_t>(row + i));
-                }
-            }
-        }
-        row += cast_set<uint32_t>(run);
+void SparsePageBuilder::add_non_nulls(size_t first, size_t count) {
+    if (_full || first + count > UINT32_MAX ||
+        _positions.size() + count > std::min(_limit, candidate_limit(first + count))) {
+        _full = true;
+        return;
     }
-    *positions = buffer.build();
-    *candidate = true;
-    return Status::OK();
+    for (size_t i = 0; i < count; ++i) {
+        _positions.push_back(static_cast<uint32_t>(first + i));
+    }
 }
 
-Status try_encode_sparse_page(Slice values, Slice nullmap, size_t non_null_rows,
-                              BlockCompressionCodec* codec, double min_space_saving,
-                              PageFooterPB* footer, OwnedSlice* compressed_body,
-                              OwnedSlice* positions) {
-    // Nested columns can have more items than fit in a 32-bit page offset.
-    if (footer->data_page_footer().num_values() > UINT32_MAX) {
-        return Status::OK();
+void SparsePageBuilder::add_bools(size_t first, const uint8_t* data, size_t count) {
+    if (_full || first + count > UINT32_MAX) {
+        _full = true;
+        return;
     }
-    const auto rows = cast_set<uint32_t>(footer->data_page_footer().num_values());
-    const bool sparse_bool = nullmap.empty();
-    const size_t width = SparsePositions::width(rows);
-    // The marker adds a three-byte field to ColumnMetaPB. Allow eight bytes per
-    // page for it and for possible growth of enclosing length prefixes.
-    constexpr size_t marker_budget = 8;
-    Slice rle = sparse_bool ? Slice(values.data + RLE_PAGE_HEADER_SIZE,
-                                    values.size - RLE_PAGE_HEADER_SIZE)
-                            : nullmap;
-    // Use the flushed RLE size as a cheap density estimate. When compression
-    // already helped, skip the second pass above 3/4 of a packed bitmap: at
-    // 5% scattered exceptions both LZ4F and ZSTD favor the ordinary page.
-    const size_t bitmap_bytes = rows / 8;
-    const size_t rle_limit = compressed_body->slice().empty() ? bitmap_bytes : bitmap_bytes * 3 / 4;
-    if (rle.size <= marker_budget || rle.size >= rle_limit) {
-        return Status::OK();
+    constexpr size_t batch = simd::bits_mask_length();
+    size_t i = 0;
+    for (; i + batch <= count; i += batch) {
+        const auto mask = simd::bytes_mask_to_bits_mask(data + i);
+        simd::iterate_through_bits_mask(
+                [&](int bit) { _positions.push_back(static_cast<uint32_t>(first + i + bit)); },
+                mask);
+        if (_positions.size() > std::min(_limit, candidate_limit(first + i + batch))) {
+            _full = true;
+            return;
+        }
     }
-    // Nullable writers know the exact exception count without scanning the map.
-    if (!sparse_bool && (non_null_rows == 0 || non_null_rows * width >= rle.size)) {
-        return Status::OK();
+    for (; i < count; ++i) {
+        if (data[i]) {
+            _positions.push_back(static_cast<uint32_t>(first + i));
+        }
     }
+    _full = _positions.size() > std::min(_limit, candidate_limit(first + count));
+}
 
-    OwnedSlice candidate;
-    bool eligible;
-    RETURN_IF_ERROR(build_sparse_positions(rle, rows, !sparse_bool, &candidate, &eligible));
-    if (!eligible || candidate.slice().empty() || candidate.slice().size >= rle.size) {
-        return Status::OK();
+bool SparsePageBuilder::finish(DataPageFooterPB* footer, size_t rle_bytes, bool nullable,
+                               OwnedSlice* positions) {
+    const size_t count = _positions.size();
+    const auto rows = footer->num_values();
+    // At most 1/32 exceptions: two bytes per position then cost at most half
+    // a bitmap. Long runs (e.g. 100 true rows together) still favor RLE.
+    const bool eligible =
+            !_full && rows <= UINT32_MAX && count != 0 && count <= rows / ROWS_PER_EXCEPTION;
+    _full = false;
+    const size_t prefix = eligible ? directory_size(cast_set<uint32_t>(rows)) : 0;
+    const size_t bytes = prefix + count * sizeof(uint16_t);
+    // Account for the extra page fields and column marker without compressing twice.
+    constexpr size_t marker_budget = 16;
+    const bool use_sparse = eligible && bytes + marker_budget < rle_bytes;
+    if (use_sparse) {
+        OwnedSlice buffer(bytes);
+        auto* data = reinterpret_cast<uint8_t*>(buffer.data());
+        auto it = _positions.begin();
+        for (size_t i = 0; i < prefix / sizeof(uint32_t); ++i) {
+            it = std::lower_bound(it, _positions.end(), (i + 1) * BLOCK_ROWS);
+            encode_fixed32_le(data + i * sizeof(uint32_t),
+                              cast_set<uint32_t>(it - _positions.begin()));
+        }
+        auto* offsets = data + prefix;
+        for (size_t i = 0; i < count; ++i) {
+            encode_fixed16_le(offsets + i * sizeof(uint16_t), static_cast<uint16_t>(_positions[i]));
+        }
+        *positions = std::move(buffer);
+        footer->set_sparse_layout(nullable ? DataPageFooterPB::SPARSE_NULL
+                                           : DataPageFooterPB::SPARSE_BOOL);
+        footer->set_sparse_positions_size(cast_set<uint32_t>(bytes));
+        footer->set_nullmap_size(0);
     }
-
-    std::vector<Slice> body;
-    if (!sparse_bool) {
-        body.emplace_back(values);
-    }
-    body.emplace_back(candidate.slice());
-    PageFooterPB sparse_footer = *footer;
-    sparse_footer.set_uncompressed_size(cast_set<uint32_t>(Slice::compute_total_size(body)));
-    auto* data = sparse_footer.mutable_data_page_footer();
-    data->set_nullmap_size(0);
-    data->set_sparse_layout(sparse_bool ? DataPageFooterPB::SPARSE_BOOL
-                                        : DataPageFooterPB::SPARSE_NULL);
-    data->set_sparse_positions_size(cast_set<uint32_t>(candidate.slice().size));
-    OwnedSlice compressed;
-    RETURN_IF_ERROR(PageIO::compress_page_body(codec, min_space_saving, body, &compressed));
-    auto page_bytes = [](const PageFooterPB& meta, const OwnedSlice& stored) {
-        return meta.ByteSizeLong() +
-               (stored.slice().empty() ? meta.uncompressed_size() : stored.slice().size);
-    };
-    if (page_bytes(sparse_footer, compressed) + marker_budget <
-        page_bytes(*footer, *compressed_body)) {
-        *footer = std::move(sparse_footer);
-        *compressed_body = std::move(compressed);
-        *positions = std::move(candidate);
-    }
-    return Status::OK();
+    _positions.clear();
+    return use_sparse;
 }
 
 namespace {

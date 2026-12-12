@@ -84,8 +84,9 @@ message DataPageFooterPB {
         SPARSE_NULL = 2; // NULL is implicit; body contains non-NULL values then positions
     }
     optional SparseLayout sparse_layout = 5 [default = NO_SPARSE_LAYOUT];
-    // Sorted, unique, little-endian row offsets. Width is 2 bytes for <= 65536 rows,
-    // otherwise 4 bytes. This trailer replaces the RLE nullmap.
+    // Little-endian trailer: one uint32 cumulative position count at every
+    // 65536-row boundary inside the page, then sorted uint16 offsets within
+    // each block. For <= 65536 rows the directory is empty.
     optional uint32 sparse_positions_size = 6;
 }
 

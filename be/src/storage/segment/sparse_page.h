@@ -20,26 +20,22 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "common/status.h"
 #include "storage/segment/common.h"
 #include "util/slice.h"
 
-namespace doris {
-class BlockCompressionCodec;
-} // namespace doris
-
 namespace doris::segment_v2 {
 
 class PageDecoder;
-class PageFooterPB;
+class DataPageFooterPB;
 
 // A view into a page-owned position trailer. The cursor translates logical rows
 // into payload ordinals: positions [2, 5] map row 5 to payload ordinal 1.
 class SparsePositions {
 public:
     Status init(Slice data, uint32_t num_rows);
-    uint32_t at(size_t index) const;
     size_t seek(uint32_t row);
     size_t next_run(bool* is_default, size_t limit);
     // Fill a dense batch or gather selected rows without expanding intervening runs.
@@ -50,28 +46,40 @@ public:
                   bool default_value);
     size_t size() const { return _size; }
     uint32_t row() const { return _row; }
-    static size_t width(uint32_t num_rows) { return num_rows <= 65536 ? 2 : 4; }
 
 private:
-    Slice _data;
-    size_t _width = 2;
+    size_t block_end(uint32_t block) const;
+    uint32_t offset(size_t index) const;
+    void advance();
+    void update_position();
+
+    const uint8_t* _directory = nullptr;
+    const uint8_t* _offsets = nullptr;
     size_t _size = 0;
     uint32_t _num_rows = 0;
     uint32_t _row = 0;
     size_t _index = 0;
+    uint32_t _block = 0;
+    size_t _block_end = 0;
+    uint32_t _next = 0;
 };
 
-// Consume the existing one-bit RLE stream only at page flush. Stop collecting
-// once positions would cost more than a bit-packed map (1/16 or 1/32 of rows).
-Status build_sparse_positions(Slice rle, uint32_t num_rows, bool default_value,
-                              OwnedSlice* positions, bool* candidate);
+// Collect only true / non-NULL row numbers during append. The ordinary page
+// builder still controls page boundaries and is the fallback for dense runs.
+class SparsePageBuilder {
+public:
+    explicit SparsePageBuilder(size_t page_size) : _limit(page_size / sizeof(uint16_t)) {}
+    void add_bools(size_t first, const uint8_t* data, size_t count);
+    void add_non_nulls(size_t first, size_t count);
+    // Select before compression, then reset for the next page even on fallback.
+    bool finish(DataPageFooterPB* footer, size_t rle_bytes, bool nullable, OwnedSlice* positions);
+    size_t size() const { return _positions.size() * sizeof(uint32_t); }
 
-// Called after ordinary compression. With no nullmap, values must be a BOOL RLE page.
-// Leave the original body and footer intact unless the complete sparse page wins.
-Status try_encode_sparse_page(Slice values, Slice nullmap, size_t non_null_rows,
-                              BlockCompressionCodec* codec, double min_space_saving,
-                              PageFooterPB* footer, OwnedSlice* compressed_body,
-                              OwnedSlice* positions);
+private:
+    size_t _limit;
+    bool _full = false;
+    std::vector<uint32_t> _positions;
+};
 
 Status create_sparse_bool_decoder(Slice positions, uint32_t num_rows,
                                   std::unique_ptr<PageDecoder>* decoder);

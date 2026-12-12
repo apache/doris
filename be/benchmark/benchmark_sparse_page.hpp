@@ -44,12 +44,12 @@ namespace {
 // to each layout. The column-file tests separately cover the actual value
 // codecs (bitshuffle, dictionary and binary plain) and their pre-decoders.
 struct SparseBenchmarkInput {
-    static constexpr uint32_t rows = 32768;
+    uint32_t rows;
     std::vector<uint8_t> map;
     std::string payload;
     bool nullable;
-    SparseBenchmarkInput(int per_mille, bool clustered, bool is_nullable)
-            : map(rows, is_nullable ? 1 : 0), nullable(is_nullable) {
+    SparseBenchmarkInput(int per_mille, bool clustered, bool is_nullable, uint32_t num_rows)
+            : rows(num_rows), map(rows, is_nullable ? 1 : 0), nullable(is_nullable) {
         std::vector<uint32_t> order(rows);
         std::iota(order.begin(), order.end(), 0);
         std::mt19937 random(20261208);
@@ -92,6 +92,7 @@ SparseBenchmarkPage sparse_benchmark_encode(const SparseBenchmarkInput& input, i
     data->set_first_ordinal(0);
     data->set_num_values(input.rows);
     faststring map;
+    SparsePageBuilder builder(65536);
     if (layout == 1) {
         if (!input.nullable) {
             map.resize(4);
@@ -113,10 +114,16 @@ SparseBenchmarkPage sparse_benchmark_encode(const SparseBenchmarkInput& input, i
                 const auto* end = static_cast<const uint8_t*>(
                         memchr(input.map.data() + row, !value, input.rows - row));
                 size_t count = end == nullptr ? input.rows - row : end - input.map.data() - row;
+                if (layout == 2 && !value) {
+                    builder.add_non_nulls(row, count);
+                }
                 encoder.Put(value, count);
                 row += count;
             }
         } else {
+            if (layout == 2) {
+                builder.add_bools(0, input.map.data(), input.rows);
+            }
             for (auto value : input.map) {
                 encoder.Put(value);
             }
@@ -126,26 +133,15 @@ SparseBenchmarkPage sparse_benchmark_encode(const SparseBenchmarkInput& input, i
             encode_fixed32_le(map.data(), input.rows);
         }
     }
-    page.raw = input.payload;
-    page.raw.append(reinterpret_cast<const char*>(map.data()), map.size());
     data->set_nullmap_size(input.nullable ? cast_set<uint32_t>(map.size()) : 0);
+    OwnedSlice positions;
+    page.sparse = layout == 2 && builder.finish(data, map.size(), input.nullable, &positions);
+    const Slice flags = page.sparse ? positions.slice() : Slice(map);
+    page.raw = input.payload;
+    page.raw.append(flags.data, flags.size);
     page.footer.set_uncompressed_size(cast_set<uint32_t>(page.raw.size()));
     auto status = PageIO::compress_page_body(codec, 0.1, {Slice(page.raw)}, &page.compressed);
     DORIS_CHECK(status.ok()) << status;
-    if (layout == 2) {
-        const Slice bitmap(map);
-        OwnedSlice positions;
-        status = try_encode_sparse_page(input.nullable ? Slice(input.payload) : bitmap,
-                                        input.nullable ? bitmap : Slice(),
-                                        input.payload.size() / sizeof(double), codec, 0.1,
-                                        &page.footer, &page.compressed, &positions);
-        DORIS_CHECK(status.ok()) << status;
-        if (!positions.slice().empty()) {
-            page.sparse = true;
-            page.raw.resize(page.payload_size);
-            page.raw.append(positions.slice().data, positions.slice().size);
-        }
-    }
     return page;
 }
 
@@ -153,8 +149,9 @@ std::unique_ptr<PageDecoder> sparse_benchmark_bool_decoder(const SparseBenchmark
                                                            int layout) {
     std::unique_ptr<PageDecoder> decoder;
     if (page.sparse) {
-        auto status =
-                create_sparse_bool_decoder(Slice(page.raw), SparseBenchmarkInput::rows, &decoder);
+        auto status = create_sparse_bool_decoder(
+                Slice(page.raw), cast_set<uint32_t>(page.footer.data_page_footer().num_values()),
+                &decoder);
         DORIS_CHECK(status.ok()) << status;
     } else {
         if (layout == 1) {
@@ -179,7 +176,7 @@ void BM_sparse_page(benchmark::State& state) {
     const bool clustered = state.range(3);
     const auto compression = static_cast<CompressionTypePB>(state.range(4));
     const int operation = cast_set<int>(state.range(5));
-    SparseBenchmarkInput input(density, clustered, nullable);
+    SparseBenchmarkInput input(density, clustered, nullable, cast_set<uint32_t>(state.range(6)));
     BlockCompressionCodec* codec = nullptr;
     auto status = get_block_compression_codec(compression, &codec);
     DORIS_CHECK(status.ok()) << status;
@@ -299,8 +296,12 @@ void sparse_benchmark_arguments(benchmark::internal::Benchmark* benchmark) {
                 for (int clustered : {0, 1}) {
                     for (int codec : {int(NO_COMPRESSION), int(LZ4F), int(ZSTD)}) {
                         for (int operation : {0, 1, 2, 3}) {
-                            benchmark->Args(
-                                    {layout, nullable, density, clustered, codec, operation});
+                            benchmark->Args({layout, nullable, density, clustered, codec, operation,
+                                             32768});
+                            if (!clustered && density == 10) {
+                                benchmark->Args({layout, nullable, density, clustered, codec,
+                                                 operation, 131072});
+                            }
                         }
                     }
                 }
@@ -312,7 +313,7 @@ void sparse_benchmark_arguments(benchmark::internal::Benchmark* benchmark) {
 BENCHMARK(BM_sparse_page)
         ->Name("sparse_page")
         ->Apply(sparse_benchmark_arguments)
-        ->ArgNames({"layout", "nullable", "per_mille", "clustered", "codec", "operation"})
+        ->ArgNames({"layout", "nullable", "per_mille", "clustered", "codec", "operation", "rows"})
         ->UseRealTime();
 
 } // namespace

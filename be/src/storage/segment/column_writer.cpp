@@ -473,6 +473,13 @@ Status ScalarColumnWriter::init() {
             _opts.meta->column_id(), get_column()->type(),
             EncodingTypePB_Name(_opts.meta->encoding()), _opts.meta->is_nullable());
     _page_builder.reset(page_builder);
+    // Snapshot the mutable switch once: a page must collect all its rows or none.
+    if (config::enable_sparse_page_encoding &&
+        _opts.storage_format == TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3 &&
+        (is_nullable() ||
+         (_storage_type == FieldType::OLAP_FIELD_TYPE_BOOL && _encoding_info->encoding() == RLE))) {
+        _sparse_builder = std::make_unique<SparsePageBuilder>(_opts.data_page_size);
+    }
     // create ordinal builder
     _ordinal_index_builder = std::make_unique<OrdinalIndexWriter>();
     // create null bitmap builder
@@ -652,6 +659,15 @@ Status ScalarColumnWriter::_internal_append_data_in_current_page(const uint8_t* 
         RETURN_IF_ERROR(_bloom_filter_index_builder->add_values(data, *num_written));
     }
 
+    if (_sparse_builder) {
+        const size_t first = _next_rowid - _first_rowid;
+        if (is_nullable()) {
+            // Every cell in this run is present, including a nullable false.
+            _sparse_builder->add_non_nulls(first, *num_written);
+        } else {
+            _sparse_builder->add_bools(first, data, *num_written);
+        }
+    }
     _next_rowid += *num_written;
 
     // we must write null bits after write data, because we don't
@@ -665,6 +681,9 @@ Status ScalarColumnWriter::_internal_append_data_in_current_page(const uint8_t* 
 uint64_t ScalarColumnWriter::estimate_buffer_size() {
     uint64_t size = _data_size;
     size += _page_builder->size();
+    if (_sparse_builder) {
+        size += _sparse_builder->size();
+    }
     if (is_nullable()) {
         size += _null_bitmap_builder->size();
     }
@@ -776,20 +795,16 @@ Status ScalarColumnWriter::finish_current_page() {
     }
 
     _raw_data_bytes += _page_builder->get_raw_data_size();
-    const size_t non_null_rows = _page_builder->count();
 
-    // build data page body : encoded values + [nullmap]
-    std::vector<Slice> body;
+    // Finish the ordinary layout before choosing the position representation.
     OwnedSlice encoded_values;
     RETURN_IF_ERROR(_page_builder->finish(&encoded_values));
     RETURN_IF_ERROR(_page_builder->reset());
-    body.push_back(encoded_values.slice());
 
     OwnedSlice nullmap;
     if (_null_bitmap_builder != nullptr) {
         if (is_nullable() && _null_bitmap_builder->has_null()) {
             RETURN_IF_ERROR(_null_bitmap_builder->finish(&nullmap));
-            body.push_back(nullmap.slice());
         }
         _null_bitmap_builder->reset();
     }
@@ -797,7 +812,6 @@ Status ScalarColumnWriter::finish_current_page() {
     // prepare data page footer
     std::unique_ptr<Page> page(new Page());
     page->footer.set_type(DATA_PAGE);
-    page->footer.set_uncompressed_size(cast_set<uint32_t>(Slice::compute_total_size(body)));
     auto* data_page_footer = page->footer.mutable_data_page_footer();
     data_page_footer->set_first_ordinal(_first_rowid);
     data_page_footer->set_num_values(_next_rowid - _first_rowid);
@@ -805,29 +819,29 @@ Status ScalarColumnWriter::finish_current_page() {
     if (_new_page_callback != nullptr) {
         _new_page_callback->put_extra_info_in_page(data_page_footer);
     }
-    // trying to compress page body
+    if (_sparse_builder) {
+        // Replace just the Boolean stream or the null map. Nullable payloads
+        // retain their normal encoding, including dictionary fallback.
+        auto& flags = is_nullable() ? nullmap : encoded_values;
+        bool sparse;
+        RETURN_IF_CATCH_EXCEPTION({
+            sparse = _sparse_builder->finish(data_page_footer, flags.slice().size, is_nullable(),
+                                             &flags);
+        });
+        if (sparse) {
+            _opts.meta->set_sparse_value_encoding(_encoding_info->encoding());
+            _opts.meta->set_encoding(SPARSE_ENCODING);
+        }
+    }
+
+    std::vector<Slice> body {encoded_values.slice()};
+    if (!nullmap.slice().empty()) {
+        body.push_back(nullmap.slice());
+    }
+    page->footer.set_uncompressed_size(cast_set<uint32_t>(Slice::compute_total_size(body)));
     OwnedSlice compressed_body;
     RETURN_IF_ERROR(PageIO::compress_page_body(_compress_codec, _opts.compression_min_space_saving,
                                                body, &compressed_body));
-
-    if (config::enable_sparse_page_encoding &&
-        _opts.storage_format == TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3 &&
-        (!nullmap.slice().empty() ||
-         (!is_nullable() && _storage_type == FieldType::OLAP_FIELD_TYPE_BOOL &&
-          _encoding_info->encoding() == RLE))) {
-        OwnedSlice positions;
-        RETURN_IF_ERROR(try_encode_sparse_page(
-                encoded_values.slice(), nullmap.slice(), non_null_rows, _compress_codec,
-                _opts.compression_min_space_saving, &page->footer, &compressed_body, &positions));
-        if (!positions.slice().empty()) {
-            if (nullmap.slice().empty()) {
-                encoded_values = OwnedSlice();
-            }
-            nullmap = std::move(positions);
-            _opts.meta->set_encoding(SPARSE_ENCODING);
-            _opts.meta->set_sparse_value_encoding(_encoding_info->encoding());
-        }
-    }
     if (compressed_body.slice().empty()) {
         // page body is uncompressed
         page->data.emplace_back(std::move(encoded_values));

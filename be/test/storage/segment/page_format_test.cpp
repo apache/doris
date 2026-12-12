@@ -1399,7 +1399,11 @@ TEST_F(PageFormatTest, SparsePagesRoundTripAndMixWithRegularPages) {
                     }
                     return total + column.dict_page.size();
                 };
-                EXPECT_LE(bytes(*sparse), bytes(*regular));
+                // Selection compares the two uncompressed layouts. Compression
+                // can favor either, so only the raw byte bound is guaranteed.
+                if (codec == NO_COMPRESSION) {
+                    EXPECT_LE(bytes(*sparse), bytes(*regular));
+                }
                 ColumnPtr decoded;
                 auto status = verify_read_back(input, *sparse, path, *input.data.column, &decoded);
                 ASSERT_TRUE(status.ok()) << status;
@@ -1425,7 +1429,7 @@ TEST_F(PageFormatTest, SparsePagesRoundTripAndMixWithRegularPages) {
     }
 }
 
-TEST_F(PageFormatTest, SparseNullablePositionWidthBoundary) {
+TEST_F(PageFormatTest, SparseNullableBlockBoundaries) {
     test::set_config(config::enable_sparse_page_encoding, true);
     for (const auto& spec : kTypeSpecs) {
         if (spec.name != "double" && spec.name != "string") {
@@ -1433,7 +1437,7 @@ TEST_F(PageFormatTest, SparseNullablePositionWidthBoundary) {
         }
         auto source = create_input(spec);
         ASSERT_TRUE(source.has_value()) << source.error();
-        for (size_t rows : {65536, 65537}) {
+        for (size_t rows : {65536, 65537, 131073}) {
             SCOPED_TRACE(fmt::format("{} rows={}", spec.name, rows));
             CaseInput input = *source;
             auto data = source->data.column->clone_empty();
@@ -1451,11 +1455,14 @@ TEST_F(PageFormatTest, SparseNullablePositionWidthBoundary) {
             PageFormatCase page_case {std::string(spec.name),
                                       EncodingInfo::get_v3_default_encoding(input.column.type()),
                                       TABLET_STORAGE_FORMAT_V3};
-            auto path = fmt::format("{}/sparse_width_{}_{}", kTestDir, spec.name, rows);
+            auto path = fmt::format("{}/sparse_blocks_{}_{}", kTestDir, spec.name, rows);
             auto written = write_column(page_case, input, path, NO_COMPRESSION, 1 << 20, rows);
             ASSERT_TRUE(written.has_value()) << written.error();
             ASSERT_EQ(written->meta.encoding(), SPARSE_ENCODING);
             ASSERT_EQ(written->data_pages.size(), 1);
+            const auto footer = data_footer(written->data_pages.front());
+            EXPECT_EQ(footer.sparse_positions_size(),
+                      2 * (rows / 1024 + 1) + 4 * ((rows - 1) / 65536));
             auto status = verify_read_back(input, *written, path, *input.data.column);
             ASSERT_TRUE(status.ok()) << status;
         }
