@@ -139,7 +139,7 @@ class LogStash::Outputs::Doris < LogStash::Outputs::Base
          .build
 
       @request_headers = make_request_headers
-      @logger.info("request headers: ", @request_headers)
+      @logger.info("request headers: ", sanitize_headers(@request_headers))
 
       @group_commit = false
       if @request_headers.has_key?("group_commit") && @request_headers["group_commit"] != "off_mode"
@@ -361,7 +361,7 @@ class LogStash::Outputs::Doris < LogStash::Outputs::Base
          url = @http_hosts.sample + http_query(table)
 
          if @log_request or @logger.debug?
-            @logger.info("doris stream load request url: #{url}  headers: #{table_events.http_headers}  body size: #{table_events.documents.size}")
+            @logger.info("doris stream load request url: #{url}  headers: #{sanitize_headers(table_events.http_headers)}  body size: #{table_events.documents.size}")
          end
          @logger.debug("doris stream load request body: #{table_events.documents}")
 
@@ -449,13 +449,22 @@ class LogStash::Outputs::Doris < LogStash::Outputs::Base
       @logger.warn("[Doris Output Failure] #{message}", data)
    end
 
+   SENSITIVE_HEADERS = /\A(?:authorization|proxy-authorization|cookie|set-cookie|token|auth-token)\z/i
+   MASKED_HEADER_VALUE = "***MASKED***".freeze
+
    def make_request_headers()
-      headers = @headers || {}
+      headers = (@headers || {}).dup
       headers["Expect"] ||= "100-continue"
       headers["Content-Type"] ||= "text/plain;charset=utf-8"
       headers["Authorization"] = "Basic " + Base64.strict_encode64("#{@user}:#{@password.value}")
-  
+
       headers
+   end
+
+   def sanitize_headers(headers)
+      headers.each_with_object({}) do |(k, v), sanitized|
+         sanitized[k] = SENSITIVE_HEADERS.match?(k.to_s) ? MASKED_HEADER_VALUE : v
+      end
    end
 
    def serialize(table_events)
