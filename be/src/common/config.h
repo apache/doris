@@ -1863,6 +1863,9 @@ DECLARE_mInt32(thrift_client_open_num_tries);
 // Default HTTP scheme used by S3Client when the endpoint has no scheme.
 DECLARE_String(s3_client_http_scheme);
 
+// Allow the AWS SDK HTTP transport to automatically follow redirects for BE S3 clients.
+DECLARE_Bool(s3_client_follow_redirects);
+
 DECLARE_mBool(ignore_schema_change_check);
 
 /** Only use in fuzzy test **/

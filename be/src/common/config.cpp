@@ -1865,6 +1865,7 @@ DEFINE_String(s3_client_http_scheme, "https");
 DEFINE_Validator(s3_client_http_scheme, [](const std::string& config) -> bool {
     return config == "http" || config == "https";
 });
+DEFINE_Bool(s3_client_follow_redirects, "false");
 
 DEFINE_mBool(ignore_schema_change_check, "false");
 
