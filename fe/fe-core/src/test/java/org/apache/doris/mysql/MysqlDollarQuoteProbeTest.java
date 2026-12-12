@@ -1,0 +1,142 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.mysql;
+
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.List;
+import java.util.Map;
+
+class MysqlDollarQuoteProbeTest {
+    private static final String VERSION = "select @@version_comment limit 1";
+    private static final String PROBE = "select $$";
+    private static final Map<String, String> CLI = client("8.4.13");
+
+    private static Map<String, String> client(String version) {
+        return Map.of("program_name", "mysql", "_client_name", "libmysql", "_client_version", version);
+    }
+
+    @Test
+    void fingerprints() {
+        for (String version : List.of("8.1.0", "8.4.13", "8.4.13-0ubuntu0.26.04.1", "8.4.4-4",
+                "9.0.1", "9.7.0", "10.0.0")) {
+            Assertions.assertTrue(MysqlDollarQuoteProbe.isProbingClient(client(version)), version);
+        }
+        for (String version : List.of("8.0.45", "5.7.44", "", "9", ".1", "8.", "8..1", "8.a", "9.1x",
+                "-9.1", "8.4.", "9.4-", "9".repeat(100) + ".1", "9." + "9".repeat(100))) {
+            Assertions.assertFalse(MysqlDollarQuoteProbe.isProbingClient(client(version)), version);
+        }
+        for (Map<String, String> attrs : List.of(Map.<String, String>of(),
+                Map.of("program_name", "mysql", "_client_name", "libmysql"),
+                Map.of("program_name", "mysql", "_client_name", "MySQL Connector/J", "_client_version", "8.4.0"),
+                Map.of("program_name", "mysql", "_client_name", "libmariadb", "_client_version", "10.6"),
+                Map.of("program_name", "application", "_client_name", "libmysql", "_client_version", "8.4"))) {
+            Assertions.assertFalse(MysqlDollarQuoteProbe.isProbingClient(attrs), attrs.toString());
+        }
+    }
+
+    private static ByteBuffer payload(String text) {
+        ByteBuffer buffer = ByteBuffer.allocateDirect(text.length() + 6);
+        ByteBuffer slice = buffer.position(4).slice();
+        return slice.position(2).put(text.getBytes(StandardCharsets.US_ASCII)).flip().position(2);
+    }
+
+    private static boolean send(MysqlDollarQuoteProbe probe, String sql) {
+        ByteBuffer payload = payload(sql);
+        boolean result = probe.consume(MysqlCommand.COM_QUERY, payload, CLI, false);
+        Assertions.assertEquals(2, payload.position());
+        return result;
+    }
+
+    private static void assertProbeAfter(boolean expected, String... prefix) {
+        MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
+        for (String sql : prefix) {
+            Assertions.assertFalse(send(probe, sql), sql);
+        }
+        Assertions.assertEquals(expected, send(probe, PROBE), String.join(" / ", prefix));
+        Assertions.assertFalse(send(probe, VERSION));
+        Assertions.assertFalse(send(probe, PROBE));
+    }
+
+    @Test
+    void onlyAnAdjacentBannerArmsTheProbeOnce() {
+        assertProbeAfter(true, VERSION);
+        assertProbeAfter(true, VERSION, VERSION);
+        for (String sql : List.of("SET @a=1", "select $$ ", "select $$;", "select $$\0", "select $$/*comment*/",
+                "select $$;select 1", "SELECT $$", " select $$", "/*mysql*/ select $$", "select $$ FROM t")) {
+            assertProbeAfter(false, VERSION, sql);
+        }
+    }
+
+    @Test
+    void onlySetupCommandsKeepTheWindowOpen() {
+        String atLimit = String.format("%-4096s", "SET @a=1");
+        assertProbeAfter(true, atLimit, VERSION);
+        assertProbeAfter(false, atLimit + " ", VERSION);
+        for (String sql : List.of("show databases", "show tables", "SET NAMES utf8mb4", "SET @a=1;",
+                " \tsEt  @init_command = 1; \r\n", "SET SESSION query_timeout = 1", "set @@session.autocommit=1",
+                "SET SQL_SAFE_UPDATES=1,SQL_SELECT_LIMIT=1000,MAX_JOIN_SIZE=1000000", "SET time_zone = '+08:00'",
+                "SET NAMES 'utf8mb4'", "SET NAMES utf8mb4 COLLATE utf8mb4_general_ci", "SET CHARSET utf8mb4",
+                "SET NAMES \"utf8mb4\" COLLATE 'utf8mb4_bin'", "SET CHAR SET 'utf8mb4'",
+                "SET CHARACTER SET utf8mb4", "SET CHARACTER SET 'utf8mb4'",
+                "use db", "  UsE \t db; ", "USE internal.information_schema", "USE `catalog`.`db`")) {
+            assertProbeAfter(true, sql, VERSION);
+        }
+        for (String sql : List.of(VERSION + " ", VERSION + ";", VERSION + "\0", VERSION + "/*comment*/",
+                VERSION + ";select 1", " " + VERSION, "SELECT @@version_comment limit 1",
+                "SELECT 1", PROBE, "SHOW DATABASES", "show tables;", "SET GLOBAL a=1",
+                "set @@GLOBAL.a=1", "SET PASSWORD = 'x'", "SET PROPERTY 'k' = 'v'", "SET TRANSACTION READ ONLY",
+                "SET @a=1, GLOBAL x=2", "SET @a=1, PASSWORD='x'", "SET @a=1; SELECT 1", "SET @a=1;;",
+                "SET @a=';'", "SETTING a=1", "SET", "SET  ;", "SET NAMES", "SET @a=", "SET @a=1\0",
+                "SET @a=1 /*x*/", "SET @a=1 -- x", "SET @a=1 # comment", "/*x*/ SET @a=1",
+                "SET NAMES 'utf8mb4'; SELECT 1", "SET NAMES utf8mb4 COLLATE", "SET CHARSET utf8mb4, GLOBAL x=2",
+                "SET CHARACTERSET utf8mb4", "SET CHARACTER SET utf8mb4; SELECT 1",
+                "USE catalog.", "USE a.b.c", "USE a.b; SELECT 1",
+                "USER db", "USE ;", "USE db; SELECT 1", "USE db\0", "use db -- comment", "USE db extra")) {
+            assertProbeAfter(false, sql, VERSION);
+        }
+    }
+
+    @Test
+    void nonQueryCommandsAndIneligibleClients() {
+        assertNextPairAfter(true, MysqlCommand.COM_INIT_DB, CLI, false);
+        assertNextPairAfter(true, MysqlCommand.COM_FIELD_LIST, CLI, false);
+        for (MysqlCommand command : new MysqlCommand[] {MysqlCommand.COM_PING, MysqlCommand.COM_STMT_PREPARE,
+                MysqlCommand.COM_CHANGE_USER, MysqlCommand.COM_RESET_CONNECTION, null}) {
+            assertNextPairAfter(false, command, CLI, false);
+        }
+        assertNextPairAfter(false, MysqlCommand.COM_QUERY, CLI, true);
+        assertNextPairAfter(false, MysqlCommand.COM_QUERY, client("8.0.45"), false);
+    }
+
+    private static void assertNextPairAfter(boolean expected, MysqlCommand command, Map<String, String> attrs,
+            boolean proxy) {
+        for (boolean afterBanner : List.of(false, true)) {
+            MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
+            if (afterBanner) {
+                Assertions.assertFalse(send(probe, VERSION));
+            }
+            Assertions.assertFalse(probe.consume(command, payload(afterBanner ? PROBE : VERSION), attrs, proxy));
+            Assertions.assertFalse(send(probe, VERSION));
+            Assertions.assertEquals(expected, send(probe, PROBE), String.valueOf(command));
+        }
+    }
+}
