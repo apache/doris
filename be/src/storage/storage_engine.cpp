@@ -745,6 +745,10 @@ void StorageEngine::stop() {
     }
     // An idle compaction producer can be waiting on its own condition, separate from the latch.
     _compaction_producer_sleep_cv.notify_one();
+    // A manual submission can be waiting for a slot on a disk whose workers are stopping.
+    if (_compaction_admission) {
+        _compaction_admission->close();
+    }
     _stop_changelog_ttl_scanner();
 #define THREAD_JOIN(thread) \
     if (thread) {           \
