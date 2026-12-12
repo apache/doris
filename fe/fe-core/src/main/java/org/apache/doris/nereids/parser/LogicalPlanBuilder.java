@@ -2078,7 +2078,11 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
 
     @Override
     public LogicalPlan visitAlterViewDialect(AlterViewDialectContext ctx) {
-        return new AlterViewDialectCommand(new TableNameInfo(visitMultipartIdentifier(ctx.name)),
+        List<String> nameParts = visitMultipartIdentifier(ctx.name);
+        if (nameParts.size() > 3) {
+            throw new AnalysisException("nameParts in alter view should be [ctl.][db.]tbl");
+        }
+        return new AlterViewDialectCommand(new TableNameInfo(nameParts),
                 ctx.operation.getType() == DorisParser.ADD
                         ? ConnectorViewDialectChange.Operation.ADD : ConnectorViewDialectChange.Operation.MODIFY,
                 getOriginSql(ctx.query()));

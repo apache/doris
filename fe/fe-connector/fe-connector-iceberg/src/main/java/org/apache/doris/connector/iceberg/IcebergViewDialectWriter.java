@@ -57,8 +57,11 @@ import java.util.Objects;
  *
  * <p>The new version keeps the current version's schema id, default catalog and namespace, and the other
  * representations in their order. Its version id, timestamp and summary follow the SDK's own replace: the next id,
- * the current time, and the SDK's environment with the writing engine's name and version. The SDK's builder adds it
- * to the history and expires old versions by the view's settings, and refuses a version that loses a dialect.</p>
+ * the current time, and the SDK's environment with the writing engine's name and version. As in that replace, when
+ * the view still keeps a version that differs from the new one only in its id and timestamp, such as after a MODIFY
+ * back to SQL the view stored before, the SDK's builder makes that version current again instead of adding a copy.
+ * Either way the builder records the change of the current version in the version log, expires old versions by the
+ * view's settings, and refuses a version that loses a dialect.</p>
  */
 final class IcebergViewDialectWriter {
 

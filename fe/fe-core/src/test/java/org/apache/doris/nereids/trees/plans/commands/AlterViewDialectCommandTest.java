@@ -100,6 +100,16 @@ public class AlterViewDialectCommandTest {
     }
 
     @Test
+    public void viewNameWithMoreThanThreePartsIsRefused() {
+        // WHY: a table name keeps the last three parts of a longer name, so prefix.lake.sales.v would change
+        // lake.sales.v; the statement is refused while it is parsed, before any catalog is read.
+        // MUTATION: drop the check -> the statement parses -> red.
+        AnalysisException refused = Assertions.assertThrows(AnalysisException.class, () -> new NereidsParser()
+                .parseSingle("ALTER VIEW prefix.lake.sales.v MODIFY DIALECT AS SELECT 1 AS a"));
+        Assertions.assertEquals("nameParts in alter view should be [ctl.][db.]tbl", refused.getMessage());
+    }
+
+    @Test
     public void onlyAViewThatACatalogWritingDialectsReadsThroughItsMetadataIsChanged() {
         // WHY: every other object fails with its own reason before the query is analyzed or anything is written.
         // MUTATION: drop a branch -> the object reaches the connector, which throws, or whose commit may not protect

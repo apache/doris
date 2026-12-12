@@ -34,6 +34,7 @@ import org.apache.iceberg.view.ImmutableSQLViewRepresentation;
 import org.apache.iceberg.view.ImmutableViewVersion;
 import org.apache.iceberg.view.SQLViewRepresentation;
 import org.apache.iceberg.view.ViewBuilder;
+import org.apache.iceberg.view.ViewHistoryEntry;
 import org.apache.iceberg.view.ViewMetadata;
 import org.apache.iceberg.view.ViewOperations;
 import org.apache.iceberg.view.ViewRepresentation;
@@ -197,6 +198,28 @@ public class IcebergViewDialectWriterTest {
         operations.commit(base, ViewMetadata.buildFrom(base).setCurrentVersionId(1).build());
         metadata().alterViewDialect(null, "db1", "v1", change(Operation.ADD, DORIS_SQL, validated()));
         Assertions.assertEquals(3, current().currentVersionId());
+    }
+
+    @Test
+    public void modifyBackToEarlierSqlMakesThatVersionCurrentAgain() {
+        // WHY: as in the SDK's own replace, a new version that differs from a kept one only in its id and timestamp
+        // makes that kept version current again instead of adding a copy. The version log records the change, and
+        // the metadata location changes, which is what the next statement compares; the version id alone does not
+        // tell that the view changed.
+        createView(sql("spark", SPARK_SQL));
+        metadata().alterViewDialect(null, "db1", "v1", change(Operation.ADD, DORIS_SQL, validated()));
+        String other = "SELECT customer_id, CAST(0 AS DECIMAL(20, 2)) AS amount FROM orders";
+        metadata().alterViewDialect(null, "db1", "v1", change(Operation.MODIFY, other, validated()));
+        String location = current().metadataFileLocation();
+        metadata().alterViewDialect(null, "db1", "v1", change(Operation.MODIFY, DORIS_SQL, validated()));
+
+        ViewMetadata back = current();
+        Assertions.assertEquals(2, back.currentVersionId());
+        Assertions.assertEquals(List.of(1, 2, 3),
+                back.versions().stream().map(ViewVersion::versionId).sorted().toList());
+        Assertions.assertEquals(List.of(1, 2, 3, 2), back.history().stream().map(ViewHistoryEntry::versionId).toList());
+        Assertions.assertNotEquals(location, back.metadataFileLocation());
+        Assertions.assertEquals(List.of("spark: " + SPARK_SQL, "doris: " + DORIS_SQL), sqlOf(back.currentVersion()));
     }
 
     @Test

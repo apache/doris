@@ -329,10 +329,12 @@ suite("test_iceberg_view_dialect_ddl", "p0,external,iceberg,external_docker,exte
     sql "DROP USER IF EXISTS '${editor}'"
     sql "CREATE USER '${editor}' IDENTIFIED BY '${password}'"
     sql "GRANT SELECT_PRIV ON regression_test TO ${editor}"
+    // Without ALTER on the view: a query that reads no table, so only the ALTER check can refuse it.
     connect(editor, password, context.config.jdbcUrl) {
         test {
-            sql privSql
-            exception "denied"
+            sql "ALTER VIEW ${v}.ddl_priv ADD DIALECT AS SELECT CAST(1 AS BIGINT) AS customer_id, " +
+                    "CAST(0 AS DECIMAL(20, 2)) AS amount"
+            exception "the (Admin_priv,Alter_priv) privilege(s) on table ddl_priv"
         }
     }
     sql "GRANT ALTER_PRIV ON ${hms}.${viewDb}.ddl_priv TO ${editor}"

@@ -26,6 +26,7 @@ import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.rules.rewrite.BindScoreToOlapScan;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
@@ -55,6 +56,9 @@ class ExternalViewDialectValidatorTest extends TestWithFeService {
         createTable("CREATE TABLE db1.customer_tags (customer_id BIGINT, tags BITMAP BITMAP_UNION) ENGINE=OLAP "
                 + "AGGREGATE KEY(customer_id) DISTRIBUTED BY HASH(customer_id) BUCKETS 1 "
                 + "PROPERTIES (\"replication_num\" = \"1\")");
+        createTable("CREATE TABLE db1.docs (id INT, body TEXT, "
+                + "INDEX idx_body (body) USING INVERTED PROPERTIES ('parser' = 'english')) ENGINE=OLAP "
+                + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
         connectContext.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
     }
 
@@ -63,10 +67,14 @@ class ExternalViewDialectValidatorTest extends TestWithFeService {
      * catalog, with the default namespace db1: its SQL reads internal.db1.orders by its bare name.
      */
     private static ConnectorViewMetadata view(Representation... representations) {
+        return view(List.of(new ConnectorColumn("customer_id", ConnectorType.of("BIGINT"), "", true, null),
+                new ConnectorColumn("amount", ConnectorType.of("DECIMALV3", 20, 2), "", true, null)), representations);
+    }
+
+    /** The same view, declaring these columns. */
+    private static ConnectorViewMetadata view(List<ConnectorColumn> columns, Representation... representations) {
         return new ConnectorViewMetadata(ConnectorViewMetadata.Kind.ICEBERG_VIEW, "v", List.of("lake_db"),
-                List.of(new ConnectorColumn("customer_id", ConnectorType.of("BIGINT"), "", true, null),
-                        new ConnectorColumn("amount", ConnectorType.of("DECIMALV3", 20, 2), "", true, null)),
-                List.of(representations), new ConnectorViewMetadata.Version("uuid-1", 1, 0,
+                columns, List.of(representations), new ConnectorViewMetadata.Version("uuid-1", 1, 0,
                         "hdfs://warehouse/lake_db/v/metadata/00001-a.metadata.json", Map.of()),
                 "spark_cat", List.of("db1"), "hive", Map.of("spark_cat", "internal"), List.of("spark"), null, false);
     }
@@ -234,6 +242,25 @@ class ExternalViewDialectValidatorTest extends TestWithFeService {
         } finally {
             useUser("root");
         }
+    }
+
+    @Test
+    void scoreIsCheckedAsInTheBodyOfAView() {
+        // WHY: a read runs the stored SQL as the body of a view, where score() needs ORDER BY score() with LIMIT,
+        // which only the outermost query may omit; checked as a query of its own, such SQL would be stored and then
+        // fail every read. MUTATION: plan the query without the subquery around it -> the first query passes -> red.
+        ConnectorViewMetadata scored = view(List.of(new ConnectorColumn("id", ConnectorType.of("INT"), "", true, null),
+                new ConnectorColumn("s", ConnectorType.of("FLOAT"), "", true, null)), SPARK);
+        String unordered = "SELECT id, score() AS s FROM docs WHERE body MATCH 'apple' AND score() > 0.00001";
+        createStatementCtx("ALTER VIEW lake.lake_db.v ADD DIALECT AS " + unordered);
+        AnalysisException refused = Assertions.assertThrows(AnalysisException.class,
+                () -> validate(scored, unordered));
+        Assertions.assertTrue(refused.getMessage().contains(BindScoreToOlapScan.NESTED_SELECT_ERROR),
+                refused.getMessage());
+
+        String top = "SELECT id, score() AS s FROM docs WHERE body MATCH 'apple' ORDER BY s DESC LIMIT 2";
+        createStatementCtx("ALTER VIEW lake.lake_db.v ADD DIALECT AS " + top);
+        validate(scored, top);
     }
 
     @Test
