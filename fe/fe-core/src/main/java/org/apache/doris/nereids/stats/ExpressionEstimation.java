@@ -91,7 +91,6 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.YearsAdd;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.YearsDiff;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.YearsSub;
 import org.apache.doris.nereids.trees.expressions.literal.DateLiteral;
-import org.apache.doris.nereids.trees.expressions.literal.DateTimeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.DataType;
@@ -112,7 +111,6 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Used to estimate for expressions that not producing boolean value.
@@ -131,6 +129,13 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
             ColumnStatistic columnStatistic = expression.accept(INSTANCE, stats);
             if (columnStatistic == null) {
                 return ColumnStatistic.createUnknownByDataType(expression.getDataType());
+            }
+            // Most expression estimators reuse their input statistics. Their hot keys still
+            // describe the input values, so only pass through keys for value-preserving references.
+            if (columnStatistic.getHotValues() != null
+                    && !(expression instanceof SlotReference || expression instanceof Literal
+                            || expression instanceof Alias)) {
+                return new ColumnStatisticBuilder(columnStatistic).setHotValues(null).build();
             }
             return columnStatistic;
         } catch (Exception e) {
@@ -220,7 +225,7 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
                 && colStats.maxExpr instanceof StringLiteral
                 && targetType.isDateLikeType()) {
             boolean convertSuccess = true;
-            ColumnStatisticBuilder builder = new ColumnStatisticBuilder(colStats);
+            ColumnStatisticBuilder builder = new ColumnStatisticBuilder(colStats).setHotValues(null);
             if (colStats.minExpr != null) {
                 try {
                     String strMin = colStats.minExpr.getStringValue();
@@ -243,20 +248,6 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
                     convertSuccess = false;
                 }
             }
-            if (convertSuccess && colStats.getHotValues() != null) {
-                try {
-                    Map<Literal, Float> newHotValues = new HashMap<>();
-                    for (Literal oneHot : colStats.hotValues.keySet()) {
-                        DateTimeLiteral oneHotDate = new DateTimeLiteral(oneHot.getStringValue());
-                        newHotValues.put(oneHotDate,
-                                colStats.hotValues.get(oneHot));
-                    }
-                    builder.setHotValues(newHotValues.isEmpty() ? null : newHotValues);
-                } catch (Exception e) {
-                    convertSuccess = false;
-                }
-            }
-
             if (convertSuccess) {
                 return builder.build();
             }
@@ -497,7 +488,7 @@ public class ExpressionEstimation extends ExpressionVisitor<ColumnStatistic, Sta
 
     @Override
     public ColumnStatistic visitAlias(Alias alias, Statistics context) {
-        return alias.child().accept(this, context);
+        return estimate(alias.child(), context);
     }
 
     @Override
