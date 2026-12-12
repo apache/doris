@@ -37,6 +37,14 @@ using format::WindowMeta;
 
 namespace {
 
+Status checked_add(uint64_t lhs, uint64_t rhs, const char* message, uint64_t* out) {
+    if (rhs > std::numeric_limits<uint64_t>::max() - lhs) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(message);
+    }
+    *out = lhs + rhs;
+    return Status::OK();
+}
+
 // Validates that [off, off+len) fits within [0, total).
 Status in_bounds(uint64_t off, uint64_t len, uint64_t total) {
     if (off > total || len > total - off) {
@@ -91,11 +99,12 @@ Status carve_region_slices(const WindowMeta& m, Slice dd_block, WindowSlices* ou
 }
 
 // Decodes window w from the fetched block (+ optional prx slice) and appends to out.
-Status append_window(const WindowSlices& ws, bool want_positions, DecodedPosting* out) {
+Status append_window(const WindowSlices& ws, uint32_t w, bool want_positions, DecodedPosting* out) {
     std::vector<uint32_t> docids;
     std::vector<std::vector<uint32_t>> pos;
     RETURN_IF_ERROR(decode_window_slices(ws.meta, ws.dd_region, ws.prx_window, want_positions,
                                          &docids, &pos));
+    RETURN_IF_ERROR(check_window_docids(docids, ws.meta, w));
     out->docids.insert(out->docids.end(), docids.begin(), docids.end());
     if (want_positions) {
         for (auto& v : pos) {
@@ -122,7 +131,8 @@ Status fetch_windowed_prelude(const LogicalIndexReader& idx, const DictEntry& en
     io::BatchRangeFetcher fetcher(idx.reader());
     const size_t h = fetcher.add(prelude_offset, entry.prelude_len);
     RETURN_IF_ERROR(fetcher.fetch());
-    return FrqPreludeReader::open(fetcher.get(h), prelude);
+    RETURN_IF_ERROR(FrqPreludeReader::open(fetcher.get(h), prelude));
+    return check_window_directory(*prelude, entry, idx.stats().doc_count);
 }
 
 Status windowed_window_range(const LogicalIndexReader& idx, const DictEntry& entry,
@@ -149,9 +159,10 @@ Status windowed_window_range(const LogicalIndexReader& idx, const DictEntry& ent
         return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
                 "windowed_posting: positions requested but prelude has none");
     }
-    const uint64_t prx_region_start =
-            idx.section_refs().posting_region.offset + prx_base + entry.prx_off_delta;
-    RETURN_IF_ERROR(in_bounds(meta.prx_off, meta.prx_len, entry.prx_len));
+    uint64_t prx_region_start = 0;
+    uint64_t prx_region_len = 0;
+    RETURN_IF_ERROR(idx.resolve_prx_window(entry, prx_base, &prx_region_start, &prx_region_len));
+    RETURN_IF_ERROR(in_bounds(meta.prx_off, meta.prx_len, prx_region_len));
     out->prx_off = prx_region_start + meta.prx_off;
     out->prx_len = meta.prx_len;
     return Status::OK();
@@ -194,9 +205,11 @@ Status fetch_blocks(const LogicalIndexReader& idx, const DictEntry& entry, uint6
                     size_t* dd_h, size_t* prx_h) {
     *dd_h = fetcher->add(g.dd_block_off, g.dd_block_len);
     if (want_positions) {
-        const uint64_t prx_region_start =
-                idx.section_refs().posting_region.offset + prx_base + entry.prx_off_delta;
-        *prx_h = fetcher->add(prx_region_start, entry.prx_len);
+        uint64_t prx_region_start = 0;
+        uint64_t prx_region_len = 0;
+        RETURN_IF_ERROR(
+                idx.resolve_prx_window(entry, prx_base, &prx_region_start, &prx_region_len));
+        *prx_h = fetcher->add(prx_region_start, prx_region_len);
     }
     return fetcher->fetch();
 }
@@ -236,7 +249,7 @@ Status read_windowed_posting(const LogicalIndexReader& idx, const DictEntry& ent
             ws.prx_window = prx_region.subslice(static_cast<size_t>(ws.meta.prx_off),
                                                 static_cast<size_t>(ws.meta.prx_len));
         }
-        RETURN_IF_ERROR(append_window(ws, want_positions, out));
+        RETURN_IF_ERROR(append_window(ws, w, want_positions, out));
     }
     return Status::OK();
 }
@@ -251,13 +264,75 @@ FrqRegionMeta dd_region_meta(const WindowMeta& meta) {
 
 Status prelude_abs_offset(const LogicalIndexReader& idx, const DictEntry& entry, uint64_t frq_base,
                           uint64_t* out) {
-    const uint64_t region = idx.section_refs().posting_region.offset;
-    if (frq_base > std::numeric_limits<uint64_t>::max() - region ||
-        entry.frq_off_delta > std::numeric_limits<uint64_t>::max() - region - frq_base) {
+    // The resolved window follows the prelude, so the prelude starts prelude_len bytes before it.
+    uint64_t frq_window = 0;
+    uint64_t frq_window_len = 0;
+    RETURN_IF_ERROR(idx.resolve_frq_window(entry, frq_base, &frq_window, &frq_window_len));
+    *out = frq_window - entry.prelude_len;
+    return Status::OK();
+}
+
+Status check_window_directory(const FrqPreludeReader& prelude, const DictEntry& entry,
+                              uint64_t doc_count) {
+    uint64_t frq_len = 0;
+    RETURN_IF_ERROR(checked_add(entry.prelude_len, prelude.dd_block_len(),
+                                "windowed_posting: windowed frq length overflow", &frq_len));
+    if (frq_len != entry.frq_len) {
         return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
-                "windowed_posting: prelude offset overflow");
+                "windowed_posting: windowed dd block does not tile entry");
     }
-    *out = region + frq_base + entry.frq_off_delta;
+    uint64_t dd_bytes = 0;
+    uint64_t prx_bytes = 0;
+    uint64_t docs = 0;
+    uint32_t previous_last_docid = 0;
+    for (uint32_t window = 0; window < prelude.n_windows(); ++window) {
+        WindowMeta meta;
+        RETURN_IF_ERROR(prelude.window(window, &meta));
+        if (meta.doc_count == 0 || meta.dd_off != dd_bytes || meta.prx_off != prx_bytes) {
+            return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                    "windowed_posting: non-contiguous window metadata");
+        }
+        if ((window == 0 && meta.win_base != 0) ||
+            (window != 0 &&
+             (meta.win_base != previous_last_docid || meta.last_docid <= previous_last_docid))) {
+            return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                    "windowed_posting: invalid window docid chain");
+        }
+        if (meta.last_docid >= doc_count) {
+            return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                    "windowed_posting: window last docid outside the document domain");
+        }
+        RETURN_IF_ERROR(checked_add(dd_bytes, meta.dd_disk_len,
+                                    "windowed_posting: window dd bytes overflow", &dd_bytes));
+        RETURN_IF_ERROR(checked_add(prx_bytes, meta.prx_len,
+                                    "windowed_posting: window prx bytes overflow", &prx_bytes));
+        RETURN_IF_ERROR(checked_add(docs, meta.doc_count,
+                                    "windowed_posting: window doc count overflow", &docs));
+        previous_last_docid = meta.last_docid;
+    }
+    if (dd_bytes != prelude.dd_block_len() || prx_bytes != entry.prx_len || docs != entry.df) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                "windowed_posting: window directory totals differ from the entry");
+    }
+    return Status::OK();
+}
+
+Status check_flat_docids(std::span<const uint32_t> docids, const DictEntry& entry,
+                         uint64_t doc_count) {
+    if (docids.size() != entry.df || docids.empty() || docids.back() >= doc_count) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                "windowed_posting: flat posting docids differ from the entry or leave the "
+                "document domain");
+    }
+    return Status::OK();
+}
+
+Status check_window_docids(std::span<const uint32_t> docids, const WindowMeta& meta, uint32_t w) {
+    if (docids.size() != meta.doc_count || docids.empty() || docids.back() != meta.last_docid ||
+        (w != 0 && docids.front() <= meta.win_base)) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                "windowed_posting: window docids differ from the window directory");
+    }
     return Status::OK();
 }
 

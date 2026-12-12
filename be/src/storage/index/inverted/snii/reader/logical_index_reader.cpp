@@ -25,6 +25,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <roaring/roaring.hh>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -33,10 +34,7 @@
 
 #include "common/compiler_util.h"
 #include "runtime/thread_context.h"
-#include "storage/index/inverted/snii/encoding/byte_source.h"
 #include "storage/index/inverted/snii/encoding/crc32c.h"
-#include "storage/index/inverted/snii/encoding/section_framer.h"
-#include "storage/index/inverted/snii/encoding/varint.h"
 #include "storage/index/inverted/snii/encoding/zstd_codec.h"
 #include "storage/index/inverted/snii/format/dict_block.h"
 #include "storage/index/inverted/snii/format/dict_block_directory.h"
@@ -224,38 +222,6 @@ Status validate_sparse_norms_region(io::FileReader* reader, const RegionRef& nor
     return Status::OK();
 }
 
-Status validate_null_bitmap_frame(Slice framed) {
-    ByteSource source(framed);
-    FramedSection section;
-    RETURN_IF_ERROR(SectionFramer::read(source, &section));
-    if (section.type != format::kNullBitmapSectionType) {
-        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
-                "logical_index: invalid null bitmap section type");
-    }
-    if (source.remaining() != 0) {
-        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
-                "logical_index: trailing null bitmap frame bytes");
-    }
-
-    // NullBitmapReader owns the Roaring validation. Parse only the two prefix
-    // varints here to pin the region to exactly one complete payload; otherwise
-    // a valid frame could silently carry ignored bytes after roaring_bytes.
-    ByteSource payload(section.payload);
-    uint64_t doc_count = 0;
-    RETURN_IF_ERROR(payload.get_varint64(&doc_count));
-    if (doc_count > std::numeric_limits<uint32_t>::max()) {
-        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
-                "logical_index: null bitmap doc count exceeds uint32");
-    }
-    uint64_t roaring_size = 0;
-    RETURN_IF_ERROR(payload.get_varint64(&roaring_size));
-    if (roaring_size != payload.remaining()) {
-        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
-                "logical_index: null bitmap payload length mismatch");
-    }
-    return Status::OK();
-}
-
 Status dict_block_memory_bytes(const BlockRef& ref, uint64_t* out) {
     if ((ref.flags & format::block_ref_flags::kZstd) == 0) {
         *out = ref.length;
@@ -357,7 +323,49 @@ Status slice_dict_block_in_region(const BlockRef& ref, const RegionRef& dict_reg
     *len = block_len;
     return Status::OK();
 }
+
+// A directory ref outside the dict region reads another index's block, and lookups answer from it.
+// The refs ascend without overlap, so the first and the last block bound them all.
+Status check_dict_blocks_in_region(const DictBlockDirectoryReader& dbd,
+                                   const RegionRef& dict_region) {
+    // An index without terms has no blocks.
+    if (dbd.n_blocks() == 0) {
+        return Status::OK();
+    }
+    BlockRef first {};
+    BlockRef last {};
+    RETURN_IF_ERROR(dbd.get(0, &first));
+    RETURN_IF_ERROR(dbd.get(dbd.n_blocks() - 1, &last));
+    // Neither end wraps: the directory bounds its refs and the region lies in the physical area.
+    if (first.offset < dict_region.offset ||
+        last.offset + last.length > dict_region.offset + dict_region.length) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                "logical_index: dict block outside the dict region");
+    }
+    return Status::OK();
+}
 } // namespace
+
+Status check_section_refs(const format::SectionRefs& sections, uint64_t sections_end) {
+    for (const RegionRef& section :
+         {sections.dict_region, sections.posting_region, sections.norms, sections.null_bitmap,
+          sections.bsbf, sections.sparse_norms, sections.dict_gram_summary}) {
+        if (section.offset > sections_end || section.length > sections_end - section.offset) {
+            return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                    "logical_index: section reference is outside the physical area");
+        }
+    }
+    return Status::OK();
+}
+
+Status LogicalIndexReader::check_dict_block(uint32_t ordinal, const BlockRef& ref,
+                                            const DictBlockReader& block) const {
+    if (block.n_entries() != ref.n_entries || !block.first_term_is(sti_.sample_term(ordinal))) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                "logical_index: dict block {} is not the block its directory entry names", ordinal);
+    }
+    return Status::OK();
+}
 
 Status LogicalIndexReader::resolve_batch_lookup_entries(
         const std::vector<std::string>& terms, const std::vector<BatchLookupCandidate>& candidates,
@@ -424,6 +432,7 @@ Status LogicalIndexReader::load_resident_dict_blocks() {
         RETURN_IF_ERROR(decompress_dict_block_payload(on_disk, ref, &block.bytes));
         RETURN_IF_ERROR(
                 DictBlockReader::open(Slice(block.bytes), tier_, has_positions_, &block.reader));
+        RETURN_IF_ERROR(check_dict_block(ord, ref, block.reader));
         resident_dict_blocks_.push_back(std::move(block));
     }
     return Status::OK();
@@ -454,6 +463,7 @@ Status LogicalIndexReader::dict_block_reader_for_ordinal(
         auto block = std::make_shared<DecodedDictBlock>();
         RETURN_IF_ERROR(open_dict_block(reader_, ref, tier_, has_positions_, &block->bytes,
                                         &block->reader));
+        RETURN_IF_ERROR(check_dict_block(ordinal, ref, block->reader));
         *slot = std::move(block);
         return Status::OK();
     };
@@ -503,7 +513,7 @@ Status LogicalIndexReader::load_resident_bsbf() {
 }
 
 Status LogicalIndexReader::open(io::FileReader* file_reader, Slice core_frame, Slice sti_blob,
-                                Slice dbd_blob, LogicalIndexReader* out,
+                                Slice dbd_blob, uint64_t sections_end, LogicalIndexReader* out,
                                 LogicalIndexOpenMode open_mode) {
     if (out == nullptr) {
         return Status::Error<ErrorCode::INVALID_ARGUMENT, false>("logical_index: null out");
@@ -521,6 +531,7 @@ Status LogicalIndexReader::open(io::FileReader* file_reader, Slice core_frame, S
     candidate.reader_ = file_reader;
     candidate.open_mode_ = open_mode;
     RETURN_IF_ERROR(format::decode_core_metadata(core_frame, &candidate.core_));
+    RETURN_IF_ERROR(check_section_refs(candidate.core_.section_refs, sections_end));
     candidate.tier_ = format::tier_of(candidate.core_.index_config);
     candidate.has_positions_ = format::has_positions(candidate.core_.index_config);
     size_t norms_length = 0;
@@ -566,6 +577,8 @@ Status LogicalIndexReader::open(io::FileReader* file_reader, Slice core_frame, S
         return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
                 "logical_index: sampled-term index and block directory count mismatch");
     }
+    RETURN_IF_ERROR(
+            check_dict_blocks_in_region(candidate.dbd_, candidate.core_.section_refs.dict_region));
     if (open_mode == LogicalIndexOpenMode::kQuery) {
         RETURN_IF_ERROR(candidate.load_resident_dict_blocks());
     }
@@ -735,13 +748,36 @@ Status LogicalIndexReader::read_null_docids(
         return Status::OK();
     }
     out->reserve(null_bitmap_reader.null_count());
+    // The docids come in ascending order, so the last one bounds them all.
     null_bitmap_reader.append_docids(*out);
-    for (uint32_t docid : *out) {
-        if (docid >= stats().doc_count) {
+    if (!out->empty()) {
+        if (Status status = check_last_null_row(out->back()); !status.ok()) {
             out->clear();
-            return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
-                    "logical_index: null docid outside document domain");
+            return status;
         }
+    }
+    return Status::OK();
+}
+
+Status LogicalIndexReader::read_null_bitmap(roaring::Roaring* out) const {
+    *out = roaring::Roaring();
+    format::NullBitmapReader null_bitmap_reader;
+    bool present = false;
+    RETURN_IF_ERROR(open_null_bitmap(NullDocidsDecodeReservation(), &null_bitmap_reader, &present));
+    if (!present) {
+        return Status::OK();
+    }
+    null_bitmap_reader.copy_to(out);
+    if (!out->isEmpty()) {
+        RETURN_IF_ERROR(check_last_null_row(out->maximum()));
+    }
+    return Status::OK();
+}
+
+Status LogicalIndexReader::check_last_null_row(uint32_t last_null_row) const {
+    if (last_null_row >= stats().doc_count) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                "logical_index: null docid outside document domain");
     }
     return Status::OK();
 }
@@ -772,15 +808,15 @@ Status LogicalIndexReader::open_null_bitmap(const NullDocidsDecodeReservation& r
         return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
                 "logical_index: short null bitmap read");
     }
-    RETURN_IF_ERROR(validate_null_bitmap_frame(Slice(bytes)));
-
-    uint64_t decoded_memory_bytes = 0;
-    RETURN_IF_ERROR(
-            format::NullBitmapReader::decoded_memory_bytes(Slice(bytes), &decoded_memory_bytes));
+    // NullBitmapReader checks the frame (crc32c, type, lengths) and the Roaring payload. The
+    // decoded size takes one more parse, so only a caller that reserves memory first pays it:
+    // read_null_bitmap parses the frame once, compaction and the sparse norms load twice.
     if (reserve_decode) {
+        uint64_t decoded_memory_bytes = 0;
+        RETURN_IF_ERROR(format::NullBitmapReader::decoded_memory_bytes(Slice(bytes),
+                                                                       &decoded_memory_bytes));
         RETURN_IF_ERROR(reserve_decode(decoded_memory_bytes));
     }
-
     RETURN_IF_ERROR(format::NullBitmapReader::open(Slice(bytes), out));
     if (out->doc_count() != stats().doc_count) {
         return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
@@ -1105,6 +1141,8 @@ Status LogicalIndexReader::consume_lookup_wave(BatchLookupState* state,
         }
         DictBlockReader block_reader;
         RETURN_IF_ERROR(DictBlockReader::open(payload, tier_, has_positions_, &block_reader));
+        RETURN_IF_ERROR(check_dict_block(state->groups_[block.group_index].ordinal, block.ref,
+                                         block_reader));
         RETURN_IF_ERROR(resolve_batch_lookup_entries(*state->terms_, state->candidates_,
                                                      state->groups_[block.group_index],
                                                      block_reader, state->results_));

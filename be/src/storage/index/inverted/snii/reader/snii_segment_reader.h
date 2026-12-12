@@ -166,13 +166,15 @@ public:
 private:
     // One kept index of a rewrite snapshot; see the .cpp for the contract.
     Status load_inherited_index(const LogicalIndexKey& key, uint64_t segment_doc_count,
-                                uint64_t metadata_area_begin, InheritedLogicalIndex* const out,
+                                InheritedLogicalIndex* const out,
                                 uint64_t* const physical_prefix_end) const;
 
     io::FileReader* reader_ = nullptr;
     // Start of the raw metadata directory. Together with the directory entries it
     // bounds the metadata area, which is where the physical section area ends.
     uint64_t directory_offset_ = 0;
+    // Where the first text metadata group begins: every text section ends at or before it.
+    uint64_t metadata_area_begin_ = 0;
     format::MetadataDirectory directory_;
 };
 
