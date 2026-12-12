@@ -140,7 +140,7 @@ class DeltaLakeDeleteCommitTest extends DeltaLakeWriteTestBase {
     private DeltaLakeConnectorTransaction transaction(Snapshot snapshot) throws Exception {
         var txn = new DeltaLakeConnectorTransaction(1, runtime, QUERY);
         txn.beginRowDelete(snapshot, null, new DeltaLakeUnityCatalog.WriteStorage(
-                        runtime.engine, runtime.fileIO(), Map.of()),
+                        runtime.engine, runtime.fileIO(), Map.of()), null,
                 DeltaLakeStatementScope.ReadFence.NONE, reports(), invalidations::incrementAndGet);
         return txn;
     }
@@ -273,7 +273,8 @@ class DeltaLakeDeleteCommitTest extends DeltaLakeWriteTestBase {
         var accepted = reports();
         accepted.add(first);
         accepted.add(second);
-        var changes = DeltaKernelCompat.rowDelete(runtime.engine, base, accepted, Map.of(), Map.of(), path -> path);
+        var changes = DeltaKernelCompat.rowDelete(runtime.engine, base, accepted, Map.of(), Map.of(),
+                path -> path, () -> false);
         var receipt = new DeltaLakeCommitReceipt(DeltaKernelCompat.filesystemCommitSource(base.getPath()),
                 DeltaKernelCompat.commitProbe(null, changes, Set.of()));
         var old = Map.of("storageType", "i", "pathOrInlineDv", Base85Codec.encodeBytes(OLD),

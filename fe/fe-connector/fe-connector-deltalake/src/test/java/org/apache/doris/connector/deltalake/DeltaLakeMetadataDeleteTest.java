@@ -244,7 +244,7 @@ class DeltaLakeMetadataDeleteTest extends DeltaLakeWriteTestBase {
                 .orElseThrow();
         var txn = new DeltaLakeConnectorTransaction(1, runtime, QUERY);
         txn.beginMetadataDelete(base, removals, null, new DeltaLakeUnityCatalog.WriteStorage(
-                        runtime.engine, runtime.fileIO(), Map.of()),
+                        runtime.engine, runtime.fileIO(), Map.of()), null,
                 DeltaLakeStatementScope.ReadFence.NONE, invalidations::incrementAndGet);
         return txn;
     }

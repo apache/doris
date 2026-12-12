@@ -132,6 +132,8 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
         Snapshot base = deleteSnapshot(session, table, WriteOperation.DELETE);
         DeltaLakeWritePlanProvider.verifyBinding(table, base, boundWriteMetadataIdentity);
         var proof = new DeltaLakeMetadataDelete(base, DeltaLakePartitionValues.sessionZone(session), predicate.get());
+        var scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
+        scan.recordPredicate(proof);
         var selection = runtime.execute(() -> DeltaKernelCompat.metadataDelete(runtime.engine(table.reference()),
                 base, proof, isCancelled));
         if (selection.isEmpty()) {
@@ -146,7 +148,7 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
         // unknown result must propagate to the caller, never trigger a second row-level DELETE.
         try (var txn = new DeltaLakeConnectorTransaction(0, runtime, session.getQueryId())) {
             var storage = runtime.execute(() -> runtime.writeStorage(table.reference()));
-            txn.beginMetadataDelete(base, removals, table, storage,
+            txn.beginMetadataDelete(base, removals, table, storage, scan,
                     DeltaLakeStatementScope.readFence(session, table, runtime),
                     () -> metaCache.invalidateTable(table.getDatabase(), table.getTable()));
             txn.commit();

@@ -79,7 +79,7 @@ class DeltaLakeCowDeleteTest extends DeltaLakeWriteTestBase {
         var reports = new DeltaLakeDeleteReports(base.getPath(), QUERY, Map.of(SOURCE, target), 0,
                 DeltaLakeWriteSchema.from(base), DeltaKernelCompat.changeDataFeedEnabled(base));
         txn.beginRowDelete(snapshot, null, new DeltaLakeUnityCatalog.WriteStorage(
-                        runtime.engine, runtime.fileIO(), Map.of()),
+                        runtime.engine, runtime.fileIO(), Map.of()), null,
                 DeltaLakeStatementScope.ReadFence.NONE, reports, invalidations::incrementAndGet);
         return txn;
     }
@@ -186,7 +186,7 @@ class DeltaLakeCowDeleteTest extends DeltaLakeWriteTestBase {
         reports.validateComplete();
         String path = cdc.getFilePath().substring(base.getPath().length() + 1);
         var changes = DeltaKernelCompat.rowDelete(runtime.engine, base, reports, Map.of(), Map.of(path, cdc),
-                value -> value);
+                value -> value, () -> false);
         var receipt = new DeltaLakeCommitReceipt(DeltaKernelCompat.filesystemCommitSource(base.getPath()),
                 DeltaKernelCompat.commitProbe(null, changes, java.util.Set.of()));
         var info = Map.of("commitInfo", Map.of("txnId", "mine"));

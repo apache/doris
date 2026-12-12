@@ -119,6 +119,12 @@ final class DeltaLakeMetadataDelete {
         test = compile(predicate);
     }
 
+    // A new file may have any data values. Only physical partition constants can exclude
+    // it from the read domain, even if the old file statistics happened to be disjoint.
+    boolean mayMatchPartition(Map<String, String> partitions) {
+        return test.apply(new File(partitions, null, -1, -1)).yes;
+    }
+
     /** Empty means a row scan is required, zero means this file cannot match. */
     OptionalLong deletedRows(Map<String, String> partitions, String statsJson, long deleted) {
         JsonNode stats;

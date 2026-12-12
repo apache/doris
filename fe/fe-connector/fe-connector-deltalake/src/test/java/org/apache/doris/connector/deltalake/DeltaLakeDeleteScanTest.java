@@ -148,9 +148,15 @@ class DeltaLakeDeleteScanTest extends DeltaLakeWriteTestBase {
                     () -> scan.planScan(session, scanRequest.countPushdown(true).build()));
             Assertions.assertTrue(scan.planScan(session, scanRequest.countPushdown(false)
                     .partitionsPrunedToEmpty(true).build()).isEmpty());
-            Assertions.assertTrue(DeltaLakeStatementScope.deleteScan(session, table, runtime).candidates().isEmpty());
-            Assertions.assertThrows(DorisConnectorException.class,
-                    () -> scan.planScan(session, scanRequest.partitionsPrunedToEmpty(false).build()));
+            var target = DeltaLakeStatementScope.deleteScan(session, table, runtime);
+            Assertions.assertTrue(target.candidates().isEmpty());
+            Assertions.assertEquals(1, scan.planScan(session,
+                    scanRequest.partitionsPrunedToEmpty(false).build()).size());
+            Assertions.assertEquals(1, target.candidates().size());
+            var file = target.candidates().values().iterator().next();
+            var conflicting = Map.of(file.getOriginalFilePath(), file.deepCopy().setFileSize(file.getFileSize() + 1));
+            Assertions.assertThrows(DorisConnectorException.class, () -> target.complete(conflicting, null));
+            Assertions.assertEquals(25, target.candidates().get(file.getOriginalFilePath()).getFileSize());
             for (var invalid : List.of(table.asSystemTable(DeltaLakeTableKind.FILES), table.withTimeTravel(true))) {
                 Assertions.assertThrows(DorisConnectorException.class,
                         () -> metadata.validateRowLevelDmlMode(session, invalid, WriteOperation.DELETE));

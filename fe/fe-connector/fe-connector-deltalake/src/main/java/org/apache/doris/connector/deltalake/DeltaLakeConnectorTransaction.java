@@ -73,6 +73,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     private static final Logger LOG = LogManager.getLogger(DeltaLakeConnectorTransaction.class);
     private static final int MAX_APPEND_RETRIES = 10;
     private static final int MAX_OVERWRITE_RETRIES = 5;
+    private static final int MAX_DELETE_RETRIES = 5;
     private static final String HEX_HALF = "(?:0|[1-9a-f][0-9a-f]{0,15})";
     private static final Pattern QUERY_ID = Pattern.compile(HEX_HALF + "-" + HEX_HALF);
     private static final Pattern MAPPED_DIRECTORY = Pattern.compile("[0-9a-f]{2}");
@@ -91,6 +92,8 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     private DeltaLakeWriteSchema schema;
     private DeltaLakeOverwrite overwrite;
     private DeltaKernelCompat.DeleteFiles delete;
+    private DeltaLakeDeleteScan deleteScan;
+    private DeltaLakeDeleteConflictChecker conflictChecker;
     private DeltaLakeDeleteReports deleteReports;
     private boolean invalidDeleteReport;
     private DeltaLakeStatementScope.ReadFence readFence = DeltaLakeStatementScope.ReadFence.NONE;
@@ -143,19 +146,21 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     }
 
     synchronized void beginMetadataDelete(Snapshot snapshot, DeltaKernelCompat.DeleteFiles removals,
-            DeltaLakeTableHandle table, DeltaLakeUnityCatalog.WriteStorage storage,
+            DeltaLakeTableHandle table, DeltaLakeUnityCatalog.WriteStorage storage, DeltaLakeDeleteScan scan,
             DeltaLakeStatementScope.ReadFence readFence, Runnable invalidateCaches) {
         beginWrite(snapshot, null, snapshot.getPath(), null, table, storage, readFence, invalidateCaches);
         delete = removals;
+        deleteScan = scan;
         rows = removals.affectedRows();
     }
 
     synchronized void beginRowDelete(Snapshot snapshot, DeltaLakeTableHandle table,
-            DeltaLakeUnityCatalog.WriteStorage storage, DeltaLakeStatementScope.ReadFence readFence,
-            DeltaLakeDeleteReports reports, Runnable invalidateCaches) {
+            DeltaLakeUnityCatalog.WriteStorage storage, DeltaLakeDeleteScan scan,
+            DeltaLakeStatementScope.ReadFence readFence, DeltaLakeDeleteReports reports, Runnable invalidateCaches) {
         beginWrite(snapshot, reports.rewriteSchema(), snapshot.getPath(), null, table, storage, readFence,
                 invalidateCaches);
         deleteReports = reports;
+        deleteScan = scan;
     }
 
     @Override
@@ -350,7 +355,8 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                 }
             }
             delete = DeltaKernelCompat.rowDelete(engine, base, deleteReports, files, changeFiles,
-                    runtime.storageContext.getStorageContext()::normalizeStorageUri);
+                    runtime.storageContext.getStorageContext()::normalizeStorageUri,
+                    () -> Thread.currentThread().isInterrupted() || deleteScan != null && deleteScan.isCancelled());
         }
         for (TDeltaLakeCommitData file : com.google.common.collect.Iterables.concat(
                 files.values(), changeFiles.values())) {
@@ -385,7 +391,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                     ? DeltaKernelCompat.filesystemCommitSource(base.getPath())
                     : runtime.resolver.commitSource(table.getDatabase(), table.getTable(), table.reference()),
                     DeltaKernelCompat.commitProbe(probe, removals, files.keySet()));
-            Attempts attempts = new Attempts(base.getCommitter(), receipt);
+            Attempts attempts = new Attempts(base.getCommitter(), receipt, DeltaKernelCompat.tableId(base));
             TransactionCommitResult result;
             try {
                 var write = DeltaKernelCompat.prepareWrite(engine, attempt, attempts, files.values(), removals,
@@ -445,7 +451,25 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     private Snapshot rebase(Snapshot attempt, Snapshot latest, DeltaKernelCompat.FileRemovals removals,
             String fingerprint, int retries) throws IOException {
         if (delete != null) {
-            throw new DorisConnectorException("Concurrent table change during Delta DELETE; retry the statement");
+            delete.checkCancelled();
+            if (retries >= MAX_DELETE_RETRIES) {
+                throw new DorisConnectorException("Delta DELETE exhausted " + retries
+                        + " retries at version " + latest.getVersion());
+            }
+            // The locator itself reads the target. Keep version validation, but handle
+            // additional self-reads separately from an ordinary position scan.
+            readFence.isSelfRead(base.getVersion());
+            if (deleteScan == null || latest.getVersion() <= attempt.getVersion()
+                    || !fingerprint.equals(DeltaKernelCompat.writeFingerprint(latest))) {
+                throw new DorisConnectorException("Concurrent table change during Delta DELETE at version "
+                        + latest.getVersion() + ". Retry the statement");
+            }
+            if (conflictChecker == null) {
+                conflictChecker = new DeltaLakeDeleteConflictChecker(delete, deleteScan.readSet());
+            }
+            conflictChecker.check(storage.engine(), attempt, latest,
+                    commitRange(attempt.getVersion() + 1, latest.getVersion()));
+            return latest;
         }
         int maxRetries = overwrite == null ? MAX_APPEND_RETRIES : MAX_OVERWRITE_RETRIES;
         if (retries == maxRetries) {
@@ -480,18 +504,18 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         }
         // From this point every exception, including an unreadable or compacted log, preserves the files.
         finish(State.STATE_UNKNOWN);
-        Set<Long> versions = attempts.uncertainVersions;
+        Set<Attempt> versions = attempts.uncertainVersions;
         if (versions.isEmpty() && reportedUnknown) {
             // An explicit unknown outcome takes precedence over the committer's conflict flags.
             versions = attempts.attemptedVersions;
         }
         long winner = -1;
         boolean complete = !versions.isEmpty();
-        for (long version : ImmutableList.copyOf(versions).reverse()) {
+        for (Attempt attempt : ImmutableList.copyOf(versions).reverse()) {
             try {
-                var receipt = attempts.receipt.verify(engine, version, attempts.txnId, DeltaKernelCompat.tableId(base));
+                var receipt = attempt.verify(engine);
                 if (receipt.verdict() == DeltaLakeCommitReceipt.Verdict.OWN) {
-                    winner = version;
+                    winner = attempt.version();
                     break;
                 }
                 if (receipt.verdict() == DeltaLakeCommitReceipt.Verdict.UNKNOWN) {
@@ -626,34 +650,45 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         return false;
     }
 
+    // Never verify an earlier uncertain attempt using the most recent transaction ID.
+    private record Attempt(long version, String txnId, String tableId, DeltaLakeCommitReceipt receipt) {
+        DeltaLakeCommitReceipt.Result verify(Engine engine) {
+            return receipt.verify(engine, version, txnId, tableId);
+        }
+    }
+
     private static final class Attempts implements Committer {
         private final Committer delegate;
         private final DeltaLakeCommitReceipt receipt;
-        private String txnId;
+        private final String tableId;
         private long confirmedWinner = -1;
         private Exception unknown;
-        private final Set<Long> attemptedVersions = new LinkedHashSet<>();
-        private final Set<Long> uncertainVersions = new LinkedHashSet<>();
+        private final Set<Attempt> attemptedVersions = new LinkedHashSet<>();
+        private final Set<Attempt> uncertainVersions = new LinkedHashSet<>();
 
-        Attempts(Committer delegate, DeltaLakeCommitReceipt receipt) {
+        Attempts(Committer delegate, DeltaLakeCommitReceipt receipt, String tableId) {
             this.delegate = delegate;
             this.receipt = receipt;
+            this.tableId = tableId;
         }
 
         @Override
         public CommitResponse commit(Engine engine, CloseableIterator<Row> actions, CommitMetadata metadata)
                 throws CommitFailedException {
-            txnId = DeltaKernelCompat.transactionId(metadata);
             long version = metadata.getVersion();
-            attemptedVersions.add(version);
-            boolean newlyUncertain = uncertainVersions.add(version);
+            if (!tableId.equals(DeltaKernelCompat.effectiveTableId(metadata))) {
+                throw new CommitFailedException(false, false, "Delta table was replaced before publication");
+            }
+            var attempt = new Attempt(version, DeltaKernelCompat.transactionId(metadata), tableId, receipt);
+            attemptedVersions.add(attempt);
+            boolean newlyUncertain = uncertainVersions.add(attempt);
             try {
                 CommitResponse response = delegate.commit(engine, actions, metadata);
                 confirmedWinner = version;
                 return response;
             } catch (CommitFailedException e) {
                 if (e.isConflict()) {
-                    var result = receipt.verify(engine, version, txnId, DeltaKernelCompat.effectiveTableId(metadata));
+                    var result = attempt.verify(engine);
                     if (result.verdict() == DeltaLakeCommitReceipt.Verdict.OWN) {
                         confirmedWinner = version;
                         throw new DeltaLakeCommitReceipt.Stop(e, result);
@@ -664,7 +699,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                         throw stop;
                     }
                     if (newlyUncertain) {
-                        uncertainVersions.remove(version);
+                        uncertainVersions.remove(attempt);
                     }
                 }
                 throw e;
@@ -756,6 +791,8 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         schema = null;
         overwrite = null;
         delete = null;
+        deleteScan = null;
+        conflictChecker = null;
         deleteReports = null;
         readFence = DeltaLakeStatementScope.ReadFence.NONE;
         invalidate = null;

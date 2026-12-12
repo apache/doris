@@ -555,6 +555,10 @@ final class DeltaKernelCompat {
     static void validateDelete(Snapshot snapshot, DeltaLakeCatalogType type) {
         checkAppendOnly(snapshot.getMetadata(), true);
         validateAppend(snapshot, type);
+        String isolation = snapshot.getTableProperties().getOrDefault("delta.isolationLevel", "Serializable");
+        if (!"Serializable".equalsIgnoreCase(isolation)) {
+            throw new DorisConnectorException("Unsupported Delta DELETE isolation level: " + isolation);
+        }
         // Kernel 4.4.1 always assigns ranges when the protocol supports row tracking.
         // Spark can suspend range assignment while removing the feature.
         if (Boolean.parseBoolean(snapshot.getTableProperties().get("delta.rowTrackingSuspended"))) {
@@ -998,8 +1002,9 @@ final class DeltaKernelCompat {
 
     static DeleteFiles rowDelete(Engine engine, Snapshot base, DeltaLakeDeleteReports reports,
             Map<String, TDeltaLakeCommitData> files, Map<String, TDeltaLakeCommitData> changeFiles,
-            Function<String, String> normalize) throws IOException {
-        var result = new DeleteFiles(base, () -> Thread.currentThread().isInterrupted());
+            Function<String, String> normalize, BooleanSupplier cancelled) throws IOException {
+        var result = new DeleteFiles(base, cancelled);
+        result.checkCancelled();
         reports.vectors().keySet().forEach(path -> result.outputs.add(outputKey(new Path(path).toUri())));
         files.forEach((relative, file) -> {
             result.newData.add(appendPath(relative));
@@ -1008,13 +1013,13 @@ final class DeltaKernelCompat {
         changeFiles.values().forEach(file -> result.outputs.add(outputKey(new Path(file.getFilePath()).toUri())));
         var pending = new HashSet<>(reports.changes().keySet());
         visitFiles(engine, base, add -> {
+            result.checkCancelled();
             if (result.referencesOutput(add.toRow())) {
                 throw new DorisConnectorException("Delta DELETE output already belongs to a live file: "
                         + add.getPath());
             }
             return reports.changes().containsKey(add.getPath());
         }, add -> {
-            result.checkCancelled();
             String path = add.getPath();
             var target = reports.target(path);
             var change = reports.changes().get(path);
@@ -1766,6 +1771,10 @@ final class DeltaKernelCompat {
         // Compare log and Hadoop storage spellings without interpreting percent escapes twice.
         return "s3a".equalsIgnoreCase(path.getScheme())
                 ? URI.create("s3:" + path.getRawSchemeSpecificPart()).normalize() : path.normalize();
+    }
+
+    static URI logicalFileUri(String root, String path) {
+        return outputKey(new Path(new Path(root), new Path(URI.create(path))).toUri());
     }
 
     static String dataPath(String tablePath, String encodedPath) {

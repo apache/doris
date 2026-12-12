@@ -19,6 +19,7 @@ package org.apache.doris.connector.deltalake;
 
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorTaskScheduler;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
@@ -28,8 +29,10 @@ import org.apache.doris.thrift.TDeltaLakeFileDesc;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.data.Row;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -50,6 +53,10 @@ final class DeltaLakeDeleteScan {
     private final long catalogId;
     private final DeltaLakeTableHandle target;
     private final long version;
+    private final ConnectorTaskScheduler tasks;
+    private final List<DeltaLakeMetadataDelete> filters = new ArrayList<>();
+    private DeltaLakeMetadataDelete statementPredicate;
+    private boolean unfiltered;
     private volatile boolean additionalRead;
     private volatile Map<String, TDeltaLakeDeleteTargetFile> candidates;
 
@@ -57,6 +64,13 @@ final class DeltaLakeDeleteScan {
         catalogId = session.getCatalogId();
         this.target = target;
         version = snapshot.getVersion();
+        // StmtExecutor closes the query task groups on cancellation, including while
+        // FE is publishing a finished BE write. Split completion alone is not cancellation.
+        tasks = session.getTaskScheduler(ConnectorTaskScheduler.Stage.METADATA);
+    }
+
+    boolean isCancelled() {
+        return tasks.isClosed();
     }
 
     boolean owns(ConnectorSession session, DeltaLakeTableHandle handle) {
@@ -82,11 +96,42 @@ final class DeltaLakeDeleteScan {
         return additionalRead;
     }
 
-    synchronized void complete(Map<String, TDeltaLakeDeleteTargetFile> files) {
-        if (candidates != null && !candidates.equals(files)) {
-            throw new DorisConnectorException("Conflicting Delta DELETE target scans for " + target.getPath());
+    synchronized void complete(Map<String, TDeltaLakeDeleteTargetFile> files, DeltaLakeMetadataDelete filter) {
+        if (candidates != null) {
+            Map<String, TDeltaLakeDeleteTargetFile> union = new HashMap<>(candidates);
+            files.forEach((path, file) -> {
+                var previous = union.putIfAbsent(path, file);
+                if (previous != null && !previous.equals(file)) {
+                    throw new DorisConnectorException("Conflicting Delta DELETE target scans for " + path);
+                }
+            });
+            files = union;
         }
         candidates = Collections.unmodifiableMap(files);
+        if (filter == null) {
+            unfiltered = true;
+        } else {
+            filters.add(filter);
+        }
+    }
+
+    synchronized void recordPredicate(DeltaLakeMetadataDelete predicate) {
+        statementPredicate = predicate;
+    }
+
+    synchronized DeltaLakeDeleteConflictChecker.ReadSet readSet() {
+        var paths = candidates == null ? Collections.<String>emptySet() : candidates.keySet();
+        // The complete predicate covers the original target even if metadata proof fell back.
+        // Scan filters are necessary conditions only. Use their union, never the list of
+        // existing partitions selected by pruning, which can omit newly created partitions.
+        if (statementPredicate != null) {
+            return new DeltaLakeDeleteConflictChecker.ReadSet(paths, statementPredicate::mayMatchPartition,
+                    additionalRead);
+        }
+        var ranges = List.copyOf(filters);
+        return new DeltaLakeDeleteConflictChecker.ReadSet(paths, unfiltered || ranges.isEmpty()
+                ? values -> true : values -> ranges.stream().anyMatch(filter -> filter.mayMatchPartition(values)),
+                additionalRead);
     }
 
     Map<String, TDeltaLakeDeleteTargetFile> candidates() {

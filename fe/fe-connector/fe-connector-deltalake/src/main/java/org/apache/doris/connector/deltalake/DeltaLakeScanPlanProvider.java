@@ -378,7 +378,8 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
             List<ConnectorScanRange> ranges = planRanges(session, request, handle, snapshot, metrics, files);
             DeltaLakeScanPlanMemo.checkCancelled(request.getScanContext());
             if (target != null) {
-                target.complete(files);
+                target.complete(files, request.getFilter().map(expression -> new DeltaLakeMetadataDelete(
+                        snapshot, DeltaLakePartitionValues.sessionZone(session), expression)).orElse(null));
             }
             metrics.complete();
             return new DeltaLakeScanPlanMemo.Plan(ranges, metrics.result());
