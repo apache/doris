@@ -62,6 +62,7 @@
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_jsonb.h"
 #include "core/data_type/data_type_nullable.h"
@@ -1063,6 +1064,58 @@ Status VariantCompactionUtil::get_compaction_typed_columns(
     return Status::OK();
 }
 
+namespace {
+
+DataTypePtr replace_compaction_decimal_leaf(const DataTypePtr& type, const DataTypePtr& leaf) {
+    // Preserve every ARRAY and Nullable wrapper when widening or replacing the decimal leaf.
+    const auto nested = remove_nullable(type);
+    const auto* array = typeid_cast<const DataTypeArray*>(nested.get());
+    DataTypePtr result = array ? std::make_shared<DataTypeArray>(replace_compaction_decimal_leaf(
+                                         array->get_nested_type(), leaf))
+                               : leaf;
+    return type->is_nullable() ? make_nullable(result) : result;
+}
+
+DataTypePtr get_compaction_subcolumn_type(const DataTypes& types) {
+    DataTypePtr common_type;
+    get_least_supertype_jsonb(types, &common_type);
+    const auto common_leaf = remove_nullable(get_base_type_of_array(common_type));
+    const auto primitive = common_leaf->get_primitive_type();
+    // The generic merge supplies the shape and resolves mixed types. A decimal leaf can still
+    // hide differing precision and scale, such as DECIMAL(38, 2) and DECIMAL(38, 4).
+    if (!is_decimalv3(primitive) || primitive == TYPE_DECIMAL256) {
+        return common_type;
+    }
+
+    UInt32 scale = 0;
+    UInt32 integer_digits = 0;
+    for (const auto& type : types) {
+        const auto decimal = remove_nullable(get_base_type_of_array(type));
+        // The generic merge skips Nothing, including an array with only null elements.
+        if (decimal->get_primitive_type() == INVALID_TYPE) {
+            continue;
+        }
+        DCHECK_EQ(decimal->get_primitive_type(), primitive);
+        const auto decimal_scale = decimal->get_scale();
+        scale = std::max(scale, decimal_scale);
+        integer_digits = std::max(integer_digits, decimal->get_precision() - decimal_scale);
+    }
+
+    const UInt32 precision = integer_digits + scale;
+    // The example above needs 40 digits. JSONB preserves each value's scale when Decimal128
+    // cannot hold the full range of both inputs.
+    if (precision > max_decimal_precision<TYPE_DECIMAL128I>()) {
+        return replace_compaction_decimal_leaf(common_type, std::make_shared<DataTypeJsonb>());
+    }
+    // The existing type already covers every input when both parameters match.
+    if (precision == common_leaf->get_precision() && scale == common_leaf->get_scale()) {
+        return common_type;
+    }
+    return replace_compaction_decimal_leaf(common_type, create_decimal(precision, scale, false));
+}
+
+} // namespace
+
 Status VariantCompactionUtil::get_compaction_nested_columns(
         const std::unordered_set<PathInData, PathInData::Hash>& nested_paths,
         const PathToDataTypes& path_to_data_types, const TabletColumnPtr parent_column,
@@ -1073,8 +1126,7 @@ Status VariantCompactionUtil::get_compaction_nested_columns(
         if (find_data_types == path_to_data_types.end() || find_data_types->second.empty()) {
             return Status::InternalError("Nested path {} has no data type", path.get_path());
         }
-        DataTypePtr data_type;
-        get_least_supertype_jsonb(find_data_types->second, &data_type);
+        auto data_type = get_compaction_subcolumn_type(find_data_types->second);
 
         const std::string& column_name = parent_column->name_lower_case() + "." + path.get_path();
         PathInDataBuilder full_path_builder;
@@ -1145,8 +1197,7 @@ void VariantCompactionUtil::get_compaction_subcolumns_from_subpaths(
         }
         // normal case: the subcolumn type can be calculated from the data types in segments
         else {
-            DataTypePtr data_type;
-            get_least_supertype_jsonb(find_data_types->second, &data_type);
+            auto data_type = get_compaction_subcolumn_type(find_data_types->second);
             TabletColumn sub_column =
                     get_column_by_type(data_type, column_name,
                                        ExtraInfo {.unique_id = -1,
@@ -1174,8 +1225,7 @@ void VariantCompactionUtil::get_compaction_subcolumns_from_data_types(
         if (data_types.empty() || path.empty() || path.get_is_typed() || path.has_nested_part()) {
             continue;
         }
-        DataTypePtr data_type;
-        get_least_supertype_jsonb(data_types, &data_type);
+        auto data_type = get_compaction_subcolumn_type(data_types);
         auto column_name = parent_column->name_lower_case() + "." + path.get_path();
         auto column_path = make_full_subcolumn_path(parent_column, path.get_path());
         TabletColumn sub_column =
