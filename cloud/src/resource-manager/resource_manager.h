@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <bthread/mutex.h>
 #include <gen_cpp/cloud.pb.h>
 
 #include <map>
@@ -237,6 +238,9 @@ private:
 
     MultiVersionStatus get_instance_multi_version_status(std::string_view instance_id) const;
 
+    // Serializes refresh_instance(instance_id) KV reads and cache publication;
+    // never acquired by hot-path readers on mtx_. Lock order: refresh_mtx_ -> mtx_.
+    bthread::Mutex refresh_mtx_;
     mutable std::shared_mutex mtx_;
     // cloud_unique_id -> NodeInfo
     std::multimap<std::string, NodeInfo> node_info_;
