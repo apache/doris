@@ -30,9 +30,12 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_struct.h"
 #include "core/string_buffer.hpp"
 #include "exec/common/hash_table/phmap_fwd_decl.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
@@ -241,6 +244,149 @@ TEST_P(DistinctMergeDispatchTest, GenericStringStateOwnsKeysAfterInputBufferIsRe
 }
 
 INSTANTIATE_TEST_SUITE_P(NullImplementations, DistinctMergeDispatchTest, testing::Bool());
+
+TEST(AggregateFunctionDistinctGenericMemoryTest, DuplicateSingleStringDoesNotGrowArena) {
+    auto input = ColumnString::create();
+    const std::string value(1024, 'x');
+    input->insert_data(value.data(), value.size());
+    const IColumn* columns[] = {input.get()};
+
+    Arena arena;
+    AggregateFunctionDistinctSingleGenericData<false> state;
+    state.add(columns, 1, 0, arena);
+    const size_t used_after_first_value = arena.used_size();
+    state.add(columns, 1, 0, arena);
+    EXPECT_EQ(state.data.size(), 1);
+    EXPECT_EQ(arena.used_size(), used_after_first_value);
+
+    AggregateFunctionDistinctSingleGenericData<false> rhs;
+    Arena rhs_arena;
+    rhs.add(columns, 1, 0, rhs_arena);
+    state.merge(rhs, arena);
+    EXPECT_EQ(state.data.size(), 1);
+    EXPECT_EQ(arena.used_size(), used_after_first_value);
+}
+
+TEST(AggregateFunctionDistinctGenericMemoryTest, DuplicateStableSingleStringDoesNotGrowArena) {
+    auto input = ColumnString::create();
+    const std::string value(1024, 'x');
+    input->insert_data(value.data(), value.size());
+    const IColumn* columns[] = {input.get()};
+
+    Arena arena;
+    AggregateFunctionDistinctSingleGenericData<true> state;
+    state.add(columns, 1, 0, arena);
+    const size_t used_after_first_value = arena.used_size();
+    state.add(columns, 1, 0, arena);
+    EXPECT_EQ(state.data.size(), 1);
+    EXPECT_EQ(arena.used_size(), used_after_first_value);
+}
+
+TEST(AggregateFunctionDistinctGenericMemoryTest, DuplicateTupleDoesNotGrowArena) {
+    auto input = ColumnString::create();
+    const std::string value(1024, 'x');
+    input->insert_data(value.data(), value.size());
+    auto order = ColumnInt64::create();
+    order->insert_value(7);
+    const IColumn* columns[] = {input.get(), order.get()};
+
+    Arena arena;
+    AggregateFunctionDistinctMultipleGenericData<false> state;
+    state.add(columns, 2, 0, arena);
+    const size_t used_after_first_value = arena.used_size();
+    state.add(columns, 2, 0, arena);
+    EXPECT_EQ(state.data.size(), 1);
+    EXPECT_EQ(arena.used_size(), used_after_first_value);
+
+    AggregateFunctionDistinctMultipleGenericData<true> stable_state;
+    Arena stable_arena;
+    stable_state.add(columns, 2, 0, stable_arena);
+    const size_t stable_used_after_first_value = stable_arena.used_size();
+    stable_state.add(columns, 2, 0, stable_arena);
+    EXPECT_EQ(stable_state.data.size(), 1);
+    EXPECT_EQ(stable_arena.used_size(), stable_used_after_first_value);
+}
+
+TEST(AggregateFunctionDistinctGenericMemoryTest, DuplicateTupleAcrossArenaChunkDoesNotGrowArena) {
+    auto input = ColumnString::create();
+    const std::string value(80, 'x');
+    input->insert_data(value.data(), value.size());
+    auto order = ColumnInt64::create();
+    order->insert_value(7);
+    const IColumn* columns[] = {input.get(), order.get()};
+    Arena arena(256);
+    AggregateFunctionDistinctMultipleGenericData<false> state;
+    state.add(columns, 2, 0, arena);
+    // Leave room for the first serialized argument, but not for the full tuple.
+    const size_t first_size = input->serialize_size_at(0);
+    const size_t tuple_size = first_size + order->serialize_size_at(0);
+    ASSERT_LT(first_size, tuple_size);
+    const size_t remaining = arena.remaining_space_in_current_chunk();
+    ASSERT_GE(remaining, first_size);
+    arena.alloc(remaining - first_size);
+    const size_t before = arena.used_size();
+    state.add(columns, 2, 0, arena);
+    EXPECT_EQ(arena.used_size(), before);
+    EXPECT_EQ(state.data.size(), 1);
+}
+
+TEST(AggregateFunctionDistinctGenericMemoryTest, TupleBytesMatchLegacySerialization) {
+    const auto check = [](const DataTypes& types, const std::vector<Field>& values) {
+        MutableColumns inputs;
+        std::vector<const IColumn*> columns;
+        for (size_t i = 0; i < types.size(); ++i) {
+            inputs.emplace_back(types[i]->create_column());
+            inputs.back()->insert(values[i]);
+            columns.push_back(inputs.back().get());
+        }
+
+        Arena legacy_arena;
+        const char* begin = nullptr;
+        StringRef legacy_key(static_cast<const char*>(nullptr), 0);
+        for (const auto* column : columns) {
+            const auto part = column->serialize_value_into_arena(0, legacy_arena, begin);
+            legacy_key.data = part.data - legacy_key.size;
+            legacy_key.size += part.size;
+        }
+
+        Arena arena;
+        AggregateFunctionDistinctMultipleGenericData<false> state;
+        state.add(columns.data(), columns.size(), 0, arena);
+        ASSERT_EQ(state.data.size(), 1);
+        const auto key = *state.data.begin();
+        ASSERT_EQ(key.size, legacy_key.size);
+        EXPECT_EQ(std::string(key.data, key.size), std::string(legacy_key.data, legacy_key.size));
+
+        auto restored = state.get_arguments(types);
+        for (size_t i = 0; i < types.size(); ++i) {
+            EXPECT_TRUE(ColumnHelper::column_equal(std::move(inputs[i]), std::move(restored[i])));
+        }
+    };
+
+    check({std::make_shared<DataTypeString>(), std::make_shared<DataTypeInt64>()},
+          {Field::create_field<TYPE_STRING>(String("value")), Field::create_field<TYPE_BIGINT>(7)});
+    check({make_nullable(std::make_shared<DataTypeString>()), std::make_shared<DataTypeInt64>()},
+          {Field(), Field::create_field<TYPE_BIGINT>(7)});
+    check({std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeInt64>())),
+           std::make_shared<DataTypeString>()},
+          {Field::create_field<TYPE_ARRAY>(Array {Field::create_field<TYPE_BIGINT>(1), Field()}),
+           Field::create_field<TYPE_STRING>(String("x"))});
+    auto nullable_int = make_nullable(std::make_shared<DataTypeInt64>());
+    auto nullable_string = make_nullable(std::make_shared<DataTypeString>());
+    check({std::make_shared<DataTypeStruct>(DataTypes {nullable_int, nullable_string}),
+           std::make_shared<DataTypeInt64>()},
+          {Field::create_field<TYPE_STRUCT>(
+                   Struct {Field::create_field<TYPE_BIGINT>(7),
+                           Field::create_field<TYPE_STRING>(String("member"))}),
+           Field::create_field<TYPE_BIGINT>(8)});
+    check({std::make_shared<DataTypeMap>(nullable_string, nullable_int),
+           std::make_shared<DataTypeString>()},
+          {Field::create_field<TYPE_MAP>(Map {
+                   Field::create_field<TYPE_ARRAY>(
+                           Array {Field::create_field<TYPE_STRING>(String("key"))}),
+                   Field::create_field<TYPE_ARRAY>(Array {Field::create_field<TYPE_BIGINT>(9)})}),
+           Field::create_field<TYPE_STRING>(String("tail"))});
+}
 
 } // namespace
 } // namespace doris
