@@ -180,7 +180,7 @@ bool WalTable::_need_replay(std::shared_ptr<WalInfo> wal_info) {
 
 Status WalTable::_try_abort_txn(int64_t db_id, std::string& label) {
     TLoadTxnRollbackRequest request;
-    request.__set_token(_exec_env->cluster_info()->curr_auth_token);
+    request.__set_token(_exec_env->cluster_info()->get_auth_token());
     request.__set_db_id(db_id);
     request.__set_label(label);
     request.__set_reason("relay wal with label " + label);
@@ -261,7 +261,7 @@ Status WalTable::_handle_stream_load(int64_t wal_id, const std::string& wal,
     ctx->wal_id = wal_id;
     ctx->label = label;
     ctx->need_commit_self = false;
-    ctx->auth.token = _exec_env->cluster_info()->curr_auth_token;
+    ctx->auth.token = _exec_env->cluster_info()->get_auth_token();
     ctx->auth.user = "admin";
     ctx->group_commit = false;
     ctx->load_type = TLoadType::MANUL_LOAD;

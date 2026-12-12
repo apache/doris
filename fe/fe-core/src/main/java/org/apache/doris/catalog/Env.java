@@ -227,6 +227,7 @@ import org.apache.doris.persist.DropDbInfo;
 import org.apache.doris.persist.DropPartitionInfo;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.GlobalVarPersistInfo;
+import org.apache.doris.persist.HbPackage;
 import org.apache.doris.persist.ModifyPartitionInfo;
 import org.apache.doris.persist.ModifyTableDefaultDistributionBucketNumOperationLog;
 import org.apache.doris.persist.ModifyTablePropertyOperationLog;
@@ -677,7 +678,7 @@ public class Env {
         return this.systemInfo;
     }
 
-    private HeartbeatMgr getHeartbeatMgr() {
+    HeartbeatMgr getHeartbeatMgr() {
         return this.heartbeatMgr;
     }
 
@@ -1908,6 +1909,9 @@ public class Env {
 
             insertOverwriteManager.allTaskFail();
 
+            toMasterProgress = "restore internal tokens";
+            tokenManager.initializeMaster(this);
+
             toMasterProgress = "start daemon threads";
 
             // coz current fe was not master fe and didn't get all fes' alive session report before, which cause
@@ -2026,6 +2030,11 @@ public class Env {
 
         // heartbeat mgr
         heartbeatMgr.setMaster(clusterId, token, epoch);
+        // Persist initial/recovered token state before this Master starts serving requests.
+        TokenManager.Snapshot tokenSnapshot = tokenManager.getSnapshot();
+        HbPackage initialHeartbeat = new HbPackage();
+        initialHeartbeat.setTokens(tokenSnapshot.getTokens(), tokenSnapshot.getActiveToken().getTokenId());
+        editLog.logHeartbeat(initialHeartbeat);
         heartbeatMgr.start();
 
         // alive session of all fes' mgr
@@ -2122,7 +2131,6 @@ public class Env {
     // start threads that should run on all FE
     protected void startNonMasterDaemonThreads() {
         // start load manager thread
-        tokenManager.start();
         loadManager.start();
         tabletStatMgr.start();
 
@@ -2474,6 +2482,9 @@ public class Env {
 
     public long loadMasterInfo(DataInputStream dis, long checksum) throws IOException {
         masterInfo = MasterInfo.read(dis);
+        tokenManager.replay(masterInfo.getTokens(), masterInfo.getActiveSigningTokenId());
+        // Do not retain a second, stale copy of the Image's tokens in ordinary Master address metadata.
+        masterInfo = new MasterInfo(masterInfo.getHost(), masterInfo.getHttpPort(), masterInfo.getRpcPort());
         long newChecksum = checksum ^ masterInfo.getRpcPort();
         newChecksum ^= masterInfo.getHttpPort();
 
@@ -2862,7 +2873,13 @@ public class Env {
     }
 
     public long saveMasterInfo(CountingDataOutputStream dos, long checksum) throws IOException {
-        masterInfo.write(dos);
+        MasterInfo imageMasterInfo = new MasterInfo(masterInfo.getHost(), masterInfo.getHttpPort(),
+                masterInfo.getRpcPort());
+        TokenManager.Snapshot tokens = tokenManager.getSnapshot();
+        if (tokens != null) {
+            imageMasterInfo.setTokens(tokens.getTokens(), tokens.getActiveToken().getTokenId());
+        }
+        imageMasterInfo.write(dos);
         checksum ^= masterInfo.getRpcPort();
         checksum ^= masterInfo.getHttpPort();
         return checksum;

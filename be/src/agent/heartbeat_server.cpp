@@ -128,6 +128,12 @@ void HeartbeatServer::heartbeat(THeartbeatResult& heartbeat_result,
 Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
     std::lock_guard<std::mutex> lk(_hb_mtx);
 
+    // Check a supplied cluster token before advancing the accepted Master epoch.
+    if (master_info.__isset.token && !_cluster_info->token.empty() &&
+        _cluster_info->token != master_info.token) {
+        return Status::InternalError("invalid token");
+    }
+
     // Check cluster id
     if (_cluster_info->cluster_id == -1) {
         LOG(INFO) << "get first heartbeat. update cluster id";
@@ -148,6 +154,10 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
                     PrintFrontendInfos(ExecEnv::GetInstance()->get_frontends()),
                     master_info.cluster_id, PrintFrontendInfos(master_info.frontend_infos));
         }
+    }
+
+    if (master_info.__isset.token && _cluster_info->token.empty()) {
+        _cluster_info->token = master_info.token;
     }
 
     if (master_info.__isset.backend_ip) {
@@ -217,11 +227,15 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
                       << ". port: " << _cluster_info->master_fe_addr.port
                       << ". epoch: " << _fe_epoch;
         } else {
-            return Status::InternalError(
-                    "epoch is not greater than local. ignore heartbeat. host: {}, port: {}, local "
-                    "epoch: {}, received epoch: {}",
+            auto status = Status::InternalError(
+                    "epoch is not greater than local. ignore heartbeat. current master host: {}, "
+                    "port: {}, sender master host: {}, port: {}, local epoch: {}, received epoch: "
+                    "{}",
                     _cluster_info->master_fe_addr.hostname, _cluster_info->master_fe_addr.port,
+                    master_info.network_address.hostname, master_info.network_address.port,
                     _fe_epoch, master_info.epoch);
+            LOG(WARNING) << status.msg();
+            return status;
         }
     } else {
         // when Master FE restarted, host and port remains the same, but epoch will be increased.
@@ -232,13 +246,16 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
         }
     }
 
-    if (master_info.__isset.token) {
-        if (_cluster_info->token == "") {
-            _cluster_info->token = master_info.token;
-            LOG(INFO) << "get token";
-        } else if (_cluster_info->token != master_info.token) {
-            return Status::InternalError("invalid token");
-        }
+    // A delayed heartbeat from the same address must not overwrite the current Master's state.
+    // For example, after accepting epoch 10, reject epoch 9 even if the address is unchanged.
+    if (master_info.epoch < _fe_epoch) {
+        auto status = Status::InvalidArgument(
+                "Stale Master heartbeat epoch. sender master host: {}, port: {}, local epoch: {}, "
+                "received epoch: {}",
+                master_info.network_address.hostname, master_info.network_address.port, _fe_epoch,
+                master_info.epoch);
+        LOG(WARNING) << status.msg();
+        return status;
     }
 
     if (master_info.__isset.http_port) {
@@ -334,16 +351,7 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
                 master_info.tablet_report_inactive_duration_ms;
     }
 
-    if (master_info.__isset.auth_token) {
-        if (_cluster_info->curr_auth_token == "") {
-            _cluster_info->curr_auth_token = master_info.auth_token;
-            LOG(INFO) << "set new auth token";
-        } else if (_cluster_info->curr_auth_token != master_info.auth_token) {
-            LOG(INFO) << "update auth token";
-            _cluster_info->last_auth_token = _cluster_info->curr_auth_token;
-            _cluster_info->curr_auth_token = master_info.auth_token;
-        }
-    }
+    _cluster_info->update_auth_tokens(master_info);
 
     // A delayed epoch from the same master address must not authorize cleanup.
     if (master_info.epoch == _fe_epoch && master_info.__isset.changelog_ttl_reference_tso) {

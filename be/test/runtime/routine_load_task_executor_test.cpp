@@ -86,7 +86,9 @@ public:
 
 TEST_F(RoutineLoadTaskExecutorTest, LegacyTaskUsesHeartbeatToken) {
     test::set_config(config::max_routine_load_thread_pool_size, 1);
-    _env->cluster_info()->curr_auth_token = "routine-load-token";
+    TMasterInfo heartbeat;
+    heartbeat.__set_auth_token("routine-load-token");
+    _env->cluster_info()->update_auth_tokens(heartbeat);
     RoutineLoadTaskExecutor executor(_env);
     ASSERT_TRUE(executor.init(1024 * 1024).ok());
 

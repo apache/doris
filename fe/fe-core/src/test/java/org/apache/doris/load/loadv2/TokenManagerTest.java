@@ -18,12 +18,15 @@
 package org.apache.doris.load.loadv2;
 
 import org.apache.doris.catalog.TokenManager;
+import org.apache.doris.catalog.TokenManager.TokenEntry;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.UserException;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+
+import java.util.List;
 
 public class TokenManagerTest {
 
@@ -35,7 +38,7 @@ public class TokenManagerTest {
     @Test
     public void testTokenCheck() throws UserException {
         TokenManager tokenManager = new TokenManager();
-        tokenManager.start();
+        tokenManager.replay(List.of(new TokenEntry("T1", "token1")), "T1");
         String token = tokenManager.acquireToken();
         Assertions.assertTrue(tokenManager.checkAuthToken(token));
     }
@@ -43,7 +46,7 @@ public class TokenManagerTest {
     @Test
     public void testSameToken() throws UserException {
         TokenManager tokenManager = new TokenManager();
-        tokenManager.start();
+        tokenManager.replay(List.of(new TokenEntry("T1", "token1")), "T1");
         String token1 = tokenManager.acquireToken();
         String token2 = tokenManager.acquireToken();
         Assertions.assertNotNull(token1);

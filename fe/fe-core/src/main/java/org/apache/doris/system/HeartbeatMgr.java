@@ -19,6 +19,7 @@ package org.apache.doris.system;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FsBroker;
+import org.apache.doris.catalog.TokenManager;
 import org.apache.doris.cloud.proto.Cloud.ClusterStatus;
 import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
@@ -49,6 +50,7 @@ import org.apache.doris.thrift.TFrontendPingFrontendRequest;
 import org.apache.doris.thrift.TFrontendPingFrontendResult;
 import org.apache.doris.thrift.TFrontendPingFrontendStatusCode;
 import org.apache.doris.thrift.THeartbeatResult;
+import org.apache.doris.thrift.TInternalToken;
 import org.apache.doris.thrift.TMasterInfo;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TPaloBrokerService;
@@ -62,10 +64,12 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.net.UnknownHostException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -93,6 +97,10 @@ public class HeartbeatMgr extends MasterDaemon {
     private final Map<Long, BackendHeartbeatAddress> backendHeartbeatAddresses = Maps.newConcurrentMap();
     private long lastChangelogTtlRefreshMs;
 
+    private record PersistedTokens(TokenManager.Snapshot snapshot, long timeMs) {
+    }
+
+    private volatile PersistedTokens persistedTokens;
 
     private static volatile AtomicReference<TMasterInfo> masterInfo = new AtomicReference<>();
 
@@ -110,6 +118,7 @@ public class HeartbeatMgr extends MasterDaemon {
     }
 
     public void setMaster(int clusterId, String token, long epoch) {
+        persistedTokens = null;
         TMasterInfo tMasterInfo = new TMasterInfo(
                 new TNetworkAddress(FrontendOptions.getLocalHostAddress(), Config.rpc_port), clusterId, epoch);
         tMasterInfo.setToken(token);
@@ -177,6 +186,7 @@ public class HeartbeatMgr extends MasterDaemon {
             LOG.warn("can not get backends", e);
             return;
         }
+        List<Frontend> frontends = Env.getCurrentEnv().getFrontends(null);
         clearRemovedBackendHeartbeatPools();
         for (Backend backend : bes) {
             BackendHeartbeatHandler handler = new BackendHeartbeatHandler(backend, feInfos);
@@ -184,7 +194,6 @@ public class HeartbeatMgr extends MasterDaemon {
         }
 
         // send frontend heartbeat
-        List<Frontend> frontends = Env.getCurrentEnv().getFrontends(null);
         for (Frontend frontend : frontends) {
             FrontendHeartbeatHandler handler = new FrontendHeartbeatHandler(frontend,
                     Env.getCurrentEnv().getClusterId(),
@@ -233,7 +242,22 @@ public class HeartbeatMgr extends MasterDaemon {
             }
         } // end for all results
 
-        Env.getCurrentEnv().getEditLog().logHeartbeat(hbPackage);
+        Env env = Env.getCurrentEnv();
+        TokenManager.Snapshot snapshot = env.getTokenManager().getSnapshot();
+        hbPackage.setTokens(snapshot.getTokens(), snapshot.getActiveToken().getTokenId());
+        env.getEditLog().logHeartbeat(hbPackage);
+        // Repeated heartbeat logs must not restart the same snapshot's propagation delay.
+        if (persistedTokens == null || persistedTokens.snapshot() != snapshot) {
+            persistedTokens = new PersistedTokens(snapshot, System.currentTimeMillis());
+        }
+        env.getTokenManager().advance(env);
+    }
+
+    // Wall-clock milliseconds of the snapshot's first successful heartbeat-round log write in this Master term.
+    public OptionalLong getTokenPersistTimeMs(TokenManager.Snapshot snapshot) {
+        PersistedTokens persisted = persistedTokens;
+        return persisted != null && persisted.snapshot() == snapshot
+                ? OptionalLong.of(persisted.timeMs()) : OptionalLong.empty();
     }
 
     private boolean handleHbResponse(HeartbeatResponse response, boolean isReplay) {
@@ -368,12 +392,24 @@ public class HeartbeatMgr extends MasterDaemon {
             boolean ok = false;
             try {
                 TMasterInfo copiedMasterInfo = new TMasterInfo(masterInfo.get());
+                long epoch = copiedMasterInfo.getEpoch();
                 copiedMasterInfo.setBackendIp(backend.getHost());
                 long flags = heartbeatFlags.getHeartbeatFlags();
                 copiedMasterInfo.setHeartbeatFlags(flags);
                 copiedMasterInfo.setBackendId(backendId);
                 copiedMasterInfo.setFrontendInfos(feInfos);
-                copiedMasterInfo.setAuthToken(Env.getCurrentEnv().getTokenManager().acquireToken());
+                TokenManager.Snapshot tokens = Env.getCurrentEnv().getTokenManager().getSnapshot();
+                if (tokens == null || epoch != Env.getCurrentEnv().getEpoch()) {
+                    throw new UserException("Internal tokens are not initialized for this Master epoch");
+                }
+                List<TInternalToken> thriftTokens = new ArrayList<>();
+                for (TokenManager.TokenEntry entry : tokens.getTokens()) {
+                    thriftTokens.add(new TInternalToken().setTokenId(entry.getTokenId()).setToken(entry.getToken()));
+                }
+                copiedMasterInfo.setTokens(thriftTokens);
+                TokenManager.TokenEntry activeToken = tokens.getActiveToken();
+                copiedMasterInfo.setActiveSigningTokenId(activeToken.getTokenId());
+                copiedMasterInfo.setAuthToken(activeToken.getToken());
                 if (Config.isCloudMode()) {
                     String cloudUniqueId = backend.getTagMap().get(Tag.CLOUD_UNIQUE_ID);
                     copiedMasterInfo.setCloudUniqueId(cloudUniqueId);
@@ -604,7 +640,10 @@ public class HeartbeatMgr extends MasterDaemon {
         }
     }
 
-    public void replayHearbeat(HbPackage hbPackage) {
+    public void replayHearbeat(HbPackage hbPackage, Env env) {
+        if (hbPackage.getTokens() != null || hbPackage.getActiveSigningTokenId() != null) {
+            env.getTokenManager().replay(hbPackage.getTokens(), hbPackage.getActiveSigningTokenId());
+        }
         for (HeartbeatResponse hbResult : hbPackage.getHbResults()) {
             handleHbResponse(hbResult, true);
         }
