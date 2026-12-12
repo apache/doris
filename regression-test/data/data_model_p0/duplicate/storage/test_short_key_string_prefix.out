@@ -321,6 +321,14 @@
 -- !long_leading_reference_true --
 342	1225557	3072	4095
 
+-- !budget_inline --
+1
+2
+
+-- !budget_heap --
+1
+2
+
 -- !budget_starts_at --
 1
 2

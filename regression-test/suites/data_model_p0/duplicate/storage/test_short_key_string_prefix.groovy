@@ -200,6 +200,15 @@ suite("test_short_key_string_prefix", "p0") {
     sql "SET enable_reserve_memory = false"
     sql "SET enable_fold_constant_by_be = false"
     try {
+        // Inferred bounds must stay in string inline storage in every reader copy.
+        // Longer prefixes retain their ordinary scope and exact row predicate.
+        for (def item : [inline: 15, heap: 16]) {
+            String token = "prefix_inline_budget_${UUID.randomUUID()}"
+            "order_qt_budget_${item.key}"("""/* ${token} */ SELECT id
+                FROM short_key_prefix_budget WHERE starts_with(k,repeat('a',${item.value}))""")
+            checkProfileCounters(token, item.key == 'inline' ? ['RowsKeyRangeFiltered'] : [],
+                                 item.key == 'inline' ? [] : ['RowsKeyRangeFiltered'])
+        }
         order_qt_budget_starts_at """SELECT id FROM short_key_prefix_budget
             WHERE starts_with(k,repeat('a',128))"""
         order_qt_budget_starts_over """SELECT id FROM short_key_prefix_budget

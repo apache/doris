@@ -57,6 +57,7 @@
 #include "runtime/runtime_predicate.h"
 #include "storage/iterator/block_reader.h"
 #include "storage/predicate/predicate_creator.h"
+#include "storage/row_cursor.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/column_helper.h"
@@ -658,7 +659,7 @@ TEST_F(OlapScanPrefixRangeTest, LargeConstantsKeepNativeRangeAndKeyOwnersBounded
     auto options = _state->query_options();
     options.__set_enable_reserve_memory(false);
     _state->set_query_options(options);
-    for (size_t size : {size_t(129), size_t(65536)}) {
+    for (size_t size : {size_t(16), size_t(128), size_t(129), size_t(65536)}) {
         for (const auto& name : {"starts_with", "like"}) {
             for (bool custom_escape : {false, true}) {
                 if (custom_escape && std::string_view(name) != "like") {
@@ -686,21 +687,41 @@ TEST_F(OlapScanPrefixRangeTest, LargeConstantsKeepNativeRangeAndKeyOwnersBounded
             }
         }
     }
-    // The exact budget remains eligible and all native key payloads have that bound.
+    // The inline-storage budget remains eligible, including every later deep copy.
     for (const auto& name : {"starts_with", "like"}) {
         reset();
-        const std::string prefix(128, 'a');
+        const std::string prefix(15, 'a');
         ASSERT_TRUE(
                 normalize(function(name, prefix + (std::string_view(name) == "like" ? "%" : "")))
                         .ok());
-        expect_bounds(prefix, std::string(127, 'a') + "b");
+        expect_bounds(prefix, std::string(14, 'a') + "b");
         ASSERT_TRUE(_local->_build_key_ranges_and_filters().ok());
         std::vector<std::unique_ptr<OlapScanRange>> keys;
         ASSERT_TRUE(_local->_scan_keys.get_key_range(&keys).ok());
         ASSERT_EQ(keys.size(), 1);
 
-        EXPECT_EQ(keys.front()->begin_scan_range.get_field(0).as_string_view().size(), 128);
-        EXPECT_EQ(keys.front()->end_scan_range.get_field(0).as_string_view().size(), 128);
+        const auto expect_inline = [](const Field& field) {
+            const auto& value = field.get<TYPE_VARCHAR>();
+            EXPECT_EQ(value.size(), 15);
+            const auto object = reinterpret_cast<uintptr_t>(&value);
+            const auto bytes = reinterpret_cast<uintptr_t>(value.data());
+            EXPECT_GE(bytes, object);
+            EXPECT_LT(bytes + value.size(), object + sizeof(value));
+        };
+        auto schema = std::make_shared<TabletSchema>();
+        schema->append_column(TabletColumn(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
+                                           FieldType::OLAP_FIELD_TYPE_VARCHAR, true));
+        for (const auto* tuple : {&keys.front()->begin_scan_range, &keys.front()->end_scan_range}) {
+            expect_inline(tuple->get_field(0));
+            // TabletReader::ReaderParams owns a further optional<OlapTuple> copy.
+            std::optional<OlapTuple> reader_key = *tuple;
+            expect_inline(reader_key->get_field(0));
+            RowCursor cursor;
+            ASSERT_TRUE(cursor.init(schema, *reader_key).ok());
+            expect_inline(cursor.field(0));
+            auto clone = cursor.clone();
+            expect_inline(clone.field(0));
+        }
     }
     // Default LIKE parses the existing constant view; a large suffix is never copied.
     reset();
@@ -712,6 +733,33 @@ TEST_F(OlapScanPrefixRangeTest, LargeConstantsKeepNativeRangeAndKeyOwnersBounded
     ASSERT_TRUE(normalize(custom).ok());
     EXPECT_TRUE(range().is_whole_value_range());
     EXPECT_TRUE(_local->_slot_id_to_prefix_range.empty());
+}
+
+TEST_F(OlapScanPrefixRangeTest, LongPrefixDoesNotAddHeapPayloadToCompoundKeys) {
+    _parent->_olap_scan_node.__set_key_column_name({"k0", "k"});
+    _parent->_olap_scan_node.__set_key_column_type({TPrimitiveType::INT, TPrimitiveType::VARCHAR});
+    _parent->_max_scan_key_num = 65536;
+    auto* left_slot = _parent->_output_tuple_desc->slots()[0];
+    auto& left = std::get<ColumnValueRange<TYPE_INT>>(
+            _local->_slot_id_to_value_range.at(left_slot->id()));
+    ASSERT_TRUE(left.add_range(SQLFilterOp::FILTER_LARGER_OR_EQUAL, 1).ok());
+    ASSERT_TRUE(left.add_range(SQLFilterOp::FILTER_LESS_OR_EQUAL, 65536).ok());
+    ASSERT_TRUE(normalize(function("like", std::string(128, 'a') + "%")).ok());
+    EXPECT_TRUE(_local->_slot_id_to_prefix_range.empty());
+    ASSERT_TRUE(_local->_build_key_ranges_and_filters().ok());
+    std::vector<std::unique_ptr<OlapScanRange>> keys;
+    ASSERT_TRUE(_local->_scan_keys.get_key_range(&keys).ok());
+    ASSERT_EQ(keys.size(), 65536);
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto& begin = keys[i]->begin_scan_range;
+        const auto& end = keys[i]->end_scan_range;
+        ASSERT_EQ(begin.size(), 2);
+        ASSERT_EQ(end.size(), 2);
+        EXPECT_EQ(begin.get_field(0), Field::create_field<TYPE_INT>(static_cast<int32_t>(i + 1)));
+        EXPECT_EQ(end.get_field(0), begin.get_field(0));
+        EXPECT_TRUE(begin.get_field(1).is_null());
+        EXPECT_EQ(end.get_field(1).as_string_view(), std::string(1, '\xff'));
+    }
 }
 
 TEST_F(OlapScanPrefixRangeTest, PrefixInferencePreservesLongLeadingKeySeeks) {
@@ -935,12 +983,16 @@ TEST_F(OlapScanPrefixRangeTest, EscapesAndByteBounds) {
                  {std::string("a\xff", 2), "b"},
                  {std::string("\xfe", 1), std::string("\xff", 1)},
                  {std::string("\xc3\xbf", 2), std::string("\xc3\xc0", 2)},
-                 {std::string("a\0", 2), std::string("a\1", 2)},
-                 {std::string(33, 'a'), std::string(32, 'a') + "b"}}) {
+                 {std::string("a\0", 2), std::string("a\1", 2)}}) {
         reset();
         ASSERT_TRUE(normalize(function("starts_with", prefix)).ok());
         expect_bounds(prefix, upper);
     }
+    reset();
+    ASSERT_TRUE(normalize(function("starts_with", std::string(33, 'a'))).ok());
+    // Valid VARCHAR bounds can exceed the inline budget; retain the ordinary range.
+    EXPECT_TRUE(_local->_slot_id_to_prefix_range.empty());
+    EXPECT_TRUE(range().is_whole_value_range());
 }
 
 TEST_F(OlapScanPrefixRangeTest, IntersectionsDoNotReplaceOrdinaryFilters) {
@@ -1148,31 +1200,59 @@ TEST_F(OlapScanPrefixRangeTest, TableModesAndAggregateFastpaths) {
     }
 }
 
-TEST_F(OlapScanPrefixRangeTest, LegacyClusterKeyPlanRetainsExactPredicate) {
+TEST_F(OlapScanPrefixRangeTest, LegacyLayoutRetainsPredicateAndProfile) {
     _parent->_olap_scan_node.__set_keyType(TKeysType::UNIQUE_KEYS);
     _parent->_olap_scan_node.__set_enable_unique_key_merge_on_write(true);
-    TabletSchemaPB schema_pb;
-    schema_pb.set_keys_type(UNIQUE_KEYS);
-    schema_pb.set_sort_type(SortType::LEXICAL);
-    schema_pb.add_cluster_key_uids(1);
-    auto schema = std::make_shared<TabletSchema>();
-    schema->init_from_pb(schema_pb);
-    ASSERT_FALSE(schema->supports_key_range_seek());
+    for (bool cluster_key : {false, true}) {
+        for (bool profile_enabled : {false, true}) {
+            reset();
+            auto options = _state->query_options();
+            options.__set_enable_profile(profile_enabled);
+            _state->set_query_options(options);
+            TabletSchemaPB schema_pb;
+            schema_pb.set_keys_type(UNIQUE_KEYS);
+            schema_pb.set_sort_type(cluster_key ? SortType::LEXICAL : SortType::ZORDER);
+            if (cluster_key) {
+                schema_pb.add_cluster_key_uids(1);
+            }
+            auto schema = std::make_shared<TabletSchema>();
+            schema->init_from_pb(schema_pb);
+            ASSERT_FALSE(schema->supports_key_range_seek());
 
-    auto rowset = std::make_shared<BetaRowset>(schema, std::make_shared<RowsetMeta>(), "");
-    RowsetReaderSharedPtr reader;
-    ASSERT_TRUE(rowset->create_reader(&reader).ok());
-    _local->_read_sources.resize(1);
-    _local->_read_sources.front().rs_splits.emplace_back(std::move(reader));
-    ASSERT_TRUE(range().add_fixed_value("abc1").ok());
-    auto eq = create_comparison_predicate<PredicateType::EQ>(
-            _slot->id(), "k", _slot->type(), Field::create_field<TYPE_VARCHAR>("abc1"), false);
-    _local->_slot_id_to_predicates[_slot->id()].push_back(eq);
-    ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
-    ASSERT_TRUE(_local->_build_key_ranges_and_filters().ok());
-    EXPECT_EQ(_local->_scan_keys.size(), 0);
-    ASSERT_EQ(_local->_slot_id_to_predicates.at(_slot->id()).size(), 1);
-    EXPECT_EQ(_local->_slot_id_to_predicates.at(_slot->id()).front(), eq);
+            auto rowset = std::make_shared<BetaRowset>(schema, std::make_shared<RowsetMeta>(), "");
+            RowsetReaderSharedPtr reader;
+            ASSERT_TRUE(rowset->create_reader(&reader).ok());
+            _local->_read_sources.resize(1);
+            _local->_read_sources.front().rs_splits.emplace_back(std::move(reader));
+            for (int64_t tablet_id : {17, 23}) {
+                auto scan_range = std::make_unique<TPaloScanRange>();
+                scan_range->__set_tablet_id(tablet_id);
+                _local->_scan_ranges.push_back(std::move(scan_range));
+            }
+            ASSERT_TRUE(range().add_fixed_value("abc1").ok());
+            auto eq = create_comparison_predicate<PredicateType::EQ>(
+                    _slot->id(), "k", _slot->type(), Field::create_field<TYPE_VARCHAR>("abc1"),
+                    false);
+            _local->_slot_id_to_predicates[_slot->id()].push_back(eq);
+            ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
+            ASSERT_TRUE(_local->_build_key_ranges_and_filters().ok());
+            EXPECT_EQ(_local->_scan_keys.size(), 0);
+            EXPECT_TRUE(_local->_slot_id_to_prefix_range.empty());
+            ASSERT_EQ(_local->_slot_id_to_predicates.at(_slot->id()).size(), 1);
+            EXPECT_EQ(_local->_slot_id_to_predicates.at(_slot->id()).front(), eq);
+            const auto* key_ranges = _local->custom_profile()->get_info_string("KeyRanges");
+            const auto* tablet_ids = _local->custom_profile()->get_info_string("TabletIds");
+            if (profile_enabled) {
+                ASSERT_NE(key_ranges, nullptr);
+                ASSERT_NE(tablet_ids, nullptr);
+                EXPECT_EQ(*key_ranges, "ScanKeys:");
+                EXPECT_EQ(*tablet_ids, "[17, 23]");
+            } else {
+                EXPECT_EQ(key_ranges, nullptr);
+                EXPECT_EQ(tablet_ids, nullptr);
+            }
+        }
+    }
 }
 
 TEST_F(OlapScanPrefixRangeTest, CompoundKeysRequireFixedLeftPrefix) {

@@ -70,8 +70,11 @@
 
 namespace doris {
 namespace {
-// Bound native string payloads introduced by prefix inference, including later scan-key copies.
-constexpr size_t MAX_STRING_PREFIX_RANGE_LENGTH = 128;
+// Stay within std::string's inline storage on both libstdc++ and libc++. A 128-byte
+// bound copied into 65,536 begin/end tuples already adds 16 MiB of untracked heap,
+// before get_key_range, scanners and row cursors copy it again. Inline bounds add
+// no string heap payload at any fanout; longer prefixes keep the ordinary scope.
+constexpr size_t MAX_STRING_PREFIX_RANGE_LENGTH = 15;
 } // namespace
 
 Status OlapScanLocalState::init(RuntimeState* state, LocalStateInfo& info) {
@@ -1474,17 +1477,18 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
     // All readers share these keys and predicates. If any captured rowset ignores
     // seeks, keep the predicates and leave the keys empty, so the fallback creates
     // just one full-source scanner instead of scanning the source once per slice.
-    if (p._push_down_agg_type == TPushAggOp::NONE ||
-        p._push_down_agg_type == TPushAggOp::COUNT_ON_INDEX) {
-        if (!p._olap_scan_node.key_column_name.empty() &&
-            !std::ranges::all_of(_read_sources, [](const auto& source) {
-                return std::ranges::all_of(source.rs_splits, [](const auto& split) {
-                    return split.rs_reader->rowset()->tablet_schema()->supports_key_range_seek();
-                });
-            })) {
-            _slot_id_to_prefix_range.clear();
-            return Status::OK();
-        }
+    const bool build_scan_keys =
+            (p._push_down_agg_type == TPushAggOp::NONE ||
+             p._push_down_agg_type == TPushAggOp::COUNT_ON_INDEX) &&
+            (p._olap_scan_node.key_column_name.empty() ||
+             std::ranges::all_of(_read_sources, [](const auto& source) {
+                 return std::ranges::all_of(source.rs_splits, [](const auto& split) {
+                     return split.rs_reader->rowset()->tablet_schema()->supports_key_range_seek();
+                 });
+             }));
+    // Legacy layouts must still reach the common profile epilogue: tablet IDs
+    // identify the captured sources even when the key plan is empty.
+    if (build_scan_keys) {
         const std::vector<std::string>& column_names = p._olap_scan_node.key_column_name;
         const std::vector<TPrimitiveType::type>& column_types = p._olap_scan_node.key_column_type;
         DCHECK(column_types.size() == column_names.size());
@@ -1643,7 +1647,8 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
             _eos = true;
             _scan_dependency->set_ready();
         }
-    } else {
+    } else if (p._push_down_agg_type != TPushAggOp::NONE &&
+               p._push_down_agg_type != TPushAggOp::COUNT_ON_INDEX) {
         custom_profile()->add_info_string("PushDownAggregate",
                                           push_down_agg_to_string(p._push_down_agg_type));
     }
