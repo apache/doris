@@ -33,6 +33,26 @@ public class PluginDrivenScanNodeBackendCapabilityTest {
     private static final String PAIMON_RUST_READER = "paimon-rust-reader";
 
     @Test
+    public void residualsRequireFreshHeartbeatsFromEveryCandidate() {
+        Backend first = new Backend(1, "127.0.0.1", 9050);
+        Backend second = new Backend(2, "127.0.0.2", 9050);
+        long now = System.currentTimeMillis();
+        BackendHbResponse response = new BackendHbResponse(1, 9060, 8040, 8060, now, now,
+                "fixture-version", Tag.VALUE_MIX, 0, 0, false, 8070);
+        response.setIcebergScanResidualSupported(true);
+        first.handleHbResponse(response, false);
+        Assertions.assertTrue(PluginDrivenScanNode.commonBackendCapabilities(Arrays.asList(first, second)).isEmpty());
+        second.handleHbResponse(response, true);
+        Assertions.assertEquals(Collections.singleton("iceberg-scan-residual"),
+                PluginDrivenScanNode.commonBackendCapabilities(Arrays.asList(first, second)));
+        Backend restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(first), Backend.class);
+        Assertions.assertFalse(restored.getConnectorCapabilities().contains("iceberg-scan-residual"));
+        response.setIcebergScanResidualSupported(false);
+        second.handleHbResponse(response, false);
+        Assertions.assertTrue(PluginDrivenScanNode.commonBackendCapabilities(Arrays.asList(first, second)).isEmpty());
+    }
+
+    @Test
     public void emptyBackendSetAdvertisesNoCapabilities() {
         Assertions.assertEquals(Collections.emptySet(),
                 PluginDrivenScanNode.commonBackendCapabilities(Collections.emptyList()));

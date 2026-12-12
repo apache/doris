@@ -211,6 +211,10 @@ private:
             const EqualityDeleteColumnPath& data_path,
             const std::vector<format::ColumnDefinition>& projected_schema,
             format::FileScanRequest* request, VExprSPtr* key_expr, DataTypePtr* comparison_type);
+    Status _append_residual_predicate(format::FileScanRequest* request);
+    bool _has_residual_expr() const {
+        return _iceberg_params.has_value() && _iceberg_params->__isset.residual_expr;
+    }
     // Returns `filter` with its delete keys converted to `comparison_types`, cached per scanner.
     Status _convert_equality_delete_filter(const EqualityDeleteFilter& filter,
                                            const DataTypes& comparison_types,
