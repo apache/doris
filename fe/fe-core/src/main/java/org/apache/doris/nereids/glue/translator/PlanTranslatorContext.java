@@ -173,14 +173,23 @@ public class PlanTranslatorContext {
 
     /** PlanTranslatorContext */
     public PlanTranslatorContext(CascadesContext ctx) {
-        this(ctx, new DescriptorTable());
+        this(ctx, new DescriptorTable(), false);
+    }
+
+    /** PlanTranslatorContext */
+    public PlanTranslatorContext(CascadesContext ctx, boolean explainOnly) {
+        this(ctx, new DescriptorTable(), explainOnly);
     }
 
     /** PlanTranslatorContext */
     public PlanTranslatorContext(CascadesContext ctx, DescriptorTable descTable) {
+        this(ctx, descTable, false);
+    }
+
+    private PlanTranslatorContext(CascadesContext ctx, DescriptorTable descTable, boolean explainOnly) {
         this.connectContext = ctx.getConnectContext();
         this.statementContext = ctx.getStatementContext();
-        ScanContext.Builder scanContextBuilder = ScanContext.builder();
+        ScanContext.Builder scanContextBuilder = ScanContext.builder().explainOnly(explainOnly);
         if (statementContext.hasBeExecVersion()) {
             scanContextBuilder.beExecVersion(statementContext.getBeExecVersion());
         }
