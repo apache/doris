@@ -38,7 +38,7 @@ import java.util.List;
 /** count agg function. */
 public class Count extends NotNullableAggregateFunction
         implements ExplicitlyCastableSignature, SupportWindowAnalytic, RollUpTrait, SupportMultiDistinct,
-        NullIgnoringAggregateFunction {
+        NullIgnoringAggregateFunction, FixedLengthAggregateState {
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             // count(*)

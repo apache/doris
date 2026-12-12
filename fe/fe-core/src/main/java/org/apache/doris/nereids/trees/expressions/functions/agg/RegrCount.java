@@ -33,7 +33,8 @@ import java.util.List;
 
 /** regr_count agg function. */
 public class RegrCount extends NotNullableAggregateFunction
-        implements BinaryExpression, ExplicitlyCastableSignature, NullIgnoringAggregateFunction {
+        implements BinaryExpression, ExplicitlyCastableSignature, NullIgnoringAggregateFunction,
+        FixedLengthAggregateState {
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.ret(BigIntType.INSTANCE).args(DoubleType.INSTANCE, DoubleType.INSTANCE));

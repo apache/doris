@@ -35,7 +35,7 @@ import java.util.List;
  */
 public class Kurt extends AggregateFunction
         implements UnaryExpression, ExplicitlyCastableSignature, AlwaysNullable,
-        NullIgnoringAggregateFunction {
+        NullIgnoringAggregateFunction, FixedLengthAggregateState {
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.ret(DoubleType.INSTANCE).args(DoubleType.INSTANCE)

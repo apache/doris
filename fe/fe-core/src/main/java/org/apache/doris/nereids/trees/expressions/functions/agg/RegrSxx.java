@@ -33,7 +33,7 @@ import java.util.List;
 /** regr_sxx agg function. */
 public class RegrSxx extends AggregateFunction
         implements BinaryExpression, ExplicitlyCastableSignature, AlwaysNullable,
-        NullIgnoringAggregateFunction {
+        NullIgnoringAggregateFunction, FixedLengthAggregateState {
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.ret(DoubleType.INSTANCE).args(DoubleType.INSTANCE, DoubleType.INSTANCE));
