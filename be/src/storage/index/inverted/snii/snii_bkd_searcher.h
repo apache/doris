@@ -17,9 +17,16 @@
 
 #pragma once
 
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <mutex>
+#include <optional>
 
+#include "common/status.h"
 #include "storage/index/inverted/snii/bkd/bkd_reader.h"
 
 // What one opened SNII BKD logical index amounts to, and therefore what the
@@ -31,12 +38,146 @@
 // metadata, so it rides along.
 namespace doris::snii::bkd {
 
+// Lets the opens and cache hits of one index check its bkd_data one at a time, and remembers a
+// pass. A caller that arrives during another caller's check waits for it, then returns OK if it
+// passed and its status if the checksum did not match. Any other result belongs to the query that
+// got it, also a cancel reason with the code of a mismatch. If that check stopped for its own
+// query, such as on a cancel, or threw, the next waiter checks bkd_data and the others wait for
+// it. After any other failure, such as a failed read, every waiter checks bkd_data itself at the
+// same time, through its own query's I/O policy, so a slow failure is not repeated one waiter
+// after another. Each waiter acts on how the check it waited for ended, even if a later check
+// ended before the waiter woke. A failure is not remembered: a caller that arrives after a check
+// ended checks again.
+//
+// Example: opens A, B and C of one index arrive together. A checks while B and C wait. If A's query
+// is cancelled, A returns its cancel reason, B checks bkd_data, and C takes B's pass. If A's read
+// fails instead, B and C check bkd_data at the same time.
+class BkdDataCheck {
+public:
+    // Checks bkd_data once, and sets `*stopped` if it stopped early for its caller's query, as
+    // `stop` would.
+    using Check = std::function<Status(bool* stopped)>;
+
+    bool passed() const { return _passed.load(std::memory_order_acquire); }
+
+    // Records a pass of the same file seen through another BkdDataCheck, before this one is shared.
+    void mark_passed() { _passed.store(true, std::memory_order_release); }
+
+    // Runs `check` unless bkd_data passed already. While another caller's check runs, calls `stop`
+    // when it starts waiting, then every few milliseconds and once more when that check ends, and
+    // returns the first non-OK status it gives, such as the cancel reason of the caller's query.
+    Status run(const Check& check, const std::function<Status()>& stop) {
+        std::unique_lock lock(_mutex);
+        while (!passed()) {
+            if (_running == nullptr) {
+                auto attempt = std::make_shared<Attempt>();
+                _running = attempt;
+                lock.unlock();
+                bool stopped = false;
+                Status status;
+                try {
+                    status = check(&stopped);
+                } catch (...) {
+                    // A check that throws, such as at a memory limit, ends without an answer, so a
+                    // waiter checks bkd_data instead of waiting forever. Ending it allocates
+                    // nothing, so a second allocation failure cannot leave it running for good.
+                    _end_check(attempt.get(), /*answer=*/nullptr);
+                    throw;
+                }
+                _end_check(attempt.get(), stopped ? nullptr : &status);
+                return status;
+            }
+            // Keeps the check this caller waits for: how it ended decides what this caller does,
+            // even if a later check has also ended by the time this caller wakes.
+            const std::shared_ptr<Attempt> attempt = _running;
+            for (bool ended = false; !ended;) {
+                ended = attempt->ended;
+                lock.unlock();
+                // Also polled after the check ended: a query cancelled while this caller slept
+                // returns its cancel reason instead of going on to read leaves after a pass.
+                RETURN_IF_ERROR(stop());
+                lock.lock();
+                if (!ended) {
+                    _ended.wait_for(lock, kStopPollInterval, [&] { return attempt->ended; });
+                }
+            }
+            if (!attempt->mismatch.ok()) {
+                return attempt->mismatch;
+            }
+            if (attempt->waiters_check_at_once) {
+                lock.unlock();
+                return _check_without_waiting(check);
+            }
+        }
+        return Status::OK();
+    }
+
+private:
+    static constexpr std::chrono::milliseconds kStopPollInterval {10};
+
+    // One check of bkd_data and how it ended. Its fields are guarded by _mutex.
+    struct Attempt {
+        bool ended = false;
+        // The status of the check if its checksum did not match, OK otherwise.
+        Status mismatch;
+        // Whether the callers that waited for this check check bkd_data at the same time.
+        bool waiters_check_at_once = false;
+    };
+
+    // Checks bkd_data beside the other waiters released by the same failure, and remembers a pass.
+    Status _check_without_waiting(const Check& check) {
+        bool stopped = false;
+        Status status = check(&stopped);
+        if (status.ok()) {
+            _passed.store(true, std::memory_order_release);
+        }
+        return status;
+    }
+
+    // `answer` is the status of the check, or null if the check stopped for its own query or threw.
+    // OK is a pass, and INVERTED_INDEX_FILE_CORRUPTED is a checksum mismatch, the answer of the
+    // waiters too. A stopped check gives no answer even with that code: a query cancelled because
+    // another of its indexes is corrupt must not fail the waiters on this healthy one. Without an
+    // answer one waiter checks bkd_data, and after any other failure they all do.
+    void _end_check(Attempt* attempt, const Status* answer) {
+        std::scoped_lock guard(_mutex);
+        // DORIS_CHECK's streaming failure branch deliberately expands to an unbraced else.
+        // NOLINTNEXTLINE(readability-inconsistent-ifelse-braces)
+        DORIS_CHECK(_running.get() == attempt);
+        _running.reset();
+        // Ended before the copy of a mismatch, which allocates, so the waiters go on even if it
+        // throws.
+        attempt->ended = true;
+        if (answer != nullptr) {
+            if (answer->ok()) {
+                _passed.store(true, std::memory_order_release);
+            } else if (answer->is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) {
+                attempt->mismatch = *answer;
+            } else {
+                attempt->waiters_check_at_once = true;
+            }
+        }
+        _ended.notify_all();
+    }
+
+    std::atomic<bool> _passed {false};
+    std::mutex _mutex;
+    std::condition_variable _ended;
+    // The check running now, null when none runs. Guarded by _mutex.
+    std::shared_ptr<Attempt> _running;
+};
+
 struct BkdSearcher {
     std::unique_ptr<BkdReader> reader;
-    // Extent of the bkd_nulls sub-file inside the container. length == 0 means
-    // the column had no NULL row -- a legal state, not a missing section.
+    // Extent of the bkd_nulls sub-file inside the container. Every SNII BKD index
+    // has one, even when the column has no NULL row.
     uint64_t null_bitmap_offset = 0;
     uint64_t null_bitmap_length = 0;
+    // The container directory's crc32c of bkd_data, absent when the index has no bkd_data.
+    std::optional<uint32_t> data_crc32c;
+    // Passed once bkd_data passed that check. A searcher cached while the check was skipped checks
+    // bkd_data at its first use after snii_bkd_data_crc_check_max_bytes covers it.
+    BkdDataCheck data_check;
 
     // Real resident cost, for the searcher cache's accounting. The null extent
     // is not counted because its bytes are not held here.

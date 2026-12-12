@@ -1523,6 +1523,39 @@ DEFINE_mInt32(snii_spill_max_run_files_per_buffer, "64");
 DEFINE_mInt64(snii_postings_workspace_bytes, "33554432");
 DEFINE_Validator(snii_postings_workspace_bytes,
                  [](const int64_t value) -> bool { return value > 0; });
+// A longer bkd_data is opened without the crc32c check, which reads all of it before the first
+// answer, and its leaf doc ids are still checked against the row count. 0 turns the check off.
+// The default -1 means one file cache block (file_cache_each_block_size, 1 MiB) in cloud mode,
+// because a cold first open there downloads the whole bkd_data from object storage, and 64 MiB
+// otherwise.
+DEFINE_mInt64(snii_bkd_data_crc_check_max_bytes, "-1");
+DEFINE_Validator(snii_bkd_data_crc_check_max_bytes,
+                 [](const int64_t value) -> bool { return value >= -1; });
+static std::atomic<int64_t> published_snii_bkd_data_crc_check_max_bytes {0};
+DEFINE_ON_UPDATE(snii_bkd_data_crc_check_max_bytes, [](int64_t, int64_t value) {
+    published_snii_bkd_data_crc_check_max_bytes.store(value);
+});
+// Whether the BE runs in cloud mode, which picks the default limit. It is published at startup and
+// whenever deploy_mode or cloud_unique_id changes, so reading the limit takes no lock.
+static std::atomic<bool> published_snii_bkd_cloud_mode {false};
+// set_config() runs these callbacks while it holds mutable_string_config_lock, so they do not take
+// it: each takes its new value from its argument and reads the other field directly.
+DEFINE_ON_UPDATE(deploy_mode, [](const std::string&, const std::string& value) {
+    published_snii_bkd_cloud_mode.store(value == "cloud" || !cloud_unique_id.empty());
+});
+DEFINE_ON_UPDATE(cloud_unique_id, [](const std::string&, const std::string& value) {
+    published_snii_bkd_cloud_mode.store(deploy_mode == "cloud" || !value.empty());
+});
+
+int64_t get_snii_bkd_data_crc_check_max_bytes() {
+    const int64_t value = published_snii_bkd_data_crc_check_max_bytes.load();
+    if (value != -1) {
+        return value;
+    }
+    // The file cache downloads whole blocks, so an index file no larger than one block is fetched
+    // whole by its first read anyway, and a bkd_data up to one block spans at most two blocks.
+    return published_snii_bkd_cloud_mode.load() ? file_cache_each_block_size : 64 * 1024 * 1024;
+}
 // dict path for chinese analyzer
 DEFINE_String(inverted_index_dict_path, "${DORIS_HOME}/dict");
 // The kuromoji (Japanese) analyzer
@@ -2611,6 +2644,8 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
     publish_group_commit_plan_mode(group_commit_stream_load_plan_mode);
     published_inverted_index_candidate_pushdown_ratio.store(
             inverted_index_candidate_pushdown_ratio);
+    published_snii_bkd_data_crc_check_max_bytes.store(snii_bkd_data_crc_check_max_bytes);
+    published_snii_bkd_cloud_mode.store(is_cloud_mode());
     atomic_lookup_connection_cache_block_pool_size.store(
             static_cast<size_t>(lookup_connection_cache_block_pool_size),
             std::memory_order_relaxed);

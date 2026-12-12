@@ -242,8 +242,11 @@ public:
 
         std::unique_ptr<BkdBuilder> builder;
         RETURN_IF_ERROR(BkdBuilder::create(options, &builder));
+        // The row count of a segment whose last row holds the largest doc id.
+        uint32_t doc_id_end = 0;
         for (const EncodedPoint& point : points) {
             RETURN_IF_ERROR(builder->add(point.doc_id, to_slice(point.value)));
+            doc_id_end = std::max(doc_id_end, point.doc_id + 1);
         }
         MemoryFileWriter data;
         ByteSink index;
@@ -264,7 +267,7 @@ public:
         image.insert(image.end(), kTrailingPad, 0xC3);
 
         file_ = std::make_unique<MemoryFileReader>(std::move(image));
-        return BkdReader::open(file_.get(), sections, &reader_);
+        return BkdReader::open(file_.get(), sections, doc_id_end, &reader_);
     }
 
     Status range(const RangeQuery& query, roaring::Roaring* hits) const {

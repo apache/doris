@@ -34,6 +34,7 @@
 #include <utility>
 #include <vector>
 
+#include "cloud/config.h"
 #include "common/config.h"
 #include "common/status.h"
 #include "io/fs/file_reader.h"
@@ -70,6 +71,7 @@ struct CapturedIOContext {
     io::FileCacheStatistics* file_cache_stats = nullptr;
     io::FileCacheMissPolicy file_cache_miss_policy =
             io::FileCacheMissPolicy::READ_THROUGH_AND_WRITE_BACK;
+    bool bypass_peer_read = false;
 };
 
 struct CapturedRead {
@@ -151,6 +153,7 @@ protected:
             read.io_ctx.expiration_time = io_ctx->expiration_time;
             read.io_ctx.file_cache_stats = io_ctx->file_cache_stats;
             read.io_ctx.file_cache_miss_policy = io_ctx->file_cache_miss_policy;
+            read.io_ctx.bypass_peer_read = io_ctx->bypass_peer_read;
         }
 
         {
@@ -916,6 +919,157 @@ TEST(DorisSniiFileReaderTest, ReadBatchPropagatesIOContextFlagsPerSegment) {
     // Aggregate counters still land on the caller's sink after the merge.
     EXPECT_EQ(stats.inverted_index_range_read_count, 3);
     EXPECT_EQ(stats.inverted_index_serial_read_rounds, 1);
+}
+
+// The file cache blocks in the peer read tests below. Their file is 40000 bytes, so its last block,
+// [36864, 40000), is shorter than a block.
+constexpr int64_t kPeerTestCacheBlock = 4096;
+constexpr size_t kPeerTestFileSize = 40000;
+
+// Runs the rest of the test in cloud mode or in shared-nothing mode.
+void snii_doris_adapter_use_cloud_mode(bool cloud) {
+    test::set_config(config::deploy_mode, cloud ? "cloud" : "");
+    test::set_config(config::cloud_unique_id, "");
+}
+
+enum class ReadPath { kReadAt, kReadInto, kReadBatch };
+
+// Reads `len` bytes at `offset` through `path` and returns whether the read reached the file with
+// bypass_peer_read.
+bool read_skips_peers(DorisSniiFileReader* reader, const RecordingFileReader& file, uint64_t offset,
+                      size_t len, ReadPath path = ReadPath::kReadAt) {
+    const size_t reads_before = file.reads().size();
+    Status status;
+    std::vector<uint8_t> out(len);
+    index_query::IoReadResult outs;
+    switch (path) {
+    case ReadPath::kReadAt:
+        status = reader->read_at(offset, len, &out);
+        break;
+    case ReadPath::kReadInto:
+        status = reader->read_into(offset, out.data(), len);
+        break;
+    case ReadPath::kReadBatch:
+        status = reader->read_batch({{.offset = offset, .len = len}}, &outs);
+        break;
+    }
+    EXPECT_TRUE(status.ok()) << status.to_string();
+    EXPECT_EQ(file.reads().size(), reads_before + 1);
+    return file.reads().back().io_ctx.bypass_peer_read;
+}
+
+// A file cache miss fills whole blocks from a peer or from remote storage, and a block that holds
+// checked bkd_data must come from remote storage. So a read skips peer reads when a block it fills
+// holds checked bkd_data, whatever bytes it reads there, and may read a peer otherwise. Skipping
+// peer reads keeps the rest of the read's IO context.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST(DorisSniiFileReaderTest, ReadThatFillsABlockOfCheckedBkdDataSkipsPeerReads) {
+    snii_doris_adapter_use_cloud_mode(true);
+    test::set_config(config::file_cache_each_block_size, kPeerTestCacheBlock);
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, int64_t {1} << 20);
+    auto file = std::make_shared<RecordingFileReader>(make_pattern(kPeerTestFileSize));
+    DorisSniiFileReader reader(file);
+    // bkd_data [10000, 13000) lies in blocks 2 and 3. An empty bkd_data holds no block.
+    reader.set_bkd_data_extents(
+            {{.offset = 10000, .length = 3000}, {.offset = 20000, .length = 0}});
+
+    EXPECT_FALSE(read_skips_peers(&reader, *file, 4096, 100));  // block 1
+    EXPECT_TRUE(read_skips_peers(&reader, *file, 8000, 200));   // blocks 1 and 2
+    EXPECT_TRUE(read_skips_peers(&reader, *file, 13000, 100));  // block 3, after bkd_data
+    EXPECT_FALSE(read_skips_peers(&reader, *file, 16384, 100)); // block 4
+    EXPECT_FALSE(read_skips_peers(&reader, *file, 20000, 100)); // block 4, at the empty bkd_data
+    for (const ReadPath path : {ReadPath::kReadInto, ReadPath::kReadBatch}) {
+        EXPECT_TRUE(read_skips_peers(&reader, *file, 12000, 100, path));
+        EXPECT_FALSE(read_skips_peers(&reader, *file, 4096, 100, path));
+    }
+
+    // Each segment of a batch is decided on its own.
+    io::FileCacheStatistics stats;
+    io::IOContext io_ctx;
+    io_ctx.is_index_data = true;
+    io_ctx.file_cache_miss_policy = io::FileCacheMissPolicy::REMOTE_ONLY_ON_MISS;
+    io_ctx.file_cache_stats = &stats;
+    const size_t reads_before = file->reads().size();
+    index_query::IoReadResult outs;
+    {
+        DorisSniiFileReader::ScopedIOContext scope(&io_ctx);
+        const Status status = reader.read_batch(
+                {{.offset = 4096, .len = 100}, {.offset = 12000, .len = 100}}, &outs);
+        ASSERT_TRUE(status.ok()) << status.to_string();
+    }
+    ASSERT_EQ(file->reads().size(), reads_before + 2);
+    for (size_t i = reads_before; i < file->reads().size(); ++i) {
+        const CapturedRead& read = file->reads()[i];
+        EXPECT_EQ(read.io_ctx.bypass_peer_read, read.offset == 12000) << "offset " << read.offset;
+        EXPECT_TRUE(read.io_ctx.is_index_data);
+        EXPECT_EQ(read.io_ctx.file_cache_miss_policy, io::FileCacheMissPolicy::REMOTE_ONLY_ON_MISS);
+        EXPECT_NE(read.io_ctx.file_cache_stats, nullptr);
+    }
+    EXPECT_EQ(stats.inverted_index_range_read_count, 2);
+}
+
+// The file cache fills the block before a short last block along with it, so a read of the last
+// block skips peer reads when the block before it holds checked bkd_data.
+TEST(DorisSniiFileReaderTest, ReadOfTheShortLastBlockAlsoFillsTheBlockBeforeIt) {
+    snii_doris_adapter_use_cloud_mode(true);
+    test::set_config(config::file_cache_each_block_size, kPeerTestCacheBlock);
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, int64_t {1} << 20);
+    auto file = std::make_shared<RecordingFileReader>(make_pattern(kPeerTestFileSize));
+    DorisSniiFileReader reader(file);
+    // bkd_data [33000, 33100) lies in block 8, the block before the short last block.
+    reader.set_bkd_data_extents({{.offset = 33000, .length = 100}});
+
+    EXPECT_TRUE(read_skips_peers(&reader, *file, 39000, 100));  // block 9 and block 8
+    EXPECT_FALSE(read_skips_peers(&reader, *file, 28672, 100)); // block 7 alone
+}
+
+// A read skips peer reads only for bkd_data the check covers: none at a limit of 0, and only
+// bkd_data no longer than the limit otherwise.
+TEST(DorisSniiFileReaderTest, OnlyBkdDataTheCheckCoversMakesReadsSkipPeerReads) {
+    snii_doris_adapter_use_cloud_mode(true);
+    test::set_config(config::file_cache_each_block_size, kPeerTestCacheBlock);
+    auto file = std::make_shared<RecordingFileReader>(make_pattern(kPeerTestFileSize));
+    DorisSniiFileReader reader(file);
+    reader.set_bkd_data_extents({{.offset = 10000, .length = 3000}});
+
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, 3000);
+    EXPECT_TRUE(read_skips_peers(&reader, *file, 12000, 100));
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, 2999);
+    EXPECT_FALSE(read_skips_peers(&reader, *file, 12000, 100));
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, 0);
+    EXPECT_FALSE(read_skips_peers(&reader, *file, 12000, 100));
+}
+
+// Until the directory is read, the reader cannot tell which blocks hold checked bkd_data, so the
+// reads of the directory skip peer reads.
+TEST(DorisSniiFileReaderTest, ReadsBeforeTheDirectoryIsReadSkipPeerReads) {
+    snii_doris_adapter_use_cloud_mode(true);
+    test::set_config(config::file_cache_each_block_size, kPeerTestCacheBlock);
+    auto file = std::make_shared<RecordingFileReader>(make_pattern(kPeerTestFileSize));
+    DorisSniiFileReader reader(file);
+    EXPECT_TRUE(read_skips_peers(&reader, *file, 39000, 100));
+    EXPECT_TRUE(read_skips_peers(&reader, *file, 0, 100, ReadPath::kReadInto));
+    reader.set_bkd_data_extents({});
+    EXPECT_FALSE(read_skips_peers(&reader, *file, 39000, 100));
+}
+
+// Only the file cache of a cloud BE reads peers, and only with a positive block size, so reads
+// skip peer reads for checked bkd_data only there. A BE without a file cache never checks the
+// block size, so it can be 0.
+TEST(DorisSniiFileReaderTest, ReadsSkipPeerReadsOnlyWhereAReadCanGoToAPeer) {
+    test::set_config(config::snii_bkd_data_crc_check_max_bytes, int64_t {1} << 20);
+    auto file = std::make_shared<RecordingFileReader>(make_pattern(kPeerTestFileSize));
+    DorisSniiFileReader reader(file);
+    reader.set_bkd_data_extents({{.offset = 10000, .length = 3000}});
+
+    for (const int64_t block : {int64_t {0}, kPeerTestCacheBlock}) {
+        test::set_config(config::file_cache_each_block_size, block);
+        snii_doris_adapter_use_cloud_mode(false);
+        EXPECT_FALSE(read_skips_peers(&reader, *file, 12000, 100)) << "block size " << block;
+        snii_doris_adapter_use_cloud_mode(true);
+        EXPECT_EQ(read_skips_peers(&reader, *file, 12000, 100), block > 0)
+                << "block size " << block;
+    }
 }
 
 // FB-08: with a real injected pool, eight disjoint segments are read in parallel.

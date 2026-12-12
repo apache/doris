@@ -32,9 +32,12 @@ class SniiBkdIndexReader final : public InvertedIndexReader {
     ENABLE_FACTORY_CREATOR(SniiBkdIndexReader);
 
 public:
+    // `rows_of_segment` comes from the segment footer and bounds the leaf doc ids, so a damaged
+    // index cannot move it.
     SniiBkdIndexReader(const TabletIndex* index_meta,
-                       const std::shared_ptr<IndexFileReader>& index_file_reader)
-            : InvertedIndexReader(index_meta, index_file_reader) {}
+                       const std::shared_ptr<IndexFileReader>& index_file_reader,
+                       uint64_t rows_of_segment)
+            : InvertedIndexReader(index_meta, index_file_reader, rows_of_segment) {}
     ~SniiBkdIndexReader() override = default;
 
     Status new_iterator(std::unique_ptr<IndexIterator>* iterator) override;
@@ -53,15 +56,21 @@ private:
     // Resolves the opened index, from the searcher cache when the query allows
     // it. `uncached` owns the reader when caching is off, `cache_handle` owns it
     // otherwise; either way *searcher points at whichever is alive.
+    // `*bkd_data_checked` tells whether the query relies on the bkd_data check.
     Status _get_searcher(const IndexQueryContextPtr& context,
                          InvertedIndexCacheHandle* cache_handle,
                          std::unique_ptr<::doris::snii::bkd::BkdSearcher>* uncached,
-                         const ::doris::snii::bkd::BkdSearcher** searcher);
+                         const ::doris::snii::bkd::BkdSearcher** searcher, bool* bkd_data_checked);
 
     // Encodes `query_value` with the key coder of the INDEX's OWN field type
     // (INV-1) -- the one read out of the header, never the query's own type.
     static Status _encode_query_value(const ::doris::snii::bkd::BkdSearcher& searcher,
                                       const Field& query_value, std::string* out);
+
+    // Shared by the opens of this segment's index, so concurrent opens check bkd_data once and
+    // later opens skip a check that passed, also when the searcher cache is off and every query
+    // opens the index again.
+    ::doris::snii::bkd::BkdDataCheck _bkd_data_check;
 };
 
 } // namespace doris::segment_v2

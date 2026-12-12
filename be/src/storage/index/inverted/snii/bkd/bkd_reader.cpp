@@ -17,6 +17,8 @@
 
 #include "storage/index/inverted/snii/bkd/bkd_reader.h"
 
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <bit>
 #include <cstdint>
@@ -27,7 +29,9 @@
 #include <vector>
 
 #include "common/check.h"
+#include "core/custom_allocator.h"
 #include "roaring/roaring.hh"
+#include "storage/index/inverted/snii/encoding/crc32c.h"
 
 namespace doris::snii::bkd {
 
@@ -101,17 +105,9 @@ constexpr uint64_t kDocIdsPerPointForDocBits = 256;
 constexpr uint32_t kMaxDocBitsDocId = 1U << 28;
 constexpr size_t kWordsPerContainer = 1024;
 
-// Sets the doc ids in `bits`, which grows by whole containers. Returns false, leaving `bits` as it
-// was, when one of them is not below `doc_id_end`.
-bool set_doc_bits(std::span<const uint32_t> doc_ids, uint32_t doc_id_end,
+// Sets the doc ids, none above `largest`, in `bits`, which grows by whole containers.
+void set_doc_bits(std::span<const uint32_t> doc_ids, uint32_t largest,
                   std::vector<uint64_t>* bits) {
-    uint32_t largest = 0;
-    for (const uint32_t doc_id : doc_ids) {
-        largest = std::max(largest, doc_id);
-    }
-    if (largest >= doc_id_end) {
-        return false;
-    }
     const size_t words = (static_cast<size_t>(largest >> 16) + 1) * kWordsPerContainer;
     if (bits->size() < words) {
         bits->resize(words);
@@ -120,7 +116,6 @@ bool set_doc_bits(std::span<const uint32_t> doc_ids, uint32_t doc_id_end,
     for (const uint32_t doc_id : doc_ids) {
         data[doc_id >> 6] |= uint64_t {1} << (doc_id & 63);
     }
-    return true;
 }
 
 // CRoaring 2.1.2 has no call that takes a bitset, so the bits go through Roaring's published
@@ -195,6 +190,24 @@ Status check_extent(uint64_t offset, uint64_t length, uint64_t file_size, std::s
     // comparison can overflow the way offset + length would.
     if (length > file_size || offset > file_size - length) {
         return bkd_reader_corrupted(name);
+    }
+    return Status::OK();
+}
+
+Status doc_id_past_row_count(uint32_t doc_id, uint32_t doc_id_end) {
+    return bkd_reader_corrupted(
+            fmt::format("leaf doc id {} is not below the row count {}", doc_id, doc_id_end));
+}
+
+// Fails when a run holds a doc id past the last row, which only a damaged leaf decodes to. The
+// decoder adds unsigned deltas within a run and gives a kRaw run one point, so the last doc id of a
+// run is its largest even in a damaged leaf.
+Status check_run_doc_ids(const DecodedLeafBlock& leaf, const LeafValueRun& run,
+                         uint32_t doc_id_end) {
+    DCHECK_GT(run.count, 0U);
+    const uint32_t last = leaf.doc_ids[run.first_point + run.count - 1];
+    if (last >= doc_id_end) {
+        return doc_id_past_row_count(last, doc_id_end);
     }
     return Status::OK();
 }
@@ -341,10 +354,10 @@ private:
 
 } // namespace
 
-BkdReader::BkdReader(io::FileReader* file, const BkdSections& sections)
-        : file_(file), sections_(sections) {}
+BkdReader::BkdReader(io::FileReader* file, const BkdSections& sections, uint32_t doc_id_end)
+        : file_(file), sections_(sections), doc_id_end_(doc_id_end) {}
 
-Status BkdReader::open(io::FileReader* file, const BkdSections& sections,
+Status BkdReader::open(io::FileReader* file, const BkdSections& sections, uint32_t doc_id_end,
                        std::unique_ptr<BkdReader>* out) {
     DORIS_CHECK(file != nullptr);
     DORIS_CHECK(out != nullptr);
@@ -360,13 +373,37 @@ Status BkdReader::open(io::FileReader* file, const BkdSections& sections,
     index_bytes.resize(static_cast<size_t>(sections.index_length));
     RETURN_IF_ERROR(file->read_into(sections.index_offset, index_bytes.data(), index_bytes.size()));
 
-    auto reader = std::unique_ptr<BkdReader>(new BkdReader(file, sections));
+    auto reader = std::unique_ptr<BkdReader>(new BkdReader(file, sections, doc_id_end));
     // Validate leaf offsets against bkd_data before any leaf reads.
     RETURN_IF_ERROR(
             BkdIndexBlockReader::open(Slice(index_bytes), sections.data_length, &reader->block_));
     // Published only once everything is valid, so a failed open leaves the
     // caller's unique_ptr untouched.
     *out = std::move(reader);
+    return Status::OK();
+}
+
+// Streams bkd_data through crc32c in bounded chunks of tracked memory.
+Status BkdReader::check_data_crc32c(uint32_t expected, const std::function<Status()>& before_read,
+                                    uint64_t cache_block_size) const {
+    constexpr uint64_t kChunkBytes = 1U << 20;
+    DorisVector<uint8_t> chunk(static_cast<size_t>(std::min(sections_.data_length, kChunkBytes)));
+    uint32_t crc = 0;
+    for (uint64_t done = 0; done < sections_.data_length;) {
+        RETURN_IF_ERROR(before_read());
+        const uint64_t offset = sections_.data_offset + done;
+        uint64_t limit = std::min(sections_.data_length - done, kChunkBytes);
+        if (cache_block_size != 0) {
+            limit = std::min(limit, cache_block_size - offset % cache_block_size);
+        }
+        const auto length = static_cast<size_t>(limit);
+        RETURN_IF_ERROR(file_->read_into(offset, chunk.data(), length));
+        crc = crc32c_extend(crc, Slice(chunk.data(), length));
+        done += length;
+    }
+    if (crc != expected) {
+        return bkd_reader_corrupted("bkd_data does not match its crc32c");
+    }
     return Status::OK();
 }
 
@@ -456,7 +493,17 @@ Status BkdReader::add_whole_leaves(uint32_t first, uint32_t end, roaring::Roarin
             RETURN_IF_ERROR(decode_leaf_doc_ids(
                     leaves.subslice(begin, stop - begin), block_.header().bytes_per_dim,
                     block_.leaf(leaf).count, &scratch->doc_ids, &scratch->runs));
-            if (set_doc_bits(scratch->doc_ids, doc_bits_end, &scratch->doc_bits)) {
+            uint32_t largest = 0;
+            for (const uint32_t doc_id : scratch->doc_ids) {
+                largest = std::max(largest, doc_id);
+            }
+            // A damaged leaf can decode a doc id past the last row, such as 40 in a 40-row
+            // segment. The row whose doc id it replaced would then be missing from the result.
+            if (largest >= doc_id_end_) {
+                return doc_id_past_row_count(largest, doc_id_end_);
+            }
+            if (largest < doc_bits_end) {
+                set_doc_bits(scratch->doc_ids, largest, &scratch->doc_bits);
                 continue;
             }
             scratch->gathered.insert(scratch->gathered.end(), scratch->doc_ids.begin(),
@@ -561,6 +608,7 @@ Status BkdReader::lookup_many(const std::vector<Slice>& values, roaring::Roaring
                     });
             if (found != ordered.end() &&
                 std::memcmp(found->data(), value_buffer.data(), width) == 0) {
+                RETURN_IF_ERROR(check_run_doc_ids(leaf, run, doc_id_end_));
                 hits->addMany(run.count, leaf.doc_ids.data() + run.first_point);
             }
         }
@@ -669,6 +717,7 @@ Status BkdReader::scan_boundary_leaf(uint32_t index, Slice lower, bool lower_inc
         if (!upper_bound.satisfied_by(run)) {
             break;
         }
+        RETURN_IF_ERROR(check_run_doc_ids(leaf, run, doc_id_end_));
         hits->addMany(run.count, leaf.doc_ids.data() + run.first_point);
     }
     return Status::OK();
