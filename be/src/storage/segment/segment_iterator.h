@@ -85,7 +85,16 @@ public:
     uint64_t data_id() const override { return _segment->id(); }
 
     void update_profile(RuntimeProfile* profile) override {
-        _update_profile(profile, _short_cir_eval_predicate, "ShortCircuitPredicates");
+        std::vector<std::shared_ptr<ColumnPredicate>> short_circuit_predicates;
+        short_circuit_predicates.reserve(_short_cir_eval_predicate.size() +
+                                         _dense_short_circuit_predicates.size());
+        short_circuit_predicates.insert(short_circuit_predicates.end(),
+                                        _short_cir_eval_predicate.begin(),
+                                        _short_cir_eval_predicate.end());
+        short_circuit_predicates.insert(short_circuit_predicates.end(),
+                                        _dense_short_circuit_predicates.begin(),
+                                        _dense_short_circuit_predicates.end());
+        _update_profile(profile, short_circuit_predicates, "ShortCircuitPredicates");
         _update_profile(profile, _pre_eval_block_predicate, "PreEvaluatePredicates");
 
         if (_opts.delete_condition_predicates != nullptr) {
@@ -199,6 +208,7 @@ private:
     void _rebuild_scan_predicate_states();
     void _mark_common_expr_states(const VExprSPtr& expr, bool runtime_generated);
     void _mark_common_expr_column(ColumnId ordinal, bool runtime_generated);
+    void _split_short_circuit_predicates(const std::vector<bool>& vec_pred_columns);
     Status _vec_init_lazy_materialization();
 
     uint32_t segment_id() const { return _segment->id(); }
@@ -210,6 +220,9 @@ private:
                                uint32_t nrows_read_limit);
     uint16_t _evaluate_vectorization_predicate(uint16_t* sel_rowid_idx, uint16_t selected_size);
     uint16_t _evaluate_short_circuit_predicate(uint16_t* sel_rowid_idx, uint16_t selected_size);
+    uint16_t _evaluate_dense_short_circuit_predicate(uint16_t* sel_rowid_idx,
+                                                     uint16_t selected_size);
+    uint16_t _evaluate_delete_condition(uint16_t* sel_rowid_idx, uint16_t selected_size);
     Status _apply_read_limit_to_selected_rows(Block* block, uint16_t& selected_size);
     Status _output_columns_to_block(Block* block);
     [[nodiscard]] Status _read_columns_by_rowids(const std::vector<ColumnId>& read_ordinals,
@@ -217,7 +230,8 @@ private:
                                                  uint16_t* sel_rowid_idx, size_t select_size,
                                                  MutableColumns* mutable_columns,
                                                  bool init_condition_cache = false,
-                                                 bool read_for_predicate = false);
+                                                 bool read_for_predicate = false,
+                                                 bool track_deferred_predicate_seeks = false);
     [[nodiscard]] Status _read_lazy_pruned_columns(Block* block);
 
     Status copy_column_data_by_selector(IColumn* input_col_ptr, MutableColumnPtr& output_col,
@@ -263,7 +277,8 @@ private:
                                           const IColumn::Filter& filter);
 
     // Dictionary column should do something to initial.
-    void _convert_dict_code_for_predicate_if_necessary();
+    void _convert_dict_code_for_predicate_if_necessary(
+            const std::vector<std::shared_ptr<ColumnPredicate>>& predicates);
 
     void _convert_dict_code_for_predicate_if_necessary_impl(const ColumnPredicate& predicate);
 
@@ -327,7 +342,8 @@ private:
 
     void _init_row_bitmap_by_condition_cache();
 
-    void _init_segment_prefetchers();
+    bool _init_segment_prefetchers();
+    void _build_segment_prefetch_blocks();
 
     class BitmapRangeIterator;
     class BackwardBitmapRangeIterator;
@@ -408,16 +424,22 @@ private:
     MutableColumns _current_columns;
     std::vector<std::shared_ptr<ColumnPredicate>> _pre_eval_block_predicate;
     std::vector<std::shared_ptr<ColumnPredicate>> _short_cir_eval_predicate;
+    // Short-circuit predicates deferred to the dense rowid read; evaluated on batch-local
+    // columns after vectorized filtering, unlike the sparse predicates above.
+    std::vector<std::shared_ptr<ColumnPredicate>> _dense_short_circuit_predicates;
     // Example:
     //   SELECT k, s.b, o FROM t
     //   WHERE k > 1 AND abs(k) < 10 AND abs(s.a) < 5;
     //   ReadSchema ordinals: [0:k, 1:s STRUCT<a,b>, 2:o]
     //
-    // The first three lists assign each active column to its earliest materialization stage:
+    // The first four lists assign each active column to its earliest materialization stage:
     //   _predicate_ordinals   = [0] // k is used by both k > 1 and abs(k) < 10; predicate wins.
+    //   _short_circuit_ordinals = [] // short-circuit-only columns, fetched by surviving
+    //                                  rowids after vectorized filtering (none in this example).
     //   _common_expr_ordinals = [1] // s is read for the abs(s.a) < 5 expression.
     //   _output_ordinals      = [2] // o is needed only by output.
     std::vector<ColumnId> _predicate_ordinals;
+    std::vector<ColumnId> _short_circuit_ordinals;
     std::vector<ColumnId> _common_expr_ordinals;
     std::vector<ColumnId> _output_ordinals;
     //   _lazy_pruned_ordinals = [1] // After filtering on s.a, read s.b for surviving rows.
@@ -456,6 +478,11 @@ private:
     uint16_t _selected_size;
     // Positions of selected rows within the current batch.
     std::vector<uint16_t> _sel_rowid_idx;
+    // Identity selector for the dense short-circuit evaluation; the survivors are mapped
+    // back onto _sel_rowid_idx so downstream stages keep the original row positions.
+    std::vector<uint16_t> _short_circuit_sel_idx;
+    // Original positions before DELETE compacts _sel_rowid_idx, reused across batches.
+    std::vector<uint16_t> _pre_delete_sel_rowid_idx;
 
     // Rows already produced by this iterator. Used together with
     // _opts.read_limit to compute the remaining per-batch budget.

@@ -587,11 +587,14 @@ Status SegmentIterator::_lazy_init(Block* block) {
         RETURN_IF_ERROR(_get_row_ranges_by_keys());
     }
     RETURN_IF_ERROR(_get_row_ranges_by_column_conditions());
-    RETURN_IF_ERROR(_vec_init_lazy_materialization());
 
     _prepare_score_column_materialization();
-
     RETURN_IF_ERROR(_apply_ann_topn_predicate());
+
+    // Scoring can empty the bitmap. Only initialize legacy prefetch, which can load
+    // ordinal indexes, after scoring and before grouping first-read predicates.
+    const bool legacy_prefetch_initialized = _init_segment_prefetchers();
+    RETURN_IF_ERROR(_vec_init_lazy_materialization());
 
     _reset_range_iterator();
     _topn_read_position = _opts.read_orderby_key_reverse ? num_rows() : 0;
@@ -615,7 +618,9 @@ Status SegmentIterator::_lazy_init(Block* block) {
 
     _lazy_inited = true;
 
-    _init_segment_prefetchers();
+    if (legacy_prefetch_initialized) {
+        _build_segment_prefetch_blocks();
+    }
 
     // G03: engage the count-emission shortcut. All inputs are final here (the
     // index apply ran, _row_bitmap saw every subtraction/intersection above,
@@ -632,17 +637,17 @@ Status SegmentIterator::_lazy_init(Block* block) {
     return Status::OK();
 }
 
-void SegmentIterator::_init_segment_prefetchers() {
+bool SegmentIterator::_init_segment_prefetchers() {
     SCOPED_RAW_TIMER(&_opts.stats->segment_iterator_init_segment_prefetchers_timer_ns);
     if (!config::is_cloud_mode()) {
-        return;
+        return false;
     }
     static std::vector<ReaderType> supported_reader_types {
             ReaderType::READER_QUERY, ReaderType::READER_BASE_COMPACTION,
             ReaderType::READER_CUMULATIVE_COMPACTION, ReaderType::READER_FULL_COMPACTION};
     if (std::ranges::none_of(supported_reader_types,
                              [&](ReaderType t) { return _opts.io_ctx.reader_type == t; })) {
-        return;
+        return false;
     }
     // Initialize segment prefetcher for predicate and non-predicate columns
     bool is_query = (_opts.io_ctx.reader_type == ReaderType::READER_QUERY);
@@ -652,11 +657,9 @@ void SegmentIterator::_init_segment_prefetchers() {
             "[verbose] SegmentIterator _init_segment_prefetchers, is_query={}, "
             "enable_prefetch={}, "
             "_row_bitmap.isEmpty()={}, row_bitmap.cardinality()={}, tablet={}, rowset={}, "
-            "segment={}, predicate_ordinals={}, common_expr_ordinals={}, output_ordinals={}",
+            "segment={}",
             is_query, enable_prefetch, _row_bitmap.isEmpty(), _row_bitmap.cardinality(),
-            _opts.tablet_id, _opts.rowset_id.to_string(), segment_id(),
-            fmt::join(_predicate_ordinals, ","), fmt::join(_common_expr_ordinals, ","),
-            fmt::join(_output_ordinals, ","));
+            _opts.tablet_id, _opts.rowset_id.to_string(), segment_id());
     if (enable_prefetch && !_row_bitmap.isEmpty()) {
         int window_size =
                 1 + (is_query ? config::query_segment_file_cache_prefetch_block_size
@@ -692,31 +695,37 @@ void SegmentIterator::_init_segment_prefetchers() {
                 }
             }
 
-            // for compaction, it's guaranteed that all rows are read, so we can prefetch all data blocks
-            PrefetcherInitMethod init_method = (is_query && _row_bitmap.cardinality() < num_rows())
-                                                       ? PrefetcherInitMethod::FROM_ROWIDS
-                                                       : PrefetcherInitMethod::ALL_DATA_BLOCKS;
-            std::map<PrefetcherInitMethod, std::vector<SegmentPrefetcher*>> prefetchers;
-            for (size_t idx = 0; idx < _column_iterators.size(); ++idx) {
-                auto cid = cast_set<ColumnId>(idx);
-                auto* column_iter = _column_iterators[cid].get();
-                if (column_iter != nullptr) {
-                    ScopedColumnIteratorReadPhase scoped_read_phase {
-                            column_iter, _has_lazy_pruned_children(cid)
-                                                 ? ColumnIterator::ReadPhase::PREDICATE
-                                                 : ColumnIterator::ReadPhase::NORMAL};
-                    column_iter->collect_prefetchers(prefetchers, init_method);
-                }
+            return true;
+        }
+    }
+    return false;
+}
+
+void SegmentIterator::_build_segment_prefetch_blocks() {
+    SCOPED_RAW_TIMER(&_opts.stats->segment_iterator_init_segment_prefetchers_timer_ns);
+    // Compaction reads all data blocks. Queries can plan from the final candidate bitmap.
+    const bool use_rowids = _opts.io_ctx.reader_type == ReaderType::READER_QUERY &&
+                            _row_bitmap_cardinality < num_rows();
+    const auto init_method =
+            use_rowids ? PrefetcherInitMethod::FROM_ROWIDS : PrefetcherInitMethod::ALL_DATA_BLOCKS;
+    std::map<PrefetcherInitMethod, std::vector<SegmentPrefetcher*>> prefetchers;
+    for (size_t idx = 0; idx < _column_iterators.size(); ++idx) {
+        auto* column_iter = _column_iterators[idx].get();
+        if (column_iter != nullptr) {
+            ScopedColumnIteratorReadPhase scoped_read_phase {
+                    column_iter, _has_lazy_pruned_children(cast_set<ColumnId>(idx))
+                                         ? ColumnIterator::ReadPhase::PREDICATE
+                                         : ColumnIterator::ReadPhase::NORMAL};
+            column_iter->collect_prefetchers(prefetchers, init_method);
+        }
+    }
+    for (auto& [method, prefetcher_vec] : prefetchers) {
+        if (method == PrefetcherInitMethod::ALL_DATA_BLOCKS) {
+            for (auto* prefetcher : prefetcher_vec) {
+                prefetcher->build_all_data_blocks();
             }
-            for (auto& [method, prefetcher_vec] : prefetchers) {
-                if (method == PrefetcherInitMethod::ALL_DATA_BLOCKS) {
-                    for (auto* prefetcher : prefetcher_vec) {
-                        prefetcher->build_all_data_blocks();
-                    }
-                } else if (method == PrefetcherInitMethod::FROM_ROWIDS && !prefetcher_vec.empty()) {
-                    SegmentPrefetcher::build_blocks_by_rowids(_row_bitmap, prefetcher_vec);
-                }
-            }
+        } else if (!prefetcher_vec.empty()) {
+            SegmentPrefetcher::build_blocks_by_rowids(_row_bitmap, prefetcher_vec);
         }
     }
 }
@@ -751,6 +760,9 @@ void SegmentIterator::_prepare_scan_read_ahead() {
     const bool need_predicate_eval = _is_need_vec_eval || _is_need_short_eval;
     if (need_predicate_eval) {
         prepare_columns(_predicate_ordinals, ColumnReadAheadRole::EAGER);
+        // Deferred short-circuit columns are fetched after vectorized filtering, so prefetch
+        // them lazily like the expression and output columns.
+        prepare_columns(_short_circuit_ordinals, ColumnReadAheadRole::LAZY);
         prepare_columns(_common_expr_ordinals, ColumnReadAheadRole::LAZY);
     } else if (_is_need_expr_eval) {
         prepare_columns(_common_expr_ordinals, ColumnReadAheadRole::EAGER);
@@ -1104,8 +1116,10 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
         RETURN_IF_ERROR(_ann_topn_runtime->validate_query_dimension(ann_reader->get_dimension()));
     }
     bool has_common_expr_push_down = !_common_expr_ctxs_push_down.empty();
-    bool has_predicate_column = std::ranges::any_of(
-            _column_states, [](const auto& state) { return state.has_predicate(); });
+    // Index evaluation may have consumed scan predicates. Use the residual list directly
+    // because materialization has not rebuilt the per-column scan flags yet.
+    bool has_predicate_column = !_col_predicates.empty() ||
+                                _opts.delete_condition_predicates->num_of_column_predicate() > 0;
     if (!has_ann_index || has_common_expr_push_down || has_predicate_column) {
         VLOG_DEBUG << fmt::format(
                 "Ann topn can not be evaluated by ann index, has_ann_index: {}, "
@@ -2461,7 +2475,45 @@ Status SegmentIterator::_seek_and_peek(rowid_t rowid) {
  *
  */
 
-// todo(wb) need a UT here
+void SegmentIterator::_split_short_circuit_predicates(const std::vector<bool>& vec_pred_columns) {
+    // Preserve the short-circuit order by deferring only a suffix. For example, an IS NOT
+    // NULL preceding a LIKE on a DELETE column must reduce the selector before LIKE runs.
+    size_t first_read_count = 0;
+    std::vector<size_t> last_predicate_end(_schema->num_read_columns());
+    for (size_t i = 0; i < _short_cir_eval_predicate.size(); ++i) {
+        const auto& predicate = _short_cir_eval_predicate[i];
+        auto cid = predicate->column_id();
+        last_predicate_end[cid] = i + 1;
+        // Preserve the first-read timing for both prefetch implementations. In particular, a
+        // page-driven range holds shared budget until its slices are consumed. If a deferred A is
+        // still unread when another column extends into its next window, A's range can make that
+        // window fail admission; rejected pages are completed without buffers and later read
+        // synchronously. An empty segment has no column iterators.
+        const auto& column_iter = _column_iterators[cid];
+        if (vec_pred_columns[cid] || _column_states[cid].has_delete_pred ||
+            predicate->is_runtime_filter() ||
+            (column_iter &&
+             (column_iter->uses_legacy_prefetch() || column_iter->uses_page_read_ahead()))) {
+            first_read_count = i + 1;
+        }
+    }
+
+    // A column must use the same row coordinates for all its predicates. Extending through
+    // a column's last predicate can bring more columns into the prefix, so scan its full
+    // growing length. In [a, DELETE b, c, a, c, d], only d can be deferred.
+    for (size_t i = 0; i < first_read_count; ++i) {
+        auto cid = _short_cir_eval_predicate[i]->column_id();
+        first_read_count = std::max(first_read_count, last_predicate_end[cid]);
+    }
+
+    auto deferred = _short_cir_eval_predicate.begin() + first_read_count;
+    _dense_short_circuit_predicates.reserve(_short_cir_eval_predicate.size() - first_read_count);
+    for (auto it = deferred; it != _short_cir_eval_predicate.end(); ++it) {
+        _dense_short_circuit_predicates.push_back(std::move(*it));
+    }
+    _short_cir_eval_predicate.erase(deferred, _short_cir_eval_predicate.end());
+}
+
 Status SegmentIterator::_vec_init_lazy_materialization() {
     // Inverted-index evaluation may have removed fully evaluated predicates
     // from _col_predicates. Rebuild only the scan-predicate state; delete
@@ -2478,8 +2530,28 @@ Status SegmentIterator::_vec_init_lazy_materialization() {
         }
     }
 
-    _is_need_vec_eval = !_pre_eval_block_predicate.empty();
+    const bool has_vec_pred = !_pre_eval_block_predicate.empty();
+    std::vector<bool> vec_pred_columns(_schema->num_read_columns(), false);
+    for (const auto& predicate : _pre_eval_block_predicate) {
+        vec_pred_columns[predicate->column_id()] = true;
+    }
+
+    if (has_vec_pred && !_short_cir_eval_predicate.empty()) {
+        _split_short_circuit_predicates(vec_pred_columns);
+    }
+
+    std::vector<bool> short_pred_columns(_schema->num_read_columns(), false);
+    std::vector<bool> dense_short_pred_columns(_schema->num_read_columns(), false);
+    for (const auto& predicate : _short_cir_eval_predicate) {
+        short_pred_columns[predicate->column_id()] = true;
+    }
+    for (const auto& predicate : _dense_short_circuit_predicates) {
+        dense_short_pred_columns[predicate->column_id()] = true;
+    }
+
+    _is_need_vec_eval = has_vec_pred;
     _is_need_short_eval = !_short_cir_eval_predicate.empty() ||
+                          !_dense_short_circuit_predicates.empty() ||
                           _opts.delete_condition_predicates->num_of_column_predicate() > 0;
 
     // Step2: extract columns that can execute expr context
@@ -2521,8 +2593,14 @@ Status SegmentIterator::_vec_init_lazy_materialization() {
 
     // Step 3: assign every Block column to its earliest materialization role.
     for (uint32_t cid = 0; cid < _schema->num_block_columns(); ++cid) {
-        if (_column_states[cid].has_predicate()) {
+        if (vec_pred_columns[cid] || _column_states[cid].has_delete_pred ||
+            short_pred_columns[cid]) {
             _predicate_ordinals.push_back(cid);
+        } else if (dense_short_pred_columns[cid]) {
+            // Short-circuit-only column behind a vectorized predicate: skipped in the first
+            // read and fetched later by surviving rowids, so its predicate evaluates on dense
+            // batch-local positions.
+            _short_circuit_ordinals.push_back(cid);
         } else if (_column_states[cid].has_common_expr) {
             _common_expr_ordinals.push_back(cid);
         } else {
@@ -2929,12 +3007,37 @@ uint16_t SegmentIterator::_evaluate_short_circuit_predicate(uint16_t* vec_sel_ro
 
     _opts.stats->short_circuit_cond_input_rows += original_size;
     _opts.stats->rows_short_circuit_cond_filtered += original_size - selected_size;
+    return selected_size;
+}
 
-    // evaluate delete condition
-    original_size = selected_size;
-    selected_size = _opts.delete_condition_predicates->evaluate(_current_columns, vec_sel_rowid_idx,
+uint16_t SegmentIterator::_evaluate_delete_condition(uint16_t* sel_rowid_idx,
+                                                     uint16_t selected_size) {
+    SCOPED_RAW_TIMER(&_opts.stats->short_cond_ns);
+    uint16_t original_size = selected_size;
+    selected_size = _opts.delete_condition_predicates->evaluate(_current_columns, sel_rowid_idx,
                                                                 selected_size);
     _opts.stats->rows_vec_del_cond_filtered += original_size - selected_size;
+    return selected_size;
+}
+
+// Evaluate the deferred short-circuit predicates against the dense, batch-local columns
+// produced by the second rowid-based read. Unlike the sparse path, which indexes columns
+// by the original row positions, these columns use local positions, so the caller passes
+// an identity selector and maps the survivors back afterwards.
+uint16_t SegmentIterator::_evaluate_dense_short_circuit_predicate(uint16_t* sel_rowid_idx,
+                                                                  uint16_t selected_size) {
+    SCOPED_RAW_TIMER(&_opts.stats->short_cond_ns);
+    uint16_t original_size = selected_size;
+    // Runtime-filter sampling is handled by the first-read predicates.
+    for (const auto& predicate : _dense_short_circuit_predicates) {
+        if (selected_size == 0) {
+            break;
+        }
+        auto column_id = predicate->column_id();
+        auto& short_cir_column = _current_columns[column_id];
+        selected_size = predicate->evaluate(*short_cir_column, sel_rowid_idx, selected_size);
+    }
+    _opts.stats->rows_short_circuit_cond_filtered += original_size - selected_size;
     return selected_size;
 }
 
@@ -2989,8 +3092,8 @@ Status SegmentIterator::_read_columns_by_rowids(const std::vector<ColumnId>& rea
                                                 std::vector<rowid_t>& rowid_vector,
                                                 uint16_t* sel_rowid_idx, size_t select_size,
                                                 MutableColumns* mutable_columns,
-                                                bool init_condition_cache,
-                                                bool read_for_predicate) {
+                                                bool init_condition_cache, bool read_for_predicate,
+                                                bool track_deferred_predicate_seeks) {
     SCOPED_RAW_TIMER(&_opts.stats->lazy_read_ns);
     std::vector<rowid_t> rowids(select_size);
 
@@ -3006,6 +3109,11 @@ Status SegmentIterator::_read_columns_by_rowids(const std::vector<ColumnId>& rea
             rowids[i] = rowid_vector[sel_rowid_idx[i]];
         }
     }
+
+    // A contiguous run can use seek + next_batch on readers that support it.
+    // This avoids the per-page seeks of scalar read_by_rowids.
+    const bool rowids_continuous =
+            (select_size > 1) && (rowids[select_size - 1] - rowids[0] == select_size - 1);
 
     for (auto cid : read_ordinals) {
         auto& colunm = (*mutable_columns)[cid];
@@ -3041,8 +3149,33 @@ Status SegmentIterator::_read_columns_by_rowids(const std::vector<ColumnId>& rea
                                      ? ColumnIterator::ReadPhase::PREDICATE
                                      : ColumnIterator::ReadPhase::NORMAL};
 
-        RETURN_IF_ERROR(
-                column_iter->read_by_rowids(rowids.data(), select_size, _current_columns[cid]));
+        // Collection readers and their Variant wrappers can skip empty child ranges in
+        // read_by_rowids. Let the physical reader opt in to replacing that read.
+        if (rowids_continuous && !_has_lazy_pruned_children(cid) &&
+            column_iter->supports_sequential_read_for_rowids()) {
+            size_t rows_read = select_size;
+            _opts.stats->block_lazy_read_seek_num += 1;
+            if (_opts.runtime_state && _opts.runtime_state->enable_profile()) {
+                SCOPED_RAW_TIMER(&_opts.stats->block_lazy_read_seek_ns);
+                RETURN_IF_ERROR(column_iter->seek_to_ordinal(rowids[0]));
+            } else {
+                RETURN_IF_ERROR(column_iter->seek_to_ordinal(rowids[0]));
+            }
+            RETURN_IF_ERROR(column_iter->next_batch(&rows_read, _current_columns[cid]));
+            if (rows_read != select_size) {
+                return Status::Error<ErrorCode::INTERNAL_ERROR>("nrows({}) != rows_read({})",
+                                                                select_size, rows_read);
+            }
+        } else if (track_deferred_predicate_seeks) {
+            const auto seek_stats = _opts.runtime_state && _opts.runtime_state->enable_profile()
+                                            ? ColumnIterator::RowidSeekStats::COUNT_AND_TIME
+                                            : ColumnIterator::RowidSeekStats::COUNT;
+            RETURN_IF_ERROR(column_iter->read_by_rowids_with_seek_stats(
+                    rowids.data(), select_size, _current_columns[cid], seek_stats));
+        } else {
+            RETURN_IF_ERROR(
+                    column_iter->read_by_rowids(rowids.data(), select_size, _current_columns[cid]));
+        }
     }
 
     return Status::OK();
@@ -3275,24 +3408,83 @@ Status SegmentIterator::_next_batch_internal(Block* block) {
         _sel_rowid_idx.resize(_selected_size);
 
         if (need_predicate_eval) {
-            _convert_dict_code_for_predicate_if_necessary();
+            _convert_dict_code_for_predicate_if_necessary(_pre_eval_block_predicate);
+            _convert_dict_code_for_predicate_if_necessary(_short_cir_eval_predicate);
+            {
+                std::set<std::shared_ptr<const ColumnPredicate>> delete_predicates;
+                _opts.delete_condition_predicates->get_all_column_predicate(delete_predicates);
+                for (const auto& predicate : delete_predicates) {
+                    _convert_dict_code_for_predicate_if_necessary_impl(*predicate);
+                }
+            }
 
             // step 1: evaluate vectorization predicate
             _selected_size =
                     _evaluate_vectorization_predicate(_sel_rowid_idx.data(), _selected_size);
 
-            // step 2: evaluate short circuit predicate
-            // todo(wb) research whether need to read short predicate after vectorization evaluation
-            //          to reduce cost of read short circuit columns.
-            //          In SSB test, it make no difference; So need more scenarios to test
             _selected_size =
                     _evaluate_short_circuit_predicate(_sel_rowid_idx.data(), _selected_size);
+
+            if (_selected_size > 0 && !_short_circuit_ordinals.empty()) {
+                // Read the deferred short-circuit-only columns for the surviving rowids.
+                // These columns were skipped in the first read, so the predicates below run
+                // on dense, batch-local columns instead of the batch-indexed first read.
+                RETURN_IF_ERROR(_read_columns_by_rowids(_short_circuit_ordinals, _block_rowids,
+                                                        _sel_rowid_idx.data(), _selected_size,
+                                                        &_current_columns, false, true,
+                                                        /*track_deferred_predicate_seeks=*/true));
+            }
+
+            if (_selected_size > 0 && !_dense_short_circuit_predicates.empty()) {
+                _convert_dict_code_for_predicate_if_necessary(_dense_short_circuit_predicates);
+                // Evaluate with an identity selector over the dense columns. Map survivors
+                // back to the original batch positions for expressions, output and LIMIT.
+                _short_circuit_sel_idx.resize(_selected_size);
+                for (uint16_t i = 0; i < _selected_size; ++i) {
+                    _short_circuit_sel_idx[i] = i;
+                }
+                const uint16_t dense_selected = _evaluate_dense_short_circuit_predicate(
+                        _short_circuit_sel_idx.data(), _selected_size);
+                for (uint16_t i = 0; i < dense_selected; ++i) {
+                    _sel_rowid_idx[i] = _sel_rowid_idx[_short_circuit_sel_idx[i]];
+                }
+                _selected_size = dense_selected;
+            }
+
+            // step 3: evaluate delete condition after every short-circuit predicate has
+            // shrunken the selector, so a highly selective deferred predicate reduces the
+            // rows the delete condition has to inspect.
+            const uint16_t size_before_delete = _selected_size;
+            const bool preserve_positions =
+                    size_before_delete > 0 && !_short_circuit_ordinals.empty() &&
+                    _opts.delete_condition_predicates->num_of_column_predicate() > 0;
+            if (preserve_positions) {
+                _pre_delete_sel_rowid_idx.assign(_sel_rowid_idx.begin(),
+                                                 _sel_rowid_idx.begin() + size_before_delete);
+            }
+            _selected_size = _evaluate_delete_condition(_sel_rowid_idx.data(), _selected_size);
+            // DELETE keeps a stable subsequence of the original selector. If every row survives,
+            // the two selectors are still aligned. Otherwise compact the dense selector too.
+            if (preserve_positions && _selected_size < size_before_delete) {
+                size_t snapshot_pos = 0;
+                for (uint16_t i = 0; i < _selected_size; ++i) {
+                    while (_pre_delete_sel_rowid_idx[snapshot_pos] != _sel_rowid_idx[i]) {
+                        ++snapshot_pos;
+                    }
+                    _short_circuit_sel_idx[i] = _short_circuit_sel_idx[snapshot_pos];
+                    ++snapshot_pos;
+                }
+            }
+
             VLOG_DEBUG << fmt::format("After evaluate predicates, selected size: {} ",
                                       _selected_size);
             if (_selected_size > 0) {
                 // step 3.1: output short circuit and predicate column
                 RETURN_IF_ERROR(_output_column_by_sel_idx(block, _predicate_ordinals,
                                                           _sel_rowid_idx.data(), _selected_size));
+                RETURN_IF_ERROR(_output_column_by_sel_idx(block, _short_circuit_ordinals,
+                                                          _short_circuit_sel_idx.data(),
+                                                          _selected_size));
 
                 // step 3.2: read remaining expr column and evaluate it.
                 if (_is_need_expr_eval) {
@@ -3477,13 +3669,20 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
         }
     }
 
+    // The block already holds the predicate, short-circuit and common-expr columns, so an
+    // expression filter must shrink all of them, not just the common-expr ones.
     std::vector<uint32_t> materialized_block_ordinals;
-    materialized_block_ordinals.reserve(_predicate_ordinals.size() + _common_expr_ordinals.size());
+    materialized_block_ordinals.reserve(_predicate_ordinals.size() +
+                                        _short_circuit_ordinals.size() +
+                                        _common_expr_ordinals.size());
     for (auto ordinal : _predicate_ordinals) {
         if (ordinal < _schema->num_block_columns()) {
             materialized_block_ordinals.push_back(ordinal);
         }
     }
+    materialized_block_ordinals.insert(materialized_block_ordinals.end(),
+                                       _short_circuit_ordinals.begin(),
+                                       _short_circuit_ordinals.end());
     materialized_block_ordinals.insert(materialized_block_ordinals.end(),
                                        _common_expr_ordinals.begin(), _common_expr_ordinals.end());
     RETURN_IF_CATCH_EXCEPTION(
@@ -3602,14 +3801,9 @@ void SegmentIterator::_output_index_result_column(const VExprContextSPtrs& expr_
 // <=, >, or >= and therefore require this conversion. IN/NOT IN predicates do not: they build a
 // membership bitmap indexed by the existing dictionary codes. Bloom-filter predicates instead need
 // hash values initialized for dictionary entries.
-void SegmentIterator::_convert_dict_code_for_predicate_if_necessary() {
-    for (const auto& predicate : _col_predicates) {
-        _convert_dict_code_for_predicate_if_necessary_impl(*predicate);
-    }
-
-    std::set<std::shared_ptr<const ColumnPredicate>> delete_predicates;
-    _opts.delete_condition_predicates->get_all_column_predicate(delete_predicates);
-    for (const auto& predicate : delete_predicates) {
+void SegmentIterator::_convert_dict_code_for_predicate_if_necessary(
+        const std::vector<std::shared_ptr<ColumnPredicate>>& predicates) {
+    for (const auto& predicate : predicates) {
         _convert_dict_code_for_predicate_if_necessary_impl(*predicate);
     }
 }

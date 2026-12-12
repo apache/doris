@@ -21,11 +21,14 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "core/column/column_map.h"
@@ -53,6 +56,8 @@ struct BatchState {
     bool scratch_was_always_empty = true;
     ordinal_t current_ordinal = 0;
     std::vector<size_t> produced_batches;
+    size_t last_batch_bytes = 0;
+    std::function<void()> on_seek;
 };
 
 class EmptySparseIterator final : public ColumnIterator {
@@ -156,6 +161,9 @@ public:
     Status init(const ColumnIteratorOptions&) override { return Status::OK(); }
     Status seek_to_ordinal(ordinal_t ordinal) override {
         _state->current_ordinal = ordinal;
+        if (_state->on_seek) {
+            _state->on_seek();
+        }
         return Status::OK();
     }
     ordinal_t get_current_ordinal() const override { return _state->current_ordinal; }
@@ -194,6 +202,7 @@ public:
         _state->current_ordinal += produced;
         ++_state->next_batch_calls;
         _state->produced_batches.push_back(produced);
+        _state->last_batch_bytes = map->byte_size();
         if (has_null != nullptr) {
             *has_null = false;
         }
@@ -455,6 +464,42 @@ TEST(HierarchicalDataIteratorTest, ConsecutiveBatchesClearRootAndSparseScratchCo
     for (size_t row = 0; row < expected.size(); ++row) {
         EXPECT_EQ(variant_v2_json_at(variant, row), expected[row]);
     }
+}
+
+TEST(HierarchicalDataIteratorTest, SequentialSeekTimesSparseStream) {
+    OlapReaderStatistics stats;
+    auto root_state = std::make_shared<BatchState>();
+    auto sparse_state = std::make_shared<BatchState>();
+    constexpr auto seek_delay = std::chrono::milliseconds(1);
+    sparse_state->on_seek = [&] {
+        // Simulate page I/O during seek without producing any decoded MAP rows.
+        std::this_thread::sleep_for(seek_delay);
+        stats.uncompressed_bytes_read += 4096;
+    };
+    segment_v2::ColumnIteratorUPtr iterator;
+    ASSERT_TRUE(HierarchicalDataIterator::create(
+                        &iterator, 0, PathInData(), nullptr,
+                        make_three_row_sparse_stream(sparse_state),
+                        make_three_row_root_stream(root_state), nullptr, &stats,
+                        HierarchicalDataIterator::ReadType::SUBCOLUMNS_AND_SPARSE)
+                        .ok());
+    ColumnIteratorOptions options;
+    options.stats = &stats;
+    ASSERT_TRUE(iterator->init(options).ok());
+    ASSERT_TRUE(iterator->seek_to_ordinal(1).ok());
+    EXPECT_GE(stats.variant_scan_sparse_column_timer_ns,
+              std::chrono::duration_cast<std::chrono::nanoseconds>(seek_delay).count());
+    EXPECT_EQ(stats.variant_scan_sparse_column_bytes, 0);
+
+    MutableColumnPtr dst = ColumnVariantV2::create();
+    size_t rows = 2;
+    ASSERT_TRUE(iterator->next_batch(&rows, dst).ok());
+    ASSERT_EQ(rows, 2);
+    ASSERT_EQ(dst->size(), 2);
+    EXPECT_EQ(stats.variant_scan_sparse_column_bytes, sparse_state->last_batch_bytes);
+    const auto& variant = assert_cast<const ColumnVariantV2&>(*dst);
+    EXPECT_EQ(variant_v2_json_at(variant, 0), R"({"s":"row1"})");
+    EXPECT_EQ(variant_v2_json_at(variant, 1), R"({"s":"row2"})");
 }
 
 } // namespace doris
