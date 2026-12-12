@@ -95,7 +95,8 @@ public class SchemaScanNode extends ScanNode {
     @Override
     public void finalizeForNereids() throws UserException {
         if (ConnectContext.get().getSessionVariable().enableSchemaScanFromMasterFe
-                && tableName.equalsIgnoreCase("tables")) {
+                && (tableName.equalsIgnoreCase("tables")
+                    || tableName.equalsIgnoreCase("routine_load_jobs"))) {
             frontendIP = Env.getCurrentEnv().getMasterHost();
             frontendPort = Env.getCurrentEnv().getMasterRpcPort();
         } else {
