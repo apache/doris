@@ -83,6 +83,10 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
     public static final double DEFAULT_LIKE_COMPARISON_SELECTIVITY = 0.2;
     public static final double DEFAULT_ISNULL_SELECTIVITY = 0.005;
 
+    // Each conditioned OR overlap doubles the visits to its later branch. Track this multiplier
+    // on actual filter-estimation paths, rather than using the depth of the expression tree.
+    private static final int MAX_OR_EVALUATION_MULTIPLIER = 8;
+
     public FilterEstimation() {
     }
 
@@ -137,7 +141,7 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             throw new IllegalArgumentException("and expression abnormal: " + and);
         }
         for (Expression child : children) {
-            outputStats = child.accept(this, new EstimationContext(inputStats));
+            outputStats = child.accept(this, new EstimationContext(inputStats, context.orEvaluationMultiplier));
             outputStats.enforceValid();
             inputStats = outputStats;
         }
@@ -147,6 +151,9 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
     @Override
     public Statistics visitOr(Or or, EstimationContext context) {
         List<Expression> children = or.children();
+        if (children.size() <= 1) {
+            throw new IllegalArgumentException("or expression abnormal: " + or);
+        }
         Set<Slot> leftInputSlots = Sets.newHashSet(children.get(0).getInputSlots());
         Statistics leftStats = children.get(0).accept(this, context);
         // A predicate can return key column statistics whose ndv is larger than its output row count.
@@ -157,17 +164,39 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
         // overestimated.
         leftStats.enforceValid();
         Statistics outputStats = leftStats;
-        Preconditions.checkArgument(children.size() > 1, "and expression abnormal: " + or);
         for (int i = 1; i < children.size(); i++) {
             Expression child = children.get(i);
-            Statistics andStats = child.accept(this, new EstimationContext(leftStats));
-            // andStats.row should be less than leftStats.row.
-            // To avoid extreme values in the derivation of statistics, in some cases, we will set a lower limit
-            // for the results of derivation. The lower limit may cause andStats.row > leftStats.row.
-            double andStatsRowCount = Math.min(andStats.getRowCount(), leftStats.getRowCount());
-            Statistics rightStats = child.accept(this, context);
+            Set<Slot> rightInputSlots = child.getInputSlots();
+            Statistics rightStats;
+            double andStatsRowCount;
+            if (leftStats.getRowCount() == 0) {
+                // The conditioned overlap is already known to be zero. Do not replay the branch
+                // or consume the repeated-evaluation budget for its normal estimate.
+                andStatsRowCount = 0;
+                rightStats = child.accept(this, context);
+            } else if (context.orEvaluationMultiplier >= MAX_OR_EVALUATION_MULTIPLIER) {
+                // Once the replay budget is exhausted, estimate the branch once and approximate
+                // overlap assuming independence. This deliberately trades correlation accuracy for bounded work.
+                rightStats = child.accept(this, context);
+                double leftRows = leftStats.getRowCount();
+                double rightRows = rightStats.getRowCount();
+                andStatsRowCount = Math.min(leftRows, rightRows) * Math.min(1.0,
+                        StatsMathUtil.divide(Math.max(leftRows, rightRows), context.statistics.getRowCount()));
+            } else {
+                // Both visits contribute to the multiplier. The first branch above does not,
+                // and scalar expression estimation or a wrapper that returns early consumes no budget.
+                int childMultiplier = context.orEvaluationMultiplier * 2;
+                Statistics andStats = child.accept(this, new EstimationContext(leftStats, childMultiplier));
+                // Some estimations have a lower limit, which can make andStats.row > leftStats.row.
+                andStatsRowCount = Math.min(andStats.getRowCount(), leftStats.getRowCount());
+                rightStats = child.accept(this,
+                        new EstimationContext(context.statistics, childMultiplier, context.keyColumns));
+            }
             rightStats.enforceValid();
-            double rowCount = leftStats.getRowCount() + rightStats.getRowCount() - andStatsRowCount;
+            // Approximate branch and overlap estimates may sum to more than the input.
+            // A filter cannot return more rows than its input.
+            double rowCount = Math.min(context.statistics.getRowCount(),
+                    leftStats.getRowCount() + rightStats.getRowCount() - andStatsRowCount);
             Statistics orStats = context.statistics.withRowCount(rowCount);
             // A child of the OR may be compound (nested AND/OR) and restore the input null counts of the
             // columns it does not touch. Scale them with the selectivity of this union before the key
@@ -176,7 +205,6 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             // input and overestimates the overlap with this branch.
             orStats.rescaleNumNulls(context.statistics.getRowCount());
 
-            Set<Slot> rightInputSlots = child.getInputSlots();
             for (Slot slot : context.keyColumns) {
                 if (leftInputSlots.contains(slot) && rightInputSlots.contains(slot)) {
                     ColumnStatistic leftColStats = leftStats.findColumnStatistics(slot);
@@ -200,7 +228,7 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             orStats.enforceValid();
             leftStats = orStats;
             outputStats = orStats;
-            leftInputSlots.addAll(child.getInputSlots());
+            leftInputSlots.addAll(rightInputSlots);
         }
         return outputStats;
     }
@@ -1036,11 +1064,21 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
 
     static class EstimationContext {
         private final Statistics statistics;
-
-        private final Set<Slot> keyColumns = Sets.newHashSet();
+        private final int orEvaluationMultiplier;
+        private final Set<Slot> keyColumns;
 
         public EstimationContext(Statistics statistics) {
+            this(statistics, 1);
+        }
+
+        private EstimationContext(Statistics statistics, int orEvaluationMultiplier) {
+            this(statistics, orEvaluationMultiplier, Sets.newHashSet());
+        }
+
+        private EstimationContext(Statistics statistics, int orEvaluationMultiplier, Set<Slot> keyColumns) {
             this.statistics = statistics;
+            this.orEvaluationMultiplier = orEvaluationMultiplier;
+            this.keyColumns = keyColumns;
         }
 
         public void addKeyIfSlot(Expression expr) {
