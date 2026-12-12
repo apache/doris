@@ -281,6 +281,16 @@ public enum ConnectorCapability {
      */
     SUPPORTS_SORT_ORDER,
     /**
+     * Indicates the connector accepts {@code VARBINARY} nested in complex types in {@code CREATE TABLE}.
+     *
+     * <p>fe-core rejects nested VARBINARY for every other target. Top-level VARBINARY is rejected only for
+     * OLAP tables, which cannot store it; other connectors validate it themselves. The connector owns the
+     * type mapping.</p>
+     *
+     * <p><b>Scope: catalog-wide only.</b> Like {@link #SUPPORTS_SORT_ORDER}, the table does not exist yet.</p>
+     */
+    SUPPORTS_NESTED_VARBINARY_TYPES,
+    /**
      * Indicates the connector supports {@code ALTER TABLE} column schema-change DDL, including
      * dotted nested paths (e.g. {@code ADD/DROP/RENAME/MODIFY COLUMN s.b}, {@code arr.element},
      * {@code m.value}) and {@code MODIFY COLUMN ... COMMENT}.

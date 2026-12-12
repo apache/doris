@@ -55,8 +55,8 @@ under the License.
           of the latter two means bumping this property as well (and fe-extension-spi means bumping
           all five families).
         -->
-        <!-- Add the versioned view metadata read API. -->
-        <connector.plugin.api.version>48.0</connector.plugin.api.version>
+        <!-- Add ConnectorCapability#SUPPORTS_NESTED_VARBINARY_TYPES for nested VARBINARY in CREATE TABLE. -->
+        <connector.plugin.api.version>49.0</connector.plugin.api.version>
     </properties>
 
     <modules>

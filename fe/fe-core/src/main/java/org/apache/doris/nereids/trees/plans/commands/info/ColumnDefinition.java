@@ -43,6 +43,7 @@ import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.types.coercion.CharacterType;
 import org.apache.doris.nereids.util.SqlLiteralUtils;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContextUtil;
 import org.apache.doris.qe.SessionVariable;
@@ -80,6 +81,8 @@ public class ColumnDefinition {
     private Set<String> generatedColumnsThatReferToThis = new HashSet<>();
     // if add hidden column, must set enableAddHiddenColumn true
     private boolean enableAddHiddenColumn = false;
+    // nested VARBINARY is allowed only when the target connector declares SUPPORTS_NESTED_VARBINARY_TYPES
+    private boolean allowNestedVarbinary = false;
 
     public ColumnDefinition(String name, DataType type, boolean isKey, AggregateType aggType, boolean isNullable,
             Optional<DefaultValue> defaultValue, String comment) {
@@ -184,6 +187,10 @@ public class ColumnDefinition {
 
     public boolean containsNestedSpatialType() {
         return type.isComplexType() && containsSpatialType(type);
+    }
+
+    public boolean containsNestedVarBinaryType() {
+        return type.isComplexType() && TypeCoercionUtils.hasVarBinaryType(type);
     }
 
     public AggregateType getAggType() {
@@ -472,11 +479,7 @@ public class ColumnDefinition {
                     "Cannot use `VARIANT` type column named with a `.` character: " + name);
         }
         analyzeType();
-        if (allowNestedSpatialTypes) {
-            type.validateDataTypeWithSpatialLeaves();
-        } else {
-            type.validateDataType();
-        }
+        type.validateDataTypeWithNestedLeaves(allowNestedSpatialTypes, allowNestedVarbinary);
         if (type.typeContainsFile()) {
             throw new AnalysisException("Invalid type " + type.toCatalogDataType().toSql() + " for column '" + name
                     + "': FILE and types containing FILE cannot be used as table columns");
@@ -878,6 +881,10 @@ public class ColumnDefinition {
 
     public void setEnableAddHiddenColumn(boolean enableAddHiddenColumn) {
         this.enableAddHiddenColumn = enableAddHiddenColumn;
+    }
+
+    public void setAllowNestedVarbinary(boolean allowNestedVarbinary) {
+        this.allowNestedVarbinary = allowNestedVarbinary;
     }
 
     private void validateGeneratedColumnInfo() {
