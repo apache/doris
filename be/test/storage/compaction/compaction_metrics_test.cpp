@@ -271,7 +271,7 @@ TEST_F(CompactionMetricsTest, TestChangelogTtlCleanupCountedAsCompactionFinishes
                                       CUMULATIVE_SIZE_BASED_POLICY));
     ASSERT_TRUE(tablet->init().ok());
     auto visible = std::make_shared<VersionWithTime>();
-    visible->version.store(3);
+    visible->update_version_monoto(3);
     tablet->set_visible_version(visible);
     auto expired = create_rowset({2, 2}, 1, false, 1024);
     expired->rowset_meta()->set_commit_tso(cutoff);
