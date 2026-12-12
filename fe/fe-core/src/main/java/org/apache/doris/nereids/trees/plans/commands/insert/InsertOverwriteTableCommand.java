@@ -51,7 +51,6 @@ import org.apache.doris.nereids.trees.TreeNode;
 import org.apache.doris.nereids.trees.plans.Explainable;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
-import org.apache.doris.nereids.trees.plans.algebra.TVFRelation;
 import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.commands.ForwardWithSync;
 import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
@@ -678,7 +677,8 @@ public class InsertOverwriteTableCommand extends Command
 
     @Override
     public boolean needAuditEncryption() {
-        return originLogicalQuery.anyMatch(node -> node instanceof TVFRelation);
+        return NeedAuditEncryption.readsTableValuedFunction(originLogicalQuery)
+                || cte.map(NeedAuditEncryption::readsTableValuedFunction).orElse(false);
     }
 
     @Override

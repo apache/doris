@@ -112,7 +112,7 @@ import java.util.stream.Collectors;
 /**
  * delete from unique key table.
  */
-public class DeleteFromCommand extends Command implements ForwardWithSync, Explainable {
+public class DeleteFromCommand extends Command implements ForwardWithSync, Explainable, NeedAuditEncryption {
     private static final Logger LOG = LogManager.getLogger(DeleteFromCommand.class);
 
     protected final List<String> nameParts;
@@ -660,5 +660,10 @@ public class DeleteFromCommand extends Command implements ForwardWithSync, Expla
     @Override
     public StmtType stmtType() {
         return StmtType.DELETE;
+    }
+
+    @Override
+    public boolean needAuditEncryption() {
+        return NeedAuditEncryption.readsTableValuedFunction(logicalQuery);
     }
 }

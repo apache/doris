@@ -49,6 +49,7 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.nereids.trees.plans.commands.ForwardWithSync;
+import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.commands.RowLevelDmlArgs;
 import org.apache.doris.nereids.trees.plans.commands.RowLevelDmlCommand;
 import org.apache.doris.nereids.trees.plans.commands.RowLevelDmlOp;
@@ -84,7 +85,8 @@ import java.util.Optional;
 /**
  * merge into table
  */
-public class MergeIntoCommand extends Command implements ForwardWithSync, Explainable, SupportProfile {
+public class MergeIntoCommand extends Command
+        implements ForwardWithSync, Explainable, SupportProfile, NeedAuditEncryption {
     private static final String BRANCH_LABEL = "__DORIS_MERGE_INTO_BRANCH_LABEL__";
 
     private final List<String> targetNameParts;
@@ -181,6 +183,22 @@ public class MergeIntoCommand extends Command implements ForwardWithSync, Explai
     @Override
     public StmtType stmtType() {
         return StmtType.MERGE_INTO;
+    }
+
+    @Override
+    public boolean needAuditEncryption() {
+        List<Expression> expressions = Lists.newArrayList(onClause);
+        for (MergeMatchedClause clause : matchedClauses) {
+            clause.getCasePredicate().ifPresent(expressions::add);
+            expressions.addAll(clause.getAssignments());
+        }
+        for (MergeNotMatchedClause clause : notMatchedClauses) {
+            clause.getCasePredicate().ifPresent(expressions::add);
+            expressions.addAll(clause.getRow());
+        }
+        return NeedAuditEncryption.readsTableValuedFunction(source)
+                || cte.map(NeedAuditEncryption::readsTableValuedFunction).orElse(false)
+                || expressions.stream().anyMatch(NeedAuditEncryption::subqueryReadsTableValuedFunction);
     }
 
     /**

@@ -19,7 +19,12 @@ package org.apache.doris.nereids.trees.plans.commands;
 
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
+import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.algebra.TVFRelation;
 import org.apache.doris.nereids.trees.plans.commands.info.BaseViewInfo;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
 
 import java.util.TreeMap;
 
@@ -59,5 +64,23 @@ public interface NeedAuditEncryption {
         parser.parseForEncryption(sql, indexInSqlToString, preserveFormatting);
         // Parser ranges count code points; the shared rewriter converts them to UTF-16 exactly once.
         return BaseViewInfo.rewriteSql(indexInSqlToString, sql);
+    }
+
+    /**
+     * Whether the plan reads a table-valued function, whose properties can hold credentials: as a relation, in a CTE
+     * or in a subquery. The queries of a CTE and of a subquery are not children of the plan nodes that hold them.
+     */
+    static boolean readsTableValuedFunction(Plan plan) {
+        return plan.anyMatch(node -> node instanceof TVFRelation
+                || (node instanceof LogicalCTE && ((LogicalCTE<?>) node).getAliasQueries().stream()
+                        .anyMatch(NeedAuditEncryption::readsTableValuedFunction))
+                || ((Plan) node).getExpressions().stream()
+                        .anyMatch(NeedAuditEncryption::subqueryReadsTableValuedFunction));
+    }
+
+    /** Whether the expression holds a subquery that reads a table-valued function */
+    static boolean subqueryReadsTableValuedFunction(Expression expression) {
+        return expression.anyMatch(node -> node instanceof SubqueryExpr
+                && readsTableValuedFunction(((SubqueryExpr) node).getQueryPlan()));
     }
 }
