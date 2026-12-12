@@ -62,6 +62,9 @@ public:
 
     void set_batch_size(size_t batch_size) override;
 
+    // Only table formats that define INT96 as an instant can opt in before init().
+    void set_int96_as_instant(bool enabled) { _int96_as_instant = enabled; }
+
     Status get_schema(std::vector<format::ColumnDefinition>* file_schema) const override;
 
     std::unique_ptr<format::TableColumnMapper> create_column_mapper(
@@ -110,6 +113,7 @@ private:
     bool _enable_mapping_timestamp_tz = false; // whether UTC timestamps are mapped to TIMESTAMPTZ
     bool _enable_mapping_varbinary = false;    // whether raw BYTE_ARRAY is mapped to VARBINARY
     bool _preserve_binary_uuid = false;        // retain the 16-byte carrier for table compatibility
+    bool _int96_as_instant = false;
     // nullopt preserves legacy session conversion; an engaged empty value explicitly disables it.
     std::optional<std::string> _hive_parquet_time_zone;
     std::optional<TFileEncryptionInfo> _encryption_info;

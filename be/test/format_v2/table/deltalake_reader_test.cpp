@@ -606,6 +606,26 @@ TEST_F(DeltaReaderTest, TimestampUsesSessionZoneForInt96MicrosAndMillis) {
     }
 }
 
+TEST_F(DeltaReaderTest, Int96InstantDoesNotPassThroughLocalWallTime) {
+    scan_params.__set_enable_mapping_timestamp_tz(true);
+    state.set_timezone("America/Los_Angeles");
+    auto instant = DataTypeFactory::instance().create_data_type(TYPE_TIMESTAMPTZ, false, 0, 6);
+    columns = {typed_column(0, "time", instant)};
+    deltalake::DeltaReader reader;
+    ASSERT_TRUE(init(&reader).ok());
+    const auto* file = "part-00000-bd889aef-417c-4493-b5f7-a9884ba4b247.c000.snappy.parquet";
+    ASSERT_TRUE(reader.prepare_split(split(table_params(), file)).ok());
+    bool eos = false;
+    ASSERT_TRUE(reader.create_next_reader(&eos).ok());
+    ASSERT_FALSE(eos);
+    // A DATETIMEV2 intermediate loses the offset in the repeated hour of a DST transition.
+    const auto& fields = reader._data_reader.file_schema;
+    ASSERT_EQ(fields.size(), 2);
+    ASSERT_EQ(fields[1].name, "time");
+    EXPECT_TRUE(remove_nullable(fields[1].type)->equals(*instant)) << fields[1].type->get_name();
+    ASSERT_TRUE(reader.close().ok());
+}
+
 TEST_F(DeltaReaderTest, TimestampNtzPreservesWallClockAcrossSessionZones) {
     columns = {typed_column(0, "tsntz", std::make_shared<DataTypeDateTimeV2>(6))};
     for (const auto* zone : {"UTC", "Asia/Shanghai", "America/Los_Angeles"}) {

@@ -126,5 +126,32 @@ suite("test_deltalake_delete_cow", "p0,external,deltalake,external_docker") {
         order_qt_variant "select id, to_json(v), v is null from shredded"
         quickTest("variant_unchanged", "select id, to_json(v), v is null from shredded order by id",
                 "select id, to_json(v), v is null from shredded for version as of 1 where id not in (2,4) order by id")
+
+        // Both instants display as 01:30 in Los Angeles. Compare epoch micros in Spark so
+        // converting INT96 through a local wall clock cannot hide a one-hour shift.
+        reference("set spark.sql.parquet.outputTimestampType=INT96")
+        sql "set time_zone='America/Los_Angeles'"
+        sql "alter catalog delta_delete_cow set properties ('enable.mapping.timestamp_tz'='true')"
+        for (String mapping in ["none", "id"]) {
+            String name = "fold_" + mapping
+            String uri = "${warehouse}/m4_cow/${name}"
+            String target = "delta.`${uri}`"
+            sql "drop table if exists ${name}"
+            reference("""create table ${target} (id int, ts timestamp, nested struct<t:timestamp>, wall timestamp_ntz)
+                         using delta tblproperties ('delta.enableDeletionVectors'='false',
+                         'delta.enableChangeDataFeed'='true', 'delta.columnMapping.mode'='${mapping}')""")
+            reference("""insert into ${target} select /*+ coalesce(1) */ id, ts, named_struct('t',ts),
+                         cast('2024-11-03 01:30:00.654321' as timestamp_ntz) from values
+                         (1,timestamp_micros(1730622600123456L)), (2,timestamp_micros(1730626200123456L)),
+                         (3,timestamp_micros(1730626200123456L)) as src(id,ts)""")
+            sql "refresh catalog delta_delete_cow"
+            String projection = "select id,unix_micros(ts),unix_micros(nested.t),cast(wall as string) from"
+            def initial = reference("${projection} ${target} order by id")
+            String firstInstant = "ts = cast('2024-11-03 01:30:00.123456-07:00' as timestamptz(6))"
+            sql "delete from ${name} where ${firstInstant} or id=3"
+            assertEquals(initial.findAll { it[0] == 2 }, reference("${projection} ${target} order by id"))
+            assertEquals(initial.findAll { it[0] != 2 },
+                    reference("${projection} table_changes_by_path('${uri}',2,2) where _change_type='delete' order by id"))
+        }
     }
 }
