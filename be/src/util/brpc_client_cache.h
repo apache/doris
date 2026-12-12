@@ -202,6 +202,7 @@ public:
 
         std::shared_ptr<T> stub_ptr;
         bool need_remove = false;
+        bool channel_failed = false;
 
         auto check_entry = [&](const auto& v) {
             const StubEntry<T>& entry = v.second;
@@ -219,6 +220,7 @@ public:
                 // In the worst case, it may take two minutes. But we can't stand the connection refused
                 // for two minutes, so rebuild the channel directly.
                 need_remove = true;
+                channel_failed = true;
             } else {
                 // Cache hit: IP matches and client is healthy
                 stub_ptr = entry.stub;
@@ -232,6 +234,12 @@ public:
             // IP changed or client unhealthy, need to remove old entry
             if (need_remove) {
                 stub_map.erase(host_port);
+            }
+            if (channel_failed && dns_cache != nullptr) {
+                // The peer may have come back under a new IP (a recreated Pod keeps its hostname).
+                // The lookup runs in the background, so this rebuild may still dial the cached IP;
+                // a later one picks up the new IP once the lookup finishes.
+                dns_cache->refresh_async(host);
             }
         }
 

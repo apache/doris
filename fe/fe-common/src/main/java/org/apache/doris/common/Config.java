@@ -1682,6 +1682,11 @@ public class Config extends ConfigBase {
     @ConfField(description = "The time without GRPC read activity before sending a keepalive ping")
     public static int grpc_keep_alive_second = 10;
 
+    @ConfField(mutable = true, description = "Timeout in milliseconds for the TCP connect of a gRPC channel from FE to "
+            + "a BE. An address nobody answers any more, such as the old IP of a recreated BE Pod, otherwise holds "
+            + "every RPC on the channel for Netty's default of 30 seconds. Applies to channels created afterwards.")
+    public static int grpc_connect_timeout_ms = 5000;
+
     /**
      * Whether to use gRPC directExecutor() for BackendServiceClient.
      *

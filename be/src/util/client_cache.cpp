@@ -194,6 +194,9 @@ Status ClientCacheHelper::_create_client(const TNetworkAddress& hostport,
 
     if (!status.ok()) {
         *client_key = nullptr;
+        // The peer may have come back under a new IP (a recreated Pod keeps its hostname): look
+        // it up again in the background so that the next attempt dials the current IP.
+        ExecEnv::GetInstance()->dns_cache()->refresh_async(hostport.hostname);
         return status;
     }
 

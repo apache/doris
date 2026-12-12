@@ -50,6 +50,7 @@ import org.apache.thrift.TSerializer;
 import org.apache.thrift.protocol.TCompactProtocol;
 
 import java.net.UnknownHostException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -172,9 +173,56 @@ public class BackendServiceProxy {
         } finally {
             lock.unlock();
         }
+        // The RPC failed, and the BE may have come back under a new IP: let the next channel dial the current one.
+        refreshAddressAsync(address.hostname);
 
         if (serviceClientExtIp != null) {
             serviceClientExtIp.client.shutdown();
+        }
+    }
+
+    /**
+     * Close the channels to hostname in every proxy shard, so that the next RPC to it dials the IP that DNSCache
+     * holds now. Used when the IP of the host changed or a new BE process started there; a channel left in another
+     * shard would keep dialing the old IP until an RPC happens to use it.
+     */
+    public static void removeChannels(String hostname) {
+        int removed = 0;
+        for (BackendServiceProxy proxy : Holder.proxies) {
+            removed += proxy.removeChannelsTo(hostname);
+        }
+        for (BackendServiceProxy proxy : Holder.remoteProxies) {
+            removed += proxy.removeChannelsTo(hostname);
+        }
+        if (removed > 0) {
+            LOG.info("removed {} channels to {}", removed, hostname);
+        }
+    }
+
+    private int removeChannelsTo(String hostname) {
+        List<BackendServiceClient> removed = new ArrayList<>();
+        lock.lock();
+        try {
+            serviceMap.entrySet().removeIf(entry -> {
+                if (!entry.getKey().hostname.equals(hostname)) {
+                    return false;
+                }
+                removed.add(entry.getValue().client);
+                return true;
+            });
+        } finally {
+            lock.unlock();
+        }
+        // shutdown() waits for the calls in flight; the caller (a heartbeat or the DNS cache thread) must not.
+        for (BackendServiceClient client : removed) {
+            grpcThreadPool.execute(client::shutdown);
+        }
+        return removed.size();
+    }
+
+    private static void refreshAddressAsync(String hostname) {
+        if (Config.enable_fqdn_mode) {
+            Env.getCurrentEnv().getDnsCache().refreshAsync(hostname);
         }
     }
 
@@ -210,6 +258,7 @@ public class BackendServiceProxy {
                 // At this point we cannot judge the progress of reconnecting the underlying channel.
                 // In the worst case, it may take two minutes. But we can't stand the connection refused
                 // for two minutes, so rebuild the channel directly.
+                refreshAddressAsync(address.hostname);
                 serviceMap.remove(address);
                 removedClient = serviceClientExtIp.client;
                 serviceClientExtIp = null;

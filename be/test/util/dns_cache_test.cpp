@@ -846,4 +846,124 @@ TEST_F(DNSCacheTest, refresh_stops_early_when_stopping) {
     EXPECT_EQ(1u, cache.size_for_test()) << "bailing out must leave the cache untouched";
 }
 
+// ── on-demand refresh ────────────────────────────────────────────────────────
+
+// A recreated Pod keeps its hostname and gets a new IP: refresh_async() picks the new IP up
+// without waiting for the periodic refresh.
+TEST_F(DNSCacheTest, refresh_async_picks_up_new_ip) {
+    std::string current_ip = "10.0.0.1";
+    DNSCache cache([&current_ip](const std::string&, std::string& out, bool, int* gai_err) {
+        if (gai_err != nullptr) {
+            *gai_err = 0;
+        }
+        out = current_ip;
+        return Status::OK();
+    });
+    std::string ip;
+    ASSERT_TRUE(cache.get("be-0.be.test", &ip).ok());
+    ASSERT_EQ("10.0.0.1", ip);
+
+    current_ip = "10.0.0.2";
+    ASSERT_TRUE(cache.get("be-0.be.test", &ip).ok());
+    EXPECT_EQ("10.0.0.1", ip) << "get() serves the cached IP until something refreshes it";
+
+    cache.refresh_async("be-0.be.test");
+    EXPECT_EQ(1U, cache.pending_refresh_size_for_test());
+    cache.refresh_pending_for_test();
+    EXPECT_EQ(0U, cache.pending_refresh_size_for_test());
+    ASSERT_TRUE(cache.get("be-0.be.test", &ip).ok());
+    EXPECT_EQ("10.0.0.2", ip);
+}
+
+// Every failing request may ask for a lookup; one per hostname per interval is queued.
+TEST_F(DNSCacheTest, refresh_async_is_rate_limited_per_host) {
+    int resolver_calls = 0;
+    bool should_fail = false;
+    DNSCache cache(make_counting_resolver(&should_fail, &resolver_calls));
+    std::string ip;
+    ASSERT_TRUE(cache.get("host-a.test", &ip).ok());
+    ASSERT_TRUE(cache.get("host-b.test", &ip).ok());
+    ASSERT_EQ(2, resolver_calls);
+
+    cache.refresh_async("host-a.test");
+    cache.refresh_async("host-a.test");
+    cache.refresh_async("host-b.test");
+    EXPECT_EQ(2U, cache.pending_refresh_size_for_test());
+    cache.refresh_pending_for_test();
+    EXPECT_EQ(4, resolver_calls) << "one lookup per host";
+
+    // Still inside the interval: nothing is queued.
+    cache.refresh_async("host-a.test");
+    EXPECT_EQ(0U, cache.pending_refresh_size_for_test());
+
+    // Once the interval has passed, the host can be queued again.
+    {
+        std::lock_guard<std::mutex> lk(cache._cv_mutex);
+        cache._last_on_demand_refresh["host-a.test"] -= 2 * DNSCache::kMinOnDemandRefreshInterval;
+    }
+    cache.refresh_async("host-a.test");
+    EXPECT_EQ(1U, cache.pending_refresh_size_for_test());
+    cache.refresh_pending_for_test();
+    EXPECT_EQ(5, resolver_calls);
+}
+
+// An IP literal has nothing to look up.
+TEST_F(DNSCacheTest, refresh_async_ignores_ip_literals) {
+    int resolver_calls = 0;
+    bool should_fail = false;
+    DNSCache cache(make_counting_resolver(&should_fail, &resolver_calls));
+    cache.refresh_async("10.0.0.1");
+    cache.refresh_async("::1");
+    EXPECT_EQ(0U, cache.pending_refresh_size_for_test());
+    EXPECT_EQ(0, resolver_calls);
+}
+
+// While a Pod is recreated its name does not resolve for a moment. An on-demand lookup in that
+// window keeps the cached IP and does not count towards eviction, which stays paced by the
+// periodic refresh.
+DORIS_TEST_CONFIG(DNSCacheTest, refresh_async_failure_keeps_ip_and_does_not_count) {
+    config::dns_cache_max_consecutive_failures = 1;
+}
+
+TEST_F(DNSCacheTest, refresh_async_failure_keeps_ip_and_does_not_count) {
+    bool should_fail = false;
+    DNSCache cache(make_resolver(&should_fail));
+    std::string ip;
+    ASSERT_TRUE(cache.get("be-0.be.test", &ip).ok());
+
+    should_fail = true; // authoritative NXDOMAIN
+    cache.refresh_async("be-0.be.test");
+    cache.refresh_pending_for_test();
+    EXPECT_EQ(0U, cache.failure_count_for_test("be-0.be.test"));
+    ASSERT_TRUE(cache.get("be-0.be.test", &ip).ok());
+    EXPECT_EQ("1.2.3.4", ip);
+
+    // The periodic refresh still counts the failure and evicts at the threshold.
+    cache.refresh_for_test();
+    EXPECT_EQ(0U, cache.size_for_test());
+}
+
+// The background thread serves a queued hostname right away instead of at its next periodic
+// round (60 seconds by default).
+TEST_F(DNSCacheTest, refresh_thread_serves_queued_host_promptly) {
+    DNSCache cache;
+    std::string ip;
+    ASSERT_TRUE(cache.get("localhost", &ip).ok());
+    const std::string real_ip = ip;
+    {
+        std::unique_lock<std::shared_mutex> lock(cache.mutex);
+        cache.cache["localhost"] = "192.0.2.1"; // a stale IP (TEST-NET-1)
+    }
+    cache.refresh_async("localhost");
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    while (std::chrono::steady_clock::now() < deadline) {
+        ASSERT_TRUE(cache.get("localhost", &ip).ok());
+        if (ip == real_ip) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(real_ip, ip);
+}
+
 } // end of namespace doris

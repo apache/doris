@@ -22,9 +22,11 @@ import org.apache.doris.catalog.FsBroker;
 import org.apache.doris.cloud.proto.Cloud.ClusterStatus;
 import org.apache.doris.common.ClientPool;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.DNSCache;
 import org.apache.doris.common.GenericPool;
 import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.ha.FrontendNodeType;
+import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.system.HeartbeatMgr.BrokerHeartbeatHandler;
 import org.apache.doris.system.HeartbeatMgr.FrontendHeartbeatHandler;
 import org.apache.doris.system.HeartbeatResponse.HbStatus;
@@ -248,4 +250,49 @@ public class HeartbeatMgrTest {
         }
     }
 
+    /**
+     * A follower never sends heartbeats: a replayed restart, or a BE that died or came back, is its only prompt
+     * to drop the channels to the old BE process and to look the BE up again (a recreated Pod has a new IP).
+     */
+    @Test
+    public void testReplayedBackendRestartDropsChannelsAndLooksTheBackendUp() throws Exception {
+        boolean originalFqdnMode = Config.enable_fqdn_mode;
+        Config.enable_fqdn_mode = true;
+        try (MockedStatic<BackendServiceProxy> proxies = Mockito.mockStatic(BackendServiceProxy.class)) {
+            DNSCache dnsCache = Mockito.mock(DNSCache.class);
+            Mockito.when(env.getDnsCache()).thenReturn(dnsCache);
+            SystemInfoService nodeMgr = Mockito.mock(SystemInfoService.class);
+            Backend backend = new Backend(1L, "be-0.be.test", 9050);
+            backend.setAlive(true);
+            backend.setLastStartTime(1000L);
+            Mockito.when(nodeMgr.getBackend(1L)).thenReturn(backend);
+            HeartbeatMgr mgr = new HeartbeatMgr(nodeMgr, false);
+            Method handleHbResponse = HeartbeatMgr.class.getDeclaredMethod(
+                    "handleHbResponse", HeartbeatResponse.class, boolean.class);
+            handleHbResponse.setAccessible(true);
+
+            // The same process answers: nothing to drop.
+            handleHbResponse.invoke(mgr, aliveResponse(1000L), true);
+            proxies.verifyNoInteractions();
+            Mockito.verify(dnsCache, Mockito.never()).refreshAsync(Mockito.anyString());
+
+            // It died.
+            handleHbResponse.invoke(mgr, new BackendHbResponse(1L, "be-0.be.test", 0, "heartbeat failed"), true);
+            Assertions.assertFalse(backend.isAlive());
+            proxies.verifyNoInteractions();
+            Mockito.verify(dnsCache, Mockito.times(1)).refreshAsync("be-0.be.test");
+
+            // A new process answers.
+            handleHbResponse.invoke(mgr, aliveResponse(2000L), true);
+            proxies.verify(() -> BackendServiceProxy.removeChannels("be-0.be.test"));
+            Mockito.verify(dnsCache, Mockito.times(2)).refreshAsync("be-0.be.test");
+        } finally {
+            Config.enable_fqdn_mode = originalFqdnMode;
+        }
+    }
+
+    private static BackendHbResponse aliveResponse(long beStartTime) {
+        return new BackendHbResponse(1L, 9060, 8040, 8060, System.currentTimeMillis(), beStartTime,
+                "test", "mix", 0, 0, false, 8050, 0);
+    }
 }
