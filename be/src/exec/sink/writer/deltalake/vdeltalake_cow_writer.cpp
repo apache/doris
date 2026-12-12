@@ -116,13 +116,8 @@ public:
     Status run(std::shared_ptr<DeletionVector> positions, int64_t expected_rows) {
         format::SplitReadOptions options;
         RETURN_IF_ERROR(_projection(&options));
-        const auto& params = _owner.params;
         TDeltaLakeFileDesc delta;
         if (_source.__isset.schema_id) {
-            if (!format::can_map_by_history_schema(&params, _source.schema_id)) {
-                return Status::InvalidArgument("Missing Delta rewrite schema {}",
-                                               _source.schema_id);
-            }
             delta.__set_schema_id(_source.schema_id);
         } else if (_owner.sink.column_mapping_mode != TDeltaLakeColumnMappingMode::NONE) {
             return Status::InvalidArgument("Mapped Delta rewrite has no source schema");

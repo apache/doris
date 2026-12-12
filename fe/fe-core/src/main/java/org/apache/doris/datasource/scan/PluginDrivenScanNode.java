@@ -95,6 +95,7 @@ import org.apache.doris.thrift.TFileAttributes;
 import org.apache.doris.thrift.TFileCompressType;
 import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
+import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TFileTextScanRangeParams;
 import org.apache.doris.thrift.TPushAggOp;
 import org.apache.doris.thrift.TTableFormatFileDesc;
@@ -196,6 +197,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     // which keeps the plan from being dispatched again (cannotBeRedispatched). Set by toSplit, which the
     // asynchronous batch-mode split generation runs on other threads as well.
     private volatile boolean plannedSingleUseRange;
+
+    // Split producers can outlive the first batch. A later JNI range must not clear this flag.
+    private volatile boolean plannedNativeParquetRange;
 
     // Populated from ConnectorScanPlanProvider.getScanNodePropertiesResult()
     private ScanNodePropertiesResult cachedPropertiesResult;
@@ -2621,14 +2625,24 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
         // Delegate format-specific Thrift construction to the connector SPI
         scanRange.populateRangeParams(tableFormatFileDesc, rangeDesc);
-        if (rangeDesc.getFormatType() == TFileFormatType.FORMAT_PARQUET) {
-            // Mixed JNI/native scans must retain the Parquet contract after subsequent non-Parquet ranges.
-            params.setContainsNativeParquet(true);
+        if (!plannedNativeParquetRange && rangeDesc.getFormatType() == TFileFormatType.FORMAT_PARQUET) {
+            plannedNativeParquetRange = true;
         }
 
         rangeDesc.setTableFormatParams(tableFormatFileDesc);
     }
 
+    @Override
+    public TFileScanRangeParams getFileScanRangeParams() {
+        // Publish on the planning thread when assembling the fragment. Thrift stores the presence
+        // bits for contains_native_parquet and current_schema_id in the same short. A split producer
+        // updating one bit can otherwise erase the schema ID set by populateScanLevelParams.
+        TFileScanRangeParams scanParams = super.getFileScanRangeParams();
+        if (plannedNativeParquetRange) {
+            scanParams.setContainsNativeParquet(true);
+        }
+        return scanParams;
+    }
 
     @Override
     protected boolean isFileCacheAdmissionApplicable() {

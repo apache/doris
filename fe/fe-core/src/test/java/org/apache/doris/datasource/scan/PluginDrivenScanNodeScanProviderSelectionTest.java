@@ -69,13 +69,35 @@ public class PluginDrivenScanNodeScanProviderSelectionTest {
         TFileRangeDesc range = new TFileRangeDesc();
         range.setFormatType(TFileFormatType.FORMAT_ORC);
         node.setScanParams(range, split);
-        Assertions.assertFalse(params.isContainsNativeParquet());
+        Assertions.assertFalse(node.getFileScanRangeParams().isContainsNativeParquet());
         range.setFormatType(TFileFormatType.FORMAT_PARQUET);
         node.setScanParams(range, split);
-        Assertions.assertTrue(params.isContainsNativeParquet());
+        Assertions.assertTrue(node.getFileScanRangeParams().isContainsNativeParquet());
         range.setFormatType(TFileFormatType.FORMAT_JNI);
         node.setScanParams(range, split);
-        Assertions.assertTrue(params.isContainsNativeParquet());
+        Assertions.assertTrue(node.getFileScanRangeParams().isContainsNativeParquet());
+    }
+
+    @Test
+    public void parquetSplitProducersLeaveScanLevelPresenceBitsToPlanner() {
+        PluginDrivenScanNode node = Mockito.mock(PluginDrivenScanNode.class, Mockito.CALLS_REAL_METHODS);
+        TFileScanRangeParams params = Mockito.spy(new TFileScanRangeParams());
+        Deencapsulation.setField(node, "params", params);
+        ConnectorScanRange scanRange = Mockito.mock(ConnectorScanRange.class);
+        Mockito.when(scanRange.getSplitIdentity()).thenReturn("");
+        PluginDrivenSplit split = new PluginDrivenSplit(scanRange);
+        TFileRangeDesc range = new TFileRangeDesc();
+        range.setFormatType(TFileFormatType.FORMAT_PARQUET);
+
+        // After the first batch wakes the planner, subsequent batches can run concurrently
+        // with setCurrentSchemaId. The two setters update different bits of the same short.
+        node.setScanParams(range, split);
+        params.setCurrentSchemaId(0);
+        node.setScanParams(range, split);
+        Mockito.verify(params, Mockito.never()).setContainsNativeParquet(true);
+        TFileScanRangeParams published = node.getFileScanRangeParams();
+        Assertions.assertTrue(published.isSetCurrentSchemaId());
+        Assertions.assertTrue(published.isContainsNativeParquet());
     }
 
     @Test

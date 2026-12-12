@@ -371,6 +371,31 @@ TEST_F(DeltaReaderTest, PhysicalChangeTypeUsesItsLiteralNameInEveryMappingMode) 
     }
 }
 
+TEST_F(DeltaReaderTest, ChangeFeedRejectsUnresolvedSplitSchema) {
+    scan_params.__set_deltalake_column_mapping_mode(TDeltaLakeColumnMappingMode::NAME);
+    scan_params.__set_history_schema_info(
+            {schema(0, {schema_field("renamed", 7)}), schema(1, {schema_field("original", 7)})});
+    auto params = table_params(std::nullopt, 1);
+    params.__set_table_format_type("deltalake_cdf");
+    TDeltaLakeCdfDesc cdf;
+    cdf.__set_commit_version(2);
+    cdf.__set_commit_timestamp_millis(0);
+    params.deltalake_params.__set_cdf(cdf);
+    const auto reject = [&] {
+        deltalake::DeltaReader reader;
+        ASSERT_TRUE(init(&reader).ok());
+        const auto status = reader.prepare_split(split(params, "spark-cdf-update.parquet"));
+        EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+        EXPECT_NE(status.to_string().find("Delta file schema 1"), std::string::npos) << status;
+        ASSERT_TRUE(reader.close().ok());
+    };
+    // An older FE can lose the presence bit of current_schema_id during asynchronous splitting.
+    reject();
+    scan_params.__set_current_schema_id(0);
+    scan_params.history_schema_info.pop_back();
+    reject();
+}
+
 TEST_F(DeltaReaderTest, ChangeFeedConstantsUseSessionZoneOnlyForWallClockTimestamps) {
     auto& factory = DataTypeFactory::instance();
     for (auto type : {TYPE_DATETIMEV2, TYPE_TIMESTAMPTZ}) {

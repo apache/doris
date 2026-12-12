@@ -74,11 +74,17 @@ suite("test_deltalake_delete_cow", "p0,external,deltalake,external_docker") {
         order_qt_previous "select * from mapped for version as of 5"
         qt_history '''select version, operation, readVersion from `mapped$history` where version>5 order by 1'''
         String columns = "id,n,renamed,p,_change_type,_commit_version"
-        String changes = """select ${columns} from table_changes('table'='delta_delete_cow.m4_cow.mapped',
+        String changes = """from table_changes('table'='delta_delete_cow.m4_cow.mapped',
                 'start_version'='6','end_version'='7') order by _commit_version,id"""
-        assertSparkDorisResultEquals(reference("""select ${columns} from table_changes_by_path('${path}',6,7)
-                    order by _commit_version,id"""), sql(changes))
-        qt_changes changes
+        def expectedChanges = reference("""select ${columns} from table_changes_by_path('${path}',6,7)
+                    order by _commit_version,id""")
+        // Every split needs the physical schema to resolve the renamed column in the change files.
+        for (boolean streaming in [false, true]) {
+            assertSparkDorisResultEquals(expectedChanges, sql("""select /*+ SET_VAR(file_split_size=128,split_batch_size=1,
+                    parallel_pipeline_task_num=3,enable_external_table_batch_mode=${streaming}) */
+                    ${columns} ${changes}"""))
+        }
+        qt_changes "select ${columns} ${changes}"
         for (int v in [6, 7]) {
             def batch = actions("mapped", v)
             def removals = batch.findAll { it.remove }

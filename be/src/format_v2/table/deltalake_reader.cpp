@@ -63,7 +63,16 @@ Status DeltaReader::prepare_split(const SplitReadOptions& options) {
         const auto& params = options.current_range.table_format_params;
         if (params.__isset.deltalake_params && params.deltalake_params.__isset.schema_id) {
             _split_schema_id = params.deltalake_params.schema_id;
-            DORIS_CHECK(can_map_by_history_schema(_scan_params, _split_schema_id));
+            // Older FEs can lose the current schema ID when generating CDF splits concurrently.
+            // Reject an incomplete mapping: falling back to names can misread renamed columns.
+            if (!can_map_by_history_schema(_scan_params, _split_schema_id)) {
+                return Status::InvalidArgument(
+                        "Cannot resolve Delta file schema {} in scan parameters for {} "
+                        "(current schema ID set: {}, file schema found: {})",
+                        _split_schema_id, params.table_format_type,
+                        _scan_params != nullptr && _scan_params->__isset.current_schema_id,
+                        find_history_schema(_scan_params, _split_schema_id) != nullptr);
+            }
         }
     }
     RETURN_IF_ERROR(TableReader::prepare_split(options));
