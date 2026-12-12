@@ -25,27 +25,38 @@ import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.mtmv.ivm.IvmIncrRefreshManager;
+import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.properties.SelectHint;
+import org.apache.doris.nereids.properties.SelectHintSetVar;
+import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo.RefreshMode;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSelectHint;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.thrift.TStatusCode;
 
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import java.lang.reflect.Field;
@@ -397,22 +408,511 @@ public class RefreshMTMVCommandTest {
                 .createExplainConnectContext(mtmv).getSessionVariable().getCloudCluster()));
     }
 
+    // ---- REFRESH /*+ SET_VAR(...) */ hint parsing and priority ----
+
+    @Test
+    public void testParseRefreshWithSetVarHint() throws Exception {
+        RefreshMTMVInfo info = extractRefreshInfo(
+                "REFRESH /*+ SET_VAR(query_timeout=123, exec_mem_limit='1073741824') */ "
+                        + "MATERIALIZED VIEW db1.mv1 COMPLETE");
+        Assertions.assertEquals(RefreshMode.COMPLETE, info.getRefreshMode());
+        Assertions.assertEquals(
+                ImmutableMap.of("query_timeout", "123", "exec_mem_limit", "1073741824"),
+                info.getSessionVariables());
+
+        RefreshMTMVInfo partInfo = extractRefreshInfo(
+                "REFRESH /*+ SET_VAR(query_timeout=60) */ MATERIALIZED VIEW db1.mv1 PARTITIONS (p1)");
+        Assertions.assertEquals(RefreshMode.PARTITIONS, partInfo.getRefreshMode());
+        Assertions.assertEquals(ImmutableMap.of("query_timeout", "60"), partInfo.getSessionVariables());
+    }
+
+    @Test
+    public void testParseRefreshWithMultipleSetVarHintsLastWins() throws Exception {
+        RefreshMTMVInfo info = extractRefreshInfo(
+                "REFRESH /*+ SET_VAR(query_timeout=10, parallel_pipeline_task_num=2) */ "
+                        + "/*+ SET_VAR(QUERY_TIMEOUT=99) */ MATERIALIZED VIEW db1.mv1 AUTO");
+        Assertions.assertEquals(
+                ImmutableMap.of("parallel_pipeline_task_num", "2", "QUERY_TIMEOUT", "99"),
+                info.getSessionVariables());
+
+        // Repeated mixed-case keys within a single SET_VAR block must keep the final assignment.
+        RefreshMTMVInfo singleBlockMixedCase = extractRefreshInfo(
+                "REFRESH /*+ SET_VAR(query_timeout=10, QUERY_TIMEOUT=20, query_timeout=30) */ "
+                        + "MATERIALIZED VIEW db1.mv1 COMPLETE");
+        Assertions.assertEquals(ImmutableMap.of("query_timeout", "30"),
+                singleBlockMixedCase.getSessionVariables());
+
+        // Repeated coupled variable within a single SET_VAR block must move to final position.
+        RefreshMTMVInfo singleBlockCoupled = extractRefreshInfo(
+                "REFRESH /*+ SET_VAR(query_timeout=10, max_execution_time=20000, query_timeout=30) */ "
+                        + "MATERIALIZED VIEW db1.mv1 COMPLETE");
+        Assertions.assertEquals(Lists.newArrayList("max_execution_time", "query_timeout"),
+                Lists.newArrayList(singleBlockCoupled.getSessionVariables().keySet()));
+        MTMV mtmv = Mockito.mock(MTMV.class);
+        Mockito.when(mtmv.getComputeGroup()).thenReturn(Optional.empty());
+        Mockito.when(mtmv.getWorkloadGroup()).thenReturn(Optional.empty());
+        Mockito.when(mtmv.getSessionVariables()).thenReturn(Collections.emptyMap());
+        ConnectContext appliedCtx = new TestRefreshMTMVCommand(singleBlockCoupled, true)
+                .createDryRunConnectContext(mtmv);
+        Assertions.assertEquals(30, appliedCtx.getSessionVariable().getQueryTimeoutS());
+    }
+
+    @Test
+    public void testOrdinarySelectSetVarBinaryLiteralCompatibility() {
+        ConnectContext selectCtx = new ConnectContext();
+        StatementContext stmtCtx = new StatementContext(selectCtx,
+                new org.apache.doris.qe.OriginStatement("SELECT /*+ SET_VAR(query_timeout=X'3630') */ 1", 0));
+        selectCtx.setStatementContext(stmtCtx);
+        selectCtx.setThreadLocalInfo();
+        try {
+            parser.parseSingle("SELECT /*+ SET_VAR(query_timeout=X'3630') */ 1");
+            Assertions.assertEquals(60, selectCtx.getSessionVariable().getQueryTimeoutS());
+
+            // Ordinary SELECT preserves historical LinkedHashMap in-place assignment order for coupled setters.
+            String coupledSelect = "SELECT /*+ SET_VAR(query_timeout=100, max_execution_time=3600000, "
+                    + "query_timeout=1) */ 1";
+            selectCtx.setStatementContext(new StatementContext(selectCtx,
+                    new org.apache.doris.qe.OriginStatement(coupledSelect, 0)));
+            parser.parseSingle(coupledSelect);
+            Assertions.assertEquals(3600, selectCtx.getSessionVariable().getQueryTimeoutS());
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
+    public void testParseRefreshDryRunWithSetVarHint() throws Exception {
+        StatementBase stmt = parser.parseSQL(
+                "REFRESH /*+ SET_VAR(query_timeout=45) */ MATERIALIZED VIEW db1.mv1 "
+                        + "INCREMENTAL WITH DRY RUN LIMIT 5").get(0);
+        RefreshMTMVCommand cmd = (RefreshMTMVCommand) ((LogicalPlanAdapter) stmt).getLogicalPlan();
+        Assertions.assertTrue(cmd.isDryRun());
+        Assertions.assertEquals(ImmutableMap.of("query_timeout", "45"),
+                cmd.getRefreshMTMVInfo().getSessionVariables());
+    }
+
+    @Test
+    public void testParseExplainRefreshWithSetVarHint() {
+        StatementBase stmt = parser.parseSQL(
+                "EXPLAIN OPTIMIZED PLAN REFRESH /*+ SET_VAR(query_timeout=45, disable_nereids_rules='') */ "
+                        + "MATERIALIZED VIEW db1.mv1 INCREMENTAL").get(0);
+        ExplainCommand explain = (ExplainCommand) ((LogicalPlanAdapter) stmt).getLogicalPlan();
+        RefreshMTMVCommand cmd = (RefreshMTMVCommand) explain.getLogicalPlan();
+        Assertions.assertEquals(
+                ImmutableMap.of("query_timeout", "45", "disable_nereids_rules", ""),
+                cmd.getRefreshMTMVInfo().getSessionVariables());
+    }
+
+    @Test
+    public void testParseRefreshHintMisplacedRejected() {
+        String[] invalidSqls = new String[] {
+                "REFRESH MATERIALIZED VIEW /*+ SET_VAR(query_timeout=10) */ db1.mv1 COMPLETE",
+                "REFRESH MATERIALIZED /*+ SET_VAR(query_timeout=10) */ VIEW db1.mv1 COMPLETE",
+                "/*+ SET_VAR(query_timeout=10) */ REFRESH MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH MATERIALIZED VIEW db1.mv1 COMPLETE /*+ SET_VAR(query_timeout=10) */",
+                "EXPLAIN /*+ SET_VAR(query_timeout=10) */ REFRESH MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "EXPLAIN /*+ SET_VAR(query_timeout=10) */ REFRESH MATERIALIZED VIEW db1.mv1 INCREMENTAL",
+                "REFRESH MATERIALIZED VIEW /*+ SET_VAR(query_timeout=10) */ db1.mv1 INCREMENTAL WITH DRY RUN"
+        };
+        for (String sql : invalidSqls) {
+            AnalysisException ex = Assertions.assertThrows(AnalysisException.class,
+                    () -> parser.parseSQL(sql), "Expected misplaced hint failure for: " + sql);
+            Assertions.assertTrue(ex.getMessage().contains("right after REFRESH"),
+                    "Unexpected message for " + sql + ": " + ex.getMessage());
+        }
+    }
+
+    @Test
+    public void testParseRefreshHintMultiStatementIsolation() {
+        ConnectContext ctx = new ConnectContext();
+        ctx.setThreadLocalInfo();
+        List<StatementBase> stmts = parser.parseSQL(
+                "SELECT /*+ SET_VAR(query_timeout=10) */ 1; "
+                        + "REFRESH MATERIALIZED VIEW db1.mv1 COMPLETE; "
+                        + "REFRESH /*+ SET_VAR(query_timeout=30) */ MATERIALIZED VIEW db1.mv1 AUTO; "
+                        + "SELECT /*+ SET_VAR(query_timeout=20) */ 2;");
+        Assertions.assertEquals(4, stmts.size());
+        RefreshMTMVCommand cmd1 = (RefreshMTMVCommand) ((LogicalPlanAdapter) stmts.get(1)).getLogicalPlan();
+        Assertions.assertTrue(cmd1.getRefreshMTMVInfo().getSessionVariables().isEmpty());
+        RefreshMTMVCommand cmd2 = (RefreshMTMVCommand) ((LogicalPlanAdapter) stmts.get(2)).getLogicalPlan();
+        Assertions.assertEquals(ImmutableMap.of("query_timeout", "30"),
+                cmd2.getRefreshMTMVInfo().getSessionVariables());
+
+        AnalysisException ex = Assertions.assertThrows(AnalysisException.class,
+                () -> parser.parseSQL(
+                        "SELECT 1; /*+ SET_VAR(query_timeout=10) */ REFRESH MATERIALIZED VIEW db1.mv1 COMPLETE;"));
+        Assertions.assertTrue(ex.getMessage().contains("right after REFRESH"), ex.getMessage());
+    }
+
+    @Test
+    public void testParseRefreshUnsupportedAndMalformedHintsRejected() {
+        String[] unsupported = new String[] {
+                "REFRESH /*+ LEADING(t1, t2) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ USE_MV(mv1) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ NO_USE_MV(mv1) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ ORDERED */ MATERIALIZED VIEW db1.mv1 COMPLETE"
+        };
+        for (String sql : unsupported) {
+            AnalysisException ex = Assertions.assertThrows(AnalysisException.class,
+                    () -> parser.parseSQL(sql), "Expected unsupported hint failure for: " + sql);
+            Assertions.assertTrue(ex.getMessage().contains("Only SET_VAR hint"), ex.getMessage());
+        }
+
+        String[] malformed = new String[] {
+                "REFRESH /*+ */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ SET_VAR() */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ SET_VAR(query_timeout) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ SET_VAR(query_timeout= */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ SET_VAR(query_timeout=?) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ SET_VAR(query_timeout=DATE 'not-a-date') */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ SET_VAR(query_timeout=[1, 2]) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ SET_VAR(query_timeout(skew(a(1)))=10) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ SET_VAR(123, query_timeout=10) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ SET_VAR(query_timeout, query_timeout=10) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ SET_VAR(disable_nereids_rules=NULL) */ MATERIALIZED VIEW db1.mv1 COMPLETE",
+                "REFRESH /*+ SET_VAR(query_timeout=10) LEADING(t1) */ MATERIALIZED VIEW db1.mv1 COMPLETE"
+        };
+        for (String sql : malformed) {
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> parser.parseSQL(sql), "Expected malformed hint failure for: " + sql);
+        }
+    }
+
+    @Test
+    public void testParseSingleAndIdentifierValueAndOrder() {
+        LogicalPlan plan = parser.parseSingle(
+                "REFRESH /*+ SET_VAR(query_timeout=30, disable_nereids_rules=ELIMINATE_FILTER, "
+                        + "parallel_pipeline_task_num=4) */ MATERIALIZED VIEW db1.mv1 COMPLETE");
+        RefreshMTMVCommand cmd = (RefreshMTMVCommand) plan;
+        Assertions.assertEquals(
+                Lists.newArrayList("query_timeout", "disable_nereids_rules", "parallel_pipeline_task_num"),
+                Lists.newArrayList(cmd.getRefreshMTMVInfo().getSessionVariables().keySet()));
+        Assertions.assertEquals("ELIMINATE_FILTER",
+                cmd.getRefreshMTMVInfo().getSessionVariables().get("disable_nereids_rules"));
+
+        AnalysisException misplacedSingle = Assertions.assertThrows(AnalysisException.class,
+                () -> parser.parseSingle(
+                        "REFRESH MATERIALIZED VIEW /*+ SET_VAR(query_timeout=10) */ db1.mv1 COMPLETE"));
+        Assertions.assertTrue(misplacedSingle.getMessage().contains("right after REFRESH"),
+                misplacedSingle.getMessage());
+    }
+
+    @Test
+    public void testRefreshHintOverridesMtmvDefaultsAndMvQuerySetVar() throws Exception {
+        RefreshMTMVInfo info = extractRefreshInfo(
+                "REFRESH /*+ SET_VAR(query_timeout=99, workload_group='wg_hint', "
+                        + "disable_nereids_rules='', enable_materialized_view_rewrite=true, "
+                        + "enable_dml_materialized_view_rewrite=true, parallel_pipeline_task_num=4) */ "
+                        + "MATERIALIZED VIEW db1.mv1 INCREMENTAL");
+        TestRefreshMTMVCommand command = new TestRefreshMTMVCommand(info, true);
+        MTMV mtmv = Mockito.mock(MTMV.class);
+        Mockito.when(mtmv.getComputeGroup()).thenReturn(Optional.empty());
+        Mockito.when(mtmv.getWorkloadGroup()).thenReturn(Optional.of("wg_mv"));
+        Mockito.when(mtmv.getSessionVariables()).thenReturn(ImmutableMap.of("sql_mode", "STRICT_TRANS_TABLES"));
+        Mockito.when(mtmv.getQuerySql()).thenReturn(
+                "SELECT /*+ SET_VAR(query_timeout=10, parallel_pipeline_task_num=2, "
+                        + "batch_size=1024, enable_dml_materialized_view_rewrite=true) */ 1 AS k1");
+
+        ConnectContext internalCtx = command.createDryRunConnectContext(mtmv);
+        Assertions.assertEquals("wg_hint", internalCtx.getSessionVariable().getWorkloadGroup());
+        Assertions.assertTrue(internalCtx.getSessionVariable().getDisableNereidsRuleNames().isEmpty());
+        // MV rewrite stays forcibly disabled across refresh/dry-run/explain to prevent self-rewrite.
+        Assertions.assertFalse(internalCtx.getSessionVariable().isEnableMaterializedViewRewrite());
+        Assertions.assertFalse(internalCtx.getSessionVariable().isEnableDmlMaterializedViewRewrite());
+        Assertions.assertEquals(4, internalCtx.getSessionVariable().parallelPipelineTaskNum);
+        Assertions.assertEquals(99, internalCtx.getSessionVariable().getQueryTimeoutS());
+
+        // Parsing MV query SQL with conflicting SET_VAR must not clobber REFRESH hint,
+        // while non-conflicting SET_VAR in MV query SQL still takes effect.
+        StatementContext stmtCtx = command.createDryRunStatementContext(mtmv, internalCtx);
+        LogicalPlan queryPlan = new IvmIncrRefreshManager().buildQueryPlan(mtmv);
+        Assertions.assertEquals(99, internalCtx.getSessionVariable().getQueryTimeoutS());
+        Assertions.assertEquals(4, internalCtx.getSessionVariable().parallelPipelineTaskNum);
+        Assertions.assertEquals(1024, internalCtx.getSessionVariable().batchSize);
+        Assertions.assertFalse(internalCtx.getSessionVariable().isEnableDmlMaterializedViewRewrite());
+
+        // Re-applying SelectHintSetVar during Analyze (EliminateLogicalSelectHint) must also respect override.
+        Plan hintNode = queryPlan.child(0);
+        Assertions.assertInstanceOf(LogicalSelectHint.class, hintNode);
+        for (SelectHint hint : ((LogicalSelectHint<?>) hintNode).getHints()) {
+            if (hint instanceof SelectHintSetVar) {
+                ((SelectHintSetVar) hint).setVarOnceInSql(stmtCtx);
+            }
+        }
+        Assertions.assertEquals(99, internalCtx.getSessionVariable().getQueryTimeoutS());
+        Assertions.assertEquals(4, internalCtx.getSessionVariable().parallelPipelineTaskNum);
+        Assertions.assertEquals(1024, internalCtx.getSessionVariable().batchSize);
+        Assertions.assertFalse(internalCtx.getSessionVariable().isEnableDmlMaterializedViewRewrite());
+    }
+
+    @Test
+    public void testRefreshHintCoupledTimeoutPrecedenceBothDirections() throws Exception {
+        // Direction 1: REFRESH sets query_timeout=3600, MV SQL sets max_execution_time=1000.
+        RefreshMTMVInfo queryTimeoutHint = extractRefreshInfo(
+                "REFRESH /*+ SET_VAR(query_timeout=3600) */ MATERIALIZED VIEW db1.mv1 INCREMENTAL");
+        TestRefreshMTMVCommand cmd1 = new TestRefreshMTMVCommand(queryTimeoutHint, true);
+        MTMV mv1 = Mockito.mock(MTMV.class);
+        Mockito.when(mv1.getComputeGroup()).thenReturn(Optional.empty());
+        Mockito.when(mv1.getWorkloadGroup()).thenReturn(Optional.empty());
+        Mockito.when(mv1.getSessionVariables()).thenReturn(Collections.emptyMap());
+        Mockito.when(mv1.getQuerySql()).thenReturn(
+                "SELECT /*+ SET_VAR(max_execution_time=1000) */ 1 AS k1");
+        ConnectContext ctx1 = cmd1.createDryRunConnectContext(mv1);
+        StatementContext stmtCtx1 = cmd1.createDryRunStatementContext(mv1, ctx1);
+        LogicalPlan plan1 = new IvmIncrRefreshManager().buildQueryPlan(mv1);
+        Assertions.assertEquals(3600, ctx1.getSessionVariable().getQueryTimeoutS());
+        for (SelectHint hint : ((LogicalSelectHint<?>) plan1.child(0)).getHints()) {
+            if (hint instanceof SelectHintSetVar) {
+                ((SelectHintSetVar) hint).setVarOnceInSql(stmtCtx1);
+            }
+        }
+        Assertions.assertEquals(3600, ctx1.getSessionVariable().getQueryTimeoutS());
+
+        // Direction 2: REFRESH sets max_execution_time=3600000, MV SQL sets query_timeout=1.
+        RefreshMTMVInfo maxExecHint = extractRefreshInfo(
+                "REFRESH /*+ SET_VAR(max_execution_time=3600000) */ MATERIALIZED VIEW db1.mv1 INCREMENTAL");
+        TestRefreshMTMVCommand cmd2 = new TestRefreshMTMVCommand(maxExecHint, true);
+        MTMV mv2 = Mockito.mock(MTMV.class);
+        Mockito.when(mv2.getComputeGroup()).thenReturn(Optional.empty());
+        Mockito.when(mv2.getWorkloadGroup()).thenReturn(Optional.empty());
+        Mockito.when(mv2.getSessionVariables()).thenReturn(Collections.emptyMap());
+        Mockito.when(mv2.getQuerySql()).thenReturn(
+                "SELECT /*+ SET_VAR(query_timeout=1) */ 1 AS k1");
+        ConnectContext ctx2 = cmd2.createDryRunConnectContext(mv2);
+        StatementContext stmtCtx2 = cmd2.createDryRunStatementContext(mv2, ctx2);
+        LogicalPlan plan2 = new IvmIncrRefreshManager().buildQueryPlan(mv2);
+        Assertions.assertEquals(3600, ctx2.getSessionVariable().getQueryTimeoutS());
+        for (SelectHint hint : ((LogicalSelectHint<?>) plan2.child(0)).getHints()) {
+            if (hint instanceof SelectHintSetVar) {
+                ((SelectHintSetVar) hint).setVarOnceInSql(stmtCtx2);
+            }
+        }
+        Assertions.assertEquals(3600, ctx2.getSessionVariable().getQueryTimeoutS());
+    }
+
+    @Test
+    public void testExplainContextDisablesMvRewriteByDefault() throws Exception {
+        MTMV mtmv = newMtmvDeclaring(null);
+        ConnectContext explainCtx = newIncrementalCommand(false).createExplainConnectContext(mtmv);
+        Assertions.assertFalse(explainCtx.getSessionVariable().isEnableMaterializedViewRewrite());
+        Assertions.assertFalse(explainCtx.getSessionVariable().isEnableDmlMaterializedViewRewrite());
+    }
+
+    @Test
+    public void testRefreshHintCloudClusterOverridesDeclaredComputeGroup() throws Exception {
+        enterCloudMode(Lists.newArrayList("cg_hint"));
+        // Declared compute group is dropped, yet hint overrides it with an existing group.
+        MTMV mtmv = newMtmvDeclaring(DECLARED_CG);
+
+        RefreshMTMVInfo cloudClusterInfo = extractRefreshInfo(
+                "REFRESH /*+ SET_VAR(cloud_cluster='cg_hint') */ MATERIALIZED VIEW db1.mv1 INCREMENTAL");
+        Assertions.assertEquals("cg_hint",
+                new TestRefreshMTMVCommand(cloudClusterInfo, true)
+                        .createDryRunConnectContext(mtmv).getSessionVariable().getCloudCluster());
+        Assertions.assertEquals("cg_hint",
+                new TestRefreshMTMVCommand(cloudClusterInfo, false)
+                        .createExplainConnectContext(mtmv).getSessionVariable().getCloudCluster());
+
+        // Alias compute_group should behave identically.
+        RefreshMTMVInfo aliasInfo = extractRefreshInfo(
+                "REFRESH /*+ SET_VAR(compute_group='cg_hint') */ MATERIALIZED VIEW db1.mv1 INCREMENTAL");
+        Assertions.assertEquals("cg_hint",
+                new TestRefreshMTMVCommand(aliasInfo, true)
+                        .createDryRunConnectContext(mtmv).getSessionVariable().getCloudCluster());
+        Assertions.assertEquals("cg_hint",
+                new TestRefreshMTMVCommand(aliasInfo, false)
+                        .createExplainConnectContext(mtmv).getSessionVariable().getCloudCluster());
+
+        // A dropped hint compute group must still be rejected by checkComputeGroupBeforeTask.
+        RefreshMTMVInfo droppedHintInfo = extractRefreshInfo(
+                "REFRESH /*+ SET_VAR(cloud_cluster='cg_dropped_hint') */ MATERIALIZED VIEW db1.mv1 INCREMENTAL");
+        UserException ex = Assertions.assertThrows(UserException.class,
+                () -> new TestRefreshMTMVCommand(droppedHintInfo, true).createDryRunConnectContext(mtmv));
+        Assertions.assertTrue(ex.getMessage().contains("Compute group 'cg_dropped_hint' not found."),
+                ex.getMessage());
+    }
+
+    @Test
+    public void testDryRunOuterTimeoutAlignsWithRefreshHintAndRestoresCaller() throws Exception {
+        String[] hintSqls = new String[] {
+                "REFRESH /*+ SET_VAR(query_timeout=3600) */ MATERIALIZED VIEW db1.mv1 INCREMENTAL WITH DRY RUN",
+                "REFRESH /*+ SET_VAR(max_execution_time=3600000) */ MATERIALIZED VIEW db1.mv1 INCREMENTAL WITH DRY RUN"
+        };
+        for (String sql : hintSqls) {
+            RefreshMTMVInfo info = extractRefreshInfo(sql);
+            MTMV mtmv = Mockito.mock(MTMV.class);
+            Mockito.when(mtmv.isIvm()).thenReturn(true);
+            Mockito.when(mtmv.getComputeGroup()).thenReturn(Optional.empty());
+            Mockito.when(mtmv.getWorkloadGroup()).thenReturn(Optional.empty());
+            Mockito.when(mtmv.getSessionVariables()).thenReturn(Collections.emptyMap());
+            Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.emptySet());
+            Mockito.when(mtmv.getQuerySql()).thenReturn("SELECT 1 AS k1");
+
+            ConnectContext callerCtx = new ConnectContext();
+            callerCtx.setCommand(MysqlCommand.COM_QUERY);
+            callerCtx.setStartTime();
+            callerCtx.getSessionVariable().setQueryTimeoutS(1);
+            long startTime = callerCtx.getStartTime();
+            StmtExecutor outerExecutor = new StmtExecutor(callerCtx, sql);
+            callerCtx.setExecutor(outerExecutor);
+            callerCtx.setThreadLocalInfo();
+
+            StmtExecutor internalExecutor = Mockito.mock(StmtExecutor.class);
+            Mockito.doAnswer(invocation -> {
+                // After 5s (> caller's 1s, < REFRESH hint's 3600s), timeoutChecker must NOT cancel.
+                callerCtx.checkTimeout(startTime + 5_000L);
+                Mockito.verify(internalExecutor, Mockito.never()).cancel(Mockito.any(Status.class));
+                // After 3601s (> 3600s), timeoutChecker MUST cancel the internal executor with TIMEOUT.
+                callerCtx.checkTimeout(startTime + 3_601_000L);
+                return null;
+            }).when(internalExecutor).executeInternalQueryAndSend(Mockito.any(), Mockito.any());
+
+            TestRefreshMTMVCommand command = new TestRefreshMTMVCommand(info, mtmv, internalExecutor);
+            try {
+                command.dryRunRefresh(callerCtx, outerExecutor);
+                ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
+                Mockito.verify(internalExecutor, Mockito.times(1)).cancel(statusCaptor.capture());
+                Assertions.assertEquals(TStatusCode.TIMEOUT, statusCaptor.getValue().getErrorCode());
+
+                // Caller's session timeout and statement override must be restored after dry run.
+                Assertions.assertNull(callerCtx.getStatementQueryTimeoutOverrideS());
+                Assertions.assertEquals(1, callerCtx.getQueryTimeoutS());
+                Assertions.assertEquals(1, callerCtx.getSessionVariable().getQueryTimeoutS());
+                Assertions.assertSame(callerCtx, ConnectContext.get());
+            } finally {
+                ConnectContext.remove();
+            }
+        }
+
+        // Failure path must also restore caller timeout override and session state.
+        RefreshMTMVInfo failInfo = extractRefreshInfo(
+                "REFRESH /*+ SET_VAR(query_timeout=3600) */ MATERIALIZED VIEW db1.mv1 INCREMENTAL WITH DRY RUN");
+        MTMV failMtmv = Mockito.mock(MTMV.class);
+        Mockito.when(failMtmv.isIvm()).thenReturn(true);
+        Mockito.when(failMtmv.getComputeGroup()).thenReturn(Optional.empty());
+        Mockito.when(failMtmv.getWorkloadGroup()).thenReturn(Optional.empty());
+        Mockito.when(failMtmv.getSessionVariables()).thenReturn(Collections.emptyMap());
+        Mockito.when(failMtmv.getExcludedTriggerTables()).thenReturn(Collections.emptySet());
+        Mockito.when(failMtmv.getQuerySql()).thenReturn("SELECT 1 AS k1");
+
+        ConnectContext failCallerCtx = new ConnectContext();
+        failCallerCtx.setCommand(MysqlCommand.COM_QUERY);
+        failCallerCtx.setStartTime();
+        failCallerCtx.getSessionVariable().setQueryTimeoutS(1);
+        StmtExecutor failOuterExecutor = Mockito.spy(new StmtExecutor(failCallerCtx, "SELECT 1"));
+        failCallerCtx.setExecutor(failOuterExecutor);
+        failCallerCtx.setThreadLocalInfo();
+
+        StmtExecutor failingInternal = Mockito.mock(StmtExecutor.class);
+        Mockito.doThrow(new RuntimeException("boom"))
+                .when(failingInternal).executeInternalQueryAndSend(Mockito.any(), Mockito.any());
+        TestRefreshMTMVCommand failCmd = new TestRefreshMTMVCommand(failInfo, failMtmv, failingInternal);
+        try {
+            Assertions.assertThrows(RuntimeException.class,
+                    () -> failCmd.dryRunRefresh(failCallerCtx, failOuterExecutor));
+            Assertions.assertNull(failCallerCtx.getStatementQueryTimeoutOverrideS());
+            Assertions.assertEquals(1, failCallerCtx.getQueryTimeoutS());
+            Assertions.assertSame(failCallerCtx, ConnectContext.get());
+            // Subsequent timeout check uses the restored 1s deadline.
+            failCallerCtx.checkTimeout(failCallerCtx.getStartTime() + 5_000L);
+            Mockito.verify(failOuterExecutor, Mockito.atLeastOnce()).cancel(Mockito.any(Status.class));
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
+    public void testDryRunTimeoutDuringBuildQueryPlanAbortsBeforeExecution() throws Exception {
+        String sql = "REFRESH /*+ SET_VAR(query_timeout=1) */ MATERIALIZED VIEW db1.mv1 INCREMENTAL WITH DRY RUN";
+        RefreshMTMVInfo info = extractRefreshInfo(sql);
+        MTMV mtmv = Mockito.mock(MTMV.class);
+        Mockito.when(mtmv.isIvm()).thenReturn(true);
+        Mockito.when(mtmv.getComputeGroup()).thenReturn(Optional.empty());
+        Mockito.when(mtmv.getWorkloadGroup()).thenReturn(Optional.empty());
+        Mockito.when(mtmv.getSessionVariables()).thenReturn(Collections.emptyMap());
+        Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.emptySet());
+        Mockito.when(mtmv.getQuerySql()).thenReturn("SELECT 1 AS k1");
+
+        ConnectContext callerCtx = new ConnectContext();
+        callerCtx.setCommand(MysqlCommand.COM_QUERY);
+        callerCtx.setStartTime();
+        callerCtx.getSessionVariable().setQueryTimeoutS(3600);
+        long startTime = callerCtx.getStartTime();
+        StmtExecutor outerExecutor = new StmtExecutor(callerCtx, sql);
+        callerCtx.setExecutor(outerExecutor);
+        callerCtx.setThreadLocalInfo();
+
+        IvmIncrRefreshManager manager = Mockito.mock(IvmIncrRefreshManager.class);
+        Mockito.when(manager.buildQueryPlan(mtmv)).thenAnswer(invocation -> {
+            // Simulate timeout firing after 2s (> hinted 1s) during buildQueryPlan before delegate installation.
+            callerCtx.checkTimeout(startTime + 2_000L);
+            return new IvmIncrRefreshManager().buildQueryPlan(mtmv);
+        });
+        StmtExecutor internalExecutor = Mockito.mock(StmtExecutor.class);
+        TestRefreshMTMVCommand command = new TestRefreshMTMVCommand(info, manager, mtmv, internalExecutor);
+        try {
+            UserException ex = Assertions.assertThrows(UserException.class,
+                    () -> command.dryRunRefresh(callerCtx, outerExecutor));
+            Assertions.assertTrue(ex.getMessage().contains("timeout"), ex.getMessage());
+            ArgumentCaptor<Status> statusCaptor = ArgumentCaptor.forClass(Status.class);
+            Mockito.verify(internalExecutor, Mockito.times(1)).cancel(statusCaptor.capture());
+            Assertions.assertEquals(TStatusCode.TIMEOUT, statusCaptor.getValue().getErrorCode());
+            Mockito.verify(internalExecutor, Mockito.never())
+                    .executeInternalQueryAndSend(Mockito.any(), Mockito.any());
+            Assertions.assertNull(callerCtx.getStatementQueryTimeoutOverrideS());
+            Assertions.assertEquals(3600, callerCtx.getQueryTimeoutS());
+            Assertions.assertSame(callerCtx, ConnectContext.get());
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
     private static class TestRefreshMTMVCommand extends RefreshMTMVCommand {
         private final IvmIncrRefreshManager manager;
+        private final MTMV stubMtmv;
+        private final StmtExecutor stubInternalExecutor;
 
         TestRefreshMTMVCommand(RefreshMTMVInfo info, boolean dryRun) {
             super(info, false, dryRun, Optional.empty());
             this.manager = new IvmIncrRefreshManager();
+            this.stubMtmv = null;
+            this.stubInternalExecutor = null;
         }
 
         TestRefreshMTMVCommand(RefreshMTMVInfo info, IvmIncrRefreshManager manager) {
             super(info, false, false, Optional.empty());
             this.manager = manager;
+            this.stubMtmv = null;
+            this.stubInternalExecutor = null;
+        }
+
+        TestRefreshMTMVCommand(RefreshMTMVInfo info, MTMV stubMtmv, StmtExecutor stubInternalExecutor) {
+            this(info, new IvmIncrRefreshManager(), stubMtmv, stubInternalExecutor);
+        }
+
+        TestRefreshMTMVCommand(RefreshMTMVInfo info, IvmIncrRefreshManager manager,
+                MTMV stubMtmv, StmtExecutor stubInternalExecutor) {
+            super(info, false, true, Optional.empty());
+            this.manager = manager;
+            this.stubMtmv = stubMtmv;
+            this.stubInternalExecutor = stubInternalExecutor;
         }
 
         @Override
         IvmIncrRefreshManager createIvmIncrRefreshManager() {
             return manager;
+        }
+
+        @Override
+        MTMV getMtmv() throws org.apache.doris.common.AnalysisException,
+                org.apache.doris.common.MetaNotFoundException {
+            return stubMtmv != null ? stubMtmv : super.getMtmv();
+        }
+
+        @Override
+        StmtExecutor createInternalStmtExecutor(ConnectContext internalCtx, LogicalPlanAdapter adapter) {
+            return stubInternalExecutor != null ? stubInternalExecutor
+                    : super.createInternalStmtExecutor(internalCtx, adapter);
         }
 
         @Override

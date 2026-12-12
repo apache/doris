@@ -378,7 +378,8 @@ public class MTMVTask extends AbstractTask {
             LOG.debug("mtmv task run, taskId: {}", super.getTaskId());
         }
         mtmvSchemaChangeVersion = mtmv.getSchemaChangeVersion();
-        ConnectContext ctx = MTMVPlanUtil.createMTMVContext(mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK);
+        ConnectContext ctx = MTMVPlanUtil.createMTMVRefreshContext(mtmv,
+                MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, taskContext.getSessionVariables());
         // The planning done on this context (base table resolution, partition calculation) must see
         // the same compute group the refresh will execute in, otherwise the workload group would be
         // looked up in a different namespace.
@@ -1033,8 +1034,8 @@ public class MTMVTask extends AbstractTask {
         try {
             ivmResult = executeWithRetry(() -> {
                 signatureRef.set(null);
-                ConnectContext ivmConnectContext = MTMVPlanUtil.createMTMVContext(mtmv,
-                        MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK);
+                ConnectContext ivmConnectContext = MTMVPlanUtil.createMTMVRefreshContext(mtmv,
+                        MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, taskContext.getSessionVariables());
                 try {
                     setupComputeGroup(ivmConnectContext);
                     IvmIncrRefreshContext ivmIncrRefreshContext = new IvmIncrRefreshContext(mtmv,
@@ -1789,7 +1790,8 @@ public class MTMVTask extends AbstractTask {
             throws Exception {
         // Create the MTMV context before parsing the MV definition SQL so SET_VAR hints
         // resolve against the internal session (with MTMV disabled rules, etc.).
-        ConnectContext mtmvCtx = MTMVPlanUtil.createMTMVContext(mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK);
+        ConnectContext mtmvCtx = MTMVPlanUtil.createMTMVRefreshContext(mtmv,
+                MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, taskContext.getSessionVariables());
         StatementContext statementContext = new StatementContext(
                 mtmvCtx, new OriginStatement(mtmv.getQuerySql(), 0));
         // Install the StatementContext on the ConnectContext before parsing
@@ -1887,18 +1889,9 @@ public class MTMVTask extends AbstractTask {
         checkComputeGroupBeforeTask(ctx, declaredComputeGroup);
     }
 
-    // Returns the declaration it read, so that a re-check of the declared group checks the bound one.
+    // Returns the explicit group bound (hint or MV declaration), so re-checking checks the bound one.
     private Optional<String> applyComputeGroup(ConnectContext ctx) {
-        // A compute group declared on the MV pins every refresh, automatic or manual, to that group.
-        // Only when the MV declares nothing does a manual REFRESH keep borrowing the session's group,
-        // which is the behaviour every existing MV keeps.
-        Optional<String> declaredComputeGroup = mtmv.getComputeGroup();
-        String effective = declaredComputeGroup.orElse(taskContext.getComputeGroup());
-        if (!Strings.isNullOrEmpty(effective)) {
-            // A no-op outside cloud mode.
-            ctx.setCloudCluster(effective);
-        }
-        return declaredComputeGroup;
+        return MTMVPlanUtil.bindRefreshComputeGroup(ctx, mtmv.getComputeGroup(), taskContext.getComputeGroup());
     }
 
     /**

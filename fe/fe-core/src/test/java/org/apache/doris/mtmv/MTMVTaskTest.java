@@ -1559,7 +1559,8 @@ public class MTMVTaskTest {
         try (MockedStatic<MTMVPlanUtil> mtmvPlanUtilStatic = Mockito.mockStatic(MTMVPlanUtil.class);
                 MockedStatic<UpdateMvByPartitionCommand> updateMvStatic
                         = Mockito.mockStatic(UpdateMvByPartitionCommand.class)) {
-            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVContext(Mockito.eq(mtmv), Mockito.anyList()))
+            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVRefreshContext(
+                    Mockito.eq(mtmv), Mockito.anyList(), Mockito.anyMap()))
                     .thenReturn(mtmvCtx);
             updateMvStatic.when(() -> UpdateMvByPartitionCommand.from(
                     Mockito.eq(mtmv), Mockito.anySet(), Mockito.anyMap(), Mockito.any(StatementContext.class)))
@@ -1984,7 +1985,8 @@ public class MTMVTaskTest {
                         = Mockito.mockStatic(UpdateMvByPartitionCommand.class);
                 MockedConstruction<IvmIncrRefreshManager> delta
                         = Mockito.mockConstruction(IvmIncrRefreshManager.class)) {
-            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVContext(Mockito.eq(mtmv), Mockito.anyList()))
+            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVRefreshContext(
+                    Mockito.eq(mtmv), Mockito.anyList(), Mockito.anyMap()))
                     .thenReturn(mtmvCtx);
             updateMvStatic.when(() -> UpdateMvByPartitionCommand.from(
                     Mockito.eq(mtmv), Mockito.anySet(), Mockito.anyMap(), Mockito.any(StatementContext.class)))
@@ -2173,8 +2175,8 @@ public class MTMVTaskTest {
         try (MockedStatic<MTMVPlanUtil> mtmvPlanUtilStatic = Mockito.mockStatic(MTMVPlanUtil.class);
                 MockedStatic<UpdateMvByPartitionCommand> updateMvStatic
                         = Mockito.mockStatic(UpdateMvByPartitionCommand.class)) {
-            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVContext(
-                    Mockito.eq(mtmv), Mockito.anyList())).thenReturn(mtmvCtx);
+            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVRefreshContext(
+                    Mockito.eq(mtmv), Mockito.anyList(), Mockito.anyMap())).thenReturn(mtmvCtx);
             updateMvStatic.when(() -> UpdateMvByPartitionCommand.from(
                     Mockito.eq(mtmv), Mockito.anySet(), Mockito.anyMap(), Mockito.any(StatementContext.class)))
                     .thenReturn(command);
@@ -2287,7 +2289,8 @@ public class MTMVTaskTest {
         try (MockedStatic<MTMVPlanUtil> mtmvPlanUtilStatic = Mockito.mockStatic(MTMVPlanUtil.class);
                 MockedStatic<UpdateMvByPartitionCommand> updateMvStatic
                         = Mockito.mockStatic(UpdateMvByPartitionCommand.class)) {
-            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVContext(Mockito.eq(mtmv), Mockito.anyList()))
+            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVRefreshContext(
+                    Mockito.eq(mtmv), Mockito.anyList(), Mockito.anyMap()))
                     .thenReturn(mtmvCtx);
             updateMvStatic.when(() -> UpdateMvByPartitionCommand.from(
                     Mockito.eq(mtmv), Mockito.anySet(), Mockito.anyMap(), Mockito.any(StatementContext.class)))
@@ -2402,7 +2405,8 @@ public class MTMVTaskTest {
                 MockedConstruction<IvmIncrRefreshManager> delta = Mockito.mockConstruction(
                         IvmIncrRefreshManager.class, (mock, context) -> Mockito.when(mock.doRefresh(Mockito.any()))
                                 .thenReturn(IvmIncrRefreshResult.success()))) {
-            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVContext(Mockito.eq(mtmv), Mockito.anyList()))
+            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVRefreshContext(
+                    Mockito.eq(mtmv), Mockito.anyList(), Mockito.anyMap()))
                     .thenAnswer(invocation -> contextWithQueryId());
             updateMvStatic.when(() -> UpdateMvByPartitionCommand.from(
                     Mockito.eq(mtmv), Mockito.anySet(), Mockito.anyMap(), Mockito.any(StatementContext.class)))
@@ -2462,7 +2466,8 @@ public class MTMVTaskTest {
         try (MockedStatic<MTMVPlanUtil> mtmvPlanUtilStatic = Mockito.mockStatic(MTMVPlanUtil.class);
                 MockedStatic<UpdateMvByPartitionCommand> updateMvStatic
                         = Mockito.mockStatic(UpdateMvByPartitionCommand.class)) {
-            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVContext(Mockito.eq(mtmv), Mockito.anyList()))
+            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVRefreshContext(
+                    Mockito.eq(mtmv), Mockito.anyList(), Mockito.anyMap()))
                     .thenAnswer(invocation -> contextWithQueryId());
             updateMvStatic.when(() -> UpdateMvByPartitionCommand.from(
                     Mockito.eq(mtmv), Mockito.anySet(), Mockito.anyMap(), Mockito.any(StatementContext.class)))
@@ -2546,7 +2551,8 @@ public class MTMVTaskTest {
                 MockedStatic<MTMVRefreshContext> refreshContextStatic = Mockito.mockStatic(MTMVRefreshContext.class);
                 MockedStatic<UpdateMvByPartitionCommand> updateMvStatic
                         = Mockito.mockStatic(UpdateMvByPartitionCommand.class)) {
-            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVContext(Mockito.eq(mtmv), Mockito.anyList()))
+            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVRefreshContext(
+                    Mockito.eq(mtmv), Mockito.anyList(), Mockito.anyMap()))
                     .thenAnswer(invocation -> contextWithQueryId());
             mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.generateMTMVRelation(Mockito.anySet(), Mockito.anySet()))
                     .thenReturn(relation);
@@ -2666,5 +2672,42 @@ public class MTMVTaskTest {
         ConnectContext context = new ConnectContext();
         context.setQueryId(new TUniqueId(1L, 2L));
         return context;
+    }
+
+    @Test
+    public void testRefreshPartitionsForwardsTaskSessionVariables() throws Exception {
+        Mockito.when(mtmv.getQuerySql()).thenReturn("select k1 from test_db.base_table");
+        Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.emptySet());
+        Mockito.when(mtmvPartitionInfo.getPartitionType()).thenReturn(MTMVPartitionType.SELF_MANAGE);
+
+        Map<String, String> hintVars = ImmutableMap.of("query_timeout", "600", "parallel_pipeline_task_num", "4");
+        MTMVTaskContext taskCtx = MTMVTaskContext.of(
+                MTMVTaskTriggerMode.MANUAL, Collections.emptyList(), RefreshMode.COMPLETE, false, null, hintVars);
+        MTMVTask task = new MTMVTask(mtmv, relation, taskCtx);
+        ConnectContext mtmvCtx = contextWithQueryId();
+        mtmvCtx.setThreadLocalInfo();
+        UpdateMvByPartitionCommand command = Mockito.mock(UpdateMvByPartitionCommand.class);
+
+        try (MockedStatic<MTMVPlanUtil> mtmvPlanUtilStatic = Mockito.mockStatic(MTMVPlanUtil.class);
+                MockedStatic<UpdateMvByPartitionCommand> updateMvStatic
+                        = Mockito.mockStatic(UpdateMvByPartitionCommand.class)) {
+            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVRefreshContext(
+                    Mockito.eq(mtmv), Mockito.anyList(), Mockito.eq(hintVars)))
+                    .thenReturn(mtmvCtx);
+            updateMvStatic.when(() -> UpdateMvByPartitionCommand.from(
+                    Mockito.eq(mtmv), Mockito.anySet(), Mockito.anyMap(), Mockito.any(StatementContext.class)))
+                    .thenReturn(command);
+            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.executeCommand(
+                    Mockito.eq(mtmvCtx), Mockito.eq(command), Mockito.any(StatementContext.class),
+                    Mockito.anyString(), Mockito.any(Consumer.class))).thenAnswer(invocation -> null);
+
+            Deencapsulation.invoke(task, "refreshPartitions",
+                    Collections.singleton("p1"), Collections.emptyMap(), Optional.empty(), RefreshMode.COMPLETE);
+
+            mtmvPlanUtilStatic.verify(() -> MTMVPlanUtil.createMTMVRefreshContext(
+                    Mockito.eq(mtmv), Mockito.anyList(), Mockito.eq(hintVars)));
+        } finally {
+            ConnectContext.remove();
+        }
     }
 }

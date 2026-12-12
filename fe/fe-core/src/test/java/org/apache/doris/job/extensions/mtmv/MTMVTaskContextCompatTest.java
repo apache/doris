@@ -20,10 +20,14 @@ package org.apache.doris.job.extensions.mtmv;
 import org.apache.doris.job.extensions.mtmv.MTMVTask.MTMVTaskTriggerMode;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo.RefreshMode;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.gson.Gson;
 import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+
+import java.util.Collections;
+import java.util.Map;
 
 /**
  * Tests for MTMVTaskContext Gson serialization/deserialization compatibility
@@ -137,5 +141,34 @@ public class MTMVTaskContextCompatTest {
             Assertions.assertEquals(mode, restored.getRefreshMode(),
                     "Round-trip should preserve RefreshMode " + mode);
         }
+    }
+
+    @Test
+    public void testEmptySessionVariablesOmittedFromJson() {
+        MTMVTaskContext ctx = MTMVTaskContext.of(
+                MTMVTaskTriggerMode.MANUAL, null, RefreshMode.COMPLETE, false, null, Collections.emptyMap());
+        String json = GSON.toJson(ctx);
+        JsonObject obj = GSON.fromJson(json, JsonObject.class);
+        Assertions.assertFalse(obj.has("sv"));
+        Assertions.assertFalse(obj.has("sessionVariables"));
+        MTMVTaskContext restored = GSON.fromJson(json, MTMVTaskContext.class);
+        Assertions.assertTrue(restored.getSessionVariables().isEmpty());
+    }
+
+    @Test
+    public void testSessionVariablesRoundTripAndAlternateName() {
+        Map<String, String> vars = ImmutableMap.of("query_timeout", "3600", "workload_group", "wg1");
+        MTMVTaskContext ctx = MTMVTaskContext.of(
+                MTMVTaskTriggerMode.MANUAL, null, RefreshMode.COMPLETE, false, null, vars);
+        String json = GSON.toJson(ctx);
+        JsonObject obj = GSON.fromJson(json, JsonObject.class);
+        Assertions.assertTrue(obj.has("sv"));
+        MTMVTaskContext restored = GSON.fromJson(json, MTMVTaskContext.class);
+        Assertions.assertEquals(vars, restored.getSessionVariables());
+
+        String altJson = "{\"triggerMode\":\"MANUAL\",\"isComplete\":true,"
+                + "\"sessionVariables\":{\"query_timeout\":\"120\"}}";
+        MTMVTaskContext altRestored = GSON.fromJson(altJson, MTMVTaskContext.class);
+        Assertions.assertEquals(ImmutableMap.of("query_timeout", "120"), altRestored.getSessionVariables());
     }
 }

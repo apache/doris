@@ -35,6 +35,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.system.SystemInfoService;
 
 import com.google.common.base.Strings;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import org.junit.jupiter.api.AfterEach;
@@ -253,5 +254,39 @@ public class MTMVComputeGroupTest {
         Assertions.assertTrue(e.getMessage().contains("Compute group 'cg_a' not found."), e.getMessage());
         Assertions.assertEquals("cg_a", ctx.getSessionVariable().getCloudCluster());
         Mockito.verify(mtmv, Mockito.times(1)).getComputeGroup();
+    }
+
+    @Test
+    public void testRefreshHintCloudClusterOverridesDeclaredInTask() {
+        Config.deploy_mode = "cloud";
+        Config.cloud_unique_id = "";
+        CloudSystemInfoService systemInfo = Mockito.mock(CloudSystemInfoService.class);
+        Mockito.when(systemInfo.getCloudClusterNames()).thenReturn(Lists.newArrayList("cg_hint"));
+        Deencapsulation.setField(Env.getCurrentEnv(), "systemInfo", systemInfo);
+
+        MTMV mtmv = newMTMV(DECLARED_CG);
+        for (String key : Lists.newArrayList("cloud_cluster", "compute_group")) {
+            MTMVTaskContext taskContext = MTMVTaskContext.of(
+                    MTMVTaskTriggerMode.MANUAL, Lists.newArrayList(), RefreshMode.COMPLETE, false, SESSION_CG,
+                    ImmutableMap.of(key, "cg_hint"));
+            MTMVTask task = new MTMVTask(mtmv, null, taskContext);
+            ConnectContext ctx = MTMVPlanUtil.createMTMVRefreshContext(
+                    mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, taskContext.getSessionVariables());
+            Deencapsulation.invoke(task, "setupComputeGroup", ctx);
+            Assertions.assertEquals("cg_hint", ctx.getSessionVariable().getCloudCluster());
+            Assertions.assertEquals("cg_hint", Deencapsulation.getField(task, "computeGroup"));
+        }
+
+        // Dropped hint compute group must fail setupComputeGroup re-check.
+        MTMVTaskContext droppedTaskContext = MTMVTaskContext.of(
+                MTMVTaskTriggerMode.MANUAL, Lists.newArrayList(), RefreshMode.COMPLETE, false, SESSION_CG,
+                ImmutableMap.of("cloud_cluster", "cg_dropped_hint"));
+        MTMVTask droppedTask = new MTMVTask(mtmv, null, droppedTaskContext);
+        ConnectContext droppedCtx = MTMVPlanUtil.createMTMVRefreshContext(
+                mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK, droppedTaskContext.getSessionVariables());
+        UserException ex = Assertions.assertThrows(UserException.class,
+                () -> Deencapsulation.invoke(droppedTask, "setupComputeGroup", droppedCtx));
+        Assertions.assertTrue(ex.getMessage().contains("Compute group 'cg_dropped_hint' not found."),
+                ex.getMessage());
     }
 }
