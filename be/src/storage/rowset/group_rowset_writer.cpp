@@ -98,6 +98,7 @@ Status GroupRowsetWriter::flush_single_block(const Block* block, int32_t segment
 Result<int32_t> GroupRowsetWriter::allocate_segment_id() {
     DCHECK(_txn_rowset_writer != nullptr);
     DCHECK(_changelog_rowset_writer != nullptr);
+    std::lock_guard lock(_segment_id_mutex);
     auto segment_id = DORIS_TRY(_txn_rowset_writer->allocate_segment_id());
     auto changelog_segment_id = DORIS_TRY(_changelog_rowset_writer->allocate_segment_id());
     DCHECK_EQ(segment_id, changelog_segment_id);

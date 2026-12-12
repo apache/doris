@@ -58,7 +58,8 @@ public class StreamRowCountEstimatorTest {
     @Test
     public void testBaseDeclineRequiresMowDeleteOutputAndUnavailableChangelogEstimate() {
         for (StreamScanType type : StreamScanType.values()) {
-            boolean canUseDecline = type == StreamScanType.DETAIL || type == StreamScanType.MIN_DELTA;
+            boolean canUseDecline = type == StreamScanType.DETAIL || type == StreamScanType.MIN_DELTA
+                    || type == StreamScanType.SNAPSHOT_BEFORE;
             Assertions.assertEquals(canUseDecline ? 100 : 400, records(500, 1000, 400, 900, true, type, 9999));
             Assertions.assertEquals(canUseDecline ? 100 : 900, records(500, 1000, UNKNOWN, 900, true, type, 9999));
             Assertions.assertEquals(canUseDecline ? 100 : 900, records(UNKNOWN, 1000, 0, 900, true, type, 9999));
@@ -101,7 +102,8 @@ public class StreamRowCountEstimatorTest {
     public void testOutputExpansionUsesActualScanTypeOnce() {
         for (BaseTableStream.StreamScanType type : BaseTableStream.StreamScanType.values()) {
             Assertions.assertEquals(300, StreamRowCountEstimator.outputRows(300, false, type));
-            Assertions.assertEquals(type == BaseTableStream.StreamScanType.APPEND_ONLY ? 300 : 600,
+            boolean oneRow = type == StreamScanType.APPEND_ONLY || type == StreamScanType.SNAPSHOT_BEFORE;
+            Assertions.assertEquals(oneRow ? 300 : 600,
                     StreamRowCountEstimator.outputRows(300, true, type));
             Assertions.assertEquals(0, StreamRowCountEstimator.outputRows(0, true, type));
             Assertions.assertEquals(UNKNOWN, StreamRowCountEstimator.outputRows(UNKNOWN, true, type));

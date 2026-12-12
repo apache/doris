@@ -77,6 +77,7 @@ import org.apache.doris.planner.ScanContext;
 import org.apache.doris.planner.ScanNode;
 import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TOlapScanNode;
+import org.apache.doris.thrift.TPaloScanRange;
 import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TRuntimeFilterType;
 import org.apache.doris.thrift.TScanRangeLocations;
@@ -128,7 +129,7 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
         Config.enable_feature_changelog = true;
         Config.enable_table_stream = true;
         createTable("create table test_db.changelog_scan_schema_t(\n"
-                + "k1 int, k2 int, v1 int, v2 int)\n"
+                + "k1 int, k2 int, v1 int default '7', v2 int)\n"
                 + "unique key(k1, k2)\n"
                 + "distributed by hash(k1) buckets 1\n"
                 + "properties('replication_num' = '1',"
@@ -432,6 +433,45 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
             Expr.extractSlots(projection, projectionInputSlotIds);
         }
         Assertions.assertTrue(physicalSlotIds.containsAll(projectionInputSlotIds));
+    }
+
+    @Test
+    public void testSnapshotUsesPhysicalBeforeSlots() throws Exception {
+        try (MockedStatic<MasterTsoProvider> mockedTso = Mockito.mockStatic(MasterTsoProvider.class)) {
+            mockedTso.when(() -> MasterTsoProvider.getCurrentTso(connectContext)).thenReturn(200L);
+            String stream = "test_db.changelog_scan_schema_stream@snapshot()";
+            List<OlapScanNode> scans = getOlapScanNodes("select k1 from "
+                    + stream + " where v1 > 10");
+            OlapScanNode changelog = scans.stream().filter(scan -> scan.getOlapTable()
+                    instanceof OlapChangelogTableWrapper).findFirst().orElseThrow();
+            Assertions.assertEquals(ImmutableSet.of("k1", Column.generateBeforeColName("v1"),
+                    Column.CHANGELOG_TSO_COL, "__DORIS_CHANGELOG_PREV_COMMIT_TSO__"),
+                    changelog.getTupleDesc().getSlots().stream().map(slot -> slot.getColumn().getName())
+                            .collect(Collectors.toSet()));
+            Assertions.assertEquals("7", changelog.treeToThrift().getNodes().get(0).olap_scan_node
+                    .getColumnsDesc().stream().filter(col -> col.getColumnName().equals(Column.generateBeforeColName(
+                            "v1"))).findFirst().orElseThrow().getDefaultValue());
+            for (OlapScanNode scan : scans) {
+                Assertions.assertFalse(scan.getScanRangeLocations(0).isEmpty());
+                for (TScanRangeLocations locations : scan.getScanRangeLocations(0)) {
+                    TPaloScanRange range = locations.getScanRange().getPaloScanRange();
+                    Assertions.assertEquals("3", range.getVersion());
+                    if (scan == changelog) {
+                        Assertions.assertEquals("SNAPSHOT_BEFORE", range.getChangelogScanType().name());
+                        Assertions.assertEquals(101L, range.getStartTso());
+                        Assertions.assertEquals(201L, range.getEndTso());
+                    }
+                }
+            }
+            OlapScanNode count = getOlapScanNodes("select count(*) from " + stream).stream()
+                    .filter(scan -> scan.getOlapTable() instanceof OlapChangelogTableWrapper)
+                    .findFirst().orElseThrow();
+            Set<String> countColumns = count.getTupleDesc().getSlots().stream()
+                    .map(slot -> slot.getColumn().getName()).collect(Collectors.toSet());
+            Assertions.assertTrue(countColumns.containsAll(ImmutableSet.of(
+                    Column.CHANGELOG_TSO_COL, Column.CHANGELOG_PREV_COMMIT_TSO_COL)));
+            Assertions.assertFalse(countColumns.stream().anyMatch(Column::isChangelogBeforeColumn));
+        }
     }
 
     @Test

@@ -381,6 +381,12 @@ Status CloudTabletCalcDeleteBitmapTask::_handle_rowset(
     txn_info.attach_changelog = attach_changelog;
     txn_info.rowset_ids = rowset_ids;
     txn_info.partial_update_info = partial_update_info;
+    if (invisible_rowsets != nullptr) {
+        txn_info.is_txn_load = true;
+        txn_info.invisible_rowsets = *invisible_rowsets;
+        txn_info.lock_id = _transaction_id;
+        txn_info.next_visible_version = _version;
+    }
     txn_info.publish_status = publish_status;
     txn_info.publish_info = {.publish_version = version,
                              .base_compaction_cnt = _ms_base_compaction_cnt,
@@ -400,8 +406,9 @@ Status CloudTabletCalcDeleteBitmapTask::_handle_rowset(
         int64_t lock_id = txn_info.is_txn_load ? txn_info.lock_id : -1;
         int64_t next_visible_version =
                 txn_info.is_txn_load ? txn_info.next_visible_version : version;
-        RETURN_IF_ERROR(tablet->save_delete_bitmap_to_ms(version, transaction_id, delete_bitmap,
-                                                         lock_id, next_visible_version, rowset));
+        RETURN_IF_ERROR(tablet->save_txn_delete_bitmaps_to_ms(&txn_info, transaction_id,
+                                                              delete_bitmap, rowset_ids, lock_id,
+                                                              next_visible_version));
 
         LOG(INFO) << "tablet=" << _tablet_id << ", " << txn_str
                   << ", publish_status=SUCCEED, not need to re-calculate delete_bitmaps.";
@@ -419,18 +426,9 @@ Status CloudTabletCalcDeleteBitmapTask::_handle_rowset(
                     rowset->tablet_schema(), rowset->rowset_id(), segments, delete_bitmap));
         }
 
-        if (invisible_rowsets == nullptr) {
-            status = CloudTablet::update_delete_bitmap(tablet, &txn_info, transaction_id,
-                                                       txn_expiration, nullptr, changelog_layout);
-        } else {
-            txn_info.is_txn_load = true;
-            txn_info.invisible_rowsets = *invisible_rowsets;
-            txn_info.lock_id = _transaction_id;
-            txn_info.next_visible_version = _version;
-            status = CloudTablet::update_delete_bitmap(tablet, &txn_info, transaction_id,
-                                                       txn_expiration, tablet_delete_bitmap,
-                                                       changelog_layout);
-        }
+        status =
+                CloudTablet::update_delete_bitmap(tablet, &txn_info, transaction_id, txn_expiration,
+                                                  tablet_delete_bitmap, changelog_layout);
     }
     if (status != Status::OK()) {
         LOG(WARNING) << "failed to calculate delete bitmap. rowset_id=" << rowset->rowset_id()

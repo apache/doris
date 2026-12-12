@@ -157,6 +157,7 @@ public:
     int32_t version_ordinal() const { return _version_ordinal; }
     // Changelog transaction timestamp.
     int32_t tso_ordinal() const { return _tso_ordinal; }
+    int32_t prev_commit_tso_ordinal() const { return _prev_commit_tso_ordinal; }
     // Changelog log-sequence number.
     int32_t lsn_ordinal() const { return _lsn_ordinal; }
     // Changelog operation kind, such as INSERT, UPDATE, or DELETE.
@@ -175,7 +176,8 @@ private:
     Status _init_sequence_map(const TabletSchema& tablet_schema);
     Status _init_changelog_column_mappings(const ChangelogValueColumnPairs& pairs,
                                            int32_t tso_ordinal, int32_t lsn_ordinal,
-                                           int32_t op_ordinal);
+                                           int32_t op_ordinal,
+                                           int32_t prev_commit_tso_ordinal = -1);
 
     void _init_descriptors() {
         DORIS_CHECK_LE(_num_block_columns, _read_columns.size());
@@ -186,6 +188,7 @@ private:
         _rowid_ordinal = -1;
         _version_ordinal = -1;
         _tso_ordinal = -1;
+        _prev_commit_tso_ordinal = -1;
         _lsn_ordinal = -1;
         _op_ordinal = -1;
         _commit_tso_ordinal = -1;
@@ -248,6 +251,7 @@ private:
     int32_t _rowid_ordinal = -1;
     int32_t _version_ordinal = -1;
     int32_t _tso_ordinal = -1;
+    int32_t _prev_commit_tso_ordinal = -1;
     int32_t _lsn_ordinal = -1;
     int32_t _op_ordinal = -1;
     int32_t _commit_tso_ordinal = -1;

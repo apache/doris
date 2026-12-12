@@ -18,6 +18,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 
 namespace doris {
 
@@ -25,6 +26,10 @@ namespace doris {
 enum class ChangelogOp : int64_t { APPEND = 0, UPDATE = 1, DELETE = 2, UNKNOWN = 3 };
 
 namespace changelog {
+
+// A live predecessor in this transaction has no independently visible commit TSO.
+// Matches TSOTimestamp.UNBOUNDED_TSO, greater than every allocated TSO.
+inline constexpr int64_t SAME_TXN_PREDECESSOR_TSO = std::numeric_limits<int64_t>::max();
 
 enum class StreamChangeOp : int64_t {
     INSERT = 0,

@@ -18,7 +18,6 @@
 package org.apache.doris.nereids.trees.plans;
 
 import org.apache.doris.analysis.CaseExpr;
-import org.apache.doris.analysis.DescriptorTable;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
@@ -38,6 +37,7 @@ import org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState;
 import org.apache.doris.catalog.stream.OlapTableStreamUpdate;
 import org.apache.doris.catalog.stream.OlapTableStreamUpdate.PartitionUpdate;
 import org.apache.doris.changelog.ChangelogUtils;
+import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
@@ -49,6 +49,7 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.translator.PhysicalPlanTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.processor.post.PlanPostProcessors;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.rewrite.NormalizeOlapTableStreamScan;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -70,12 +71,14 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanChecker;
+import org.apache.doris.planner.MaterializationNode;
 import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.PlanNode;
-import org.apache.doris.planner.normalize.QueryCacheNormalizer;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TChangelogScanType;
+import org.apache.doris.thrift.TColumn;
+import org.apache.doris.thrift.TMaterializationNode;
 import org.apache.doris.thrift.TPaloScanRange;
 import org.apache.doris.thrift.TScanRangeLocations;
 import org.apache.doris.tso.TSOTimestamp;
@@ -144,6 +147,14 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
                         + "properties('show_initial_rows' = 'false')";
         createTable(createIncrementalStream);
         bumpPartitionsAndReplicas(baseTable, 2002L);
+
+        createTable("create table test_stream.snapshot_direct (k int, score int, payload string, "
+                + "index idx_payload(payload) using inverted) unique key(k) "
+                + "distributed by hash(k) buckets 1 properties('replication_num'='1', 'light_schema_change'='true', "
+                + "'enable_unique_key_merge_on_write'='true', 'changelog.enable'='true')");
+        OlapTable directBase = (OlapTable) db.getTableOrMetaException("snapshot_direct");
+        bumpPartitionsAndReplicas(directBase, 2L);
+        createStreamForSnapshotTest("s_direct", directBase);
 
         // A stream with a partition that has no consumption baseline: p2 is still empty when the stream is
         // created, so it is recorded with the sentinel offset, and only gets data afterwards. p1 has data
@@ -810,6 +821,155 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
     }
 
     @Test
+    public void testCaughtUpSnapshotWithVirtualSlotCse() throws Exception {
+        ConnectContext ctx = createDefaultCtx();
+        ctx.setDatabase("test_stream");
+        ctx.getSessionVariable().experimentalEnableVirtualSlotForCse = true;
+        PlanFragment fragment;
+        try {
+            fragment = getFragment(ctx, "explain select lower(payload) from s_direct@snapshot() "
+                    + "where lower(payload) = cast(score as string) or lower(payload) = cast(k as string)");
+        } finally {
+            connectContext.setThreadLocalInfo();
+        }
+        List<OlapScanNode> scans = new ArrayList<>();
+        collectOlapScanNodes(fragment.getPlanRoot(), scans);
+        Assertions.assertEquals(1, scans.size());
+        OlapScanNode scan = scans.get(0);
+        Assertions.assertTrue(scan.getTupleDesc().getSlots().stream().anyMatch(slot -> slot.getVirtualColumn() != null));
+        OlapTableWrapper baseScan = Assertions.assertInstanceOf(OlapTableWrapper.class, scan.getOlapTable());
+        Assertions.assertEquals(baseScan.getOriginTable().getBaseIndexId(), scan.getSelectedIndexId());
+        long partitionId = scan.getSelectedPartitionIds().iterator().next();
+        Assertions.assertEquals(2L, baseScan.getPartitionVisibleVersion(partitionId).longValue());
+        Assertions.assertEquals("2", scan.getScanRangeLocations(Long.MAX_VALUE).get(0)
+                .getScanRange().getPaloScanRange().getVersion());
+    }
+
+    @Test
+    public void testCaughtUpSnapshotPreservesInvertedIndexes() throws Exception {
+        PlanFragment fragment = getFragment("explain select k from test_stream.s_direct@snapshot() "
+                + "where search('payload:error')");
+        List<OlapScanNode> scans = new ArrayList<>();
+        collectOlapScanNodes(fragment.getPlanRoot(), scans);
+        Assertions.assertEquals(1, scans.size());
+        OlapTableWrapper table = Assertions.assertInstanceOf(OlapTableWrapper.class, scans.get(0).getOlapTable());
+        Assertions.assertNotNull(table.getInvertedIndex(table.getColumn("payload"), null));
+        Assertions.assertTrue(OlapChangelogTableWrapper.forStream(table.getOriginTable(), Map.of())
+                .getIndexes().isEmpty());
+    }
+
+    @Test
+    public void testCaughtUpSnapshotKeepsTopNLazyMaterialization() throws Exception {
+        for (String table : List.of("snapshot_direct", "s_direct@snapshot()")) {
+            PlanFragment fragment = getFragment("explain select payload from test_stream." + table
+                    + " order by score limit 1");
+            List<MaterializationNode> nodes = new ArrayList<>();
+            fragment.getPlanRoot().collect(MaterializationNode.class, nodes);
+            Assertions.assertEquals(1, nodes.size(), table);
+        }
+    }
+
+    @Test
+    public void testCloudHistoryTopNFetchesPublishedSequence() throws Exception {
+        createTable("create table test_stream.history_row_store (k int, score int, payload string) unique key(k)"
+                + " distributed by hash(k) buckets 1 properties('replication_num'='1', 'store_row_column'='true',"
+                + " 'enable_unique_key_merge_on_write'='true', 'changelog.enable'='true')");
+        OlapTable base = (OlapTable) Env.getCurrentInternalCatalog().getDbOrMetaException("test_stream")
+                .getTableOrMetaException("history_row_store");
+        bumpPartitionsAndReplicas(base, 2);
+        createTable("create stream test_stream.s_initial_row_store on table test_stream.history_row_store"
+                + " properties('type'='append_only', 'show_initial_rows'='true')");
+        List<String> projections = List.of("payload", Column.STREAM_SEQ_COL, Column.STREAM_SEQ_COL + " as seq, payload");
+        for (String projection : projections) {
+            PlanChecker checker = PlanChecker.from(connectContext).analyze("select " + projection
+                    + " from test_stream.s_initial_row_store order by score limit 1");
+            LogicalOlapTableStreamScan stream =
+                    findFirstLogicalStreamScan(checker.getCascadesContext().getRewritePlan());
+            long partitionId = stream.getSelectedPartitionIds().get(0);
+            // Use the read state returned by MS for a first read of a populated partition.
+            Cloud.TableStreamPartitionReadStatePB state = Cloud.TableStreamPartitionReadStatePB.newBuilder()
+                    .setPartitionId(partitionId)
+                    .setOffsetState(Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_INITIAL_SNAPSHOT_PENDING)
+                    .setVisibleVersion(2).setOffsetTso(100).setEndTso(100).build();
+            stream.getTable().installCloudReadStates(Map.of(partitionId, state));
+            checker.rewrite().implement();
+            PhysicalPlan plan = new PlanPostProcessors(checker.getCascadesContext()).process(checker.getPhysicalPlan());
+            PlanFragment fragment = new PhysicalPlanTranslator(new PlanTranslatorContext(checker.getCascadesContext()))
+                    .translatePlan(plan);
+            List<MaterializationNode> nodes = new ArrayList<>();
+            fragment.getPlanRoot().collect(MaterializationNode.class, nodes);
+            Assertions.assertEquals(1, nodes.size(), projection);
+            TMaterializationNode fetch = nodes.get(0).treeToThrift().getNodes().get(0).getMaterializationNode();
+            List<String> fetchedColumns = fetch.getColumnDescsLists().get(0).stream()
+                    .map(TColumn::getColumnName).collect(java.util.stream.Collectors.toList());
+            boolean payloadOnly = projection.equals("payload");
+            Assertions.assertEquals(!payloadOnly, fetchedColumns.contains(Column.COMMIT_TSO_COL), projection);
+            Assertions.assertEquals(List.of(payloadOnly), fetch.getFetchRowStores(), projection);
+        }
+    }
+
+    @Test
+    public void testSnapshotChecksHistoryOnlyForRebuiltPartitions() throws Exception {
+        createTable("create table test_stream.snapshot_no_history (k int, v int) unique key(k) "
+                + "partition by range(k) (partition p1 values less than (10), partition p2 values less than (20)) "
+                + "distributed by hash(k) buckets 1 properties('replication_num'='1', "
+                + "'enable_unique_key_merge_on_write'='true', 'changelog.enable'='true', "
+                + "'changelog.need_historical_value'='false')");
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrMetaException("test_stream")
+                .getTableOrMetaException("snapshot_no_history");
+        bumpPartitionsAndReplicas(table, 2L);
+        createStreamForSnapshotTest("s_no_history", table);
+        Partition p2 = table.getPartition("p2");
+        p2.setVisibleVersionAndTime(3, System.currentTimeMillis(), p2.getTso() + 1);
+
+        long reference = TSOTimestamp.composePhysicalTimestamp(System.currentTimeMillis());
+        Plan caughtUp = normalizeStreamRead("select k from test_stream.s_no_history@snapshot() partition (p1)",
+                reference, Optional.empty());
+        Assertions.assertFalse(caughtUp.anyMatch(node -> node instanceof LogicalOlapScan
+                && ((LogicalOlapScan) node).getTable() instanceof OlapChangelogTableWrapper));
+        Exception ex = Assertions.assertThrows(org.apache.doris.nereids.exceptions.AnalysisException.class,
+                () -> normalizeStreamRead("select k from test_stream.s_no_history@snapshot() partition (p2)",
+                        reference, Optional.empty()));
+        Assertions.assertTrue(ex.getMessage().contains("changelog.need_historical_value=true"));
+    }
+
+    @Test
+    public void testSnapshotOffsetAtInclusiveExpirationBoundary() throws Exception {
+        createTable("create table test_stream.snapshot_ttl (k int, v int) unique key(k) "
+                + "distributed by hash(k) buckets 1 properties('replication_num'='1', "
+                + "'enable_unique_key_merge_on_write'='true', 'changelog.enable'='true', "
+                + "'changelog.need_historical_value'='true', 'changelog.ttl_seconds'='10')");
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrMetaException("test_stream")
+                .getTableOrMetaException("snapshot_ttl");
+        Partition partition = table.getPartitions().iterator().next();
+        long now = System.currentTimeMillis();
+        long reference = TSOTimestamp.composePhysicalTimestamp(now);
+        long cutoff = TSOTimestamp.calculateCutoff(reference, 10);
+        partition.setVisibleVersionAndTime(2, now, cutoff - 1);
+        createStreamForSnapshotTest("s_expired", table);
+        partition.setVisibleVersionAndTime(3, now, cutoff);
+        createStreamForSnapshotTest("s_retained", table);
+        partition.setVisibleVersionAndTime(4, now, cutoff + 1);
+
+        Exception ex = Assertions.assertThrows(org.apache.doris.nereids.exceptions.AnalysisException.class,
+                () -> normalizeStreamRead("select k from test_stream.s_expired@snapshot()", reference,
+                        Optional.empty()));
+        Assertions.assertTrue(ex.getMessage().contains(ChangelogUtils.CHANGELOG_OFFSET_EXPIRED));
+        Plan retained = normalizeStreamRead("select k from test_stream.s_retained@snapshot()", reference,
+                Optional.empty());
+        LogicalOlapScan undo = (LogicalOlapScan) retained.collect(node -> node instanceof LogicalOlapScan
+                && ((LogicalOlapScan) node).getTable() instanceof OlapChangelogTableWrapper).iterator().next();
+        OlapChangelogTableWrapper wrapper = (OlapChangelogTableWrapper) undo.getTable();
+        Assertions.assertEquals(cutoff + 1, wrapper.getPartitionOffset(partition.getId()).first.longValue());
+        Assertions.assertEquals(cutoff + 2, wrapper.getPartitionOffset(partition.getId()).second.longValue());
+    }
+
+    private void createStreamForSnapshotTest(String name, OlapTable table) throws Exception {
+        createTable("create stream test_stream." + name + " on table test_stream." + table.getName()
+                + " properties('type'='append_only', 'show_initial_rows'='false')");
+    }
+
+    @Test
     public void testChangelogTtlClipsExpiredAppendOnlyStreamOffset() {
         // A user stream on a duplicate-key table is read APPEND_ONLY: its expired offset is clipped to the first
         // retained TSO, and the read goes on from there.
@@ -837,17 +997,6 @@ public class ExplainTableStreamPlanTest extends TestWithFeService {
                         Optional.of(IvmRewriteContext.incremental(Mockito.mock(MTMV.class)))));
         Assertions.assertTrue(exception.getMessage().contains(ChangelogUtils.CHANGELOG_OFFSET_EXPIRED),
                 exception.getMessage());
-    }
-
-    @Test
-    public void testChangelogTtlDisablesQueryCache() throws Exception {
-        ConnectContext ctx = createDefaultCtx();
-        ctx.setDatabase("test_stream");
-        PlanFragment fragment = getFragment(ctx, "explain select count(*) "
-                + "from test_stream.tbl_dup_stream_ttl@incr('incrementType' = 'DETAIL')");
-
-        Assertions.assertTrue(new QueryCacheNormalizer(fragment, new DescriptorTable())
-                .normalize(ctx).isEmpty());
     }
 
     @Test

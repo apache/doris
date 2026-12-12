@@ -88,13 +88,18 @@ Status CloudTxnDeleteBitmapCache::get_tablet_txn_info(
     auto st = get_delete_bitmap(transaction_id, tablet_id, delete_bitmap, rowset_ids, nullptr);
 
     if (st.is<ErrorCode::NOT_FOUND>()) {
-        // Because of the rowset_ids become empty, all delete bitmap
-        // will be recalculate in CalcDeleteBitmapTask
+        // No flush snapshot survived the eviction. Publish must probe the full read view.
+        if (rowset_ids != nullptr) {
+            rowset_ids->clear();
+        }
         if (delete_bitmap != nullptr) {
             *delete_bitmap = std::make_shared<DeleteBitmap>(tablet_id);
         }
-        // to avoid to skip calculating
-        **publish_status = PublishStatus::INIT;
+        // Recalculate the bitmap, but keep PREPARE until the pending rowset
+        // metadata and the corresponding bitmaps have both been persisted.
+        if (**publish_status == PublishStatus::SUCCEED) {
+            **publish_status = PublishStatus::INIT;
+        }
 
         return Status::OK();
     }

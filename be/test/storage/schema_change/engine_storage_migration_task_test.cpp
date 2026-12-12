@@ -215,6 +215,14 @@ protected:
             delete_sign.__set_default_value("0");
             delete_sign.__set_col_unique_id(context->base_request.tablet_schema.columns.size());
             context->base_request.tablet_schema.columns.push_back(std::move(delete_sign));
+            auto commit_tso =
+                    testutil::create_tablet_column({COMMIT_TSO_COL, TPrimitiveType::BIGINT, false,
+                                                    true, TAggregationType::REPLACE});
+            commit_tso.__set_visible(false);
+            commit_tso.__set_default_value("0");
+            commit_tso.__set_col_unique_id(context->base_request.tablet_schema.columns.size());
+            context->base_request.tablet_schema.__set_commit_tso_col_idx(3);
+            context->base_request.tablet_schema.columns.push_back(std::move(commit_tso));
         }
         Status status = engine_ref->create_tablet(context->base_request, &create_tablet_profile);
         ASSERT_TRUE(status.ok()) << status;
@@ -237,6 +245,13 @@ protected:
             // The system columns already have UIDs; inserting BEFORE must preserve them.
             before_column.__set_col_unique_id(columns.size());
             columns.insert(columns.begin() + 2, std::move(before_column));
+            context->changelog_request.tablet_schema.__set_commit_tso_col_idx(-1);
+            auto prev_tso = testutil::create_tablet_column({CHANGELOG_PREV_COMMIT_TSO_COL,
+                                                            TPrimitiveType::BIGINT, false, true,
+                                                            TAggregationType::NONE, true});
+            prev_tso.__set_visible(false);
+            prev_tso.__set_col_unique_id(columns.size());
+            columns.push_back(std::move(prev_tso));
         }
         context->changelog_request.__set_base_tablet_id(base_tablet_id);
         context->changelog_request.__set_tablet_role(TTabletRole::TABLET_ROLE_CHANGELOG);
@@ -256,7 +271,8 @@ protected:
             descriptor_table = testutil::create_descriptor_table(
                     {{TYPE_INT, "k1", false},
                      {TYPE_INT, "v1", false},
-                     {TYPE_TINYINT, std::string(DELETE_SIGN), false}});
+                     {TYPE_TINYINT, std::string(DELETE_SIGN), false},
+                     {TYPE_BIGINT, COMMIT_TSO_COL, false}});
         }
         context->schema_param = testutil::create_table_schema_param(
                 descriptor_table, index_id, context->base_request.tablet_schema.schema_hash,
@@ -369,6 +385,7 @@ protected:
             columns[0]->insert(Field::create_field<PrimitiveType::TYPE_INT>(key));
             columns[1]->insert(Field::create_field<PrimitiveType::TYPE_INT>(value));
             columns[2]->insert(Field::create_field<PrimitiveType::TYPE_TINYINT>(0));
+            columns[3]->insert_default();
         }
         Status status = builder.rowset_writer()->flush_single_block(&block);
         ASSERT_TRUE(status.ok()) << status;
@@ -469,6 +486,32 @@ TEST_F(TestEngineStorageMigrationTask, changelog_publish_reports_final_mow_rows)
     ASSERT_EQ(tablet_rows.size(), 2);
     EXPECT_EQ(tablet_rows.at(first.base_tablet->tablet_id()), 1);
     EXPECT_EQ(tablet_rows.at(first.changelog_tablet->tablet_id()), second_changelog->num_rows());
+
+    // The original segment has a provisional NULL predecessor, because both loads flushed
+    // before the first publish. Only the rewritten (10, 200) pair may be visible at version 3.
+    const auto& schema = *second_changelog->tablet_schema();
+    const std::vector<uint32_t> cids {
+            cast_set<uint32_t>(schema.field_index(changelog::build_before_column_name("v1"))),
+            cast_set<uint32_t>(schema.field_index(CHANGELOG_PREV_COMMIT_TSO_COL))};
+    int live_rows = 0;
+    for (auto segment : second_changelog->segments()) {
+        const bool masked = first.changelog_tablet->tablet_meta()->delete_bitmap().contains_agg(
+                {second_changelog->rowset_id(), segment.id(), 3}, 0);
+        auto block = schema.create_storage_block(cids);
+        auto guard = block.mutate_columns_scoped();
+        auto& columns = guard.mutable_columns();
+        auto status = BaseTablet::fetch_values_by_rowids(second_changelog, schema, segment.id(),
+                                                         {0}, cids, columns);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(columns[0]->is_null_at(0), masked);
+        EXPECT_EQ(columns[1]->is_null_at(0), masked);
+        if (!masked) {
+            ++live_rows;
+            EXPECT_EQ((*columns[0])[0], Field::create_field<TYPE_INT>(10));
+            EXPECT_EQ((*columns[1])[0], Field::create_field<TYPE_BIGINT>(200));
+        }
+    }
+    EXPECT_EQ(live_rows, 1);
 
     // A retried publish has no committed rowsets left to report, so it must not re-add the delta.
     delta_rows.clear();

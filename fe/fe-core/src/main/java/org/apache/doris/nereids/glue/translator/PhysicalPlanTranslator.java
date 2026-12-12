@@ -3167,8 +3167,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             preserveChangelogSemanticSlots(scanNode, requiredSlotIds);
             return;
         }
-        if (scanNode.getOlapTable() instanceof OlapTableWrapper
-                && !(scanNode.getOlapTable() instanceof OlapChangelogTableWrapper)) {
+        if (!(scanNode.getOlapTable() instanceof OlapChangelogTableWrapper) && scanNode.hasPartitionTsoBounds()) {
             preserveSnapshotCommitTsoSlot(scanNode, requiredSlotIds);
         }
         preserveMergeSequenceSlots(scanNode, requiredSlotIds, requireSequenceForLazyMaterialization);
@@ -3202,7 +3201,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
     private void preserveChangelogSemanticSlots(OlapScanNode scanNode, Set<SlotId> requiredSlotIds) {
         OlapChangelogTableWrapper wrapper = (OlapChangelogTableWrapper) scanNode.getOlapTable();
         TChangelogScanType scanType = OlapScanNode.parseChangelogScanType(
-                scanNode.getScanParams(), wrapper.getOriginTable());
+                scanNode.getScanParams(), wrapper);
         if (scanType == TChangelogScanType.NONE) {
             return;
         }
@@ -3214,6 +3213,10 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                         slot -> slot.getColumn().getName(), slot -> slot, (left, right) -> left));
 
         preserveStorageSlot(slotByName.get(Column.CHANGELOG_TSO_COL), requiredSlotIds);
+        if (scanType == TChangelogScanType.SNAPSHOT_BEFORE) {
+            preserveStorageSlot(slotByName.get(Column.CHANGELOG_PREV_COMMIT_TSO_COL), requiredSlotIds);
+            return;
+        }
         preserveStorageSlot(slotByName.get(Column.CHANGELOG_OP_COL), requiredSlotIds);
         if (scanType == TChangelogScanType.APPEND_ONLY) {
             return;
