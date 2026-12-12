@@ -16,6 +16,9 @@
 // under the License.
 
 suite("decompose_repeat_agg_state") {
+    sql "set enable_sql_cache=false"
+    sql "set enable_query_cache=false"
+
     sql "drop table if exists decompose_repeat_agg_state"
     sql """create table decompose_repeat_agg_state (
         a int, b int, c int, v decimal(18, 2), n int not null, label varchar(20) not null default 'key'
@@ -151,8 +154,6 @@ suite("decompose_repeat_agg_state") {
     }
 
     // A view keeps its defining precision when read under the opposite Decimal256 setting.
-    sql "set enable_sql_cache=false"
-    sql "set enable_query_cache=false"
     for (createDecimal256 in [true, false]) {
         sql "drop view if exists decompose_repeat_avg_view"
         sql "set enable_decimal256=${createDecimal256}"
