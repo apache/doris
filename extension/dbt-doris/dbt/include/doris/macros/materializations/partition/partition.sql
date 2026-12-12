@@ -67,6 +67,7 @@
   {% else %}
     {% do to_drop.append(tmp_relation) %}
     {% do run_query(create_table_as(True, tmp_relation, sql)) %}
+    {% do doris__disable_auto_analyze(tmp_relation) %}
     {% do adapter.expand_target_column_types(
              from_relation=tmp_relation,
              to_relation=target_relation) %}
