@@ -1,0 +1,86 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+#include "exec/sink/writer/vjdbc_table_writer.h"
+
+#include <gen_cpp/DataSinks_types.h>
+#include <gtest/gtest.h>
+
+#include <memory>
+
+#include "exec/pipeline/dependency.h"
+#include "runtime/runtime_state.h"
+
+namespace doris {
+
+TEST(VJdbcTableWriterTest, ParametersPreserveDialectAndTransactionMode) {
+    TDataSink sink;
+    sink.jdbc_table_sink.__set_table_type(TOdbcTableType::POSTGRESQL);
+    sink.jdbc_table_sink.__set_use_transaction(true);
+    sink.jdbc_table_sink.jdbc_table.__set_jdbc_driver_url("file:///driver.jar");
+    const auto params = VJdbcTableWriter::create_connect_param(sink);
+    EXPECT_EQ(TOdbcTableType::POSTGRESQL, params.table_type);
+    EXPECT_EQ("file:///driver.jar", params.driver_path);
+    EXPECT_TRUE(params.use_transaction);
+}
+
+TEST(VJdbcTableWriterTest, TerminalStatusPreservesPrimaryError) {
+    const VExprContextSPtrs exprs;
+    TDataSink sink;
+    sink.jdbc_table_sink.__set_use_transaction(true);
+    VJdbcTableWriter writer(sink, exprs, std::make_shared<Dependency>(0, 0, "writer", true),
+                            std::make_shared<Dependency>(0, 0, "finish", false));
+    RuntimeState state;
+    writer._state = &state;
+    state.cancel(Status::Cancelled("query cancellation"));
+    Status primary = Status::IOError("batch failed");
+    EXPECT_EQ(primary.to_string(), writer.close(primary).to_string());
+}
+
+TEST(VJdbcTableWriterTest, RefreshesForceCloseAfterSuccessfulSnapshot) {
+    const VExprContextSPtrs exprs;
+    TDataSink sink;
+    sink.jdbc_table_sink.__set_use_transaction(true);
+    VJdbcTableWriter writer(sink, exprs, std::make_shared<Dependency>(0, 0, "writer", true),
+                            std::make_shared<Dependency>(0, 0, "finish", false));
+    RuntimeState state;
+    writer._state = &state;
+    Status snapshot = writer.get_writer_status();
+    ASSERT_TRUE(snapshot.ok());
+    Status cancelled = Status::Cancelled("force close before JNI");
+    writer.force_close(cancelled);
+    EXPECT_EQ(cancelled.to_string(), writer.close(snapshot).to_string());
+}
+
+TEST(VJdbcTableWriterTest, QueryCancellationBeforeForceCloseRejectsCommit) {
+    const VExprContextSPtrs exprs;
+    TDataSink sink;
+    sink.jdbc_table_sink.__set_use_transaction(true);
+    VJdbcTableWriter writer(sink, exprs, std::make_shared<Dependency>(0, 0, "writer", true),
+                            std::make_shared<Dependency>(0, 0, "finish", false));
+    RuntimeState state;
+    writer._state = &state;
+    EXPECT_FALSE(writer._successful_eos);
+    ASSERT_TRUE(writer.finish(&state).ok());
+    EXPECT_TRUE(writer._successful_eos);
+    Status cancelled = Status::Cancelled("cancel after finish before close");
+    state.cancel(cancelled);
+    EXPECT_TRUE(writer.get_writer_status().ok());
+    EXPECT_EQ(cancelled.to_string(), writer.close(Status::OK()).to_string());
+}
+
+} // namespace doris
