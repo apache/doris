@@ -66,8 +66,10 @@ import org.apache.iceberg.hive.HiveHadoopUtil;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.SupportsStorageCredentials;
 import org.apache.iceberg.rest.DorisRESTSessionCatalog;
+import org.apache.iceberg.rest.Endpoint;
 import org.apache.iceberg.rest.HTTPClient;
 import org.apache.iceberg.rest.RESTCatalog;
+import org.apache.iceberg.rest.RESTCatalogProperties;
 import org.apache.iceberg.rest.RESTSessionCatalog;
 import org.apache.iceberg.rest.RESTUtil;
 import org.apache.iceberg.util.ThreadPools;
@@ -666,7 +668,7 @@ public class IcebergConnector implements Connector {
      * gating mirrored from legacy {@code IcebergMetadataOps} (a single per-catalog ops that carried this for ALL
      * of metadata/scan/write/procedure): nested-namespace recursion is REST-only and flag-gated; view filtering
      * is REST-flag-gated; a configured {@code external_catalog.name} roots namespaces (REST 3-level
-     * {@code <db>.<table>} living under {@code [<db>, <cat>]}). ALL FOUR call sites (getMetadata + the three
+     * {@code <db>.<table>} living under {@code [<cat>, <db>]}). ALL FOUR call sites (getMetadata + the three
      * provider getters) share this so they resolve namespaces identically — in particular {@code loadTable} (the
      * only seam method scan/write/procedure use) must honour {@code external_catalog.name} or 3-level REST
      * catalogs resolve to the wrong namespace.
@@ -684,13 +686,11 @@ public class IcebergConnector implements Connector {
         // the all-in-one RESTCatalog used to carry inline). session=user routes views per-user elsewhere, so the
         // shared path keeps its existing behavior (no injection here).
         BaseViewSessionCatalog sc = restSessionCatalog;
-        if (sc != null && !isUserSessionEnabled()) {
-            ViewCatalog sharedViewCatalog = sc.asViewCatalog(SessionCatalog.SessionContext.createEmpty());
-            return new IcebergCatalogOps.CatalogBackedIcebergCatalogOps(sharedCatalog, sharedViewCatalog,
-                    restFlavor, nestedNamespaceEnabled, viewEnabled, externalCatalogName, this::cachedTableCleanup);
-        }
-        return new IcebergCatalogOps.CatalogBackedIcebergCatalogOps(sharedCatalog,
-                restFlavor, nestedNamespaceEnabled, viewEnabled, externalCatalogName, this::cachedTableCleanup);
+        ViewCatalog sharedViewCatalog = sc != null && !isUserSessionEnabled()
+                ? sc.asViewCatalog(SessionCatalog.SessionContext.createEmpty()) : null;
+        return new IcebergCatalogOps.CatalogBackedIcebergCatalogOps(sharedCatalog, sharedViewCatalog,
+                restFlavor, nestedNamespaceEnabled, viewEnabled, externalCatalogName,
+                restNamespaceSeparator(sc), supportsRestNamespaceList(sc), this::cachedTableCleanup);
     }
 
     /**
@@ -714,8 +714,24 @@ public class IcebergConnector implements Connector {
         Optional<String> externalCatalogName =
                 catalogProps.getExternalCatalogName();
         // restFlavor is unconditionally true here (isUserSessionEnabled() ⇒ a REST catalog).
+        BaseViewSessionCatalog sc = restSessionCatalog;
         return new IcebergCatalogOps.CatalogBackedIcebergCatalogOps(perUserCatalog, perUserViewCatalog,
-                true, nestedNamespaceEnabled, viewEnabled, externalCatalogName, this::cachedTableCleanup);
+                true, nestedNamespaceEnabled, viewEnabled, externalCatalogName,
+                restNamespaceSeparator(sc), supportsRestNamespaceList(sc), this::cachedTableCleanup);
+    }
+
+    private static String restNamespaceSeparator(BaseViewSessionCatalog catalog) {
+        if (catalog == null) {
+            return RESTCatalogProperties.NAMESPACE_SEPARATOR_DEFAULT;
+        }
+        // The SDK properties include the REST server's defaults and overrides from /v1/config.
+        return catalog.properties().getOrDefault(RESTCatalogProperties.NAMESPACE_SEPARATOR,
+                RESTCatalogProperties.NAMESPACE_SEPARATOR_DEFAULT);
+    }
+
+    private static boolean supportsRestNamespaceList(BaseViewSessionCatalog catalog) {
+        return !(catalog instanceof ReauthenticatingRestSessionCatalog)
+                || ((ReauthenticatingRestSessionCatalog) catalog).supportsNamespaceList();
     }
 
     /**
@@ -822,11 +838,8 @@ public class IcebergConnector implements Connector {
 
     @Override
     public ConnectorScanPlanProvider getScanPlanProvider() {
-        // Mirrors PaimonConnector.getScanPlanProvider: build a fresh provider per call over the lazily-built
-        // live catalog. Scan planning resolves the table via catalogOps.loadTable, which honours
-        // external_catalog.name (REST 3-level catalogs), so it must share getMetadata's fully-threaded ops
-        // (newCatalogBackedOps) — the listing-only flags (nested-namespace / view) are inert on this path but
-        // threaded for parity with the legacy single per-catalog IcebergMetadataOps.
+        // Scan planning resolves tables through catalogOps.loadTable, so share metadata's ops to apply
+        // both the configured root and the REST nested-namespace mode.
         return new IcebergScanPlanProvider(catalogProps,
                 this::newCatalogBackedOps, context, manifestCache,
                 tableCache, catalogResourceTracker);
@@ -1246,12 +1259,18 @@ public class IcebergConnector implements Connector {
     /** Builds and initializes a bare Iceberg {@link RESTSessionCatalog} (fresh REST client + OAuth2 token fetch). */
     private RESTSessionCatalog newRestSessionCatalog(String catalogName, Map<String, String> props,
             Configuration conf) {
+        AtomicBoolean namespaceListSupported = new AtomicBoolean(true);
         RESTSessionCatalog sessionCatalog = new DorisRESTSessionCatalog(config -> HTTPClient.builder(config)
                 .uri(config.get(CatalogProperties.URI))
                 .withHeaders(RESTUtil.configHeaders(config))
                 .withObjectMapper(IcebergRestSchemaCompatibility.objectMapper(
-                        restProperties.isFormatVersionFenceEnabled()))
-                .build(), IcebergConnector::restCatalogFileIO);
+                        restProperties.isFormatVersionFenceEnabled(), response -> {
+                            // An empty endpoint declaration uses the SDK defaults, which include LIST.
+                            List<Endpoint> endpoints = response.endpoints();
+                            namespaceListSupported.set(endpoints.isEmpty()
+                                    || endpoints.contains(Endpoint.V1_LIST_NAMESPACES));
+                        }))
+                .build(), IcebergConnector::restCatalogFileIO, namespaceListSupported::get);
         CatalogUtil.configureHadoopConf(sessionCatalog, conf);
         sessionCatalog.initialize(catalogName, props);
         return sessionCatalog;
