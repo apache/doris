@@ -367,5 +367,20 @@ public enum ConnectorCapability {
      * <p><b>Scope: catalog-wide only.</b> It follows the catalog's configuration (Iceberg declares it for
      * {@code iceberg.view.dialect-mode=true}), and the engine needs the answer before it reads any view.</p>
      */
-    SUPPORTS_VIEW_METADATA
+    SUPPORTS_VIEW_METADATA,
+    /**
+     * Indicates the connector serves {@code ALTER VIEW ... ADD DIALECT} and {@code ALTER VIEW ... MODIFY DIALECT}
+     * through {@link ConnectorViewOps#alterViewDialect}: it writes one dialect's SQL into a new version of a view and
+     * commits that version only if the view is still at the version the engine validated the SQL against. The engine
+     * rejects the statement up front for any catalog that does not declare it, before it analyzes the query. Declaring
+     * it says the catalog's commit compares the whole view version, not only the view's identity, so that it does not
+     * overwrite a version another engine committed meanwhile, as far as the catalog's commit protocol makes that
+     * comparison atomic. Only meaningful together with
+     * {@link #SUPPORTS_VIEW_METADATA}, whose snapshot names the version the engine validates against.
+     *
+     * <p><b>Scope: catalog-wide only.</b> It follows the catalog's configuration (Iceberg declares it for an HMS
+     * catalog with {@code iceberg.view.dialect-mode=true}), and the engine needs the answer before it reads the
+     * view.</p>
+     */
+    SUPPORTS_VIEW_DIALECT_WRITE
 }

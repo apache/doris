@@ -1044,34 +1044,39 @@ public class BindRelation extends OneAnalysisRuleFactory {
     private Plan analyzeConnectorView(PluginDrivenExternalTable table, CascadesContext context) {
         ConnectorViewMetadata view = table.getViewMetadata();
         String viewName = qualifiedConnectorViewName(table);
-        ExternalViewDialect.Selection selection = ExternalViewDialect.select(view, Set.of());
-        if (selection.diagnostic() != null) {
-            throw new AnalysisException(selection.diagnostic());
-        }
-        if (view.requiresDefinerRights()) {
-            throw new AnalysisException("External view " + viewName + " requires definer rights");
-        }
         StatementContext statement = context.getStatementContext();
-        statement.getSqlCacheContext().ifPresent(cache -> cache.setHasUnsupportedTables(true));
-        String currentCatalog = table.getCatalog().getName();
         String identity = connectorViewIdentity(table, view);
+        // The cycle is reported before the view's SQL is chosen: ALTER VIEW ... ADD DIALECT validates a query with
+        // the view on the expansion path while the view stores no Doris SQL yet (ExternalViewDialectValidator).
         if (!statement.enterExternalView(identity)) {
             throw new AnalysisException("Circular external view reference: " + viewName);
         }
-        Function<List<String>, List<String>> previous = statement.exchangeExternalViewQualifier(
-                view.legacyDefinition() == null
-                        ? names -> qualifyConnectorView(view, viewName, currentCatalog, names) : null);
         try {
-            if (view.legacyDefinition() != null) {
-                return parseAndAnalyzeExternalView(table, currentCatalog,
-                        table.getDatabase().getFullName(), selection.sql(), context);
+            ExternalViewDialect.Selection selection = ExternalViewDialect.select(view, Set.of());
+            if (selection.diagnostic() != null) {
+                throw new AnalysisException(selection.diagnostic());
             }
-            Plan body = parseAndAnalyzeView(table, selection.sql(), context, true);
-            List<Column> columns = ConnectorColumnConverter.convertColumns(view.columns());
-            return new LogicalView<>(new ExternalView(table, selection.sql(), columns),
-                    projectDeclaredColumns(viewName, columns, body));
+            if (view.requiresDefinerRights()) {
+                throw new AnalysisException("External view " + viewName + " requires definer rights");
+            }
+            statement.getSqlCacheContext().ifPresent(cache -> cache.setHasUnsupportedTables(true));
+            String currentCatalog = table.getCatalog().getName();
+            Function<List<String>, List<String>> previous = statement.exchangeExternalViewQualifier(
+                    view.legacyDefinition() == null
+                            ? names -> qualifyConnectorView(view, viewName, currentCatalog, names) : null);
+            try {
+                if (view.legacyDefinition() != null) {
+                    return parseAndAnalyzeExternalView(table, currentCatalog,
+                            table.getDatabase().getFullName(), selection.sql(), context);
+                }
+                Plan body = parseAndAnalyzeView(table, selection.sql(), context, true);
+                List<Column> columns = ConnectorColumnConverter.convertColumns(view.columns());
+                return new LogicalView<>(new ExternalView(table, selection.sql(), columns),
+                        projectDeclaredColumns(viewName, columns, body));
+            } finally {
+                statement.exchangeExternalViewQualifier(previous);
+            }
         } finally {
-            statement.exchangeExternalViewQualifier(previous);
             statement.leaveExternalView(identity);
         }
     }

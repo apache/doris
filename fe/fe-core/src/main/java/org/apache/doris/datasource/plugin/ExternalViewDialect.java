@@ -27,6 +27,9 @@ import java.util.Set;
 
 /** Selects one stored SQL representation without parsing it or running a converter. */
 public final class ExternalViewDialect {
+    /** The dialect of the SQL Doris runs as it is, compared case-insensitively. */
+    public static final String DORIS = "doris";
+
     private ExternalViewDialect() {
     }
 
@@ -38,19 +41,11 @@ public final class ExternalViewDialect {
             return new Selection(view.legacyDefinition().getDialect(), view.legacyDefinition().getSql(), null);
         }
         Map<String, Representation> sqlRepresentations = new LinkedHashMap<>();
-        for (Representation representation : view.representations()) {
-            if (!"sql".equalsIgnoreCase(representation.type())) {
-                continue;
-            }
-            String label = representation.dialect();
-            if (label == null || label.isBlank() || representation.sql() == null || representation.sql().isBlank()) {
-                return unavailable(view, "invalid SQL representation with an empty dialect or SQL");
-            }
-            if (sqlRepresentations.putIfAbsent(label.toLowerCase(Locale.ROOT), representation) != null) {
-                return unavailable(view, "duplicate SQL dialect " + label);
-            }
+        String defect = collectSqlRepresentations(view, sqlRepresentations);
+        if (defect != null) {
+            return unavailable(view, defect);
         }
-        Representation selected = sqlRepresentations.get("doris");
+        Representation selected = sqlRepresentations.get(DORIS);
         if (selected != null) {
             return new Selection(selected.dialect(), selected.sql(), null);
         }
@@ -62,6 +57,42 @@ public final class ExternalViewDialect {
         }
         return unavailable(view, "no executable SQL representation. Stored dialects: " + sqlRepresentations.keySet()
                 + ", enabled converters: " + enabledConverters);
+    }
+
+    /**
+     * The Doris SQL a view read through its representations stores: its stored label and SQL, both null when it stores
+     * none. The representations are checked as {@link #select} checks them, and a defect that makes the view
+     * unreadable, such as a dialect stored twice, is returned as the diagnostic instead.
+     */
+    public static Selection storedDoris(ConnectorViewMetadata view) {
+        Map<String, Representation> sqlRepresentations = new LinkedHashMap<>();
+        String defect = collectSqlRepresentations(view, sqlRepresentations);
+        if (defect != null) {
+            return unavailable(view, defect);
+        }
+        Representation doris = sqlRepresentations.get(DORIS);
+        return doris == null ? new Selection(null, null, null) : new Selection(doris.dialect(), doris.sql(), null);
+    }
+
+    /**
+     * Puts a view's SQL representations into {@code byDialect} under their lower-cased dialects, in stored order, and
+     * returns why they cannot be read: an empty dialect or SQL, or a dialect stored twice. Null when they can.
+     */
+    private static String collectSqlRepresentations(ConnectorViewMetadata view,
+            Map<String, Representation> byDialect) {
+        for (Representation representation : view.representations()) {
+            if (!"sql".equalsIgnoreCase(representation.type())) {
+                continue;
+            }
+            String label = representation.dialect();
+            if (label == null || label.isBlank() || representation.sql() == null || representation.sql().isBlank()) {
+                return "invalid SQL representation with an empty dialect or SQL";
+            }
+            if (byDialect.putIfAbsent(label.toLowerCase(Locale.ROOT), representation) != null) {
+                return "duplicate SQL dialect " + label;
+            }
+        }
+        return null;
     }
 
     private static Selection unavailable(ConnectorViewMetadata view, String reason) {

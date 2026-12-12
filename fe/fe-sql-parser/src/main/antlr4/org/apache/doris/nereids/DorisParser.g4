@@ -546,6 +546,7 @@ alterStatement
       (MODIFY commentSpec |
       (LEFT_PAREN cols=simpleColumnDefs RIGHT_PAREN)?
       (COMMENT STRING_LITERAL)? AS query)                                                   #alterView
+    | ALTER VIEW name=multipartIdentifier operation=(ADD | MODIFY) DIALECT AS query         #alterViewDialect
     | ALTER CATALOG name=identifier RENAME newName=identifier                               #alterCatalogRename
     | ALTER ROLE role=identifierOrText commentSpec                                          #alterRole
     | ALTER STORAGE VAULT name=multipartIdentifier properties=propertyClause                #alterStorageVault
@@ -2716,6 +2717,7 @@ nonReserved
     | VERSIONS
     | VIEW
     | VIEWS
+    | DIALECT
     | DIALECTS
     | WARM
     | WARNINGS
