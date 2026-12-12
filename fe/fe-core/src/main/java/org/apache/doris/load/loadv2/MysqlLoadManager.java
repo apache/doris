@@ -31,6 +31,7 @@ import org.apache.doris.common.LoadException;
 import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.ByteBufferNetworkInputStream;
+import org.apache.doris.common.util.SqlUtils;
 import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
 import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
 import org.apache.doris.httpv2.rest.manager.HttpUtils;
@@ -84,6 +85,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 public class MysqlLoadManager {
     private static final Logger LOG = LogManager.getLogger(MysqlLoadManager.class);
@@ -351,11 +353,16 @@ public class MysqlLoadManager {
         return -1;
     }
 
+    // Stream Load parses the columns header as SQL, so quote each name to keep reserved words and backticks.
+    private static String joinQuotedColumnNames(List<String> columnNames) {
+        return columnNames.stream().map(SqlUtils::getIdentSql).collect(Collectors.joining(","));
+    }
+
     private String getColumns(NereidsDataDescription desc) {
         if (desc.getFileFieldNames() != null) {
             List<String> fields = desc.getFileFieldNames();
             StringBuilder fieldString = new StringBuilder();
-            fieldString.append(Joiner.on(",").join(fields));
+            fieldString.append(joinQuotedColumnNames(fields));
 
             if (desc.getColumnMappingList() != null) {
                 fieldString.append(",");
@@ -374,7 +381,7 @@ public class MysqlLoadManager {
         List<String> fields = desc.getColumns();
         if (!fields.isEmpty()) {
             StringBuilder fieldString = new StringBuilder();
-            fieldString.append(Joiner.on(",").join(fields));
+            fieldString.append(joinQuotedColumnNames(fields));
 
             if (!desc.getColumnMappingList().isEmpty()) {
                 fieldString.append(",");
