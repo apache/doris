@@ -1979,12 +1979,17 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_fixed_width_values
             }
         }
     };
-    if (select_vector.has_filter()) {
-        build_selection.template operator()<true>();
+    if (select_vector.has_filter() && select_vector.num_nulls() == 0) {
+        selection = select_vector.consume_filtered_non_null_selection();
+        selected_nulls->resize_fill(selection.selected_values, 0);
     } else {
-        build_selection.template operator()<false>();
+        if (select_vector.has_filter()) {
+            build_selection.template operator()<true>();
+        } else {
+            build_selection.template operator()<false>();
+        }
+        selection.total_values = physical_cursor;
     }
-    selection.total_values = physical_cursor;
     DORIS_CHECK_EQ(selection.total_values, select_vector.num_values() - select_vector.num_nulls());
     DORIS_CHECK_EQ(selected_nulls->size(),
                    select_vector.num_values() - select_vector.num_filtered());
