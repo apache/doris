@@ -23,6 +23,11 @@ set(EXECUTABLE_OUTPUT_PATH "${BUILD_DIR}/src/exprs")
 
 file(GLOB_RECURSE SRC_FILES CONFIGURE_DEPENDS *.cpp *.cc)
 
+list(REMOVE_ITEM SRC_FILES
+    ${CMAKE_CURRENT_SOURCE_DIR}/regexp_jit.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/regexp_jit_program.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/regexp_jit_stub.cpp)
+
 # Add generated flex/bison sources for geo WKT parsing
 set(SRC_FILES ${SRC_FILES}
     ${GENSRC_DIR}/geo/wkt_lex.l.cpp
@@ -35,6 +40,15 @@ add_library(Exprs STATIC ${SRC_FILES})
 target_link_libraries(Exprs
     PRIVATE ann_index h3
     PUBLIC DataSketches::HLL)
+
+if (TARGET doris_regexp_jit_deps)
+    target_sources(Exprs PRIVATE regexp_jit.cpp regexp_jit_program.cpp)
+    target_link_libraries(Exprs PRIVATE doris_regexp_jit_deps)
+    # RE2's private AST includes its own logging macros.
+    set_source_files_properties(regexp_jit_program.cpp PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+else()
+    target_sources(Exprs PRIVATE regexp_jit_stub.cpp)
+endif()
 
 pch_reuse(Exprs)
 
@@ -94,6 +108,8 @@ set(EXPRS_UNITY_SKIP
     ${CMAKE_CURRENT_SOURCE_DIR}/function/minus.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/function/multiply.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/function/plus.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/regexp_jit.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/regexp_jit_program.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/function/round.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/function/url/tldLookup.generated.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/function/uuid.cpp

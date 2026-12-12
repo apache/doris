@@ -1468,6 +1468,9 @@ The Apache Software License, Version 2.0
         - source: https://github.com/lance-format/lance-c
         - transitive Rust crate licenses: licenses/LICENSE-lance-c-rust-crates.txt
 
+Apache License 2.0 with LLVM Exceptions -- licenses/LICENSE-llvm.txt
+    * LLVM: 22.1.1 (https://github.com/llvm/llvm-project)
+
 The MIT License -- licenses/LICENSE-MIT.txt
     * datatables: 1.12.1
     * bootstrap: 3.3.7
