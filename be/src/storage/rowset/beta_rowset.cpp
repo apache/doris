@@ -302,6 +302,9 @@ Status BetaRowset::load_segment(RowsetSegmentRef seg, OlapReaderStatistics* stat
                      << " : " << s.to_string();
         return s;
     }
+    if (_schema_from_rowset_meta) {
+        (*segment)->mark_schema_from_rowset();
+    }
     return Status::OK();
 }
 

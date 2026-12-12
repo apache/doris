@@ -762,7 +762,8 @@ protected:
     }
 
     Status create_dict_column_file(size_t num_rows, ColumnMetaPB* meta,
-                                   io::FileReaderSPtr* file_reader) {
+                                   io::FileReaderSPtr* file_reader,
+                                   size_t dict_page_size = STORAGE_DICT_PAGE_SIZE_DEFAULT_VALUE) {
         const std::string path = COLUMN_READER_FILE_TEST_DIR + "/read_ahead_dict";
         auto fs = io::global_local_filesystem();
         io::FileWriterPtr file_writer;
@@ -777,6 +778,7 @@ protected:
         ColumnWriterOptions options;
         options.meta = meta;
         options.data_page_size = 128;
+        options.dict_page_size = dict_page_size;
         options.need_zone_map = false;
         TabletColumn column(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
                             FieldType::OLAP_FIELD_TYPE_VARCHAR);
@@ -987,6 +989,81 @@ protected:
 
 private:
 };
+
+TEST(VariantSparseStatsTest, RequiresRowsetSchemaAndLiteralPrefix) {
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(KeysType::DUP_KEYS);
+    auto* column = schema_pb.add_column();
+    column->set_unique_id(0);
+    column->set_name("v");
+    column->set_type("VARIANT");
+    column->set_is_nullable(true);
+    column->set_variant_enable_doc_mode(false);
+    auto schema = std::make_shared<TabletSchema>();
+    schema->init_from_pb(schema_pb);
+    auto& root = schema->mutable_column_by_uid(0);
+
+    auto add_template = [&](const char* pattern, PatternTypePB type) {
+        ColumnPB field_pb;
+        field_pb.set_unique_id(-1);
+        field_pb.set_name(pattern);
+        field_pb.set_type("STRING");
+        field_pb.set_is_nullable(true);
+        field_pb.set_pattern_type(type);
+        TabletColumn field;
+        field.init_from_pb(field_pb);
+        root.add_sub_column(field);
+    };
+    add_template("string_*", PatternTypePB::MATCH_NAME_GLOB);
+    add_template("exact_key", PatternTypePB::MATCH_NAME);
+    add_template("number_?*", PatternTypePB::MATCH_NAME_GLOB);
+
+    VariantColumnReader reader;
+    reader._tablet_schema = schema;
+    reader._root_unique_id = root.unique_id();
+    reader._statistics = std::make_unique<VariantStatistics>();
+    reader._variant_sparse_column_statistics_size = 1;
+    const PathInData field("string_subject");
+    auto complete = reader.sparse_stats_may_hide_path(field, {}, /*use_rowset_template=*/false);
+    ASSERT_TRUE(complete.has_value()) << complete.error();
+    EXPECT_FALSE(*complete);
+    reader._statistics->sparse_column_non_null_size.emplace("noise", 1);
+    auto untrusted = reader.sparse_stats_may_hide_path(field, {}, /*use_rowset_template=*/false);
+    ASSERT_TRUE(untrusted.has_value()) << untrusted.error();
+    EXPECT_TRUE(*untrusted);
+    EXPECT_TRUE(reader._has_literal_text_template(field));
+    EXPECT_FALSE(reader._has_literal_text_template(PathInData("String_subject")));
+    EXPECT_FALSE(reader._has_literal_text_template(PathInData("exact_key")));
+    EXPECT_FALSE(reader._has_literal_text_template(PathInData("number_1")));
+    EXPECT_FALSE(reader._has_literal_text_template(PathInData("string_nested.leaf")));
+    root.set_variant_enable_typed_paths_to_sparse(true);
+    EXPECT_FALSE(reader._has_literal_text_template(field));
+}
+
+TEST_F(ColumnReaderTest, LoadedDictionary) {
+    constexpr ordinal_t num_rows = 128;
+    for (bool complete : {true, false}) {
+        SCOPED_TRACE(complete);
+        ColumnMetaPB meta;
+        io::FileReaderSPtr file;
+        ASSERT_TRUE(create_dict_column_file(num_rows, &meta, &file, complete ? 256 : 32).ok());
+        std::shared_ptr<ColumnReader> reader;
+        ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, file, &reader).ok());
+        OlapReaderStatistics stats;
+        FileColumnIterator iterator(reader);
+        ASSERT_TRUE(iterator.init({.file_reader = file.get(),
+                                   .stats = &stats,
+                                   .io_ctx = {.reader_type = ReaderType::READER_QUERY}})
+                            .ok());
+        EXPECT_TRUE(iterator.loaded_dictionary().empty());
+        ASSERT_TRUE(iterator.seek_to_ordinal(num_rows - 1).ok());
+        EXPECT_EQ(complete ? 7 : 0, iterator.loaded_dictionary().size());
+        ASSERT_TRUE(iterator.seek_to_ordinal(0).ok());
+        ASSERT_FALSE(iterator.loaded_dictionary().empty());
+        ASSERT_TRUE(iterator.seek_to_ordinal(num_rows - 1).ok());
+        EXPECT_FALSE(iterator.loaded_dictionary().empty());
+    }
+}
 
 DORIS_TEST_SUITE_CONFIG(ColumnReaderTest) {
     config::disable_storage_page_cache = true;
