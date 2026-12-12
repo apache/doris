@@ -669,6 +669,16 @@ void ParquetReader::_fill_column_definition(const ParquetColumnSchema& column_sc
     field->type = column_schema.type != nullptr && !column_schema.type->is_nullable()
                           ? make_nullable(column_schema.type)
                           : column_schema.type;
+    const auto& descriptor = column_schema.type_descriptor;
+    // Only adjusted-UTC INT64 has the explicit units needed to prove matching carriers.
+    // INT96, for example, has no annotation to establish the same UTC interpretation.
+    if (descriptor.physical_type == tparquet::Type::INT64 && descriptor.is_timestamp &&
+        descriptor.timestamp_is_adjusted_to_utc &&
+        descriptor.time_unit != ParquetTimeUnit::UNKNOWN) {
+        field->timestamp_microsecond_precision = descriptor.time_unit == ParquetTimeUnit::NANOS
+                                                         ? TimestampMicrosecondPrecision::UTC_FLOOR
+                                                         : TimestampMicrosecondPrecision::UTC_EXACT;
+    }
     field->children.clear();
     field->children.reserve(column_schema.children.size());
     for (const auto& child : column_schema.children) {

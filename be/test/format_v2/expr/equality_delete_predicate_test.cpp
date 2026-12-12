@@ -133,6 +133,48 @@ TEST_F(EqualityDeletePredicateTest, UsesPopulatedPredicateColumnForLazyBatchSize
     EXPECT_EQ(result_column_data(data_block, result_column_id), std::vector<UInt8>({1, 0, 0, 1}));
 }
 
+TEST_F(EqualityDeletePredicateTest, GuardedKeyChecksHashCollision) {
+    const auto check = [](std::optional<int> delete_value, int delete_companion,
+                          bool compare_carrier, bool ambiguous) {
+        SCOPED_TRACE(::testing::Message()
+                     << delete_value.value_or(-1) << delete_companion << compare_carrier);
+        Block data_block;
+        data_block.insert(make_nullable_int_column("k", {7}));
+        data_block.insert(make_nullable_int_column("companion", {11}));
+        Block delete_block;
+        delete_block.insert(make_nullable_int_column("k", {delete_value}));
+        delete_block.insert(make_nullable_int_column("companion", {delete_companion}));
+        std::vector<EqualityDeleteKeyGuard> guards(2);
+        guards[0] = {.error = Status::NotSupported("ambiguous timestamp"),
+                     .compare_carrier = compare_carrier};
+        // Simulate a collision by storing the data row's hash against the tombstone
+        // row. A different carrier, companion or NULL state must rule out the match.
+        auto hash_index = EqualityDeletePredicate::build_hash_index(data_block, guards);
+        auto predicate = std::make_shared<EqualityDeletePredicate>(
+                std::move(delete_block), std::vector<int> {1, 2}, std::move(hash_index),
+                std::move(guards));
+        predicate->_open_finished = true;
+        for (size_t i = 0; i < data_block.columns(); ++i) {
+            predicate->add_child(
+                    std::make_shared<MockSlotRef>(i, data_block.get_by_position(i).type));
+        }
+        VExprContext context(predicate);
+        int result_column_id = -1;
+        const auto status = predicate->execute(&context, &data_block, &result_column_id);
+        if (ambiguous) {
+            EXPECT_TRUE(status.is<ErrorCode::NOT_IMPLEMENTED_ERROR>()) << status;
+        } else {
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(result_column_data(data_block, result_column_id), std::vector<UInt8> {0});
+        }
+    };
+    check(7, 11, true, true);
+    check(8, 11, true, false);
+    check(7, 11, false, true);
+    check(7, 12, false, false);
+    check(std::nullopt, 11, false, false);
+}
+
 TEST_F(EqualityDeletePredicateTest, MatchMultipleColumns) {
     Block delete_block;
     delete_block.insert(make_nullable_int_column("id", {1, 2}));

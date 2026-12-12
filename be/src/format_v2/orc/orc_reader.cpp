@@ -79,6 +79,7 @@
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
 #include "format_v2/column_mapper.h"
+#include "format_v2/materialized_reader_util.h"
 #include "format_v2/orc/orc_file_input_stream.h"
 #include "format_v2/orc/orc_search_argument.h"
 #include "format_v2/timestamp_statistics.h"
@@ -1676,6 +1677,13 @@ Status OrcReader::_fill_schema_field(const ::orc::Type& type, int32_t local_id,
     field->local_id = local_id;
     field->name = field_name;
     field->column_type = format::ColumnType::DATA_COLUMN;
+    // ORC rounds 600ns to 1us and its legacy encoding can alias negative fractions
+    // around the epoch. The precision marker alone cannot establish a shared carrier.
+    if (type.getKind() == ::orc::TypeKind::TIMESTAMP_INSTANT &&
+        type.hasAttributeKey("iceberg.timestamp-unit") &&
+        type.getAttributeValue("iceberg.timestamp-unit") == "NANOS") {
+        field->timestamp_microsecond_precision = TimestampMicrosecondPrecision::LOSSY;
+    }
     if (type.hasAttributeKey(ORC_ICEBERG_ID_ATTRIBUTE)) {
         const auto iceberg_id = type.getAttributeValue(ORC_ICEBERG_ID_ATTRIBUTE);
         int32_t parsed_id = 0;
@@ -3397,8 +3405,7 @@ Status OrcReader::_build_keep_filter(Block* file_block, size_t rows,
     }
 
     RETURN_IF_ERROR(_execute_conjuncts(file_block, rows, keep_filter));
-    RETURN_IF_ERROR(_execute_delete_conjuncts(file_block, rows, keep_filter));
-    return Status::OK();
+    return format::apply_delete_conjuncts(_request->delete_conjuncts, file_block, *keep_filter);
 }
 
 Status OrcReader::_filter_block(Block* file_block, size_t* rows) const {
@@ -3465,29 +3472,6 @@ Status OrcReader::_execute_conjuncts(Block* file_block, size_t rows,
         for (size_t row = 0; row < rows; ++row) {
             (*keep_filter)[row] &= conjunct_filter[row];
         }
-    }
-    return Status::OK();
-}
-
-Status OrcReader::_execute_delete_conjuncts(Block* file_block, size_t rows,
-                                            IColumn::Filter* keep_filter) const {
-    DORIS_CHECK(file_block != nullptr);
-    DORIS_CHECK(keep_filter != nullptr);
-    for (const auto& delete_conjunct : _request->delete_conjuncts) {
-        DORIS_CHECK(delete_conjunct != nullptr);
-        int result_column_id = -1;
-        RETURN_IF_ERROR(delete_conjunct->root()->execute(delete_conjunct.get(), file_block,
-                                                         &result_column_id));
-        DORIS_CHECK(result_column_id >= 0 &&
-                    result_column_id < static_cast<int>(file_block->columns()));
-        const auto& delete_filter = assert_cast<const ColumnUInt8&>(
-                                            *file_block->get_by_position(result_column_id).column)
-                                            .get_data();
-        DORIS_CHECK(delete_filter.size() == rows);
-        for (size_t row = 0; row < rows; ++row) {
-            (*keep_filter)[row] &= !delete_filter[row];
-        }
-        file_block->erase(result_column_id);
     }
     return Status::OK();
 }
