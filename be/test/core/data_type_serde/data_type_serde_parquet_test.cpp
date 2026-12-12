@@ -205,6 +205,51 @@ TEST(DataTypeSerDeParquetTest, PublishesNarrowIntegerPredicateValuesWithoutColum
     EXPECT_EQ(consumer.nulls, IColumn::Filter(4, 0));
 }
 
+TEST(DataTypeSerDeParquetTest, PlainSignedIntegerPredicateNeedsNoConversionScratch) {
+    auto verify = []<typename T>(const DataTypePtr& type, ParquetDecodeContext context) {
+        const std::vector<T> values {std::numeric_limits<T>::min(), -1, 0,
+                                     std::numeric_limits<T>::max()};
+        const auto serde = type->get_serde();
+        for (const bool annotated : {false, true}) {
+            context.logical_type =
+                    annotated ? ParquetLogicalType::INTEGER : ParquetLogicalType::NONE;
+            context.logical_integer_bit_width = annotated ? sizeof(T) * 8 : -1;
+            TestParquetDecodeSource source;
+            source.set_fixed_values<T>(values);
+            CapturingLogicalValueConsumer consumer;
+            ASSERT_TRUE(serde->read_parquet_raw_predicate(source, context, values.size(), true,
+                                                          consumer)
+                                .ok());
+            EXPECT_EQ(consumer.typed_values<T>(), values);
+            EXPECT_EQ(consumer.nulls, IColumn::Filter(values.size(), 0));
+            EXPECT_EQ(serde->retained_parquet_raw_predicate_scratch_bytes(), 0);
+        }
+    };
+    verify.template operator()<int32_t>(std::make_shared<DataTypeInt32>(),
+                                        {.physical_type = ParquetPhysicalType::INT32});
+    verify.template operator()<int64_t>(std::make_shared<DataTypeInt64>(),
+                                        {.physical_type = ParquetPhysicalType::INT64});
+}
+
+TEST(DataTypeSerDeParquetTest, PlainUnsignedPredicateKeepsConversionFailurePolicy) {
+    ParquetDecodeContext context {.physical_type = ParquetPhysicalType::INT32,
+                                  .logical_type = ParquetLogicalType::INTEGER,
+                                  .logical_integer_bit_width = 32,
+                                  .logical_integer_is_signed = false};
+    const auto serde = DataTypeInt32().get_serde();
+    CapturingLogicalValueConsumer consumer;
+    TestParquetDecodeSource source;
+    source.set_fixed_values<int32_t>({-1, 5});
+    ASSERT_TRUE(serde->read_parquet_raw_predicate(source, context, 2, false, consumer).ok());
+    EXPECT_EQ(consumer.typed_values<int32_t>(), (std::vector<int32_t> {0, 5}));
+    EXPECT_EQ(consumer.nulls, (IColumn::Filter {1, 0}));
+
+    TestParquetDecodeSource strict_source;
+    strict_source.set_fixed_values<int32_t>({-1, 5});
+    EXPECT_TRUE(serde->read_parquet_raw_predicate(strict_source, context, 2, true, consumer)
+                        .is<ErrorCode::DATA_QUALITY_ERROR>());
+}
+
 TEST(DataTypeSerDeParquetTest, RawPredicateConversionScratchIsPersistentAndReleasable) {
     auto verify = [](const DataTypePtr& type, const ParquetDecodeContext& context) {
         const auto serde = type->get_serde();
