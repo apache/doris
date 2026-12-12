@@ -404,18 +404,30 @@ public class NormalizeOlapTableStreamScan extends OneRewriteRuleFactory {
      * The two plans are unioned. {@code notVirtualSlots} are the origin output slots excluding
      * stream virtual columns (STREAM_CHANGE_TYPE / STREAM_SEQ / STREAM_LSN), which are filled separately.
      */
+    private static boolean canReadUnconsumedPartitionFromBase(OlapTableStreamWrapper streamWrapper) {
+        // A duplicate-key stream has no before image and is always read APPEND_ONLY, so its base snapshot is a
+        // natural answer. A MIN_DELTA read of a merge-on-write table answers changes, and a snapshot of the rows
+        // is the set of appends that bring the reader up to date. APPEND_ONLY / DETAIL on a merge-on-write table
+        // cannot use a base snapshot without forging the change type or before image.
+        return streamWrapper.getStreamKeysType() == KeysType.DUP_KEYS
+                || streamWrapper.getStreamScanType() == BaseTableStream.StreamScanType.MIN_DELTA;
+    }
+
     private Plan makeTableStreamScan(LogicalOlapTableStreamScan scan, CascadesContext cascadesContext) {
         OlapTableStreamWrapper streamWrapper = scan.getTable();
         OlapTable baseTable = streamWrapper.getBaseTable();
         List<Long> historicalPartitionIds = streamWrapper.filterHistoryPartitionIds(scan.getSelectedPartitionIds());
         List<Long> incrementalPartitionIds =
                 streamWrapper.filterIncrementalPartitionIds(scan.getSelectedPartitionIds());
-        if (cascadesContext.getStatementContext().isIvmMTMVRewrite()) {
-            // A partition with no consumption baseline -- added after the stream was created, or still empty when
-            // the stream was created and whenever it was consumed -- has none of its rows in the MV yet. Read from
-            // its changelog, it would be read from the first retained TSO, and the rows older than the TTL would
-            // be left out while the refresh succeeds. An IVM read takes such a partition from the base table, the
-            // way it takes a historical one. A user stream keeps reading the changelog it retains.
+        // A partition with no consumption baseline -- added after the stream was created, or still empty when the
+        // stream was created and whenever it was consumed -- has none of its rows in the answer yet. Read from its
+        // changelog, it would be read from the first retained TSO, and the rows older than the TTL would be left
+        // out while the read succeeds. Such a partition is read from the base table, the way a historical one is,
+        // when a base-table snapshot is a valid answer for the read: a duplicate-key table has no before image, and
+        // a MIN_DELTA read answers the changes that bring the reader up to date. An APPEND_ONLY or DETAIL read of a
+        // merge-on-write table would forge the change type or before image of the snapshot rows, so it keeps
+        // reading the changelog it retains. An IVM read is always one of the two valid kinds.
+        if (canReadUnconsumedPartitionFromBase(streamWrapper)) {
             Set<Long> consumedIds = ImmutableSet.copyOf(
                     streamWrapper.filterConsumedPartitionIds(incrementalPartitionIds));
             historicalPartitionIds = ImmutableList.<Long>builder()
