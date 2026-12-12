@@ -164,3 +164,84 @@ index 23e6f7c..c697e03 100644
 -- 
 2.50.1 (Apple Git-155)
 
+From 7f8a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a Mon Sep 17 00:00:00 2001
+From: Doris Thirdparty <dev@doris.apache.org>
+Date: Wed, 9 Dec 2026 11:05:00 +0800
+Subject: [PATCH 4/4] stage Doris thirdparty OpenSSL 3.5.10 in vcpkg custom port
+
+Avoid downloading and compiling OpenSSL 1.1.1n inside vcpkg, which would
+mismatch headers/ABI with Doris thirdparty OpenSSL 3.5.10. Stage the
+pre-built OpenSSL 3.5.10 headers, static libraries, and pkg-config files
+from DORIS_TP_INSTALL_DIR provided by the Doris vcpkg triplet.
+---
+
+--- a/vcpkg-custom-ports/openssl/portfile.cmake
++++ b/vcpkg-custom-ports/openssl/portfile.cmake
+@@ -2,27 +2,37 @@
+     message(FATAL_ERROR "Can't build openssl if libressl/boringssl is installed. Please remove libressl/boringssl, and try install openssl again if you need it.")
+ endif()
+ 
+-set(OPENSSL_VERSION 1.1.1n)
+-vcpkg_download_distfile(
+-    ARCHIVE
+-    URLS "https://www.openssl.org/source/openssl-${OPENSSL_VERSION}.tar.gz" "https://www.openssl.org/source/old/1.1.1/openssl-${OPENSSL_VERSION}.tar.gz"
+-    FILENAME "openssl-${OPENSSL_VERSION}.tar.gz"
+-    SHA512 1937796736613dcf4105a54e42ecb61f95a1cea74677156f9459aea0f2c95159359e766089632bf364ee6b0d28d661eb9957bce8fecc9d2436378d8d79e8d0a4
+-)
+-
+-vcpkg_find_acquire_program(PERL)
+-get_filename_component(PERL_EXE_PATH ${PERL} DIRECTORY)
+-vcpkg_add_to_path("${PERL_EXE_PATH}")
+-
+-if(VCPKG_TARGET_IS_UWP)
+-    include("${CMAKE_CURRENT_LIST_DIR}/uwp/portfile.cmake")
+-    include("${CMAKE_CURRENT_LIST_DIR}/install-pc-files.cmake")
+-elseif(VCPKG_TARGET_IS_WINDOWS AND NOT VCPKG_TARGET_IS_MINGW)
+-    include("${CMAKE_CURRENT_LIST_DIR}/windows/portfile.cmake")
+-    include("${CMAKE_CURRENT_LIST_DIR}/install-pc-files.cmake")
+-else()
+-    include("${CMAKE_CURRENT_LIST_DIR}/unix/portfile.cmake")
++if(NOT DEFINED DORIS_TP_INSTALL_DIR OR NOT EXISTS "${DORIS_TP_INSTALL_DIR}/include/openssl/ssl.h")
++    message(FATAL_ERROR "DORIS_TP_INSTALL_DIR must point to a Doris thirdparty prefix containing OpenSSL 3.5 headers and static libraries (got: '${DORIS_TP_INSTALL_DIR}').")
+ endif()
+ 
++set(VCPKG_BUILD_TYPE release)
++
++file(COPY "${DORIS_TP_INSTALL_DIR}/include/openssl"
++    DESTINATION "${CURRENT_PACKAGES_DIR}/include")
++
++set(DORIS_OPENSSL_LIBDIR "${DORIS_TP_INSTALL_DIR}/lib")
++if(NOT EXISTS "${DORIS_OPENSSL_LIBDIR}/libcrypto.a")
++    set(DORIS_OPENSSL_LIBDIR "${DORIS_TP_INSTALL_DIR}/lib64")
++endif()
++
++file(INSTALL
++    "${DORIS_OPENSSL_LIBDIR}/libssl.a"
++    "${DORIS_OPENSSL_LIBDIR}/libcrypto.a"
++    DESTINATION "${CURRENT_PACKAGES_DIR}/lib")
++
++foreach(pc_file IN ITEMS openssl.pc libssl.pc libcrypto.pc)
++    if(EXISTS "${DORIS_OPENSSL_LIBDIR}/pkgconfig/${pc_file}")
++        file(READ "${DORIS_OPENSSL_LIBDIR}/pkgconfig/${pc_file}" pc_content)
++        string(REGEX REPLACE "(^|\n)prefix=[^\n]*" "\\1prefix=${CURRENT_INSTALLED_DIR}" pc_content "${pc_content}")
++        file(WRITE "${CURRENT_PACKAGES_DIR}/lib/pkgconfig/${pc_file}" "${pc_content}")
++    endif()
++endforeach()
++
++vcpkg_fixup_pkgconfig()
++
++file(WRITE "${CURRENT_PACKAGES_DIR}/share/${PORT}/copyright"
++    "OpenSSL 3.5.10 (Apache-2.0), staged from Doris thirdparty.\n")
++
+ configure_file("${CMAKE_CURRENT_LIST_DIR}/vcpkg-cmake-wrapper.cmake.in" "${CURRENT_PACKAGES_DIR}/share/${PORT}/vcpkg-cmake-wrapper.cmake" @ONLY)
+ file(INSTALL "${CMAKE_CURRENT_LIST_DIR}/usage" DESTINATION "${CURRENT_PACKAGES_DIR}/share/${PORT}")
+--- a/vcpkg-custom-ports/openssl/vcpkg.json
++++ b/vcpkg-custom-ports/openssl/vcpkg.json
+@@ -1,6 +1,6 @@
+ {
+   "name": "openssl",
+-  "version-string": "1.1.1n",
++  "version-string": "3.5.10",
+   "port-version": 1,
+   "description": "OpenSSL is an open source project that provides a robust, commercial-grade, and full-featured toolkit for the Transport Layer Security (TLS) and Secure Sockets Layer (SSL) protocols. It is also a general-purpose cryptography library.",
+   "homepage": "https://www.openssl.org",

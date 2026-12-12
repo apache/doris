@@ -13,3 +13,68 @@ index 0cd213f..db35532 100644
  /* Use res_ninit, res_nsearch, and res_ndestroy or res_nclose. */
  #define DECLARE_HANDLE(h) struct __res_state h
  #define INIT_HANDLE(h) (memset(&h, 0, sizeof(h)), res_ninit(&h) == 0)
+--- a/src/tests/softpkcs11/main.c
++++ b/src/tests/softpkcs11/main.c
+@@ -427,7 +427,7 @@
+         RSA *rsa;
+         const BIGNUM *n, *e;
+ 
+-        rsa = EVP_PKEY_get0_RSA(key);
++        rsa = (RSA *)EVP_PKEY_get0_RSA(key);
+         RSA_get0_key(rsa, &n, &e, NULL);
+         modulus_bits = BN_num_bits(n);
+ 
+@@ -680,7 +680,7 @@
+             /* XXX verify keytype */
+ 
+             if (key_type == CKK_RSA)
+-                RSA_set_method(EVP_PKEY_get0_RSA(o->u.private_key.key),
++                RSA_set_method((RSA *)EVP_PKEY_get0_RSA(o->u.private_key.key),
+                                RSA_PKCS1_OpenSSL());
+ 
+             if (X509_check_private_key(cert, o->u.private_key.key) != 1) {
+@@ -1224,7 +1224,7 @@
+         }
+ 
+         /* XXX check keytype */
+-        RSA_set_method(EVP_PKEY_get0_RSA(o->u.private_key.key),
++        RSA_set_method((RSA *)EVP_PKEY_get0_RSA(o->u.private_key.key),
+                        RSA_PKCS1_OpenSSL());
+ 
+         if (X509_check_private_key(o->u.private_key.cert, o->u.private_key.key) != 1) {
+@@ -1512,7 +1512,7 @@
+         return CKR_ARGUMENTS_BAD;
+     }
+ 
+-    rsa = EVP_PKEY_get0_RSA(o->u.public_key);
++    rsa = (RSA *)EVP_PKEY_get0_RSA(o->u.public_key);
+ 
+     if (rsa == NULL)
+         return CKR_ARGUMENTS_BAD;
+@@ -1663,7 +1663,7 @@
+         return CKR_ARGUMENTS_BAD;
+     }
+ 
+-    rsa = EVP_PKEY_get0_RSA(o->u.private_key.key);
++    rsa = (RSA *)EVP_PKEY_get0_RSA(o->u.private_key.key);
+ 
+     if (rsa == NULL)
+         return CKR_ARGUMENTS_BAD;
+@@ -1822,7 +1822,7 @@
+         return CKR_ARGUMENTS_BAD;
+     }
+ 
+-    rsa = EVP_PKEY_get0_RSA(o->u.private_key.key);
++    rsa = (RSA *)EVP_PKEY_get0_RSA(o->u.private_key.key);
+ 
+     if (rsa == NULL)
+         return CKR_ARGUMENTS_BAD;
+@@ -1969,7 +1969,7 @@
+         return CKR_ARGUMENTS_BAD;
+     }
+ 
+-    rsa = EVP_PKEY_get0_RSA(o->u.public_key);
++    rsa = (RSA *)EVP_PKEY_get0_RSA(o->u.public_key);
+ 
+     if (rsa == NULL)
+         return CKR_ARGUMENTS_BAD;

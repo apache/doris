@@ -448,11 +448,14 @@ build_openssl() {
     check_if_source_exist "${OPENSSL_SOURCE}"
     cd "${TP_SOURCE_DIR}/${OPENSSL_SOURCE}"
 
+    # Headers of a previously installed openssl would shadow the in-tree ones
+    # via -I${TP_INCLUDE_DIR} and break an in-place version upgrade.
+    rm -rf "${TP_INSTALL_DIR:?}/include/openssl"
+
     CPPFLAGS="-I${TP_INCLUDE_DIR}" \
         CXXFLAGS="-I${TP_INCLUDE_DIR}" \
         LDFLAGS="-L${TP_LIB_DIR}" \
-        LIBDIR="lib" \
-        ./Configure --prefix="${TP_INSTALL_DIR}" --with-rand-seed=devrandom -shared "${OPENSSL_PLATFORM}"
+        ./Configure --prefix="${TP_INSTALL_DIR}" --libdir=lib --with-rand-seed=devrandom no-shared no-module no-tests -fPIC "${OPENSSL_PLATFORM}"
     # NOTE(amos): Never use '&&' to concat commands as it will eat error code
     # See https://mywiki.wooledge.org/BashFAQ/105 for more detail.
     make -j "${PARALLEL}"
@@ -1038,10 +1041,15 @@ build_cyrus_sasl() {
     check_if_source_exist "${CYRUS_SASL_SOURCE}"
     cd "${TP_SOURCE_DIR}/${CYRUS_SASL_SOURCE}"
 
+    local cyrus_sasl_libs="-lcrypto -ldl -lpthread"
+    if [[ "${KERNEL}" == 'Darwin' ]]; then
+        cyrus_sasl_libs="-lcrypto -lpthread"
+    fi
+
     CFLAGS="-O2 -fPIC -std=gnu89 -Wno-implicit-function-declaration" \
         CPPFLAGS="-I${TP_INCLUDE_DIR}" \
         LDFLAGS="-L${TP_LIB_DIR}" \
-        LIBS="-lcrypto" \
+        LIBS="${cyrus_sasl_libs}" \
         ./configure --prefix="${TP_INSTALL_DIR}" --enable-static --enable-shared=no --with-openssl="${TP_INSTALL_DIR}" --with-pic --enable-gssapi="${TP_INSTALL_DIR}" --with-gss_impl=mit --with-dblib=none
 
     if [[ "${KERNEL}" != 'Darwin' ]]; then
@@ -2280,7 +2288,7 @@ build_azure() {
     mkdir -p "${BUILD_DIR}"
     cd "${BUILD_DIR}"
 
-    # We need use openssl 1.1.1n, which is already carried in vcpkg-custom-ports
+    # Reuse Doris thirdparty OpenSSL 3.5.10 via vcpkg-custom-ports
     AZURE_PORTS="vcpkg-custom-ports"
     AZURE_MANIFEST_DIR="."
 
@@ -2319,6 +2327,7 @@ set(VCPKG_LIBRARY_LINKAGE static)
 set(VCPKG_CMAKE_SYSTEM_NAME Darwin)
 set(VCPKG_OSX_ARCHITECTURES ${vcpkg_osx_arch})
 set(VCPKG_BUILD_TYPE release)
+set(DORIS_TP_INSTALL_DIR "${TP_INSTALL_DIR}")
 EOF
         if [[ -n "${MACOSX_DEPLOYMENT_TARGET}" ]]; then
             echo "set(VCPKG_OSX_DEPLOYMENT_TARGET \"${MACOSX_DEPLOYMENT_TARGET}\")" \
@@ -2332,6 +2341,7 @@ set(VCPKG_CRT_LINKAGE dynamic)
 set(VCPKG_LIBRARY_LINKAGE static)
 set(VCPKG_CMAKE_SYSTEM_NAME Linux)
 set(VCPKG_BUILD_TYPE release)
+set(DORIS_TP_INSTALL_DIR "${TP_INSTALL_DIR}")
 EOF
     fi
 
@@ -2349,7 +2359,7 @@ EOF
         azure_link_flags=(-DCMAKE_EXE_LINKER_FLAGS="-ldl" -DCMAKE_SHARED_LINKER_FLAGS="-ldl")
     fi
 
-    # vcpkg fetches the sources of curl, libxml2, openssl and zlib from their upstream
+    # vcpkg fetches the sources of curl, libxml2 and zlib from their upstream
     # hosts while cmake configures, and none of that goes through download-thirdparty.sh
     # and its mirror. Keep those tarballs outside "${BUILD_DIR}", which was wiped above,
     # so a retry - or a later run in the same tree - only fetches what the attempt
