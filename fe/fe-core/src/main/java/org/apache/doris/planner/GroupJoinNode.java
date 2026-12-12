@@ -277,6 +277,9 @@ public class GroupJoinNode extends PlanNode {
         // group_join_node.output_tuple_id), so it must be set.
         Preconditions.checkState(materializedTupleDesc != null,
                 "materializedTupleDesc must be set before GroupJoinNode.toThrift");
+        Preconditions.checkState(materializedTupleDesc.getSlots().size()
+                        == groupingExprs.size() + aggregateFunctions.size(),
+                "GroupJoin output tuple must contain one slot per grouping expression and aggregate function");
         msg.group_join_node.setOutputTupleId(materializedTupleDesc.getId().asInt());
     }
 

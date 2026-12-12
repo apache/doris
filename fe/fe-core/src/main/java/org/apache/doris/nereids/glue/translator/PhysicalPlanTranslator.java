@@ -3559,32 +3559,27 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         groupJoinNode.setGroupingExprs(groupingExprs);
 
         // Aggregate functions with side annotations
+        List<Pair<SlotReference, AggregateExpression>> aggregateOutputs =
+                collectGroupJoinAggregateOutputs(aggregate.getOutputExpressions());
         List<Expr> aggFuncExprs = new ArrayList<>();
         List<TGroupJoinAggSide> aggSides = new ArrayList<>();
         Set<Slot> rightOutput = join.right().getOutputSet();
-        Set<AggregateExpression> seen = new HashSet<>();
-        for (NamedExpression outputExpr : aggregate.getOutputExpressions()) {
-            for (AggregateExpression aggExpr : outputExpr
-                    .collect(AggregateExpression.class::isInstance).stream()
-                    .map(AggregateExpression.class::cast)
-                    .collect(Collectors.toList())) {
-                if (seen.add(aggExpr)) {
-                    Expr translated = ExpressionTranslator.translate(aggExpr, context);
-                    aggFuncExprs.add(translated);
-                    boolean fromBuild = aggExpr.getInputSlots().stream()
-                            .anyMatch(rightOutput::contains);
-                    boolean fromProbe = aggExpr.getInputSlots().stream()
-                            .anyMatch(join.left().getOutputSet()::contains);
-                    // Computed arguments (such as strict casts) can fail on unmatched rows.
-                    // Evaluate them on matched row pairs even when they reference only one side.
-                    boolean hasComputedArgument = translated.getChildren().stream()
-                            .anyMatch(arg -> !(arg instanceof SlotRef || arg instanceof LiteralExpr));
-                    if ((fromBuild && fromProbe) || hasComputedArgument) {
-                        aggSides.add(TGroupJoinAggSide.JOINED);
-                    } else {
-                        aggSides.add(fromBuild ? TGroupJoinAggSide.BUILD : TGroupJoinAggSide.PROBE);
-                    }
-                }
+        for (Pair<SlotReference, AggregateExpression> output : aggregateOutputs) {
+            AggregateExpression aggExpr = output.second;
+            Expr translated = ExpressionTranslator.translate(aggExpr, context);
+            aggFuncExprs.add(translated);
+            boolean fromBuild = aggExpr.getInputSlots().stream()
+                    .anyMatch(rightOutput::contains);
+            boolean fromProbe = aggExpr.getInputSlots().stream()
+                    .anyMatch(join.left().getOutputSet()::contains);
+            // Computed arguments (such as strict casts) can fail on unmatched rows.
+            // Evaluate them on matched row pairs even when they reference only one side.
+            boolean hasComputedArgument = translated.getChildren().stream()
+                    .anyMatch(arg -> !(arg instanceof SlotRef || arg instanceof LiteralExpr));
+            if ((fromBuild && fromProbe) || hasComputedArgument) {
+                aggSides.add(TGroupJoinAggSide.JOINED);
+            } else {
+                aggSides.add(fromBuild ? TGroupJoinAggSide.BUILD : TGroupJoinAggSide.PROBE);
             }
         }
         groupJoinNode.setAggregateFunctions(aggFuncExprs);
@@ -3616,7 +3611,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                         physicalJoin.getRuntimeFilters(), groupJoinNode, context));
 
         // Output tuple descriptor
-        createGroupJoinOutputTuple(aggregate, join, groupJoinNode, context);
+        createGroupJoinOutputTuple(aggregate, aggregateOutputs, join, groupJoinNode, context);
 
         if (join.getStats() != null) {
             groupJoinNode.setCardinality((long) join.getStats().getRowCount());
@@ -3625,9 +3620,26 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         return currentFragment;
     }
 
-    /** Build output tuple descriptor for GroupJoinNode. */
+    /** Keep one aggregate per output slot, even when Project inlining makes expressions equal. */
+    private List<Pair<SlotReference, AggregateExpression>> collectGroupJoinAggregateOutputs(
+            List<NamedExpression> outputExpressions) {
+        List<Pair<SlotReference, AggregateExpression>> aggregateOutputs = new ArrayList<>();
+        for (NamedExpression outputExpr : outputExpressions) {
+            if (outputExpr.containsType(AggregateExpression.class)) {
+                Preconditions.checkState(outputExpr instanceof Alias
+                                && outputExpr.child(0) instanceof AggregateExpression,
+                        "GroupJoin requires normalized aggregate outputs, got: %s", outputExpr);
+                aggregateOutputs.add(Pair.of((SlotReference) outputExpr.toSlot(),
+                        (AggregateExpression) outputExpr.child(0)));
+            }
+        }
+        return aggregateOutputs;
+    }
+
+    /** Build output tuple descriptor using the same aggregate order as the evaluators. */
     private void createGroupJoinOutputTuple(
             Aggregate<?> aggregate,
+            List<Pair<SlotReference, AggregateExpression>> aggregateOutputs,
             PhysicalHashJoin<?, ?> join,
             GroupJoinNode groupJoinNode,
             PlanTranslatorContext context) {
@@ -3686,13 +3698,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 context.createSlotDesc(outputTupleDesc, (SlotReference) groupByExpr);
             }
         }
-        for (NamedExpression outputExpr : aggregate.getOutputExpressions()) {
-            if (outputExpr.containsType(AggregateExpression.class)) {
-                Slot slot = outputExpr.toSlot();
-                if (slot instanceof SlotReference) {
-                    context.createSlotDesc(outputTupleDesc, (SlotReference) slot);
-                }
-            }
+        for (Pair<SlotReference, AggregateExpression> output : aggregateOutputs) {
+            context.createSlotDesc(outputTupleDesc, output.first);
         }
         groupJoinNode.setMaterializedTupleDesc(outputTupleDesc);
     }
