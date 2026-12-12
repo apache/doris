@@ -1943,6 +1943,201 @@ TEST_F(BlockFileCacheTest, init) {
         )");
     cache_paths.clear();
     EXPECT_FALSE(parse_conf_cache_paths(err_string, cache_paths));
+
+    {
+        std::string percent_string = std::string(R"(
+        [
+        {
+            "path" : "/mnt/ssd01/clickbench/hot/be/file_cache",
+            "total_size" : 100000,
+            "ttl_percent" : 75,
+            "normal_percent" : 15,
+            "disposable_percent" : 5,
+            "index_percent" : 5
+        }
+        ]
+        )");
+        cache_paths.clear();
+        ASSERT_TRUE(parse_conf_cache_paths(percent_string, cache_paths).ok());
+        ASSERT_EQ(cache_paths.size(), 1);
+        auto settings = cache_paths[0].init_settings();
+        EXPECT_EQ(settings.capacity, 100000);
+        EXPECT_EQ(settings.ttl_percent, 75);
+        EXPECT_EQ(settings.normal_percent, 15);
+        EXPECT_EQ(settings.disposable_percent, 5);
+        EXPECT_EQ(settings.index_percent, 5);
+        EXPECT_EQ(settings.ttl_queue_size, 75000);
+        EXPECT_EQ(settings.disposable_queue_size, 5000);
+        EXPECT_EQ(settings.index_queue_size, 5000);
+        EXPECT_EQ(settings.query_queue_size, 15000);
+        EXPECT_EQ(settings.storage, "disk");
+    }
+
+    {
+        std::string no_total_size_string = std::string(R"(
+        [
+        {
+            "path" : "/mnt/ssd01/clickbench/hot/be/file_cache",
+            "ttl_percent" : 75,
+            "normal_percent" : 15,
+            "disposable_percent" : 5,
+            "index_percent" : 5
+        }
+        ]
+        )");
+        cache_paths.clear();
+        ASSERT_TRUE(parse_conf_cache_paths(no_total_size_string, cache_paths).ok());
+        ASSERT_EQ(cache_paths.size(), 1);
+        auto settings = cache_paths[0].init_settings();
+        EXPECT_EQ(settings.capacity, 0);
+        EXPECT_EQ(settings.ttl_queue_size, 0);
+        EXPECT_EQ(settings.ttl_percent, 75);
+        EXPECT_EQ(settings.normal_percent, 15);
+        EXPECT_EQ(settings.disposable_percent, 5);
+        EXPECT_EQ(settings.index_percent, 5);
+    }
+
+    {
+        std::string default_percent_string = std::string(R"(
+        [
+        {
+            "path" : "/mnt/ssd01/clickbench/hot/be/file_cache",
+            "total_size" : 100000
+        }
+        ]
+        )");
+        cache_paths.clear();
+        ASSERT_TRUE(parse_conf_cache_paths(default_percent_string, cache_paths).ok());
+        ASSERT_EQ(cache_paths.size(), 1);
+        auto settings = cache_paths[0].init_settings();
+        EXPECT_EQ(settings.capacity, 100000);
+        EXPECT_EQ(settings.ttl_percent, io::DEFAULT_TTL_PERCENT);
+        EXPECT_EQ(settings.normal_percent, io::DEFAULT_NORMAL_PERCENT);
+        EXPECT_EQ(settings.disposable_percent, io::DEFAULT_DISPOSABLE_PERCENT);
+        EXPECT_EQ(settings.index_percent, io::DEFAULT_INDEX_PERCENT);
+        EXPECT_EQ(settings.ttl_queue_size, 100000 / 100 * io::DEFAULT_TTL_PERCENT);
+    }
+
+    {
+        std::string float_total_size_string = std::string(R"(
+        [
+        {
+            "path" : "/mnt/ssd01/clickbench/hot/be/file_cache",
+            "total_size" : 100000.0,
+            "ttl_percent" : 75,
+            "normal_percent" : 15,
+            "disposable_percent" : 5,
+            "index_percent" : 5
+        }
+        ]
+        )");
+        cache_paths.clear();
+        ASSERT_TRUE(parse_conf_cache_paths(float_total_size_string, cache_paths).ok());
+        ASSERT_EQ(cache_paths.size(), 1);
+        auto settings = cache_paths[0].init_settings();
+        EXPECT_EQ(settings.capacity, 0);
+        EXPECT_EQ(settings.ttl_percent, 75);
+        EXPECT_EQ(settings.normal_percent, 15);
+    }
+
+    {
+        std::string partial_percent_string = std::string(R"(
+        [
+        {
+            "path" : "/mnt/ssd01/clickbench/hot/be/file_cache",
+            "total_size" : 100000,
+            "ttl_percent" : 75
+        }
+        ]
+        )");
+        cache_paths.clear();
+        EXPECT_FALSE(parse_conf_cache_paths(partial_percent_string, cache_paths).ok());
+    }
+
+    {
+        std::string bad_sum_percent_string = std::string(R"(
+        [
+        {
+            "path" : "/mnt/ssd01/clickbench/hot/be/file_cache",
+            "total_size" : 100000,
+            "ttl_percent" : 70,
+            "normal_percent" : 15,
+            "disposable_percent" : 5,
+            "index_percent" : 5
+        }
+        ]
+        )");
+        cache_paths.clear();
+        EXPECT_FALSE(parse_conf_cache_paths(bad_sum_percent_string, cache_paths).ok());
+    }
+
+    {
+        std::string non_uint_percent_string = std::string(R"(
+        [
+        {
+            "path" : "/mnt/ssd01/clickbench/hot/be/file_cache",
+            "total_size" : 100000,
+            "ttl_percent" : -75,
+            "normal_percent" : 15,
+            "disposable_percent" : 5,
+            "index_percent" : 5
+        }
+        ]
+        )");
+        cache_paths.clear();
+        EXPECT_FALSE(parse_conf_cache_paths(non_uint_percent_string, cache_paths).ok());
+    }
+
+    {
+        std::string memory_without_total_size = std::string(R"(
+        [
+        {
+            "path" : "memory",
+            "storage" : "memory"
+        }
+        ]
+        )");
+        cache_paths.clear();
+        auto st = parse_conf_cache_paths(memory_without_total_size, cache_paths);
+        EXPECT_FALSE(st.ok());
+        EXPECT_NE(std::string::npos, st.to_string().find("positive total_size"))
+                << st.to_string();
+    }
+
+    {
+        std::string memory_with_zero_total_size = std::string(R"(
+        [
+        {
+            "path" : "memory",
+            "storage" : "memory",
+            "total_size" : 0
+        }
+        ]
+        )");
+        cache_paths.clear();
+        auto st = parse_conf_cache_paths(memory_with_zero_total_size, cache_paths);
+        EXPECT_FALSE(st.ok());
+        EXPECT_NE(std::string::npos, st.to_string().find("positive total_size"))
+                << st.to_string();
+    }
+
+    {
+        std::string disk_with_zero_total_size = std::string(R"(
+        [
+        {
+            "path" : "/mnt/ssd01/clickbench/hot/be/file_cache",
+            "total_size" : 0
+        }
+        ]
+        )");
+        cache_paths.clear();
+        ASSERT_TRUE(parse_conf_cache_paths(disk_with_zero_total_size, cache_paths).ok());
+        ASSERT_EQ(cache_paths.size(), 1);
+        auto settings = cache_paths[0].init_settings();
+        EXPECT_EQ(settings.capacity, 0);
+        EXPECT_EQ(settings.ttl_percent, io::DEFAULT_TTL_PERCENT);
+        EXPECT_EQ(settings.normal_percent, io::DEFAULT_NORMAL_PERCENT);
+    }
 }
 
 TEST_F(BlockFileCacheTest, normal) {
@@ -4622,24 +4817,61 @@ TEST_F(BlockFileCacheTest, factory_clamps_create_and_reset_to_disk_capacity) {
     Defer cleanup {[&] { fs::remove_all(parent); }};
     ScopedFileCacheDiskCapacity disk_stats(parent, disk_capacity);
     FileCacheFactory factory;
+    constexpr size_t ttl_percent = 70;
+    constexpr size_t normal_percent = 15;
+    constexpr size_t disposable_percent = 8;
+    constexpr size_t index_percent = 7;
+    auto check_queues = [&](io::BlockFileCache* cache, size_t capacity) {
+        auto stats = cache->get_stats();
+        const size_t ttl_size = capacity / 100 * ttl_percent;
+        const size_t disposable_size = capacity / 100 * disposable_percent;
+        const size_t index_size = capacity / 100 * index_percent;
+        EXPECT_EQ(ttl_size, stats["ttl_queue_max_size"]);
+        EXPECT_EQ(disposable_size, stats["disposable_queue_max_size"]);
+        EXPECT_EQ(index_size, stats["index_queue_max_size"]);
+        EXPECT_EQ(capacity - ttl_size - disposable_size - index_size,
+                  stats["normal_queue_max_size"]);
+    };
+    const size_t fallback_capacity = disk_capacity;
+    const size_t fallback_ttl = fallback_capacity / 100 * ttl_percent;
+    const size_t default_fallback_ttl =
+            fallback_capacity / 100 * io::DEFAULT_TTL_PERCENT;
+    ASSERT_NE(fallback_ttl, default_fallback_ttl)
+            << "test must use percents distinguishable from defaults";
     for (size_t requested : {0_mb, 2_mb, 4_mb, 8_mb}) {
         SCOPED_TRACE(requested);
         const auto path = (parent / std::to_string(requested)).string();
-        auto settings = get_file_cache_settings(2_mb, 0);
-        settings.capacity = requested;
+        auto settings = get_file_cache_settings(requested, 0, normal_percent, disposable_percent,
+                                                index_percent, ttl_percent);
         auto status = factory.create_file_cache(path, settings);
         ASSERT_TRUE(status.ok()) << status;
         auto* cache = factory.get_by_path(path);
         ASSERT_NE(nullptr, cache);
         ASSERT_TRUE(wait_until_cache_ready(*cache));
-        EXPECT_EQ(requested == 2_mb ? 2_mb : disk_capacity, cache->capacity());
+        const bool fell_back = (requested == 0_mb) || (requested > disk_capacity);
+        const size_t expected_capacity = fell_back ? disk_capacity : requested;
+        EXPECT_EQ(expected_capacity, cache->capacity());
+        check_queues(cache, expected_capacity);
         for (size_t reset : {0_mb, 2_mb, 4_mb, 8_mb}) {
             SCOPED_TRACE(reset);
             const auto detail = factory.reset_capacity(path, reset);
-            EXPECT_EQ(reset == 2_mb ? 2_mb : disk_capacity, cache->capacity()) << detail;
+            const bool reset_fell_back = (reset == 0_mb) || (reset > disk_capacity);
+            EXPECT_EQ(reset_fell_back ? disk_capacity : reset, cache->capacity()) << detail;
         }
     }
     EXPECT_EQ(4 * disk_capacity, factory.get_capacity());
+}
+
+TEST_F(BlockFileCacheTest, factory_rejects_memory_cache_without_positive_capacity) {
+    FileCacheFactory factory;
+    auto settings = get_file_cache_settings(0, 0, DEFAULT_NORMAL_PERCENT, DEFAULT_DISPOSABLE_PERCENT,
+                                            DEFAULT_INDEX_PERCENT, DEFAULT_TTL_PERCENT, "memory");
+    auto st = factory.create_file_cache("memory", settings);
+    EXPECT_FALSE(st.ok());
+    EXPECT_NE(std::string::npos, st.to_string().find("positive total_size")) << st.to_string();
+    EXPECT_EQ(0, factory.get_cache_instance_size());
+    EXPECT_EQ(0, factory.get_capacity());
+    EXPECT_EQ(nullptr, factory.get_by_path("memory"));
 }
 
 TEST_F(BlockFileCacheTest, create_file_caches_preserves_config_order) {
