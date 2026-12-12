@@ -52,6 +52,7 @@
 #include "binary_cast_benchmark.hpp"
 #include "parquet/benchmark_dictionary_id_compaction.hpp"
 #include "parquet/benchmark_file_scanner_expr.hpp"
+#include "parquet/benchmark_parquet_bound_raw_comparison.hpp"
 #include "parquet/benchmark_parquet_decoder.hpp"
 #include "parquet/benchmark_parquet_kernels.hpp"
 #include "parquet/benchmark_parquet_reader.hpp"
