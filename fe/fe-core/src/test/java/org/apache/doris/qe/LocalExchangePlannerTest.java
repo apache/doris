@@ -626,6 +626,24 @@ public class LocalExchangePlannerTest extends TestWithFeService implements PlanS
     }
 
     @Test
+    public void testStreamingAggDerivedGroupKeyWithUnknownStatsKeepsHash() throws Exception {
+        // With unknown table statistics, a derived grouping expression (k2 + 1) gets a
+        // projected statistic from ExpressionEstimation whose unknown flag is not preserved.
+        // The low-NDV PASSTHROUGH rule must trace input slots through Project/Filter and
+        // still retain LOCAL_EXECUTION_HASH_SHUFFLE over a serial pooling scan.
+        setupLocalShuffleSession(sv -> {
+            sv.aggPhase = 2;
+            sv.streamingAggPassthroughNdvThreshold = 1024L;
+        });
+        assertPlanShape(
+                "select k2 + 1, count(*) from test.t1 group by k2 + 1",
+                anyTree(
+                        agg(
+                                localExchange(LOCAL_HASH,
+                                        localExchange(PT, olapScan("t1"))))));
+    }
+
+    @Test
     public void testRequireHashSatisfyAllHashShuffleTypes() {
         LocalExchangeNode.LocalExchangeTypeRequire requireHash = LocalExchangeNode.LocalExchangeTypeRequire.requireHash();
         Assertions.assertTrue(requireHash.satisfy(LocalExchangeType.LOCAL_EXECUTION_HASH_SHUFFLE));
