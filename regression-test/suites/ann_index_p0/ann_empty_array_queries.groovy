@@ -83,9 +83,9 @@ suite("ann_empty_array_queries", "nonConcurrent") {
                         }
                     }
                 }
-                // With a valid query, ANN TopN ranks only indexed nonempty vectors, even for
-                // NULLS FIRST or LIMIT > 64. Exact/scalar execution and the unsupported sort
-                // direction still include NULL distances. Keep separate outputs for each phase.
+                // ANN TopN ranks only indexed nonempty vectors while k is below the candidate
+                // count. Once k covers a segment's candidates, scalar fallback includes NULL
+                // distances for empty vectors. Keep separate outputs for each execution phase.
                 for (def direction : ['ASC', 'DESC']) {
                     for (def nullOrder : ['FIRST', 'LAST']) {
                         for (def limit : [1, 10, 64, 65, 1000]) {
@@ -171,7 +171,7 @@ suite("ann_empty_array_queries", "nonConcurrent") {
                         checkQueries('write_disabled')
                     }
                     // No nonempty row exists anywhere: IVF must persist/reload without training.
-                    // Projection still returns NULL distances; indexed TopN returns zero rows.
+                    // LIMIT 10 covers every candidate, so TopN falls back and returns NULL distances.
                     sql "TRUNCATE TABLE ann_empty_array_queries"
                     sql "INSERT INTO ann_empty_array_queries VALUES (1, []), (2, [])"
                     sql "INSERT INTO ann_empty_array_queries VALUES (3, [])"
@@ -203,6 +203,16 @@ suite("ann_empty_array_queries", "nonConcurrent") {
                         WHERE ${fn}(vec, ${query}) >= 90 ORDER BY id"""
                     qt_mixed_segments_exact """SELECT id FROM ann_empty_array_queries
                         WHERE ${metric}(vec, ${query}) >= 90 ORDER BY id"""
+                    // A large k uses scalar evaluation for both indexed and unindexed segments,
+                    // preserving the empty vector at id 201 under either NULL ordering.
+                    for (def nullOrder : ['FIRST', 'LAST']) {
+                        qt_mixed_segments_topn """SELECT id, ${fn}(vec, ${query}) AS d
+                            FROM ann_empty_array_queries
+                            ORDER BY d ${direction} NULLS ${nullOrder} LIMIT 1000"""
+                        qt_mixed_segments_topn_exact """SELECT id, ${metric}(vec, ${query}) AS d
+                            FROM ann_empty_array_queries
+                            ORDER BY d ${direction} NULLS ${nullOrder} LIMIT 1000"""
+                    }
                 } finally {
                     sql "SET enable_sql_cache = DEFAULT"
                     sql "SET enable_condition_cache = DEFAULT"

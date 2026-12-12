@@ -159,6 +159,8 @@ public:
      */
     bool is_asc() const { return _asc; }
 
+    size_t get_limit() const { return _limit; }
+
     const doris::VectorSearchUserParams& user_params() const { return _user_params; }
 
 private:
