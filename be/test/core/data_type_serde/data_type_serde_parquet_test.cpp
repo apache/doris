@@ -231,6 +231,46 @@ TEST(DataTypeSerDeParquetTest, PlainSignedIntegerPredicateNeedsNoConversionScrat
                                         {.physical_type = ParquetPhysicalType::INT64});
 }
 
+TEST(DataTypeSerDeParquetTest, PlainBooleanAndFloatingPredicatesNeedNoConversionScratch) {
+    const auto verify = []<typename T>(const DataTypePtr& type, ParquetPhysicalType physical_type,
+                                       const std::vector<T>& values) {
+        const auto serde = type->get_serde();
+        CapturingLogicalValueConsumer consumer;
+        TestParquetDecodeSource source;
+        source.set_fixed_values<T>(values);
+        const ParquetDecodeContext context {.physical_type = physical_type};
+        ASSERT_TRUE(
+                serde->read_parquet_raw_predicate(source, context, values.size(), true, consumer)
+                        .ok());
+        ASSERT_EQ(consumer.bytes.size(), values.size() * sizeof(T));
+        EXPECT_EQ(std::memcmp(consumer.bytes.data(), values.data(), consumer.bytes.size()), 0);
+        EXPECT_EQ(consumer.nulls, IColumn::Filter(values.size(), 0));
+        EXPECT_EQ(serde->retained_parquet_raw_predicate_scratch_bytes(), 0);
+    };
+    verify(std::make_shared<DataTypeUInt8>(), ParquetPhysicalType::BOOLEAN,
+           std::vector<uint8_t> {0, 1, 1, 0});
+    verify(std::make_shared<DataTypeFloat32>(), ParquetPhysicalType::FLOAT,
+           std::vector<float> {-0.0f, -1.0f, std::numeric_limits<float>::infinity(),
+                               std::numeric_limits<float>::quiet_NaN()});
+    verify(std::make_shared<DataTypeFloat64>(), ParquetPhysicalType::DOUBLE,
+           std::vector<double> {-0.0, -1.0, std::numeric_limits<double>::infinity(),
+                                std::numeric_limits<double>::quiet_NaN()});
+}
+
+TEST(DataTypeSerDeParquetTest, PlainFloat16StillConvertsPhysicalValues) {
+    TestParquetDecodeSource source;
+    source.set_fixed_values<uint16_t>({0x3c00, 0xc000});
+    const auto serde = DataTypeFloat32().get_serde();
+    const ParquetDecodeContext context {.physical_type = ParquetPhysicalType::FIXED_LEN_BYTE_ARRAY,
+                                        .logical_type = ParquetLogicalType::FLOAT16,
+                                        .type_length = 2,
+                                        .logical_float16 = true};
+    CapturingLogicalValueConsumer consumer;
+    ASSERT_TRUE(serde->read_parquet_raw_predicate(source, context, 2, true, consumer).ok());
+    EXPECT_EQ(consumer.typed_values<float>(), (std::vector<float> {1.0f, -2.0f}));
+    EXPECT_GT(serde->retained_parquet_raw_predicate_scratch_bytes(), 0);
+}
+
 TEST(DataTypeSerDeParquetTest, PlainUnsignedPredicateKeepsConversionFailurePolicy) {
     ParquetDecodeContext context {.physical_type = ParquetPhysicalType::INT32,
                                   .logical_type = ParquetLogicalType::INTEGER,

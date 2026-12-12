@@ -57,7 +57,7 @@ be/output/lib/benchmark_test --benchmark_list_tests \
   | grep -c '^ParquetSelection/' # currently 25
 
 be/output/lib/benchmark_test --benchmark_list_tests \
-  | grep -c '^ParquetReader/'   # currently 177
+  | grep -c '^ParquetReader/'   # currently 185
 
 be/output/lib/benchmark_test --benchmark_list_tests \
   | grep -c '^FileScannerExpr/' # currently 8
@@ -173,10 +173,10 @@ fragment-level materialization are outside the timed region. The cases model the
 split-local expression lifecycle only; they do not include scanner scheduling or file reads.
 
 `ParquetReader` deliberately uses a single-variable matrix rather than a Cartesian product. After
-deduplication it contains 175 cases covering:
+deduplication it contains 183 cases covering:
 
-- operations: open-to-first-block, full scan, predicate scan, complex residual scan, limit 1, and
-  limit 1000;
+- operations: open-to-first-block, full scan, predicate scan, projected fixed-width filters,
+  complex residual scan, limit 1, and limit 1000;
 - file encodings: PLAIN, dictionary, BYTE_STREAM_SPLIT, and DELTA_BINARY_PACKED;
 - null ratios: 0%, 1%, 10%, 50%, and 90%;
 - null shapes: clustered and alternating;
@@ -232,8 +232,10 @@ ${TMPDIR:-/tmp}/doris_parquet_reader_benchmark/
 Fixture contents and writer settings are:
 
 - 16,384 rows and 4 row groups of 4,096 rows each;
-- all columns are nullable INT32 and reuse the same deterministic Arrow array;
-- every non-null value is `row % 100`;
+- columns are nullable and normally reuse the same deterministic Arrow array with value
+  `row % 100`;
+- projected fixed-width filter cases use three PLAIN columns of the same type (INT32, INT64,
+  FLOAT, or DOUBLE), with `(row * 37) % 100` for the second predicate column;
 - the predicate is `value < selectivity_percent`, so the threshold maps directly to the intended
   non-null selectivity;
 - the complex residual scan evaluates a production expression tree whose first child is
@@ -350,7 +352,7 @@ be simulated by silently changing the local reader benchmark.
 
 ## Current validation record
 
-The current expected registration counts are 228 decoder, 292 kernel, 25 selection, 177 reader, and
+The current expected registration counts are 228 decoder, 292 kernel, 25 selection, 185 reader, and
 8 expression-lifecycle cases. A smoke run is an execution record only, not a reviewed performance
 baseline, because repetitions, host isolation, warmups, cache control, `perf` data, variance, and
 before/after comparison are not collected.
