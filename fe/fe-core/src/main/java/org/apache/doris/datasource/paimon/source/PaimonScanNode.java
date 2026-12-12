@@ -27,6 +27,7 @@ import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.FileFormatUtils;
 import org.apache.doris.common.util.LocationPath;
+import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalScanTaskCacheKey;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.ExternalUtil;
@@ -34,7 +35,7 @@ import org.apache.doris.datasource.FileQueryScanNode;
 import org.apache.doris.datasource.credentials.CredentialUtils;
 import org.apache.doris.datasource.credentials.VendedCredentialsFactory;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
-import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
+import org.apache.doris.datasource.paimon.PaimonCatalogAccess;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.datasource.paimon.PaimonReaderOptions;
@@ -276,7 +277,7 @@ public class PaimonScanNode extends FileQueryScanNode {
                 .collect(Collectors.toList());
         // Todo: Get the current schema id of the table, instead of using -1.
         ExternalUtil.initSchemaInfo(params, -1L, queryColumns);
-        PaimonExternalCatalog catalog = (PaimonExternalCatalog) source.getCatalog();
+        ExternalCatalog catalog = source.getCatalog();
         storagePropertiesMap = VendedCredentialsFactory.getStoragePropertiesMapWithVendedCredentials(
                 catalog.getCatalogProperty().getMetastoreProperties(),
                 catalog.getCatalogProperty().getStoragePropertiesMap(),
@@ -667,9 +668,13 @@ public class PaimonScanNode extends FileQueryScanNode {
             return Collections.emptyList();
         }
         ExternalTable externalTable = source.getExternalTable();
-        if (externalTable instanceof PaimonSysExternalTable
-                && !((PaimonSysExternalTable) externalTable).isDataTable()) {
-            return Collections.emptyList();
+        if (externalTable instanceof PaimonSysExternalTable) {
+            PaimonSysExternalTable systemTable = (PaimonSysExternalTable) externalTable;
+            // Binlog exposes before/after arrays. Its split still carries the base table's scalar
+            // partition values, so only the logical reader can materialize these columns.
+            if (!systemTable.isDataTable() || "binlog".equalsIgnoreCase(systemTable.getSysTableType())) {
+                return Collections.emptyList();
+            }
         }
         Table paimonTable = source.getPaimonTable();
         return paimonTable == null ? Collections.emptyList() : paimonTable.partitionKeys();
@@ -1323,10 +1328,10 @@ public class PaimonScanNode extends FileQueryScanNode {
         if (source == null) {
             return Collections.emptyMap();
         }
-        if (!(source.getCatalog() instanceof PaimonExternalCatalog)) {
+        if (!(source.getCatalog() instanceof PaimonCatalogAccess)) {
             return Collections.emptyMap();
         }
-        PaimonExternalCatalog catalog = (PaimonExternalCatalog) source.getCatalog();
+        ExternalCatalog catalog = source.getCatalog();
         Map<String, String> backendOptions = new HashMap<>();
         Map<String, String> catalogProperties = catalog.getCatalogProperty().getProperties();
         if (catalogProperties == null) {

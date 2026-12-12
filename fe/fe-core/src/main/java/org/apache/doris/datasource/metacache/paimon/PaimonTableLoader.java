@@ -21,7 +21,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.datasource.CacheException;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.NameMapping;
-import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
+import org.apache.doris.datasource.paimon.PaimonCatalogAccess;
 
 import org.apache.paimon.table.Table;
 
@@ -85,12 +85,12 @@ public final class PaimonTableLoader {
         }
     }
 
-    public PaimonExternalCatalog catalog(NameMapping nameMapping) throws IOException {
+    public PaimonCatalogAccess catalog(NameMapping nameMapping) throws IOException {
         return catalog(nameMapping.getCtlId());
     }
 
-    private PaimonExternalCatalog catalog(long catalogId) throws IOException {
-        return (PaimonExternalCatalog) Env.getCurrentEnv().getCatalogMgr()
+    private PaimonCatalogAccess catalog(long catalogId) throws IOException {
+        return (PaimonCatalogAccess) Env.getCurrentEnv().getCatalogMgr()
                 .getCatalogOrException(catalogId, id -> new IOException("Catalog not found: " + id));
     }
 

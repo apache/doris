@@ -23,6 +23,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.util.FairTaskExecutor;
 import org.apache.doris.datasource.doris.DorisExternalMetaCache;
+import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.hive.HiveExternalMetaCache;
 import org.apache.doris.datasource.hudi.HudiExternalMetaCache;
 import org.apache.doris.datasource.iceberg.IcebergExternalMetaCache;
@@ -39,6 +40,7 @@ import org.apache.doris.datasource.metacache.MetaCacheEntryInvalidation;
 import org.apache.doris.datasource.metacache.MetaCacheEntryStats;
 import org.apache.doris.datasource.paimon.PaimonExternalMetaCache;
 import org.apache.doris.fs.FileSystemCache;
+import org.apache.doris.nereids.exceptions.NotSupportedException;
 
 import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import com.google.common.collect.Maps;
@@ -873,6 +875,23 @@ public class ExternalMetaCacheMgr {
 
     public ExternalRowCountCache getRowCountCache() {
         return rowCountCache;
+    }
+
+    public boolean invalidatePaimonOnHmsPartitionEvent(HMSExternalTable table) {
+        HMSExternalTable.DLAType tableFormat;
+        try {
+            tableFormat = table.getDlaType();
+        } catch (NotSupportedException e) {
+            // Keep the existing HMS cache handling for formats Doris cannot read.
+            return false;
+        }
+        if (tableFormat != HMSExternalTable.DLAType.PAIMON) {
+            return false;
+        }
+        // HMS partition notifications carry no Paimon snapshot ID. Retire the table's cached
+        // snapshot so the next query opens the committed Paimon snapshot from storage.
+        invalidateTableCache(table);
+        return true;
     }
 
     public void invalidateTableCache(ExternalTable dorisTable) {

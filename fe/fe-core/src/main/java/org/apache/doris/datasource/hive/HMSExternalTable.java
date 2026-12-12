@@ -52,6 +52,8 @@ import org.apache.doris.datasource.mvcc.EmptyMvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccUtil;
+import org.apache.doris.datasource.paimon.PaimonExternalMetaCache;
+import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.datasource.property.storage.StorageProperties;
 import org.apache.doris.datasource.systable.IcebergSysTable;
 import org.apache.doris.datasource.systable.PartitionsSysTable;
@@ -198,7 +200,7 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
     private HMSDlaTable dlaTable;
 
     public enum DLAType {
-        UNKNOWN, HIVE, HUDI, ICEBERG
+        UNKNOWN, HIVE, HUDI, ICEBERG, PAIMON
     }
 
     /**
@@ -224,6 +226,8 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
                 return HudiExternalMetaCache.ENGINE;
             case ICEBERG:
                 return IcebergExternalMetaCache.ENGINE;
+            case PAIMON:
+                return PaimonExternalMetaCache.ENGINE;
             case UNKNOWN:
             default:
                 throw new IllegalArgumentException(
@@ -264,6 +268,9 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
                 if (supportedIcebergTable()) {
                     dlaType = DLAType.ICEBERG;
                     dlaTable = new IcebergDlaTable(this);
+                } else if (PaimonDlaTable.matches(remoteTable)) {
+                    dlaType = DLAType.PAIMON;
+                    dlaTable = new PaimonDlaTable(this);
                 } else if (supportedHoodieTable()) {
                     dlaType = DLAType.HUDI;
                     dlaTable = new HudiDlaTable(this);
@@ -302,6 +309,15 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
         // compatible with flink hive catalog
         return (paras != null && "hudi".equalsIgnoreCase(paras.get("flink.connector")))
                 || (inputFormatName != null && SUPPORTED_HUDI_FILE_FORMATS.contains(inputFormatName));
+    }
+
+    public ExternalTable getReadTable() {
+        makeSureInitialized();
+        return dlaType == DLAType.PAIMON ? getPaimonReadTable() : this;
+    }
+
+    private PaimonExternalTable getPaimonReadTable() {
+        return ((PaimonDlaTable) dlaTable).getReadTable();
     }
 
     public boolean isHoodieCowTable() {
@@ -383,6 +399,9 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
     public List<Column> getFullSchema() {
         return withMissingTableRepair(() -> {
             makeSureInitialized();
+            if (dlaType == DLAType.PAIMON) {
+                return getPaimonReadTable().getFullSchema();
+            }
             if (getDlaType() == DLAType.HUDI) {
                 return ((HudiDlaTable) dlaTable).getHudiSchemaCacheValue(MvccUtil.getSnapshotFromContext(this))
                         .getSchema();
@@ -401,6 +420,9 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
             makeSureInitialized();
             // HMS can front snapshot-aware formats too; callers that pin a relation must not fall
             // back to the table's current schema merely because its catalog type is HMS.
+            if (dlaType == DLAType.PAIMON) {
+                return getPaimonReadTable().getFullSchema(snapshot);
+            }
             if (getDlaType() == DLAType.HUDI) {
                 return ((HudiDlaTable) dlaTable).getHudiSchemaCacheValue(snapshot).getSchema();
             } else if (getDlaType() == DLAType.ICEBERG) {
@@ -415,6 +437,9 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
     public Optional<SchemaCacheValue> getSchemaCacheValue() {
         return withMissingTableRepair(() -> {
             makeSureInitialized();
+            if (dlaType == DLAType.PAIMON) {
+                return getPaimonReadTable().getSchemaCacheValue();
+            }
             if (dlaType == DLAType.HUDI) {
                 return Optional.of(
                         ((HudiDlaTable) dlaTable).getHudiSchemaCacheValue(MvccUtil.getSnapshotFromContext(this)));
@@ -432,6 +457,9 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
 
     public List<Type> getPartitionColumnTypes(Optional<MvccSnapshot> snapshot) {
         makeSureInitialized();
+        if (dlaType == DLAType.PAIMON) {
+            return getPartitionColumns(snapshot).stream().map(Column::getType).collect(Collectors.toList());
+        }
         if (getDlaType() == DLAType.HUDI) {
             return ((HudiDlaTable) dlaTable).getHudiSchemaCacheValue(snapshot).getPartitionColTypes();
         }
@@ -472,9 +500,8 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
 
     @Override
     public boolean supportsLatestSnapshotPreload() {
-        // HMSExternalTable may represent Hive, Hudi, or Iceberg tables.
-        // Only snapshot-aware table types should preload latest snapshot metadata.
-        return getDlaType() == DLAType.HUDI || getDlaType() == DLAType.ICEBERG;
+        DLAType type = getDlaType();
+        return type == DLAType.HUDI || type == DLAType.ICEBERG || type == DLAType.PAIMON;
     }
 
     @Override
@@ -561,6 +588,9 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
 
     @Override
     public Map<String, PartitionItem> getNameToPartitionItems(Optional<MvccSnapshot> snapshot) {
+        if (getDlaType() == DLAType.PAIMON) {
+            return getPaimonReadTable().getNameToPartitionItems(snapshot);
+        }
         if (getDlaType() == DLAType.HUDI && snapshot.filter(HudiMvccSnapshot.class::isInstance).isPresent()) {
             // Hudi binding already resolved the timeline; reuse its frozen partition values so
             // schema, partition pruning, and split planning stay on one metadata generation.
@@ -581,6 +611,9 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
     }
 
     public Map<String, PartitionItem> getNameToPartitionItems() {
+        if (getDlaType() == DLAType.PAIMON) {
+            return getPaimonReadTable().getNameToPartitionItems(MvccUtil.getSnapshotFromContext(this));
+        }
         if (CollectionUtils.isEmpty(this.getPartitionColumns())) {
             return Collections.emptyMap();
         }
@@ -736,6 +769,10 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
     @Override
     public BaseAnalysisTask createAnalysisTask(AnalysisInfo info) {
         makeSureInitialized();
+        // Paimon partitions need not be registered in HMS, so HMS partition analysis can miss all rows.
+        if (dlaType == DLAType.PAIMON) {
+            return getPaimonReadTable().createAnalysisTask(info);
+        }
         return new HMSAnalysisTask(info);
     }
 
@@ -873,6 +910,9 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
     @Override
     public Optional<SchemaCacheValue> initSchema(SchemaCacheKey key) {
         makeSureInitialized();
+        if (dlaType == DLAType.PAIMON) {
+            return getPaimonReadTable().initSchema(key);
+        }
         if (dlaType.equals(DLAType.ICEBERG)) {
             return initIcebergSchema(key);
         } else if (dlaType.equals(DLAType.HUDI)) {
@@ -963,6 +1003,9 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
 
     private long fetchRowCountInternal(boolean fillMetaCache) {
         makeSureInitialized();
+        if (dlaType == DLAType.PAIMON) {
+            return getPaimonReadTable().fetchRowCount();
+        }
         // Get row count from hive metastore property.
         long rowCount = getRowCountFromExternalSource();
         // Only hive table supports estimate row count by listing file.
@@ -1223,6 +1266,9 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
 
     @Override
     public long getNewestUpdateVersionOrTime() {
+        if (getDlaType() == DLAType.PAIMON) {
+            return getPaimonReadTable().getNewestUpdateVersionOrTime();
+        }
         HiveExternalMetaCache.HivePartitionValues hivePartitionValues = getHivePartitionValues(
                 MvccUtil.getSnapshotFromContext(this));
         HiveExternalMetaCache cache = Env.getCurrentEnv().getExtMetaCacheMgr()
@@ -1371,6 +1417,9 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
     @Override
     public boolean isPartitionedTable() {
         makeSureInitialized();
+        if (dlaType == DLAType.PAIMON) {
+            return getPaimonReadTable().isPartitionedTable();
+        }
         return !isView() && remoteTable.getPartitionKeysSize() > 0;
     }
 
@@ -1381,6 +1430,9 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
     @Override
     public MvccSnapshot loadSnapshot(Optional<TableSnapshot> tableSnapshot, Optional<TableScanParams> scanParams) {
         return withMissingTableRepair(() -> {
+            if (getDlaType() == DLAType.PAIMON) {
+                return getPaimonReadTable().loadSnapshot(tableSnapshot, scanParams);
+            }
             if (getDlaType() == DLAType.HUDI) {
                 return HudiUtils.getHudiMvccSnapshot(tableSnapshot, this);
             } else if (getDlaType() == DLAType.ICEBERG) {
@@ -1417,6 +1469,8 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
     public Map<String, SysTable> getSupportedSysTables() {
         makeSureInitialized();
         switch (dlaType) {
+            case PAIMON:
+                return getPaimonReadTable().getSupportedSysTables();
             case HIVE:
                 return PartitionsSysTable.HIVE_SUPPORTED_SYS_TABLES;
             case ICEBERG:

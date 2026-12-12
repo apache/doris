@@ -20,9 +20,13 @@ package org.apache.doris.datasource.hive;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 import org.apache.doris.datasource.ExternalMetaCacheMgr;
+import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.hudi.HudiExternalMetaCache;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 
+import org.apache.paimon.catalog.Catalog;
+import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.table.Table;
 import org.junit.Assert;
 import org.junit.Test;
 import org.mockito.MockedStatic;
@@ -78,6 +82,36 @@ public class HMSExternalCatalogLifecycleTest {
             Assert.assertSame(catalog.authenticator, runtime.getAuthenticator());
             Assert.assertSame(fsViewGeneration, runtime.getFsViewGeneration());
             catalog.resetToUninitialized(false);
+        }
+    }
+
+    @Test
+    public void testPaimonReaderUsesRemoteNamesAndClosesOnlyTheInitializedClient() throws Exception {
+        HMSExternalCatalog catalog = Mockito.spy(new TestCatalog());
+        Mockito.doNothing().when(catalog).makeSureInitialized();
+        Catalog sdk = Mockito.mock(Catalog.class);
+        Mockito.doReturn(sdk).when(catalog).createPaimonHiveCatalog();
+        NameMapping names = new NameMapping(catalog.getId(), "local_db", "local_table", "remote_db", "remote_table");
+        Identifier main = Identifier.create("remote_db", "remote_table");
+        Identifier branch = new Identifier("remote_db", "remote_table", "audit", null);
+        Table mainTable = Mockito.mock(Table.class);
+        Table branchTable = Mockito.mock(Table.class);
+        Mockito.when(sdk.getTable(main)).thenReturn(mainTable);
+        Mockito.when(sdk.getTable(branch)).thenReturn(branchTable);
+
+        Env env = Mockito.mock(Env.class);
+        Mockito.when(env.getAccessManager()).thenReturn(Mockito.mock(AccessControllerManager.class));
+        Mockito.when(env.getExtMetaCacheMgr()).thenReturn(Mockito.mock(ExternalMetaCacheMgr.class));
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            catalog.invalidatePaimonCatalog();
+            Mockito.verify(catalog, Mockito.never()).createPaimonHiveCatalog();
+            Assert.assertSame(mainTable, catalog.reloadPaimonTable(names));
+            Assert.assertSame(branchTable, catalog.getPaimonTable(names, "audit", null));
+            Mockito.verify(catalog).createPaimonHiveCatalog();
+            catalog.onClose();
+            catalog.onClose();
+            Mockito.verify(sdk).close();
         }
     }
 

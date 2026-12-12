@@ -23,12 +23,51 @@ import org.apache.doris.datasource.ExternalMetaCacheMgr;
 
 import mockit.Mock;
 import mockit.MockUp;
+import org.apache.hadoop.hive.metastore.api.StorageDescriptor;
+import org.apache.hadoop.hive.metastore.api.Table;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.util.Arrays;
 import java.util.Optional;
 
 public class HiveMetadataOpsTest {
+    @Test
+    public void testForceDropRefusesPaimonBeforeDroppingHiveSibling() throws Exception {
+        HMSExternalCatalog catalog = Mockito.mock(HMSExternalCatalog.class);
+        HMSExternalDatabase db = Mockito.mock(HMSExternalDatabase.class);
+        HMSCachedClient client = Mockito.mock(HMSCachedClient.class);
+        HMSExternalTable hive = Mockito.mock(HMSExternalTable.class);
+        HMSExternalTable paimon = Mockito.mock(HMSExternalTable.class);
+        Mockito.doReturn(db).when(catalog).getDbNullable("db");
+        Mockito.when(db.getRemoteName()).thenReturn("db");
+        Mockito.doReturn(hive).when(db).getTableOrDdlException("a_hive");
+        Mockito.doReturn(paimon).when(db).getTableOrDdlException("z_paimon");
+        Mockito.when(hive.getRemoteDbName()).thenReturn("db");
+        Mockito.when(hive.getRemoteName()).thenReturn("a_hive");
+        Mockito.when(paimon.getRemoteDbName()).thenReturn("db");
+        Mockito.when(paimon.getRemoteName()).thenReturn("z_paimon");
+        Mockito.when(client.getAllTables("db")).thenReturn(Arrays.asList("a_hive", "z_paimon"));
+        Mockito.when(client.tableExists("db", "a_hive")).thenReturn(true);
+        Mockito.when(client.tableExists("db", "z_paimon")).thenReturn(true);
+        Mockito.when(client.getTable("db", "a_hive")).thenReturn(new Table());
+        Table remote = new Table();
+        StorageDescriptor descriptor = new StorageDescriptor();
+        descriptor.setInputFormat("org.apache.paimon.hive.mapred.PaimonInputFormat");
+        descriptor.setOutputFormat("org.apache.paimon.hive.mapred.PaimonOutputFormat");
+        remote.setSd(descriptor);
+        Mockito.when(client.getTable("db", "z_paimon")).thenReturn(remote);
+
+        HiveMetadataOps ops = new HiveMetadataOps(catalog, client);
+        RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
+                () -> ops.dropDbImplWithResolvedName("db", false, true));
+        Assertions.assertTrue(failure.getMessage().contains("Use a Paimon catalog"));
+        Mockito.verify(client, Mockito.never()).dropTable(Mockito.anyString(), Mockito.anyString());
+        Mockito.verify(client, Mockito.never()).dropDatabase(Mockito.anyString());
+        Mockito.verify(db, Mockito.never()).unregisterTable(Mockito.anyString());
+    }
+
     @Test
     @SuppressWarnings("unchecked")
     public void testAlternateCaseCreateResetsWarmDatabaseTableNames() {

@@ -20,6 +20,7 @@ package org.apache.doris.datasource.paimon;
 import org.apache.doris.analysis.TableScanParams;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.SchemaCacheKey;
@@ -91,8 +92,8 @@ public class PaimonSysExternalTable extends ExternalTable {
         super(generateSysTableId(sourceTable.getId(), sysTableType),
                 sourceTable.getName() + "$" + sysTableType,
                 sourceTable.getRemoteName() + "$" + sysTableType,
-                (PaimonExternalCatalog) sourceTable.getCatalog(),
-                (PaimonExternalDatabase) sourceTable.getDatabase(),
+                sourceTable.getCatalog(),
+                (ExternalDatabase<?>) sourceTable.getDatabase(),
                 TableIf.TableType.PAIMON_EXTERNAL_TABLE);
         this.sourceTable = sourceTable;
         this.sysTableType = sysTableType;

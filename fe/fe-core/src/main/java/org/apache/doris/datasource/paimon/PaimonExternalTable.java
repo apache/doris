@@ -26,9 +26,13 @@ import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.datasource.CacheException;
+import org.apache.doris.datasource.ExternalCatalog;
+import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.SchemaCacheKey;
 import org.apache.doris.datasource.SchemaCacheValue;
+import org.apache.doris.datasource.hive.HMSExternalCatalog;
+import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccUtil;
@@ -80,9 +84,21 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
 
     private static final Logger LOG = LogManager.getLogger(PaimonExternalTable.class);
 
-    public PaimonExternalTable(long id, String name, String remoteName, PaimonExternalCatalog catalog,
-            PaimonExternalDatabase db) {
+    private transient HMSExternalTable hmsLookupOwner;
+
+    public PaimonExternalTable(long id, String name, String remoteName, ExternalCatalog catalog,
+            ExternalDatabase<?> db) {
         super(id, name, remoteName, catalog, db, TableType.PAIMON_EXTERNAL_TABLE);
+    }
+
+    public PaimonExternalTable(HMSExternalTable source) {
+        this(source.getId(), source.getName(), source.getRemoteName(), source.getCatalog(), source.getDb());
+        hmsLookupOwner = source;
+    }
+
+    @Override
+    protected ExternalTable getLookupOwner() {
+        return hmsLookupOwner == null ? this : hmsLookupOwner;
     }
 
     @Override
@@ -91,7 +107,8 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
     }
 
     public String getPaimonCatalogType() {
-        return ((PaimonExternalCatalog) catalog).getCatalogType();
+        return catalog instanceof HMSExternalCatalog ? PaimonExternalCatalog.PAIMON_HMS
+                : ((PaimonExternalCatalog) catalog).getCatalogType();
     }
 
     protected synchronized void makeSureInitialized() {
@@ -223,7 +240,7 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
             try {
                 Table baseTable = getBasePaimonTable();
                 String branch = PaimonUtil.resolvePaimonBranch(scanParams.get(), baseTable);
-                Table table = ((PaimonExternalCatalog) catalog).getPaimonTable(getOrBuildNameMapping(), branch, null);
+                Table table = ((PaimonCatalogAccess) catalog).getPaimonTable(getOrBuildNameMapping(), branch, null);
                 Optional<Snapshot> latestSnapshot = table.latestSnapshot();
                 long latestSnapshotId = PaimonSnapshot.INVALID_SNAPSHOT_ID;
                 if (latestSnapshot.isPresent()) {

@@ -394,17 +394,22 @@ public class ExternalTable implements TableIf, Writable, GsonPostProcessable {
         return Optional.empty();
     }
 
+    protected ExternalTable getLookupOwner() {
+        return this;
+    }
+
     /**
      * Guard a table-level read with this table's retained lookup identity. Synthetic readers must
-     * invoke this on their source table; partition/selector absence must not retire that source.
+     * retain their source table as the lookup owner; partition/selector absence must not retire that source.
      */
     public <R> R withMissingTableRepair(Supplier<R> read) {
         // Metadata validators can enter a schema read under this monitor. Repair only after
         // an outer unlocked entry point has unwound it, preserving catalog -> table lock order.
-        if (Thread.holdsLock(this)) {
+        ExternalTable owner = getLookupOwner();
+        if (Thread.holdsLock(this) || (owner != this && Thread.holdsLock(owner))) {
             return read.get();
         }
-        Optional<Runnable> observation = db.observeTableLookup(this);
+        Optional<Runnable> observation = db.observeTableLookup(owner);
         try {
             return read.get();
         } catch (RuntimeException failure) {
