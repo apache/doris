@@ -1643,6 +1643,361 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
                 tbl.getIndexes().stream().map(Index::getIndexName).collect(Collectors.toList()));
     }
 
+    private enum AddIndexPath { LIGHT, LIGHT_AND_BUILD, HEAVY }
+
+    private OlapTable createBuildModeTable(String tableName) throws Exception {
+        dropTable("test." + tableName, false);
+        createTable("CREATE TABLE test." + tableName + " (\n"
+                + "k1 INT,\n"
+                + "v1 STRING,\n"
+                + "v2 STRING,\n"
+                + "v3 STRING\n"
+                + ") ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1)\n"
+                + "PARTITION BY RANGE(k1) (PARTITION p1 VALUES LESS THAN (\"10\"),"
+                + " PARTITION p2 VALUES LESS THAN (\"20\"))\n"
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        return (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+    }
+
+    // Runs one ALTER that adds the given indexes and checks how it ran: a light change publishes the indexes
+    // at once, a light change with build also submits one build job per partition for indexesToBuild, and a
+    // heavy change runs a schema change job that rewrites the existing data.
+    private void assertAddIndexRuns(OlapTable tbl, String sql, AddIndexPath path, List<String> addedIndexes,
+            List<String> indexesToBuild) throws Exception {
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        Set<Long> alterJobIdsBefore = Sets.newHashSet(handler.getAlterJobsV2().keySet());
+        Set<Long> indexJobIdsBefore = Sets.newHashSet(handler.getIndexChangeJobs().keySet());
+
+        alterTable(sql, connectContext);
+        jobSize++;
+
+        List<AlterJobV2> newJobs = handler.getAlterJobsV2().values().stream()
+                .filter(job -> job.getTableId() == tbl.getId() && !alterJobIdsBefore.contains(job.getJobId()))
+                .collect(Collectors.toList());
+        List<IndexChangeJob> newIndexJobs = handler.getIndexChangeJobs().values().stream()
+                .filter(job -> !indexJobIdsBefore.contains(job.getJobId()))
+                .collect(Collectors.toList());
+        Assertions.assertEquals(1, newJobs.size(), sql);
+        if (path == AddIndexPath.HEAVY) {
+            Assertions.assertEquals(OlapTable.OlapTableState.SCHEMA_CHANGE, tbl.getState(), sql);
+            Assertions.assertTrue(newIndexJobs.isEmpty(), sql);
+            waitAlterJobDone(handler.getAlterJobsV2());
+        } else {
+            Assertions.assertEquals(OlapTable.OlapTableState.NORMAL, tbl.getState(), sql);
+            Assertions.assertEquals(AlterJobV2.JobState.FINISHED, newJobs.get(0).getJobState(), sql);
+        }
+        for (String indexName : addedIndexes) {
+            Assertions.assertTrue(tbl.getIndexes().stream().anyMatch(idx -> idx.getIndexName().equals(indexName)),
+                    sql + " should add " + indexName);
+        }
+        if (path == AddIndexPath.LIGHT) {
+            Assertions.assertTrue(newIndexJobs.isEmpty(), sql);
+        }
+        if (path == AddIndexPath.LIGHT_AND_BUILD) {
+            List<Index> built = tbl.getIndexes().stream()
+                    .filter(idx -> indexesToBuild.contains(idx.getIndexName())).collect(Collectors.toList());
+            List<Index> notBuilt = tbl.getIndexes().stream()
+                    .filter(idx -> !indexesToBuild.contains(idx.getIndexName())).collect(Collectors.toList());
+            Assertions.assertEquals(indexesToBuild.size(), built.size(), sql);
+            Assertions.assertEquals(Sets.newHashSet(tbl.getPartitionNames()), newIndexJobs.stream()
+                    .map(IndexChangeJob::getPartitionName).collect(Collectors.toSet()), sql);
+            Assertions.assertEquals(tbl.getPartitionNames().size(), newIndexJobs.size(), sql);
+            for (IndexChangeJob job : newIndexJobs) {
+                Assertions.assertEquals(tbl.getId(), job.getTableId());
+                Assertions.assertTrue(job.getAlterInvertedIndexesInfo().startsWith("[ADD "), sql);
+                for (Index index : built) {
+                    Assertions.assertTrue(job.hasAlterInvertedIndex(Lists.newArrayList(index)), sql);
+                }
+                Assertions.assertFalse(job.hasAlterInvertedIndex(notBuilt), sql);
+            }
+        }
+    }
+
+    @Test
+    public void testAddIndexBuildDeferred() throws Exception {
+        OlapTable tbl = createBuildModeTable("sc_build_deferred");
+        String alter = "ALTER TABLE test.sc_build_deferred ";
+        boolean enableAddIndexForNewData = connectContext.getSessionVariable().isEnableAddIndexForNewData();
+        connectContext.getSessionVariable().setEnableAddIndexForNewData(false);
+        try {
+            // BUILD DEFERRED only changes metadata, whatever the session variable says.
+            assertAddIndexRuns(tbl, alter + "ADD INDEX idx_v1 (v1) USING INVERTED PROPERTIES ('parser' = 'english')"
+                    + " BUILD DEFERRED", AddIndexPath.LIGHT, Lists.newArrayList("idx_v1"), Lists.newArrayList());
+            assertAddIndexRuns(tbl, alter + "ADD INDEX ngram_v2 (v2) USING NGRAM_BF"
+                    + " PROPERTIES ('gram_size' = '3', 'bf_size' = '256') BUILD DEFERRED",
+                    AddIndexPath.LIGHT, Lists.newArrayList("ngram_v2"), Lists.newArrayList());
+            assertAddIndexRuns(tbl, "CREATE INDEX bf_v3 ON test.sc_build_deferred (v3) USING BLOOMFILTER"
+                    + " BUILD DEFERRED", AddIndexPath.LIGHT, Lists.newArrayList("bf_v3"), Lists.newArrayList());
+        } finally {
+            connectContext.getSessionVariable().setEnableAddIndexForNewData(enableAddIndexForNewData);
+        }
+    }
+
+    @Test
+    public void testAddIndexBuildDeferredRejected() throws Exception {
+        OlapTable tbl = createBuildModeTable("sc_build_deferred_rejected");
+        String alter = "ALTER TABLE test.sc_build_deferred_rejected ";
+        int schemaVersion = tbl.getIndexMetaByIndexId(tbl.getBaseIndexId()).getSchemaVersion();
+        boolean enableAddIndexForNewData = connectContext.getSessionVariable().isEnableAddIndexForNewData();
+        connectContext.getSessionVariable().setEnableAddIndexForNewData(false);
+        try {
+            // A deferred index can not ride on a statement that rewrites or changes the existing data.
+            for (String clauses : Lists.newArrayList(
+                    "ADD COLUMN x INT, ADD INDEX idx_v1 (v1) USING INVERTED BUILD DEFERRED",
+                    "ADD INDEX idx_v1 (v1) USING INVERTED BUILD DEFERRED,"
+                            + " ADD INDEX ngram_v2 (v2) USING NGRAM_BF PROPERTIES ('gram_size' = '3', 'bf_size' = '256')",
+                    "ADD INDEX idx_v1 (v1) USING INVERTED BUILD DEFERRED,"
+                            + " ADD INDEX bf_v2 (v2) USING BLOOMFILTER BUILD IMMEDIATE")) {
+                Exception e = Assertions.assertThrows(Exception.class,
+                        () -> alterTable(alter + clauses, connectContext), clauses);
+                Assertions.assertTrue(e.getMessage().contains("BUILD DEFERRED can not be combined"), e.getMessage());
+            }
+        } finally {
+            connectContext.getSessionVariable().setEnableAddIndexForNewData(enableAddIndexForNewData);
+        }
+
+        boolean enableLightIndexChange = Config.enable_light_index_change;
+        Config.enable_light_index_change = false;
+        try {
+            Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(
+                    alter + "ADD INDEX idx_v1 (v1) USING INVERTED BUILD DEFERRED", connectContext));
+            Assertions.assertTrue(e.getMessage().contains("BUILD DEFERRED requires enable_light_index_change=true"),
+                    e.getMessage());
+        } finally {
+            Config.enable_light_index_change = enableLightIndexChange;
+        }
+
+        Assertions.assertNull(tbl.getColumn("x"));
+        Assertions.assertTrue(tbl.getIndexes().isEmpty());
+        Assertions.assertEquals(schemaVersion, tbl.getIndexMetaByIndexId(tbl.getBaseIndexId()).getSchemaVersion());
+    }
+
+    @Test
+    public void testAddIndexBuildImmediateRejectsVariantColumn() throws Exception {
+        dropTable("test.sc_build_immediate_variant", false);
+        createTable("CREATE TABLE test.sc_build_immediate_variant (k1 INT, v VARIANT) ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable tbl = (OlapTable) db.getTableOrMetaException("sc_build_immediate_variant", Table.TableType.OLAP);
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        int indexChangeJobCount = handler.getIndexChangeJobs().size();
+
+        // BUILD INDEX can not build an index on a VARIANT column, so IMMEDIATE must not publish one.
+        Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(
+                "ALTER TABLE test.sc_build_immediate_variant ADD INDEX idx_v (v) USING INVERTED"
+                        + " PROPERTIES ('parser' = 'english') BUILD IMMEDIATE", connectContext));
+        Assertions.assertTrue(e.getMessage().contains(
+                "BUILD IMMEDIATE is not supported for index idx_v on VARIANT column v"), e.getMessage());
+        Assertions.assertTrue(tbl.getIndexes().isEmpty());
+        Assertions.assertEquals(indexChangeJobCount, handler.getIndexChangeJobs().size());
+
+        // BUILD DEFERRED still adds it for new data.
+        assertAddIndexRuns(tbl, "ALTER TABLE test.sc_build_immediate_variant ADD INDEX idx_v (v) USING INVERTED"
+                + " PROPERTIES ('parser' = 'english') BUILD DEFERRED", AddIndexPath.LIGHT,
+                Lists.newArrayList("idx_v"), Lists.newArrayList());
+    }
+
+    @Test
+    public void testAddIndexBuildImmediateOnVariantColumnNextToHeavyIndexRunsHeavy() throws Exception {
+        dropTable("test.sc_build_immediate_variant_heavy", false);
+        createTable("CREATE TABLE test.sc_build_immediate_variant_heavy (k1 INT, v VARIANT, s STRING) ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable tbl = (OlapTable) db.getTableOrMetaException("sc_build_immediate_variant_heavy",
+                Table.TableType.OLAP);
+
+        // The NGRAM_BF index makes the statement one heavy schema change, which submits no BUILD INDEX jobs, so the
+        // BUILD INDEX checks of the VARIANT index do not apply.
+        assertAddIndexRuns(tbl, "ALTER TABLE test.sc_build_immediate_variant_heavy ADD INDEX iv (v) USING INVERTED"
+                + " PROPERTIES ('parser' = 'english') BUILD IMMEDIATE, ADD INDEX ng (s) USING NGRAM_BF"
+                + " PROPERTIES ('gram_size' = '3', 'bf_size' = '256') BUILD IMMEDIATE", AddIndexPath.HEAVY,
+                Lists.newArrayList("iv", "ng"), Lists.newArrayList());
+    }
+
+    @Test
+    public void testCreateIndexIfNotExistsWithBuildModeStaysNoOp() throws Exception {
+        OlapTable tbl = createBuildModeTable("sc_build_mode_if_not_exists");
+        String sql = "CREATE INDEX IF NOT EXISTS idx_v1 ON test.sc_build_mode_if_not_exists (v1) USING INVERTED"
+                + " BUILD DEFERRED";
+        assertAddIndexRuns(tbl, sql, AddIndexPath.LIGHT, Lists.newArrayList("idx_v1"), Lists.newArrayList());
+
+        // The index exists, so the repeated statement does nothing, whatever the build clause would need.
+        boolean enableLightIndexChange = Config.enable_light_index_change;
+        Config.enable_light_index_change = false;
+        try {
+            alterTable(sql, connectContext);
+        } finally {
+            Config.enable_light_index_change = enableLightIndexChange;
+        }
+        Assertions.assertEquals(1, tbl.getIndexes().size());
+    }
+
+    @Test
+    public void testAddAnnIndexBuildImmediate() throws Exception {
+        String addAnn = "ADD INDEX idx_ann (embedding) USING ANN PROPERTIES"
+                + " ('index_type' = 'hnsw', 'metric_type' = 'l2_distance', 'dim' = '4') BUILD IMMEDIATE";
+
+        // Alone, it adds the index and builds the existing data with BUILD INDEX jobs.
+        OlapTable alone = createAnnTable("sc_build_immediate_ann");
+        assertAddIndexRuns(alone, "ALTER TABLE test.sc_build_immediate_ann " + addAnn, AddIndexPath.LIGHT_AND_BUILD,
+                Lists.newArrayList("idx_ann"), Lists.newArrayList("idx_ann"));
+
+        // Next to another clause, or to another index that needs it, the statement runs one heavy schema change.
+        OlapTable withColumn = createAnnTable("sc_build_immediate_ann_column");
+        assertAddIndexRuns(withColumn, "ALTER TABLE test.sc_build_immediate_ann_column ADD COLUMN x INT, " + addAnn,
+                AddIndexPath.HEAVY, Lists.newArrayList("idx_ann"), Lists.newArrayList());
+        OlapTable withNgram = createAnnTable("sc_build_immediate_ann_ngram");
+        assertAddIndexRuns(withNgram, "ALTER TABLE test.sc_build_immediate_ann_ngram ADD INDEX ngram_msg (msg)"
+                + " USING NGRAM_BF PROPERTIES ('gram_size' = '3', 'bf_size' = '256'), " + addAnn,
+                AddIndexPath.HEAVY, Lists.newArrayList("idx_ann", "ngram_msg"), Lists.newArrayList());
+    }
+
+    private OlapTable createAnnTable(String tableName) throws Exception {
+        dropTable("test." + tableName, false);
+        createTable("CREATE TABLE test." + tableName + " (k1 INT, embedding ARRAY<FLOAT> NOT NULL, msg STRING)"
+                + " ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        return (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+    }
+
+    @Test
+    public void testAddNgramBfIndexBuildModesLocally() throws Exception {
+        OlapTable tbl = createBuildModeTable("sc_build_immediate_ngram");
+        String alter = "ALTER TABLE test.sc_build_immediate_ngram ";
+
+        // BUILD INDEX can not build it, so BUILD IMMEDIATE runs the heavy schema change, as an ADD INDEX without
+        // the clause does.
+        assertAddIndexRuns(tbl, alter + "ADD INDEX ngram_v1 (v1) USING NGRAM_BF PROPERTIES ('gram_size' = '3',"
+                + " 'bf_size' = '256') BUILD IMMEDIATE", AddIndexPath.HEAVY, Lists.newArrayList("ngram_v1"),
+                Lists.newArrayList());
+        // BUILD DEFERRED adds it for new data.
+        assertAddIndexRuns(tbl, alter + "ADD INDEX ngram_v2 (v2) USING NGRAM_BF PROPERTIES ('gram_size' = '3',"
+                + " 'bf_size' = '256') BUILD DEFERRED", AddIndexPath.LIGHT, Lists.newArrayList("ngram_v2"),
+                Lists.newArrayList());
+    }
+
+    @Test
+    public void testAddIndexBuildImmediateOnRollupColumnBuildsBaseTablets() throws Exception {
+        dropTable("test.sc_build_immediate_rollup", false);
+        createTable("CREATE TABLE test.sc_build_immediate_rollup (k1 INT, v1 VARCHAR(64), v2 VARCHAR(64))"
+                + " ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "ROLLUP (r1 (v1, k1))\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable tbl = (OlapTable) db.getTableOrMetaException("sc_build_immediate_rollup", Table.TableType.OLAP);
+
+        // Like BUILD INDEX, BUILD IMMEDIATE builds the index on the base tablets only, also when a rollup holds
+        // the column.
+        assertAddIndexRuns(tbl, "ALTER TABLE test.sc_build_immediate_rollup ADD INDEX idx_v1 (v1) USING INVERTED"
+                + " BUILD IMMEDIATE", AddIndexPath.LIGHT_AND_BUILD, Lists.newArrayList("idx_v1"),
+                Lists.newArrayList("idx_v1"));
+        List<IndexChangeJob> jobs = Env.getCurrentEnv().getSchemaChangeHandler().getIndexChangeJobs().values()
+                .stream().filter(job -> job.getTableId() == tbl.getId()).collect(Collectors.toList());
+        Assertions.assertFalse(jobs.isEmpty());
+        for (IndexChangeJob job : jobs) {
+            Assertions.assertEquals(tbl.getBaseIndexId(), job.getOriginIndexId());
+        }
+    }
+
+    @Test
+    public void testAddIndexBuildImmediateOnSniiTableWithVariantIndexBuildsWithJobs() throws Exception {
+        dropTable("test.sc_build_immediate_snii_variant", false);
+        createTable("CREATE TABLE test.sc_build_immediate_snii_variant (k1 INT, s STRING, v VARIANT,"
+                + " INDEX iv (v) USING INVERTED PROPERTIES ('parser' = 'english')) ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true',"
+                + " 'inverted_index_storage_format' = 'SNII');");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable tbl = (OlapTable) db.getTableOrMetaException("sc_build_immediate_snii_variant",
+                Table.TableType.OLAP);
+        // BUILD IMMEDIATE submits BUILD INDEX jobs here as well, so it shares the limits of BUILD INDEX on SNII tables.
+        assertAddIndexRuns(tbl, "ALTER TABLE test.sc_build_immediate_snii_variant ADD INDEX is1 (s) USING INVERTED"
+                + " BUILD IMMEDIATE", AddIndexPath.LIGHT_AND_BUILD, Lists.newArrayList("is1"),
+                Lists.newArrayList("is1"));
+    }
+
+    @Test
+    public void testAddIndexBuildImmediateWithStoragePolicyBuildsWithJobs() throws Exception {
+        boolean enableStoragePolicy = Config.enable_storage_policy;
+        Config.enable_storage_policy = true;
+        try {
+            executeSql("CREATE RESOURCE IF NOT EXISTS \"sc_build_immediate_resource\" PROPERTIES("
+                    + "\"type\"=\"s3\", \"AWS_REGION\"=\"bj\", \"AWS_ENDPOINT\"=\"bj.s3.example\","
+                    + "\"AWS_ROOT_PATH\"=\"path/to/root\", \"AWS_SECRET_KEY\"=\"sk\", \"AWS_ACCESS_KEY\"=\"ak\","
+                    + "\"AWS_BUCKET\"=\"test-bucket\", \"s3_validity_check\"=\"false\")");
+            executeSql("CREATE STORAGE POLICY IF NOT EXISTS sc_build_immediate_policy PROPERTIES("
+                    + "\"storage_resource\"=\"sc_build_immediate_resource\","
+                    + "\"cooldown_datetime\"=\"2999-01-01 00:00:00\")");
+            dropTable("test.sc_build_immediate_cooled", false);
+            createTable("CREATE TABLE test.sc_build_immediate_cooled (k1 INT, v1 STRING) ENGINE=OLAP\n"
+                    + "DUPLICATE KEY(k1)\n"
+                    + "PARTITION BY RANGE(k1) (PARTITION p1 VALUES LESS THAN (\"10\"),"
+                    + " PARTITION p2 VALUES LESS THAN (\"20\"))\n"
+                    + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                    + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true',"
+                    + " 'storage_policy' = 'sc_build_immediate_policy');");
+            Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+            OlapTable tbl = (OlapTable) db.getTableOrMetaException("sc_build_immediate_cooled", Table.TableType.OLAP);
+
+            // BUILD IMMEDIATE submits BUILD INDEX jobs here as well, so it shares the limits of BUILD INDEX on data
+            // that cooled to remote storage.
+            assertAddIndexRuns(tbl, "ALTER TABLE test.sc_build_immediate_cooled ADD INDEX idx_v1 (v1) USING INVERTED"
+                    + " BUILD IMMEDIATE", AddIndexPath.LIGHT_AND_BUILD, Lists.newArrayList("idx_v1"),
+                    Lists.newArrayList("idx_v1"));
+        } finally {
+            Config.enable_storage_policy = enableStoragePolicy;
+        }
+    }
+
+    @Test
+    public void testAddIndexBuildImmediate() throws Exception {
+        boolean enableAddIndexForNewData = connectContext.getSessionVariable().isEnableAddIndexForNewData();
+        connectContext.getSessionVariable().setEnableAddIndexForNewData(true);
+        try {
+            // Where adding an index is light by default, IMMEDIATE also builds every partition's existing data.
+            OlapTable built = createBuildModeTable("sc_build_immediate_jobs");
+            assertAddIndexRuns(built, "ALTER TABLE test.sc_build_immediate_jobs ADD INDEX idx_v1 (v1) USING INVERTED"
+                    + " PROPERTIES ('parser' = 'english') BUILD IMMEDIATE",
+                    AddIndexPath.LIGHT_AND_BUILD, Lists.newArrayList("idx_v1"), Lists.newArrayList("idx_v1"));
+            // Only the IMMEDIATE index of a statement gets build jobs.
+            assertAddIndexRuns(built, "ALTER TABLE test.sc_build_immediate_jobs"
+                    + " ADD INDEX idx_v2 (v2) USING INVERTED BUILD DEFERRED,"
+                    + " ADD INDEX idx_v3 (v3) USING INVERTED BUILD IMMEDIATE",
+                    AddIndexPath.LIGHT_AND_BUILD, Lists.newArrayList("idx_v2", "idx_v3"),
+                    Lists.newArrayList("idx_v3"));
+
+            // Where adding an index is heavy by default, IMMEDIATE keeps the heavy schema change.
+            OlapTable heavy = createBuildModeTable("sc_build_immediate_heavy");
+            assertAddIndexRuns(heavy, "CREATE INDEX bf_v1 ON test.sc_build_immediate_heavy (v1) USING BLOOMFILTER"
+                    + " BUILD IMMEDIATE", AddIndexPath.HEAVY, Lists.newArrayList("bf_v1"), Lists.newArrayList());
+            // Combined with a column change, the statement runs as one heavy schema change.
+            assertAddIndexRuns(heavy, "ALTER TABLE test.sc_build_immediate_heavy ADD COLUMN x INT,"
+                    + " ADD INDEX idx_v2 (v2) USING INVERTED BUILD IMMEDIATE",
+                    AddIndexPath.HEAVY, Lists.newArrayList("idx_v2"), Lists.newArrayList());
+            Assertions.assertNotNull(heavy.getColumn("x"));
+
+            boolean enableLightIndexChange = Config.enable_light_index_change;
+            Config.enable_light_index_change = false;
+            try {
+                assertAddIndexRuns(heavy, "CREATE INDEX idx_v3 ON test.sc_build_immediate_heavy (v3) USING INVERTED"
+                        + " BUILD IMMEDIATE", AddIndexPath.HEAVY, Lists.newArrayList("idx_v3"),
+                        Lists.newArrayList());
+            } finally {
+                Config.enable_light_index_change = enableLightIndexChange;
+            }
+        } finally {
+            connectContext.getSessionVariable().setEnableAddIndexForNewData(enableAddIndexForNewData);
+        }
+    }
+
     @Test
     public void testIndexJobStatementsRejectedWhenLightIndexChangeDisabled() throws Exception {
         String tableName = "sc_index_job_light_change_off";

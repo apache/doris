@@ -483,7 +483,7 @@ createStatement
     | CREATE INDEX (IF NOT EXISTS)? name=identifier
         ON tableName=multipartIdentifier identifierList
         (USING indexType=(BLOOMFILTER | NGRAM_BF | INVERTED | ANN))?
-        properties=propertyClause? (COMMENT STRING_LITERAL)?                    #createIndex
+        properties=propertyClause? (COMMENT STRING_LITERAL)? buildMode?         #createIndex
     | CREATE WORKLOAD POLICY (IF NOT EXISTS)? name=identifierOrText
         (CONDITIONS LEFT_PAREN workloadPolicyConditions RIGHT_PAREN)?
         (ACTIONS LEFT_PAREN workloadPolicyActions RIGHT_PAREN)?
@@ -1069,7 +1069,7 @@ alterTableClause
     | RENAME ROLLUP name=identifier newName=identifier                              #renameRollupClause
     | RENAME PARTITION name=identifier newName=identifier                           #renamePartitionClause
     | RENAME COLUMN name=qualifiedName TO? newName=identifier                       #renameColumnClause
-    | ADD indexDef                                                                  #addIndexClause
+    | ADD indexDef buildMode?                                                       #addIndexClause
     | DROP INDEX (IF EXISTS)? name=identifier partitionSpec?                          #dropIndexClause
     | ENABLE FEATURE name=STRING_LITERAL (WITH properties=propertyClause)?          #enableFeatureClause
     | MODIFY DISTRIBUTION (DISTRIBUTED BY (HASH hashKeys=identifierList | RANDOM)

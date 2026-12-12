@@ -24,11 +24,13 @@ import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.UserException;
+import org.apache.doris.mtmv.MTMVRefreshEnum.BuildMode;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.Maps;
 
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * CreateIndexOp
@@ -41,12 +43,20 @@ public class CreateIndexOp extends AlterTableOp {
     private boolean alter;
     // index internal class
     private Index index;
+    // BUILD IMMEDIATE or BUILD DEFERRED of the statement; null when the statement has no BUILD clause.
+    private final BuildMode buildMode;
 
     public CreateIndexOp(TableNameInfo tableName, IndexDefinition indexDefinition, boolean alter) {
+        this(tableName, indexDefinition, alter, null);
+    }
+
+    public CreateIndexOp(TableNameInfo tableName, IndexDefinition indexDefinition, boolean alter,
+            BuildMode buildMode) {
         super(AlterOpType.SCHEMA_CHANGE);
         this.tableName = tableName;
         this.indexDef = indexDefinition;
         this.alter = alter;
+        this.buildMode = buildMode;
     }
 
     @Override
@@ -68,6 +78,10 @@ public class CreateIndexOp extends AlterTableOp {
 
     public TableNameInfo getTableName() {
         return tableName;
+    }
+
+    public Optional<BuildMode> getBuildMode() {
+        return Optional.ofNullable(buildMode);
     }
 
     @Override
@@ -105,10 +119,8 @@ public class CreateIndexOp extends AlterTableOp {
 
     @Override
     public String toSql() {
-        if (alter) {
-            return indexDef.toSql();
-        } else {
-            return "CREATE " + indexDef.toSql(tableName != null ? tableName.toSql() : null);
-        }
+        String sql = alter ? indexDef.toSql()
+                : "CREATE " + indexDef.toSql(tableName != null ? tableName.toSql() : null);
+        return buildMode == null ? sql : sql + " BUILD " + buildMode.name();
     }
 }

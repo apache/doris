@@ -18,10 +18,13 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.catalog.info.IndexType;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.io.Text;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -32,6 +35,36 @@ import java.util.List;
 import java.util.Map;
 
 public class IndexTest {
+
+    @Test
+    public void testBuildIndexSupported() {
+        Index tokenized = new Index(31, "tokenized", List.of("col"), IndexType.INVERTED,
+                Map.of("parser", "english"), "");
+        Index untokenized = new Index(32, "untokenized", List.of("col"), IndexType.INVERTED, Map.of(), "");
+        Index ann = new Index(33, "ann", List.of("col"), IndexType.ANN, Map.of(), "");
+        Index ngram = new Index(34, "ngram", List.of("col"), IndexType.NGRAM_BF,
+                Map.of("gram_size", "3", "bf_size", "256"), "");
+        Index bloomFilter = new Index(35, "bf", List.of("col"), IndexType.BLOOMFILTER, Map.of(), "");
+
+        // Local mode builds inverted and ANN indexes; bloom filter indexes have no build path.
+        Assertions.assertTrue(tokenized.isBuildIndexSupported(false));
+        Assertions.assertTrue(untokenized.isBuildIndexSupported(false));
+        Assertions.assertTrue(ann.isBuildIndexSupported(false));
+        Assertions.assertFalse(ngram.isBuildIndexSupported(false));
+        Assertions.assertFalse(bloomFilter.isBuildIndexSupported(false));
+
+        try (MockedStatic<Config> config = Mockito.mockStatic(Config.class, Mockito.CALLS_REAL_METHODS)) {
+            config.when(Config::isCloudMode).thenReturn(true);
+            config.when(Config::isNotCloudMode).thenReturn(false);
+            // Cloud mode builds a tokenized inverted index only in the SNII format.
+            Assertions.assertFalse(tokenized.isBuildIndexSupported(false));
+            Assertions.assertTrue(tokenized.isBuildIndexSupported(true));
+            Assertions.assertTrue(untokenized.isBuildIndexSupported(false));
+            Assertions.assertTrue(ann.isBuildIndexSupported(false));
+            Assertions.assertTrue(ngram.isBuildIndexSupported(false));
+            Assertions.assertFalse(bloomFilter.isBuildIndexSupported(false));
+        }
+    }
 
     @Test
     public void testInvertedIndexPhraseDefaultsFollowTokenization() {

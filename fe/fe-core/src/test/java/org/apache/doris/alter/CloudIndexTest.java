@@ -46,7 +46,9 @@ import org.apache.doris.cloud.rpc.MetaServiceProxy;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.mtmv.MTMVRefreshEnum.BuildMode;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.privilege.PrivPredicate;
@@ -652,6 +654,85 @@ public class CloudIndexTest {
         Assertions.assertEquals(OlapTableState.NORMAL, table.getState());
         // Verify the index properties
         Assertions.assertEquals("none", table.getIndexes().get(0).getProperties().get("parser"));
+    }
+
+    @Test
+    public void testCloudAddIndexBuildDeferred() throws Exception {
+        CatalogTestUtil.createDupTable(db);
+        OlapTable table = (OlapTable) db.getTableOrDdlException(CatalogTestUtil.testTableId2);
+        TableNameInfo tableName = new TableNameInfo(masterEnv.getInternalCatalog().getName(), db.getName(),
+                table.getName());
+        ctx.getSessionVariable().setEnableAddIndexForNewData(false);
+
+        // Cloud mode can not add a tokenized inverted index for new data only.
+        Map<String, String> english = Maps.newHashMap();
+        english.put("parser", "english");
+        CreateIndexOp tokenized = new CreateIndexOp(tableName, new IndexDefinition("tokenized_idx", false,
+                Lists.newArrayList(table.getBaseSchema().get(3).getName()), "INVERTED", english, ""),
+                false, BuildMode.DEFERRED);
+        tokenized.validate(ctx);
+        DdlException rejected = Assertions.assertThrows(DdlException.class,
+                () -> schemaChangeHandler.process(Lists.newArrayList(tokenized), db, table));
+        Assertions.assertTrue(rejected.getMessage().contains(
+                "BUILD DEFERRED is not supported for INVERTED index tokenized_idx in cloud mode"),
+                rejected.getMessage());
+        Assertions.assertTrue(table.getIndexes().isEmpty());
+        Assertions.assertTrue(schemaChangeHandler.getAlterJobsV2().isEmpty());
+
+        // BUILD DEFERRED adds an NGRAM_BF index for new data only, whatever the session variable says.
+        Map<String, String> ngramProperties = Maps.newHashMap();
+        ngramProperties.put("gram_size", "3");
+        ngramProperties.put("bf_size", "256");
+        CreateIndexOp ngram = new CreateIndexOp(tableName, new IndexDefinition("ngram_idx", false,
+                Lists.newArrayList(table.getBaseSchema().get(3).getName()), "NGRAM_BF", ngramProperties, ""),
+                false, BuildMode.DEFERRED);
+        ngram.validate(ctx);
+        schemaChangeHandler.process(Lists.newArrayList(ngram), db, table);
+        Assertions.assertEquals(OlapTableState.NORMAL, table.getState());
+        Assertions.assertEquals(1, schemaChangeHandler.getAlterJobsV2().size());
+        Assertions.assertEquals(AlterJobV2.JobState.FINISHED,
+                schemaChangeHandler.getAlterJobsV2().values().iterator().next().getJobState());
+        Assertions.assertEquals(0, schemaChangeHandler.getIndexChangeJobs().size());
+        Assertions.assertEquals("ngram_idx", table.getIndexes().get(0).getIndexName());
+    }
+
+    @Test
+    public void testCloudAddIndexBuildImmediateRunsHeavySchemaChange() throws Exception {
+        SystemInfoService cloudSystemInfo = Env.getCurrentSystemInfo();
+        if (fakeEnv != null) {
+            fakeEnv.close();
+        }
+        fakeEnv = new FakeEnv();
+        if (fakeEditLog != null) {
+            fakeEditLog.close();
+        }
+        fakeEditLog = new FakeEditLog();
+        FakeEnv.setEnv(masterEnv);
+        FakeEnv.setSystemInfo(cloudSystemInfo);
+        schemaChangeHandler = (SchemaChangeHandler) new Alter().getSchemaChangeHandler();
+
+        CatalogTestUtil.createDupTable(db);
+        OlapTable table = (OlapTable) db.getTableOrDdlException(CatalogTestUtil.testTableId2);
+        DataSortInfo dataSortInfo = new DataSortInfo();
+        dataSortInfo.setSortType(TSortType.LEXICAL);
+        table.setDataSortInfo(dataSortInfo);
+        TableNameInfo tableName = new TableNameInfo(masterEnv.getInternalCatalog().getName(), db.getName(),
+                table.getName());
+        Map<String, String> properties = Maps.newHashMap();
+        properties.put("parser", "none");
+        CreateIndexOp immediate = new CreateIndexOp(tableName, new IndexDefinition("raw_idx", false,
+                Lists.newArrayList(table.getBaseSchema().get(3).getName()), "INVERTED", properties, ""),
+                false, BuildMode.IMMEDIATE);
+        immediate.validate(ctx);
+
+        // The session variable would add it for new data only; IMMEDIATE indexes the existing data as well.
+        ctx.getSessionVariable().setEnableAddIndexForNewData(true);
+        schemaChangeHandler.process(Lists.newArrayList(immediate), db, table);
+        Assertions.assertEquals(OlapTableState.SCHEMA_CHANGE, table.getState());
+        Assertions.assertEquals(1, schemaChangeHandler.getAlterJobsV2().size());
+        Assertions.assertNotEquals(AlterJobV2.JobState.FINISHED,
+                schemaChangeHandler.getAlterJobsV2().values().iterator().next().getJobState());
+        Assertions.assertEquals(0, schemaChangeHandler.getIndexChangeJobs().size());
     }
 
     @Test
