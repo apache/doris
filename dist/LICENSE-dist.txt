@@ -1347,6 +1347,10 @@ Public Domain
     * "Java Concurrency in Practice" book annotations:
         - net.jcip:jcip-annotations:1.0 (http://jcip.net/)
 
+BSD Zero Clause License (0BSD)
+    * XZ for Java:
+        - org.tukaani:xz:1.12 (https://tukaani.org/xz/java.html)
+
 The 2-Clause BSD License
     * Javolution -- licenses/LICENSE-javolution.txt
         - javolution:javolution:5.5.1 (http://javolution.org)
@@ -1426,6 +1430,10 @@ The MIT License -- licenses/LICENSE-MIT.txt
 Revised BSD -- licenses/LICENSE-JSch.txt
     * JSch:
         - com.jcraft:jsch:0.1.51 (http://www.jcraft.com/jsch/)
+
+Revised BSD and ISC -- licenses/LICENSE-JSch-mwiede.txt
+    * JSch, including JZlib and jBCrypt:
+        - com.github.mwiede:jsch:2.28.8 (https://github.com/mwiede/jsch)
 
 Sun Binary Code License Agreement -- licenses/LICENSE-jta.txt
     * Java Transaction API:
