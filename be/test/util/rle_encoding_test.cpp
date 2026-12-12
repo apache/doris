@@ -456,6 +456,31 @@ void ValidatePutRunLength(const std::vector<std::pair<T, size_t>>& runs, int bit
     }
 }
 
+TEST_F(TestRle, SkipValuesAcrossRuns) {
+    faststring buffer(1);
+    RleEncoder<uint8_t> encoder(&buffer, 1);
+    std::vector<uint8_t> values;
+    for (size_t index = 0; index < 512; ++index) {
+        const uint8_t value = index >= 104 && index < 240 ? 1 : index % 2;
+        values.push_back(value);
+        encoder.Put(value);
+    }
+    encoder.Flush();
+
+    RleDecoder<uint8_t> decoder(buffer.data(), encoder.len(), 1);
+    size_t cursor = 0;
+    for (size_t row : {0, 7, 8, 103, 105, 239, 240, 493, 511}) {
+        ASSERT_TRUE(decoder.SkipValues(row - cursor));
+        uint8_t value = 0;
+        ASSERT_TRUE(decoder.Get(&value));
+        EXPECT_EQ(values[row], value);
+        cursor = row + 1;
+    }
+    uint8_t value = 0;
+    EXPECT_FALSE(decoder.Get(&value));
+    EXPECT_FALSE(decoder.SkipValues(1));
+}
+
 // Test Put(value, run_length) with various patterns
 TEST_F(TestRle, TestPutWithRunLength) {
     // Test 1: Single long run (should use fast path after 8 values)

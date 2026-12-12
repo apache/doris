@@ -21,6 +21,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits> // IWYU pragma: keep
+#include <optional>
 
 #include "common/cast_set.h"
 #include "util/bit_stream_utils.inline.h"
@@ -99,8 +100,17 @@ public:
 
     RleDecoder() {}
 
-    // Skip n values, and returns the number of non-zero entries skipped.
-    size_t Skip(size_t to_skip);
+    // A partial count would give the null bitmap reader the wrong physical offset.
+    size_t Skip(size_t to_skip) {
+        auto count = skip<true>(to_skip);
+        if (!count) [[unlikely]] {
+            throw Exception(ErrorCode::CORRUPTION, "Truncated RLE input while counting values");
+        }
+        return *count;
+    }
+
+    // Position-only skips can advance across packed literals without decoding them.
+    [[nodiscard]] bool SkipValues(size_t to_skip) { return skip<false>(to_skip).has_value(); }
 
     // Gets the next value.  Returns false if there are no more.
     bool Get(T* val);
@@ -126,6 +136,9 @@ public:
 
 private:
     bool ReadHeader();
+
+    template <bool count_nonzero>
+    std::optional<size_t> skip(size_t to_skip);
 
     enum RewindState { REWIND_LITERAL, REWIND_RUN, CANT_REWIND };
 
@@ -280,8 +293,9 @@ bool RleDecoder<T>::Get(T* val) {
         rewind_state_ = REWIND_RUN;
     } else {
         DCHECK(literal_count_ > 0);
-        bool result = bit_reader_.GetValue(bit_width_, val);
-        DCHECK(result);
+        if (!bit_reader_.GetValue(bit_width_, val)) [[unlikely]] {
+            return false;
+        }
         --literal_count_;
         rewind_state_ = REWIND_LITERAL;
     }
@@ -407,34 +421,44 @@ T RleDecoder<T>::get_repeated_value(size_t count) {
 }
 
 template <typename T>
-size_t RleDecoder<T>::Skip(size_t to_skip) {
+template <bool count_nonzero>
+std::optional<size_t> RleDecoder<T>::skip(size_t to_skip) {
     DCHECK(bit_reader_.is_initialized());
 
     size_t set_count = 0;
     while (to_skip > 0) {
-        bool result = ReadHeader();
-        DCHECK(result);
+        if (!ReadHeader()) [[unlikely]] {
+            return std::nullopt;
+        }
 
         if (repeat_count_ > 0) [[likely]] {
             size_t nskip = (repeat_count_ < to_skip) ? repeat_count_ : to_skip;
             repeat_count_ -= nskip;
             to_skip -= nskip;
-            if (current_value_ != 0) {
-                set_count += nskip;
+            if constexpr (count_nonzero) {
+                if (current_value_ != 0) {
+                    set_count += nskip;
+                }
             }
         } else {
             DCHECK(literal_count_ > 0);
-            size_t nskip = (literal_count_ < to_skip) ? literal_count_ : to_skip;
+            const size_t nskip = std::min<size_t>(literal_count_, to_skip);
+            if constexpr (count_nonzero) {
+                for (size_t i = 0; i < nskip; ++i) {
+                    T value = 0;
+                    if (!bit_reader_.GetValue(bit_width_, &value)) [[unlikely]] {
+                        return std::nullopt;
+                    }
+                    if (value != 0) {
+                        set_count++;
+                    }
+                }
+            } else if (!bit_reader_.Advance(static_cast<int64_t>(nskip) * bit_width_))
+                    [[unlikely]] {
+                return std::nullopt;
+            }
             literal_count_ -= nskip;
             to_skip -= nskip;
-            for (; nskip > 0; nskip--) {
-                T value = 0;
-                bool result1 = bit_reader_.GetValue(bit_width_, &value);
-                DCHECK(result1);
-                if (value != 0) {
-                    set_count++;
-                }
-            }
         }
     }
     return set_count;
