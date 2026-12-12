@@ -27,6 +27,9 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.PartitionInfo;
+import org.apache.doris.catalog.PartitionItem;
+import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.info.TableNameInfo;
@@ -42,6 +45,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionOp;
 import org.apache.doris.nereids.trees.plans.commands.info.DropPartitionOp;
 import org.apache.doris.rpc.RpcException;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
@@ -301,6 +305,132 @@ public class MTMVPartitionUtil {
             }
         }
         return Optional.of(res);
+    }
+
+    /**
+     * Resolves the MV partition IDs that can be affected by the given base-table delta partitions
+     * for a FOLLOW_BASE_TABLE partitioned MV, allowing static partition pruning on the aggregate
+     * apply MV scan.
+     *
+     * <p>Returns {@link Optional#empty()} whenever static pruning is not provably safe:
+     * unpartitioned or SELF_MANAGE MVs, single-partition MVs, any delta on a non-PCT base table,
+     * any unmapped/unsynced base partition, or when all MV partitions are affected.
+     */
+    public static Optional<List<Long>> resolveAffectedMvPartitionIds(
+            MTMV mtmv, Map<OlapTable, Set<Long>> deltaPartitionsByTable) {
+        if (!canResolveAffectedMvPartitionIds(mtmv, deltaPartitionsByTable)) {
+            return Optional.empty();
+        }
+        try {
+            Map<String, Map<MTMVRelatedTableIf, Set<String>>> partitionMappings =
+                    mtmv.calculatePartitionMappings(Maps.newHashMap());
+            return resolveAffectedMvPartitionIds(mtmv, deltaPartitionsByTable, partitionMappings);
+        } catch (AnalysisException e) {
+            LOG.debug("Skip static MV partition pruning for {}: {}", mtmv.getName(), e.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    private static boolean canResolveAffectedMvPartitionIds(
+            MTMV mtmv, Map<OlapTable, Set<Long>> deltaPartitionsByTable) {
+        if (mtmv == null || deltaPartitionsByTable == null || deltaPartitionsByTable.isEmpty()) {
+            return false;
+        }
+        MTMVPartitionInfo mvPartitionInfo = mtmv.getMvPartitionInfo();
+        if (mvPartitionInfo == null
+                || mvPartitionInfo.getPartitionType() != MTMVPartitionType.FOLLOW_BASE_TABLE
+                || mtmv.getPartitionIds().size() <= 1) {
+            return false;
+        }
+        List<BaseColInfo> pctInfos = mvPartitionInfo.getPctInfos();
+        if (CollectionUtils.isEmpty(pctInfos)) {
+            return false;
+        }
+        Set<BaseTableInfo> pctBaseInfos = Sets.newHashSetWithExpectedSize(pctInfos.size());
+        for (BaseColInfo pctInfo : pctInfos) {
+            if (pctInfo.getTableInfo() != null) {
+                pctBaseInfos.add(pctInfo.getTableInfo());
+            }
+        }
+        boolean hasAnyDeltaPartition = false;
+        for (Entry<OlapTable, Set<Long>> entry : deltaPartitionsByTable.entrySet()) {
+            if (CollectionUtils.isEmpty(entry.getValue())) {
+                continue;
+            }
+            hasAnyDeltaPartition = true;
+            OlapTable baseTable = entry.getKey();
+            if (!pctBaseInfos.contains(new BaseTableInfo(baseTable))) {
+                return false;
+            }
+            PartitionInfo basePartitionInfo = baseTable.getPartitionInfo();
+            for (Long partId : entry.getValue()) {
+                if (baseTable.getPartition(partId) == null) {
+                    return false;
+                }
+                if (basePartitionInfo != null
+                        && (basePartitionInfo.getType() == PartitionType.LIST
+                                || basePartitionInfo.getType() == PartitionType.RANGE)) {
+                    PartitionItem item = basePartitionInfo.getItem(partId);
+                    if (item == null || item.isDefaultPartition()) {
+                        return false;
+                    }
+                }
+            }
+        }
+        return hasAnyDeltaPartition;
+    }
+
+    @VisibleForTesting
+    public static Optional<List<Long>> resolveAffectedMvPartitionIds(
+            MTMV mtmv, Map<OlapTable, Set<Long>> deltaPartitionsByTable,
+            Map<String, Map<MTMVRelatedTableIf, Set<String>>> partitionMappings) {
+        if (partitionMappings == null || partitionMappings.isEmpty()
+                || !canResolveAffectedMvPartitionIds(mtmv, deltaPartitionsByTable)) {
+            return Optional.empty();
+        }
+
+        Set<Pair<BaseTableInfo, String>> changedBaseParts = Sets.newHashSet();
+        for (Entry<OlapTable, Set<Long>> entry : deltaPartitionsByTable.entrySet()) {
+            if (CollectionUtils.isEmpty(entry.getValue())) {
+                continue;
+            }
+            OlapTable baseTable = entry.getKey();
+            BaseTableInfo baseInfo = new BaseTableInfo(baseTable);
+            for (Long partId : entry.getValue()) {
+                Partition basePart = baseTable.getPartition(partId);
+                if (basePart == null) {
+                    return Optional.empty();
+                }
+                changedBaseParts.add(Pair.of(baseInfo, basePart.getName()));
+            }
+        }
+
+        Set<Long> affectedMvPartIds = Sets.newLinkedHashSet();
+        Set<Pair<BaseTableInfo, String>> matchedBaseParts = Sets.newHashSetWithExpectedSize(changedBaseParts.size());
+        for (Entry<String, Map<MTMVRelatedTableIf, Set<String>>> mvEntry : partitionMappings.entrySet()) {
+            Partition mvPartition = mtmv.getPartition(mvEntry.getKey());
+            if (mvPartition == null) {
+                continue;
+            }
+            for (Entry<MTMVRelatedTableIf, Set<String>> tableEntry : mvEntry.getValue().entrySet()) {
+                BaseTableInfo baseInfo = new BaseTableInfo(tableEntry.getKey());
+                for (String basePartName : tableEntry.getValue()) {
+                    Pair<BaseTableInfo, String> key = Pair.of(baseInfo, basePartName);
+                    if (changedBaseParts.contains(key)) {
+                        affectedMvPartIds.add(mvPartition.getId());
+                        matchedBaseParts.add(key);
+                    }
+                }
+            }
+        }
+        if (matchedBaseParts.size() < changedBaseParts.size()
+                || affectedMvPartIds.isEmpty()
+                || affectedMvPartIds.size() >= mtmv.getPartitionIds().size()) {
+            return Optional.empty();
+        }
+        List<Long> sorted = Lists.newArrayList(affectedMvPartIds);
+        sorted.sort(Long::compareTo);
+        return Optional.of(sorted);
     }
 
     /**
