@@ -53,6 +53,17 @@
 namespace doris::format::hive {
 namespace {
 
+#ifdef NDEBUG
+template <typename Reader>
+constexpr bool hive_has_projection_validation =
+        requires(const Reader& reader, const ProjectedColumnBuildContext& context) {
+            reader.validate_projected_columns(context);
+        };
+
+static_assert(!hive_has_projection_validation<ITableReader>);
+static_assert(!hive_has_projection_validation<HiveReader>);
+#endif
+
 ColumnDefinition table_column(const std::string& name, DataTypePtr type) {
     ColumnDefinition column;
     column.identifier = Field::create_field<TYPE_STRING>(name);
@@ -194,6 +205,87 @@ TEST_F(HiveV2ReaderTest, OrcConsumesColumnIdxsAsPositionalSchemaMapping) {
     EXPECT_EQ(column.get_identifier_position(), 3);
     EXPECT_EQ(context.next_file_column_idx, 1);
 }
+
+#ifndef NDEBUG
+class HiveV2ProjectionValidationDeathTest
+        : public HiveV2ReaderTest,
+          public testing::WithParamInterface<TFileFormatType::type> {};
+
+TEST_P(HiveV2ProjectionValidationDeathTest, RejectsUnusedPositionIndexes) {
+    // Re-exec the child so the test environment's worker threads cannot leave inherited locks.
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    query_options.hive_orc_use_column_names = false;
+    query_options.hive_parquet_use_column_names = false;
+    state.set_query_options(query_options);
+    TFileScanRangeParams params;
+    params.__set_format_type(GetParam());
+    params.__set_column_idxs({1, 3});
+    ProjectedColumnBuildContext context {.scan_params = &params, .runtime_state = &state};
+    HiveReader reader;
+    TFileScanSlotInfo slot;
+    slot.__set_is_file_slot(true);
+    auto column = table_column("name", std::make_shared<DataTypeString>());
+    ASSERT_TRUE(reader.annotate_projected_column(slot, &context, &column).ok());
+
+    // One projected file column cannot consume two FE position entries.
+    EXPECT_DEATH(reader.validate_projected_columns(context), "unused file indexes");
+}
+
+INSTANTIATE_TEST_SUITE_P(OrcAndParquet, HiveV2ProjectionValidationDeathTest,
+                         testing::Values(TFileFormatType::FORMAT_ORC,
+                                         TFileFormatType::FORMAT_PARQUET),
+                         [](const auto& info) {
+                             return std::string(
+                                     info.param == TFileFormatType::FORMAT_ORC ? "Orc" : "Parquet");
+                         });
+
+TEST_F(HiveV2ReaderTest, ProjectionValidationAcceptsCompletePositionalMapping) {
+    query_options.hive_orc_use_column_names = false;
+    query_options.hive_parquet_use_column_names = false;
+    state.set_query_options(query_options);
+    for (const auto format : {TFileFormatType::FORMAT_ORC, TFileFormatType::FORMAT_PARQUET}) {
+        TFileScanRangeParams params;
+        params.__set_format_type(format);
+        params.__set_column_idxs({1, 3});
+        ProjectedColumnBuildContext context {.scan_params = &params, .runtime_state = &state};
+        HiveReader reader;
+        TFileScanSlotInfo file_slot;
+        file_slot.__set_is_file_slot(true);
+        TFileScanSlotInfo partition_slot;
+        partition_slot.__set_is_file_slot(false);
+        auto name = table_column("name", std::make_shared<DataTypeString>());
+        auto partition = table_column("dt", std::make_shared<DataTypeString>());
+        auto age = table_column("age", std::make_shared<DataTypeInt32>());
+        ASSERT_TRUE(reader.annotate_projected_column(file_slot, &context, &name).ok());
+        ASSERT_TRUE(reader.annotate_projected_column(partition_slot, &context, &partition).ok());
+        ASSERT_TRUE(reader.annotate_projected_column(file_slot, &context, &age).ok());
+        EXPECT_EQ(name.get_identifier_position(), 1);
+        EXPECT_EQ(age.get_identifier_position(), 3);
+        EXPECT_EQ(context.next_file_column_idx, 2);
+        static_cast<const ITableReader&>(reader).validate_projected_columns(context);
+    }
+}
+
+TEST_F(HiveV2ReaderTest, ProjectionValidationIgnoresNonPositionalMapping) {
+    query_options.hive_orc_use_column_names = true;
+    query_options.hive_parquet_use_column_names = true;
+    state.set_query_options(query_options);
+    for (const auto format : {TFileFormatType::FORMAT_ORC, TFileFormatType::FORMAT_PARQUET,
+                              TFileFormatType::FORMAT_AVRO}) {
+        TFileScanRangeParams params;
+        params.__set_format_type(format);
+        params.__set_column_idxs({1, 3});
+        ProjectedColumnBuildContext context {.scan_params = &params, .runtime_state = &state};
+        HiveReader reader;
+        TFileScanSlotInfo slot;
+        slot.__set_is_file_slot(true);
+        auto column = table_column("name", std::make_shared<DataTypeString>());
+        ASSERT_TRUE(reader.annotate_projected_column(slot, &context, &column).ok());
+        EXPECT_EQ(context.next_file_column_idx, 0);
+        reader.validate_projected_columns(context);
+    }
+}
+#endif
 
 // Scenario: positional mapping is only for Hive Parquet/ORC sessions that disable name mapping.
 // CSV keeps the synthesized file-column names and leaves column_idxs for the CsvReader itself.
@@ -487,7 +579,9 @@ protected:
             prune_column_type(&column);
             columns->push_back(std::move(column));
         }
-        ASSERT_TRUE(annotation_reader.validate_projected_columns(context).ok());
+#ifndef NDEBUG
+        annotation_reader.validate_projected_columns(context);
+#endif
     }
 
     void read_columns(const std::vector<ColumnDefinition>& columns, Block* result) {

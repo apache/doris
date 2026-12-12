@@ -30,11 +30,13 @@
 
 #include "common/config.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_timestamptz.h"
 #include "exec/operator/operator_helper.h"
 #include "exec/sink/sink_test_utils.h"
 #include "exec/sink/vtablet_block_convertor.h"
 #include "exec/sink/vtablet_finder.h"
 #include "testutil/column_helper.h"
+#include "testutil/datetime_ut_util.h"
 #include "testutil/mock/mock_slot_ref.h"
 #include "testutil/test_config.h"
 #include "util/debug_points.h"
@@ -107,6 +109,178 @@ std::unique_ptr<VRowDistributionHarness> _build_vrow_distribution_harness(
     EXPECT_TRUE(st.ok()) << st.to_string();
 
     return h;
+}
+
+void _build_timestamp_tz_schema(OperatorContext& ctx, TOlapTableSchemaParam& schema,
+                                TTupleId& tuple_id, int64_t& index_id, bool nullable = false) {
+    auto type = DataTypeTimeStampTz(6).to_thrift();
+    TDescriptorTableBuilder builder;
+    TTupleDescriptorBuilder tuple;
+    tuple.add_slot(TSlotDescriptorBuilder()
+                           .set_slotType(type)
+                           .nullable(nullable)
+                           .column_name("c1")
+                           .column_pos(1)
+                           .build());
+    tuple.build(&builder);
+    auto descriptors = builder.desc_tbl();
+    DescriptorTbl* desc_tbl = nullptr;
+    ASSERT_TRUE(DescriptorTbl::create(ctx.state.obj_pool(), descriptors, &desc_tbl).ok());
+    ctx.state.set_desc_tbl(desc_tbl);
+    schema.db_id = 1;
+    schema.table_id = 2;
+    schema.version = 0;
+    schema.slot_descs = descriptors.slotDescriptors;
+    schema.tuple_desc = descriptors.tupleDescriptors[0];
+    TOlapTableIndexSchema index;
+    index.id = 10;
+    index.columns = {"c1"};
+    index.schema_hash = 123;
+    schema.indexes = {index};
+    tuple_id = schema.tuple_desc.id;
+    index_id = index.id;
+}
+
+TExpr _timestamp_tz_partition_expr(TSlotId slot_id, TTupleId tuple_id, bool range,
+                                   bool nullable = false) {
+    const auto type = DataTypeTimeStampTz(6).to_thrift();
+    auto expr = sink_test_utils::make_slot_ref_expr(slot_id, tuple_id);
+    expr.nodes[0].__set_type(type);
+    expr.nodes[0].__set_is_nullable(nullable);
+    if (range) {
+        auto unit_type = create_type_desc(PrimitiveType::TYPE_STRING);
+        TFunctionName name;
+        name.__set_function_name("date_trunc");
+        TFunction function;
+        function.__set_name(name);
+        function.__set_binary_type(TFunctionBinaryType::BUILTIN);
+        function.__set_arg_types({type, unit_type});
+        function.__set_ret_type(type);
+        function.__set_has_var_args(false);
+        TExprNode call;
+        call.__set_node_type(TExprNodeType::FUNCTION_CALL);
+        call.__set_type(type);
+        call.__set_fn(function);
+        call.__set_num_children(2);
+        call.__set_is_nullable(nullable);
+        expr.nodes.insert(expr.nodes.begin(), call);
+        TExprNode unit;
+        unit.__set_node_type(TExprNodeType::STRING_LITERAL);
+        unit.__set_type(unit_type);
+        unit.__set_num_children(0);
+        unit.__set_is_nullable(false);
+        TStringLiteral literal;
+        literal.__set_value("day");
+        unit.__set_string_literal(literal);
+        expr.nodes.push_back(unit);
+    }
+    return expr;
+}
+
+Block _timestamp_tz_block(std::initializer_list<TimestampTzValue> values) {
+    auto column = ColumnTimeStampTz::create();
+    for (auto value : values) {
+        column->insert_value(value);
+    }
+    return Block({{std::move(column), std::make_shared<DataTypeTimeStampTz>(6), "c1"}});
+}
+
+TEST(VRowDistributionTest, TimestampTzAutomaticRequestsUseUtc) {
+    for (const auto* zone : {"UTC", "Asia/Shanghai", "Asia/Kathmandu"}) {
+        for (bool range : {false, true}) {
+            for (bool remote : {false, true}) {
+                SCOPED_TRACE(zone);
+                SCOPED_TRACE(range);
+                SCOPED_TRACE(remote);
+                OperatorContext ctx;
+                ctx.state.set_timezone(zone);
+                // The test RuntimeState initializes the version without its Thrift isset bit.
+                ctx.state._query_options.__set_be_exec_version(
+                        ctx.state._query_options.be_exec_version);
+                TOlapTableSchemaParam schema;
+                TTupleId tuple_id = 0;
+                int64_t index_id = 0;
+                _build_timestamp_tz_schema(ctx, schema, tuple_id, index_id);
+                auto partition = sink_test_utils::build_auto_partition_param(
+                        index_id, tuple_id, schema.slot_descs[0].id);
+                partition.__set_partition_type(range ? TPartitionType::RANGE_PARTITIONED
+                                                     : TPartitionType::LIST_PARTITIONED);
+                partition.partitions.clear();
+                partition.__set_partition_function_exprs(
+                        {_timestamp_tz_partition_expr(schema.slot_descs[0].id, tuple_id, range)});
+                if (remote) {
+                    TNetworkAddress address;
+                    address.__set_hostname("remote-master");
+                    address.__set_port(9020);
+                    partition.__set_master_address(address);
+                }
+                auto h = _build_vrow_distribution_harness(ctx, schema, partition,
+                                                          sink_test_utils::build_location_param(),
+                                                          tuple_id, 1);
+                auto input = _timestamp_tz_block({make_timestamptz(2024, 1, 4, 1, 0, 0, 123456),
+                                                  make_timestamptz(2024, 1, 4, 1, 0, 0, 123456)});
+                std::shared_ptr<Block> converted;
+                std::vector<RowPartTabletIds> rows;
+                int64_t count = input.rows();
+                auto status = h->row_distribution.generate_rows_distribution(input, converted, rows,
+                                                                             count);
+                ASSERT_TRUE(status.ok()) << status;
+                ASSERT_EQ(h->row_distribution._partitions_need_create.size(), 1);
+                EXPECT_EQ(h->row_distribution._partitions_need_create[0][0].value,
+                          range ? "2024-01-04 00:00:00.000000+00:00"
+                                : "2024-01-04 01:00:00.123456+00:00");
+            }
+        }
+    }
+}
+
+TEST(VRowDistributionTest, TimestampTzExplicitRangesUseOriginalInstant) {
+    OperatorContext ctx;
+    ctx.state.set_timezone("Asia/Shanghai");
+    ctx.state._query_options.__set_be_exec_version(ctx.state._query_options.be_exec_version);
+    TOlapTableSchemaParam schema;
+    TTupleId tuple_id = 0;
+    int64_t index_id = 0;
+    _build_timestamp_tz_schema(ctx, schema, tuple_id, index_id);
+    auto partition = sink_test_utils::build_auto_partition_param(index_id, tuple_id,
+                                                                 schema.slot_descs[0].id);
+    partition.__set_partition_function_exprs(
+            {_timestamp_tz_partition_expr(schema.slot_descs[0].id, tuple_id, true)});
+    const auto bound = [](const char* value) {
+        TExprNode node;
+        node.__set_node_type(TExprNodeType::DATE_LITERAL);
+        node.__set_type(DataTypeTimeStampTz(6).to_thrift());
+        TDateLiteral literal;
+        literal.__set_value(value);
+        node.__set_date_literal(literal);
+        return node;
+    };
+    partition.partitions[0].__set_start_keys({bound("2024-01-03 16:00:00+00:00")});
+    partition.partitions[0].__set_end_keys({bound("2024-01-04 16:00:00+00:00")});
+    partition.partitions[1].__set_start_keys({bound("2024-01-04 16:00:00+00:00")});
+    partition.partitions[1].__set_end_keys({bound("2024-01-05 16:00:00+00:00")});
+    auto h = _build_vrow_distribution_harness(ctx, schema, partition,
+                                              sink_test_utils::build_location_param(), tuple_id, 1);
+
+    // Two adjacent explicit ranges and one row are sufficient: 20:00Z belongs to partition 2,
+    // but its UTC day floor (00:00Z) belongs to partition 1. The old +08:00 day floor (16:00Z)
+    // happened to select partition 2. UTC boundary generation must not change the row's owner.
+    // Exercise the real expression and tablet finder, and check the physical destination,
+    // the unchanged timestamp, and that reusing a range does not request another partition.
+    auto input = _timestamp_tz_block({make_timestamptz(2024, 1, 4, 20, 0, 0, 0)});
+    std::shared_ptr<Block> converted;
+    std::vector<RowPartTabletIds> rows;
+    int64_t count = input.rows();
+    auto status = h->row_distribution.generate_rows_distribution(input, converted, rows, count);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(rows.size(), 1);
+    ASSERT_EQ(rows[0].row_ids.size(), 1);
+    EXPECT_EQ(rows[0].row_ids[0], 0);
+    EXPECT_EQ(rows[0].partition_ids[0], 2);
+    EXPECT_EQ(rows[0].tablet_ids[0], 200);
+    EXPECT_EQ(converted->get_by_position(0).column->get_data_at(0),
+              input.get_by_position(0).column->get_data_at(0));
+    EXPECT_TRUE(h->row_distribution._partitions_need_create.empty());
 }
 
 TEST(VRowDistributionTest, GenerateRowsDistributionNonAutoPartitionBasic) {

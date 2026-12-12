@@ -2462,6 +2462,7 @@ TEST(NativeTableReaderTest, MetadataAggregateKeepsPlanningReaderInsteadOfGenerat
     EXPECT_TRUE(children.empty());
     EXPECT_EQ(fake_state->build_physical_splits_count, 0);
     EXPECT_EQ(fake_state->close_count, 0);
+    EXPECT_TRUE(reader.current_split_uses_aggregate_pushdown());
 
     Block block = build_table_block(projected_columns);
     bool eos = false;
@@ -2469,6 +2470,67 @@ TEST(NativeTableReaderTest, MetadataAggregateKeepsPlanningReaderInsteadOfGenerat
     EXPECT_EQ(block.rows(), 7);
     EXPECT_EQ(fake_state->close_count, 1);
 }
+
+enum class NativeCachedAggregateTransition { REFRESH, ABORT, CLOSE };
+
+class NativeCachedAggregateTest : public testing::TestWithParam<NativeCachedAggregateTransition> {
+protected:
+    void SetUp() override {
+        auto type = std::make_shared<DataTypeInt32>();
+        _projection = {make_table_column(0, "id", type)};
+        set_name_identifiers(&_projection);
+        auto fake_state = std::make_shared<FakeFileReaderState>();
+        fake_state->metadata_aggregate_count = 7;
+        _reader = std::make_unique<FakeTableReader>(
+                std::vector<ColumnDefinition> {make_file_column(0, "id", type)}, fake_state);
+        ASSERT_TRUE(_reader->init({.projected_columns = _projection,
+                                   .conjuncts = {},
+                                   .format = FileFormat::PARQUET,
+                                   .scan_params = nullptr,
+                                   .io_ctx = nullptr,
+                                   .runtime_state = &_state,
+                                   .scanner_profile = nullptr,
+                                   .push_down_agg_type = TPushAggOp::type::COUNT,
+                                   .push_down_count_columns = std::vector<GlobalIndex> {}})
+                            .ok());
+        SplitReadOptions options;
+        options.current_range.__set_path("fake-table-reader-input");
+        ASSERT_TRUE(_reader->prepare_split(options).ok());
+        FileScanSplit source;
+        source.range = options.current_range;
+        std::vector<FileScanSplit> children;
+        bool was_split = false;
+        ASSERT_TRUE(_reader->build_physical_splits(source, &children, &was_split).ok());
+        EXPECT_TRUE(_reader->current_split_uses_aggregate_pushdown());
+    }
+
+    void TearDown() override { EXPECT_TRUE(_reader->close().ok()); }
+
+    RuntimeState _state {TQueryOptions(), TQueryGlobals()};
+    std::vector<ColumnDefinition> _projection;
+    std::unique_ptr<FakeTableReader> _reader;
+};
+
+TEST_P(NativeCachedAggregateTest, ClearsModeOnTransition) {
+    // Cached footer results cannot keep an invalidated or retired session in aggregate mode.
+    if (GetParam() == NativeCachedAggregateTransition::REFRESH) {
+        ASSERT_TRUE(_reader->refresh_conjuncts({}).ok());
+        Block block = build_table_block(_projection);
+        bool eos = false;
+        ASSERT_TRUE(_reader->get_block(&block, &eos).ok());
+        EXPECT_EQ(block.rows(), 2);
+    } else if (GetParam() == NativeCachedAggregateTransition::ABORT) {
+        ASSERT_TRUE(_reader->abort_split().ok());
+    } else {
+        ASSERT_TRUE(_reader->close().ok());
+    }
+    EXPECT_FALSE(_reader->current_split_uses_aggregate_pushdown());
+}
+
+INSTANTIATE_TEST_SUITE_P(RefreshAbortAndClose, NativeCachedAggregateTest,
+                         testing::Values(NativeCachedAggregateTransition::REFRESH,
+                                         NativeCachedAggregateTransition::ABORT,
+                                         NativeCachedAggregateTransition::CLOSE));
 
 TEST(NativeTableReaderTest, PhysicalSplitPlanningProfilesZeroAndManyChildren) {
     for (const int child_count : {0, 2}) {
@@ -3352,7 +3414,7 @@ TEST(NativeTableReaderTest, PushDownCountRecordsReaderRowsBeforeClosingReader) {
     ASSERT_TRUE(block.check_type_and_column().ok()) << block.dump_structure();
     EXPECT_EQ(file_reader_stats.read_rows, 3);
     EXPECT_EQ(fake_state->close_count, 1);
-    EXPECT_TRUE(reader.current_split_uses_metadata_count());
+    EXPECT_TRUE(reader.current_split_uses_aggregate_pushdown());
     ASSERT_TRUE(fake_state->last_request != nullptr);
     EXPECT_TRUE(fake_state->last_request->count_star_placeholder_columns.empty());
     ASSERT_TRUE(fake_state->last_aggregate_request.has_value());
@@ -3409,7 +3471,7 @@ TEST(NativeTableReaderTest, PushDownCountEmitsAtMostOneRuntimeBatch) {
     EXPECT_EQ(block.rows(), 0);
     EXPECT_EQ(fake_state->open_count, 1);
     EXPECT_EQ(fake_state->close_count, 1);
-    EXPECT_TRUE(reader.current_split_uses_metadata_count());
+    EXPECT_TRUE(reader.current_split_uses_aggregate_pushdown());
     ASSERT_TRUE(reader.close().ok());
 }
 
@@ -3500,7 +3562,7 @@ TEST(NativeTableReaderTest, PushDownCountFallsBackWhenSemanticArgumentsAreAbsent
     EXPECT_EQ(block.rows(), 2);
     // The explicit aggregate_count=3 would be returned if absence were confused with COUNT(*).
     EXPECT_FALSE(fake_state->last_aggregate_request.has_value());
-    EXPECT_FALSE(reader.current_split_uses_metadata_count());
+    EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
 }
 
 TEST(NativeTableReaderTest, PushDownCountFallsBackForMultipleArguments) {
@@ -3544,7 +3606,7 @@ TEST(NativeTableReaderTest, PushDownCountFallsBackForMultipleArguments) {
     EXPECT_FALSE(eos);
     EXPECT_EQ(block.rows(), 2);
     EXPECT_FALSE(fake_state->last_aggregate_request.has_value());
-    EXPECT_FALSE(reader.current_split_uses_metadata_count());
+    EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
 }
 
 TEST(NativeTableReaderTest, PushDownCountFallsBackForNullableToRequiredMapping) {
@@ -5786,6 +5848,7 @@ TEST(NativeTableReaderTest, PushDownMinMaxFromNewParquetReader) {
                             })
                         .ok());
     ASSERT_TRUE(reader.prepare_split(build_split_options(file_path)).ok());
+    EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
 
     Block block = build_table_block(projected_columns);
     bool eos = false;
@@ -5799,8 +5862,20 @@ TEST(NativeTableReaderTest, PushDownMinMaxFromNewParquetReader) {
     EXPECT_EQ(id_column.get_element(1), 5);
     EXPECT_EQ(score_column.get_element(0), 10);
     EXPECT_EQ(score_column.get_element(1), 50);
+    // Extrema are aggregate candidates, not samples of physical row width.
+    EXPECT_TRUE(reader.current_split_uses_aggregate_pushdown());
+
+    block = build_table_block(projected_columns);
+    ASSERT_TRUE(reader.get_block(&block, &eos).ok());
+    EXPECT_TRUE(eos);
+    EXPECT_TRUE(reader.current_split_uses_aggregate_pushdown());
+    ASSERT_TRUE(reader.prepare_split(build_split_options(file_path)).ok());
+    EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
+    ASSERT_TRUE(reader.abort_split().ok());
+    EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
 
     ASSERT_TRUE(reader.close().ok());
+    EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
     std::filesystem::remove_all(test_dir);
 }
 
@@ -5839,6 +5914,7 @@ TEST(NativeTableReaderTest, PushDownMinMaxFallsBackForFileToTableCast) {
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_FALSE(eos);
     ASSERT_EQ(block.rows(), 2);
+    EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
     const auto& id_column = assert_cast<const ColumnInt64&>(expect_not_null_table_column(block, 0));
     EXPECT_EQ(id_column.get_element(0), 3);
     EXPECT_EQ(id_column.get_element(1), 1);

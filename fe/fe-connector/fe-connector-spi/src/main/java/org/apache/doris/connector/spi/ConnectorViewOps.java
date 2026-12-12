@@ -71,6 +71,29 @@ public interface ConnectorViewOps {
     }
 
     /**
+     * Loads a coherent view snapshot. The engine reads views through this method only when the connector
+     * declares {@link ConnectorCapability#SUPPORTS_VIEW_METADATA}; the default wraps {@link #getViewDefinition},
+     * so a connector that implements only the original SPI keeps its definition and name-resolution behavior.
+     */
+    default ConnectorViewMetadata getViewMetadata(ConnectorSession session, String dbName, String viewName) {
+        return ConnectorViewMetadata.unversioned(ConnectorViewMetadata.Kind.LEGACY, dbName, viewName,
+                getViewDefinition(session, dbName, viewName));
+    }
+
+    /**
+     * Explains a relation lookup that found nothing, for a name that may be a view this catalog does not serve,
+     * such as a Hive view its settings hide. To report a reason, throw a {@link DorisConnectorException} carrying
+     * it; returning normally lets the engine report the name as not found. The engine calls it only for connectors
+     * declaring {@link ConnectorCapability#SUPPORTS_VIEW_METADATA}, only where the miss is reported as an error,
+     * and only for a caller with SHOW privilege on the name.
+     *
+     * @param dbName the remote name of the database that was searched
+     * @param viewName the name as the statement looked it up, which need not exist remotely
+     */
+    default void checkViewLookupMiss(ConnectorSession session, String dbName, String viewName) {
+    }
+
+    /**
      * Drops the named view. Connectors that expose views (declaring {@link ConnectorCapability#SUPPORTS_VIEW})
      * override this; callers route a DROP through {@link #viewExists} so the default — for view-less
      * connectors — is unreachable and fails loud as a guard.

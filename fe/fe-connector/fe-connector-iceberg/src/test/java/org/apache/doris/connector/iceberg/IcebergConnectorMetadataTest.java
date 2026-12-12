@@ -17,12 +17,14 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.hms.HmsTableInfo;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorDatabaseMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTableNotFoundException;
 import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorViewDefinition;
+import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
@@ -38,6 +40,7 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.NoSuchIcebergViewException;
 import org.apache.iceberg.exceptions.NoSuchTableException;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
@@ -891,6 +894,192 @@ public class IcebergConnectorMetadataTest {
 
         Assertions.assertEquals("SELECT 1 AS trino_value", definition.getSql());
         Assertions.assertEquals("trino", definition.getDialect());
+    }
+
+    @Test
+    public void standardViewSnapshotPreservesTheCurrentSchemaAndRepresentations() {
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ViewVersion version = ImmutableViewVersion.builder()
+                .from(viewVersionWith("Spark", "spark", "SELECT 7"))
+                .defaultNamespace(Namespace.of("parent", "db.with.dot"))
+                .addRepresentations(ImmutableSQLViewRepresentation.builder().sql("SELECT 42").dialect("DoRiS").build())
+                .build();
+        ops.view = viewWithMetadata(version, idNameSchema());
+        ConnectorViewMetadata snapshot = metadataWith(ops,
+                Map.of("iceberg.catalog.type", "rest", "iceberg.view.dialect-mode", "true"))
+                .getViewMetadata(null, "db1", "v1");
+
+        Assertions.assertEquals(ConnectorViewMetadata.Kind.ICEBERG_VIEW, snapshot.kind());
+        Assertions.assertEquals(List.of("spark", "DoRiS"), snapshot.representations().stream()
+                .map(ConnectorViewMetadata.Representation::dialect).toList());
+        Assertions.assertEquals(List.of("parent", "db.with.dot"), snapshot.defaultNamespace());
+        Assertions.assertEquals(List.of("id", "name"), snapshot.columns().stream().map(ConnectorColumn::getName)
+                .toList());
+        Assertions.assertEquals("Spark", snapshot.version().summary().get("engine-name"));
+        Assertions.assertNull(snapshot.legacyDefinition());
+    }
+
+    private static final Map<String, String> HMS_DIALECT = Map.of("iceberg.catalog.type", "hms",
+            "iceberg.view.dialect-mode", "true");
+    private static final Map<String, String> HMS_DIALECT_HIVE_VIEWS = Map.of("iceberg.catalog.type", "hms",
+            "iceberg.view.dialect-mode", "true", "iceberg.hms.hive-view.enabled", "true");
+    private static final Map<String, String> HMS_HIVE_VIEWS = Map.of("iceberg.catalog.type", "hms",
+            "iceberg.hms.hive-view.enabled", "true");
+
+    /** An Iceberg HMS catalog with an Iceberg view, a Hive view, a Hive materialized view and a table. */
+    private static RecordingIcebergCatalogOps hmsOps() {
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.view = viewWithMetadata(ImmutableViewVersion.builder()
+                .from(viewVersionWith("Spark", "spark", "SELECT 7"))
+                .addRepresentations(ImmutableSQLViewRepresentation.builder().sql("SELECT 42").dialect("doris").build())
+                .build(), idNameSchema());
+        ops.hmsRelations = Map.of(
+                "iv", HmsTableInfo.builder().dbName("db1").tableName("iv").tableType("VIRTUAL_VIEW")
+                        .parameters(Map.of("table_type", "ICEBERG-VIEW", "metadata_location", "hdfs://w/iv.json"))
+                        .viewOriginalText("SELECT 7").viewExpandedText("SELECT 7").build(),
+                "hv", HmsTableInfo.builder().dbName("db1").tableName("hv").tableType("VIRTUAL_VIEW")
+                        .parameters(Map.of()).viewOriginalText("SELECT 9 AS h").viewExpandedText("SELECT 9 AS h")
+                        .build(),
+                "mv", HmsTableInfo.builder().dbName("db1").tableName("mv").tableType("MATERIALIZED_VIEW")
+                        .parameters(Map.of()).viewOriginalText("SELECT 1").build(),
+                "t", HmsTableInfo.builder().dbName("db1").tableName("t").tableType("EXTERNAL_TABLE")
+                        .parameters(Map.of("table_type", "ICEBERG")).build());
+        return ops;
+    }
+
+    /** Iceberg refuses anything that is not an Iceberg view, as HiveViewOperations does. */
+    private static RecordingIcebergCatalogOps refusing(RecordingIcebergCatalogOps ops) {
+        ops.loadViewFailure = new NoSuchIcebergViewException("Not an iceberg view");
+        return ops;
+    }
+
+    @Test
+    public void hmsViewReadLoadsTheViewFirstAndClassifiesOnlyWhatIcebergRefuses() {
+        // WHY (review F-10, F-15): an Iceberg view read costs one metastore read; the HMS entry is classified only
+        // when Iceberg refuses the name, to read a Hive view or to say why it cannot be read. The reason names the
+        // HMS object itself, so it is not reported as a failed Iceberg view load (review r4867019477).
+        // MUTATION: classify before loading -> hmsRelation logged for the Iceberg view -> red; drop a
+        // classification branch -> the Hive view, hint or "is not a view" is lost -> red; wrap the reason ->
+        // "Failed to load Iceberg view ..." -> red.
+        RecordingIcebergCatalogOps ops = hmsOps();
+        ConnectorViewMetadata iceberg = metadataWith(ops, HMS_DIALECT).getViewMetadata(null, "db1", "iv");
+        Assertions.assertEquals(ConnectorViewMetadata.Kind.ICEBERG_VIEW, iceberg.kind());
+        Assertions.assertEquals(List.of("loadView:db1.iv"), ops.log);
+
+        RecordingIcebergCatalogOps hive = refusing(hmsOps());
+        ConnectorViewMetadata hiveView = metadataWith(hive, HMS_DIALECT_HIVE_VIEWS).getViewMetadata(null, "db1", "hv");
+        Assertions.assertEquals(ConnectorViewMetadata.Kind.HIVE_VIEW, hiveView.kind());
+        Assertions.assertEquals("SELECT 9 AS h", hiveView.legacyDefinition().getSql());
+        Assertions.assertEquals(List.of("hmsRelation:db1.hv"), hive.log);
+
+        DorisConnectorException hidden = Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadataWith(refusing(hmsOps()), HMS_DIALECT).getViewMetadata(null, "db1", "hv"));
+        Assertions.assertEquals("Traditional Hive view db1.hv requires iceberg.hms.hive-view.enabled=true or a Hive "
+                + "catalog", hidden.getMessage());
+        DorisConnectorException table = Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadataWith(refusing(hmsOps()), HMS_DIALECT).getViewMetadata(null, "db1", "t"));
+        Assertions.assertEquals("db1.t is not a view", table.getMessage());
+        DorisConnectorException materialized = Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadataWith(refusing(hmsOps()), HMS_DIALECT_HIVE_VIEWS).getViewMetadata(null, "db1", "mv"));
+        Assertions.assertEquals("Hive object db1.mv of type MATERIALIZED_VIEW can only be read through a Hive "
+                + "catalog", materialized.getMessage());
+        Assertions.assertThrows(ConnectorTableNotFoundException.class,
+                () -> metadataWith(refusing(hmsOps()), HMS_DIALECT).getViewMetadata(null, "db1", "missing"));
+
+        // Without dialect mode, with Hive views on, the stored definition is read the same way.
+        RecordingIcebergCatalogOps off = refusing(hmsOps());
+        Assertions.assertEquals("SELECT 9 AS h",
+                metadataWith(off, HMS_HIVE_VIEWS).getViewDefinition(null, "db1", "hv").getSql());
+        RecordingIcebergCatalogOps offIceberg = hmsOps();
+        Assertions.assertEquals("SELECT 7",
+                metadataWith(offIceberg, HMS_HIVE_VIEWS).getViewDefinition(null, "db1", "iv").getSql());
+        Assertions.assertEquals(List.of("loadView:db1.iv"), offIceberg.log);
+    }
+
+    @Test
+    public void hmsListingsEnumerateViewsOnceOnlyWhenHiveViewsAreListed() {
+        // WHY (review F-09, F-15): with Hive views on, both listings come from one enumeration of the metastore's
+        // views; with it off they are Iceberg's own listings, as before. MUTATION: add a second view pass -> the
+        // log shows listViewNames too -> red.
+        RecordingIcebergCatalogOps ops = hmsOps();
+        ops.tables = List.of("t");
+        ops.hmsViews = List.of("iv", "hv");
+        Assertions.assertEquals(List.of("iv", "hv"), metadataWith(ops, HMS_HIVE_VIEWS).listViewNames(null, "db1"));
+        Assertions.assertEquals(List.of("t", "iv", "hv"),
+                metadataWith(ops, HMS_HIVE_VIEWS).listRelationNames(null, "db1"));
+        Assertions.assertEquals(List.of("hmsViewNames:db1", "hmsRelationNames:db1"), ops.log);
+
+        RecordingIcebergCatalogOps off = hmsOps();
+        off.views = List.of("iv");
+        Assertions.assertEquals(List.of("iv"), metadataWith(off, HMS_DIALECT).listViewNames(null, "db1"));
+        Assertions.assertEquals(List.of("listViewNames:db1"), off.log);
+    }
+
+    @Test
+    public void lookupMissExplainsOnlyHiveViewsTheCatalogHides() {
+        // WHY (review F-15, F-18): in dialect mode without Hive views, a name that misses may be a Hive view, and
+        // the hint names the switch that lists it; an object the switch would not list either (a Hive materialized
+        // view) is sent to a Hive catalog; anything else misses silently. With either condition unmet the
+        // metastore is not asked. MUTATION: hint for every view text -> the materialized view names the switch ->
+        // red; ask when Hive views are on -> logged -> red.
+        IcebergConnectorMetadata hiding = metadataWith(hmsOps(), HMS_DIALECT);
+        Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                () -> hiding.checkViewLookupMiss(null, "db1", "hv")).getMessage()
+                .contains("requires iceberg.hms.hive-view.enabled=true or a Hive catalog"));
+        Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                () -> hiding.checkViewLookupMiss(null, "db1", "mv")).getMessage()
+                .contains("can only be read through a Hive catalog"));
+        hiding.checkViewLookupMiss(null, "db1", "t");
+        hiding.checkViewLookupMiss(null, "db1", "missing");
+
+        for (Map<String, String> props : List.of(HMS_HIVE_VIEWS, HMS_DIALECT_HIVE_VIEWS,
+                Map.of("iceberg.catalog.type", "hms"))) {
+            RecordingIcebergCatalogOps ops = hmsOps();
+            metadataWith(ops, props).checkViewLookupMiss(null, "db1", "hv");
+            Assertions.assertTrue(ops.log.isEmpty(), props + " asked " + ops.log);
+        }
+    }
+
+    @Test
+    public void hmsViewExistenceAndDropFollowTheMarkers() {
+        // WHY (review F-15): in dialect mode the markers decide what is a view, and DROP VIEW through an Iceberg
+        // catalog drops only Iceberg views; with both switches off Iceberg's own answers apply, as before.
+        IcebergConnectorMetadata dialect = metadataWith(hmsOps(), HMS_DIALECT_HIVE_VIEWS);
+        Assertions.assertTrue(dialect.viewExists(null, "db1", "iv"));
+        Assertions.assertTrue(dialect.viewExists(null, "db1", "hv"));
+        Assertions.assertFalse(dialect.viewExists(null, "db1", "t"));
+        Assertions.assertFalse(dialect.viewExists(null, "db1", "missing"));
+
+        RecordingIcebergCatalogOps dropping = hmsOps();
+        metadataWith(dropping, HMS_DIALECT_HIVE_VIEWS).dropView(null, "db1", "iv");
+        Assertions.assertEquals("iv", dropping.lastDropViewName);
+        Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadataWith(hmsOps(), HMS_DIALECT_HIVE_VIEWS).dropView(null, "db1", "hv")).getMessage()
+                .contains("Use a Hive catalog for traditional Hive views"));
+
+        RecordingIcebergCatalogOps off = hmsOps();
+        off.viewExists = true;
+        IcebergConnectorMetadata offMetadata = metadataWith(off, Map.of("iceberg.catalog.type", "hms"));
+        Assertions.assertTrue(offMetadata.viewExists(null, "db1", "hv"));
+        offMetadata.dropView(null, "db1", "hv");
+        Assertions.assertEquals(List.of("viewExists:db1.hv", "dropView:db1.hv"), off.log);
+    }
+
+    @Test
+    public void withoutDialectModeTheViewIsTheEngineSelectedDefinition() {
+        // Off by default: the snapshot wraps getViewDefinition, which picks the writer engine's SQL.
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.view = viewWithMetadata(ImmutableViewVersion.builder()
+                .from(viewVersionWith("Spark", "spark", "SELECT 7"))
+                .addRepresentations(ImmutableSQLViewRepresentation.builder().sql("SELECT 42").dialect("doris").build())
+                .build(), idNameSchema());
+        ConnectorViewMetadata snapshot = metadataWith(ops, Map.of("iceberg.catalog.type", "rest"))
+                .getViewMetadata(null, "db1", "v1");
+
+        Assertions.assertEquals(ConnectorViewMetadata.Kind.LEGACY, snapshot.kind());
+        Assertions.assertNull(snapshot.version());
+        Assertions.assertEquals("SELECT 7", snapshot.legacyDefinition().getSql());
+        Assertions.assertEquals("spark", snapshot.legacyDefinition().getDialect());
     }
 
     @Test

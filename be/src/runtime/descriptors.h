@@ -20,9 +20,6 @@
 
 #pragma once
 
-#include <gen_cpp/Descriptors_types.h>
-#include <gen_cpp/Exprs_types.h>
-#include <gen_cpp/Types_types.h>
 #include <glog/logging.h>
 
 #include <cstdint>
@@ -45,12 +42,22 @@ namespace doris {
 class ObjectPool;
 class PTupleDescriptor;
 class PSlotDescriptor;
+class TColumnAccessPath;
+class TDescriptorTable;
+class TExpr;
+class TSlotDescriptor;
+class TTableDescriptor;
+class TTupleDescriptor;
+// Same as the typedef generated from Types.thrift, repeated so this header needs no
+// generated code.
+typedef int32_t TTupleId;
 
 using TColumnAccessPaths = std::vector<TColumnAccessPath>;
 
 class SlotDescriptor {
 public:
-    MOCK_DEFINE(virtual ~SlotDescriptor() = default;)
+    // Out of line: the TColumnAccessPaths members need the complete thrift type to be destroyed.
+    MOCK_FUNCTION ~SlotDescriptor();
     SlotId id() const { return _id; }
     DataTypePtr type() const { return _type; }
     TupleId parent() const { return _parent; }
@@ -156,13 +163,11 @@ public:
         return slot_desc->col_pos() < _num_clustering_cols;
     }
 
-    ::doris::TTableType::type table_type() const { return _table_type; }
     const std::string& name() const { return _name; }
     const std::string& database() const { return _database; }
     int64_t table_id() const { return _table_id; }
 
 private:
-    ::doris::TTableType::type _table_type;
     std::string _name;
     std::string _database;
     int64_t _table_id;
@@ -180,17 +185,6 @@ class DictionaryTableDescriptor : public TableDescriptor {
 public:
     DictionaryTableDescriptor(const TTableDescriptor& tdesc);
     std::string debug_string() const override;
-};
-
-class SchemaTableDescriptor : public TableDescriptor {
-public:
-    SchemaTableDescriptor(const TTableDescriptor& tdesc);
-    ~SchemaTableDescriptor() override;
-    std::string debug_string() const override;
-    TSchemaTableType::type schema_table_type() const { return _schema_table_type; }
-
-private:
-    TSchemaTableType::type _schema_table_type;
 };
 
 class BrokerTableDescriptor : public TableDescriptor {

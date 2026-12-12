@@ -110,6 +110,7 @@ public class StreamingInsertJobOffsetPersistenceTest {
                 "jdbc:mysql://127.0.0.1:3306/source_db", DataSourceConfigKeys.INCLUDE_TABLES, "retained",
                 DataSourceConfigKeys.USER, "old_user", DataSourceConfigKeys.PASSWORD, "old_password");
         Deencapsulation.setField(job, "sourceProperties", original);
+        Map<String, String> propertiesBeforeAlter = job.getProperties();
         job.getTargetProperties().put("replication_num", "1");
         Map<String, String> sourceChanges = Map.of(DataSourceConfigKeys.INCLUDE_TABLES, "retained,added",
                 DataSourceConfigKeys.USER, "new_user", DataSourceConfigKeys.PASSWORD, "new_password");
@@ -153,6 +154,7 @@ public class StreamingInsertJobOffsetPersistenceTest {
         Assertions.assertEquals(expectedSource, job.getSourceProperties());
         Assertions.assertEquals(expectedTarget, job.getTargetProperties());
         Assertions.assertEquals(List.of("retained", "added"), job.getSyncTables());
+        Assertions.assertFalse(propertiesBeforeAlter.containsKey(StreamingJobProperties.MAX_INTERVAL_SECOND_PROPERTY));
         Assertions.assertEquals("20", job.getProperties().get(StreamingJobProperties.MAX_INTERVAL_SECOND_PROPERTY));
         Assertions.assertEquals("updated-state", job.getOffsetProviderPersist());
         Assertions.assertEquals(1, job.journalCount);
@@ -376,6 +378,7 @@ public class StreamingInsertJobOffsetPersistenceTest {
     @Test
     public void testPausedTvfJobValidatesAlterOffsetAfterRestore() throws Exception {
         StreamingInsertJob job = new StreamingInsertJob();
+        Deencapsulation.setField(job, "properties", Collections.emptyMap());
         Deencapsulation.setField(job, "jobId", 9001L);
         job.setJobStatus(JobStatus.PAUSED);
         Deencapsulation.setField(job, "tvfType", CdcStreamTableValuedFunction.NAME);

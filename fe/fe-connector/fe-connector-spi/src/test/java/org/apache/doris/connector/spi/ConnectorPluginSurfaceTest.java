@@ -95,7 +95,7 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 48 adds ConnectorCapability#SUPPORTS_NESTED_VARBINARY_TYPES after API 47 count-only scans.
+        // Major 48 adds the versioned view metadata read API.
         Assertions.assertEquals("48.0", version.getProperty("api.version"));
     }
 
@@ -125,6 +125,11 @@ public class ConnectorPluginSurfaceTest {
             Connector.class,
             ConnectorColumnHandle.class,
             ConnectorColumn.class,
+            ConnectorViewOps.class,
+            ConnectorViewDefinition.class,
+            ConnectorViewMetadata.class,
+            ConnectorViewMetadata.Representation.class,
+            ConnectorViewMetadata.Version.class,
             ConnectorType.class,
             ConnectorTableSchema.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.class,
@@ -152,6 +157,7 @@ public class ConnectorPluginSurfaceTest {
             Arrays.asList(ConnectorCapability.class, ConnectorTaskScheduler.Stage.class,
                     ConnectorSearchFunction.class, ConnectorSearchLazyMaterialization.class,
                     ConnectorSearchFilter.Placement.class,
+                    ConnectorViewMetadata.Kind.class,
                     org.apache.doris.connector.spi.write.ConnectorRowChangeStyle.class,
                     org.apache.doris.connector.spi.write.ConnectorWriteDistribution.Mode.class,
                     org.apache.doris.connector.spi.write.ConnectorWriteDistribution.WriterAssignment.class);

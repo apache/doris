@@ -130,8 +130,8 @@ CachedRemoteFileReader::CachedRemoteFileReader(FileReaderSPtr remote_file_reader
           _tablet_id(opts.is_doris_table ? opts.tablet_id : 0),
           _storage_resource_id(opts.storage_resource_id),
           _remote_file_reader(std::move(remote_file_reader)),
-          // HDFS destroys its handle after read errors. Even a successful cache fallback would
-          // leave size() and later required misses unusable, so never issue optional HDFS reads.
+          // A failed HDFS read leaves its reader unable to read again, so a failed optional read
+          // would make later required reads fail too. Never issue optional reads on HDFS.
           _io_adaptor_supports_fallback(dynamic_cast<HdfsFileReader*>(_remote_file_reader.get()) ==
                                         nullptr) {
     DCHECK(!_is_doris_table || _tablet_id > 0);
@@ -152,7 +152,7 @@ std::shared_ptr<RangeCacheWriteback> CachedRemoteFileReader::make_range_cache_wr
     }
     auto* write_manager = _cache->async_write_manager();
     DORIS_CHECK(write_manager != nullptr);
-    CacheContext cache_context(&io_context);
+    CacheContext cache_context(&io_context, _tablet_id);
     return std::make_shared<RangeCacheWriteback>(RangeCacheWritebackOptions {
             .write_manager = write_manager,
             .partial_block_manager = partial_block_manager,
@@ -165,7 +165,7 @@ std::shared_ptr<RangeCacheWriteback> CachedRemoteFileReader::make_range_cache_wr
             .cache_hash = _cache_hash,
             .file_size = size(),
             .block_size = static_cast<size_t>(config::file_cache_each_block_size),
-            .admission_ctx = CacheAdmissionContext::from_cache_context(cache_context, _tablet_id),
+            .admission_ctx = CacheAdmissionContext::from_cache_context(cache_context),
             .io_context = FileRangeReadIOContext::from_caller(io_context),
     });
 }
@@ -1172,9 +1172,8 @@ Status CachedRemoteFileReader::_read_from_indirect_cache(size_t offset, Slice re
     size_t indirect_read_bytes = 0;
     auto [align_left, align_size] =
             s_align_size(offset + already_read, bytes_req - already_read, size());
-    CacheContext cache_context(io_ctx);
+    CacheContext cache_context(io_ctx, _tablet_id);
     cache_context.stats = &stats;
-    cache_context.tablet_id = _tablet_id;
     MonotonicStopWatch sw;
     sw.start();
     ConcurrencyStatsManager::instance().cached_remote_reader_get_or_set->increment();
@@ -1335,9 +1334,8 @@ Status CachedRemoteFileReader::_read_remote_only_on_cache_miss(
         g_read_cache_indirect_total_bytes << bytes_req;
         return Status::OK();
     }
-    CacheContext cache_context(io_ctx);
+    CacheContext cache_context(io_ctx, _tablet_id);
     cache_context.stats = &stats;
-    cache_context.tablet_id = _tablet_id;
     FileBlocks file_blocks;
     bool fully_covered = false;
     {
@@ -1490,9 +1488,8 @@ Status CachedRemoteFileReader::_try_read_with_io_adaptor(
     }
     FileBlocks blocks;
     bool fully_covered = false;
-    CacheContext context(io_ctx);
+    CacheContext context(io_ctx, _tablet_id);
     context.stats = &stats;
-    context.tablet_id = _tablet_id;
     ++stats.io_adaptor_lookup_count;
     {
         SCOPED_RAW_TIMER(&stats.io_adaptor_lookup_time_ns);

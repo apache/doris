@@ -17,6 +17,8 @@
 
 #include "core/data_type/data_type_ipv6.h"
 
+#include <gen_cpp/Exprs_types.h>
+
 #include "core/assert_cast.h"
 #include "core/binary_cast.hpp"
 #include "core/column/column.h"
@@ -34,6 +36,15 @@ bool DataTypeIPv6::equals(const IDataType& rhs) const {
 
 MutableColumnPtr DataTypeIPv6::create_column() const {
     return ColumnIPv6::create();
+}
+
+Field DataTypeIPv6::get_field(const TExprNode& node) const {
+    IPv6 value;
+    if (!IPv6Value::from_string(value, node.ipv6_literal.value)) {
+        throw doris::Exception(doris::ErrorCode::INVALID_ARGUMENT,
+                               "Invalid value: {} for type IPv6", node.ipv6_literal.value);
+    }
+    return Field::create_field<TYPE_IPV6>(value);
 }
 
 } // namespace doris

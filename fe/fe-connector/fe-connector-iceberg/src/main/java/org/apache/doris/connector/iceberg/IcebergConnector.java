@@ -926,6 +926,11 @@ public class IcebergConnector implements Connector {
         if (isUserSessionEnabled()) {
             capabilities.add(ConnectorCapability.SUPPORTS_USER_SESSION);
         }
+        // SUPPORTS_VIEW_METADATA: only iceberg.view.dialect-mode=true on a REST or HMS catalog moves view reads
+        // to the engine's dialect-aware path. Without it the engine keeps reading one getViewDefinition per view.
+        if (catalogProps.viewDialectModeEnabled()) {
+            capabilities.add(ConnectorCapability.SUPPORTS_VIEW_METADATA);
+        }
         return capabilities;
     }
 

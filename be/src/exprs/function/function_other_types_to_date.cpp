@@ -459,7 +459,7 @@ struct DateTrunc {
                                                     const cctz::time_zone&, bool)>;
         CallbackFunction callback_function;
         cctz::time_zone timezone;
-        bool clamp_to_timestamp_ns_min = false;
+        bool is_auto_partition_boundary = false;
     };
 
     static bool is_variadic() { return true; }
@@ -502,7 +502,7 @@ struct DateTrunc {
 
         std::shared_ptr<State> state = std::make_shared<State>();
         state->timezone = context->state()->timezone_obj();
-        state->clamp_to_timestamp_ns_min = context->is_auto_partition_boundary_context();
+        state->is_auto_partition_boundary = context->is_auto_partition_boundary_context();
         if (lower_str == "year") {
             state->callback_function = &execute_impl_right_const<TimeUnit::YEAR>;
         } else if (lower_str == "quarter") {
@@ -548,7 +548,7 @@ struct DateTrunc {
         auto* state = reinterpret_cast<State*>(
                 context->get_function_state(FunctionContext::FunctionStateScope::THREAD_LOCAL));
         state->callback_function(datetime_column, *res, input_rows_count, state->timezone,
-                                 state->clamp_to_timestamp_ns_min);
+                                 state->is_auto_partition_boundary);
         block.replace_by_position(result, std::move(res));
         return Status::OK();
     }
@@ -558,28 +558,31 @@ private:
     static void execute_impl_right_const(const ColumnPtr& datetime_column,
                                          ColumnType& result_column, size_t input_rows_count,
                                          const cctz::time_zone& timezone,
-                                         bool clamp_to_timestamp_ns_min) {
+                                         bool is_auto_partition_boundary) {
         auto& data = static_cast<const ColumnType*>(datetime_column.get())->get_data();
         auto& res = result_column.get_data();
         for (size_t i = 0; i < input_rows_count; ++i) {
             auto dt = data[i];
-            // TimestampTz truncation is evaluated in the session time zone. Other date values use
-            // their civil representation directly; nano values may additionally fail when the
-            // truncated result is outside the signed epoch-nanosecond range.
             if constexpr (PType == TYPE_TIMESTAMPTZ) {
-                DateV2Value<DateTimeV2ValueType> local_dt;
-                const int preferred_offset = dt.convert_utc_to_local(timezone, local_dt);
-                local_dt.template datetime_trunc<Unit>();
-                if constexpr (Unit == TimeUnit::SECOND || Unit == TimeUnit::MINUTE ||
-                              Unit == TimeUnit::HOUR) {
-                    dt.convert_local_to_utc(timezone, local_dt, preferred_offset);
+                // Automatic partitions use UTC buckets. For example, 01:00Z belongs to
+                // [00:00Z, next 00:00Z) even when the writer uses Asia/Shanghai.
+                if (is_auto_partition_boundary) {
+                    dt.template datetime_trunc<Unit>();
                 } else {
-                    dt.convert_local_to_utc(timezone, local_dt);
+                    DateV2Value<DateTimeV2ValueType> local_dt;
+                    const int preferred_offset = dt.convert_utc_to_local(timezone, local_dt);
+                    local_dt.template datetime_trunc<Unit>();
+                    if constexpr (Unit == TimeUnit::SECOND || Unit == TimeUnit::MINUTE ||
+                                  Unit == TimeUnit::HOUR) {
+                        dt.convert_local_to_utc(timezone, local_dt, preferred_offset);
+                    } else {
+                        dt.convert_local_to_utc(timezone, local_dt);
+                    }
                 }
             } else {
                 if constexpr (PType == TYPE_TIMESTAMP_NS) {
                     if (!dt.template datetime_trunc<Unit>()) {
-                        if (clamp_to_timestamp_ns_min) {
+                        if (is_auto_partition_boundary) {
                             dt = DateValueType(std::numeric_limits<int64_t>::min());
                         } else {
                             throw_out_of_bound_one_date<DateValueType>("date_trunc", data[i]);

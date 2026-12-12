@@ -1397,9 +1397,14 @@ DECLARE_mInt64(file_cache_background_block_lru_update_queue_max_size);
 DECLARE_mBool(enable_file_cache_async_touch_on_get_or_set);
 DECLARE_mBool(enable_reader_dryrun_when_download_file_cache);
 DECLARE_mInt64(file_cache_background_monitor_interval_ms);
-DECLARE_mInt64(file_cache_background_ttl_gc_interval_ms);
-DECLARE_mInt64(file_cache_background_ttl_info_update_interval_ms);
-DECLARE_mInt64(file_cache_background_tablet_id_flush_interval_ms);
+// How long a tablet's file cache TTL policy may go without being confirmed from its meta before
+// it is fetched again. Loaded tablets confirm it on every meta sync.
+DECLARE_mInt64(file_cache_tablet_policy_refresh_interval_s);
+// The most tablet policies fetched per second.
+DECLARE_mInt64(file_cache_tablet_policy_refresh_batch);
+// The queue sweep moves blocks between the TTL queue and their class queue when their tablet's
+// TTL changed or ran out. Each cache path scans at most this many blocks per one-second round.
+DECLARE_mInt64(file_cache_queue_sweep_batch_blocks);
 DECLARE_Int32(file_cache_downloader_thread_num_min);
 DECLARE_Int32(file_cache_downloader_thread_num_max);
 // used to persist lru information before be reboot and load the info back
@@ -2139,6 +2144,8 @@ DECLARE_Int32(ann_index_build_threads_per_task);
 DECLARE_mInt32(max_segment_partial_column_cache_size);
 // Minimum segment rows required to persist an ANN index.
 DECLARE_mInt64(ann_index_build_min_segment_rows);
+// Maximum number of inverted lists derived from ivf_cluster_rows for one ANN segment.
+DECLARE_mInt32(ann_index_ivf_max_nlist);
 DECLARE_mBool(enable_ann_index_empty_array);
 
 DECLARE_mBool(enable_prefill_output_dbm_agg_cache_after_compaction);

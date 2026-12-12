@@ -20,7 +20,6 @@
 
 #pragma once
 
-#include <gen_cpp/PlanNodes_types.h>
 #include <glog/logging.h>
 #include <sys/types.h>
 
@@ -54,13 +53,9 @@
 class SipHash;
 
 namespace doris {
-template <TJoinOp::type JoinOpType>
-struct ProcessHashTableProbe;
-}
-
-namespace doris {
 class Arena;
 class ColumnSorter;
+struct ProcessHashTableProbeIndexes;
 } // namespace doris
 
 namespace doris {
@@ -76,9 +71,8 @@ class ColumnVector final : public COWHelper<IColumn, ColumnVector<T>> {
 private:
     using Self = ColumnVector;
     friend class COWHelper<IColumn, Self>;
-
-    template <TJoinOp::type JoinOpType>
-    friend struct doris::ProcessHashTableProbe;
+    // The hash join probe holds its index columns by value.
+    friend struct ProcessHashTableProbeIndexes;
 
     struct less;
     struct greater;

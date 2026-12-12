@@ -116,7 +116,8 @@ public class HiveConnector implements Connector {
     // unconditionally too.
     private final ConnectorMetadataCache<List<ConnectorPartitionInfo>> partitionViewCache;
 
-    // Embedded iceberg SIBLING connector: a flipped hms gateway delegates its iceberg-on-HMS tables to it. Built
+    // Embedded iceberg SIBLING connector: a flipped hms gateway delegates its iceberg-on-HMS tables to it, and its
+    // Iceberg views when iceberg.view.dialect-mode is on. Built
     // once per gateway connector (lazily) in the iceberg plugin's OWN child-first classloader via
     // context.createSiblingConnector — never co-packaged into the hive zip (a second AWS SDK would poison S3
     // JVM-wide). Held ONLY as the parent-first Connector interface and NEVER cast: its concrete type is invisible
@@ -207,9 +208,10 @@ public class HiveConnector implements Connector {
      * {@link #getMetadata} so a unit test can assert the wiring WITHOUT {@link #getOrCreateClient()} building a
      * real ThriftHmsClient (whose Hadoop stack is absent from connector unit tests). The seams:
      * <ul>
-     *   <li>getOrCreateIcebergSibling / getOrCreateHudiSibling (by-TYPE, force-build): only the getTableHandle
+     *   <li>getOrCreateIcebergSibling / getOrCreateHudiSibling (by-TYPE, force-build): the getTableHandle
      *       ICEBERG / HUDI diverts use them, to build+ask the matching sibling for a table detected as iceberg/hudi
-     *       (no handle exists yet to route by). These two args share the static type {@code Supplier<Connector>},
+     *       (no handle exists yet to route by); with {@code iceberg.view.dialect-mode} the Iceberg one also reads
+     *       and drops Iceberg views. These two args share the static type {@code Supplier<Connector>},
      *       so a transposition would compile clean &mdash; HiveConnectorThreeWayRoutingTest pins the pairing.</li>
      *   <li>resolveSiblingOwner (by-HANDLE, peek): every per-handle site routes a foreign handle to whichever
      *       ALREADY-BUILT sibling owns it. Passing the resolver (not a built sibling) keeps a pure-hive query from
@@ -371,10 +373,16 @@ public class HiveConnector implements Connector {
         //    column tree (SlotTypeReplacer rewrites nested access to field-ids; without them BE reads NULL leaves).
         //    Restore it as a per-table marker once hive field-ids are verified. (An iceberg-on-HMS table DOES get
         //    it, via the sibling-capability reflection above, because the iceberg sibling carries field-ids.)
-        return EnumSet.of(
+        //  - SUPPORTS_VIEW_METADATA: only with iceberg.view.dialect-mode=true, which moves view reads to the
+        //    engine's dialect-aware path; an Iceberg view is then read through the iceberg sibling.
+        EnumSet<ConnectorCapability> capabilities = EnumSet.of(
                 ConnectorCapability.SUPPORTS_VIEW,
                 ConnectorCapability.SUPPORTS_METADATA_PRELOAD,
                 ConnectorCapability.SUPPORTS_MVCC_SNAPSHOT);
+        if (props.viewDialectModeEnabled()) {
+            capabilities.add(ConnectorCapability.SUPPORTS_VIEW_METADATA);
+        }
+        return capabilities;
     }
 
     /**
@@ -514,7 +522,8 @@ public class HiveConnector implements Connector {
 
     /**
      * Lazily builds and memoizes the embedded iceberg <em>sibling</em> connector this hive gateway delegates its
-     * iceberg-on-HMS tables to. There is exactly ONE sibling per gateway connector (not per table): the iceberg
+     * iceberg-on-HMS tables to, and its Iceberg views when {@code iceberg.view.dialect-mode} is on. There is exactly
+     * ONE sibling per gateway connector (not per table): the iceberg
      * connector holds per-catalog caches (latest-snapshot, manifest, scan&rarr;write delete stash) shared across
      * its tables, which a per-op sibling would fragment. The sibling is built through
      * {@link ConnectorContext#createSiblingConnector} so its concrete class is loaded by the iceberg plugin's own
@@ -533,7 +542,7 @@ public class HiveConnector implements Connector {
                             ICEBERG_CONNECTOR_TYPE, IcebergSiblingProperties.synthesize(properties));
                     if (sibling == null) {
                         throw new DorisConnectorException(
-                                "Cannot serve iceberg-on-HMS tables in catalog '" + context.getCatalogName()
+                                "Cannot serve iceberg-on-HMS tables or views in catalog '" + context.getCatalogName()
                                         + "': the iceberg connector plugin is not available");
                     }
                     // Fail-loud invariant guard for the cache-isolation security track: the hive gateway FRONT

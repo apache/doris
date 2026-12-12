@@ -213,6 +213,56 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
                 process.kill()
                 process.wait(timeout=5)
 
+    def test_empty_pid_rewrite_keeps_live_process_owned_and_cleanup_stops_it(self):
+        fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
+        node = fixture.root / "local/fe"
+        (node / "bin").mkdir(parents=True)
+        environment = engine_environment()
+        environment["DORIS_HOME"] = str(node)
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], env=environment)
+        pid_file = node / "bin/fe.pid"
+        pid_file.write_text(str(process.pid))
+        fixture.nodes = [("local", "fe", node)]
+        try:
+            self.assertEqual(process.pid, fixture.owned_pid("fe", node))
+            pid_file.write_text("")
+            self.assertIsNone(process.poll())
+            self.assertEqual(process.pid, fixture.owned_pid("fe", node))
+            fixture.close()
+            self.assertIsNotNone(process.wait(timeout=5))
+            self.assertFalse(fixture.root.exists())
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            if fixture.root.exists():
+                fixture.close()
+
+    def test_cached_pid_still_checks_process_ownership_and_exit(self):
+        fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
+        node = fixture.root / "local/fe"
+        (node / "bin").mkdir(parents=True)
+        environment = engine_environment()
+        environment["DORIS_HOME"] = str(node)
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], env=environment)
+        pid_file = node / "bin/fe.pid"
+        pid_file.write_text(str(process.pid))
+        fixture.nodes = [("local", "fe", node)]
+        try:
+            self.assertEqual(process.pid, fixture.owned_pid("fe", node))
+            pid_file.write_text("")
+            with patch("private_rpc_tls_fixture.Path.read_bytes", return_value=b"DORIS_HOME=foreign\0"):
+                self.assertIsNone(fixture.owned_pid("fe", node))
+            self.assertEqual(process.pid, fixture.owned_pid("fe", node))
+            process.terminate()
+            process.wait(timeout=5)
+            self.assertIsNone(fixture.owned_pid("fe", node))
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            fixture.close()
+
     def test_cleanup_never_stops_a_foreign_pid(self):
         fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
         node = fixture.root / "local/fe"

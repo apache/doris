@@ -188,7 +188,8 @@ Status CumulativeCompaction::pick_rowsets_to_compact() {
                                 : config::cumulative_compaction_max_deltas;
     int64_t process_memory_usage = doris::GlobalMemoryArbitrator::process_memory_usage();
     bool memory_usage_high = process_memory_usage > MemInfo::soft_mem_limit() * 8 / 10;
-    if (tablet()->last_compaction_status.is<ErrorCode::MEM_LIMIT_EXCEEDED>() || memory_usage_high) {
+    if (tablet()->last_compaction_status.status().is<ErrorCode::MEM_LIMIT_EXCEEDED>() ||
+        memory_usage_high) {
         if (tablet()->is_changelog_tablet()) {
             max_score = std::max<int64_t>(config::changelog_level_compaction_max_deltas /
                                                   config::cumulative_compaction_max_deltas_factor,
