@@ -19,17 +19,29 @@
 
 #include "core/data_type/define_primitive_type.h"
 #include "exec/runtime_filter/runtime_filter_definitions.h"
+#include "exec/runtime_filter/runtime_int32_set.h"
 #include "exprs/create_predicate_function.h"
 #include "exprs/function/cast/cast_to_date_or_datetime_impl.hpp"
 
 namespace doris {
 #include "common/compile_check_begin.h"
+namespace {
+
+std::shared_ptr<HybridSetBase> create_runtime_in_set(PrimitiveType type, bool null_aware) {
+    if (type == TYPE_INT) {
+        return std::make_shared<RuntimeInt32Set>(null_aware);
+    }
+    return std::shared_ptr<HybridSetBase>(create_set(type, null_aware));
+}
+
+} // namespace
+
 RuntimeFilterWrapper::RuntimeFilterWrapper(const RuntimeFilterParams* params)
         : RuntimeFilterWrapper(params->column_return_type, params->filter_type, params->filter_id,
                                State::UNINITED, params->max_in_num) {
     switch (_filter_type) {
     case RuntimeFilterType::IN_FILTER: {
-        _hybrid_set.reset(create_set(_column_return_type, params->null_aware));
+        _hybrid_set = create_runtime_in_set(_column_return_type, params->null_aware);
         return;
     }
     // Only use in nested loop join not need set null aware
@@ -45,7 +57,7 @@ RuntimeFilterWrapper::RuntimeFilterWrapper(const RuntimeFilterParams* params)
         return;
     }
     case RuntimeFilterType::IN_OR_BLOOM_FILTER: {
-        _hybrid_set.reset(create_set(_column_return_type, params->null_aware));
+        _hybrid_set = create_runtime_in_set(_column_return_type, params->null_aware);
         _bloom_filter_func.reset(create_bloom_filter(_column_return_type, params->null_aware));
         _bloom_filter_func->init_params(params);
         return;
@@ -211,7 +223,7 @@ Status RuntimeFilterWrapper::clone(std::shared_ptr<RuntimeFilterWrapper>* res) c
     cloned->_disable_always_true_logic = _disable_always_true_logic;
     cloned->_reason.update(_reason.status());
     if (_hybrid_set) {
-        cloned->_hybrid_set.reset(create_set(_column_return_type, _hybrid_set->null_aware()));
+        cloned->_hybrid_set = create_runtime_in_set(_column_return_type, _hybrid_set->null_aware());
         cloned->_hybrid_set->insert(_hybrid_set.get());
     }
     if (_minmax_func) {
