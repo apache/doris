@@ -5048,6 +5048,59 @@ TEST_F(ParquetScanTest, ProjectedPlainComparisonUsesPhysicalFilterAndProjectPath
     EXPECT_EQ(counter_value(profile, "PredicateCompactionBytes"), 0);
 }
 
+TEST_F(ParquetScanTest, ProjectedPlainIntegerFiltersKeepLazyPayloadAligned) {
+    for (const bool with_null : {false, true}) {
+        SCOPED_TRACE(with_null);
+        arrow::Int64Builder second;
+        ASSERT_TRUE(second.Append(10).ok());
+        ASSERT_TRUE(second.Append(90).ok());
+        ASSERT_TRUE(second.Append(20).ok());
+        ASSERT_TRUE((with_null ? second.AppendNull() : second.Append(80)).ok());
+        ASSERT_TRUE(second.Append(30).ok());
+        ASSERT_TRUE(second.Append(70).ok());
+        auto table =
+                arrow::Table::Make(arrow::schema({arrow::field("filter32", arrow::int32(), false),
+                                                  arrow::field("filter64", arrow::int64(), true),
+                                                  arrow::field("payload", arrow::int32(), false)}),
+                                   {build_int32_array({-1, 1, -2, 2, 3, 4}), finish_array(&second),
+                                    build_int32_array({100, 200, 300, 400, 500, 600})});
+        write_table(_file_path, table, 6, false);
+        RuntimeProfile profile("profile");
+        auto reader = create_reader(0, -1, &profile);
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        ASSERT_TRUE(reader->init(&state).ok());
+        std::vector<format::ColumnDefinition> schema;
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        auto request = std::make_shared<format::FileScanRequest>();
+        format::FileScanRequestBuilder builder(request.get());
+        ASSERT_TRUE(builder.add_predicate_column(format::LocalColumnId(0)).ok());
+        ASSERT_TRUE(builder.add_predicate_column(format::LocalColumnId(1)).ok());
+        ASSERT_TRUE(builder.add_non_predicate_column(format::LocalColumnId(2)).ok());
+        request->conjuncts.push_back(create_int32_direct_greater_conjunct(0, 0));
+        request->conjuncts.push_back(create_int64_direct_greater_conjunct(1, 50));
+        ASSERT_TRUE(reader->open(request).ok());
+
+        Block block = build_file_block(schema);
+        size_t rows = 0;
+        bool eof = false;
+        const auto status = reader->get_block(&block, &rows, &eof);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(rows, with_null ? 2 : 3);
+        EXPECT_EQ(int32_data_column(*block.get_by_position(0).column).get_data(),
+                  with_null ? (ColumnInt32::Container {1, 4}) : (ColumnInt32::Container {1, 2, 4}));
+        const auto& second_column =
+                assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+        EXPECT_EQ(second_column.get_null_map_data(), IColumn::Filter(rows, 0));
+        EXPECT_EQ(assert_cast<const ColumnInt64&>(second_column.get_nested_column()).get_data(),
+                  with_null ? (ColumnInt64::Container {90, 70})
+                            : (ColumnInt64::Container {90, 80, 70}));
+        EXPECT_EQ(int32_data_column(*block.get_by_position(2).column).get_data(),
+                  with_null ? (ColumnInt32::Container {200, 600})
+                            : (ColumnInt32::Container {200, 400, 600}));
+        EXPECT_EQ(counter_value(profile, "FixedWidthPredicateDirectBatches"), 2);
+    }
+}
+
 TEST_F(ParquetScanTest, ProjectedByteStreamSplitUsesFixedWidthFilterAndProjectPath) {
     write_int_pair_parquet_file(_file_path, 6, false, ::parquet::Encoding::BYTE_STREAM_SPLIT);
     RuntimeProfile profile("profile");

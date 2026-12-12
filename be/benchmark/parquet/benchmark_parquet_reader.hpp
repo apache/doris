@@ -60,6 +60,7 @@
 namespace doris::parquet_benchmark {
 namespace reader_detail {
 
+constexpr size_t SECOND_PREDICATE_VALUE_STRIDE = 37;
 constexpr size_t MULTI_COLUMN_OR_ROWS = 1UL << 20;
 constexpr size_t MULTI_COLUMN_OR_ROW_GROUP_ROWS = 1UL << 18;
 
@@ -81,14 +82,15 @@ inline void throw_if_error(const Status& status) {
 }
 
 template <class Builder, class T>
-inline std::shared_ptr<arrow::Array> build_numeric_array(const ReaderScenario& scenario) {
+inline std::shared_ptr<arrow::Array> build_numeric_array(const ReaderScenario& scenario,
+                                                         size_t stride = 1) {
     Builder builder;
     PARQUET_THROW_NOT_OK(builder.Reserve(READER_ROWS));
     for (size_t row = 0; row < READER_ROWS; ++row) {
         if (is_null_row(row, scenario)) {
             PARQUET_THROW_NOT_OK(builder.AppendNull());
         } else {
-            PARQUET_THROW_NOT_OK(builder.Append(static_cast<T>(row % 100)));
+            PARQUET_THROW_NOT_OK(builder.Append(static_cast<T>((row * stride) % 100)));
         }
     }
     return builder.Finish().ValueOrDie();
@@ -113,12 +115,13 @@ inline std::shared_ptr<arrow::Array> build_string_array(int null_percent, Patter
     return builder.Finish().ValueOrDie();
 }
 
-inline std::shared_ptr<arrow::Array> build_value_array(const ReaderScenario& scenario) {
+inline std::shared_ptr<arrow::Array> build_value_array(const ReaderScenario& scenario,
+                                                       size_t stride = 1) {
     switch (scenario.value_type) {
     case ValueType::INT32:
-        return build_numeric_array<arrow::Int32Builder, int32_t>(scenario);
+        return build_numeric_array<arrow::Int32Builder, int32_t>(scenario, stride);
     case ValueType::INT64:
-        return build_numeric_array<arrow::Int64Builder, int64_t>(scenario);
+        return build_numeric_array<arrow::Int64Builder, int64_t>(scenario, stride);
     case ValueType::FLOAT:
         return build_numeric_array<arrow::FloatBuilder, float>(scenario);
     case ValueType::BYTE_ARRAY:
@@ -162,6 +165,10 @@ inline ::parquet::Encoding::type file_encoding(Encoding encoding) {
 }
 
 inline std::string fixture_name(const ReaderScenario& scenario) {
+    if (scenario.operation == ReaderOperation::PROJECTED_INTEGER_FILTERS) {
+        return "projected_integer_filters_v1_" + to_string(scenario.value_type) + "_null" +
+               std::to_string(scenario.null_percent) + ".parquet";
+    }
     if (scenario.null_layout != NullLayout::ORIGINAL) {
         return "null_layout_v1_" + to_string(scenario.encoding) + "_" +
                to_string(scenario.value_type) + "_" + std::to_string(scenario.null_rows) + "_" +
@@ -187,7 +194,13 @@ inline void verify_fixture_encoding(const std::filesystem::path& path,
     for (int row_group = 0; row_group < metadata->num_row_groups(); ++row_group) {
         for (int column = 0; column < metadata->num_columns(); ++column) {
             const auto encodings = metadata->RowGroup(row_group)->ColumnChunk(column)->encodings();
-            if (std::ranges::find(encodings, expected) == encodings.end()) {
+            const bool unexpected_encoding =
+                    scenario.operation == ReaderOperation::PROJECTED_INTEGER_FILTERS &&
+                    std::ranges::any_of(encodings, [](const auto encoding) {
+                        return encoding != ::parquet::Encoding::PLAIN &&
+                               encoding != ::parquet::Encoding::RLE;
+                    });
+            if (unexpected_encoding || std::ranges::find(encodings, expected) == encodings.end()) {
                 throw std::runtime_error("Parquet benchmark fixture did not use " +
                                          to_string(scenario.encoding) +
                                          " encoding: " + path.string());
@@ -211,6 +224,10 @@ inline std::filesystem::path ensure_fixture(const ReaderScenario& scenario) {
     const auto temporary_path = path.string() + ".tmp";
     std::filesystem::remove(temporary_path);
     const auto values = build_value_array(scenario);
+    const auto second_predicate_values =
+            scenario.operation == ReaderOperation::PROJECTED_INTEGER_FILTERS
+                    ? build_value_array(scenario, SECOND_PREDICATE_VALUE_STRIDE)
+                    : values;
     std::vector<std::shared_ptr<arrow::Field>> fields;
     std::vector<std::shared_ptr<arrow::ChunkedArray>> columns;
     fields.reserve(scenario.schema_width);
@@ -218,7 +235,8 @@ inline std::filesystem::path ensure_fixture(const ReaderScenario& scenario) {
     for (int column = 0; column < scenario.schema_width; ++column) {
         fields.push_back(arrow::field("c" + std::to_string(column),
                                       arrow_value_type(scenario.value_type), true));
-        columns.push_back(std::make_shared<arrow::ChunkedArray>(values));
+        columns.push_back(std::make_shared<arrow::ChunkedArray>(
+                column == 1 ? second_predicate_values : values));
     }
     const auto table = arrow::Table::Make(arrow::schema(std::move(fields)), std::move(columns));
 
@@ -450,27 +468,35 @@ inline std::unique_ptr<ReaderSession> open_reader(const std::filesystem::path& p
         for (int column = 0; column < scenario.schema_width; ++column) {
             throw_if_error(request_builder.add_non_predicate_column(format::LocalColumnId(column)));
         }
-    } else if (scenario.operation == ReaderOperation::PREDICATE_SCAN) {
-        const auto predicate_id = format::LocalColumnId(scenario.predicate_position);
-        throw_if_error(request_builder.add_predicate_column(predicate_id));
+    } else if (scenario.operation == ReaderOperation::PREDICATE_SCAN ||
+               scenario.operation == ReaderOperation::PROJECTED_INTEGER_FILTERS) {
+        const auto add_predicate = [&](int column) {
+            const auto column_id = format::LocalColumnId(column);
+            throw_if_error(request_builder.add_predicate_column(column_id));
+            const auto position = session->request->local_positions.at(column_id).value();
+            const auto& type = session->schema[column].type;
+            auto context = VExprContext::create_shared(make_int32_comparison(
+                    "lt", TExprOpcode::LT,
+                    VSlotRef::create_shared(static_cast<int>(position), static_cast<int>(position),
+                                            -1, type, "c" + std::to_string(column)),
+                    make_reader_literal(scenario, type)));
+            throw_if_error(context->prepare(&session->runtime_state, RowDescriptor()));
+            throw_if_error(context->open(&session->runtime_state));
+            session->request->conjuncts.push_back(context);
+            session->opened_conjuncts.push_back(std::move(context));
+        };
+        add_predicate(scenario.predicate_position);
+        if (scenario.operation == ReaderOperation::PROJECTED_INTEGER_FILTERS) {
+            add_predicate(1);
+        }
         if (scenario.projection == Projection::PREDICATE_ONLY) {
-            session->request->predicate_only_columns.push_back(predicate_id);
+            session->request->predicate_only_columns.push_back(
+                    format::LocalColumnId(scenario.predicate_position));
         } else {
             const int payload = scenario.predicate_position == 0 ? scenario.schema_width - 1 : 0;
             throw_if_error(
                     request_builder.add_non_predicate_column(format::LocalColumnId(payload)));
         }
-        const auto predicate_position = session->request->local_positions.at(predicate_id).value();
-        auto context = VExprContext::create_shared(make_int32_comparison(
-                "lt", TExprOpcode::LT,
-                VSlotRef::create_shared(static_cast<int>(predicate_position),
-                                        static_cast<int>(predicate_position), -1,
-                                        session->schema[scenario.predicate_position].type, "c0"),
-                make_reader_literal(scenario, session->schema[scenario.predicate_position].type)));
-        throw_if_error(context->prepare(&session->runtime_state, RowDescriptor()));
-        throw_if_error(context->open(&session->runtime_state));
-        session->request->conjuncts.push_back(context);
-        session->opened_conjuncts.push_back(std::move(context));
     } else if (scenario.operation == ReaderOperation::COMPLEX_RESIDUAL_SCAN) {
         DORIS_CHECK(scenario.schema_width >= 5);
         std::array<int, 3> predicate_columns {0, 2, 3};
@@ -556,6 +582,9 @@ inline int projected_columns(const ReaderScenario& scenario) {
     if (scenario.operation == ReaderOperation::COMPLEX_RESIDUAL_SCAN) {
         return 4;
     }
+    if (scenario.operation == ReaderOperation::PROJECTED_INTEGER_FILTERS) {
+        return 3;
+    }
     return std::min(2, scenario.schema_width);
 }
 
@@ -572,10 +601,29 @@ inline size_t value_width(const ReaderScenario& scenario) {
     }
 }
 
+inline void verify_projected_integer_filters(const std::filesystem::path& fixture,
+                                             const ReaderScenario& scenario) {
+    const auto upper_bound = static_cast<size_t>(scenario.selectivity_percent);
+    size_t expected = 0;
+    for (size_t row = 0; row < READER_ROWS; ++row) {
+        expected += !is_null_row(row, scenario) && row % 100 < upper_bound &&
+                    (row * SECOND_PREDICATE_VALUE_STRIDE) % 100 < upper_bound;
+    }
+    auto session = open_reader(fixture, scenario);
+    const auto actual = scan_reader(session.get(), scenario);
+    throw_if_error(session->reader->close());
+    if (actual != expected) {
+        throw std::runtime_error("projected integer filter benchmark returned unexpected rows");
+    }
+}
+
 inline void run_reader(benchmark::State& state, ReaderScenario scenario) {
     std::filesystem::path fixture;
     try {
         fixture = ensure_fixture(scenario);
+        if (scenario.operation == ReaderOperation::PROJECTED_INTEGER_FILTERS) {
+            verify_projected_integer_filters(fixture, scenario);
+        }
         size_t selected_rows = 0;
         for (auto _ : state) {
             if (scenario.operation != ReaderOperation::OPEN_TO_FIRST_BLOCK) {

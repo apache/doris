@@ -194,7 +194,7 @@ TEST(ParquetBenchmarkScenariosTest, SelectionMatrixCoversIdentityAndSuccessiveCo
 TEST(ParquetBenchmarkScenariosTest, ReaderMatrixCoversNullableSparseAndProjectionAxes) {
     const auto scenarios = reader_scenarios();
     // Keep the exact count aligned with the upstream complex-residual scenario retained by rebase.
-    EXPECT_EQ(scenarios.size(), size_t {167});
+    EXPECT_EQ(scenarios.size(), size_t {175});
     for (const int null_percent : {0, 1, 10, 50, 90}) {
         for (const auto pattern : {Pattern::CLUSTERED, Pattern::ALTERNATING}) {
             for (const int selectivity : {0, 1, 10, 50, 90, 100}) {
@@ -244,7 +244,7 @@ TEST(ParquetBenchmarkScenariosTest, ReaderMatrixCoversOperationsEncodingsAndSche
 
 TEST(ParquetBenchmarkScenariosTest, ReaderMatrixHasExactUniqueRegistrationNames) {
     const auto scenarios = reader_scenarios();
-    EXPECT_EQ(scenarios.size(), size_t {167});
+    EXPECT_EQ(scenarios.size(), size_t {175});
 
     std::set<std::string> names;
     for (const auto& scenario : scenarios) {
@@ -276,6 +276,25 @@ TEST(ParquetBenchmarkScenariosTest, ReaderMatrixCoversFixedWidthRawFilterAxes) {
                            scenario.projection == projection && scenario.schema_width == 32 &&
                            scenario.predicate_position == 0;
                 })) << "missing fixed-width raw filter axis combination";
+            }
+        }
+    }
+}
+
+TEST(ParquetBenchmarkScenariosTest, ReaderMatrixCoversProjectedPlainIntegerFilters) {
+    const auto scenarios = reader_scenarios();
+    for (const auto type : {ValueType::INT32, ValueType::INT64}) {
+        for (const int null_percent : {0, 10}) {
+            for (const int selectivity : {10, 50}) {
+                EXPECT_TRUE(std::ranges::any_of(scenarios, [&](const ReaderScenario& scenario) {
+                    return scenario.operation == ReaderOperation::PROJECTED_INTEGER_FILTERS &&
+                           scenario.encoding == Encoding::PLAIN && scenario.value_type == type &&
+                           scenario.null_percent == null_percent &&
+                           scenario.null_pattern == Pattern::ALTERNATING &&
+                           scenario.selectivity_percent == selectivity &&
+                           scenario.projection == Projection::PREDICATE_PROJECTED &&
+                           scenario.schema_width == 3 && scenario.predicate_position == 0;
+                }));
             }
         }
     }
