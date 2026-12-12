@@ -18,6 +18,8 @@
 #include "load/group_commit/wal/wal_writer.h"
 
 #include <fcntl.h>
+#include <limits.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/mman.h>
@@ -29,7 +31,9 @@
 
 #include "common/config.h"
 #include "common/macros.h"
+#include "common/metrics/doris_metrics.h"
 #include "common/status.h"
+#include "cpp/sync_point.h"
 #include "io/fs/encrypted_fs_factory.h"
 #include "io/fs/err_utils.h"
 #include "io/fs/file_system.h"
@@ -39,6 +43,7 @@
 #include "load/group_commit/wal/wal_manager.h"
 #include "runtime/cluster_info.h"
 #include "storage/storage_engine.h"
+#include "util/coding.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/thrift_rpc_helper.h"
@@ -51,14 +56,14 @@ const uint32_t k_wal_magic_length = 4;
 WalWriter::WalWriter(const std::string& file_name) : _file_name(file_name) {}
 
 WalWriter::~WalWriter() {
-    _close_range_fds();
+    _close_batch_fds();
 }
 
-void WalWriter::_close_range_fds() {
-    for (int fd : _range_fds) {
+void WalWriter::_close_batch_fds() {
+    for (int fd : _batch_fds) {
         ::close(fd);
     }
-    _range_fds.clear();
+    _batch_fds.clear();
 }
 
 Status determine_wal_fs(int64_t db_id, int64_t tb_id, io::FileSystemSPtr& fs) {
@@ -112,7 +117,10 @@ Status WalWriter::init(const io::FileSystemSPtr& fs) {
     const io::FileWriterOptions opts {.sync_parent_on_create = true};
     RETURN_IF_ERROR(fs->create_file(_file_name, &_file_writer, &opts));
 #ifdef __linux__
-    _local_range_sync = fs == io::global_local_filesystem();
+    _local_batch_write = fs == io::global_local_filesystem();
+    if (_local_batch_write) {
+        _batch_fds.reserve(config::group_commit_parallel_batch_write_max_threads);
+    }
 #endif
     LOG(INFO) << "create wal " << _file_name;
     return Status::OK();
@@ -128,68 +136,115 @@ Status WalWriter::sync() {
     return _file_writer->sync();
 }
 
-Status WalWriter::prepare_range_sync() {
-    // Called once under the queue mutex, before admitting range workers. Their
-    // first predecessor syncs the original writer to catch older writeback errors.
-    DCHECK(_range_fds.empty());
-    _range_fds.reserve(config::group_commit_wal_sync_max_threads);
-    for (int i = 0; i < config::group_commit_wal_sync_max_threads; ++i) {
-        int fd;
-        RETRY_ON_EINTR(fd, ::open(_file_name.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW));
-        if (fd < 0) {
-            return io::localfs_error(errno, fmt::format("open WAL for range sync: {}", _file_name));
-        }
-        _range_fds.push_back(fd);
+Status WalWriter::encode_record(const PBlock& block, std::string& record) {
+    const size_t size = block.ByteSizeLong();
+    if (size > INT_MAX) {
+        return Status::InvalidArgument("WAL block exceeds protobuf serialization limit");
     }
+    record.resize(LENGTH_SIZE + size + CHECKSUM_SIZE);
+    auto* data = reinterpret_cast<uint8_t*>(record.data());
+    encode_fixed64_le(data, size);
+    char* payload = record.data() + LENGTH_SIZE;
+    if (!block.SerializeToArray(payload, static_cast<int>(size))) {
+        return Status::InternalError("could not serialize WAL record");
+    }
+    encode_fixed32_le(data + LENGTH_SIZE + size, crc32c::Crc32c(payload, size));
+    DBUG_EXECUTE_IF("WalWriter.append_blocks.write_incomplete_tail",
+                    { record.append(record, 0, LENGTH_SIZE + size / 2); });
     return Status::OK();
 }
 
-Status WalWriter::sync_range(size_t begin, size_t end) {
+Status WalWriter::write_batch(size_t begin, const std::vector<std::string>& records,
+                              const std::function<bool()>& on_written, bool& synced) {
 #ifdef __linux__
-    DCHECK_LT(begin, end);
-    DBUG_EXECUTE_IF("WalWriter.sync.fail",
-                    { return Status::IOError("injected WAL sync failure"); });
-    int fd;
+    synced = false;
+    DCHECK(_local_batch_write);
+    DCHECK(!records.empty());
+    // Borrow an independent open file description before writing so that concurrent
+    // syncs do not consume each other's writeback errors. Grow the cache on demand.
+    int fd = -1;
     {
-        // Only running pool workers borrow descriptors. Queued tasks own none.
-        std::lock_guard lock(_range_fd_mutex);
-        DCHECK(!_range_fds.empty());
-        fd = _range_fds.back();
-        _range_fds.pop_back();
+        std::lock_guard lock(_batch_fd_mutex);
+        if (!_batch_fds.empty()) {
+            fd = _batch_fds.back();
+            _batch_fds.pop_back();
+        }
+    }
+    if (fd < 0) {
+        RETRY_ON_EINTR(fd, ::open(_file_name.c_str(), O_RDWR | O_CLOEXEC | O_NOFOLLOW));
+        if (fd < 0) {
+            return io::localfs_error(errno, fmt::format("open WAL batch: {}", _file_name));
+        }
     }
     Defer release([&] {
-        std::lock_guard lock(_range_fd_mutex);
-        _range_fds.push_back(fd);
+        std::lock_guard lock(_batch_fd_mutex);
+        if (_batch_fds.size() < _batch_fds.capacity()) {
+            _batch_fds.push_back(fd);
+        } else {
+            ::close(fd);
+        }
     });
+
+    TEST_SYNC_POINT_CALLBACK("WalWriter::before_pwritev", begin);
+    std::vector<iovec> iov;
+    iov.reserve(records.size());
+    for (const auto& record : records) {
+        iov.push_back({const_cast<char*>(record.data()), record.size()});
+    }
+    size_t offset = begin;
+    for (size_t i = 0; i < iov.size();) {
+        const auto count = static_cast<int>(std::min<size_t>(IOV_MAX, iov.size() - i));
+        ssize_t n;
+        RETRY_ON_EINTR(n, ::pwritev(fd, iov.data() + i, count, offset));
+        if (n < 0) {
+            return io::localfs_error(errno,
+                                     fmt::format("pwritev WAL {} at {}", _file_name, offset));
+        }
+        if (n == 0) {
+            return Status::IOError("pwritev made no progress on WAL {}", _file_name);
+        }
+        offset += n;
+        size_t consumed = n;
+        while (i < iov.size() && consumed >= iov[i].iov_len) {
+            consumed -= iov[i++].iov_len;
+        }
+        if (consumed != 0) {
+            iov[i].iov_base = static_cast<char*>(iov[i].iov_base) + consumed;
+            iov[i].iov_len -= consumed;
+        }
+    }
+    DorisMetrics::instance()->local_bytes_written_total->increment(offset - begin);
+    if (!on_written()) {
+        return Status::OK();
+    }
+    DBUG_EXECUTE_IF("WalWriter.sync.fail",
+                    { return Status::IOError("injected WAL sync failure"); });
     static const size_t page_size = ::getpagesize();
     const size_t aligned = begin - begin % page_size;
-    const size_t length = end - aligned;
-    // Linux MS_SYNC on a shared file mapping calls vfs_fsync_range with
-    // datasync=1. Adjacent ranges can share a page. Credit only [begin,end).
+    const size_t length = offset - aligned;
     void* mapping = ::mmap(nullptr, length, PROT_READ, MAP_SHARED, fd, aligned);
     int rc;
     if (mapping == MAP_FAILED) {
         RETRY_ON_EINTR(rc, ::fdatasync(fd));
     } else {
+        Defer unmap([&] { ::munmap(mapping, length); });
         RETRY_ON_EINTR(rc, ::msync(mapping, length, MS_SYNC));
-        int sync_errno = errno;
-        ::munmap(mapping, length);
         if (rc < 0) {
-            return io::localfs_error(sync_errno, fmt::format("sync WAL range [{}, {}) in {}", begin,
-                                                             end, _file_name));
+            return io::localfs_error(errno, fmt::format("sync WAL batch {}", _file_name));
         }
     }
     if (rc < 0) {
         return io::localfs_error(errno, fmt::format("sync WAL {}", _file_name));
     }
+    synced = true;
     return Status::OK();
 #else
-    return Status::NotSupported("WAL range sync requires Linux");
+    return Status::NotSupported("positioned WAL batches require Linux");
 #endif
 }
 
 Status WalWriter::finalize() {
-    _close_range_fds();
+    _close_batch_fds();
     if (!_file_writer) {
         return Status::InternalError("wal writer is null,fail to close file={}", _file_name);
     }

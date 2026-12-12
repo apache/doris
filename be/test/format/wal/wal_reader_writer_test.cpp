@@ -28,6 +28,7 @@
 #include "common/config.h"
 #include "common/object_pool.h"
 #include "core/data_type/data_type_number.h"
+#include "cpp/sync_point.h"
 #include "exec/exchange/vdata_stream_mgr.h"
 #include "exec/exchange/vdata_stream_recvr.h"
 #include "exec/pipeline/dependency.h"
@@ -343,7 +344,7 @@ TEST_F(WalReaderWriterTest, CancelledProducerAckCannotRemoveReusedLoadId) {
     };
 
     // Drive the worker's two sync completions explicitly so the ID reuse happens between them.
-    queue._wal_syncs.emplace(200, false);
+    queue._prefix_sync_inflight = true;
     ASSERT_TRUE(queue.add_load_id(id, std::make_shared<Dependency>(0, 0, label)).ok());
     auto first = make_waiter();
     ASSERT_TRUE(queue.finish_wal_load(id, 100, first, mgr).ok());
@@ -368,111 +369,192 @@ TEST_F(WalReaderWriterTest, CancelledProducerAckCannotRemoveReusedLoadId) {
     ASSERT_TRUE(second->result.has_value());
     EXPECT_TRUE(second->result->ok());
     EXPECT_TRUE(second->finish_dep->ready());
-    queue._wal_syncs.clear();
+    queue._prefix_sync_inflight = false;
     mgr.stop();
 }
 
-TEST_F(WalReaderWriterTest, WalRangeAcksRequireAContinuousPrefix) {
+TEST_F(WalReaderWriterTest, AutomaticQueueBudgetTracksBatchSizeAndHonorsExplicitLimits) {
+    const auto original_limit = config::group_commit_queue_mem_limit;
+    const auto original_batch = config::group_commit_wal_batch_bytes;
+    Defer restore([&] {
+        config::group_commit_queue_mem_limit = original_limit;
+        config::group_commit_wal_batch_bytes = original_batch;
+    });
+    std::string label = "queue_budget";
+    auto bytes = std::make_shared<std::atomic_size_t>(0);
+    LoadBlockQueue queue(UniqueId(), label, 1, 0, 1, bytes, false, 60000, 1);
+    auto dep = std::make_shared<Dependency>(0, 0, label, true);
+    ASSERT_TRUE(queue.add_load_id(UniqueId(0, 1), dep).ok());
+    auto can_resume = [&](size_t usage) {
+        bytes->store(usage);
+        dep->block();
+        queue._wake_producers_if_memory_available();
+        return dep->ready();
+    };
+    config::group_commit_queue_mem_limit = -1;
+    for (int32_t batch : {4194304, 33554432}) {
+        config::group_commit_wal_batch_bytes = batch;
+        const size_t budget = size_t(batch) * config::group_commit_parallel_batch_write_max_threads;
+        EXPECT_TRUE(can_resume(budget - 1));
+        EXPECT_FALSE(can_resume(budget));
+    }
+    config::group_commit_queue_mem_limit = 12345;
+    EXPECT_TRUE(can_resume(12344));
+    EXPECT_FALSE(can_resume(12345));
+    config::group_commit_queue_mem_limit = 0;
+    EXPECT_FALSE(can_resume(0));
+}
+
+TEST_F(WalReaderWriterTest, BatchWriteAndSyncAdvanceIndependentPrefixes) {
+    std::string label = "batch_prefix";
     for (bool fail_first : {false, true}) {
-        std::string label = "parallel_range_ack";
         LoadBlockQueue queue(UniqueId(), label, 1, 0, 1, std::make_shared<std::atomic_size_t>(0),
                              false, 60000, 1);
-        auto waiter = std::make_shared<WalSyncWaiter>();
-        waiter->finish_dep = std::make_shared<Dependency>(0, 0, label);
-        queue._wal_synced_offset = 100;
-        constexpr size_t ranges = 32;
-        for (size_t end = 101; end <= 100 + ranges; ++end) {
-            queue._wal_syncs.emplace(end, false);
+        queue._wal_synced_offset = queue._wal_appended_offset = 100;
+        auto written = std::make_shared<WalSyncWaiter>();
+        auto durable = std::make_shared<WalSyncWaiter>();
+        written->finish_dep = std::make_shared<Dependency>(0, 0, label);
+        durable->finish_dep = std::make_shared<Dependency>(0, 0, label);
+        queue._pending_write_acks.emplace(180, written);
+        queue._pending_wal_acks.emplace(180, durable);
+        queue._batches.emplace(140, LoadBlockQueue::BatchState {100});
+        queue._batches.emplace(180, LoadBlockQueue::BatchState {140});
+        queue._mark_batch_written(180);
+        queue._batches.at(180).finished = queue._batches.at(180).synced = true;
+        queue._retire_batches();
+        EXPECT_FALSE(written->result.has_value());
+        EXPECT_FALSE(durable->result.has_value());
+        if (fail_first) {
+            queue._fail_wal_sync(Status::IOError("first pwritev failed"));
+            ASSERT_TRUE(written->result.has_value());
+            ASSERT_TRUE(durable->result.has_value());
+            EXPECT_FALSE(written->result->ok());
+            EXPECT_FALSE(durable->result->ok());
+            EXPECT_EQ(100, queue._wal_appended_offset);
+        } else {
+            queue._mark_batch_written(140);
+            ASSERT_TRUE(written->result.has_value());
+            EXPECT_TRUE(written->result->ok());
+            EXPECT_FALSE(durable->result.has_value());
+            queue._batches.at(140).finished = queue._batches.at(140).synced = true;
+            queue._retire_batches();
+            queue._complete_wal_acks(Status::OK());
+            ASSERT_TRUE(durable->result.has_value());
+            EXPECT_TRUE(durable->result->ok());
+            EXPECT_EQ(180, queue._wal_synced_offset);
         }
-        queue._pending_wal_acks.emplace(100 + ranges, waiter);
-        for (size_t end = 100 + ranges; end > 101; --end) {
-            queue._finish_wal_sync(end, Status::OK());
-            EXPECT_FALSE(waiter->result.has_value());
-            EXPECT_EQ(100, queue._wal_synced_offset);
-        }
-        queue._finish_wal_sync(101,
-                               fail_first ? Status::IOError("first range failed") : Status::OK());
-        EXPECT_TRUE(queue._wal_syncs.empty());
-        ASSERT_TRUE(waiter->result.has_value());
-        EXPECT_EQ(!fail_first, waiter->result->ok());
-        EXPECT_EQ(fail_first ? 100 : 100 + ranges, queue._wal_synced_offset);
     }
 }
 
 #ifdef __linux__
-TEST_F(WalReaderWriterTest, SyncUnalignedWalRanges) {
-    WalWriter writer(_s_test_data_path + "/parallel_ranges");
-    ASSERT_TRUE(writer.init(io::global_local_filesystem()).ok());
-    ASSERT_TRUE(writer.supports_range_sync());
-    ASSERT_TRUE(writer.prepare_range_sync().ok());
-    ASSERT_TRUE(writer.append_header("1").ok());
-    const size_t header_end = writer.bytes_appended();
-    PBlock block;
-    generate_block(block, 0);
-    ASSERT_TRUE(writer.append_blocks({&block}).ok());
-    ASSERT_TRUE(writer.sync_range(header_end, writer.bytes_appended()).ok());
-    ASSERT_TRUE(writer.sync_range(0, header_end).ok());
-    ASSERT_TRUE(writer.finalize().ok());
-    EXPECT_TRUE(writer._range_fds.empty());
-}
-
-TEST_F(WalReaderWriterTest, WalRangesQueueInTheSharedPoolAcrossModeChanges) {
-    const auto original_threads = config::group_commit_wal_sync_max_threads;
-    const auto original_parallel = config::group_commit_wal_parallel_range_sync;
-    Defer restore([&] {
-        config::group_commit_wal_sync_max_threads = original_threads;
-        config::group_commit_wal_parallel_range_sync = original_parallel;
-    });
-    config::group_commit_wal_sync_max_threads = 1;
-    config::group_commit_wal_parallel_range_sync = true;
-    std::string label = "queued_wal_ranges";
+TEST_F(WalReaderWriterTest, ConcurrentWalBatchesSealAtThresholdAndEos) {
+    std::string label = "positioned_batches";
     GroupCommitMgr mgr(nullptr);
-    auto queue = std::make_shared<LoadBlockQueue>(UniqueId(), label, 1, 0, 1,
-                                                  std::make_shared<std::atomic_size_t>(0), false,
-                                                  60000, 1 << 20);
+    auto bytes = std::make_shared<std::atomic_size_t>(0);
+    auto queue =
+            std::make_shared<LoadBlockQueue>(UniqueId(), label, 1, 0, 1, bytes, false, 60000, 1);
     std::vector<TSlotDescriptor> slots;
     queue->_v_wal_writer = std::make_shared<VWalWriter>(1, 1, 1, label, nullptr, slots,
                                                         BeExecVersionManager::get_newest_version());
-    auto writer = std::make_shared<WalWriter>(_s_test_data_path + "/" + label);
-    queue->_v_wal_writer->_wal_writer = writer;
+    const auto path = _s_test_data_path + "/" + label;
+    auto writer = std::make_shared<WalWriter>(path);
     ASSERT_TRUE(writer->init(io::global_local_filesystem()).ok());
     ASSERT_TRUE(writer->append_header("1").ok());
-    PBlock block;
-    generate_block(block, 0);
-    std::vector<std::shared_ptr<WalSyncWaiter>> waiters;
+    queue->_v_wal_writer->_wal_writer = writer;
+    queue->_batch_mgr = &mgr;
+    const size_t header = writer->bytes_appended();
+    queue->_reserved_end = queue->_retired_end = queue->_wal_appended_offset =
+            queue->_wal_header_end = header;
+    RuntimeState state;
+    const auto original_batch = config::group_commit_wal_batch_bytes;
+    config::group_commit_wal_batch_bytes = 65536;
+    Defer restore_batch([&] { config::group_commit_wal_batch_bytes = original_batch; });
+    // Four-byte integer encodings make the second Block exceed the configured threshold.
+    constexpr int large_value = 0x12345678;
+    UniqueId id(0, 1);
+    ASSERT_TRUE(queue->add_load_id(id, std::make_shared<Dependency>(0, 0, label)).ok());
+    UniqueId late(0, 2);
+    ASSERT_TRUE(queue->add_load_id(late, std::make_shared<Dependency>(0, 0, label)).ok());
+    size_t late_end = 0;
+    size_t end = 0;
+    auto append = [&](UniqueId& producer, size_t rows, int32_t value) {
+        auto col = ColumnInt32::create();
+        col->get_data().resize(rows);
+        std::fill(col->get_data().begin(), col->get_data().end(), value);
+        auto block = std::make_shared<Block>(
+                ColumnsWithTypeAndName {{std::move(col), std::make_shared<DataTypeInt32>(), "k"}});
+        return queue->add_block(&state, block, true, producer, &end);
+    };
     std::promise<void> entered, release;
     auto released = release.get_future().share();
-    ASSERT_TRUE(mgr.submit_wal_sync([&, released] {
-                       entered.set_value();
-                       released.wait();
-                   }).ok());
-    entered.get_future().wait();
+    auto* sp = SyncPoint::get_instance();
+    const bool enabled = sp->get_enable();
+    sp->enable_processing();
+    Defer restore([&] {
+        if (!enabled) sp->disable_processing();
+    });
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "WalWriter::before_pwritev",
+            [&](auto&& args) {
+                if (try_any_cast<size_t>(args[0]) == header) {
+                    entered.set_value();
+                    released.wait();
+                }
+            },
+            &guard);
+    auto waiter = std::make_shared<WalSyncWaiter>();
+    waiter->finish_dep = std::make_shared<Dependency>(0, 0, label, true);
     {
-        Defer resume([&] { release.set_value(); });
-        for (int i = 0; i < 34; ++i) {
-            // Toggle off, back on, then off again with a full queue. The last
-            // uncovered suffix must still be synced after the queued ranges.
-            config::group_commit_wal_parallel_range_sync = i != 31 && i != 33;
-            ASSERT_TRUE(writer->append_blocks({&block}).ok());
-            queue->_wal_appended_offset = writer->bytes_appended();
-            UniqueId id(0, i + 1);
-            ASSERT_TRUE(queue->add_load_id(id, std::make_shared<Dependency>(0, 0, label)).ok());
-            auto waiter = std::make_shared<WalSyncWaiter>();
-            waiter->finish_dep = std::make_shared<Dependency>(0, 0, label, true);
-            ASSERT_TRUE(queue->finish_wal_load(id, queue->_wal_appended_offset, waiter, mgr).ok());
-            EXPECT_FALSE(waiter->finish_dep->ready());
-            waiters.push_back(waiter);
-        }
-        EXPECT_EQ(32, mgr._wal_sync_pool->get_queue_size());
+        Defer unblock([&] {
+            release.set_value();
+            mgr._wal_io_pool->wait();
+        });
+        ASSERT_TRUE(append(late, 1, 10).ok());
+        late_end = end;
+        EXPECT_EQ(header, queue->_reserved_end);
+        ASSERT_TRUE(append(id, 16384, large_value).ok());
+        const size_t first_batch_bytes = end - header;
+        ASSERT_EQ(std::future_status::ready,
+                  entered.get_future().wait_for(std::chrono::seconds(5)));
+        ASSERT_TRUE(append(id, 1, 30).ok());
+        ASSERT_TRUE(queue->finish_wal_load(id, end, waiter, mgr, false).ok());
+        std::unique_lock lock(queue->mutex);
+        ASSERT_TRUE(queue->_wal_sync_cv.wait_for(lock, std::chrono::seconds(5),
+                                                 [&] { return queue->_batches.at(end).finished; }));
+        EXPECT_EQ(header, queue->_wal_appended_offset);
+        EXPECT_EQ(queue->_data_bytes + first_batch_bytes, bytes->load());
+        EXPECT_FALSE(waiter->result.has_value());
     }
-    mgr.stop();
-    EXPECT_EQ(writer->bytes_appended(), queue->_wal_synced_offset);
-    for (auto& waiter : waiters) {
-        ASSERT_TRUE(waiter->result.has_value());
-        EXPECT_TRUE(waiter->result->ok());
-        EXPECT_TRUE(waiter->finish_dep->ready());
+    ASSERT_TRUE(waiter->result.has_value());
+    EXPECT_TRUE(waiter->result->ok());
+    EXPECT_EQ(end, queue->_wal_appended_offset);
+    EXPECT_EQ(queue->_data_bytes, bytes->load());
+    // A different execution can request durability after the write-only ACK.
+    auto durable = std::make_shared<WalSyncWaiter>();
+    durable->finish_dep = std::make_shared<Dependency>(0, 0, label, true);
+    ASSERT_TRUE(queue->finish_wal_load(late, late_end, durable, mgr, true).ok());
+    ASSERT_TRUE(queue->close_wal().ok());
+    ASSERT_TRUE(durable->result.has_value());
+    EXPECT_TRUE(durable->result->ok());
+    EXPECT_GE(queue->_wal_synced_offset, late_end);
+    WalFileReader reader(path);
+    ASSERT_TRUE(reader.init().ok());
+    uint32_t version = 0;
+    std::string ids;
+    ASSERT_TRUE(reader.read_header(version, ids).ok());
+    for (int value : {10, large_value, 30}) {
+        PBlock pb;
+        ASSERT_TRUE(reader.read_block(pb).ok());
+        Block block;
+        size_t size = 0;
+        int64_t time = 0;
+        ASSERT_TRUE(block.deserialize(pb, &size, &time).ok());
+        EXPECT_EQ(value == large_value ? 16384 : 1, block.rows());
+        EXPECT_EQ(value, block.get_by_position(0).column->get_int(0));
     }
-    EXPECT_TRUE(queue->close_wal().ok());
+    PBlock eof;
+    EXPECT_TRUE(reader.read_block(eof).is<ErrorCode::END_OF_FILE>());
 }
 #endif
 

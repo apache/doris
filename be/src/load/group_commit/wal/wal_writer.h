@@ -19,6 +19,7 @@
 
 #include <gen_cpp/internal_service.pb.h>
 
+#include <functional>
 #include <mutex>
 #include <vector>
 
@@ -40,9 +41,10 @@ public:
     Status init(const io::FileSystemSPtr& fs);
     size_t bytes_appended() const;
     Status sync();
-    bool supports_range_sync() const { return _local_range_sync; }
-    Status prepare_range_sync();
-    Status sync_range(size_t begin, size_t end);
+    bool supports_batch_write() const { return _local_batch_write; }
+    static Status encode_record(const PBlock& block, std::string& record);
+    Status write_batch(size_t begin, const std::vector<std::string>& records,
+                       const std::function<bool()>& on_written, bool& synced);
     Status finalize();
 
     Status append_blocks(const PBlockArray& blocks);
@@ -56,10 +58,10 @@ public:
     static const int64_t VERSION_SIZE = 4;
 
 private:
-    void _close_range_fds();
-    bool _local_range_sync = false;
-    std::mutex _range_fd_mutex;
-    std::vector<int> _range_fds;
+    void _close_batch_fds();
+    bool _local_batch_write = false;
+    std::mutex _batch_fd_mutex;
+    std::vector<int> _batch_fds;
     std::string _file_name;
     io::FileWriterPtr _file_writer;
 };

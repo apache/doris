@@ -90,13 +90,15 @@ public:
     Status add_load_id(const UniqueId& load_id, const std::shared_ptr<Dependency> put_block_dep);
     Status remove_load_id(const UniqueId& load_id);
     Status finish_wal_load(const UniqueId& load_id, size_t target,
-                           std::shared_ptr<WalSyncWaiter> waiter, GroupCommitMgr& mgr);
+                           std::shared_ptr<WalSyncWaiter> waiter, GroupCommitMgr& mgr,
+                           bool durable = true);
+    bool uses_batch_writes() const { return _batch_mgr != nullptr; }
     void cancel(const Status& st);
     bool need_commit() const { return _need_commit.load(); }
 
     Status create_wal(int64_t db_id, int64_t tb_id, int64_t wal_id, const std::string& import_label,
                       WalManager* wal_manager, std::vector<TSlotDescriptor>& slot_desc,
-                      int be_exe_version);
+                      int be_exe_version, GroupCommitMgr* mgr = nullptr);
     Status close_wal();
     bool has_enough_wal_disk_space(size_t estimated_wal_bytes);
     void append_dependency(std::shared_ptr<Dependency> finish_dep);
@@ -153,20 +155,36 @@ private:
     size_t _wal_header_end = 0;
     size_t _wal_appended_offset = 0;
     size_t _wal_synced_offset = 0;
-    struct WalSyncTask {
+    // Set before the queue is published and fixed for this WAL's lifetime.
+    GroupCommitMgr* _batch_mgr = nullptr;
+    std::vector<std::string> _pending_records;
+    size_t _pending_bytes = 0;
+    size_t _reserved_end = 0;
+    size_t _retired_end = 0;
+    struct BatchState {
         size_t begin;
-        size_t end;
-        bool parallel;
+        bool written = false;
+        bool finished = false;
+        bool synced = false;
     };
-    // End offset -> sync completed. Entries are inserted in WAL append order.
-    std::map<size_t, bool> _wal_syncs;
-    bool _range_sync_prepared = false;
+    std::map<size_t, BatchState> _batches;
+    std::multimap<size_t, std::shared_ptr<WalSyncWaiter>> _pending_write_acks;
+    Status _submit_batch();
+    void _run_batch(size_t end, std::vector<std::string>& records);
+    void _mark_batch_written(size_t end);
+    void _retire_batches();
+    bool _has_wal_work() const;
+    void _wake_producers_if_memory_available();
+
+    // A full sync covers legacy writes, the header, and an EOS that requests
+    // durability after an earlier batch finished with sync disabled.
+    bool _prefix_sync_inflight = false;
     bool _wal_sync_failed = false;
     bool _wal_closing = false;
     std::condition_variable _wal_sync_cv;
-    Status _plan_wal_sync(size_t target, std::optional<WalSyncTask>& task);
-    void _run_wal_sync(WalSyncTask task);
-    void _finish_wal_sync(size_t end, const Status& st);
+    bool _needs_prefix_sync() const;
+    Status _schedule_prefix_sync(GroupCommitMgr& mgr);
+    void _run_wal_sync();
     void _fail_wal_sync(const Status& st);
     void _complete_wal_acks(const Status& wal_status);
     Status _remove_load_id_without_lock(const UniqueId& load_id);
@@ -249,7 +267,7 @@ public:
     virtual ~GroupCommitMgr();
 
     void stop();
-    Status submit_wal_sync(std::function<void()> task);
+    Status submit_wal_io(std::function<void()> task);
 
     // used when init group_commit_scan_node
     Status get_load_block_queue(int64_t table_id, const TUniqueId& instance_id,
@@ -274,7 +292,7 @@ private:
 
     ExecEnv* _exec_env = nullptr;
     std::unique_ptr<doris::ThreadPool> _thread_pool;
-    std::unique_ptr<ThreadPool> _wal_sync_pool;
+    std::unique_ptr<ThreadPool> _wal_io_pool;
     // memory consumption of all tables' load block queues, used for memory back pressure.
     std::shared_ptr<std::atomic_size_t> _all_block_queues_bytes;
 

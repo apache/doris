@@ -36,12 +36,16 @@ public:
     Status write_wal(Block* block);
     size_t bytes_appended() const { return _wal_writer->bytes_appended(); }
     Status sync();
-    bool supports_range_sync() const { return _wal_writer->supports_range_sync(); }
-    Status prepare_range_sync() { return _wal_writer->prepare_range_sync(); }
-    Status sync_range(size_t begin, size_t end) { return _wal_writer->sync_range(begin, end); }
+    Status encode_record(Block* block, std::string& record);
+    bool supports_batch_write() const { return _wal_writer->supports_batch_write(); }
+    Status write_batch(size_t begin, const std::vector<std::string>& records,
+                       const std::function<bool()>& on_written, bool& synced) {
+        return _wal_writer->write_batch(begin, records, on_written, synced);
+    }
     Status close();
 
 private:
+    Status _serialize_block(Block* block, PBlock& pblock);
     Status _create_wal_writer(int64_t wal_id, const io::FileSystemSPtr& fs,
                               std::shared_ptr<WalWriter>& wal_writer);
 

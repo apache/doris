@@ -31,13 +31,17 @@ suite("test_wal_mem_back_pressure_time_out_fault_injection","nonConcurrent") {
         properties("replication_num" = "1")
         """
 
+    def targetBe = sql_return_maparray("show backends")[0]
+    def originalQueueLimit
     def enable_back_pressure = {
         try {
             def fes = sql_return_maparray "show frontends"
-            def bes = sql_return_maparray "show backends"
             logger.info("frontends: ${fes}")
                 def fe = fes[0]
-                def be = bes[0]
+                def be = targetBe
+                    def (code, out, err) = show_be_config(be.Host, be.HttpPort.toString())
+                    assertEquals(0, code, err)
+                    originalQueueLimit = parseJson(out.trim()).find { it[0] == "group_commit_queue_mem_limit" }[2]
                     def url = "jdbc:mysql://${fe.Host}:${fe.QueryPort}/"
                     logger.info("observer url: " + url)
                     StringBuilder sb = new StringBuilder();
@@ -64,17 +68,16 @@ suite("test_wal_mem_back_pressure_time_out_fault_injection","nonConcurrent") {
     def disable_back_pressure = {
         try {
             def fes = sql_return_maparray "show frontends"
-            def bes = sql_return_maparray "show backends"
             logger.info("frontends: ${fes}")
                 def fe = fes[0]
-                def be = bes[0]
+                def be = targetBe
                     def url = "jdbc:mysql://${fe.Host}:${fe.QueryPort}/"
                     logger.info("observer url: " + url)
                     StringBuilder sb = new StringBuilder();
                     sb.append("curl -X POST http://${fe.Host}:${fe.HttpPort}")
                     sb.append("/rest/v2/manager/node/set_config/be")
                     sb.append(" -H \"Content-Type: application/json\" -H \"Authorization: Basic cm9vdDo= \"")
-                    sb.append(""" -d \"{\\"group_commit_queue_mem_limit\\": {\\"node\\": [\\"${be.Host}:${be.HttpPort}\\"],\\"value\\": \\"67108864\\",\\"persist\\": \\"false\\"}}\"""")
+                    sb.append(""" -d \"{\\"group_commit_queue_mem_limit\\": {\\"node\\": [\\"${be.Host}:${be.HttpPort}\\"],\\"value\\": \\"${originalQueueLimit}\\",\\"persist\\": \\"false\\"}}\"""")
                     String command = sb.toString()
                     logger.info(command)
                     def process = command.execute()

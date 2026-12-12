@@ -150,12 +150,12 @@ Status GroupCommitBlockSinkLocalState::_finish_load(const UniqueId& load_id) {
         std::lock_guard lock(*config::get_mutable_string_config_lock());
         sync_before_ack = config::group_commit_wal_sync_before_ack;
     }
-    if (sync_before_ack) {
+    if (sync_before_ack || (is_async && _load_block_queue->uses_batch_writes())) {
         _wal_sync_waiter = std::make_shared<WalSyncWaiter>();
         _wal_sync_waiter->finish_dep = _finish_dependency;
-        RETURN_IF_ERROR(
-                _load_block_queue->finish_wal_load(load_id, _load_wal_end_offset, _wal_sync_waiter,
-                                                   *_state->exec_env()->group_commit_mgr()));
+        RETURN_IF_ERROR(_load_block_queue->finish_wal_load(
+                load_id, _load_wal_end_offset, _wal_sync_waiter,
+                *_state->exec_env()->group_commit_mgr(), sync_before_ack));
     } else {
         RETURN_IF_ERROR(_load_block_queue->remove_load_id(load_id));
     }

@@ -68,15 +68,24 @@ Status VWalWriter::init() {
     return Status::OK();
 }
 
-Status VWalWriter::write_wal(Block* block) {
+Status VWalWriter::_serialize_block(Block* block, PBlock& pblock) {
     DBUG_EXECUTE_IF("VWalWriter.write_wal.fail",
                     { return Status::InternalError("Failed to write wal!"); });
-    PBlock pblock;
     size_t uncompressed_bytes = 0, compressed_bytes = 0;
     int64_t compressed_time = 0;
-    RETURN_IF_ERROR(block->serialize(_be_exe_version, &pblock, &uncompressed_bytes,
-                                     &compressed_bytes, &compressed_time,
-                                     segment_v2::CompressionTypePB::NO_COMPRESSION));
+    return block->serialize(_be_exe_version, &pblock, &uncompressed_bytes, &compressed_bytes,
+                            &compressed_time, segment_v2::CompressionTypePB::NO_COMPRESSION);
+}
+
+Status VWalWriter::encode_record(Block* block, std::string& record) {
+    PBlock pblock;
+    RETURN_IF_ERROR(_serialize_block(block, pblock));
+    return WalWriter::encode_record(pblock, record);
+}
+
+Status VWalWriter::write_wal(Block* block) {
+    PBlock pblock;
+    RETURN_IF_ERROR(_serialize_block(block, pblock));
     RETURN_IF_ERROR(_wal_writer->append_blocks(std::vector<PBlock*> {&pblock}));
     return Status::OK();
 }
