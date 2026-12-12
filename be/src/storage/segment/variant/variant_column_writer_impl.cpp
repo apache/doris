@@ -69,6 +69,7 @@
 #include "storage/segment/variant/variant_writer_helpers.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h"
+#include "util/defer_op.h"
 #include "util/json/path_in_data.h"
 
 namespace doris::segment_v2 {
@@ -2057,8 +2058,22 @@ Status VariantSubcolumnWriter::_initialize_v2_builder() {
     RETURN_IF_ERROR(variant_writer_helpers::validate_variant_v2_writer_layout(
             *_opts.rowset_ctx->tablet_schema, parent_column));
     DORIS_CHECK(get_column()->path_info_ptr() != nullptr);
-    _v2_builder =
-            std::make_unique<VariantPathBuilder>(get_column()->path_info_ptr()->copy_pop_front());
+    const PathInData relative_path = get_column()->path_info_ptr()->copy_pop_front();
+    _v2_builder = std::make_unique<VariantPathBuilder>(relative_path);
+    if (!_chunks.empty() && _chunks.back().builder->is_declared()) {
+        return _v2_builder->bind_declared_type(_chunks.back().builder->type(),
+                                               &_declared_cast_state);
+    }
+    if (_input_format == VariantWriterInputFormat::UNSET) {
+        TabletSchema::SubColumnInfo info;
+        if (variant_util::generate_sub_column_info(*_opts.rowset_ctx->tablet_schema,
+                                                   parent_column.unique_id(),
+                                                   relative_path.get_path(), &info)) {
+            return _v2_builder->bind_declared_type(
+                    DataTypeFactory::instance().create_data_type(info.column),
+                    &_declared_cast_state);
+        }
+    }
     return Status::OK();
 }
 
@@ -2092,7 +2107,7 @@ Status VariantSubcolumnWriter::_append_v2(const VariantColumnData& column, size_
     DORIS_CHECK(outer_nulls.empty() || outer_nulls.size() == num_rows);
     if (_v2_builder == nullptr) {
         RETURN_IF_ERROR(_initialize_v2_builder());
-        if (_running_type != nullptr) {
+        if (!_v2_builder->is_declared() && _running_type != nullptr) {
             // Continue from the type inferred by the sealed chunks. Appending a value that the
             // previous chunks' type cannot hold (for example a bool after integers) then takes
             // the builder's own JSONB fallback inside this chunk instead of being merged away.
@@ -2104,23 +2119,23 @@ Status VariantSubcolumnWriter::_append_v2(const VariantColumnData& column, size_
 
     VariantPathBuilder::InferredPromotion on_promotion;
     // Until a chunk is sealed, the active builder already holds every value to be checked.
-    if (!_chunks.empty()) {
+    if (!_v2_builder->is_declared() && !_chunks.empty()) {
         on_promotion = [this](DataTypePtr* type) { return _promote_chunks(type); };
     }
     const auto append_encoded = [&](const ColumnVariantV2::ReadView& view, size_t begin) -> Status {
         DORIS_CHECK(!view.is_typed());
+        Defer discard {[&] { _v2_builder->discard_declared(); }};
         for (size_t offset = 0; offset < num_rows; ++offset) {
             if (!outer_nulls.empty() && outer_nulls[offset] != 0) {
                 continue;
             }
-            const size_t input_row = begin + offset;
-            const VariantRef value = view.value_at(input_row);
+            const VariantRef value = view.value_at(begin + offset);
             if (!value.is_null()) {
                 RETURN_IF_ERROR(_v2_builder->append(value, _num_rows + offset - _chunk_row_begin,
                                                     on_promotion));
             }
         }
-        return Status::OK();
+        return _v2_builder->flush_declared();
     };
 
     const auto view = source->read_view();
@@ -2301,14 +2316,9 @@ Status VariantSubcolumnWriter::finalize() {
         non_null_value_size =
                 _v1_column->get_subcolumns().get_root()->data.get_non_null_value_size();
     } else {
-        DataTypePtr storage_type;
-        TabletSchema::SubColumnInfo subcolumn_info;
-        const PathInData relative_path = get_column()->path_info_ptr()->copy_pop_front();
-        if (variant_util::generate_sub_column_info(*_opts.rowset_ctx->tablet_schema,
-                                                   parent_column.unique_id(),
-                                                   relative_path.get_path(), &subcolumn_info)) {
-            storage_type = DataTypeFactory::instance().create_data_type(subcolumn_info.column);
-        }
+        const DataTypePtr storage_type = !_chunks.empty() && _chunks.front().builder->is_declared()
+                                                 ? _chunks.front().builder->type()
+                                                 : nullptr;
 
         // Merge the types inferred by independent chunks; the result is what a single builder would
         // have inferred for the whole segment.
@@ -2319,6 +2329,9 @@ Status VariantSubcolumnWriter::finalize() {
                 continue;
             }
             has_values = true;
+            if (storage_type != nullptr) {
+                continue;
+            }
             RETURN_IF_ERROR(chunk.builder->convert_to(
                     normalize_variant_path_integer_widths(chunk.builder->type())));
             merged_type = merged_type == nullptr ? chunk.builder->type()
@@ -2326,13 +2339,8 @@ Status VariantSubcolumnWriter::finalize() {
                                                            merged_type, chunk.builder->type());
         }
 
-        publish_builder = has_values;
-        if (publish_builder) {
-            publish_builder =
-                    !variant_path_type_contains_nothing(merged_type) ||
-                    (storage_type != nullptr && !variant_path_type_contains_nothing(storage_type));
-        }
-
+        publish_builder = storage_type != nullptr ||
+                          (has_values && !variant_path_type_contains_nothing(merged_type));
         if (!publish_builder) {
             flush_type = DataTypeFactory::instance().create_data_type(PrimitiveType::TYPE_TINYINT,
                                                                       true /* is_nullable */);

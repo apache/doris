@@ -31,111 +31,18 @@
 namespace doris::CastWrapper {
 #include "common/compile_check_begin.h"
 
-struct ConvertImplGenericFromJsonb {
-    static Status execute(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
-                          uint32_t result, size_t input_rows_count,
-                          const NullMap::value_type* null_map = nullptr) {
-        auto data_type_to = block.get_by_position(result).type;
-        auto data_type_serde_to = data_type_to->get_serde();
-
-        DataTypeSerDe::FormatOptions options;
-        options.converted_from_string = true;
-        options.escape_char = '\\';
-        options.timezone = &context->state()->timezone_obj();
-
-        const auto& col_with_type_and_name = block.get_by_position(arguments[0]);
-        const IColumn& col_from = *col_with_type_and_name.column;
-        if (const ColumnString* col_from_string = check_and_get_column<ColumnString>(&col_from)) {
-            auto col_to = data_type_to->create_column();
-
-            size_t size = col_from.size();
-            col_to->reserve(size);
-
-            ColumnUInt8::MutablePtr col_null_map_to = ColumnUInt8::create(size, 0);
-            ColumnUInt8::Container* vec_null_map_to = &col_null_map_to->get_data();
-            const bool is_complex = is_complex_type(data_type_to->get_primitive_type());
-            const bool is_dst_string = is_string_type(data_type_to->get_primitive_type());
-            for (size_t i = 0; i < size; ++i) {
-                const auto& val = col_from_string->get_data_at(i);
-                const JsonbDocument* doc = nullptr;
-                auto st = JsonbDocument::checkAndCreateDocument(val.data, val.size, &doc);
-                if (!st.ok() || !doc || !doc->getValue()) [[unlikely]] {
-                    (*vec_null_map_to)[i] = 1;
-                    col_to->insert_default();
-                    continue;
-                }
-
-                // value is NOT necessary to be deleted since JsonbValue will not allocate memory
-                const JsonbValue* value = doc->getValue();
-                if (UNLIKELY(!value)) {
-                    (*vec_null_map_to)[i] = 1;
-                    col_to->insert_default();
-                    continue;
-                }
-                // Note: here we should handle the null element
-                if (val.size == 0) {
-                    col_to->insert_default();
-                    // empty string('') is an invalid format for complex type, set null_map to 1
-                    if (is_complex) {
-                        (*vec_null_map_to)[i] = 1;
-                    }
-                    continue;
-                }
-                // add string to string column
-                if (context->jsonb_string_as_string() && is_dst_string && value->isString()) {
-                    const auto* blob = value->unpack<JsonbBinaryVal>();
-                    assert_cast<ColumnString&, TypeCheckOnRelease::DISABLE>(*col_to).insert_data(
-                            blob->getBlob(), blob->getBlobLen());
-                    (*vec_null_map_to)[i] = 0;
-                    continue;
-                }
-                std::string input_str;
-                if (context->jsonb_string_as_string() && value->isString()) {
-                    const auto* blob = value->unpack<JsonbBinaryVal>();
-                    input_str = std::string(blob->getBlob(), blob->getBlobLen());
-                } else {
-                    input_str = JsonbToJson::jsonb_to_json_string(val.data, val.size);
-                }
-                if (input_str.empty()) {
-                    col_to->insert_default();
-                    (*vec_null_map_to)[i] = 1;
-                    continue;
-                }
-                StringRef read_buffer((char*)(input_str.data()), input_str.size());
-                st = data_type_serde_to->from_string(read_buffer, *col_to, options);
-                // if parsing failed, will return null
-                (*vec_null_map_to)[i] = !st.ok();
-                if (!st.ok()) {
-                    col_to->insert_default();
-                }
-            }
-            block.get_by_position(result).column =
-                    ColumnNullable::create(std::move(col_to), std::move(col_null_map_to));
-        } else {
-            return Status::RuntimeError(
-                    "Illegal column {} of first argument of conversion function from string",
-                    col_from.get_name());
-        }
-        return Status::OK();
-    }
-};
-
 inline bool can_cast_json_type(PrimitiveType pt) {
     return is_int_or_bool(pt) || is_float_or_double(pt) || is_string_type(pt) || is_decimal(pt) ||
            pt == TYPE_ARRAY || pt == TYPE_STRUCT;
 }
 
 // check jsonb value type and get to_type value
-WrapperType create_cast_from_jsonb_wrapper(const DataTypeJsonb& from_type,
-                                           const DataTypePtr& to_type,
-                                           bool jsonb_string_as_string) {
-    if (is_string_type(to_type->get_primitive_type()) && jsonb_string_as_string) {
-        return ConvertImplGenericFromJsonb::execute;
-    }
-
-    return [](FunctionContext* context, Block& block, const ColumnNumbers& arguments,
-              uint32_t result, size_t input_rows_count, const NullMap::value_type* null_map) {
+WrapperType create_cast_from_jsonb_wrapper(bool jsonb_string_as_string) {
+    return [jsonb_string_as_string](FunctionContext* context, Block& block,
+                                    const ColumnNumbers& arguments, uint32_t result,
+                                    size_t input_rows_count, const NullMap::value_type* null_map) {
         CastParameters params;
+        params.json_null_as_string = jsonb_string_as_string;
         params.is_strict = context->enable_strict_mode();
 
         auto data_type_to = remove_nullable(block.get_by_position(result).type);
