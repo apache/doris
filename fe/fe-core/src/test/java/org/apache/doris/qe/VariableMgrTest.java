@@ -559,6 +559,40 @@ public class VariableMgrTest extends TestWithFeService {
     }
 
     @Test
+    public void testFileCacheQueryLimitPercentDefaultAndBounds() throws Exception {
+        SessionVariable sessionVariable = connectContext.getSessionVariable();
+        int originalValue = sessionVariable.fileCacheQueryLimitPercent;
+        int maxPercent = Config.file_cache_query_limit_max_percent;
+        try {
+            Assertions.assertEquals("-1", VariableMgr.getDefaultValue(
+                    SessionVariable.FILE_CACHE_QUERY_LIMIT_PERCENT));
+
+            int regularPercent = Math.min(10, maxPercent);
+            runSet("set file_cache_query_limit_percent = " + regularPercent);
+            Assertions.assertEquals(regularPercent, sessionVariable.fileCacheQueryLimitPercent);
+
+            runSet("set file_cache_query_limit_percent = default");
+            Assertions.assertEquals(-1, sessionVariable.fileCacheQueryLimitPercent);
+
+            runSet("set file_cache_query_limit_percent = -1");
+            Assertions.assertEquals(-1, sessionVariable.fileCacheQueryLimitPercent);
+
+            runSet("set file_cache_query_limit_percent = 1");
+            Assertions.assertEquals(1, sessionVariable.fileCacheQueryLimitPercent);
+            runSet("set file_cache_query_limit_percent = " + maxPercent);
+            Assertions.assertEquals(maxPercent, sessionVariable.fileCacheQueryLimitPercent);
+
+            for (int invalidValue : new int[] {-2, 0, maxPercent + 1}) {
+                Assertions.assertThrows(DdlException.class,
+                        () -> runSet("set file_cache_query_limit_percent = " + invalidValue));
+                Assertions.assertEquals(maxPercent, sessionVariable.fileCacheQueryLimitPercent);
+            }
+        } finally {
+            sessionVariable.fileCacheQueryLimitPercent = originalValue;
+        }
+    }
+
+    @Test
     public void testVariableVersionAfterUpgrade() {
         SessionVariable defaultSessionVariable = VariableMgr.getDefaultSessionVariable();
         boolean originalEnableSqlCache = defaultSessionVariable.isEnableSqlCache();
