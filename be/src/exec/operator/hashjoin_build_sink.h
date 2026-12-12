@@ -25,6 +25,13 @@
 namespace doris {
 class HashJoinBuildSinkOperatorX;
 
+// How long a short-circuited probe is held back until the runtime filters are published:
+// `runtime_filter_wait_time_ms` capped by `config::short_circuit_probe_max_hold_ms`. 0 means no
+// hold. The timer bounds the hold, e.g. when the size sync of another BE never completes.
+int32_t short_circuit_probe_hold_ms(RuntimeState* state);
+std::shared_ptr<RuntimeFilterTimer> start_probe_release_timer(
+        RuntimeState* state, std::shared_ptr<Dependency> probe_dependency);
+
 class HashJoinBuildSinkLocalState MOCK_REMOVE(final)
         : public JoinBuildSinkLocalState<HashJoinSharedState, HashJoinBuildSinkLocalState> {
 public:
@@ -71,6 +78,12 @@ protected:
     std::vector<ColumnPtr> _key_columns_holder;
 
     bool _should_build_hash_table = true;
+    // The probe side is released in close() instead of at eos, after the runtime filters are
+    // published. See `HashJoinBuildSinkOperatorX::sink_impl`.
+    bool _release_probe_on_close = false;
+    // Never read, but keeps the timer alive: the timer queue drops a timer that nothing else holds
+    // without firing it.
+    std::shared_ptr<RuntimeFilterTimer> _release_probe_timer;
 
     size_t _evaluate_mem_usage = 0;
     size_t _build_side_rows = 0;
