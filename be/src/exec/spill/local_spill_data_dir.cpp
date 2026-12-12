@@ -81,6 +81,12 @@ std::string LocalSpillDataDir::get_spill_data_gc_path(const std::string& sub_dir
 }
 
 Status LocalSpillDataDir::update_capacity() {
+    int64_t limit_bytes;
+    {
+        // set_config holds this lock through validation, persistence and any rollback.
+        std::lock_guard config_lock(*config::get_mutable_string_config_lock());
+        limit_bytes = config::spill_storage_limit_bytes;
+    }
     std::lock_guard<std::mutex> l(_mutex);
     RETURN_IF_ERROR(io::global_local_filesystem()->get_space_info(_path, &_disk_capacity_bytes,
                                                                   &_available_bytes));
@@ -104,9 +110,8 @@ Status LocalSpillDataDir::update_capacity() {
     }
     _spill_data_limit_bytes = std::min(_spill_data_limit_bytes, disk_use_max_bytes);
     // 0 means no byte limit; spill_storage_limit above always applies.
-    if (config::spill_storage_limit_bytes > 0) {
-        _spill_data_limit_bytes =
-                std::min(_spill_data_limit_bytes, config::spill_storage_limit_bytes);
+    if (limit_bytes > 0) {
+        _spill_data_limit_bytes = std::min(_spill_data_limit_bytes, limit_bytes);
     }
     spill_disk_limit->set_value(_spill_data_limit_bytes);
 

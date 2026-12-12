@@ -84,14 +84,14 @@ Status MultiCastDataStreamer::pull(RuntimeState* state, int sender_idx, Block* b
                 return Status::OK();
             }
 
-            auto& reader = reader_item->reader;
-            RETURN_IF_ERROR(reader->open());
-            if (reader_item->block_offset != 0) {
-                RETURN_IF_ERROR(reader->seek(reader_item->block_offset));
-                reader_item->block_offset = 0;
-            }
-
             auto spill_func = [this, reader_item, sender_idx]() {
+                // Each consumer owns its reader. Remote footer reads and seek prefetches
+                // must not hold the stream mutex and stall the producer or sibling readers.
+                RETURN_IF_ERROR(reader_item->reader->open());
+                if (reader_item->block_offset != 0) {
+                    RETURN_IF_ERROR(reader_item->reader->seek(reader_item->block_offset));
+                    reader_item->block_offset = 0;
+                }
                 Block block;
                 bool spill_eos = false;
                 bool has_cached_blocks = false;

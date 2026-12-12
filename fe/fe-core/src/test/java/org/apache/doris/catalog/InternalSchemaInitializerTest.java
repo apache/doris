@@ -210,6 +210,21 @@ class InternalSchemaInitializerTest {
                 "ORDER BY (" + String.join(", ", auditColumnNames()) + ")"), describe(ops));
     }
 
+    @Test
+    public void testRemoteSpillColumnsPreserveLegacySchemaPrefixOnFailback() {
+        List<String> names = auditColumnNames();
+        int oldWidth = names.size() - 2;
+        Assertions.assertEquals("stmt", names.get(oldWidth - 1));
+        Assertions.assertEquals("spill_write_bytes_to_remote_storage", names.get(oldWidth));
+        Assertions.assertEquals("spill_read_bytes_from_remote_storage", names.get(oldWidth + 1));
+        List<ColumnDef> legacySchema = InternalSchema.AUDIT_SCHEMA.subList(0, oldWidth);
+        Assertions.assertTrue(InternalSchemaInitializer.getAuditTableAlterOps(names, legacySchema).isEmpty());
+        Assertions.assertEquals(Lists.newArrayList("ADD spill_write_bytes_to_remote_storage AFTER stmt",
+                "ADD spill_read_bytes_from_remote_storage AFTER spill_write_bytes_to_remote_storage"),
+                describe(InternalSchemaInitializer.getAuditTableAlterOps(names.subList(0, oldWidth),
+                        InternalSchema.AUDIT_SCHEMA)));
+    }
+
     private static List<ColumnDef> schema(String... columnNames) {
         return Arrays.stream(columnNames).map(name -> new ColumnDef(name, TypeDef.create(PrimitiveType.BIGINT),
                 ColumnNullableType.NULLABLE)).collect(Collectors.toList());

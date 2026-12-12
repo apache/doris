@@ -28,6 +28,7 @@
 #include "exec/exchange/vdata_stream_mgr.h"
 #include "exec/sink/delta_writer_v2_pool.h"
 #include "exec/sink/load_stream_map_pool.h"
+#include "exec/spill/spill_file_manager.h"
 #include "load/channel/load_stream_mgr.h"
 #include "runtime/fragment_mgr.h"
 #include "runtime/frontend_info.h"
@@ -194,6 +195,9 @@ void ExecEnv::wait_for_all_tasks_done() {
     // the FE will detect the downtime of a related BE and cancel the entire query,
     // defeating the purpose of a graceful stop.
     sleep(config::grace_shutdown_post_delay_seconds);
+    // Keep GC alive through the grace delay: remote fragments can finish during it.
+    // The normal fast exit bypasses ExecEnv::destroy(), so drain completed spill here too.
+    _spill_file_mgr->stop();
 }
 
 bool ExecEnv::check_auth_token(const std::string& auth_token) {

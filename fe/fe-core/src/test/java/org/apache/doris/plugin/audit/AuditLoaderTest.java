@@ -204,6 +204,6 @@ public class AuditLoaderTest {
         Assert.assertEquals("13", columns.get(names.indexOf("spill_write_bytes_to_remote_storage")));
         Assert.assertEquals("14", columns.get(names.indexOf("spill_read_bytes_from_remote_storage")));
         Assert.assertEquals("select 1", columns.get(names.indexOf("stmt")));
-        Assert.assertEquals(names.size() - 1, names.indexOf("stmt"));
+        Assert.assertEquals(names.size() - 3, names.indexOf("stmt"));
     }
 }

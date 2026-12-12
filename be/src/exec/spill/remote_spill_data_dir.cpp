@@ -121,7 +121,7 @@ void RemoteSpillDataDir::_bind_fs_unlocked(io::FileSystemSPtr fs,
     LOG(INFO) << fmt::format(
             "remote spill store is ready, vault_id={}, fs_id={}, root={}, limit={}",
             _vault_id.empty() ? "<auto>" : _vault_id, _fs->id(), _spill_root,
-            PrettyPrinter::print_bytes(config::spill_storage_limit_bytes));
+            PrettyPrinter::print_bytes(get_spill_data_limit()));
 }
 
 io::FileSystemSPtr RemoteSpillDataDir::fs() const {
@@ -146,10 +146,16 @@ int64_t RemoteSpillDataDir::get_persisted_bytes() {
 }
 
 Status RemoteSpillDataDir::update_capacity() {
+    int64_t limit_bytes;
+    {
+        // set_config holds this lock through validation, persistence and any rollback.
+        std::lock_guard config_lock(*config::get_mutable_string_config_lock());
+        limit_bytes = config::spill_storage_limit_bytes;
+    }
     std::lock_guard<std::mutex> l(_mutex);
     _disk_capacity_bytes = 0;
     _available_bytes = 0;
-    _spill_data_limit_bytes = config::spill_storage_limit_bytes;
+    _spill_data_limit_bytes = limit_bytes;
     spill_disk_capacity->set_value(0);
     spill_disk_avail_capacity->set_value(0);
     spill_disk_limit->set_value(_spill_data_limit_bytes);

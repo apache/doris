@@ -99,7 +99,10 @@ public:
     // Validates the spill configuration and initializes the stores.
     Status init();
 
-    void stop();
+    // A negative budget uses the graceful shutdown post-delay; zero only stops the worker.
+    void stop(int32_t max_work_time_ms = -1);
+
+    void reclaim_spill_space();
 
     // Create SpillFile and register it
     // @param relative_path  Operator-formatted path under the spill root,
@@ -208,6 +211,8 @@ private:
 
     // External spill leases defer query-directory deletion until native callbacks finish.
     // Filesystem I/O never holds this mutex.
+    // Serialize GC consumers so admission retries also await an already drained batch.
+    std::mutex _pending_spill_gc_mutex;
     std::mutex _pending_spill_directories_mutex;
     std::list<PendingSpillDirectory> _pending_spill_directories;
     std::unordered_map<std::string, size_t> _external_spill_directory_leases;

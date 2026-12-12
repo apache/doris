@@ -184,8 +184,8 @@ void ExternalSpillSession::update_accounting(const std::string& path, int64_t cu
 }
 
 SpillFileManager::~SpillFileManager() {
-    // Do not start another cleanup pass during shutdown. Local leftovers are moved to
-    // spill_gc by init() after restart; remote leftovers require a bucket lifecycle rule.
+    // stop() performs the bounded final cleanup before filesystem teardown.
+    // Remote leftovers after failed requests still require a bucket lifecycle rule.
     DorisMetrics::instance()->metric_registry()->deregister_entity(_entity);
 }
 
@@ -212,11 +212,30 @@ SpillFileManager::SpillFileManager(
     _init_metrics();
 }
 
-void SpillFileManager::stop() {
+void SpillFileManager::stop(int32_t max_work_time_ms) {
     _stop_background_threads_latch.count_down();
     if (_spill_gc_thread) {
         _spill_gc_thread->join();
+        _spill_gc_thread.reset();
     }
+    if (max_work_time_ms < 0) {
+        max_work_time_ms = config::grace_shutdown_post_delay_seconds * 1000;
+    }
+    if (max_work_time_ms > 0) {
+        MonotonicStopWatch watch;
+        watch.start();
+        _retry_pending_spill_directories(watch, int64_t(max_work_time_ms) * 1000000);
+        if (auto remaining = pending_delete_dir_count(); remaining > 0) {
+            LOG(WARNING) << "Spill cleanup incomplete at shutdown: " << remaining
+                         << " directories remain after the final bounded pass";
+        }
+    }
+}
+
+void SpillFileManager::reclaim_spill_space() {
+    MonotonicStopWatch watch;
+    watch.start();
+    _retry_pending_spill_directories(watch, int64_t(config::spill_gc_work_time_ms) * 1000000);
 }
 
 Status SpillFileManager::init() {
@@ -367,7 +386,13 @@ std::vector<SpillDataDir*> SpillFileManager::_get_local_stores_for_spill(
         TStorageMedium::type storage_medium) {
     std::vector<std::pair<SpillDataDir*, double>> stores_with_usage;
     for (auto* store : _local_stores) {
-        if (store->storage_medium() == storage_medium && !store->reach_capacity_limit(0)) {
+        if (store->storage_medium() != storage_medium) {
+            continue;
+        }
+        if (store->reach_capacity_limit(0)) {
+            reclaim_spill_space();
+        }
+        if (!store->reach_capacity_limit(0)) {
             stores_with_usage.emplace_back(store, store->get_disk_usage(0));
         }
     }
@@ -633,6 +658,7 @@ Status SpillFileManager::_try_delete_spill_directory(
 
 void SpillFileManager::_retry_pending_spill_directories(const MonotonicStopWatch& watch,
                                                         int64_t max_work_time_ns) {
+    std::lock_guard gc_lock(_pending_spill_gc_mutex);
     std::list<PendingSpillDirectory> pending_directories;
     {
         std::lock_guard lock(_pending_spill_directories_mutex);
@@ -668,10 +694,20 @@ void SpillFileManager::_retry_pending_spill_directories(const MonotonicStopWatch
         }
 
         if (pending_directory.data_dir->is_remote()) {
+            const int64_t previous_persisted_bytes = pending_directory.persisted_bytes;
             auto reconcile_status = reconcile_remote_spill_bytes(
                     pending_directory.data_dir, pending_directory.fs, pending_directory.dir,
                     &pending_directory.persisted_bytes);
-            if (!reconcile_status.ok()) {
+            if (reconcile_status.ok()) {
+                // Only a successful listing confirms reclamation. Never release more than
+                // the remaining reservation, or release the same deleted bytes twice.
+                const int64_t reclaimed =
+                        std::min(pending_directory.charged_bytes,
+                                 std::max(int64_t(0), previous_persisted_bytes -
+                                                              pending_directory.persisted_bytes));
+                pending_directory.data_dir->release(reclaimed);
+                pending_directory.charged_bytes -= reclaimed;
+            } else {
                 LOG_EVERY_T(WARNING, 60)
                         << "failed to reconcile remote spill bytes after deletion, query_id="
                         << pending_directory.query_id << ", fs_id=" << pending_directory.fs->id()

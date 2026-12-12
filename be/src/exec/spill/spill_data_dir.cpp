@@ -25,6 +25,8 @@
 #include "common/logging.h"
 #include "common/metrics/doris_metrics.h"
 #include "common/metrics/metrics.h"
+#include "exec/spill/spill_file_manager.h"
+#include "runtime/exec_env.h"
 #include "util/pretty_printer.h"
 
 namespace doris {
@@ -80,16 +82,28 @@ bool SpillDataDir::reach_capacity_limit(int64_t incoming_data_size) {
 }
 
 Status SpillDataDir::try_reserve(int64_t bytes) {
-    std::lock_guard<std::mutex> l(_mutex);
-    if (_reach_limit_unlocked(bytes, l)) {
-        return Status::Error<ErrorCode::DISK_REACH_CAPACITY_LIMIT>(
-                "spill data total size exceed limit, path: {}, size limit: {}, spill data "
-                "size: {}",
-                _path, PrettyPrinter::print_bytes(_spill_data_limit_bytes),
-                PrettyPrinter::print_bytes(_spill_data_bytes));
+    auto reserve_once = [&]() {
+        std::lock_guard<std::mutex> l(_mutex);
+        if (_reach_limit_unlocked(bytes, l)) {
+            return Status::Error<ErrorCode::DISK_REACH_CAPACITY_LIMIT>(
+                    "spill data total size exceed limit, path: {}, size limit: {}, spill data "
+                    "size: {}",
+                    _path, PrettyPrinter::print_bytes(_spill_data_limit_bytes),
+                    PrettyPrinter::print_bytes(_spill_data_bytes));
+        }
+        _update_usage_unlocked(bytes, l);
+        return Status::OK();
+    };
+    auto status = reserve_once();
+    if (!status.ok() && !is_remote()) {
+        // Consumed merge inputs may still be queued or owned by an in-flight GC pass.
+        // Reclaim outside the store mutex, then retry atomic admission before failing.
+        if (auto* manager = ExecEnv::GetInstance()->spill_file_mgr(); manager != nullptr) {
+            manager->reclaim_spill_space();
+            status = reserve_once();
+        }
     }
-    _update_usage_unlocked(bytes, l);
-    return Status::OK();
+    return status;
 }
 
 void SpillDataDir::reserve(int64_t bytes) {

@@ -167,14 +167,26 @@ public class AuditStreamLoader {
         StringBuilder projected = new StringBuilder(fullBatch.length());
         int fieldStart = 0;
         int fieldIndex = 0;
+        boolean firstField = true;
         for (int i = 0; i < fullBatch.length(); i++) {
             char c = fullBatch.charAt(i);
             if (c == AuditLoader.AUDIT_TABLE_COL_SEPARATOR || c == AuditLoader.AUDIT_TABLE_LINE_DELIMITER) {
                 if (fieldIndex != writeIndex && fieldIndex != readIndex) {
-                    projected.append(fullBatch, fieldStart, i + 1);
+                    if (!firstField) {
+                        projected.append(AuditLoader.AUDIT_TABLE_COL_SEPARATOR);
+                    }
+                    projected.append(fullBatch, fieldStart, i);
+                    firstField = false;
+                }
+                // Keep row boundaries even when the final columns are projected out.
+                if (c == AuditLoader.AUDIT_TABLE_LINE_DELIMITER) {
+                    projected.append(c);
+                    fieldIndex = 0;
+                    firstField = true;
+                } else {
+                    fieldIndex++;
                 }
                 fieldStart = i + 1;
-                fieldIndex = c == AuditLoader.AUDIT_TABLE_LINE_DELIMITER ? 0 : fieldIndex + 1;
             }
         }
         return new PreparedBatch(columns, projected);

@@ -22,8 +22,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <filesystem>
 #include <functional>
+#include <future>
 #include <memory>
 #include <numeric>
 #include <set>
@@ -48,6 +50,7 @@
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
 #include "runtime/runtime_profile.h"
+#include "runtime/thread_context.h"
 #include "runtime/workload_management/io_context.h"
 #include "storage/olap_define.h"
 #include "testutil/column_helper.h"
@@ -2028,14 +2031,14 @@ TEST_F(SpillFileTest, QueryTeardownOnlyQueuesCleanup) {
     EXPECT_TRUE(std::filesystem::exists(query_dir + "/residual"));
     EXPECT_EQ(_data_dir_ptr->get_spill_data_bytes(), charged);
     auto* manager = ExecEnv::GetInstance()->spill_file_mgr();
-    manager->stop();
+    manager->stop(0);
     EXPECT_TRUE(std::filesystem::exists(query_dir));
     manager->gc(10000);
     EXPECT_FALSE(std::filesystem::exists(query_dir));
     EXPECT_EQ(_data_dir_ptr->get_spill_data_bytes(), 0);
 }
 
-TEST(SpillFileManagerTest, ShutdownLeavesPendingLocalDirectoriesForStartupGc) {
+TEST(SpillFileManagerTest, ZeroBudgetStopLeavesPendingLocalDirectoriesForStartupGc) {
     const std::string root = "./ut_dir/spill_shutdown_test";
     Defer cleanup {[&]() {
         WARN_IF_ERROR(io::global_local_filesystem()->delete_directory(root), "clean shutdown test");
@@ -2048,18 +2051,18 @@ TEST(SpillFileManagerTest, ShutdownLeavesPendingLocalDirectoriesForStartupGc) {
     ASSERT_TRUE(io::global_local_filesystem()->create_directory(root, false).ok());
     auto manager = make_manager();
     ASSERT_TRUE(manager->init().ok());
-    manager->stop();
+    manager->stop(0);
     auto* store = manager->_local_stores.front();
     const auto directory = store->get_spill_data_path("shutdown_query");
     ASSERT_TRUE(create_empty_spill_test_file(directory + "/data").ok());
     manager->delete_query_spill_directory("shutdown_query", store);
-    manager->stop();
+    manager->stop(0);
     EXPECT_TRUE(std::filesystem::exists(directory + "/data"));
     manager.reset();
     EXPECT_TRUE(std::filesystem::exists(directory + "/data"));
     manager = make_manager();
     ASSERT_TRUE(manager->init().ok());
-    manager->stop();
+    manager->stop(0);
     EXPECT_FALSE(std::filesystem::exists(directory));
     const auto gc_root = manager->_local_stores.front()->get_spill_data_gc_path();
     EXPECT_FALSE(std::filesystem::is_empty(gc_root));
@@ -2085,6 +2088,72 @@ TEST(SpillFileManagerTest, StartupDoesNotReuseRootWhenQuarantineFails) {
     EXPECT_FALSE(status.ok())
             << "startup must not silently reuse a spill root it could not quarantine";
     EXPECT_TRUE(std::filesystem::exists(root + "/spill"));
+}
+
+TEST_F(SpillFileTest, CapacityPressureReclaimsConsumedMergeInputsBeforeAdmission) {
+    auto* manager = ExecEnv::GetInstance()->spill_file_mgr();
+    auto block = _create_int_block({1, 2, 3, 4});
+    SpillFileSPtr file;
+    ASSERT_TRUE(manager->create_spill_file("query_pressure/input", file).ok());
+    SpillFileWriterSPtr writer;
+    ASSERT_TRUE(file->create_writer(_runtime_state.get(), _profile.get(), writer).ok());
+    ASSERT_TRUE(writer->write_block(_runtime_state.get(), block).ok());
+    ASSERT_TRUE(writer->close().ok());
+    writer.reset();
+    const auto consumed_bytes = _data_dir_ptr->get_spill_data_bytes();
+    ASSERT_GT(consumed_bytes, 0);
+    file.reset();
+    ASSERT_EQ(manager->pending_delete_dir_count(), 1);
+    // The next pass fits after deleting its consumed input, but not alongside its charge.
+    _data_dir_ptr->_spill_data_limit_bytes = consumed_bytes;
+    ASSERT_TRUE(_data_dir_ptr->try_reserve(consumed_bytes).ok());
+    EXPECT_EQ(manager->pending_delete_dir_count(), 0);
+    EXPECT_EQ(_data_dir_ptr->get_spill_data_bytes(), consumed_bytes);
+    // No reclaimable inputs remain: a true over-capacity write must still fail.
+    EXPECT_FALSE(_data_dir_ptr->try_reserve(1).ok());
+    _data_dir_ptr->release(consumed_bytes);
+}
+
+TEST_F(SpillFileTest, CapacityPressureWaitsForAlreadyDrainedGcBatch) {
+    auto* manager = ExecEnv::GetInstance()->spill_file_mgr();
+    const auto path = _data_dir_ptr->get_spill_data_path("query_inflight");
+    ASSERT_TRUE(create_empty_spill_test_file(path + "/data").ok());
+    _data_dir_ptr->_spill_data_limit_bytes = 100;
+    _data_dir_ptr->reserve(100);
+    manager->queue_spill_directory_deletion(_data_dir_ptr, _data_dir_ptr->fs(), path, 100, 0,
+                                            "query_inflight");
+    const auto previous_debug = config::enable_debug_points;
+    config::enable_debug_points = true;
+    constexpr auto name =
+            "fault_inject::spill_file_manager::retry_pending_spill_directories_after_drain";
+    Defer restore([&] {
+        DebugPoints::instance()->remove(name);
+        config::enable_debug_points = previous_debug;
+    });
+    std::promise<void> drained;
+    auto drained_future = drained.get_future();
+    std::promise<void> release;
+    auto release_future = release.get_future();
+    auto point = std::make_shared<DebugPoint>();
+    point->execute_limit = 1;
+    point->callback = std::function<void()>([&] {
+        drained.set_value();
+        release_future.wait();
+    });
+    DebugPoints::instance()->add(name, point);
+    auto gc = std::async(std::launch::async, [&] { manager->gc(10000); });
+    EXPECT_EQ(drained_future.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    auto reservation = std::async(std::launch::async, [&] {
+        SCOPED_ATTACH_TASK(_runtime_state.get());
+        return _data_dir_ptr->try_reserve(100);
+    });
+    EXPECT_EQ(reservation.wait_for(std::chrono::milliseconds(100)), std::future_status::timeout);
+    release.set_value();
+    gc.get();
+    EXPECT_TRUE(reservation.get().ok());
+    EXPECT_EQ(_data_dir_ptr->get_spill_data_bytes(), 100);
+    _data_dir_ptr->release(100);
+    EXPECT_FALSE(std::filesystem::exists(path));
 }
 
 } // namespace doris::vectorized

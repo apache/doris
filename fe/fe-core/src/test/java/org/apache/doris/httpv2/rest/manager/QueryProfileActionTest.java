@@ -17,6 +17,7 @@
 
 package org.apache.doris.httpv2.rest.manager;
 
+import org.apache.doris.common.proc.BaseProcResult;
 import org.apache.doris.common.proc.CurrentQueryStatisticsProcDir;
 import org.apache.doris.common.util.QueryStatisticsFormatter;
 
@@ -61,5 +62,23 @@ class QueryProfileActionTest {
         NodeAction.NodeInfo malformed = new NodeAction.NodeInfo(titles, ImmutableList.of(ImmutableList.of("too short")));
         Assertions.assertThrows(IllegalArgumentException.class,
                 () -> QueryProfileAction.normalizeCurrentQueryRows(malformed));
+    }
+
+    @Test
+    void legacyPeerRequestPreservesOldRowWidth() {
+        BaseProcResult result = new BaseProcResult();
+        result.setNames(CurrentQueryStatisticsProcDir.TITLE_NAMES);
+        List<String> row = Lists.newArrayList(CurrentQueryStatisticsProcDir.TITLE_NAMES);
+        result.addRow(row);
+        NodeAction.NodeInfo legacy = QueryProfileAction.currentQueryPeerResult(result, false, "peer");
+        Assertions.assertEquals(26, legacy.getColumnNames().size());
+        Assertions.assertEquals(26, legacy.getRows().get(0).size());
+        Assertions.assertEquals("Progress", legacy.getColumnNames().get(25));
+        Assertions.assertEquals("peer", legacy.getRows().get(0).get(0));
+        NodeAction.NodeInfo extended = QueryProfileAction.currentQueryPeerResult(result, true, "peer");
+        Assertions.assertEquals(28, extended.getColumnNames().size());
+        Assertions.assertEquals(28, extended.getRows().get(0).size());
+        Assertions.assertEquals("SpillReadBytesFromRemoteStorage", extended.getRows().get(0).get(27));
+        Assertions.assertEquals(27, row.size());
     }
 }
