@@ -32,6 +32,7 @@
 #include <optional>
 #include <ranges>
 #include <set>
+#include <typeinfo>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -60,6 +61,7 @@
 #include "core/string_ref.h"
 #include "core/typeid_cast.h"
 #include "core/types.h"
+#include "exec/common/variant_util.h"
 #include "exprs/expr_zonemap_filter.h"
 #include "exprs/function/array/function_array_index.h"
 #include "exprs/vexpr.h"
@@ -3208,6 +3210,56 @@ Status SegmentIterator::copy_column_data_by_selector(IColumn* input_col_ptr,
     return input_col_ptr->filter_by_selector(sel_rowid_idx, select_size, output_col.get());
 }
 
+static bool have_same_predicate_column_type(const IColumn& input, const IColumn& output) {
+    if (typeid(input) != typeid(output)) {
+        return false;
+    }
+    // Nullable dictionary columns have the same outer type as nullable string columns.
+    if (const auto* nullable = check_and_get_column<ColumnNullable>(&input)) {
+        const auto& input_values = nullable->get_nested_column();
+        const auto& output_values = assert_cast<const ColumnNullable&>(output).get_nested_column();
+        return typeid(input_values) == typeid(output_values);
+    }
+    return true;
+}
+
+Status SegmentIterator::_output_column_by_sel_idx(Block* block, uint16_t* sel_rowid_idx,
+                                                  uint16_t select_size, bool all_rows_selected) {
+    SCOPED_RAW_TIMER(&_opts.stats->output_col_ns);
+    for (auto ordinal : _predicate_ordinals) {
+        if (ordinal >= _schema->num_block_columns()) {
+            continue;
+        }
+        auto& current_column = _current_columns[ordinal];
+        auto& output = block->get_by_position(ordinal);
+        const auto& file_column_type = _storage_name_and_type[ordinal].second;
+        if (!file_column_type->equals(*output.type)) {
+            MutableColumnPtr tmp = file_column_type->create_column();
+            RETURN_IF_ERROR(copy_column_data_by_selector(current_column.get(), tmp, sel_rowid_idx,
+                                                         select_size, _opts.block_row_max));
+            RETURN_IF_ERROR(variant_util::cast_column({tmp->get_ptr(), file_column_type, ""},
+                                                      output.type, &output.column));
+            continue;
+        }
+
+        // A virtual column may still be an empty placeholder even when rows survived.
+        if (all_rows_selected && current_column->size() == select_size &&
+            have_same_predicate_column_type(*current_column, *output.column)) {
+            DCHECK_EQ(output.column->size(), 0);
+            auto next_read_column = output.column->assert_mutable();
+            output.column = std::move(current_column);
+            current_column = std::move(next_read_column);
+            continue;
+        }
+
+        MutableColumnPtr output_column = output.column->assert_mutable();
+        RETURN_IF_ERROR(copy_column_data_by_selector(current_column.get(), output_column,
+                                                     sel_rowid_idx, select_size,
+                                                     _opts.block_row_max));
+    }
+    return Status::OK();
+}
+
 Status SegmentIterator::_next_batch_internal(Block* block) {
     SCOPED_CONCURRENCY_COUNT(ConcurrencyStatsManager::instance().segment_iterator_next_batch);
 
@@ -3275,6 +3327,7 @@ Status SegmentIterator::_next_batch_internal(Block* block) {
         _sel_rowid_idx.resize(_selected_size);
 
         if (need_predicate_eval) {
+            const uint16_t rows_read = _selected_size;
             _convert_dict_code_for_predicate_if_necessary();
 
             // step 1: evaluate vectorization predicate
@@ -3291,8 +3344,10 @@ Status SegmentIterator::_next_batch_internal(Block* block) {
                                       _selected_size);
             if (_selected_size > 0) {
                 // step 3.1: output short circuit and predicate column
-                RETURN_IF_ERROR(_output_column_by_sel_idx(block, _predicate_ordinals,
-                                                          _sel_rowid_idx.data(), _selected_size));
+                // Each predicate only removes rows in selector order, so retaining all
+                // rows means the selector is still [0, rows_read).
+                RETURN_IF_ERROR(_output_column_by_sel_idx(
+                        block, _sel_rowid_idx.data(), _selected_size, _selected_size == rows_read));
 
                 // step 3.2: read remaining expr column and evaluate it.
                 if (_is_need_expr_eval) {

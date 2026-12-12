@@ -24,8 +24,9 @@
 #include <thread>
 #include <vector>
 
+#include "core/column/column_dictionary.h"
+#include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
-#include "core/data_type/data_type_number.h"
 #include "exec/pipeline/thrift_builder.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
@@ -57,17 +58,19 @@ struct ScanResult {
 
 class SegmentIteratorTopNRuntimeFilterTest : public testing::Test {
 protected:
-    void SetUp() override {
+    void SetUp() override { init_segment(false); }
+
+    void init_segment(bool nullable) {
         auto fs = io::global_local_filesystem();
         ASSERT_TRUE(fs->delete_directory(kTestDir).ok());
         ASSERT_TRUE(fs->create_directory(kTestDir).ok());
         _tablet_schema = std::make_shared<TabletSchema>();
-        _tablet_schema->append_column(*create_int_key(0, false));
+        _tablet_schema->append_column(*create_int_key(0, nullable));
         _tablet_schema->set_storage_page_size(4096);
         _schema = std::make_shared<ReadSchema>(_tablet_schema->columns());
         _slot._id = 0;
         _slot._col_name = _tablet_schema->column(0).name();
-        _slot._type = std::make_shared<DataTypeInt32>();
+        _slot._type = _schema->data_type(0);
         ASSERT_NO_FATAL_FAILURE(write_segment());
     }
 
@@ -89,8 +92,11 @@ protected:
         ASSERT_TRUE(writer.init().ok());
         RowCursor row;
         ASSERT_TRUE(row.init_scan_key(_tablet_schema, {Field::create_field<TYPE_INT>(0)}).ok());
+        const bool nullable = _tablet_schema->column(0).is_nullable();
         for (int rid = 0; rid < kRows; ++rid) {
-            row.mutable_field(0) = Field::create_field<TYPE_INT>(rid);
+            // A nullable key starts with NULL, followed by the numeric keys in order.
+            row.mutable_field(0) =
+                    nullable && rid == 0 ? Field() : Field::create_field<TYPE_INT>(rid);
             ASSERT_TRUE(writer.append_row(row).ok());
         }
         uint64_t index_size = 0;
@@ -112,7 +118,7 @@ protected:
         TTopnFilterDesc desc;
         desc.__set_source_node_id(10);
         desc.__set_is_asc(!reverse);
-        desc.__set_null_first(false);
+        desc.__set_null_first(_slot._type->is_nullable());
         desc.__set_target_node_id_to_target_expr({{20, target}});
         _predicate = std::make_unique<RuntimePredicate>(desc);
         ASSERT_TRUE(_predicate->init_target(20, {{0, &_slot}}, 0).ok());
@@ -206,6 +212,107 @@ protected:
     MockRuntimeState _state;
     Block _block;
 };
+
+TEST_F(SegmentIteratorTopNRuntimeFilterTest, FullBatchHandsOffPredicateColumnBeforePartialBatch) {
+    constexpr int batch_rows = 1024;
+    ASSERT_NO_FATAL_FAILURE(
+            start(false, Field::create_field<TYPE_INT>(kRows - 1), false, batch_rows));
+    auto* iterator = assert_cast<SegmentIterator*>(_reader.get());
+    const auto* empty_output = _block.get_by_position(0).column.get();
+
+    std::vector<int32_t> ids;
+    ASSERT_TRUE(read(&ids).ok());
+    ASSERT_EQ(ids.size(), batch_rows);
+    EXPECT_EQ(ids.front(), 0);
+    EXPECT_EQ(ids.back(), batch_rows - 1);
+    ASSERT_EQ(iterator->_current_columns[0].get(), empty_output);
+    const auto* first_output = _block.get_by_position(0).column.get();
+    EXPECT_NE(first_output, empty_output);
+
+    // Tighten the row predicate while keeping the next batch's full candidate range.
+    iterator->_topn_runtime_filters.clear();
+    ASSERT_TRUE(_predicate->update(Field::create_field<TYPE_INT>(batch_rows + 1)).ok());
+    ids.clear();
+    ASSERT_TRUE(read(&ids).ok());
+    EXPECT_EQ(ids, (std::vector<int32_t> {batch_rows, batch_rows + 1}));
+    EXPECT_EQ(_block.get_by_position(0).column.get(), first_output);
+}
+
+class SegmentIteratorNullableTopNRuntimeFilterTest : public SegmentIteratorTopNRuntimeFilterTest {
+protected:
+    void SetUp() override { init_segment(true); }
+};
+
+TEST_F(SegmentIteratorNullableTopNRuntimeFilterTest, FullBatchHandsOffValuesAndNullMap) {
+    constexpr int batch_rows = 1024;
+    ASSERT_NO_FATAL_FAILURE(
+            start(false, Field::create_field<TYPE_INT>(kRows - 1), false, batch_rows));
+    auto* iterator = assert_cast<SegmentIterator*>(_reader.get());
+    const auto* empty_output = _block.get_by_position(0).column.get();
+
+    ASSERT_TRUE(_reader->next_batch(&_block).ok());
+    ASSERT_EQ(iterator->_current_columns[0].get(), empty_output);
+    const ColumnPtr first_batch = _block.get_by_position(0).column;
+    const auto& nullable = assert_cast<const ColumnNullable&>(*first_batch);
+    ASSERT_EQ(nullable.size(), batch_rows);
+    EXPECT_TRUE(nullable.is_null_at(0));
+    EXPECT_FALSE(nullable.is_null_at(1));
+    EXPECT_EQ(nullable.get_nested_column().get_int(1), 1);
+    EXPECT_EQ(nullable.get_nested_column().get_int(batch_rows - 1), batch_rows - 1);
+
+    // Keep the first batch alive while the tightened predicate filters the second batch.
+    iterator->_topn_runtime_filters.clear();
+    ASSERT_TRUE(_predicate->update(Field::create_field<TYPE_INT>(batch_rows + 1)).ok());
+    ASSERT_TRUE(_reader->next_batch(&_block).ok());
+    const auto& partial = assert_cast<const ColumnNullable&>(*_block.get_by_position(0).column);
+    ASSERT_EQ(partial.size(), 2);
+    EXPECT_FALSE(partial.has_null());
+    EXPECT_EQ(partial.get_nested_column().get_int(0), batch_rows);
+    EXPECT_EQ(partial.get_nested_column().get_int(1), batch_rows + 1);
+    EXPECT_EQ(nullable.size(), batch_rows);
+    EXPECT_TRUE(nullable.is_null_at(0));
+}
+
+TEST(SegmentIteratorPredicateOutputTest, FullBatchHandsOffPlainStringsAndDecodesDictionary) {
+    auto tablet_schema = std::make_shared<TabletSchema>();
+    tablet_schema->append_column(*create_varchar_key(0));
+    auto schema = std::make_shared<ReadSchema>(tablet_schema->columns());
+    OlapReaderStatistics stats;
+    SegmentIterator iterator(nullptr, schema, StorageReadOptions(stats));
+    iterator._predicate_ordinals = {0};
+    iterator._storage_name_and_type = {{tablet_schema->column(0).name(), schema->data_type(0)}};
+    iterator._current_columns.resize(1);
+
+    auto output = schema->create_read_block();
+    uint16_t selector[] = {0, 1};
+    const StringRef word("text", 4);
+
+    auto materialized = schema->data_type(0)->create_column();
+    materialized->insert_data(word.data, word.size);
+    materialized->insert_default();
+    const auto* materialized_ptr = materialized.get();
+    iterator._current_columns[0] = std::move(materialized);
+    ASSERT_TRUE(iterator._output_column_by_sel_idx(&output, selector, 2, true).ok());
+    EXPECT_EQ(output.get_by_position(0).column.get(), materialized_ptr);
+    EXPECT_TRUE(output.get_by_position(0).column->is_null_at(1));
+
+    output.clear_column_data();
+    auto dictionary = ColumnDictI32::create();
+    const int32_t codes[] = {0, 0};
+    dictionary->reserve(2);
+    dictionary->insert_many_dict_data(codes, 0, &word, 2, 1);
+    auto null_map = ColumnUInt8::create();
+    null_map->insert_value(0);
+    null_map->insert_value(1);
+    auto encoded = ColumnNullable::create(std::move(dictionary), std::move(null_map));
+    const auto* encoded_ptr = encoded.get();
+    iterator._current_columns[0] = std::move(encoded);
+    ASSERT_TRUE(iterator._output_column_by_sel_idx(&output, selector, 2, true).ok());
+    EXPECT_EQ(iterator._current_columns[0].get(), encoded_ptr);
+    const auto& result = *output.get_by_position(0).column;
+    EXPECT_EQ(result.get_data_at(0), word);
+    EXPECT_TRUE(result.is_null_at(1));
+}
 
 TEST_F(SegmentIteratorTopNRuntimeFilterTest, LateArrivalSkipsPagesAndMatchesRowFiltering) {
     ASSERT_NO_FATAL_FAILURE(check_late_scan(false));
