@@ -30,6 +30,8 @@ import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.LessThanEqual;
@@ -52,11 +54,14 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -329,7 +334,7 @@ class IvmAggDeltaHandler {
         // With ivm_use_full_keys, the join also matches on identity key columns (null-safe equality) so that
         // a row_id hash collision between distinct groups cannot conflate MV rows with delta rows.
         LogicalJoin<Plan, Plan> join = new LogicalJoin<>(JoinType.RIGHT_OUTER_JOIN,
-                buildApplyJoinConjuncts(ctx, rawMvScan, mvRowId, delta),
+                buildApplyJoinConjuncts(ctx, rawMvScan, mvRowId, delta, normalizedAgg, aggMeta, rewriteState),
                 mvPlan, delta.topDeltaProject, JoinReorderContext.EMPTY);
         // The MV-side group count distinguishes "delta row matched no MV row" from "matched a
         // group whose row-id is NULL" (single-key row-ids may be NULL); COUNT(*) is never NULL
@@ -415,8 +420,10 @@ class IvmAggDeltaHandler {
     }
 
     private ImmutableList<Expression> buildApplyJoinConjuncts(IvmIncrRefreshContext ctx,
-            LogicalOlapScan rawMvScan, Slot mvRowId, DeltaPlanParts delta) {
+            LogicalOlapScan rawMvScan, Slot mvRowId, DeltaPlanParts delta,
+            LogicalAggregate<?> normalizedAgg, IvmAggMeta aggMeta, IvmDeltaRewriteState rewriteState) {
         ImmutableList.Builder<Expression> conjuncts = ImmutableList.builder();
+        Set<ExprId> addedMvSlots = new HashSet<>();
         IvmRewriteResult rewriteResult = ctx.getRewriteResult();
         List<Slot> identityKeys = rewriteResult == null ? null : rewriteResult.getIdentityKeySlots();
         if (identityKeys != null) {
@@ -436,13 +443,176 @@ class IvmAggDeltaHandler {
                 if (deltaKey == null) {
                     continue;
                 }
+                addedMvSlots.add(mvKey.getExprId());
                 conjuncts.add(new NullSafeEqual(mvKey, deltaKey));
+            }
+        }
+        // When an aggregate MV defines explicit KEY, PARTITION BY, or HASH distribution columns,
+        // those visible columns precede __DORIS_IVM_ROW_ID_COL__ in the physical schema. Adding
+        // redundant equality conjuncts on any visible key column that directly passes through a
+        // group key unlocks Bucket Shuffle Join (and runtime-filter / prefix pruning when both
+        // sides are non-nullable and use EqualTo) even without ivm_use_full_keys.
+        Set<String> visibleMvKeyNames = collectVisibleMvKeyColumnNames(ctx.getMtmv());
+        if (!visibleMvKeyNames.isEmpty()) {
+            boolean enableInsertStrict = ctx.getConnectContext() == null
+                    || ctx.getConnectContext().getSessionVariable() == null
+                    || ctx.getConnectContext().getSessionVariable().getEnableInsertStrict();
+            Map<String, Integer> directGroupKeyByMvColName = resolveDirectGroupKeyMapping(
+                    rewriteState.normalizedRootPlan(), normalizedAgg, aggMeta, visibleMvKeyNames);
+            for (String keyColName : visibleMvKeyNames) {
+                Integer groupKeyIndex = directGroupKeyByMvColName.get(keyColName);
+                if (groupKeyIndex == null) {
+                    continue;
+                }
+                Slot mvKey = helper.findSlotByNameOrNull(rawMvScan.getOutput(), keyColName);
+                Slot deltaKey = delta.deltaGroupKeySlots.get(groupKeyIndex);
+                if (mvKey == null
+                        || !isApplyKeyTypeCompatible(mvKey.getDataType(), deltaKey.getDataType(), enableInsertStrict)
+                        || !addedMvSlots.add(mvKey.getExprId())) {
+                    continue;
+                }
+                conjuncts.add(!mvKey.nullable() && !deltaKey.nullable()
+                        ? new EqualTo(mvKey, deltaKey)
+                        : new NullSafeEqual(mvKey, deltaKey));
             }
         }
         // Row-id may be NULL (single key used directly as largeint), so match with null-safe
         // equality: a NULL row-id matches the MV row of the NULL-key group.
-        conjuncts.add(new NullSafeEqual(mvRowId, delta.rowIdSlot));
+        if (addedMvSlots.add(mvRowId.getExprId())) {
+            conjuncts.add(new NullSafeEqual(mvRowId, delta.rowIdSlot));
+        }
         return conjuncts.build();
+    }
+
+    private boolean isApplyKeyTypeCompatible(org.apache.doris.nereids.types.DataType mvType,
+            org.apache.doris.nereids.types.DataType deltaType, boolean enableInsertStrict) {
+        // Skip CHAR: storage CHAR decoding truncates at embedded NUL bytes (strnlen), which can
+        // differ from a computed CHAR value in the delta and miss an existing MV group.
+        if (mvType.isCharType() || deltaType.isCharType()) {
+            return false;
+        }
+        // Under enable_insert_strict=false, non-strict writes can silently truncate an overlong
+        // computed VARCHAR key to the MV column's length while the delta keeps the untruncated
+        // value, so adding a VARCHAR key conjunct could miss an existing MV group.
+        if (!enableInsertStrict && (mvType.isVarcharType() || deltaType.isVarcharType())) {
+            return false;
+        }
+        if (mvType.equals(deltaType)) {
+            return true;
+        }
+        // MV creation may widen a forwarded VARCHAR column (e.g. under
+        // use_max_length_of_varchar_in_ctas); widening preserves value equality and hash routing.
+        if (mvType instanceof org.apache.doris.nereids.types.VarcharType
+                && deltaType instanceof org.apache.doris.nereids.types.VarcharType) {
+            int mvLen = ((org.apache.doris.nereids.types.VarcharType) mvType).getLen();
+            int deltaLen = ((org.apache.doris.nereids.types.VarcharType) deltaType).getLen();
+            return mvLen < 0 || (deltaLen >= 0 && mvLen >= deltaLen);
+        }
+        return false;
+    }
+
+    private Set<String> collectVisibleMvKeyColumnNames(MTMV mtmv) {
+        Set<String> keyNames = new LinkedHashSet<>();
+        for (Column col : mtmv.getKeyColumnsByIndexId(mtmv.getBaseIndexId())) {
+            if (col.isVisible() && !IvmUtil.isIvmHiddenColumn(col.getName())) {
+                keyNames.add(col.getName());
+            }
+        }
+        for (Column col : mtmv.getPartitionColumns()) {
+            if (col.isVisible() && !IvmUtil.isIvmHiddenColumn(col.getName())) {
+                keyNames.add(col.getName());
+            }
+        }
+        // getDistributionColumnNames() returns lowercased names, so resolve via catalog column
+        // to check visibility and preserve original case for IvmUtil.isIvmHiddenColumn().
+        for (String colName : mtmv.getDistributionColumnNames()) {
+            Column col = mtmv.getColumn(colName);
+            if (col != null && col.isVisible() && !IvmUtil.isIvmHiddenColumn(col.getName())) {
+                keyNames.add(col.getName());
+            }
+        }
+        return keyNames;
+    }
+
+    /**
+     * Maps each requested visible MV output column name to its group-key index when the column is
+     * a direct passthrough (or plain rename) of a group key slot of {@code normalizedAgg}. Columns
+     * that apply any expression or cast above the aggregate are omitted so we never pair a
+     * transformed MV value against an untransformed delta group key. Matching uses
+     * {@link String#equalsIgnoreCase(String)} to align with Doris catalog column lookup and avoid
+     * Unicode {@code toLowerCase} length-changing collisions.
+     */
+    private Map<String, Integer> resolveDirectGroupKeyMapping(Plan rootPlan,
+            LogicalAggregate<?> normalizedAgg, IvmAggMeta aggMeta, Set<String> targetColNames) {
+        if (rootPlan == null || aggMeta.isScalarAgg() || targetColNames.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        List<LogicalProject<?>> projectsAboveAgg = new ArrayList<>();
+        Plan current = rootPlan;
+        while (current != normalizedAgg) {
+            if (current instanceof LogicalProject) {
+                projectsAboveAgg.add((LogicalProject<?>) current);
+                current = current.child(0);
+            } else if (current instanceof LogicalSubQueryAlias || current instanceof LogicalFilter) {
+                current = current.child(0);
+            } else {
+                return Collections.emptyMap();
+            }
+        }
+        Map<String, Integer> result = new HashMap<>();
+        List<Slot> rootOutputs = rootPlan.getOutput();
+        for (String targetColName : targetColNames) {
+            if (IvmUtil.isIvmHiddenColumn(targetColName)) {
+                continue;
+            }
+            Slot matchedRootSlot = null;
+            boolean ambiguous = false;
+            for (Slot rootSlot : rootOutputs) {
+                if (rootSlot.getName().equalsIgnoreCase(targetColName)) {
+                    if (matchedRootSlot != null) {
+                        ambiguous = true;
+                        break;
+                    }
+                    matchedRootSlot = rootSlot;
+                }
+            }
+            if (ambiguous || matchedRootSlot == null) {
+                continue;
+            }
+            Slot traced = traceDirectSlotThroughProjects(matchedRootSlot, projectsAboveAgg);
+            if (traced == null) {
+                continue;
+            }
+            int groupKeyIndex = groupKeyIndexIn(traced, aggMeta);
+            if (groupKeyIndex >= 0) {
+                result.put(targetColName, groupKeyIndex);
+            }
+        }
+        return result;
+    }
+
+    private Slot traceDirectSlotThroughProjects(Slot rootSlot, List<LogicalProject<?>> projectsAboveAgg) {
+        Slot current = rootSlot;
+        for (LogicalProject<?> project : projectsAboveAgg) {
+            NamedExpression defining = null;
+            for (NamedExpression expr : project.getProjects()) {
+                if (expr.getExprId().equals(current.getExprId())) {
+                    defining = expr;
+                    break;
+                }
+            }
+            if (defining == null) {
+                return null;
+            }
+            if (defining instanceof Slot) {
+                current = (Slot) defining;
+            } else if (defining instanceof Alias && defining.child(0) instanceof Slot) {
+                current = (Slot) defining.child(0);
+            } else {
+                return null;
+            }
+        }
+        return current;
     }
 
     /**
