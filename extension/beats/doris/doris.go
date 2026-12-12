@@ -67,7 +67,7 @@ func makeDoris(
 	}
 	clients := make([]outputs.NetworkClient, len(hosts))
 	for i, host := range hosts {
-		logger.Info("Making client for host: " + host)
+		logger.Info("Making client for host: " + sanitizeURL(host))
 		url, err := parseURL(host)
 		if err != nil {
 			return outputs.Fail(err)
@@ -75,10 +75,10 @@ func makeDoris(
 
 		urlPrefix, err := common.MakeURL(url.Scheme, "/api", host, 8030)
 		if err != nil {
-			logger.Errorf("Invalid host param set: %s, Error: %+v", host, err)
+			logger.Errorf("Invalid host param set: %s, Error: %+v", sanitizeURL(host), err)
 			return outputs.Fail(err)
 		}
-		logger.Infof("http connection endpoint: %s/%s/{table}/_stream_load", urlPrefix, config.Database)
+		logger.Infof("http connection endpoint: %s/%s/{table}/_stream_load", sanitizeURL(urlPrefix), config.Database)
 		if len(config.Tables) > 0 {
 			logger.Infof("tables: %+v", config.Tables)
 		}
