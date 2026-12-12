@@ -70,7 +70,9 @@ public:
     // reader lives, shared by every query of a cached searcher, so that stream cannot hold one
     // query's context: the stream would outlive the query, and other queries would read with it.
     // Scoping the context to the reading thread lets the read follow the query's file cache
-    // choices and count to its statistics, and leaves no query's pointer behind.
+    // miss policy and write limiter and count to its statistics, and leaves no query's pointer
+    // behind. On this branch FSIndexInput::setIoContext carries neither read_file_cache (from
+    // disable_file_cache) nor expiration_time, as for every other inverted index read.
     class ScopedIOContext {
     public:
         explicit ScopedIOContext(const io::IOContext* io_ctx);
