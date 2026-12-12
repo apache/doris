@@ -17,9 +17,13 @@
 
 #include "format_v2/table/iceberg_reader.h"
 
+#include <cctz/civil_time.h>
+#include <cctz/time_zone.h>
 #include <gen_cpp/Exprs_types.h>
 
 #include <algorithm>
+#include <chrono>
+#include <deque>
 #include <memory>
 #include <sstream>
 #include <string_view>
@@ -36,8 +40,11 @@
 #include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_date_or_datetime_v2.h"
+#include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_time.h"
 #include "core/data_type/data_type_timestamptz.h"
@@ -45,6 +52,8 @@
 #include "core/data_type/define_primitive_type.h"
 #include "core/field.h"
 #include "core/value/time_value.h"
+#include "core/value/timestamptz_value.h"
+#include "core/value/vdatetime_value.h"
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
 #include "format/format_common.h"
@@ -53,6 +62,7 @@
 #include "format_v2/column_mapper.h"
 #include "format_v2/expr/equality_delete_predicate.h"
 #include "format_v2/expr/evolution_cast.h"
+#include "format_v2/expr/iceberg_residual_predicate.h"
 #include "format_v2/native_table_reader.h"
 #include "format_v2/orc/orc_reader.h"
 #include "format_v2/parquet/parquet_reader.h"
@@ -1414,7 +1424,8 @@ Status IcebergTableReader::customize_file_scan_request(format::FileScanRequest* 
         _need_iceberg_rowid() || _need_iceberg_metadata()) {
         RETURN_IF_ERROR(_append_row_position_output_column(file_request));
     }
-    return _append_equality_delete_predicates(file_request);
+    RETURN_IF_ERROR(_append_equality_delete_predicates(file_request));
+    return _append_residual_predicate(file_request);
 }
 
 static bool reads_physical_values(const LocalColumnIndex& column) {
@@ -1468,7 +1479,7 @@ bool IcebergTableReader::_supports_aggregate_pushdown(TPushAggOp::type agg_type)
     if (!NativeTableReader::_supports_aggregate_pushdown(agg_type)) {
         return false;
     }
-    return _equality_delete_filters.empty();
+    return _equality_delete_filters.empty() && !_has_residual_expr();
 }
 
 Status IcebergTableReader::_parse_deletion_vector_file(const TTableFormatFileDesc& t_desc,
@@ -2026,6 +2037,645 @@ Status IcebergTableReader::_append_equality_delete_predicate(
         delete_predicate->add_child(key_expr);
     }
     request->delete_conjuncts.push_back(VExprContext::create_shared(std::move(delete_predicate)));
+    return Status::OK();
+}
+
+namespace iceberg_residual_builder_detail {
+
+constexpr size_t kMaxResidualTreeDepth = 1024;
+
+bool is_comparison_op(TIcebergResidualOp::type op) {
+    switch (op) {
+    case TIcebergResidualOp::EQ:
+    case TIcebergResidualOp::NOT_EQ:
+    case TIcebergResidualOp::LT:
+    case TIcebergResidualOp::LT_EQ:
+    case TIcebergResidualOp::GT:
+    case TIcebergResidualOp::GT_EQ:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool is_in_op(TIcebergResidualOp::type op) {
+    return op == TIcebergResidualOp::IN || op == TIcebergResidualOp::NOT_IN;
+}
+
+bool is_null_check_op(TIcebergResidualOp::type op) {
+    return op == TIcebergResidualOp::IS_NULL || op == TIcebergResidualOp::NOT_NULL;
+}
+
+Status fallback_type_from_literal(const TIcebergResidualLiteral& literal, DataTypePtr* out_type) {
+    if (!literal.__isset.type) {
+        return Status::InvalidArgument("Iceberg residual literal is missing type");
+    }
+    switch (literal.type) {
+    case TIcebergResidualLiteralType::BOOLEAN:
+        *out_type = std::make_shared<DataTypeBool>();
+        return Status::OK();
+    case TIcebergResidualLiteralType::INT:
+        *out_type = std::make_shared<DataTypeInt32>();
+        return Status::OK();
+    case TIcebergResidualLiteralType::LONG:
+        *out_type = std::make_shared<DataTypeInt64>();
+        return Status::OK();
+    case TIcebergResidualLiteralType::FLOAT:
+        *out_type = std::make_shared<DataTypeFloat32>();
+        return Status::OK();
+    case TIcebergResidualLiteralType::DOUBLE:
+        *out_type = std::make_shared<DataTypeFloat64>();
+        return Status::OK();
+    case TIcebergResidualLiteralType::STRING:
+    case TIcebergResidualLiteralType::BINARY:
+    case TIcebergResidualLiteralType::UUID:
+        *out_type = std::make_shared<DataTypeString>();
+        return Status::OK();
+    case TIcebergResidualLiteralType::DATE:
+        *out_type = std::make_shared<DataTypeDateV2>();
+        return Status::OK();
+    case TIcebergResidualLiteralType::TIME:
+        *out_type = std::make_shared<DataTypeTimeV2>(6);
+        return Status::OK();
+    case TIcebergResidualLiteralType::TIMESTAMP:
+        *out_type = std::make_shared<DataTypeDateTimeV2>(6);
+        return Status::OK();
+    case TIcebergResidualLiteralType::TIMESTAMPTZ:
+        *out_type = std::make_shared<DataTypeTimeStampTz>(6);
+        return Status::OK();
+    case TIcebergResidualLiteralType::DECIMAL: {
+        const int precision = literal.__isset.decimal_precision ? literal.decimal_precision : 38;
+        const int scale = literal.__isset.decimal_scale ? literal.decimal_scale : 0;
+        if (precision <= 0 || scale < 0 || scale > precision || precision > 76) {
+            return Status::InvalidArgument(
+                    "Invalid Iceberg residual decimal metadata precision={}, scale={}", precision,
+                    scale);
+        }
+        *out_type = create_decimal(precision, scale, false);
+        return Status::OK();
+    }
+    default:
+        return Status::NotSupported("Unsupported Iceberg residual literal type {}",
+                                    static_cast<int>(literal.type));
+    }
+}
+
+Status resolve_residual_comparison_type(int32_t field_id, const DataTypePtr& column_type,
+                                        const TIcebergResidualLiteral& sample_literal,
+                                        bool enable_mapping_timestamp_tz,
+                                        DataTypePtr* comparison_type) {
+    DORIS_CHECK(column_type != nullptr);
+    DORIS_CHECK(comparison_type != nullptr);
+    if (!sample_literal.__isset.type) {
+        return Status::InvalidArgument("Iceberg residual literal for field id {} is missing type",
+                                       field_id);
+    }
+    const auto col_base = remove_nullable(column_type);
+    const auto col_prim = col_base->get_primitive_type();
+    switch (sample_literal.type) {
+    case TIcebergResidualLiteralType::BOOLEAN:
+        if (col_prim != TYPE_BOOLEAN) {
+            return Status::InvalidArgument(
+                    "Iceberg residual BOOLEAN literal incompatible with column type {} for field "
+                    "id {}",
+                    col_base->get_name(), field_id);
+        }
+        *comparison_type = std::make_shared<DataTypeBool>();
+        return Status::OK();
+    case TIcebergResidualLiteralType::INT:
+        if (col_prim == TYPE_TINYINT || col_prim == TYPE_SMALLINT || col_prim == TYPE_INT) {
+            *comparison_type = std::make_shared<DataTypeInt32>();
+            return Status::OK();
+        }
+        if (col_prim == TYPE_BIGINT) {
+            *comparison_type = std::make_shared<DataTypeInt64>();
+            return Status::OK();
+        }
+        return Status::InvalidArgument(
+                "Iceberg residual INT literal incompatible with column type {} for field id {}",
+                col_base->get_name(), field_id);
+    case TIcebergResidualLiteralType::LONG:
+        if (col_prim == TYPE_TINYINT || col_prim == TYPE_SMALLINT || col_prim == TYPE_INT ||
+            col_prim == TYPE_BIGINT) {
+            *comparison_type = std::make_shared<DataTypeInt64>();
+            return Status::OK();
+        }
+        return Status::InvalidArgument(
+                "Iceberg residual LONG literal incompatible with column type {} for field id {}",
+                col_base->get_name(), field_id);
+    case TIcebergResidualLiteralType::FLOAT:
+        if (col_prim == TYPE_FLOAT) {
+            *comparison_type = std::make_shared<DataTypeFloat32>();
+            return Status::OK();
+        }
+        if (col_prim == TYPE_DOUBLE) {
+            *comparison_type = std::make_shared<DataTypeFloat64>();
+            return Status::OK();
+        }
+        return Status::InvalidArgument(
+                "Iceberg residual FLOAT literal incompatible with column type {} for field id {}",
+                col_base->get_name(), field_id);
+    case TIcebergResidualLiteralType::DOUBLE:
+        if (col_prim == TYPE_FLOAT || col_prim == TYPE_DOUBLE) {
+            *comparison_type = std::make_shared<DataTypeFloat64>();
+            return Status::OK();
+        }
+        return Status::InvalidArgument(
+                "Iceberg residual DOUBLE literal incompatible with column type {} for field id {}",
+                col_base->get_name(), field_id);
+    case TIcebergResidualLiteralType::STRING:
+        if (is_string_type(col_prim)) {
+            *comparison_type = std::make_shared<DataTypeString>();
+            return Status::OK();
+        }
+        return Status::InvalidArgument(
+                "Iceberg residual STRING literal incompatible with column type {} for field id {}",
+                col_base->get_name(), field_id);
+    case TIcebergResidualLiteralType::BINARY:
+    case TIcebergResidualLiteralType::UUID:
+        if (col_prim == TYPE_VARBINARY) {
+            *comparison_type = std::make_shared<DataTypeVarbinary>();
+            return Status::OK();
+        }
+        if (is_string_type(col_prim)) {
+            *comparison_type = std::make_shared<DataTypeString>();
+            return Status::OK();
+        }
+        return Status::InvalidArgument(
+                "Iceberg residual BINARY/UUID literal incompatible with column type {} for field "
+                "id {}",
+                col_base->get_name(), field_id);
+    case TIcebergResidualLiteralType::DATE:
+        if (col_prim == TYPE_DATEV2) {
+            *comparison_type = std::make_shared<DataTypeDateV2>();
+            return Status::OK();
+        }
+        if (col_prim == TYPE_DATETIMEV2) {
+            *comparison_type = std::make_shared<DataTypeDateTimeV2>(6);
+            return Status::OK();
+        }
+        return Status::InvalidArgument(
+                "Iceberg residual DATE literal incompatible with column type {} for field id {}",
+                col_base->get_name(), field_id);
+    case TIcebergResidualLiteralType::TIME:
+        if (col_prim == TYPE_TIMEV2 || col_prim == TYPE_BIGINT) {
+            *comparison_type = std::make_shared<DataTypeTimeV2>(6);
+            return Status::OK();
+        }
+        return Status::InvalidArgument(
+                "Iceberg residual TIME literal incompatible with column type {} for field id {}",
+                col_base->get_name(), field_id);
+    case TIcebergResidualLiteralType::TIMESTAMP:
+        if (col_prim == TYPE_DATETIMEV2 || col_prim == TYPE_DATEV2) {
+            *comparison_type = std::make_shared<DataTypeDateTimeV2>(6);
+            return Status::OK();
+        }
+        return Status::InvalidArgument(
+                "Iceberg residual TIMESTAMP literal incompatible with column type {} for field id "
+                "{}",
+                col_base->get_name(), field_id);
+    case TIcebergResidualLiteralType::TIMESTAMPTZ:
+        if (col_prim == TYPE_TIMESTAMPTZ) {
+            *comparison_type = std::make_shared<DataTypeTimeStampTz>(6);
+            return Status::OK();
+        }
+        if (col_prim == TYPE_DATETIMEV2) {
+            *comparison_type = enable_mapping_timestamp_tz
+                                       ? DataTypePtr(std::make_shared<DataTypeTimeStampTz>(6))
+                                       : DataTypePtr(std::make_shared<DataTypeDateTimeV2>(6));
+            return Status::OK();
+        }
+        return Status::InvalidArgument(
+                "Iceberg residual TIMESTAMPTZ literal incompatible with column type {} for field "
+                "id {}",
+                col_base->get_name(), field_id);
+    case TIcebergResidualLiteralType::DECIMAL: {
+        if (!is_decimalv3(col_prim)) {
+            return Status::InvalidArgument(
+                    "Iceberg residual DECIMAL literal incompatible with column type {} for field "
+                    "id {}",
+                    col_base->get_name(), field_id);
+        }
+        const int col_scale = cast_set<int>(col_base->get_scale());
+        const int col_precision = cast_set<int>(col_base->get_precision());
+        const int lit_scale =
+                sample_literal.__isset.decimal_scale ? sample_literal.decimal_scale : col_scale;
+        const int lit_precision = sample_literal.__isset.decimal_precision
+                                          ? sample_literal.decimal_precision
+                                          : col_precision;
+        const int target_scale = std::max(col_scale, lit_scale);
+        const int int_digits = std::max(col_precision - col_scale, lit_precision - lit_scale);
+        const int target_precision = int_digits + target_scale;
+        if (target_precision <= 0 || target_scale < 0 || target_precision > 76) {
+            return Status::InvalidArgument(
+                    "Iceberg residual DECIMAL precision overflow (precision={}, scale={}) for "
+                    "field id {}",
+                    target_precision, target_scale, field_id);
+        }
+        *comparison_type = create_decimal(target_precision, target_scale, false);
+        return Status::OK();
+    }
+    default:
+        return Status::NotSupported("Unsupported Iceberg residual literal type {} for field id {}",
+                                    static_cast<int>(sample_literal.type), field_id);
+    }
+}
+
+Status build_datetime_from_micros(int64_t micros, const cctz::time_zone& tz,
+                                  DateV2Value<DateTimeV2ValueType>* out) {
+    int64_t seconds = micros / 1000000;
+    int64_t rem = micros % 1000000;
+    if (rem < 0) {
+        --seconds;
+        rem += 1000000;
+    }
+    const auto tp = std::chrono::system_clock::time_point(std::chrono::seconds(seconds));
+    const cctz::civil_second cs = cctz::convert(tp, tz);
+    if (cs.year() < 0 || cs.year() > 9999) {
+        return Status::InvalidArgument("Iceberg residual timestamp year {} out of Doris range",
+                                       cs.year());
+    }
+    out->unchecked_set_time(static_cast<uint16_t>(cs.year()), static_cast<uint8_t>(cs.month()),
+                            static_cast<uint8_t>(cs.day()), static_cast<uint8_t>(cs.hour()),
+                            static_cast<uint8_t>(cs.minute()), static_cast<uint8_t>(cs.second()),
+                            static_cast<uint32_t>(rem));
+    return Status::OK();
+}
+
+Status append_residual_literal(const TIcebergResidualLiteral& literal,
+                               const DataTypePtr& comparison_type,
+                               const cctz::time_zone& session_tz, MutableColumnPtr* target_column,
+                               std::deque<std::string>* binary_storage) {
+    if (!literal.__isset.type) {
+        return Status::InvalidArgument("Iceberg residual literal is missing type");
+    }
+    const auto target_prim = comparison_type->get_primitive_type();
+    Field field;
+    switch (literal.type) {
+    case TIcebergResidualLiteralType::BOOLEAN:
+        if (!literal.__isset.bool_val) {
+            return Status::InvalidArgument("Iceberg residual BOOLEAN literal missing bool_val");
+        }
+        field = Field::create_field<TYPE_BOOLEAN>(static_cast<UInt8>(literal.bool_val ? 1 : 0));
+        break;
+    case TIcebergResidualLiteralType::INT:
+        if (!literal.__isset.int_val) {
+            return Status::InvalidArgument("Iceberg residual INT literal missing int_val");
+        }
+        if (target_prim == TYPE_BIGINT) {
+            field = Field::create_field<TYPE_BIGINT>(static_cast<int64_t>(literal.int_val));
+        } else {
+            field = Field::create_field<TYPE_INT>(literal.int_val);
+        }
+        break;
+    case TIcebergResidualLiteralType::LONG:
+        if (!literal.__isset.long_val) {
+            return Status::InvalidArgument("Iceberg residual LONG literal missing long_val");
+        }
+        field = Field::create_field<TYPE_BIGINT>(literal.long_val);
+        break;
+    case TIcebergResidualLiteralType::FLOAT:
+        if (!literal.__isset.double_val) {
+            return Status::InvalidArgument("Iceberg residual FLOAT literal missing double_val");
+        }
+        if (target_prim == TYPE_DOUBLE) {
+            field = Field::create_field<TYPE_DOUBLE>(
+                    static_cast<double>(static_cast<float>(literal.double_val)));
+        } else {
+            field = Field::create_field<TYPE_FLOAT>(static_cast<float>(literal.double_val));
+        }
+        break;
+    case TIcebergResidualLiteralType::DOUBLE:
+        if (!literal.__isset.double_val) {
+            return Status::InvalidArgument("Iceberg residual DOUBLE literal missing double_val");
+        }
+        field = Field::create_field<TYPE_DOUBLE>(literal.double_val);
+        break;
+    case TIcebergResidualLiteralType::STRING:
+        if (!literal.__isset.string_val) {
+            return Status::InvalidArgument("Iceberg residual STRING literal missing string_val");
+        }
+        field = Field::create_field<TYPE_STRING>(literal.string_val);
+        break;
+    case TIcebergResidualLiteralType::BINARY:
+    case TIcebergResidualLiteralType::UUID:
+        if (!literal.__isset.binary_val) {
+            return Status::InvalidArgument(
+                    "Iceberg residual BINARY/UUID literal missing binary_val");
+        }
+        if (literal.type == TIcebergResidualLiteralType::UUID && literal.binary_val.size() != 16) {
+            return Status::InvalidArgument("Iceberg residual UUID literal must be 16 bytes, got {}",
+                                           literal.binary_val.size());
+        }
+        if (target_prim == TYPE_VARBINARY) {
+            binary_storage->push_back(literal.binary_val);
+            field = Field::create_field<TYPE_VARBINARY>(StringView(binary_storage->back()));
+        } else {
+            field = Field::create_field<TYPE_STRING>(literal.binary_val);
+        }
+        break;
+    case TIcebergResidualLiteralType::DATE: {
+        if (!literal.__isset.int_val) {
+            return Status::InvalidArgument("Iceberg residual DATE literal missing int_val");
+        }
+        const cctz::civil_day day = cctz::civil_day(1970, 1, 1) + literal.int_val;
+        if (day.year() < 0 || day.year() > 9999) {
+            return Status::InvalidArgument("Iceberg residual DATE year {} out of Doris range",
+                                           day.year());
+        }
+        if (target_prim == TYPE_DATETIMEV2) {
+            DateV2Value<DateTimeV2ValueType> dtv;
+            dtv.unchecked_set_time(static_cast<uint16_t>(day.year()),
+                                   static_cast<uint8_t>(day.month()),
+                                   static_cast<uint8_t>(day.day()), 0, 0, 0, 0);
+            field = Field::create_field<TYPE_DATETIMEV2>(dtv);
+        } else {
+            DateV2Value<DateV2ValueType> dv;
+            dv.unchecked_set_time(static_cast<uint16_t>(day.year()),
+                                  static_cast<uint8_t>(day.month()),
+                                  static_cast<uint8_t>(day.day()), 0, 0, 0, 0);
+            field = Field::create_field<TYPE_DATEV2>(dv);
+        }
+        break;
+    }
+    case TIcebergResidualLiteralType::TIME:
+        if (!literal.__isset.long_val) {
+            return Status::InvalidArgument("Iceberg residual TIME literal missing long_val");
+        }
+        field = Field::create_field<TYPE_TIMEV2>(static_cast<double>(literal.long_val));
+        break;
+    case TIcebergResidualLiteralType::TIMESTAMP: {
+        if (!literal.__isset.long_val) {
+            return Status::InvalidArgument("Iceberg residual TIMESTAMP literal missing long_val");
+        }
+        DateV2Value<DateTimeV2ValueType> dtv;
+        RETURN_IF_ERROR(build_datetime_from_micros(literal.long_val, cctz::utc_time_zone(), &dtv));
+        field = Field::create_field<TYPE_DATETIMEV2>(dtv);
+        break;
+    }
+    case TIcebergResidualLiteralType::TIMESTAMPTZ: {
+        if (!literal.__isset.long_val) {
+            return Status::InvalidArgument("Iceberg residual TIMESTAMPTZ literal missing long_val");
+        }
+        if (target_prim == TYPE_TIMESTAMPTZ) {
+            DateV2Value<DateTimeV2ValueType> utc_dtv;
+            RETURN_IF_ERROR(
+                    build_datetime_from_micros(literal.long_val, cctz::utc_time_zone(), &utc_dtv));
+            field = Field::create_field<TYPE_TIMESTAMPTZ>(TimestampTzValue(utc_dtv));
+        } else {
+            DateV2Value<DateTimeV2ValueType> local_dtv;
+            RETURN_IF_ERROR(build_datetime_from_micros(literal.long_val, session_tz, &local_dtv));
+            field = Field::create_field<TYPE_DATETIMEV2>(local_dtv);
+        }
+        break;
+    }
+    case TIcebergResidualLiteralType::DECIMAL: {
+        if (!literal.__isset.string_val) {
+            return Status::InvalidArgument("Iceberg residual DECIMAL literal missing string_val");
+        }
+        RETURN_IF_ERROR(comparison_type->get_serde()->from_fe_string(literal.string_val, field));
+        break;
+    }
+    default:
+        return Status::NotSupported("Unsupported Iceberg residual literal type {}",
+                                    static_cast<int>(literal.type));
+    }
+    (*target_column)->insert(field);
+    return Status::OK();
+}
+
+} // namespace iceberg_residual_builder_detail
+
+Status IcebergTableReader::_append_residual_predicate(format::FileScanRequest* request) {
+    DORIS_CHECK(request != nullptr);
+    if (!_has_residual_expr()) {
+        return Status::OK();
+    }
+    const auto& residual_expr = _iceberg_params->residual_expr;
+    if (!residual_expr.__isset.nodes || residual_expr.nodes.empty()) {
+        return Status::InvalidArgument("Iceberg residual_expr is set but contains no nodes");
+    }
+    const auto& thrift_nodes = residual_expr.nodes;
+    const bool enable_mapping_timestamp_tz = _scan_params != nullptr &&
+                                             _scan_params->__isset.enable_mapping_timestamp_tz &&
+                                             _scan_params->enable_mapping_timestamp_tz;
+    const cctz::time_zone session_tz =
+            _runtime_state != nullptr ? _runtime_state->timezone_obj() : cctz::utc_time_zone();
+
+    std::vector<format::IcebergResidualPredicate::CompiledNode> compiled_nodes;
+    compiled_nodes.reserve(thrift_nodes.size());
+    std::vector<VExprSPtr> column_exprs;
+    bool has_missing_column = false;
+    size_t cursor = 0;
+
+    auto resolve_leaf_column = [&](int32_t field_id, const DataTypePtr& fallback_type,
+                                   VExprSPtr* col_expr) -> Status {
+        auto table_field = _find_table_column_by_field_id(field_id, fallback_type, true);
+        if (!table_field.has_value()) {
+            const auto projected_it = std::ranges::find_if(
+                    _projected_columns, [field_id](const format::ColumnDefinition& field) {
+                        return field.has_identifier_field_id() &&
+                               field.get_identifier_field_id() == field_id;
+                    });
+            if (projected_it != _projected_columns.end()) {
+                table_field = *projected_it;
+            }
+        }
+        if (!table_field.has_value()) {
+            return Status::InvalidArgument(
+                    "Iceberg residual field id {} is absent from current and historical table "
+                    "schema metadata",
+                    field_id);
+        }
+        const format::ColumnDefinition* data_field = nullptr;
+        if (mapping_mode() == format::TableColumnMappingMode::BY_NAME) {
+            data_field = format::find_column_by_name(*table_field, _data_reader.file_schema);
+        } else {
+            DORIS_CHECK(table_field->has_identifier_field_id());
+            data_field = format::find_column_by_field_id(
+                    *table_field, _data_reader.file_schema,
+                    supports_iceberg_scan_semantics_v1(_scan_params) &&
+                            _format == FileFormat::PARQUET);
+        }
+        if (data_field != nullptr) {
+            const auto file_column_id = format::LocalColumnId(data_field->file_local_id());
+            RETURN_IF_ERROR(format::FileScanRequestBuilder(request).add_predicate_column(
+                    equality_delete_key_projection({data_field})));
+            const auto block_position = request->local_positions.at(file_column_id).value();
+            *col_expr = VSlotRef::create_shared(cast_set<int>(block_position),
+                                                cast_set<int>(block_position), -1, data_field->type,
+                                                data_field->name);
+            return Status::OK();
+        }
+        // Check if this column is already bound as a constant (e.g. partition column from path).
+        if (_data_reader.column_mapper != nullptr) {
+            for (const auto& mapping : _data_reader.column_mapper->mappings()) {
+                if (mapping.global_index.value() < _projected_columns.size()) {
+                    const auto& proj = _projected_columns[mapping.global_index.value()];
+                    if (proj.has_identifier_field_id() &&
+                        proj.get_identifier_field_id() == field_id &&
+                        !mapping.file_local_id.has_value() && mapping.constant_index.has_value() &&
+                        proj.default_expr != nullptr) {
+                        *col_expr = proj.default_expr->root();
+                        has_missing_column = true;
+                        return Status::OK();
+                    }
+                }
+            }
+        }
+        has_missing_column = true;
+        RETURN_IF_ERROR(build_iceberg_missing_key_default(
+                {*table_field}, supports_iceberg_scan_semantics_v2(_scan_params), col_expr));
+        // An absent optional field without an initial default still needs an operand for IS NULL.
+        if (!*col_expr) {
+            *col_expr = VLiteral::create_shared(make_nullable(table_field->type), Field {});
+        }
+        return Status::OK();
+    };
+
+    std::function<Status(size_t, size_t*)> compile_node = [&](size_t depth,
+                                                              size_t* out_idx) -> Status {
+        using namespace iceberg_residual_builder_detail;
+        if (depth > kMaxResidualTreeDepth) {
+            return Status::InvalidArgument("Iceberg residual expression exceeds max depth {}",
+                                           kMaxResidualTreeDepth);
+        }
+        if (cursor >= thrift_nodes.size()) {
+            return Status::InvalidArgument("Truncated Iceberg residual expression at node index {}",
+                                           cursor);
+        }
+        const auto& tnode = thrift_nodes[cursor++];
+        if (!tnode.__isset.op) {
+            return Status::InvalidArgument("Iceberg residual node is missing op");
+        }
+        const size_t current_idx = compiled_nodes.size();
+        compiled_nodes.emplace_back();
+        compiled_nodes[current_idx].op = tnode.op;
+        *out_idx = current_idx;
+
+        if (tnode.op == TIcebergResidualOp::ALWAYS_TRUE ||
+            tnode.op == TIcebergResidualOp::ALWAYS_FALSE) {
+            if (tnode.__isset.num_children && tnode.num_children != 0) {
+                return Status::InvalidArgument(
+                        "Iceberg residual constant node must have 0 children");
+            }
+            return Status::OK();
+        }
+        if (tnode.op == TIcebergResidualOp::NOT || tnode.op == TIcebergResidualOp::AND ||
+            tnode.op == TIcebergResidualOp::OR) {
+            const int32_t num_children = tnode.__isset.num_children ? tnode.num_children : 0;
+            if (tnode.op == TIcebergResidualOp::NOT && num_children != 1) {
+                return Status::InvalidArgument("Iceberg residual NOT must have 1 child, got {}",
+                                               num_children);
+            }
+            if ((tnode.op == TIcebergResidualOp::AND || tnode.op == TIcebergResidualOp::OR) &&
+                num_children < 2) {
+                return Status::InvalidArgument(
+                        "Iceberg residual AND/OR must have at least 2 children, got {}",
+                        num_children);
+            }
+            std::vector<size_t> child_indices;
+            child_indices.reserve(static_cast<size_t>(num_children));
+            for (int32_t i = 0; i < num_children; ++i) {
+                size_t child_idx = 0;
+                RETURN_IF_ERROR(compile_node(depth + 1, &child_idx));
+                child_indices.push_back(child_idx);
+            }
+            compiled_nodes[current_idx].children = std::move(child_indices);
+            return Status::OK();
+        }
+        if (!is_null_check_op(tnode.op) && !is_comparison_op(tnode.op) && !is_in_op(tnode.op)) {
+            return Status::NotSupported("Unsupported Iceberg residual operator {}",
+                                        static_cast<int>(tnode.op));
+        }
+        if (tnode.__isset.num_children && tnode.num_children != 0) {
+            return Status::InvalidArgument("Iceberg residual leaf node must have 0 children");
+        }
+        if (!tnode.__isset.field_id) {
+            return Status::InvalidArgument("Iceberg residual leaf node is missing field_id");
+        }
+
+        if (is_null_check_op(tnode.op)) {
+            VExprSPtr col_expr;
+            RETURN_IF_ERROR(resolve_leaf_column(
+                    tnode.field_id, make_nullable(std::make_shared<DataTypeString>()), &col_expr));
+            compiled_nodes[current_idx].column_expr_index = column_exprs.size();
+            column_exprs.push_back(std::move(col_expr));
+            return Status::OK();
+        }
+
+        const auto& literals =
+                tnode.__isset.literals ? tnode.literals : std::vector<TIcebergResidualLiteral> {};
+        if (is_comparison_op(tnode.op) && literals.size() != 1) {
+            return Status::InvalidArgument(
+                    "Iceberg residual comparison op requires exactly 1 literal, got {}",
+                    literals.size());
+        }
+        if (literals.empty()) {
+            // Empty IN / NOT_IN: still bind column so missing field_id fails fast.
+            VExprSPtr col_expr;
+            RETURN_IF_ERROR(resolve_leaf_column(
+                    tnode.field_id, make_nullable(std::make_shared<DataTypeString>()), &col_expr));
+            compiled_nodes[current_idx].column_expr_index = column_exprs.size();
+            compiled_nodes[current_idx].literal_column = ColumnUInt8::create(0);
+            column_exprs.push_back(std::move(col_expr));
+            return Status::OK();
+        }
+
+        const auto expected_lit_type = literals.front().type;
+        for (const auto& lit : literals) {
+            if (!lit.__isset.type || lit.type != expected_lit_type) {
+                return Status::InvalidArgument(
+                        "Iceberg residual literals for field id {} have inconsistent types",
+                        tnode.field_id);
+            }
+        }
+        DataTypePtr fallback_lit_type;
+        RETURN_IF_ERROR(fallback_type_from_literal(literals.front(), &fallback_lit_type));
+
+        VExprSPtr col_expr;
+        RETURN_IF_ERROR(
+                resolve_leaf_column(tnode.field_id, make_nullable(fallback_lit_type), &col_expr));
+
+        DataTypePtr comparison_type;
+        RETURN_IF_ERROR(resolve_residual_comparison_type(
+                tnode.field_id, col_expr->data_type(), literals.front(),
+                enable_mapping_timestamp_tz, &comparison_type));
+        const auto col_base = remove_nullable(col_expr->data_type());
+        if (!col_base->equals(*comparison_type)) {
+            col_expr = cast_equality_delete_key(std::move(col_expr), comparison_type);
+        }
+
+        MutableColumnPtr lit_col = comparison_type->create_column();
+        lit_col->reserve(literals.size());
+        std::deque<std::string> binary_storage;
+        for (const auto& lit : literals) {
+            RETURN_IF_ERROR(append_residual_literal(lit, comparison_type, session_tz, &lit_col,
+                                                    &binary_storage));
+        }
+
+        compiled_nodes[current_idx].column_expr_index = column_exprs.size();
+        compiled_nodes[current_idx].comparison_type = comparison_type;
+        compiled_nodes[current_idx].literal_column = std::move(lit_col);
+        column_exprs.push_back(std::move(col_expr));
+        return Status::OK();
+    };
+
+    size_t root_idx = 0;
+    RETURN_IF_ERROR(compile_node(0, &root_idx));
+    if (cursor != thrift_nodes.size()) {
+        return Status::InvalidArgument(
+                "Iceberg residual expression has {} trailing unconsumed nodes",
+                thrift_nodes.size() - cursor);
+    }
+    if (has_missing_column && request->predicate_columns.empty()) {
+        _append_equality_delete_row_count_carrier(request);
+    }
+    auto predicate = format::IcebergResidualPredicate::create_shared(std::move(compiled_nodes));
+    for (auto& col_expr : column_exprs) {
+        predicate->add_child(std::move(col_expr));
+    }
+    request->delete_conjuncts.push_back(VExprContext::create_shared(std::move(predicate)));
     return Status::OK();
 }
 
