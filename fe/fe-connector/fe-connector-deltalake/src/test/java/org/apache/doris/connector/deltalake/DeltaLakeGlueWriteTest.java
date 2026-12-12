@@ -25,6 +25,8 @@ import org.apache.doris.connector.spi.ddl.ConnectorPartitionSpec;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
+import org.apache.doris.connector.spi.handle.WriteOperation;
+import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.thrift.TDeltaLakeCommitData;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -41,6 +43,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import software.amazon.awssdk.services.glue.model.GlueException;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -430,6 +433,67 @@ class DeltaLakeGlueWriteTest {
             Assertions.assertTrue(metadata.getTableSchema(null, refreshed).getColumns().stream()
                     .anyMatch(column -> column.getName().equals("delta_only")));
             Assertions.assertEquals(2, tables.get("t").at("/StorageDescriptor/Columns").size());
+        }
+    }
+
+    @Test
+    void deleteOnlyChangesTheDeltaLogAndNeverUpdatesTheGlueRegistration() throws Exception {
+        var session = new WriteSession(2);
+        try (var connector = connect(); var metadata = connector.getMetadata(session)) {
+            metadata.createTable(null, DeltaLakeDdlTest.table("t").build());
+            Path original = write(connector, 1, false);
+            var handle = metadata.getTableHandle(session, "db", "t").orElseThrow();
+            metadata.validateRowLevelDmlMode(session, handle, WriteOperation.DELETE);
+            String binding = connector.getWritePlanProvider().getWriteMetadataIdentity(session, handle);
+            long rows = metadata.deleteUsingMetadata(session, handle, Optional.of(ConnectorLiteral.ofBoolean(true)),
+                    binding, () -> false).orElseThrow();
+            Assertions.assertEquals(1, rows);
+            Assertions.assertTrue(Files.isRegularFile(original));
+            String log = Files.readString(warehouse.resolve("db/t/_delta_log/00000000000000000002.json"));
+            Assertions.assertTrue(log.contains("\"operation\":\"DELETE\""));
+            Assertions.assertTrue(log.contains("\"remove\""));
+            Assertions.assertTrue(requests("UpdateTable").isEmpty());
+            Assertions.assertTrue(requests("DeleteTable").isEmpty());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"version", "recreate", "relocate", "symlink", "manifest", "revoked"})
+    void pinnedDeleteRejectsRegistrationChangesBeforePublication(String mode) throws Exception {
+        var session = new WriteSession(2);
+        try (var connector = connect(); var metadata = connector.getMetadata(session)) {
+            metadata.createTable(null, DeltaLakeDdlTest.table("t").build());
+            Path original = write(connector, 1, false);
+            var handle = metadata.getTableHandle(session, "db", "t").orElseThrow();
+            metadata.validateRowLevelDmlMode(session, handle, WriteOperation.DELETE);
+            String binding = connector.getWritePlanProvider().getWriteMetadataIdentity(session, handle);
+            var entry = tables.get("t");
+            var storage = (ObjectNode) entry.get("StorageDescriptor");
+            var log = warehouse.resolve("db/t/_delta_log");
+            switch (mode) {
+                case "version" -> entry.put("VersionId", "2");
+                case "recreate" -> entry.put("CreateTime", 1000);
+                case "relocate" -> storage.put("Location", uri("other"));
+                case "symlink" -> {
+                    Path directory = Files.move(log, log.resolveSibling("old-log"));
+                    Files.createSymbolicLink(log, directory);
+                }
+                case "manifest" -> storage.put("InputFormat",
+                        "org.apache.hadoop.hive.ql.io.SymlinkTextInputFormat");
+                case "revoked" -> denyGetTable = true;
+                default -> throw new AssertionError(mode);
+            }
+            Class<? extends RuntimeException> expected = "revoked".equals(mode)
+                    ? GlueException.class : DorisConnectorException.class;
+            var error = Assertions.assertThrows(expected, () -> metadata.deleteUsingMetadata(
+                    session, handle, Optional.of(ConnectorLiteral.ofBoolean(true)), binding, () -> false));
+            if ("revoked".equals(mode)) {
+                Assertions.assertTrue(error.getMessage().contains("AccessDeniedException"));
+                assertRedacted(error);
+            }
+            Assertions.assertFalse(Files.exists(log.resolve("00000000000000000002.json")));
+            Assertions.assertTrue(Files.isRegularFile(original));
+            Assertions.assertTrue(requests("UpdateTable").isEmpty());
         }
     }
 

@@ -56,6 +56,7 @@ import java.io.IOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.LinkOption;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -284,6 +285,19 @@ final class DeltaLakeGlueCatalog implements DeltaLakeTableResolver {
         return validatedTable(handle).location();
     }
 
+    record DeleteRegistration(String version, Instant created) {
+    }
+
+    // A Glue registration can be replaced without changing the Delta log or its path.
+    // Keep this statement fence separate from the data-table identity used for CTAS.
+    DeleteRegistration registrationForDelete(DeltaLakeTableHandle handle) {
+        Registration current = validatedTable(handle);
+        if (isLocal(current.location())) {
+            checkLocalDirectories(current.location());
+        }
+        return new DeleteRegistration(current.table().versionId(), current.table().createTime());
+    }
+
     @Override
     public void dropTable(Engine engine, DeltaLakeTableHandle handle) {
         Snapshot current = TableManager.loadSnapshot(writableTablePath(handle)).build(engine);
@@ -358,7 +372,7 @@ final class DeltaLakeGlueCatalog implements DeltaLakeTableResolver {
         for (var directory : List.of(root, root.resolve("_delta_log"))) {
             if (Files.exists(directory, LinkOption.NOFOLLOW_LINKS)
                     && !Files.isDirectory(directory, LinkOption.NOFOLLOW_LINKS)) {
-                throw new DorisConnectorException("Glue CREATE TABLE requires a native local directory");
+                throw new DorisConnectorException("Delta Glue writes require a native local directory: " + directory);
             }
         }
     }

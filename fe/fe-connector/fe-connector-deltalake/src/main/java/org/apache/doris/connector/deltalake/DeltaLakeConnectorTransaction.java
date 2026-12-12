@@ -375,9 +375,8 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         }
         Snapshot attempt = base;
         for (int retries = 0; ; retries++) {
-            if (table != null && runtime.properties.getCatalogType() != DeltaLakeCatalogType.FILESYSTEM) {
-                runtime.resolver.writableTablePath(table);
-            }
+            checkRegistration();
+            engine = storage.engine();
             DeltaKernelCompat.FileRemovals removals = delete;
             if (overwrite != null) {
                 var replaced = new DeltaKernelCompat.OverwriteFiles(attempt,
@@ -410,7 +409,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             } catch (Throwable problem) {
                 // Receipt evidence wins even when a Kernel reporter replaces the stop signal with another failure.
                 if (attempts.confirmedWinner >= 0) {
-                    recoveredCommit(engine, attempts.confirmedWinner);
+                    recoveredCommit(attempts.confirmedWinner);
                     return;
                 }
                 if (attempts.unknown != null) {
@@ -442,7 +441,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             }
             finish(State.COMMITTED);
             if (publish(result.getVersion())) {
-                DeltaKernelCompat.runCommitHooks(engine, base.getPath(), result, delete != null);
+                DeltaKernelCompat.runCommitHooks(storage.engine(), base.getPath(), result, delete != null);
             }
             return;
         }
@@ -530,7 +529,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             }
         }
         if (winner >= 0) {
-            recoveredCommit(engine, winner);
+            recoveredCommit(winner);
             return;
         }
         if (complete) {
@@ -548,11 +547,11 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         throw unknownOutcome(failure);
     }
 
-    private void recoveredCommit(Engine engine, long winner) {
+    private void recoveredCommit(long winner) {
         finish(State.COMMITTED);
         try {
             if (publish(winner)) {
-                DeltaKernelCompat.recoveredCommitHooks(engine, base, winner);
+                DeltaKernelCompat.recoveredCommitHooks(storage.engine(), base, winner);
             }
         } catch (Throwable failure) {
             LOG.warn("Failed post-commit work for recovered Delta version {}", winner, failure);
@@ -588,7 +587,9 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             return true;
         }
         try {
-            return DeltaKernelCompat.publishIfNeeded(storage.engine(), verifyTableIdentity(), version);
+            // Identity verification can replace the engine with a fresh UC write grant.
+            Snapshot latest = verifyTableIdentity();
+            return DeltaKernelCompat.publishIfNeeded(storage.engine(), latest, version);
         } catch (IOException | RuntimeException e) {
             LOG.warn("Could not reload committed Unity Catalog version {} for publication ({})",
                     version, e.getClass().getSimpleName());
@@ -596,10 +597,24 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         }
     }
 
-    private Snapshot verifyTableIdentity() throws IOException {
-        if (table != null && runtime.properties.getCatalogType() != DeltaLakeCatalogType.FILESYSTEM) {
-            runtime.resolver.writableTablePath(table);
+    private void checkRegistration() throws IOException {
+        if (table == null || runtime.properties.getCatalogType() == DeltaLakeCatalogType.FILESYSTEM) {
+            return;
         }
+        if (deleteScan != null && runtime.resolver instanceof DeltaLakeGlueCatalog glue) {
+            deleteScan.checkRegistration(glue.registrationForDelete(table));
+        } else {
+            runtime.resolver.writableTablePath(table);
+            if (deleteScan != null && runtime.resolver instanceof DeltaLakeUnityCatalog) {
+                // A READ grant verifies visibility, not authorization to publish or reclaim
+                // files after a long scan. Reacquire READ_WRITE for this exact registration.
+                storage = runtime.writeStorage(table.reference());
+            }
+        }
+    }
+
+    private Snapshot verifyTableIdentity() throws IOException {
+        checkRegistration();
         Snapshot latest = managed() ? table.reference().load(storage.engine(), runtime.resolver,
                 table.getDatabase(), table.getTable(), java.util.Optional.empty())
                 : TableManager.loadSnapshot(base.getPath()).build(storage.engine());

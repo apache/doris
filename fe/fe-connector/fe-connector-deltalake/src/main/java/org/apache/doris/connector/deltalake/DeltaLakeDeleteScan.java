@@ -56,6 +56,7 @@ final class DeltaLakeDeleteScan {
     private final ConnectorTaskScheduler tasks;
     private final List<DeltaLakeMetadataDelete> filters = new ArrayList<>();
     private DeltaLakeMetadataDelete statementPredicate;
+    private DeltaLakeGlueCatalog.DeleteRegistration glueRegistration;
     private boolean unfiltered;
     private volatile boolean additionalRead;
     private volatile Map<String, TDeltaLakeDeleteTargetFile> candidates;
@@ -71,6 +72,13 @@ final class DeltaLakeDeleteScan {
 
     boolean isCancelled() {
         return tasks.isClosed();
+    }
+
+    synchronized void checkRegistration(DeltaLakeGlueCatalog.DeleteRegistration current) {
+        if (glueRegistration != null && !glueRegistration.equals(current)) {
+            throw new DorisConnectorException("Delta Glue registration changed during DELETE");
+        }
+        glueRegistration = current;
     }
 
     boolean owns(ConnectorSession session, DeltaLakeTableHandle handle) {

@@ -27,6 +27,7 @@ import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
+import org.apache.doris.connector.spi.write.ConnectorRowChangeStyle;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 import org.apache.doris.thrift.TDataSinkType;
 import org.apache.doris.thrift.TDeltaLakeCommitData;
@@ -189,7 +190,9 @@ class DeltaLakeWritePlanProviderTest {
         version(0, SCHEMA, LEGACY, Map.of("delta.parquet.compression.codec", codec, "delta.targetFileSize", "4096"));
         Request request = bind(Map.of("p", ""));
         ConnectorWritePlanProvider writes = connector.getWritePlanProvider();
-        Assertions.assertEquals(Set.of(WriteOperation.INSERT, WriteOperation.OVERWRITE), writes.supportedOperations());
+        Assertions.assertEquals(Set.of(WriteOperation.INSERT, WriteOperation.OVERWRITE, WriteOperation.DELETE),
+                writes.supportedOperations());
+        Assertions.assertEquals(ConnectorRowChangeStyle.POSITION_DELETE, writes.getRowChangeStyle());
         Assertions.assertTrue(writes.requiresParallelWrite() && writes.requiresPartitionHashWrite()
                 && writes.requiresFullSchemaWriteOrder() && writes.requiresMaterializeStaticPartitionValues());
         Assertions.assertFalse(writes.supportsWriteBranch());
@@ -459,7 +462,7 @@ class DeltaLakeWritePlanProviderTest {
     }
 
     @Test
-    void rejectsBranchesSystemTablesAndUnsupportedWrites() throws Exception {
+    void rejectsBranchesSystemTablesAndUnboundDeletes() throws Exception {
         version(0, SCHEMA, LEGACY, Map.of());
         var request = bind(Map.of());
         var writes = connector.getWritePlanProvider();
@@ -470,10 +473,12 @@ class DeltaLakeWritePlanProviderTest {
                 () -> writes.getWriteColumns(session, system, Optional.empty()));
         var delete = new Request(request.table(), request.columns(), request.identity(), Map.of(),
                 WriteOperation.DELETE, false, Optional.empty());
-        Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, delete));
+        var failure = Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, delete));
+        Assertions.assertTrue(failure.getMessage().contains("DELETE target binding"), failure::getMessage);
         StringBuilder explain = new StringBuilder();
         writes.appendExplainInfo(explain, "", session, delete);
         Assertions.assertTrue(explain.toString().contains("DELTA LAKE DELETE"), explain::toString);
+        Assertions.assertTrue(explain.toString().contains("rowMode=DELETE_COW"), explain::toString);
     }
 
     @ParameterizedTest
@@ -591,7 +596,7 @@ class DeltaLakeWritePlanProviderTest {
         try (Connector remote = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext());
                 ConnectorMetadata md = remote.getMetadata(session);
                 ConnectorTransaction tx = md.beginTransaction(session)) {
-            Assertions.assertEquals(Set.of(WriteOperation.INSERT, WriteOperation.OVERWRITE),
+            Assertions.assertEquals(Set.of(WriteOperation.INSERT, WriteOperation.OVERWRITE, WriteOperation.DELETE),
                     remote.getWritePlanProvider().supportedOperations());
             Assertions.assertNotNull(tx);
         }

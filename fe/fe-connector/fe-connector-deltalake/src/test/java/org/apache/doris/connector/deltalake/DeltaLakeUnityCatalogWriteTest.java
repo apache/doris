@@ -28,7 +28,10 @@ import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
+import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
+import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.thrift.TDeltaLakeCommitData;
+import org.apache.doris.thrift.TDeltaLakeCommitEntryType;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -660,7 +663,7 @@ class DeltaLakeUnityCatalogWriteTest {
                     ConnectorTransaction transaction = metadata.beginTransaction(session)) {
                 var planner = connector.getWritePlanProvider();
                 var table = metadata.getTableHandle(session, "db", "t").orElseThrow();
-                Assertions.assertEquals(Set.of(WriteOperation.INSERT, WriteOperation.OVERWRITE),
+                Assertions.assertEquals(Set.of(WriteOperation.INSERT, WriteOperation.OVERWRITE, WriteOperation.DELETE),
                         planner.supportedOperations());
                 var handle = new WriteRequest(table, planner.getWriteColumns(session, table, Optional.empty())
                         .orElseThrow(), planner.getWriteMetadataIdentity(session, table));
@@ -1018,6 +1021,128 @@ class DeltaLakeUnityCatalogWriteTest {
                 Assertions.assertFalse(Files.exists(logFile(1)), "reading must preserve the staged-commit path");
             } finally {
                 scope.closeAll();
+            }
+        }
+    }
+
+    @Test
+    void externalDeleteCannotPublishAfterItsWriteGrantIsRevoked() throws Exception {
+        try (var uc = resolver()) {
+            uc.createTable(DefaultEngine.create(new Configuration()),
+                    DeltaLakeDdlTest.table("t").properties(Map.of("location", location)).build());
+        }
+        try (var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext())) {
+            appendManaged(connector, 1, false, false);
+            var session = new TestingConnectorSession("e-f") {
+                private ConnectorTransaction current;
+
+                @Override
+                public long allocateTransactionId() {
+                    return 2;
+                }
+
+                @Override
+                public Optional<ConnectorTransaction> getCurrentTransaction() {
+                    return Optional.ofNullable(current);
+                }
+            };
+            try (var metadata = connector.getMetadata(session); var txn = metadata.beginTransaction(session)) {
+                session.current = txn;
+                var table = metadata.getTableHandle(session, "db", "t").orElseThrow();
+                metadata.validateRowLevelDmlMode(session, table, WriteOperation.DELETE);
+                var planner = connector.getWritePlanProvider();
+                String bound = planner.getWriteMetadataIdentity(session, table);
+                connector.getScanPlanProvider(table).planScan(session, ConnectorScanRequest.builder(table,
+                        List.of(DeltaLakeDeleteScan.Locator.INSTANCE)).build());
+                var sink = planner.planWrite(session, new DeltaLakeDeleteCommitTest.Request(table, bound))
+                        .getDataSink().getDeltalakeTableSink();
+                String path = sink.getDeleteTargetFiles().keySet().iterator().next();
+                var removal = new TDeltaLakeCommitData().setReferencedDataFilePath(path)
+                        .setEntryType(TDeltaLakeCommitEntryType.REMOVE_WHOLE_FILE)
+                        .setSourceNumRecords(1).setAffectedRows(1);
+                txn.addCommitData(new TSerializer(new TBinaryProtocol.Factory()).serialize(removal));
+                requests.clear();
+                denyWrite.set(true);
+                var failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+                Assertions.assertTrue(failure.getMessage().contains("403"), failure::getMessage);
+                Assertions.assertTrue(requests.contains("READ_WRITE"));
+                Assertions.assertFalse(Files.exists(logFile(2)));
+            }
+        }
+    }
+
+    @Test
+    void externalDeleteRequiresFreshWriteAuthorizationAndTheSameRegistration() throws Exception {
+        try (var uc = resolver()) {
+            uc.createTable(DefaultEngine.create(new Configuration()),
+                    DeltaLakeDdlTest.table("t").properties(Map.of("location", location)).build());
+        }
+        try (var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext())) {
+            appendManaged(connector, 1, false, false);
+            var session = new TestingConnectorSession("e-f");
+            try (var metadata = connector.getMetadata(session)) {
+                var table = metadata.getTableHandle(session, "db", "t").orElseThrow();
+                metadata.validateRowLevelDmlMode(session, table, WriteOperation.DELETE);
+                String bound = connector.getWritePlanProvider().getWriteMetadataIdentity(session, table);
+                requests.clear();
+                denyWrite.set(true);
+                var denied = Assertions.assertThrows(DorisConnectorException.class,
+                        () -> metadata.deleteUsingMetadata(session, table,
+                                Optional.of(ConnectorLiteral.ofBoolean(true)), bound, () -> false));
+                Assertions.assertTrue(denied.getMessage().contains("403"), denied::getMessage);
+                Assertions.assertTrue(requests.contains("READ_WRITE"));
+                denyWrite.set(false);
+                tableId = "new-registration";
+                Assertions.assertThrows(DorisConnectorException.class, () -> metadata.deleteUsingMetadata(
+                        session, table, Optional.of(ConnectorLiteral.ofBoolean(true)), bound, () -> false));
+                Assertions.assertTrue(Files.isRegularFile(logFile(1)));
+                Assertions.assertFalse(Files.exists(logFile(2)));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"responseLost", "ratified409", "rival409", "reloadFailed", "replacedAfterRatify"})
+    void deleteDistinguishesUnpublishedCatalogCommitsFromAStagingFile(String mode) throws Exception {
+        try (var uc = resolver();
+                var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext())) {
+            uc.createTable(DefaultEngine.create(new Configuration()), DeltaLakeDdlTest.table("t").build());
+            appendManaged(connector, 1, false, false);
+            var session = new TestingConnectorSession("e-f");
+            try (var metadata = connector.getMetadata(session)) {
+                var table = metadata.getTableHandle(session, "db", "t").orElseThrow();
+                metadata.validateRowLevelDmlMode(session, table, WriteOperation.DELETE);
+                String bound = connector.getWritePlanProvider().getWriteMetadataIdentity(session, table);
+                switch (mode) {
+                    case "responseLost" -> loseResponse.set(true);
+                    case "ratified409" -> conflictAfterRatify.set(true);
+                    case "rival409" -> stagedConflicts.set(1);
+                    case "reloadFailed" -> failAfterRatify.set(true);
+                    case "replacedAfterRatify" -> {
+                        conflictAfterRatify.set(true);
+                        afterRatify = () -> tableId = "replacement";
+                    }
+                    default -> throw new AssertionError(mode);
+                }
+                if ("rival409".equals(mode) || "replacedAfterRatify".equals(mode)) {
+                    var failure = Assertions.assertThrows(DorisConnectorException.class,
+                            () -> metadata.deleteUsingMetadata(session, table,
+                                    Optional.of(ConnectorLiteral.ofBoolean(true)), bound, () -> false));
+                    Assertions.assertTrue(failure.getMessage().contains("rival409".equals(mode)
+                            ? "conflicts with version 2" : "state is unknown"), failure::getMessage);
+                } else {
+                    var count = metadata.deleteUsingMetadata(session, table,
+                            Optional.of(ConnectorLiteral.ofBoolean(true)), bound, () -> false);
+                    Assertions.assertEquals(1, count.orElseThrow());
+                }
+                Assertions.assertEquals(2, catalogVersion.get());
+                Assertions.assertFalse(Files.exists(logFile(2)));
+                Assertions.assertFalse(Files.exists(logFile(3)));
+                String name = pending.stream().filter(item -> item.path("version").asLong() == 2)
+                        .findFirst().orElseThrow().path("file-name").asText();
+                String actual = Files.readString(warehouse.resolve("table/_delta_log/_staged_commits").resolve(name));
+                Assertions.assertEquals(!"rival409".equals(mode), actual.contains("\"remove\""));
+                Assertions.assertEquals(!"rival409".equals(mode), actual.contains("\"operation\":\"DELETE\""));
             }
         }
     }

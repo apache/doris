@@ -116,9 +116,14 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
         if (operation != WriteOperation.DELETE || table.kind() != DeltaLakeTableKind.DATA || table.isTimeTravel()) {
             throw new DorisConnectorException("Delta Lake only supports DELETE on a current data table");
         }
+        var registration = runtime.resolver instanceof DeltaLakeGlueCatalog glue
+                ? runtime.execute(() -> glue.registrationForDelete(table)) : null;
         Snapshot base = DeltaLakeWritePlanProvider.pinnedSnapshot(session, table, runtime, metaCache);
         DeltaKernelCompat.validateDelete(base, properties.getCatalogType());
-        DeltaLakeStatementScope.beginDelete(session, table, runtime, base);
+        var scan = DeltaLakeStatementScope.beginDelete(session, table, runtime, base);
+        if (registration != null) {
+            scan.checkRegistration(registration);
+        }
         return base;
     }
 
