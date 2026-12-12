@@ -37,6 +37,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <memory>
@@ -73,6 +74,7 @@
 #include "common/signal_handler.h"
 #include "common/spill_storage_type.h"
 #include "common/status.h"
+#include "exec/spill/spill_file_manager.h"
 #include "io/cache/block_file_cache_factory.h"
 #include "runtime/exec_env.h"
 #include "runtime/user_function_cache.h"
@@ -762,6 +764,10 @@ int main(int argc, char** argv) {
     exec_env->wait_for_all_tasks_done();
 
     if (!doris::config::enable_graceful_exit_check) {
+        // The process exits without tearing down ExecEnv. Give its GC worker time to
+        // drain completed spill, but never wait out a slow object-store request here.
+        exec_env->spill_file_mgr()->prepare_for_fast_exit(
+                std::chrono::seconds(doris::config::grace_shutdown_post_delay_seconds));
         // If not in memleak check mode, no need to wait all objects de-constructed normally, just exit.
         // It will make sure that graceful shutdown can be done definitely.
         LOG(INFO) << "Doris main exited.";

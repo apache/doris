@@ -18,11 +18,13 @@
 
 #pragma once
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <list>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -104,6 +106,10 @@ public:
 
     // A negative budget uses the graceful shutdown post-delay; zero only stops the worker.
     void stop(int32_t max_work_time_ms = -1);
+
+    // Only for callers about to _exit(): an in-flight request may outlive this wait.
+    // The manager and its dependencies must remain alive. Use stop() before destruction.
+    void prepare_for_fast_exit(std::chrono::milliseconds cleanup_budget);
 
     Status reclaim_spill_space(SpillDataDir* store, int64_t bytes, RuntimeState* state);
 
@@ -187,6 +193,7 @@ private:
     Status _init_spill_store_map();
     Status _init_local_spill_directories();
     void _spill_gc_thread_callback();
+    void _drain_pending_deletes_until(std::chrono::steady_clock::time_point deadline);
     Status _try_delete_spill_directory(const PendingSpillDirectory& pending_directory);
     /// Process queued deletions within the GC work budget, retaining failures for retry.
     void _retry_pending_spill_directories(const MonotonicStopWatch& watch, int64_t max_work_time_ns,
@@ -218,6 +225,8 @@ private:
     std::mutex _pending_spill_directories_mutex;
     std::condition_variable _spill_gc_cv;
     bool _stopping_gc = false;
+    bool _spill_gc_finished = false;
+    std::optional<std::chrono::steady_clock::time_point> _fast_exit_deadline;
     bool _remote_gc_requested = false;
     bool _remote_gc_active = false;
     uint64_t _remote_gc_epoch = 0;

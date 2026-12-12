@@ -229,18 +229,42 @@ void SpillFileManager::stop(int32_t max_work_time_ms) {
         max_work_time_ms = config::grace_shutdown_post_delay_seconds * 1000;
     }
     if (max_work_time_ms > 0) {
-        MonotonicStopWatch watch;
-        watch.start();
-        const int64_t budget_ns = int64_t(max_work_time_ms) * 1000000;
-        // Only local leftovers can be picked up at startup, so prefer remote work here.
-        _retry_pending_spill_directories(watch, budget_ns, true);
-        if (watch.elapsed_time() < budget_ns) {
-            _retry_pending_spill_directories(watch, budget_ns, false);
-        }
-        if (auto remaining = pending_delete_dir_count(); remaining > 0) {
-            LOG(WARNING) << "Spill cleanup incomplete at shutdown: " << remaining
-                         << " directories remain after the final bounded pass";
-        }
+        _drain_pending_deletes_until(std::chrono::steady_clock::now() +
+                                     std::chrono::milliseconds(max_work_time_ms));
+    }
+}
+
+void SpillFileManager::prepare_for_fast_exit(std::chrono::milliseconds cleanup_budget) {
+    const auto deadline = std::chrono::steady_clock::now() + cleanup_budget;
+    std::unique_lock lock(_pending_spill_directories_mutex);
+    _fast_exit_deadline = deadline;
+    _stopping_gc = true;
+    _spill_gc_cv.notify_all();
+    // The same deadline includes any periodic deletion already in progress. Do not join:
+    // an object-storage request can outlive the remaining shutdown budget.
+    if (_spill_gc_thread) {
+        _spill_gc_cv.wait_until(lock, deadline, [&] { return _spill_gc_finished; });
+    }
+}
+
+void SpillFileManager::_drain_pending_deletes_until(
+        std::chrono::steady_clock::time_point deadline) {
+    MonotonicStopWatch watch;
+    watch.start();
+    const auto budget_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                   deadline - std::chrono::steady_clock::now())
+                                   .count();
+    if (budget_ns <= 0) {
+        return;
+    }
+    // Only local leftovers can be picked up at startup, so prefer remote work here.
+    _retry_pending_spill_directories(watch, budget_ns, true);
+    if (watch.elapsed_time() < budget_ns) {
+        _retry_pending_spill_directories(watch, budget_ns, false);
+    }
+    if (auto remaining = pending_delete_dir_count(); remaining > 0) {
+        LOG(WARNING) << "Spill cleanup incomplete at shutdown: " << remaining
+                     << " directories remain after the final pass";
     }
 }
 
@@ -411,6 +435,15 @@ void SpillFileManager::_spill_gc_thread_callback() {
             _spill_gc_cv.wait_until(lock, next_gc,
                                     [&] { return _stopping_gc || _remote_gc_requested; });
             if (_stopping_gc) {
+                const auto deadline = _fast_exit_deadline;
+                lock.unlock();
+                if (deadline) {
+                    _drain_pending_deletes_until(*deadline);
+                }
+                lock.lock();
+                _spill_gc_finished = true;
+                lock.unlock();
+                _spill_gc_cv.notify_all();
                 return;
             }
         }

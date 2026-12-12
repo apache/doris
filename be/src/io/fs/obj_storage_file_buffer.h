@@ -26,6 +26,7 @@
 #include <list>
 #include <memory>
 #include <mutex>
+#include <utility>
 
 #include "common/status.h"
 #include "io/cache/file_block.h"
@@ -33,6 +34,7 @@
 #include "util/threadpool.h"
 
 namespace doris {
+class ResourceContext;
 namespace io {
 enum class BufferType : uint32_t { DOWNLOAD, UPLOAD };
 using FileBlocksHolderPtr = std::unique_ptr<FileBlocksHolder>;
@@ -78,7 +80,7 @@ struct OperationState {
 
 struct FileBuffer {
     FileBuffer(BufferType type, std::function<FileBlocksHolderPtr()> alloc_holder, size_t offset,
-               OperationState state);
+               OperationState state, std::shared_ptr<ResourceContext> buffer_owner = nullptr);
     virtual ~FileBuffer();
     /**
     * submit the correspoding task to async executor
@@ -128,6 +130,11 @@ struct FileBuffer {
     struct PartData;
     std::unique_ptr<PartData> _inner_data;
     size_t _capacity;
+
+private:
+    // The workload group keeps weak resource-context references. Keep the owner alive
+    // until the buffer's last reference is reclaimed, possibly on the upload worker.
+    const std::shared_ptr<ResourceContext> _buffer_owner;
 };
 
 struct DownloadFileBuffer final : public FileBuffer {
@@ -154,8 +161,10 @@ struct DownloadFileBuffer final : public FileBuffer {
 
 struct UploadFileBuffer final : public FileBuffer {
     UploadFileBuffer(std::function<void(UploadFileBuffer&)> upload_cb, OperationState state,
-                     size_t offset, std::function<FileBlocksHolderPtr()> alloc_holder)
-            : FileBuffer(BufferType::UPLOAD, alloc_holder, offset, state),
+                     size_t offset, std::function<FileBlocksHolderPtr()> alloc_holder,
+                     std::shared_ptr<ResourceContext> buffer_owner = nullptr)
+            : FileBuffer(BufferType::UPLOAD, std::move(alloc_holder), offset, std::move(state),
+                         std::move(buffer_owner)),
               _upload_to_remote(std::move(upload_cb)) {}
     ~UploadFileBuffer() override = default;
     Status append_data(const Slice& s) override;
@@ -211,7 +220,8 @@ struct FileBufferBuilder {
     * build one file buffer using previously set properties
     * @return the file buffer's base shared pointer
     */
-    Status build(std::shared_ptr<FileBuffer>* buf);
+    Status build(std::shared_ptr<FileBuffer>* buf,
+                 const std::shared_ptr<ResourceContext>& upload_buffer_owner = nullptr);
     /**
     * set the file buffer type
     *

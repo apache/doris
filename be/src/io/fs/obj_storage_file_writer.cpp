@@ -65,6 +65,7 @@ ObjStorageFileWriter::ObjStorageFileWriter(std::shared_ptr<ObjStorageClientHolde
                                   .bucket = std::move(bucket),
                                   .key = std::move(key),
                                   .sse_enabled = sse_enabled}),
+          _upload_buffer_owner(opts ? opts->upload_buffer_owner : nullptr),
           _used_by_s3_committer(opts ? opts->used_by_s3_committer : false),
           _obj_client(std::move(client)) {
     s3_file_writer_total << 1;
@@ -259,7 +260,7 @@ Status ObjStorageFileWriter::_build_upload_buffer() {
             return builder.allocate_cache_holder(offset, config::s3_write_buffer_size, tablet_id);
         });
     }
-    RETURN_IF_ERROR(builder.build(&_pending_buf));
+    RETURN_IF_ERROR(builder.build(&_pending_buf, _upload_buffer_owner));
     auto* buf = dynamic_cast<UploadFileBuffer*>(_pending_buf.get());
     DCHECK(buf != nullptr);
     return Status::OK();

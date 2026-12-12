@@ -66,9 +66,11 @@
 #include "io/fs/local_file_system.h"
 #include "io/fs/obj_storage_file_system.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/query_context.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/thread_context.h"
+#include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_management/io_context.h"
 #include "runtime/workload_management/resource_context.h"
 #include "service/backend_options.h"
@@ -645,6 +647,7 @@ protected:
     }
 
     void _check_remote_admission_while_delete_is_stalled(bool cancel);
+    void _check_fast_exit_while_delete_is_stalled(bool already_running);
 
     void _check_merged_lifecycle_retry(bool ancestor_first) {
         ASSERT_NO_FATAL_FAILURE(_create_manager());
@@ -2488,21 +2491,79 @@ TEST_F(SpillFileRemoteTest, CancelledQueryCloseIssuesNoUpload) {
     ASSERT_TRUE(_manager->create_spill_file("query_13/sort-1-0-1", spill_file).ok());
     SpillFileWriterSPtr writer;
     ASSERT_TRUE(spill_file->create_writer(_runtime_state.get(), _profile.get(), writer).ok());
+    auto tracker = _runtime_state->get_query_ctx()->resource_ctx()->memory_context()->mem_tracker();
+    const auto before = tracker->consumption();
     // Well below one 8 KiB buffer: nothing is submitted before close().
     ASSERT_TRUE(writer->write_block(_runtime_state.get(), _random_string_block(rng, 8, 100)).ok());
     ASSERT_EQ(mock_store().put_requests, 0);
+    EXPECT_EQ(tracker->consumption() - before, config::s3_write_buffer_size);
 
     _runtime_state->get_query_ctx()->cancel(Status::Cancelled("test cancel"));
     auto st = writer->close();
     ASSERT_TRUE(st.is<ErrorCode::CANCELLED>()) << st;
     ASSERT_EQ(mock_store().put_requests, 0);
     ASSERT_EQ(mock_store().create_multipart_requests, 0);
+    EXPECT_EQ(tracker->consumption(), before);
     ASSERT_FALSE(spill_file->ready_for_reading());
     ASSERT_TRUE(_query_objects("query_13").empty());
     writer.reset();
     spill_file.reset();
     _manager->gc(10000);
     ASSERT_EQ(_data_dir->get_spill_data_bytes(), 0);
+}
+
+TEST_F(SpillFileRemoteTest, PendingAndInFlightUploadBuffersCountAgainstWorkloadGroup) {
+    ASSERT_NO_FATAL_FAILURE(_create_manager());
+    auto* state = _runtime_state.get();
+    auto ctx = state->get_query_ctx()->resource_ctx();
+    auto tracker = ctx->memory_context()->mem_tracker();
+    auto wg = std::make_shared<WorkloadGroup>(WorkloadGroupInfo {.id = 902, .name = "spill"});
+    ctx->set_workload_group(wg);
+    ASSERT_TRUE(wg->add_resource_ctx(state->query_id(), ctx).ok());
+    const int64_t before = wg->memory_used();
+    const int64_t capacity = config::s3_write_buffer_size;
+
+    SpillFileSPtr file;
+    ASSERT_TRUE(_manager->create_spill_file("query_owner/sort", file).ok());
+    SpillFileWriterSPtr writer;
+    ASSERT_TRUE(file->create_writer(state, _profile.get(), writer).ok());
+    std::mt19937 rng(172);
+    ASSERT_TRUE(writer->write_block(state, _random_string_block(rng, 8, 100)).ok());
+    EXPECT_EQ(wg->memory_used() - before, capacity);
+    EXPECT_EQ(mock_store().put_requests, 0);
+
+    mock_store().set_block_uploads(true);
+    auto close = std::async(std::launch::async, [&] { return writer->close(); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (mock_store().put_requests == 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(mock_store().put_requests, 1);
+    EXPECT_EQ(tracker->consumption() - before, capacity);
+    EXPECT_EQ(wg->memory_used() - before, capacity);
+    mock_store().set_block_uploads(false);
+    ASSERT_TRUE(close.get().ok());
+    _wait_uploads_idle();
+    EXPECT_EQ(wg->memory_used(), before);
+}
+
+TEST_F(SpillFileRemoteTest, UploadBufferHonorsQueryMemoryLimit) {
+    ASSERT_NO_FATAL_FAILURE(_create_manager());
+    auto* state = _runtime_state.get();
+    auto tracker = state->get_query_ctx()->resource_ctx()->memory_context()->mem_tracker();
+    const auto before = tracker->consumption();
+    tracker->set_enable_check_limit(true);
+    tracker->set_limit(before + config::s3_write_buffer_size - 1);
+    SpillFileSPtr file;
+    ASSERT_TRUE(_manager->create_spill_file("query_buffer_limit/sort", file).ok());
+    SpillFileWriterSPtr writer;
+    ASSERT_TRUE(file->create_writer(state, _profile.get(), writer).ok());
+    std::mt19937 rng(181);
+    auto status = writer->write_block(state, _random_string_block(rng, 8, 100));
+    EXPECT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
+    EXPECT_EQ(tracker->consumption(), before);
+    EXPECT_EQ(mock_store().put_requests, 0);
+    EXPECT_EQ(_data_dir->get_spill_data_bytes(), 0);
 }
 
 TEST_F(SpillFileRemoteTest, UploadFailureIsReportedAndReconciled) {
@@ -2745,8 +2806,7 @@ TEST_F(SpillFileRemoteTest, ManagerMetrics) {
 }
 
 TEST_F(SpillFileRemoteTest, GracefulStopDrainsCompletedRemoteSpill) {
-    ASSERT_NO_FATAL_FAILURE(_create_manager());
-    _manager->stop(0);
+    ASSERT_NO_FATAL_FAILURE(_create_manager(true, "vault-1", "", true));
     std::mt19937 rng(271);
     for (int i = 0; i < 3; ++i) {
         Status status;
@@ -2756,13 +2816,66 @@ TEST_F(SpillFileRemoteTest, GracefulStopDrainsCompletedRemoteSpill) {
     }
     ASSERT_EQ(_manager->pending_delete_dir_count(), 3);
     ASSERT_GT(_data_dir->get_spill_data_bytes(), 0);
-    _manager->stop();
+    _manager->prepare_for_fast_exit(std::chrono::seconds(2));
+    _manager->stop(0); // Join before teardown; the BE's fast-exit caller uses _exit instead.
     ASSERT_EQ(_manager->pending_delete_dir_count(), 0);
     ASSERT_EQ(_data_dir->get_spill_data_bytes(), 0);
     ASSERT_EQ(_manager->remote_spill_data_bytes(), 0);
     for (int i = 0; i < 3; ++i) {
         ASSERT_TRUE(_query_objects(fmt::format("query_stop_{}", i)).empty());
     }
+}
+
+void SpillFileRemoteTest::_check_fast_exit_while_delete_is_stalled(bool already_running) {
+    using namespace std::chrono_literals;
+    const auto saved_interval = std::exchange(config::spill_gc_interval_ms, 60'000);
+    Defer restore([&] {
+        if (_manager != nullptr) {
+            _manager->stop(0);
+        }
+        config::spill_gc_interval_ms = saved_interval;
+    });
+    ASSERT_NO_FATAL_FAILURE(_create_manager(true, "vault-1", "", true));
+    Status status;
+    std::mt19937 rng(281);
+    auto file =
+            _write_blocks("query_stalled_exit/sort", {_random_string_block(rng, 16, 100)}, &status);
+    ASSERT_TRUE(status.ok()) << status;
+    std::promise<void> entered;
+    auto entered_future = entered.get_future();
+    std::promise<void> release;
+    auto release_future = release.get_future();
+    mock_store().before_delete = [&] {
+        entered.set_value();
+        release_future.wait();
+    };
+    file.reset();
+    if (already_running) {
+        {
+            std::lock_guard lock(_manager->_pending_spill_directories_mutex);
+            _manager->_remote_gc_requested = true;
+        }
+        _manager->_spill_gc_cv.notify_all();
+        EXPECT_EQ(entered_future.wait_for(5s), std::future_status::ready);
+    }
+    auto fast_exit = std::async(std::launch::async, [&] { _manager->prepare_for_fast_exit(1s); });
+    EXPECT_EQ(entered_future.wait_for(5s), std::future_status::ready);
+    EXPECT_EQ(fast_exit.wait_for(2s), std::future_status::ready);
+    // Even after the fast-exit wait has ended, proper teardown must still join the worker.
+    EXPECT_GT(_manager->remote_spill_data_bytes(), 0);
+    release.set_value();
+    fast_exit.get();
+    _manager->stop(0);
+    mock_store().before_delete = {};
+    EXPECT_EQ(_manager->remote_spill_data_bytes(), 0);
+}
+
+TEST_F(SpillFileRemoteTest, FastExitDoesNotWaitOutFinalDelete) {
+    _check_fast_exit_while_delete_is_stalled(false);
+}
+
+TEST_F(SpillFileRemoteTest, FastExitDoesNotWaitOutInFlightDelete) {
+    _check_fast_exit_while_delete_is_stalled(true);
 }
 
 TEST_F(SpillFileRemoteTest, GracefulStopRetainsUnfinishedDeletesAtDeadline) {
@@ -2784,6 +2897,54 @@ TEST_F(SpillFileRemoteTest, GracefulStopRetainsUnfinishedDeletesAtDeadline) {
     _manager->stop();
     ASSERT_EQ(_manager->pending_delete_dir_count(), 0);
     ASSERT_EQ(_data_dir->get_spill_data_bytes(), 0);
+}
+
+TEST_F(SpillFileRemoteTest, ReaderSnapshotsCoalescingAfterRejectedUpdate) {
+    using namespace std::chrono_literals;
+    ASSERT_NO_FATAL_FAILURE(_create_manager());
+    constexpr int64_t kWindow = 8 * 1024 * 1024;
+    config::spill_remote_read_coalesce_bytes = kWindow;
+    std::mt19937 rng(282);
+    auto input = _random_string_block(rng, 8, 100);
+    Status status;
+    auto file = _write_blocks("query_read_config/sort", {input, input}, &status);
+    ASSERT_TRUE(status.ok()) << status;
+
+    auto& validator = config::RegisterConfValidator::_s_field_validator->at(
+            "spill_remote_read_coalesce_bytes");
+    auto saved_validator = validator;
+    auto saved_dir = std::exchange(config::custom_config_dir, "/dev/null");
+    Defer restore([&] {
+        validator = std::move(saved_validator);
+        config::custom_config_dir = std::move(saved_dir);
+    });
+    std::promise<void> entered;
+    auto entered_future = entered.get_future();
+    std::promise<void> release;
+    auto release_future = release.get_future();
+    validator = [&] {
+        entered.set_value();
+        release_future.wait();
+        return true;
+    };
+    auto update = std::async(std::launch::async, [&] {
+        return config::set_config("spill_remote_read_coalesce_bytes", "0", true);
+    });
+    entered_future.wait();
+    auto reader = std::async(std::launch::async, [&] {
+        return file->create_reader(_runtime_state.get(), _profile.get());
+    });
+    EXPECT_EQ(reader.wait_for(100ms), std::future_status::timeout);
+    release.set_value();
+    EXPECT_FALSE(update.get().ok());
+    EXPECT_EQ(config::spill_remote_read_coalesce_bytes, kWindow);
+    auto opened = reader.get();
+    ASSERT_TRUE(opened->open().ok());
+    Block output;
+    bool eos = false;
+    ASSERT_TRUE(opened->read(&output, &eos).ok());
+    EXPECT_EQ(output.rows(), input.rows());
+    EXPECT_EQ(mock_store().get_requests, 1);
 }
 
 TEST_F(SpillFileRemoteTest, CapacityRefreshWaitsForFailedConfigPersistence) {

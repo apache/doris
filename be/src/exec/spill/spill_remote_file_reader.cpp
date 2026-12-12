@@ -18,6 +18,7 @@
 #include "exec/spill/spill_remote_file_reader.h"
 
 #include <algorithm>
+#include <mutex>
 #include <utility>
 
 #include "common/config.h"
@@ -28,14 +29,23 @@
 
 namespace doris {
 
+namespace {
+
+size_t snapshot_coalesce_bytes(int64_t spill_buffer_size) {
+    std::lock_guard lock(*config::get_mutable_string_config_lock());
+    // set_config can roll back a candidate after a persistence failure.
+    return static_cast<size_t>(std::max<int64_t>(
+            0, std::min(config::spill_remote_read_coalesce_bytes, spill_buffer_size)));
+}
+
+} // namespace
+
 SpillRemoteFileReader::SpillRemoteFileReader(RuntimeState* state, RuntimeProfile* profile,
                                              io::FileSystemSPtr fs, std::string spill_dir,
                                              std::vector<int64_t> part_sizes)
         : SpillFileReader(state, profile, std::move(fs), std::move(spill_dir),
                           std::move(part_sizes)),
-          _coalesce_bytes(static_cast<size_t>(
-                  std::max<int64_t>(0, std::min(config::spill_remote_read_coalesce_bytes,
-                                                state->spill_buffer_size_bytes())))) {
+          _coalesce_bytes(snapshot_coalesce_bytes(state->spill_buffer_size_bytes())) {
     RuntimeProfile* custom_profile = profile->get_child("CustomCounters");
     _remote_read_requests = custom_profile->get_counter("SpillRemoteReadRequests");
 }
