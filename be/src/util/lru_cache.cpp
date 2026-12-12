@@ -345,35 +345,63 @@ void LRUCache::update_charge(Cache::Handle* handle, size_t charge) {
             return;
         }
         DCHECK_GT(e->refs, 1);
-        size_t delta = charge - e->charge;
-        e->charge = charge;
-        e->total_size += delta;
-        _usage += delta;
-        if (e->total_size > _capacity) {
-            // This entry cannot fit even after evicting every other entry. Drop
-            // cache ownership now, while outstanding handles keep it alive.
-            bool removed = _table.remove(e);
-            DCHECK(removed);
-            e->in_cache = false;
-            _unref(e);
-            _usage -= e->total_size;
-        }
-        // Growing an existing entry does not need another element slot. The
-        // insertion eviction helpers also check count >= limit, so only call
-        // them when the updated usage exceeds the byte capacity.
-        if (_usage > _capacity) {
-            if (_cache_value_check_timestamp) {
-                _evict_from_lru_with_time(0, &to_remove_head);
-            } else {
-                _evict_from_lru(0, &to_remove_head);
-            }
-        }
+        _grow_entry_charge_locked(e, charge, &to_remove_head);
     }
     // Cache values can release other caches; never destroy them under the shard lock.
     while (to_remove_head != nullptr) {
         LRUHandle* next = to_remove_head->next;
         to_remove_head->free();
         to_remove_head = next;
+    }
+}
+
+void LRUCache::update_charge_if_resident(const CacheKey& key, uint32_t hash, const void* value,
+                                         size_t charge) {
+    LRUHandle* to_remove_head = nullptr;
+    {
+        std::lock_guard l(_mutex);
+        // Find the resident entry without lookup(): lookup() bumps the lookup/hit counters,
+        // refreshes last_visit_time and promotes the key in the LRU-K visits list, which would let
+        // a maintenance-only charge change the admission of other segments. The hash table may
+        // still hold an entry that is not resident any more (erased, removed as a replaced entry,
+        // or detached for being oversized), so the in_cache check is required; the identity check
+        // adds that the entry still owns the caller's value.
+        LRUHandle* e = _table.lookup(key, hash);
+        if (e == nullptr || !e->in_cache || e->value != value || charge <= e->charge) {
+            return;
+        }
+        _grow_entry_charge_locked(e, charge, &to_remove_head);
+    }
+    while (to_remove_head != nullptr) {
+        LRUHandle* next = to_remove_head->next;
+        to_remove_head->free();
+        to_remove_head = next;
+    }
+}
+
+void LRUCache::_grow_entry_charge_locked(LRUHandle* e, size_t charge, LRUHandle** to_remove_head) {
+    size_t delta = charge - e->charge;
+    e->charge = charge;
+    e->total_size += delta;
+    _usage += delta;
+    if (e->total_size > _capacity) {
+        // This entry cannot fit even after evicting every other entry. Drop
+        // cache ownership now, while outstanding handles keep it alive.
+        bool removed = _table.remove(e);
+        DCHECK(removed);
+        e->in_cache = false;
+        _unref(e);
+        _usage -= e->total_size;
+    }
+    // Growing an existing entry does not need another element slot. The
+    // insertion eviction helpers also check count >= limit, so only call
+    // them when the updated usage exceeds the byte capacity.
+    if (_usage > _capacity) {
+        if (_cache_value_check_timestamp) {
+            _evict_from_lru_with_time(0, to_remove_head);
+        } else {
+            _evict_from_lru(0, to_remove_head);
+        }
     }
 }
 
@@ -814,6 +842,12 @@ void ShardedLRUCache::release(Handle* handle) {
 void ShardedLRUCache::update_charge(Handle* handle, size_t charge) {
     auto* h = reinterpret_cast<LRUHandle*>(handle);
     _shards[_shard(h->hash)]->update_charge(handle, charge);
+}
+
+void ShardedLRUCache::update_charge_if_resident(const CacheKey& key, const void* value,
+                                                size_t charge) {
+    const uint32_t hash = _hash_slice(key);
+    _shards[_shard(hash)]->update_charge_if_resident(key, hash, value, charge);
 }
 
 void ShardedLRUCache::erase(const CacheKey& key) {

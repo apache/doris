@@ -197,6 +197,14 @@ public:
     // memory tracker. The caller must hold a live handle. Stale smaller charges are ignored.
     virtual void update_charge(Handle* handle, size_t charge) = 0;
 
+    // Grow the eviction charge of the resident entry for `key` without going through lookup():
+    // no lookup/hit/miss counter is touched, no last-visit time is refreshed, and the LRU-K
+    // visit record is left alone, so admission of other keys is unaffected. The entry is
+    // revalidated by identity, so a pointer captured before the entry was erased or replaced
+    // never grows a different value.
+    virtual void update_charge_if_resident(const CacheKey& key, const void* value,
+                                           size_t charge) = 0;
+
     // Return the value encapsulated in a handle returned by a
     // successful lookup().
     // REQUIRES: handle must not have been released yet.
@@ -353,6 +361,8 @@ public:
     Cache::Handle* lookup(const CacheKey& key, uint32_t hash);
     void release(Cache::Handle* handle);
     void update_charge(Cache::Handle* handle, size_t charge);
+    void update_charge_if_resident(const CacheKey& key, uint32_t hash, const void* value,
+                                   size_t charge);
     void erase(const CacheKey& key, uint32_t hash);
     PrunedInfo prune();
     PrunedInfo prune_if(CachePrunePredicate pred, bool lazy_mode = false);
@@ -379,6 +389,10 @@ private:
     void _evict_one_entry(LRUHandle* e);
     bool _check_element_count_limit();
     bool _lru_k_insert_visits_list(size_t total_size, visits_lru_cache_key visits_key);
+    // Grow one resident entry to `charge` and evict other entries if the shard is now over
+    // capacity. `to_remove_head` receives the evicted entries; the caller frees them outside
+    // _mutex.
+    void _grow_entry_charge_locked(LRUHandle* e, size_t charge, LRUHandle** to_remove_head);
 
 private:
     LRUCacheType _type;
@@ -426,6 +440,7 @@ public:
     Handle* lookup(const CacheKey& key) override;
     void release(Handle* handle) override;
     void update_charge(Handle* handle, size_t charge) override;
+    void update_charge_if_resident(const CacheKey& key, const void* value, size_t charge) override;
     void erase(const CacheKey& key) override;
     void* value(Handle* handle) override;
     uint64_t new_id() override;
@@ -491,6 +506,8 @@ public:
     Handle* lookup(const CacheKey& key) override { return nullptr; };
     void release(Handle* handle) override;
     void update_charge(Handle* handle, size_t charge) override {}
+    void update_charge_if_resident(const CacheKey& key, const void* value, size_t charge) override {
+    }
     void erase(const CacheKey& key) override {};
     void* value(Handle* handle) override;
     uint64_t new_id() override { return 0; };

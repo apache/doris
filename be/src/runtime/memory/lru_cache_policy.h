@@ -135,6 +135,12 @@ public:
 
     Cache::Handle* lookup(const CacheKey& key) { return _cache->lookup(key); }
 
+    // Grow the charge of the resident entry for `key` without a lookup, so request counters and
+    // the LRU/LRU-K access history stay untouched (see Cache::update_charge_if_resident).
+    void update_charge_if_resident(const CacheKey& key, const void* value, size_t charge) {
+        _cache->update_charge_if_resident(key, value, charge);
+    }
+
     MOCK_FUNCTION void release(Cache::Handle* handle) { _cache->release(handle); }
 
     MOCK_FUNCTION void* value(Cache::Handle* handle) { return _cache->value(handle); }
