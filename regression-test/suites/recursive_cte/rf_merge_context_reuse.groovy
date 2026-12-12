@@ -68,4 +68,11 @@ suite('rf_merge_context_reuse') {
                             select cast(e.dst as int) from rf_merge_reuse_edges e
                             inner join [shuffle] numbers r on e.src = r.n where r.n < 4
                           ) select n from numbers order by n'''
+    sql "set runtime_filter_mode = 'OFF'"
+    order_qt_recursive_without_rf '''with recursive numbers(n) as (
+                            select cast(1 as int)
+                            union all
+                            select cast(e.dst as int) from rf_merge_reuse_edges e
+                            inner join [shuffle] numbers r on e.src = r.n where r.n < 4
+                          ) select n from numbers order by n'''
 }

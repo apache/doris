@@ -100,6 +100,7 @@
 #include "runtime/fold_constant_executor.h"
 #include "runtime/fragment_mgr.h"
 #include "runtime/query_context.h"
+#include "runtime/recursive_cte_round.h"
 #include "runtime/result_block_buffer.h"
 #include "runtime/result_buffer_mgr.h"
 #include "runtime/runtime_profile.h"
@@ -1946,6 +1947,22 @@ void PInternalService::transmit_rec_cte_block(google::protobuf::RpcController* c
     }
 }
 
+template <typename Request>
+static Status get_recursive_cte_target_round(const Request& request,
+                                             std::optional<RecursiveCteRound>* target) {
+    // Field absence means an old sender, not target round zero. A present but
+    // incomplete identity must be rejected before either receiver mutates state.
+    if (request.has_target_round()) {
+        const auto& wire = request.target_round();
+        if (!wire.has_controller_node_id() || !wire.has_round()) {
+            return Status::InvalidArgument("Incomplete recursive CTE target round");
+        }
+        *target = RecursiveCteRound {wire.controller_node_id(), wire.round()};
+        return target->value().validate();
+    }
+    return Status::OK();
+}
+
 void PInternalService::rerun_fragment(google::protobuf::RpcController* controller,
                                       const PRerunFragmentParams* request,
                                       PRerunFragmentResult* response,
@@ -1957,9 +1974,13 @@ void PInternalService::rerun_fragment(google::protobuf::RpcController* controlle
         // the guard fires immediately when this lambda returns.
         std::shared_ptr<brpc::ClosureGuard> closure_guard =
                 std::make_shared<brpc::ClosureGuard>(done);
-        auto st = _exec_env->fragment_mgr()->rerun_fragment(
-                closure_guard, UniqueId(request->query_id()).to_thrift(), request->fragment_id(),
-                request->stage());
+        std::optional<RecursiveCteRound> target;
+        auto st = get_recursive_cte_target_round(*request, &target);
+        if (st.ok()) {
+            st = _exec_env->fragment_mgr()->rerun_fragment(
+                    closure_guard, UniqueId(request->query_id()).to_thrift(),
+                    request->fragment_id(), request->stage(), target);
+        }
         st.to_protobuf(response->mutable_status());
     });
     if (!ret) {
@@ -1974,8 +1995,12 @@ void PInternalService::reset_global_rf(google::protobuf::RpcController* controll
                                        google::protobuf::Closure* done) {
     bool ret = _light_work_pool.try_offer([this, request, response, done]() {
         brpc::ClosureGuard closure_guard(done);
-        auto st = _exec_env->fragment_mgr()->reset_global_rf(
-                UniqueId(request->query_id()).to_thrift(), request->filter_ids());
+        std::optional<RecursiveCteRound> target;
+        auto st = get_recursive_cte_target_round(*request, &target);
+        if (st.ok()) {
+            st = _exec_env->fragment_mgr()->reset_global_rf(
+                    UniqueId(request->query_id()).to_thrift(), request->filter_ids(), target);
+        }
         st.to_protobuf(response->mutable_status());
     });
     if (!ret) {

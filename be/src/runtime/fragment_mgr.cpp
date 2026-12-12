@@ -44,6 +44,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <ctime>
+#include <limits>
 
 // IWYU pragma: no_include <bits/chrono.h>
 #include <chrono> // IWYU pragma: keep
@@ -64,6 +65,7 @@
 #include "common/status.h"
 #include "common/utils.h"
 #include "core/data_type/primitive_type.h"
+#include "cpp/sync_point.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
 #include "exec/runtime_filter/runtime_filter_consumer.h"
 #include "exec/runtime_filter/runtime_filter_mgr.h"
@@ -87,6 +89,7 @@
 #include "util/client_cache.h"
 #include "util/debug_points.h"
 #include "util/debug_util.h"
+#include "util/defer_op.h"
 #include "util/network_util.h"
 #include "util/thread.h"
 #include "util/threadpool.h"
@@ -303,13 +306,13 @@ bool ConcurrentContextMap<Key, Value, ValueType>::erase(const Key& query_id) {
 }
 
 template <typename Key, typename Value, typename ValueType>
-void ConcurrentContextMap<Key, Value, ValueType>::insert(const Key& query_id,
+bool ConcurrentContextMap<Key, Value, ValueType>::insert(const Key& query_id,
                                                          std::shared_ptr<ValueType> query_ctx) {
     auto id = get_map_id(query_id, _internal_map.size());
     {
         std::unique_lock lock(*_internal_map[id].first);
         auto& map = _internal_map[id].second;
-        map.insert({query_id, query_ctx});
+        return map.insert({query_id, query_ctx}).second;
     }
 }
 
@@ -704,7 +707,8 @@ Status FragmentMgr::exec_plan_fragment(const TPipelineFragmentParams& params,
                 .params = params,
                 .parent = parent,
                 .finish_callback = cb,
-                .query_ctx = query_ctx};
+                .query_ctx = query_ctx,
+                .completed_rounds = {}};
     }
 
     if (!params.__isset.need_wait_execution_trigger || !params.need_wait_execution_trigger) {
@@ -1282,7 +1286,7 @@ Status FragmentMgr::transmit_rec_cte_block(
 // Orchestrates the recursive CTE fragment lifecycle through 4 phases:
 //
 // wait_for_destroy: collect deregister RF IDs, store brpc closure, trigger old PFC close
-// rebuild: increment stage, deregister old RFs, create+prepare new PFC from saved params
+// rebuild: apply the target round once, deregister old RFs, create+prepare new PFC from saved params
 // submit: submit the new PFC's pipeline tasks for execution
 // final_close: send final report, detach saved params, trigger the last PFC close
 //
@@ -1291,7 +1295,15 @@ Status FragmentMgr::transmit_rec_cte_block(
 // synchronization point to know when the old PFC has finished all its tasks.
 Status FragmentMgr::rerun_fragment(const std::shared_ptr<brpc::ClosureGuard>& guard,
                                    const TUniqueId& query_id, int fragment_id,
-                                   PRerunFragmentParams_Opcode stage) {
+                                   PRerunFragmentParams_Opcode stage,
+                                   const std::optional<RecursiveCteRound>& target_round) {
+    // Only REBUILD is replay-safe; a target on another opcode is a protocol error.
+    if (target_round) {
+        RETURN_IF_ERROR(target_round->validate());
+        if (stage != PRerunFragmentParams::REBUILD) {
+            return Status::InvalidArgument("Target round is only valid for REBUILD");
+        }
+    }
     if (stage == PRerunFragmentParams::WAIT_FOR_DESTROY ||
         stage == PRerunFragmentParams::FINAL_CLOSE) {
         auto fragment_ctx = _pipeline_map.find({query_id, fragment_id});
@@ -1346,43 +1358,113 @@ Status FragmentMgr::rerun_fragment(const std::shared_ptr<brpc::ClosureGuard>& gu
                     print_id(query_id));
         }
         SCOPED_ATTACH_TASK(q_ctx.get());
-        RerunableFragmentInfo info;
+        // Keep owning snapshots outside lock scopes: their destruction can re-enter
+        // FragmentMgr through QueryContext/PFC cleanup.
+        TPipelineFragmentParams params;
+        FinishCallback finish_callback;
+        std::set<int> deregister_ids;
+        uint32_t next_stage = 0;
+        std::shared_ptr<PipelineFragmentContext> old_context;
         {
-            std::lock_guard<std::mutex> lk(_rerunnable_params_lock);
+            std::lock_guard lock(_rerunnable_params_lock);
             auto it = _rerunnable_params_map.find({query_id, fragment_id});
             if (it == _rerunnable_params_map.end()) {
                 return Status::NotFound("rebuild (query-id: {}, fragment-id: {}) not found",
                                         print_id(query_id), fragment_id);
             }
-            it->second.stage++;
-            // Deregister old runtime filters so new ones can be registered in the new PFC.
-            for (int32_t filter_id : it->second.deregister_runtime_filter_ids) {
-                q_ctx->runtime_filter_mgr()->remove_filter(filter_id);
+            auto& info = it->second;
+            if (target_round) {
+                auto [round_it, inserted] =
+                        info.completed_rounds.try_emplace(target_round->controller_node_id, 0);
+                RETURN_IF_ERROR(target_round->check_after(round_it->second));
+                // A delayed replay can arrive after SUBMIT or after the next WAIT.
+                // It must not deregister RFs or create another PFC in either case.
+                if (target_round->round <= round_it->second) {
+                    return Status::OK();
+                }
             }
-            info = it->second;
+            // Never ACK a not-yet-prepared rebuild or overwrite a live PFC. Legacy
+            // requests also need this guard, even though they cannot identify replays.
+            old_context = _pipeline_map.find({query_id, fragment_id});
+            if (info.rebuild_in_progress || old_context) {
+                return Status::InvalidArgument("Recursive CTE rebuild requires completed WAIT");
+            }
+            if (info.stage == std::numeric_limits<uint32_t>::max()) {
+                return Status::InvalidArgument("Recursive CTE fragment stage overflow");
+            }
+            params = info.params;
+            finish_callback = info.finish_callback;
+            deregister_ids = info.deregister_runtime_filter_ids;
+            next_stage = info.stage + 1;
+            info.rebuild_in_progress = true;
         }
-
-        auto context = std::make_shared<PipelineFragmentContext>(
-                q_ctx->query_id(), info.params, q_ctx, _exec_env, info.finish_callback);
-        // Propagate the recursion stage so that runtime filters created by this PFC
-        // carry the correct stage number.
-        context->set_rec_cte_stage(info.stage);
-
+        bool owns_reservation = true;
+        Defer release_reservation([&] {
+            if (!owns_reservation) return;
+            std::lock_guard lock(_rerunnable_params_lock);
+            auto it = _rerunnable_params_map.find({query_id, fragment_id});
+            // Query removal may have detached this entry during prepare.
+            if (it != _rerunnable_params_map.end()) {
+                it->second.rebuild_in_progress = false;
+            }
+        });
+        for (int filter_id : deregister_ids) {
+            q_ctx->runtime_filter_mgr()->remove_filter(filter_id);
+        }
+        auto context = std::make_shared<PipelineFragmentContext>(q_ctx->query_id(), params, q_ctx,
+                                                                 _exec_env, finish_callback);
+        // Registration during prepare must see the new data stage, not the default 0.
+        context->set_rec_cte_stage(next_stage);
         Status prepare_st = Status::OK();
-        ASSIGN_STATUS_IF_CATCH_EXCEPTION(prepare_st = context->prepare(_thread_pool.get()),
-                                         prepare_st);
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(
+                prepare_st = SYNC_POINT_HOOK_RETURN_VALUE(context->prepare(_thread_pool.get()),
+                                                          "FragmentMgr::rebuild:prepare"),
+                prepare_st);
         if (!prepare_st.ok()) {
             q_ctx->cancel(prepare_st);
             return prepare_st;
         }
 
-        // Insert new PFC into _pipeline_map (old one was removed)
-        _pipeline_map.insert({info.params.query_id, info.params.fragment_id}, context);
-        increment_fragment_executing_count();
-
-        // Update QueryContext mapping (must support overwrite)
-        q_ctx->set_pipeline_context(info.params.fragment_id, context);
-        return Status::OK();
+        bool published = false;
+        bool committed = false;
+        Status publish_st = Status::OK();
+        Defer rollback([&] {
+            // Removal/destruction and counter cleanup must run outside the params lock.
+            if (published && !committed) {
+                remove_pipeline_context({query_id, fragment_id});
+            }
+        });
+        {
+            std::lock_guard lock(_rerunnable_params_lock);
+            auto it = _rerunnable_params_map.find({query_id, fragment_id});
+            // Do not resurrect a query removed while this request was preparing.
+            if (it == _rerunnable_params_map.end()) {
+                return Status::NotFound("Recursive CTE rebuild was removed during prepare");
+            }
+            DORIS_CHECK(it->second.rebuild_in_progress);
+            if (q_ctx->is_cancelled()) {
+                return q_ctx->exec_status();
+            }
+            // Unlike ordinary insert callers, REBUILD must observe insertion failure
+            // so it cannot increase the executing count for an existing map entry.
+            if (!_pipeline_map.insert({query_id, fragment_id}, context)) {
+                return Status::InternalError("Recursive CTE rebuild conflicts with existing PFC");
+            }
+            increment_fragment_executing_count();
+            published = true;
+            publish_st = q_ctx->set_pipeline_context(fragment_id, context, true);
+            if (publish_st.ok()) {
+                committed = true;
+                it->second.stage = next_stage;
+                if (target_round) {
+                    it->second.completed_rounds.at(target_round->controller_node_id) =
+                            target_round->round;
+                }
+                it->second.rebuild_in_progress = false;
+                owns_reservation = false;
+            }
+        }
+        return publish_st;
 
     } else if (stage == PRerunFragmentParams::SUBMIT) {
         auto fragment_ctx = _pipeline_map.find({query_id, fragment_id});
@@ -1397,10 +1479,11 @@ Status FragmentMgr::rerun_fragment(const std::shared_ptr<brpc::ClosureGuard>& gu
 }
 
 Status FragmentMgr::reset_global_rf(const TUniqueId& query_id,
-                                    const google::protobuf::RepeatedField<int32_t>& filter_ids) {
+                                    const google::protobuf::RepeatedField<int32_t>& filter_ids,
+                                    const std::optional<RecursiveCteRound>& target_round) {
     if (auto q_ctx = get_query_ctx(query_id)) {
         SCOPED_ATTACH_TASK(q_ctx.get());
-        return q_ctx->reset_global_rf(filter_ids);
+        return q_ctx->reset_global_rf(filter_ids, target_round);
     } else {
         return Status::NotFound(
                 "reset_fragment: Query context (query-id: {}) not found, maybe finished",

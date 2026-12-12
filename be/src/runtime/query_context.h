@@ -24,8 +24,10 @@
 
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -40,6 +42,7 @@
 #include "io/cache/block_file_cache.h"
 #include "runtime/exec_env.h"
 #include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/recursive_cte_round.h"
 #include "runtime/runtime_predicate.h"
 #include "runtime/workload_group/workload_group_fwd.h"
 #include "runtime/workload_management/resource_context.h"
@@ -142,6 +145,9 @@ public:
     std::string print_all_pipeline_context();
     void set_pipeline_context(const int fragment_id,
                               std::shared_ptr<PipelineFragmentContext> pip_ctx);
+    Status set_pipeline_context(const int fragment_id,
+                                std::shared_ptr<PipelineFragmentContext> pip_ctx,
+                                bool reject_cancelled);
     // The sole entry point for query cancellation. Only the first error is accepted; it is then
     // propagated to every PipelineFragmentContext for fragment-local cleanup.
     void cancel(Status new_status);
@@ -333,7 +339,11 @@ public:
         return fragment_ids;
     }
 
-    Status reset_global_rf(const google::protobuf::RepeatedField<int32_t>& filter_ids);
+    Status next_recursive_cte_round(int32_t node_id, RecursiveCteRound* target);
+    void complete_recursive_cte_round(const RecursiveCteRound& target);
+
+    Status reset_global_rf(const google::protobuf::RepeatedField<int32_t>& filter_ids,
+                           const std::optional<RecursiveCteRound>& target_round = std::nullopt);
 
 private:
     // Task-level progress counters for current query.
@@ -354,6 +364,9 @@ private:
     void _init_query_mem_tracker();
 
     std::unordered_map<int, RuntimePredicate> _runtime_predicates;
+    std::mutex _recursive_cte_round_mutex;
+    std::map<int32_t, uint32_t> _recursive_cte_completed_rounds;
+
     std::unique_ptr<RuntimeFilterMgr> _runtime_filter_mgr;
     const TQueryOptions _query_options;
 
