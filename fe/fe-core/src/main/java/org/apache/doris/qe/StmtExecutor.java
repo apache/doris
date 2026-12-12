@@ -2500,19 +2500,22 @@ public class StmtExecutor {
             }
             return httpStreamParams;
         } catch (QueryStateException e) {
-            LOG.debug("Command({}) process failed.", getStmtForLogging(originStmt.originStmt), e);
+            LOG.debug("Command({}) process failed ({})",
+                    getStmtForLogging(originStmt.originStmt), e.getClass().getSimpleName());
             context.setState(e.getQueryState());
             throw new NereidsException("Command(" + getStmtForLogging(originStmt.originStmt) + ") process failed",
                     new AnalysisException(e.getMessage(), e));
         } catch (UserException e) {
             // Return message to info client what happened.
-            LOG.debug("Command({}) process failed.", getStmtForLogging(originStmt.originStmt), e);
+            LOG.debug("Command({}) process failed ({})",
+                    getStmtForLogging(originStmt.originStmt), e.getClass().getSimpleName());
             context.getState().setError(e.getMysqlErrorCode(), e.getMessage());
             throw new NereidsException("Command (" + getStmtForLogging(originStmt.originStmt) + ") process failed",
                     new AnalysisException(e.getMessage(), e));
         } catch (Exception e) {
             // Maybe our bug
-            LOG.debug("Command({}) process failed.", getStmtForLogging(originStmt.originStmt), e);
+            LOG.debug("Command({}) process failed ({})",
+                    getStmtForLogging(originStmt.originStmt), e.getClass().getSimpleName());
             context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, e.getMessage());
             throw new NereidsException("Command (" + getStmtForLogging(originStmt.originStmt) + ") process failed.",
                     new AnalysisException(e.getMessage(), e));
@@ -2533,12 +2536,12 @@ public class StmtExecutor {
                         LOG.debug("nereids cannot parse statement\n{} ({})",
                                 getStmtForLoggingBeforeParse(), e.getClass().getSimpleName());
                     } else {
-                        ExceptionDiagnosticUtils.log(LOG, Level.DEBUG, "nereids cannot process statement\n{}",
-                                getStmtForLogging(originStmt.originStmt), e);
+                        LOG.debug("nereids cannot process statement\n{} ({})",
+                                getStmtForLogging(originStmt.originStmt), e.getClass().getSimpleName());
                     }
                 }
                 if (e instanceof NereidsException) {
-                    LOG.warn("Analyze failed. {}", context.getQueryIdentifier(), e);
+                    LOG.warn("Analyze failed. {} ({})", context.getQueryIdentifier(), e.getClass().getSimpleName());
                 }
                 throw e;
             } catch (Exception e) {

@@ -42,7 +42,7 @@ public final class ThriftLogHelper {
             String fieldName = entry.getValue().fieldName;
             if ("auth_code".equals(fieldName)) {
                 requestForLog.setFieldValue(field, null);
-            } else if ("passwd".equals(fieldName) || "token".equals(fieldName)
+            } else if ("passwd".equals(fieldName) || "token".equals(fieldName) || "load_sql".equals(fieldName)
                     || "auth_code_uuid".equals(fieldName)) {
                 requestForLog.setFieldValue(field, MASKED_CREDENTIAL);
             }
