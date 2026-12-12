@@ -93,8 +93,9 @@ The controller writes private, mode-0600 `regression.json` and `state.json` file
 `.ci-state`. External reads the generated replica-set/mongos URIs from that file; credentials
 and addresses are not checked in. `MONGODB_CI_STATE_DIR` can select another private directory
 for both startup and the runner; `MONGODB_CI_BASE_PORT` changes the twelve-port range
-(default base 28100), and `MONGODB_CI_IMAGE` selects `mongo:7.0.28` or the default
-`mongo:8.0.20`. Split SQL uses mongos, and read-parameter SQL checks both sources and both
+(default base 28100). The controller image is `THIRDPARTY_MONGODB_IMAGE` from the image
+catalog (default `mongo:8.0.20`), so the fixture follows the same registry mapping as the
+compose service. Split SQL uses mongos, and read-parameter SQL checks both sources and both
 planning modes. Enabled suites fail on missing fixture configuration instead of skipping.
 Stopping the MongoDB component removes its recorded advanced services too; startup failure
 cleanup also removes them. Local/shared runs leave these two switches disabled until opted in.
