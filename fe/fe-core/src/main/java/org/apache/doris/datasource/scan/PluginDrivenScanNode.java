@@ -2044,10 +2044,24 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 // Connectors that just list files are unaffected: they never read this.
                 .explainOnly(isExplainOnly())
                 .build();
+        ConnectContext owner = ConnectContext.get();
+        if (owner != null && owner.getExecutor() != null) {
+            owner.getExecutor().registerQueryCancellationCallback(request.getScanContext()::cancel);
+        }
         List<ConnectorScanRange> ranges = executeWithProfileFinalization(
                 () -> readMetadata(() -> onPluginClassLoader(scanProvider,
                         () -> scanProvider.planScan(connectorSession, request))),
                 () -> collectAndAppendConnectorScanProfiles(scanProvider));
+
+        // Eager planning may issue credentials after prepareScanRangeParams populated the table
+        // defaults. Keep this map private to the scan, including on a statement memo hit.
+        Map<String, String> overrides = request.getScanContext().getStorageCredentialOverrides();
+        if (!overrides.isEmpty()) {
+            Map<String, String> storage = params.isSetProperties()
+                    ? new HashMap<>(params.getProperties()) : new HashMap<>();
+            storage.putAll(overrides);
+            params.setProperties(storage);
+        }
 
         if (variantCompatibilityDeferred) {
             checkVariantBackendCompatibility(

@@ -165,6 +165,31 @@ public class PluginDrivenScanNodeBeSplitTest {
     }
 
     @Test
+    public void eagerCredentialsOverridePreparedParamsOnlyOnTheirScan() throws Exception {
+        SessionVariable variables = new SessionVariable();
+        variables.enableFileCache = false;
+        variables.enableExternalTableBatchMode = false;
+        for (boolean vend : List.of(true, false)) {
+            try (Fixture fixture = new Fixture(variables)) {
+                TFileScanRangeParams params = Deencapsulation.getField(fixture.node, "params");
+                Map<String, String> defaults = Map.of("access", "table", "endpoint", "host");
+                params.setProperties(defaults);
+                fixture.ranges = request -> {
+                    Assertions.assertEquals("table", params.getProperties().get("access"));
+                    if (vend) {
+                        request.getScanContext().setStorageCredentialOverrides(Map.of("access", "scan"));
+                    }
+                    return fileRanges(request, 16 * MB, 16 * MB);
+                };
+                Assertions.assertFalse(placeOnBackends(fixture, variables, 1).isEmpty());
+                Assertions.assertEquals(vend ? "scan" : "table", params.getProperties().get("access"));
+                Assertions.assertEquals("host", params.getProperties().get("endpoint"));
+                Assertions.assertEquals("table", defaults.get("access"));
+            }
+        }
+    }
+
+    @Test
     public void synchronousCoarseRangeIsPlacedOnBothBackends() throws Exception {
         SessionVariable variables = new SessionVariable();
         variables.enableFileCache = false;
