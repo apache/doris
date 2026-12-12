@@ -219,9 +219,10 @@ public class AuditLoader extends Plugin implements AuditPlugin {
         if (LOG.isDebugEnabled()) {
             LOG.debug("receive audit event with stmt: {}", stmt);
         }
-        // stmt is the last (and only free-text) column; sanitize it too so a statement carrying
-        // raw 0x1F/0x1E cannot truncate its own row and forge a following one.
-        appendLastField(logBuffer, stmt);
+        // Sanitize the statement before appending the new numeric columns after the legacy schema.
+        appendField(logBuffer, stmt);
+        logBuffer.append(event.spillWriteBytesToRemoteStorage).append(AUDIT_TABLE_COL_SEPARATOR);
+        appendLastField(logBuffer, event.spillReadBytesFromRemoteStorage);
     }
 
     /**
@@ -236,13 +237,9 @@ public class AuditLoader extends Plugin implements AuditPlugin {
         logBuffer.append(sanitizeField(value)).append(AUDIT_TABLE_COL_SEPARATOR);
     }
 
-    /**
-     * Append the final string column of a row: sanitize the value (same reason as {@link
-     * #appendField}) and terminate the row with the line delimiter. Every string column is written
-     * through {@code appendField}/{@code appendLastField} so none can bypass the sanitizer.
-     */
-    private static void appendLastField(StringBuilder logBuffer, String value) {
-        logBuffer.append(sanitizeField(value)).append(AUDIT_TABLE_LINE_DELIMITER);
+    /** Append the final numeric column and terminate the row; all strings use {@link #appendField}. */
+    private static void appendLastField(StringBuilder logBuffer, long value) {
+        logBuffer.append(value).append(AUDIT_TABLE_LINE_DELIMITER);
     }
 
     /**

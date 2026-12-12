@@ -624,6 +624,7 @@ public class StreamingInsertTaskAuditTest {
             LogicalPlanAdapter parsedStmt = new LogicalPlanAdapter(
                     new NereidsParser().parseSingle(sql), new StatementContext());
             StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+            Mockito.when(executor.getAuditStatisticsBackendIds()).thenReturn(java.util.Collections.emptySet());
             Mockito.when(executor.getParsedStmt()).thenReturn(parsedStmt);
             Mockito.when(executor.getSummaryProfile()).thenReturn(Mockito.mock(SummaryProfile.class));
             ctx.setExecutor(executor);

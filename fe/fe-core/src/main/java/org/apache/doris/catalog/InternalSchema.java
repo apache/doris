@@ -219,9 +219,13 @@ public class InternalSchema {
                 TypeDef.create(PrimitiveType.STRING), ColumnNullableType.NULLABLE));
         AUDIT_SCHEMA.add(new ColumnDef("compute_group",
                 TypeDef.create(PrimitiveType.STRING), ColumnNullableType.NULLABLE));
-        // Keep stmt as last column. So that in fe.audit.log, it will be easier to get sql string
+        // Keep the legacy audit schema as an ordered prefix for failback to older FEs.
         AUDIT_SCHEMA.add(new ColumnDef("stmt",
                 TypeDef.create(PrimitiveType.STRING), ColumnNullableType.NULLABLE));
+        AUDIT_SCHEMA.add(new ColumnDef("spill_write_bytes_to_remote_storage",
+                TypeDef.create(PrimitiveType.BIGINT), ColumnNullableType.NULLABLE));
+        AUDIT_SCHEMA.add(new ColumnDef("spill_read_bytes_from_remote_storage",
+                TypeDef.create(PrimitiveType.BIGINT), ColumnNullableType.NULLABLE));
     }
 
     // Get copied schema for statistic table

@@ -406,6 +406,9 @@ public:
     }
 
     void init_spill_write_counters() {
+        ADD_COUNTER_WITH_LEVEL(Base::custom_profile(), "SpillRemoteUploadBytes", TUnit::BYTES, 1);
+        ADD_TIMER_WITH_LEVEL(Base::custom_profile(), "SpillRemoteUploadTime", 1);
+        ADD_TIMER_WITH_LEVEL(Base::custom_profile(), "SpillRemoteUploadWaitTime", 1);
         _spill_write_file_timer =
                 ADD_TIMER_WITH_LEVEL(Base::custom_profile(), "SpillWriteFileTime", 1);
 
@@ -424,6 +427,7 @@ public:
     }
 
     void init_spill_read_counters() {
+        ADD_COUNTER_WITH_LEVEL(Base::custom_profile(), "SpillRemoteReadRequests", TUnit::UNIT, 1);
         // Spill read counters
         _spill_read_file_time =
                 ADD_TIMER_WITH_LEVEL(Base::custom_profile(), "SpillReadFileTime", 1);
@@ -762,6 +766,9 @@ public:
     }
 
     void init_spill_counters() {
+        ADD_COUNTER_WITH_LEVEL(Base::custom_profile(), "SpillRemoteUploadBytes", TUnit::BYTES, 1);
+        ADD_TIMER_WITH_LEVEL(Base::custom_profile(), "SpillRemoteUploadTime", 1);
+        ADD_TIMER_WITH_LEVEL(Base::custom_profile(), "SpillRemoteUploadWaitTime", 1);
         _spill_write_file_total_count = ADD_COUNTER_WITH_LEVEL(
                 Base::custom_profile(), "SpillWriteFileTotalCount", TUnit::UNIT, 1);
         _spill_write_file_total_size = ADD_COUNTER_WITH_LEVEL(

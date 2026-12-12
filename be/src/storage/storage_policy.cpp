@@ -137,8 +137,10 @@ void clear_storage_resource() {
 
 std::vector<std::pair<std::string, int64_t>> get_storage_resource_ids() {
     std::vector<std::pair<std::string, int64_t>> res;
-    res.reserve(s_storage_resource_mgr.map.size());
+    // Vault refresh can update the map while a spill writer selects a filesystem. The size
+    // used for reservation is shared state too, not only the entries copied below.
     std::lock_guard lock(s_storage_resource_mgr.mtx);
+    res.reserve(s_storage_resource_mgr.map.size());
     for (auto& [id, resource] : s_storage_resource_mgr.map) {
         res.emplace_back(id, resource.second);
     }

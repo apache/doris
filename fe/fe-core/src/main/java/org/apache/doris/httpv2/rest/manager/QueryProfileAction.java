@@ -29,6 +29,7 @@ import org.apache.doris.common.profile.ProfileManager.ProfileElement;
 import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.common.util.HttpURLUtil;
 import org.apache.doris.common.util.NetUtils;
+import org.apache.doris.common.util.QueryStatisticsFormatter;
 import org.apache.doris.httpv2.controller.BaseController.ActionAuthorizationInfo;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 import org.apache.doris.httpv2.rest.RestBaseController;
@@ -107,6 +108,7 @@ public class QueryProfileAction extends RestBaseController {
     private static final String INSTANCE_ID = "instance_id";
 
     private static final String FRONTEND = "Frontend";
+    private static final String INCLUDE_REMOTE_SPILL = "include_remote_spill";
 
     public static final ImmutableList<String> QUERY_TITLE_NAMES = new ImmutableList.Builder<String>().add(QUERY_ID)
             .add(NODE).add(USER).add(DEFAULT_DB).add(SQL_STATEMENT).add(QUERY_TYPE).add(START_TIME).add(END_TIME)
@@ -216,6 +218,51 @@ public class QueryProfileAction extends RestBaseController {
         }
 
         return ResponseEntityBuilder.ok(new NodeAction.NodeInfo(QUERY_TITLE_NAMES, queries));
+    }
+
+    static NodeAction.NodeInfo currentQueryPeerResult(ProcResult result, boolean includeRemoteSpill, String feIp) {
+        // Old aggregators concatenate rows under their own titles. Preserve that request's
+        // legacy width; only upgraded aggregators opt into the appended remote columns.
+        List<String> titles = Lists.newArrayList(result.getColumnNames());
+        if (!includeRemoteSpill) {
+            titles = Lists.newArrayList(titles.subList(0, titles.size() - 2));
+        }
+        List<List<String>> rows = Lists.newArrayListWithCapacity(result.getRows().size());
+        for (List<String> row : result.getRows()) {
+            List<String> values = Lists.newArrayList(row.subList(0, titles.size()));
+            values.add(0, feIp);
+            rows.add(values);
+        }
+        titles.add(0, FRONTEND);
+        return new NodeAction.NodeInfo(titles, rows);
+    }
+
+    // FE versions can differ during a rolling upgrade. Match columns by name rather than
+    // concatenating rows by position; older FEs have neither remote-spill column.
+    static List<List<String>> normalizeCurrentQueryRows(NodeAction.NodeInfo nodeInfo) {
+        List<String> localTitles = Lists.newArrayList(CurrentQueryStatisticsProcDir.TITLE_NAMES);
+        localTitles.add(0, FRONTEND);
+        List<Integer> indexes = Lists.newArrayListWithCapacity(localTitles.size());
+        for (String title : localTitles) {
+            int index = nodeInfo.getColumnNames().indexOf(title);
+            if (index < 0 && !title.equals("SpillWriteBytesToRemoteStorage")
+                    && !title.equals("SpillReadBytesFromRemoteStorage")) {
+                throw new IllegalArgumentException("missing current-query column: " + title);
+            }
+            indexes.add(index);
+        }
+        List<List<String>> normalized = Lists.newArrayListWithCapacity(nodeInfo.getRows().size());
+        for (List<String> row : nodeInfo.getRows()) {
+            if (row.size() != nodeInfo.getColumnNames().size()) {
+                throw new IllegalArgumentException("current-query row width does not match column names");
+            }
+            List<String> values = Lists.newArrayListWithCapacity(localTitles.size());
+            for (int index : indexes) {
+                values.add(index < 0 ? QueryStatisticsFormatter.getScanBytes(0) : row.get(index));
+            }
+            normalized.add(values);
+        }
+        return normalized;
     }
 
     // Returns the sql for the specified query id.
@@ -477,7 +524,9 @@ public class QueryProfileAction extends RestBaseController {
      */
     @RequestMapping(path = "/current_queries", method = RequestMethod.GET)
     public Object currentQueries(HttpServletRequest request, HttpServletResponse response,
-            @RequestParam(value = IS_ALL_NODE_PARA, required = false, defaultValue = "true") boolean isAllNode) {
+            @RequestParam(value = IS_ALL_NODE_PARA, required = false, defaultValue = "true") boolean isAllNode,
+            @RequestParam(value = INCLUDE_REMOTE_SPILL, required = false, defaultValue = "false")
+                    boolean includeRemoteSpill) {
         ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
         checkAdminAuth(authInfo.userIdentity);
 
@@ -486,6 +535,7 @@ public class QueryProfileAction extends RestBaseController {
             String httpPath = "/rest/v2/manager/query/current_queries";
             Map<String, String> arguments = Maps.newHashMap();
             arguments.put(IS_ALL_NODE_PARA, "false");
+            arguments.put(INCLUDE_REMOTE_SPILL, "true");
             List<List<String>> queries = Lists.newArrayList();
             List<String> dataList = requestAllFe(httpPath, arguments, request.getHeader(NodeAction.AUTHORIZATION),
                     HttpMethod.GET);
@@ -493,7 +543,7 @@ public class QueryProfileAction extends RestBaseController {
                 try {
                     NodeAction.NodeInfo nodeInfo = GsonUtils.GSON.fromJson(data, new TypeToken<NodeAction.NodeInfo>() {
                     }.getType());
-                    queries.addAll(nodeInfo.getRows());
+                    queries.addAll(normalizeCurrentQueryRows(nodeInfo));
                 } catch (Exception e) {
                     LOG.warn("parse query info error: {}", data, e);
                 }
@@ -505,15 +555,8 @@ public class QueryProfileAction extends RestBaseController {
             try {
                 CurrentQueryStatisticsProcDir node = new CurrentQueryStatisticsProcDir();
                 ProcResult result = node.fetchResult();
-                // add frontend info at first column.
-                List<String> titles = Lists.newArrayList(CurrentQueryStatisticsProcDir.TITLE_NAMES);
-                titles.add(0, FRONTEND);
-                List<List<String>> rows = result.getRows();
-                String feIp = FrontendOptions.getLocalHostAddress();
-                for (List<String> row : rows) {
-                    row.add(0, feIp);
-                }
-                return ResponseEntityBuilder.ok(new NodeAction.NodeInfo(titles, rows));
+                return ResponseEntityBuilder.ok(currentQueryPeerResult(result, includeRemoteSpill,
+                        FrontendOptions.getLocalHostAddress()));
             } catch (AnalysisException e) {
                 return ResponseEntityBuilder.badRequest(e.getMessage());
             }
@@ -597,6 +640,8 @@ public class QueryProfileAction extends RestBaseController {
         public long scanBytesFromRemoteStorage;
         public long spillWriteBytesToLocalStorage;
         public long spillReadBytesFromLocalStorage;
+        public long spillWriteBytesToRemoteStorage;
+        public long spillReadBytesFromRemoteStorage;
 
         public QueryStatistics(TQueryStatistics queryStatistics) {
             this.scanRows = queryStatistics.getScanRows();
@@ -611,6 +656,8 @@ public class QueryProfileAction extends RestBaseController {
             this.scanBytesFromRemoteStorage = queryStatistics.getScanBytesFromRemoteStorage();
             this.spillWriteBytesToLocalStorage = queryStatistics.getSpillWriteBytesToLocalStorage();
             this.spillReadBytesFromLocalStorage = queryStatistics.getSpillReadBytesFromLocalStorage();
+            this.spillWriteBytesToRemoteStorage = queryStatistics.getSpillWriteBytesToRemoteStorage();
+            this.spillReadBytesFromRemoteStorage = queryStatistics.getSpillReadBytesFromRemoteStorage();
         }
     }
 }

@@ -26,6 +26,7 @@
 #include "core/block/block.h"
 #include "core/data_type/data_type_number.h"
 #include "exec/partitioner/partitioner.h"
+#include "exec/spill/local_spill_data_dir.h"
 #include "exec/spill/spill_file.h"
 #include "exec/spill/spill_file_manager.h"
 #include "exec/spill/spill_file_reader.h"
@@ -35,12 +36,14 @@
 #include "runtime/runtime_profile.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "util/uid_util.h"
 
 namespace doris {
 
 class SpillRepartitionerTest : public testing::Test {
 protected:
     void SetUp() override {
+        _saved_spill_file_manager = ExecEnv::GetInstance()->_spill_file_mgr;
         _runtime_state = std::make_unique<MockRuntimeState>();
 
         // Profile hierarchy required by SpillFileWriter / SpillFileReader:
@@ -54,7 +57,8 @@ protected:
         _common_profile->AddHighWaterMarkCounter("MemoryUsage", TUnit::BYTES, "", 1);
         ADD_TIMER_WITH_LEVEL(_common_profile.get(), "ExecTime", 1);
 
-        ADD_TIMER_WITH_LEVEL(_custom_profile.get(), "SpillTotalTime", 1);
+        // Reuse the production initializers so the registered names cannot drift from
+        // what SpillFileReader/SpillFileWriter look up.
         ADD_TIMER_WITH_LEVEL(_custom_profile.get(), "SpillWriteTime", 1);
         ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillWriteTaskWaitInQueueCount", TUnit::UNIT,
                                1);
@@ -64,41 +68,60 @@ protected:
         ADD_TIMER_WITH_LEVEL(_custom_profile.get(), "SpillWriteSerializeBlockTime", 1);
         ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillWriteBlockCount", TUnit::UNIT, 1);
         ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillWriteBlockBytes", TUnit::BYTES, 1);
-        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillWriteFileBytes", TUnit::BYTES, 1);
         ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillWriteRows", TUnit::UNIT, 1);
+        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillRemoteUploadBytes", TUnit::BYTES, 1);
+        ADD_TIMER_WITH_LEVEL(_custom_profile.get(), "SpillRemoteUploadTime", 1);
+        ADD_TIMER_WITH_LEVEL(_custom_profile.get(), "SpillRemoteUploadWaitTime", 1);
+        ADD_TIMER_WITH_LEVEL(_custom_profile.get(), "SpillRecoverTime", 1);
+        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillReadTaskWaitInQueueCount", TUnit::UNIT,
+                               1);
+        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillReadTaskCount", TUnit::UNIT, 1);
+        ADD_TIMER_WITH_LEVEL(_custom_profile.get(), "SpillReadTaskWaitInQueueTime", 1);
         ADD_TIMER_WITH_LEVEL(_custom_profile.get(), "SpillReadFileTime", 1);
         ADD_TIMER_WITH_LEVEL(_custom_profile.get(), "SpillReadDeserializeBlockTime", 1);
         ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillReadBlockCount", TUnit::UNIT, 1);
-        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillReadBlockBytes", TUnit::UNIT, 1);
-        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillReadFileBytes", TUnit::UNIT, 1);
+        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillReadBlockBytes", TUnit::BYTES, 1);
+        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillReadFileBytes", TUnit::BYTES, 1);
         ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillReadRows", TUnit::UNIT, 1);
         ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillReadFileCount", TUnit::UNIT, 1);
+        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillRemoteReadRequests", TUnit::UNIT, 1);
+
+        // Source-only extras, see PipelineXSpillLocalState::init_spill_{write,read}_counters.
+        ADD_TIMER_WITH_LEVEL(_custom_profile.get(), "SpillTotalTime", 1);
+        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillWriteFileBytes", TUnit::BYTES, 1);
         ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillWriteFileTotalCount", TUnit::UNIT, 1);
-        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillWriteFileCurrentCount", TUnit::UNIT, 1);
-        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillWriteFileCurrentBytes", TUnit::UNIT, 1);
+        ADD_COUNTER_WITH_LEVEL(_custom_profile.get(), "SpillWriteFileCurrentBytes", TUnit::BYTES,
+                               1);
 
         _profile->add_child(_custom_profile.get(), true);
         _profile->add_child(_common_profile.get(), true);
 
-        _spill_dir = "./ut_dir/spill_repartitioner_test";
-        auto spill_data_dir = std::make_unique<SpillDataDir>(_spill_dir, 256L * 1024 * 1024);
+        _spill_dir = "./ut_dir/SpillRepartitionerTest/" + UniqueId::gen_uid().to_string();
+        auto spill_data_dir = std::make_unique<LocalSpillDataDir>(_spill_dir, 256L * 1024 * 1024);
         auto st = io::global_local_filesystem()->create_directory(spill_data_dir->path(), false);
         ASSERT_TRUE(st.ok()) << st.to_string();
 
         std::unordered_map<std::string, std::unique_ptr<SpillDataDir>> data_map;
         data_map.emplace("test", std::move(spill_data_dir));
-        auto* mgr = new SpillFileManager(std::move(data_map));
-        ExecEnv::GetInstance()->_spill_file_mgr = mgr;
-        st = mgr->init();
+        _owned_spill_file_manager = new SpillFileManager(std::move(data_map));
+        ExecEnv::GetInstance()->_spill_file_mgr = _owned_spill_file_manager;
+        st = _owned_spill_file_manager->init();
         ASSERT_TRUE(st.ok()) << st.to_string();
     }
 
     void TearDown() override {
-        ExecEnv::GetInstance()->spill_file_mgr()->stop();
-        SAFE_DELETE(ExecEnv::GetInstance()->_spill_file_mgr);
+        // SetUp may fail before creating this fixture's manager; never delete the old one.
+        if (_owned_spill_file_manager != nullptr) {
+            _owned_spill_file_manager->stop();
+        }
+        _runtime_state.reset();
+        if (_owned_spill_file_manager != nullptr) {
+            _owned_spill_file_manager->gc(10000);
+            SAFE_DELETE(_owned_spill_file_manager);
+        }
+        ExecEnv::GetInstance()->_spill_file_mgr = _saved_spill_file_manager;
         auto st = io::global_local_filesystem()->delete_directory(_spill_dir);
         (void)st;
-        _runtime_state.reset();
     }
 
     // Write int32 values to a new SpillFile and return it (ready for reading).
@@ -134,6 +157,8 @@ protected:
                                 level);
     }
 
+    SpillFileManager* _saved_spill_file_manager = nullptr;
+    SpillFileManager* _owned_spill_file_manager = nullptr;
     std::unique_ptr<MockRuntimeState> _runtime_state;
     std::unique_ptr<RuntimeProfile> _profile;
     std::unique_ptr<RuntimeProfile> _custom_profile;
