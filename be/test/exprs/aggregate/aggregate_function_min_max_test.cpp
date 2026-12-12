@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstring>
 #include <string>
 
 #include "agent/be_exec_version_manager.h"
@@ -349,10 +350,29 @@ MutableColumnPtr roundtrip_any_value_serialize(const DataTypePtr& type, const IC
     const IColumn* columns[1] = {&input};
     agg_func->add(src_place, columns, 0, arena);
 
+    const size_t upper_bound = type->get_uncompressed_serialized_bytes(input, be_exec_version);
+    std::string expected_payload(upper_bound, '\0');
+    const int64_t expected_payload_bytes =
+            static_cast<int64_t>(type->serialize(input, expected_payload.data(), be_exec_version) -
+                                 expected_payload.data());
+    EXPECT_LT(expected_payload_bytes, static_cast<int64_t>(upper_bound));
+
     auto serialized = ColumnString::create();
     BufferWritable writer(*serialized);
     agg_func->serialize(src_place, writer);
     writer.commit();
+
+    const StringRef raw = serialized->get_data_at(0);
+    EXPECT_EQ(raw.size,
+              sizeof(bool) + sizeof(int64_t) + static_cast<size_t>(expected_payload_bytes));
+    if (raw.size >= sizeof(bool) + sizeof(int64_t)) {
+        bool has_value = false;
+        int64_t encoded_size = 0;
+        memcpy(&has_value, raw.data, sizeof(has_value));
+        memcpy(&encoded_size, raw.data + sizeof(has_value), sizeof(encoded_size));
+        EXPECT_TRUE(has_value);
+        EXPECT_EQ(encoded_size, expected_payload_bytes);
+    }
 
     BufferReadable reader(serialized->get_data_at(0));
     agg_func->deserialize(dst_place, reader, arena);

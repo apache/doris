@@ -2438,37 +2438,84 @@ TEST(BitmapValueTest, dense_v2_reservation_stays_compact) {
 
 TEST(BitmapValueTest, flat_v2_run_ending_at_uint32_max) {
     const auto old_version = config::bitmap_serialize_version;
+    const auto old_enable_set = config::enable_set_in_bitmap_value;
     config::bitmap_serialize_version = 2;
+    config::enable_set_in_bitmap_value = false;
 
-    BitmapValue bm;
-    for (uint32_t c = 0; c < 33; ++c) {
-        bm.add(c << 16);
+    // Early-flat case (33 containers + 4-ID run ending at UINT32_MAX).
+    {
+        BitmapValue bm;
+        for (uint32_t c = 0; c < 33; ++c) {
+            bm.add(c << 16);
+        }
+        bm.add(UINT32_MAX - 3);
+        bm.add(UINT32_MAX - 2);
+        bm.add(UINT32_MAX - 1);
+        bm.add(UINT32_MAX);
+        bm.optimize();
+
+        std::string serialized;
+        bm.write(serialized);
+        ASSERT_GE(serialized.size(), 2);
+        EXPECT_EQ(static_cast<unsigned char>(serialized[0]), BitmapTypeCode::BITMAP32_V2);
+        EXPECT_EQ(serialized[1], 1); // v2 flat uint32_t[] tag
+
+        const size_t bound = bm.getSizeInBytes();
+        std::string buf(bound + 8, '\xaa');
+        const size_t written = bm.write_to(buf.data());
+        EXPECT_EQ(written, serialized.size());
+        EXPECT_EQ(std::string_view(buf.data(), written), serialized);
+        EXPECT_EQ(std::string_view(buf.data() + bound, 8), std::string(8, '\xaa'));
+
+        BitmapValue decoded;
+        ASSERT_EQ(decoded.deserialize_with_size(serialized.data()), written);
+        EXPECT_EQ(decoded.cardinality(), 37);
+        EXPECT_TRUE(decoded.contains(0));
+        EXPECT_TRUE(decoded.contains(32U << 16));
+        EXPECT_TRUE(decoded.contains(UINT32_MAX - 3));
+        EXPECT_TRUE(decoded.contains(UINT32_MAX));
     }
-    bm.add(UINT32_MAX - 3);
-    bm.add(UINT32_MAX - 2);
-    bm.add(UINT32_MAX - 1);
-    bm.add(UINT32_MAX);
-    bm.optimize();
 
-    std::string serialized;
-    bm.write(serialized);
-    ASSERT_GE(serialized.size(), 2);
-    EXPECT_EQ(static_cast<unsigned char>(serialized[0]), BitmapTypeCode::BITMAP32_V2);
-    EXPECT_EQ(serialized[1], 1); // v2 flat uint32_t[] tag
+    // Post-portable fallback case: 5 containers (threshold=55 B < flat=68 B < portable=75 B).
+    {
+        BitmapValue fallback_bm;
+        for (uint32_t c = 0; c < 4; ++c) {
+            const uint32_t base = c << 16;
+            fallback_bm.add(base + 1);
+            fallback_bm.add(base + 3);
+            fallback_bm.add(base + 5);
+        }
+        fallback_bm.add(UINT32_MAX - 3);
+        fallback_bm.add(UINT32_MAX - 2);
+        fallback_bm.add(UINT32_MAX - 1);
+        fallback_bm.add(UINT32_MAX);
+        fallback_bm.optimize();
+        ASSERT_EQ(BitmapValue::BITMAP, fallback_bm._type);
 
-    std::string buf(bm.getSizeInBytes() + 8, '\xaa');
-    const size_t written = bm.write_to(buf.data());
-    EXPECT_EQ(written, serialized.size());
-    EXPECT_EQ(std::string_view(buf.data(), written), serialized);
+        std::string serialized;
+        fallback_bm.write(serialized);
+        EXPECT_EQ(serialized.size(), 1 + 1 + sizeof(uint32_t) + 16 * sizeof(uint32_t));
+        EXPECT_EQ(static_cast<unsigned char>(serialized[0]), BitmapTypeCode::BITMAP32_V2);
+        EXPECT_EQ(serialized[1], 1); // v2 flat uint32_t[] tag
 
-    BitmapValue decoded;
-    ASSERT_EQ(decoded.deserialize_with_size(serialized.data()), written);
-    EXPECT_EQ(decoded.cardinality(), 37);
-    EXPECT_TRUE(decoded.contains(0));
-    EXPECT_TRUE(decoded.contains(32U << 16));
-    EXPECT_TRUE(decoded.contains(UINT32_MAX - 3));
-    EXPECT_TRUE(decoded.contains(UINT32_MAX));
+        const size_t bound = fallback_bm.getSizeInBytes();
+        std::string buf(bound + 8, '\xaa');
+        const size_t written = fallback_bm.write_to(buf.data());
+        EXPECT_EQ(written, serialized.size());
+        EXPECT_LE(written, bound);
+        EXPECT_EQ(std::string_view(buf.data(), written), serialized);
+        EXPECT_EQ(std::string_view(buf.data() + bound, 8), std::string(8, '\xaa'));
 
+        BitmapValue decoded;
+        ASSERT_EQ(decoded.deserialize_with_size(serialized.data()), written);
+        EXPECT_EQ(decoded.cardinality(), 16);
+        EXPECT_TRUE(decoded.contains(1));
+        EXPECT_TRUE(decoded.contains((3U << 16) + 5));
+        EXPECT_TRUE(decoded.contains(UINT32_MAX - 3));
+        EXPECT_TRUE(decoded.contains(UINT32_MAX));
+    }
+
+    config::enable_set_in_bitmap_value = old_enable_set;
     config::bitmap_serialize_version = old_version;
 }
 } // namespace doris

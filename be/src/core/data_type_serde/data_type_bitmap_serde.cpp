@@ -168,15 +168,24 @@ Status DataTypeBitMapSerDe::write_column_to_orc(const std::string& timezone, con
                                                 const FormatOptions& options) const {
     auto& col_data = assert_cast<const ColumnBitmap&>(column);
     orc::StringVectorBatch* cur_batch = dynamic_cast<orc::StringVectorBatch*>(orc_col_batch);
+    size_t total_size = 0;
+    for (size_t row_id = start; row_id < end; row_id++) {
+        if (cur_batch->notNull[row_id] == 1) {
+            total_size += col_data.get_element(row_id).getSizeInBytes();
+        }
+    }
+    char* dst = total_size > 0 ? arena.alloc(total_size) : nullptr;
+    size_t offset = 0;
     for (size_t row_id = start; row_id < end; row_id++) {
         if (cur_batch->notNull[row_id] == 1) {
             const auto& bitmap = col_data.get_element(row_id);
-            char* dst = arena.alloc(bitmap.getSizeInBytes());
-            const size_t len = bitmap.write_to(dst);
-            cur_batch->data[row_id] = dst;
+            const size_t len = bitmap.write_to(dst + offset);
+            cur_batch->data[row_id] = dst + offset;
             cur_batch->length[row_id] = len;
+            offset += len;
         }
     }
+    DCHECK_LE(offset, total_size);
     cur_batch->numElements = end - start;
     return Status::OK();
 }

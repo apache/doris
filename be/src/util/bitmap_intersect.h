@@ -56,9 +56,11 @@ public:
 
 template <>
 inline char* Helper::write_to<VecDateTimeValue>(const VecDateTimeValue& v, char* dest) {
-    *(int64_t*)dest = v.to_int64_datetime_packed();
+    int64_t packed_time = v.to_int64_datetime_packed();
+    memcpy(dest, &packed_time, DATETIME_PACKED_TIME_BYTE_SIZE);
     dest += DATETIME_PACKED_TIME_BYTE_SIZE;
-    *(int*)dest = v.type();
+    int type = v.type();
+    memcpy(dest, &type, DATETIME_TYPE_BYTE_SIZE);
     dest += DATETIME_TYPE_BYTE_SIZE;
     return dest;
 }
@@ -73,7 +75,8 @@ inline char* Helper::write_to<DecimalV2Value>(const DecimalV2Value& v, char* des
 
 template <>
 inline char* Helper::write_to<StringRef>(const StringRef& v, char* dest) {
-    *(int32_t*)dest = cast_set<int32_t>(v.size);
+    int32_t size = cast_set<int32_t>(v.size);
+    memcpy(dest, &size, sizeof(size));
     dest += 4;
     memcpy(dest, v.data, v.size);
     dest += v.size;
@@ -82,7 +85,8 @@ inline char* Helper::write_to<StringRef>(const StringRef& v, char* dest) {
 
 template <>
 inline char* Helper::write_to<std::string>(const std::string& v, char* dest) {
-    *(uint32_t*)dest = cast_set<uint32_t>(v.size());
+    uint32_t size = cast_set<uint32_t>(v.size());
+    memcpy(dest, &size, sizeof(size));
     dest += 4;
     memcpy(dest, v.c_str(), v.size());
     dest += v.size();
@@ -122,9 +126,13 @@ inline void Helper::read_from<BitmapValue>(const char** src, BitmapValue* result
 
 template <>
 inline void Helper::read_from<VecDateTimeValue>(const char** src, VecDateTimeValue* result) {
-    result->from_packed_time(*(int64_t*)(*src));
+    int64_t packed_time = 0;
+    memcpy(&packed_time, *src, DATETIME_PACKED_TIME_BYTE_SIZE);
+    result->from_packed_time(packed_time);
     *src += DATETIME_PACKED_TIME_BYTE_SIZE;
-    if (*(int*)(*src) == TIME_DATE) {
+    int type = 0;
+    memcpy(&type, *src, DATETIME_TYPE_BYTE_SIZE);
+    if (type == TIME_DATE) {
         result->cast_to_date();
     }
     *src += DATETIME_TYPE_BYTE_SIZE;
@@ -140,7 +148,8 @@ inline void Helper::read_from<DecimalV2Value>(const char** src, DecimalV2Value* 
 
 template <>
 inline void Helper::read_from<StringRef>(const char** src, StringRef* result) {
-    int32_t length = *(int32_t*)(*src);
+    int32_t length = 0;
+    memcpy(&length, *src, sizeof(length));
     *src += 4;
     *result = StringRef((char*)*src, length);
     *src += length;
@@ -148,7 +157,8 @@ inline void Helper::read_from<StringRef>(const char** src, StringRef* result) {
 
 template <>
 inline void Helper::read_from<std::string>(const char** src, std::string* result) {
-    int32_t length = *(int32_t*)(*src);
+    int32_t length = 0;
+    memcpy(&length, *src, sizeof(length));
     *src += 4;
     *result = std::string((char*)*src, length);
     *src += length;
@@ -241,8 +251,8 @@ public:
 
     void deserialize(const char* src) {
         const char* reader = src;
-        int32_t bitmaps_size = *(int32_t*)reader;
-        reader += 4;
+        int32_t bitmaps_size = 0;
+        detail::Helper::read_from(&reader, &bitmaps_size);
         for (int32_t i = 0; i < bitmaps_size; i++) {
             T key;
             detail::Helper::read_from(&reader, &key);
@@ -320,8 +330,8 @@ public:
 
     void deserialize(const char* src) {
         const char* reader = src;
-        int32_t bitmaps_size = *(int32_t*)reader;
-        reader += 4;
+        int32_t bitmaps_size = 0;
+        detail::Helper::read_from(&reader, &bitmaps_size);
         for (int32_t i = 0; i < bitmaps_size; i++) {
             std::string key;
             detail::Helper::read_from(&reader, &key);

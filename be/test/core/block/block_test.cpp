@@ -737,13 +737,13 @@ TEST(BlockTest, SerializeCompactBitmapBatch) {
                   std::make_shared<DataTypeArray>(make_nullable(bitmap_type)), "a"});
 
     PBlock encoded;
-    size_t allocated = 0;
+    size_t uncompressed_bytes = 0;
     size_t compressed = 0;
     int64_t time = 0;
-    ASSERT_TRUE(block.serialize(BeExecVersionManager::get_newest_version(), &encoded, &allocated,
-                                &compressed, &time, segment_v2::LZ4)
+    ASSERT_TRUE(block.serialize(BeExecVersionManager::get_newest_version(), &encoded,
+                                &uncompressed_bytes, &compressed, &time, segment_v2::LZ4)
                         .ok());
-    EXPECT_GE(allocated, encoded.uncompressed_size());
+    EXPECT_EQ(uncompressed_bytes, encoded.uncompressed_size());
     EXPECT_LT(encoded.uncompressed_size(), source.getSizeInBytes());
     EXPECT_EQ(bitmaps->get_element(0).getSizeInBytes(), source.getSizeInBytes());
 
