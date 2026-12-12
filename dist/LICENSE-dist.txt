@@ -1445,6 +1445,10 @@ Revised BSD -- licenses/LICENSE-JSch.txt
     * JSch:
         - com.jcraft:jsch:0.1.51 (http://www.jcraft.com/jsch/)
 
+Revised BSD and ISC -- licenses/LICENSE-JSch-mwiede.txt
+    * JSch, including JZlib and jBCrypt:
+        - com.github.mwiede:jsch:2.28.8 (https://github.com/mwiede/jsch)
+
 Sun Binary Code License Agreement -- licenses/LICENSE-jta.txt
     * Java Transaction API:
         - javax.transaction:jta:1.1 (http://java.sun.com/products/jta)
