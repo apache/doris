@@ -20,6 +20,7 @@ package org.apache.doris.qe;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.Status;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.qe.protocol.ProtocolAdapter;
 
@@ -127,6 +128,28 @@ public class ConnectContextChangeUserTest {
             finishLookup.countDown();
             stop(workers);
         }
+    }
+
+    @Test
+    public void formerOwnerCannotKillAfterChangeUser() {
+        String formerOwner = ctx.getQualifiedUser();
+        ctx.runCommand(() -> Assertions.assertTrue(ctx.changeUser(BOB, "").isEmpty()));
+        StmtExecutor current = Mockito.mock(StmtExecutor.class);
+        ctx.runCommand(() -> {
+            ctx.setExecutor(current);
+            Assertions.assertFalse(ctx.killIfOwnedBy(formerOwner, false));
+            Assertions.assertFalse(ctx.killIfOwnedBy(formerOwner, true));
+            Mockito.verifyNoInteractions(current);
+            Assertions.assertFalse(ctx.isClosingOrClosed());
+            Assertions.assertEquals(1, count(BOB));
+
+            Assertions.assertTrue(ctx.killIfOwnedBy(BOB.getQualifiedUser(), false));
+            Mockito.verify(current).cancel(Mockito.any(Status.class));
+            Assertions.assertFalse(ctx.isClosingOrClosed());
+            Assertions.assertTrue(ctx.killIfOwnedBy(BOB.getQualifiedUser(), true));
+            Assertions.assertTrue(ctx.isClosingOrClosed());
+            Assertions.assertEquals(0, count(BOB));
+        });
     }
 
     @Test

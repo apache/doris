@@ -48,9 +48,11 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 
 class SessionContextRequestTest {
+    private final AutoCloseConnectContext scope = new AutoCloseConnectContext();
+
     @AfterEach
     void clearContext() {
-        ConnectContext.remove();
+        scope.close();
     }
 
     @Test
@@ -99,12 +101,13 @@ class SessionContextRequestTest {
         Mockito.when(planner.getQueryOptions()).thenReturn(context.getSessionVariable().toThrift());
         ShortCircuitQueryContext shortCircuit =
                 new ShortCircuitQueryContext(planner, null, context.getSessionVariable().getLcTimeNames());
-        PointQueryExecutor executor = new PointQueryExecutor(shortCircuit, 1024);
         for (MysqlCommand command : new MysqlCommand[] {MysqlCommand.COM_QUERY, MysqlCommand.COM_STMT_EXECUTE}) {
             context.command = command;
             for (boolean full : new boolean[] {true, false, true}) {
                 for (String locale : new String[] {"zh_CN", "en_US", "zh_CN"}) {
                     context.getSessionVariable().setLcTimeNames(locale);
+                    PointQueryExecutor executor = new PointQueryExecutor(shortCircuit,
+                            context.getSessionVariable(), command == MysqlCommand.COM_STMT_EXECUTE);
                     InternalService.PTabletKeyLookupRequest request = Deencapsulation.invoke(
                             executor, "buildLookupRequest", full);
                     request = InternalService.PTabletKeyLookupRequest.parseFrom(request.toByteArray());
@@ -126,8 +129,7 @@ class SessionContextRequestTest {
     }
 
     private ConnectContext newContext(String locale) {
-        ConnectContext context = new ConnectContext();
-        context.setThreadLocalInfo();
+        ConnectContext context = scope.connectContext;
         context.setQueryId(new TUniqueId(1, 2));
         context.getSessionVariable().setLcTimeNames(locale);
         return context;

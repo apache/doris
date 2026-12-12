@@ -197,6 +197,11 @@ public class DescribeCommand extends ShowCommand {
 
     @Override
     public ShowResultSet doRun(ConnectContext ctx, StmtExecutor executor) throws Exception {
+        // Temporary table resolution, schema readers and column authorization use the bound session.
+        return ctx.withThreadLocal(() -> describe(ctx));
+    }
+
+    private ShowResultSet describe(ConnectContext ctx) throws Exception {
         if (dbTableName != null) {
             dbTableName.analyze(ctx.getNameSpaceContext());
             CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalogOrAnalysisException(dbTableName.getCtl());

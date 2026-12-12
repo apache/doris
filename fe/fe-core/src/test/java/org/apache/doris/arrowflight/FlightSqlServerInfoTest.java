@@ -19,6 +19,7 @@ package org.apache.doris.arrowflight;
 
 import org.apache.doris.arrowflight.sessions.FlightSessionsManager;
 import org.apache.doris.common.Version;
+import org.apache.doris.qe.ConnectContext;
 
 import org.apache.arrow.flight.FlightClient;
 import org.apache.arrow.flight.FlightInfo;
@@ -74,6 +75,8 @@ public class FlightSqlServerInfoTest {
     private static Map<Integer, Object> readSqlInfo(SqlInfo... requestedInfo) throws Exception {
         Location location = Location.forGrpcInsecure("127.0.0.1", 0);
         FlightSessionsManager sessions = Mockito.mock(FlightSessionsManager.class);
+        ConnectContext ctx = Mockito.mock(ConnectContext.class);
+        Mockito.when(sessions.getConnectContext(Mockito.anyString())).thenReturn(ctx);
         try (DorisFlightSqlProducer producer = new DorisFlightSqlProducer(location, sessions);
                 RootAllocator allocator = new RootAllocator();
                 FlightServer server = FlightServer.builder(allocator, location, producer).build().start();
@@ -95,7 +98,9 @@ public class FlightSqlServerInfoTest {
                     }
                 }
             }
-            Mockito.verifyNoInteractions(sessions);
+            Mockito.verify(sessions, Mockito.times(2)).getConnectContext(Mockito.anyString());
+            Mockito.verify(ctx, Mockito.times(2)).isClosingOrClosed();
+            Mockito.verifyNoMoreInteractions(ctx);
             return values;
         }
     }

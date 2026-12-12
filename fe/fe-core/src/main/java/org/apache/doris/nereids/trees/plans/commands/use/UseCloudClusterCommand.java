@@ -90,7 +90,7 @@ public class UseCloudClusterCommand extends Command implements NoForward {
         if (Strings.isNullOrEmpty(cluster)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_NO_CLUSTER_ERROR);
         }
-        if (!Env.getCurrentEnv().getAccessManager().checkCloudPriv(ctx.getCurrentUserIdentity(),
+        if (!Env.getCurrentEnv().getAccessManager().checkCloudPriv(ctx,
                 cluster, PrivPredicate.USAGE, ResourceTypeEnum.CLUSTER)) {
             throw new AnalysisException("USAGE denied to user '" + ctx.getQualifiedUser()
                 + "'@'" + ctx.getRemoteIP()
@@ -105,15 +105,14 @@ public class UseCloudClusterCommand extends Command implements NoForward {
             return;
         }
         if (!Env.getCurrentEnv().getAccessManager()
-                .checkDbPriv(ctx, getAuthCatalogName(), database,
-                        PrivPredicate.SHOW)) {
+                .checkDbPriv(ctx, getAuthCatalogName(ctx), database, PrivPredicate.SHOW)) {
             ErrorReport.reportAnalysisException(ErrorCode.ERR_DBACCESS_DENIED_ERROR,
                     ctx.getQualifiedUser(), database);
         }
     }
 
-    public String getAuthCatalogName() {
-        return catalogName == null ? ConnectContext.get().getDefaultCatalog() : catalogName;
+    public String getAuthCatalogName(ConnectContext ctx) {
+        return catalogName == null ? ctx.getDefaultCatalog() : catalogName;
     }
 
     private void handleUseCloudClusterCommand(ConnectContext context) throws AnalysisException {

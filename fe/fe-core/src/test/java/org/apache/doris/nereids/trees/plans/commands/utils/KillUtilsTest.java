@@ -78,7 +78,6 @@ public class KillUtilsTest {
         // Setup basic expectations
         Mockito.when(mockCtx.getConnectScheduler()).thenReturn(mockScheduler);
         Mockito.when(mockCtx.getState()).thenReturn(mockState);
-        Mockito.when(mockKillCtx.getQualifiedUser()).thenReturn("test_user");
         Mockito.when(mockCtx.getQualifiedUser()).thenReturn("test_user");
 
         // Mock static methods
@@ -135,8 +134,9 @@ public class KillUtilsTest {
     public void testKillQueryOnOwnConnectionDoesNotRequestClosure() throws DdlException {
         int connectionId = 123;
         Mockito.when(mockScheduler.getContext(connectionId)).thenReturn(mockCtx);
+        Mockito.when(mockCtx.killIfOwnedBy("test_user", false)).thenReturn(true);
         KillUtils.killByConnectionId(mockCtx, false, connectionId);
-        Mockito.verify(mockCtx).kill(false);
+        Mockito.verify(mockCtx).killIfOwnedBy("test_user", false);
         Mockito.verify(mockCtx, Mockito.never()).requestClose(Mockito.any());
         Mockito.verify(mockState).setOk();
     }
@@ -147,13 +147,13 @@ public class KillUtilsTest {
 
         // Mock different context but same user
         Mockito.when(mockScheduler.getContext(connectionId)).thenReturn(mockKillCtx);
-        Mockito.when(mockKillCtx.getQualifiedUser()).thenReturn("test_user");
-        Mockito.when(mockCtx.getQualifiedUser()).thenReturn("test_user");
+        Mockito.when(mockKillCtx.killIfOwnedBy("test_user", true)).thenReturn(true);
 
         KillUtils.killByConnectionId(mockCtx, true, connectionId);
 
         // Verify method calls
-        Mockito.verify(mockKillCtx).kill(true);
+        Mockito.verify(mockKillCtx).killIfOwnedBy("test_user", true);
+        Mockito.verifyNoInteractions(mockAccessManager);
         Mockito.verify(mockState).setOk();
     }
 
@@ -163,7 +163,6 @@ public class KillUtilsTest {
 
         // Mock different context with different user but admin privilege
         Mockito.when(mockScheduler.getContext(connectionId)).thenReturn(mockKillCtx);
-        Mockito.when(mockKillCtx.getQualifiedUser()).thenReturn("other_user");
         Mockito.when(mockCtx.getQualifiedUser()).thenReturn("admin_user");
         Mockito.when(mockAccessManager.checkGlobalPriv(mockCtx, PrivPredicate.ADMIN)).thenReturn(true);
 
@@ -180,7 +179,6 @@ public class KillUtilsTest {
 
         // Mock different context with different user and no admin privilege
         Mockito.when(mockScheduler.getContext(connectionId)).thenReturn(mockKillCtx);
-        Mockito.when(mockKillCtx.getQualifiedUser()).thenReturn("other_user");
         Mockito.when(mockCtx.getQualifiedUser()).thenReturn("non_admin_user");
         Mockito.when(mockAccessManager.checkGlobalPriv(mockCtx, PrivPredicate.ADMIN)).thenReturn(false);
 
@@ -191,6 +189,7 @@ public class KillUtilsTest {
 
         Assertions.assertTrue(exception.getMessage().contains(
                 "errCode = 2, detailMessage = You are not owner of thread or query: 123"));
+        Mockito.verify(mockKillCtx, Mockito.never()).kill(Mockito.anyBoolean());
         Assertions.assertTrue(exception.getMessage().contains(String.valueOf(connectionId)));
     }
 

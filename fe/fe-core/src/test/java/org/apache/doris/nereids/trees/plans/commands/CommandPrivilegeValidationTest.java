@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids.trees.plans.commands;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.backup.CatalogMocker;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
@@ -38,14 +39,18 @@ import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.persist.CleanQueryStatsInfo;
 import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.statistics.query.QueryStats;
 import org.apache.doris.statistics.query.QueryStatsUtil;
+import org.apache.doris.statistics.query.StatsDelta;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -298,50 +303,109 @@ public class CommandPrivilegeValidationTest extends TestWithFeService {
     // from CleanQueryStatsCommandTest
     // -------------------------------------------------------------------------
 
-    public void cleanQueryStats_runBefore() throws IOException {
-        connectContext = createDefaultCtx();
-        env = Env.getCurrentEnv();
-        accessControllerManager = env.getAccessManager();
+    private CleanQueryStatsInfo runCleanQueryStats(ConnectContext request, String catalog,
+            CleanQueryStatsCommand command) throws Exception {
+        Env targetEnv = Mockito.spy(Env.getCurrentEnv());
+        Mockito.doNothing().when(targetEnv).cleanQueryStats(Mockito.any(CleanQueryStatsInfo.class));
+        request.setEnv(targetEnv);
+        request.setCurrentUserIdentity(UserIdentity.ROOT);
+        request.changeDefaultCatalog(catalog);
+        try (AutoCloseConnectContext worker = new AutoCloseConnectContext()) {
+            worker.connectContext.changeDefaultCatalog("worker_catalog");
+            command.run(request, null);
+            Assertions.assertSame(worker.connectContext, ConnectContext.get());
+        }
+        ArgumentCaptor<CleanQueryStatsInfo> info = ArgumentCaptor.forClass(CleanQueryStatsInfo.class);
+        Mockito.verify(targetEnv).cleanQueryStats(info.capture());
+        return info.getValue();
     }
 
     @Test
-    public void testAllNormal() throws IOException {
-        cleanQueryStats_runBefore();
-        connectContext.setSkipAuth(true);
-        AccessControllerManager spyAcm = Mockito.spy(accessControllerManager);
-        Mockito.doReturn(true).when(spyAcm).checkGlobalPriv(Mockito.nullable(ConnectContext.class), Mockito.any(PrivPredicate.class));
-        Deencapsulation.setField(env, "accessManager", spyAcm);
-        CleanQueryStatsCommand command = new CleanQueryStatsCommand();
-        Assertions.assertDoesNotThrow(() -> command.validate(connectContext));
+    public void testAllNormal() throws Exception {
+        try (AutoCloseConnectContext request = new AutoCloseConnectContext()) {
+            CleanQueryStatsInfo info = runCleanQueryStats(request.connectContext, internalCtl,
+                    new CleanQueryStatsCommand());
+            Assertions.assertEquals(CleanQueryStatsCommand.Scope.ALL, info.getScope());
+            Assertions.assertEquals(internalCtl, info.getCatalog());
+        }
     }
 
     @Test
     public void testDB() throws Exception {
-        cleanQueryStats_runBefore();
-        connectContext.setDatabase("clean_query_stats_db");
-        connectContext.setSkipAuth(true);
-        AccessControllerManager spyAcm = Mockito.spy(accessControllerManager);
-        Mockito.doReturn(true).when(spyAcm).checkDbPriv(Mockito.nullable(ConnectContext.class), Mockito.anyString(), Mockito.anyString(), Mockito.any(PrivPredicate.class));
-        Deencapsulation.setField(env, "accessManager", spyAcm);
-        CleanQueryStatsCommand command = new CleanQueryStatsCommand("clean_query_stats_db");
-        Assertions.assertDoesNotThrow(() -> command.validate(connectContext));
+        String dbName = "clean_stats_by_db";
+        createDatabase(dbName);
+        try (AutoCloseConnectContext request = new AutoCloseConnectContext()) {
+            CleanQueryStatsInfo info = runCleanQueryStats(request.connectContext, internalCtl,
+                    new CleanQueryStatsCommand(dbName));
+            Assertions.assertEquals(CleanQueryStatsCommand.Scope.DB, info.getScope());
+            Assertions.assertEquals(internalCtl, info.getCatalog());
+            Assertions.assertEquals(dbName, info.getDbName());
+            Assertions.assertNull(info.getTableName());
+        }
     }
 
     @Test
     public void testTbl() throws Exception {
-        cleanQueryStats_runBefore();
-        createDatabase("clean_query_stats_db");
-        createTable("create table clean_query_stats_db.test_tbl\n" + "(k1 int, k2 int)\n"
-                + "duplicate key(k1)\n" + "partition by range(k2)\n" + "(partition p1 values less than(\"10\"))\n"
-                + "distributed by hash(k2) buckets 1\n" + "properties('replication_num' = '1'); ");
-        TableNameInfo tableNameInfo = new TableNameInfo("clean_query_stats_db", "test_tbl");
-        connectContext.setDatabase("clean_query_stats_db");
-        connectContext.setSkipAuth(true);
-        AccessControllerManager spyAcm = Mockito.spy(accessControllerManager);
-        Mockito.doReturn(true).when(spyAcm).checkTblPriv(Mockito.nullable(ConnectContext.class), Mockito.any(TableNameInfo.class), Mockito.any(PrivPredicate.class));
-        Deencapsulation.setField(env, "accessManager", spyAcm);
-        CleanQueryStatsCommand command = new CleanQueryStatsCommand(tableNameInfo);
-        Assertions.assertDoesNotThrow(() -> command.validate(connectContext));
+        String dbName = "clean_query_stats_db";
+        createDatabase(dbName);
+        createTable("CREATE TABLE clean_query_stats_db.t (k1 INT) DISTRIBUTED BY HASH(k1) BUCKETS 1"
+                + " PROPERTIES ('replication_num'='1')");
+        Database database = Env.getCurrentInternalCatalog().getDbOrMetaException(dbName);
+        long permanentId = database.getTableOrMetaException("t").getId();
+        long temporaryId = Env.getCurrentEnv().getNextId();
+        try (AutoCloseConnectContext request = new AutoCloseConnectContext()) {
+            String innerName = Util.generateTempTableInnerName("t");
+            OlapTable temporary = Mockito.mock(OlapTable.class);
+            Mockito.when(temporary.getName()).thenReturn(innerName);
+            Mockito.when(temporary.getId()).thenReturn(temporaryId);
+            Assertions.assertTrue(database.registerTable(temporary));
+            try {
+                TableNameInfo name = new TableNameInfo(internalCtl, dbName, "t");
+                CleanQueryStatsCommand command = new CleanQueryStatsCommand(name);
+                CleanQueryStatsInfo info = runCleanQueryStats(request.connectContext, "other_catalog", command);
+                Assertions.assertEquals(CleanQueryStatsCommand.Scope.TABLE, info.getScope());
+                Assertions.assertEquals(internalCtl, info.getCatalog());
+                Assertions.assertEquals(dbName, info.getDbName());
+                Assertions.assertEquals(innerName, info.getTableName());
+
+                // Replay runs without the session that caused the temporary table to shadow the permanent one.
+                try (AutoCloseConnectContext replay = new AutoCloseConnectContext()) {
+                    Assertions.assertEquals(permanentId, database.getTableOrMetaException("t").getId());
+                    long catalogId = InternalCatalog.INTERNAL_CATALOG_ID;
+                    QueryStats stats = new QueryStats();
+                    stats.addStats(new StatsDelta(catalogId, database.getId(), permanentId, 1L));
+                    stats.addStats(new StatsDelta(catalogId, database.getId(), temporaryId, 1L));
+                    Assertions.assertEquals(1L, stats.getQueryStats(catalogId, database.getId(), temporaryId));
+                    stats.clear(info);
+                    Assertions.assertEquals(1L, stats.getQueryStats(catalogId, database.getId(), permanentId));
+                    Assertions.assertEquals(0L, stats.getQueryStats(catalogId, database.getId(), temporaryId));
+                }
+            } finally {
+                database.unregisterTable(temporaryId);
+            }
+        }
+    }
+
+    @Test
+    void describeResolvesTheRequestersTemporaryTable() throws Exception {
+        ConnectContext requester = super.connectContext;
+        String dbName = "describe_session";
+        requester.withThreadLocal(() -> {
+            createDatabase(dbName);
+            createTable("CREATE TEMPORARY TABLE describe_session.t (request_key INT) DUPLICATE KEY(request_key)"
+                    + " DISTRIBUTED BY HASH(request_key) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+            try (AutoCloseConnectContext worker = new AutoCloseConnectContext()) {
+                worker.connectContext.setCurrentUserIdentity(requester.getCurrentUserIdentity());
+                Database database = Env.getCurrentInternalCatalog().getDbOrMetaException(dbName);
+                Assertions.assertNull(database.getTableNullable("t"));
+                DescribeCommand command = new DescribeCommand(new TableNameInfo(internalCtl, dbName, "t"), false, null);
+                Assertions.assertEquals("request_key", command.doRun(requester, null).getResultRows().get(0).get(0));
+                Assertions.assertSame(worker.connectContext, ConnectContext.get());
+            } finally {
+                dropTable("describe_session.t", true);
+            }
+            return null;
+        });
     }
 
     // -------------------------------------------------------------------------

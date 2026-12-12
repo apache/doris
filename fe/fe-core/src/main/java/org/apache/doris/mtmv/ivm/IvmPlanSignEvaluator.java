@@ -34,8 +34,8 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.util.RelationUtil;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.qe.OriginStatement;
 
 import org.apache.commons.lang3.StringUtils;
 
@@ -147,16 +147,12 @@ public final class IvmPlanSignEvaluator {
     }
 
     private static String computeCanonicalSignature(MTMV mtmv) {
-        ConnectContext previousCtx = ConnectContext.get();
-        try {
-            ConnectContext internalCtx = MTMVPlanUtil.createMTMVContext(
-                    mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK);
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(
+                MTMVPlanUtil.createMTMVContext(mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK))) {
+            ConnectContext internalCtx = scope.connectContext;
             internalCtx.getSessionVariable().setEnableMaterializedViewRewrite(false);
             internalCtx.getSessionVariable().setEnableDmlMaterializedViewRewrite(false);
-            try (StatementContext stmtCtx = new StatementContext(
-                    internalCtx, new OriginStatement(mtmv.getQuerySql(), 0))) {
-                internalCtx.setStatementContext(stmtCtx);
-                stmtCtx.setConnectContext(internalCtx);
+            return StatementContext.withNestedStatement(internalCtx, mtmv.getQuerySql(), stmtCtx -> {
                 stmtCtx.setIvmRewriteContext(Optional.of(IvmRewriteContext.normalize(mtmv)));
                 stmtCtx.setExcludedTriggerTables(mtmv.getExcludedTriggerTables());
 
@@ -170,14 +166,7 @@ public final class IvmPlanSignEvaluator {
                                 "Failed to compute IVM layout signature for materialized view '"
                                         + mtmv.getName() + "'"));
                 return signature.getCanonicalString();
-            }
-        } finally {
-            if (ConnectContext.get() != previousCtx) {
-                ConnectContext.remove();
-                if (previousCtx != null) {
-                    previousCtx.setThreadLocalInfo();
-                }
-            }
+            });
         }
     }
 }

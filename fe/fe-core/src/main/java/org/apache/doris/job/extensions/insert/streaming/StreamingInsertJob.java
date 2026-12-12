@@ -658,7 +658,7 @@ public class StreamingInsertJob extends AbstractJob<StreamingJobSchedulerTask, M
         source = buildConvertedSourceProperties(source);
         try {
             // Prepare resources before entering JobManager's global write lock.
-            StreamingJobUtils.validateAndCreateTables(targetDb, dataSourceType,
+            StreamingJobUtils.validateAndCreateTables(ctx, targetDb, dataSourceType,
                     source, target, updatedTables, addedTables);
             if (dataSourceType == DataSourceType.POSTGRES) {
                 PostgresResourceValidator.ensurePublicationCoversTables(

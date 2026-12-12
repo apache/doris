@@ -178,11 +178,9 @@ public class KillUtils {
         if (ctx == killCtx && killConnection) {
             // Self KILL CONNECTION must finish its response before closing the transport.
             ctx.requestClose(ConnectContext.CloseMode.AFTER_RESPONSE);
-        } else {
-            // Check auth
-            // Only user itself and user with admin priv can kill connection
-            if (!killCtx.getQualifiedUser().equals(ctx.getQualifiedUser())
-                    && !Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
+        } else if (!killCtx.killIfOwnedBy(ctx.getQualifiedUser(), killConnection)) {
+            // Check cross-user privileges outside the target's lifecycle lock.
+            if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
                 ErrorReport.reportDdlException(ErrorCode.ERR_KILL_DENIED_ERROR, connectionId);
             }
             killCtx.kill(killConnection);

@@ -17,12 +17,18 @@
 
 package org.apache.doris.mtmv;
 
+import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.mtmv.ivm.IvmPlanSignEvaluator;
+import org.apache.doris.mysql.privilege.AccessControllerManager;
+import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.rules.RuleType;
+import org.apache.doris.planner.ScanNode;
 import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 
@@ -104,6 +110,45 @@ class MTMVContextLifecycleTest {
         Assertions.assertFalse(parent.isClosingOrClosed());
         Assertions.assertSame(parent, ConnectContext.get());
         Mockito.verify(statement).close();
+    }
+
+    @Test
+    void failedIvmSignaturePlanningClosesPrivateSessionAndRestoresCaller() {
+        Env env = Env.getCurrentEnv();
+        InternalCatalog catalog = env.getInternalCatalog();
+        environment.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
+        Database db = Mockito.mock(Database.class);
+        MTMV mv = Mockito.mock(MTMV.class);
+        AccessControllerManager access = Mockito.mock(AccessControllerManager.class);
+        Mockito.when(env.getAccessManager()).thenReturn(access);
+        Mockito.when(env.getSqlCacheManager()).thenReturn(Mockito.mock(NereidsSqlCacheManager.class));
+        Mockito.when(catalog.getDbNullable("db")).thenReturn(db);
+        Mockito.when(db.getFullName()).thenReturn("db");
+        Mockito.when(db.getTableNullable("mv")).thenReturn(mv);
+        Mockito.when(mv.getName()).thenReturn("mv");
+        Mockito.when(access.checkTblPriv(parent, InternalCatalog.INTERNAL_CATALOG_NAME, "db", "mv", PrivPredicate.SHOW))
+                .thenReturn(true);
+        Mockito.when(mv.isIvm()).thenReturn(true);
+        Mockito.when(mv.getQuerySql()).thenReturn("SELECT 1");
+        Mockito.when(mv.getSessionVariables()).thenReturn(Collections.emptyMap());
+        AtomicReference<ConnectContext> child = new AtomicReference<>();
+        ScanNode scan = Mockito.mock(ScanNode.class);
+        RuntimeException failure = new IllegalStateException("failed to read trigger tables");
+        Mockito.when(mv.getExcludedTriggerTables()).thenAnswer(call -> {
+            ConnectContext active = ConnectContext.get();
+            child.set(active);
+            Assertions.assertNotSame(parent, active);
+            Assertions.assertSame(active, active.getStatementContext().getConnectContext());
+            active.getStatementContext().stopScanNodeAtClose(scan);
+            throw failure;
+        });
+
+        Assertions.assertSame(failure, Assertions.assertThrows(IllegalStateException.class,
+                () -> IvmPlanSignEvaluator.evaluate(parent, "internal.db.mv")));
+        Mockito.verify(scan).stop();
+        Assertions.assertTrue(child.get().isClosingOrClosed());
+        Assertions.assertSame(parent, ConnectContext.get());
+        Assertions.assertFalse(parent.isClosingOrClosed());
     }
 
     @Test

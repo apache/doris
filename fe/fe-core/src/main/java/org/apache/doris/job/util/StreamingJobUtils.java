@@ -503,7 +503,7 @@ public class StreamingJobUtils {
         }
     }
 
-    public static void validateAndCreateTables(String targetDb, DataSourceType sourceType,
+    public static void validateAndCreateTables(ConnectContext ctx, String targetDb, DataSourceType sourceType,
             Map<String, String> properties, Map<String, String> targetProperties,
             List<String> updatedTables, List<String> addedTables) throws Exception {
         Map<String, Optional<CreateTableCommand>> commands = generateCreateTableCmds(
@@ -516,7 +516,7 @@ public class StreamingJobUtils {
         for (String table : addedTables) {
             Optional<CreateTableCommand> command = commands.get(table);
             if (command.isPresent()) {
-                command.get().run(ConnectContext.get(), null);
+                command.get().run(ctx, null);
             }
         }
     }

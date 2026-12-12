@@ -3110,13 +3110,15 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         TMasterOpResult validation = null;
         Env env = Env.getCurrentEnv();
         if (!env.isMaster()) {
-            ConnectContext ctx = new ConnectContext();
-            ctx.setEnv(env);
-            ctx.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp(request.getUser(), "%"));
-            int timeoutMs = request.isSetThriftRpcTimeoutMs() ? Ints.saturatedCast(request.getThriftRpcTimeoutMs())
-                    : 5000;
-            validation = new MasterOpExecutor(ctx)
-                    .syncJournalAndGetGroupCommitTableStatus(request.getDb(), request.getTbl(), timeoutMs);
+            try (AutoCloseConnectContext scope = new AutoCloseConnectContext()) {
+                ConnectContext ctx = scope.connectContext;
+                ctx.setEnv(env);
+                ctx.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp(request.getUser(), "%"));
+                int timeoutMs = request.isSetThriftRpcTimeoutMs()
+                        ? Ints.saturatedCast(request.getThriftRpcTimeoutMs()) : 5000;
+                validation = new MasterOpExecutor(ctx)
+                        .syncJournalAndGetGroupCommitTableStatus(request.getDb(), request.getTbl(), timeoutMs);
+            }
         }
 
         // On a follower, check LOAD privileges after replaying the master's journal.

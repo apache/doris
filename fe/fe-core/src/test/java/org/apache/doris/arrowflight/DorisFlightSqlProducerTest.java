@@ -1043,8 +1043,8 @@ public class DorisFlightSqlProducerTest {
     // ways, and the ticket does not change.
     @Test
     public void testMetadataResultEndpointFollowsTheSettingPerRequest() throws Exception {
-        DorisFlightSqlProducer producer = new DorisFlightSqlProducer(THIS_FE,
-                Mockito.mock(FlightSessionsManager.class));
+        ConnectContext ctx = ConnectContext.forFlight("token");
+        DorisFlightSqlProducer producer = new DorisFlightSqlProducer(THIS_FE, sessionsOf(ctx));
         try {
             CommandGetCatalogs request = CommandGetCatalogs.getDefaultInstance();
             FlightDescriptor descriptor = FlightDescriptor.command(Any.pack(request).toByteArray());
@@ -1064,6 +1064,7 @@ public class DorisFlightSqlProducerTest {
             Assertions.assertEquals(ImmutableList.of(THIS_FE),
                     onlyEndpoint(producer.getFlightInfoCatalogs(request, callOf("token"), descriptor)).getLocations());
         } finally {
+            ctx.cleanup();
             producer.close();
         }
     }
@@ -1089,7 +1090,7 @@ public class DorisFlightSqlProducerTest {
                     onlyEndpoint(producer.getFlightInfoStatement(request, callOf("token"), descriptor)).getLocations());
         } finally {
             producer.close();
-            ctx.getFlightSqlChannel().close();
+            ctx.cleanup();
         }
     }
 
@@ -1104,7 +1105,7 @@ public class DorisFlightSqlProducerTest {
                 FlightSqlConnectProcessor.class, (mock, context) -> {
                     Mockito.doAnswer(invocation -> {
                         ctx.getState().reset();
-                        FlightProtocolAdapter.of(ctx).beforeStatement(ctx);
+                        FlightProtocolAdapter.of(ctx).beforeStatement();
                         ShowResultSetMetaData.Builder header = ShowResultSetMetaData.builder();
                         header.addColumn(new Column("Database", Type.STRING));
                         ctx.setQueryId(new TUniqueId(48, 1));
@@ -1127,7 +1128,7 @@ public class DorisFlightSqlProducerTest {
             Assertions.assertEquals(1, ctx.getFlightSqlChannel().resultNum(), "the SHOW result is cached, once");
         } finally {
             producer.close();
-            ctx.getFlightSqlChannel().close();
+            ctx.cleanup();
         }
     }
 
@@ -1140,7 +1141,7 @@ public class DorisFlightSqlProducerTest {
         try (MockedConstruction<FlightSqlConnectProcessor> mocked = Mockito.mockConstruction(
                 FlightSqlConnectProcessor.class, (mock, context) -> {
                     Mockito.doAnswer(invocation -> {
-                        FlightProtocolAdapter.of(ctx).beforeQuery(ctx);
+                        FlightProtocolAdapter.of(ctx).beforeQuery();
                         ctx.addFlightSqlEndpointsLocation(new FlightSqlEndpointsLocation(new TUniqueId(1L, 2L),
                                 new TNetworkAddress("doris-be-0.doris-be.svc.cluster.local", 8050),
                                 new TNetworkAddress("doris-be-0.doris-be.svc.cluster.local", 8060),
@@ -1160,7 +1161,7 @@ public class DorisFlightSqlProducerTest {
             }
         } finally {
             producer.close();
-            ctx.getFlightSqlChannel().close();
+            ctx.cleanup();
         }
     }
 }

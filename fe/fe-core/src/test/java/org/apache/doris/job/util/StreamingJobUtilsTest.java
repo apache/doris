@@ -152,21 +152,17 @@ public class StreamingJobUtilsTest {
 
     @Test
     public void testInternalContextRestoresCaller() {
-        ConnectContext previous = ConnectContext.get();
-        ConnectContext caller = new ConnectContext();
-        caller.setThreadLocalInfo();
-        try {
-            try (AutoCloseConnectContext internal = new AutoCloseConnectContext(
-                    Deencapsulation.invoke(StreamingJobUtils.class, "buildConnectContext"))) {
-                Assertions.assertSame(internal.connectContext, ConnectContext.get());
-                Assertions.assertNotSame(caller, ConnectContext.get());
+        try (AutoCloseConnectContext caller = new AutoCloseConnectContext()) {
+            ConnectContext child;
+            try (AutoCloseConnectContext internal = Deencapsulation.invoke(
+                    StreamingJobUtils.class, "openMetadataContext")) {
+                child = internal.connectContext;
+                Assertions.assertSame(child, ConnectContext.get());
+                Assertions.assertNotSame(caller.connectContext, child);
             }
-            Assertions.assertSame(caller, ConnectContext.get());
-        } finally {
-            ConnectContext.remove();
-            if (previous != null) {
-                previous.setThreadLocalInfo();
-            }
+            Assertions.assertTrue(child.isClosingOrClosed());
+            Assertions.assertSame(caller.connectContext, ConnectContext.get());
+            Assertions.assertFalse(caller.connectContext.isClosingOrClosed());
         }
     }
 

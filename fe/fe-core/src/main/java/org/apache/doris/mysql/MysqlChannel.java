@@ -252,11 +252,13 @@ public class MysqlChannel implements BytesChannel {
         }
         try {
             while (dstBuf.remaining() != 0) {
-                int ret = Channels.readBlocking(conn.getSourceChannel(), dstBuf, context.getNetReadTimeout(),
-                        TimeUnit.SECONDS);
+                int timeout = context.getNetReadTimeout();
+                int ret = Channels.readBlocking(conn.getSourceChannel(), dstBuf, timeout, TimeUnit.SECONDS);
                 // A cancelled LOCAL INFILE upload still drains to its terminator. A full read timeout
                 // without any bytes means the peer has stopped sending the file; abandon the packet.
-                if (ret == 0 && queryCancelReason.get() != null) {
+                // Before authentication no pool timeout checker can close a silent connection.
+                if (ret == 0 && (queryCancelReason.get() != null
+                        || (timeout > 0 && context.getCurrentUserIdentity() == null))) {
                     return 0;
                 }
                 // return -1 when remote peer close the channel
@@ -281,10 +283,10 @@ public class MysqlChannel implements BytesChannel {
         int readLen = 0;
         try {
             while (dstBuf.remaining() != 0) {
-                int ret = Channels.readBlocking(conn.getSourceChannel(), dstBuf, context.getNetReadTimeout(),
-                        TimeUnit.SECONDS);
-                // return -1 when remote peer close the channel
-                if (ret == -1) {
+                int timeout = context.getNetReadTimeout();
+                int ret = Channels.readBlocking(conn.getSourceChannel(), dstBuf, timeout, TimeUnit.SECONDS);
+                // A partial PROXY header must not keep an unregistered connection alive indefinitely.
+                if (ret == -1 || (ret == 0 && timeout > 0)) {
                     return 0;
                 }
                 readLen += ret;

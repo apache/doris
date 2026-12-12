@@ -76,14 +76,15 @@ public class FlightSessionsInConnectPoolTest {
 
     @Test
     public void testInitializationFailureClosesTheAllocatedChannel() {
+        FlightSessionsInConnectPool sessions = Mockito.spy(new FlightSessionsInConnectPool(new ConnectScheduler(10)));
+        Mockito.doReturn("initializing-token").when(sessions).newToken();
         ConnectContext ctx = ConnectContext.forFlight("initializing-token");
         ctx.getFlightSqlChannel().addOKResult("query", "SELECT 1");
         Mockito.when(env.getAuth().getQueryTimeout(Mockito.anyString()))
                 .thenThrow(new IllegalStateException("failed to resolve user timeout"));
         try (MockedStatic<ConnectContext> factory = Mockito.mockStatic(ConnectContext.class, Mockito.CALLS_REAL_METHODS)) {
             factory.when(() -> ConnectContext.forFlight("initializing-token")).thenReturn(ctx);
-            Assertions.assertThrows(IllegalStateException.class, () -> FlightSessionsManager.buildConnectContext(
-                    "initializing-token", ALICE, "127.0.0.1", new ConnectScheduler(10)));
+            Assertions.assertThrows(IllegalStateException.class, () -> sessions.openSession(ALICE_AUTH, REMOTE_IP));
         }
         Assertions.assertTrue(ctx.isClosingOrClosed());
         Assertions.assertEquals(0, ctx.getFlightSqlChannel().getAllocatedMemory());
@@ -99,14 +100,14 @@ public class FlightSessionsInConnectPoolTest {
         ConnectScheduler scheduler = new ConnectScheduler(10);
         FlightSessionsInConnectPool sessions = Mockito.spy(new FlightSessionsInConnectPool(scheduler));
         Mockito.doReturn("admission-token").when(sessions).newToken();
-        ConnectContext ctx = ConnectContext.forFlight("admission-token");
+        ConnectContext ctx = Mockito.spy(ConnectContext.forFlight("admission-token"));
         ctx.getFlightSqlChannel().addOKResult("query", "SELECT 1");
         RuntimeException failure = new IllegalStateException("timeout lookup failed during admission");
-        Mockito.when(env.getAuth().getQueryTimeout(Mockito.anyString())).thenReturn(60).thenThrow(failure);
+        Mockito.doThrow(failure).when(ctx).getExecTimeoutS();
         try (MockedStatic<ConnectContext> factory = Mockito.mockStatic(ConnectContext.class, Mockito.CALLS_REAL_METHODS)) {
             factory.when(() -> ConnectContext.forFlight("admission-token")).thenReturn(ctx);
             Assertions.assertSame(failure, Assertions.assertThrows(IllegalStateException.class,
-                    () -> sessions.openSession(ALICE_AUTH)));
+                    () -> sessions.openSession(ALICE_AUTH, REMOTE_IP)));
         }
         Assertions.assertTrue(ctx.isClosingOrClosed());
         Assertions.assertEquals(0, ctx.getFlightSqlChannel().getAllocatedMemory());

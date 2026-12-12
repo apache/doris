@@ -408,8 +408,10 @@ public class ExternalRowLevelMergePlanBuilderTest {
         for (boolean strictCast : ImmutableList.of(false, true)) {
             try (AutoCloseConnectContext context = new AutoCloseConnectContext(new ConnectContext())) {
                 context.connectContext.getSessionVariable().enableStrictCast = strictCast;
+                StatementContext statement = new StatementContext();
+                context.connectContext.setStatementContext(statement);
                 ExpressionAnalyzer analyzer = new ExpressionAnalyzer(null, new Scope(ImmutableList.of()),
-                        CascadesContext.initTempContext(), true, true);
+                        CascadesContext.initContextForExpression(statement), true, true);
                 NereidsParser parser = new NereidsParser();
                 AnalysisException original = Assertions.assertThrows(AnalysisException.class,
                         () -> analyzer.analyze(parser.parseExpression(sql)), sql);
@@ -441,8 +443,10 @@ public class ExternalRowLevelMergePlanBuilderTest {
         for (boolean strictCast : ImmutableList.of(false, true)) {
             try (AutoCloseConnectContext context = new AutoCloseConnectContext(new ConnectContext())) {
                 context.connectContext.getSessionVariable().enableStrictCast = strictCast;
+                StatementContext statement = new StatementContext();
+                context.connectContext.setStatementContext(statement);
                 ExpressionAnalyzer analyzer = new ExpressionAnalyzer(null, new Scope(ImmutableList.of()),
-                        CascadesContext.initTempContext(), true, true);
+                        CascadesContext.initContextForExpression(statement), true, true);
                 for (DataType spatial : ImmutableList.of(new GeometryType("OGC:CRS84"),
                         new GeographyType("OGC:CRS84", "spherical"))) {
                     DataType struct = new StructType(ImmutableList.of(new StructField("shape", spatial, true, "")));

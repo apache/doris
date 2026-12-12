@@ -72,7 +72,8 @@ class RoutineLoadWorkloadGroupResolutionTest {
         Mockito.when(job.getUserIdentity()).thenReturn(owner);
         Mockito.when(job.getCloudCluster()).thenReturn("job_cluster");
         Mockito.when(job.getWorkloadGroup()).thenReturn(explicit ? "job_group" : "");
-        Mockito.when(job.toNereidsRoutineLoadTaskInfo()).thenReturn(Mockito.mock(NereidsRoutineLoadTaskInfo.class));
+        Mockito.when(job.toNereidsRoutineLoadTaskInfo(Mockito.anyLong()))
+                .thenReturn(Mockito.mock(NereidsRoutineLoadTaskInfo.class));
         Mockito.when(catalog.getDbOrMetaException(10L)).thenReturn(db);
         Mockito.when(db.getTableOrMetaException(20L, Table.TableType.OLAP)).thenReturn(table);
         TPipelineFragmentParams plan = new TPipelineFragmentParams().setFragment(new TPlanFragment()

@@ -18,6 +18,7 @@
 package org.apache.doris.mysql;
 
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.common.ConnectionException;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.jmockit.Deencapsulation;
@@ -28,8 +29,10 @@ import org.apache.doris.thrift.TStatusCode;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentMatchers;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.xnio.StreamConnection;
+import org.xnio.channels.Channels;
 import org.xnio.conduits.ConduitStreamSinkChannel;
 import org.xnio.conduits.ConduitStreamSourceChannel;
 
@@ -177,6 +180,27 @@ public class MysqlChannelTest {
         Assertions.assertThrows(ConnectionException.class, () -> channel.realNetSend(ByteBuffer.allocate(0)));
     }
 
+
+    @Test
+    public void testHandshakeReadTimeoutAbandonsUnregisteredConnection() throws IOException {
+        MysqlChannel channel = receivingChannel(ByteBuffer.allocate(0), 16);
+        receivingContext.getSessionVariable().netReadTimeout = 1;
+        ConduitStreamSourceChannel source = streamConnection.getSourceChannel();
+        try (MockedStatic<Channels> channels = Mockito.mockStatic(Channels.class)) {
+            channels.when(() -> Channels.readBlocking(Mockito.same(source),
+                    Mockito.any(ByteBuffer.class), Mockito.eq(1L), Mockito.eq(TimeUnit.SECONDS)))
+                    .thenReturn(0, 0, 0).thenAnswer(inv -> {
+                        putHeader(inv.getArgument(1), 0, 0);
+                        return 4;
+                    }).thenThrow(new AssertionError("Unexpected read after timeout"));
+            Assertions.assertEquals(0, channel.read(ByteBuffer.allocate(5)));
+            Assertions.assertNull(channel.fetchOnePacket());
+            receivingContext.setCurrentUserIdentity(UserIdentity.ROOT);
+            Assertions.assertEquals(ByteBuffer.allocate(0), channel.fetchOnePacket());
+        } finally {
+            receivingContext.cleanup();
+        }
+    }
 
     @Test
     public void testStalledFilePacketReadRespectsOnlyTheCurrentCommandCancellation() throws IOException {

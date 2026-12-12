@@ -124,11 +124,12 @@ public class StreamingInsertJobOffsetPersistenceTest {
                 Map.of(StreamingJobProperties.MAX_INTERVAL_SECOND_PROPERTY, "20"), null,
                 "mysql", null, sourceChanges, expectedTarget);
 
+        ConnectContext caller = Mockito.mock(ConnectContext.class);
         try (MockedStatic<StreamingJobUtils> utilities = Mockito.mockStatic(StreamingJobUtils.class)) {
             utilities.when(() -> StreamingJobUtils.convertCertFile(Mockito.anyLong(), Mockito.anyMap()))
                     .thenAnswer(invocation -> new HashMap<>(invocation.<Map<String, String>>getArgument(1)));
             ReentrantReadWriteLock jobLock = Deencapsulation.getField(job, "lock");
-            utilities.when(() -> StreamingJobUtils.validateAndCreateTables(Mockito.any(),
+            utilities.when(() -> StreamingJobUtils.validateAndCreateTables(Mockito.same(caller), Mockito.any(),
                     Mockito.any(), Mockito.anyMap(), Mockito.anyMap(), Mockito.anyList(), Mockito.anyList()))
                     .thenAnswer(invocation -> {
                         Assertions.assertFalse(jobLock.isWriteLockedByCurrentThread());
@@ -136,15 +137,15 @@ public class StreamingInsertJobOffsetPersistenceTest {
                         Mockito.verify(provider).validateAlterIncludeTables(List.of("retained", "added"));
                         return null;
                     });
-            job.prepareIncludeTables(command);
+            job.prepareIncludeTables(caller, command);
             Assertions.assertEquals(original, job.getSourceProperties());
             Assertions.assertEquals(0, job.journalCount);
-            job.alterJob(command);
+            job.alterJob(caller, command);
             utilities.verify(() -> StreamingJobUtils.upsertChunkList(
                     Mockito.anyLong(), Mockito.anyString(), Mockito.anyList()), Mockito.never());
             utilities.verify(() -> StreamingJobUtils.convertCertFile(Mockito.anyLong(), Mockito.eq(expectedSource)),
                     Mockito.times(2));
-            utilities.verify(() -> StreamingJobUtils.validateAndCreateTables(Mockito.any(),
+            utilities.verify(() -> StreamingJobUtils.validateAndCreateTables(Mockito.same(caller), Mockito.any(),
                     Mockito.eq(DataSourceType.MYSQL), Mockito.eq(expectedConverted), Mockito.eq(expectedTarget),
                     Mockito.eq(List.of("retained", "added")), Mockito.eq(List.of("added"))));
         }
@@ -174,7 +175,7 @@ public class StreamingInsertJobOffsetPersistenceTest {
                 MockedStatic<PostgresResourceValidator> publications =
                         Mockito.mockStatic(PostgresResourceValidator.class)) {
             AnalysisException error = Assertions.assertThrows(AnalysisException.class,
-                    () -> job.prepareIncludeTables(command));
+                    () -> job.prepareIncludeTables(null, command));
             Assertions.assertEquals("Cannot alter include_tables and offset together", error.getDetailMessage());
             utilities.verifyNoInteractions();
             publications.verifyNoInteractions();
@@ -195,7 +196,7 @@ public class StreamingInsertJobOffsetPersistenceTest {
                 "mysql", null, Map.of(DataSourceConfigKeys.INCLUDE_TABLES, "retained,added"), Map.of());
         try (MockedStatic<StreamingJobUtils> utilities = Mockito.mockStatic(StreamingJobUtils.class)) {
             AnalysisException error = Assertions.assertThrows(AnalysisException.class,
-                    () -> job.prepareIncludeTables(command));
+                    () -> job.prepareIncludeTables(null, command));
             Assertions.assertEquals("compute_group cannot be empty", error.getDetailMessage());
             utilities.verifyNoInteractions();
         }
@@ -214,7 +215,8 @@ public class StreamingInsertJobOffsetPersistenceTest {
         try (MockedStatic<StreamingJobUtils> utilities = Mockito.mockStatic(StreamingJobUtils.class);
                 MockedStatic<PostgresResourceValidator> publications =
                         Mockito.mockStatic(PostgresResourceValidator.class)) {
-            JobException error = Assertions.assertThrows(JobException.class, () -> job.prepareIncludeTables(command));
+            JobException error = Assertions.assertThrows(JobException.class,
+                    () -> job.prepareIncludeTables(null, command));
             Assertions.assertEquals("Cannot alter include_tables before an incremental offset is committed",
                     error.getMessage());
             utilities.verifyNoInteractions();
@@ -242,7 +244,8 @@ public class StreamingInsertJobOffsetPersistenceTest {
         try (MockedStatic<StreamingJobUtils> utilities = Mockito.mockStatic(StreamingJobUtils.class);
                 MockedStatic<PostgresResourceValidator> publications =
                         Mockito.mockStatic(PostgresResourceValidator.class)) {
-            JobException error = Assertions.assertThrows(JobException.class, () -> job.prepareIncludeTables(command));
+            JobException error = Assertions.assertThrows(JobException.class,
+                    () -> job.prepareIncludeTables(null, command));
             Assertions.assertEquals("Cannot remove newly added tables until incremental synchronization resumes",
                     error.getMessage());
             utilities.verifyNoInteractions();
@@ -276,7 +279,8 @@ public class StreamingInsertJobOffsetPersistenceTest {
             utilities.when(() -> StreamingJobUtils.convertCertFile(Mockito.anyLong(), Mockito.anyMap()))
                     .thenAnswer(invocation -> new HashMap<>(invocation.<Map<String, String>>getArgument(1)));
 
-            JobException failure = Assertions.assertThrows(JobException.class, () -> job.prepareIncludeTables(command));
+            JobException failure = Assertions.assertThrows(JobException.class,
+                    () -> job.prepareIncludeTables(null, command));
             Assertions.assertTrue(failure.getMessage().contains("is missing required tables: [public.added]"));
             Assertions.assertSame(originalProvider, job.offsetProvider);
             Assertions.assertEquals(originalProperties, job.getSourceProperties());
@@ -297,7 +301,8 @@ public class StreamingInsertJobOffsetPersistenceTest {
             AlterJobCommand command = new AlterJobCommand("test_job", Collections.emptyMap(), null,
                     "mysql", null, Map.of(DataSourceConfigKeys.INCLUDE_TABLES, includeTables),
                     Collections.emptyMap());
-            AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> job.alterJob(command));
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> job.alterJob(null, command));
             Assertions.assertEquals("include_tables cannot be empty", error.getDetailMessage());
             Assertions.assertEquals(sourceProperties, job.getSourceProperties());
             Assertions.assertEquals(0, job.journalCount);
@@ -322,7 +327,7 @@ public class StreamingInsertJobOffsetPersistenceTest {
                     "mysql", null, sourceChanges, Collections.singletonMap("replication_num", "3"));
             try (MockedStatic<StreamingJobUtils> utilities = Mockito.mockStatic(StreamingJobUtils.class)) {
                 IllegalArgumentException preparationError = Assertions.assertThrows(IllegalArgumentException.class,
-                        () -> job.prepareIncludeTables(prepareCommand));
+                        () -> job.prepareIncludeTables(null, prepareCommand));
                 Assertions.assertTrue(preparationError.getMessage().contains("server_id range size"));
                 utilities.verifyNoInteractions();
             }
@@ -940,7 +945,7 @@ public class StreamingInsertJobOffsetPersistenceTest {
                 frontend.when(FrontendOptions::getLocalHostAddressCached).thenReturn("127.0.0.1");
                 AlterJobCommand command = new AlterJobCommand("test_job", Map.of("max_interval", "60"),
                         null, null, null, Collections.emptyMap(), Collections.emptyMap());
-                resumed.alterJob(command);
+                resumed.alterJob(null, command);
                 resumed.setJobStatus(JobStatus.PENDING);
 
                 new StreamingJobSchedulerTask(resumed).run();

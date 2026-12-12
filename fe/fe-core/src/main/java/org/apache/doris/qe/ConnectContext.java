@@ -1502,13 +1502,6 @@ public class ConnectContext {
         protocolAdapter.closeConnection();
     }
 
-    /**
-     * kill connection by other thread
-     */
-    protected void killConnection() {
-        cleanup();
-    }
-
     /** Requests immediate closure. A running request retains execution until its entire exit completes. */
     public void cleanup() {
         requestClose(CloseMode.IMMEDIATE);
@@ -1830,24 +1823,36 @@ public class ConnectContext {
         return protocolAdapter.remoteHostPortString(this);
     }
 
-    // kill operation with no protect.
+    /** Unconditional KILL for callers authorized to act on any session. */
     public void kill(boolean killConnection) {
-        LOG.warn("kill query from {}, kill {} connection: {}", getRemoteHostPortString(), getConnectType(),
-                killConnection);
-
-        if (killConnection) {
-            killConnection();
-            return;
-        }
-        // Now, cancel running query.
-        cancelQuery(new Status(TStatusCode.CANCELLED, "cancel query by user from " + getRemoteHostPortString()));
+        kill(killConnection, null);
     }
 
-    public void cancelQuery(Status cancelReason) {
-        StmtExecutor executorRef = executor;
-        if (executorRef != null) {
-            executorRef.cancel(cancelReason);
+    /** Returns false without acting if the connection belongs to another user. */
+    public boolean killIfOwnedBy(String user, boolean killConnection) {
+        return kill(killConnection, Preconditions.checkNotNull(user, "user"));
+    }
+
+    private boolean kill(boolean killConnection, @Nullable String requiredUser) {
+        StmtExecutor target;
+        synchronized (lifecycleLock) {
+            // COM_CHANGE_USER cannot move the connection between the owner check and either
+            // revoking admission or capturing the executor. Cancellation itself can block.
+            if (requiredUser != null && !requiredUser.equals(getQualifiedUser())) {
+                return false;
+            }
+            if (killConnection && !requestCloseLocked(CloseMode.IMMEDIATE)) {
+                return true;
+            }
+            target = executor;
         }
+        if (killConnection) {
+            interruptAndHandOffCleanup(target);
+        } else if (target != null) {
+            target.cancel(new Status(TStatusCode.CANCELLED, "cancel query by user from " + getRemoteHostPortString()));
+        }
+        LOG.warn("KILL {} on connection {}", killConnection ? "CONNECTION" : "QUERY", connectionId);
+        return true;
     }
 
     public void checkTimeout(long now) {
