@@ -151,6 +151,73 @@ static void remove_delete_bitmap_update_lock(std::unique_ptr<Transaction>& txn,
                                              int64_t tablet_id, int64_t lock_id,
                                              int64_t lock_initiator, std::string use_version);
 
+// Compaction read-write separation: only the owner of a tablet, the compute cluster that most
+// recently loaded into it, may compact it, so that the reading clusters do not compete with the
+// loading cluster for compaction and the file cache of the loading cluster stays warm. Another
+// cluster may take over when the owner has been dropped, or when the owner has not been NORMAL for
+// longer than the takeover timeout.
+static void check_compaction_owner(MetaServiceCode& code, std::string& msg, Transaction* txn,
+                                   const std::string& instance_id,
+                                   const std::string& cloud_unique_id, int64_t tablet_id,
+                                   const std::string& owner) {
+    if (owner.empty()) {
+        return;
+    }
+    // The owner only steers which cluster compacts the tablet, so a snapshot read is enough and
+    // keeps compaction from conflicting with cluster changes.
+    std::string instance_val;
+    TxnErrorCode err = txn->get(instance_key({instance_id}), &instance_val, true);
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::READ>(err);
+        msg = fmt::format(
+                "failed to get instance to check compaction owner, instance_id={}, err={}",
+                instance_id, err);
+        return;
+    }
+    InstanceInfoPB instance;
+    if (!instance.ParseFromString(instance_val)) {
+        code = MetaServiceCode::PROTOBUF_PARSE_ERR;
+        msg = fmt::format("malformed instance info, instance_id={}", instance_id);
+        return;
+    }
+
+    std::string requester;
+    const ClusterPB* owner_cluster = nullptr;
+    for (const auto& cluster : instance.clusters()) {
+        if (cluster.cluster_id() == owner) {
+            owner_cluster = &cluster;
+        }
+        if (cluster.type() == ClusterPB::COMPUTE && requester.empty() &&
+            std::ranges::any_of(cluster.nodes(), [&](const auto& node) {
+                return node.cloud_unique_id() == cloud_unique_id;
+            })) {
+            requester = cluster.cluster_id();
+        }
+    }
+    if (requester == owner || owner_cluster == nullptr) {
+        return;
+    }
+    const int64_t status_mtime_s = owner_cluster->has_cluster_status_mtime()
+                                           ? owner_cluster->cluster_status_mtime()
+                                           : owner_cluster->mtime();
+    using namespace std::chrono;
+    const int64_t now_ms =
+            duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
+    const int64_t unavailable_ms = now_ms - status_mtime_s * 1000;
+    if (owner_cluster->cluster_status() != ClusterStatus::NORMAL &&
+        unavailable_ms > config::compaction_cluster_takeover_timeout_ms) {
+        LOG(INFO) << "compaction_rw_separation: take over tablet " << tablet_id << " from owner "
+                  << owner << " status=" << ClusterStatus_Name(owner_cluster->cluster_status())
+                  << " unavailable_ms=" << unavailable_ms << ", requester=" << requester;
+        return;
+    }
+    code = MetaServiceCode::STALE_TABLET_CACHE;
+    msg = fmt::format(
+            "tablet is owned by another compute cluster, tablet_id={}, owner={}, owner_status={}, "
+            "requester={}",
+            tablet_id, owner, ClusterStatus_Name(owner_cluster->cluster_status()), requester);
+}
+
 void start_compaction_job(MetaServiceCode& code, std::string& msg, std::stringstream& ss,
                           std::unique_ptr<Transaction>& txn, const StartTabletJobRequest* request,
                           StartTabletJobResponse* response, std::string& instance_id,
@@ -213,6 +280,25 @@ void start_compaction_job(MetaServiceCode& code, std::string& msg, std::stringst
             SS << (err == TxnErrorCode::TXN_KEY_NOT_FOUND ? "not found" : "get kv error")
                << " when get tablet compact stats, tablet_id=" << tablet_id << " err=" << err;
             msg = ss.str();
+            return;
+        }
+    }
+    if (config::enable_compaction_rw_separation &&
+        compaction.type() != TabletCompactionJobPB::STOP_TOKEN && !compaction.skip_owner_check()) {
+        if (is_versioned_read) {
+            // The tablet owner is load metadata, kept with the load stats.
+            CloneChainReader reader(instance_id, resource_mgr);
+            TabletStatsPB load_stats;
+            internal_get_load_tablet_stats(code, msg, reader, txn.get(), instance_id,
+                                           request->job().idx(), load_stats);
+            if (code != MetaServiceCode::OK) {
+                return;
+            }
+            copy_last_active_cluster_info(load_stats, stats);
+        }
+        check_compaction_owner(code, msg, txn.get(), instance_id, request->cloud_unique_id(),
+                               tablet_id, stats.last_active_cluster_id());
+        if (code != MetaServiceCode::OK) {
             return;
         }
     }
@@ -1182,7 +1268,8 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
     }
     TabletStats detached_stats;
     if (is_versioned_read) {
-        // The compact stats = tablet stats, the load stats = detached stats
+        // Compact stats own compaction counters and base values. Load stats own detached values
+        // and the tablet owner.
         TxnErrorCode err = meta_reader.get_tablet_compact_stats(
                 txn.get(), tablet_id, stats, nullptr, config::snapshot_get_tablet_stats);
         if (err != TxnErrorCode::TXN_OK) {
@@ -1193,16 +1280,15 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
             return;
         }
         TabletStatsPB load_stats;
-        err = meta_reader.get_tablet_load_stats(txn.get(), tablet_id, &load_stats, nullptr,
-                                                config::snapshot_get_tablet_stats);
-        if (err != TxnErrorCode::TXN_OK) {
-            code = cast_as<ErrCategory::READ>(err);
-            msg = fmt::format("failed to get tablet load stats, tablet_id={}, err={}", tablet_id,
-                              err);
-            LOG(WARNING) << msg;
+        internal_get_load_tablet_stats(code, msg, meta_reader, txn.get(), instance_id,
+                                       request->job().idx(), load_stats, false);
+        if (code != MetaServiceCode::OK) {
+            LOG(WARNING) << "failed to get effective load tablet stats, tablet_id=" << tablet_id
+                         << " code=" << code << " msg=" << msg;
             return;
         }
         detach_tablet_stats(load_stats, detached_stats);
+        copy_last_active_cluster_info(load_stats, *stats);
     } else {
         // ATTN: The condition that snapshot read can be used to get tablet stats is: all other transactions that put tablet stats
         //  can make read write conflicts with this transaction on other keys. Currently, if all meta-service nodes are running
@@ -1246,14 +1332,18 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
     txn->put(stats_key, stats_val);
 
     if (is_versioned_write) {
+        TabletStatsPB compact_stats(*stats);
+        TabletStatsPB no_owner;
+        copy_last_active_cluster_info(no_owner, compact_stats);
+        std::string compact_stats_val = compact_stats.SerializeAsString();
         std::string compact_stats_key =
                 versioned::tablet_compact_stats_key({instance_id, tablet_id});
         LOG_INFO("put versioned tablet compact stats key")
                 .tag("compact_stats_key", hex(compact_stats_key))
                 .tag("tablet_id", tablet_id)
-                .tag("value_size", stats_val.size())
+                .tag("value_size", compact_stats_val.size())
                 .tag("instance_id", instance_id);
-        versioned_put(txn.get(), compact_stats_key, stats_val);
+        versioned_put(txn.get(), compact_stats_key, compact_stats_val);
     }
 
     merge_tablet_stats(*stats, detached_stats); // this is to check
@@ -1638,6 +1728,23 @@ void process_schema_change_job(MetaServiceCode& code, std::string& msg, std::str
             }
         }
     }
+    TabletIndexPB old_tablet_idx = request->job().idx();
+    if (!old_tablet_idx.has_table_id() || !old_tablet_idx.has_index_id() ||
+        !old_tablet_idx.has_partition_id()) {
+        if (!is_versioned_read) {
+            get_tablet_idx(code, msg, txn.get(), instance_id, tablet_id, old_tablet_idx);
+            if (code != MetaServiceCode::OK) return;
+        } else {
+            TxnErrorCode err = reader.get_tablet_index(txn.get(), tablet_id, &old_tablet_idx);
+            if (err != TxnErrorCode::TXN_OK) {
+                code = err == TxnErrorCode::TXN_KEY_NOT_FOUND ? MetaServiceCode::TABLET_NOT_FOUND
+                                                              : cast_as<ErrCategory::READ>(err);
+                msg = fmt::format("failed to get old tablet index, tablet_id={}, err={}", tablet_id,
+                                  err);
+                return;
+            }
+        }
+    }
     int64_t new_table_id = new_tablet_idx.table_id();
     int64_t new_index_id = new_tablet_idx.index_id();
     int64_t new_partition_id = new_tablet_idx.partition_id();
@@ -1959,16 +2066,15 @@ void process_schema_change_job(MetaServiceCode& code, std::string& msg, std::str
         }
 
         TabletStatsPB load_stats;
-        err = reader.get_tablet_load_stats(txn.get(), new_tablet_id, &load_stats, nullptr,
-                                           config::snapshot_get_tablet_stats);
-        if (err != TxnErrorCode::TXN_OK) {
-            code = cast_as<ErrCategory::READ>(err);
-            msg = fmt::format("failed to get tablet load stats, tablet_id={}, err={}",
-                              new_tablet_id, err);
-            LOG(WARNING) << msg;
+        internal_get_load_tablet_stats(code, msg, reader, txn.get(), instance_id, new_tablet_idx,
+                                       load_stats, false);
+        if (code != MetaServiceCode::OK) {
+            LOG(WARNING) << "failed to get effective load tablet stats, tablet_id=" << new_tablet_id
+                         << " code=" << code << " msg=" << msg;
             return;
         }
         detach_tablet_stats(load_stats, detached_stats);
+        copy_last_active_cluster_info(load_stats, *stats);
     } else {
         // ATTN: The condition that snapshot read can be used to get tablet stats is: all other transactions that put tablet stats
         //  can make read write conflicts with this transaction on other keys. Currently, if all meta-service nodes are running
@@ -1987,20 +2093,47 @@ void process_schema_change_job(MetaServiceCode& code, std::string& msg, std::str
     schema_change_update_tablet_stats(schema_change, stats, num_remove_rows, size_remove_rowsets,
                                       num_remove_rowsets, num_remove_segments,
                                       index_size_remove_rowsets, segment_size_remove_rowsets);
+
     auto stats_key = stats_tablet_key(
             {instance_id, new_table_id, new_index_id, new_partition_id, new_tablet_id});
+    if (!has_valid_last_active_cluster(*stats)) {
+        TabletStatsPB old_tablet_stats;
+        if (is_versioned_read) {
+            internal_get_load_tablet_stats(code, msg, reader, txn.get(), instance_id,
+                                           old_tablet_idx, old_tablet_stats, false);
+        } else {
+            internal_get_tablet_stats(code, msg, txn.get(), instance_id, old_tablet_idx,
+                                      old_tablet_stats, false);
+        }
+        if (code != MetaServiceCode::OK) {
+            LOG(WARNING) << "failed to get old tablet owner for schema change, tablet_id="
+                         << tablet_id << " code=" << code << " msg=" << msg;
+            return;
+        }
+        copy_last_active_cluster_info(old_tablet_stats, *stats);
+    }
+
+    // The aggregate key carries the owner and every owner read overlays it, so the versioned load
+    // stats are not rewritten here. A newer load-stats version would shadow the counters that a
+    // pending lazy commit later writes at its older reserved versionstamp.
     auto stats_val = stats->SerializeAsString();
     txn->put(stats_key, stats_val);
 
     if (is_versioned_write) {
+        TabletStatsPB compact_stats(*stats);
+        compact_stats.clear_last_active_cluster_id();
+        compact_stats.clear_last_active_time_ms();
+        compact_stats.clear_last_active_cluster_status();
+        compact_stats.clear_last_active_cluster_status_mtime_ms();
+        std::string compact_stats_val = compact_stats.SerializeAsString();
         std::string compact_stats_key =
                 versioned::tablet_compact_stats_key({instance_id, new_tablet_id});
-        versioned_put(txn.get(), compact_stats_key, stats_val);
+        versioned_put(txn.get(), compact_stats_key, compact_stats_val);
 
         LOG_INFO("put versioned tablet compact stats key")
                 .tag("tablet_id", tablet_id)
                 .tag("new_tablet_id", new_tablet_id)
-                .tag("compact_value_size", stats_val.size())
+                .tag("compact_value_size", compact_stats_val.size())
                 .tag("compact_stats_key", hex(compact_stats_key))
                 .tag("instance_id", instance_id);
     }

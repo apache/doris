@@ -1027,7 +1027,7 @@ Status CloudMetaMgr::sync_tablet_rowsets_unlocked(CloudTablet* tablet,
                                             stats.num_rows(), stats.data_size());
 
             // Sync last active cluster info for compaction read-write separation
-            if (config::enable_compaction_rw_separation && stats.has_last_active_cluster_id()) {
+            if (config::enable_compaction_rw_separation) {
                 tablet->set_last_active_cluster_info(stats.last_active_cluster_id(),
                                                      stats.last_active_time_ms());
             }
@@ -2740,6 +2740,17 @@ Status CloudMetaMgr::update_packed_file_info(const std::string& packed_file_path
                      });
 }
 
+int64_t CloudMetaMgr::cluster_status_mtime_ms(const ClusterPB& cluster) {
+    // Meta-service records the times in seconds.
+    if (cluster.has_cluster_status_mtime()) {
+        return cluster.cluster_status_mtime() * 1000;
+    }
+    if (cluster.has_mtime()) {
+        return cluster.mtime() * 1000;
+    }
+    return UnixMillis();
+}
+
 Status CloudMetaMgr::get_cluster_status(
         std::unordered_map<std::string, std::pair<int32_t, int64_t>>* result,
         std::string* my_cluster_id) {
@@ -2757,12 +2768,8 @@ Status CloudMetaMgr::get_cluster_status(
     result->clear();
     for (const auto& detail : resp.details()) {
         for (const auto& cluster : detail.clusters()) {
-            // Store cluster status and mtime (mtime is in seconds from MS, convert to ms).
-            // If mtime is not set, use current time as a conservative default
-            // to avoid immediate takeover due to elapsed being huge.
-            int64_t mtime_ms = cluster.has_mtime() ? cluster.mtime() * 1000 : UnixMillis();
             (*result)[cluster.cluster_id()] = {static_cast<int32_t>(cluster.cluster_status()),
-                                               mtime_ms};
+                                               cluster_status_mtime_ms(cluster)};
         }
     }
 

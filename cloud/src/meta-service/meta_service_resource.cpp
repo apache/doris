@@ -5248,6 +5248,9 @@ void MetaServiceImpl::get_cluster_status(google::protobuf::RpcController* contro
             if (cluster.has_mtime()) {
                 pb.set_mtime(cluster.mtime());
             }
+            if (cluster.has_cluster_status_mtime()) {
+                pb.set_cluster_status_mtime(cluster.cluster_status_mtime());
+            }
             detail.add_clusters()->CopyFrom(pb);
         }
         if (detail.clusters().size() == 0) {

@@ -2614,6 +2614,16 @@ static bool check_transaction_status(TxnStatusPB expect_status, Transaction* txn
     return true;
 }
 
+// Record the BE that writes a load rowset. commit_txn resolves it to the compute group that owns
+// the tablet for compaction read-write separation. Compaction and schema change rowsets carry a
+// tablet job id and do not change the owner.
+static void set_load_writer(const CreateRowsetRequest& request,
+                            doris::RowsetMetaCloudPB* rowset_meta) {
+    if (request.tablet_job_id().empty()) {
+        rowset_meta->set_load_writer_cloud_unique_id(request.cloud_unique_id());
+    }
+}
+
 /**
  * 1. Check and confirm tmp rowset kv does not exist
  * 2. Construct recycle rowset kv which contains object path
@@ -2836,6 +2846,7 @@ void MetaServiceImpl::commit_rowset(::google::protobuf::RpcController* controlle
         return;
     }
     RPC_RATE_LIMIT(commit_rowset)
+    set_load_writer(*request, &rowset_meta);
 
     int64_t tablet_id = rowset_meta.tablet_id();
     const auto& rowset_id = rowset_meta.rowset_id_v2();
@@ -3075,6 +3086,7 @@ void MetaServiceImpl::update_tmp_rowset(::google::protobuf::RpcController* contr
         return;
     }
     RPC_RATE_LIMIT(update_tmp_rowset)
+    set_load_writer(*request, &rowset_meta);
     int64_t tablet_id = rowset_meta.tablet_id();
 
     std::string update_key;
@@ -3470,6 +3482,15 @@ void MetaServiceImpl::get_rowset(::google::protobuf::RpcController* controller,
                 LOG(WARNING) << msg;
                 return;
             }
+
+            // The tablet owner is load metadata, kept with the load stats.
+            TabletStatsPB load_stats;
+            internal_get_load_tablet_stats(code, msg, reader, txn.get(), instance_id, idx,
+                                           load_stats);
+            if (code != MetaServiceCode::OK) {
+                return;
+            }
+            copy_last_active_cluster_info(load_stats, tablet_stat);
         }
         VLOG_DEBUG << "tablet_id=" << tablet_id << " stats=" << proto_to_json(tablet_stat);
 

@@ -89,8 +89,7 @@ void CloudClusterInfo::_refresh_cluster_status() {
 
     std::unordered_map<std::string, std::pair<int32_t, int64_t>> cluster_status;
     std::string resolved_cluster_id;
-    Status st = cloud_engine->meta_mgr().get_cluster_status(
-            &cluster_status, my_cluster_id().empty() ? &resolved_cluster_id : nullptr);
+    Status st = cloud_engine->meta_mgr().get_cluster_status(&cluster_status, &resolved_cluster_id);
     if (!st.ok()) {
         LOG(WARNING) << "Failed to refresh cluster status: " << st;
         return;
@@ -107,13 +106,34 @@ void CloudClusterInfo::_refresh_cluster_status() {
 
     VLOG_DEBUG << "Refreshed cluster status cache, " << cluster_status.size() << " clusters";
 
-    // Set our own cluster_id if resolved from the response
-    if (my_cluster_id().empty() && !resolved_cluster_id.empty()) {
+    // Resolve our own cluster_id on every refresh, since a node can be moved to another cluster.
+    const std::string previous_cluster_id = my_cluster_id();
+    if (!resolved_cluster_id.empty() && resolved_cluster_id != previous_cluster_id) {
         set_my_cluster_id(resolved_cluster_id);
-        LOG(INFO) << "Resolved my cluster_id: " << resolved_cluster_id;
+        LOG(INFO) << "Resolved my cluster_id: " << previous_cluster_id << " -> "
+                  << resolved_cluster_id;
     }
 }
 
+bool CloudClusterInfo::exceeds_version_threshold(CloudTablet* tablet) {
+    int64_t num_rowsets = tablet->fetch_add_approximate_num_rowsets(0);
+    auto threshold = static_cast<int64_t>(tablet->max_version_config() *
+                                          config::compaction_rw_separation_version_threshold_ratio);
+    return num_rowsets > threshold;
+}
+
+bool CloudClusterInfo::skip_owner_check(CloudTablet* tablet) {
+    return !config::enable_compaction_rw_separation || exceeds_version_threshold(tablet);
+}
+
+bool CloudClusterInfo::owner_cache_expired(const CloudTablet* tablet) {
+    return config::enable_compaction_rw_separation &&
+           tablet->last_sync_rowsets_time_s <=
+                   UnixSeconds() - config::compaction_rw_separation_owner_cache_ttl_s;
+}
+
+// This only steers scheduling: meta-service makes the final decision when the compaction job
+// starts. It runs for every tablet on every scheduling round, so it logs at debug level only.
 bool CloudClusterInfo::should_skip_compaction(CloudTablet* tablet) const {
     if (!config::enable_compaction_rw_separation) {
         return false;
@@ -141,24 +161,20 @@ bool CloudClusterInfo::should_skip_compaction(CloudTablet* tablet) const {
     ClusterStatusCache cache;
     if (!get_cluster_status(last_active_cluster, &cache)) {
         // Cluster not found in cache, might be deleted, allow takeover
-        LOG(INFO) << "compaction_rw_separation: tablet " << tablet_id
-                  << " last_active_cluster=" << last_active_cluster
-                  << " not found in cache (maybe deleted), my_cluster=" << my_cluster
-                  << ", allow takeover";
+        VLOG_DEBUG << "compaction_rw_separation: tablet " << tablet_id
+                   << " last_active_cluster=" << last_active_cluster
+                   << " not found in cache (maybe deleted), my_cluster=" << my_cluster
+                   << ", allow takeover";
         return false;
     }
 
-    // Force compaction if tablet has too many rowsets (>80% of max_tablet_version_num),
-    // even on read clusters, to prevent version count from growing unbounded
-    // when the write cluster can't keep up or has compaction disabled.
-    int64_t num_rowsets = tablet->fetch_add_approximate_num_rowsets(0);
-    auto threshold = static_cast<int64_t>(tablet->max_version_config() *
-                                          config::compaction_rw_separation_version_threshold_ratio);
-    if (num_rowsets > threshold) {
-        LOG(INFO) << "compaction_rw_separation: force compaction on tablet " << tablet_id
-                  << ", num_rowsets=" << num_rowsets << " > threshold=" << threshold << " (80% of "
-                  << tablet->max_version_config() << ")"
-                  << ", my_cluster=" << my_cluster;
+    // Force compaction if the tablet has too many rowsets, even on read clusters, to prevent the
+    // version count from growing unbounded when the write cluster can't keep up or has compaction
+    // disabled.
+    if (exceeds_version_threshold(tablet)) {
+        VLOG_DEBUG << "compaction_rw_separation: force compaction on tablet " << tablet_id
+                   << ", num_rowsets=" << tablet->fetch_add_approximate_num_rowsets(0)
+                   << ", my_cluster=" << my_cluster;
         return false;
     }
 
@@ -170,30 +186,30 @@ bool CloudClusterInfo::should_skip_compaction(CloudTablet* tablet) const {
 
     // Case 4: Original cluster is NORMAL (still active), cannot takeover
     if (status == cloud::ClusterStatus::NORMAL) {
-        LOG_EVERY_N(INFO, 100) << "compaction_rw_separation: skip tablet " << tablet_id
-                               << ", last_active_cluster=" << last_active_cluster
-                               << " is NORMAL (active), my_cluster=" << my_cluster;
+        VLOG_DEBUG << "compaction_rw_separation: skip tablet " << tablet_id
+                   << ", last_active_cluster=" << last_active_cluster
+                   << " is NORMAL (active), my_cluster=" << my_cluster;
         return true;
     }
 
     // Case 5: Original cluster is unavailable (SUSPENDED/MANUAL_SHUTDOWN/deleted)
     if (elapsed > timeout) {
         // Takeover successful
-        LOG(INFO) << "compaction_rw_separation: takeover tablet " << tablet_id
-                  << ", last_active_cluster=" << last_active_cluster
-                  << " status=" << cloud::ClusterStatus_Name(status)
-                  << " status_mtime=" << status_mtime << " elapsed=" << elapsed
-                  << "ms > timeout=" << timeout << "ms"
-                  << ", my_cluster=" << my_cluster;
+        VLOG_DEBUG << "compaction_rw_separation: takeover tablet " << tablet_id
+                   << ", last_active_cluster=" << last_active_cluster
+                   << " status=" << cloud::ClusterStatus_Name(status)
+                   << " status_mtime=" << status_mtime << " elapsed=" << elapsed
+                   << "ms > timeout=" << timeout << "ms"
+                   << ", my_cluster=" << my_cluster;
         return false;
     } else {
         // Timeout not reached yet, waiting
-        LOG_EVERY_N(INFO, 100) << "compaction_rw_separation: skip tablet " << tablet_id
-                               << ", last_active_cluster=" << last_active_cluster
-                               << " status=" << cloud::ClusterStatus_Name(status)
-                               << " status_mtime=" << status_mtime << " elapsed=" << elapsed
-                               << "ms <= timeout=" << timeout << "ms"
-                               << ", my_cluster=" << my_cluster << ", waiting for takeover";
+        VLOG_DEBUG << "compaction_rw_separation: skip tablet " << tablet_id
+                   << ", last_active_cluster=" << last_active_cluster
+                   << " status=" << cloud::ClusterStatus_Name(status)
+                   << " status_mtime=" << status_mtime << " elapsed=" << elapsed
+                   << "ms <= timeout=" << timeout << "ms"
+                   << ", my_cluster=" << my_cluster << ", waiting for takeover";
         return true;
     }
 }

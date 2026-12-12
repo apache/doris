@@ -610,6 +610,7 @@ std::pair<MetaServiceCode, std::string> ResourceManager::add_cluster(const std::
     // create compute cluster, set it status normal as default value
     if (cluster.cluster.type() == ClusterPB::COMPUTE) {
         to_add_cluster->set_cluster_status(ClusterStatus::NORMAL);
+        to_add_cluster->set_cluster_status_mtime(time);
     }
     to_add_cluster->set_ctime(time);
     to_add_cluster->set_mtime(time);
@@ -905,17 +906,21 @@ std::string ResourceManager::update_cluster(
     if (!msg.empty()) {
         return msg;
     }
-    ClusterPB now = clusters[idx];
     auto now_time = std::chrono::system_clock::now();
     uint64_t time =
             std::chrono::duration_cast<std::chrono::seconds>(now_time.time_since_epoch()).count();
-    now.set_mtime(time);
+    // The takeover timeout of compaction read-write separation counts from the last status
+    // change, which other cluster updates such as rename must not move.
+    if (original.cluster_status() != clusters[idx].cluster_status()) {
+        clusters[idx].set_cluster_status_mtime(time);
+    }
+    clusters[idx].set_mtime(time);
     auto cluster_json_for_log = [](ClusterPB cluster) {
         mask_cluster_cloud_unique_ids(cluster);
         return proto_to_json(cluster);
     };
     LOG(INFO) << "before update cluster original: " << cluster_json_for_log(original)
-              << " after update now: " << cluster_json_for_log(now);
+              << " after update now: " << cluster_json_for_log(clusters[idx]);
 
     InstanceKeyInfo key_info {instance_id};
     std::string key;
