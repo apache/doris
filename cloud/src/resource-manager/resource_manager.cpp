@@ -114,7 +114,9 @@ int ResourceManager::init() {
         if (inst.has_multi_version_status()) {
             instance_multi_version_status_[inst_id] = inst.multi_version_status();
         }
-        instance_refresh_seq_[inst_id] = ++next_refresh_seq_;
+        if (track_refresh_seq_) {
+            instance_refresh_seq_[inst_id] = ++next_refresh_seq_;
+        }
     }
 
     return 0;
@@ -1491,18 +1493,53 @@ std::pair<MetaServiceCode, std::string> ResourceManager::refresh_instance_with_s
     return ret0;
 }
 
+void ResourceManager::enable_refresh_seq_tracking() {
+    std::lock_guard<bthread::Mutex> refresh_lock(refresh_mtx_);
+    std::lock_guard l(mtx_);
+    track_refresh_seq_ = true;
+}
+
 uint64_t ResourceManager::get_instance_refresh_seq(const std::string& instance_id) const {
-    TEST_SYNC_POINT("ResourceManager::get_instance_refresh_seq:before_lock");
     std::lock_guard<bthread::Mutex> refresh_lock(refresh_mtx_);
     std::shared_lock l(mtx_);
     auto it = instance_refresh_seq_.find(instance_id);
     return it == instance_refresh_seq_.end() ? 0 : it->second;
 }
 
-void ResourceManager::retire_instance_refresh_seq(const std::string& instance_id) {
+void ResourceManager::find_stale_refresh_seq_instances(
+        const std::vector<std::pair<const std::string*, uint64_t>>& expected_seqs,
+        std::vector<const std::string*>* stale_instance_ids) const {
+    TEST_SYNC_POINT("ResourceManager::find_stale_refresh_seq_instances:before_lock");
     std::lock_guard<bthread::Mutex> refresh_lock(refresh_mtx_);
+    std::shared_lock l(mtx_);
+    for (const auto& [id, expected_seq] : expected_seqs) {
+        auto it = instance_refresh_seq_.find(*id);
+        uint64_t cur_seq = it == instance_refresh_seq_.end() ? 0 : it->second;
+        if (cur_seq != expected_seq) {
+            stale_instance_ids->push_back(id);
+        }
+    }
+}
+
+void ResourceManager::retire_absent_instance_refresh_seqs(
+        const std::function<bool(const std::string&)>& is_live) {
+    std::lock_guard<bthread::Mutex> refresh_lock(refresh_mtx_);
+    std::vector<std::string> absent_ids;
+    {
+        std::shared_lock l(mtx_);
+        for (const auto& [id, _] : instance_refresh_seq_) {
+            if (!is_live(id)) {
+                absent_ids.push_back(id);
+            }
+        }
+    }
+    if (absent_ids.empty()) {
+        return;
+    }
     std::lock_guard l(mtx_);
-    instance_refresh_seq_.erase(instance_id);
+    for (const auto& id : absent_ids) {
+        instance_refresh_seq_.erase(id);
+    }
 }
 
 void ResourceManager::refresh_instance(const std::string& instance_id,
@@ -1517,8 +1554,11 @@ uint64_t ResourceManager::apply_refresh_instance(const std::string& instance_id,
             is_successor_instance ? instance.predecessor_instance_id() : "";
 
     std::lock_guard l(mtx_);
-    uint64_t new_seq = ++next_refresh_seq_;
-    instance_refresh_seq_[instance_id] = new_seq;
+    uint64_t new_seq = 0;
+    if (track_refresh_seq_) {
+        new_seq = ++next_refresh_seq_;
+        instance_refresh_seq_[instance_id] = new_seq;
+    }
 
     bool erased_predecessor = false;
     for (auto i = node_info_.begin(); i != node_info_.end();) {
@@ -1533,7 +1573,7 @@ uint64_t ResourceManager::apply_refresh_instance(const std::string& instance_id,
             ++i;
         }
     }
-    if (erased_predecessor && !predecessor_instance_id.empty()) {
+    if (track_refresh_seq_ && erased_predecessor && !predecessor_instance_id.empty()) {
         instance_refresh_seq_[predecessor_instance_id] = ++next_refresh_seq_;
     }
 

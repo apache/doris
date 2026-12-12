@@ -607,7 +607,7 @@ TEST(MetaServerTest, InstanceWatcherABAAfterLocalRefresh) {
             round2_paused = true;
             cv.notify_all();
             barrier_waited_ok =
-                    cv.wait_for(lock, std::chrono::seconds(5), [&] { return allow_round2; });
+                    cv.wait_for(lock, std::chrono::seconds(30), [&] { return allow_round2; });
         }
     });
 
@@ -712,7 +712,7 @@ TEST(MetaServerTest, InstanceWatcherABAConcurrentRefreshInFlight) {
             cv.notify_all();
         }
         sp->clear_call_back("ResourceManager::refresh_instance:after_read_before_publish");
-        sp->clear_call_back("ResourceManager::get_instance_refresh_seq:before_lock");
+        sp->clear_call_back("ResourceManager::find_stale_refresh_seq_instances:before_lock");
         sp->clear_call_back("MetaServerInstanceWatcher::watch_instance:after_scan");
         sp->disable_processing();
     };
@@ -724,11 +724,11 @@ TEST(MetaServerTest, InstanceWatcherABAConcurrentRefreshInFlight) {
             inflight_paused = true;
             cv.notify_all();
             inflight_waited_ok =
-                    cv.wait_for(lock, std::chrono::seconds(5), [&] { return release_inflight; });
+                    cv.wait_for(lock, std::chrono::seconds(30), [&] { return release_inflight; });
         }
     });
 
-    sp->set_call_back("ResourceManager::get_instance_refresh_seq:before_lock", [&](auto&&) {
+    sp->set_call_back("ResourceManager::find_stale_refresh_seq_instances:before_lock", [&](auto&&) {
         std::lock_guard<std::mutex> lock(mu);
         if (track_watcher_seq_check) {
             track_watcher_seq_check = false;
@@ -801,9 +801,10 @@ TEST(MetaServerTest, InstanceWatcherABAConcurrentRefreshInFlight) {
         ASSERT_TRUE(
                 cv.wait_for(lock, std::chrono::seconds(5), [&] { return watcher_at_seq_lock; }));
         // Watcher must remain blocked on refresh_mtx_ while rpc_thread holds it; if
-        // get_instance_refresh_seq stopped taking refresh_mtx_, Round 2 would finish early.
-        ASSERT_FALSE(
-                cv.wait_for(lock, std::chrono::milliseconds(50), [&] { return scan_rounds >= 2; }))
+        // find_stale_refresh_seq_instances stopped taking refresh_mtx_, Round 2 would finish early.
+        bool finished_early =
+                cv.wait_for(lock, std::chrono::milliseconds(100), [&] { return scan_rounds >= 2; });
+        ASSERT_FALSE(finished_early)
                 << "Watcher completed Round 2 without waiting for in-flight refresh_mtx_";
         release_inflight = true;
         cv.notify_all();
@@ -834,10 +835,16 @@ TEST(MetaServerTest, InstanceWatcherRetireRefreshSeqAndPredecessorInvalidation) 
     auto resource_mgr = std::make_shared<cloud::ResourceManager>(txn_kv);
     ASSERT_EQ(resource_mgr->init(), 0);
 
-    // 1. Verify predecessor sequence is bumped only when its cached nodes are actually evicted.
+    // 0. Before watcher enables tracking (e.g., Recycler/Checker or watcher-disabled MS),
+    // refresh_instance must not retain per-instance refresh sequences.
     const std::string pred_id = "pred_instance";
     const std::string succ_id = "succ_instance";
     auto pred_pb = make_watcher_aba_instance_pb(pred_id, {"pred_node_0"});
+    resource_mgr->refresh_instance(pred_id, pred_pb);
+    EXPECT_EQ(resource_mgr->get_instance_refresh_seq(pred_id), 0);
+
+    // 1. Once tracking is enabled, predecessor seq is bumped only when its nodes are evicted.
+    resource_mgr->enable_refresh_seq_tracking();
     resource_mgr->refresh_instance(pred_id, pred_pb);
     const uint64_t pred_seq_initial = resource_mgr->get_instance_refresh_seq(pred_id);
     ASSERT_GT(pred_seq_initial, 0);
@@ -912,11 +919,19 @@ TEST(MetaServerTest, InstanceWatcherRetireRefreshSeqAndPredecessorInvalidation) 
     }
     EXPECT_EQ(resource_mgr->get_instance_refresh_seq(inst_id), 0);
 
-    // Recreate with the same instance_id -> must receive a strictly greater unique sequence.
+    // Also verify an instance locally refreshed and never observed in instance_kvs_ is retired.
+    const std::string transient_id = "transient_unobserved_instance";
+    resource_mgr->refresh_instance(transient_id,
+                                   make_watcher_aba_instance_pb(transient_id, {"node_t0"}));
+    ASSERT_GT(resource_mgr->get_instance_refresh_seq(transient_id), 0);
+
+    // Recreate inst_id with the same ID -> receives a strictly greater unique sequence, and the
+    // scan also retires transient_id absent from KV.
     put_instance_and_notify_watch(txn_kv, inst_key, val_a);
     {
         std::unique_lock<std::mutex> lock(mu);
         ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return scan_rounds >= 3; }));
     }
     EXPECT_GT(resource_mgr->get_instance_refresh_seq(inst_id), seq_after_refresh);
+    EXPECT_EQ(resource_mgr->get_instance_refresh_seq(transient_id), 0);
 }
