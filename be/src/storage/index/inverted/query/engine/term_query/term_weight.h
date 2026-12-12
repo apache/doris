@@ -17,8 +17,6 @@
 
 #pragma once
 
-#include <cstdint>
-#include <optional>
 #include <string>
 #include <variant>
 
@@ -46,6 +44,17 @@ public:
               _enable_scoring(enable_scoring) {}
     ~TermWeight() override = default;
 
+    // The documents holding the term.
+    std::optional<uint64_t> estimated_rows(const QueryExecutionContext& ctx,
+                                           const std::string& binding_key) const override {
+        auto source = lookup_source(_field, ctx, binding_key);
+        uint64_t docs = 0;
+        if (source != nullptr) {
+            THROW_IF_ERROR(source->doc_freq(_term, &docs));
+        }
+        return docs;
+    }
+
     ScorerPtr scorer(const QueryExecutionContext& ctx, const std::string& binding_key) override {
         auto result = specialized_scorer(ctx, binding_key);
         if (auto* term = std::get_if<TermScorerPtr>(&result); term != nullptr) {
@@ -70,17 +79,6 @@ public:
                     }
                 },
                 std::move(result));
-    }
-
-    // The scorer reads the documents holding the term.
-    std::optional<uint64_t> estimated_cost(const QueryExecutionContext& ctx,
-                                           const std::string& binding_key) const override {
-        auto source = lookup_source(_field, ctx, binding_key);
-        uint64_t docs = 0;
-        if (source != nullptr) {
-            THROW_IF_ERROR(source->doc_freq(_term, &docs));
-        }
-        return docs;
     }
 
     const std::wstring& field() const { return _field; }

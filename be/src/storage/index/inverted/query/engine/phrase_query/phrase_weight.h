@@ -49,10 +49,12 @@ struct PhraseSlot {
 class SlotPhraseWeight : public Weight {
 public:
     ScorerPtr scorer(const QueryExecutionContext& ctx, const std::string& binding_key) override;
+    std::optional<uint64_t> estimated_rows(const QueryExecutionContext& ctx,
+                                           const std::string& binding_key) const override;
+    bool reads_last(const QueryExecutionContext& ctx,
+                    const std::string& binding_key) const override;
     bool lists_rows(const QueryExecutionContext& ctx,
                     const std::string& binding_key) const override;
-    std::optional<uint64_t> estimated_cost(const QueryExecutionContext& ctx,
-                                           const std::string& binding_key) const override;
     index_query::TruthSet listed_rows(const QueryExecutionContext& ctx,
                                       const std::string& binding_key,
                                       const roaring::Roaring* candidates) override;

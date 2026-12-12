@@ -15,23 +15,20 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Unscored, an OR or an AND of SEARCH clauses reads each clause only on the rows still undecided,
-// and phrases of one field under an OR that share words run as one phrase set, which reads each
-// word once. The rows and scores in the .out file are those of a build without either: each query
-// must return them unchanged. The SNII tables keep running each phrase on its own, and score()
-// queries keep their scorers.
-suite("test_search_phrase_set") {
+// Unscored, a lucene-mode OR or AND of SEARCH clauses reads its phrases after its other clauses,
+// only on the rows those left undecided. The rows and scores in the .out file are those of a build
+// without that: each query must return them unchanged. Scored queries keep their scorers.
+suite("test_search_unscored_phrases") {
     // Fuzzy session settings could otherwise store the variant's paths without an index.
     sql "set enable_match_without_inverted_index = false"
     sql "set debug_variant_enable_typed_paths_to_sparse = false"
     sql "set debug_variant_enable_doc_mode = false"
-    def formats = ["V2", "SNII"]
+    def formats = ["V3"]
     def textIndex = 'USING INVERTED PROPERTIES("parser" = "unicode", "lower_case" = "true", "support_phrase" = "true")'
     formats.each { fmt ->
-        def table = "test_search_phrase_set_${fmt.toLowerCase()}"
-        sql "DROP TABLE IF EXISTS ${table}"
+        sql "DROP TABLE IF EXISTS test_search_unscored_phrases_v3"
         sql """
-            CREATE TABLE ${table} (
+            CREATE TABLE test_search_unscored_phrases_v3 (
                 id INT,
                 account INT,
                 title TEXT,
@@ -55,7 +52,7 @@ suite("test_search_phrase_set") {
         // segments.
         [[0, 300], [300, 300]].each { range ->
             sql """
-                INSERT INTO ${table}
+                INSERT INTO test_search_unscored_phrases_v3
                 SELECT number + ${range[0]},
                        if(abs(murmur_hash3_32(concat('account-', number + ${range[0]}))) % 10 = 0, 7,
                           number % 20 + 100),
@@ -89,9 +86,9 @@ suite("test_search_phrase_set") {
         titles,
         // a term among the phrases
         'title:"hr intern" OR title:payroll OR title:"human resource coordinator"',
-        // two fields, a set each
+        // phrases of two fields
         'title:"hr intern" OR skill:"employee relations" OR title:"intern hr" OR skill:"relations employee"',
-        // a set under an AND and under a NOT
+        // the phrases under an AND and under a NOT
         "skill:payroll AND ${titles}",
         "NOT ${titles}",
         'skill:hiring AND NOT (title:"hr intern" OR title:"intern hr")',
@@ -116,28 +113,32 @@ suite("test_search_phrase_set") {
         'NOT (skill:payroll AND (title:"hr intern" OR title:"intern hr"))',
         // a clause no row matches under an AND
         'skill:payroll AND title:"not present here" AND (title:"hr intern" OR title:"intern hr")',
+        // phrases of a nullable variant subcolumn sharing words: alone, under a NOT, and among
+        // the rows of another clause
+        'work.work_description:"hr intern" OR work.work_description:"intern coordinator" OR ' +
+            'work.work_description:"hr coordinator"',
+        'NOT (work.work_description:"hr intern" OR work.work_description:"intern hr")',
+        'skill:hiring AND (work.work_description:"hr intern" OR work.work_description:"intern hr")',
     ]
-    def modes = [lucene: '{"mode":"lucene"}', standard: '{"mode":"standard"}']
+    def modes = [lucene: '{"mode":"lucene"}']
 
     formats.each { fmt ->
-        def table = "test_search_phrase_set_${fmt.toLowerCase()}"
         // The ids a filter keeps, in order on one line.
         def rows = { where ->
-            "SELECT count(*), group_concat(cast(id AS STRING) ORDER BY id) FROM ${table} WHERE ${where}"
+            "SELECT count(*), group_concat(cast(id AS STRING) ORDER BY id) FROM test_search_unscored_phrases_v3 WHERE ${where}"
         }
         dsls.eachWithIndex { dsl, i ->
             modes.each { modeName, mode ->
                 def search = "search('${dsl}', '${mode}')"
                 def tag = "${fmt.toLowerCase()}_${modeName}_${i}"
                 "qt_${tag}_rows"(rows(search))
-                "qt_${tag}_count"("SELECT count(*) FROM ${table} WHERE ${search}")
                 // Within the rows an inverted index on account keeps, and those a key range keeps.
                 "qt_${tag}_account"(rows("account = 7 AND ${search}"))
                 "qt_${tag}_range"(rows("id < 90 AND ${search}"))
             }
         }
 
-        // An OR that two of its phrases must match keeps each phrase on its own.
+        // An OR that two of its phrases must match keeps its scorers.
         "qt_${fmt.toLowerCase()}_two_should"(rows("""
             search('title:"hr intern" OR title:"intern hr" OR title:"coordinator intern"',
                    '{"mode":"lucene","minimum_should_match":2}')"""))
@@ -152,21 +153,21 @@ suite("test_search_phrase_set") {
             title MATCH_PHRASE 'hr intern' OR title MATCH_PHRASE 'hr coordinator'
                OR title MATCH_PHRASE 'human resources coordinator' OR title MATCH_PHRASE 'hr co ordinator'"""))
 
-        // Scored, each phrase runs on its own.
+        // Scored, a query keeps its scorers.
         [0, 3].each { i ->
             "order_qt_${fmt.toLowerCase()}_scores_${i}"("""
-                SELECT id, ROUND(score(), 4) AS s FROM ${table} WHERE search('${dsls[i]}')
+                SELECT id, ROUND(score(), 4) AS s FROM test_search_unscored_phrases_v3 WHERE search('${dsls[i]}')
                 ORDER BY score() DESC, id LIMIT 10""")
         }
 
         // A regular expression the index rejects fails the query, also where the clauses before
         // it decide every row, or every row the scan keeps, before it is read.
-        ['title:*', 'title:hr', 'title:"hr intern"'].each { first ->
+        ['title:*', 'title:hr', 'title:"hr intern"', 'title:* OR (title:"hr intern"'].each { first ->
             modes.each { modeName, mode ->
                 ["", "id < 90 AND "].each { filter ->
                     test {
-                        sql """SELECT count(*) FROM ${table}
-                               WHERE ${filter}search('${first} OR title:/a{51}/', '${mode}')"""
+                        sql """SELECT count(*) FROM test_search_unscored_phrases_v3
+                               WHERE ${filter}search('${first} OR title:/a{51}/${first.contains("(") ? ")" : ""}', '${mode}')"""
                         exception "bounded repetition exceeds 50"
                     }
                 }
@@ -174,14 +175,12 @@ suite("test_search_phrase_set") {
         }
     }
 
-    // Rows holding one word over a hundred times, around a phrase early or late in the row: an
-    // exact phrase reads such a word's positions only as far as it looks, sharing what it read
-    // with the other phrases, over postings spanning several blocks.
+    // Rows holding one word over a hundred times, around a phrase early or late in the row, over
+    // postings spanning several blocks.
     formats.each { fmt ->
-        def table = "test_search_phrase_set_long_${fmt.toLowerCase()}"
-        sql "DROP TABLE IF EXISTS ${table}"
+        sql "DROP TABLE IF EXISTS test_search_unscored_phrases_long_v3"
         sql """
-            CREATE TABLE ${table} (
+            CREATE TABLE test_search_unscored_phrases_long_v3 (
                 id INT,
                 body TEXT,
                 INDEX idx_body (body) ${textIndex}
@@ -194,7 +193,7 @@ suite("test_search_phrase_set") {
             )
         """
         sql """
-            INSERT INTO ${table}
+            INSERT INTO test_search_unscored_phrases_long_v3
             SELECT number,
                    concat(repeat('anchor ', number * 7 % 90),
                           if(number % 3 = 0, 'marker tail ', 'tail marker '),
@@ -204,7 +203,7 @@ suite("test_search_phrase_set") {
         """
         sql "sync"
         def rows = { where ->
-            "SELECT count(*), group_concat(cast(id AS STRING) ORDER BY id) FROM ${table} WHERE ${where}"
+            "SELECT count(*), group_concat(cast(id AS STRING) ORDER BY id) FROM test_search_unscored_phrases_long_v3 WHERE ${where}"
         }
         [
             'body:"anchor marker" OR body:"marker tail"',

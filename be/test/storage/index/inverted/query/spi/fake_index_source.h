@@ -60,9 +60,7 @@ public:
                        std::vector<Prefetch>* prefetches = nullptr,
                        std::vector<uint32_t> norms = {}, uint64_t position_work = 0,
                        std::vector<std::vector<uint32_t>>* streams = nullptr,
-                       LiveCursors* live = nullptr, size_t* shallow_seeks = nullptr,
-                       size_t* source_positions_read = nullptr,
-                       size_t* source_positions_reopened = nullptr)
+                       LiveCursors* live = nullptr, size_t* shallow_seeks = nullptr)
             : _postings(std::move(postings)),
               _norms(std::move(norms)),
               _positions(positions),
@@ -71,9 +69,7 @@ public:
               _position_work(position_work),
               _streams(streams),
               _live(live),
-              _shallow_seeks(shallow_seeks),
-              _source_positions_read(source_positions_read),
-              _source_positions_reopened(source_positions_reopened) {
+              _shallow_seeks(shallow_seeks) {
         for (const Posting& posting : _postings) {
             _docs.push_back(posting.doc);
             _freqs.push_back(std::max<uint32_t>(1, posting.positions.size()));
@@ -159,12 +155,6 @@ public:
         if (!_positions) {
             return Status::NotSupported("this fake posting holds no positions");
         }
-        // A real index opens each document's positions once, in ascending order (CLucene skips
-        // past the ones before).
-        if (_opened_any && ordinal <= _current && _source_positions_reopened != nullptr) {
-            ++*_source_positions_reopened;
-        }
-        _opened_any = true;
         _current = ordinal;
         _next_position = 0;
         *out = this;
@@ -177,9 +167,6 @@ public:
         if (*available) {
             *position = positions[_next_position++];
             ++positions_read;
-            if (_source_positions_read != nullptr) {
-                ++*_source_positions_read;
-            }
         }
         return Status::OK();
     }
@@ -200,9 +187,6 @@ private:
     std::vector<std::vector<uint32_t>>* _streams;
     LiveCursors* _live;
     size_t* _shallow_seeks;
-    size_t* _source_positions_read;
-    size_t* _source_positions_reopened;
-    bool _opened_any = false;
     bool _read = false;
     size_t _current = 0;
     size_t _next_position = 0;
@@ -286,13 +270,6 @@ public:
         return Status::OK();
     }
 
-    // Records the terms read whole, then reads them as any source does.
-    Status collect_terms(std::span<const std::string> terms, DocIdSink& sink,
-                         bool* any_present = nullptr) override {
-        collected.insert(collected.end(), terms.begin(), terms.end());
-        return IndexSource::collect_terms(terms, sink, any_present);
-    }
-
     Status doc_freq(std::string_view term, uint64_t* out) override {
         const auto it = _terms.find(std::string(term));
         *out = it == _terms.end() ? 0 : it->second.size();
@@ -357,8 +334,6 @@ public:
     // enumeration prefix, every prefetch by term and the rounds fetched, in order.
     std::vector<std::vector<std::string>> prepared;
     std::vector<std::string> opened;
-    // Every term read whole through collect_terms, in order.
-    std::vector<std::string> collected;
     std::vector<std::vector<std::string>> opened_together;
     std::vector<std::string> expanded;
     std::map<std::string, std::vector<Prefetch>> prefetches;
@@ -367,10 +342,6 @@ public:
     size_t fetches = 0;
     // The block skips the cursors were asked for, as block-max WAND asks for them.
     size_t shallow_seeks = 0;
-    // The positions every cursor of the source read, and the documents whose positions a cursor
-    // opened again or after a later one.
-    size_t positions_read = 0;
-    size_t positions_reopened = 0;
     LiveCursors live;
 
 private:
@@ -386,7 +357,7 @@ private:
         return std::make_unique<FakePostingsCursor>(
                 it->second, positions, scoring, &prefetches[std::string(term)],
                 std::move(posting_norms), position_work, &streams[std::string(term)], &live,
-                &shallow_seeks, &positions_read, &positions_reopened);
+                &shallow_seeks);
     }
 
     std::map<std::string, std::vector<Posting>> _terms;
