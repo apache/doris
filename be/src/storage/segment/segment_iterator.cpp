@@ -100,6 +100,7 @@
 #include "storage/olap_common.h"
 #include "storage/predicate/bloom_filter_predicate.h"
 #include "storage/predicate/column_predicate.h"
+#include "storage/predicate/like_column_predicate.h"
 #include "storage/predicate/shared_predicate.h"
 #include "storage/schema.h"
 #include "storage/segment/column_read_ahead.h"
@@ -2478,6 +2479,15 @@ Status SegmentIterator::_vec_init_lazy_materialization() {
         }
     }
 
+    if (_opts.io_ctx.reader_type == ReaderType::READER_QUERY &&
+        std::ranges::any_of(_short_cir_eval_predicate, [](const auto& predicate) {
+            return predicate->type() == PredicateType::LIKE;
+        })) {
+        // Snapshot the mutable config before any batches can use it.
+        std::lock_guard lock(*config::get_mutable_string_config_lock());
+        _enable_plain_page_like_filter = config::enable_plain_page_like_filter;
+    }
+
     _is_need_vec_eval = !_pre_eval_block_predicate.empty();
     _is_need_short_eval = !_short_cir_eval_predicate.empty() ||
                           _opts.delete_condition_predicates->num_of_column_predicate() > 0;
@@ -2744,6 +2754,7 @@ Status SegmentIterator::_read_columns_by_index(const std::vector<ColumnId>& read
             "rowids: [{}...{}]",
             nrows_read, is_continuous, nrows_read > 0 ? _block_rowids[0] : 0,
             nrows_read > 0 ? _block_rowids[nrows_read - 1] : 0);
+    _plain_string_keep.clear();
     for (auto cid : read_ordinals) {
         auto& column = _current_columns[cid];
         VLOG_DEBUG << fmt::format("Reading column {}, col_name {}", cid,
@@ -2778,6 +2789,46 @@ Status SegmentIterator::_read_columns_by_index(const std::vector<ColumnId>& read
                 column_iter, _has_lazy_pruned_children(cid) ? ColumnIterator::ReadPhase::PREDICATE
                                                             : ColumnIterator::ReadPhase::NORMAL};
 
+        PlainStringFilterStats filter_stats;
+        PlainStringFilterSample* sample = nullptr;
+        PlainStringFilter filter;
+        FileColumnIterator* file_iter = nullptr;
+        const auto type = _schema->column(cid)->type();
+        // Vectorized predicates see the whole batch before the keep flags are applied.
+        if (_enable_plain_page_like_filter &&
+            (type == FieldType::OLAP_FIELD_TYPE_VARCHAR ||
+             type == FieldType::OLAP_FIELD_TYPE_STRING) &&
+            std::ranges::none_of(_pre_eval_block_predicate, [cid](const auto& predicate) {
+                return predicate->column_id() == cid;
+            })) {
+            file_iter = dynamic_cast<FileColumnIterator*>(column_iter);
+            if (file_iter && !file_iter->is_all_dict_encoding()) {
+                for (const auto& predicate : _short_cir_eval_predicate) {
+                    if (predicate->column_id() == cid && predicate->type() == PredicateType::LIKE) {
+                        const auto* like = assert_cast<const LikeColumnPredicate*>(predicate.get());
+                        if (const auto* searcher = like->plain_page_substring_searcher()) {
+                            sample = &_plain_string_filter_samples[cid];
+                            if (!sample->disabled) {
+                                _plain_string_keep.resize(nrows_read, 1);
+                                filter = {.searcher = searcher,
+                                          .keep = _plain_string_keep.data(),
+                                          .stats = &filter_stats};
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        auto next_batch = [&](size_t* rows_read, size_t offset) {
+            if (filter) {
+                bool has_null = false;
+                return file_iter->next_batch_filtered(rows_read, column, &has_null,
+                                                      filter.at(offset));
+            }
+            return column_iter->next_batch(rows_read, column);
+        };
+
         if (is_continuous) {
             size_t rows_read = nrows_read;
             _opts.stats->predicate_column_read_seek_num += 1;
@@ -2787,7 +2838,7 @@ Status SegmentIterator::_read_columns_by_index(const std::vector<ColumnId>& read
             } else {
                 RETURN_IF_ERROR(column_iter->seek_to_ordinal(_block_rowids[0]));
             }
-            RETURN_IF_ERROR(column_iter->next_batch(&rows_read, column));
+            RETURN_IF_ERROR(next_batch(&rows_read, 0));
             if (rows_read != nrows_read) {
                 return Status::Error<ErrorCode::INTERNAL_ERROR>("nrows({}) != rows_read({})",
                                                                 nrows_read, rows_read);
@@ -2811,17 +2862,38 @@ Status SegmentIterator::_read_columns_by_index(const std::vector<ColumnId>& read
                     } else {
                         RETURN_IF_ERROR(column_iter->seek_to_ordinal(_block_rowids[processed]));
                     }
-                    RETURN_IF_ERROR(column_iter->next_batch(&rows_read, column));
+                    RETURN_IF_ERROR(next_batch(&rows_read, processed));
                     if (rows_read != current_batch_size) {
                         return Status::Error<ErrorCode::INTERNAL_ERROR>(
                                 "batch nrows({}) != rows_read({})", current_batch_size, rows_read);
                     }
+                } else if (filter) {
+                    RETURN_IF_ERROR(file_iter->read_by_rowids_filtered(&_block_rowids[processed],
+                                                                       current_batch_size, column,
+                                                                       filter.at(processed)));
                 } else {
                     RETURN_IF_ERROR(column_iter->read_by_rowids(&_block_rowids[processed],
                                                                 current_batch_size, column));
                 }
                 processed += current_batch_size;
             }
+        }
+        if (filter) {
+            _opts.stats->plain_string_values_checked += filter_stats.values_checked;
+            _opts.stats->plain_string_values_rejected += filter_stats.values_rejected;
+            _opts.stats->plain_string_bytes_skipped += filter_stats.bytes_skipped;
+
+            // Sample actual PLAIN checks. The existing LIKE still handles later batches
+            // if the early check stops paying for itself on this column and segment.
+            constexpr int64_t min_checked = 8192;
+            constexpr int64_t min_bytes_saved_per_value = 16;
+            sample->checked += filter_stats.values_checked;
+            sample->rejected += filter_stats.values_rejected;
+            sample->bytes_skipped += filter_stats.bytes_skipped;
+            sample->disabled =
+                    sample->checked >= min_checked &&
+                    (sample->rejected * 2 < sample->checked ||
+                     sample->bytes_skipped / sample->checked < min_bytes_saved_per_value);
         }
     }
 
@@ -3280,6 +3352,15 @@ Status SegmentIterator::_next_batch_internal(Block* block) {
             // step 1: evaluate vectorization predicate
             _selected_size =
                     _evaluate_vectorization_predicate(_sel_rowid_idx.data(), _selected_size);
+            if (!_plain_string_keep.empty()) {
+                uint16_t kept = 0;
+                for (uint16_t i = 0; i < _selected_size; ++i) {
+                    const auto index = _sel_rowid_idx[i];
+                    _sel_rowid_idx[kept] = index;
+                    kept += _plain_string_keep[index];
+                }
+                _selected_size = kept;
+            }
 
             // step 2: evaluate short circuit predicate
             // todo(wb) research whether need to read short predicate after vectorization evaluation

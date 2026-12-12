@@ -186,6 +186,9 @@ private:
 
     RuntimeProfile::Counter* _rows_vec_cond_filtered_counter = nullptr;
     RuntimeProfile::Counter* _rows_short_circuit_cond_filtered_counter = nullptr;
+    RuntimeProfile::Counter* _plain_string_values_checked = nullptr;
+    RuntimeProfile::Counter* _plain_string_values_rejected = nullptr;
+    RuntimeProfile::Counter* _plain_string_bytes_skipped = nullptr;
     RuntimeProfile::Counter* _rows_expr_cond_filtered_counter = nullptr;
     RuntimeProfile::Counter* _rows_vec_cond_input_counter = nullptr;
     RuntimeProfile::Counter* _rows_short_circuit_cond_input_counter = nullptr;

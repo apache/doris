@@ -564,6 +564,7 @@ DECLARE_mInt32(index_page_cache_stale_sweep_time_sec);
 DECLARE_mInt32(pk_index_page_cache_stale_sweep_time_sec);
 
 DECLARE_mBool(enable_low_cardinality_optimize);
+DECLARE_mBool(enable_plain_page_like_filter);
 DECLARE_Bool(enable_low_cardinality_cache_code);
 
 // Adaptive batch size: dynamically adjust SegmentIterator chunk row count using EWMA

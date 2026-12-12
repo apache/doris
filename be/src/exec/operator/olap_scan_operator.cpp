@@ -224,6 +224,12 @@ Status OlapScanLocalState::_init_profile() {
 
     _rows_vec_cond_filtered_counter =
             ADD_COUNTER(_segment_profile, "RowsVectorPredFiltered", TUnit::UNIT);
+    _plain_string_values_checked =
+            ADD_COUNTER(_segment_profile, "PlainStringValuesChecked", TUnit::UNIT);
+    _plain_string_values_rejected =
+            ADD_COUNTER(_segment_profile, "PlainStringValuesRejected", TUnit::UNIT);
+    _plain_string_bytes_skipped =
+            ADD_COUNTER(_segment_profile, "PlainStringBytesSkipped", TUnit::BYTES);
     _rows_short_circuit_cond_filtered_counter =
             ADD_COUNTER(_segment_profile, "RowsShortCircuitPredFiltered", TUnit::UNIT);
     _rows_expr_cond_filtered_counter =

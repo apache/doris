@@ -78,6 +78,8 @@ struct StringRef;
 using TColumnAccessPaths = std::vector<TColumnAccessPath>;
 
 namespace segment_v2 {
+
+struct PlainStringFilter;
 class EncodingInfo;
 class ColumnIterator;
 class BloomFilterIndexReader;
@@ -586,6 +588,12 @@ public:
     Status seek_to_page_start();
 
     Status next_batch(size_t* n, MutableColumnPtr& dst, bool* has_null) override;
+
+    Status next_batch_filtered(size_t* n, MutableColumnPtr& dst, bool* has_null,
+                               PlainStringFilter filter);
+
+    Status read_by_rowids_filtered(const rowid_t* rowids, size_t count, MutableColumnPtr& dst,
+                                   PlainStringFilter filter);
 
     Status next_batch_of_zone_map(size_t* n, MutableColumnPtr& dst) override;
 

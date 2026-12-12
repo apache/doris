@@ -21,6 +21,7 @@
 #include "core/column/column.h"
 #include "storage/olap_define.h" // for DISALLOW_COPY_AND_ASSIGN
 #include "storage/segment/common.h"
+#include "storage/segment/options.h"
 
 namespace doris {
 namespace segment_v2 {
@@ -69,6 +70,15 @@ public:
     virtual Status read_by_rowids(const rowid_t* rowids, ordinal_t page_first_ordinal, size_t* n,
                                   MutableColumnPtr& dst) {
         return Status::NotSupported("not implement vec op now");
+    }
+
+    virtual Status next_batch_filtered(size_t* n, MutableColumnPtr& dst, PlainStringFilter) {
+        return next_batch(n, dst);
+    }
+
+    virtual Status read_by_rowids_filtered(const rowid_t* rowids, ordinal_t page_first_ordinal,
+                                           size_t* n, MutableColumnPtr& dst, PlainStringFilter) {
+        return read_by_rowids(rowids, page_first_ordinal, n, dst);
     }
 
     // Same as `next_batch` except for not moving forward the cursor.

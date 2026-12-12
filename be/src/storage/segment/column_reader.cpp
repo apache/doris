@@ -3037,6 +3037,11 @@ Status decode_values(MutableColumnPtr& dst, const Decode& decode) {
 } // namespace
 
 Status FileColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* has_null) {
+    return next_batch_filtered(n, dst, has_null, {});
+}
+
+Status FileColumnIterator::next_batch_filtered(size_t* n, MutableColumnPtr& dst, bool* has_null,
+                                               PlainStringFilter filter) {
     if (!need_to_read()) {
         DLOG(INFO) << "File column iterator column " << _column_name << " skip reading.";
         _convert_to_place_holder_column(dst, *n);
@@ -3113,14 +3118,19 @@ Status FileColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* ha
             while (nrows_to_read > 0) {
                 bool is_null = false;
                 size_t this_run = _page.null_decoder.GetNextRun(&is_null, nrows_to_read);
+                const auto run_filter = filter.at(*n - remaining + nrows_in_page - nrows_to_read);
                 // we use num_rows only for CHECK
                 size_t num_rows = this_run;
                 if (!is_null) {
                     RETURN_IF_ERROR(decode_values(dst, [&](MutableColumnPtr& values) {
-                        return _page.data_decoder->next_batch(&num_rows, values);
+                        return _page.data_decoder->next_batch_filtered(&num_rows, values,
+                                                                       run_filter);
                     }));
                     DCHECK_EQ(this_run, num_rows);
                 } else {
+                    if (run_filter) {
+                        std::fill_n(run_filter.keep, this_run, 0);
+                    }
                     *has_null = true;
                     auto* null_col = check_and_get_column<ColumnNullable>(dst.get());
                     if (null_col != nullptr) {
@@ -3136,7 +3146,8 @@ Status FileColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* ha
             }
         } else {
             RETURN_IF_ERROR(decode_values(dst, [&](MutableColumnPtr& values) {
-                return _page.data_decoder->next_batch(&nrows_to_read, values);
+                return _page.data_decoder->next_batch_filtered(&nrows_to_read, values,
+                                                               filter.at(*n - remaining));
             }));
             DCHECK_EQ(nrows_to_read, nrows_in_page);
 
@@ -3156,6 +3167,12 @@ Status FileColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* ha
 
 Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t count,
                                           MutableColumnPtr& dst) {
+    return read_by_rowids_filtered(rowids, count, dst, {});
+}
+
+Status FileColumnIterator::read_by_rowids_filtered(const rowid_t* rowids, size_t count,
+                                                   MutableColumnPtr& dst,
+                                                   PlainStringFilter filter) {
     if (!need_to_read()) {
         DLOG(INFO) << "File column iterator column " << _column_name << " skip reading.";
         _convert_to_place_holder_column(dst, count);
@@ -3277,6 +3294,9 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
                         }
 
                         null_col->insert_many_defaults(this_read_count);
+                        if (filter) {
+                            std::fill_n(filter.keep + offset, this_read_count, 0);
+                        }
                     } else {
                         size_t read_count = this_read_count;
 
@@ -3285,9 +3305,9 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
                         size_t page_start_off_in_decoder =
                                 _page.first_ordinal + _page.offset_in_page - origin_index;
                         RETURN_IF_ERROR(decode_values(dst, [&](MutableColumnPtr& values) {
-                            return _page.data_decoder->read_by_rowids(&rowids[offset],
-                                                                      page_start_off_in_decoder,
-                                                                      &read_count, values);
+                            return _page.data_decoder->read_by_rowids_filtered(
+                                    &rowids[offset], page_start_off_in_decoder, &read_count, values,
+                                    filter.at(offset));
                         }));
                         DCHECK_EQ(read_count, this_read_count);
                     }
@@ -3308,8 +3328,9 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
             remaining -= nrows_to_read;
         } else {
             RETURN_IF_ERROR(decode_values(dst, [&](MutableColumnPtr& values) {
-                return _page.data_decoder->read_by_rowids(
-                        &rowids[total_read_count], _page.first_ordinal, &nrows_to_read, values);
+                return _page.data_decoder->read_by_rowids_filtered(
+                        &rowids[total_read_count], _page.first_ordinal, &nrows_to_read, values,
+                        filter.at(total_read_count));
             }));
             total_read_count += nrows_to_read;
             remaining -= nrows_to_read;

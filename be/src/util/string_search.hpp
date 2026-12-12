@@ -69,7 +69,7 @@ public:
         return _str_searcher->search(str, len);
     }
 
-    inline size_t get_pattern_length() { return _pattern ? _pattern->size : 0; }
+    size_t get_pattern_length() const { return _pattern ? _pattern->size : 0; }
 
 private:
     const StringRef* _pattern;
