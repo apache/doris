@@ -89,6 +89,8 @@ import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import doris.segment_v2.SegmentV2;
+import io.grpc.Status;
+import io.grpc.StatusRuntimeException;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -830,8 +832,8 @@ public class CloudInternalCatalog extends InternalCatalog {
             throws DdlException {
         boolean enableTso = olapTable != null && olapTable.enableTso();
         if (isBatchCommit) {
-            long tableVersion = commitMaterializedIndex(
-                    dbId, tableId, indexIds, partitionIds, isCreateTable, enableTso);
+            long tableVersion = commitMaterializedIndexInternal(
+                    dbId, tableId, indexIds, partitionIds, isCreateTable, enableTso, false);
             if (olapTable != null && isCreateTable && tableVersion > 0) {
                 olapTable.setCachedTableVersion(tableVersion);
                 ((CloudEnv) Env.getCurrentEnv()).getCloudFEVersionSynchronizer()
@@ -970,11 +972,18 @@ public class CloudInternalCatalog extends InternalCatalog {
     public long commitMaterializedIndex(long dbId, long tableId, List<Long> indexIds, List<Long> partitionIds,
             boolean isCreateTable)
             throws DdlException {
-        return commitMaterializedIndex(dbId, tableId, indexIds, partitionIds, isCreateTable, false);
+        return commitMaterializedIndexInternal(dbId, tableId, indexIds, partitionIds, isCreateTable, false, false);
     }
 
-    private long commitMaterializedIndex(long dbId, long tableId, List<Long> indexIds, List<Long> partitionIds,
-            boolean isCreateTable, boolean enableTso) throws DdlException {
+    public long commitMaterializedIndex(long dbId, long tableId, List<Long> indexIds, List<Long> partitionIds,
+            boolean isCreateTable, boolean needUpdateTableVersion)
+            throws DdlException {
+        return commitMaterializedIndexInternal(dbId, tableId, indexIds, partitionIds, isCreateTable, false,
+                needUpdateTableVersion);
+    }
+
+    private long commitMaterializedIndexInternal(long dbId, long tableId, List<Long> indexIds, List<Long> partitionIds,
+            boolean isCreateTable, boolean enableTso, boolean needUpdateTableVersion) throws DdlException {
         if (Config.enable_check_compatibility_mode) {
             LOG.info("skip committing materialized index in checking compatibility mode");
             return 0;
@@ -988,6 +997,7 @@ public class CloudInternalCatalog extends InternalCatalog {
         indexRequestBuilder.setTableId(tableId);
         indexRequestBuilder.setIsNewTable(isCreateTable);
         indexRequestBuilder.setEnableTso(enableTso);
+        indexRequestBuilder.setNeedUpdateTableVersion(needUpdateTableVersion);
         if (partitionIds != null) {
             indexRequestBuilder.addAllPartitionIds(partitionIds);
         }
@@ -998,10 +1008,85 @@ public class CloudInternalCatalog extends InternalCatalog {
         Cloud.IndexResponse response = executeMetaServiceRpc("commit materialized index",
                 () -> MetaServiceProxy.getInstance().commitIndex(indexRequest),
                 Cloud.IndexResponse::getStatus);
-        if (isCreateTable && response.hasTableVersion()) {
+        if ((isCreateTable || needUpdateTableVersion) && response.hasTableVersion()) {
             return response.getTableVersion();
         }
         return 0;
+    }
+
+    /**
+     * Advance table_version in MetaService for one or more tables in a single FDB transaction
+     * (call before writing EditLog for pure-FE DDL operations).
+     *
+     * <p>Retries on KV_TXN_CONFLICT; returns false without failing the DDL if an older MetaService
+     * returns UNIMPLEMENTED during rolling upgrade.
+     *
+     * @return true if MetaService advanced the table version, false if skipped or UNIMPLEMENTED
+     */
+    public boolean updateCloudTableVersion(long dbId, OlapTable... tables) throws DdlException {
+        if (tables == null || tables.length == 0 || Config.enable_check_compatibility_mode
+                || FeConstants.runningUnitTest) {
+            return false;
+        }
+
+        List<OlapTable> validTables = new ArrayList<>(tables.length);
+        Cloud.UpdateTableVersionRequest.Builder requestBuilder = Cloud.UpdateTableVersionRequest.newBuilder()
+                .setCloudUniqueId(Config.cloud_unique_id)
+                .setDbId(dbId)
+                .setRequestIp(FrontendOptions.getLocalHostAddressCached());
+        for (OlapTable table : tables) {
+            if (table != null) {
+                validTables.add(table);
+                requestBuilder.addTableIds(table.getId());
+            }
+        }
+        if (validTables.isEmpty()) {
+            return false;
+        }
+        final Cloud.UpdateTableVersionRequest request = requestBuilder.build();
+
+        Cloud.UpdateTableVersionResponse response = null;
+        for (int attempt = 1; attempt <= Config.metaServiceRpcRetryTimes(); attempt++) {
+            try {
+                response = MetaServiceProxy.getInstance().updateTableVersion(request);
+                if (response.getStatus().getCode() != Cloud.MetaServiceCode.KV_TXN_CONFLICT) {
+                    break;
+                }
+            } catch (RpcException e) {
+                if (e.getCause() instanceof StatusRuntimeException
+                        && ((StatusRuntimeException) e.getCause()).getStatus().getCode() == Status.Code.UNIMPLEMENTED) {
+                    LOG.warn("MetaService does not support update_table_version yet (rolling upgrade), "
+                            + "skip updating table version for dbId={}, tableIds={}",
+                            dbId, request.getTableIdsList());
+                    return false;
+                }
+                LOG.warn("update table version RPC failed, attempt={}, dbId={}, tableIds={}",
+                        attempt, dbId, request.getTableIdsList(), e);
+                if (attempt == Config.metaServiceRpcRetryTimes()) {
+                    throw new DdlException("update table version failed: " + e.getMessage(), e);
+                }
+            }
+            sleepSeveralMs();
+        }
+
+        if (response == null) {
+            throw new DdlException("update table version returned no response");
+        }
+        Cloud.MetaServiceResponseStatus status = response.getStatus();
+        if (status.getCode() != Cloud.MetaServiceCode.OK) {
+            throw new DdlException("update table version failed: " + status.getMsg());
+        }
+        int versionCount = Math.min(validTables.size(), response.getTableVersionsCount());
+        for (int i = 0; i < versionCount; i++) {
+            long tableVersion = response.getTableVersions(i);
+            if (tableVersion > 0) {
+                OlapTable table = validTables.get(i);
+                table.setCachedTableVersion(tableVersion);
+                ((CloudEnv) Env.getCurrentEnv()).getCloudFEVersionSynchronizer()
+                        .pushVersionAsync(dbId, table, tableVersion);
+            }
+        }
+        return true;
     }
 
     private void checkPartition(long dbId, long tableId, List<Long> partitionIds)

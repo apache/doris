@@ -50,6 +50,10 @@ public class TableInfo implements Writable {
     private String newPartitionName;
     @SerializedName("oP")
     private String oldPartitionName;
+    @SerializedName("tableVersion")
+    private long tableVersion = 0L;
+    @SerializedName("tableVersionTime")
+    private long tableVersionTime = 0L;
 
     public TableInfo() {
         // for persist
@@ -119,6 +123,19 @@ public class TableInfo implements Writable {
 
     public long getPartitionId() {
         return partitionId;
+    }
+
+    public void setTableVersion(long tableVersion, long tableVersionTime) {
+        this.tableVersion = tableVersion;
+        this.tableVersionTime = tableVersionTime;
+    }
+
+    public long getTableVersion() {
+        return tableVersion;
+    }
+
+    public long getTableVersionTime() {
+        return tableVersionTime;
     }
 
     public String getNewTableName() {

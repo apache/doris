@@ -61,6 +61,7 @@ import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.catalog.info.ColumnPosition;
 import org.apache.doris.catalog.info.IndexType;
+import org.apache.doris.cloud.datasource.CloudInternalCatalog;
 import org.apache.doris.cloud.qe.ComputeGroupException;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
@@ -172,6 +173,10 @@ public class SchemaChangeHandler extends AlterHandler {
     public final Map<Long, IndexChangeJob> activeIndexChangeJob = Maps.newConcurrentMap();
 
     public final Map<Long, IndexChangeJob> runnableIndexChangeJob = Maps.newConcurrentMap();
+
+    // Pure in-memory set tracking tables that have at least one FINISHED !isDropOp IndexChangeJob
+    // in the current batch, so table version is advanced once when the tail job ends.
+    private final Set<Long> buildIndexSucceededTables = Sets.newHashSet();
 
     public int cycleCount = 0;
 
@@ -2257,6 +2262,53 @@ public class SchemaChangeHandler extends AlterHandler {
         return indexChangeJobs;
     }
 
+    public void onIndexChangeJobFinishedOrCancelled(IndexChangeJob job, boolean succeeded) {
+        if (job == null || job.isDropOp()) {
+            return;
+        }
+        long tableId = job.getTableId();
+        boolean shouldAdvance;
+        synchronized (buildIndexSucceededTables) {
+            if (succeeded) {
+                buildIndexSucceededTables.add(tableId);
+            }
+            for (IndexChangeJob other : indexChangeJobs.values()) {
+                if (other.getTableId() == tableId && !other.isDropOp() && !other.isDone()) {
+                    return;
+                }
+            }
+            shouldAdvance = buildIndexSucceededTables.remove(tableId);
+        }
+        if (!shouldAdvance) {
+            return;
+        }
+        Database db = Env.getCurrentInternalCatalog().getDbNullable(job.getDbId());
+        if (db == null) {
+            return;
+        }
+        OlapTable tbl = (OlapTable) db.getTableNullable(tableId);
+        if (tbl == null) {
+            return;
+        }
+        if (Config.isCloudMode()) {
+            try {
+                ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
+                        .updateCloudTableVersion(db.getId(), tbl);
+            } catch (DdlException e) {
+                LOG.warn("failed to update cloud table version after BUILD INDEX, dbId={}, tableId={}",
+                        db.getId(), tableId, e);
+            }
+        } else {
+            tbl.writeLock();
+            try {
+                Pair<Long, Long> versionAndTime = tbl.advanceVisibleVersion();
+                job.setTableVersion(versionAndTime.first, versionAndTime.second);
+            } finally {
+                tbl.writeUnlock();
+            }
+        }
+    }
+
     public List<List<Comparable>> getAllIndexChangeJobInfos() {
         List<List<Comparable>> indexChangeJobInfos = new LinkedList<>();
         for (IndexChangeJob indexChangeJob : ImmutableList.copyOf(indexChangeJobs.values())) {
@@ -3648,6 +3700,10 @@ public class SchemaChangeHandler extends AlterHandler {
         if (changedIndexIdToSchema.isEmpty() && !hasIndexChange) {
             throw new DdlException("Nothing is changed. please check your alter stmt.");
         }
+        if (!isReplay && Config.isCloudMode()) {
+            ((CloudInternalCatalog) Env.getCurrentInternalCatalog())
+                    .updateCloudTableVersion(db.getId(), olapTable);
+        }
 
         //for compatibility, we need create a finished state schema change job v2
 
@@ -3681,6 +3737,10 @@ public class SchemaChangeHandler extends AlterHandler {
             if (!isReplay) {
                 TableAddOrDropInvertedIndicesInfo info = new TableAddOrDropInvertedIndicesInfo(rawSql, db.getId(),
                         olapTable.getId(), indexSchemaMap, indexes, alterIndexes, isDropIndex, jobId);
+                if (Config.isNotCloudMode()) {
+                    Pair<Long, Long> versionAndTime = olapTable.advanceVisibleVersion();
+                    info.setTableVersion(versionAndTime.first, versionAndTime.second);
+                }
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("logModifyTableAddOrDropInvertedIndices info:{}", info);
                 }
@@ -3714,6 +3774,10 @@ public class SchemaChangeHandler extends AlterHandler {
                 TableAddOrDropColumnsInfo info = new TableAddOrDropColumnsInfo(
                         rawSql, db.getId(), olapTable.getId(), olapTable.getBaseIndexId(),
                         indexSchemaMap, oldIndexSchemaMap, indexNameToId, indexes, jobId);
+                if (Config.isNotCloudMode()) {
+                    Pair<Long, Long> versionAndTime = olapTable.advanceVisibleVersion();
+                    info.setTableVersion(versionAndTime.first, versionAndTime.second);
+                }
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("logModifyTableAddOrDropColumns info:{}", info);
                 }
@@ -3772,6 +3836,7 @@ public class SchemaChangeHandler extends AlterHandler {
         try {
             modifyTableLightSchemaChange("", db, olapTable, indexSchemaMap, indexes, null, false, jobId,
                     true, new HashMap<>());
+            olapTable.updateVisibleVersionAndTime(info.getTableVersion(), info.getTableVersionTime());
         } catch (DdlException e) {
             // should not happen
             LOG.warn("failed to replay modify table add or drop or modify columns", e);
@@ -3917,6 +3982,7 @@ public class SchemaChangeHandler extends AlterHandler {
         try {
             modifyTableLightSchemaChange("", db, olapTable, indexSchemaMap, newIndexes,
                                              alterIndexes, isDropIndex, jobId, true, new HashMap<>());
+            olapTable.updateVisibleVersionAndTime(info.getTableVersion(), info.getTableVersionTime());
         } catch (UserException e) {
             // should not happen
             LOG.warn("failed to replay modify table add or drop indexes", e);

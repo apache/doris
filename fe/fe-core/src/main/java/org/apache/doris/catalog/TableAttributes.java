@@ -59,13 +59,22 @@ public class TableAttributes {
         return visibleVersionTime;
     }
 
-    public void updateVisibleVersionAndTime(long visibleVersion, long visibleVersionTime) {
-        // To be compatible with previous versions
-        if (visibleVersion <= TABLE_INIT_VERSION) {
-            return;
+    public synchronized boolean updateVisibleVersionAndTime(long visibleVersion, long visibleVersionTime) {
+        // 1. Keep <= TABLE_INIT_VERSION guard for legacy EditLog (0) and old Image deserialization (0).
+        // 2. Enforce monotonicity to prevent out-of-order updates from regressing visibleVersion.
+        if (visibleVersion <= TABLE_INIT_VERSION || visibleVersion < this.visibleVersion) {
+            return false;
+        }
+        if (visibleVersion == this.visibleVersion) {
+            if (visibleVersionTime > this.visibleVersionTime) {
+                this.visibleVersionTime = visibleVersionTime;
+                return true;
+            }
+            return false;
         }
         this.visibleVersion = visibleVersion;
         this.visibleVersionTime = visibleVersionTime;
+        return true;
     }
 
     public long getNextVersion() {

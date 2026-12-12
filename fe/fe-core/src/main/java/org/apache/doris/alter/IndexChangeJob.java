@@ -122,6 +122,10 @@ public class IndexChangeJob implements Writable {
     private List<Column> colList = null;
     @SerializedName(value = "idxs")
     private List<Index> idxList = null;
+    @SerializedName(value = "tableVersion")
+    private long tableVersion = 0L;
+    @SerializedName(value = "tableVersionTime")
+    private long tableVersionTime = 0L;
 
     public IndexChangeJob(long jobId, long dbId, long tableId, String tableName, long timeoutMs, int schemaVersion,
             List<Column> colList, List<Index> indexList)
@@ -142,6 +146,23 @@ public class IndexChangeJob implements Writable {
 
     public long getJobId() {
         return jobId;
+    }
+
+    public boolean isDropOp() {
+        return isDropOp;
+    }
+
+    public void setTableVersion(long tableVersion, long tableVersionTime) {
+        this.tableVersion = tableVersion;
+        this.tableVersionTime = tableVersionTime;
+    }
+
+    public long getTableVersion() {
+        return tableVersion;
+    }
+
+    public long getTableVersionTime() {
+        return tableVersionTime;
     }
 
     public long getOriginIndexId() {
@@ -449,6 +470,10 @@ public class IndexChangeJob implements Writable {
         this.jobState = JobState.FINISHED;
         this.finishedTimeMs = System.currentTimeMillis();
 
+        if (Env.getCurrentEnv().getSchemaChangeHandler() != null) {
+            Env.getCurrentEnv().getSchemaChangeHandler().onIndexChangeJobFinishedOrCancelled(this, true);
+        }
+
         if (!FeConstants.runningUnitTest) {
             Env.getCurrentEnv().getEditLog().logIndexChangeJob(this);
         }
@@ -469,6 +494,9 @@ public class IndexChangeJob implements Writable {
         jobState = JobState.CANCELLED;
         this.errMsg = errMsg;
         this.finishedTimeMs = System.currentTimeMillis();
+        if (Env.getCurrentEnv().getSchemaChangeHandler() != null) {
+            Env.getCurrentEnv().getSchemaChangeHandler().onIndexChangeJobFinishedOrCancelled(this, false);
+        }
         if (!FeConstants.runningUnitTest) {
             Env.getCurrentEnv().getEditLog().logIndexChangeJob(this);
         }
@@ -514,6 +542,7 @@ public class IndexChangeJob implements Writable {
         // do nothing, finish inverted index task
         this.jobState = JobState.FINISHED;
         this.finishedTimeMs = replayedJob.finishedTimeMs;
+        replayTableVersion(replayedJob);
         LOG.info("replay finished inverted index job: {} table id: {}", jobId, tableId);
     }
 
@@ -526,7 +555,26 @@ public class IndexChangeJob implements Writable {
         this.jobState = JobState.CANCELLED;
         this.errMsg = replayedJob.errMsg;
         this.finishedTimeMs = replayedJob.finishedTimeMs;
+        replayTableVersion(replayedJob);
         LOG.info("cancel index job {}, err: {}", jobId, errMsg);
+    }
+
+    private void replayTableVersion(IndexChangeJob replayedJob) {
+        if (replayedJob.getTableVersion() <= 0) {
+            return;
+        }
+        Database db = Env.getCurrentInternalCatalog().getDbNullable(dbId);
+        if (db != null) {
+            OlapTable tbl = (OlapTable) db.getTableNullable(tableId);
+            if (tbl != null) {
+                tbl.writeLock();
+                try {
+                    tbl.updateVisibleVersionAndTime(replayedJob.getTableVersion(), replayedJob.getTableVersionTime());
+                } finally {
+                    tbl.writeUnlock();
+                }
+            }
+        }
     }
 
     public String toJson() {

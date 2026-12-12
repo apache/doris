@@ -46,6 +46,10 @@ public class ModifyCommentOperationLog implements Writable {
     private Map<String, String> colToComment;
     @SerializedName(value = "tblComment")
     private String tblComment;
+    @SerializedName(value = "tableVersion")
+    private long tableVersion = 0L;
+    @SerializedName(value = "tableVersionTime")
+    private long tableVersionTime = 0L;
 
     private ModifyCommentOperationLog(Type type, long dbId, long tblId,
             Map<String, String> colToComment, String tblComment) {
@@ -82,6 +86,19 @@ public class ModifyCommentOperationLog implements Writable {
 
     public String getTblComment() {
         return tblComment;
+    }
+
+    public void setTableVersion(long tableVersion, long tableVersionTime) {
+        this.tableVersion = tableVersion;
+        this.tableVersionTime = tableVersionTime;
+    }
+
+    public long getTableVersion() {
+        return tableVersion;
+    }
+
+    public long getTableVersionTime() {
+        return tableVersionTime;
     }
 
     @Override

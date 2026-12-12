@@ -568,6 +568,7 @@ public class EditLog {
                             String indexName = entry.getValue();
                             DropInfo info = new DropInfo(batchDropInfo.getDbId(), batchDropInfo.getTableId(),
                                             batchDropInfo.getTableName(), indexId, indexName, false, false, 0);
+                            info.setTableVersion(batchDropInfo.getTableVersion(), batchDropInfo.getTableVersionTime());
                             env.getMaterializedViewHandler().replayDropRollup(info, env);
                             env.getBinlogManager().addDropRollup(info, logId);
                         }
@@ -575,6 +576,7 @@ public class EditLog {
                         for (Long indexId : batchDropInfo.getIndexIdSet()) {
                             DropInfo info = new DropInfo(batchDropInfo.getDbId(), batchDropInfo.getTableId(),
                                     batchDropInfo.getTableName(), indexId, "", false, false, 0);
+                            info.setTableVersion(batchDropInfo.getTableVersion(), batchDropInfo.getTableVersionTime());
                             env.getMaterializedViewHandler().replayDropRollup(info, env);
                         }
                     }

@@ -3685,9 +3685,26 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     // During `getNextVersion` and `updateVisibleVersionAndTime` period,
     // the write lock on the table should be held continuously
     public void updateVisibleVersionAndTime(long visibleVersion, long visibleVersionTime) {
-        LOG.info("updateVisibleVersionAndTime, tableName: {}, visibleVersion, {}, visibleVersionTime: {}", name,
-                visibleVersion, visibleVersionTime);
-        tableAttributes.updateVisibleVersionAndTime(visibleVersion, visibleVersionTime);
+        if (tableAttributes.updateVisibleVersionAndTime(visibleVersion, visibleVersionTime)) {
+            LOG.info("updateVisibleVersionAndTime, tableName: {}, visibleVersion: {}, visibleVersionTime: {}", name,
+                    visibleVersion, visibleVersionTime);
+        } else if (LOG.isDebugEnabled()) {
+            LOG.debug("skip updateVisibleVersionAndTime, tableName: {}, incomingVersion: {}, currentVersion: {}",
+                    name, visibleVersion, tableAttributes.getVisibleVersion());
+        }
+    }
+
+    /**
+     * Atomically compute the next table version and update visibleVersion / visibleVersionTime
+     * for non-cloud mode. Caller must hold the table write lock.
+     *
+     * @return Pair of (newVisibleVersion, newVisibleVersionTime)
+     */
+    public Pair<Long, Long> advanceVisibleVersion() {
+        long nextVersion = getNextVersion();
+        long versionTime = System.currentTimeMillis();
+        updateVisibleVersionAndTime(nextVersion, versionTime);
+        return Pair.of(nextVersion, versionTime);
     }
 
     public void resetVisibleVersion() {

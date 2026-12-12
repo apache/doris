@@ -17131,4 +17131,221 @@ TEST(MetaServiceTest, InitializeEmptyPartitionTsoVersion) {
     EXPECT_EQ(partition_response.status().code(), MetaServiceCode::INVALID_ARGUMENT);
 }
 
+TEST(MetaServiceTest, UpdateTableVersionTest) {
+    auto* sp = SyncPoint::get_instance();
+    std::string instance_id;
+    DORIS_CLOUD_DEFER {
+        sp->clear_all_call_backs();
+        sp->disable_processing();
+    };
+    sp->set_call_back("get_instance_id", [&](auto&& args) {
+        auto* ret = try_any_cast_ret<std::string>(args);
+        ret->first = instance_id;
+        ret->second = true;
+    });
+    sp->enable_processing();
+
+    // 1. Invalid arguments: missing db_id or empty table_ids
+    {
+        auto meta_service = get_meta_service(false);
+        instance_id = "update_table_version_invalid_args";
+        put_table_stream_test_instance(meta_service.get(), instance_id, MULTI_VERSION_DISABLED);
+        ASSERT_EQ(meta_service->resource_mgr()->refresh_instance(instance_id).first,
+                  MetaServiceCode::OK);
+
+        brpc::Controller ctrl;
+        UpdateTableVersionRequest req;
+        UpdateTableVersionResponse res;
+        req.set_cloud_unique_id("test_cloud_unique_id");
+        meta_service->update_table_version(&ctrl, &req, &res, nullptr);
+        EXPECT_EQ(res.status().code(), MetaServiceCode::INVALID_ARGUMENT);
+
+        req.set_db_id(100);
+        res.Clear();
+        meta_service->update_table_version(&ctrl, &req, &res, nullptr);
+        EXPECT_EQ(res.status().code(), MetaServiceCode::INVALID_ARGUMENT);
+
+        req.clear_db_id();
+        req.add_table_ids(1001);
+        res.Clear();
+        meta_service->update_table_version(&ctrl, &req, &res, nullptr);
+        EXPECT_EQ(res.status().code(), MetaServiceCode::INVALID_ARGUMENT);
+    }
+
+    // 2. Single-table and multi-table advancement across all MultiVersionStatus modes
+    for (MultiVersionStatus status :
+         {MULTI_VERSION_DISABLED, MULTI_VERSION_WRITE_ONLY, MULTI_VERSION_READ_WRITE}) {
+        auto meta_service = get_meta_service(false);
+        instance_id = fmt::format("update_table_version_{}", MultiVersionStatus_Name(status));
+        put_table_stream_test_instance(meta_service.get(), instance_id, status);
+        ASSERT_EQ(meta_service->resource_mgr()->refresh_instance(instance_id).first,
+                  MetaServiceCode::OK);
+
+        constexpr int64_t db_id = 200;
+        constexpr int64_t table_id_1 = 2001;
+        constexpr int64_t table_id_2 = 2002;
+        brpc::Controller ctrl;
+
+        // First single-table call
+        UpdateTableVersionRequest req;
+        req.set_cloud_unique_id("test_cloud_unique_id");
+        req.set_db_id(db_id);
+        req.add_table_ids(table_id_1);
+        UpdateTableVersionResponse res;
+        meta_service->update_table_version(&ctrl, &req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK) << res.status().DebugString();
+        ASSERT_EQ(res.table_versions_size(), 1);
+        int64_t v1 = res.table_versions(0);
+        if (status == MULTI_VERSION_READ_WRITE) {
+            EXPECT_GT(v1, 0);
+        } else {
+            EXPECT_EQ(v1, 1);
+        }
+
+        // Second single-table call
+        res.Clear();
+        meta_service->update_table_version(&ctrl, &req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK) << res.status().DebugString();
+        ASSERT_EQ(res.table_versions_size(), 1);
+        int64_t v2 = res.table_versions(0);
+        if (status == MULTI_VERSION_READ_WRITE) {
+            EXPECT_GT(v2, v1);
+        } else {
+            EXPECT_EQ(v2, 2);
+        }
+
+        // Dual-table batch call (e.g., REPLACE TABLE swap=true)
+        req.add_table_ids(table_id_2);
+        res.Clear();
+        meta_service->update_table_version(&ctrl, &req, &res, nullptr);
+        ASSERT_EQ(res.status().code(), MetaServiceCode::OK) << res.status().DebugString();
+        ASSERT_EQ(res.table_versions_size(), 2);
+        if (status == MULTI_VERSION_READ_WRITE) {
+            EXPECT_GT(res.table_versions(0), v2);
+            EXPECT_EQ(res.table_versions(0), res.table_versions(1));
+        } else {
+            EXPECT_EQ(res.table_versions(0), 3);
+            EXPECT_EQ(res.table_versions(1), 1);
+        }
+
+        // Verify persisted FDB values
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+        std::string val;
+        int64_t persisted_v1 = 0;
+        int64_t persisted_v2 = 0;
+        ASSERT_EQ(txn->get(table_version_key({instance_id, db_id, table_id_1}), &val),
+                  TxnErrorCode::TXN_OK);
+        ASSERT_TRUE(txn->decode_atomic_int(val, &persisted_v1));
+        EXPECT_EQ(persisted_v1, 3);
+        ASSERT_EQ(txn->get(table_version_key({instance_id, db_id, table_id_2}), &val),
+                  TxnErrorCode::TXN_OK);
+        ASSERT_TRUE(txn->decode_atomic_int(val, &persisted_v2));
+        EXPECT_EQ(persisted_v2, 1);
+
+        if (status == MULTI_VERSION_WRITE_ONLY || status == MULTI_VERSION_READ_WRITE) {
+            Versionstamp vs;
+            EXPECT_EQ(versioned_get(txn.get(),
+                                    versioned::table_version_key({instance_id, table_id_1}), &vs,
+                                    &val),
+                      TxnErrorCode::TXN_OK);
+            EXPECT_EQ(versioned_get(txn.get(),
+                                    versioned::table_version_key({instance_id, table_id_2}), &vs,
+                                    &val),
+                      TxnErrorCode::TXN_OK);
+        }
+    }
+}
+
+TEST(MetaServiceTest, CommitIndexNeedUpdateTableVersionTest) {
+    auto* sp = SyncPoint::get_instance();
+    std::string instance_id;
+    DORIS_CLOUD_DEFER {
+        sp->clear_all_call_backs();
+        sp->disable_processing();
+    };
+    sp->set_call_back("get_instance_id", [&](auto&& args) {
+        auto* ret = try_any_cast_ret<std::string>(args);
+        ret->first = instance_id;
+        ret->second = true;
+    });
+    sp->enable_processing();
+
+    for (MultiVersionStatus status :
+         {MULTI_VERSION_DISABLED, MULTI_VERSION_WRITE_ONLY, MULTI_VERSION_READ_WRITE}) {
+        auto meta_service = get_meta_service(false);
+        instance_id =
+                fmt::format("commit_index_need_update_ver_{}", MultiVersionStatus_Name(status));
+        put_table_stream_test_instance(meta_service.get(), instance_id, status);
+        ASSERT_EQ(meta_service->resource_mgr()->refresh_instance(instance_id).first,
+                  MetaServiceCode::OK);
+
+        constexpr int64_t db_id = 300;
+        constexpr int64_t table_id = 3001;
+        constexpr int64_t index_id_1 = 3002;
+        constexpr int64_t index_id_2 = 3003;
+        brpc::Controller ctrl;
+
+        // Case 1: is_new_table=false, need_update_table_version=false -> should NOT advance version
+        {
+            IndexRequest req;
+            req.set_cloud_unique_id("test_cloud_unique_id");
+            req.set_db_id(db_id);
+            req.set_table_id(table_id);
+            req.add_index_ids(index_id_1);
+            req.set_is_new_table(false);
+            req.set_need_update_table_version(false);
+
+            IndexResponse res;
+            meta_service->prepare_index(&ctrl, &req, &res, nullptr);
+            ASSERT_EQ(res.status().code(), MetaServiceCode::OK) << res.status().DebugString();
+
+            res.Clear();
+            meta_service->commit_index(&ctrl, &req, &res, nullptr);
+            ASSERT_EQ(res.status().code(), MetaServiceCode::OK) << res.status().DebugString();
+            EXPECT_FALSE(res.has_table_version());
+
+            std::unique_ptr<Transaction> txn;
+            ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+            std::string val;
+            EXPECT_EQ(txn->get(table_version_key({instance_id, db_id, table_id}), &val),
+                      TxnErrorCode::TXN_KEY_NOT_FOUND);
+        }
+
+        // Case 2: is_new_table=false, need_update_table_version=true -> SHOULD advance version
+        {
+            IndexRequest req;
+            req.set_cloud_unique_id("test_cloud_unique_id");
+            req.set_db_id(db_id);
+            req.set_table_id(table_id);
+            req.add_index_ids(index_id_2);
+            req.set_is_new_table(false);
+            req.set_need_update_table_version(true);
+
+            IndexResponse res;
+            meta_service->prepare_index(&ctrl, &req, &res, nullptr);
+            ASSERT_EQ(res.status().code(), MetaServiceCode::OK) << res.status().DebugString();
+
+            res.Clear();
+            meta_service->commit_index(&ctrl, &req, &res, nullptr);
+            ASSERT_EQ(res.status().code(), MetaServiceCode::OK) << res.status().DebugString();
+            ASSERT_TRUE(res.has_table_version());
+            if (status == MULTI_VERSION_READ_WRITE) {
+                EXPECT_GT(res.table_version(), 0);
+            } else {
+                EXPECT_EQ(res.table_version(), 1);
+            }
+
+            std::unique_ptr<Transaction> txn;
+            ASSERT_EQ(meta_service->txn_kv()->create_txn(&txn), TxnErrorCode::TXN_OK);
+            std::string val;
+            int64_t persisted_ver = 0;
+            ASSERT_EQ(txn->get(table_version_key({instance_id, db_id, table_id}), &val),
+                      TxnErrorCode::TXN_OK);
+            ASSERT_TRUE(txn->decode_atomic_int(val, &persisted_ver));
+            EXPECT_EQ(persisted_ver, 1);
+        }
+    }
+}
+
 } // namespace doris::cloud
