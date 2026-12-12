@@ -141,6 +141,24 @@ size_t LevelDecoder::get_levels(level_t* levels, size_t n) {
     return 0;
 }
 
+bool LevelDecoder::read_rle_level(level_t* level) {
+    if (_has_buffered_level) {
+        *level = _buffered_level;
+        _has_buffered_level = false;
+        return true;
+    }
+    if (_rle_decoder.NextNumRepeats() > 0) {
+        *level = cast_set<level_t>(_rle_decoder.GetRepeatedValue(1));
+        return true;
+    }
+    uint16_t value = 0;
+    if (_rle_decoder.NextNumLiterals() == 0 || !_rle_decoder.GetLiteralValues(1, &value)) {
+        return false;
+    }
+    *level = cast_set<level_t>(value);
+    return true;
+}
+
 size_t LevelDecoder::get_next_run(level_t* val, size_t max_run) {
     DORIS_CHECK(val != nullptr);
     _can_rewind = false;
@@ -149,25 +167,10 @@ size_t LevelDecoder::get_next_run(level_t* val, size_t max_run) {
         return 0;
     }
     if (_encoding == tparquet::Encoding::RLE) {
-        size_t decoded = 0;
-        if (_has_buffered_level) {
-            *val = _buffered_level;
-            _has_buffered_level = false;
-            if (!accept_level(*val)) {
-                return 0;
-            }
-            decoded = 1;
-        } else {
-            uint16_t first = 0;
-            if (_rle_decoder.GetBatch(&first, 1) != 1) {
-                return 0;
-            }
-            *val = cast_set<level_t>(first);
-            if (!accept_level(*val)) {
-                return 0;
-            }
-            decoded = 1;
+        if (!read_rle_level(val) || !accept_level(*val)) {
+            return 0;
         }
+        size_t decoded = 1;
         while (decoded < max_run) {
             const int32_t repeats = _rle_decoder.NextNumRepeats();
             if (repeats > 0) {
@@ -179,18 +182,30 @@ size_t LevelDecoder::get_next_run(level_t* val, size_t max_run) {
                 decoded += consume;
                 continue;
             }
-            if (_rle_decoder.NextNumLiterals() == 0) break;
-            uint16_t literal = 0;
-            if (!_rle_decoder.GetLiteralValues(1, &literal)) break;
-            const level_t next = cast_set<level_t>(literal);
-            if (!accept_level(next)) return 0;
-            if (next != *val) {
-                // Batch RLE has no physical rewind; retain the one-value lookahead logically.
+            const int32_t literals = _rle_decoder.NextNumLiterals();
+            if (literals == 0) {
+                break;
+            }
+            const auto limit = cast_set<int32_t>(std::min<size_t>(literals, max_run - decoded));
+            uint16_t lookahead = 0;
+            const int32_t matched =
+                    _rle_decoder.GetMatchingLiterals(cast_set<uint16_t>(*val), limit, &lookahead);
+            if (UNLIKELY(matched < 0)) {
+                _num_levels = 0;
+                return 0;
+            }
+            decoded += matched;
+            if (matched < limit) {
+                // Matching literals equal the already validated first level. Validate the
+                // lookahead before publishing the run and keep it for the next cursor read.
+                const auto next = cast_set<level_t>(lookahead);
+                if (!accept_level(next)) {
+                    return 0;
+                }
                 _buffered_level = next;
                 _has_buffered_level = true;
                 break;
             }
-            ++decoded;
         }
         _num_levels -= decoded;
         _can_rewind = false;
@@ -228,15 +243,7 @@ level_t LevelDecoder::get_next() {
     level_t next = -1;
     bool decoded = false;
     if (_encoding == tparquet::Encoding::RLE) {
-        if (_has_buffered_level) {
-            next = _buffered_level;
-            _has_buffered_level = false;
-            decoded = true;
-        } else {
-            uint16_t value = 0;
-            decoded = _rle_decoder.GetBatch(&value, 1) == 1;
-            next = cast_set<level_t>(value);
-        }
+        decoded = read_rle_level(&next);
     } else if (_encoding == tparquet::Encoding::BIT_PACKED) {
         decoded = _bit_packed_decoder.GetValue(_bit_width, &next);
     }

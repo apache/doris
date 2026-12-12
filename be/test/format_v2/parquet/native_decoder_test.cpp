@@ -2924,6 +2924,55 @@ TEST(ParquetV2NativeDecoderTest, ByteStreamSplitRestoresFixedWidthRows) {
     EXPECT_EQ(consumer.values<float>(), std::vector<float>({-2.5F, 3.25F}));
 }
 
+TEST(ParquetV2NativeDecoderTest, LiteralRunsPreserveCursorAcrossUnpackAndRepeatBoundaries) {
+    // 40 literals (33 ones, 6 zeros, one one), then 8 repeated ones and a padded tail.
+    std::vector<uint8_t> encoded {11, 255, 255, 255, 255, 129, 16, 1, 3, 6};
+    Slice data(encoded.data(), encoded.size());
+    LevelDecoder decoder;
+    ASSERT_TRUE(decoder.init_v2(data, 1, 51).ok());
+    level_t value = -1;
+    EXPECT_EQ(decoder.get_next_run(&value, 0), 0);
+    EXPECT_EQ(decoder.get_next_run(&value, 51), 33);
+    EXPECT_EQ(value, 1);
+    EXPECT_EQ(decoder.get_next(), 0);
+    decoder.rewind_one();
+    EXPECT_EQ(decoder.get_next_run(&value, 2), 2);
+    EXPECT_EQ(value, 0);
+    EXPECT_EQ(decoder.get_next_run(&value, 16), 4);
+    EXPECT_EQ(value, 0);
+    EXPECT_EQ(decoder.get_next_run(&value, 16), 9);
+    EXPECT_EQ(value, 1);
+    level_t tail[2] = {-1, -1};
+    EXPECT_EQ(decoder.get_levels(tail, 2), 2);
+    EXPECT_EQ(tail[0], 0);
+    EXPECT_EQ(tail[1], 1);
+    EXPECT_EQ(decoder.get_next_run(&value, 8), 1);
+    EXPECT_EQ(value, 1);
+    EXPECT_FALSE(decoder.has_levels());
+}
+
+TEST(ParquetV2NativeDecoderTest, LiteralLookaheadHonorsLimitAndRejectsInvalidLevels) {
+    // Two-bit levels 1, 1, 3, ... . The schema maximum is 2.
+    std::vector<uint8_t> encoded {3, 0x35, 0};
+    Slice data(encoded.data(), encoded.size());
+    LevelDecoder decoder;
+    level_t value = -1;
+    ASSERT_TRUE(decoder.init_v2(data, 2, 8).ok());
+    EXPECT_EQ(decoder.get_next_run(&value, 2), 2);
+    EXPECT_EQ(value, 1);
+    EXPECT_EQ(decoder.get_next(), -1);
+    ASSERT_TRUE(decoder.init_v2(data, 2, 8).ok());
+    EXPECT_EQ(decoder.get_next_run(&value, 8), 0);
+    EXPECT_FALSE(decoder.has_levels());
+
+    // Advertise 40 literals but only provide the first unpack buffer.
+    std::vector<uint8_t> truncated {11, 255, 255, 255, 255};
+    Slice short_data(truncated.data(), truncated.size());
+    ASSERT_TRUE(decoder.init_v2(short_data, 1, 40).ok());
+    EXPECT_EQ(decoder.get_next_run(&value, 40), 0);
+    EXPECT_FALSE(decoder.has_levels());
+}
+
 TEST(ParquetV2NativeDecoderTest, BitPackedLevelCursorOperationsPreservePosition) {
     char encoded[] = {static_cast<char>(0b00001101)};
     Slice levels(encoded, sizeof(encoded));

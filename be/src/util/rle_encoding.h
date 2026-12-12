@@ -716,6 +716,11 @@ public:
     // truncated.
     bool GetLiteralValues(int32_t num_literals_to_consume, T* values) WARN_UNUSED_RESULT;
 
+    // Consume up to limit matching literals in the current run (limit <= NextNumLiterals()).
+    // A short match also consumes the first different value and returns it in lookahead.
+    // Return the number of matches, or -1 on truncated input.
+    int32_t GetMatchingLiterals(T value, int32_t limit, T* lookahead);
+
     // Consume 'num_values_to_consume' values and copy them to 'values'.
     // Returns the number of consumed values or 0 if an error occurred.
     uint32_t GetBatch(T* values, uint32_t batch_num);
@@ -865,6 +870,34 @@ bool RleBatchDecoder<T>::GetLiteralValues(int32_t num_literals_to_consume, T* va
         OutputBufferedLiterals(num_remaining, values + num_consumed);
     }
     return true;
+}
+
+template <typename T>
+int32_t RleBatchDecoder<T>::GetMatchingLiterals(T value, int32_t limit, T* lookahead) {
+    DCHECK_LE(limit, literal_count_);
+    int32_t matched = 0;
+    while (matched < limit) {
+        if (!HaveBufferedLiterals() && !FillLiteralBuffer()) {
+            return -1;
+        }
+        // Compare directly in the unpack buffer. Stop at the caller's logical boundary
+        // even when the last packed group contains padding.
+        const int32_t count =
+                std::min(limit - matched, num_buffered_literals_ - literal_buffer_pos_);
+        const T* begin = literal_buffer_ + literal_buffer_pos_;
+        const T* end = begin + count;
+        const T* mismatch = std::find_if(begin, end, [value](T v) { return v != value; });
+        const auto same = cast_set<int32_t>(mismatch - begin);
+        const int32_t consumed = same + (mismatch != end);
+        literal_buffer_pos_ += consumed;
+        literal_count_ -= consumed;
+        matched += same;
+        if (mismatch != end) {
+            *lookahead = *mismatch;
+            break;
+        }
+    }
+    return matched;
 }
 
 template <typename T>

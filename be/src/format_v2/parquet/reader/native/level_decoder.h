@@ -59,6 +59,8 @@ public:
     size_t active_scratch_bytes() const { return _rle_scratch.size() * sizeof(uint16_t); }
 
 private:
+    bool read_rle_level(level_t* level);
+
     bool accept_level(level_t level) {
         if (level >= 0 && level <= _max_level) {
             return true;
