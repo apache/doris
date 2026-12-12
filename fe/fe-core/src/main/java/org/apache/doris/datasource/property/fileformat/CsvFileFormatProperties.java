@@ -235,6 +235,7 @@ public class CsvFileFormatProperties extends FileFormatProperties {
         return skipLines;
     }
 
+    @Override
     public byte getEnclose() {
         return enclose;
     }
