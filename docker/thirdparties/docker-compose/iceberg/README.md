@@ -39,9 +39,17 @@ Spark SQL and the separate encryption fixture each load their matching Iceberg
 Spark runtime and AWS bundle from that cache. The REST catalog uses the cached
 PostgreSQL driver.
 
-The fixture data comes from the existing `iceberg_data_spark40_paimon142.zip`,
-using `s3BucketName` and `s3Endpoint` from `custom_settings.env`. The launcher
-extracts the archive on the first start and reuses the data across JAR upgrades.
+The fixture data comes from `iceberg_data_spark40_paimon142.zip`, pinned by
+object path and SHA-256 in `fixture-archives.manifest` and prepared through
+`prepare-data.sh` using `s3BucketName` and `s3Endpoint` from
+`custom_settings.env`. `prepare-data.sh` caches the verified read-only archive
+under `cache/archives`, extracts `data/` on the first start, and preserves an
+existing `data/` directory across ordinary restarts. For repeatable CI cold
+builds that must discard mutable state from an earlier run, set
+`ICEBERG_CLEAN_RESET=1` before running `run-thirdparties-docker.sh -c iceberg`:
+the launcher tears down the stack with `--volumes` (clearing `encryption-state`),
+resets `data/`, and re-extracts a fresh `data/` tree from the cached archive
+without re-downloading it.
 
 The Paimon catalog explicitly enables path-style S3 access for the standalone
 MinIO service.

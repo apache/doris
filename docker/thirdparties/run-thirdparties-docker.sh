@@ -1465,9 +1465,10 @@ start_iceberg() {
     local iceberg_dir="${ROOT}/docker-compose/iceberg"
     local compose_file="${iceberg_dir}/iceberg.yaml"
     local env_file="${iceberg_dir}/iceberg.env"
+    local clean_reset="${ICEBERG_CLEAN_RESET:-0}"
 
     if [[ "${HOST_OS}" == "Darwin" ]]; then
-        export ICEBERG_POSTGRES_IMAGE="${ICEBERG_POSTGRES_IMAGE:-postgres:14}"
+        export ICEBERG_POSTGRES_IMAGE="${ICEBERG_POSTGRES_IMAGE:-postgres:14@sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059}"
     fi
     render_uid_template "${compose_file}.tpl" "${compose_file}"
     render_uid_template "${iceberg_dir}/entrypoint.sh.tpl" "${iceberg_dir}/scripts/entrypoint.sh"
@@ -1478,21 +1479,25 @@ start_iceberg() {
         return
     fi
 
-    if [[ ! -d "${iceberg_dir}/data" ]]; then
-        (
-            archive_dir="$(mktemp -d "${iceberg_dir}/.fixture.XXXXXX")"
-            trap 'rm -rf "${archive_dir}"' EXIT
-            curl -fsSL --retry 3 --connect-timeout 15 --max-time 300 \
-                "https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/iceberg_data_spark40_paimon142.zip" \
-                -o "${archive_dir}/fixture.zip"
-            unzip -q "${archive_dir}/fixture.zip" -d "${archive_dir}"
-            mv "${archive_dir}/iceberg_data" "${iceberg_dir}/data"
-        )
+    if [[ "${clean_reset}" != "0" && "${clean_reset}" != "1" ]]; then
+        echo "ERROR: Invalid ICEBERG_CLEAN_RESET='${clean_reset}' (expected 0 or 1)" >&2
+        return 1
     fi
 
+    if [[ "${clean_reset}" == "1" ]]; then
+        compose_down_stack "${compose_file}" "${env_file}" --volumes --remove-orphans
+        if [[ -d "${iceberg_dir}/data" ]]; then
+            reset_data_dirs "${iceberg_dir:?}/data"
+            rmdir "${iceberg_dir}/data"
+        fi
+    fi
+
+    bash "${iceberg_dir}/prepare-data.sh"
     bash "${iceberg_dir}/prepare-jars.sh"
     bash "${iceberg_dir}/prepare-paimon-jars.sh"
-    compose_down_stack "${compose_file}" "${env_file}" --remove-orphans
+    if [[ "${clean_reset}" != "1" ]]; then
+        compose_down_stack "${compose_file}" "${env_file}" --remove-orphans
+    fi
     compose_up_stack "${compose_file}" "${env_file}" -d --wait
 }
 
