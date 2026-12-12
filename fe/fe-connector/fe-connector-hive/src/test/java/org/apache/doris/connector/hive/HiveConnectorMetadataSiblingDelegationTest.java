@@ -355,6 +355,15 @@ public class HiveConnectorMetadataSiblingDelegationTest {
     }
 
     @Test
+    public void pinnedColumnHandlesReachTheSiblingSnapshotOverload() {
+        HiveConnectorMetadata md = withSibling();
+        ConnectorMvccSnapshot snapshot = ConnectorMvccSnapshot.builder().snapshotId(7).schemaId(2).build();
+        md.getColumnHandles(session, foreignHandle, snapshot);
+        Assertions.assertEquals(Collections.singletonList("getColumnHandlesAtSnapshot"), siblingMetadata.calls);
+        Assertions.assertSame(snapshot, siblingMetadata.lastSchemaSnapshot);
+    }
+
+    @Test
     public void foreignHandleFailsLoudWhenNoSiblingConfigured() {
         // The 3-arg constructor (hive-only construction) installs a fail-loud supplier: a foreign handle must
         // raise a clear error, not NPE deep in a forward.
@@ -859,6 +868,14 @@ public class HiveConnectorMetadataSiblingDelegationTest {
         public Map<String, ConnectorColumnHandle> getColumnHandles(ConnectorSession session,
                 ConnectorTableHandle handle) {
             calls.add("getColumnHandles");
+            return Collections.emptyMap();
+        }
+
+        @Override
+        public Map<String, ConnectorColumnHandle> getColumnHandles(ConnectorSession session,
+                ConnectorTableHandle handle, ConnectorMvccSnapshot snapshot) {
+            calls.add("getColumnHandlesAtSnapshot");
+            lastSchemaSnapshot = snapshot;
             return Collections.emptyMap();
         }
 

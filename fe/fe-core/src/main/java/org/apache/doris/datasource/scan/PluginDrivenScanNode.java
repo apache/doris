@@ -17,6 +17,7 @@
 
 package org.apache.doris.datasource.scan;
 
+import org.apache.doris.analysis.CaseExpr;
 import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.ColumnAccessPath;
 import org.apache.doris.analysis.Expr;
@@ -1353,6 +1354,12 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         if (conjuncts == null || conjuncts.isEmpty()) {
             return;
         }
+        // The SPI converter strips casts. Comparing the resulting strings could prune a compact
+        // UUID partition that matches the canonical UUID after casting.
+        List<Expr> metadataConjuncts = conjuncts.stream()
+                .filter(conjunct -> !containsUuidValueCast(conjunct))
+                .collect(Collectors.toList());
+        boolean allConjunctsPushable = metadataConjuncts.size() == conjuncts.size();
         // Reuse the connector filter result logical pruning already obtained for THIS scan: the partition
         // selection was materialized from that exact handle, so applying the predicate again could observe a
         // different remote generation and leave the batched split path resolving this selection's names
@@ -1360,10 +1367,13 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         Optional<FilterApplicationResult<ConnectorTableHandle>> reused =
                 reusedConnectorFilterResult(selectedPartitions);
         if (reused.isPresent()) {
-            ConnectorExpression currentPredicate = buildFilterConstraint(conjuncts).getExpression();
-            boolean samePredicate = connectorFilterCoversCurrentPredicate(selectedPartitions, currentPredicate);
+            boolean samePredicate = allConjunctsPushable && connectorFilterCoversCurrentPredicate(
+                    selectedPartitions, buildFilterConstraint(metadataConjuncts).getExpression());
             applyConnectorFilterResult(reused.get(), samePredicate);
             invalidatePredicateCaches();
+            return;
+        }
+        if (metadataConjuncts.isEmpty()) {
             return;
         }
         ConnectContext context = ConnectContext.get();
@@ -1383,7 +1393,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         }
         ConnectorMetadata metadata = metadata();
         ConnectorScanPlanProvider scanProvider = resolveScanProvider();
-        ConnectorFilterConstraint constraint = buildFilterConstraint(conjuncts);
+        ConnectorFilterConstraint constraint = buildFilterConstraint(metadataConjuncts);
         Optional<FilterApplicationResult<ConnectorTableHandle>> result;
         try {
             result = readMetadata(() -> metadata.applyFilter(connectorSession, currentHandle, constraint));
@@ -1398,7 +1408,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             throw failure;
         }
         if (result.isPresent()) {
-            applyConnectorFilterResult(result.get(), true);
+            // Full consumption of the submitted subset does not consume the UUID cast residuals.
+            applyConnectorFilterResult(result.get(), allConjunctsPushable);
         }
         invalidatePredicateCaches();
     }
@@ -3092,7 +3103,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
      * Builds the remaining filter expression from unconsumed conjuncts.
      * If no conjuncts remain, returns {@link Optional#empty()}.
      * Filters out CAST-containing predicates when the connector does not support CAST pushdown, and
-     * TIMESTAMPTZ and complex-kind casts ({@link #containsComplexKindCast}) for every connector.
+     * TIMESTAMPTZ, UUID value casts and complex-kind casts ({@link #containsComplexKindCast}) for every connector.
      */
     private Optional<ConnectorExpression> buildRemainingFilter() {
         if (conjuncts == null || conjuncts.isEmpty()) {
@@ -3108,7 +3119,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             // timezone, and a cast into or out of a complex type changes the shape of the value, so in
             // both cases the predicate and its LIMIT must stay local before type information is lost.
             if ((!supportsCast && containsCastExpr(conjunct)) || containsTimestampTzCast(conjunct)
-                    || containsComplexKindCast(conjunct)) {
+                    || containsComplexKindCast(conjunct) || containsUuidValueCast(conjunct)
+                    || containsUuidCase(conjunct)) {
                 continue;
             }
             pushableConjuncts.add(conjunct);
@@ -3121,6 +3133,40 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             return Optional.empty();
         }
         return Optional.of(ExprToConnectorExpressionConverter.convertConjuncts(pushableConjuncts));
+    }
+
+    private static boolean containsUuidCase(Expr expr) {
+        // CASE becomes an opaque SQL fragment. Its result type alone cannot reveal a UUID
+        // comparison with different remote ordering, so keep the whole conjunct and LIMIT local.
+        return expr.contains((Expr node) -> node instanceof CaseExpr
+                && node.contains((Expr child) -> containsUuidType(child.getType())));
+    }
+
+    static boolean containsUuidValueCast(Expr expr) {
+        // Erasing UUID-to-text casts lets a remote UUID comparator coerce compact text, losing rows.
+        // Keep nonidentity conversions and their LIMIT local before the neutral converter strips them.
+        return expr.contains((Expr node) -> node instanceof CastExpr
+                && (containsUuidType(node.getType()) || containsUuidType(node.getChild(0).getType()))
+                && !node.getType().equals(node.getChild(0).getType()));
+    }
+
+    private static boolean containsUuidType(Type type) {
+        // ARRAY<UUID> to ARRAY<STRING> changes element comparison just like a scalar UUID cast.
+        // The outer kind stays ARRAY, so the complex-kind guard alone cannot protect this conversion.
+        if (type.isUuid()) {
+            return true;
+        }
+        if (type instanceof ArrayType) {
+            return containsUuidType(((ArrayType) type).getItemType());
+        }
+        if (type instanceof MapType) {
+            MapType map = (MapType) type;
+            return containsUuidType(map.getKeyType()) || containsUuidType(map.getValueType());
+        }
+        if (type instanceof StructType) {
+            return ((StructType) type).getFields().stream().anyMatch(field -> containsUuidType(field.getType()));
+        }
+        return false;
     }
 
     static boolean containsTimestampTzCast(Expr expr) {

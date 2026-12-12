@@ -54,6 +54,9 @@ protected:
     Status annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema);
 
 private:
+    static bool annotate_uuid_leaves(const format::ColumnDefinition& table_column,
+                                     format::ColumnDefinition* file_column,
+                                     format::TableColumnMappingMode mode);
     int64_t _split_schema_id = -1;
 };
 

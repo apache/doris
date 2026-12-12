@@ -20,7 +20,7 @@ package org.apache.doris.hudi;
 import org.apache.doris.jni.spi.DorisPlugin;
 import org.apache.doris.jni.spi.JniScannerFactory;
 
-import java.util.Collections;
+import java.util.Arrays;
 
 /**
  * Entry point of the {@code hudi} plugin, found through
@@ -32,6 +32,6 @@ public class HadoopHudiPlugin implements DorisPlugin {
 
     @Override
     public Iterable<JniScannerFactory> getScannerFactories() {
-        return Collections.singletonList(new HadoopHudiScannerFactory());
+        return Arrays.asList(new HadoopHudiScannerFactory(), new HadoopHudiUuidScannerFactory());
     }
 }

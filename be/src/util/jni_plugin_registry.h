@@ -64,6 +64,7 @@ inline constexpr PluginRef PAIMON_SCANNER {"paimon", "reader"};
 inline constexpr PluginRef PAIMON_WRITER {"paimon", "writer"};
 inline constexpr PluginRef FLUSS_SCANNER {"fluss", "reader"};
 inline constexpr PluginRef HUDI_SCANNER {"hudi", "reader"};
+inline constexpr PluginRef HUDI_UUID_SCANNER {.plugin = "hudi", .factory = "reader-uuid-v1"};
 // Only the Iceberg system tables come through Java; Iceberg data files are read natively - so
 // this one keeps its own name when it is migrated. It is not the connector's reader.
 inline constexpr PluginRef ICEBERG_SYS_TABLE_SCANNER {"iceberg", "sys-table"};

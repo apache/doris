@@ -71,9 +71,11 @@
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
 #include "exprs/vtopn_pred.h"
+#include "format_v2/column_mapper.h"
 #include "format_v2/expr/cast.h"
 #include "format_v2/expr/delete_predicate.h"
 #include "format_v2/file_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "format_v2/parquet/parquet_column_schema.h"
 #include "format_v2/parquet/parquet_reader.h"
 #include "format_v2/parquet/reader/native/block_split_bloom_filter.h"
@@ -2186,6 +2188,8 @@ void use_schema_order_positions(format::FileScanRequest* request,
 
 class ParquetScanTest : public testing::Test {
 protected:
+    void check_required_date_before_sibling_filter(bool dictionary);
+
     doris::test::ScopedTempDirectory scoped_temp_dir_ {"parquet_scan_test"};
 
     void SetUp() override {
@@ -4286,6 +4290,43 @@ TEST_F(ParquetScanTest, DefinitionOnlyDatePredicatePreservesConversionSemantics)
             conjunct->close();
         }
     }
+}
+
+void ParquetScanTest::check_required_date_before_sibling_filter(bool dictionary) {
+    write_required_invalid_date_pair_parquet_file(_file_path, dictionary);
+    RuntimeProfile profile("profile");
+    auto reader = create_reader(0, -1, &profile);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    ASSERT_TRUE(reader->init(&state).ok());
+    std::vector<format::ColumnDefinition> file;
+    ASSERT_TRUE(reader->get_schema(&file).ok());
+    auto table = file;
+    for (auto& column : table) {
+        column.type = remove_nullable(column.type);
+    }
+    format::TableColumnMapper mapper({.mode = format::TableColumnMappingMode::BY_NAME});
+    ASSERT_TRUE(mapper.create_mapping(table, {}, file).ok());
+    format::TableFilter filter {
+            .conjunct = create_int32_function_conjunct(1, "eq", TExprOpcode::EQ, 10, false),
+            .global_indices = {format::GlobalIndex(1)}};
+    auto request = std::make_shared<format::FileScanRequest>();
+    ASSERT_TRUE(mapper.create_scan_request({filter}, table, request.get(), &state).ok());
+    ASSERT_TRUE(request->conjuncts.empty());
+    ASSERT_TRUE(reader->open(request).ok());
+    Block block = build_file_block(file);
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, 3);
+    ColumnPtr date = block.get_by_position(0).column;
+    const auto status = format::TableReaderRuntime::_align_column_nullability(&date, table[0].type);
+    EXPECT_NE(status.to_string().find("NULL for non-nullable table column"), std::string::npos)
+            << status;
+}
+
+TEST_F(ParquetScanTest, RequiredTableDateValidatesDecodeNullBeforeSiblingFilter) {
+    ASSERT_NO_FATAL_FAILURE(check_required_date_before_sibling_filter(false));
+    ASSERT_NO_FATAL_FAILURE(check_required_date_before_sibling_filter(true));
 }
 
 TEST_F(ParquetScanTest, PredicateOnlyDictionaryRangeSkipsTypedValueMaterialization) {

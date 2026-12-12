@@ -20,6 +20,7 @@
 #include <arrow/result.h>
 
 #include <iostream>
+#include <memory>
 
 #include "common/compiler_util.h"
 #include "common/status.h"
@@ -36,6 +37,8 @@
 // Forward declaration of arrow class
 namespace arrow {
 class Array;
+struct ArrayData;
+class DataType;
 class RecordBatch;
 class Status;
 } // namespace arrow
@@ -67,6 +70,12 @@ namespace doris {
             return to_arrow_status(Status::Error<false>(e.code(), e.to_string())); \
         }                                                                          \
     } while (0)
+
+// Arrow builders require physical storage types; restore logical extensions after construction.
+std::shared_ptr<arrow::DataType> arrow_storage_type(const std::shared_ptr<arrow::DataType>& type);
+std::shared_ptr<arrow::ArrayData> restore_arrow_logical_type(
+        const std::shared_ptr<arrow::ArrayData>& storage,
+        const std::shared_ptr<arrow::DataType>& logical_type);
 
 // Pretty print a arrow RecordBatch.
 Status arrow_pretty_print(const arrow::RecordBatch& rb, std::ostream* os);

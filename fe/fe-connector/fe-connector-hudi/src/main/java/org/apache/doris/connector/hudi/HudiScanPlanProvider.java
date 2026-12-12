@@ -338,7 +338,7 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
             Schema jniSchema = HudiSchemaUtils.resolveJniColumnSchema(
                     schemaResolver, metaClient, avroSchema, hudiHandle.getQueryInstant());
             // JNI reader column names MUST be lower-cased: BE HadoopHudiJniScanner.initRequiredColumnsAndTypes
-            // keys hudiColNameToType by these names, then looks each requiredField up as an EXACT lower-case key
+            // keys hudiColNameToIdx by these names, then looks each requiredField up as an EXACT lower-case key
             // (mixed-case "Id" would miss lower-case "id" -> throw, crashing every MOR/JNI split). Matches the
             // Doris-column path (avroSchemaToColumns:905) and the native history_schema_info dict
             // (HudiSchemaUtils.buildField:137); legacy HudiScanNode:223 also emits lower-case names.

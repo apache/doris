@@ -3008,9 +3008,9 @@ ColumnPtr NativeTableReader::_take_and_detach_block_column(Block* block, int pos
 
 // A NULL ancestor masks required descendant placeholders; keep recursive alignment in one phase.
 // NOLINTNEXTLINE(readability-function-cognitive-complexity,readability-function-size)
-Status NativeTableReader::_align_column_nullability(ColumnPtr* column,
-                                                    const DataTypePtr& table_type,
-                                                    const NullMap* nullable_parent_null_map) {
+Status TableReaderRuntime::_align_column_nullability(ColumnPtr* column,
+                                                     const DataTypePtr& table_type,
+                                                     const NullMap* nullable_parent_null_map) {
     DORIS_CHECK(column != nullptr);
     DORIS_CHECK(column->get() != nullptr);
     DORIS_CHECK(table_type != nullptr);
@@ -3419,8 +3419,8 @@ std::vector<const ColumnMapping*> NativeTableReader::_child_mappings_in_table_ty
     return result;
 }
 
-bool NativeTableReader::_requires_parent_null_map_for_alignment(const ColumnPtr& column,
-                                                                const DataTypePtr& table_type) {
+bool TableReaderRuntime::_requires_parent_null_map_for_alignment(const ColumnPtr& column,
+                                                                 const DataTypePtr& table_type) {
     DORIS_CHECK(column.get() != nullptr);
     DORIS_CHECK(table_type != nullptr);
     if (table_type->is_nullable()) {
@@ -3464,9 +3464,9 @@ bool NativeTableReader::_requires_parent_null_map_for_alignment(const ColumnPtr&
     return false;
 }
 
-bool NativeTableReader::_requires_parent_null_map_for_alignment_at(const ColumnPtr& column,
-                                                                   const DataTypePtr& table_type,
-                                                                   const size_t row) {
+bool TableReaderRuntime::_requires_parent_null_map_for_alignment_at(const ColumnPtr& column,
+                                                                    const DataTypePtr& table_type,
+                                                                    const size_t row) {
     DORIS_CHECK(column.get() != nullptr);
     DORIS_CHECK(table_type != nullptr);
     DORIS_CHECK(row < column->size());
@@ -3532,9 +3532,9 @@ bool NativeTableReader::_requires_parent_null_map_for_alignment_at(const ColumnP
     return false;
 }
 
-bool NativeTableReader::_requires_collection_parent_null_map(const NullMap* parent_null_map,
-                                                             const ColumnPtr& column,
-                                                             const DataTypePtr& table_type) {
+bool TableReaderRuntime::_requires_collection_parent_null_map(const NullMap* parent_null_map,
+                                                              const ColumnPtr& column,
+                                                              const DataTypePtr& table_type) {
     // Descendant null maps can be entry-sized. Scan them only when an inherited mask can
     // actually hide a row; absent/all-clear masks cannot authorize any physical child NULL.
     if (parent_null_map == nullptr ||

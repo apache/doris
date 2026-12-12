@@ -16,6 +16,10 @@
 // under the License.
 
 #pragma once
+
+#include <algorithm>
+
+#include "core/column/column_nullable.h"
 #include "format_v2/itable_reader.h"
 #include "runtime/runtime_profile.h"
 namespace doris::format {
@@ -124,6 +128,103 @@ protected:
     void _record_scan_rows(size_t rows);
     // Enforce a declared character bound while preserving NULL maps and copy-on-write ownership.
     static void _truncate_char_or_varchar_column(Block* block, size_t idx, int len);
+    // Validate physical NULLs before filtering, honoring masks from nullable ancestors.
+    static Status _align_column_nullability(ColumnPtr* column, const DataTypePtr& table_type,
+                                            const NullMap* nullable_parent_null_map = nullptr);
+
+    static bool _requires_parent_null_map_for_alignment(const ColumnPtr& column,
+                                                        const DataTypePtr& table_type);
+
+    static bool _requires_parent_null_map_for_alignment_at(const ColumnPtr& column,
+                                                           const DataTypePtr& table_type,
+                                                           const size_t row);
+
+    static bool _requires_collection_parent_null_map(const NullMap* parent_null_map,
+                                                     const ColumnPtr& column,
+                                                     const DataTypePtr& table_type);
+
+    template <typename Offsets>
+    static bool _parent_null_map_hides_collection_entries(const NullMap* container_null_map,
+                                                          const NullMap* ancestor_null_map,
+                                                          const size_t rows,
+                                                          const Offsets& offsets) {
+        if (container_null_map == nullptr && ancestor_null_map == nullptr) {
+            return false;
+        }
+        DORIS_CHECK(container_null_map == nullptr || container_null_map->size() == rows);
+        DORIS_CHECK(ancestor_null_map == nullptr || ancestor_null_map->size() == rows);
+        DORIS_CHECK(offsets.size() == rows);
+        size_t begin = 0;
+        for (size_t row = 0; row < rows; ++row) {
+            const size_t end = offsets[row];
+            const bool hidden = (container_null_map != nullptr && (*container_null_map)[row]) ||
+                                (ancestor_null_map != nullptr && (*ancestor_null_map)[row]);
+            // A hidden collection row protects descendants only when its offset span is nonempty.
+            if (hidden && end > begin) {
+                return true;
+            }
+            begin = end;
+        }
+        return false;
+    }
+
+    template <typename Offsets>
+    static bool _requires_collection_parent_null_map(const NullMap* parent_null_map,
+                                                     const ColumnPtr& column,
+                                                     const DataTypePtr& table_type,
+                                                     const size_t rows, const Offsets& offsets) {
+        if (parent_null_map == nullptr) {
+            return false;
+        }
+        DORIS_CHECK(parent_null_map->size() == rows);
+        DORIS_CHECK(offsets.size() == rows);
+        DORIS_CHECK(offsets.empty() || offsets.back() == column->size());
+        size_t begin = 0;
+        for (size_t row = 0; row < rows; ++row) {
+            const size_t end = offsets[row];
+            if ((*parent_null_map)[row]) {
+                // Only ancestor-hidden entries can consume this projection. Restricting the probe
+                // to their spans avoids scanning visible payload covered by nearer nullable masks.
+                for (size_t child_row = begin; child_row < end; ++child_row) {
+                    if (_requires_parent_null_map_for_alignment_at(column, table_type, child_row)) {
+                        return true;
+                    }
+                }
+            }
+            begin = end;
+        }
+        return false;
+    }
+
+    template <typename Offsets>
+    static const NullMap* _project_collection_parent_null_map_for_hidden_entries(
+            const NullMap* container_null_map, const NullMap* ancestor_null_map, const size_t rows,
+            const Offsets& offsets, const size_t child_rows, NullMap* const projected_null_map) {
+        if (!_parent_null_map_hides_collection_entries(container_null_map, ancestor_null_map, rows,
+                                                       offsets)) {
+            // Nullable collection wrappers expose a null-map even when every row is present; avoid
+            // allocating entry-coordinate scratch unless a hidden row owns physical entries.
+            return nullptr;
+        }
+        projected_null_map->resize(child_rows);
+        std::ranges::fill(*projected_null_map, 0);
+        size_t begin = 0;
+        for (size_t row = 0; row < rows; ++row) {
+            const size_t end = offsets[row];
+            const bool hidden = (container_null_map != nullptr && (*container_null_map)[row]) ||
+                                (ancestor_null_map != nullptr && (*ancestor_null_map)[row]);
+            if (hidden) {
+                // Collection masks use row coordinates; descendants need the same invariant
+                // projected through offsets so hidden physical payload cannot fail validation.
+                std::fill(projected_null_map->begin() + begin, projected_null_map->begin() + end,
+                          1);
+            }
+            begin = end;
+        }
+        DORIS_CHECK(begin == child_rows);
+        return projected_null_map;
+    }
+
     std::vector<ColumnDefinition> _projected_columns;
     std::map<std::string, Field> _partition_values;
     VExprContextSPtrs _conjuncts;

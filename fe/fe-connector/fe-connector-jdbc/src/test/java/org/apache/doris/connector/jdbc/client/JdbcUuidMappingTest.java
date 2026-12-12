@@ -29,6 +29,22 @@ import java.util.Optional;
 
 class JdbcUuidMappingTest {
     @Test
+    void mariaDbUuidUsesItsNativeNameRatherThanItsPhysicalJdbcType() {
+        JdbcConnectorClient client = new JdbcMySQLConnectorClient("test", JdbcDbType.MYSQL,
+                "jdbc:mariadb://localhost/test", false, Collections.emptyMap(), Collections.emptyMap(), false, false);
+        for (String name : new String[] {"uuid", "UUID"}) {
+            for (int sqlType : new int[] {Types.OTHER, Types.CHAR}) {
+                JdbcFieldInfo field = new JdbcFieldInfo("u", Optional.of(name), sqlType,
+                        Optional.of(36), Optional.of(0), Optional.empty());
+                Assertions.assertEquals(ConnectorType.of("UUID"), client.jdbcTypeToConnectorType(field));
+            }
+        }
+        JdbcFieldInfo text = new JdbcFieldInfo("u", Optional.of("CHAR"), Types.CHAR,
+                Optional.of(36), Optional.of(0), Optional.empty());
+        Assertions.assertNotEquals(ConnectorType.of("UUID"), client.jdbcTypeToConnectorType(text));
+    }
+
+    @Test
     void nativeUuidNamesRetainTheirLogicalType() {
         JdbcConnectorClient[] clients = {
                 new JdbcPostgreSQLConnectorClient("test", JdbcDbType.POSTGRESQL, "jdbc:postgresql://localhost/test",

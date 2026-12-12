@@ -64,6 +64,7 @@ enum class LanceExtensionKind {
     NONE,
     JSON,
     BFLOAT16,
+    UUID,
 };
 
 int arrow_time_precision(arrow::TimeUnit::type unit) {
@@ -114,6 +115,16 @@ Status get_lance_extension(const std::shared_ptr<arrow::Field>& field,
         return Status::OK();
     }
 
+    if (*extension_name == "arrow.uuid") {
+        // The annotation distinguishes canonical UUID bytes from ordinary fixed-size binary.
+        if (!(*storage_type)->Equals(arrow::fixed_size_binary(16))) {
+            return Status::NotSupported(
+                    "Lance UUID extension for field '{}' requires FIXED_SIZE_BINARY(16), got {}",
+                    field->name(), (*storage_type)->ToString());
+        }
+        *extension_kind = LanceExtensionKind::UUID;
+        return Status::OK();
+    }
     if (*extension_name == ARROW_JSON_EXTENSION) {
         if ((*storage_type)->id() != arrow::Type::STRING &&
             (*storage_type)->id() != arrow::Type::LARGE_STRING) {
@@ -165,6 +176,8 @@ Status arrow_field_to_doris_type(const std::shared_ptr<arrow::Field>& field,
     switch (extension_kind) {
     case LanceExtensionKind::JSON:
         return nullable_primitive(TYPE_JSONB);
+    case LanceExtensionKind::UUID:
+        return nullable_primitive(TYPE_UUID);
     case LanceExtensionKind::BFLOAT16:
         return nullable_primitive(TYPE_FLOAT);
     case LanceExtensionKind::NONE:

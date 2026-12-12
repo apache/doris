@@ -255,6 +255,9 @@ struct ColumnDefinition {
     // not fall back to the current name when matching fields in legacy files.
     bool has_name_mapping = false;
     DataTypePtr type;
+    // Whether decoding can yield NULL (from the file or a failed conversion), independently
+    // of the Nullable wrapper the reader uses to transport the decoded column.
+    std::optional<bool> decoded_nullable = std::nullopt;
     // Semantic nested children for this schema node.
     //
     // Table/global columns carry projected table children. File-local schemas returned by

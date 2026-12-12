@@ -29,14 +29,18 @@
 #include <thread>
 #include <vector>
 
+#include "core/column/column_nullable.h"
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_map.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_timestamp_ns.h"
+#include "core/data_type/data_type_uuid.h"
 #include "core/data_type/data_type_variant_v2.h"
+#include "core/value/uuid_value.h"
 #include "core/value/variant/variant_parquet_encoding.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vslot_ref.h"
@@ -155,6 +159,102 @@ TEST(JniTableReaderTest, TimestampNsTypeDescriptorPreservesNestedTypes) {
     EXPECT_EQ(JniDataBridge::get_jni_type(timestamp_ns), "timestamp_ns");
     EXPECT_EQ(JniDataBridge::get_jni_type(type),
               "struct<ts:timestamp_ns,items:array<timestamp_ns>,by_name:map<string,timestamp_ns>>");
+}
+
+namespace {
+Status finalize_hudi_uuid_transport_for_test(bool nullable, bool physical_null, Block* result) {
+    hudi::HudiJniReader reader;
+    DataTypePtr uuid = std::make_shared<DataTypeUUID>();
+    DataTypePtr output = nullable ? make_nullable(uuid) : uuid;
+    ColumnDefinition field;
+    field.name = "u";
+    field.type = output;
+    reader._projected_columns = {field};
+    RETURN_IF_ERROR(reader.build_jni_columns(&reader._jni_columns));
+    const auto& transfer = reader._jni_columns[0].transfer_type;
+    const std::array<bool, 2> nulls = {physical_null, false};
+    const std::array<UUIDValueType, 2> values = {0, 1};
+    const std::array<long, 2> meta = {reinterpret_cast<long>(nulls.data()),
+                                      reinterpret_cast<long>(values.data())};
+    JniDataBridge::TableMetaAddress address(reinterpret_cast<long>(meta.data()));
+    ColumnPtr column = transfer->create_column();
+    RETURN_IF_ERROR(JniDataBridge::fill_column(address, column, transfer, values.size()));
+    Block input {{column, transfer, "u"}};
+    *result = Block {{output->create_column(), output, "u"}};
+    size_t rows = values.size();
+    return reader.finalize_jni_block(&input, result, &rows);
+}
+} // namespace
+
+TEST(JniTableReaderTest, HudiRequiresUuidProtocolOnlyForUuidVectors) {
+    hudi::HudiJniReader reader;
+    for (const auto& type :
+         DataTypes {std::make_shared<DataTypeInt32>(),
+                    std::make_shared<DataTypeArray>(std::make_shared<DataTypeUUID>())}) {
+        ColumnDefinition field;
+        field.name = "value";
+        field.type = type;
+        reader._projected_columns = {field};
+        ASSERT_TRUE(reader.build_jni_columns(&reader._jni_columns).ok());
+        EXPECT_EQ(type->get_primitive_type() == TYPE_INT ? "reader" : "reader-uuid-v1",
+                  reader.plugin_ref().factory);
+    }
+}
+
+TEST(JniTableReaderTest, HudiRequiredUuidRejectsPhysicalNullBeforePublishing) {
+    Block result;
+    const auto status = finalize_hudi_uuid_transport_for_test(false, true, &result);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("non-nullable"), std::string::npos);
+}
+
+TEST(JniTableReaderTest, HudiRequiredUuidPreservesTheValidNilValue) {
+    Block result;
+    ASSERT_TRUE(finalize_hudi_uuid_transport_for_test(false, false, &result).ok());
+    ASSERT_EQ(result.rows(), 2);
+    EXPECT_FALSE(result.get_by_position(0).column->is_nullable());
+    EXPECT_EQ("00000000-0000-0000-0000-000000000000",
+              result.get_by_position(0).type->to_string(*result.get_by_position(0).column, 0));
+}
+
+TEST(JniTableReaderTest, HudiNullableUuidRetainsThePhysicalNullBit) {
+    Block result;
+    ASSERT_TRUE(finalize_hudi_uuid_transport_for_test(true, true, &result).ok());
+    ASSERT_EQ(result.rows(), 2);
+    EXPECT_TRUE(
+            assert_cast<const ColumnNullable&>(*result.get_by_position(0).column).is_null_at(0));
+}
+
+TEST(JniTableReaderTest, HudiRequiredUuidChildHonorsTheNullableStructMask) {
+    for (bool parent_null : {false, true}) {
+        hudi::HudiJniReader reader;
+        auto output = make_nullable(std::make_shared<DataTypeStruct>(
+                DataTypes {std::make_shared<DataTypeUUID>()}, Strings {"u"}));
+        ColumnDefinition field;
+        field.name = "s";
+        field.type = output;
+        reader._projected_columns = {field};
+        ASSERT_TRUE(reader.build_jni_columns(&reader._jni_columns).ok());
+        const auto& transfer = reader._jni_columns[0].transfer_type;
+        const std::array<bool, 1> parent_nulls = {parent_null};
+        const std::array<bool, 1> child_nulls = {true};
+        const std::array<UUIDValueType, 1> values = {0};
+        const std::array<long, 3> meta = {reinterpret_cast<long>(parent_nulls.data()),
+                                          reinterpret_cast<long>(child_nulls.data()),
+                                          reinterpret_cast<long>(values.data())};
+        JniDataBridge::TableMetaAddress address(reinterpret_cast<long>(meta.data()));
+        ColumnPtr column = transfer->create_column();
+        ASSERT_TRUE(JniDataBridge::fill_column(address, column, transfer, 1).ok());
+        Block input {{column, transfer, "s"}};
+        Block result {{output->create_column(), output, "s"}};
+        size_t rows = 1;
+        auto status = reader.finalize_jni_block(&input, &result, &rows);
+        EXPECT_EQ(status.ok(), parent_null) << status;
+        if (parent_null) {
+            EXPECT_TRUE(assert_cast<const ColumnNullable&>(*result.get_by_position(0).column)
+                                .is_null_at(0));
+        }
+    }
 }
 
 TEST(JniTableReaderTest, FillTimestampNsColumnFromEpochNanoseconds) {
