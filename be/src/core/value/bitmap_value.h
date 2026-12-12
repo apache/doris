@@ -757,7 +757,7 @@ public:
 
     /**
      * write a bitmap to a char buffer.
-     * Returns how many bytes were written which should be getSizeInBytes().
+     * Returns how many bytes were written which should be <= getSizeInBytes().
      */
     size_t write(char* buf, int serialize_version) const {
         bool is_v1 = serialize_version == 1;
@@ -773,21 +773,27 @@ public:
                 roaring::Roaring r;
                 return r.write(buf, is_v1) + 1;
             }
-            return it->second.write(buf, is_v1) + 1;
+            return write_roaring_streaming(it->second, is_v1, buf) + 1;
         }
 
         const char* orig = buf;
         // put type code
         *(buf++) = type_bitmap64;
         // push map size
-        buf = (char*)encode_varint64((uint8_t*)buf, roarings.size());
+        const size_t non_empty_count =
+                std::count_if(roarings.cbegin(), roarings.cend(),
+                              [](const auto& map_entry) { return !map_entry.second.isEmpty(); });
+        buf = (char*)encode_varint64((uint8_t*)buf, non_empty_count);
         std::for_each(roarings.cbegin(), roarings.cend(),
                       [&buf, is_v1](const std::pair<const uint32_t, roaring::Roaring>& map_entry) {
+                          if (map_entry.second.isEmpty()) {
+                              return;
+                          }
                           // push map key
                           encode_fixed32_le((uint8_t*)buf, map_entry.first);
                           buf += sizeof(uint32_t);
                           // push map value Roaring
-                          buf += map_entry.second.write(buf, is_v1);
+                          buf += write_roaring_streaming(map_entry.second, is_v1, buf);
                       });
         return buf - orig;
     }
@@ -852,7 +858,7 @@ public:
                 roaring::Roaring r;
                 return r.getSizeInBytes(is_v1) + 1;
             }
-            return it->second.getSizeInBytes(is_v1) + 1;
+            return max_serialized_size(it->second, is_v1) + 1;
         }
         // start with type code, map size and size of keys for each map entry
         size_t init = 1 + varint_length(roarings.size()) + roarings.size() * sizeof(uint32_t);
@@ -860,7 +866,7 @@ public:
                 roarings.cbegin(), roarings.cend(), init,
                 [=](size_t previous, const std::pair<const uint32_t, roaring::Roaring>& map_entry) {
                     // add in bytes used by each Roaring
-                    return previous + map_entry.second.getSizeInBytes(is_v1);
+                    return previous + max_serialized_size(map_entry.second, is_v1);
                 });
     }
 
@@ -1034,6 +1040,351 @@ private:
         }
         *bytes_read = (is_v1 ? 0 : 1) + readbytes;
         return r;
+    }
+
+    // From CRoaring `ra_portable_header_size()` (`roaring_array.c`): header size with run_bitset.
+    static size_t portable_header_size(int32_t size) {
+        if (size <= 0) {
+            return sizeof(uint32_t) * 2;
+        }
+        const size_t n = static_cast<size_t>(size);
+        // Always include run_bitset since cookie is fixed to SERIAL_COOKIE (12347).
+        const size_t run_bitset_bytes = (n + 7) / 8;
+        const size_t base = sizeof(uint32_t) + run_bitset_bytes + n * sizeof(uint32_t);
+        return (size < roaring::internal::NO_OFFSET_THRESHOLD) ? base
+                                                               : (base + n * sizeof(uint32_t));
+    }
+
+    // Upper bound for fixed-12347 serialization (+ ceil(n/8)-4 bytes when n>32 without RUN yet).
+    static size_t max_serialized_size(const roaring::Roaring& src, bool is_v1) {
+        const auto& ra = src.roaring.high_low_container;
+        if (ra.size <= 0 || (ra.flags & ROARING_FLAG_FROZEN) != 0) {
+            return src.getSizeInBytes(is_v1);
+        }
+        size_t portable_max = src.getSizeInBytes(true);
+        if (ra.size > 32 && !roaring::internal::ra_has_run_container(&ra)) {
+            portable_max += ((static_cast<size_t>(ra.size) + 7) / 8) - sizeof(uint32_t);
+        }
+        if (is_v1) {
+            return portable_max;
+        }
+        const uint64_t card = roaring::api::roaring_bitmap_get_cardinality(&src.roaring);
+        const size_t flat_size =
+                1 + sizeof(uint32_t) + static_cast<size_t>(card) * sizeof(uint32_t);
+        if (card * sizeof(uint32_t) + sizeof(uint32_t) <=
+            portable_header_size(ra.size) + 2 * static_cast<size_t>(ra.size)) {
+            return flat_size;
+        }
+        // Non-early-flat callers fall back to flat only when flat_payload <= portable_size <= portable_max.
+        return 1 + portable_max;
+    }
+
+    // From CRoaring `run_container_from_array()` + `run_container_write()`: array -> runs bytes.
+    static size_t write_array_as_run(const roaring::internal::array_container_t* ac, int32_t n_runs,
+                                     char* buf) {
+        char* out = buf;
+        encode_fixed16_le(reinterpret_cast<uint8_t*>(out), static_cast<uint16_t>(n_runs));
+        out += sizeof(uint16_t);
+        if (ac->cardinality > 0) {
+            uint16_t start = ac->array[0];
+            uint16_t prev = start;
+            for (int32_t i = 1; i < ac->cardinality; ++i) {
+                const uint16_t cur = ac->array[i];
+                if (cur == static_cast<uint16_t>(prev + 1U)) {
+                    prev = cur;
+                } else {
+                    encode_fixed16_le(reinterpret_cast<uint8_t*>(out), start);
+                    encode_fixed16_le(reinterpret_cast<uint8_t*>(out + sizeof(uint16_t)),
+                                      static_cast<uint16_t>(prev - start));
+                    out += sizeof(roaring::internal::rle16_t);
+                    start = prev = cur;
+                }
+            }
+            encode_fixed16_le(reinterpret_cast<uint8_t*>(out), start);
+            encode_fixed16_le(reinterpret_cast<uint8_t*>(out + sizeof(uint16_t)),
+                              static_cast<uint16_t>(prev - start));
+            out += sizeof(roaring::internal::rle16_t);
+        }
+        return static_cast<size_t>(out - buf);
+    }
+
+    // From CRoaring `convert_run_optimize()` + `run_container_write()`: bitset -> runs bytes.
+    static size_t write_bitset_as_run(const roaring::internal::bitset_container_t* bc,
+                                      int32_t n_runs, char* buf) {
+        char* out = buf;
+        encode_fixed16_le(reinterpret_cast<uint8_t*>(out), static_cast<uint16_t>(n_runs));
+        out += sizeof(uint16_t);
+
+        auto emit_run = [&out](uint32_t start, uint32_t end) {
+            encode_fixed16_le(reinterpret_cast<uint8_t*>(out), static_cast<uint16_t>(start));
+            encode_fixed16_le(reinterpret_cast<uint8_t*>(out + sizeof(uint16_t)),
+                              static_cast<uint16_t>(end - start));
+            out += sizeof(roaring::internal::rle16_t);
+        };
+
+        bool in_run = false;
+        uint32_t run_start = 0;
+        for (uint32_t w = 0; w < roaring::internal::BITSET_CONTAINER_SIZE_IN_WORDS; ++w) {
+            uint64_t word = bc->words[w];
+            if (in_run) {
+                if (word == ~UINT64_C(0)) {
+                    continue;
+                }
+                const uint32_t trailing_ones = static_cast<uint32_t>(std::countr_one(word));
+                emit_run(run_start, (w << 6) + trailing_ones - 1U);
+                in_run = false;
+                word &= (~UINT64_C(0)) << trailing_ones;
+            }
+            while (word != 0) {
+                const uint32_t b = static_cast<uint32_t>(std::countr_zero(word));
+                const uint32_t ones = static_cast<uint32_t>(std::countr_one(word >> b));
+                const uint32_t start = (w << 6) + b;
+                if (b + ones == 64U) {
+                    run_start = start;
+                    in_run = true;
+                    break;
+                }
+                emit_run(start, start + ones - 1U);
+                word &= (~UINT64_C(0)) << (b + ones);
+            }
+        }
+        if (in_run) {
+            emit_run(run_start, (roaring::internal::BITSET_CONTAINER_SIZE_IN_WORDS << 6) - 1U);
+        }
+        return static_cast<size_t>(out - buf);
+    }
+
+    // From CRoaring `array_container_from_run()` + `array_container_write()`: runs -> array bytes.
+    static size_t write_run_as_array(const roaring::internal::run_container_t* rc, char* buf) {
+        char* out = buf;
+        for (int32_t i = 0; i < rc->n_runs; ++i) {
+            const auto& r = rc->runs[i];
+            const uint32_t end = static_cast<uint32_t>(r.value) + r.length;
+            for (uint32_t v = r.value; v <= end; ++v) {
+                encode_fixed16_le(reinterpret_cast<uint8_t*>(out), static_cast<uint16_t>(v));
+                out += sizeof(uint16_t);
+            }
+        }
+        return static_cast<size_t>(out - buf);
+    }
+
+    // From CRoaring `bitset_container_from_run()` + `bitset_container_write()`: runs -> bitset bytes.
+    static size_t write_run_as_bitset(const roaring::internal::run_container_t* rc, char* buf) {
+        // Stage in aligned stack words then memcpy so unaligned dst buffers stay safe.
+        uint64_t words[roaring::internal::BITSET_CONTAINER_SIZE_IN_WORDS] = {};
+        for (int32_t i = 0; i < rc->n_runs; ++i) {
+            const auto& r = rc->runs[i];
+            roaring::internal::bitset_set_range(words, r.value,
+                                                static_cast<uint32_t>(r.value) + r.length + 1U);
+        }
+        constexpr size_t bitset_bytes =
+                roaring::internal::BITSET_CONTAINER_SIZE_IN_WORDS * sizeof(uint64_t);
+        memcpy(buf, words, bitset_bytes);
+        return bitset_bytes;
+    }
+
+    // From CRoaring `convert_run_optimize()` / `convert_run_to_efficient_container()`:
+    static size_t write_optimized_container_streaming(const roaring::internal::container_t* c,
+                                                      uint8_t orig_type, char* buf, bool* is_run) {
+        // 1. Check whether the container can be optimized (array/bitset -> run, or run -> array/bitset).
+        // 2. Stream the smallest representation directly into `buf` read-only and set `*is_run`.
+        switch (orig_type) {
+        case ARRAY_CONTAINER_TYPE: {
+            const auto* ac = static_cast<const roaring::internal::array_container_t*>(c);
+            const int32_t n_runs = roaring::internal::array_container_number_of_runs(ac);
+            if (roaring::internal::run_container_serialized_size_in_bytes(n_runs) <
+                roaring::internal::array_container_serialized_size_in_bytes(ac->cardinality)) {
+                *is_run = true;
+                return write_array_as_run(ac, n_runs, buf);
+            }
+            *is_run = false;
+            return static_cast<size_t>(roaring::internal::array_container_write(ac, buf));
+        }
+        case BITSET_CONTAINER_TYPE: {
+            const auto* bc = static_cast<const roaring::internal::bitset_container_t*>(c);
+            const int32_t n_runs = roaring::internal::bitset_container_number_of_runs(
+                    const_cast<roaring::internal::bitset_container_t*>(bc));
+            if (roaring::internal::run_container_serialized_size_in_bytes(n_runs) <
+                roaring::internal::bitset_container_serialized_size_in_bytes()) {
+                *is_run = true;
+                return write_bitset_as_run(bc, n_runs, buf);
+            }
+            *is_run = false;
+            return static_cast<size_t>(roaring::internal::bitset_container_write(bc, buf));
+        }
+        case RUN_CONTAINER_TYPE: {
+            const auto* rc = static_cast<const roaring::internal::run_container_t*>(c);
+            const int32_t card = roaring::internal::run_container_cardinality(rc);
+            const int32_t run_bytes =
+                    roaring::internal::run_container_serialized_size_in_bytes(rc->n_runs);
+            if (card <= roaring::internal::DEFAULT_MAX_SIZE) {
+                if (roaring::internal::array_container_serialized_size_in_bytes(card) < run_bytes) {
+                    *is_run = false;
+                    return write_run_as_array(rc, buf);
+                }
+            } else if (roaring::internal::bitset_container_serialized_size_in_bytes() < run_bytes) {
+                *is_run = false;
+                return write_run_as_bitset(rc, buf);
+            }
+            *is_run = true;
+            return static_cast<size_t>(roaring::internal::run_container_write(rc, buf));
+        }
+        default:
+            *is_run = false;
+            DCHECK(false) << "Unsupported CRoaring container type: " << static_cast<int>(orig_type);
+            return 0;
+        }
+    }
+
+    // From CRoaring `ra_portable_serialize()` (`roaring_array.c`):
+    // Header layout (fixed cookie 12347 so no pre-scan is needed before streaming payloads):
+    //   [ cookie(2B)=12347 | size-1(2B) | run_bitset(ceil(size/8)B, zeroed) |
+    //     (key(2B), card-1(2B)) * size | offsets(4B) * size (if size >= 4, reserved) ]
+    static char* write_portable_header(const roaring::api::roaring_array_t& ra, char* buf,
+                                       uint8_t** run_bitset_out, char** offsets_out) {
+        const uint32_t size = static_cast<uint32_t>(ra.size);
+        // 1. Always write fixed SERIAL_COOKIE (12347) | ((size - 1) << 16).
+        encode_fixed32_le(
+                reinterpret_cast<uint8_t*>(buf),
+                static_cast<uint32_t>(roaring::internal::SERIAL_COOKIE) | ((size - 1U) << 16));
+        buf += sizeof(uint32_t);
+
+        // 2. Reserve zero-initialized run_bitset placeholder; bits are filled during streaming.
+        const uint32_t run_bitset_bytes = (size + 7U) / 8U;
+        *run_bitset_out = reinterpret_cast<uint8_t*>(buf);
+        memset(buf, 0, run_bitset_bytes);
+        buf += run_bitset_bytes;
+
+        // 3. Write descriptive header pairs: (16-bit key, cardinality - 1) for each container.
+        for (uint32_t i = 0; i < size; ++i) {
+            encode_fixed16_le(reinterpret_cast<uint8_t*>(buf), ra.keys[i]);
+            buf += sizeof(uint16_t);
+            const int32_t card =
+                    roaring::internal::container_get_cardinality(ra.containers[i], ra.typecodes[i]);
+            encode_fixed16_le(reinterpret_cast<uint8_t*>(buf), static_cast<uint16_t>(card - 1));
+            buf += sizeof(uint16_t);
+        }
+
+        // 4. Reserve offset table for size >= NO_OFFSET_THRESHOLD; filled as payloads stream.
+        if (size >= roaring::internal::NO_OFFSET_THRESHOLD) {
+            *offsets_out = buf;
+            buf += size * sizeof(uint32_t);
+        } else {
+            *offsets_out = nullptr;
+        }
+        return buf;
+    }
+
+    // From CRoaring `ra_portable_serialize()` (`roaring_array.c`):
+    // stream portable container payloads while backfilling run_bitset and offsets in place.
+    static size_t write_roaring_portable_streaming(const roaring::Roaring& src, char* buf) {
+        const auto& ra = src.roaring.high_low_container;
+        if (ra.size <= 0 || (ra.flags & ROARING_FLAG_FROZEN) != 0) {
+            return src.write(buf, true);
+        }
+
+        uint8_t* run_bitset = nullptr;
+        char* offsets = nullptr;
+        char* payload = write_portable_header(ra, buf, &run_bitset, &offsets);
+        const uint32_t size = static_cast<uint32_t>(ra.size);
+        for (uint32_t i = 0; i < size; ++i) {
+            if (offsets != nullptr) {
+                // Backfill payload offset for container i before writing its bytes.
+                encode_fixed32_le(reinterpret_cast<uint8_t*>(offsets) + i * sizeof(uint32_t),
+                                  static_cast<uint32_t>(payload - buf));
+            }
+            uint8_t type = ra.typecodes[i];
+            const auto* c = roaring::internal::container_unwrap_shared(ra.containers[i], &type);
+            bool is_run = false;
+            payload += write_optimized_container_streaming(c, type, payload, &is_run);
+            if (is_run) {
+                // Update run_bitset bit i in place when container i streams as a run container.
+                run_bitset[i >> 3] |= static_cast<uint8_t>(1U << (i & 7U));
+            }
+        }
+        return static_cast<size_t>(payload - buf);
+    }
+
+    // From CRoaring `roaring_bitmap_portable_serialize()` / `roaring_bitmap_serialize()` (`roaring.c`).
+    static size_t write_roaring_streaming(const roaring::Roaring& src, bool is_v1, char* buf) {
+        if (is_v1) {
+            return write_roaring_portable_streaming(src, buf);
+        }
+        const auto& ra = src.roaring.high_low_container;
+        if (ra.size <= 0 || (ra.flags & ROARING_FLAG_FROZEN) != 0) {
+            return src.write(buf, false);
+        }
+
+        const uint64_t card = roaring::api::roaring_bitmap_get_cardinality(&src.roaring);
+        auto write_flat_array = [&ra, card](char* dst) -> size_t {
+            dst[0] = 1;
+            encode_fixed32_le(reinterpret_cast<uint8_t*>(dst + 1), static_cast<uint32_t>(card));
+            char* out = dst + 1 + sizeof(uint32_t);
+            const uint32_t size = static_cast<uint32_t>(ra.size);
+            for (uint32_t i = 0; i < size; ++i) {
+                const uint32_t high = static_cast<uint32_t>(ra.keys[i]) << 16;
+                uint8_t type = ra.typecodes[i];
+                const auto* c = roaring::internal::container_unwrap_shared(ra.containers[i], &type);
+                switch (type) {
+                case ARRAY_CONTAINER_TYPE: {
+                    const auto* ac = static_cast<const roaring::internal::array_container_t*>(c);
+                    for (int32_t j = 0; j < ac->cardinality; ++j) {
+                        encode_fixed32_le(reinterpret_cast<uint8_t*>(out), high | ac->array[j]);
+                        out += sizeof(uint32_t);
+                    }
+                    break;
+                }
+                case BITSET_CONTAINER_TYPE: {
+                    const auto* bc = static_cast<const roaring::internal::bitset_container_t*>(c);
+                    for (uint32_t w = 0; w < roaring::internal::BITSET_CONTAINER_SIZE_IN_WORDS;
+                         ++w) {
+                        uint64_t word = bc->words[w];
+                        const uint32_t word_base = high | (w << 6);
+                        while (word != 0) {
+                            const uint32_t b = static_cast<uint32_t>(std::countr_zero(word));
+                            encode_fixed32_le(reinterpret_cast<uint8_t*>(out), word_base | b);
+                            out += sizeof(uint32_t);
+                            word &= word - 1;
+                        }
+                    }
+                    break;
+                }
+                case RUN_CONTAINER_TYPE: {
+                    const auto* rc = static_cast<const roaring::internal::run_container_t*>(c);
+                    for (int32_t j = 0; j < rc->n_runs; ++j) {
+                        const uint32_t start = high | rc->runs[j].value;
+                        const uint32_t len = rc->runs[j].length;
+                        for (uint32_t off = 0; off <= len; ++off) {
+                            encode_fixed32_le(reinterpret_cast<uint8_t*>(out), start + off);
+                            out += sizeof(uint32_t);
+                        }
+                    }
+                    break;
+                }
+                default:
+                    DCHECK(false) << "Unsupported CRoaring container type: "
+                                  << static_cast<int>(type);
+                    break;
+                }
+            }
+            const size_t written = static_cast<size_t>(out - dst);
+            DCHECK_EQ(written, 1 + sizeof(uint32_t) + static_cast<size_t>(card) * sizeof(uint32_t));
+            return written;
+        };
+
+        if (card * sizeof(uint32_t) + sizeof(uint32_t) <=
+            static_cast<uint64_t>(portable_header_size(ra.size)) +
+                    2ULL * static_cast<uint64_t>(ra.size)) {
+            return write_flat_array(buf);
+        }
+
+        // Write portable payload directly at buf+1, or fall back to flat format if smaller.
+        const size_t portable_size = write_roaring_portable_streaming(src, buf + 1);
+        if (portable_size < card * sizeof(uint32_t) + sizeof(uint32_t)) {
+            buf[0] = 2;
+            return 1 + portable_size;
+        }
+        return write_flat_array(buf);
     }
 };
 
@@ -1343,19 +1694,17 @@ class BitmapValueIterator;
 class BitmapValue {
 public:
     // Construct an empty bitmap.
-    BitmapValue() : _sv(0), _bitmap(nullptr), _type(EMPTY), _is_shared(false) { _set.clear(); }
+    BitmapValue() = default;
 
     // Construct a bitmap with one element.
-    explicit BitmapValue(uint64_t value)
-            : _sv(value), _bitmap(nullptr), _type(SINGLE), _is_shared(false) {}
+    explicit BitmapValue(uint64_t value) : _sv(value), _type(SINGLE) {}
 
     // Construct a bitmap from serialized data.
-    explicit BitmapValue(const char* src) : _is_shared(false) {
+    explicit BitmapValue(const char* src) {
         bool res = deserialize(src);
         DCHECK(res);
     }
 
-    // !FIXME: We should rethink the logic here
     BitmapValue(const BitmapValue& other) {
         _type = other._type;
         switch (other._type) {
@@ -1371,16 +1720,8 @@ public:
             _set = other._set;
             break;
         }
-
-        if (other._type == BITMAP) {
-            _is_shared = true;
-            // should also set other's state to shared, so that other bitmap value will
-            // create a new bitmap when it wants to modify it.
-            other._is_shared = true;
-        }
     }
 
-    // !FIXME: We should rethink the logic here
     BitmapValue(BitmapValue&& other) noexcept {
         _type = other._type;
         switch (other._type) {
@@ -1397,12 +1738,9 @@ public:
             _set = std::move(other._set);
             break;
         }
-        _is_shared = other._is_shared;
         other._type = EMPTY;
-        other._is_shared = false;
     }
 
-    // !FIXME: We should rethink the logic here
     BitmapValue& operator=(const BitmapValue& other) {
         if (this == &other) {
             return *this;
@@ -1421,13 +1759,6 @@ public:
         case SET:
             _set = other._set;
             break;
-        }
-
-        if (other._type == BITMAP) {
-            _is_shared = true;
-            // should also set other's state to shared, so that other bitmap value will
-            // create a new bitmap when it wants to modify it.
-            other._is_shared = true;
         }
         return *this;
     }
@@ -1455,20 +1786,18 @@ public:
             _set = std::move(other._set);
             break;
         }
-        _is_shared = other._is_shared;
         other._type = EMPTY;
-        other._is_shared = false;
         return *this;
     }
 
     // Construct a bitmap from given elements.
     template <typename T, typename = std::enable_if_t<std::is_integral_v<T>>>
-    explicit BitmapValue(const std::vector<T>& bits) : _is_shared(false) {
+    explicit BitmapValue(const std::vector<T>& bits) {
         _type = EMPTY;
         this->add_many(bits.data(), bits.size());
     }
 
-    explicit BitmapValue(const std::vector<uint64_t>& bits) : _is_shared(false) {
+    explicit BitmapValue(const std::vector<uint64_t>& bits) {
         _type = EMPTY;
         add_many(bits.data(), bits.size());
     }
@@ -1698,7 +2027,6 @@ public:
     // EMPTY  -> SINGLE
     // EMPTY  -> BITMAP
     // SINGLE -> BITMAP
-    // !FIXME: We should rethink the logic here
     BitmapValue& operator|=(const BitmapValue& rhs) {
         switch (rhs._type) {
         case EMPTY:
@@ -1710,14 +2038,10 @@ public:
             switch (_type) {
             case EMPTY:
                 _bitmap = rhs._bitmap;
-                rhs._is_shared = true;
-                _is_shared = true;
                 _type = BITMAP;
                 break;
             case SINGLE:
                 _bitmap = rhs._bitmap;
-                rhs._is_shared = true;
-                _is_shared = true;
                 _prepare_bitmap_for_write();
                 _bitmap->add(_sv);
                 _type = BITMAP;
@@ -1847,7 +2171,6 @@ public:
                     _sv = rhs._sv;
                 }
                 _bitmap.reset();
-                _is_shared = false;
                 break;
             case SET:
                 if (!_set.contains(rhs._sv)) {
@@ -1904,7 +2227,6 @@ public:
                 }
                 _type = SET;
                 _bitmap.reset();
-                _is_shared = false;
                 _convert_to_smaller_type();
                 break;
             case SET:
@@ -1928,7 +2250,6 @@ public:
     // SINGLE -> EMPTY
     // BITMAP -> EMPTY
     // BITMAP -> SINGLE
-    // !FIXME: We should rethink the logic here
     BitmapValue& operator^=(const BitmapValue& rhs) {
         switch (rhs._type) {
         case EMPTY:
@@ -1966,14 +2287,10 @@ public:
             switch (_type) {
             case EMPTY:
                 _bitmap = rhs._bitmap;
-                rhs._is_shared = true;
-                _is_shared = true;
                 _type = BITMAP;
                 break;
             case SINGLE:
                 _bitmap = rhs._bitmap;
-                rhs._is_shared = true;
-                _is_shared = true;
                 _type = BITMAP;
                 _prepare_bitmap_for_write();
                 if (!rhs._bitmap->contains(_sv)) {
@@ -2437,9 +2754,21 @@ public:
         return 0;
     }
 
+    void optimize() {
+        if (_type == BITMAP) {
+            _prepare_bitmap_for_write();
+            _bitmap->runOptimize();
+            _bitmap->shrinkToFit();
+        }
+    }
+
+    void write(std::string& dst) const {
+        dst.resize(getSizeInBytes());
+        dst.resize(write_to(dst.data()));
+    }
+
     // Return how many bytes are required to serialize this bitmap.
     // See BitmapTypeCode for the serialized format.
-    // !FIXME: We should rethink the logic here
     size_t getSizeInBytes() const {
         size_t res = 0;
         switch (_type) {
@@ -2454,9 +2783,6 @@ public:
             }
             break;
         case BITMAP:
-            _prepare_bitmap_for_write();
-            _bitmap->runOptimize();
-            _bitmap->shrinkToFit();
             res = _bitmap->getSizeInBytes(config::bitmap_serialize_version);
             break;
         case SET:
@@ -2467,22 +2793,23 @@ public:
         return res;
     }
 
-    // Serialize the bitmap value to dst, which should be large enough.
-    // Client should call `getSizeInBytes` first to get the serialized size.
-    void write_to(char* dst) const {
+    // Serialize to `dst` (at least `getSizeInBytes()` bytes) and return bytes written; BITMAP payloads
+    // are compressed read-only without mutating this BitmapValue.
+    size_t write_to(char* dst) const {
         switch (_type) {
         case EMPTY:
             *dst = BitmapTypeCode::EMPTY;
-            break;
+            return 1;
         case SINGLE:
             if (_sv <= std::numeric_limits<uint32_t>::max()) {
                 *(dst++) = BitmapTypeCode::SINGLE32;
                 encode_fixed32_le(reinterpret_cast<uint8_t*>(dst), static_cast<uint32_t>(_sv));
+                return 1 + sizeof(uint32_t);
             } else {
                 *(dst++) = BitmapTypeCode::SINGLE64;
                 encode_fixed64_le(reinterpret_cast<uint8_t*>(dst), _sv);
+                return 1 + sizeof(uint64_t);
             }
-            break;
         case SET:
             DCHECK(config::enable_set_in_bitmap_value);
             *dst = BitmapTypeCode::SET;
@@ -2498,11 +2825,12 @@ public:
                     dst += sizeof(uint64_t);
                 }
             }
-            break;
+            return 2 + sizeof(uint64_t) * _set.size();
         case BITMAP:
-            _bitmap->write(dst, config::bitmap_serialize_version);
-            break;
+            return _bitmap->write(dst, config::bitmap_serialize_version);
         }
+        CHECK(false) << "Invalid BitmapDataType: " << _type;
+        return 0;
     }
 
     // Deserialize a bitmap value from `src`.
@@ -2524,45 +2852,35 @@ private:
             if (bytes_read != nullptr) {
                 *bytes_read = 1;
             }
-            break;
+            return true;
         case BitmapTypeCode::SINGLE32:
+        case BitmapTypeCode::SINGLE64: {
+            const bool single32 = *src == BitmapTypeCode::SINGLE32;
+            const auto* payload = reinterpret_cast<const uint8_t*>(src + 1);
             _type = SINGLE;
-            _sv = decode_fixed32_le(reinterpret_cast<const uint8_t*>(src + 1));
+            _sv = single32 ? decode_fixed32_le(payload) : decode_fixed64_le(payload);
             if (config::enable_set_in_bitmap_value) {
                 _type = SET;
-                _set.clear();
                 _set.insert(_sv);
             }
             if (bytes_read != nullptr) {
-                *bytes_read = 1 + sizeof(uint32_t);
+                *bytes_read = 1 + (single32 ? sizeof(uint32_t) : sizeof(uint64_t));
             }
-            break;
-        case BitmapTypeCode::SINGLE64:
-            _type = SINGLE;
-            _sv = decode_fixed64_le(reinterpret_cast<const uint8_t*>(src + 1));
-            if (config::enable_set_in_bitmap_value) {
-                _type = SET;
-                _set.clear();
-                _set.insert(_sv);
-            }
-            if (bytes_read != nullptr) {
-                *bytes_read = 1 + sizeof(uint64_t);
-            }
-            break;
+            return true;
+        }
         case BitmapTypeCode::BITMAP32:
         case BitmapTypeCode::BITMAP64:
         case BitmapTypeCode::BITMAP32_V2:
         case BitmapTypeCode::BITMAP64_V2:
             _type = BITMAP;
-            _is_shared = false;
             try {
                 _bitmap = std::make_shared<detail::Roaring64Map>(
                         detail::Roaring64Map::read(src, bytes_read));
+                return true;
             } catch (const std::runtime_error& e) {
                 LOG(ERROR) << "Decode roaring bitmap failed, " << e.what();
                 return false;
             }
-            break;
         case BitmapTypeCode::SET: {
             _type = SET;
             ++src;
@@ -2576,15 +2894,13 @@ private:
                 throw Exception(ErrorCode::INTERNAL_ERROR,
                                 "bitmap value with duplicated set values, count: {}", count);
             }
-            src += sizeof(uint64_t) * count;
-
             if (!config::enable_set_in_bitmap_value) {
                 _convert_set_to_bitmap();
             }
             if (bytes_read != nullptr) {
                 *bytes_read = 1 + sizeof(count) + sizeof(uint64_t) * count;
             }
-            break;
+            return true;
         }
         case BitmapTypeCode::SET_V2: {
             uint32_t size = decode_fixed32_le(reinterpret_cast<const uint8_t*>(src + 1));
@@ -2598,16 +2914,15 @@ private:
                     std::vector<uint64_t> values(size);
                     decode_fixed64_le_array(values.data(), src, size);
                     _bitmap->addMany(size, values.data());
-                    src += sizeof(uint64_t) * size;
                 }
             } else {
                 _type = SET;
                 _set.read(src, size, true);
             }
             if (bytes_read != nullptr) {
-                *bytes_read = 1 + sizeof(uint32_t) + sizeof(uint64_t) * size;
+                *bytes_read = 1 + sizeof(size) + sizeof(uint64_t) * size;
             }
-            break;
+            return true;
         }
         default:
             LOG(ERROR) << "BitmapTypeCode invalid, should between: " << BitmapTypeCode::EMPTY
@@ -2615,7 +2930,6 @@ private:
                        << static_cast<int>(*src);
             return false;
         }
-        return true;
     }
 
 public:
@@ -2941,7 +3255,6 @@ public:
         _type = EMPTY;
         _sv = 0;
         _set.clear();
-        _is_shared = false;
         _bitmap = nullptr;
     }
     // Implement an iterator for convenience
@@ -3004,24 +3317,12 @@ private:
         return result;
     }
 
-    void _prepare_bitmap_for_write() const {
+    void _prepare_bitmap_for_write() {
         if (!_bitmap) {
             _bitmap = std::make_shared<detail::Roaring64Map>();
-            _is_shared = false;
-            return;
+        } else if (_bitmap.use_count() > 1) {
+            _bitmap = std::make_shared<detail::Roaring64Map>(*_bitmap);
         }
-
-        if (!_is_shared) {
-            // the state is not shared, not need to check use count any more
-            return;
-        }
-
-        if (_bitmap.use_count() > 1) {
-            auto new_one = std::make_shared<detail::Roaring64Map>();
-            *new_one = *_bitmap;
-            _bitmap = new_one;
-        }
-        _is_shared = false;
     }
 
     // Promote the current SET payload to roaring. Use this only when the caller has already
@@ -3040,13 +3341,10 @@ private:
         BITMAP = 2, // more than one elements
         SET = 3     // elements count less or equal than 32
     };
-    uint64_t _sv = 0; // store the single value when _type == SINGLE
-    // !FIXME: We should rethink the logic about _bitmap and _is_shared
-    mutable std::shared_ptr<detail::Roaring64Map> _bitmap; // used when _type == BITMAP
+    uint64_t _sv = 0;                              // store the single value when _type == SINGLE
+    std::shared_ptr<detail::Roaring64Map> _bitmap; // used when _type == BITMAP
     BitmapSmallSet _set;
     BitmapDataType _type {EMPTY};
-    // Indicate whether the state is shared among multi BitmapValue object
-    mutable bool _is_shared = true;
     static constexpr uint64_t SET_TYPE_THRESHOLD = 32;
 };
 

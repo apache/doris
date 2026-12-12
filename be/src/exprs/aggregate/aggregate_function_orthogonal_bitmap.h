@@ -164,8 +164,7 @@ public:
     void write(BufferWritable& buf) {
         buf.write_binary(AggOrthBitmapBaseData<T>::first_init);
         std::string data;
-        data.resize(AggOrthBitmapBaseData<T>::bitmap.size());
-        AggOrthBitmapBaseData<T>::bitmap.serialize(data.data());
+        AggOrthBitmapBaseData<T>::bitmap.serialize(data);
         buf.write_binary(data);
     }
 

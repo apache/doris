@@ -211,17 +211,22 @@ TEST(BitmapValueTest, Roaring64Map_write_read) {
     auto bytes = roaring64_map.getSizeInBytes(1);
     std::unique_ptr<char[]> buffer(new char[bytes]);
 
-    roaring64_map.write(buffer.get(), 1);
+    size_t written = roaring64_map.write(buffer.get(), 1);
+    EXPECT_LE(written, bytes);
 
-    detail::Roaring64Map bitmap_read = detail::Roaring64Map::read(buffer.get());
+    size_t consumed;
+    detail::Roaring64Map bitmap_read = detail::Roaring64Map::read(buffer.get(), &consumed);
+    EXPECT_EQ(consumed, written);
 
     EXPECT_EQ(bitmap_read, roaring64_map);
 
     bytes = roaring64_map.getSizeInBytes(2);
     buffer.reset(new char[bytes]);
 
-    roaring64_map.write(buffer.get(), 2);
-    bitmap_read = detail::Roaring64Map::read(buffer.get());
+    written = roaring64_map.write(buffer.get(), 2);
+    EXPECT_LE(written, bytes);
+    bitmap_read = detail::Roaring64Map::read(buffer.get(), &consumed);
+    EXPECT_EQ(consumed, written);
 
     EXPECT_EQ(bitmap_read, roaring64_map);
 
@@ -231,17 +236,21 @@ TEST(BitmapValueTest, Roaring64Map_write_read) {
     bytes = roaring64_map.getSizeInBytes(1);
     buffer.reset(new char[bytes]);
 
-    roaring64_map.write(buffer.get(), 1);
+    written = roaring64_map.write(buffer.get(), 1);
+    EXPECT_LE(written, bytes);
 
-    bitmap_read = detail::Roaring64Map::read(buffer.get());
+    bitmap_read = detail::Roaring64Map::read(buffer.get(), &consumed);
+    EXPECT_EQ(consumed, written);
 
     EXPECT_EQ(bitmap_read, roaring64_map);
 
     bytes = roaring64_map.getSizeInBytes(2);
     buffer.reset(new char[bytes]);
 
-    roaring64_map.write(buffer.get(), 2);
-    bitmap_read = detail::Roaring64Map::read(buffer.get());
+    written = roaring64_map.write(buffer.get(), 2);
+    EXPECT_LE(written, bytes);
+    bitmap_read = detail::Roaring64Map::read(buffer.get(), &consumed);
+    EXPECT_EQ(consumed, written);
 
     EXPECT_EQ(bitmap_read, roaring64_map);
 }
@@ -758,6 +767,202 @@ DORIS_TEST_CONFIG(BitmapValueTest, set_to_string) {
     config::enable_set_in_bitmap_value = true;
 }
 
+TEST(BitmapValueTest, serialize_current_representation_and_optimize_on_demand) {
+    BitmapValue bitmap;
+    for (uint64_t i = 0; i < 1024; ++i) {
+        bitmap.add(i);
+        bitmap.add((uint64_t {1} << 40) + i);
+    }
+    const auto* backing = bitmap._bitmap.get();
+    auto optimized = *backing;
+    optimized.runOptimize();
+    optimized.shrinkToFit();
+
+    auto serialize_with_write_to = [](const BitmapValue& value, std::string& dst) {
+        dst.resize(value.getSizeInBytes());
+        const size_t written = value.write_to(dst.data());
+        EXPECT_LE(written, dst.size());
+        dst.resize(written);
+    };
+
+    const auto old_version = config::bitmap_serialize_version;
+    for (int16_t version : {int16_t {1}, int16_t {2}}) {
+        config::bitmap_serialize_version = version;
+        const auto source_size = backing->getSizeInBytes(version);
+        std::string expected(optimized.getSizeInBytes(version), '\0');
+        optimized.write(expected.data(), version);
+        EXPECT_LT(expected.size(), source_size);
+
+        std::string bytes;
+        serialize_with_write_to(bitmap, bytes);
+        EXPECT_EQ(bytes, expected);
+        bitmap.write(bytes);
+        EXPECT_EQ(bytes, expected);
+        EXPECT_EQ(bitmap.getSizeInBytes(), source_size);
+        EXPECT_EQ(bitmap._bitmap.get(), backing);
+        std::string buffer(bitmap.getSizeInBytes(), '\0');
+        EXPECT_EQ(bitmap.write_to(buffer.data()), expected.size());
+        buffer.resize(expected.size());
+        EXPECT_EQ(buffer, expected);
+        EXPECT_EQ(bitmap._bitmap.get(), backing);
+
+        BitmapValue alias(bitmap);
+        alias.optimize();
+        EXPECT_NE(alias._bitmap.get(), backing);
+        serialize_with_write_to(alias, bytes);
+        EXPECT_EQ(bytes, expected);
+        EXPECT_EQ(alias.getSizeInBytes(), expected.size());
+        BitmapValue shared(alias);
+        EXPECT_EQ(shared._bitmap.get(), alias._bitmap.get());
+
+        shared.add(2048);
+        EXPECT_NE(shared._bitmap.get(), alias._bitmap.get());
+        EXPECT_FALSE(alias.contains(2048));
+        shared.optimize();
+
+        EXPECT_EQ(shared.deserialize_with_size(expected.data()), expected.size());
+        EXPECT_EQ(shared.getSizeInBytes(), expected.size());
+        serialize_with_write_to(bitmap, bytes);
+        EXPECT_EQ(bytes, expected);
+
+        BitmapValue solo;
+        for (uint64_t i = 0; i < 1024; ++i) {
+            solo.add(i);
+            solo.add((uint64_t {1} << 40) + i);
+        }
+        const auto* solo_backing = solo._bitmap.get();
+        ASSERT_EQ(solo._bitmap.use_count(), 1);
+        EXPECT_EQ(solo.getSizeInBytes(), source_size);
+        solo.optimize();
+        EXPECT_EQ(solo._bitmap.get(), solo_backing);
+        EXPECT_LT(solo.getSizeInBytes(), source_size);
+        EXPECT_EQ(solo.getSizeInBytes(), expected.size());
+    }
+    config::bitmap_serialize_version = old_version;
+}
+
+TEST(BitmapValueTest, copy_and_mutate_optimized_bitmap) {
+    BitmapValue source;
+    for (uint64_t i = 0; i < 1024; ++i) {
+        source.add(i);
+    }
+    source.optimize();
+    const auto* backing = source._bitmap.get();
+    BitmapValue copied(source), assigned, unioned, xored;
+    assigned = source;
+    unioned |= source;
+    xored ^= source;
+    BitmapValue moved(std::move(copied));
+    copied = std::move(assigned);
+    for (auto* value : {&moved, &copied, &unioned, &xored}) {
+        value->optimize();
+        EXPECT_NE(value->_bitmap.get(), backing);
+    }
+    moved.remove(0);
+    copied |= source;
+    unioned &= source;
+    xored ^= BitmapValue(uint64_t {0});
+    for (const auto* value : {&moved, &copied, &unioned, &xored}) {
+        EXPECT_NE(value->_bitmap.get(), backing);
+    }
+    EXPECT_EQ(source._bitmap.get(), backing);
+    EXPECT_EQ(source.cardinality(), 1024);
+}
+
+TEST(BitmapValueTest, roaring_copy_on_write) {
+    BitmapValue source;
+    for (uint64_t i = 0; i < 64; ++i) {
+        source.add(i);
+    }
+
+    const auto* backing = source._bitmap.get();
+    ASSERT_NE(backing, nullptr);
+    BitmapValue copied(source);
+    BitmapValue assigned;
+    BitmapValue unioned;
+    BitmapValue xored;
+    assigned = source;
+    unioned |= source;
+    xored ^= source;
+
+    for (auto* alias : {&copied, &assigned, &unioned, &xored}) {
+        EXPECT_EQ(alias->_bitmap.get(), backing);
+        alias->remove(0);
+        EXPECT_NE(alias->_bitmap.get(), backing);
+        EXPECT_FALSE(alias->contains(0));
+        EXPECT_TRUE(source.contains(0));
+    }
+
+    source.add(64);
+    EXPECT_EQ(source._bitmap.get(), backing);
+    EXPECT_TRUE(source.contains(64));
+    EXPECT_FALSE(copied.contains(64));
+}
+
+TEST(BitmapValueTest, intersect_count_decodes_consecutive_bitmaps) {
+    const auto old_version = config::bitmap_serialize_version;
+
+    detail::Roaring64Map first;
+    for (uint32_t i = 0; i < 1024; ++i) {
+        first.add(i);
+    }
+    // Include a sparse high group as well as the unoptimized low group.
+    first.add(uint64_t {1} << 40);
+    const BitmapValue second(uint64_t {42});
+
+    BitmapValue bm_a;
+    for (uint32_t i = 0; i < 1024; ++i) {
+        bm_a.add(i);
+    }
+    bm_a.add(uint64_t {1} << 40);
+    BitmapValue bm_b;
+    for (uint32_t i = 10; i < 1034; ++i) {
+        bm_b.add(i);
+    }
+
+    auto check = [&]<typename Key>(const Key& a, const Key& b) {
+        using StoredKey =
+                std::conditional_t<std::is_same_v<Key, std::string>, std::string_view, Key>;
+        for (int16_t version : {int16_t {1}, int16_t {2}}) {
+            std::string state(sizeof(int32_t) + detail::Helper::serialize_size(a) +
+                                      first.getSizeInBytes(version) +
+                                      detail::Helper::serialize_size(b) + second.getSizeInBytes(),
+                              '\0');
+            char* writer = detail::Helper::write_to(int32_t {2}, state.data());
+            writer = detail::Helper::write_to(a, writer);
+            writer += first.write(writer, version);
+            writer = detail::Helper::write_to(b, writer);
+            writer += second.write_to(writer);
+            ASSERT_LT(writer, state.data() + state.size());
+            state.resize(writer - state.data());
+
+            const BitmapIntersect<StoredKey> decoded(state.data());
+            EXPECT_EQ(decoded.intersect_count(), 1);
+
+            config::bitmap_serialize_version = version;
+            BitmapIntersect<StoredKey> src;
+            src.add_key(StoredKey(a));
+            src.add_key(StoredKey(b));
+            src.update(StoredKey(a), bm_a);
+            src.update(StoredKey(b), bm_b);
+
+            std::string encoded;
+            src.serialize(encoded);
+            EXPECT_LT(encoded.size(),
+                      sizeof(int32_t) + detail::Helper::serialize_size(a) + bm_a.getSizeInBytes() +
+                              detail::Helper::serialize_size(b) + bm_b.getSizeInBytes());
+
+            const BitmapIntersect<StoredKey> roundtrip(encoded.data());
+            EXPECT_TRUE(roundtrip.has_same_keys(src));
+            EXPECT_EQ(roundtrip.intersect_count(), 1014);
+        }
+    };
+    check(int32_t {11}, int32_t {12});
+    check(std::string("first"), std::string("second"));
+
+    config::bitmap_serialize_version = old_version;
+}
+
 TEST(BitmapValueTest, set_to_string) {
     BitmapValue bitmap;
     bitmap.add(1);
@@ -1249,8 +1454,7 @@ TEST(BitmapValueTest, bitmap_intersects_all_representations) {
 
 std::string convert_bitmap_to_string(BitmapValue& bitmap) {
     std::string buf;
-    buf.resize(bitmap.getSizeInBytes());
-    bitmap.write_to((char*)buf.c_str());
+    bitmap.write(buf);
     return buf;
 }
 
@@ -1325,7 +1529,7 @@ TEST(BitmapValueTest, bitmap_serde) {
     { // BITMAP32
         BitmapValue bitmap32({1, 9999999});
         std::string buffer = convert_bitmap_to_string(bitmap32);
-        EXPECT_EQ(decode_base64_to_string("AjowAAACAAAAAAAAAJgAAAAYAAAAGgAAAAEAf5Y="), buffer);
+        EXPECT_EQ(decode_base64_to_string("AjswAQAAAAAAAJgAAAABAH+W"), buffer);
 
         BitmapValue out = deserialize_bitmap_from_string(buffer);
         EXPECT_EQ(2, out.cardinality());
@@ -1347,9 +1551,7 @@ TEST(BitmapValueTest, bitmap_serde) {
     { // BITMAP64
         BitmapValue bitmap64({1, static_cast<uint64_t>(UINT32_MAX) + 1});
         std::string buffer = convert_bitmap_to_string(bitmap64);
-        EXPECT_EQ(decode_base64_to_string(
-                          "BAIAAAAAOjAAAAEAAAAAAAAAEAAAAAEAAQAAADowAAABAAAAAAAAABAAAAAAAA=="),
-                  buffer);
+        EXPECT_EQ(decode_base64_to_string("BAIAAAAAOzAAAAAAAAAAAQABAAAAOzAAAAAAAAAAAAA="), buffer);
 
         BitmapValue out = deserialize_bitmap_from_string(buffer);
         EXPECT_EQ(2, out.cardinality());
@@ -1362,6 +1564,7 @@ TEST(BitmapValueTest, bitmap_serde) {
                                       11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
                                       22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
         BitmapValue bitmap32(bits32);
+        bitmap32.optimize();
         std::string buffer = convert_bitmap_to_string(bitmap32);
         EXPECT_EQ(decode_base64_to_string("DAI7MAAAAQAAIAABAAAAIAA="), buffer);
 
@@ -1374,6 +1577,7 @@ TEST(BitmapValueTest, bitmap_serde) {
                 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21,
                 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, static_cast<uint64_t>(UINT32_MAX) + 1};
         BitmapValue bitmap64(bits64);
+        bitmap64.optimize();
         std::string buffer = convert_bitmap_to_string(bitmap64);
         EXPECT_EQ(decode_base64_to_string("DQIAAAAAAjswAAABAAAfAAEAAAAfAAEAAAABAQAAAAAAAAA="),
                   buffer);
@@ -1479,7 +1683,9 @@ TEST(BitmapValueTest, Roaring64Map) {
     uint32_t expectedsize = r1.getSizeInBytes(1);
     char* serializedbytes = new char[expectedsize];
     r1.write(serializedbytes, 1);
-    Roaring64Map t = Roaring64Map::read(serializedbytes);
+    size_t consumed;
+    Roaring64Map t = Roaring64Map::read(serializedbytes, &consumed);
+    EXPECT_EQ(consumed, expectedsize);
     EXPECT_TRUE(r1 == t);
     delete[] serializedbytes;
 
@@ -1745,7 +1951,7 @@ TEST(BitmapValueTest, deserialize_set_v2_to_bitmap) {
                    0,
                    0};
     BitmapValue bitmap;
-    EXPECT_TRUE(bitmap.deserialize(data));
+    EXPECT_EQ(bitmap.deserialize_with_size(data), sizeof(data));
     EXPECT_EQ(BitmapValue::BITMAP, bitmap._type);
     EXPECT_EQ(2, bitmap.cardinality());
     EXPECT_TRUE(bitmap.contains(7));
@@ -2018,5 +2224,298 @@ TEST(BitmapValueTest, deserialize_consumes_actual_input_size) {
         }
         EXPECT_EQ(cursor, concatenated.size());
     }
+}
+
+TEST(BitmapValueTest, write_matches_copy_optimize) {
+    const auto old_version = config::bitmap_serialize_version;
+    const auto old_enable_set = config::enable_set_in_bitmap_value;
+    config::enable_set_in_bitmap_value = false;
+
+    auto verify_bitmap = [](const BitmapValue& bitmap, bool expect_exact_bytes = true) {
+        const auto* backing = bitmap._bitmap.get();
+        BitmapValue expected_bm(bitmap);
+        expected_bm.optimize();
+
+        for (int16_t version : {int16_t {1}, int16_t {2}}) {
+            config::bitmap_serialize_version = version;
+            const size_t raw_size = bitmap.getSizeInBytes();
+            std::string expected;
+            expected_bm.write(expected);
+
+            std::string streamed;
+            bitmap.write(streamed);
+            EXPECT_LE(streamed.size(), raw_size);
+            if (expect_exact_bytes && expected.size() <= raw_size) {
+                EXPECT_EQ(streamed, expected);
+            }
+            BitmapValue decoded;
+            ASSERT_EQ(decoded.deserialize_with_size(streamed.data()), streamed.size());
+            EXPECT_EQ(decoded.cardinality(), expected_bm.cardinality());
+            EXPECT_EQ(decoded.to_string(), expected_bm.to_string());
+
+            for (size_t unalign : {size_t {0}, size_t {1}, size_t {3}}) {
+                std::string buf(unalign + raw_size + 16, '\xaa');
+                const size_t written = bitmap.write_to(buf.data() + unalign);
+                EXPECT_LE(written, raw_size);
+                EXPECT_EQ(written, streamed.size());
+                EXPECT_EQ(std::string_view(buf.data() + unalign, written), streamed);
+            }
+
+            EXPECT_EQ(bitmap.getSizeInBytes(), raw_size);
+        }
+        EXPECT_EQ(bitmap._bitmap.get(), backing);
+    };
+
+    // Array/Run tie boundary (card=3 consecutive, 6 B either way) + non-convertible card=2 pair.
+    {
+        BitmapValue bm;
+        bm.add(10);
+        bm.add(11);
+        bm.add(12);
+        bm.add(100000);
+        bm.add(100001);
+        EXPECT_EQ(BitmapValue::BITMAP, bm._type);
+        verify_bitmap(bm, false);
+    }
+
+    // Strict Array -> Run (card=4 consecutive, 6 B < 8 B) + non-convertible card=2 pair.
+    {
+        BitmapValue bm;
+        bm.add(10);
+        bm.add(11);
+        bm.add(12);
+        bm.add(13);
+        bm.add(100000);
+        bm.add(100001);
+        EXPECT_EQ(BitmapValue::BITMAP, bm._type);
+        verify_bitmap(bm);
+    }
+
+    // Bitset -> Run across 64-bit word boundaries and value 65535 (container end).
+    {
+        BitmapValue bm;
+        for (uint64_t i = 0; i < 65536; ++i) {
+            bm.add(i);
+        }
+        for (uint64_t i = 65536; i < 65536 + 5000; ++i) {
+            if (i % 64 != 0 && i % 128 != 63) {
+                bm.add(i);
+            }
+        }
+        verify_bitmap(bm);
+    }
+
+    // Non-compressible bitset (>= 2048 runs) stays Bitset, mixed with compressible containers.
+    {
+        BitmapValue bm;
+        for (uint64_t i = 0; i < 9000; i += 2) {
+            bm.add(i);
+        }
+        for (uint64_t i = 65536; i < 65536 + 5000; ++i) {
+            bm.add(i);
+        }
+        verify_bitmap(bm);
+    }
+
+    // Container counts 3 (< NO_OFFSET_THRESHOLD), 4 (== NO_OFFSET_THRESHOLD), and 33 (5-byte run bitmap).
+    // 4 consecutive IDs per container keep 3- and 4-container fixtures in portable Roaring even under v2.
+    for (uint32_t num_containers : {3U, 4U, 33U}) {
+        BitmapValue bm;
+        for (uint32_t c = 0; c < num_containers; ++c) {
+            const uint64_t base = static_cast<uint64_t>(c) << 16;
+            bm.add(base + 1);
+            bm.add(base + 2);
+            bm.add(base + 3);
+            bm.add(base + 4);
+        }
+        EXPECT_EQ(BitmapValue::BITMAP, bm._type);
+        verify_bitmap(bm, false);
+    }
+
+    // Inefficient Run -> Array after removals (51 runs -> 51-element array).
+    {
+        BitmapValue bm;
+        Roaring raw;
+        for (uint32_t i = 0; i < 101; ++i) {
+            bm.add(i);
+            raw.add(i);
+        }
+        bm.optimize();
+        raw.runOptimize();
+        for (uint32_t i = 1; i < 101; i += 2) {
+            bm.remove(i);
+            raw.remove(i);
+        }
+        ASSERT_EQ(raw.roaring.high_low_container.typecodes[0], RUN_CONTAINER_TYPE);
+        config::bitmap_serialize_version = 1;
+        EXPECT_GT(bm.getSizeInBytes(), 200);
+        std::string streamed_v1;
+        bm.write(streamed_v1);
+        EXPECT_LT(streamed_v1.size(), 140);
+        ASSERT_GE(streamed_v1.size(), 6);
+        EXPECT_EQ(streamed_v1[5], 0);
+        verify_bitmap(bm);
+    }
+
+    // Inefficient Run -> Bitset after removals (5,001 runs -> 8 KiB bitset).
+    {
+        BitmapValue bm;
+        Roaring raw;
+        for (uint32_t i = 0; i < 10001; ++i) {
+            bm.add(i);
+            raw.add(i);
+        }
+        bm.optimize();
+        raw.runOptimize();
+        for (uint32_t i = 1; i < 10001; i += 2) {
+            bm.remove(i);
+            raw.remove(i);
+        }
+        ASSERT_EQ(raw.roaring.high_low_container.typecodes[0], RUN_CONTAINER_TYPE);
+        config::bitmap_serialize_version = 1;
+        EXPECT_GT(bm.getSizeInBytes(), 16000);
+        std::string streamed_v1;
+        bm.write(streamed_v1);
+        EXPECT_LT(streamed_v1.size(), 9000);
+        ASSERT_GE(streamed_v1.size(), 6);
+        EXPECT_EQ(streamed_v1[5], 0);
+        verify_bitmap(bm);
+    }
+
+    // Multi-key 64-bit map with mixed compressible, sparse, and emptied key entries.
+    {
+        BitmapValue bm;
+        for (uint64_t i = 0; i < 6000; ++i) {
+            bm.add(i);
+        }
+        for (uint64_t i = 0; i < 9000; i += 2) {
+            bm.add((uint64_t {1} << 32) + i);
+        }
+        for (uint64_t i = 0; i < 1024; ++i) {
+            bm.add((uint64_t {5} << 32) + i);
+        }
+        for (uint64_t i = 0; i < 1024; ++i) {
+            bm.remove((uint64_t {5} << 32) + i);
+        }
+        for (uint64_t i = 0; i < 4000; ++i) {
+            bm.add((uint64_t {9} << 40) + i);
+        }
+        verify_bitmap(bm);
+    }
+
+    config::enable_set_in_bitmap_value = old_enable_set;
+    config::bitmap_serialize_version = old_version;
+}
+
+TEST(BitmapValueTest, dense_v2_reservation_stays_compact) {
+    const auto old_version = config::bitmap_serialize_version;
+    config::bitmap_serialize_version = 2;
+
+    BitmapValue bm;
+    for (uint32_t i = 0; i < (1U << 20); ++i) {
+        bm.add(i);
+    }
+    bm.optimize();
+
+    const size_t bound = bm.getSizeInBytes();
+    EXPECT_LE(bound, 512);
+
+    std::string serialized;
+    bm.write(serialized);
+    EXPECT_LE(serialized.size(), bound);
+
+    std::string buf(bound + 8, '\xaa');
+    const size_t written = bm.write_to(buf.data());
+    EXPECT_EQ(written, serialized.size());
+    EXPECT_EQ(std::string_view(buf.data(), written), serialized);
+
+    BitmapValue decoded;
+    ASSERT_EQ(decoded.deserialize_with_size(serialized.data()), written);
+    EXPECT_EQ(decoded.cardinality(), 1U << 20);
+
+    config::bitmap_serialize_version = old_version;
+}
+
+TEST(BitmapValueTest, flat_v2_run_ending_at_uint32_max) {
+    const auto old_version = config::bitmap_serialize_version;
+    const auto old_enable_set = config::enable_set_in_bitmap_value;
+    config::bitmap_serialize_version = 2;
+    config::enable_set_in_bitmap_value = false;
+
+    // Early-flat case (33 containers + 4-ID run ending at UINT32_MAX).
+    {
+        BitmapValue bm;
+        for (uint32_t c = 0; c < 33; ++c) {
+            bm.add(c << 16);
+        }
+        bm.add(UINT32_MAX - 3);
+        bm.add(UINT32_MAX - 2);
+        bm.add(UINT32_MAX - 1);
+        bm.add(UINT32_MAX);
+        bm.optimize();
+
+        std::string serialized;
+        bm.write(serialized);
+        ASSERT_GE(serialized.size(), 2);
+        EXPECT_EQ(static_cast<unsigned char>(serialized[0]), BitmapTypeCode::BITMAP32_V2);
+        EXPECT_EQ(serialized[1], 1); // v2 flat uint32_t[] tag
+
+        const size_t bound = bm.getSizeInBytes();
+        std::string buf(bound + 8, '\xaa');
+        const size_t written = bm.write_to(buf.data());
+        EXPECT_EQ(written, serialized.size());
+        EXPECT_EQ(std::string_view(buf.data(), written), serialized);
+        EXPECT_EQ(std::string_view(buf.data() + bound, 8), std::string(8, '\xaa'));
+
+        BitmapValue decoded;
+        ASSERT_EQ(decoded.deserialize_with_size(serialized.data()), written);
+        EXPECT_EQ(decoded.cardinality(), 37);
+        EXPECT_TRUE(decoded.contains(0));
+        EXPECT_TRUE(decoded.contains(32U << 16));
+        EXPECT_TRUE(decoded.contains(UINT32_MAX - 3));
+        EXPECT_TRUE(decoded.contains(UINT32_MAX));
+    }
+
+    // Post-portable fallback case: 5 containers (threshold=55 B < flat=68 B < portable=75 B).
+    {
+        BitmapValue fallback_bm;
+        for (uint32_t c = 0; c < 4; ++c) {
+            const uint32_t base = c << 16;
+            fallback_bm.add(base + 1);
+            fallback_bm.add(base + 3);
+            fallback_bm.add(base + 5);
+        }
+        fallback_bm.add(UINT32_MAX - 3);
+        fallback_bm.add(UINT32_MAX - 2);
+        fallback_bm.add(UINT32_MAX - 1);
+        fallback_bm.add(UINT32_MAX);
+        fallback_bm.optimize();
+        ASSERT_EQ(BitmapValue::BITMAP, fallback_bm._type);
+
+        std::string serialized;
+        fallback_bm.write(serialized);
+        EXPECT_EQ(serialized.size(), 1 + 1 + sizeof(uint32_t) + 16 * sizeof(uint32_t));
+        EXPECT_EQ(static_cast<unsigned char>(serialized[0]), BitmapTypeCode::BITMAP32_V2);
+        EXPECT_EQ(serialized[1], 1); // v2 flat uint32_t[] tag
+
+        const size_t bound = fallback_bm.getSizeInBytes();
+        std::string buf(bound + 8, '\xaa');
+        const size_t written = fallback_bm.write_to(buf.data());
+        EXPECT_EQ(written, serialized.size());
+        EXPECT_LE(written, bound);
+        EXPECT_EQ(std::string_view(buf.data(), written), serialized);
+        EXPECT_EQ(std::string_view(buf.data() + bound, 8), std::string(8, '\xaa'));
+
+        BitmapValue decoded;
+        ASSERT_EQ(decoded.deserialize_with_size(serialized.data()), written);
+        EXPECT_EQ(decoded.cardinality(), 16);
+        EXPECT_TRUE(decoded.contains(1));
+        EXPECT_TRUE(decoded.contains((3U << 16) + 5));
+        EXPECT_TRUE(decoded.contains(UINT32_MAX - 3));
+        EXPECT_TRUE(decoded.contains(UINT32_MAX));
+    }
+
+    config::enable_set_in_bitmap_value = old_enable_set;
+    config::bitmap_serialize_version = old_version;
 }
 } // namespace doris
