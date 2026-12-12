@@ -33,6 +33,7 @@ import org.apache.doris.thrift.TDataSinkType;
 import org.apache.doris.thrift.TDeltaLakeTableSink;
 import org.apache.doris.thrift.TDeltaLakeWriteMode;
 import org.apache.doris.thrift.TFileCompressType;
+import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TFileType;
 import org.apache.doris.thrift.TNetworkAddress;
 
@@ -234,13 +235,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         }
 
         TDeltaLakeTableSink sink = new TDeltaLakeTableSink().setDbName(table.getDatabase()).setTbName(table.getTable());
-        DeltaLakeWriteSchema binding = DeltaLakeWriteSchema.from(base);
-        binding.configure(sink);
-        sink.setEnableVariantShredding(base.getTableProperties().entrySet().stream()
-                .anyMatch(entry -> "delta.enableVariantShredding".equalsIgnoreCase(entry.getKey())
-                        && "true".equalsIgnoreCase(entry.getValue())));
-        sink.setCompressionType(compression(base));
-        sink.setTargetFileSizeBytes(targetFileSize(base));
+        DeltaLakeWriteSchema binding = configureFiles(base, sink);
         staticPartitions(handle, base, sink);
         DeltaLakeOverwrite scope = overwrite ? DeltaLakeOverwrite.from(session, base, sink) : null;
         String location = base.getPath();
@@ -254,6 +249,17 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         return new ConnectorSinkPlan(new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK).setDeltalakeTableSink(sink));
     }
 
+    private static DeltaLakeWriteSchema configureFiles(Snapshot base, TDeltaLakeTableSink sink) {
+        DeltaLakeWriteSchema binding = DeltaLakeWriteSchema.from(base);
+        binding.configure(sink);
+        sink.setEnableVariantShredding(base.getTableProperties().entrySet().stream()
+                .anyMatch(entry -> "delta.enableVariantShredding".equalsIgnoreCase(entry.getKey())
+                        && "true".equalsIgnoreCase(entry.getValue())));
+        sink.setCompressionType(compression(base));
+        sink.setTargetFileSizeBytes(targetFileSize(base));
+        return binding;
+    }
+
     private ConnectorSinkPlan planDelete(ConnectorSession session, ConnectorWriteHandle handle) {
         var table = (DeltaLakeTableHandle) handle.getTableHandle();
         var scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
@@ -265,23 +271,43 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         scan.verify(session, table, base.getVersion());
         DeltaKernelCompat.validateDelete(base, runtime.properties.getCatalogType());
         verifyBinding(table, base, handle.getBoundWriteMetadataIdentity());
-        if (!DeltaKernelCompat.writesDeletionVectors(base)) {
-            throw new DorisConnectorException("Delta DELETE requires a copy-on-write plan for this table");
-        }
         var targets = scan.candidates();
-        int prefix = DeltaKernelCompat.vectorPrefixLength(base);
         var sink = new TDeltaLakeTableSink().setDbName(table.getDatabase()).setTbName(table.getTable())
-                .setWriteMode(TDeltaLakeWriteMode.DELETE_DV).setDeleteTargetFiles(targets)
-                .setTargetFileSizeBytes(targetFileSize(base)).setDvRandomPrefixLength(prefix);
+                .setDeleteTargetFiles(targets);
+        String capability;
+        DeltaLakeWriteSchema rewrite = null;
+        if (DeltaKernelCompat.writesDeletionVectors(base)) {
+            capability = "deltalake-delete-dv";
+            sink.setWriteMode(TDeltaLakeWriteMode.DELETE_DV).setTargetFileSizeBytes(targetFileSize(base))
+                    .setDvRandomPrefixLength(DeltaKernelCompat.vectorPrefixLength(base));
+        } else {
+            capability = "deltalake-delete-cow";
+            if (DeltaKernelCompat.changeDataFeedEnabled(base) || DeltaKernelCompat.supportsRowTracking(base)) {
+                throw new DorisConnectorException("Delta rewrites with CDF or row tracking require an upgraded writer");
+            }
+            rewrite = configureFiles(base, sink);
+            // A legacy worker cannot interpret the row locator as an append, even with stale capabilities.
+            sink.setCowWriteSchema(sink.getWriteSchema());
+            sink.unsetWriteSchema();
+            var params = new TFileScanRangeParams();
+            if (DeltaKernelCompat.hasColumnMapping(base)) {
+                params.setCurrentSchemaId(DeltaLakeSchemaBuilder.TABLE_SCHEMA_ID);
+                params.setHistorySchemaInfo(List.of(DeltaLakeSchemaBuilder.mappingSchema(base.getSchema(), false),
+                        DeltaLakeSchemaBuilder.mappingSchema(base.getSchema(), true)));
+            }
+            sink.setWriteMode(TDeltaLakeWriteMode.DELETE_COW).setCowScanParams(params)
+                    .setChangeDataFeedEnabled(false);
+        }
         var storage = runtime.execute(() -> runtime.writeStorage(table.reference()));
         configureStorage(sink, base.getPath(), runtime.storageContext.getStorageContext(), storage.backendProperties());
         var txn = (DeltaLakeConnectorTransaction) session.getCurrentTransaction()
                 .orElseThrow(() -> new DorisConnectorException("Delta Lake DELETE requires a bound transaction"));
         txn.beginRowDelete(base, table, storage, DeltaLakeStatementScope.readFence(session, table, runtime),
-                new DeltaLakeDeleteReports(base.getPath(), session.getQueryId(), targets, prefix),
+                new DeltaLakeDeleteReports(base.getPath(), session.getQueryId(), targets,
+                        sink.getDvRandomPrefixLength(), rewrite),
                 () -> cache.invalidateTable(table.getDatabase(), table.getTable()));
         return new ConnectorSinkPlan(new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK)
-                .setRequiredWorkerCapability("deltalake-delete-dv").setDeltalakeTableSink(sink));
+                .setRequiredWorkerCapability(capability).setDeltalakeTableSink(sink));
     }
 
     static void configureStorage(TDeltaLakeTableSink sink, String location, ConnectorStorageContext storage,

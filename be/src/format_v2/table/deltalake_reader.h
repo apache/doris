@@ -28,6 +28,8 @@ public:
     ~DeltaReader() override = default;
     bool uses_field_id_access_paths() const override { return false; }
     Status prepare_split(const SplitReadOptions& options) override;
+    Status prepare_rewrite(const SplitReadOptions& options,
+                           std::shared_ptr<DeletionVector> excluded);
     static Status describe_deletion_vector(const TDeltaLakeDeletionVectorDesc& dv,
                                            DeleteFileDesc* desc);
 

@@ -45,16 +45,28 @@ final class DeltaLakeDeleteReports {
     private final String queryId;
     private final Map<String, TDeltaLakeDeleteTargetFile> candidates;
     private final int prefixLength;
+    private final DeltaLakeWriteSchema rewrite;
+    private final Map<String, Long> survivors = new HashMap<>();
     private final Map<String, TDeltaLakeCommitData> changes = new HashMap<>();
     private final Map<String, VectorFile> vectors = new HashMap<>();
     private long deleted;
 
     DeltaLakeDeleteReports(String location, String queryId, Map<String, TDeltaLakeDeleteTargetFile> candidates,
             int prefixLength) {
+        this(location, queryId, candidates, prefixLength, null);
+    }
+
+    DeltaLakeDeleteReports(String location, String queryId, Map<String, TDeltaLakeDeleteTargetFile> candidates,
+            int prefixLength, DeltaLakeWriteSchema rewrite) {
         this.root = location.endsWith("/") ? location : location + "/";
         this.queryId = queryId;
         this.candidates = candidates;
         this.prefixLength = prefixLength;
+        this.rewrite = rewrite;
+    }
+
+    DeltaLakeWriteSchema rewriteSchema() {
+        return rewrite;
     }
 
     long affectedRows() {
@@ -101,12 +113,14 @@ final class DeltaLakeDeleteReports {
         }
         long total = Math.addExact(deleted, hits);
         if (item.getEntryType() == TDeltaLakeCommitEntryType.REMOVE_WHOLE_FILE) {
-            if (hits != count - old || item.isSetFilePath() || item.isSetFileSize() || item.isSetDvUuidEncoded()
+            if (rewrite == null && hits != count - old || item.isSetFilePath() || item.isSetFileSize()
+                    || item.isSetDvUuidEncoded()
                     || item.isSetDvSizeInBytes() || item.isSetDvCardinality() || item.isSetDvOffset()) {
                 throw new DorisConnectorException("Invalid Delta DELETE whole-file removal: " + path);
             }
         } else if (item.getEntryType() == TDeltaLakeCommitEntryType.UPDATE_DELETION_VECTOR) {
-            if (hits == count - old || !item.isSetDvCardinality() || item.getDvCardinality() != hits + old) {
+            if (rewrite != null || hits == count - old || !item.isSetDvCardinality()
+                    || item.getDvCardinality() != hits + old) {
                 throw new DorisConnectorException("Invalid merged Delta deletion vector cardinality: " + path);
             }
             addFrame(item);
@@ -115,6 +129,19 @@ final class DeltaLakeDeleteReports {
         }
         changes.put(path, item);
         deleted = total;
+    }
+
+    // Physical output paths have already been validated and de-duplicated by the transaction.
+    void addData(TDeltaLakeCommitData file) {
+        String path = file.getReferencedDataFilePath();
+        var target = path == null ? null : candidates.get(path);
+        if (rewrite == null || target == null || file.isSetAffectedRows() || file.isSetSourceNumRecords()
+                || file.isSetDvOffset() || file.isSetDvSizeInBytes() || file.isSetDvUuidEncoded()
+                || file.isSetDvCardinality() || !target.getPartitionValues().equals(file.getPartitionValues())
+                || !target.getPartitionNullMask().equals(file.getPartitionNullMask())) {
+            throw new DorisConnectorException("Invalid replacement file or Delta partition for " + path);
+        }
+        survivors.merge(path, file.getRowCount(), Math::addExact);
     }
 
     private void addFrame(TDeltaLakeCommitData item) {
@@ -159,6 +186,20 @@ final class DeltaLakeDeleteReports {
     }
 
     void validateComplete() {
+        if (rewrite != null) {
+            if (!changes.keySet().containsAll(survivors.keySet())) {
+                throw new DorisConnectorException("Delta replacement without a source removal");
+            }
+            for (var entry : changes.entrySet()) {
+                String path = entry.getKey();
+                var file = candidates.get(path);
+                long old = file.isSetExistingDeletionVector() ? file.getExistingDeletionVector().getCardinality() : 0;
+                long expected = entry.getValue().getSourceNumRecords() - old - entry.getValue().getAffectedRows();
+                if (survivors.getOrDefault(path, 0L) != expected) {
+                    throw new DorisConnectorException("Delta rewrite survivor count mismatch: " + path);
+                }
+            }
+        }
         for (var entry : vectors.entrySet()) {
             VectorFile file = entry.getValue();
             if (file.covered != file.size) {

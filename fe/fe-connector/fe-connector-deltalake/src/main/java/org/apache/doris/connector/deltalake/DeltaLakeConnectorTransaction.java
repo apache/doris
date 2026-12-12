@@ -149,7 +149,8 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     synchronized void beginRowDelete(Snapshot snapshot, DeltaLakeTableHandle table,
             DeltaLakeUnityCatalog.WriteStorage storage, DeltaLakeStatementScope.ReadFence readFence,
             DeltaLakeDeleteReports reports, Runnable invalidateCaches) {
-        beginWrite(snapshot, null, snapshot.getPath(), null, table, storage, readFence, invalidateCaches);
+        beginWrite(snapshot, reports.rewriteSchema(), snapshot.getPath(), null, table, storage, readFence,
+                invalidateCaches);
         deleteReports = reports;
     }
 
@@ -167,7 +168,11 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         }
         if (deleteReports != null) {
             try {
-                deleteReports.add(file);
+                if (file.getEntryType() == TDeltaLakeCommitEntryType.ADD_DATA_FILE) {
+                    addDataFile(file);
+                } else {
+                    deleteReports.add(file);
+                }
                 rows = deleteReports.affectedRows();
             } catch (RuntimeException failure) {
                 invalidDeleteReport = true;
@@ -178,6 +183,10 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         if (file.isSetEntryType() && file.getEntryType() != TDeltaLakeCommitEntryType.ADD_DATA_FILE) {
             throw new DorisConnectorException("Unexpected Delta DELETE report in an append");
         }
+        addDataFile(file);
+    }
+
+    private void addDataFile(TDeltaLakeCommitData file) {
         String relative = ownedRelativePath(file);
         if (!file.isSetRowCount() || file.getRowCount() <= 0 || !file.isSetFileSize() || file.getFileSize() <= 0
                 || !file.isSetModificationTime() || file.getModificationTime() < 0) {
@@ -191,9 +200,13 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             }
             return;
         }
-        rows = Math.addExact(rows, file.getRowCount());
+        if (deleteReports != null) {
+            deleteReports.addData(file);
+        } else {
+            rows = Math.addExact(rows, file.getRowCount());
+        }
         files.put(relative, file);
-        if (probe == null) {
+        if (deleteReports == null && probe == null) {
             probe = DeltaKernelCompat.appendPath(relative);
         }
     }
@@ -326,11 +339,15 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                     throw new DorisConnectorException("Delta deletion vector size mismatch: " + output.getKey());
                 }
             }
-            delete = DeltaKernelCompat.rowDelete(engine, base, deleteReports,
+            delete = DeltaKernelCompat.rowDelete(engine, base, deleteReports, files,
                     runtime.storageContext.getStorageContext()::normalizeStorageUri);
         }
         for (TDeltaLakeCommitData file : files.values()) {
             checkPhysicalLocation(file.getFilePath(), checkedDirectories);
+            if (deleteReports != null
+                    && storage.io().getFileStatus(file.getFilePath()).getSize() != file.getFileSize()) {
+                throw new DorisConnectorException("Delta replacement size mismatch: " + file.getFilePath());
+            }
         }
         Predicate<Map<String, String>> target = overwrite == null ? null : overwrite.targets(base, files.values());
         DeltaLakeUnityCatalog catalog = managed() ? (DeltaLakeUnityCatalog) runtime.resolver : null;

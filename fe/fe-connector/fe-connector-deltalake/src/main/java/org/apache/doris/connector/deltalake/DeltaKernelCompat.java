@@ -565,6 +565,10 @@ final class DeltaKernelCompat {
                 && TableConfig.DELETION_VECTORS_CREATION_ENABLED.fromMetadata(base.getMetadata());
     }
 
+    static boolean supportsRowTracking(Snapshot base) {
+        return TableFeatures.isRowTrackingSupported(base.getProtocol());
+    }
+
     static int vectorPrefixLength(Snapshot base) {
         Map<String, String> properties = base.getTableProperties();
         if (!Boolean.parseBoolean(properties.getOrDefault("delta.randomizeFilePrefixes", "false"))) {
@@ -836,6 +840,8 @@ final class DeltaKernelCompat {
         private static final StructType COMMIT = new StructType().add("commitInfo", INFO);
         private final BooleanSupplier cancelled;
         private final List<Row> replacements = new ArrayList<>();
+        private final Map<String, Map<String, String>> sourcePartitions = new HashMap<>();
+        private final Set<String> newData = new HashSet<>();
         private final Set<URI> outputs = new HashSet<>();
         final String tablePath;
         private final long readVersion;
@@ -864,6 +870,9 @@ final class DeltaKernelCompat {
 
         Set<DeltaLakeCommitReceipt.LogicalFile> expectedAdditions() {
             Set<DeltaLakeCommitReceipt.LogicalFile> files = new HashSet<>();
+            for (String path : newData) {
+                files.add(new DeltaLakeCommitReceipt.LogicalFile(path, null, 0, 0));
+            }
             for (Row row : replacements) {
                 files.add(logicalFile(row.getStruct(SingleAction.ADD_FILE_ORDINAL)));
             }
@@ -892,6 +901,15 @@ final class DeltaKernelCompat {
                     AddFile.FULL_SCHEMA.indexOf("deletionVector"), updated.toRow(),
                     AddFile.FULL_SCHEMA.indexOf("stats"), stats));
             replacements.add(SingleAction.createAddFileSingleAction(replacement));
+        }
+
+        private Row inheritPartition(Row generated, String source) {
+            // The Kernel writer can canonicalize partition literals. A rewrite must preserve
+            // the exact physical partition map that the old log entry carried.
+            var partitions = VectorUtils.stringStringMapValue(sourcePartitions.get(source));
+            Row file = new DelegateRow(generated.getStruct(SingleAction.ADD_FILE_ORDINAL),
+                    Map.of(AddFile.FULL_SCHEMA.indexOf("partitionValues"), partitions));
+            return SingleAction.createAddFileSingleAction(file);
         }
 
         void checkCancelled() {
@@ -946,9 +964,13 @@ final class DeltaKernelCompat {
     }
 
     static DeleteFiles rowDelete(Engine engine, Snapshot base, DeltaLakeDeleteReports reports,
-            Function<String, String> normalize) throws IOException {
+            Map<String, TDeltaLakeCommitData> files, Function<String, String> normalize) throws IOException {
         var result = new DeleteFiles(base, () -> Thread.currentThread().isInterrupted());
         reports.vectors().keySet().forEach(path -> result.outputs.add(outputKey(new Path(path).toUri())));
+        files.forEach((relative, file) -> {
+            result.newData.add(appendPath(relative));
+            result.outputs.add(outputKey(new Path(file.getFilePath()).toUri()));
+        });
         var pending = new HashSet<>(reports.changes().keySet());
         visitFiles(engine, base, add -> {
             if (result.referencesOutput(add.toRow())) {
@@ -972,8 +994,11 @@ final class DeltaKernelCompat {
                 throw new DorisConnectorException("Delta DELETE source differs from its scan: " + path);
             }
             result.remove(add);
+            if (reports.rewriteSchema() != null) {
+                result.sourcePartitions.put(path, stringMap(add.getPartitionValues()));
+            }
             if (change.isSetDvUuidEncoded()) {
-                if (TableFeatures.isRowTrackingSupported(base.getProtocol())
+                if (supportsRowTracking(base)
                         && (add.getBaseRowId().isEmpty() || add.getDefaultRowCommitVersion().isEmpty())) {
                     throw new DorisConnectorException("Missing Delta row identity for DV update: " + path);
                 }
@@ -1144,10 +1169,13 @@ final class DeltaKernelCompat {
             for (TDeltaLakeCommitData file : files) {
                 DataFileStatus status = new DataFileStatus(file.getFilePath(), file.getFileSize(),
                         file.getModificationTime(), Optional.of(schema.statistics(file)));
-                DataWriteContext context = Transaction.getWriteContext(engine, state, schema.partitionValues(file));
+                DataWriteContext context = Transaction.getWriteContext(engine, state,
+                        schema.partitionValues(file, removals instanceof DeleteFiles));
                 try (CloseableIterator<Row> rows = Transaction.generateAppendActions(engine, state,
                         Utils.singletonCloseableIterator(status), context)) {
-                    actions.add(rows.next());
+                    Row generated = rows.next();
+                    actions.add(removals instanceof DeleteFiles delete
+                            ? delete.inheritPartition(generated, file.getReferencedDataFilePath()) : generated);
                 }
             }
             try (CloseableIterable<Row> pending = CloseableIterable.inMemoryIterable(

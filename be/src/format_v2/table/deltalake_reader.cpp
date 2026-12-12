@@ -113,6 +113,15 @@ Status DeltaReader::prepare_split(const SplitReadOptions& options) {
     return Status::OK();
 }
 
+Status DeltaReader::prepare_rewrite(const SplitReadOptions& options,
+                                    std::shared_ptr<DeletionVector> excluded) {
+    // The new split resets the previous predicate. get_block() opens the Parquet reader
+    // lazily, so install this private union before it builds the position predicate.
+    RETURN_IF_ERROR(prepare_split(options));
+    _deletion_vector = std::move(excluded);
+    return Status::OK();
+}
+
 TableColumnMappingMode DeltaReader::mapping_mode() const {
     // Both mapped modes use table IDs internally. NAME obtains file-side IDs by physical name,
     // while ID uses the ones in the Parquet footer.

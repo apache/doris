@@ -397,21 +397,37 @@ Status VDeltaLakeTableWriter::_write(Block block) {
     return Status::OK();
 }
 
-std::string VDeltaLakeTableWriter::_relative_path(const Key& key) {
+Status VDeltaLakeTableWriter::partition_constant(RuntimeState* state, const DataTypePtr& type,
+                                                 const TField& field,
+                                                 const std::optional<std::string>& value,
+                                                 Field* result) {
+    if (!value.has_value()) {
+        *result = Field::create_field<TYPE_NULL>(Null());
+        return Status::OK();
+    }
+    auto nested = remove_nullable(type);
+    auto column = nested->create_column();
+    RETURN_IF_ERROR(static_value(*value, nested, field, state->timezone_obj(), *column));
+    *result = (*column)[0];
+    return Status::OK();
+}
+
+std::string VDeltaLakeTableWriter::relative_path(RuntimeState* state,
+                                                 const TDeltaLakeTableSink& sink, const Key& key) {
     std::string path;
-    if (_sink.column_mapping_mode != TDeltaLakeColumnMappingMode::NONE) {
+    if (sink.column_mapping_mode != TDeltaLakeColumnMappingMode::NONE) {
         path = fmt::format("{:02x}/", UUIDGenerator::instance()->next_uuid().data[0]);
     } else {
         for (size_t i = 0; i < key.size(); ++i) {
-            path += VHiveUtils::escape_path_name(_sink.partition_column_physical_names[i]) + "=" +
+            path += VHiveUtils::escape_path_name(sink.partition_column_physical_names[i]) + "=" +
                     VHiveUtils::escape_path_name(key[i].value_or("")) + "/";
         }
     }
-    return fmt::format("{}part-00000-{}-{}-{}.c000{}.parquet", path, print_id(_state->query_id()),
-                       print_id(_state->fragment_instance_id()),
+    return fmt::format("{}part-00000-{}-{}-{}.c000{}.parquet", path, print_id(state->query_id()),
+                       print_id(state->fragment_instance_id()),
                        next_file_sequence.fetch_add(1, std::memory_order_relaxed),
-                       codec_name(_sink.__isset.compression_type ? _sink.compression_type
-                                                                 : TFileCompressType::SNAPPYBLOCK));
+                       codec_name(sink.__isset.compression_type ? sink.compression_type
+                                                                : TFileCompressType::SNAPPYBLOCK));
 }
 
 Status VDeltaLakeTableWriter::_write_partition(const Key& key, Block& block) {
@@ -435,8 +451,8 @@ Status VDeltaLakeTableWriter::_write_partition(const Key& key, Block& block) {
     }
     if (it == _writers.end()) {
         auto writer = std::make_unique<VDeltaLakePartitionWriter>();
-        RETURN_IF_ERROR(
-                writer->open(_state, _sink, _file_schema, _file_exprs, _relative_path(key)));
+        RETURN_IF_ERROR(writer->open(_state, _sink, _file_schema, _file_exprs,
+                                     relative_path(_state, _sink, key)));
         it = _writers.emplace(key, std::move(writer)).first;
     }
     RETURN_IF_ERROR(it->second->write(block));

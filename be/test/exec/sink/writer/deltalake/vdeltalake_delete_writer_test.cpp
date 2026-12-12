@@ -17,8 +17,12 @@
 
 #include "exec/sink/writer/deltalake/vdeltalake_delete_writer.h"
 
+#include <arrow/array/array_primitive.h>
+#include <arrow/io/file.h>
+#include <arrow/table.h>
 #include <gen_cpp/DataSinks_types.h>
 #include <gtest/gtest.h>
+#include <parquet/arrow/reader.h>
 
 #include <filesystem>
 #include <fstream>
@@ -35,9 +39,12 @@
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "exec/common/endian.h"
+#include "exec/sink/writer/deltalake/delta_test_schema.h"
 #include "format/table/iceberg_delete_file_reader_helper.h"
+#include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 #include "testutil/mock/mock_slot_ref.h"
+#include "util/timezone_utils.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -405,4 +412,149 @@ TEST_F(VDeltaLakeDeleteWriterTest,
     state.set_query_options(TQueryOptions());
     EXPECT_FALSE(writer.open(&state, &profile).ok());
 }
+class VDeltaLakeCowWriterTest : public VDeltaLakeDeleteWriterTest {
+protected:
+    static void SetUpTestSuite() { TimezoneUtils::load_timezones_to_cache(); }
+
+    void SetUp() override {
+        VDeltaLakeDeleteWriterTest::SetUp();
+        previous = ExecEnv::GetInstance()->_arrow_memory_pool;
+        ExecEnv::GetInstance()->_arrow_memory_pool = arrow::default_memory_pool();
+        state.set_timezone("UTC");
+        auto options = state.query_options();
+        options.__set_batch_size(8);
+        state.set_query_options(options);
+        sink->__set_write_mode(TDeltaLakeWriteMode::DELETE_COW);
+        sink->__set_cow_scan_params(TFileScanRangeParams());
+        sink->__set_cow_write_schema(deltalake::test::schema(
+                {deltalake::test::field("id", TPrimitiveType::BIGINT, true)}));
+        sink->__set_change_data_feed_enabled(false);
+        sink->__set_target_file_size_bytes(1);
+        sink->__set_collect_column_stats(true);
+        sink->__set_stats_min_max_paths({"id"});
+        sink->__set_stats_null_count_paths({"id"});
+    }
+
+    void TearDown() override {
+        ExecEnv::GetInstance()->_arrow_memory_pool = previous;
+        VDeltaLakeDeleteWriterTest::TearDown();
+    }
+
+    void check_ids(const TDeltaLakeCommitData& report, std::vector<int64_t>* ids) {
+        auto path = output(report);
+        ASSERT_EQ(report.file_size, std::filesystem::file_size(path));
+        auto source = arrow::io::ReadableFile::Open(path.string());
+        ASSERT_TRUE(source.ok()) << source.status();
+        auto reader = ::parquet::arrow::OpenFile(*source, arrow::default_memory_pool());
+        ASSERT_TRUE(reader.ok()) << reader.status();
+        auto data = (*reader)->ReadTable();
+        ASSERT_TRUE(data.ok()) << data.status();
+        ASSERT_EQ(report.row_count, (*data)->num_rows());
+        for (const auto& chunk : (*data)->column(0)->chunks()) {
+            const auto& column = static_cast<const arrow::Int64Array&>(*chunk);
+            ASSERT_EQ(0, column.null_count());
+            for (int64_t i = 0; i < column.length(); ++i) {
+                ids->push_back(column.Value(i));
+            }
+        }
+    }
+
+    arrow::MemoryPool* previous = nullptr;
+};
+
+TEST_F(VDeltaLakeCowWriterTest, ReopensAllRowsWithoutRevivingPriorDeletesAndRollsSurvivors) {
+    target("source").__set_existing_deletion_vector(old());
+    target("unaffected");
+    target("all", 2);
+    VDeltaLakeDeleteWriter writer(sink, exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    auto block = input({{"source", 7}, {"all", 0}, {"source", 49}, {"all", 1}, {"source", 7}});
+    ASSERT_TRUE(writer.write_prepared_block(block).ok());
+    auto status = writer.close(Status::OK());
+    ASSERT_TRUE(status.ok()) << status;
+    std::vector<int64_t> ids;
+    std::map<std::string, int64_t> removed;
+    int outputs = 0;
+    for (const auto& entry : reports()) {
+        if (entry.entry_type == TDeltaLakeCommitEntryType::REMOVE_WHOLE_FILE) {
+            EXPECT_TRUE(
+                    removed.emplace(entry.referenced_data_file_path, entry.affected_rows).second);
+            EXPECT_FALSE(entry.__isset.file_path);
+        } else {
+            ASSERT_EQ(TDeltaLakeCommitEntryType::ADD_DATA_FILE, entry.entry_type);
+            ASSERT_EQ("source", entry.referenced_data_file_path);
+            EXPECT_FALSE(entry.__isset.dv_uuid_encoded);
+            EXPECT_TRUE(entry.__isset.column_stats);
+            check_ids(entry, &ids);
+            ++outputs;
+        }
+    }
+    EXPECT_GT(outputs, 1);
+    ASSERT_EQ(2, removed.size());
+    EXPECT_EQ(2, removed.at("source"));
+    EXPECT_EQ(2, removed.at("all"));
+    std::vector<int64_t> expected;
+    for (int64_t i = 1; i < 49; ++i) {
+        if (i != 7) {
+            expected.push_back(i);
+        }
+    }
+    EXPECT_EQ(expected, ids);
+    state.finalize_external_file_report_cleanup(ExternalFileReportOutcome::REJECTED);
+    EXPECT_TRUE(std::filesystem::is_empty(root));
+}
+
+TEST_F(VDeltaLakeCowWriterTest, PartitionMaskAndLiteralEmptyStringSurviveTheRewrite) {
+    sink->__set_target_file_size_bytes(1024 * 1024);
+    sink->__set_partition_column_indices({1});
+    sink->__set_partition_column_logical_names({"p"});
+    sink->__set_partition_column_physical_names({"p"});
+    sink->__set_materialize_partition_columns(true);
+    sink->cow_write_schema.root_field.fields.push_back(
+            deltalake::test::field("p", TPrimitiveType::STRING, true));
+    for (bool is_null : {true, false}) {
+        auto& file = target(is_null ? "null" : "empty");
+        file.__set_partition_values({""});
+        file.__set_partition_null_mask({is_null});
+    }
+    VDeltaLakeDeleteWriter writer(sink, exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    auto block = input({{"null", 1}, {"empty", 2}});
+    ASSERT_TRUE(writer.write_prepared_block(block).ok());
+    auto status = writer.close(Status::OK());
+    ASSERT_TRUE(status.ok()) << status;
+    auto data = reports();
+    ASSERT_EQ(4, data.size());
+    for (const auto& entry : data) {
+        if (entry.entry_type != TDeltaLakeCommitEntryType::ADD_DATA_FILE) {
+            continue;
+        }
+        bool is_null = entry.referenced_data_file_path == "null";
+        ASSERT_EQ(std::vector<bool> {is_null}, entry.partition_null_mask);
+        ASSERT_EQ(std::vector<std::string> {""}, entry.partition_values);
+        auto file = arrow::io::ReadableFile::Open(output(entry).string());
+        ASSERT_TRUE(file.ok());
+        auto reader = ::parquet::arrow::OpenFile(*file, arrow::default_memory_pool());
+        ASSERT_TRUE(reader.ok());
+        auto table = (*reader)->ReadTable();
+        ASSERT_TRUE(table.ok());
+        ASSERT_EQ(2, (*table)->num_columns());
+        EXPECT_EQ(is_null ? 49 : 0, (*table)->column(1)->null_count());
+    }
+}
+
+TEST_F(VDeltaLakeCowWriterTest, CountMismatchCancelsEveryClosedOutputWithoutReportingAPrefix) {
+    target("a");
+    target("b", 51);
+    VDeltaLakeDeleteWriter writer(sink, exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    auto block = input({{"a", 1}, {"b", 2}});
+    ASSERT_TRUE(writer.write_prepared_block(block).ok());
+    const auto status = writer.close(Status::OK());
+    EXPECT_TRUE(status.is<ErrorCode::DATA_QUALITY_ERROR>()) << status;
+    EXPECT_TRUE(reports().empty());
+    EXPECT_TRUE(std::filesystem::is_empty(root));
+    EXPECT_TRUE(std::filesystem::exists(parquet));
+}
+
 } // namespace doris
