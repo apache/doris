@@ -187,8 +187,42 @@ public class ColumnTest {
 
     @Test
     public void testSchemaChangeArrayToArray() throws DdlException {
-        Column oldColumn = new Column("a", ArrayType.create(Type.TINYINT, true), false, null, true, "0", "");
-        Column newColumn = new Column("a", ArrayType.create(Type.INT, true), false, null, true, "0", "");
+        Assertions.assertThrows(DdlException.class, () -> {
+            Column oldColumn = new Column("a", ArrayType.create(Type.TINYINT, true), false, null, true, "0", "");
+            Column newColumn = new Column("a", ArrayType.create(Type.INT, true), false, null, true, "0", "");
+            oldColumn.checkSchemaChangeAllowed(newColumn);
+            Assertions.fail("No exception throws.");
+        });
+    }
+
+    // A complex-column type change on an internal table rewrites no data, so the old segments would be
+    // decoded with the new nested type. Every nested primitive promotion must be rejected.
+    @Test
+    public void testSchemaChangeNestedPrimitivePromotionRejectedForInternalTable() {
+        List<Type[]> rejected = new ArrayList<>();
+        rejected.add(new Type[] {ArrayType.create(Type.INT, true), ArrayType.create(Type.BIGINT, true)});
+        rejected.add(new Type[] {ArrayType.create(Type.FLOAT, true), ArrayType.create(Type.DOUBLE, true)});
+        rejected.add(new Type[] {ArrayType.create(ArrayType.create(Type.INT, true), true),
+                ArrayType.create(ArrayType.create(Type.BIGINT, true), true)});
+        rejected.add(new Type[] {new MapType(Type.INT, Type.INT), new MapType(Type.INT, Type.BIGINT)});
+        rejected.add(new Type[] {new MapType(Type.INT, Type.INT), new MapType(Type.BIGINT, Type.INT)});
+        rejected.add(new Type[] {new StructType(new StructField("f", Type.INT)),
+                new StructType(new StructField("f", Type.BIGINT))});
+        for (Type[] change : rejected) {
+            Column oldColumn = new Column("a", change[0], false, null, true, "0", "");
+            Column newColumn = new Column("a", change[1], false, null, true, "0", "");
+            DdlException e = Assertions.assertThrows(DdlException.class,
+                    () -> oldColumn.checkSchemaChangeAllowed(newColumn), change[1].toSql());
+            Assertions.assertTrue(e.getMessage().contains("in nested types"), e.getMessage());
+        }
+    }
+
+    @Test
+    public void testSchemaChangeNestedVarcharGrowthAllowedForInternalTable() throws DdlException {
+        Column oldColumn = new Column("a", ArrayType.create(ScalarType.createVarcharType(10), true),
+                false, null, true, "0", "");
+        Column newColumn = new Column("a", ArrayType.create(ScalarType.createVarcharType(20), true),
+                false, null, true, "0", "");
         oldColumn.checkSchemaChangeAllowed(newColumn);
     }
 
