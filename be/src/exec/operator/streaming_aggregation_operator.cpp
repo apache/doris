@@ -19,12 +19,18 @@
 
 #include <gen_cpp/Metrics_types.h>
 
+#include <algorithm>
+#include <bit>
 #include <memory>
 #include <utility>
 
 #include "common/cast_set.h"
 #include "common/compiler_util.h" // IWYU pragma: keep
 #include "core/column/column_fixed_length_object.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
+#include "core/memcpy_small.h"
+#include "exec/common/hash_table/string_hash_table.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/streaming_agg_memory_limit.h"
 #include "exec/operator/streaming_agg_min_reduction.h"
@@ -42,6 +48,160 @@ class RuntimeState;
 } // namespace doris
 
 namespace doris {
+
+namespace {
+
+using ShortKey = unsigned __int128;
+
+constexpr size_t max_short_key_bytes = sizeof(ShortKey) - 2;
+constexpr size_t max_short_key_groups = 64;
+
+UInt64 pack_short_string_part(StringRef value) {
+    return to_string_key<UInt64>(value) | (UInt64 {value.size} << 56);
+}
+
+// Keep the boundary between the two strings in the key, including embedded zero bytes.
+std::optional<ShortKey> pack_short_string_key(StringRef left, StringRef right) {
+    if (left.size == 0 || right.size == 0 || left.size + right.size > max_short_key_bytes) {
+        return std::nullopt;
+    }
+    if constexpr (std::endian::native == std::endian::little) {
+        if (left.size <= 7 && right.size <= 7) {
+            return ShortKey {pack_short_string_part(left)} |
+                   (ShortKey {pack_short_string_part(right)} << 64);
+        }
+    }
+    ShortKey key {};
+    auto* bytes = reinterpret_cast<char*>(&key);
+    memcpy_small<max_short_key_bytes>(bytes, left.data, left.size);
+    memcpy_small<max_short_key_bytes>(bytes + left.size, right.data, right.size);
+    bytes[max_short_key_bytes] = static_cast<char>(left.size);
+    // The format bit separates concatenated keys from the two inline fields.
+    bytes[max_short_key_bytes + 1] = static_cast<char>(right.size | 0x80);
+    return key;
+}
+
+} // namespace
+
+size_t PackedGroupKeyCache::memory_usage() const {
+    return sizeof(*this) + _page_count * sizeof(Page) +
+           (_short_strings ? sizeof(ShortKeyMap) + _short_strings->get_buffer_size_in_bytes() : 0);
+}
+
+std::optional<PackedGroupKeyCache::KeyColumns> PackedGroupKeyCache::key_columns(
+        const ColumnRawPtrs& columns, size_t rows) {
+    if (columns.size() != 2 || rows == 0) {
+        return std::nullopt;
+    }
+    // Nullable columns serialize their null flag as part of each canonical key.
+    const auto nullability =
+            static_cast<uint8_t>(columns[0]->is_nullable() | (columns[1]->is_nullable() << 1));
+    if (_nullability && *_nullability != nullability) {
+        return std::nullopt;
+    }
+    const auto as_string = [rows](const IColumn* column) -> const ColumnString* {
+        const auto* nullable = dynamic_cast<const ColumnNullable*>(column);
+        const auto* strings = dynamic_cast<const ColumnString*>(
+                nullable ? &nullable->get_nested_column() : column);
+        if (!strings || strings->size() != rows || (nullable && nullable->has_null())) {
+            return nullptr;
+        }
+        return strings;
+    };
+    const auto* left = as_string(columns[0]);
+    const auto* right = as_string(columns[1]);
+    if (!left || !right) {
+        return std::nullopt;
+    }
+
+    const size_t left_bytes = left->get_chars().size();
+    const size_t right_bytes = right->get_chars().size();
+    const bool single_byte = left_bytes == rows && right_bytes == rows;
+    if (!single_byte &&
+        (_short_strings_disabled || left_bytes + right_bytes > rows * max_short_key_bytes)) {
+        return std::nullopt;
+    }
+    const auto fits_batch_length = [rows](const ColumnString& strings, size_t bytes) {
+        if (bytes != rows) {
+            return bytes > rows;
+        }
+        // An average of one byte can also arise from empty and multi-byte values.
+        const auto& offsets = strings.get_offsets();
+        uint32_t mismatch = 0;
+        for (size_t i = 0; i < rows; ++i) {
+            mismatch |= offsets[i] ^ static_cast<uint32_t>(i + 1);
+        }
+        return mismatch == 0;
+    };
+    if (!fits_batch_length(*left, left_bytes) || !fits_batch_length(*right, right_bytes)) {
+        return std::nullopt;
+    }
+    _nullability = nullability;
+    return KeyColumns {.left = left, .right = right, .single_byte = single_byte};
+}
+
+bool PackedGroupKeyCache::find_all(const KeyColumns& columns, size_t rows,
+                                   AggregateDataPtr* places) const {
+    if (columns.single_byte) {
+        const auto* left = columns.left->get_chars().data();
+        const auto* right = columns.right->get_chars().data();
+        for (size_t i = 0; i < rows; ++i) {
+            const auto* page = _pages[left[i]].get();
+            auto* place = page ? (*page)[right[i]] : nullptr;
+            if (!place) {
+                return false;
+            }
+            places[i] = place;
+        }
+        return true;
+    }
+    if (!_short_strings) {
+        return false;
+    }
+    for (size_t i = 0; i < rows; ++i) {
+        const auto key =
+                pack_short_string_key(columns.left->get_data_at(i), columns.right->get_data_at(i));
+        const auto* state = key ? _short_strings->find(*key) : nullptr;
+        if (!state) {
+            return false;
+        }
+        places[i] = state->second;
+    }
+    return true;
+}
+
+void PackedGroupKeyCache::remember(const KeyColumns& columns, size_t rows,
+                                   const AggregateDataPtr* places) {
+    if (columns.single_byte) {
+        const auto* left = columns.left->get_chars().data();
+        const auto* right = columns.right->get_chars().data();
+        for (size_t i = 0; i < rows; ++i) {
+            auto& page = _pages[left[i]];
+            if (page == nullptr) {
+                page = make_unique_buffer<Page>(1);
+                page->fill(nullptr);
+                ++_page_count;
+            }
+            page[0][right[i]] = places[i];
+        }
+        return;
+    }
+    if (!_short_strings) {
+        _short_strings = std::make_unique<ShortKeyMap>(max_short_key_groups);
+    }
+    auto& short_strings = *_short_strings;
+    for (size_t i = 0; i < rows; ++i) {
+        const auto key =
+                pack_short_string_key(columns.left->get_data_at(i), columns.right->get_data_at(i));
+        if (key && short_strings.size() < max_short_key_groups) {
+            short_strings.insert(*key, places[i]);
+        } else if (!key || !short_strings.find(*key)) {
+            _short_strings.reset();
+            _short_strings_disabled = true;
+            return;
+        }
+    }
+}
 
 StreamingAggLocalState::StreamingAggLocalState(RuntimeState* state, OperatorXBase* parent)
         : Base(state, parent),
@@ -137,6 +297,17 @@ Status StreamingAggLocalState::open(RuntimeState* state) {
 
     limit = p._sort_limit;
     do_sort_limit = p._do_sort_limit;
+    // The inline COUNT path stores counts rather than addressable aggregate states.
+    if (!_use_simple_count && p._is_first_phase && p.limit() < 0 && !do_sort_limit &&
+        _probe_expr_ctxs.size() == 2 && std::ranges::all_of(_probe_expr_ctxs, [](const auto& expr) {
+            return is_string_type(remove_nullable(expr->root()->data_type())->get_primitive_type());
+        })) {
+        _packed_group_keys = std::make_unique<PackedGroupKeyCache>();
+        _packed_rows = ADD_COUNTER(custom_profile(), "PackedGroupKeyRows", TUnit::UNIT);
+        _packed_fallback_rows =
+                ADD_COUNTER(custom_profile(), "PackedGroupKeyFallbackRows", TUnit::UNIT);
+        _packed_seed_rows = ADD_COUNTER(custom_profile(), "PackedGroupKeySeedRows", TUnit::UNIT);
+    }
     null_directions = p._null_directions;
     order_directions = p._order_directions;
 
@@ -167,7 +338,9 @@ void StreamingAggLocalState::_update_memusage_with_serialized_key() {
                                      (_aggregate_data_container
                                               ? _aggregate_data_container->memory_usage()
                                               : 0);
-                             int64_t hash_table_memory_usage = data.get_buffer_size_in_bytes();
+                             int64_t hash_table_memory_usage =
+                                     data.get_buffer_size_in_bytes() +
+                                     (_packed_group_keys ? _packed_group_keys->memory_usage() : 0);
 
                              COUNTER_SET(_memory_used_counter,
                                          arena_memory_usage + hash_table_memory_usage);
@@ -269,8 +442,10 @@ bool StreamingAggLocalState::_should_expand_preagg_hash_tables() {
 }
 
 size_t StreamingAggLocalState::_memory_usage() const {
-    size_t usage = 0;
-    usage += _agg_arena_pool.size();
+    size_t usage = _agg_arena_pool.size();
+    if (_packed_group_keys) {
+        usage += _packed_group_keys->memory_usage();
+    }
 
     if (_aggregate_data_container) {
         usage += _aggregate_data_container->memory_usage();
@@ -299,7 +474,12 @@ bool StreamingAggLocalState::_should_not_do_pre_agg(size_t rows) {
     bool ret_flag = false;
     const auto memory_limit = p._memory_limit(state());
     COUNTER_SET(_memory_use_limit, static_cast<int64_t>(memory_limit));
-    const bool used_too_much_memory = memory_limit > 0 && _memory_usage() > memory_limit;
+    bool used_too_much_memory = memory_limit > 0 && _memory_usage() > memory_limit;
+    if (used_too_much_memory && _packed_group_keys) {
+        // Give the canonical table the full budget before passing through input.
+        _packed_group_keys.reset();
+        used_too_much_memory = _memory_usage() > memory_limit;
+    }
     std::visit(
             Overload {
                     [&](std::monostate& arg) {
@@ -823,6 +1003,18 @@ void StreamingAggLocalState::_emplace_into_hash_table(AggregateDataPtr* places,
         return;
     }
 
+    std::optional<PackedGroupKeyCache::KeyColumns> packed_keys;
+    if (_packed_group_keys) {
+        SCOPED_TIMER(_hash_table_compute_timer);
+        packed_keys = _packed_group_keys->key_columns(key_columns, num_rows);
+        if (packed_keys && _packed_group_keys->find_all(*packed_keys, num_rows, places)) {
+            COUNTER_UPDATE(_packed_rows, num_rows);
+            COUNTER_UPDATE(_hash_table_input_counter, num_rows);
+            return;
+        }
+        COUNTER_UPDATE(_packed_fallback_rows, num_rows);
+    }
+
     std::visit(Overload {[&](std::monostate& arg) -> void {
                              throw doris::Exception(ErrorCode::INTERNAL_ERROR,
                                                     "uninited hash table");
@@ -865,6 +1057,12 @@ void StreamingAggLocalState::_emplace_into_hash_table(AggregateDataPtr* places,
                              COUNTER_UPDATE(_hash_table_input_counter, num_rows);
                          }},
                _agg_data->method_variant);
+    // Only borrow stable aggregate data addresses after the canonical table resolved every row.
+    if (packed_keys) {
+        SCOPED_TIMER(_hash_table_compute_timer);
+        _packed_group_keys->remember(*packed_keys, num_rows, places);
+        COUNTER_UPDATE(_packed_seed_rows, num_rows);
+    }
 }
 
 void StreamingAggLocalState::_emplace_into_hash_table_inline_count(ColumnRawPtrs& key_columns,
@@ -1100,6 +1298,7 @@ Status StreamingAggLocalState::close(RuntimeState* state) {
                              }},
                    _agg_data->method_variant);
     }
+    _packed_group_keys.reset();
     _close_with_serialized_key();
     _agg_arena_pool.clear(true);
     return Base::close(state);
