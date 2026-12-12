@@ -329,8 +329,10 @@ org.apache.doris.connector.spi.scan.ConnectorScanContext#cancel():void
 org.apache.doris.connector.spi.scan.ConnectorScanContext#checkCancelled():void
 org.apache.doris.connector.spi.scan.ConnectorScanContext#describeProgress():java.lang.String
 org.apache.doris.connector.spi.scan.ConnectorScanContext#filesEnumerated(long):void
+org.apache.doris.connector.spi.scan.ConnectorScanContext#getStorageCredentialOverrides():java.util.Map
 org.apache.doris.connector.spi.scan.ConnectorScanContext#isCancelled():boolean
 org.apache.doris.connector.spi.scan.ConnectorScanContext#partitionProcessed():void
+org.apache.doris.connector.spi.scan.ConnectorScanContext#setStorageCredentialOverrides(java.util.Map):void
 org.apache.doris.connector.spi.scan.ConnectorScanContext#setTotalPartitions(long):void
 org.apache.doris.connector.spi.scan.ConnectorScanContext#splitsGenerated(long):void
 org.apache.doris.connector.spi.scan.ConnectorScanContext#whenCancelled(java.lang.Runnable):java.util.concurrent.CompletionStage

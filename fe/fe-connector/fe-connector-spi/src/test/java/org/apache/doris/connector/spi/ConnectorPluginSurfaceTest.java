@@ -95,8 +95,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 50 adds the saved database to stored view definitions.
-        Assertions.assertEquals("50.0", version.getProperty("api.version"));
+        // Major 51 allows eager scan planning to return scan-scoped storage credentials.
+        Assertions.assertEquals("51.0", version.getProperty("api.version"));
     }
 
     @Test
