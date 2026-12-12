@@ -113,8 +113,6 @@ void HeartbeatServer::heartbeat(THeartbeatResult& heartbeat_result,
         // The legacy boolean cannot prove the expanded reader contract to a newer FE.
         heartbeat_result.backend_info.__set_native_file_encryption_version(encryption ? 2 : 0);
         heartbeat_result.backend_info.__set_supports_native_avro_reader(true);
-        // Older Hudi scanners emit binary offsets where a UUID slot expects inline 16-byte values.
-        heartbeat_result.backend_info.__set_supports_hudi_uuid_reader(true);
     }
     watch.stop();
     if (watch.elapsed_time() > 1000L * 1000L * 1000L) {

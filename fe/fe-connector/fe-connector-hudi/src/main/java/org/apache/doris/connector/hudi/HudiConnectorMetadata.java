@@ -241,16 +241,19 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
     @Override
     public Map<String, ConnectorColumnHandle> getColumnHandles(ConnectorSession session, ConnectorTableHandle handle,
             ConnectorMvccSnapshot snapshot) {
-        // A historical UUID may now be plain text. Admission must follow the same pinned types as
-        // the bound scan slots, rather than granting an old BE the latest schema's reader contract.
+        // Renamed or retyped columns need the field IDs and names from the pinned schema.
         return columnHandlesFromSchema((HudiTableHandle) handle, getTableSchema(session, handle, snapshot));
     }
 
     private static Map<String, ConnectorColumnHandle> columnHandlesFromSchema(
             HudiTableHandle hudiHandle, ConnectorTableSchema schema) {
+        List<String> partitionKeys = hudiHandle.getPartitionKeyNames();
         Map<String, ConnectorColumnHandle> handles = new LinkedHashMap<>();
         for (ConnectorColumn col : schema.getColumns()) {
-            handles.put(col.getName(), hudiHandle.bindColumn(col.getName(), col.getType(), col.getUniqueId()));
+            // An unresolved field ID keeps the entire scan on name-based matching.
+            handles.put(col.getName(), new HudiColumnHandle(
+                    col.getName(), col.getType().getTypeName(), partitionKeys.contains(col.getName()),
+                    col.getUniqueId()));
         }
         return handles;
     }

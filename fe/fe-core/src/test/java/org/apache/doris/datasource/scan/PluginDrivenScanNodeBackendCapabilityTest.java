@@ -17,9 +17,6 @@
 
 package org.apache.doris.datasource.scan;
 
-import org.apache.doris.common.UserException;
-import org.apache.doris.common.jmockit.Deencapsulation;
-import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.resource.Tag;
 import org.apache.doris.system.Backend;
@@ -27,11 +24,9 @@ import org.apache.doris.system.BackendHbResponse;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
-import org.mockito.Mockito;
 
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.Map;
 import java.util.Set;
 
 public class PluginDrivenScanNodeBackendCapabilityTest {
@@ -88,43 +83,6 @@ public class PluginDrivenScanNodeBackendCapabilityTest {
         second.handleHbResponse(response, false);
         Assertions.assertEquals(Collections.emptySet(),
                 PluginDrivenScanNode.commonBackendCapabilities(Arrays.asList(first, second)));
-    }
-
-    @Test
-    public void hudiUuidRequiresEveryEligibleBackendToHaveAFreshLease() {
-        Backend first = new Backend(1, "127.0.0.1", 9050);
-        Backend second = new Backend(2, "127.0.0.2", 9050);
-        long now = System.currentTimeMillis();
-        BackendHbResponse response = new BackendHbResponse(1, 9060, 8040, 8060, now, now,
-                "fixture-version", Tag.VALUE_MIX, 0, 0, false, 8070);
-        response.setHudiUuidReaderSupported(true);
-        first.handleHbResponse(response, false);
-        Assertions.assertEquals(Collections.emptySet(),
-                PluginDrivenScanNode.commonBackendCapabilities(Arrays.asList(first, second)));
-        second.handleHbResponse(response, false);
-        Assertions.assertEquals(Collections.singleton("hudi-uuid-reader"),
-                PluginDrivenScanNode.commonBackendCapabilities(Arrays.asList(first, second)));
-        response.setHudiUuidReaderSupported(false);
-        second.handleHbResponse(response, false);
-        Assertions.assertTrue(second.isAlive());
-        Assertions.assertEquals(Collections.emptySet(),
-                PluginDrivenScanNode.commonBackendCapabilities(Arrays.asList(first, second)));
-    }
-
-    @Test
-    public void hudiUuidRejectsCloudSmoothUpgradeSourcesBeforeScheduling() {
-        PluginDrivenScanNode node = Mockito.mock(PluginDrivenScanNode.class, Mockito.CALLS_REAL_METHODS);
-        Deencapsulation.setField(node, "scanNodeProperties",
-                Map.of(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS, "Hudi UUID reads"));
-        Backend source = new Backend(7, "127.0.0.1", 9050);
-        source.setSmoothUpgradeSrc(true);
-        FederationBackendPolicy policy = Mockito.mock(FederationBackendPolicy.class);
-        Mockito.when(policy.getBackends()).thenReturn(Arrays.asList(new Backend(8, "127.0.0.2", 9050), source));
-        Deencapsulation.setField(node, "backendPolicy", policy);
-        UserException error = Assertions.assertThrows(UserException.class, node::createScanRangeLocations);
-        Assertions.assertTrue(error.getMessage().contains("Hudi UUID reads"));
-        Assertions.assertTrue(error.getMessage().contains("smooth upgrade source"));
-        Assertions.assertTrue(error.getMessage().contains("backend 7"));
     }
 
     private static Backend capableBackend(long id) {

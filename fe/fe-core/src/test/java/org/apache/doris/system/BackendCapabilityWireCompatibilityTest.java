@@ -45,9 +45,6 @@ class BackendCapabilityWireCompatibilityTest {
         Assertions.assertEquals("supports_native_avro_reader", TBackendInfo._Fields.findByThriftId(15).getFieldName());
         Assertions.assertEquals(TType.BOOL,
                 TBackendInfo.metaDataMap.get(TBackendInfo._Fields.findByThriftId(15)).valueMetaData.type);
-        Assertions.assertEquals("supports_hudi_uuid_reader", TBackendInfo._Fields.findByThriftId(16).getFieldName());
-        Assertions.assertEquals(TType.BOOL,
-                TBackendInfo.metaDataMap.get(TBackendInfo._Fields.findByThriftId(16)).valueMetaData.type);
         Assertions.assertEquals(TType.BOOL,
                 TBackendInfo.metaDataMap.get(TBackendInfo._Fields.findByThriftId(13)).valueMetaData.type);
         Assertions.assertEquals(TType.I32,
@@ -75,29 +72,6 @@ class BackendCapabilityWireCompatibilityTest {
                     Assertions.assertEquals(encryption > 0, decoded.isSupportsNativeFileEncryption());
                 }
             }
-        }
-    }
-
-    @Test
-    void hudiUuidCapabilityIsOptionalAndIndependentOnBothWireProtocols() throws Exception {
-        for (TProtocolFactory factory : protocols()) {
-            for (boolean supported : new boolean[] {false, true}) {
-                TBackendInfo original = new TBackendInfo(1, 2).setSupportsHudiUuidReader(supported)
-                        .setSupportsNativeAvroReader(!supported).setSupportsLanceApproxMode(!supported)
-                        .setNativeFileEncryptionVersion(2);
-                TBackendInfo decoded = new TBackendInfo();
-                new TDeserializer(factory).deserialize(decoded, new TSerializer(factory).serialize(original));
-                Assertions.assertTrue(decoded.isSetSupportsHudiUuidReader());
-                Assertions.assertEquals(supported, decoded.isSupportsHudiUuidReader());
-                Assertions.assertEquals(!supported, decoded.isSupportsNativeAvroReader());
-                Assertions.assertEquals(!supported, decoded.isSupportsLanceApproxMode());
-                Assertions.assertEquals(2, decoded.getNativeFileEncryptionVersion());
-            }
-            TBackendInfo legacy = new TBackendInfo();
-            new TDeserializer(factory).deserialize(legacy,
-                    new TSerializer(factory).serialize(new TBackendInfo(1, 2).setSupportsNativeAvroReader(true)));
-            Assertions.assertFalse(legacy.isSetSupportsHudiUuidReader());
-            Assertions.assertFalse(legacy.isSupportsHudiUuidReader());
         }
     }
 

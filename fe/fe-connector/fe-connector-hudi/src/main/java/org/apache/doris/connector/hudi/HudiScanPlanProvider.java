@@ -200,9 +200,6 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
      */
     @Override
     public List<ConnectorScanRange> planScan(ConnectorSession session, ConnectorScanRequest request) {
-        // Only the finalized request projection is authoritative: init-time properties can still
-        // include unread UUID columns. Check before memo reuse so another alias cannot bypass admission.
-        checkUuidReaderCompatibility(request.getColumns(), request.getBackendCapabilities());
         return executor.execute(() -> planScanInScope(session, request));
     }
 
@@ -506,11 +503,6 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
         boolean isCow = "COPY_ON_WRITE".equals(hudiHandle.getHudiTableType());
 
         Map<String, String> props = new LinkedHashMap<>();
-        if (projectsUuid(columns)) {
-            // Cloud sources can route work to the old process. The engine rebuilds this property
-            // after column pruning; do not reject capabilities here during pre-projection init.
-            props.put(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS, "Hudi UUID reads");
-        }
         // For COW tables, we default to parquet (may be overridden per-split).
         // For MOR tables, default is JNI.
         props.put(ScanNodePropertyKeys.FILE_FORMAT_TYPE, isCow ? "parquet" : "jni");
@@ -581,20 +573,6 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
         }
 
         return props;
-    }
-
-    private static boolean projectsUuid(List<ConnectorColumnHandle> columns) {
-        return columns != null && columns.stream().anyMatch(column -> ((HudiColumnHandle) column).requiresUuidReader());
-    }
-
-    private static void checkUuidReaderCompatibility(List<ConnectorColumnHandle> columns, Set<String> capabilities) {
-        // Old JNI scanners choose the Hive binary carrier instead of the requested UUID type, so
-        // their offset buffers would be read as inline UUIDs. Ordinary rolling upgrades need an
-        // explicit capability too; the cloud-only smooth-upgrade marker cannot detect an old BE.
-        if (projectsUuid(columns) && !capabilities.contains("hudi-uuid-reader")) {
-            throw new DorisConnectorException("Hudi UUID reads require hudi-uuid-reader on every eligible backend; "
-                    + "upgrade the BE binaries and Hudi scanner jars before reading UUID columns");
-        }
     }
 
     /** The native-reader schema-evolution dictionary of {@code getScanNodeProperties}, or empty. */

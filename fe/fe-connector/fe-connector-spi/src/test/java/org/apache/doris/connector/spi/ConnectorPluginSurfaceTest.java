@@ -95,8 +95,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 49 lets a table handle bind scan columns directly from the engine tuple.
-        Assertions.assertEquals("49.0", version.getProperty("api.version"));
+        // Major 48 adds the versioned view metadata read API.
+        Assertions.assertEquals("48.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
@@ -123,7 +123,6 @@ public class ConnectorPluginSurfaceTest {
             ConnectorStatementScope.class,
             ConnectorStatementScopes.class,
             Connector.class,
-            org.apache.doris.connector.spi.handle.BoundColumnHandleProvider.class,
             ConnectorColumnHandle.class,
             ConnectorColumn.class,
             ConnectorViewOps.class,

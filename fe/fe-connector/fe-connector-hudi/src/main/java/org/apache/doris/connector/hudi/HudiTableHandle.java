@@ -17,8 +17,7 @@
 
 package org.apache.doris.connector.hudi;
 
-import org.apache.doris.connector.spi.ConnectorType;
-import org.apache.doris.connector.spi.handle.BoundColumnHandleProvider;
+import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 
 import java.util.Collections;
 import java.util.HashSet;
@@ -34,7 +33,7 @@ import java.util.Set;
  * <p>After {@code applyFilter}, a new handle may carry
  * {@link #getPrunedPartitionPaths()} for partition-pruned scans.</p>
  */
-public class HudiTableHandle implements BoundColumnHandleProvider {
+public class HudiTableHandle implements ConnectorTableHandle {
 
     private static final long serialVersionUID = 1L;
 
@@ -124,11 +123,6 @@ public class HudiTableHandle implements BoundColumnHandleProvider {
 
     public String getSerdeLib() {
         return serdeLib;
-    }
-
-    @Override
-    public HudiColumnHandle bindColumn(String name, ConnectorType type, int fieldId) {
-        return new HudiColumnHandle(name, type, partitionKeyNames.contains(name), fieldId);
     }
 
     public List<String> getPartitionKeyNames() {
