@@ -26,19 +26,19 @@ suite("test_paimon_deletion_vector_oss", "p0,external") {
 
     try {
         String catalog_name = "test_paimon_deletion_vector_oss"
-        String aliYunAk = context.config.otherConfigs.get("aliYunAk")
-        String aliYunSk = context.config.otherConfigs.get("aliYunSk")
-        String aliYunEndpoint = context.config.otherConfigs.get("aliYunEndpoint")
-        String bucket = context.config.otherConfigs.get("aliYunBucket")
+        String ossAccessKey = context.config.otherConfigs.get("ossAccessKey")
+        String ossSecretKey = context.config.otherConfigs.get("ossSecretKey")
+        String ossEndpoint = context.config.otherConfigs.get("ossEndpoint")
+        String bucket = context.config.otherConfigs.get("ossBucket")
 
         sql """drop catalog if exists ${catalog_name}"""
         sql """create catalog if not exists ${catalog_name} properties (
             "type" = "paimon",
             "paimon.catalog.type"="filesystem",
             "warehouse" = "oss://${bucket}/regression/paimon1",
-            "oss.access_key"="${aliYunAk}",
-            "oss.secret_key"="${aliYunSk}",
-            "oss.endpoint"="${aliYunEndpoint}"
+            "oss.access_key"="${ossAccessKey}",
+            "oss.secret_key"="${ossSecretKey}",
+            "oss.endpoint"="${ossEndpoint}"
         );"""
 
         sql """use `${catalog_name}`.`db1`"""

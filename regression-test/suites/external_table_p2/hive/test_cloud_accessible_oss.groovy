@@ -27,9 +27,9 @@ suite("test_cloud_accessible_oss", "p2,external") {
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
         String extHiveHmsHost = context.config.otherConfigs.get("extHiveHmsHost")
         String extHiveHmsPort = context.config.otherConfigs.get("extHiveHmsPort")
-        String ak = context.config.otherConfigs.get("aliYunAk")
-        String sk = context.config.otherConfigs.get("aliYunSk")
-        String endpoint = context.config.otherConfigs.get("aliYunEndpoint")
+        String ak = context.config.otherConfigs.get("ossAccessKey")
+        String sk = context.config.otherConfigs.get("ossSecretKey")
+        String endpoint = context.config.otherConfigs.get("ossEndpoint")
         String hms_catalog_name = "test_cloud_accessible_oss"
         sql """drop catalog if exists ${hms_catalog_name};"""
         sql """

@@ -16,152 +16,109 @@
 // under the License.
 
 suite("paimon_base_filesystem", "p2,external") {
-    String enabled = context.config.otherConfigs.get("enablePaimonTest")
-
-    if (enabled == null || !enabled.equalsIgnoreCase("true")) {
+    if (!"true".equalsIgnoreCase(getConf("enablePaimonTest"))) {
         return
     }
 
+    String runId = UUID.randomUUID().toString().replace("-", "")
+    String prefix = "ci/paimon-filesystem/${runId}"
+    String cosBucket = requireConf("cosBucket")
+    def providers = [
+        oss: [warehouse: "oss://${requireConf('ossBucket')}/${prefix}", property: "oss",
+              ak: "ossAccessKey", sk: "ossSecretKey", endpoint: "ossEndpoint", region: "ossRegion"],
+        obs: [warehouse: "obs://${requireConf('obsBucket')}/${prefix}", property: "obs",
+              ak: "obsAccessKey", sk: "obsSecretKey", endpoint: "obsEndpoint", region: "obsRegion"],
+        cos: [warehouse: "s3://${cosBucket}/${prefix}", property: "s3",
+              ak: "cosAccessKey", sk: "cosSecretKey", endpoint: "cosEndpoint", region: "cosRegion"],
+        cosn: [warehouse: "cosn://${cosBucket}/${prefix}", property: "cos",
+               ak: "cosAccessKey", sk: "cosSecretKey", endpoint: "cosEndpoint"],
+    ]
+    def createCatalog = { String catalog, Map provider, String region = null ->
+        String property = provider.property
+        String regionProperty = region == null ? "" : ", '${property}.region' = '${region}'"
+        sql """
+            CREATE CATALOG ${catalog} PROPERTIES (
+                'type' = 'paimon',
+                'paimon.catalog.type' = 'filesystem',
+                'warehouse' = '${provider.warehouse}',
+                '${property}.access_key' = '${requireConf(provider.ak as String)}',
+                '${property}.secret_key' = '${requireConf(provider.sk as String)}',
+                '${property}.endpoint' = '${requireConf(provider.endpoint as String)}'
+                ${regionProperty}
+            )
+        """
+    }
+
+    // The two COS URI forms point at the same warehouse. Seed it through s3:// once.
+    for (String provider : ["oss", "obs", "cos"]) {
+        String writer = "paimon_fs_${provider}_writer_${runId}"
+        Map storage = providers[provider]
+        String region = requireConf(storage.region as String)
+        // OSS signatures use the bare region name.
+        createCatalog(writer, storage, provider == "oss" ? region.replaceFirst(/^oss-/, "") : region)
+        try {
+            sql "CREATE DATABASE ${writer}.filesystem_db"
+            sql """
+                CREATE TABLE ${writer}.filesystem_db.all_table (
+                    c1 TINYINT, c2 TINYINT, c3 SMALLINT, c4 SMALLINT,
+                    c5 INT, c6 INT, c7 BIGINT, c8 BIGINT,
+                    c9 FLOAT, c10 DOUBLE, c11 DECIMAL(10, 2), c12 DATE,
+                    c13 STRING, c14 VARCHAR(10), c15 CHAR(2), c16 BOOLEAN,
+                    c18 DATETIME(6)
+                ) ENGINE=paimon PROPERTIES ("bucket" = "-1")
+            """
+            // On older builds, ADD COLUMN permits VARBINARY in external tables.
+            sql "ALTER TABLE ${writer}.filesystem_db.all_table ADD COLUMN c17 VARBINARY AFTER c16"
+            sql """
+                INSERT INTO ${writer}.filesystem_db.all_table VALUES
+                (1, 2, 3, 4, 5, 6, 7, 8, 9.1, 10.1, 11.10, '2020-02-02',
+                 '13str', '14varchar', 'a', true, CAST('aaaa' AS VARBINARY), '2023-08-13 09:32:38.530')
+            """
+            // A second commit gives incremental and time-travel queries different snapshots.
+            sql """
+                INSERT INTO ${writer}.filesystem_db.all_table VALUES
+                (2, 3, 4, 5, 6, 7, 8, 9, 10.1, 11.1, 12.10, '2020-02-03',
+                 'next', 'next', 'b', false, CAST('bbbb' AS VARBINARY), '2023-08-14 09:32:38.530')
+            """
+        } finally {
+            sql "DROP CATALOG ${writer}"
+        }
+    }
+
+    def readers = [:]
     try {
-        String catalog_obs = "paimon_base_filesystem_paimon_obs"
-        String catalog_oss = "paimon_base_filesystem_paimon_oss"
-        String catalog_cos = "paimon_base_filesystem_paimon_cos"
-        String catalog_cosn = "paimon_base_filesystem_paimon_cosn"
-        String aliYunAk = context.config.otherConfigs.get("aliYunAk")
-        String aliYunSk = context.config.otherConfigs.get("aliYunSk")
-        String aliYunEndpoint = context.config.otherConfigs.get("aliYunEndpoint")
-        String bucket = context.config.otherConfigs.get("aliYunBucket")
-        String hwYunAk = context.config.otherConfigs.get("hwYunAk")
-        String hwYunSk = context.config.otherConfigs.get("hwYunSk")
-        String txYunAk = context.config.otherConfigs.get("txYunAk")
-        String txYunSk = context.config.otherConfigs.get("txYunSk")
-
-        def obs = """select * from ${catalog_obs}.db1.all_table order by c1 limit 1;"""
-        def oss = """select * from ${catalog_oss}.db1.all_table order by c1 limit 1;"""
-        def cos = """select * from ${catalog_cos}.db1.all_table order by c1 limit 1;"""
-        def cosn = """select * from ${catalog_cosn}.db1.all_table order by c1 limit 1;"""
-
-        sql """drop catalog if exists ${catalog_obs};"""
-        sql """drop catalog if exists ${catalog_oss};"""
-        sql """drop catalog if exists ${catalog_cos};"""
-        sql """drop catalog if exists ${catalog_cosn};"""
-
-        sql """
-            create catalog if not exists ${catalog_cos} properties (
-                "type" = "paimon",
-                "paimon.catalog.type"="filesystem",
-                "warehouse" = "s3://${getConfigOrDefault("COSS3Bucket", "sdb-qa-datalake-test-1308700295")}/regression/paimon1",
-                "s3.access_key" = "${txYunAk}",
-                "s3.secret_key" = "${txYunSk}",
-                "s3.endpoint" = "cos.ap-beijing.myqcloud.com"
-            );
-        """
-        sql """
-            create catalog if not exists ${catalog_cosn} properties (
-                "type" = "paimon",
-                "paimon.catalog.type"="filesystem",
-                "warehouse" = "cosn://${getConfigOrDefault("COSS3Bucket", "sdb-qa-datalake-test-1308700295")}/regression/paimon1",
-                "cos.access_key" = "${txYunAk}",
-                "cos.secret_key" = "${txYunSk}",
-                "cos.endpoint" = "cos.ap-beijing.myqcloud.com"
-            );
-        """
-        sql """
-            create catalog if not exists ${catalog_oss} properties (
-                "type" = "paimon",
-                "paimon.catalog.type"="filesystem",
-                "warehouse" = "oss://${bucket}/regression/paimon1",
-                "oss.access_key"="${aliYunAk}",
-                "oss.secret_key"="${aliYunSk}",
-                "oss.endpoint"="${aliYunEndpoint}"
-            );
-        """
-        sql """
-            create catalog if not exists ${catalog_obs} properties (
-                "type" = "paimon",
-                "paimon.catalog.type"="filesystem",
-                "warehouse" = "obs://doris-build/regression/paimon1",
-                "obs.access_key"="${hwYunAk}",
-                "obs.secret_key"="${hwYunSk}",
-                "obs.endpoint"="obs.cn-north-4.myhuaweicloud.com"
-            );
-        """
-        logger.info("catalog " + catalog_obs + " created")
-        logger.info("catalog " + catalog_oss + " created")
-        logger.info("catalog " + catalog_cos + " created")
-        logger.info("catalog " + catalog_cosn + " created")
-
-        sql """ switch ${catalog_oss} """
-        sql """ show databases """
-        sql """ use ${catalog_oss}.db1 """
-        // sql """ show tables """
-        // 3.1 new features
-        // batch incremental
-        sql """SELECT * FROM all_table @incr('startTimestamp'='876488912')"""
-        // time travel
-        sql """SELECT * FROM all_table FOR VERSION AS OF 1;"""
-        // branch/tag
-        // TODO(zgx): add branch/tag
-        // system table
-        sql """SELECT * FROM all_table\$snapshots;"""
-
-        sql """ switch ${catalog_obs} """
-        // OBS cross-region (HK -> Beijing cn-north-4) network may be unstable, retry data access
-        retry(5, 3000) {
-            sql """ show databases """
-            sql """ use ${catalog_obs}.db1 """
-            // sql """ show tables """
-            // batch incremental
-            sql """SELECT * FROM all_table @incr('startTimestamp'='876488912')"""
-            // time travel
-            sql """SELECT * FROM all_table FOR VERSION AS OF 1;"""
-            // branch/tag
-            // TODO(zgx): add branch/tag
-            // system table
-            sql """SELECT * FROM all_table\$snapshots;"""
+        providers.each { provider, properties ->
+            String reader = "paimon_fs_${provider}_reader_${runId}"
+            createCatalog(reader, properties)
+            readers[provider] = reader
+            def checkSnapshots = {
+                sql "SHOW DATABASES FROM ${reader}"
+                sql "SELECT * FROM ${reader}.filesystem_db.all_table @incr('startTimestamp'='876488912')"
+                sql "SELECT * FROM ${reader}.filesystem_db.all_table FOR VERSION AS OF 1"
+                sql "SELECT * FROM ${reader}.filesystem_db.all_table\$snapshots"
+            }
+            if (provider == "obs") {
+                retry(5, 3000) { checkSnapshots() }
+            } else {
+                checkSnapshots()
+            }
         }
 
-        sql """ switch ${catalog_cos} """
-        sql """ show databases """
-        sql """ use ${catalog_cos}.db1 """
-        // sql """ show tables """
-        // batch incremental
-        sql """SELECT * FROM all_table @incr('startTimestamp'='876488912')"""
-        // time travel
-        sql """SELECT * FROM all_table FOR VERSION AS OF 1;"""
-        // branch/tag
-        // TODO(zgx): add branch/tag
-        // system table
-        sql """SELECT * FROM all_table\$snapshots;"""
-
-        sql """ switch ${catalog_cosn} """
-        sql """ show databases """
-        sql """ use ${catalog_cosn}.db1 """
-        // sql """ show tables """
-        // batch incremental
-        sql """SELECT * FROM all_table @incr('startTimestamp'='876488912')"""
-        // time travel
-        sql """SELECT * FROM all_table FOR VERSION AS OF 1;"""
-        // branch/tag
-        // TODO(zgx): add branch/tag
-        // system table
-        sql """SELECT * FROM all_table\$snapshots;"""
-
-
-        sql """set force_jni_scanner=false"""
-        qt_oss oss
-        retry(5, 3000) { qt_obs obs }
-        qt_cos cos
-        qt_cosn cosn
-
-        sql """set force_jni_scanner=true"""
-        qt_oss oss
-        retry(5, 3000) { qt_obs obs }
-        qt_cos cos
-        qt_cosn cosn
-
+        for (boolean forceJniScanner : [false, true]) {
+            sql "SET force_jni_scanner=${forceJniScanner}"
+            readers.each { provider, reader ->
+                def checkRow = {
+                    "qt_${provider}" "SELECT * FROM ${reader}.filesystem_db.all_table ORDER BY c1 LIMIT 1"
+                }
+                if (provider == "obs") {
+                    retry(5, 3000) { checkRow() }
+                } else {
+                    checkRow()
+                }
+            }
+        }
     } finally {
-        sql """set force_jni_scanner=false"""
+        sql "SET force_jni_scanner=false"
+        readers.values().each { reader -> sql "DROP CATALOG ${reader}" }
     }
 }
-

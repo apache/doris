@@ -39,6 +39,7 @@ docker_cli() {
 
 . "${ROOT}/custom_settings.env"
 . "${ROOT}/juicefs-helpers.sh"
+. "${ROOT}/docker-compose/hive/scripts/bootstrap/hive-fixture-artifacts.sh"
 . "${ROOT}/docker-health.sh"
 . "${ROOT}/docker-compose/hive/scripts/bootstrap/bootstrap-groups.sh"
 
@@ -50,6 +51,7 @@ Usage: $0 <options>
      --help,-h          show this usage
      -c mysql           start MySQL
      -c mysql,hive3     start MySQL and Hive3
+     -c iceberg-rest-hdfs   start only the local Iceberg REST HDFS catalog
      --stop             stop the specified components
      --reserve-ports    unsupported; configure host port reservations separately
      --no-load-data     do not load data into the components
@@ -231,6 +233,7 @@ RUN_HIVE3=0
 RUN_ES=0
 RUN_ICEBERG=0
 RUN_ICEBERG_REST=0
+RUN_ICEBERG_REST_HDFS=0
 RUN_HUDI=0
 RUN_KAFKA=0
 RUN_MARIADB=0
@@ -272,6 +275,8 @@ for element in "${COMPONENTS_ARR[@]}"; do
         RUN_ICEBERG=1
     elif [[ "${element}"x == "iceberg-rest"x ]]; then
         RUN_ICEBERG_REST=1
+    elif [[ "${element}"x == "iceberg-rest-hdfs"x ]]; then
+        RUN_ICEBERG_REST_HDFS=1
     elif [[ "${element}"x == "hudi"x ]]; then
         RUN_HUDI=1
         RESERVED_PORTS="${RESERVED_PORTS},19083,19100,19101,18080"
@@ -1175,16 +1180,14 @@ maybe_restore_baseline_to_volumes() {
     local cache_file="${baseline_cache}/${hive_version}-baseline-${HIVE_BASELINE_VERSION}.tar.gz"
     local extracted_dir="${baseline_cache}/${hive_version}-baseline-${HIVE_BASELINE_VERSION}"
     local extracted_ready_file="${extracted_dir}/.extract.ready"
-    local remote_path="hive_baseline/${hive_version}-baseline-${HIVE_BASELINE_VERSION}.tar.gz"
-    local download_url=""
+    local remote_path="regression/datalake/pipeline_data/hive_baseline/${hive_version}-baseline-${HIVE_BASELINE_VERSION}.tar.gz"
+    local fixture_url=""
     local tmp_cache_file=""
     local tmp_extract_dir=""
 
     HIVE_BASELINE_RESTORE_RESULT="missing"
 
-    if [[ -n "${s3BucketName:-}" && -n "${s3Endpoint:-}" ]]; then
-        download_url="https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/${remote_path}"
-    fi
+    fixture_url="$(hive_fixture_base_url)"
 
     # Nothing to do if the named volumes already hold a populated baseline.
     if hive_volume_is_populated "${prefix}"; then
@@ -1206,19 +1209,19 @@ maybe_restore_baseline_to_volumes() {
     fi
 
     if [[ ! -f "${cache_file}" ]]; then
-        if [[ -z "${download_url}" ]]; then
+        if [[ -z "${fixture_url}" && ! -f "${HIVE_FIXTURE_ARTIFACT_DIR:-}/${remote_path}" ]]; then
             echo "[baseline] no baseline tarball available, will do full init"
             return 0
         fi
         mkdir -p "${baseline_cache}"
         tmp_cache_file="$(mktemp "${cache_file}.tmp.XXXXXX")"
-        echo "[baseline] downloading baseline from ${download_url}"
-        if ! curl -fSL -o "${tmp_cache_file}" "${download_url}"; then
+        echo "[baseline] staging ${remote_path}"
+        if ! fetch_hive_fixture "${fixture_url}" "${remote_path}" "${tmp_cache_file}"; then
             rm -f "${tmp_cache_file}"
             return 1
         fi
         if ! tar -tzf "${tmp_cache_file}" >/dev/null 2>&1; then
-            echo "[baseline] downloaded tarball is corrupt: ${download_url}" >&2
+            echo "[baseline] tarball is corrupt: ${remote_path}" >&2
             rm -f "${tmp_cache_file}"
             return 1
         fi
@@ -1388,6 +1391,19 @@ maybe_refresh_hive_data() {
     fi
 }
 
+require_fixture_download_coordinates() {
+    local component="$1"
+    : "${s3BucketName:?Set s3BucketName or ossBucket before downloading ${component} fixtures}"
+    : "${s3Endpoint:?Set s3Endpoint or ossEndpoint before downloading ${component} fixtures}"
+}
+
+require_fixture_buckets() {
+    : "${awsBucket:?Set awsBucket for the AWS fixture}"
+    : "${ossBucket:?Set ossBucket for the OSS fixture}"
+    : "${obsBucket:?Set obsBucket for the OBS fixture}"
+    : "${cosBucket:?Set cosBucket for the COS fixture}"
+}
+
 start_hive_stack() {
     local hive_version="$1"
     local volume_prefix
@@ -1471,6 +1487,7 @@ start_iceberg() {
     fi
 
     if [[ ! -d "${iceberg_dir}/data" ]]; then
+        require_fixture_download_coordinates Iceberg
         (
             archive_dir="$(mktemp -d "${iceberg_dir}/.fixture.XXXXXX")"
             trap 'rm -rf "${archive_dir}"' EXIT
@@ -1645,48 +1662,6 @@ validate_kerberos_container() {
     fi
 }
 
-# Aux jar for the Paimon fixture in the kerberized metastore: the Paimon storage
-# handler the metastore loads to derive the fixture table's schema. Same source
-# and same skip-if-present caching the Hive3 stack uses in prepare-hive-data.sh.
-# (branch-4.0 also stages the jindo/aliyun jars for its ali_db-over-OSS case;
-# master has no such case in this metastore.)
-download_kerberos_paimon_jars() {
-    local auxlib_dir="$1"
-    local url_prefix="https://${s3BucketName}.${s3Endpoint}/regression/docker/hive3"
-    local jars=(
-        paimon-hive-connector-3.1-1.3-SNAPSHOT.jar
-    )
-    local jar
-
-    for jar in "${jars[@]}"; do
-        if [[ -f "${auxlib_dir}/${jar}" ]]; then
-            echo "Reuse cached kerberos aux jar ${jar}"
-            continue
-        fi
-        echo "Download kerberos aux jar ${jar}"
-        curl -sSfL -o "${auxlib_dir}/${jar}" "${url_prefix}/${jar}"
-    done
-}
-
-# enablePaimonHms lives in hive-3x_settings.env, which the pipeline already
-# patches with the real value. Read it from there instead of duplicating the
-# switch into kerberos*_settings.env, where the two copies would drift and one
-# stack would silently lose the fixture. Sourced in a subshell so that hive3's
-# FS_PORT / HMS_PORT cannot leak into the kerberos settings sourced a few lines
-# below.
-resolve_kerberos_paimon_env() {
-    local hive3_settings="${ROOT}/docker-compose/hive/hive-3x_settings.env"
-
-    enablePaimonHms="false"
-    if [[ -f "${hive3_settings}" ]]; then
-        read -r enablePaimonHms < <(
-            . "${hive3_settings}" >/dev/null 2>&1
-            printf '%s\n' "${enablePaimonHms:-false}"
-        )
-    fi
-    export enablePaimonHms
-}
-
 start_kerberos() {
     echo "RUN_KERBEROS"
     local KERBEROS_DIR="${ROOT}/docker-compose/kerberos"
@@ -1701,13 +1676,8 @@ start_kerberos() {
 
     export CONTAINER_UID=${CONTAINER_UID}
     envsubst <"${KERBEROS_DIR}/kerberos.yaml.tpl" >"${KERBEROS_DIR}/kerberos.yaml"
-    # auxlib must exist even when the fixture is off: kerberos1 mounts it read-only.
     mkdir -p "${KERBEROS_DIR}/conf/kerberos1" "${KERBEROS_DIR}/conf/kerberos2" \
-        "${KERBEROS_DIR}/two-kerberos-hives" "${KERBEROS_DIR}/auxlib"
-    resolve_kerberos_paimon_env
-    if [[ "${enablePaimonHms}" == "true" && "${STOP}" -ne 1 ]]; then
-        download_kerberos_paimon_jars "${KERBEROS_DIR}/auxlib"
-    fi
+        "${KERBEROS_DIR}/two-kerberos-hives"
     for i in {1..2}; do
         . "${KERBEROS_DIR}/kerberos${i}_settings.env"
         envsubst <"${KERBEROS_DIR}/hadoop-hive.env.tpl" >"${KERBEROS_DIR}/hadoop-hive-${i}.env"
@@ -1814,6 +1784,11 @@ download_ranger_artifacts() {
             echo "ranger artifact cached: ${name}"
             continue
         fi
+        if [[ ( -z "${s3BucketName}" || -z "${s3Endpoint}" ) && -s "${dest}/${name}" ]]; then
+            echo "WARNING: fixture coordinates are missing; using cached Ranger artifact ${name}" >&2
+            continue
+        fi
+        require_fixture_download_coordinates Ranger
         echo "downloading ${url_prefix}/${name}"
         if ! curl -fsSL --retry 10 "${retry_all_errors[@]}" --retry-delay 5 \
             --connect-timeout 30 --speed-limit 1024 --speed-time 120 \
@@ -1851,6 +1826,7 @@ start_ranger() {
 }
 
 start_iceberg_rest() {
+    local compose_profiles=()
     echo "RUN_ICEBERG_REST"
     # iceberg-rest with multiple cloud storage backends
     ICEBERG_REST_DIR=${ROOT}/docker-compose/iceberg-rest
@@ -1858,6 +1834,17 @@ start_iceberg_rest() {
     # generate iceberg-rest.yaml
     export CONTAINER_UID=${CONTAINER_UID}
     . "${ROOT}"/docker-compose/iceberg-rest/iceberg-rest_settings.env
+    if [[ "${STOP}" -ne 1 && "${RUN_ICEBERG_REST}" -eq 1 ]]; then
+        require_fixture_buckets
+    fi
+    local gcs_enabled="${enableGCS:-false}"
+    if [[ "${STOP}" -ne 1 && "${RUN_ICEBERG_REST}" -eq 1 && "${gcs_enabled,,}" == "true" ]]; then
+        : "${gcsBucket:?Set gcsBucket when enableGCS is true}"
+        : "${gcsEndpoint:?Set gcsEndpoint when enableGCS is true}"
+        : "${gcsAccessKey:?Set gcsAccessKey when enableGCS is true}"
+        : "${gcsSecretKey:?Set gcsSecretKey when enableGCS is true}"
+        compose_profiles=(--profile gcs)
+    fi
     envsubst <"${ICEBERG_REST_DIR}/docker-compose.yaml.tpl" >"${ICEBERG_REST_DIR}/docker-compose.yaml"
     if [[ "${HOST_OS}" != "Darwin" ]]; then
         if [[ "${STOP}" -ne 1 ]]; then
@@ -1866,16 +1853,26 @@ start_iceberg_rest() {
         # A host HDFS client must reach the DataNode address returned by the
         # NameNode. A rootless bridge address is not routable from the host.
         envsubst <"${ICEBERG_REST_DIR}/hdfs-rootless.yaml.tpl" >"${ICEBERG_REST_DIR}/hdfs-rootless.yaml"
-        docker_cli compose -f "${ICEBERG_REST_DIR}/docker-compose.yaml" \
+        docker_cli compose --profile gcs -f "${ICEBERG_REST_DIR}/docker-compose.yaml" \
             -f "${ICEBERG_REST_DIR}/hdfs-rootless.yaml" config \
             >"${ICEBERG_REST_DIR}/docker-compose.rootless.yaml"
         mv "${ICEBERG_REST_DIR}/docker-compose.rootless.yaml" "${ICEBERG_REST_DIR}/docker-compose.yaml"
     fi
     register_stack_metadata "iceberg-rest" "${ICEBERG_REST_DIR}/docker-compose.yaml" ""
-    compose_cmd "${ICEBERG_REST_DIR}/docker-compose.yaml" "" down --remove-orphans
+    if [[ "${RUN_ICEBERG_REST}" -eq 0 ]]; then
+        if [[ "${STOP}" -eq 1 ]]; then
+            compose_cmd "${ICEBERG_REST_DIR}/docker-compose.yaml" "" \
+                rm -s -f iceberg-rest-hdfs hdfs-datanode hdfs-namenode
+        else
+            compose_cmd "${ICEBERG_REST_DIR}/docker-compose.yaml" "" up -d --wait iceberg-rest-hdfs
+        fi
+        return
+    fi
+    compose_cmd "${ICEBERG_REST_DIR}/docker-compose.yaml" "" --profile gcs down --remove-orphans
     if [[ "${STOP}" -ne 1 ]]; then
         # Start the REST catalogs and their built-in HDFS.
-        compose_cmd "${ICEBERG_REST_DIR}/docker-compose.yaml" "" up -d --remove-orphans --wait
+        compose_cmd "${ICEBERG_REST_DIR}/docker-compose.yaml" "" \
+            "${compose_profiles[@]}" up -d --remove-orphans --wait
     fi
 }
 
@@ -1965,7 +1962,7 @@ if [[ "${RUN_ICEBERG}" -eq 1 ]]; then
     launch_component "iceberg" "${LOG_ROOT}/start_iceberg.log" start_iceberg
 fi
 
-if [[ "${RUN_ICEBERG_REST}" -eq 1 ]]; then
+if [[ "${RUN_ICEBERG_REST}" -eq 1 || "${RUN_ICEBERG_REST_HDFS}" -eq 1 ]]; then
     launch_component "iceberg-rest" "${LOG_ROOT}/start_iceberg_rest.log" start_iceberg_rest
 fi
 

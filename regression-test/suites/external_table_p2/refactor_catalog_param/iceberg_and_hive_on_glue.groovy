@@ -349,11 +349,11 @@ suite("iceberg_and_hive_on_glue", "p2,external") {
     }
 
     /*--------GLUE START-----------*/
-    String s3_ak = context.config.otherConfigs.get("AWSAK")
-    String s3_sk = context.config.otherConfigs.get("AWSSK")
-    String s3_endpoint = "http://s3.ap-east-1.amazonaws.com/"
-    String s3_region = "ap-east-1"
-    String s3_warehouse = "s3://${getConfigOrDefault("AWSS3Bucket", "selectdb-qa-datalake-test-hk")}/iceberg-glue/"
+    String s3_ak = requireConf("awsAccessKey")
+    String s3_sk = requireConf("awsSecretKey")
+    String s3_endpoint = "http://${requireConf("awsEndpoint")}/"
+    String glueEndpoint = requireConf("awsGlueEndpoint")
+    String s3_warehouse = "s3://${requireConf("awsBucket")}/iceberg-glue/"
 
 
     String s3_storage_properties = """
@@ -372,19 +372,19 @@ suite("iceberg_and_hive_on_glue", "p2,external") {
     """
     String glue_properties_1 = """
 
-    'glue.endpoint' = 'https://glue.${s3_region}.amazonaws.com',
+    'glue.endpoint' = '${glueEndpoint}',
     'client.credentials-provider.glue.access_key' = '${s3_ak}',
     'client.credentials-provider.glue.secret_key' = '${s3_sk}'
     """
     String glue_properties_2 = """
    
-    'glue.endpoint' = 'https://glue.${s3_region}.amazonaws.com',
+    'glue.endpoint' = '${glueEndpoint}',
     'glue.access_key' = '${s3_ak}',
     'glue.secret_key' = '${s3_sk}'
     """
     String glue_properties_3 = """
    
-    'glue.endpoint' = 'https://glue.${s3_region}.amazonaws.com',
+    'glue.endpoint' = '${glueEndpoint}',
     'glue.access_key' = '${s3_ak}',
     'glue.secret_key' = '${s3_sk}',
      ${s3_storage_properties}

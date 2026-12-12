@@ -60,7 +60,21 @@ Modules are refreshed incrementally: only modules whose content SHA changed are 
 | `test` | `scripts/data/test/` | Lightweight smoke-test datasets |
 | `preinstalled_hql` | `scripts/create_preinstalled_scripts/*.hql` | ~77 HQL files, executed in parallel via `xargs -P` |
 | `view` | `scripts/create_view_scripts/create_view.hql` | View definitions |
-| `paimon_hms` | `scripts/create_external_paimon_scripts/create_paimon_tables.hql` | Paimon tables registered in HMS (`hdfs_db`, `ali_db`, …); only selected when `enablePaimonHms=true` |
+
+Each Paimon HMS provider has its own P2 suite, `test_paimon_hms_catalog_<provider>`.
+The External regression job uses `PAIMON_HMS_PROVIDERS` for suite selection. The default is
+`hdfs,oss,obs,cos,s3,gcs`. Add `kerberos` for the authenticated suite, which creates its
+table through the separate Kerberos HMS and HDFS stack. Provision its keytab at
+`/keytabs` or set `kerberosPrimaryKeytabDir` in the regression configuration to its path
+on Doris nodes. Doris prepares ordinary provider tables at run-scoped locations under
+`ci/paimon-hms/`. For a targeted run with the External config, use
+`-g p2 -xg p1 -s test_paimon_hms_catalog_<provider>`.
+`test_paimon_hms_catalog_semantics` uses Hive3 and local Iceberg MinIO for snapshot,
+refresh and reader-selection checks.
+
+For the opt-in Hive and Iceberg HMS GCS cases, set `enableGCS=true` and pass `gcsBucket`, `gcsEndpoint`, `gcsAccessKey`, and `gcsSecretKey` to Hive3 as well as the regression job. Hive3 uses Hadoop S3A against the GCS XML API for that fixture bucket. The table locations stay on `gs://`. Set a DNS-compatible fixture bucket for HMAC access.
+
+For private fixture storage, CI can populate `HIVE_FIXTURE_ARTIFACT_DIR` with files at their object keys, including `regression/datalake/pipeline_data/` for data and baselines, and `regression/docker/hive3/` for auxiliary JARs. Hive uses prefetched files when present and otherwise downloads from the configured endpoint.
 
 ### Layer 3 — Version-Specific File Selection
 
@@ -133,7 +147,8 @@ To publish a new baseline, update `HIVE_BASELINE_VERSION` once in `docker/thirdp
 ### Start / Stop
 
 ```bash
-# Start Hive3 (default: refresh mode)
+# Cold Hive3 startup downloads fixtures in refresh mode by default.
+export ossBucket="<fixture-bucket>" ossEndpoint="<oss-endpoint-host>"
 ./docker/thirdparties/run-thirdparties-docker.sh -c hive3
 
 # Start Hive2

@@ -22,16 +22,16 @@ suite("test_iceberg_equal_delete", "p2,external") {
     }
 
     String catalog = "test_iceberg_equal_delete"
-    String access_key = context.config.otherConfigs.get("dlf_access_key")
-    String secret_key = context.config.otherConfigs.get("dlf_secret_key")
+    String access_key = requireConf("ossAccessKey")
+    String secret_key = requireConf("ossSecretKey")
 
 
-    String bucket = getConfigOrDefault("aliYunBucket", getS3BucketName())
-    String endpoint = getConfigOrDefault("aliYunEndpoint", getS3Endpoint())
+    String warehouse = requireConf("icebergEqualDeleteWarehouse")
+    String endpoint = requireConf("ossEndpoint")
     sql """drop catalog if exists ${catalog};"""
     sql  """
         create catalog if not exists ${catalog} properties (
-            "warehouse" = "oss://${bucket}/iceberg_temp/warehouse",
+            "warehouse" = "${warehouse}",
             "type" = "iceberg",
             "oss.secret_key" = "${secret_key}",
             "oss.endpoint" = "${endpoint}",

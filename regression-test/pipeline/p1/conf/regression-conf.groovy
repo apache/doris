@@ -69,10 +69,20 @@ excludeDirectories = "000_the_start_sentinel_do_not_touch," + // keep this line 
 cacheDataPath="/data/regression/"
 
 s3Source = "aliyun"
-s3Endpoint = "oss-cn-hongkong-internal.aliyuncs.com"
 
 max_failure_num=50
 
 externalEnvIp="127.0.0.1"
 
 enableBrokerLoad=true
+
+pythonUdfRuntimeVersion = "3.8.10"
+privateRpcTlsPackageHome = "${DORIS_HOME}"
+
+// Import fixture settings through the conf file so storage suites never read the runner environment.
+["s3BucketName", "s3Endpoint", "s3Region", "ossBucket", "ossEndpoint", "ossRegion"].each { key ->
+    String value = System.getenv(key)
+    if (value?.trim()) {
+        this.setProperty(key, value)
+    }
+}

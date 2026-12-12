@@ -73,10 +73,8 @@ excludeSuites = "000_the_start_sentinel_do_not_touch," + // keep this line as th
     "test_index_failure_injection," +
     "test_information_schema_external," +
     "test_profile," +
-    "test_paimon_gcs," +
     "test_refresh_mtmv," +
     "test_spark_load," +
-    "test_paimon_gcs," +
     "test_stream_stub_fault_injection," +
     "test_iceberg_overwrite_with_wrong_partition," +
     "zzz_the_end_sentinel_do_not_touch" // keep this line as the last line
@@ -182,15 +180,6 @@ es_8_port=39200
 
 cacheDataPath = "/data/regression/"
 
-s3Source = "aliyun"
-s3Endpoint = "oss-cn-hongkong-internal.aliyuncs.com"
-
-// for multi cloud test case, eg. paimon_base_filesystem
-aliYunAk="***********"
-aliYunSk="***********"
-txYunAk="***********"
-txYunSk="***********"
-
 // max compute catalog test config
 enableMaxComputeTest=true
 
@@ -207,6 +196,23 @@ exportMinioAccessKey = "minioadmin"
 exportMinioSecretKey = "minioadmin"
 
 enablePaimonTest=true
+// The provider list selects suites. Each suite prepares its own Paimon table.
+def paimonHmsProviders = ["hdfs", "oss", "obs", "cos", "s3", "gcs"]
+def allPaimonHmsProviders = paimonHmsProviders + ["kerberos"]
+def configuredPaimonHmsProviders = System.getenv("PAIMON_HMS_PROVIDERS")
+if (configuredPaimonHmsProviders != null) {
+    paimonHmsProviders = configuredPaimonHmsProviders.replaceAll(/\s+/, "").split(",", -1).toList()
+    if (!allPaimonHmsProviders.containsAll(paimonHmsProviders)
+            || paimonHmsProviders.toSet().size() != paimonHmsProviders.size()) {
+        throw new IllegalArgumentException("PAIMON_HMS_PROVIDERS must list distinct providers from ${allPaimonHmsProviders}")
+    }
+}
+def excludedPaimonHmsSuites = (allPaimonHmsProviders - paimonHmsProviders).collect {
+    "test_paimon_hms_catalog_${it}"
+}
+if (excludedPaimonHmsSuites) {
+    excludeSuites += "," + excludedPaimonHmsSuites.join(",")
+}
 
 hdfs_port=8020
 
@@ -243,6 +249,10 @@ mongodb_password = "mongodb_test"
 enableKerberosTest = true
 kerberosHmsPort=9883
 kerberosHdfsPort=8820
+// Hive, Iceberg and Paimon remote suites use the first Kerberos stack.
+kerberosPrimaryHmsPort=9583
+kerberosPrimaryHdfsPort=8520
+kerberosPrimaryKeytabDir="/keytabs"
 enableNonCatalogKerberosTest = true
 
 
@@ -279,12 +289,7 @@ if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
 // Reviewed defaults for CI using the unmodified framework and rootless runtime.
 // Preserve other environments; addresses, local paths, credentials and build IDs are injected at deployment.
 if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
-    // Use the existing read-only regression fixtures in Hong Kong.
-    s3BucketName = "doris-regression-hk"
-    s3Endpoint = "oss-cn-hongkong.aliyuncs.com"
-    s3Region = "oss-cn-hongkong"
     s3FixtureProtocol = "https"
-    ciFixtureBaseUrl = "https://doris-regression-hk.oss-cn-hongkong.aliyuncs.com"
     ciFixtureStsEnabled = true
     ciScopedDynamicFixturesEnabled = true
     ciFixtureProfile = "external"
@@ -292,11 +297,40 @@ if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
     backendFilesystemTransport = "local-rootless"
     ciTrinoLocalDispatchEnabled = true
     backendLocalPathAllowlist = "[\"/tmp/test_export_view\"]"
-    // Preserve the existing build-scoped backup repository; its build ID is injected separately.
-    ciBackupRepositoryEnabled = true
-    ciBackupRepositoryBucket = "doris-ci-artifacts-1949087886039699-hk"
-    ciBackupRepositoryEndpoint = "https://oss-cn-hongkong-internal.aliyuncs.com"
-    ciBackupRepositoryRegion = "oss-cn-hongkong"
-    ciBackupRepositoryProfile = "external"
-    ciBackupRepositoryPrefix = "external"
+}
+
+// The CI job may supply these conf values through its deployment environment.
+// A sibling regression-conf-custom.groovy overrides them for other deployments.
+def deploymentKeys = [
+    "fixtureStorageProvider",
+    "ossBucket", "ossEndpoint", "ossRegion", "ossAccessKey", "ossSecretKey",
+    "cosBucket", "cosEndpoint", "cosRegion", "cosAccessKey", "cosSecretKey",
+    "obsBucket", "obsEndpoint", "obsRegion", "obsAccessKey", "obsSecretKey",
+    "awsBucket", "awsEndpoint", "awsRegion", "awsAccessKey", "awsSecretKey", "awsGlueEndpoint",
+    "gcsBucket", "gcsEndpoint", "gcsRegion", "gcsAccessKey", "gcsSecretKey",
+    "azureContainer", "azureBlobEndpoint", "azureDfsEndpoint", "azureRegion", "azureAccountName", "azureAccountKey",
+    "ossHdfsAccessKey", "ossHdfsSecretKey",
+    "s3Source", "s3Provider", "s3BucketName", "s3Endpoint", "s3Region", "ak", "sk",
+    "enableGCS",
+    "enableMaxComputeTest", "mcEndpoint", "mcDefaultProject", "mcCrossProject", "mcSchemaProject",
+    "mcWriteProject", "mcAccessKey", "mcSecretKey", "mcStorageQuota",
+    "dlf_uid", "dlf_catalog_id", "dlf_endpoint", "dlf_region", "dlf_access_key", "dlf_secret_key",
+    "dlfWarehouse", "icebergDlfWarehouse", "icebergEqualDeleteWarehouse",
+    "ossHdfsBucket", "ossHdfsEndpoint", "ossHdfsRegion",
+    "externalEnvIp", "hive2HmsPort", "hive3HmsPort", "hive3HdfsPort",
+    "kerberosPrimaryHmsPort", "kerberosPrimaryHdfsPort", "kerberosPrimaryKeytabDir",
+    "enableExternalHiveTest", "enableExternalIcebergTest", "enableOssHdfsHmsCatalogTest",
+    "iceberg_rest_uri_port_s3", "emrHmsProps",
+    "paimonDlfWarehouseOnOssHdfsQueryTable", "paimonDlfWarehouseOnOssHdfsQueryCount",
+    "paimonDlfOnOssHdfsCatalogOldProperties", "paimonDlfOnOssHdfsCatalogNewProperties1",
+    "paimonDlfOnOssHdfsCatalogNewProperties2",
+    "ciFixtureBaseUrl", "ciBackupRepositoryEnabled", "ciBackupRepositoryBucket",
+    "ciBackupRepositoryEndpoint", "ciBackupRepositoryRegion",
+    "ciBackupRepositoryProfile", "ciBackupRepositoryPrefix"
+]
+deploymentKeys.each { key ->
+    String value = System.getenv(key)
+    if (value?.trim()) {
+        this.setProperty(key, value)
+    }
 }

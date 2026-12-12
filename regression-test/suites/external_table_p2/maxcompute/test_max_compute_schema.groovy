@@ -90,12 +90,10 @@ INSERT INTO employee_salary VALUES
 suite("test_max_compute_schema", "p2,external") {
     String enabled = context.config.otherConfigs.get("enableMaxComputeTest")
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
-        String endpoint = context.config.otherConfigs.get("mcEndpoint")
-        assertTrue(endpoint != null && !endpoint.trim().isEmpty(),
-                "Configure mcEndpoint before enabling MaxCompute suites")
-        String ak = context.config.otherConfigs.get("ak")
-        String sk = context.config.otherConfigs.get("sk");
-        String mc_project = context.config.otherConfigs.get("mcSchemaProject") ?: "mc_datalake_schema"
+        String endpoint = requireConf("mcEndpoint")
+        String ak = requireConf("mcAccessKey")
+        String sk = requireConf("mcSecretKey");
+        String mc_project = requireConf("mcSchemaProject")
         String mc_catalog_name = "test_max_compute_schema"
 
 
@@ -109,6 +107,7 @@ suite("test_max_compute_schema", "p2,external") {
                 "mc.access_key" = "${ak}",
                 "mc.secret_key" = "${sk}",
                 "mc.endpoint" = "${endpoint}",
+                "mc.quota" = "${requireConf("mcStorageQuota")}",
                 "mc.enable.namespace.schema" = "true",
                 "test_connection" = "true"
             );

@@ -22,9 +22,9 @@ suite("test_max_compute_validate_connection", "p2,external") {
         return
     }
 
-    String ak = context.config.otherConfigs.get("ak")
-    String sk = context.config.otherConfigs.get("sk")
-    String defaultProject = context.config.otherConfigs.get("mcDefaultProject") ?: "mc_datalake"
+    String ak = requireConf("mcAccessKey")
+    String sk = requireConf("mcSecretKey")
+    String defaultProject = requireConf("mcDefaultProject")
     String invalidEndpoint = "http://127.0.0.1:1/api"
     String catalogDefaultFalse = "test_mc_validate_default_false"
     String catalogExplicitFalse = "test_mc_validate_explicit_false"
