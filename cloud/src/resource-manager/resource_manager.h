@@ -21,11 +21,13 @@
 #include <gen_cpp/cloud.pb.h>
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <shared_mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "meta-store/txn_kv.h"
@@ -254,15 +256,32 @@ public:
             const std::string& instance_id, std::string* raw_val, uint64_t* refresh_seq);
 
     /**
+     * Enables per-instance refresh sequence tracking for MetaServerInstanceWatcher.
+     * Non-watcher processes (e.g., Recycler/Checker) leave this disabled so no sequence
+     * entries are retained.
+     */
+    void enable_refresh_seq_tracking();
+
+    /**
      * Returns the monotonic cache refresh sequence for instance_id (0 if never refreshed).
      * Serializes with refresh_mtx_ so callers observe any in-flight refresh_instance(id) update.
      */
     uint64_t get_instance_refresh_seq(const std::string& instance_id) const;
 
     /**
-     * Reclaims the refresh sequence entry for a physically removed instance.
+     * Checks expected refresh sequences for a batch of byte-unchanged instances under a single
+     * refresh_mtx_ -> shared_lock(mtx_) acquisition, appending any instance_id whose current
+     * sequence differs into stale_instance_ids.
      */
-    void retire_instance_refresh_seq(const std::string& instance_id);
+    void find_stale_refresh_seq_instances(
+            const std::vector<std::pair<const std::string*, uint64_t>>& expected_seqs,
+            std::vector<const std::string*>* stale_instance_ids) const;
+
+    /**
+     * Reclaims refresh sequence entries for any instance_id for which is_live(id) returns false.
+     */
+    void retire_absent_instance_refresh_seqs(
+            const std::function<bool(const std::string&)>& is_live);
 
     /**
      * Refreshes the cache of given instance from provided InstanceInfoPB. This process
@@ -303,8 +322,7 @@ private:
                                                            InstanceInfoPB* inst_pb,
                                                            std::string* raw_val);
 
-    uint64_t apply_refresh_instance(const std::string& instance_id,
-                                    const InstanceInfoPB& instance);
+    uint64_t apply_refresh_instance(const std::string& instance_id, const InstanceInfoPB& instance);
 
     void add_cluster_to_index_no_lock(const std::string& instance_id, const ClusterPB& cluster);
 
@@ -324,7 +342,9 @@ private:
     std::unordered_map<std::string, std::pair<std::string, Versionstamp>>
             instance_source_snapshot_info_;
 
-    // Monotonic generator and per-instance cache refresh sequence (protected by mtx_)
+    // Per-instance cache refresh sequence tracking (protected by mtx_; enabled only when
+    // MetaServerInstanceWatcher is active).
+    bool track_refresh_seq_ = false;
     uint64_t next_refresh_seq_ = 0;
     std::unordered_map<std::string, uint64_t> instance_refresh_seq_;
 

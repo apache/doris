@@ -27,6 +27,8 @@
 #include <memory>
 #include <random>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "common/bvars.h"
 #include "common/config.h"
@@ -226,6 +228,7 @@ int MetaServerInstanceWatcher::start() {
         LOG(INFO) << "instance watcher already started";
         return -2;
     }
+    resource_manager_->enable_refresh_seq_tracking();
     running_.store(1);
     instance_watch_thread_ = std::thread(&MetaServerInstanceWatcher::watch_instance_loop, this);
     return 0;
@@ -354,44 +357,53 @@ TxnErrorCode MetaServerInstanceWatcher::scan_and_notify_instance_updates(
         return it->error_code();
     }
 
+    std::vector<std::pair<const std::string*, CachedInstanceState*>> to_refresh;
+    std::vector<std::pair<const std::string*, uint64_t>> unchanged_candidates;
+    unchanged_candidates.reserve(new_instance_kvs.size());
+
     for (auto&& [id, state] : new_instance_kvs) {
         auto it = instance_kvs_.find(id);
-        uint64_t cur_seq = 0;
-        bool need_refresh = (it == instance_kvs_.end() || it->second.raw_val != state.raw_val);
-        if (!need_refresh) {
-            cur_seq = resource_manager_->get_instance_refresh_seq(id);
-            need_refresh = (it->second.refresh_seq != cur_seq);
-        }
-        if (need_refresh) {
-            // New instance, updated instance info, or cache updated outside the watcher
-            // (e.g., local writer or REFRESH RPC).
-            //
-            // refresh_instance_with_state() opens a fresh txn to avoid refreshing with
-            // stale data and returns the exact raw KV value and refresh sequence applied,
-            // keeping instance_kvs_ consistent with ResourceManager across ABA sequences.
-            TEST_SYNC_POINT_CALLBACK(
-                    "MetaServerInstanceWatcher::scan_and_notify_instance_updates:before_refresh",
-                    &id);
-            auto&& [code, msg] = resource_manager_->refresh_instance_with_state(id, &state.raw_val,
-                                                                                &state.refresh_seq);
-            if (code != MetaServiceCode::OK) {
-                LOG(WARNING) << "failed to refresh instance in watch_instance, instance_id=" << id
-                             << " code=" << code << " msg=" << msg;
-                return TxnErrorCode::TXN_UNIDENTIFIED_ERROR;
-            }
-            TEST_SYNC_POINT_CALLBACK(
-                    "MetaServerInstanceWatcher::scan_and_notify_instance_updates:after_refresh",
-                    &id);
+        if (it == instance_kvs_.end() || it->second.raw_val != state.raw_val) {
+            to_refresh.emplace_back(&id, &state);
         } else {
-            state.refresh_seq = cur_seq;
+            state.refresh_seq = it->second.refresh_seq;
+            unchanged_candidates.emplace_back(&id, it->second.refresh_seq);
         }
     }
 
-    for (const auto& [id, _] : instance_kvs_) {
-        if (new_instance_kvs.find(id) == new_instance_kvs.end()) {
-            resource_manager_->retire_instance_refresh_seq(id);
+    if (!unchanged_candidates.empty()) {
+        std::vector<const std::string*> stale_ids;
+        resource_manager_->find_stale_refresh_seq_instances(unchanged_candidates, &stale_ids);
+        for (const std::string* id : stale_ids) {
+            to_refresh.emplace_back(id, &new_instance_kvs.at(*id));
         }
     }
+
+    for (auto&& [id_ptr, state_ptr] : to_refresh) {
+        const std::string& id = *id_ptr;
+        // New instance, updated instance info, or cache updated outside the watcher
+        // (e.g., local writer or REFRESH RPC).
+        //
+        // refresh_instance_with_state() opens a fresh txn to avoid refreshing with
+        // stale data and returns the exact raw KV value and refresh sequence applied,
+        // keeping instance_kvs_ consistent with ResourceManager across ABA sequences.
+        TEST_SYNC_POINT_CALLBACK(
+                "MetaServerInstanceWatcher::scan_and_notify_instance_updates:before_refresh", &id);
+        auto&& [code, msg] = resource_manager_->refresh_instance_with_state(
+                id, &state_ptr->raw_val, &state_ptr->refresh_seq);
+        if (code != MetaServiceCode::OK) {
+            LOG(WARNING) << "failed to refresh instance in watch_instance, instance_id=" << id
+                         << " code=" << code << " msg=" << msg;
+            return TxnErrorCode::TXN_UNIDENTIFIED_ERROR;
+        }
+        TEST_SYNC_POINT_CALLBACK(
+                "MetaServerInstanceWatcher::scan_and_notify_instance_updates:after_refresh", &id);
+    }
+
+    resource_manager_->retire_absent_instance_refresh_seqs(
+            [&new_instance_kvs](const std::string& id) {
+                return new_instance_kvs.find(id) != new_instance_kvs.end();
+            });
 
     instance_kvs_.swap(new_instance_kvs);
 
