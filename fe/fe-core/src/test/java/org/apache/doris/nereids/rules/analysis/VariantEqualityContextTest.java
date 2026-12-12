@@ -55,8 +55,8 @@ class VariantEqualityContextTest extends TestWithFeService {
     }
 
     @Test
-    void testRejectedVariantOrderingAndMixedComparisons() {
-        assertVariantComparisonRejected("SELECT v = k FROM t1");
+    void testVariantMixedComparisonAndOrderingRestrictions() {
+        assertAccepted("SELECT v = k FROM t1");
         assertVariantComparisonRejected("SELECT v > v FROM t1");
         assertVariantComparisonRejected("SELECT * FROM t1 JOIN t2 ON t1.v > t2.v");
     }
@@ -72,9 +72,9 @@ class VariantEqualityContextTest extends TestWithFeService {
                 "SELECT EXISTS(SELECT 1 FROM t2 WHERE t1.v = t2.v) FROM t1",
                 "SELECT * FROM t1 WHERE v IN (SELECT v FROM t2)",
                 "SELECT * FROM t1 WHERE v NOT IN (SELECT v FROM t2)",
-                "SELECT * FROM t1 JOIN t2 ON t1.v['id'] = t2.v['id']");
+                "SELECT * FROM t1 JOIN t2 ON t1.v['id'] = t2.v['id']",
+                "SELECT * FROM t1 JOIN t2 ON t1.v = t2.k");
         assertVariantComparisonRejected("SELECT * FROM t1 JOIN t2 ON t1.v > t2.v");
-        assertVariantComparisonRejected("SELECT * FROM t1 JOIN t2 ON t1.v = t2.k");
     }
 
     @Test
