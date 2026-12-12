@@ -227,11 +227,14 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
                       << ". port: " << _cluster_info->master_fe_addr.port
                       << ". epoch: " << _fe_epoch;
         } else {
-            return Status::InternalError(
-                    "epoch is not greater than local. ignore heartbeat. host: {}, port: {}, local "
-                    "epoch: {}, received epoch: {}",
+            auto status = Status::InternalError(
+                    "epoch is not greater than local. ignore heartbeat. current master host: {}, "
+                    "port: {}, sender master host: {}, port: {}, local epoch: {}, received epoch: {}",
                     _cluster_info->master_fe_addr.hostname, _cluster_info->master_fe_addr.port,
+                    master_info.network_address.hostname, master_info.network_address.port,
                     _fe_epoch, master_info.epoch);
+            LOG(WARNING) << status.msg();
+            return status;
         }
     } else {
         // when Master FE restarted, host and port remains the same, but epoch will be increased.
@@ -245,7 +248,13 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
     // A delayed heartbeat from the same address must not overwrite the current Master's state.
     // For example, after accepting epoch 10, reject epoch 9 even if the address is unchanged.
     if (master_info.epoch < _fe_epoch) {
-        return Status::InvalidArgument("Stale Master heartbeat epoch");
+        auto status = Status::InvalidArgument(
+                "Stale Master heartbeat epoch. sender master host: {}, port: {}, local epoch: {}, "
+                "received epoch: {}",
+                master_info.network_address.hostname, master_info.network_address.port, _fe_epoch,
+                master_info.epoch);
+        LOG(WARNING) << status.msg();
+        return status;
     }
 
     if (master_info.__isset.http_port) {
