@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "common/check.h"
+#include "common/exception.h"
 #include "common/status.h"
 #include "core/column/column.h"
 #include "core/string_ref.h"
@@ -262,6 +263,33 @@ public:
     virtual bool prefer_dictionary_index_materialization(size_t dictionary_bytes) const {
         return false;
     }
+};
+
+// Selected values are decoded compactly before NULL slots are restored. Error messages
+// use the position in the final column, including those NULL slots.
+class ParquetSelectedValueSource : public ParquetDecodeSource {
+public:
+    size_t logical_row_offset(size_t compact_offset) const {
+        if (_selected_nulls == nullptr) {
+            return compact_offset;
+        }
+        for (size_t i = 0; i < _selected_nulls->size(); ++i) {
+            if ((*_selected_nulls)[i] == 0) {
+                if (compact_offset == 0) {
+                    return i;
+                }
+                --compact_offset;
+            }
+        }
+        throw Exception(ErrorCode::INTERNAL_ERROR, "Invalid compact Parquet row offset");
+    }
+
+protected:
+    explicit ParquetSelectedValueSource(const IColumn::Filter* selected_nulls)
+            : _selected_nulls(selected_nulls) {}
+
+private:
+    const IColumn::Filter* _selected_nulls;
 };
 
 enum class ParquetDictionaryMaterializationStrategy : uint8_t { DIRECT, INDICES };

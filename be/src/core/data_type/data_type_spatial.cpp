@@ -26,12 +26,14 @@
 #include <string_view>
 
 #include "agent/be_exec_version_manager.h"
+#include "common/compiler_util.h"
 #include "common/exception.h"
 #include "core/assert_cast.h"
 #include "core/column/column_const.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_binary_serialization.h"
 #include "core/data_type_serde/data_type_varbinary_serde.h"
+#include "core/data_type_serde/parquet_decode_source.h"
 #include "core/field.h"
 #include "core/string_buffer.hpp"
 #include "core/string_view.h"
@@ -68,6 +70,15 @@ auto with_spatial_column(PrimitiveType kind, const Action& action) {
         return action.template operator()<ColumnSpatial<TYPE_GEOMETRY>>();
     }
     return action.template operator()<ColumnSpatial<TYPE_GEOGRAPHY>>();
+}
+
+// Only a rejected value needs a logical row number and a formatted diagnostic.
+NO_INLINE Status spatial_wkb_error(const StringView& value, bool geographic,
+                                   const ParquetDecodeSource& source, size_t start, size_t row) {
+    if (const auto* selected = dynamic_cast<const ParquetSelectedValueSource*>(&source)) {
+        row = start + selected->logical_row_offset(row - start);
+    }
+    return WkbParse::validate_spatial_wkb(value.data(), value.size(), geographic, row);
 }
 
 template <typename Column>
@@ -117,8 +128,10 @@ public:
         const auto& values = assert_cast<const Column&>(column).get_data();
         for (size_t row = start; row < values.size(); ++row) {
             const auto& value = values[row];
-            RETURN_IF_ERROR(
-                    WkbParse::validate_spatial_wkb(value.data(), value.size(), _geographic, row));
+            if (UNLIKELY(WkbParse::validate_wkb_bytes(value.data(), value.size(), _geographic) !=
+                         GeoParseStatus::GEO_PARSE_OK)) {
+                return spatial_wkb_error(value, _geographic, source, start, row);
+            }
         }
         return Status::OK();
     }

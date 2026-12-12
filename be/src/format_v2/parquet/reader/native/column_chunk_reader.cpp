@@ -34,6 +34,7 @@
 #include "core/column/column.h"
 #include "core/column/column_decimal.h"
 #include "core/column/column_dictionary.h"
+#include "core/column/column_spatial.h"
 #include "core/column/column_varbinary.h"
 #include "core/column/column_vector.h"
 #include "core/custom_allocator.h"
@@ -486,10 +487,13 @@ Status decode_selected_values(IColumn& column, const DataTypeSerDe& serde, Decod
 // Presents one sparse page request as an ordinary sequential source to DataTypeSerDe. SerDe is
 // entered once per page fragment; the concrete decoder decides whether to gather selected spans,
 // batch-decode and compact, or use the cursor-preserving range fallback.
-class SelectedDecodeSource final : public ParquetDecodeSource {
+class SelectedDecodeSource final : public ParquetSelectedValueSource {
 public:
-    SelectedDecodeSource(Decoder& decoder, const ParquetSelection& selection)
-            : _decoder(decoder), _selection(selection) {}
+    SelectedDecodeSource(Decoder& decoder, const ParquetSelection& selection,
+                         const NullMap* selected_nulls = nullptr)
+            : ParquetSelectedValueSource(selected_nulls),
+              _decoder(decoder),
+              _selection(selection) {}
 
     Status decode_fixed_values(size_t num_values, ParquetFixedValueConsumer& consumer) override {
         DORIS_CHECK_EQ(num_values, _selection.selected_values);
@@ -571,7 +575,7 @@ Status decode_selected_non_null_values(IColumn& column, const DataTypeSerDe& ser
                                 state);
 }
 
-template <typename Visitor>
+template <bool IncludeSpatial = true, typename Visitor>
 bool visit_nullable_expandable_column(IColumn& column, Visitor&& visitor) {
 #define VISIT_COLUMN(TYPE)                                   \
     if (auto* typed = check_and_get_column<TYPE>(&column)) { \
@@ -607,6 +611,10 @@ bool visit_nullable_expandable_column(IColumn& column, Visitor&& visitor) {
     VISIT_COLUMN(ColumnString)
     VISIT_COLUMN(ColumnString64)
     VISIT_COLUMN(ColumnVarbinary)
+    if constexpr (IncludeSpatial) {
+        VISIT_COLUMN(ColumnSpatial<TYPE_GEOMETRY>)
+        VISIT_COLUMN(ColumnSpatial<TYPE_GEOGRAPHY>)
+    }
     VISIT_COLUMN(ColumnDictI32)
 #undef VISIT_COLUMN
     return false;
@@ -664,6 +672,12 @@ template <typename ColumnType>
 void expand_nullable_values(ColumnType& column, size_t old_size, size_t compact_values,
                             const NullMap& selected_nulls) {
     expand_nullable_pod_values(column, old_size, compact_values, selected_nulls);
+}
+
+template <PrimitiveType Kind>
+void expand_nullable_values(ColumnSpatial<Kind>& column, size_t old_size, size_t compact_values,
+                            const NullMap& selected_nulls) {
+    column.expand_nullable_tail(old_size, selected_nulls);
 }
 
 template <typename Offset>
@@ -765,7 +779,7 @@ Status decode_prepared_nullable_values(IColumn& column, const DataTypeSerDe& ser
         DORIS_CHECK(state.conversion_failure_null_map->size() >= old_size + selected_nulls.size());
         memset(state.conversion_failure_null_map->data() + old_size, 0, selection.selected_values);
     }
-    SelectedDecodeSource selected_source(decoder, selection);
+    SelectedDecodeSource selected_source(decoder, selection, &selected_nulls);
     const auto status = read_native_or_serde(column, serde, selected_source, context,
                                              selection.selected_values, state);
     if (!status.ok()) {
@@ -1760,7 +1774,10 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::materialize_values(
                                                      state, select_vector,
                                                      &_chunk_statistics.materialization_time);
             _chunk_statistics.hybrid_selection_ranges += state.selection.ranges.size();
-        } else if (visit_nullable_expandable_column(*doris_column, [](auto&) {})) {
+        } else if (visit_nullable_expandable_column</*IncludeSpatial=*/false>(*doris_column,
+                                                                              [](auto&) {})) {
+            // Spatial columns batch through the prepared path when NULL runs are fragmented.
+            // For clustered NULLs, decoding the original runs avoids a second pass over views.
             // Parquet omits NULL leaf values from the physical stream. For example, the logical
             // DATE sequence [d0, NULL, d1, NULL, d2] is physically encoded as [d0, d1, d2]. The
             // generic fallback follows the logical selection runs, so those NULLs split one

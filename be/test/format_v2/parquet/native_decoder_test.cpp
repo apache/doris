@@ -1151,6 +1151,32 @@ Status materialize_plain_int96(const std::vector<ParquetInt96Timestamp>& values,
                                            select_vector);
 }
 
+Status materialize_test_selection(ColumnChunkReader<false, false>& reader, MutableColumnPtr& column,
+                                  const DataTypeSerDe& serde, ParquetDecodeContext& context,
+                                  ParquetMaterializationState& state,
+                                  const std::vector<uint16_t>& null_runs, NullMap* null_map,
+                                  FilterMap& filter, size_t rows, bool plan_nullable) {
+    if (plan_nullable) {
+        size_t nulls = 0;
+        for (size_t i = 1; i < null_runs.size(); i += 2) {
+            nulls += null_runs[i];
+        }
+        if (should_use_fused_nullable_selection(rows, nulls, null_runs.size()) &&
+            reader.supports_fused_nullable_selection(*column)) {
+            NullMap selected_nulls;
+            size_t filtered = 0;
+            RETURN_IF_ERROR(build_filtered_nullable_selection(null_runs, rows, nulls, null_map,
+                                                              &filter, 0, &state.selection,
+                                                              &selected_nulls, &filtered));
+            return reader.materialize_fused_nullable_values(column, serde, context, state, rows,
+                                                            nulls, selected_nulls);
+        }
+    }
+    ColumnSelectVector select_vector;
+    RETURN_IF_ERROR(select_vector.init(null_runs, rows, null_map, &filter, 0));
+    return reader.materialize_values(column, serde, context, state, select_vector);
+}
+
 template <typename PhysicalType, typename DataType>
 Status materialize_selected_plain_fixed(
         const std::vector<PhysicalType>& physical_values, size_t logical_values,
@@ -1158,7 +1184,7 @@ Status materialize_selected_plain_fixed(
         tparquet::Type::type parquet_physical_type, ParquetPhysicalType decode_physical_type,
         const DataType& type, MutableColumnPtr* column, NullMap* null_map,
         ColumnChunkReaderStatistics* statistics, bool strict_mode = false,
-        const ParquetDecodeContext* context_override = nullptr) {
+        const ParquetDecodeContext* context_override = nullptr, bool plan_nullable = false) {
     tparquet::PageHeader header;
     header.type = tparquet::PageType::DATA_PAGE;
     header.__set_compressed_page_size(physical_values.size() * sizeof(PhysicalType));
@@ -1200,10 +1226,9 @@ Status materialize_selected_plain_fixed(
     state.conversion_failure_null_map = null_map;
     FilterMap filter;
     RETURN_IF_ERROR(filter.init(filter_values.data(), filter_values.size(), false));
-    ColumnSelectVector select_vector;
-    RETURN_IF_ERROR(select_vector.init(run_length_null_map, logical_values, null_map, &filter, 0));
-    RETURN_IF_ERROR(chunk_reader.materialize_values(*column, *type.get_serde(), decode_context,
-                                                    state, select_vector));
+    RETURN_IF_ERROR(materialize_test_selection(chunk_reader, *column, *type.get_serde(),
+                                               decode_context, state, run_length_null_map, null_map,
+                                               filter, logical_values, plan_nullable));
     *statistics = chunk_reader.statistics();
     return Status::OK();
 }
@@ -1346,13 +1371,11 @@ Status materialize_selected_dictionary_int64(
                                                  ParquetPhysicalType::INT64, &context);
 }
 
-Status materialize_selected_dictionary_strings(const std::vector<std::string>& dictionary,
-                                               const std::vector<uint32_t>& physical_ids,
-                                               size_t logical_values,
-                                               const std::vector<uint16_t>& run_length_null_map,
-                                               const std::vector<uint8_t>& filter_values,
-                                               MutableColumnPtr* column, NullMap* null_map,
-                                               ColumnChunkReaderStatistics* statistics) {
+Status materialize_selected_dictionary_byte_arrays(
+        const std::vector<std::string>& dictionary, const std::vector<uint32_t>& physical_ids,
+        size_t logical_values, const std::vector<uint16_t>& run_length_null_map,
+        const std::vector<uint8_t>& filter_values, const IDataType& type, MutableColumnPtr* column,
+        NullMap* null_map, ColumnChunkReaderStatistics* statistics, bool plan_nullable = false) {
     auto dictionary_payload = encode_plain_byte_arrays(dictionary);
     tparquet::PageHeader dictionary_header;
     dictionary_header.type = tparquet::PageType::DICTIONARY_PAGE;
@@ -1408,17 +1431,15 @@ Status materialize_selected_dictionary_strings(const std::vector<std::string>& d
     RETURN_IF_ERROR(chunk_reader.parse_page_header());
     RETURN_IF_ERROR(chunk_reader.load_page_data());
 
-    DataTypeString type;
     ParquetDecodeContext decode_context;
     decode_context.physical_type = ParquetPhysicalType::BYTE_ARRAY;
     ParquetMaterializationState state;
     state.conversion_failure_null_map = null_map;
     FilterMap filter;
     RETURN_IF_ERROR(filter.init(filter_values.data(), filter_values.size(), false));
-    ColumnSelectVector select_vector;
-    RETURN_IF_ERROR(select_vector.init(run_length_null_map, logical_values, null_map, &filter, 0));
-    RETURN_IF_ERROR(chunk_reader.materialize_values(*column, *type.get_serde(), decode_context,
-                                                    state, select_vector));
+    RETURN_IF_ERROR(materialize_test_selection(chunk_reader, *column, *type.get_serde(),
+                                               decode_context, state, run_length_null_map, null_map,
+                                               filter, logical_values, plan_nullable));
     *statistics = chunk_reader.statistics();
     return Status::OK();
 }
@@ -2086,8 +2107,9 @@ TEST(ParquetV2NativeDecoderTest, NullableSparseSelectionExpandsStringsInPlace) {
     NullMap null_map;
     null_map.push_back(0);
     ColumnChunkReaderStatistics statistics;
-    ASSERT_TRUE(materialize_selected_dictionary_strings(dictionary, physical_ids, 7, null_runs,
-                                                        filter, &column, &null_map, &statistics)
+    ASSERT_TRUE(materialize_selected_dictionary_byte_arrays(dictionary, physical_ids, 7, null_runs,
+                                                            filter, type, &column, &null_map,
+                                                            &statistics)
                         .ok());
 
     ASSERT_EQ(column->size(), 5);
@@ -2378,6 +2400,89 @@ TEST(ParquetV2NativeDecoderTest, GeospatialByteArrayAnnotationsDecodeAsRawBytes)
         field.physical_type = tparquet::Type::INT32;
         EXPECT_TRUE(
                 init_decode_context_for_test(field, nullptr, &context).is<ErrorCode::CORRUPTION>());
+    }
+}
+
+TEST(ParquetV2NativeDecoderTest, NullableSpatialSelectionPreservesWkbAndValidatesSelectedRows) {
+    const std::string point(
+            "\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\xf0?"
+            "\x00\x00\x00\x00\x00\x00\x00@",
+            21);
+    const std::string empty_line("\x01\x02\x00\x00\x00\x00\x00\x00\x00", 9);
+    const std::vector<std::string> dictionary {point, empty_line, "bad WKB"};
+    constexpr size_t rows = 2048;
+    std::vector<uint32_t> ids(rows / 2, 0);
+    ids[1] = 1;
+    ids[2] = 2; // Invalid third physical value.
+    ids[4] = 1;
+    std::vector<std::string> physical;
+    for (const auto id : ids) {
+        physical.push_back(dictionary[id]);
+    }
+    const auto plain = encode_plain_byte_arrays(physical);
+    for (bool fragmented : {false, true}) {
+        const auto null_runs = fragmented ? std::vector<uint16_t>(rows, 1)
+                                          : std::vector<uint16_t> {rows / 2, rows / 2};
+        ASSERT_EQ(should_use_fused_nullable_selection(rows, rows / 2, null_runs.size()),
+                  fragmented);
+        for (auto kind : {TYPE_GEOMETRY, TYPE_GEOGRAPHY}) {
+            DataTypeSpatial type(kind);
+            for (bool dictionary_encoded : {false, true}) {
+                for (bool select_invalid : {false, true}) {
+                    SCOPED_TRACE(::testing::Message()
+                                 << kind << ", dictionary=" << dictionary_encoded << ", fragmented="
+                                 << fragmented << ", select_invalid=" << select_invalid);
+                    std::vector<uint8_t> filter(rows, 0);
+                    for (size_t id : {0, 1, 3, 4}) {
+                        filter[fragmented ? 2 * id : id] = 1;
+                    }
+                    for (size_t id : {0, 2, 3}) {
+                        filter[fragmented ? 2 * id + 1 : rows / 2 + id] = 1;
+                    }
+                    filter[fragmented ? 4 : 2] = select_invalid;
+                    auto column = type.create_column();
+                    column->insert_data(empty_line.data(), empty_line.size());
+                    NullMap null_map;
+                    null_map.push_back(0);
+                    ColumnChunkReaderStatistics statistics;
+                    Status status;
+                    if (dictionary_encoded) {
+                        status = materialize_selected_dictionary_byte_arrays(
+                                dictionary, ids, rows, null_runs, filter, type, &column, &null_map,
+                                &statistics, true);
+                    } else {
+                        status = materialize_selected_plain_fixed(
+                                plain, rows, null_runs, filter, tparquet::Type::BYTE_ARRAY,
+                                ParquetPhysicalType::BYTE_ARRAY, type, &column, &null_map,
+                                &statistics, false, nullptr, true);
+                    }
+                    if (select_invalid) {
+                        EXPECT_FALSE(status.ok());
+                        EXPECT_NE(status.to_string().find("Invalid WKB"), std::string::npos);
+                        EXPECT_NE(status.to_string().find(fragmented ? "at row 4" : "at row 3"),
+                                  std::string::npos)
+                                << status;
+                        continue;
+                    }
+                    ASSERT_TRUE(status.ok()) << status;
+                    EXPECT_EQ(statistics.hybrid_selection_batches, fragmented ? 1 : 0);
+                    EXPECT_EQ(statistics.hybrid_selection_null_fallback_batches,
+                              fragmented ? 0 : 1);
+                    const NullMap expected_nulls = fragmented ? NullMap {0, 0, 1, 0, 1, 0, 1, 0}
+                                                              : NullMap {0, 0, 0, 0, 0, 1, 1, 1};
+                    EXPECT_EQ(null_map, expected_nulls);
+                    const std::vector<std::string> non_null {empty_line, point, empty_line, point,
+                                                             empty_line};
+                    size_t index = 0;
+                    ASSERT_EQ(column->size(), expected_nulls.size());
+                    for (size_t row = 0; row < expected_nulls.size(); ++row) {
+                        EXPECT_EQ(column->get_data_at(row).to_string_view(),
+                                  expected_nulls[row] ? "" : non_null[index++])
+                                << row;
+                    }
+                }
+            }
+        }
     }
 }
 

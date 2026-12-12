@@ -45,6 +45,24 @@ void for_each_spatial_value(const ColumnSpatial<Kind>& column, size_t start, siz
 } // namespace
 
 template <PrimitiveType Kind>
+void ColumnSpatial<Kind>::expand_nullable_tail(size_t offset,
+                                               const PaddedPODArray<UInt8>& null_map) {
+    size_t source = _data.size();
+    DORIS_CHECK(offset <= source && source - offset <= null_map.size());
+    _data.resize(offset + null_map.size());
+    // Move views backwards within this column. Long WKB values stay in its arena.
+    for (size_t i = null_map.size(); i > 0; --i) {
+        if (null_map[i - 1]) {
+            _data[offset + i - 1] = StringView();
+        } else {
+            DORIS_CHECK(source > offset);
+            _data[offset + i - 1] = _data[--source];
+        }
+    }
+    DORIS_CHECK_EQ(source, offset);
+}
+
+template <PrimitiveType Kind>
 void ColumnSpatial<Kind>::update_hash_with_value(size_t n, SipHash& hash) const {
     const auto value = get_data_at(n);
     hash.update(reinterpret_cast<const char*>(&value.size), sizeof(value.size));
