@@ -21,10 +21,14 @@ import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.gcp.GCPProperties;
 import org.apache.iceberg.gcp.gcs.PrefixAwareGcsFileIO;
 
+import org.apache.doris.filesystem.gcs.auth.GcsEndpoint;
 import org.apache.doris.filesystem.gcs.auth.GcsOAuthTokenValidator;
 import org.apache.hadoop.conf.Configuration;
 
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -56,6 +60,7 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
     // Clients are bounded by credential prefixes, not file locations, and are rebuilt after serialization.
     private transient Map<String, DelegateFileIO> scopedIos;
     private volatile Boolean hadoopGcsConfigured;
+    private transient Boolean operatorAdcConfigured;
     private boolean closed;
 
     @Override
@@ -69,17 +74,21 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         // Validate the effective scope before choosing an identity: a present null token is not an absent token.
         GcsOAuthTokenValidator.validate(properties(), scope);
         Map<String, String> effective = effectiveProperties(scope);
-        String impersonation = effective.get("gcs.impersonate.service-account");
-        boolean sdkIdentity = effective.containsKey("gcs.oauth2.token")
-                || Boolean.parseBoolean(effective.get("gcs.no-auth"))
-                || (impersonation != null && !impersonation.isEmpty());
-        if (sdkIdentity) {
+        if (hasSdkIdentity(effective)) {
             return GCS_FILE_IO_IMPL;
         }
         // Project selection is not authentication. SDK-only options must never silently replace HMAC with ADC.
-        if (properties().containsKey("gs.access_key") || hasHadoopGcsConfiguration()) {
+        // Credential resolution treats blank keys as absent, so they must not block equivalent operator ADC.
+        String accessKey = properties().get("gs.access_key");
+        boolean hasHmacKey = accessKey != null && !accessKey.isBlank();
+        if (hasHmacKey || hasHadoopGcsConfiguration()) {
+            boolean operatorAdc = !hasHmacKey && usesOperatorAdc();
             for (String key : effective.keySet()) {
-                if (key.startsWith("gcs.") && !"gcs.project-id".equals(key)) {
+                if (requiresSdkStorage(key)) {
+                    // The SDK preserves these data options with the same unimpersonated operator ADC.
+                    if (operatorAdc) {
+                        return GCS_FILE_IO_IMPL;
+                    }
                     throw new IllegalArgumentException("GCS option requires an explicit SDK storage identity: " + key);
                 }
             }
@@ -87,6 +96,57 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         }
         // With no configured Hadoop identity, retain the upstream SDK/ADC default.
         return GCS_FILE_IO_IMPL;
+    }
+
+    private static boolean hasSdkIdentity(Map<String, String> effective) {
+        String impersonation = effective.get("gcs.impersonate.service-account");
+        return effective.containsKey("gcs.oauth2.token") || Boolean.parseBoolean(effective.get("gcs.no-auth"))
+                || (impersonation != null && !impersonation.isEmpty());
+    }
+
+    private static boolean requiresSdkStorage(String key) {
+        // Refresh controls belong to the OAuth delegate, not to Hadoop paths outside its credential prefix.
+        return key.startsWith("gcs.") && !"gcs.project-id".equals(key)
+                && !GCPProperties.GCS_OAUTH2_REFRESH_CREDENTIALS_ENDPOINT.equals(key)
+                && !GCPProperties.GCS_OAUTH2_REFRESH_CREDENTIALS_ENABLED.equals(key);
+    }
+
+    private boolean usesOperatorAdc() {
+        if (operatorAdcConfigured == null) {
+            Configuration conf = getConf();
+            if (conf == null) {
+                operatorAdcConfigured = false;
+            } else {
+                String authType = hadoopGcsProperty(conf, "auth.type");
+                operatorAdcConfigured = "com.google.cloud.hadoop.fs.gcs.GoogleHadoopFileSystem".equals(
+                        conf.getTrimmed("fs.gs.impl", "com.google.cloud.hadoop.fs.gcs.GoogleHadoopFileSystem"))
+                        && authType != null && "APPLICATION_DEFAULT".equals(authType.trim())
+                        && isEmpty(hadoopGcsProperty(conf, "auth.impersonation.service.account"))
+                        && !hasImpersonationMapping(conf, "auth.impersonation.service.account.for.user.")
+                        && !hasImpersonationMapping(conf, "auth.impersonation.service.account.for.group.")
+                        && hadoopGcsProperty(conf, "token.server.url") == null
+                        && isEmpty(conf.get("fs.gs.delegation.token.binding"));
+            }
+        }
+        return operatorAdcConfigured;
+    }
+
+    private static String hadoopGcsProperty(Configuration conf, String suffix) {
+        // Match the connector's scalar precedence: an explicit empty fs.gs value masks the global value.
+        String value = conf.get("fs.gs." + suffix);
+        return value != null ? value : conf.get("google.cloud." + suffix);
+    }
+
+    private static boolean hasImpersonationMapping(Configuration conf, String suffix) {
+        Map<String, String> mappings = conf.getPropsWithPrefix("fs.gs." + suffix);
+        if (mappings.isEmpty()) {
+            mappings = conf.getPropsWithPrefix("google.cloud." + suffix);
+        }
+        return mappings.values().stream().anyMatch(value -> !value.isEmpty());
+    }
+
+    private static boolean isEmpty(String value) {
+        return value == null || value.isEmpty();
     }
 
     private boolean hasHadoopGcsConfiguration() {
@@ -111,6 +171,7 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         super.setConf(conf);
         // Hadoop configurations can contain thousands of defaults; inspect them once per configuration.
         hadoopGcsConfigured = null;
+        operatorAdcConfigured = null;
     }
 
     @Override
@@ -170,6 +231,69 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         return effective;
     }
 
+    private void preserveOperatorAdcStorage(Map<String, String> effective) {
+        if (hasSdkIdentity(effective) || !usesOperatorAdc()) {
+            return;
+        }
+        // Equal ADC identities do not make client destinations equal. Validate after table/scope overrides.
+        String host = effective.get(GCPProperties.GCS_SERVICE_HOST);
+        boolean inheritedHost = host == null;
+        String source = host == null ? "fs.gs.storage.root.url" : GCPProperties.GCS_SERVICE_HOST;
+        if (host == null) {
+            host = getConf().get("fs.gs.storage.root.url", "https://storage.googleapis.com");
+        }
+        try {
+            String validated = GcsEndpoint.validateEndpoint(host).toString();
+            if (inheritedHost) {
+                host = validated.endsWith("/") ? validated.substring(0, validated.length() - 1) : validated;
+            }
+        } catch (IllegalArgumentException invalidEndpoint) {
+            throw new IllegalArgumentException("Invalid native GCS endpoint for SDK ADC: " + source);
+        }
+        // Preserve explicit SDK values verbatim: the SDK can merge the original scoped map again.
+        effective.put(GCPProperties.GCS_SERVICE_HOST, host);
+
+        String algorithm = getConf().get("fs.gs.encryption.algorithm");
+        String key = getConf().get("fs.gs.encryption.key");
+        String hash = getConf().get("fs.gs.encryption.key.hash");
+        if (algorithm == null && key == null && hash == null) {
+            return;
+        }
+        // Hadoop sends all three CSEK fields; the SDK derives algorithm/hash from a 256-bit key.
+        // Reject incomplete or inconsistent settings instead of silently changing storage encryption.
+        if (!"AES256".equals(algorithm)) {
+            throw invalidEncryption("algorithm");
+        }
+        if (key == null) {
+            throw invalidEncryption("key");
+        }
+        byte[] decoded;
+        try {
+            decoded = Base64.getDecoder().decode(key);
+        } catch (IllegalArgumentException invalidKey) {
+            throw invalidEncryption("key");
+        }
+        if (decoded.length != 32) {
+            throw invalidEncryption("key");
+        }
+        String expectedHash;
+        try {
+            expectedHash = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(decoded));
+        } catch (NoSuchAlgorithmException unavailable) {
+            throw new IllegalStateException("SHA-256 is not available", unavailable);
+        }
+        if (!expectedHash.equals(hash)) {
+            throw invalidEncryption("key.hash");
+        }
+        effective.putIfAbsent(GCPProperties.GCS_DECRYPTION_KEY, key);
+        effective.putIfAbsent(GCPProperties.GCS_ENCRYPTION_KEY, key);
+    }
+
+    private static IllegalArgumentException invalidEncryption(String suffix) {
+        return new IllegalArgumentException(
+                "Cannot preserve Hadoop GCS encryption setting: fs.gs.encryption." + suffix);
+    }
+
     @Override
     synchronized DelegateFileIO io(String location) {
         if (closed) {
@@ -188,6 +312,7 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
             // Give its root client the validated effective map, and retain only this scope for SDK refresh.
             Map<String, String> effective = effectiveProperties(
                     matching == null ? Collections.emptyMap() : matching.config());
+            preserveOperatorAdcStorage(effective);
             // Match SDK authentication selection: only a non-null endpoint enables refresh.
             if (matching != null && effective.containsKey(GCPProperties.GCS_OAUTH2_TOKEN)
                     && effective.get(GCPProperties.GCS_OAUTH2_REFRESH_CREDENTIALS_ENDPOINT) != null

@@ -1,0 +1,272 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.connector.iceberg;
+
+import com.google.cloud.ReadChannel;
+import com.google.cloud.WriteChannel;
+import com.google.cloud.storage.Storage;
+import org.apache.hadoop.conf.Configuration;
+import org.apache.iceberg.gcp.GCPProperties;
+import org.apache.iceberg.gcp.gcs.GCSFileIO;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.io.NativeGcsResolvingFileIO;
+import org.apache.iceberg.io.PositionOutputStream;
+import org.apache.iceberg.io.SeekableInputStream;
+import org.apache.iceberg.io.StorageCredential;
+import org.apache.iceberg.util.SerializationUtil;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Method;
+import java.lang.reflect.Proxy;
+import java.nio.ByteBuffer;
+import java.security.MessageDigest;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+class NativeGcsOperatorAdcTest {
+    private static final String LOCATION = "gs://fixture-bucket/private/metadata.json";
+    private static final String REGIONAL = "https://storage.us-central1.rep.googleapis.com";
+    private static final String KEY = Base64.getEncoder().encodeToString(new byte[32]);
+
+    private static FileIO delegate(NativeGcsResolvingFileIO io) {
+        try {
+            Method method = NativeGcsResolvingFileIO.class.getDeclaredMethod("io", String.class);
+            method.setAccessible(true);
+            return (FileIO) method.invoke(io, LOCATION);
+        } catch (InvocationTargetException invocation) {
+            if (invocation.getCause() instanceof RuntimeException failure) {
+                throw failure;
+            }
+            if (invocation.getCause() instanceof Error failure) {
+                throw failure;
+            }
+            throw new AssertionError(invocation.getCause());
+        } catch (ReflectiveOperationException failure) {
+            throw new AssertionError(failure);
+        }
+    }
+
+    private static Configuration configuration() {
+        Configuration conf = new Configuration(false);
+        conf.set("fs.gs.impl", "com.google.cloud.hadoop.fs.gcs.GoogleHadoopFileSystem");
+        conf.set("fs.gs.auth.type", "APPLICATION_DEFAULT");
+        conf.set("fs.gs.storage.root.url", REGIONAL + "/");
+        return conf;
+    }
+
+    private static NativeGcsResolvingFileIO resolver(Configuration conf, Map<String, String> properties,
+            boolean serialized) {
+        NativeGcsResolvingFileIO original = new NativeGcsResolvingFileIO();
+        original.setConf(conf);
+        Map<String, String> effective = new HashMap<>(properties);
+        effective.putIfAbsent("gcs.user-project", "fixture-billing");
+        original.initialize(effective);
+        if (!serialized) {
+            return original;
+        }
+        try (original) {
+            return SerializationUtil.deserializeFromBytes(SerializationUtil.serializeToBytes(original));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void preservesRegionalDestination(boolean serialized) {
+        try (NativeGcsResolvingFileIO io = resolver(configuration(), Map.of(), serialized)) {
+            Assertions.assertEquals(REGIONAL, new GCPProperties(delegate(io).properties()).serviceHost().orElseThrow());
+        }
+    }
+
+    @Test
+    void retainsTheDefaultDestination() {
+        Configuration conf = configuration();
+        conf.unset("fs.gs.storage.root.url");
+        try (NativeGcsResolvingFileIO io = resolver(conf, Map.of(), false)) {
+            Assertions.assertEquals("https://storage.googleapis.com",
+                    new GCPProperties(delegate(io).properties()).serviceHost().orElseThrow());
+        }
+    }
+
+    @Test
+    void rejectsAnInvalidInheritedDestination() {
+        Configuration conf = configuration();
+        conf.set("fs.gs.storage.root.url", "http://127.0.0.1:1/");
+        try (NativeGcsResolvingFileIO io = resolver(conf, Map.of(), false)) {
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class, () -> delegate(io));
+            Assertions.assertTrue(error.getMessage().contains("fs.gs.storage.root.url"));
+            Assertions.assertFalse(error.getMessage().contains("127.0.0.1"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"https://storage.example.invalid", "http://storage.googleapis.com",
+            "https://storage.googleapis.com:8443", "https://storage.googleapis.com/path",
+            "https://storage.googleapis.com/?query=value", "https://user@storage.googleapis.com"})
+    void rejectsInvalidOperatorAdcDestination(String host) {
+        try (NativeGcsResolvingFileIO io = resolver(configuration(), Map.of("gcs.service.host", host), false)) {
+            Assertions.assertThrows(IllegalArgumentException.class, () -> delegate(io));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void validatesFinalScopedDestination(boolean serialized) {
+        try (NativeGcsResolvingFileIO original = resolver(configuration(), Map.of(), false)) {
+            original.setCredentials(List.of(StorageCredential.create("gs://fixture-bucket/private/",
+                    Map.of("gcs.service.host", "https://storage.example.invalid"))));
+            try (NativeGcsResolvingFileIO io = serialized
+                    ? SerializationUtil.deserializeFromBytes(SerializationUtil.serializeToBytes(original)) : original) {
+                Assertions.assertThrows(IllegalArgumentException.class, () -> delegate(io));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"https://storage.europe-west1.rep.googleapis.com",
+            "https://storage.europe-west1.rep.googleapis.com/"})
+    void preservesValidatedSdkOverride(String host) {
+        try (NativeGcsResolvingFileIO io = resolver(configuration(), Map.of("gcs.service.host", host), false)) {
+            Assertions.assertEquals(host, new GCPProperties(delegate(io).properties()).serviceHost().orElseThrow());
+        }
+    }
+
+    @Test
+    void explicitVendedTokenRetainsItsSdkEndpoint() {
+        String host = "http://127.0.0.1:1";
+        try (NativeGcsResolvingFileIO io = resolver(configuration(),
+                Map.of("gcs.service.host", host, "gcs.oauth2.token", "fixture-token"), false)) {
+            Assertions.assertEquals(host, delegate(io).properties().get("gcs.service.host"));
+        }
+    }
+
+    private static Configuration encryptedConfiguration() throws Exception {
+        Configuration conf = configuration();
+        conf.set("fs.gs.encryption.algorithm", "AES256");
+        conf.set("fs.gs.encryption.key", KEY);
+        conf.set("fs.gs.encryption.key.hash", Base64.getEncoder().encodeToString(
+                MessageDigest.getInstance("SHA-256").digest(new byte[32])));
+        return conf;
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void preservesCustomerKeyForSdkReadsAndWrites(boolean serialized) throws Exception {
+        try (NativeGcsResolvingFileIO io = resolver(encryptedConfiguration(), Map.of(), serialized)) {
+            GCPProperties properties = new GCPProperties(delegate(io).properties());
+            Assertions.assertEquals(KEY, properties.decryptionKey().orElseThrow());
+            Assertions.assertEquals(KEY, properties.encryptionKey().orElseThrow());
+        }
+    }
+
+    @Test
+    void sdkReadAndWriteCarryTheCustomerKey() throws Exception {
+        AtomicBoolean read = new AtomicBoolean();
+        AtomicBoolean write = new AtomicBoolean();
+        Storage storage = (Storage) Proxy.newProxyInstance(Storage.class.getClassLoader(),
+                new Class<?>[] {Storage.class}, (proxy, method, args) -> {
+                    if (method.getName().equals("reader")) {
+                        Assertions.assertTrue(Arrays.asList((Storage.BlobSourceOption[]) args[1])
+                                .contains(Storage.BlobSourceOption.decryptionKey(KEY)));
+                        read.set(true);
+                        return Proxy.newProxyInstance(ReadChannel.class.getClassLoader(),
+                                new Class<?>[] {ReadChannel.class}, (channel, operation, arguments) -> {
+                                    if (operation.getName().equals("read")) {
+                                        return -1;
+                                    }
+                                    if (operation.getName().equals("close") || operation.getName().equals("seek")) {
+                                        return null;
+                                    }
+                                    throw new UnsupportedOperationException(operation.getName());
+                                });
+                    }
+                    if (method.getName().equals("writer")) {
+                        Assertions.assertTrue(Arrays.asList((Storage.BlobWriteOption[]) args[1])
+                                .contains(Storage.BlobWriteOption.encryptionKey(KEY)));
+                        write.set(true);
+                        return Proxy.newProxyInstance(WriteChannel.class.getClassLoader(),
+                                new Class<?>[] {WriteChannel.class}, (channel, operation, arguments) -> {
+                                    if (operation.getName().equals("write")) {
+                                        ByteBuffer bytes = (ByteBuffer) arguments[0];
+                                        int count = bytes.remaining();
+                                        bytes.position(bytes.limit());
+                                        return count;
+                                    }
+                                    if (operation.getName().equals("close")) {
+                                        return null;
+                                    }
+                                    throw new UnsupportedOperationException(operation.getName());
+                                });
+                    }
+                    throw new UnsupportedOperationException(method.getName());
+                });
+        try (NativeGcsResolvingFileIO io = resolver(encryptedConfiguration(), Map.of(), false);
+                GCSFileIO sdk = new GCSFileIO(() -> storage)) {
+            sdk.initialize(delegate(io).properties());
+            try (SeekableInputStream input = sdk.newInputFile(LOCATION, 1).newStream()) {
+                Assertions.assertEquals(-1, input.read());
+            }
+            try (PositionOutputStream output = sdk.newOutputFile(LOCATION).createOrOverwrite()) {
+                output.write(42);
+            }
+        }
+        Assertions.assertTrue(read.get());
+        Assertions.assertTrue(write.get());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fs.gs.encryption.algorithm", "fs.gs.encryption.key", "fs.gs.encryption.key.hash"})
+    void rejectsUnpreservableCustomerKeySettings(String key) throws Exception {
+        Configuration conf = encryptedConfiguration();
+        conf.set(key, "invalid-fixture");
+        try (NativeGcsResolvingFileIO io = resolver(conf, Map.of(), false)) {
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class, () -> delegate(io));
+            Assertions.assertFalse(error.getMessage().contains("invalid-fixture"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fs.gs.encryption.algorithm", "fs.gs.encryption.key", "fs.gs.encryption.key.hash"})
+    void rejectsIncompleteCustomerKeySettings(String key) throws Exception {
+        Configuration conf = encryptedConfiguration();
+        conf.unset(key);
+        try (NativeGcsResolvingFileIO io = resolver(conf, Map.of(), false)) {
+            Assertions.assertThrows(IllegalArgumentException.class, () -> delegate(io));
+        }
+    }
+
+    @Test
+    void keepsExplicitSdkKeys() throws Exception {
+        byte[] replacementBytes = new byte[32];
+        Arrays.fill(replacementBytes, (byte) 1);
+        String replacement = Base64.getEncoder().encodeToString(replacementBytes);
+        try (NativeGcsResolvingFileIO io = resolver(encryptedConfiguration(),
+                Map.of("gcs.encryption-key", replacement), false)) {
+            GCPProperties properties = new GCPProperties(delegate(io).properties());
+            Assertions.assertEquals(replacement, properties.encryptionKey().orElseThrow());
+            Assertions.assertEquals(KEY, properties.decryptionKey().orElseThrow());
+        }
+    }
+}
