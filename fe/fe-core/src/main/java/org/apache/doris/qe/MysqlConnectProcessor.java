@@ -29,7 +29,6 @@ import org.apache.doris.common.ConnectionException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.Pair;
-import org.apache.doris.common.util.UniqueIdUtils;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.CachingSha2PasswordExchange;
 import org.apache.doris.mysql.MysqlChannel;
@@ -43,7 +42,6 @@ import org.apache.doris.mysql.authenticate.password.NativePasswordResolver;
 import org.apache.doris.mysql.privilege.Auth;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.StatementContext;
-import org.apache.doris.nereids.analyzer.UnboundResultSink;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.Dialect;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -81,8 +79,6 @@ import java.util.function.UnaryOperator;
 public class MysqlConnectProcessor extends ConnectProcessor {
     private static final Logger LOG = LogManager.getLogger(MysqlConnectProcessor.class);
     private static final int CURSOR_TYPE_READ_ONLY = 0x01;
-
-    private static final String PROBE_SQL_HASH = DigestUtils.md5Hex(MysqlDollarQuoteProbe.SQL);
 
     private final MysqlDollarQuoteProbe dollarQuoteProbe = new MysqlDollarQuoteProbe();
     private ByteBuffer packetBuf;
@@ -427,67 +423,27 @@ public class MysqlConnectProcessor extends ConnectProcessor {
 
     // Process COM_QUERY statement,
     private void handleQuery() throws ConnectionException {
-        int start = packetBuf.position();
-        int end = packetBuf.limit();
-        while (end > start && packetBuf.get(end - 1) == 0) {
-            end--;
+        // convert statement to Java string
+        byte[] bytes = packetBuf.array();
+        int ending = packetBuf.limit() - 1;
+        while (ending >= 1 && bytes[ending] == '\0') {
+            ending--;
         }
-        String originStmt = packetBuf.hasArray()
-                ? new String(packetBuf.array(), packetBuf.arrayOffset() + start, end - start, StandardCharsets.UTF_8)
-                : StandardCharsets.UTF_8.decode(packetBuf.slice(start, end - start)).toString();
+        String originStmt = new String(bytes, 1, ending, StandardCharsets.UTF_8);
+
         handleQuery(originStmt);
-    }
-
-    private void handleDollarQuoteProbe() throws ConnectionException {
-        String sql = MysqlDollarQuoteProbe.SQL;
-        if (!admitQuery(sql)) {
-            return;
-        }
-        // Dialect plugins can change the SQL hash or produce a different root plan.
-        Dialect dialect = ctx.getSessionVariable().getSqlParseDialect();
-        Env env = Env.getCurrentEnv();
-        if ((dialect != null && !env.getPluginMgr().getActiveDialectPluginList(dialect).isEmpty())
-                || StmtExecutor.shouldDeferQueryToExecutor(ctx)
-                || StmtExecutor.isSqlAstBlocked(UnboundResultSink.class)) {
-            executeAdmittedQuery(sql);
-            return;
-        }
-        try {
-            StmtExecutor.syncJournalIfNeeded(ctx);
-        } catch (Exception e) {
-            // Re-entering normal execution here would repeat a failed sync and its timeout.
-            beginDollarQuoteProbe();
-            handleQueryException(e, sql, null, null);
-            return;
-        }
-        try {
-            env.getSqlBlockRuleMgr().matchSql(sql, PROBE_SQL_HASH, ctx.getQualifiedUser(), false);
-        } catch (AnalysisException blocked) {
-            executeAdmittedQuery(sql);
-            return;
-        }
-        beginDollarQuoteProbe();
-        // mysql_real_query() is not followed by mysql_store_result() for this probe.
-        // finishCommand must send a standalone OK, even a zero-row result set is unsafe here.
-        ctx.getState().setOk();
-        auditAfterExec(sql, null, null, true);
-    }
-
-    private void beginDollarQuoteProbe() {
-        ctx.getProtocolAdapter().beforeStatement(ctx);
-        ctx.setQueryId(UniqueIdUtils.fastUniqueId());
-        ctx.setStmtId(0);
-        ctx.setExecutor(null);
-        ctx.setEffectiveCloudCluster("");
-        ctx.setSqlHash(PROBE_SQL_HASH);
-        countRequest();
     }
 
     private void dispatch() throws IOException {
         int code = packetBuf.get();
         MysqlCommand command = MysqlCommand.fromCode(code);
-        boolean isDollarQuoteProbe = dollarQuoteProbe.consume(command, packetBuf, ctx.getConnectAttributes(),
-                ctx.isProxy());
+        if (dollarQuoteProbe.consume(command, packetBuf, ctx.getConnectAttributes(), ctx.isProxy())) {
+            // A dialect plugin may rewrite the probe into a different statement.
+            Dialect dialect = ctx.getSessionVariable().getSqlParseDialect();
+            if (dialect == null || Env.getCurrentEnv().getPluginMgr().getActiveDialectPluginList(dialect).isEmpty()) {
+                MysqlProtocolAdapter.of(ctx).beginCapabilityProbe();
+            }
+        }
         if (command == null) {
             ErrorReport.report(ErrorCode.ERR_UNKNOWN_COM_ERROR);
             ctx.getState().setError(ErrorCode.ERR_UNKNOWN_COM_ERROR, "Unknown command(" + code + ")");
@@ -510,12 +466,6 @@ public class MysqlConnectProcessor extends ConnectProcessor {
                 handleQuit();
                 break;
             case COM_QUERY:
-                if (isDollarQuoteProbe) {
-                    handleDollarQuoteProbe();
-                } else {
-                    handleQuery();
-                }
-                break;
             case COM_STMT_PREPARE:
                 handleQuery();
                 break;

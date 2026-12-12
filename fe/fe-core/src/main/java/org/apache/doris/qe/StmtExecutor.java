@@ -531,31 +531,29 @@ public class StmtExecutor {
     }
 
     private boolean shouldForwardToMaster() {
-        if (!canForwardToMaster()) {
+        if (Env.getCurrentEnv().isMaster()) {
             return false;
         }
-        if (isQuery() && requiresQueryForwarding(context, false)) {
+
+        if (Config.enable_bdbje_debug_mode) {
+            return false;
+        }
+
+        // this is a query stmt, but this non-master FE can not read, forward it to master
+        if (isQuery() && !Env.getCurrentEnv().isMaster()
+                && (!Env.getCurrentEnv().canRead() || debugForwardAllQueries() || Config.force_forward_all_queries
+                        || context.getSessionVariable().isForceForwardAllQueries())) {
             return true;
         }
-        return redirectStatus != null && redirectStatus.isForwardToMaster();
+
+        if (redirectStatus == null) {
+            return false;
+        } else {
+            return redirectStatus.isForwardToMaster();
+        }
     }
 
-    private static boolean canForwardToMaster() {
-        return !Env.getCurrentEnv().isMaster() && !Config.enable_bdbje_debug_mode;
-    }
-
-    // The MySQL startup probe is a known SELECT with no command redirect status.
-    static boolean shouldDeferQueryToExecutor(ConnectContext context) {
-        return canForwardToMaster() && requiresQueryForwarding(context, true);
-    }
-
-    private static boolean requiresQueryForwarding(ConnectContext context, boolean preflight) {
-        // Reading a limited debug point consumes it. Leave that decision to the real executor.
-        return !Env.getCurrentEnv().canRead() || (preflight ? Config.enable_debug_points : debugForwardAllQueries())
-                || Config.force_forward_all_queries || context.getSessionVariable().isForceForwardAllQueries();
-    }
-
-    private static boolean debugForwardAllQueries() {
+    private boolean debugForwardAllQueries() {
         DebugPoint debugPoint = DebugPointUtil.getDebugPoint("StmtExecutor.forward_all_queries");
         return debugPoint != null && debugPoint.param("forwardAllQueries", false);
     }
@@ -1135,6 +1133,13 @@ public class StmtExecutor {
             planner = new NereidsPlanner(statementContext);
             try {
                 checkBlockRulesByRegex(originStmt);
+                // The client expects only a status packet. Apply normal query policies before acknowledging it.
+                if (context.getProtocolAdapter().isCapabilityProbe()) {
+                    isHandleQueryInFe = true;
+                    context.getState().setIsQuery(false);
+                    context.getState().setOk();
+                    return;
+                }
                 planner.plan(parsedStmt, context.getSessionVariable().toThrift());
                 checkBlockRulesByScan(planner);
             } catch (Exception e) {
@@ -1227,12 +1232,8 @@ public class StmtExecutor {
         }
     }
 
-    static boolean isSqlAstBlocked(Class<?> clazz) {
-        return blockSqlAstNames.contains(clazz.getSimpleName());
-    }
-
     public void checkSqlBlocked(Class<?> clazz) throws UserException {
-        if (isSqlAstBlocked(clazz)) {
+        if (blockSqlAstNames.contains(clazz.getSimpleName())) {
             throw new UserException("SQL is blocked with AST name: " + clazz.getSimpleName());
         }
     }

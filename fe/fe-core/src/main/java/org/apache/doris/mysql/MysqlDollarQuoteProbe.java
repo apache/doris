@@ -26,12 +26,11 @@ import java.util.regex.Pattern;
 
 /** Recognizes the mysql CLI's startup capability check on one physical connection. */
 public final class MysqlDollarQuoteProbe {
-    public static final String SQL = "select $$";
-    private static final byte[] PROBE = SQL.getBytes(StandardCharsets.US_ASCII);
-    private static final byte[] VERSION_COMMENT =
-            "select @@version_comment limit 1".getBytes(StandardCharsets.US_ASCII);
-    private static final byte[] SHOW_DATABASES = "show databases".getBytes(StandardCharsets.US_ASCII);
-    private static final byte[] SHOW_TABLES = "show tables".getBytes(StandardCharsets.US_ASCII);
+    private static final ByteBuffer PROBE = StandardCharsets.US_ASCII.encode("select $$");
+    private static final ByteBuffer VERSION_COMMENT =
+            StandardCharsets.US_ASCII.encode("select @@version_comment limit 1");
+    private static final ByteBuffer SHOW_DATABASES = StandardCharsets.US_ASCII.encode("show databases");
+    private static final ByteBuffer SHOW_TABLES = StandardCharsets.US_ASCII.encode("show tables");
     private static final Pattern VERSION = Pattern.compile(
             "([0-9]++)\\.([0-9]++)(?:\\.[0-9]++)*+(?:[-+][a-zA-Z0-9._+~-]++)?");
 
@@ -67,12 +66,12 @@ public final class MysqlDollarQuoteProbe {
             stage = Stage.CLOSED;
             return false;
         }
-        if (command == MysqlCommand.COM_QUERY && matches(payload, VERSION_COMMENT)) {
+        if (command == MysqlCommand.COM_QUERY && payload.equals(VERSION_COMMENT)) {
             // The same query can also be an --init-command before the CLI prints its banner.
             stage = Stage.AWAITING_DOLLAR_QUOTE;
             return false;
         }
-        if (command == MysqlCommand.COM_QUERY && matches(payload, PROBE)) {
+        if (command == MysqlCommand.COM_QUERY && payload.equals(PROBE)) {
             boolean armed = stage == Stage.AWAITING_DOLLAR_QUOTE;
             stage = Stage.CLOSED;
             return armed;
@@ -87,7 +86,7 @@ public final class MysqlDollarQuoteProbe {
         if (command != MysqlCommand.COM_QUERY) {
             return command == MysqlCommand.COM_INIT_DB || command == MysqlCommand.COM_FIELD_LIST;
         }
-        if (matches(payload, SHOW_DATABASES) || matches(payload, SHOW_TABLES)) {
+        if (payload.equals(SHOW_DATABASES) || payload.equals(SHOW_TABLES)) {
             return true;
         }
         CharBuffer sql = StandardCharsets.US_ASCII.decode(payload.duplicate());
@@ -113,17 +112,5 @@ public final class MysqlDollarQuoteProbe {
         } catch (NumberFormatException overflow) {
             return false;
         }
-    }
-
-    private static boolean matches(ByteBuffer payload, byte[] expected) {
-        if (payload.remaining() != expected.length) {
-            return false;
-        }
-        for (int i = 0; i < expected.length; i++) {
-            if (payload.get(payload.position() + i) != expected[i]) {
-                return false;
-            }
-        }
-        return true;
     }
 }

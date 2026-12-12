@@ -56,13 +56,9 @@ class MysqlDollarQuoteProbeTest {
     }
 
     private static ByteBuffer payload(String text) {
-        byte[] bytes = text.getBytes(StandardCharsets.US_ASCII);
-        ByteBuffer parent = ByteBuffer.allocate(bytes.length + 8);
-        parent.position(4);
-        ByteBuffer slice = parent.slice();
-        slice.position(2);
-        slice.put(bytes).flip().position(2);
-        return slice;
+        ByteBuffer buffer = ByteBuffer.allocateDirect(text.length() + 6);
+        ByteBuffer slice = buffer.position(4).slice();
+        return slice.position(2).put(text.getBytes(StandardCharsets.US_ASCII)).flip().position(2);
     }
 
     private static boolean send(MysqlDollarQuoteProbe probe, String sql) {
@@ -73,35 +69,20 @@ class MysqlDollarQuoteProbeTest {
     }
 
     @Test
-    void requiresExactBytesAtBothSteps() {
-        for (String invalid : List.of(VERSION + " ", VERSION + ";", VERSION + "\0", VERSION + "/*comment*/",
-                VERSION + ";select 1", " " + VERSION, "SELECT @@version_comment limit 1")) {
-            MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
-            Assertions.assertFalse(send(probe, invalid));
-            Assertions.assertFalse(send(probe, PROBE), invalid);
-        }
-        for (String invalid : List.of("select $$ ", "select $$;", "select $$\0", "select $$/*comment*/",
-                "select $$;select 1", "SELECT $$", " select $$", "/*mysql*/ select $$", "select $$ FROM t")) {
-            MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
-            Assertions.assertFalse(send(probe, VERSION));
-            Assertions.assertFalse(send(probe, invalid), invalid);
-            Assertions.assertFalse(send(probe, PROBE));
-        }
-    }
-
-    @Test
-    void onlyAnAdjacentBannerArmsTheProbe() {
+    void onlyAnAdjacentBannerArmsTheProbeOnce() {
         MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
         Assertions.assertFalse(send(probe, VERSION));
         Assertions.assertFalse(send(probe, VERSION));
         Assertions.assertTrue(send(probe, PROBE));
         assertClosed(probe);
 
-        probe = new MysqlDollarQuoteProbe();
-        Assertions.assertFalse(send(probe, VERSION));
-        Assertions.assertFalse(send(probe, "SET @a=1"));
-        Assertions.assertFalse(send(probe, PROBE));
-        assertClosed(probe);
+        for (String sql : List.of("SET @a=1", "select $$ ", "select $$;", "select $$\0", "select $$/*comment*/",
+                "select $$;select 1", "SELECT $$", " select $$", "/*mysql*/ select $$", "select $$ FROM t")) {
+            probe = new MysqlDollarQuoteProbe();
+            Assertions.assertFalse(send(probe, VERSION));
+            Assertions.assertFalse(send(probe, sql), sql);
+            Assertions.assertFalse(send(probe, PROBE));
+        }
     }
 
     @Test
@@ -115,14 +96,10 @@ class MysqlDollarQuoteProbeTest {
             MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
             Assertions.assertFalse(send(probe, sql));
             Assertions.assertFalse(send(probe, VERSION));
-            Assertions.assertFalse(send(probe, sql));
-            Assertions.assertFalse(send(probe, VERSION));
             Assertions.assertTrue(send(probe, PROBE), sql);
         }
         for (MysqlCommand command : List.of(MysqlCommand.COM_INIT_DB, MysqlCommand.COM_FIELD_LIST)) {
             MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
-            Assertions.assertFalse(probe.consume(command, payload("db"), CLI, false));
-            Assertions.assertFalse(send(probe, VERSION));
             Assertions.assertFalse(probe.consume(command, payload("db"), CLI, false));
             Assertions.assertFalse(send(probe, VERSION));
             Assertions.assertTrue(send(probe, PROBE));
@@ -131,7 +108,9 @@ class MysqlDollarQuoteProbeTest {
 
     @Test
     void ordinarySqlPermanentlyClosesTheWindow() {
-        for (String sql : List.of("SELECT 1", PROBE, "SHOW DATABASES", "show tables;", "SET GLOBAL a=1",
+        for (String sql : List.of(VERSION + " ", VERSION + ";", VERSION + "\0", VERSION + "/*comment*/",
+                VERSION + ";select 1", " " + VERSION, "SELECT @@version_comment limit 1",
+                "SELECT 1", PROBE, "SHOW DATABASES", "show tables;", "SET GLOBAL a=1",
                 "set @@GLOBAL.a=1", "SET PASSWORD = 'x'", "SET PROPERTY 'k' = 'v'", "SET TRANSACTION READ ONLY",
                 "SET @a=1, GLOBAL x=2", "SET @a=1, PASSWORD='x'", "SET @a=1; SELECT 1", "SET @a=1;;",
                 "SET @a=';'", "SETTING a=1", "SET", "SET  ;", "SET NAMES", "SET @a=", "SET @a=1\0",
@@ -141,8 +120,7 @@ class MysqlDollarQuoteProbeTest {
                 "USER db", "USE ;", "USE db; SELECT 1", "USE db\0", "use db -- comment", "USE db extra")) {
             MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
             Assertions.assertFalse(send(probe, sql), sql);
-            Assertions.assertFalse(send(probe, VERSION));
-            Assertions.assertFalse(send(probe, PROBE), sql);
+            assertClosed(probe);
         }
     }
 
