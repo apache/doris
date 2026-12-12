@@ -547,6 +547,11 @@ struct TQueryOptions {
   240: optional i64 spill_analytic_sink_mem_limit_bytes = 67108864;
   // Absent in older FE requests: keep Parquet Bloom output opt-in.
   241: optional bool enable_parquet_write_bloom_filter = false;
+
+  // Whether orc/parquet readers may evaluate a single-slot deterministic string
+  // expression predicate (e.g. split_by_string(col,sep)[n]='x') on the column
+  // dictionary (distinct values) instead of per row.
+  242: optional bool enable_dict_filter_for_expr = true;
   // For cloud, to control if the content would be written into file cache
   // In write path, to control if the content would be written into file cache.
   // In read path, read from file cache or remote storage when execute query.
