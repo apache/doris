@@ -21,6 +21,7 @@
 #include <foundationdb/fdb_c_options.g.h>
 #include <gtest/gtest_prod.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -520,7 +521,7 @@ class Network;
 
 class FdbTxnKv : public TxnKv {
 public:
-    FdbTxnKv() = default;
+    explicit FdbTxnKv(int64_t client_threads = 1) : client_threads_(client_threads) {}
     ~FdbTxnKv() override = default;
 
     TxnErrorCode create_txn(std::unique_ptr<Transaction>* txn) override;
@@ -545,7 +546,7 @@ public:
     }
 
 private:
-    std::shared_ptr<fdb::Network> network_;
+    int64_t client_threads_ = 1;
     std::shared_ptr<fdb::Database> database_;
 };
 
@@ -553,7 +554,7 @@ namespace fdb {
 
 class Network {
 public:
-    Network() {}
+    explicit Network(int64_t client_threads = 1) : client_threads_(client_threads) {}
 
     /**
      * @return 0 for success otherwise non-zero
@@ -571,6 +572,7 @@ public:
     ~Network() = default;
 
 private:
+    int64_t client_threads_ = 1;
     std::shared_ptr<std::thread> network_thread_;
 
     // Global state, only one instance of Network is allowed
@@ -579,8 +581,12 @@ private:
 
 class Database {
 public:
-    Database(std::shared_ptr<Network> net, std::string cluster_file, FDBDatabaseOption opt)
-            : network_(std::move(net)), cluster_file_path_(std::move(cluster_file)), opt_(opt) {}
+    Database(std::shared_ptr<Network> net, std::string cluster_file, FDBDatabaseOption opt,
+             int64_t client_threads = 1)
+            : network_(std::move(net)),
+              cluster_file_path_(std::move(cluster_file)),
+              opt_(opt),
+              client_threads_(client_threads) {}
 
     /**
      *
@@ -588,19 +594,20 @@ public:
      */
     int init();
 
-    ~Database() {
-        if (db_ != nullptr) fdb_database_destroy(db_);
-    }
+    ~Database();
 
-    FDBDatabase* db() { return db_; };
+    FDBDatabase* next_database();
+    double get_client_thread_busyness() const;
 
     std::shared_ptr<Transaction> create_txn(FDBTransactionOption opt);
 
 private:
     std::shared_ptr<Network> network_;
     std::string cluster_file_path_;
-    FDBDatabase* db_ = nullptr;
+    std::vector<FDBDatabase*> databases_;
+    std::atomic<size_t> next_database_index_ {0};
     FDBDatabaseOption opt_;
+    int64_t client_threads_ = 1;
 };
 
 class RangeGetIterator : public cloud::RangeGetIterator {

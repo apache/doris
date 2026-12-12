@@ -30,6 +30,14 @@ CONF_Int32(brpc_idle_timeout_sec, "-1");
 CONF_String(hostname, "");
 CONF_String(fdb_cluster, "xxx:yyy@127.0.0.1:4500");
 CONF_String(fdb_cluster_file_path, "./conf/fdb.cluster");
+// Number of FDB client network threads per version (standalone recycler only).
+// Usage (> 1 disables the built-in 7.1 client):
+//   FDB 7.3: set client_threads_per_version > 1 (uses default fdb_external_client_directory).
+//   FDB 7.1 (Linux): also set external_client_library = ./lib/libfdb_c.so.
+CONF_Int64(client_threads_per_version, "1");
+// Path to an external FDB client library loaded when client_threads_per_version > 1.
+// Usage: leave empty to scan fdb_external_client_directory, or specify a .so/.dylib path.
+CONF_String(external_client_library, "");
 CONF_Bool(enable_fdb_external_client_directory, "true");
 // The directory path of external foundationdb client library.
 // eg: /path/to/dir1:/path/to/dir2:...

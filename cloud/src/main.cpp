@@ -257,7 +257,17 @@ int main(int argc, char** argv) {
                   << std::endl;
         txn_kv = std::make_shared<MemTxnKv>();
     } else {
-        txn_kv = std::make_shared<FdbTxnKv>();
+        const bool is_recycler_only =
+                args.get<bool>(ARG_RECYCLER) && !args.get<bool>(ARG_META_SERVICE);
+        int64_t fdb_client_threads = 1;
+        if (is_recycler_only) {
+            fdb_client_threads = config::client_threads_per_version;
+        } else if (config::client_threads_per_version != 1) {
+            LOG(INFO) << "ignore fdb client_threads_per_version="
+                      << config::client_threads_per_version
+                      << " because multi-client FDB is only enabled for standalone recycler";
+        }
+        txn_kv = std::make_shared<FdbTxnKv>(fdb_client_threads);
     }
     if (txn_kv == nullptr) {
         LOG(WARNING) << "failed to create txn kv, invalid txnkv type";
