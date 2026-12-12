@@ -28,9 +28,11 @@
 #include "core/field.h"
 #include "io/fs/local_file_system.h"
 #include "storage/iterators.h"
+#include "storage/schema.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/external_col_meta_util.h"
 #include "storage/segment/segment.h"
+#include "storage/segment/segment_loader.h"
 #include "storage/segment/vertical_segment_writer.h"
 #include "util/coding.h"
 
@@ -778,6 +780,94 @@ TEST(ColumnMetaAccessorTest, ExternalMetaTableBilledIntoSegmentMetaUsage) {
 
     EXPECT_EQ(after - before, static_cast<int64_t>(ptrs.bytes_used()));
     EXPECT_GT(ptrs.bytes_used(), 0);
+}
+
+// F-09 regression: metadata materialized after SegmentCache insertion must be charged to the
+// cache value's trackers, not only grown into the eviction weight. _create_column_meta() adds the
+// V3 offset table to _meta_mem_usage() after insert; if the value tracker is not updated,
+// exceed_prune_limit() (fed by mem_consumption()) under-counts and the memory profile attributes
+// the cached bytes to non-cached segments (global estimate minus cache value tracker).
+TEST(ColumnMetaAccessorTest, LazyExternalMetaGrowsCacheValueTrackers) {
+    constexpr int kNumColumns = 64;
+
+    {
+        auto fs = io::global_local_filesystem();
+        static_cast<void>(fs->delete_directory(kTestDir));
+        ASSERT_TRUE(fs->create_directory(kTestDir).ok());
+    }
+
+    std::vector<TabletColumnPtr> columns;
+    columns.reserve(kNumColumns);
+    for (int i = 0; i < kNumColumns; ++i) {
+        auto col = std::make_shared<TabletColumn>();
+        col->set_unique_id(i);
+        col->set_name(fmt::format("c{}", i));
+        col->set_type(FieldType::OLAP_FIELD_TYPE_INT);
+        col->set_is_key(i == 0);
+        col->set_is_nullable(true);
+        col->set_length(4);
+        col->set_index_length(4);
+        columns.emplace_back(std::move(col));
+    }
+    TabletSchemaSPtr schema = create_schema(columns, UNIQUE_KEYS);
+    schema->set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3);
+
+    VerticalSegmentWriterOptions opts;
+    opts.enable_unique_key_merge_on_write = false;
+    auto generator = [](size_t rid, int cid, Field& field) {
+        field = Field::create_field<TYPE_INT>(int32_t(rid * 10 + cid));
+    };
+
+    std::shared_ptr<Segment> segment;
+    std::string segment_path;
+    build_segment(opts, schema, /*segment_id=*/0, schema, /*nrows=*/32, generator, &segment,
+                  std::string(kTestDir), &segment_path);
+    ASSERT_NE(segment, nullptr);
+
+    // Independent expectation from the on-disk footer: the resident offset-table bytes.
+    auto fs = io::global_local_filesystem();
+    io::FileReaderSPtr fr;
+    ASSERT_TRUE(fs->open_file(segment_path, &fr, nullptr).ok());
+    SegmentFooterPB footer;
+    ASSERT_TRUE(read_footer_from_file(fr, &footer).ok());
+    ExternalColMetaUtil::ExternalMetaPointers ptrs;
+    ASSERT_TRUE(ExternalColMetaUtil::parse_external_meta_pointers(footer, &ptrs).ok());
+    const auto offset_table_bytes = static_cast<int64_t>(ptrs.bytes_used());
+    ASSERT_GT(offset_table_bytes, 0);
+
+    // Publish the segment in a SegmentCache while the offset table is still unbuilt, exactly as
+    // SegmentLoader does after Segment::open. meta_mem_usage() has no offset-table bytes yet.
+    const auto meta_before = segment->meta_mem_usage();
+    SegmentCache cache(1024L * 1024 * 1024, 10000);
+    SegmentCacheHandle handle;
+    const SegmentCache::CacheKey key(segment->rowset_id(), segment->id());
+    cache.insert(key, *new SegmentCache::CacheValue(segment), &handle);
+    const int64_t tracked_before = cache.mem_consumption();
+    const int64_t value_tracked_before = cache.value_mem_consumption();
+    ASSERT_EQ(cache.get_element_count(), 1);
+
+    // Trigger lazy _create_column_meta (and so the charge callback) via new_iterator().
+    OlapReaderStatistics stats;
+    StorageReadOptions read_options(stats);
+    std::unique_ptr<RowwiseIterator> iter;
+    ASSERT_TRUE(segment->new_iterator(std::make_shared<ReadSchema>(schema->columns()), read_options,
+                                      &iter)
+                        .ok());
+    ASSERT_EQ(segment->meta_mem_usage() - meta_before, offset_table_bytes);
+
+    // The cache value tracker grows by the offset-table bytes on BOTH trackers; neither may
+    // absorb the bytes twice. With the fix the metadata is attributed to the cached value.
+    EXPECT_EQ(cache.mem_consumption() - tracked_before, offset_table_bytes);
+    EXPECT_EQ(cache.value_mem_consumption() - value_tracked_before, offset_table_bytes);
+
+    // Eviction must release exactly what was tracked, so the balanced destructor leaves no leak.
+    cache.erase(key);
+    EXPECT_EQ(cache.get_element_count(), 0);
+    EXPECT_EQ(cache.mem_consumption(), 0);
+    EXPECT_EQ(cache.value_mem_consumption(), 0);
+
+    // The segment outlives the cache entry; closing its file reader must succeed.
+    ASSERT_TRUE(fs->delete_file(segment_path).ok());
 }
 
 TEST(ColumnMetaAccessorTest, RowStoreColumnDoesNotUseDictEncoding) {
