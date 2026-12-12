@@ -23,15 +23,21 @@ import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.UnboundResultSink;
+import org.apache.doris.nereids.analyzer.UnboundStar;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.qe.ConnectContext;
+
+import com.google.common.collect.ImmutableList;
 
 import java.util.List;
 import java.util.function.Function;
@@ -43,8 +49,10 @@ import java.util.stream.Collectors;
  * view read through its metadata: parsed under the default SQL mode, a query and nothing else, its names resolved in
  * the view's saved namespace ({@link BindRelation#qualifyConnectorView}), with the view itself on the expansion path,
  * so that a query that reads the view, directly or through other views, fails as a cycle. It is then rewritten as a
- * read is before it runs, which checks the caller's privileges on what it reads, as a read of the view checks them, and
- * refuses what a read refuses there, such as an IN subquery over a bitmap that refers to the outer query.
+ * read is before it runs, as the body of a view below the query that reads the view, which checks the caller's
+ * privileges on what it reads, as a read of the view checks them, and refuses what a read refuses there, such as an
+ * IN subquery over a bitmap that refers to the outer query, or score() in a query without ORDER BY score() and LIMIT,
+ * which only the outermost query may omit.
  *
  * <p>Its output must then match the view's declared columns: as many columns, each named like the declared column at
  * its position (ignoring case), each of a type that is the declared one or widens to it by the rule of the read
@@ -80,7 +88,7 @@ public final class ExternalViewDialectValidator {
         try {
             // Rewritten, not only analyzed: the rewrite checks privileges after it unnests subqueries, as for a read,
             // so the left operand of an IN subquery, which the analyzed plan keeps only in its apply node, is checked.
-            rewritten = new NereidsPlanner(statement).planWithLock(parsed, PhysicalProperties.ANY,
+            rewritten = new NereidsPlanner(statement).planWithLock(asViewBody(view, parsed), PhysicalProperties.ANY,
                     ExplainLevel.REWRITTEN_PLAN);
         } finally {
             statement.exchangeExternalViewQualifier(previous);
@@ -88,6 +96,19 @@ public final class ExternalViewDialectValidator {
         }
         checkDeclaredColumns(viewName, ConnectorColumnConverter.convertColumns(metadata.columns()),
                 rewritten.getOutput());
+    }
+
+    /**
+     * The query as a read of the view plans it: the body of a view below the query that reads the view, so that what
+     * the planner allows only in the outermost query is refused here as well. A subquery stands for the view: a view
+     * node would also check the caller's SELECT on the view itself, which this statement does not require, and the
+     * analysis does not enter the body of a view node.
+     */
+    private static LogicalPlan asViewBody(PluginDrivenExternalTable view, LogicalPlan query) {
+        // isQuery admitted a query, which parses into a result sink above its plan.
+        LogicalPlan body = (LogicalPlan) ((UnboundResultSink<?>) query).child();
+        return new UnboundResultSink<>(new LogicalProject<>(ImmutableList.of(new UnboundStar(ImmutableList.of())),
+                new LogicalSubQueryAlias<>(view.getName(), body)));
     }
 
     /** Checks the output of the query against the declared columns, as {@link #validate} describes. */
