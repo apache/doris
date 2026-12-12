@@ -26,7 +26,9 @@ import java.util.Objects;
  * dialect; {@link Operation#MODIFY} replaces the SQL of the one that has it, in place and keeping its stored dialect
  * spelling, and requires that one exists. Dialects compare case-insensitively ({@link java.util.Locale#ROOT}). The new
  * version keeps everything else of the current one: its schema, its default catalog and namespace, and the other
- * representations in their order. A MODIFY whose SQL equals the stored one writes no version.</p>
+ * representations in their order. A MODIFY whose SQL equals the stored one writes no version. When the view still
+ * keeps a version that differs from the new one only in its id and timestamp, such as after a MODIFY back to SQL it
+ * stored before, a connector whose format reuses such a version makes that one current again instead.</p>
  *
  * <p>{@code base} is the version the engine validated the SQL against, as {@link ConnectorViewOps#getViewMetadata}
  * read it, including its opaque {@link ConnectorViewMetadata.Version#revision() revision}. The connector writes the new
