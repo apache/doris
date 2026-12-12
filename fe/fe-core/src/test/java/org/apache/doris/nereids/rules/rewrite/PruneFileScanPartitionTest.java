@@ -360,7 +360,9 @@ public class PruneFileScanPartitionTest {
             Mockito.when(table.supportsConnectorPartitionPruning()).thenReturn(true);
             Mockito.when(table.supportInternalPartitionPruned()).thenReturn(true);
             Mockito.when(table.supportInternalPartitionPruned(Mockito.any())).thenReturn(true);
-            Mockito.when(table.getPartitionColumns(Mockito.any())).thenReturn(List.of(new Column("p", Type.INT)));
+            Column partitionColumn = new Column("p", Type.INT);
+            Mockito.when(table.getPartitionColumns(Mockito.any())).thenReturn(List.of(partitionColumn));
+            Mockito.when(table.getFullSchema(Mockito.any())).thenReturn(List.of(partitionColumn));
             Mockito.when(table.initSelectedPartitions(Mockito.any()))
                     .thenReturn(SelectedPartitions.DEFERRED_PARTITION_PRUNING);
             Mockito.doAnswer(invocation -> {

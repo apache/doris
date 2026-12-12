@@ -24,6 +24,7 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.authorization.DataMaskSpec;
 import org.apache.doris.authorization.RowFilterSpec;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.ColumnNames;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.MaterializedIndexMeta;
@@ -2153,6 +2154,9 @@ public class StatementContext implements Closeable {
         loadSnapshots(table, Optional.empty(), Optional.empty());
         Optional<MvccSnapshot> snapshot = getSnapshot(table);
         List<Column> columns = table.getPartitionColumns(snapshot);
+        // A name resolves against the full schema, which holds the partition columns (the connector appends them).
+        List<Column> fullSchema = columns.isEmpty() ? columns : table.getFullSchema(snapshot);
+        Preconditions.checkState(fullSchema != null, "Partition columns without a schema in %s", table.getName());
         for (Map.Entry<RelationId, Expression> entry : info.getInitialScanPredicates().entrySet()) {
             if (info.hasFilteredScanView(entry.getKey())) {
                 continue;
@@ -2170,8 +2174,10 @@ public class StatementContext implements Closeable {
                     return expression;
                 }
                 List<String> names = ((UnboundSlot) expression).getNameParts();
-                String name = names.get(names.size() - 1);
-                return columns.stream().filter(column -> column.getName().equalsIgnoreCase(name))
+                // Bind the name only when the column the analyzer will bind it to (ColumnNames) is a partition
+                // column: with a partition column σ and a data column ς, `ς` names the data column.
+                Column named = ColumnNames.find(fullSchema, names.get(names.size() - 1));
+                return columns.stream().filter(column -> named != null && column.getName().equals(named.getName()))
                         .findFirst().<Expression>map(column -> new SlotReference(column.getName(),
                                 DataType.fromCatalogType(column.getType()), column.isAllowNull()))
                         .orElse(expression);

@@ -103,6 +103,8 @@ import org.apache.doris.thrift.TUniqueId;
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.Mockito;
 
 import java.lang.reflect.InvocationTargetException;
@@ -141,6 +143,46 @@ public class StatementContextPartitionPredicateSafetyTest {
                     Mockito.any(), Mockito.any(), Mockito.eq(Set.of("p", "id")), Mockito.any());
             fixture.prune();
             Mockito.verify(fixture.table, Mockito.times(1)).applyPartitionFilterForScan(Mockito.any(), Mockito.any());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"kirmizi, kırmızı", "σ, ς"})
+    public void dataColumnEqualToAPartitionColumnOnlyIgnoringCaseIsNotPrefiltered(String partitionName,
+            String dataName) throws Exception {
+        // The two names are equal ignoring case but are different names: the analyzer binds h.<dataName> to the
+        // data column, so the pre-lock pass must not prune the partitions by its value. The connector prunes the
+        // ASCII key kirmizi through an HMS filter and σ through the partition names HMS lists.
+        try (Fixture fixture = new Fixture(Type.STRING, ordinaryUser(), List.of("x", "y"), "z", partitionName,
+                List.of(new Column(dataName, Type.STRING), new Column("id", Type.INT)))) {
+            fixture.listPartitionNamesFromHms();
+            fixture.bindMixedSql("select h.id from internal_catalog.db.i i cross join hive_catalog.db.h h"
+                    + " where h.`" + dataName + "` = 'z'", false);
+            LogicalFileScan selected = fixture.cascades.getRewritePlan().<LogicalFileScan>collectToList(
+                    LogicalFileScan.class::isInstance).get(0);
+            Assertions.assertEquals(Set.of(partitionName + "=x", partitionName + "=y"),
+                    selected.getSelectedPartitions().selectedPartitions.keySet());
+            Mockito.verify(fixture.table, Mockito.never()).applyPartitionFilterForScan(Mockito.any(), Mockito.any());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"kirmizi, KIRMIZI", "kirmizi, kırmızı", "σ, Σ"})
+    public void partitionColumnSpelledAnotherWayIsStillPrefiltered(String partitionName, String spelling)
+            throws Exception {
+        // KIRMIZI and Σ are the same names as kirmizi and σ; kırmızı is the same name as no column of this table,
+        // so it binds kirmizi ignoring case, as before.
+        try (Fixture fixture = new Fixture(Type.STRING, ordinaryUser(), List.of("x", "y"), "x", partitionName,
+                List.of(new Column("id", Type.INT)))) {
+            fixture.listPartitionNamesFromHms();
+            fixture.bindMixedSql("select h.id from internal_catalog.db.i i cross join hive_catalog.db.h h"
+                    + " where h.`" + spelling + "` = 'x'", false);
+            LogicalFileScan selected = fixture.cascades.getRewritePlan().<LogicalFileScan>collectToList(
+                    LogicalFileScan.class::isInstance).get(0);
+            Assertions.assertEquals(Set.of(partitionName + "=x"),
+                    selected.getSelectedPartitions().selectedPartitions.keySet());
+            Mockito.verify(fixture.table, Mockito.times(1)).applyPartitionFilterForScan(Mockito.any(), Mockito.any());
+            Mockito.verify(fixture.table, Mockito.never()).getNameToPartitionItemsForScan(Mockito.any());
         }
     }
 
@@ -660,9 +702,16 @@ public class StatementContextPartitionPredicateSafetyTest {
         private CascadesContext cascades;
         private UnboundRelation relation;
 
-        @SuppressWarnings("unchecked")
         private Fixture(Type type, UserIdentity user, List<String> values, String rawFilterValue) throws Exception {
-            column = new Column("p", type);
+            this(type, user, values, rawFilterValue, "p",
+                    type.equals(Type.STRING) ? List.of(new Column("id", Type.INT)) : List.of());
+        }
+
+        /** A table h whose schema is the partition column {@code partitionName} followed by {@code dataColumns}. */
+        @SuppressWarnings("unchecked")
+        private Fixture(Type type, UserIdentity user, List<String> values, String rawFilterValue,
+                String partitionName, List<Column> dataColumns) throws Exception {
+            column = new Column(partitionName, type);
             variables.setEnableFoldConstantByBe(false);
             variables.setEnableSqlCache(false);
             variables.enableBinarySearchFilteringPartitions = false;
@@ -692,7 +741,7 @@ public class StatementContextPartitionPredicateSafetyTest {
             Mockito.when(context.getStatementContext()).thenReturn(statement);
             context.setThreadLocalInfo();
             for (String value : values) {
-                full.put("p=" + value, new ListPartitionItem(List.of(
+                full.put(partitionName + "=" + value, new ListPartitionItem(List.of(
                         PartitionKey.createListPartitionKeyWithTypes(
                                 List.of(new PartitionValue(value)), List.of(column.getType()), true))));
             }
@@ -714,11 +763,10 @@ public class StatementContextPartitionPredicateSafetyTest {
             Mockito.when(table.supportInternalPartitionPruned()).thenReturn(true);
             Mockito.when(table.supportInternalPartitionPruned(Mockito.any())).thenReturn(true);
             Mockito.when(table.getPartitionColumns(Mockito.any())).thenReturn(List.of(column));
-            List<Column> schemaColumns = type.equals(Type.STRING)
-                    ? List.of(column, new Column("id", Type.INT)) : List.of(column);
+            List<Column> schemaColumns = ImmutableList.<Column>builder().add(column).addAll(dataColumns).build();
             Mockito.when(table.getFullSchema(Mockito.any())).thenReturn(schemaColumns);
             PluginDrivenSchemaCacheValue schema = new PluginDrivenSchemaCacheValue(
-                    schemaColumns, List.of(column), List.of("p"), Map.of());
+                    schemaColumns, List.of(column), List.of(partitionName), Map.of());
             Mockito.when(table.getSchemaCacheValue(Mockito.any())).thenReturn(Optional.of(schema));
             Mockito.when(table.initSchema()).thenAnswer(invocation -> {
                 Assertions.assertFalse(locked.get(), "schema revalidation must not hold internal locks");
@@ -735,7 +783,7 @@ public class StatementContextPartitionPredicateSafetyTest {
                 ConnectorExpression predicate = invocation.getArgument(1);
                 ConnectorFilteredPartitionView view = Mockito.mock(ConnectorFilteredPartitionView.class);
                 Mockito.when(view.getItems()).thenReturn(full.entrySet().stream()
-                        .filter(entry -> entry.getKey().equals("p=" + rawFilterValue))
+                        .filter(entry -> entry.getKey().equals(partitionName + "=" + rawFilterValue))
                         .collect(Collectors.toMap(Map.Entry::getKey, Map.Entry::getValue)));
                 Mockito.when(view.getFilterResult()).thenReturn(new FilterApplicationResult<>(
                         Mockito.mock(ConnectorTableHandle.class), predicate, false));
@@ -751,7 +799,8 @@ public class StatementContextPartitionPredicateSafetyTest {
                         .thenAnswer(invocation -> invocation.getArgument(0));
                 HiveConnectorMetadata metadata = new HiveConnectorMetadata(hms, properties, connectorContext);
                 HiveTableHandle handle = new HiveTableHandle.Builder("db", "h", HiveTableType.HIVE)
-                        .partitionKeyNames(List.of("p")).partitionKeyTypes(Map.of("p", "STRING")).build();
+                        .partitionKeyNames(List.of(partitionName)).partitionKeyTypes(Map.of(partitionName, "STRING"))
+                        .build();
                 ConnectorSession session = Mockito.mock(ConnectorSession.class);
                 Mockito.when(session.getStatementScope()).thenReturn(ConnectorStatementScope.NONE);
                 Mockito.when(hms.listPartitionsByFilter(Mockito.eq("db"), Mockito.eq("h"), Mockito.anyString()))
@@ -761,7 +810,7 @@ public class StatementContextPartitionPredicateSafetyTest {
                             List<HmsPartitionInfo> result = new ArrayList<>();
                             for (String value : values) {
                                 if (filter.contains(value)) {
-                                    result.add(new HmsPartitionInfo(List.of(value), "p=" + value,
+                                    result.add(new HmsPartitionInfo(List.of(value), partitionName + "=" + value,
                                             null, null, null, Map.of()));
                                 }
                             }
@@ -837,6 +886,23 @@ public class StatementContextPartitionPredicateSafetyTest {
 
         private ExternalTablePreloadInfo preload() {
             return statement.getExternalTablePreloadInfo(table.getId()).get();
+        }
+
+        /** HMS lists the partition names, which the connector prunes itself when a filter cannot name the key. */
+        private void listPartitionNamesFromHms() {
+            Mockito.when(hms.listPartitionNames("db", "h", -1)).thenAnswer(invocation -> {
+                Assertions.assertFalse(locked.get(), "HMS RPC must not hold internal locks");
+                return new ArrayList<>(full.keySet());
+            });
+            Mockito.when(hms.getExistingPartitionsWithStats(Mockito.eq("db"), Mockito.eq("h"), Mockito.anyList()))
+                    .thenCallRealMethod();
+            Mockito.when(hms.getExistingPartitions(Mockito.eq("db"), Mockito.eq("h"), Mockito.anyList()))
+                    .thenAnswer(invocation -> {
+                        List<String> names = invocation.getArgument(2);
+                        return names.stream().map(name -> new HmsPartitionInfo(
+                                List.of(name.substring(name.indexOf('=') + 1)), name, null, null, null, Map.of()))
+                                .collect(Collectors.toList());
+                    });
         }
 
         private LogicalFileScan scan() {

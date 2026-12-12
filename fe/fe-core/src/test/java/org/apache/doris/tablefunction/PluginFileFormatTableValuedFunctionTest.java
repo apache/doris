@@ -237,6 +237,30 @@ public class PluginFileFormatTableValuedFunctionTest {
                     () -> new S3TableValuedFunction(PROPERTIES));
             Assertions.assertTrue(e.getMessage().contains("Repeated lowercase column names: id"), e.getMessage());
         }
+        // σ is the lower case of Σ: the same name, whatever the default locale.
+        Mockito.when(metadata.getTableSchema(Mockito.any(), Mockito.eq(handle))).thenReturn(schemaOf("Σ", "σ"));
+        try (MockedStatic<S3Util> s3 = Mockito.mockStatic(S3Util.class)) {
+            NotSupportedException e = Assertions.assertThrows(NotSupportedException.class,
+                    () -> new S3TableValuedFunction(PROPERTIES));
+            Assertions.assertTrue(e.getMessage().contains("Repeated lowercase column names: σ"), e.getMessage());
+        }
+    }
+
+    @Test
+    public void columnsThatAreEqualIgnoringCaseButNamedApartAreKept() throws Exception {
+        // ς is equal to Σ ignoring case, but is its own lower case: a different name, so each column stays and each
+        // name finds its own column.
+        Mockito.when(metadata.getTableSchema(Mockito.any(), Mockito.eq(handle)))
+                .thenReturn(schemaOf("row_id", "Σ", "ς"));
+        try (MockedStatic<S3Util> s3 = Mockito.mockStatic(S3Util.class)) {
+            S3TableValuedFunction tvf = new S3TableValuedFunction(PROPERTIES);
+
+            Assertions.assertEquals(Arrays.asList("row_id", "Σ", "ς"),
+                    tvf.getTableColumns().stream().map(Column::getName).collect(Collectors.toList()));
+            Assertions.assertEquals("Σ", tvf.getTable().getColumn("Σ").getName());
+            Assertions.assertEquals("Σ", tvf.getTable().getColumn("σ").getName());
+            Assertions.assertEquals("ς", tvf.getTable().getColumn("ς").getName());
+        }
     }
 
     @Test
