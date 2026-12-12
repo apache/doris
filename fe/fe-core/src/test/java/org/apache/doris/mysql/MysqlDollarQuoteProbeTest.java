@@ -74,51 +74,100 @@ class MysqlDollarQuoteProbeTest {
 
     @Test
     void requiresExactBytesAtBothSteps() {
-        for (String suffix : List.of(" ", ";", "\0", "/*comment*/", ";select 1")) {
+        for (String invalid : List.of(VERSION + " ", VERSION + ";", VERSION + "\0", VERSION + "/*comment*/",
+                VERSION + ";select 1", " " + VERSION, "SELECT @@version_comment limit 1")) {
             MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
-            Assertions.assertFalse(send(probe, VERSION + suffix));
-            Assertions.assertFalse(send(probe, PROBE));
+            Assertions.assertFalse(send(probe, invalid));
+            Assertions.assertFalse(send(probe, PROBE), invalid);
+        }
+        for (String invalid : List.of("select $$ ", "select $$;", "select $$\0", "select $$/*comment*/",
+                "select $$;select 1", "SELECT $$", " select $$", "/*mysql*/ select $$", "select $$ FROM t")) {
+            MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
             Assertions.assertFalse(send(probe, VERSION));
-            Assertions.assertFalse(send(probe, PROBE + suffix));
+            Assertions.assertFalse(send(probe, invalid), invalid);
             Assertions.assertFalse(send(probe, PROBE));
         }
-        for (String text : List.of("SELECT $$", " select $$", "/*mysql*/ select $$", "select $$ FROM t")) {
-            MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
-            Assertions.assertFalse(send(probe, VERSION.toUpperCase(java.util.Locale.ROOT)));
-            Assertions.assertFalse(send(probe, PROBE));
-            Assertions.assertFalse(send(probe, VERSION));
-            Assertions.assertFalse(send(probe, text));
-            Assertions.assertFalse(send(probe, PROBE));
-        }
-        MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
-        Assertions.assertFalse(send(probe, "show tables"));
-        Assertions.assertFalse(send(probe, VERSION));
-        Assertions.assertTrue(send(probe, PROBE));
-        Assertions.assertFalse(send(probe, VERSION));
-        Assertions.assertFalse(send(probe, PROBE));
     }
 
     @Test
-    void onlyTheNextEligibleTextCommandCanConsumeTheProbe() {
-        for (MysqlCommand command : List.of(MysqlCommand.COM_PING, MysqlCommand.COM_STMT_PREPARE,
-                MysqlCommand.COM_CHANGE_USER, MysqlCommand.COM_RESET_CONNECTION)) {
-            MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
-            Assertions.assertFalse(send(probe, VERSION));
-            Assertions.assertFalse(probe.consume(command, payload(PROBE), CLI, false));
-            Assertions.assertFalse(send(probe, VERSION));
-            Assertions.assertFalse(send(probe, PROBE));
-        }
-        for (MysqlCommand command : List.of(MysqlCommand.COM_CHANGE_USER, MysqlCommand.COM_RESET_CONNECTION)) {
-            MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
-            Assertions.assertFalse(probe.consume(command, payload(""), CLI, false));
-            Assertions.assertFalse(send(probe, VERSION));
-            Assertions.assertFalse(send(probe, PROBE));
-        }
+    void onlyAnAdjacentBannerArmsTheProbe() {
         MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
-        Assertions.assertFalse(probe.consume(MysqlCommand.COM_QUERY, payload(VERSION), CLI, true));
-        Assertions.assertFalse(send(probe, PROBE));
         Assertions.assertFalse(send(probe, VERSION));
-        Assertions.assertFalse(probe.consume(MysqlCommand.COM_QUERY, payload(PROBE), client("8.0.45"), false));
+        Assertions.assertFalse(send(probe, VERSION));
+        Assertions.assertTrue(send(probe, PROBE));
+        assertClosed(probe);
+
+        probe = new MysqlDollarQuoteProbe();
+        Assertions.assertFalse(send(probe, VERSION));
+        Assertions.assertFalse(send(probe, "SET @a=1"));
+        Assertions.assertFalse(send(probe, PROBE));
+        assertClosed(probe);
+    }
+
+    @Test
+    void startupCommandsAllowANewBanner() {
+        for (String sql : List.of("show databases", "show tables", "SET NAMES utf8mb4", "SET @a=1;",
+                " \tsEt  @init_command = 1; \r\n", "SET SESSION query_timeout = 1", "set @@session.autocommit=1",
+                "SET SQL_SAFE_UPDATES=1,SQL_SELECT_LIMIT=1000,MAX_JOIN_SIZE=1000000", "SET time_zone = '+08:00'",
+                "use db", "  UsE \t db; ")) {
+            MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
+            Assertions.assertFalse(send(probe, sql));
+            Assertions.assertFalse(send(probe, VERSION));
+            Assertions.assertFalse(send(probe, sql));
+            Assertions.assertFalse(send(probe, VERSION));
+            Assertions.assertTrue(send(probe, PROBE), sql);
+        }
+        for (MysqlCommand command : List.of(MysqlCommand.COM_INIT_DB, MysqlCommand.COM_FIELD_LIST)) {
+            MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
+            Assertions.assertFalse(probe.consume(command, payload("db"), CLI, false));
+            Assertions.assertFalse(send(probe, VERSION));
+            Assertions.assertFalse(probe.consume(command, payload("db"), CLI, false));
+            Assertions.assertFalse(send(probe, VERSION));
+            Assertions.assertTrue(send(probe, PROBE));
+        }
+    }
+
+    @Test
+    void ordinarySqlPermanentlyClosesTheWindow() {
+        for (String sql : List.of("SELECT 1", PROBE, "SHOW DATABASES", "show tables;", "SET GLOBAL a=1",
+                "set @@GLOBAL.a=1", "SET PASSWORD = 'x'", "SET PROPERTY 'k' = 'v'", "SET TRANSACTION READ ONLY",
+                "SET @a=1, GLOBAL x=2", "SET @a=1, PASSWORD='x'", "SET @a=1; SELECT 1", "SET @a=1;;",
+                "SET @a=';'", "SETTING a=1", "SET", "SET  ;", "SET NAMES", "SET @a=", "SET @a=1\0",
+                "SET @a=1 /*x*/", "SET @a=1 -- x", "SET @a=1 # comment", "/*x*/ SET @a=1",
+                "USER db", "USE ;", "USE db; SELECT 1", "USE db\0", "use db -- comment", "USE db extra")) {
+            MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
+            Assertions.assertFalse(send(probe, sql), sql);
+            Assertions.assertFalse(send(probe, VERSION));
+            Assertions.assertFalse(send(probe, PROBE), sql);
+        }
+    }
+
+    @Test
+    void otherCommandsAndIneligibleConnectionsPermanentlyCloseTheWindow() {
+        for (boolean afterBanner : List.of(false, true)) {
+            for (MysqlCommand command : new MysqlCommand[] {MysqlCommand.COM_PING, MysqlCommand.COM_STMT_PREPARE,
+                    MysqlCommand.COM_CHANGE_USER, MysqlCommand.COM_RESET_CONNECTION, null}) {
+                MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
+                if (afterBanner) {
+                    Assertions.assertFalse(send(probe, VERSION));
+                }
+                Assertions.assertFalse(probe.consume(command, payload(PROBE), CLI, false));
+                assertClosed(probe);
+            }
+            for (boolean proxy : List.of(false, true)) {
+                MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
+                if (afterBanner) {
+                    Assertions.assertFalse(send(probe, VERSION));
+                }
+                Assertions.assertFalse(probe.consume(MysqlCommand.COM_QUERY, payload(afterBanner ? PROBE : VERSION),
+                        proxy ? CLI : client("8.0.45"), proxy));
+                assertClosed(probe);
+            }
+        }
+    }
+
+    private static void assertClosed(MysqlDollarQuoteProbe probe) {
+        Assertions.assertFalse(send(probe, VERSION));
         Assertions.assertFalse(send(probe, PROBE));
     }
 }

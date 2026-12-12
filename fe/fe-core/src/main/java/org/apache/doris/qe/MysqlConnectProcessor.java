@@ -45,6 +45,7 @@ import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundResultSink;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
+import org.apache.doris.nereids.parser.Dialect;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
@@ -442,18 +443,37 @@ public class MysqlConnectProcessor extends ConnectProcessor {
         if (!admitQuery(sql)) {
             return;
         }
-        // A plain SELECT is parsed with an UnboundResultSink at the root. An explicit refusal
-        // belongs to the ordinary SQL path, which reports and accounts for its original error.
-        if (StmtExecutor.isSqlAstBlocked(UnboundResultSink.class)) {
+        // Dialect plugins can change the SQL hash or produce a different root plan.
+        Dialect dialect = ctx.getSessionVariable().getSqlParseDialect();
+        Env env = Env.getCurrentEnv();
+        if ((dialect != null && !env.getPluginMgr().getActiveDialectPluginList(dialect).isEmpty())
+                || StmtExecutor.shouldDeferQueryToExecutor(ctx)
+                || StmtExecutor.isSqlAstBlocked(UnboundResultSink.class)) {
             executeAdmittedQuery(sql);
             return;
         }
         try {
-            Env.getCurrentEnv().getSqlBlockRuleMgr().matchSql(sql, PROBE_SQL_HASH, ctx.getQualifiedUser(), false);
+            StmtExecutor.syncJournalIfNeeded(ctx);
+        } catch (Exception e) {
+            // Re-entering normal execution here would repeat a failed sync and its timeout.
+            beginDollarQuoteProbe();
+            handleQueryException(e, sql, null, null);
+            return;
+        }
+        try {
+            env.getSqlBlockRuleMgr().matchSql(sql, PROBE_SQL_HASH, ctx.getQualifiedUser(), false);
         } catch (AnalysisException blocked) {
             executeAdmittedQuery(sql);
             return;
         }
+        beginDollarQuoteProbe();
+        // mysql_real_query() is not followed by mysql_store_result() for this probe.
+        // finishCommand must send a standalone OK, even a zero-row result set is unsafe here.
+        ctx.getState().setOk();
+        auditAfterExec(sql, null, null, true);
+    }
+
+    private void beginDollarQuoteProbe() {
         ctx.getProtocolAdapter().beforeStatement(ctx);
         ctx.setQueryId(UniqueIdUtils.fastUniqueId());
         ctx.setStmtId(0);
@@ -461,10 +481,6 @@ public class MysqlConnectProcessor extends ConnectProcessor {
         ctx.setEffectiveCloudCluster("");
         ctx.setSqlHash(PROBE_SQL_HASH);
         countRequest();
-        // mysql_real_query() is not followed by mysql_store_result() for this probe.
-        // finishCommand must send a standalone OK, even a zero-row result set is unsafe here.
-        ctx.getState().setOk();
-        auditAfterExec(sql, null, null, true);
     }
 
     private void dispatch() throws IOException {

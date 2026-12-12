@@ -25,6 +25,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.mysql.MysqlCapability;
@@ -32,16 +33,21 @@ import org.apache.doris.mysql.MysqlHandshakePacket;
 import org.apache.doris.mysql.authenticate.TestLogAppender;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.analyzer.UnboundResultSink;
+import org.apache.doris.nereids.parser.Dialect;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.plugin.AuditEvent;
+import org.apache.doris.plugin.DialectConverterPlugin;
+import org.apache.doris.plugin.PluginMgr;
 import org.apache.doris.qe.protocol.RecordingMysqlChannel;
 import org.apache.doris.qe.protocol.RecordingMysqlChannel.RecordedPacket;
 import org.apache.doris.utframe.TestWithFeService;
 
+import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -112,6 +118,34 @@ class MysqlConnectProcessorDollarQuoteTest extends TestWithFeService {
                 ctx.getState().getErrorMessage());
     }
 
+    private void assertProbeOk() throws Exception {
+        List<RecordedPacket> packets = query(PROBE);
+        Assertions.assertEquals(1, packets.size());
+        RecordedPacket ok = packets.get(0);
+        Assertions.assertEquals(1, ok.getSequenceId());
+        Assertions.assertTrue(ok.isFlushed());
+        Assertions.assertEquals(0, ok.getPayload()[0], ctx.getState().getErrorMessage());
+    }
+
+    @Test
+    void repeatedAndInterruptedBanners() throws Exception {
+        open(CLI);
+        query(VERSION);
+        query(VERSION);
+        assertProbeOk();
+
+        open(CLI);
+        query(VERSION);
+        query("SET SQL_SAFE_UPDATES=1");
+        query(VERSION);
+        assertProbeOk();
+
+        open(CLI);
+        query(VERSION);
+        query("SET @a=1");
+        assertErr(query(PROBE), "Unknown column '$$'");
+    }
+
     @Test
     void probeHasOneOkAndOneNonQueryAudit() throws Exception {
         open(CLI);
@@ -122,12 +156,7 @@ class MysqlConnectProcessorDollarQuoteTest extends TestWithFeService {
         long queries = MetricRepo.COUNTER_QUERY_ALL.getValue();
         long errors = MetricRepo.COUNTER_QUERY_ERR.getValue();
         try (TestLogAppender logs = TestLogAppender.attach(StmtExecutor.class)) {
-            List<RecordedPacket> packets = query(PROBE);
-            Assertions.assertEquals(1, packets.size());
-            RecordedPacket ok = packets.get(0);
-            Assertions.assertEquals(1, ok.getSequenceId());
-            Assertions.assertTrue(ok.isFlushed());
-            Assertions.assertEquals(0, ok.getPayload()[0]);
+            assertProbeOk();
             Assertions.assertFalse(logs.contains(Level.WARN, "Analyze failed"));
             Assertions.assertFalse(logs.contains(Level.WARN, "Nereids plan query failed"));
         }
@@ -159,7 +188,9 @@ class MysqlConnectProcessorDollarQuoteTest extends TestWithFeService {
     void reconnectAndOtherClientsKeepOrdinaryErrors() throws Exception {
         open(CLI);
         assertErr(query(PROBE), "Unknown column '$$'");
+        open(CLI);
         assertRow("SELECT 1", '1');
+        query(VERSION);
         assertErr(query(PROBE), "Unknown column '$$'");
         for (Map<String, String> other : List.of(Map.<String, String>of(),
                 Map.of("program_name", "mysql", "_client_name", "libmysql", "_client_version", "8.0.45"),
@@ -284,6 +315,177 @@ class MysqlConnectProcessorDollarQuoteTest extends TestWithFeService {
             rules.replayDrop(List.of(name));
             open(CLI);
             query("DROP USER IF EXISTS 'probe_rule_user'");
+        }
+    }
+
+    @Test
+    void dialectConversionUsesTheConvertedHashForBlocking() throws Exception {
+        open(CLI);
+        query(VERSION);
+        ctx.getSessionVariable().setSqlDialect("hive");
+        String converted = "SELECT $$";
+        DialectConverterPlugin plugin = Mockito.mock(DialectConverterPlugin.class);
+        Mockito.when(plugin.convertSql(PROBE, ctx.getSessionVariable())).thenReturn(converted);
+        PluginMgr plugins = Mockito.mock(PluginMgr.class);
+        Mockito.when(plugins.getActiveDialectPluginList(Dialect.HIVE)).thenReturn(List.of(plugin));
+        Env env = Mockito.spy(Env.getCurrentEnv());
+        Mockito.doReturn(plugins).when(env).getPluginMgr();
+        SqlBlockRuleMgr rules = env.getSqlBlockRuleMgr();
+        SqlBlockRule rule = new SqlBlockRule("converted_probe", "NULL", DigestUtils.md5Hex(converted),
+                0L, 0L, 0L, false, true, true);
+        rules.replayCreate(rule);
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            assertErr(query(PROBE), "sql block rule: converted_probe");
+            Mockito.verify(plugin).convertSql(PROBE, ctx.getSessionVariable());
+            Assertions.assertEquals(1L, rule.getBlockCount().getValue());
+            Assertions.assertEquals(DigestUtils.md5Hex(converted), ctx.getAuditEventBuilder().build().sqlHash);
+        } finally {
+            rules.replayDrop(List.of("converted_probe"));
+        }
+    }
+
+    @Test
+    void pluginPresenceDeterminesFallbackEvenForTheDefaultDialect() throws Exception {
+        PluginMgr plugins = Mockito.mock(PluginMgr.class);
+        DialectConverterPlugin plugin = Mockito.mock(DialectConverterPlugin.class);
+        Mockito.when(plugins.getActiveDialectPluginList(Dialect.DORIS)).thenReturn(List.of(plugin));
+        Env env = Mockito.spy(Env.getCurrentEnv());
+        Mockito.doReturn(plugins).when(env).getPluginMgr();
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            open(CLI);
+            query(VERSION);
+            assertErr(query(PROBE), "Unknown column '$$'");
+            Mockito.verify(plugin).parseSqlWithDialect(PROBE, ctx.getSessionVariable());
+
+            open(CLI);
+            ctx.getSessionVariable().setSqlDialect("spark2");
+            query(VERSION);
+            assertProbeOk();
+        }
+    }
+
+    // Keep the simulated FE role local to the request thread. Background services still see the real Env.
+    private MockedStatic<Env> asFollower(boolean canRead) {
+        Env follower = Mockito.spy(Env.getCurrentEnv());
+        Mockito.doReturn(false).when(follower).isMaster();
+        Mockito.doReturn(canRead).when(follower).canRead();
+        ctx.setEnv(follower);
+        MockedStatic<Env> current = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS);
+        current.when(Env::getCurrentEnv).thenReturn(follower);
+        return current;
+    }
+
+    @Test
+    void followerChecksRulesAfterJournalReplay() throws Exception {
+        open(CLI);
+        query(VERSION);
+        ctx.getSessionVariable().enableStrongConsistencyRead = true;
+        SqlBlockRuleMgr rules = Env.getCurrentEnv().getSqlBlockRuleMgr();
+        SqlBlockRule rule = new SqlBlockRule("replayed_probe", "NULL", HASH, 0L, 0L, 0L, false, true, true);
+        try (MockedStatic<Env> ignored = asFollower(true);
+                MockedConstruction<MasterOpExecutor> masters = Mockito.mockConstruction(MasterOpExecutor.class,
+                        (master, creation) -> Mockito.doAnswer(invocation -> {
+                            rules.replayCreate(rule);
+                            return null;
+                        }).when(master).syncJournal())) {
+            assertErr(query(PROBE), "sql block rule: replayed_probe");
+            Mockito.verify(masters.constructed().get(0)).syncJournal();
+            Assertions.assertEquals(1L, rule.getBlockCount().getValue());
+            Assertions.assertEquals("ERR", ctx.getAuditEventBuilder().build().state);
+        } finally {
+            rules.replayDrop(List.of("replayed_probe"));
+        }
+    }
+
+    @Test
+    void followerCanAnswerAfterSuccessfulSync() throws Exception {
+        open(CLI);
+        query(VERSION);
+        ctx.getSessionVariable().enableStrongConsistencyRead = true;
+        try (MockedStatic<Env> ignored = asFollower(true);
+                MockedConstruction<MasterOpExecutor> masters = Mockito.mockConstruction(MasterOpExecutor.class)) {
+            assertProbeOk();
+            Assertions.assertEquals(1, masters.constructed().size());
+            Mockito.verify(masters.constructed().get(0)).syncJournal();
+            Assertions.assertEquals("OK", ctx.getAuditEventBuilder().build().state);
+        }
+    }
+
+    @Test
+    void failedJournalSyncIsAuditedWithoutRetry() throws Exception {
+        open(CLI);
+        query(VERSION);
+        String bannerId = DebugUtil.printId(ctx.queryId());
+        ctx.getSessionVariable().enableStrongConsistencyRead = true;
+        long requests = MetricRepo.COUNTER_REQUEST_ALL.getValue();
+        try (MockedStatic<Env> ignored = asFollower(true);
+                MockedConstruction<MasterOpExecutor> masters = Mockito.mockConstruction(MasterOpExecutor.class,
+                        (master, creation) -> Mockito.doThrow(new Exception("journal sync failed"))
+                                .when(master).syncJournal())) {
+            assertErr(query(PROBE), "journal sync failed");
+            Assertions.assertEquals(1, masters.constructed().size());
+            Mockito.verify(masters.constructed().get(0)).syncJournal();
+            Assertions.assertEquals(requests + 1, MetricRepo.COUNTER_REQUEST_ALL.getValue());
+            AuditEvent event = ctx.getAuditEventBuilder().build();
+            Assertions.assertEquals("ERR", event.state);
+            Assertions.assertEquals(1105, event.errorCode);
+            Assertions.assertEquals(PROBE, event.stmt);
+            Assertions.assertEquals(HASH, event.sqlHash);
+            Assertions.assertEquals(0, event.stmtId);
+            Assertions.assertNotEquals(bannerId, event.queryId);
+            Assertions.assertEquals(4, new UUID(ctx.queryId().getHi(), ctx.queryId().getLo()).version());
+            Assertions.assertEquals(DebugUtil.printId(ctx.queryId()), event.queryId);
+        }
+    }
+
+    @Test
+    void followerDefersToNormalForwarding() throws Exception {
+        boolean originalForce = Config.force_forward_all_queries;
+        boolean originalDebug = Config.enable_debug_points;
+        String name = "StmtExecutor.forward_all_queries";
+        try {
+            Config.force_forward_all_queries = false;
+            Config.enable_debug_points = false;
+            assertForwarded(false, false);
+            assertForwarded(true, true);
+            Config.force_forward_all_queries = true;
+            assertForwarded(true, false);
+            Config.force_forward_all_queries = false;
+            Config.enable_debug_points = true;
+            DebugPointUtil.DebugPoint point = new DebugPointUtil.DebugPoint();
+            point.executeLimit = 1;
+            point.params.put("forwardAllQueries", "true");
+            DebugPointUtil.addDebugPoint(name, point);
+            assertForwarded(true, false);
+            Assertions.assertEquals(1, point.executeNum.get());
+        } finally {
+            DebugPointUtil.removeDebugPoint(name);
+            Config.enable_debug_points = originalDebug;
+            Config.force_forward_all_queries = originalForce;
+        }
+    }
+
+    private void assertForwarded(boolean canRead, boolean forceForward) throws Exception {
+        open(CLI);
+        query(VERSION);
+        ctx.getSessionVariable().forceForwardAllQueries = forceForward;
+        ctx.getSessionVariable().enableStrongConsistencyRead = true;
+        byte[] errorPacket = {(byte) 0xff, 0x51, 0x04, '#', 'H', 'Y', '0', '0', '0'};
+        try (MockedStatic<Env> ignored = asFollower(canRead);
+                MockedConstruction<MasterOpExecutor> masters = Mockito.mockConstruction(MasterOpExecutor.class,
+                        (master, creation) -> {
+                            Mockito.when(master.getProxyStatus()).thenReturn("ERR");
+                            Mockito.when(master.getStatusCode()).thenReturn(1105);
+                            Mockito.when(master.getOutputPacket()).thenReturn(ByteBuffer.wrap(errorPacket));
+                        })) {
+            List<RecordedPacket> packets = query(PROBE);
+            Assertions.assertEquals(1, masters.constructed().size());
+            Mockito.verify(masters.constructed().get(0)).execute();
+            Mockito.verify(masters.constructed().get(0), Mockito.never()).syncJournal();
+            Assertions.assertEquals(1, packets.size());
+            Assertions.assertArrayEquals(errorPacket, packets.get(0).getPayload());
         }
     }
 

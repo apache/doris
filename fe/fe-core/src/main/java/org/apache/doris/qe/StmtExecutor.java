@@ -531,29 +531,31 @@ public class StmtExecutor {
     }
 
     private boolean shouldForwardToMaster() {
-        if (Env.getCurrentEnv().isMaster()) {
+        if (!canForwardToMaster()) {
             return false;
         }
-
-        if (Config.enable_bdbje_debug_mode) {
-            return false;
-        }
-
-        // this is a query stmt, but this non-master FE can not read, forward it to master
-        if (isQuery() && !Env.getCurrentEnv().isMaster()
-                && (!Env.getCurrentEnv().canRead() || debugForwardAllQueries() || Config.force_forward_all_queries
-                        || context.getSessionVariable().isForceForwardAllQueries())) {
+        if (isQuery() && requiresQueryForwarding(context, false)) {
             return true;
         }
-
-        if (redirectStatus == null) {
-            return false;
-        } else {
-            return redirectStatus.isForwardToMaster();
-        }
+        return redirectStatus != null && redirectStatus.isForwardToMaster();
     }
 
-    private boolean debugForwardAllQueries() {
+    private static boolean canForwardToMaster() {
+        return !Env.getCurrentEnv().isMaster() && !Config.enable_bdbje_debug_mode;
+    }
+
+    // The MySQL startup probe is a known SELECT with no command redirect status.
+    static boolean shouldDeferQueryToExecutor(ConnectContext context) {
+        return canForwardToMaster() && requiresQueryForwarding(context, true);
+    }
+
+    private static boolean requiresQueryForwarding(ConnectContext context, boolean preflight) {
+        // Reading a limited debug point consumes it. Leave that decision to the real executor.
+        return !Env.getCurrentEnv().canRead() || (preflight ? Config.enable_debug_points : debugForwardAllQueries())
+                || Config.force_forward_all_queries || context.getSessionVariable().isForceForwardAllQueries();
+    }
+
+    private static boolean debugForwardAllQueries() {
         DebugPoint debugPoint = DebugPointUtil.getDebugPoint("StmtExecutor.forward_all_queries");
         return debugPoint != null && debugPoint.param("forwardAllQueries", false);
     }
