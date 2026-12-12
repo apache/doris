@@ -470,7 +470,7 @@ TEST_F(TestRle, SkipValuesAcrossRuns) {
     RleDecoder<uint8_t> decoder(buffer.data(), encoder.len(), 1);
     size_t cursor = 0;
     for (size_t row : {0, 7, 8, 103, 105, 239, 240, 493, 511}) {
-        decoder.SkipValues(row - cursor);
+        ASSERT_TRUE(decoder.SkipValues(row - cursor));
         uint8_t value = 0;
         ASSERT_TRUE(decoder.Get(&value));
         EXPECT_EQ(values[row], value);
@@ -478,6 +478,7 @@ TEST_F(TestRle, SkipValuesAcrossRuns) {
     }
     uint8_t value = 0;
     EXPECT_FALSE(decoder.Get(&value));
+    EXPECT_FALSE(decoder.SkipValues(1));
 }
 
 // Test Put(value, run_length) with various patterns

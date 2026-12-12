@@ -2980,8 +2980,9 @@ Status FileColumnIterator::_seek_to_pos_in_page(ParsedPage* page, ordinal_t offs
         return Status::OK();
     }
 
-    ordinal_t pos_in_data = offset_in_page;
-    if (_page.has_null) {
+    if (page->has_null) {
+        // Commit the bitmap cursor only after the data decoder has also reached the target.
+        auto null_decoder = page->null_decoder;
         ordinal_t offset_in_data = 0;
         ordinal_t skips = offset_in_page;
 
@@ -2991,15 +2992,19 @@ Status FileColumnIterator::_seek_to_pos_in_page(ParsedPage* page, ordinal_t offs
             offset_in_data = page->data_decoder->current_index();
         } else {
             // rewind null bitmap, and
-            page->null_decoder = RleDecoder<bool>((const uint8_t*)page->null_bitmap.data,
-                                                  cast_set<int>(page->null_bitmap.size), 1);
+            null_decoder = RleDecoder<bool>((const uint8_t*)page->null_bitmap.data,
+                                            cast_set<int>(page->null_bitmap.size), 1);
         }
 
-        auto skip_nulls = page->null_decoder.Skip(skips);
-        pos_in_data = offset_in_data + skips - skip_nulls;
+        size_t skip_nulls = 0;
+        RETURN_IF_CATCH_EXCEPTION(skip_nulls = null_decoder.Skip(skips));
+        RETURN_IF_ERROR(
+                page->data_decoder->seek_to_position_in_page(offset_in_data + skips - skip_nulls));
+        page->null_decoder = null_decoder;
+    } else {
+        RETURN_IF_ERROR(page->data_decoder->seek_to_position_in_page(offset_in_page));
     }
 
-    RETURN_IF_ERROR(page->data_decoder->seek_to_position_in_page(pos_in_data));
     page->offset_in_page = offset_in_page;
     return Status::OK();
 }

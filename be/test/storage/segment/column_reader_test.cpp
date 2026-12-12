@@ -63,6 +63,7 @@
 #include "storage/segment/column_writer.h"
 #include "storage/segment/mock/mock_segment.h"
 #include "storage/segment/read_ahead_file_column_iterator.h"
+#include "storage/segment/rle_page.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/variant/variant_column_reader.h"
 #include "storage/tablet/tablet_schema.h"
@@ -1569,6 +1570,28 @@ TEST_F(ColumnReaderTest, StructLazyMapReadAllowsDifferentChildOrdinals) {
         EXPECT_EQ(skipped_ptr->get_current_ordinal(), 0);
         EXPECT_EQ(active_ptr->get_current_ordinal(), 6);
         EXPECT_TRUE(active_ptr->read_ahead_batches.empty());
+    }
+}
+
+TEST_F(ColumnReaderTest, FailedBooleanSeekPreservesNullBitmapPosition) {
+    // Only row 0 is NULL. The data run has eight of the fifteen declared values.
+    const uint8_t bitmap[] = {5, 1, 0};
+    const uint8_t data[] = {15, 0, 0, 0, 5, 0x55};
+    constexpr auto type = FieldType::OLAP_FIELD_TYPE_BOOL;
+    for (int bitmap_size : {2, 3}) {
+        FileColumnIterator iterator(create_test_reader(true, 16, type));
+        auto* page = iterator.get_current_page();
+        page->has_null = true;
+        page->null_decoder = RleDecoder<bool>(bitmap, bitmap_size, 1);
+        page->data_decoder = std::make_unique<RlePageDecoder<type>>(Slice(data, sizeof(data)),
+                                                                    PageDecoderOptions {});
+        ASSERT_TRUE(page->data_decoder->init().ok());
+
+        // The shorter bitmap fails first. With the full bitmap the data seek fails.
+        EXPECT_TRUE(iterator._seek_to_pos_in_page(page, 10).is<ErrorCode::CORRUPTION>());
+        EXPECT_EQ(0, page->offset_in_page);
+        ASSERT_TRUE(iterator._seek_to_pos_in_page(page, 1).ok());
+        EXPECT_EQ(0, page->data_decoder->current_index());
     }
 }
 
