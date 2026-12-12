@@ -28,6 +28,8 @@
 #include "storage/segment/options.h"
 #include "storage/segment/page_decoder.h"
 #include "storage/segment/page_handle.h"
+#include "storage/segment/page_pointer.h"
+#include "storage/segment/sparse_page.h"
 #include "util/rle_encoding.h"
 
 namespace doris {
@@ -46,6 +48,14 @@ struct ParsedPage {
         page->page_handle = std::move(handle);
 
         auto null_size = footer.nullmap_size();
+        auto positions_size = footer.sparse_positions_size();
+        const auto layout = footer.sparse_layout();
+        if (static_cast<uint64_t>(null_size) + positions_size > body.size ||
+            (layout != DataPageFooterPB::NO_SPARSE_LAYOUT &&
+             (null_size != 0 || footer.num_values() > UINT32_MAX)) ||
+            (layout == DataPageFooterPB::NO_SPARSE_LAYOUT && positions_size != 0)) {
+            return Status::Corruption("Invalid sparse page footer");
+        }
         page->has_null = null_size > 0;
         page->null_bitmap = Slice(body.data + body.size - null_size, null_size);
 
@@ -54,11 +64,27 @@ struct ParsedPage {
                     RleDecoder<bool>((const uint8_t*)page->null_bitmap.data, null_size, 1);
         }
 
-        Slice data_slice(body.data, body.size - null_size);
-        PageDecoder* decoder;
-        RETURN_IF_ERROR(encoding->create_page_decoder(data_slice, opts, &decoder));
-        page->data_decoder.reset(decoder);
-        RETURN_IF_ERROR(page->data_decoder->init());
+        Slice positions(body.data + body.size - positions_size, positions_size);
+        Slice data_slice(body.data, body.size - null_size - positions_size);
+        if (layout == DataPageFooterPB::SPARSE_BOOL) {
+            if (encoding->type() != FieldType::OLAP_FIELD_TYPE_BOOL || !data_slice.empty()) {
+                return Status::Corruption("Sparse BOOL page has an unexpected type or payload");
+            }
+            RETURN_IF_ERROR(create_sparse_bool_decoder(
+                    positions, cast_set<uint32_t>(footer.num_values()), &page->data_decoder));
+        } else {
+            RETURN_IF_ERROR(encoding->create_page_decoder(data_slice, opts, page->data_decoder));
+            RETURN_IF_ERROR(page->data_decoder->init());
+        }
+        if (layout == DataPageFooterPB::SPARSE_NULL) {
+            page->sparse_null = true;
+            RETURN_IF_ERROR(page->sparse_positions.init(positions,
+                                                        cast_set<uint32_t>(footer.num_values())));
+            if (page->data_decoder->count() != page->sparse_positions.size()) {
+                return Status::Corruption("Sparse non-NULL position count differs from payload");
+            }
+            page->has_null = page->sparse_positions.size() != footer.num_values();
+        }
 
         if (encoding->encoding() == DICT_ENCODING) {
             auto dict_decoder = static_cast<BinaryDictPageDecoder*>(page->data_decoder.get());
@@ -83,7 +109,14 @@ struct ParsedPage {
     bool has_null;
     Slice null_bitmap;
     RleDecoder<bool> null_decoder;
+    bool sparse_null = false;
+    SparsePositions sparse_positions;
     std::unique_ptr<PageDecoder> data_decoder;
+
+    size_t next_null_run(bool* is_null, size_t limit) {
+        return sparse_null ? sparse_positions.next_run(is_null, limit)
+                           : null_decoder.GetNextRun(is_null, limit);
+    }
 
     // ordinal of the first value in this page
     ordinal_t first_ordinal = 0;
