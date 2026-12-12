@@ -22,6 +22,7 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_set>
+#include <utility>
 
 #include "cloud/cloud_tablet.h"
 #include "common/status.h"
@@ -35,7 +36,6 @@
 
 namespace doris {
 class OlapScanner;
-class ScanKeyMemory;
 class QueryCacheRuntime;
 struct QueryCacheInstanceDecision;
 } // namespace doris
@@ -160,12 +160,10 @@ private:
     bool _prepared = false;
     std::future<Status> _cloud_tablet_future;
     std::atomic_bool _sync_tablet = false;
-    // Declared before native key owners so its charge is released after they die.
-    std::shared_ptr<ScanKeyMemory> _scan_key_memory;
     std::vector<std::unique_ptr<doris::OlapScanRange>> _cond_ranges;
     OlapScanKeys _scan_keys;
-    // Enables accounting for native scan-key owners created after prefix intersection.
-    bool _has_string_prefix_range = false;
+    // Only used to tighten a terminal seek scope; never influences the point-key budget.
+    phmap::flat_hash_map<int, std::pair<std::string, std::string>> _slot_id_to_prefix_range;
     // If column id in this set, indicate that we need to read data after index filtering
     std::set<int32_t> _output_column_ids;
 

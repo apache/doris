@@ -18,7 +18,6 @@
 package org.apache.doris.planner;
 
 import org.apache.doris.analysis.BinaryPredicate;
-import org.apache.doris.analysis.DataSortInfo;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.InPredicate;
 import org.apache.doris.analysis.IntLiteral;
@@ -32,7 +31,6 @@ import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DiskInfo;
 import org.apache.doris.catalog.HashDistributionInfo;
-import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.LocalReplica;
 import org.apache.doris.catalog.LocalTablet;
 import org.apache.doris.catalog.MaterializedIndex;
@@ -44,7 +42,6 @@ import org.apache.doris.catalog.RangePartitionInfo;
 import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.Replica.ReplicaState;
 import org.apache.doris.catalog.SinglePartitionInfo;
-import org.apache.doris.catalog.TableProperty;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.info.TableNameInfo;
@@ -55,20 +52,14 @@ import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.nereids.exceptions.ParseException;
-import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.system.Backend;
-import org.apache.doris.thrift.TNormalizedOlapScanNode;
 import org.apache.doris.thrift.TOlapScanNode;
 import org.apache.doris.thrift.TPaloScanRange;
 import org.apache.doris.thrift.TPartitionBoundary;
-import org.apache.doris.thrift.TPlanNode;
-import org.apache.doris.thrift.TPrimitiveType;
 import org.apache.doris.thrift.TScanRange;
 import org.apache.doris.thrift.TScanRangeLocations;
-import org.apache.doris.thrift.TSortType;
-import org.apache.doris.thrift.TStorageType;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
@@ -91,62 +82,6 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 public class OlapScanNodeTest {
-    @Test
-    public void testRestoredZOrderScanAndCacheKeys() throws Exception {
-        for (TSortType sortType : List.of(TSortType.LEXICAL, TSortType.ZORDER)) {
-            Column k1 = new Column("k1", Type.INT, true, null, false, null, "");
-            Column k2 = new Column("k2", Type.INT, true, null, false, null, "");
-            List<Column> base = Lists.newArrayList(k1, k2);
-            List<Column> rollup = Lists.newArrayList(k2, k1);
-            OlapTable table = new OlapTable(1L, "prefix_keys", base, KeysType.DUP_KEYS,
-                    new SinglePartitionInfo(), new HashDistributionInfo(1, base));
-            table.setBaseIndexId(10L);
-            table.setIndexMeta(10L, "prefix_keys", base, 0, 0, (short) 2,
-                    TStorageType.COLUMN, KeysType.DUP_KEYS);
-            // Rollup physical layout is not recorded in catalog index metadata. It can
-            // inherit table-level ZORDER during cloud creation or partition recreation.
-            table.setIndexMeta(20L, "lexical_rollup", rollup, 0, 0, (short) 2,
-                    TStorageType.COLUMN, KeysType.DUP_KEYS);
-            TableProperty properties = new TableProperty(Maps.newHashMap(ImmutableMap.of(
-                    DataSortInfo.DATA_SORT_TYPE, sortType.name(), DataSortInfo.DATA_SORT_COL_NUM, "2")));
-            table.setTableProperty(GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(properties),
-                    TableProperty.class));
-            Assertions.assertEquals(sortType, table.getDataSortInfo().getSortType());
-            for (long selectedIndex : List.of(10L, 20L)) {
-                TupleDescriptor tuple = new TupleDescriptor(new TupleId(1));
-                tuple.setTable(table);
-                OlapScanNode scan = new OlapScanNode(new PlanNodeId(1), tuple, "prefixScan", ScanContext.EMPTY);
-                scan.setSelectedIndexInfo(selectedIndex, true, "");
-                TPlanNode plan = new TPlanNode();
-                scan.toThrift(plan);
-                TOlapScanNode node = plan.getOlapScanNode();
-                Assertions.assertEquals(2, node.getColumnsDescSize());
-                TNormalizedOlapScanNode normalized = new TNormalizedOlapScanNode();
-                var normalize = OlapScanNode.class.getDeclaredMethod("normalizeSchema", TNormalizedOlapScanNode.class);
-                normalize.setAccessible(true);
-                normalize.invoke(scan, normalized);
-                Assertions.assertEquals(node.getKeyColumnName(), normalized.getKeyColumnNames());
-                Assertions.assertEquals(node.getKeyColumnType(), normalized.getKeyColumnTypes());
-                TNormalizedOlapScanNode legacy = new TNormalizedOlapScanNode();
-                legacy.setKeyColumnNames(selectedIndex == 10L ? List.of("k1", "k2") : List.of("k2", "k1"));
-                legacy.setKeyColumnTypes(List.of(TPrimitiveType.INT, TPrimitiveType.INT));
-                if (sortType == TSortType.ZORDER) {
-                    Assertions.assertNotEquals(legacy, normalized);
-                } else {
-                    Assertions.assertEquals(legacy, normalized);
-                }
-                if (sortType == TSortType.ZORDER) {
-                    Assertions.assertTrue(node.getKeyColumnName().isEmpty());
-                    Assertions.assertTrue(node.getKeyColumnType().isEmpty());
-                } else {
-                    Assertions.assertEquals(selectedIndex == 10L ? List.of("k1", "k2") : List.of("k2", "k1"),
-                            node.getKeyColumnName());
-                    Assertions.assertEquals(List.of(TPrimitiveType.INT, TPrimitiveType.INT), node.getKeyColumnType());
-                }
-            }
-        }
-    }
-
     @Test
     public void testParseChangeTimestampRange() {
         DateTimeFormatter format = TimeUtils.getDatetimeFormatWithTimeZone();

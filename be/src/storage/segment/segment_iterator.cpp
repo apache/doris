@@ -596,8 +596,7 @@ Status SegmentIterator::_lazy_init(Block* block) {
     _init_row_bitmap_by_condition_cache();
 
     // z-order can not use prefix index
-    if (_segment->_tablet_schema->sort_type() != SortType::ZORDER &&
-        _segment->_tablet_schema->cluster_key_uids().empty()) {
+    if (_segment->_tablet_schema->supports_key_range_seek()) {
         RETURN_IF_ERROR(_get_row_ranges_by_keys());
     }
     RETURN_IF_ERROR(_get_row_ranges_by_column_conditions());
@@ -795,9 +794,7 @@ Status SegmentIterator::_get_row_ranges_by_keys() {
         return Status::OK();
     }
 
-    // Union ordinals directly: rebuilding RowRanges for each disjoint point copies
-    // 0 + 1 + ... + (N-1) intervals. Bitmap union also accepts overlapping/unsorted keys.
-    roaring::Roaring result_bitmap;
+    RowRanges result_ranges;
     for (auto& key_range : _opts.key_ranges) {
         rowid_t lower_rowid = 0;
         rowid_t upper_rowid = num_rows();
@@ -813,10 +810,11 @@ Status SegmentIterator::_get_row_ranges_by_keys() {
             RETURN_IF_ERROR(_lookup_ordinal(*key_range.lower_key, key_range.include_lower,
                                             upper_rowid, &lower_rowid));
         }
-        result_bitmap.addRange(lower_rowid, upper_rowid);
+        auto row_range = RowRanges::create_single(lower_rowid, upper_rowid);
+        RowRanges::ranges_union(result_ranges, row_range, &result_ranges);
     }
     size_t pre_size = _row_bitmap.cardinality();
-    _row_bitmap &= result_bitmap;
+    _row_bitmap &= RowRanges::ranges_to_roaring(result_ranges);
     _opts.stats->rows_key_range_filtered += (pre_size - _row_bitmap.cardinality());
 
     return Status::OK();

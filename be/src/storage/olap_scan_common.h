@@ -22,18 +22,15 @@
 #include <glog/logging.h>
 #include <stddef.h>
 
-#include <algorithm>
 #include <boost/container/detail/std_fwd.hpp>
 #include <boost/lexical_cast.hpp>
 #include <cstdint>
-#include <functional>
 #include <iterator>
 #include <limits>
 #include <memory>
 #include <set>
 #include <sstream>
 #include <string>
-#include <type_traits>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -42,7 +39,6 @@
 #include "common/status.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/data_type/primitive_type.h"
-#include "core/field.h"
 #include "core/type_limit.h"
 #include "core/types.h"
 #include "core/value/ipv4_value.h"
@@ -91,19 +87,6 @@ public:
     bool is_range_value_convertible() const;
 
     void convert_to_range_value();
-
-    struct RangeSplitPlan {
-        bool no_split = true;
-        int step_size = 0;
-        size_t count = 1;
-    };
-
-    // Called after convert_to_close_range; shared by reservation and materialization.
-    RangeSplitPlan get_range_split_plan(int32_t max_scan_key_num) const;
-
-    bool convert_to_avg_range_value(std::vector<OlapTuple>& begin_scan_keys,
-                                    std::vector<OlapTuple>& end_scan_keys, bool& begin_include,
-                                    bool& end_include, const RangeSplitPlan& plan);
 
     bool convert_to_avg_range_value(std::vector<OlapTuple>& begin_scan_keys,
                                     std::vector<OlapTuple>& end_scan_keys, bool& begin_include,
@@ -306,11 +289,9 @@ public:
     ///                           (can be erased from residual predicates).
     /// @param eos         [out]: true if the range is provably empty (no rows to scan).
     /// @param should_break[out]: true if the range cannot be encoded and we should stop.
-    /// @param reserve_memory optional admission hook for native owners; runs before tuple copies.
     template <PrimitiveType primitive_type>
     Status extend_scan_key(ColumnValueRange<primitive_type>& range, int32_t max_scan_key_num,
-                           bool* exact_value, bool* eos, bool* should_break,
-                           const std::function<Status(int64_t)>& reserve_memory = {});
+                           bool* exact_value, bool* eos, bool* should_break);
 
     /// Convert accumulated scan key pairs into OlapScanRange objects for the storage layer.
     Status get_key_range(std::vector<std::unique_ptr<OlapScanRange>>* key_range);
@@ -503,57 +484,11 @@ bool ColumnValueRange<primitive_type>::convert_to_close_range(
     return false;
 }
 
-// Closed ranges use the same step and pair count for budgeting and construction.
-// For [1, 10], cap=4 gives step=2 and four pairs, not necessarily cap pairs.
-template <PrimitiveType primitive_type>
-typename ColumnValueRange<primitive_type>::RangeSplitPlan
-ColumnValueRange<primitive_type>::get_range_split_plan(int32_t max_scan_key_num) const {
-    if constexpr (!_is_reject_split_type) {
-        if (Compare::greater(_low_value, _high_value) || max_scan_key_num == 1) {
-            // NULL-only and cap=1 each materialize just one pair, including NULL.
-            return {};
-        }
-        auto min_value = _low_value;
-        auto max_value = _high_value;
-        if constexpr (primitive_type == PrimitiveType::TYPE_DATE) {
-            min_value.set_type(TimeType::TIME_DATE);
-            max_value.set_type(TimeType::TIME_DATE);
-        }
-        auto cast = [](const CppType& value) {
-            if constexpr (primitive_type == PrimitiveType::TYPE_DATE ||
-                          primitive_type == PrimitiveType::TYPE_DATEV2) {
-                return value;
-            } else {
-                return (int128_t)value;
-            }
-        };
-        // IPv6/UUID distances can exceed signed int128 (e.g. the whole [0, 2^128-1]
-        // scope). Keep the native arithmetic domain until the large-step check below.
-        const auto distance = cast(max_value) - min_value;
-        const auto step = distance / max_scan_key_num;
-        // A whole BIGINT scope stays a single pair even with a very large cap.
-        if (step > (1 << 20)) {
-            return {};
-        }
-        return {false, cast_set<int>(step),
-                cast_set<size_t>(distance / (step + 1) + 1) + contain_null()};
-    }
-    return {};
-}
-
 // The return value indicates whether the split result is range or fixed value.
 template <PrimitiveType primitive_type>
 bool ColumnValueRange<primitive_type>::convert_to_avg_range_value(
         std::vector<OlapTuple>& begin_scan_keys, std::vector<OlapTuple>& end_scan_keys,
         bool& begin_include, bool& end_include, int32_t max_scan_key_num) {
-    return convert_to_avg_range_value(begin_scan_keys, end_scan_keys, begin_include, end_include,
-                                      get_range_split_plan(max_scan_key_num));
-}
-
-template <PrimitiveType primitive_type>
-bool ColumnValueRange<primitive_type>::convert_to_avg_range_value(
-        std::vector<OlapTuple>& begin_scan_keys, std::vector<OlapTuple>& end_scan_keys,
-        bool& begin_include, bool& end_include, const RangeSplitPlan& plan) {
     if constexpr (!_is_reject_split_type) {
         CppType min_value = get_range_min_value();
         CppType max_value = get_range_max_value();
@@ -584,9 +519,10 @@ bool ColumnValueRange<primitive_type>::convert_to_avg_range_value(
             }
             return true;
         };
-        if (plan.no_split) {
+        if (empty_range_only_null || max_scan_key_num == 1) {
             return no_split();
         }
+
         auto cast = [](const CppType& value) {
             if constexpr (primitive_type == PrimitiveType::TYPE_DATE ||
                           primitive_type == PrimitiveType::TYPE_DATEV2) {
@@ -595,8 +531,17 @@ bool ColumnValueRange<primitive_type>::convert_to_avg_range_value(
                 return (int128_t)value;
             }
         };
-        const int step_size = plan.step_size;
+
+        // When CppType is date, we can not convert it to integer number and calculate distance.
+        // In other case, we convert element to int128 to avoit overflow.
+        int128_t step_size_may_overflow = (cast(max_value) - min_value) / max_scan_key_num;
+
         constexpr size_t MAX_STEP_SIZE = 1 << 20;
+        // When the step size is too large, the range is easy to not really contain data.
+        if (step_size_may_overflow > MAX_STEP_SIZE) {
+            return no_split();
+        }
+        int step_size = cast_set<int>(step_size_may_overflow);
         int real_step_size = 0;
 
         // Add null key if contain null, must do after no_split check
@@ -925,8 +870,7 @@ void ColumnValueRange<primitive_type>::intersection(ColumnValueRange<primitive_t
 template <PrimitiveType primitive_type>
 Status OlapScanKeys::extend_scan_key(ColumnValueRange<primitive_type>& range,
                                      int32_t max_scan_key_num, bool* exact_value, bool* eos,
-                                     bool* should_break,
-                                     const std::function<Status(int64_t)>& reserve_memory) {
+                                     bool* should_break) {
     using ConstIterator = typename ColumnValueRange<primitive_type>::SetType::const_iterator;
 
     // 1. If the column's value range is empty (contradictory predicates, e.g. k1 > 10 AND k1 < 5),
@@ -943,61 +887,6 @@ Status OlapScanKeys::extend_scan_key(ColumnValueRange<primitive_type>& range,
     if (_has_range_value) {
         return Status::OK();
     }
-
-    auto reserve_for_extension = [&](size_t key_count, bool fixed_values) -> Status {
-        if (!reserve_memory) {
-            return Status::OK();
-        }
-        // Sum actual existing payloads. For {a, <65500 bytes>}, charging the
-        // longest string for every Cartesian key would invent native owners.
-        uint128_t base_bytes = 2 * sizeof(OlapTuple);
-        const size_t old_count = std::max<size_t>(_begin_scan_keys.size(), 1);
-        if (!_begin_scan_keys.empty()) {
-            base_bytes = 0;
-            auto add_tuple = [&](const OlapTuple& tuple) {
-                base_bytes += sizeof(OlapTuple) + 2 * tuple.size() * sizeof(Field);
-                for (size_t i = 0; i < tuple.size(); ++i) {
-                    const auto& field = tuple.get_field(i);
-                    if (is_string_type(field.get_type())) {
-                        base_bytes += 2 * (uint128_t(field.as_string_view().size()) + 1);
-                    }
-                }
-            };
-            for (const auto& tuple : _begin_scan_keys) {
-                add_tuple(tuple);
-            }
-            for (const auto& tuple : _end_scan_keys) {
-                add_tuple(tuple);
-            }
-        }
-        uint128_t bytes = base_bytes * (key_count / old_count) +
-                          uint128_t(key_count) * (4 * sizeof(Field) + sizeof(OlapScanRange));
-        if constexpr (std::is_same_v<typename ColumnValueRange<primitive_type>::CppType,
-                                     std::string>) {
-            if (fixed_values) {
-                uint128_t payload = 0;
-                for (const auto& value : range.get_fixed_value_set()) {
-                    payload += uint128_t(value.size()) + 1;
-                }
-                bytes += 4 * old_count * payload;
-            } else if (!Compare::less(*range.get_range_max_value_ptr(),
-                                      *range.get_range_min_value_ptr())) {
-                // NULL-only has no string bound; a nullable scope starts at NULL.
-                uint128_t payload = uint128_t(range.get_range_max_value_ptr()->size()) + 1;
-                if (!range.contain_null()) {
-                    payload += uint128_t(range.get_range_min_value_ptr()->size()) + 1;
-                }
-                bytes += 2 * key_count * payload;
-            }
-        }
-        // Builder + cond_ranges, vector growth and extension temporaries. This
-        // fixed headroom must not grow with cap/actual count or max/mean length.
-        bytes *= 4;
-        if (bytes > std::numeric_limits<int64_t>::max()) {
-            return Status::MemoryLimitExceeded("Scan key copy size overflows the memory budget");
-        }
-        return reserve_memory(static_cast<int64_t>(bytes));
-    };
 
     // 3. Overflow check: if fixed_value_count × existing_key_count > max_scan_key_num,
     //    Cartesian product would be too large.
@@ -1025,13 +914,10 @@ Status OlapScanKeys::extend_scan_key(ColumnValueRange<primitive_type>& range,
             *eos |= range.convert_to_close_range(_begin_scan_keys, _end_scan_keys, _begin_include,
                                                  _end_include);
 
-            if (!(*eos)) {
-                const auto plan = range.get_range_split_plan(max_scan_key_num);
-                RETURN_IF_ERROR(reserve_for_extension(plan.count, false));
-                if (range.convert_to_avg_range_value(_begin_scan_keys, _end_scan_keys,
-                                                     _begin_include, _end_include, plan)) {
-                    _has_range_value = true;
-                }
+            if (!(*eos) &&
+                range.convert_to_avg_range_value(_begin_scan_keys, _end_scan_keys, _begin_include,
+                                                 _end_include, max_scan_key_num)) {
+                _has_range_value = true;
             }
             return Status::OK();
         }
@@ -1041,18 +927,12 @@ Status OlapScanKeys::extend_scan_key(ColumnValueRange<primitive_type>& range,
     // 5. Actually extend scan keys with this column's values.
     // ====================================================================
 
-    const size_t key_count =
-            scan_keys_size * (range.is_fixed_value_range()
-                                      ? range.get_fixed_value_size() + range.contain_null()
-                                      : 1);
-    RETURN_IF_ERROR(reserve_for_extension(key_count, range.is_fixed_value_range()));
-
     if (range.is_fixed_value_range()) {
         // ---- 5a. Fixed values (IN / =): point lookup, begin == end per value. ----
         if (_begin_scan_keys.empty()) {
             // First column: create one key pair per fixed value.
             //   e.g. k1 IN (1, 2) → _begin=[(1),(2)]  _end=[(1),(2)]
-            const auto& fixed_value_set = range.get_fixed_value_set();
+            auto fixed_value_set = range.get_fixed_value_set();
             ConstIterator iter = fixed_value_set.begin();
 
             for (; iter != fixed_value_set.end(); ++iter) {
@@ -1072,7 +952,7 @@ Status OlapScanKeys::extend_scan_key(ColumnValueRange<primitive_type>& range,
             // Subsequent column: Cartesian product of existing keys × new fixed values.
             //   e.g. existing = [(1),(2)], k2 IN (10, 20)
             //     → [(1,10),(1,20),(2,10),(2,20)]
-            const auto& fixed_value_set = range.get_fixed_value_set();
+            auto fixed_value_set = range.get_fixed_value_set();
             size_t original_key_range_size = _begin_scan_keys.size();
 
             for (int i = 0; i < original_key_range_size; ++i) {

@@ -58,7 +58,14 @@ suite("test_short_key_string_prefix", "p0") {
     order_qt_nonkey "SELECT id,hex(k) FROM short_key_prefix_values WHERE starts_with(v,'abc')"
     order_qt_expr "SELECT id,hex(k) FROM short_key_prefix_values WHERE starts_with(concat(k,'x'),'abc')"
     order_qt_intersection "SELECT id,hex(k) FROM short_key_prefix_values WHERE k>='abc1' AND k<'abcY' AND k LIKE 'abc%tail'"
-    order_qt_fixed "SELECT id,hex(k) FROM short_key_prefix_values WHERE k IN ('abb','abc1','abcXtail','abd') AND starts_with(k,'abc')"
+    // Exceed the scan-key cap: the prefix can narrow the coalesced scope but
+    // must not turn it into more point seeks or replace the original IN filter.
+    sql "SET max_scan_key_num = 2"
+    try {
+        order_qt_fixed "SELECT id,hex(k) FROM short_key_prefix_values WHERE k IN ('abb','abc1','abcXtail','abd') AND starts_with(k,'abc')"
+    } finally {
+        sql "SET max_scan_key_num = default"
+    }
     order_qt_multiple "SELECT id,hex(k) FROM short_key_prefix_values WHERE starts_with(k,'abc') AND starts_with(k,'abc1')"
     order_qt_contradiction "SELECT id,hex(k) FROM short_key_prefix_values WHERE k>='abd' AND starts_with(k,'abc')"
     order_qt_null_intersection "SELECT id,hex(k) FROM short_key_prefix_values WHERE k IS NULL AND starts_with(k,'abc')"
@@ -85,6 +92,25 @@ suite("test_short_key_string_prefix", "p0") {
     sql "SET enable_query_cache = false"
     sql "SET enable_condition_cache = false"
     sql "SET enable_count_on_index_pushdown = false"
+    String unicodeToken = "prefix_unicode_${UUID.randomUUID()}"
+    order_qt_unicode_seek """/* ${unicodeToken} */ SELECT id,hex(k)
+        FROM short_key_prefix_values WHERE k LIKE 'é%'"""
+    checkProfileCounters(unicodeToken,['RowsKeyRangeFiltered'],[])
+
+    sql "DROP TABLE IF EXISTS short_key_prefix_mow"
+    sql """CREATE TABLE short_key_prefix_mow(k VARCHAR(32),id BIGINT)
+        UNIQUE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+        PROPERTIES('replication_num'='1','enable_unique_key_merge_on_write'='true',
+                   'disable_auto_compaction'='true')"""
+    sql """INSERT INTO short_key_prefix_mow SELECT
+        concat(element_at(['abb','abc','abd','zzz'],cast(number DIV 1024+1 AS INT)),
+               lpad(cast(number AS STRING),8,'0')),number FROM numbers('number'='4096')"""
+    sql "INSERT INTO short_key_prefix_mow VALUES ('abc00001024', 9000), ('abd00002048', 9001)"
+    sql "sync"
+    String mowToken = "prefix_mow_${UUID.randomUUID()}"
+    qt_mow """/* ${mowToken} */ SELECT COUNT(*),SUM(id),MIN(k),MAX(k)
+        FROM short_key_prefix_mow WHERE starts_with(k,'abc')"""
+    checkProfileCounters(mowToken,['RowsKeyRangeFiltered'],[])
     for (def item : [like: "k LIKE 'abc%'", suffix: "k LIKE 'abc%tail'",
                      starts: "starts_with(k,'abc')", explicit: "k>='abc' AND k<'abd'"]) {
         String token = "prefix_${UUID.randomUUID()}"
@@ -115,7 +141,21 @@ suite("test_short_key_string_prefix", "p0") {
     String compoundToken = "prefix_compound_${UUID.randomUUID()}"
     qt_compound """/* ${compoundToken} */ SELECT COUNT(*),SUM(id),MIN(k),MAX(k)
         FROM short_key_prefix_compound WHERE tenant=2 AND k LIKE 'abc%tail'"""
-    checkProfileCounters(compoundToken,['RowsKeyRangeFiltered'],[])
+    def compoundProfile = checkProfileCounters(compoundToken,['RowsKeyRangeFiltered'],[])
+    String tenantToken = "prefix_tenant_control_${UUID.randomUUID()}"
+    qt_compound_tenant """/* ${tenantToken} */ SELECT COUNT(*),SUM(id),MIN(k),MAX(k)
+        FROM short_key_prefix_compound WHERE tenant=2"""
+    def tenantProfile = checkProfileCounters(tenantToken,['RowsKeyRangeFiltered'],[])
+    // Profiles may include both merged and per-instance counters, so compare the
+    // largest reported count, not the sum of repeated values.
+    def keyRowsFiltered = { String profile ->
+        def values = (profile =~ /(?m)^\s*-\s*RowsKeyRangeFiltered:\s*([0-9,.]+)([KMB]?)(?:\s*\(([0-9,]+)\))?/)
+        values.collect { m ->
+            m[3] ? new BigDecimal(m[3].replace(',', '')) :
+                new BigDecimal(m[1].replace(',', '')) * (['K': 1000, 'M': 1000000, 'B': 1000000000][m[2]] ?: 1)
+        }.max()
+    }
+    assertTrue(keyRowsFiltered(compoundProfile) > keyRowsFiltered(tenantProfile))
     qt_compound_reference """SELECT COUNT(*),SUM(id),MIN(k),MAX(k)
         FROM short_key_prefix_compound WHERE id>=11264 AND id<12288 AND id%2=0"""
     qt_compound_starts """SELECT COUNT(*),SUM(id),MIN(k),MAX(k)
@@ -182,8 +222,8 @@ suite("test_short_key_string_prefix", "p0") {
         sql "SET enable_fold_constant_by_be = default"
     }
 
-    // A large split cap must not charge a whole BIGINT or NULL-only scope as
-    // a million pairs: both actually materialize just one pair before the suffix.
+    // A whole BIGINT or NULL-only leading scope leaves the suffix as a row filter,
+    // even with a large scan-key cap.
     sql "DROP TABLE IF EXISTS short_key_prefix_unsplit"
     sql """CREATE TABLE short_key_prefix_unsplit (k0 BIGINT NULL, k VARCHAR(16), id INT)
         DUPLICATE KEY(k0,k) DISTRIBUTED BY HASH(k0) BUCKETS 1
@@ -203,7 +243,7 @@ suite("test_short_key_string_prefix", "p0") {
     }
 
     // Wide unsigned128 leading keys must keep their single unsplit scope, with
-    // and without an inferred VARCHAR suffix range and query memory admission.
+    // and without an inferred VARCHAR suffix range.
     sql "DROP TABLE IF EXISTS short_key_prefix_ipv6"
     sql """CREATE TABLE short_key_prefix_ipv6 (k0 IPV6 NULL, k VARCHAR(16), id INT)
         DUPLICATE KEY(k0,k) DISTRIBUTED BY HASH(k0) BUCKETS 1

@@ -248,6 +248,12 @@
 5	616263587461696C
 6	6162635972657374
 
+-- !unicode_seek --
+12	C3A9636C616972
+
+-- !mow --
+1024	1580328	abc00001024	abc00002047
+
 -- !pages_like --
 4096	58718208	abc00012288tail	abc00016383other
 
@@ -274,6 +280,9 @@
 
 -- !compound --
 512	6028800	abc00011264tail	abc00012286tail
+
+-- !compound_tenant --
+8192	100659200	aaa00008192tail	zzz00016383other
 
 -- !compound_reference --
 512	6028800	abc00011264tail	abc00012286tail

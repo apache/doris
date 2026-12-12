@@ -45,7 +45,6 @@ namespace doris {
 
 struct OlapScanRange;
 class RuntimeProfile;
-class ScanKeyMemory;
 class RuntimeState;
 class TPaloScanRange;
 class TOlapScanNode;
@@ -115,7 +114,6 @@ protected:
     void _collect_profile_before_close() override;
 
 private:
-    Status _reserve_scan_key_memory(const std::vector<OlapScanRange*>& key_ranges);
     Status _init_tablet_reader_params(
             const std::vector<OlapScanRange*>& key_ranges,
             const phmap::flat_hash_map<int, std::vector<std::shared_ptr<ColumnPredicate>>>&
@@ -135,10 +133,6 @@ private:
 
     std::vector<OlapScanRange*> _key_ranges;
 
-    // ReaderParams and RowCursor retain copies even after close(). Release the charge
-    // only after both native owners are destroyed (also on unopened RF pruning),
-    // not when a worker merely finishes reading.
-    std::shared_ptr<ScanKeyMemory> _scan_key_memory;
     TabletReader::ReaderParams _tablet_reader_params;
     std::unique_ptr<TabletReader> _tablet_reader;
     std::optional<int64_t> _start_tso;
