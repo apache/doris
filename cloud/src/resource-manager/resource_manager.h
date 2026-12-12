@@ -230,13 +230,12 @@ public:
      * Returns the monotonic cache refresh sequence for instance_id (0 if never refreshed).
      * Serializes with refresh_mtx_ so callers observe any in-flight refresh_instance(id) update.
      */
-    virtual uint64_t get_instance_refresh_seq(const std::string& instance_id) const;
+    uint64_t get_instance_refresh_seq(const std::string& instance_id) const;
 
     /**
-     * Reclaims the refresh sequence entry for a physically removed instance if its current
-     * sequence still matches expected_seq.
+     * Reclaims the refresh sequence entry for a physically removed instance.
      */
-    virtual void retire_instance_refresh_seq(const std::string& instance_id, uint64_t expected_seq);
+    void retire_instance_refresh_seq(const std::string& instance_id);
 
     /**
      * Refreshes the cache of given instance from provided InstanceInfoPB. This process

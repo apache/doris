@@ -356,9 +356,13 @@ TxnErrorCode MetaServerInstanceWatcher::scan_and_notify_instance_updates(
 
     for (auto&& [id, state] : new_instance_kvs) {
         auto it = instance_kvs_.find(id);
-        uint64_t cur_seq = resource_manager_->get_instance_refresh_seq(id);
-        if (it == instance_kvs_.end() || it->second.raw_val != state.raw_val ||
-            it->second.refresh_seq != cur_seq) {
+        uint64_t cur_seq = 0;
+        bool need_refresh = (it == instance_kvs_.end() || it->second.raw_val != state.raw_val);
+        if (!need_refresh) {
+            cur_seq = resource_manager_->get_instance_refresh_seq(id);
+            need_refresh = (it->second.refresh_seq != cur_seq);
+        }
+        if (need_refresh) {
             // New instance, updated instance info, or cache updated outside the watcher
             // (e.g., local writer or REFRESH RPC).
             //
@@ -383,9 +387,9 @@ TxnErrorCode MetaServerInstanceWatcher::scan_and_notify_instance_updates(
         }
     }
 
-    for (const auto& [id, state] : instance_kvs_) {
+    for (const auto& [id, _] : instance_kvs_) {
         if (new_instance_kvs.find(id) == new_instance_kvs.end()) {
-            resource_manager_->retire_instance_refresh_seq(id, state.refresh_seq);
+            resource_manager_->retire_instance_refresh_seq(id);
         }
     }
 

@@ -1499,14 +1499,10 @@ uint64_t ResourceManager::get_instance_refresh_seq(const std::string& instance_i
     return it == instance_refresh_seq_.end() ? 0 : it->second;
 }
 
-void ResourceManager::retire_instance_refresh_seq(const std::string& instance_id,
-                                                  uint64_t expected_seq) {
+void ResourceManager::retire_instance_refresh_seq(const std::string& instance_id) {
     std::lock_guard<bthread::Mutex> refresh_lock(refresh_mtx_);
     std::lock_guard l(mtx_);
-    auto it = instance_refresh_seq_.find(instance_id);
-    if (it != instance_refresh_seq_.end() && it->second == expected_seq) {
-        instance_refresh_seq_.erase(it);
-    }
+    instance_refresh_seq_.erase(instance_id);
 }
 
 void ResourceManager::refresh_instance(const std::string& instance_id,

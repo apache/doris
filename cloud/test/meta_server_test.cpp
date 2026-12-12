@@ -603,6 +603,7 @@ TEST(MetaServerTest, InstanceWatcherABAAfterLocalRefresh) {
     sp->set_call_back("MetaServerInstanceWatcher::watch_instance:before_scan", [&](auto&&) {
         std::unique_lock<std::mutex> lock(mu);
         if (pause_round2) {
+            pause_round2 = false;
             round2_paused = true;
             cv.notify_all();
             barrier_waited_ok =
@@ -799,6 +800,11 @@ TEST(MetaServerTest, InstanceWatcherABAConcurrentRefreshInFlight) {
         std::unique_lock<std::mutex> lock(mu);
         ASSERT_TRUE(
                 cv.wait_for(lock, std::chrono::seconds(5), [&] { return watcher_at_seq_lock; }));
+        // Watcher must remain blocked on refresh_mtx_ while rpc_thread holds it; if
+        // get_instance_refresh_seq stopped taking refresh_mtx_, Round 2 would finish early.
+        ASSERT_FALSE(
+                cv.wait_for(lock, std::chrono::milliseconds(50), [&] { return scan_rounds >= 2; }))
+                << "Watcher completed Round 2 without waiting for in-flight refresh_mtx_";
         release_inflight = true;
         cv.notify_all();
     }
@@ -885,6 +891,13 @@ TEST(MetaServerTest, InstanceWatcherRetireRefreshSeqAndPredecessorInvalidation) 
     const uint64_t seq_before_delete = resource_mgr->get_instance_refresh_seq(inst_id);
     ASSERT_GT(seq_before_delete, 0);
 
+    // Simulate a REFRESH RPC bumping refresh_seq after the watcher baseline but before physical
+    // removal; retirement must still reclaim the entry instead of leaking it.
+    auto [ref_code, ref_msg] = resource_mgr->refresh_instance(inst_id);
+    ASSERT_EQ(ref_code, MetaServiceCode::OK) << ref_msg;
+    const uint64_t seq_after_refresh = resource_mgr->get_instance_refresh_seq(inst_id);
+    ASSERT_GT(seq_after_refresh, seq_before_delete);
+
     // Physically remove the instance key and bump watch_key.
     {
         std::unique_ptr<cloud::Transaction> txn;
@@ -905,5 +918,5 @@ TEST(MetaServerTest, InstanceWatcherRetireRefreshSeqAndPredecessorInvalidation) 
         std::unique_lock<std::mutex> lock(mu);
         ASSERT_TRUE(cv.wait_for(lock, std::chrono::seconds(5), [&] { return scan_rounds >= 3; }));
     }
-    EXPECT_GT(resource_mgr->get_instance_refresh_seq(inst_id), seq_before_delete);
+    EXPECT_GT(resource_mgr->get_instance_refresh_seq(inst_id), seq_after_refresh);
 }
