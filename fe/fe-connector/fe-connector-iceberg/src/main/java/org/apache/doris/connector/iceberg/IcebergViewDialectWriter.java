@@ -107,8 +107,10 @@ final class IcebergViewDialectWriter {
         try {
             operations.commit(base, updated);
         } catch (CommitFailedException e) {
+            // Says what this statement did, not the view's state: the commit is refused mostly because another writer
+            // advanced the view, and running the statement again validates against the version current then.
             throw new DorisConnectorException("Iceberg did not commit the new version of view " + viewName
-                    + ", which is unchanged: " + e.getMessage() + ". Run the statement again", e);
+                    + ", so this statement changed nothing: " + e.getMessage() + ". Run the statement again", e);
         } catch (CommitStateUnknownException e) {
             throw new DorisConnectorException("Cannot tell whether the new version of view " + viewName
                     + " was committed: " + e.getMessage() + ". Check its current version with SHOW VIEW DIALECTS "

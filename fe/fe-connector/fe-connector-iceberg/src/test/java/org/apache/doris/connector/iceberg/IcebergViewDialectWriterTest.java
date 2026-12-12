@@ -338,8 +338,10 @@ public class IcebergViewDialectWriterTest {
         DorisConnectorException e = Assertions.assertThrows(DorisConnectorException.class,
                 () -> metadata(ops, HMS_DIALECT).alterViewDialect(null, "db1", "v1",
                         change(Operation.ADD, DORIS_SQL, validated)));
+        // The message says what this statement did; the view itself moved on to Spark's version, checked below.
         Assertions.assertTrue(e.getMessage().startsWith("Iceberg did not commit the new version of view db1.v1, "
-                + "which is unchanged: Cannot commit to view db1.v1 metadata location from "), e.getMessage());
+                + "so this statement changed nothing: Cannot commit to view db1.v1 metadata location from "),
+                e.getMessage());
         Assertions.assertTrue(e.getMessage().endsWith(". Run the statement again"), e.getMessage());
         Assertions.assertEquals(1, commits.get());
         Assertions.assertEquals(List.of("spark: SELECT customer_id, 1 AS amount FROM orders"),
