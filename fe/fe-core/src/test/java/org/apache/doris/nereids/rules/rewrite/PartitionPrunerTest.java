@@ -24,6 +24,7 @@ import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.RangePartitionItem;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.CascadesContext;
@@ -54,11 +55,13 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.YearsAdd;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.YearsSub;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
+import org.apache.doris.nereids.trees.expressions.literal.DateV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.nereids.types.DateTimeV2Type;
+import org.apache.doris.nereids.types.DateV2Type;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.types.VarcharType;
@@ -577,6 +580,44 @@ public class PartitionPrunerTest extends TestWithFeService {
                 (Pair<Boolean, Boolean>) canBePrunedOutMethod.invoke(null, predicate, evaluator);
 
         Assertions.assertFalse(result.first);
+    }
+
+    /**
+     * The MIN_VALUE partition of a nullable DATE column holds the NULL rows. A range small enough to be
+     * expanded into literals must still keep it for {@code IS NULL}.
+     */
+    @Test
+    public void testIsNullKeepsExpandableMinValueDatePartition()
+            throws AnalysisException, InvocationTargetException, IllegalAccessException {
+        Column column = new Column("d", Type.DATEV2, false, null, true, null, "");
+        SlotReference nullableSlot = new SlotReference("d", DateV2Type.INSTANCE, true);
+        SlotReference notNullSlot = new SlotReference("d", DateV2Type.INSTANCE, false);
+        for (String upper : new String[] {"0000-01-02", "0000-01-08"}) {
+            PartitionKey lowerKey = PartitionKey.createPartitionKey(
+                    ImmutableList.of(new PartitionValue("0000-01-01")), ImmutableList.of(column));
+            PartitionKey upperKey = PartitionKey.createPartitionKey(
+                    ImmutableList.of(new PartitionValue(upper)), ImmutableList.of(column));
+            Assertions.assertTrue(lowerKey.isMinValue());
+            RangePartitionItem item = new RangePartitionItem(Range.closedOpen(lowerKey, upperKey));
+
+            Assertions.assertFalse(isPrunedOut(new IsNull(nullableSlot), nullableSlot, item), upper);
+            Assertions.assertFalse(isPrunedOut(new Not(new IsNull(nullableSlot)), nullableSlot, item), upper);
+            Assertions.assertTrue(isPrunedOut(
+                    new EqualTo(nullableSlot, new DateV2Literal("2024-01-01")), nullableSlot, item), upper);
+            Assertions.assertFalse(isPrunedOut(
+                    new EqualTo(nullableSlot, new DateV2Literal("0000-01-01")), nullableSlot, item), upper);
+            // A NOT NULL column has no NULL rows to keep.
+            Assertions.assertTrue(isPrunedOut(new IsNull(notNullSlot), notNullSlot, item), upper);
+        }
+    }
+
+    private boolean isPrunedOut(Expression predicate, Slot slot, RangePartitionItem item)
+            throws InvocationTargetException, IllegalAccessException {
+        OneRangePartitionEvaluator<String> evaluator = new OneRangePartitionEvaluator<>(
+                "p1", ImmutableList.of(slot), item, cascadesContext, 10);
+        Pair<Boolean, Boolean> result =
+                (Pair<Boolean, Boolean>) canBePrunedOutMethod.invoke(null, predicate, evaluator);
+        return result.first;
     }
 
     /**

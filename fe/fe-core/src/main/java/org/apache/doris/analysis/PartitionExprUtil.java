@@ -31,7 +31,9 @@ import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionOp;
 import org.apache.doris.thrift.TNullableStringLiteral;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Objects;
+import com.google.common.base.Preconditions;
 import com.google.common.collect.Maps;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -51,6 +53,8 @@ public class PartitionExprUtil {
     private static final Logger LOG = LogManager.getLogger(PartitionExprUtil.class);
     private static final PartitionExprUtil partitionExprUtil = new PartitionExprUtil();
     private static final int MAX_PARTITION_NAME_LENGTH = 50;
+    // exists in java.time's calendar but not in BE's, see plusSecondsInBeCalendar
+    private static final LocalDateTime YEAR_ZERO_LEAP_DAY = LocalDateTime.of(0, 2, 29, 0, 0);
 
     public static FunctionIntervalInfo getFunctionIntervalInfo(ArrayList<Expr> partitionExprs,
             PartitionType partitionType) throws AnalysisException {
@@ -116,15 +120,15 @@ public class PartitionExprUtil {
             case "month":
                 return beginTime.plusMonths(interval);
             case "week":
-                return beginTime.plusDays(interval * 7);
+                return plusSecondsInBeCalendar(beginTime, interval * 7 * 86400L);
             case "day":
-                return beginTime.plusDays(interval);
+                return plusSecondsInBeCalendar(beginTime, interval * 86400L);
             case "hour":
-                return beginTime.plusHours(interval);
+                return plusSecondsInBeCalendar(beginTime, interval * 3600L);
             case "minute":
-                return beginTime.plusMinutes(interval);
+                return plusSecondsInBeCalendar(beginTime, interval * 60L);
             case "second":
-                return beginTime.plusSeconds(interval);
+                return plusSecondsInBeCalendar(beginTime, interval);
             default:
                 break;
         }
@@ -148,9 +152,6 @@ public class PartitionExprUtil {
             ArrayList<String> curPartitionValues = new ArrayList<>();
             for (TNullableStringLiteral tStringLiteral : partitionValueList) {
                 if (tStringLiteral.is_null) {
-                    if (partitionType == PartitionType.RANGE) {
-                        throw new AnalysisException("Can't create partition for NULL Range");
-                    }
                     curPartitionValues.add(null);
                 } else {
                     curPartitionValues.add(tStringLiteral.value);
@@ -167,7 +168,9 @@ public class PartitionExprUtil {
             if (partitionType == PartitionType.RANGE) {
                 String beginTime = curPartitionValues.get(0); // have check range type size must be 1
                 Type partitionColumnType = partitionColumn.get(0).getType();
-                LiteralExpr beginDateTime = DateLiteralUtils.createLiteral(beginTime, partitionColumnType);
+                LiteralExpr beginDateTime = beginTime == null
+                        ? getNullRangeBegin(partitionColumnType)
+                        : DateLiteralUtils.createLiteral(beginTime, partitionColumnType);
                 LocalDateTime beginLocalDateTime = beginDateTime instanceof DateLiteral
                         ? ((DateLiteral) beginDateTime).getTimeFormatter()
                         : ((TimeStampNsLiteral) beginDateTime).toLocalDateTime();
@@ -178,7 +181,9 @@ public class PartitionExprUtil {
                 LocalDateTime rangeStart = isMinimumTimeStampNs(beginDateTime)
                         && "date_trunc".equals(intervalInfo.fnName)
                         ? dateTrunc(beginLocalDateTime, intervalInfo.timeUnit) : beginLocalDateTime;
-                LocalDateTime endLocalDateTime = getRangeEnd(rangeStart, intervalInfo);
+                LocalDateTime endLocalDateTime = isMinimumDate(beginDateTime, partitionColumnType)
+                        ? getFirstBoundaryAfterMinimum(intervalInfo)
+                        : getRangeEnd(rangeStart, intervalInfo);
                 LiteralExpr endDateTime = beginDateTime instanceof DateLiteral
                         ? new DateLiteral(endLocalDateTime, beginDateTime.getType())
                         : new TimeStampNsLiteral(endLocalDateTime);
@@ -246,6 +251,110 @@ public class PartitionExprUtil {
             result.put(partitionName, addPartitionClause);
         }
         return result;
+    }
+
+    /**
+     * The start of the range partition that holds NULL values of a nullable AUTO RANGE PARTITION column.
+     *
+     * <p>A range partition orders NULL below every value, so NULL belongs to the first range: the one that
+     * starts at the type's minimum (0000-01-01 for date types). A lower bound equal to MIN_VALUE reaches BE
+     * without a start key, which BE reads as "no lower bound", so the NULL rows route to that partition. It is
+     * the same partition a row holding the minimum value would create (for example p00000101000000), so the two
+     * never conflict. CREATE TABLE allows a nullable AUTO RANGE PARTITION column only for these date types.
+     */
+    private static LiteralExpr getNullRangeBegin(Type partitionColumnType) throws AnalysisException {
+        Preconditions.checkState(partitionColumnType.isDate() || partitionColumnType.isDateV2()
+                || partitionColumnType.isDatetime() || partitionColumnType.isDatetimeV2(),
+                "NULL value of AUTO RANGE PARTITION column type %s", partitionColumnType);
+        String minValue = (partitionColumnType.isDate() || partitionColumnType.isDateV2())
+                ? "0000-01-01" : "0000-01-01 00:00:00";
+        return DateLiteralUtils.createLiteral(minValue, partitionColumnType);
+    }
+
+    private static boolean isMinimumDate(LiteralExpr begin, Type partitionColumnType) {
+        return (partitionColumnType.isDate() || partitionColumnType.isDateV2()
+                || partitionColumnType.isDatetime() || partitionColumnType.isDatetimeV2())
+                && begin.isMinValue();
+    }
+
+    /**
+     * The end of the range partition that starts at the type's minimum 0000-01-01: the first boundary of the
+     * partition function's buckets after the minimum, as BE computes them.
+     *
+     * <p>BE routes a row by the partition function's value, and FE builds every other partition as
+     * [bucket start, bucket start + interval). The minimum is not always a bucket start: in BE's calendar
+     * 0000-01-01 is a Sunday, so date_trunc(.., 'week') cannot step back to a Monday and leaves it unchanged,
+     * while the first full week starts on 0000-01-02. date_floor and date_ceil count their buckets from
+     * 0001-01-01 00:00:00, so a multi-unit bucket need not start at 0000-01-01 either. Ending this partition
+     * at minimum + interval would then overlap the first bucket's partition and catch rows of that bucket,
+     * so it ends at that bucket's start instead. For the units whose buckets start at the minimum this is
+     * minimum + interval, as before.
+     */
+    @VisibleForTesting
+    static LocalDateTime getFirstBoundaryAfterMinimum(FunctionIntervalInfo intervalInfo)
+            throws AnalysisException {
+        // date_trunc's buckets are the one-unit buckets that date_floor counts from 0001-01-01 00:00:00.
+        long period = "date_trunc".equals(intervalInfo.fnName) ? 1L : intervalInfo.interval;
+        Preconditions.checkState(period > 0, "AUTO RANGE PARTITION interval %s", period);
+        String unit = intervalInfo.timeUnit;
+        if ("week".equals(unit)) {
+            unit = "day";
+            period *= 7;
+        } else if ("quarter".equals(unit)) {
+            unit = "month";
+            period *= 3;
+        }
+        // Units from the minimum 0000-01-01 to the bucket origin 0001-01-01. BE's calendar gives year 0
+        // 365 days (see plusSecondsInBeCalendar).
+        long unitsToOrigin;
+        long secondsPerUnit;
+        switch (unit) {
+            case "year":
+                unitsToOrigin = 1L;
+                secondsPerUnit = 0L;
+                break;
+            case "month":
+                unitsToOrigin = 12L;
+                secondsPerUnit = 0L;
+                break;
+            case "day":
+                unitsToOrigin = 365L;
+                secondsPerUnit = 86400L;
+                break;
+            case "hour":
+                unitsToOrigin = 365L * 24;
+                secondsPerUnit = 3600L;
+                break;
+            case "minute":
+                unitsToOrigin = 365L * 24 * 60;
+                secondsPerUnit = 60L;
+                break;
+            case "second":
+                unitsToOrigin = 365L * 24 * 60 * 60;
+                secondsPerUnit = 1L;
+                break;
+            default:
+                throw new AnalysisException("Unsupported AUTO RANGE PARTITION time unit: " + intervalInfo.timeUnit);
+        }
+        // Buckets start at origin - k * period. The first one after the minimum lies this many units after it,
+        // in [1, period].
+        long unitsAfterMinimum = unitsToOrigin - (unitsToOrigin - 1) / period * period;
+        if (secondsPerUnit == 0L) {
+            long months = "year".equals(unit) ? unitsAfterMinimum * 12 : unitsAfterMinimum;
+            return LocalDateTime.of(0, 1, 1, 0, 0).plusMonths(months);
+        }
+        return plusSecondsInBeCalendar(LocalDateTime.of(0, 1, 1, 0, 0), unitsAfterMinimum * secondsPerUnit);
+    }
+
+    /**
+     * {@code begin} plus {@code seconds}, counted in BE's calendar. java.time (proleptic Gregorian) makes year 0
+     * a leap year, but BE's calendar (calc_daynr, is_leap) gives it 365 days and no 0000-02-29, so BE never
+     * produces that date and its buckets after it start one day later than java.time counts. A range that
+     * crosses 0000-02-29 therefore ends a day later; every other date is the same in both calendars.
+     */
+    private static LocalDateTime plusSecondsInBeCalendar(LocalDateTime begin, long seconds) {
+        LocalDateTime end = begin.plusSeconds(seconds);
+        return begin.isBefore(YEAR_ZERO_LEAP_DAY) && !end.isBefore(YEAR_ZERO_LEAP_DAY) ? end.plusDays(1) : end;
     }
 
     private static PartitionKeyDesc createPartitionKeyDescWithRange(LiteralExpr beginDateTime,

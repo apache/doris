@@ -583,9 +583,15 @@ Status VRowDistribution::generate_rows_distribution(
             int result_idx = -1;
             // we just calc left range here. leave right to FE to avoid dup calc.
             RETURN_IF_ERROR(part_funcs[i]->execute(part_ctxs[i].get(), block.get(), &result_idx));
+            DCHECK(result_idx != -1);
+            // A function over constant arguments may return a const column, e.g. date_trunc over a
+            // single NULL row of a nullable AUTO RANGE PARTITION column. VOlapTablePartKeyComparator
+            // compares this column with the full columns of _partition_block, which a const column
+            // cannot do, so expand it like OlapTableBlockConvertor expands the slot columns.
+            block->get_by_position(result_idx).column =
+                    block->get_by_position(result_idx).column->convert_to_full_column_if_const();
 
             VLOG_DEBUG << "Partition-calculated block:\n" << block->dump_data(0, 1);
-            DCHECK(result_idx != -1);
 
             partition_cols_idx.push_back(cast_set<uint16_t>(result_idx));
             // Route TIMESTAMPTZ by the original instant: 20:00Z and its UTC day floor
