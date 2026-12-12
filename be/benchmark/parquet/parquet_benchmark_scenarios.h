@@ -42,6 +42,7 @@ enum class ReaderOperation {
     OPEN_TO_FIRST_BLOCK,
     FULL_SCAN,
     PREDICATE_SCAN,
+    PROJECTED_FIXED_WIDTH_FILTERS,
     COMPLEX_RESIDUAL_SCAN,
     LIMIT_1,
     LIMIT_1000
@@ -306,6 +307,19 @@ inline std::vector<ReaderScenario> reader_scenarios() {
             }
         }
     }
+    for (const auto type : {ValueType::INT32, ValueType::INT64, ValueType::FLOAT, ValueType::DOUBLE}) {
+        for (const int null_percent : {0, 10}) {
+            for (const int selectivity : {10, 50}) {
+                auto scenario = baseline;
+                scenario.operation = ReaderOperation::PROJECTED_FIXED_WIDTH_FILTERS;
+                scenario.null_percent = null_percent;
+                scenario.selectivity_percent = selectivity;
+                scenario.schema_width = 3;
+                scenario.value_type = type;
+                add(scenario);
+            }
+        }
+    }
     return scenarios;
 }
 
@@ -417,6 +431,8 @@ inline std::string to_string(ReaderOperation value) {
         return "predicate_scan";
     case ReaderOperation::COMPLEX_RESIDUAL_SCAN:
         return "complex_residual_scan";
+    case ReaderOperation::PROJECTED_FIXED_WIDTH_FILTERS:
+        return "projected_fixed_width_filters";
     case ReaderOperation::LIMIT_1:
         return "limit_1";
     case ReaderOperation::LIMIT_1000:
