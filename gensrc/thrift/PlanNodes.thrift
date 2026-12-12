@@ -567,6 +567,8 @@ struct TDeltaLakeFileDesc {
     2: optional TDeltaLakeDeletionVectorDesc deletion_vector
     3: optional TDeltaLakeSysTableBatch sys_table_batch
     4: optional TDeltaLakeCdfDesc cdf
+    // Log identity for position deletes. The storage path can be normalized or URI-decoded.
+    5: optional string original_file_path
 }
 
 // Deprecated: the associated external table read support has been removed.

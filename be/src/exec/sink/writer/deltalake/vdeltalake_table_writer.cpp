@@ -275,6 +275,12 @@ VDeltaLakeTableWriter::~VDeltaLakeTableWriter() {
 Status VDeltaLakeTableWriter::open(RuntimeState* state, RuntimeProfile* profile) {
     _state = state;
     RETURN_IF_ERROR(validate_external_file_report_ack(state->query_options()));
+    // A DELETE also has two output expressions. Matching the arity of a two-column
+    // destination does not make the operation and row ID a valid append payload.
+    if (_sink.__isset.write_mode && _sink.write_mode != TDeltaLakeWriteMode::APPEND) {
+        return Status::InvalidArgument("Delta Lake append writer cannot handle write mode {}",
+                                       static_cast<int>(_sink.write_mode));
+    }
     const auto& fields = _sink.write_schema.root_field.fields;
     if (_sink.output_path.empty() || _sink.original_output_path.empty() ||
         !_sink.__isset.file_type || fields.empty() || fields.size() != _exprs.size()) {

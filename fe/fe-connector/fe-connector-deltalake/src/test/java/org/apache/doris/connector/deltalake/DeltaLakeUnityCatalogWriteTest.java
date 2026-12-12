@@ -1023,6 +1023,25 @@ class DeltaLakeUnityCatalogWriteTest {
     }
 
     @Test
+    void managedCommitKeepsExplicitCdcAlongsideFileChangesBeforeBackfill() throws Exception {
+        var engine = DefaultEngine.create(new Configuration());
+        try (var uc = resolver();
+                var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext())) {
+            var creation = uc.createTable(engine, DeltaLakeDdlTest.table("t")
+                    .properties(Map.of("delta.enableChangeDataFeed", "true")).build()).orElseThrow();
+            appendManaged(connector, 1, false, false);
+            var base = uc.managedWriteSnapshot(engine, "db", "t", creation.reference(), Optional.empty(), c -> c);
+            var handle = new DeltaLakeTableHandle("db", "t", creation.reference(), base);
+            DeltaLakeDeleteActionsTest.publishMixed(engine, base, uc, handle);
+            Assertions.assertEquals(2, catalogVersion.get());
+            Assertions.assertFalse(Files.exists(logFile(2)));
+            String file = pending.stream().filter(entry -> entry.path("version").asInt() == 2)
+                    .findFirst().orElseThrow().path("file-name").asText();
+            DeltaLakeDeleteActionsTest.assertMixed(warehouse.resolve("table/_delta_log/_staged_commits").resolve(file));
+        }
+    }
+
+    @Test
     void managedCreateRatifiesAndRecoversAnUnpublishedCommitThenAdvertisesBackfill() throws Exception {
         try (var uc = resolver()) {
             uc.createTable(DefaultEngine.create(new Configuration()), DeltaLakeDdlTest.table("t").build());

@@ -714,6 +714,33 @@ struct TDeltaLakeColumnStats {
     3: optional map<string, string> max_values
 }
 
+enum TDeltaLakeWriteMode {
+    APPEND = 0,
+    DELETE_DV = 1,
+    DELETE_COW = 2,
+}
+
+enum TDeltaLakeCommitEntryType {
+    ADD_DATA_FILE = 0,
+    REMOVE_WHOLE_FILE = 1,
+    UPDATE_DELETION_VECTOR = 2,
+    ADD_CDC_FILE = 3,
+}
+
+// Keyed by the original AddFile.path in delete_target_files.
+struct TDeltaLakeDeleteTargetFile {
+    1: optional string original_file_path
+    2: optional string physical_file_path
+    3: optional i64 file_size
+    4: optional i64 num_records
+    5: optional list<string> partition_values
+    6: optional list<bool> partition_null_mask
+    7: optional PlanNodes.TDeltaLakeDeletionVectorDesc existing_deletion_vector
+    8: optional i64 base_row_id
+    9: optional i64 default_row_commit_version
+    10: optional i64 schema_id
+}
+
 struct TDeltaLakeCommitData {
     1: optional string file_path
     2: optional i64 row_count
@@ -723,6 +750,17 @@ struct TDeltaLakeCommitData {
     // Parallel to partition_values, distinguishing SQL NULL from an empty string.
     6: optional list<bool> partition_null_mask
     7: optional TDeltaLakeColumnStats column_stats
+    // Legacy append reports have no entry_type. A DELETE must identify every action.
+    8: optional TDeltaLakeCommitEntryType entry_type
+    // Source log path, never a newly created file owned by the writer.
+    9: optional string referenced_data_file_path
+    10: optional string dv_uuid_encoded
+    11: optional i32 dv_offset
+    12: optional i32 dv_size_in_bytes
+    13: optional i64 dv_cardinality
+    // Count new deletions once per source, even when several DV frames share file_path.
+    14: optional i64 affected_rows
+    15: optional i64 source_num_records
 }
 
 struct TDeltaLakeTableSink {
@@ -749,6 +787,15 @@ struct TDeltaLakeTableSink {
     21: optional i32 stats_string_prefix_length
     22: optional bool enable_variant_shredding
     23: optional map<string, string> variant_shredding_schemas
+    24: optional TDeltaLakeWriteMode write_mode
+    25: optional map<string, TDeltaLakeDeleteTargetFile> delete_target_files
+    26: optional i32 dv_random_prefix_length
+    27: optional PlanNodes.TFileScanRangeParams cow_scan_params
+    28: optional bool change_data_feed_enabled
+    29: optional string materialized_row_id_column_name
+    30: optional string materialized_row_commit_version_column_name
+    // DELETE leaves write_schema unset so even a stale, append-only writer rejects the sink.
+    31: optional ExternalTableSchema.TSchema cow_write_schema
 }
 
 struct TDataSink {
@@ -773,4 +820,6 @@ struct TDataSink {
   20: optional TIcebergMergeSink iceberg_merge_sink
   21: optional TPaimonTableSink paimon_table_sink
   22: optional TDeltaLakeTableSink deltalake_table_sink
+  // Checked before dispatch. Includes workers running scans independently of the sink.
+  1000: optional string required_worker_capability
 }

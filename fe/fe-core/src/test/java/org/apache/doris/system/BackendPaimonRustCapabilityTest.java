@@ -25,7 +25,30 @@ import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.Set;
+
 public class BackendPaimonRustCapabilityTest {
+    @Test
+    public void newCapabilitiesNeedAHeartbeatAndClearOnDowngradeOrFailure() {
+        Backend backend = new Backend(1, "127.0.0.1", 9050);
+        BackendHbResponse current = heartbeat();
+        current.setPaimonRustReaderSupported(true);
+        current.setConnectorCapabilities(Set.of("deltalake-delete"));
+        BackendHbResponse replay = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(current), BackendHbResponse.class);
+        Assertions.assertTrue(backend.handleHbResponse(replay, true));
+        Assertions.assertEquals(Set.of("paimon-rust-reader", "deltalake-delete"), backend.getConnectorCapabilities());
+        Backend restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(backend), Backend.class);
+        Assertions.assertEquals(Set.of("paimon-rust-reader"), restored.getConnectorCapabilities());
+
+        JsonObject legacy = GsonUtils.GSON.toJsonTree(current).getAsJsonObject();
+        legacy.remove("connectorCapabilities");
+        Assertions.assertTrue(backend.handleHbResponse(GsonUtils.GSON.fromJson(legacy, BackendHbResponse.class), true));
+        Assertions.assertEquals(Set.of("paimon-rust-reader"), backend.getConnectorCapabilities());
+        Assertions.assertTrue(backend.handleHbResponse(current, false));
+        backend.handleHbResponse(new BackendHbResponse(1, "127.0.0.1", 1000, "unavailable"), false);
+        Assertions.assertFalse(backend.getConnectorCapabilities().contains("deltalake-delete"));
+    }
+
     @Test
     public void testCapabilitySurvivesHeartbeatReplayAndBackendImage() {
         Backend backend = new Backend(1, "127.0.0.1", 9050);

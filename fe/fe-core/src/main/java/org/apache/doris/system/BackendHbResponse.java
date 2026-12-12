@@ -22,6 +22,8 @@ import org.apache.doris.resource.Tag;
 
 import com.google.gson.annotations.SerializedName;
 
+import java.util.Set;
+
 /**
  * Backend heartbeat response contains Backend's be port, http port and brpc port
  */
@@ -53,6 +55,8 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
     private long beMemory = 0;
     @SerializedName("supportsPaimonRustReader")
     private boolean supportsPaimonRustReader;
+    @SerializedName("connectorCapabilities")
+    private Set<String> connectorCapabilities = Set.of();
 
     public BackendHbResponse() {
         super(HeartbeatResponse.Type.BACKEND);
@@ -160,6 +164,14 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
 
     public void setPaimonRustReaderSupported(boolean supported) {
         this.supportsPaimonRustReader = supported;
+    }
+
+    public Set<String> getConnectorCapabilities() {
+        return connectorCapabilities;
+    }
+
+    public void setConnectorCapabilities(Set<String> capabilities) {
+        connectorCapabilities = Set.copyOf(capabilities);
     }
 
     @Override

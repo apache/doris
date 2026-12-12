@@ -41,6 +41,7 @@ import org.apache.doris.thrift.TStorageMedium;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.gson.annotations.SerializedName;
@@ -152,6 +153,8 @@ public class Backend implements Writable {
     private long beMemory = 0;
     @SerializedName("supportsPaimonRustReader")
     private volatile boolean supportsPaimonRustReader;
+    // An image may predate a BE replacement. Only a heartbeat can authorize a new wire format.
+    private transient volatile Set<String> connectorCapabilities = Set.of();
     // from config::pipeline_executor_size , default equal cpuCores
     @SerializedName("pipelineExecutorSize")
     private int pipelineExecutorSize = 1;
@@ -270,8 +273,12 @@ public class Backend implements Writable {
 
     /** Connector-facing capabilities reported by this backend. */
     public Set<String> getConnectorCapabilities() {
-        return supportsPaimonRustReader
-                ? Collections.singleton("paimon-rust-reader") : Collections.emptySet();
+        Set<String> advertised = connectorCapabilities;
+        if (!supportsPaimonRustReader) {
+            return advertised;
+        }
+        return advertised.isEmpty() ? Collections.singleton("paimon-rust-reader")
+                : ImmutableSet.<String>builder().addAll(advertised).add("paimon-rust-reader").build();
     }
 
     public int getBePort() {
@@ -888,6 +895,11 @@ public class Backend implements Writable {
     public boolean handleHbResponse(BackendHbResponse hbResponse, boolean isReplay) {
         boolean isChanged = false;
         if (hbResponse.getStatus() == HbStatus.OK) {
+            // Replace rather than merge: a legacy heartbeat after a downgrade advertises nothing.
+            if (!connectorCapabilities.equals(hbResponse.getConnectorCapabilities())) {
+                connectorCapabilities = Set.copyOf(hbResponse.getConnectorCapabilities());
+                isChanged = true;
+            }
             // An absent capability also clears support after a downgrade or legacy heartbeat replay.
             if (supportsPaimonRustReader != hbResponse.isPaimonRustReaderSupported()) {
                 isChanged = true;
@@ -975,6 +987,7 @@ public class Backend implements Writable {
             }
         } else {
             // for a bad BackendHbResponse, its hbTime is last succ hbTime, not this hbTime
+            connectorCapabilities = Set.of();
             if (hbResponse.getHbTime() > 0) {
                 this.lastUpdateMs = hbResponse.getHbTime();
             }

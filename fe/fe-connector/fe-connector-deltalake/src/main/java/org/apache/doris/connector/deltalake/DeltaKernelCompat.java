@@ -59,6 +59,7 @@ import io.delta.kernel.internal.InternalScanFileUtils;
 import io.delta.kernel.internal.SnapshotImpl;
 import io.delta.kernel.internal.TableConfig;
 import io.delta.kernel.internal.TransactionImpl;
+import io.delta.kernel.internal.actions.AddCDCFile;
 import io.delta.kernel.internal.actions.AddFile;
 import io.delta.kernel.internal.actions.DeletionVectorDescriptor;
 import io.delta.kernel.internal.actions.DomainMetadata;
@@ -155,6 +156,10 @@ final class DeltaKernelCompat {
     private static final StructType OVERWRITE_CHANGES = new StructType()
             .add("add", AddFile.FULL_SCHEMA).add("remove", RemoveFile.FULL_SCHEMA)
             .add("protocol", Protocol.FULL_SCHEMA).add("metaData", Metadata.FULL_SCHEMA);
+    // Kernel 4.4.1 declares cdc as an empty struct in SingleAction. Its JSON writer uses the
+    // parent's schema, so a populated child alone would publish {"cdc":{}}.
+    private static final StructType CDC_FILE = AddCDCFile.FULL_SCHEMA.add("dataChange", BooleanType.BOOLEAN, false);
+    private static final StructType CDC_ACTION = new StructType().add("cdc", CDC_FILE);
     private static final Logger LOG = LogManager.getLogger(DeltaKernelCompat.class);
     static final String ENGINE_INFO = "Apache Doris";
     private static final int MAX_ALTER_RETRIES = 3;
@@ -847,6 +852,15 @@ final class DeltaKernelCompat {
     static CommitRange filesystemCommitRange(Engine engine, String path, long from, long through) {
         return TableManager.loadCommitRange(path, CommitBoundary.atVersion(from))
                 .withEndBoundary(CommitBoundary.atVersion(through)).build(engine);
+    }
+
+    static Row cdcAction(String path, Map<String, String> partitionValues, long size) {
+        Row file = new GenericRow(CDC_FILE, Map.of(
+                CDC_FILE.indexOf("path"), path,
+                CDC_FILE.indexOf("partitionValues"), VectorUtils.stringStringMapValue(partitionValues),
+                CDC_FILE.indexOf("size"), size,
+                CDC_FILE.indexOf("dataChange"), false));
+        return new GenericRow(CDC_ACTION, Map.of(0, file));
     }
 
     static WriteAttempt prepareWrite(Engine engine, Snapshot base, Committer committer,

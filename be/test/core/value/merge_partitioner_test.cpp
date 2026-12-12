@@ -303,6 +303,33 @@ TEST_F(MergePartitionerTest, TestInsertDeleteUpdatePartitioning) {
     ASSERT_TRUE(partitioner.close(&_state).ok());
 }
 
+TEST_F(MergePartitionerTest, PositionDeleteRoutesSplitAndRepeatedRowsToOneWriter) {
+    auto info = _make_base_merge_info(true);
+    info.__set_delete_partition_exprs(
+            {_make_slot_ref_expr(_row_id_slot_id, _tuple_id, TYPE_STRING)});
+    for (bool new_hash : {false, true}) {
+        MergePartitioner partitioner(17, info, new_hash);
+        ASSERT_TRUE(partitioner.init({}).ok());
+        ASSERT_TRUE(partitioner.prepare(&_state, *_row_desc).ok());
+        ASSERT_TRUE(partitioner.open(&_state).ok());
+
+        // Two splits from the same file, with one target row repeated by a join.
+        const std::string file = "day=a%2Fb/part-1.parquet";
+        Block first = _build_block({2, 2}, {file, file}, {0, 6}, {0, 0}, {"", ""});
+        ASSERT_TRUE(partitioner.do_partitioning(&_state, &first).ok());
+        const auto writer = partitioner.get_channel_ids()[0];
+        EXPECT_EQ(writer, partitioner.get_channel_ids()[1]);
+        Block other = _build_block({2, 2, 2}, {file, file, file}, {6, 8000, 1LL << 33}, {0, 0, 0},
+                                   {"", "", ""});
+        ASSERT_TRUE(partitioner.do_partitioning(&_state, &other).ok());
+        ASSERT_EQ(3, partitioner.get_channel_ids().size());
+        for (auto channel : partitioner.get_channel_ids()) {
+            EXPECT_EQ(writer, channel);
+        }
+        ASSERT_TRUE(partitioner.close(&_state).ok());
+    }
+}
+
 TEST_F(MergePartitionerTest, TestMissingInsertPartitionExprs) {
     TMergePartitionInfo merge_info = _make_base_merge_info(false);
 

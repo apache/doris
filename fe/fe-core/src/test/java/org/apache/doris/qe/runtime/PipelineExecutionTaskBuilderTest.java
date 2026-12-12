@@ -33,11 +33,14 @@ import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.rpc.BackendServiceProxy.BackendRpcTarget;
 import org.apache.doris.rpc.OssBackendServiceClientChannelProvider;
 import org.apache.doris.system.Backend;
+import org.apache.doris.thrift.TDataSink;
+import org.apache.doris.thrift.TDataSinkType;
 import org.apache.doris.thrift.TDetailedReportParams;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TPipelineFragmentParams;
 import org.apache.doris.thrift.TPipelineFragmentParamsList;
 import org.apache.doris.thrift.TPipelineInstanceParams;
+import org.apache.doris.thrift.TPlanFragment;
 import org.apache.doris.thrift.TQueryProfile;
 import org.apache.doris.thrift.TRuntimeProfileNode;
 import org.apache.doris.thrift.TRuntimeProfileTree;
@@ -56,8 +59,34 @@ import org.mockito.Mockito;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 
 class PipelineExecutionTaskBuilderTest {
+    @Test
+    void sinkCapabilityMustCoverIndependentScanWorkers() {
+        Backend scan = Mockito.mock(Backend.class);
+        Backend sink = Mockito.mock(Backend.class);
+        Mockito.when(scan.getId()).thenReturn(1L);
+        Mockito.when(sink.getId()).thenReturn(2L);
+        String capability = "deltalake-delete";
+        TDataSink output = new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK);
+        TPipelineFragmentParamsList write = createFragmentParamsList(1);
+        write.getParamsList().get(0).setFragment(new TPlanFragment().setOutputSink(output));
+        Map<DistributedPlanWorker, TPipelineFragmentParamsList> workers = Map.of(
+                new BackendWorker(InternalCatalog.INTERNAL_CATALOG_ID, scan), createFragmentParamsList(2),
+                new BackendWorker(InternalCatalog.INTERNAL_CATALOG_ID, sink), write);
+        PipelineExecutionTaskBuilder.checkWorkerCapabilities(workers);
+        output.setRequiredWorkerCapability(capability);
+        Mockito.when(sink.getConnectorCapabilities()).thenReturn(Set.of(capability));
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> PipelineExecutionTaskBuilder.checkWorkerCapabilities(workers));
+        Mockito.when(scan.getConnectorCapabilities()).thenReturn(Set.of(capability));
+        PipelineExecutionTaskBuilder.checkWorkerCapabilities(workers);
+        Mockito.when(sink.getConnectorCapabilities()).thenReturn(Set.of());
+        Assertions.assertThrows(IllegalStateException.class,
+                () -> PipelineExecutionTaskBuilder.checkWorkerCapabilities(workers));
+    }
+
     private static CoordinatorContext contextWithTargets() {
         CoordinatorContext context = Mockito.mock(CoordinatorContext.class);
         Deencapsulation.setField(context, "rpcTargets", new java.util.concurrent.ConcurrentHashMap<>());

@@ -28,6 +28,7 @@ import org.apache.doris.qe.CoordinatorContext;
 import org.apache.doris.qe.protocol.TFastSerializer;
 import org.apache.doris.rpc.BackendServiceClient;
 import org.apache.doris.system.Backend;
+import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TPipelineFragmentParams;
 import org.apache.doris.thrift.TPipelineFragmentParamsList;
 import org.apache.doris.thrift.TPipelineInstanceParams;
@@ -37,6 +38,7 @@ import com.google.common.collect.Maps;
 import com.google.protobuf.ByteString;
 import org.apache.thrift.protocol.TCompactProtocol.Factory;
 
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Set;
@@ -77,6 +79,7 @@ public class PipelineExecutionTaskBuilder {
             CoordinatorContext coordinatorContext,
             Map<DistributedPlanWorker, TPipelineFragmentParamsList> workerToFragmentsParam) {
 
+        checkWorkerCapabilities(workerToFragmentsParam);
         Map<DistributedPlanWorker, ByteString> workerToSerializeFragments = serializeFragments(workerToFragmentsParam);
 
         Map<BackendWorker, MultiFragmentsPipelineTask> fragmentTasks = Maps.newLinkedHashMap();
@@ -100,6 +103,32 @@ public class PipelineExecutionTaskBuilder {
             );
         }
         return fragmentTasks;
+    }
+
+    // A scan's candidate backends need not include the workers assigned to a separate sink fragment.
+    // Verify the actual execution graph before sending any fragment, including its non-sink workers.
+    static void checkWorkerCapabilities(Map<DistributedPlanWorker, TPipelineFragmentParamsList> workers) {
+        Set<String> requiredCapabilities = new HashSet<>();
+        for (TPipelineFragmentParamsList fragments : workers.values()) {
+            for (TPipelineFragmentParams params : fragments.getParamsList()) {
+                if (!params.isSetFragment() || !params.getFragment().isSetOutputSink()) {
+                    continue;
+                }
+                TDataSink sink = params.getFragment().getOutputSink();
+                if (sink.isSetRequiredWorkerCapability()) {
+                    requiredCapabilities.add(sink.getRequiredWorkerCapability());
+                }
+            }
+        }
+        for (String required : requiredCapabilities) {
+            for (DistributedPlanWorker worker : workers.keySet()) {
+                Backend backend = ((BackendWorker) worker).getBackend();
+                if (!backend.getConnectorCapabilities().contains(required)) {
+                    throw new IllegalStateException("Backend " + backend.getId() + " does not support " + required
+                            + ". Upgrade all participating backends.");
+                }
+            }
+        }
     }
 
     static Map<Integer, SingleFragmentPipelineTask> buildSingleFragmentPipelineTask(
