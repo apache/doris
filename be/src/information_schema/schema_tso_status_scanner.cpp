@@ -48,7 +48,7 @@ SchemaTsoStatusScanner::~SchemaTsoStatusScanner() = default;
 
 Status SchemaTsoStatusScanner::start(RuntimeState* state) {
     _block_rows_limit = state->batch_size();
-    _rpc_timeout_ms = state->execution_timeout() * 1000;
+    _rpc_timeout_ms = get_execution_timeout_ms(state->execution_timeout());
     return Status::OK();
 }
 

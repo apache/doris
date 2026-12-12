@@ -21,6 +21,8 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include <utility>
+
 #include "exec/runtime_filter/runtime_filter_producer.h"
 #include "exec/runtime_filter/runtime_filter_test_utils.h"
 
@@ -28,6 +30,26 @@ namespace doris {
 
 class RuntimeFilterConsumerTest : public RuntimeFilterTest {
 public:
+    std::pair<std::shared_ptr<QueryContext>, std::unique_ptr<RuntimeState>> timeout_state(
+            int32_t seconds, bool wait_infinitely) {
+        auto options = _query_options;
+        options.__set_execution_timeout(seconds);
+        // Keep the query timeout different to exercise the existing execution-timeout domain.
+        options.__set_query_timeout(3);
+        options.__set_runtime_filter_wait_infinitely(wait_infinitely);
+        options.__set_runtime_filter_wait_time_ms(123);
+        TNetworkAddress fe_address;
+        fe_address.hostname = LOCALHOST;
+        fe_address.port = DUMMY_PORT;
+        auto query_ctx =
+                QueryContext::create(TUniqueId(), ExecEnv::GetInstance(), options, fe_address, true,
+                                     fe_address, QuerySource::INTERNAL_FRONTEND);
+        auto state = RuntimeState::create_unique(TUniqueId(), 0, options, query_ctx->query_globals,
+                                                 ExecEnv::GetInstance(), query_ctx.get());
+        state->set_desc_tbl(&_tbl);
+        return {std::move(query_ctx), std::move(state)};
+    }
+
     void test_signal_aquire(TRuntimeFilterDesc desc) {
         std::shared_ptr<RuntimeFilterConsumer> consumer;
         FAIL_IF_ERROR_OR_CATCH_EXCEPTION(
@@ -133,6 +155,42 @@ TEST_F(RuntimeFilterConsumerTest, timeout_aquire) {
     FAIL_IF_ERROR_OR_CATCH_EXCEPTION(consumer->acquire_expr(push_exprs));
     ASSERT_EQ(push_exprs.size(), 1);
     ASSERT_TRUE(consumer->is_applied());
+}
+
+TEST_F(RuntimeFilterConsumerTest, execution_timeout_wait_budgets) {
+    for (auto [seconds, expected_ms] :
+         {std::pair {2147483, 2147483000}, std::pair {2147484, 2147483647},
+          std::pair {2147483647, 2147483647}}) {
+        SCOPED_TRACE(seconds);
+        for (bool local : {false, true}) {
+            SCOPED_TRACE(local);
+            auto [query_ctx, state] = timeout_state(seconds, !local);
+            auto desc = TRuntimeFilterDescBuilder()
+                                .set_mode(local)
+                                .add_planId_to_target_expr(0)
+                                .build();
+            ASSERT_FALSE(desc.__isset.wait_time_ms);
+            std::shared_ptr<RuntimeFilterConsumer> consumer;
+            ASSERT_TRUE(RuntimeFilterConsumer::create(state.get(), &desc, 0, &consumer).ok());
+            EXPECT_EQ(expected_ms, consumer->_rf_wait_time_ms);
+            auto timer = consumer->create_filter_timer(nullptr);
+            EXPECT_EQ(expected_ms, timer->wait_time_ms());
+        }
+    }
+}
+
+TEST_F(RuntimeFilterConsumerTest, explicit_and_finite_wait_budgets) {
+    auto [query_ctx, state] = timeout_state(2147483647, false);
+    auto desc = TRuntimeFilterDescBuilder().set_mode(false).add_planId_to_target_expr(0).build();
+    std::shared_ptr<RuntimeFilterConsumer> consumer;
+    ASSERT_TRUE(RuntimeFilterConsumer::create(state.get(), &desc, 0, &consumer).ok());
+    EXPECT_EQ(123, consumer->create_filter_timer(nullptr)->wait_time_ms());
+    for (int budget : {0, 123, 2147483647}) {
+        desc.__set_wait_time_ms(budget);
+        ASSERT_TRUE(RuntimeFilterConsumer::create(state.get(), &desc, 0, &consumer).ok());
+        EXPECT_EQ(budget, consumer->_rf_wait_time_ms);
+        EXPECT_EQ(budget, consumer->create_filter_timer(nullptr)->wait_time_ms());
+    }
 }
 
 TEST_F(RuntimeFilterConsumerTest, wait_infinity) {

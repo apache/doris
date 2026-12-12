@@ -26,7 +26,9 @@
 #include <gen_cpp/segment_v2.pb.h>
 #include <glog/logging.h>
 
+#include <algorithm>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -58,6 +60,12 @@
 #include "util/uid_util.h"
 
 namespace doris {
+
+int32_t get_execution_timeout_ms(int32_t execution_timeout_sec) {
+    const int64_t timeout_ms = static_cast<int64_t>(execution_timeout_sec) * 1000;
+    return static_cast<int32_t>(std::clamp<int64_t>(timeout_ms, std::numeric_limits<int32_t>::min(),
+                                                    std::numeric_limits<int32_t>::max()));
+}
 
 segment_v2::CompressionTypePB RuntimeState::fragement_transmission_compression_type() const {
     if (_query_options.__isset.fragment_transmission_compression_codec) {

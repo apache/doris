@@ -218,6 +218,51 @@ class RuntimeFilterTranslatorBucketPruneTest {
         }
     }
 
+    @Test
+    void testExecutionTimeoutWaitBudgetSurvivesThriftSerialization() {
+        int[][] boundaries = {{2147483, 2147483000}, {2147484, Integer.MAX_VALUE},
+                {Integer.MAX_VALUE, Integer.MAX_VALUE}};
+        for (int[] boundary : boundaries) {
+            sessionVariable.setQueryTimeoutS(boundary[0]);
+            for (boolean local : ImmutableList.of(false, true)) {
+                sessionVariable.runtimeFilterWaitInfinitely = !local;
+                for (boolean grouped : ImmutableList.of(false, true)) {
+                    TranslatorHarness harness = new TranslatorHarness();
+                    if (!local) {
+                        Mockito.when(harness.scanNode.getFragmentId()).thenReturn(new PlanFragmentId(4));
+                    }
+                    SlotReference target = harness.addTargetSlot("k", harness.distributionColumn,
+                            IntegerType.INSTANCE);
+                    RuntimeFilter filter = harness.newFilter(target, target);
+                    TRuntimeFilterDesc desc = harness.translate(grouped
+                            ? ImmutableList.of(filter, harness.newFilter(target, target)) : ImmutableList.of(filter));
+                    Assertions.assertTrue(desc.isSetWaitTimeMs());
+                    Assertions.assertEquals(boundary[1], desc.getWaitTimeMs());
+                }
+            }
+        }
+    }
+
+    @Test
+    void testLargeExecutionTimeoutKeepsNonBlockingAndFiniteRemoteWaits() {
+        sessionVariable.setQueryTimeoutS(Integer.MAX_VALUE);
+        sessionVariable.runtimeFilterWaitInfinitely = false;
+        sessionVariable.setRuntimeFilterWaitTimeMs(123);
+        for (boolean nonBlocking : ImmutableList.of(false, true)) {
+            for (boolean grouped : ImmutableList.of(false, true)) {
+                TranslatorHarness harness = new TranslatorHarness();
+                Mockito.when(harness.scanNode.getFragmentId()).thenReturn(new PlanFragmentId(4));
+                SlotReference target = harness.addTargetSlot("k", harness.distributionColumn, IntegerType.INSTANCE);
+                RuntimeFilter filter = harness.newFilter(target, target);
+                filter.setNonBlocking(nonBlocking);
+                TRuntimeFilterDesc desc = harness.translate(grouped
+                        ? ImmutableList.of(filter, harness.newFilter(target, target)) : ImmutableList.of(filter));
+                Assertions.assertTrue(desc.isSetWaitTimeMs());
+                Assertions.assertEquals(nonBlocking ? 0 : 123, desc.getWaitTimeMs());
+            }
+        }
+    }
+
     private static int firstLegacySlotId(TranslatorHarness harness, SlotReference target) {
         return harness.translatorContext.findSlotRef(target.getExprId()).getSlotId().asInt();
     }

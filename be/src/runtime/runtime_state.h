@@ -58,8 +58,12 @@ class ObjStorageFileSystem;
 } // namespace io
 class RuntimeFilter;
 
+// Convert seconds for APIs that accept int32 milliseconds, saturating at the API limit.
+int32_t get_execution_timeout_ms(int32_t execution_timeout_sec);
+
 inline int32_t get_execution_rpc_timeout_ms(int32_t execution_timeout_sec) {
-    return std::min(config::execution_max_rpc_timeout_sec, execution_timeout_sec) * 1000;
+    return get_execution_timeout_ms(
+            std::min(config::execution_max_rpc_timeout_sec, execution_timeout_sec));
 }
 
 class PipelineXLocalStateBase;
