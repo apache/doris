@@ -101,6 +101,8 @@ public class DorisFlightSqlProducerTest {
 
     private boolean prevRunningUnitTest;
     private boolean prevFeResultEmptyLocation;
+    private boolean prevEnableTls;
+    private String prevTlsExcludedProtocols;
 
     @Test
     public void testWindowNotReadyHasRetryableFlightStatusAndStableBusinessCode() {
@@ -188,14 +190,45 @@ public class DorisFlightSqlProducerTest {
         // ConnectContext.init() only reaches Env when this is false; keep it true so the
         // context can be built without a running FE.
         prevRunningUnitTest = FeConstants.runningUnitTest;
+        prevEnableTls = Config.enable_tls;
+        prevTlsExcludedProtocols = Config.tls_excluded_protocols;
         FeConstants.runningUnitTest = true;
         prevFeResultEmptyLocation = Config.arrow_flight_fe_result_empty_location;
+        Config.enable_tls = false;
+        Config.tls_excluded_protocols = "";
     }
 
     @AfterEach
     public void tearDown() {
         FeConstants.runningUnitTest = prevRunningUnitTest;
         Config.arrow_flight_fe_result_empty_location = prevFeResultEmptyLocation;
+        Config.enable_tls = prevEnableTls;
+        Config.tls_excluded_protocols = prevTlsExcludedProtocols;
+    }
+
+    @Test
+    public void testAdvertisedLocationUsesTlsWhenArrowFlightTlsIsEnabled() {
+        Config.enable_tls = true;
+
+        Assertions.assertEquals("grpc+tls",
+                DorisFlightSqlProducer.createAdvertisedLocation("be.example.com", 8050).getUri().getScheme());
+    }
+
+    @Test
+    public void testAdvertisedLocationUsesPlaintextWhenTlsIsDisabled() {
+        Config.enable_tls = false;
+
+        Assertions.assertEquals("grpc+tcp",
+                DorisFlightSqlProducer.createAdvertisedLocation("be.example.com", 8050).getUri().getScheme());
+    }
+
+    @Test
+    public void testAdvertisedLocationUsesPlaintextWhenArrowFlightTlsIsExcluded() {
+        Config.enable_tls = true;
+        Config.tls_excluded_protocols = "arrowflight";
+
+        Assertions.assertEquals("grpc+tcp",
+                DorisFlightSqlProducer.createAdvertisedLocation("be.example.com", 8050).getUri().getScheme());
     }
 
     /**

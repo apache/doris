@@ -386,6 +386,63 @@ public class GenericPoolTest {
     }
 
     @Test
+    public void testReopenOrClearReopensUnderThriftTls() {
+        // The built-in TLS transport (TlsThriftSocket) opens a fresh authenticated socket on every open(),
+        // so a stale pooled client is reopened in place under TLS exactly as it is in plaintext.
+        boolean oldEnableTls = Config.enable_tls;
+        String oldExcludedProtocols = Config.tls_excluded_protocols;
+        try {
+            ClearTrackingGenericPool pool = new ClearTrackingGenericPool();
+            TNetworkAddress address = new TNetworkAddress(ip, port);
+            Config.enable_tls = true;
+            Config.tls_excluded_protocols = "";
+
+            Assertions.assertTrue(pool.reopenOrClear(address, null, 60000));
+            Assertions.assertTrue(pool.reopenCalled);
+            Assertions.assertNull(pool.clearedAddress);
+
+            pool.reset();
+            Assertions.assertTrue(pool.reopenOrClear(address, null));
+            Assertions.assertTrue(pool.reopenCalled);
+            Assertions.assertNull(pool.clearedAddress);
+        } finally {
+            Config.enable_tls = oldEnableTls;
+            Config.tls_excluded_protocols = oldExcludedProtocols;
+        }
+    }
+
+    private static class ClearTrackingGenericPool extends GenericPool<BackendService.Client> {
+        private TNetworkAddress clearedAddress;
+        private boolean reopenCalled;
+
+        ClearTrackingGenericPool() {
+            super("BackendService", new GenericKeyedObjectPoolConfig(), 0);
+        }
+
+        @Override
+        public boolean reopen(BackendService.Client object, int timeoutMs) {
+            reopenCalled = true;
+            return true;
+        }
+
+        @Override
+        public boolean reopen(BackendService.Client object) {
+            reopenCalled = true;
+            return true;
+        }
+
+        @Override
+        public void clearPool(TNetworkAddress addr) {
+            clearedAddress = addr;
+        }
+
+        void reset() {
+            clearedAddress = null;
+            reopenCalled = false;
+        }
+    }
+
+    @Test
     public void testReopenWithZeroConnectTimeout() throws Exception {
         // When thrift_rpc_connect_timeout_ms = 0, should skip the short timeout (backward compat)
         TNetworkAddress address = new TNetworkAddress(ip, port);
