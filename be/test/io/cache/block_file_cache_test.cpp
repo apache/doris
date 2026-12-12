@@ -30,6 +30,7 @@
 #include "io/cache/shard_mem_cache.h"
 #include "io/fs/buffered_reader.h"
 #include "storage/olap_define.h"
+#include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
 #include "util/countdown_latch.h"
 #include "util/debug_points.h"
@@ -6251,102 +6252,56 @@ TEST_F(BlockFileCacheTest, test_async_load_with_error_file_1) {
 
 #endif
 
+DORIS_TEST_CONFIG(BlockFileCacheTest, test_check_disk_reource_limit_1) {
+    config::file_cache_enter_disk_resource_limit_mode_percent = 49;
+    config::file_cache_exit_disk_resource_limit_mode_percent = 50;
+}
+
 TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_1) {
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
-    fs::create_directories(cache_base_path);
-    io::FileCacheSettings settings;
-    settings.index_queue_size = 30;
-    settings.index_queue_elements = 5;
-    settings.capacity = 30;
-    settings.max_file_block_size = 30;
-    settings.max_query_cache_size = 30;
-    io::BlockFileCache cache(cache_base_path, settings);
-    // Enter below exit: the cache puts both back to 88 and 80.
-    test::set_config(config::file_cache_enter_disk_resource_limit_mode_percent, 49);
-    test::set_config(config::file_cache_exit_disk_resource_limit_mode_percent, 50);
+    io::BlockFileCache cache(caches_dir.string(), FileCacheSettings {.storage = "disk"});
     test::expect_config_change(config::file_cache_enter_disk_resource_limit_mode_percent);
     test::expect_config_change(config::file_cache_exit_disk_resource_limit_mode_percent);
-    ASSERT_TRUE(cache.initialize());
-    for (int i = 0; i < 100; i++) {
-        if (cache.get_async_open_success()) {
-            break;
-        };
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    cache.check_disk_resource_limit();
+
     EXPECT_EQ(config::file_cache_enter_disk_resource_limit_mode_percent, 88);
     EXPECT_EQ(config::file_cache_exit_disk_resource_limit_mode_percent, 80);
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
+}
+
+DORIS_TEST_CONFIG(BlockFileCacheTest, test_check_disk_reource_limit_2) {
+    config::file_cache_enter_disk_resource_limit_mode_percent = 2;
+    config::file_cache_exit_disk_resource_limit_mode_percent = 1;
 }
 
 TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_2) {
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
-    fs::create_directories(cache_base_path);
-    // Above the 2% enter threshold below. Declared before the cache so that it outlives the
-    // cache's monitor thread.
+    test::ScopedTempDirectory cache_dir("disk_resource_limit");
     io::ScopedSimulatedDiskUsage disk_usage(std::pair {10, 1});
-    io::FileCacheSettings settings;
-    settings.index_queue_size = 30;
-    settings.index_queue_elements = 5;
-    settings.capacity = 30;
-    settings.max_file_block_size = 30;
-    settings.max_query_cache_size = 30;
-    io::BlockFileCache cache(cache_base_path, settings);
-    test::set_config(config::file_cache_enter_disk_resource_limit_mode_percent, 2);
-    test::set_config(config::file_cache_exit_disk_resource_limit_mode_percent, 1);
-    ASSERT_TRUE(cache.initialize());
-    for (int i = 0; i < 100; i++) {
-        if (cache.get_async_open_success()) {
-            break;
-        };
+    io::BlockFileCache cache(cache_dir.path().string(), get_file_cache_settings(1_mb, 0));
+    ASSERT_TRUE(cache.initialize().ok());
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!cache._disk_resource_limit_mode.load() && std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
     EXPECT_EQ(config::file_cache_enter_disk_resource_limit_mode_percent, 2);
     EXPECT_EQ(config::file_cache_exit_disk_resource_limit_mode_percent, 1);
-    EXPECT_TRUE(cache._disk_resource_limit_mode.load());
-    test::set_config(config::file_cache_enter_disk_resource_limit_mode_percent, 99);
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
+    EXPECT_TRUE(cache._disk_resource_limit_mode.load()) << "Disk monitor did not enter limit mode";
+}
+
+DORIS_TEST_CONFIG(BlockFileCacheTest, test_check_disk_reource_limit_3) {
+    config::file_cache_enter_disk_resource_limit_mode_percent = 99;
+    config::file_cache_exit_disk_resource_limit_mode_percent = 98;
 }
 
 TEST_F(BlockFileCacheTest, test_check_disk_reource_limit_3) {
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
-    fs::create_directories(cache_base_path);
-    // Both just below the 98% exit threshold below. Declared before the cache so that it outlives
-    // the cache's monitor thread.
     io::ScopedSimulatedDiskUsage disk_usage(std::pair {97, 97});
-    io::FileCacheSettings settings;
-    settings.index_queue_size = 30;
-    settings.index_queue_elements = 5;
-    settings.capacity = 30;
-    settings.max_file_block_size = 30;
-    settings.max_query_cache_size = 30;
-    io::BlockFileCache cache(cache_base_path, settings);
+    io::BlockFileCache cache(caches_dir.string(), FileCacheSettings {.storage = "disk"});
     cache._disk_resource_limit_mode = true;
-    test::set_config(config::file_cache_exit_disk_resource_limit_mode_percent, 98);
-    ASSERT_TRUE(cache.initialize());
-    for (int i = 0; i < 100; i++) {
-        if (cache.get_async_open_success()) {
-            break;
-        };
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    cache.check_disk_resource_limit();
+
     EXPECT_FALSE(cache._disk_resource_limit_mode.load());
-    test::set_config(config::file_cache_exit_disk_resource_limit_mode_percent, 80);
-    if (fs::exists(cache_base_path)) {
-        fs::remove_all(cache_base_path);
-    }
 }
 
 // doris_be_test never lets a cache see how full this machine's disk is (run_all_tests.cpp).
