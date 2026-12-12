@@ -17,6 +17,8 @@
 
 #include "util/md5.h"
 
+#include <glog/logging.h>
+
 #include <algorithm>
 #include <cstring>
 #include <vector>
@@ -47,8 +49,9 @@ void md5_to_hex(const unsigned char* digest, char* out) {
 void md5_hex_batch_serial(const unsigned char* const inputs[], const size_t lengths[],
                           char* outputs, size_t count) {
     for (size_t i = 0; i < count; ++i) {
-        unsigned char digest[MD5_DIGEST_LENGTH];
-        MD5(lengths[i] == 0 ? &MD5_DUMMY_INPUT : inputs[i], lengths[i], digest);
+        unsigned char digest[MD5_DIGEST_LENGTH] = {0};
+        EVP_Digest(lengths[i] == 0 ? &MD5_DUMMY_INPUT : inputs[i], lengths[i], digest, nullptr,
+                   EVP_md5(), nullptr);
         md5_to_hex(digest, outputs + i * MD5_HEX_LENGTH);
     }
 }
@@ -343,7 +346,8 @@ void md5_multi_buffer_compute(const unsigned char* const inputs[], const size_t 
     }
     if (Ops::prefer_serial(total_blocks, max_blocks)) {
         for (size_t i = 0; i < count; ++i) {
-            MD5(inputs[i], lengths[i], outputs + i * MD5_DIGEST_LENGTH);
+            EVP_Digest(inputs[i], lengths[i], outputs + i * MD5_DIGEST_LENGTH, nullptr, EVP_md5(),
+                       nullptr);
         }
         return;
     }
@@ -445,17 +449,38 @@ void md5_binary_batch(const unsigned char* const inputs[], const size_t lengths[
 
 } // namespace
 
-Md5Digest::Md5Digest() {
-    MD5_Init(&_md5_ctx);
+Md5Digest::Md5Digest() : _md5_ctx(EVP_MD_CTX_new()) {
+    CHECK(_md5_ctx != nullptr);
+    EVP_DigestInit_ex(_md5_ctx, EVP_md5(), nullptr);
+}
+
+Md5Digest::~Md5Digest() {
+    EVP_MD_CTX_free(_md5_ctx);
+}
+
+Md5Digest::Md5Digest(Md5Digest&& other) noexcept
+        : _md5_ctx(other._md5_ctx), _hex(std::move(other._hex)) {
+    other._md5_ctx = nullptr;
+}
+
+Md5Digest& Md5Digest::operator=(Md5Digest&& other) noexcept {
+    if (this != &other) {
+        EVP_MD_CTX_free(_md5_ctx);
+        _md5_ctx = other._md5_ctx;
+        _hex = std::move(other._hex);
+        other._md5_ctx = nullptr;
+    }
+    return *this;
 }
 
 void Md5Digest::update(const void* data, size_t length) {
-    MD5_Update(&_md5_ctx, data, length);
+    EVP_DigestUpdate(_md5_ctx, data, length);
 }
 
 void Md5Digest::digest() {
-    unsigned char buf[MD5_DIGEST_LENGTH];
-    MD5_Final(buf, &_md5_ctx);
+    unsigned char buf[MD5_DIGEST_LENGTH] = {0};
+    unsigned int len = 0;
+    EVP_DigestFinal_ex(_md5_ctx, buf, &len);
 
     char hex_buf[MD5_HEX_LENGTH];
     md5_to_hex(buf, hex_buf);

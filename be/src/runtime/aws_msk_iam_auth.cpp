@@ -24,6 +24,7 @@
 #include <aws/identity-management/auth/STSAssumeRoleCredentialsProvider.h>
 #include <aws/sts/STSClient.h>
 #include <aws/sts/model/AssumeRoleRequest.h>
+#include <openssl/evp.h>
 #include <openssl/hmac.h>
 #include <openssl/sha.h>
 
@@ -340,8 +341,8 @@ std::string AwsMskIamAuth::_hmac_sha256(const std::string& key, const std::strin
 }
 
 std::string AwsMskIamAuth::_sha256(const std::string& data) {
-    unsigned char hash[SHA256_DIGEST_LENGTH];
-    SHA256(reinterpret_cast<const unsigned char*>(data.c_str()), data.length(), hash);
+    unsigned char hash[SHA256_DIGEST_LENGTH] = {0};
+    EVP_Digest(data.data(), data.size(), hash, nullptr, EVP_sha256(), nullptr);
 
     std::stringstream ss;
     for (unsigned char i : hash) {
