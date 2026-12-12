@@ -235,6 +235,28 @@ class AdbcTypeMapperTest {
     }
 
     @Test
+    void nestedListViewsFailSchemaMappingWhileRootViewsRemainReadable() {
+        Field uuid = leaf("element", org.apache.arrow.vector.extension.UuidType.INSTANCE);
+        for (ArrowType viewType : List.of(ArrowType.ListView.INSTANCE, ArrowType.LargeListView.INSTANCE)) {
+            Field view = nested("items", viewType, List.of(uuid));
+            Assertions.assertEquals(ConnectorType.arrayOf(ConnectorType.of("UUID")),
+                    AdbcTypeMapper.toDorisType("items", view));
+
+            Field struct = nested("payload", ArrowType.Struct.INSTANCE, List.of(view));
+            String error = rejectionOf("payload", struct);
+            Assertions.assertTrue(error.contains("payload.items"), error);
+            Assertions.assertTrue(error.contains(viewType.toString()), error);
+
+            Field outerList = nested("payload", ArrowType.List.INSTANCE, List.of(view));
+            Assertions.assertTrue(rejectionOf("payload", outerList).contains("payload"));
+            Field entries = nested("entries", ArrowType.Struct.INSTANCE,
+                    List.of(Field.notNullable("key", ArrowType.Utf8.INSTANCE), view));
+            Field map = nested("payload", new ArrowType.Map(false), List.of(entries));
+            Assertions.assertTrue(rejectionOf("payload", map).contains("payload.value"));
+        }
+    }
+
+    @Test
     void runEndEncodedMapsToItsValueType() {
         Field field = nested("c", new ArrowType.RunEndEncoded(),
                 List.of(leaf("run_ends", new ArrowType.Int(32, true)),

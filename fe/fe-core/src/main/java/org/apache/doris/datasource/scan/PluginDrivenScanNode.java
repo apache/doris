@@ -1354,6 +1354,12 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         if (conjuncts == null || conjuncts.isEmpty()) {
             return;
         }
+        // The SPI converter strips casts. Comparing the resulting strings could prune a compact
+        // UUID partition that matches the canonical UUID after casting.
+        List<Expr> metadataConjuncts = conjuncts.stream()
+                .filter(conjunct -> !containsUuidValueCast(conjunct))
+                .collect(Collectors.toList());
+        boolean allConjunctsPushable = metadataConjuncts.size() == conjuncts.size();
         // Reuse the connector filter result logical pruning already obtained for THIS scan: the partition
         // selection was materialized from that exact handle, so applying the predicate again could observe a
         // different remote generation and leave the batched split path resolving this selection's names
@@ -1361,10 +1367,13 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         Optional<FilterApplicationResult<ConnectorTableHandle>> reused =
                 reusedConnectorFilterResult(selectedPartitions);
         if (reused.isPresent()) {
-            ConnectorExpression currentPredicate = buildFilterConstraint(conjuncts).getExpression();
-            boolean samePredicate = connectorFilterCoversCurrentPredicate(selectedPartitions, currentPredicate);
+            boolean samePredicate = allConjunctsPushable && connectorFilterCoversCurrentPredicate(
+                    selectedPartitions, buildFilterConstraint(metadataConjuncts).getExpression());
             applyConnectorFilterResult(reused.get(), samePredicate);
             invalidatePredicateCaches();
+            return;
+        }
+        if (metadataConjuncts.isEmpty()) {
             return;
         }
         ConnectContext context = ConnectContext.get();
@@ -1384,7 +1393,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         }
         ConnectorMetadata metadata = metadata();
         ConnectorScanPlanProvider scanProvider = resolveScanProvider();
-        ConnectorFilterConstraint constraint = buildFilterConstraint(conjuncts);
+        ConnectorFilterConstraint constraint = buildFilterConstraint(metadataConjuncts);
         Optional<FilterApplicationResult<ConnectorTableHandle>> result;
         try {
             result = readMetadata(() -> metadata.applyFilter(connectorSession, currentHandle, constraint));
@@ -1399,7 +1408,8 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             throw failure;
         }
         if (result.isPresent()) {
-            applyConnectorFilterResult(result.get(), true);
+            // Full consumption of the submitted subset does not consume the UUID cast residuals.
+            applyConnectorFilterResult(result.get(), allConjunctsPushable);
         }
         invalidatePredicateCaches();
     }
@@ -3133,13 +3143,11 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     }
 
     static boolean containsUuidValueCast(Expr expr) {
-        List<Expr> casts = new ArrayList<>();
         // Erasing UUID-to-text casts lets a remote UUID comparator coerce compact text, losing rows.
         // Keep nonidentity conversions and their LIMIT local before the neutral converter strips them.
-        expr.collect(node -> node instanceof CastExpr
+        return expr.contains((Expr node) -> node instanceof CastExpr
                 && (containsUuidType(node.getType()) || containsUuidType(node.getChild(0).getType()))
-                && !node.getType().equals(node.getChild(0).getType()), casts);
-        return !casts.isEmpty();
+                && !node.getType().equals(node.getChild(0).getType()));
     }
 
     private static boolean containsUuidType(Type type) {
