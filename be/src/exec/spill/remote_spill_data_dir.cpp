@@ -97,6 +97,14 @@ Status RemoteSpillDataDir::ensure_ready(io::FileSystemSPtr* file_fs) {
         latest_fs = ExecEnv::GetInstance()->storage_engine().to_cloud().latest_fs();
     }
     io::RemoteFileSystemSPtr fs = select_vault_fs(_vault_id, latest_fs);
+    if (fs == nullptr && !_vault_id.empty()) {
+        // A startup refresh can fail. Retry through the cloud engine's missing-vault path
+        // rather than waiting for the next periodic refresh or picking a different vault.
+        auto& engine = ExecEnv::GetInstance()->storage_engine().to_cloud();
+        if (auto resource = engine.get_storage_resource(_vault_id)) {
+            fs = std::move(resource->fs);
+        }
+    }
     if (fs == nullptr) {
         return Status::InternalError(
                 "spill to s3 is not ready: {}",

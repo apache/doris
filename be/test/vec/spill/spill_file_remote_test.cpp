@@ -21,9 +21,11 @@
 // statistics.
 
 #include <gen_cpp/FrontendService_types.h>
+#include <gen_cpp/cloud.pb.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <any>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -41,6 +43,8 @@
 #include <utility>
 #include <vector>
 
+#include "cloud/cloud_meta_mgr.h"
+#include "cloud/cloud_storage_engine.h"
 #include "cloud/config.h"
 #include "common/config.h"
 #include "common/metrics/metrics.h"
@@ -51,6 +55,7 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "cpp/obj-storage/client/obj_storage_client_factory.h"
+#include "cpp/sync_point.h"
 #include "exec/operator/multi_cast_data_streamer.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/spill/local_spill_data_dir.h"
@@ -1534,7 +1539,9 @@ TEST_F(SpillFileRemoteTest, LocalAdmissionDoesNotWaitForRemoteDelete) {
 }
 
 TEST_F(SpillFileRemoteTest, NotReadyUntilVaultResolved) {
-    ASSERT_NO_FATAL_FAILURE(_create_manager(/*bind_fs=*/false));
+    constexpr int64_t vault_id = 824991;
+    const auto vault_name = std::to_string(vault_id);
+    ASSERT_NO_FATAL_FAILURE(_create_manager(/*bind_fs=*/false, vault_name));
     ASSERT_FALSE(_data_dir->ready());
     ASSERT_EQ(_data_dir->fs(), nullptr);
 
@@ -1546,18 +1553,71 @@ TEST_F(SpillFileRemoteTest, NotReadyUntilVaultResolved) {
     ASSERT_TRUE(st.to_string().find("only supported in cloud mode") != std::string::npos) << st;
     ASSERT_EQ(spill_file, nullptr);
 
-    // Cloud mode but the configured vault has not been discovered yet.
-    auto saved_deploy_mode = config::deploy_mode;
-    auto saved_cloud_unique_id = config::cloud_unique_id;
+    // Simulate a cold cache after a failed metadata refresh, with no background refresh.
+    ASSERT_EQ(get_filesystem(vault_name), nullptr);
+    auto* env = ExecEnv::GetInstance();
+    auto saved_engine = std::exchange(env->_storage_engine,
+                                      std::make_unique<CloudStorageEngine>(EngineOptions {}));
+    Defer restore([&] {
+        env->set_storage_engine(std::move(saved_engine));
+        delete_storage_resource(vault_id);
+    });
     config::deploy_mode = "cloud";
-    config::cloud_unique_id = "";
+    auto* sync = SyncPoint::get_instance();
+    const bool was_enabled = sync->get_enable();
+    sync->enable_processing();
+    Defer restore_sync([&] {
+        if (!was_enabled) {
+            sync->disable_processing();
+        }
+    });
+    SyncPoint::CallbackGuard guard;
+    int refreshes = 0;
+    sync->set_call_back(
+            "CloudMetaMgr::get_storage_vault_info",
+            [&](std::vector<std::any>&& args) {
+                auto* result = try_any_cast_ret<Status>(args);
+                result->second = true;
+                if (++refreshes == 1) {
+                    result->first = Status::InternalError("metadata unavailable");
+                    return;
+                }
+                cloud::ObjectStoreInfoPB info;
+                info.set_id(vault_name);
+                info.set_provider(cloud::ObjectStoreInfoPB::S3);
+                info.set_bucket(kBucket);
+                info.set_prefix(kVaultPrefix);
+                info.set_endpoint("http://spill-mock-endpoint");
+                info.set_region("region");
+                info.set_ak("ak");
+                info.set_sk("sk");
+                try_any_cast<cloud::StorageVaultInfos*>(args[0])->emplace_back(
+                        vault_name, std::move(info), cloud::StorageVaultPB_PathFormat {});
+                *try_any_cast<bool*>(args[1]) = true;
+            },
+            &guard);
+
     st = _manager->create_spill_file("q/not_ready", spill_file);
-    config::deploy_mode = saved_deploy_mode;
-    config::cloud_unique_id = saved_cloud_unique_id;
     ASSERT_FALSE(st.ok());
-    ASSERT_TRUE(st.to_string().find("storage vault 'vault-1' not found") != std::string::npos)
+    ASSERT_NE(st.to_string().find(fmt::format("storage vault '{}' not found", vault_name)),
+              std::string::npos)
             << st;
     ASSERT_EQ(spill_file, nullptr);
+    ASSERT_FALSE(_data_dir->ready());
+    ASSERT_EQ(refreshes, 1);
+
+    st = _manager->create_spill_file("q/recovered", spill_file);
+    ASSERT_TRUE(st.ok()) << st;
+    ASSERT_NE(spill_file, nullptr);
+    ASSERT_TRUE(_data_dir->ready());
+    EXPECT_EQ(spill_file->_fs, get_filesystem(vault_name));
+    EXPECT_NE(spill_file->_fs, nullptr);
+    EXPECT_EQ(refreshes, 2);
+
+    SpillFileSPtr next_file;
+    ASSERT_TRUE(_manager->create_spill_file("q/ready", next_file).ok());
+    EXPECT_EQ(next_file->_fs, spill_file->_fs);
+    EXPECT_EQ(refreshes, 2);
 }
 
 // Keep the S3 write/read and both accounting layers in one end-to-end scenario.
@@ -2986,6 +3046,89 @@ TEST_F(SpillFileRemoteTest, CapacityRefreshWaitsForFailedConfigPersistence) {
     EXPECT_EQ(config::spill_storage_limit_bytes, 4096);
     EXPECT_EQ(local->get_spill_data_limit(), 4096);
     EXPECT_EQ(_data_dir->get_spill_data_limit(), 4096);
+}
+
+TEST_F(SpillFileRemoteTest, UploadQueueDoesNotUseUncommittedLimit) {
+    using namespace std::chrono_literals;
+    ASSERT_NO_FATAL_FAILURE(_create_manager());
+    auto* env = ExecEnv::GetInstance();
+    std::unique_ptr<ThreadPool> pool;
+    ASSERT_TRUE(ThreadPoolBuilder("SpillConfigTest").set_max_threads(1).build(&pool).ok());
+    auto saved_pool = std::exchange(env->_obj_storage_upload_thread_pool, std::move(pool));
+    Defer restore_pool([&] { env->set_obj_storage_upload_thread_pool(std::move(saved_pool)); });
+    auto* upload_pool = env->obj_storage_upload_thread_pool();
+    std::promise<void> release_task;
+    auto task_gate = release_task.get_future();
+    std::promise<void> task_entered;
+    bool released = false;
+    auto drain_pool = [&] {
+        if (!released) {
+            released = true;
+            release_task.set_value();
+            upload_pool->wait();
+        }
+    };
+    Defer release_pool(drain_pool);
+    ASSERT_TRUE(upload_pool
+                        ->submit_func([&] {
+                            task_entered.set_value();
+                            task_gate.wait();
+                        })
+                        .ok());
+    ASSERT_EQ(task_entered.get_future().wait_for(5s), std::future_status::ready);
+    ASSERT_TRUE(upload_pool->submit_func([] {}).ok());
+    ASSERT_EQ(upload_pool->get_queue_size(), 1);
+
+    constexpr auto key = "spill_remote_max_inflight_upload_bytes";
+    auto old_limit = std::to_string(config::spill_remote_max_inflight_upload_bytes);
+    auto new_limit = std::to_string(2 * config::s3_write_buffer_size);
+    ASSERT_TRUE(config::set_config(key, std::to_string(config::s3_write_buffer_size)).ok());
+    Defer restore_limit([&] { EXPECT_TRUE(config::set_config(key, old_limit).ok()); });
+    auto& validator = config::RegisterConfValidator::_s_field_validator->at(key);
+
+    SpillFileSPtr file;
+    ASSERT_TRUE(_manager->create_spill_file("q/upload_config", file).ok());
+    SpillFileWriterSPtr writer;
+    ASSERT_TRUE(file->create_writer(_runtime_state.get(), _profile.get(), writer).ok());
+    std::mt19937 rng(284);
+    auto block = _random_string_block(rng, 8, 100);
+    std::promise<void> write_started;
+    std::future<Status> write;
+    {
+        std::promise<void> validator_entered;
+        std::promise<void> release_validator;
+        auto validator_gate = release_validator.get_future();
+        auto saved_dir = std::exchange(config::custom_config_dir, "/dev/null");
+        auto saved_validator = std::exchange(validator, [&] {
+            validator_entered.set_value();
+            validator_gate.wait();
+            return true;
+        });
+        Defer restore_config([&] {
+            validator = std::move(saved_validator);
+            config::custom_config_dir = std::move(saved_dir);
+        });
+        auto update = std::async(std::launch::async,
+                                 [&] { return config::set_config(key, new_limit, true); });
+        EXPECT_EQ(validator_entered.get_future().wait_for(5s), std::future_status::ready);
+        write = std::async(std::launch::async, [&] {
+            SCOPED_ATTACH_TASK(_runtime_state.get());
+            write_started.set_value();
+            return writer->write_block(_runtime_state.get(), block);
+        });
+        EXPECT_EQ(write_started.get_future().wait_for(5s), std::future_status::ready);
+        EXPECT_EQ(write.wait_for(100ms), std::future_status::timeout);
+        release_validator.set_value();
+        EXPECT_FALSE(update.get().ok());
+    }
+    EXPECT_EQ(write.wait_for(100ms), std::future_status::timeout);
+    // Only a committed increase should let the writer pass the still-full single-buffer queue.
+    EXPECT_TRUE(config::set_config(key, new_limit).ok());
+    EXPECT_EQ(write.wait_for(5s), std::future_status::ready);
+    drain_pool();
+    auto status = write.get();
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_TRUE(writer->close().ok());
 }
 
 TEST_F(SpillFileRemoteTest, MulticastRemoteInitializationDoesNotBlockSiblingOrProducer) {

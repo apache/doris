@@ -18,6 +18,7 @@
 #include "exec/spill/spill_remote_file_writer.h"
 
 #include <chrono>
+#include <mutex>
 #include <thread>
 #include <utility>
 
@@ -64,8 +65,15 @@ Status SpillRemoteFileWriter::_wait_for_upload_queue() {
     }
     auto* upload_pool = ExecEnv::GetInstance()->obj_storage_upload_thread_pool();
     auto queue_full = [upload_pool]() {
-        return static_cast<int64_t>(upload_pool->get_queue_size()) * config::s3_write_buffer_size >=
-               config::spill_remote_max_inflight_upload_bytes;
+        int64_t buffer_size;
+        int64_t queue_limit;
+        {
+            // set_config can still roll back a candidate until persistence succeeds.
+            std::lock_guard config_lock(*config::get_mutable_string_config_lock());
+            buffer_size = config::s3_write_buffer_size;
+            queue_limit = config::spill_remote_max_inflight_upload_bytes;
+        }
+        return static_cast<int64_t>(upload_pool->get_queue_size()) * buffer_size >= queue_limit;
     };
     if (!queue_full()) {
         return Status::OK();
