@@ -212,5 +212,7 @@ and dictionary encoding disabled.
 
 On Linux, each `evict_hint` sample syncs and advises eviction of the fixture file before
 open. `resident_pages_after_hint` reports the observed resident page count in the untimed
-validation run. The OS may retain pages and reader open can warm the footer. Interpret these
-as file-local eviction hints. The other four projection cases are available on all platforms.
+validation run for fixtures owned by the benchmark process's effective user. The counter is
+omitted for other owners. The OS may retain pages and reader open can warm the footer.
+Interpret these as file-local eviction hints. The other four projection cases are available
+on all platforms.

@@ -25,6 +25,8 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <utility>
+#include <vector>
 
 #include "../../../benchmark/parquet/parquet_reader_boundary_cases.h"
 
@@ -36,12 +38,14 @@ TEST(ParquetBenchmarkScenariosTest, ReaderBoundaryMatrixCoversTargetedAxes) {
     std::set<std::string> names;
     std::set<std::pair<size_t, Nulls>> null_batches;
     std::set<std::tuple<ValueType, Codec, Stage>> codecs;
-    std::map<Stage, size_t> stages;
-    std::set<std::vector<int>> projections;
+    std::map<std::string, Stage> phases;
+    std::set<std::pair<std::vector<int>, bool>> projections;
     std::set<std::tuple<int, int, bool, Nulls>> predicates;
     for (const auto& c : cases()) {
         ASSERT_TRUE(names.insert(c.name).second);
-        ++stages[c.stage];
+        if (c.name.starts_with("phase/")) {
+            phases.emplace(c.name, c.stage);
+        }
         if (c.name.starts_with("null_boundary/")) {
             null_batches.emplace(c.batch, c.nulls);
             ASSERT_EQ(c.columns.size(), 32);
@@ -51,7 +55,8 @@ TEST(ParquetBenchmarkScenariosTest, ReaderBoundaryMatrixCoversTargetedAxes) {
             codecs.emplace(c.physical, c.codec, c.stage);
         }
         if (c.stage == Stage::PROJECT) {
-            projections.insert(c.columns);
+            EXPECT_TRUE(projections.emplace(c.columns, c.evict).second);
+            EXPECT_EQ(c.evict, c.name.ends_with("/evict_hint"));
         }
         if (c.stage == Stage::PREDICATE_LIMIT) {
             EXPECT_TRUE(
@@ -70,9 +75,13 @@ TEST(ParquetBenchmarkScenariosTest, ReaderBoundaryMatrixCoversTargetedAxes) {
             }
         }
     }
-    EXPECT_EQ(stages[Stage::OPEN], 1);
-    EXPECT_EQ(stages[Stage::SECOND], 1);
-    EXPECT_EQ(stages[Stage::NEXT_GROUP], 1);
+    // Codec cases also use FIRST, so check the dedicated phase names and their stages.
+    const std::map<std::string, Stage> expected_phases {
+            {"phase/open", Stage::OPEN},
+            {"phase/first_batch", Stage::FIRST},
+            {"phase/second_batch", Stage::SECOND},
+            {"phase/next_row_group", Stage::NEXT_GROUP}};
+    EXPECT_EQ(phases, expected_phases);
     EXPECT_EQ(predicates.size(), 91);
     for (int missing : {0, 1, 10, 50, 90}) {
         for (int pass : {0, 1, 10, 50, 90, 100}) {
@@ -80,10 +89,17 @@ TEST(ParquetBenchmarkScenariosTest, ReaderBoundaryMatrixCoversTargetedAxes) {
         }
     }
     EXPECT_TRUE(predicates.contains({100, 0, false, Nulls::SPREAD}));
-    EXPECT_TRUE(projections.contains({0, 1}));
-    EXPECT_TRUE(projections.contains({0, 63}));
-    EXPECT_TRUE(projections.contains({0, 1, 2, 3, 4, 5, 6, 7}));
-    EXPECT_TRUE(projections.contains({0, 9, 18, 27, 36, 45, 54, 63}));
+    // The same projected columns are used in both cache modes on Linux.
+    const std::vector<std::vector<int>> projected_columns {
+            {0, 1}, {0, 63}, {0, 1, 2, 3, 4, 5, 6, 7}, {0, 9, 18, 27, 36, 45, 54, 63}};
+    std::set<std::pair<std::vector<int>, bool>> expected_projections;
+    for (const auto& columns : projected_columns) {
+        expected_projections.emplace(columns, false);
+#ifdef __linux__
+        expected_projections.emplace(columns, true);
+#endif
+    }
+    EXPECT_EQ(projections, expected_projections);
 }
 
 TEST(ParquetBenchmarkScenariosTest, ReaderLimitFixturesKeepNullAndMatchCountsIndependent) {

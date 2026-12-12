@@ -19,16 +19,19 @@
 
 #ifdef __linux__
 #include <sys/mman.h>
+#include <sys/stat.h>
 #endif
 #include <fcntl.h>
 #include <unistd.h>
 
 #include <chrono>
 #include <ctime>
+#include <optional>
 #include <system_error>
 
 #include "benchmark_parquet_reader.hpp"
 #include "parquet_reader_boundary_cases.h"
+#include "util/defer_op.h"
 
 namespace doris::parquet_benchmark::boundary {
 
@@ -124,9 +127,18 @@ inline std::filesystem::path fixture(const Case& c) {
             fields.push_back(arrow::field("c" + std::to_string(col), columns.back()->type()));
         }
         auto table = arrow::Table::Make(arrow::schema(fields), columns);
+        // A failed write or rename can strand a PID-specific file that later runs never reuse.
+        bool published = false;
+        Defer cleanup_tmp {[&] {
+            if (!published) {
+                std::error_code ignored;
+                std::filesystem::remove(tmp, ignored);
+            }
+        }};
         reader_detail::write_reader_fixture(tmp, *table, reader_scenario(c).encoding,
                                             compression(c.codec));
         std::filesystem::rename(tmp, path);
+        published = true;
     }
     reader_detail::verify_fixture_encoding(path, reader_scenario(c));
     const auto metadata = ::parquet::ParquetFileReader::OpenFile(path.string(), false)->metadata();
@@ -164,22 +176,29 @@ inline void evict_file(const std::filesystem::path& path) {
 
 #ifdef __linux__
 // mincore observes residency without faulting file pages into the cache.
-inline size_t resident_pages(const std::filesystem::path& path) {
-    const auto length = std::filesystem::file_size(path);
+inline std::optional<size_t> resident_pages(const std::filesystem::path& path) {
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
+        throw std::system_error(errno, std::generic_category(), "open fixture");
+    }
+    Defer close_fd {[fd] { ::close(fd); }};
+    struct stat metadata {};
+    if (::fstat(fd, &metadata) != 0) {
+        throw std::system_error(errno, std::generic_category(), "stat fixture");
+    }
+    // Linux can return all ones for another user's file while hiding its real residency.
+    if (metadata.st_uid != ::geteuid()) {
+        return std::nullopt;
+    }
+    const auto length = static_cast<size_t>(metadata.st_size);
     const long page_size = ::sysconf(_SC_PAGESIZE);
     if (page_size <= 0) {
         throw std::runtime_error("invalid system page size");
     }
     std::vector<unsigned char> pages((length + page_size - 1) / page_size);
-    const int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
-        throw std::system_error(errno, std::generic_category(), "open fixture");
-    }
     void* mapping = ::mmap(nullptr, length, PROT_NONE, MAP_PRIVATE, fd, 0);
-    const int map_error = errno;
-    ::close(fd);
     if (mapping == MAP_FAILED) {
-        throw std::system_error(map_error, std::generic_category(), "map fixture");
+        throw std::system_error(errno, std::generic_category(), "map fixture");
     }
     const int error = ::mincore(mapping, length, pages.data()) != 0 ? errno : 0;
     ::munmap(mapping, length);
@@ -250,7 +269,7 @@ struct Sample {
     double cpu_seconds = 0;
     size_t materialized = 0;
     io::FileReaderStats io;
-    size_t resident_pages_after_hint = 0;
+    std::optional<size_t> resident_pages_after_hint;
 };
 
 template <bool Validate>
@@ -354,8 +373,8 @@ inline void run(benchmark::State& state, const Case& c) {
         state.counters["read_at_calls"] = checked.io.read_calls;
         state.counters["read_at_bytes"] = checked.io.read_bytes;
         state.counters["input_rows"] = checked.io.read_rows;
-        if (c.evict) {
-            state.counters["resident_pages_after_hint"] = checked.resident_pages_after_hint;
+        if (const auto pages = checked.resident_pages_after_hint) {
+            state.counters["resident_pages_after_hint"] = *pages;
         }
         if (c.stage == Stage::PREDICATE_LIMIT) {
             state.counters["fixture_matches"] = total_matches(c);
