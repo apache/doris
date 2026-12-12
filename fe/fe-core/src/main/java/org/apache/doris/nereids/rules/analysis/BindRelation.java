@@ -41,6 +41,7 @@ import org.apache.doris.catalog.stream.BaseTableStream.StreamScanType;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.catalog.stream.StreamReadMode;
+import org.apache.doris.catalog.stream.StreamResumabilityChecker;
 import org.apache.doris.changelog.ChangelogUtils;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.IdGenerator;
@@ -831,8 +832,9 @@ public class BindRelation extends OneAnalysisRuleFactory {
         if (!table.hasChangelogTtl()) {
             return Pair.of(range.first == null ? TSOTimestamp.composePhysicalTimestamp(0) : range.first, range.second);
         }
-        long cutoffTso = TSOTimestamp.calculateCutoff(statementContext.getChangelogReferenceTso(),
-                table.getChangelogConfig().getTtlSeconds());
+        long referenceTso = statementContext.getChangelogReferenceTso();
+        Long cutoffTso = StreamResumabilityChecker.calculateCutoffTso(table, referenceTso);
+        Preconditions.checkArgument(cutoffTso != null, "Invalid changelog reference TSO: %s", referenceTso);
         return Pair.of(ChangelogUtils.effectiveStartTso(range.first, cutoffTso,
                 explicitStart && scanType == StreamScanType.MIN_DELTA), range.second);
     }

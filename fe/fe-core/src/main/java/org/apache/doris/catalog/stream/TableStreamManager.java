@@ -26,6 +26,8 @@ import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState;
 import org.apache.doris.catalog.stream.OlapTableStreamUpdate.PartitionUpdate;
+import org.apache.doris.changelog.ChangelogMonitor;
+import org.apache.doris.changelog.ChangelogMonitorSnapshot;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.rpc.CloudTableStreamReadStateHelper;
 import org.apache.doris.common.Config;
@@ -36,6 +38,7 @@ import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.lock.MonitoredReentrantReadWriteLock;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.MasterDaemon;
+import org.apache.doris.common.util.MetaLockUtils;
 import org.apache.doris.persist.EditLog.EditLogItem;
 import org.apache.doris.persist.TableStreamCleanupInfo;
 import org.apache.doris.persist.gson.GsonPostProcessable;
@@ -345,7 +348,7 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
         return table instanceof OlapTableStream ? (OlapTableStream) table : null;
     }
 
-    private Map<Long, Set<Long>> copyDbStreamMap() {
+    public Map<Long, Set<Long>> copyDbStreamMap() {
         Map<Long, Set<Long>> copiedMap = new HashMap<>();
         rwLock.readLock().lock();
         try {
@@ -431,24 +434,27 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
     }
 
     public void fillStreamConsumptionValuesMetadataResult(List<TRow> dataBatch) throws UserException {
-        if (Config.isCloudMode()) {
-            fillCloudStreamConsumptionValuesMetadataResult(dataBatch, null);
-            return;
-        }
-        fillLocalStreamConsumptionValuesMetadataResult(dataBatch, null);
+        fillStreamConsumptionValuesMetadataResult(dataBatch, null, false);
     }
 
     public void fillStreamConsumptionValuesMetadataResult(List<TRow> dataBatch,
             StreamConsumptionSelector selector) throws UserException {
+        fillStreamConsumptionValuesMetadataResult(dataBatch, selector, false);
+    }
+
+    public void fillStreamConsumptionValuesMetadataResult(List<TRow> dataBatch,
+            StreamConsumptionSelector selector, boolean includeMonitoringColumns) throws UserException {
         if (Config.isCloudMode()) {
-            fillCloudStreamConsumptionValuesMetadataResult(dataBatch, selector);
+            fillCloudStreamConsumptionValuesMetadataResult(dataBatch, selector, includeMonitoringColumns);
             return;
         }
-        fillLocalStreamConsumptionValuesMetadataResult(dataBatch, selector);
+        fillLocalStreamConsumptionValuesMetadataResult(dataBatch, selector, includeMonitoringColumns);
     }
 
     private void fillLocalStreamConsumptionValuesMetadataResult(List<TRow> dataBatch,
-            StreamConsumptionSelector selector) {
+            StreamConsumptionSelector selector, boolean includeMonitoringColumns) {
+        Env env = Env.getCurrentEnv();
+        long expireNanos = includeMonitoringColumns ? ChangelogMonitor.getSnapshotExpireNanos() : 0L;
         // Resolve registered streams and apply stream-level predicates before taking metadata locks.
         for (Map.Entry<Long, Set<Long>> entry : copyDbStreamMap().entrySet()) {
             Optional<Database> db = Env.getCurrentInternalCatalog().getDb(entry.getKey());
@@ -469,25 +475,22 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
                     if (selector != null && !selector.test(dbName, streamName, streamId, null)) {
                         continue;
                     }
-                    List<OlapTableStream.StreamConsumptionUnitSnapshot> snapshots = Collections.emptyList();
-                    if (stream.readLockIfExist()) {
-                        try {
-                            // Build rows directly unless UNIT evaluation requires a lock-protected metadata snapshot.
-                            if (selector == null || !selector.hasUnitFilter()) {
-                                stream.fillTableStreamConsumptionInfo(dataBatch);
-                            } else {
-                                // UNIT evaluation rewrites and folds expressions, so defer it until after unlocking.
-                                snapshots = stream.snapshotTableStreamConsumptionInfo();
-                            }
-                        } finally {
-                            stream.readUnlock();
-                        }
-                    }
-                    // Both metadata locks are released here; materialize only units accepted by the selector.
-                    for (OlapTableStream.StreamConsumptionUnitSnapshot snapshot : snapshots) {
-                        if (selector.test(dbName, streamName, streamId, snapshot.getUnit())) {
-                            snapshot.appendRow(dataBatch, dbName, streamName, streamId);
-                        }
+                    OlapTableStream.LocalStreamConsumptionSnapshot snapshot =
+                            stream.snapshotLocalStreamConsumption(includeMonitoringColumns);
+                    if (snapshot != null) {
+                        // Refresh TSO, clocks, and monitor snapshot after releasing per-stream metadata locks
+                        // so lock contention on prior streams never produces stale cutoffs or bypassed freshness.
+                        Long referenceTso = includeMonitoringColumns
+                                ? OlapStreamMonitorCollector.getReferenceTso(env) : null;
+                        long referenceTimeMs = includeMonitoringColumns
+                                ? OlapStreamMonitorCollector.resolveReferenceTimeMs(
+                                        referenceTso, System.currentTimeMillis()) : 0L;
+                        long nowNanos = includeMonitoringColumns ? System.nanoTime() : 0L;
+                        ChangelogMonitorSnapshot monitorSnapshot = includeMonitoringColumns
+                                && env.getChangelogMonitor() != null
+                                ? env.getChangelogMonitor().getSnapshot() : null;
+                        snapshot.appendRows(dataBatch, dbName, streamName, selector, includeMonitoringColumns,
+                                referenceTso, referenceTimeMs, nowNanos, expireNanos, monitorSnapshot);
                     }
                 }
             }
@@ -495,7 +498,7 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
     }
 
     private void fillCloudStreamConsumptionValuesMetadataResult(List<TRow> dataBatch,
-            StreamConsumptionSelector selector) throws UserException {
+            StreamConsumptionSelector selector, boolean includeMonitoringColumns) throws UserException {
         Map<Cloud.TableStreamIdentityPB, CloudStreamConsumptionSnapshot> snapshots = new LinkedHashMap<>();
         // Resolve registered streams and apply stream-level predicates before taking metadata locks.
         for (Map.Entry<Long, Set<Long>> entry : copyDbStreamMap().entrySet()) {
@@ -514,37 +517,53 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
                         && !selector.test(db.get().getFullName(), stream.getName(), stream.getId(), null)) {
                     continue;
                 }
-                if (!stream.readLockIfExist()) {
+                OlapTable baseTable = stream.getBaseTableNullable();
+                if (baseTable == null) {
                     continue;
                 }
+                List<Table> tablesToLock = OlapStreamMonitorCollector.orderTablesById(stream, baseTable);
+                MetaLockUtils.readLockTables(tablesToLock);
                 Cloud.TableStreamIdentityPB identity;
                 CloudStreamConsumptionSnapshot snapshot;
                 try {
-                    // Snapshot partition identities under lock; authoritative consumption state lives in MetaService.
-                    OlapTable baseTable = stream.getBaseTableNullable();
-                    if (baseTable == null || !baseTable.readLockIfExist()) {
+                    if (stream.isDropped || baseTable.isDropped) {
                         continue;
                     }
-                    try {
-                        Map<Long, String> partitionNames = new LinkedHashMap<>();
-                        baseTable.getPartitions().stream()
-                                .forEach(partition -> partitionNames.put(partition.getId(), partition.getName()));
-                        if (partitionNames.isEmpty()) {
-                            continue;
-                        }
-                        identity = Cloud.TableStreamIdentityPB.newBuilder()
-                                .setBaseDbId(stream.getBaseTableInfo().getDbId())
-                                .setBaseTableId(stream.getBaseTableInfo().getTableId())
-                                .setStreamDbId(entry.getKey())
-                                .setStreamId(stream.getId())
-                                .build();
-                        snapshot = new CloudStreamConsumptionSnapshot(db.get().getFullName(), stream.getName(),
-                                stream.getId(), partitionNames);
-                    } finally {
-                        baseTable.readUnlock();
+                    // Snapshot partition identities under lock; authoritative consumption state lives in MetaService.
+                    Map<Long, String> partitionNames = new LinkedHashMap<>();
+                    baseTable.getPartitions().stream()
+                            .forEach(partition -> partitionNames.put(partition.getId(), partition.getName()));
+                    if (partitionNames.isEmpty()) {
+                        continue;
                     }
+                    identity = Cloud.TableStreamIdentityPB.newBuilder()
+                            .setBaseDbId(stream.getBaseTableInfo().getDbId())
+                            .setBaseTableId(stream.getBaseTableInfo().getTableId())
+                            .setStreamDbId(entry.getKey())
+                            .setStreamId(stream.getId())
+                            .build();
+                    StreamResumabilityChecker.Result streamLevel = includeMonitoringColumns
+                            ? StreamResumabilityChecker.checkStreamLevel(stream, baseTable)
+                            : StreamResumabilityChecker.Result.resumable();
+                    boolean hasChangelogTtl = includeMonitoringColumns && baseTable.hasChangelogTtl();
+                    long changelogTtlSeconds = hasChangelogTtl
+                            ? baseTable.getChangelogConfig().getTtlSeconds() : 0L;
+                    long priorCleanupCutoffTso = hasChangelogTtl
+                            ? baseTable.getChangelogConfig().getPriorCleanupCutoffTso() : 0L;
+                    long changelogConfigVersion = includeMonitoringColumns
+                            ? baseTable.getChangelogConfig().getConfigVersion() : 0L;
+                    boolean isIvmStream = includeMonitoringColumns
+                            && StreamResumabilityChecker.isIvmStream(stream, baseTable);
+                    boolean rejectExpiredStart = !includeMonitoringColumns
+                            || StreamResumabilityChecker.rejectsExpiredStart(stream, baseTable);
+                    boolean mayFilterOutWrites = includeMonitoringColumns
+                            && StreamResumabilityChecker.mayFilterOutWrites(stream, baseTable);
+                    snapshot = new CloudStreamConsumptionSnapshot(db.get().getFullName(), stream.getName(),
+                            stream.getId(), baseTable, streamLevel, hasChangelogTtl, changelogTtlSeconds,
+                            priorCleanupCutoffTso, changelogConfigVersion, rejectExpiredStart, isIvmStream,
+                            mayFilterOutWrites, partitionNames);
                 } finally {
-                    stream.readUnlock();
+                    MetaLockUtils.readUnlockTables(tablesToLock);
                 }
                 // Evaluate UNIT expressions after unlocking, then retain only selected units in the global map.
                 if (selector != null && selector.hasUnitFilter()) {
@@ -568,9 +587,19 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
                 requestedPartitions.put(identity, snapshot.partitionNames.keySet()));
         Map<Cloud.TableStreamIdentityPB, Map<Long, Cloud.TableStreamPartitionReadStatePB>> readStates =
                 CloudTableStreamReadStateHelper.getReadStates(requestedPartitions);
+        Long referenceTso = includeMonitoringColumns
+                ? OlapStreamMonitorCollector.getReferenceTso(Env.getCurrentEnv()) : null;
+        long referenceTimeMs = includeMonitoringColumns
+                ? OlapStreamMonitorCollector.resolveReferenceTimeMs(referenceTso, System.currentTimeMillis()) : 0L;
+        long nowNanos = includeMonitoringColumns ? System.nanoTime() : 0L;
+        long expireNanos = includeMonitoringColumns ? ChangelogMonitor.getSnapshotExpireNanos() : 0L;
+        ChangelogMonitorSnapshot monitorSnapshot = includeMonitoringColumns
+                && Env.getCurrentEnv().getChangelogMonitor() != null
+                ? Env.getCurrentEnv().getChangelogMonitor().getSnapshot() : null;
         for (Map.Entry<Cloud.TableStreamIdentityPB, CloudStreamConsumptionSnapshot> entry
                 : snapshots.entrySet()) {
-            entry.getValue().fillRows(readStates.get(entry.getKey()), dataBatch);
+            entry.getValue().fillRows(readStates.get(entry.getKey()), dataBatch,
+                    includeMonitoringColumns, referenceTso, referenceTimeMs, nowNanos, expireNanos, monitorSnapshot);
         }
     }
 
@@ -578,13 +607,34 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
         private final String dbName;
         private final String streamName;
         private final long streamId;
+        private final OlapTable baseTable;
+        private final StreamResumabilityChecker.Result streamLevel;
+        private final boolean hasChangelogTtl;
+        private final long changelogTtlSeconds;
+        private final long priorCleanupCutoffTso;
+        private final long changelogConfigVersion;
+        private final boolean rejectExpiredStart;
+        private final boolean isIvmStream;
+        private final boolean mayFilterOutWrites;
         private final Map<Long, String> partitionNames;
 
         private CloudStreamConsumptionSnapshot(String dbName, String streamName, long streamId,
+                OlapTable baseTable, StreamResumabilityChecker.Result streamLevel, boolean hasChangelogTtl,
+                long changelogTtlSeconds, long priorCleanupCutoffTso, long changelogConfigVersion,
+                boolean rejectExpiredStart, boolean isIvmStream, boolean mayFilterOutWrites,
                 Map<Long, String> partitionNames) {
             this.dbName = dbName;
             this.streamName = streamName;
             this.streamId = streamId;
+            this.baseTable = baseTable;
+            this.streamLevel = streamLevel;
+            this.hasChangelogTtl = hasChangelogTtl;
+            this.changelogTtlSeconds = changelogTtlSeconds;
+            this.priorCleanupCutoffTso = priorCleanupCutoffTso;
+            this.changelogConfigVersion = changelogConfigVersion;
+            this.rejectExpiredStart = rejectExpiredStart;
+            this.isIvmStream = isIvmStream;
+            this.mayFilterOutWrites = mayFilterOutWrites;
             this.partitionNames = Collections.unmodifiableMap(partitionNames);
         }
 
@@ -597,11 +647,20 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
             }
             return selectedPartitions.isEmpty()
                     ? null
-                    : new CloudStreamConsumptionSnapshot(dbName, streamName, streamId, selectedPartitions);
+                    : new CloudStreamConsumptionSnapshot(dbName, streamName, streamId, baseTable,
+                            streamLevel, hasChangelogTtl, changelogTtlSeconds, priorCleanupCutoffTso,
+                            changelogConfigVersion, rejectExpiredStart, isIvmStream, mayFilterOutWrites,
+                            selectedPartitions);
         }
 
         private void fillRows(Map<Long, Cloud.TableStreamPartitionReadStatePB> partitionStates,
-                List<TRow> dataBatch) throws UserException {
+                List<TRow> dataBatch, boolean includeMonitoringColumns, Long referenceTso, long nowMs,
+                long nowNanos, long expireNanos, ChangelogMonitorSnapshot monitorSnapshot) throws UserException {
+            boolean ttlMetadataChanged = includeMonitoringColumns && (baseTable == null || baseTable.isDropped
+                    || baseTable.getChangelogConfig().getConfigVersion() != changelogConfigVersion);
+            Long cutoffTso = includeMonitoringColumns && !ttlMetadataChanged
+                    ? OlapStreamMonitorCollector.calculateCutoffTso(hasChangelogTtl, changelogTtlSeconds, referenceTso)
+                    : null;
             for (Map.Entry<Long, String> entry : partitionNames.entrySet()) {
                 Cloud.TableStreamPartitionReadStatePB state = partitionStates.get(entry.getKey());
                 if (!state.hasOffsetState() || !state.hasEndTso() || !state.hasVisibleVersion()) {
@@ -612,22 +671,44 @@ public class TableStreamManager extends MasterDaemon implements Writable, GsonPo
                 row.addToColumnValue(new TCell().setStringVal(streamName));
                 row.addToColumnValue(new TCell().setLongVal(streamId));
                 row.addToColumnValue(new TCell().setStringVal(entry.getValue()));
+                Long offset = null;
+                Long historicalTso = null;
+                boolean hasData = state.getVisibleVersion() > Partition.PARTITION_INIT_VERSION;
                 if (state.getOffsetState()
                         == Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_UNKNOWN) {
                     row.addToColumnValue(new TCell().setStringVal("N/A"));
-                    row.addToColumnValue(new TCell().setStringVal(
-                            state.getVisibleVersion() > Partition.PARTITION_INIT_VERSION
-                                    ? "N/A" : "0"));
+                    row.addToColumnValue(new TCell().setStringVal(hasData ? "N/A" : "0"));
                     row.addToColumnValue(new TCell().setLongVal(-1));
                 } else {
                     if (!state.hasOffsetTso()) {
                         throw new UserException("MetaService returned a Cloud Table Stream state without Offset TSO");
+                    }
+                    if (state.getOffsetState()
+                            == Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_INITIAL_SNAPSHOT_PENDING) {
+                        historicalTso = state.getOffsetTso();
+                    } else {
+                        offset = state.getOffsetTso();
                     }
                     row.addToColumnValue(new TCell().setStringVal(String.valueOf(state.getOffsetTso())));
                     row.addToColumnValue(new TCell().setStringVal(
                             String.valueOf(state.getEndTso() - state.getOffsetTso())));
                     row.addToColumnValue(new TCell().setLongVal(
                             state.hasLastConsumptionTimeMs() ? state.getLastConsumptionTimeMs() : -1));
+                }
+                if (includeMonitoringColumns) {
+                    OlapStreamMonitorCollector.LivePartitionDiagnostics diagnostics =
+                            OlapStreamMonitorCollector.evaluateLivePartition(streamId, entry.getKey(),
+                                    streamLevel, hasChangelogTtl, cutoffTso, priorCleanupCutoffTso,
+                                    rejectExpiredStart, isIvmStream, mayFilterOutWrites, hasData,
+                                    offset, historicalTso, state.getEndTso(), 0L, nowMs, nowNanos, expireNanos,
+                                    monitorSnapshot);
+                    StreamResumabilityChecker.Result resumeResult = ttlMetadataChanged
+                            ? StreamResumabilityChecker.Result.unknown(
+                                    StreamResumabilityChecker.Reason.STATE_UNAVAILABLE)
+                            : diagnostics.resumeResult();
+                    row.addToColumnValue(new TCell().setDoubleVal(diagnostics.pendingAgeSeconds()));
+                    row.addToColumnValue(new TCell().setLongVal(resumeResult.status().code()));
+                    row.addToColumnValue(new TCell().setStringVal(resumeResult.reason().code()));
                 }
                 dataBatch.add(row);
             }

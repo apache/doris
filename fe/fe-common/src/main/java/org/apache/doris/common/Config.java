@@ -2796,13 +2796,18 @@ public class Config extends ConfigBase {
     public static boolean enable_feature_changelog = false;
 
     @ConfField(mutable = true, masterOnly = true, varType = VariableAnnotation.EXPERIMENTAL,
-            description = "Whether the Master FE samples IVM materialized views for monitoring.")
+            description = "Whether the Master FE samples IVM materialized views and OLAP streams for monitoring.")
     public static volatile boolean enable_changelog_monitor = true;
 
     @ConfField(mutable = true, masterOnly = true, varType = VariableAnnotation.EXPERIMENTAL,
-            description = "The interval in seconds at which the Master FE samples IVM materialized views, "
-                    + "with a minimum of one second.")
+            description = "The interval in seconds at which the Master FE samples IVM materialized views and OLAP "
+                    + "streams, with a minimum of one second.")
     public static volatile int changelog_monitor_interval_seconds = 15;
+
+    @ConfField(mutable = true, masterOnly = true, varType = VariableAnnotation.EXPERIMENTAL,
+            description = "Maximum age in seconds for a stream monitoring sample before metrics report unknown (-1). "
+                    + "Values <= 0 default to 3 * changelog_monitor_interval_seconds.")
+    public static volatile int changelog_monitor_snapshot_expire_seconds = 0;
 
     @ConfField(mutable = false, masterOnly = false, varType = VariableAnnotation.EXPERIMENTAL, description = "Set the "
             + "maximum " + "byte " + "length " + "of a " + "binlog " + "message")

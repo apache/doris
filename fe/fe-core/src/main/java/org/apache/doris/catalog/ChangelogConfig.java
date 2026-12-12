@@ -41,6 +41,12 @@ public class ChangelogConfig {
     // ATTN(changelog-rename): formerly "__binlog_config_version"
     public static final String CONFIG_VERSION = "__changelog_config_version";
 
+    // Internal persistence property recording the highest TTL cutoff TSO that compaction could have
+    // applied before a TTL extension. Zero when TTL has never been extended; -1 when an earlier
+    // TTL change occurred without a proven TSO bound (e.g. legacy pre-upgrade table or uncalibrated TSO).
+    public static final String PRIOR_CLEANUP_CUTOFF_TSO = "__changelog_prior_cleanup_cutoff_tso";
+    public static final long PRIOR_CLEANUP_CUTOFF_UNKNOWN = -1L;
+
     public static final long TTL_SECONDS = 86400L; // 1 day
 
     @SerializedName("enable")
@@ -55,6 +61,9 @@ public class ChangelogConfig {
     @SerializedName("configVersion")
     private long configVersion;
 
+    @SerializedName("priorCleanupCutoffTso")
+    private long priorCleanupCutoffTso;
+
     public ChangelogConfig(boolean enable, long ttlSeconds, boolean needHistoricalValue) {
         this.enable = enable;
         this.ttlSeconds = ttlSeconds;
@@ -64,6 +73,7 @@ public class ChangelogConfig {
     public ChangelogConfig(ChangelogConfig config) {
         this(config.enable, config.ttlSeconds, config.needHistoricalValue);
         configVersion = config.configVersion;
+        priorCleanupCutoffTso = config.priorCleanupCutoffTso;
     }
 
     public ChangelogConfig() {
@@ -153,6 +163,14 @@ public class ChangelogConfig {
         this.configVersion = configVersion;
     }
 
+    public long getPriorCleanupCutoffTso() {
+        return priorCleanupCutoffTso;
+    }
+
+    public void setPriorCleanupCutoffTso(long priorCleanupCutoffTso) {
+        this.priorCleanupCutoffTso = priorCleanupCutoffTso;
+    }
+
     /**
      * The properties a table with changelog stores. A table without changelog stores none of them. The
      * internal generation is included once a retention has been published, so a new table does not have it.
@@ -161,6 +179,9 @@ public class ChangelogConfig {
         Map<String, String> properties = new HashMap<>();
         if (configVersion != 0) {
             properties.put(CONFIG_VERSION, String.valueOf(configVersion));
+        }
+        if (priorCleanupCutoffTso != 0) {
+            properties.put(PRIOR_CLEANUP_CUTOFF_TSO, String.valueOf(priorCleanupCutoffTso));
         }
         properties.put(PropertyAnalyzer.PROPERTIES_CHANGELOG_ENABLE, String.valueOf(enable));
         properties.put(PropertyAnalyzer.PROPERTIES_CHANGELOG_TTL_SECONDS, String.valueOf(ttlSeconds));
@@ -178,12 +199,13 @@ public class ChangelogConfig {
         return enable == other.enable
                 && ttlSeconds == other.ttlSeconds
                 && needHistoricalValue == other.needHistoricalValue
-                && configVersion == other.configVersion;
+                && configVersion == other.configVersion
+                && priorCleanupCutoffTso == other.priorCleanupCutoffTso;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(enable, ttlSeconds, needHistoricalValue, configVersion);
+        return Objects.hash(enable, ttlSeconds, needHistoricalValue, configVersion, priorCleanupCutoffTso);
     }
 
     @Override

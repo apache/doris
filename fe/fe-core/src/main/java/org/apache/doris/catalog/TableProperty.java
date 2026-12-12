@@ -638,6 +638,10 @@ public class TableProperty implements GsonPostProcessable {
         if (properties.containsKey(ChangelogConfig.CONFIG_VERSION)) {
             changelogConfig.setConfigVersion(Long.parseLong(properties.get(ChangelogConfig.CONFIG_VERSION)));
         }
+        if (properties.containsKey(ChangelogConfig.PRIOR_CLEANUP_CUTOFF_TSO)) {
+            changelogConfig.setPriorCleanupCutoffTso(
+                    Long.parseLong(properties.get(ChangelogConfig.PRIOR_CLEANUP_CUTOFF_TSO)));
+        }
         return this;
     }
 

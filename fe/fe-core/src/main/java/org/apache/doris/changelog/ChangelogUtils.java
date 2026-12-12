@@ -38,6 +38,16 @@ public class ChangelogUtils {
     }
 
     /**
+     * Return whether an inclusive scan start TSO falls before the first retained TSO after {@code cutoffTso}.
+     */
+    public static boolean isStartTsoExpired(Long startTso, long cutoffTso) {
+        if (startTso == null) {
+            return false;
+        }
+        return startTso < TSOTimestamp.nextTso(cutoffTso);
+    }
+
+    /**
      * Apply an inclusive changelog expiration cutoff to a scan's inclusive start TSO.
      */
     public static long effectiveStartTso(Long startTso, long cutoffTso, boolean rejectExpiredStart) {
@@ -45,7 +55,7 @@ public class ChangelogUtils {
         if (startTso == null) {
             return firstRetainedTso;
         }
-        if (rejectExpiredStart && startTso < firstRetainedTso) {
+        if (rejectExpiredStart && isStartTsoExpired(startTso, cutoffTso)) {
             throw new AnalysisException(CHANGELOG_OFFSET_EXPIRED
                     + ": start_tso=" + startTso + ", cutoff_tso=" + cutoffTso);
         }
