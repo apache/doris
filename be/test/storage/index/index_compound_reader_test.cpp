@@ -45,7 +45,6 @@
 #include "storage/index/inverted/common/inverted_index_desc.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/tablet/tablet_schema_helper.h"
-#include "testutil/tmp_file_dirs_util.h"
 #include "util/debug_points.h"
 #include "util/slice.h"
 
