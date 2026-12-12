@@ -52,6 +52,7 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/custom_allocator.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_number.h"
@@ -794,8 +795,8 @@ Status SegmentIterator::_get_row_ranges_by_keys() {
         return Status::OK();
     }
 
-    RowRanges result_ranges;
-    for (auto& key_range : _opts.key_ranges) {
+    DorisVector<RowRange> seek_ranges;
+    for (const auto& key_range : _opts.key_ranges) {
         rowid_t lower_rowid = 0;
         rowid_t upper_rowid = num_rows();
         RETURN_IF_ERROR(_prepare_seek(key_range));
@@ -810,8 +811,18 @@ Status SegmentIterator::_get_row_ranges_by_keys() {
             RETURN_IF_ERROR(_lookup_ordinal(*key_range.lower_key, key_range.include_lower,
                                             upper_rowid, &lower_rowid));
         }
-        auto row_range = RowRanges::create_single(lower_rowid, upper_rowid);
-        RowRanges::ranges_union(result_ranges, row_range, &result_ranges);
+        DCHECK_LE(lower_rowid, upper_rowid);
+        // A seek that lands between existing keys contributes no rows.
+        if (lower_rowid < upper_rowid) {
+            seek_ranges.emplace_back(lower_rowid, upper_rowid);
+        }
+    }
+    // A compound prefix seek can leave a gap per leading key, e.g. [0, 1), [2, 3), ...
+    // Sort once instead of copying every accumulated interval for each new seek.
+    std::ranges::sort(seek_ranges, {}, &RowRange::from);
+    RowRanges result_ranges;
+    for (const auto& range : seek_ranges) {
+        result_ranges.add(range);
     }
     size_t pre_size = _row_bitmap.cardinality();
     _row_bitmap &= RowRanges::ranges_to_roaring(result_ranges);

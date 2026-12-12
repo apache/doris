@@ -547,4 +547,41 @@ TEST_F(SegmentIteratorShortKeyPrefixTest, TypedPrefixRangeFiltersRowsAndRetainsF
               << full_stats.compressed_bytes_read << std::endl;
 }
 
+TEST_F(SegmentIteratorShortKeyPrefixTest, UnionsDisjointAndOverlappingSeeks) {
+    ASSERT_TRUE(build_segment().ok());
+    constexpr int first = 1024;
+    constexpr int last = 2048;
+    auto init_key = [&](RowCursor& key, int id) {
+        return key.init_scan_key(
+                _schema, {Field::create_field<TYPE_VARCHAR>("abc" + std::to_string(10000000 + id) +
+                                                            (id % 2 ? "other" : "tail"))});
+    };
+    OlapReaderStatistics stats;
+    StorageReadOptions options(stats);
+    std::vector<RowCursor> points((last - first) / 2);
+    for (int i = static_cast<int>(points.size()) - 1; i >= 0; --i) {
+        ASSERT_TRUE(init_key(points[i], first + 2 * i).ok());
+        options.key_ranges.emplace_back(&points[i], true, &points[i], true);
+    }
+    // Reverse-ordered alternating points, a duplicate, and [first+1, first+4)
+    // exercise both adjacency and overlap. The half-open interval on first+4 is empty.
+    RowCursor lower, upper;
+    ASSERT_TRUE(init_key(lower, first + 1).ok());
+    ASSERT_TRUE(init_key(upper, first + 4).ok());
+    options.key_ranges.emplace_back(&points.front(), true, &points.front(), true);
+    options.key_ranges.emplace_back(&lower, true, &upper, false);
+    options.key_ranges.emplace_back(&upper, true, &upper, false);
+
+    std::vector<int32_t> expected;
+    for (int id = first; id < last; ++id) {
+        if (id < first + 4 || id % 2 == 0) {
+            expected.push_back(id);
+        }
+    }
+    std::vector<int32_t> rows;
+    ASSERT_TRUE(scan(options, rows).ok());
+    EXPECT_EQ(rows, expected);
+    EXPECT_EQ(stats.rows_key_range_filtered, 4096 - expected.size());
+}
+
 } // namespace doris::segment_v2

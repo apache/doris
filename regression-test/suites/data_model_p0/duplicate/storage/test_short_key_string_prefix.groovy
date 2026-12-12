@@ -176,13 +176,19 @@ suite("test_short_key_string_prefix", "p0") {
         concat(repeat('a',590),lpad(cast(number DIV 1024 AS STRING),10,'0')),
         if(number%3=0,'abc-tail','zzz'),number FROM numbers('number'='8192')"""
     sql "sync"
+    String longTenantToken = "prefix_long_tenant_${UUID.randomUUID()}"
+    qt_long_leading_tenant """/* ${longTenantToken} */ SELECT COUNT(*),SUM(id),MIN(id),MAX(id)
+        FROM short_key_prefix_long_leading WHERE tenant=concat(repeat('a',590),'0000000003')"""
+    def longTenantProfile = checkProfileCounters(longTenantToken,['RowsKeyRangeFiltered'],[])
     for (boolean pushdown : [false, true]) {
         sql "SET enable_function_pushdown = ${pushdown}"
         String longToken = "prefix_long_${UUID.randomUUID()}"
         "qt_long_leading_${pushdown}"("""/* ${longToken} */ SELECT COUNT(*),SUM(id),MIN(id),MAX(id)
             FROM short_key_prefix_long_leading
             WHERE tenant=concat(repeat('a',590),'0000000003') AND k LIKE 'abc%'""")
-        checkProfileCounters(longToken,['RowsKeyRangeFiltered'],[])
+        def longProfile = checkProfileCounters(longToken,['RowsKeyRangeFiltered'],[])
+        // The leading tenant seek already prunes rows even if the suffix bound is lost.
+        assertTrue(keyRowsFiltered(longProfile) > keyRowsFiltered(longTenantProfile))
         "qt_long_leading_reversed_${pushdown}"("""SELECT COUNT(*),SUM(id),MIN(id),MAX(id)
             FROM short_key_prefix_long_leading WHERE starts_with(k,'abc')
               AND tenant=concat(repeat('a',590),'0000000003')""")
