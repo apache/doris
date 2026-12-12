@@ -126,21 +126,6 @@ ScannerContext::ScannerContext(RuntimeState* state, ScanLocalStateBase* local_st
     DorisMetrics::instance()->scanner_ctx_cnt->increment(1);
 }
 
-void ScannerContext::_adjust_scan_mem_limit(int64_t old_value, int64_t new_value) {
-    if (!_enable_adaptive_scanners) {
-        return;
-    }
-
-    int64_t new_scan_mem_limit = _mem_share_arb->update_mem_bytes(old_value, new_value);
-    _scanner_mem_limiter->update_mem_limit(new_scan_mem_limit);
-    _scanner_mem_limiter->update_arb_mem_bytes(new_value);
-
-    VLOG_DEBUG << fmt::format(
-            "adjust_scan_mem_limit. context = {}, new mem scan limit = {}, scanner mem bytes = {} "
-            "-> {}",
-            debug_string(), new_scan_mem_limit, old_value, new_value);
-}
-
 int ScannerContext::_available_pickup_scanner_count() {
     if (!_enable_adaptive_scanners) {
         return _max_scan_concurrency;
@@ -150,8 +135,7 @@ int ScannerContext::_available_pickup_scanner_count() {
     max_scanners = std::min(max_scanners, _max_scan_concurrency);
     if (_ins_idx == 0) {
         // Adjust memory limit via memory share arbitrator
-        _adjust_scan_mem_limit(_scanner_mem_limiter->get_arb_scanner_mem_bytes(),
-                               _scanner_mem_limiter->get_estimated_block_mem_bytes());
+        _scanner_mem_limiter->refresh_scan_mem_limit(*_mem_share_arb);
     }
 
     ScannerAdaptiveProcessor& P = *_adaptive_processor;
@@ -227,15 +211,7 @@ Status ScannerContext::init() {
     // Initialize memory limiter if memory-aware scheduling is enabled
     if (_enable_adaptive_scanners) {
         DCHECK(_scanner_mem_limiter && _mem_share_arb);
-        int64_t c = _scanner_mem_limiter->update_open_tasks_count(1);
-        // TODO(gabriel): set estimated block size
-        _scanner_mem_limiter->reestimated_block_mem_bytes(DEFAULT_SCANNER_MEM_BYTES);
-        _scanner_mem_limiter->update_arb_mem_bytes(DEFAULT_SCANNER_MEM_BYTES);
-        if (c == 0) {
-            // First scanner context to open, adjust scan memory limit
-            _adjust_scan_mem_limit(DEFAULT_SCANNER_MEM_BYTES,
-                                   _scanner_mem_limiter->get_arb_scanner_mem_bytes());
-        }
+        _open_scan_mem_limiter();
     }
 
     // when user not specify scan_thread_num, so we can try downgrade _max_thread_num.
@@ -279,12 +255,9 @@ ScannerContext::~ScannerContext() {
     block.reset();
     DorisMetrics::instance()->scanner_ctx_cnt->increment(-1);
 
-    // Cleanup memory limiter if last context closing
-    if (_enable_adaptive_scanners) {
-        if (_scanner_mem_limiter->update_open_tasks_count(-1) == 1) {
-            // Last scanner context to close, reset scan memory limit
-            _adjust_scan_mem_limit(_scanner_mem_limiter->get_arb_scanner_mem_bytes(), 0);
-        }
+    // init() can fail before opening the limiter, such as when creating a task handle fails.
+    if (_mem_limiter_opened) {
+        _scanner_mem_limiter->close_context(*_mem_share_arb);
     }
 
     if (_task_handle) {
@@ -689,6 +662,12 @@ void ScannerContext::update_peak_running_scanner(int num) {
     if (_enable_adaptive_scanners) {
         _scanner_mem_limiter->update_running_tasks_count(num);
     }
+}
+
+void ScannerContext::_open_scan_mem_limiter() {
+    DCHECK(!_mem_limiter_opened);
+    _scanner_mem_limiter->open_context(*_mem_share_arb);
+    _mem_limiter_opened = true;
 }
 
 void ScannerContext::reestimated_block_mem_bytes(int64_t num) {
