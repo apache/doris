@@ -37,6 +37,11 @@ import org.apache.doris.fs.FileSystemDirectoryLister;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.statistics.AnalysisInfo;
+import org.apache.doris.statistics.AnalysisInfoBuilder;
+import org.apache.doris.statistics.ExternalAnalysisTask;
+import org.apache.doris.statistics.util.DBObjects;
+import org.apache.doris.statistics.util.StatisticsUtil;
 
 import com.google.common.collect.HashBiMap;
 import com.google.common.collect.ImmutableMap;
@@ -94,6 +99,13 @@ public class HMSExternalTableTest {
         Assertions.assertEquals("hms", reader.getPaimonCatalogType());
         Assertions.assertTrue(table.supportsLatestSnapshotPreload());
         Assertions.assertSame(reader, new PaimonSysExternalTable(reader, "snapshots").getSourceTable());
+
+        AnalysisInfo info = new AnalysisInfoBuilder().build();
+        try (MockedStatic<StatisticsUtil> statistics = Mockito.mockStatic(StatisticsUtil.class)) {
+            statistics.when(() -> StatisticsUtil.convertIdToObjects(info.catalogId, info.dbId, info.tblId))
+                    .thenReturn(new DBObjects(catalog, db, table));
+            Assertions.assertEquals(ExternalAnalysisTask.class, table.createAnalysisTask(info).getClass());
+        }
 
         Mockito.clearInvocations(db);
         reader.withMissingTableRepair(() -> true);

@@ -47,7 +47,8 @@ suite("test_hive_catalog_paimon_tables", "p2,external,paimon") {
         databaseCreated = true
         sql """CREATE TABLE ${pk} (id INT NOT NULL, payload STRING) ENGINE=paimon
                PROPERTIES ('primary-key'='id', 'bucket'='1')"""
-        sql """CREATE TABLE ${append} (id INT, region STRING) ENGINE=paimon PARTITION BY (region) ()"""
+        sql """CREATE TABLE ${append} (id INT, region STRING) ENGINE=paimon PARTITION BY (region) ()
+               PROPERTIES ('metastore.partitioned-table'='false')"""
         sql "INSERT INTO ${pk} VALUES (1, 'old'), (2, 'other')"
         sql "INSERT INTO ${pk} VALUES (1, 'new')"
         sql "INSERT INTO ${append} VALUES (1,'east'), (2,'west'), (3,'east')"
@@ -78,6 +79,30 @@ suite("test_hive_catalog_paimon_tables", "p2,external,paimon") {
         assertEquals([["new"]], sql("""SELECT p.payload FROM ${events} p JOIN ${facts} h ON p.id=h.id
                                       JOIN ${mixed}.${db}.dimension i ON p.id=i.id"""))
         assertEquals([[2L]], sql("SELECT MAX(snapshot_id) FROM ${events}\$snapshots"))
+
+        def mixedAppend = "${mixed}.${db}.append_events"
+        def dedicatedPartitions = sql("SHOW PARTITIONS FROM ${append}")
+        assertEquals(2, dedicatedPartitions.size())
+        assertEquals(dedicatedPartitions, sql("SHOW PARTITIONS FROM ${mixedAppend}"))
+
+        def partitionAnalyze = sql("SHOW GLOBAL VARIABLES LIKE 'enable_partition_analyze'")[0][1]
+        try {
+            sql "SET GLOBAL enable_partition_analyze = true"
+            sql "ANALYZE TABLE ${mixedAppend} (id) WITH FULL WITH SYNC"
+            def stats = sql("SHOW COLUMN STATS ${mixedAppend} (id)")
+            assertEquals(1, stats.size())
+            assertEquals(3, new BigDecimal(stats[0][2].toString()).intValueExact())
+        } finally {
+            sql "SET GLOBAL enable_partition_analyze = ${partitionAnalyze}"
+        }
+
+        test {
+            sql "DROP DATABASE ${mixed}.${db} FORCE"
+            exception "Use a Paimon catalog"
+        }
+        assertEquals([[1]], sql("SELECT id FROM ${facts}"))
+        sql "REFRESH DATABASE ${mixed}.${db}"
+        assertEquals([[1]], sql("SELECT id FROM ${facts}"))
 
         sql "ALTER TABLE ${append} ADD COLUMN extra INT NULL"
         sql "INSERT INTO ${append} (id, region, extra) VALUES (4, 'east', 42)"

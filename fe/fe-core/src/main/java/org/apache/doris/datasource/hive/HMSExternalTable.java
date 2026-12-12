@@ -769,6 +769,10 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
     @Override
     public BaseAnalysisTask createAnalysisTask(AnalysisInfo info) {
         makeSureInitialized();
+        // Paimon partitions need not be registered in HMS, so HMS partition analysis can miss all rows.
+        if (dlaType == DLAType.PAIMON) {
+            return getPaimonReadTable().createAnalysisTask(info);
+        }
         return new HMSAnalysisTask(info);
     }
 

@@ -45,6 +45,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableSet;
 import org.apache.hadoop.hive.conf.HiveConf;
+import org.apache.hadoop.hive.metastore.api.NoSuchObjectException;
 import org.apache.hadoop.hive.metastore.api.Table;
 import org.apache.hadoop.hive.ql.io.AcidUtils;
 import org.apache.logging.log4j.LogManager;
@@ -150,8 +151,19 @@ public class HiveMetadataOps implements ExternalMetadataOps {
         }
         try {
             if (force) {
-                // try to drop all tables in the database
-                List<String> remoteTableNames = listTableNames(dorisDb.getRemoteName());
+                String remoteDbName = dorisDb.getRemoteName();
+                List<String> remoteTableNames = listTableNames(remoteDbName);
+                // Reject mixed databases before dropping any Hive tables, since a later refusal
+                // would skip the database-level invalidation and edit log.
+                for (String remoteTableName : remoteTableNames) {
+                    try {
+                        checkPaimonReadOnly(client.getTable(remoteDbName, remoteTableName));
+                    } catch (HMSClientException e) {
+                        if (!(e.getCause() instanceof NoSuchObjectException)) {
+                            throw e;
+                        }
+                    }
+                }
                 for (String remoteTableName : remoteTableNames) {
                     ExternalTable tbl = null;
                     try {

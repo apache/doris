@@ -25,11 +25,14 @@ import org.apache.commons.lang3.SerializationUtils;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.RawLocalFileSystem;
 import org.apache.hadoop.hive.conf.HiveConf;
+import org.apache.hadoop.hive.metastore.IMetaStoreClient;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.hadoop.HadoopFileIO;
+import org.apache.paimon.hive.RetryingMetaStoreClientFactory;
 import org.apache.paimon.hive.pool.CachedClientPool;
+import org.apache.paimon.hive.pool.HiveClientPool;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.table.FileStoreTable;
@@ -37,6 +40,7 @@ import org.junit.Assert;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
+import org.mockito.MockedConstruction;
 import org.mockito.Mockito;
 
 import java.io.File;
@@ -68,19 +72,61 @@ public class PaimonHmsReadCatalogTest {
     }
 
     @Test
-    public void testRefreshUsesFreshThriftPoolEvenForSameUserAndUri() throws Exception {
+    public void testRefreshRetiresOldThriftPoolEvenForSameUserAndUri() throws Exception {
         HiveConf conf = new HiveConf();
         conf.setBoolean("hive.metastore.sasl.enabled", true);
         Options options = new Options();
         options.set(CatalogOptions.URI, "thrift://localhost:9083");
         options.set(CatalogOptions.WAREHOUSE, folder.getRoot().toURI().toString());
-        try (PaimonHmsReadCatalog first = PaimonHmsReadCatalog.create(options, conf, conf, null);
-                PaimonHmsReadCatalog second = PaimonHmsReadCatalog.create(options, conf, conf, null)) {
-            CachedClientPool firstClient = Deencapsulation.invoke(first, "clients");
-            CachedClientPool secondClient = Deencapsulation.invoke(second, "clients");
-            Assert.assertSame(firstClient, Deencapsulation.invoke(first, "clients"));
-            Assert.assertNotEquals(Deencapsulation.getField(firstClient, "key"),
-                    Deencapsulation.getField(secondClient, "key"));
+        try (MockedConstruction<RetryingMetaStoreClientFactory> ignored = Mockito.mockConstruction(
+                RetryingMetaStoreClientFactory.class, (factory, construction) ->
+                        Mockito.when(factory.createClient(Mockito.any(HiveConf.class), Mockito.anyString()))
+                                .thenAnswer(call -> Mockito.mock(IMetaStoreClient.class)))) {
+            HiveClientPool retiredPool;
+            IMetaStoreClient firstConnection;
+            try (PaimonHmsReadCatalog first = PaimonHmsReadCatalog.create(options, conf, conf, null)) {
+                CachedClientPool client = Deencapsulation.invoke(first, "clients");
+                retiredPool = Deencapsulation.invoke(client, "clientPool");
+                firstConnection = retiredPool.run(connection -> connection);
+                Mockito.verify(firstConnection, Mockito.never()).close();
+            }
+            Mockito.verify(firstConnection).close();
+            Assert.assertNull(Deencapsulation.getField(retiredPool, "clients"));
+
+            IMetaStoreClient secondConnection;
+            try (PaimonHmsReadCatalog second = PaimonHmsReadCatalog.create(options, conf, conf, null)) {
+                CachedClientPool client = Deencapsulation.invoke(second, "clients");
+                HiveClientPool newPool = Deencapsulation.invoke(client, "clientPool");
+                Assert.assertNotSame(retiredPool, newPool);
+                secondConnection = newPool.run(connection -> connection);
+                Assert.assertNotSame(firstConnection, secondConnection);
+                Mockito.verify(secondConnection, Mockito.never()).close();
+            }
+            Mockito.verify(secondConnection).close();
+        }
+    }
+
+    @Test
+    public void testHdfsWarehouseInitializationDoesNotProbeAsMetastoreUser() throws Exception {
+        HiveConf conf = new HiveConf();
+        Configuration storage = new Configuration(false);
+        storage.setClass("fs.hdfs.impl", IdentityFileSystem.class, org.apache.hadoop.fs.FileSystem.class);
+        storage.setBoolean("fs.hdfs.impl.disable.cache", true);
+        Options options = new Options();
+        options.set(CatalogOptions.WAREHOUSE, "hdfs://namenode/warehouse");
+        UserGroupInformation metastore = UserGroupInformation.createRemoteUser("metastore-reader");
+        UserGroupInformation reader = UserGroupInformation.createRemoteUser("storage-reader");
+        try (PaimonHmsReadCatalog catalog = metastore.doAs(
+                (PrivilegedExceptionAction<PaimonHmsReadCatalog>)
+                        () -> PaimonHmsReadCatalog.create(options, conf, storage, () -> reader))) {
+            Assert.assertEquals("hdfs://namenode/warehouse", catalog.warehouse());
+            FileIO warehouseIo = Deencapsulation.getField(catalog, "fileIO");
+            metastore.doAs((PrivilegedExceptionAction<Void>) () -> {
+                IOException e = Assert.assertThrows(IOException.class,
+                        () -> warehouseIo.exists(new Path(catalog.warehouse())));
+                Assert.assertEquals("storage-reader", e.getMessage());
+                return null;
+            });
         }
     }
 

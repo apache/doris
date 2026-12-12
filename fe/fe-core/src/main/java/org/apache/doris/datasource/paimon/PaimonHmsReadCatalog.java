@@ -35,6 +35,7 @@ import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.hadoop.HadoopFileIO;
 import org.apache.paimon.hive.HiveCatalog;
 import org.apache.paimon.hive.HiveCatalogOptions;
+import org.apache.paimon.hive.pool.DorisPaimonHivePool;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.table.FileStoreTable;
@@ -47,17 +48,18 @@ public final class PaimonHmsReadCatalog extends HiveCatalog {
     private static final String CLIENT_GENERATION = "doris.paimon.hms.client-generation";
 
     private final HadoopAuthenticator storageAuthenticator;
+    private final DorisPaimonHivePool hivePool;
 
     private PaimonHmsReadCatalog(FileIO io, HiveConf hiveConf, CatalogContext context, String warehouse,
             HadoopAuthenticator storageAuthenticator) {
         super(io, hiveConf, context.options().get(HiveCatalogOptions.METASTORE_CLIENT_CLASS), context, warehouse);
         this.storageAuthenticator = storageAuthenticator;
+        this.hivePool = new DorisPaimonHivePool(hiveConf, context.options());
     }
 
     public static PaimonHmsReadCatalog create(Options options, HiveConf metastoreConf, Configuration storageConf,
             HadoopAuthenticator storageAuthenticator) throws IOException {
-        // The SDK pools Thrift connections process-wide. A catalog refresh must retire the old credentials
-        // even when the metastore URI and principal stay the same.
+        // A distinct key lets the Doris runtime retire its SDK pool without affecting other catalogs.
         options.set(HiveCatalogOptions.CLIENT_POOL_CACHE_KEYS, "ugi,conf:" + CLIENT_GENERATION);
         HiveConf hiveConf = HiveCatalog.createHiveConf(CatalogContext.create(options, metastoreConf));
         hiveConf.set(CLIENT_GENERATION, UUID.randomUUID().toString());
@@ -69,15 +71,27 @@ public final class PaimonHmsReadCatalog extends HiveCatalog {
         // The writable SDK factory creates the warehouse. Metadata lookup needs only its location.
         Path path = new Path(warehouse);
         Path ioPath = path.toUri().getScheme() == null ? new Path(FileSystem.getDefaultUri(storageConf)) : path;
-        return new PaimonHmsReadCatalog(FileIO.get(ioPath, context), hiveConf, context, path.toString(),
-                storageAuthenticator);
+        // FileIO.get probes Hadoop paths eagerly. HDFS access belongs to the storage identity,
+        // which may have different permissions from the HMS identity initializing this catalog.
+        FileIO fileIO = storageAuthenticator != null && isHdfsPath(ioPath)
+                ? new StorageFileIO(ioPath, context, storageAuthenticator) : FileIO.get(ioPath, context);
+        return new PaimonHmsReadCatalog(fileIO, hiveConf, context, path.toString(), storageAuthenticator);
+    }
+
+    @Override
+    public void close() {
+        hivePool.close();
+    }
+
+    private static boolean isHdfsPath(Path path) {
+        String scheme = path.toUri().getScheme();
+        return scheme != null
+                && LocationPath.fromSchemaWithContext(path.toString(), scheme) == StorageProperties.Type.HDFS;
     }
 
     @Override
     protected FileIO fileIO(Path path) {
-        String scheme = path.toUri().getScheme();
-        if (storageAuthenticator != null && scheme != null
-                && LocationPath.fromSchemaWithContext(path.toString(), scheme) == StorageProperties.Type.HDFS) {
+        if (storageAuthenticator != null && isHdfsPath(path)) {
             return new StorageFileIO(path, context, storageAuthenticator);
         }
         return super.fileIO(path);

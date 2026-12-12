@@ -27,16 +27,20 @@ suite("test_paimon_create_ddl_write_properties", "p0,external,paimon") {
     String catalogName = "test_pw_create_props_catalog"
     String dbName = "test_pw_create_props_db"
 
+    def minioProperties = """
+        's3.endpoint' = 'http://${externalEnvIp}:${minioPort}',
+        's3.access_key' = 'admin',
+        's3.secret_key' = 'password',
+        's3.path.style.access' = 'true'
+    """
+
     sql """DROP CATALOG IF EXISTS `${catalogName}`"""
     sql """
         CREATE CATALOG `${catalogName}` PROPERTIES (
             'type' = 'paimon',
             'paimon.catalog.type' = 'filesystem',
             'warehouse' = 's3://warehouse/wh',
-            's3.endpoint' = 'http://${externalEnvIp}:${minioPort}',
-            's3.access_key' = 'admin',
-            's3.secret_key' = 'password',
-            's3.path.style.access' = 'true'
+            ${minioProperties}
         )
     """
     sql """SWITCH `${catalogName}`"""
@@ -396,5 +400,56 @@ suite("test_paimon_create_ddl_write_properties", "p0,external,paimon") {
         sql """DROP DATABASE IF EXISTS `${dbName}` FORCE"""
         sql """SWITCH internal"""
         sql """DROP CATALOG IF EXISTS `${catalogName}`"""
+    }
+
+    // The external P0 profile already provisions Hive 3 and the MinIO used above.
+    def hmsPort = context.config.otherConfigs.get("hive3HmsPort")
+    def suffix = UUID.randomUUID().toString().replace("-", "")
+    def writer = "paimon_s3_writer_${suffix}"
+    def mixed = "hms_s3_reader_${suffix}"
+    def hmsDb = "paimon_s3_${suffix}"
+    def warehouse = "s3://warehouse/${hmsDb}"
+    def hmsProperties = """
+        'hive.metastore.uris' = 'thrift://${externalEnvIp}:${hmsPort}',
+        'warehouse' = '${warehouse}',
+        'location-in-properties' = 'true',
+        'use_path_style' = 'true',
+        ${minioProperties}
+    """
+    def table = "${mixed}.${hmsDb}.events"
+    def scan = "SELECT id FROM ${table} ORDER BY id"
+    boolean created = false
+    try {
+        sql """CREATE CATALOG ${writer} PROPERTIES (
+            'type' = 'paimon', 'paimon.catalog.type' = 'hms', ${hmsProperties})"""
+        sql "CREATE CATALOG ${mixed} PROPERTIES ('type' = 'hms', ${hmsProperties})"
+        sql "CREATE DATABASE ${writer}.${hmsDb}"
+        created = true
+        sql "CREATE TABLE ${writer}.${hmsDb}.events (id INT) ENGINE=paimon"
+        sql "INSERT INTO ${writer}.${hmsDb}.events VALUES (1), (2)"
+        sql "SET enable_paimon_rust_reader=false"
+        [false, true].each { forceJni ->
+            sql "SET force_jni_scanner=${forceJni}"
+            explain {
+                verbose true
+                sql scan
+                check { plan ->
+                    def splits = plan =~ /paimonNativeReadSplits=(\d+)\/(\d+)/
+                    return splits.find() && splits.group(2).toInteger() > 0
+                            && splits.group(1) == (forceJni ? "0" : splits.group(2))
+                }
+            }
+            assertEquals([[1], [2]], sql(scan))
+        }
+        assertEquals([[1L]], sql("SELECT MAX(snapshot_id) FROM ${table}\$snapshots"))
+    } finally {
+        try {
+            if (created) {
+                sql "DROP TABLE IF EXISTS ${writer}.${hmsDb}.events"
+                sql "DROP DATABASE IF EXISTS ${writer}.${hmsDb}"
+            }
+        } finally {
+            [mixed, writer].each { sql "DROP CATALOG IF EXISTS ${it}" }
+        }
     }
 }

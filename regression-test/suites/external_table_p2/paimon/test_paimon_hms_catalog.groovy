@@ -17,6 +17,8 @@
 
 suite("test_paimon_hms_catalog", "p2,external,paimon,new_catalog_property") {
 
+    // The shared fixtures contain repeated rows, and their multiplicities vary across providers.
+    def fixtureRowCounts = [hdfs_db: 1, ali_db: 5, hw_db: 5, tx_db: 5, aws_db: 5, gcs_db: 6]
     def testQuery = { String connection, String storage, String warehouse, String prefix, String dbName ->
         def suffix = UUID.randomUUID().toString().replace("-", "")
         def dedicated = "phms_${prefix}_${suffix}"
@@ -32,7 +34,7 @@ suite("test_paimon_hms_catalog", "p2,external,paimon,new_catalog_property") {
                 assertTrue(sql("SHOW TABLES FROM ${catalog}.${dbName}").any { it[0] == "external_test_table" })
             }
             sql "SET enable_paimon_rust_reader=false"
-            def expected = [["11111111", "${dbName}_test".toString()]]
+            def expected = [["11111111", "${dbName}_test".toString()]] * fixtureRowCounts[dbName]
             [false, true].each { forceJni ->
                 sql "SET force_jni_scanner=${forceJni}"
                 [dedicatedTable, mixedTable].each { table ->
