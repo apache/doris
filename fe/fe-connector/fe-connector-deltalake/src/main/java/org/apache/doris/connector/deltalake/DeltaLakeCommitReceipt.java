@@ -27,6 +27,7 @@ import io.delta.kernel.commit.PublishFailedException;
 import io.delta.kernel.commit.PublishMetadata;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.types.BooleanType;
 import io.delta.kernel.types.LongType;
 import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructType;
@@ -73,7 +74,7 @@ final class DeltaLakeCommitReceipt {
         }
     }
 
-    record LogicalFile(String path, String vectorId) {
+    record LogicalFile(String path, String vectorId, int size, long cardinality) {
     }
 
     record Result(Verdict verdict, Exception failure) {
@@ -93,9 +94,12 @@ final class DeltaLakeCommitReceipt {
     }
 
     private static final StructType SCHEMA = new StructType()
-            .add("add", new StructType().add("path", StringType.STRING))
+            .add("add", new StructType().add("path", StringType.STRING)
+                    .add("deletionVector", DeltaKernelCompat.deletionVectorSchema())
+                    .add("dataChange", BooleanType.BOOLEAN))
             .add("remove", new StructType().add("path", StringType.STRING).add("deletionTimestamp", LongType.LONG)
-                    .add("deletionVector", DeltaKernelCompat.deletionVectorSchema()))
+                    .add("deletionVector", DeltaKernelCompat.deletionVectorSchema())
+                    .add("dataChange", BooleanType.BOOLEAN))
             .add("commitInfo", new StructType().add("txnId", StringType.STRING))
             .add("metaData", new StructType().add("id", StringType.STRING));
     private final Source source;
@@ -114,6 +118,7 @@ final class DeltaLakeCommitReceipt {
             Located located = source.locate(engine, version);
             Set<String> outputPaths = probe.outputPaths().get();
             Set<LogicalFile> pending = probe.delete() == null ? Set.of() : probe.delete().expectedRemovals();
+            Set<LogicalFile> additions = probe.delete() == null ? Set.of() : probe.delete().expectedAdditions();
             boolean unexpected = false;
             String loggedTxnId = null;
             String metadataId = null;
@@ -148,9 +153,12 @@ final class DeltaLakeCommitReceipt {
                             }
                             if (!row.isNullAt(0)) {
                                 Row add = row.getStruct(0);
-                                unexpected |= probe.delete() != null;
                                 if (add.isNullAt(0)) {
                                     malformed = true;
+                                } else if (probe.delete() != null) {
+                                    unexpected |= add.isNullAt(2) || !add.getBoolean(2)
+                                            || !additions.remove(DeltaKernelCompat.logicalFile(add));
+                                    outputMatched |= probe.delete().referencesOutput(add);
                                 } else {
                                     addMatched |= add.getString(0).equals(probe.addPath());
                                     outputMatched |= outputPaths.contains(add.getString(0));
@@ -164,10 +172,9 @@ final class DeltaLakeCommitReceipt {
                                     boolean sameTime = !remove.isNullAt(1)
                                             && remove.getLong(1) == probe.deletionTimestamp();
                                     if (probe.delete() != null) {
-                                        String dv = remove.isNullAt(2) ? null
-                                                : DeltaKernelCompat.vectorId(remove.getStruct(2));
-                                        boolean match = sameTime && pending.remove(
-                                                new LogicalFile(remove.getString(0), dv));
+                                        boolean match = sameTime && !remove.isNullAt(3) && remove.getBoolean(3)
+                                                && pending.remove(DeltaKernelCompat.logicalFile(remove));
+                                        outputMatched |= probe.delete().referencesOutput(remove);
                                         removeMatched |= match;
                                         unexpected |= !match;
                                     } else {
@@ -200,7 +207,7 @@ final class DeltaLakeCommitReceipt {
             if (txnId.equals(loggedTxnId)) {
                 if (!expectedTableId.equals(located.tableId()) || probe.create() && !expectedTableId.equals(metadataId)
                         || probe.addPath() != null && !addMatched || probe.removePath() != null && !removeMatched
-                        || unexpected || !pending.isEmpty()) {
+                        || unexpected || !pending.isEmpty() || !additions.isEmpty()) {
                     return Result.unknown("Delta transaction identity matched but its content did not");
                 }
                 return new Result(Verdict.OWN, null);

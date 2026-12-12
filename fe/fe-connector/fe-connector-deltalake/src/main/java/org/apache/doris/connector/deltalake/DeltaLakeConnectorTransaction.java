@@ -21,6 +21,7 @@ package org.apache.doris.connector.deltalake;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.thrift.TDeltaLakeCommitData;
+import org.apache.doris.thrift.TDeltaLakeCommitEntryType;
 
 import com.google.common.collect.ImmutableList;
 import io.delta.kernel.CommitRange;
@@ -88,6 +89,8 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     private DeltaLakeWriteSchema schema;
     private DeltaLakeOverwrite overwrite;
     private DeltaKernelCompat.DeleteFiles delete;
+    private DeltaLakeDeleteReports deleteReports;
+    private boolean invalidDeleteReport;
     private DeltaLakeStatementScope.ReadFence readFence = DeltaLakeStatementScope.ReadFence.NONE;
     private String probe;
     private State state = State.OPEN;
@@ -143,16 +146,37 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         rows = removals.affectedRows();
     }
 
+    synchronized void beginRowDelete(Snapshot snapshot, DeltaLakeTableHandle table,
+            DeltaLakeUnityCatalog.WriteStorage storage, DeltaLakeStatementScope.ReadFence readFence,
+            DeltaLakeDeleteReports reports, Runnable invalidateCaches) {
+        beginWrite(snapshot, null, snapshot.getPath(), null, table, storage, readFence, invalidateCaches);
+        deleteReports = reports;
+    }
+
     @Override
     public synchronized void addCommitData(byte[] fragment) {
-        if (state != State.OPEN || base == null || delete != null) {
-            throw new DorisConnectorException("Delta INSERT is not accepting commit data");
+        if (state != State.OPEN || base == null || delete != null || invalidDeleteReport) {
+            throw new DorisConnectorException(operationName() + " is not accepting commit data");
         }
         TDeltaLakeCommitData file = new TDeltaLakeCommitData();
         try {
             new TDeserializer(new TBinaryProtocol.Factory()).deserialize(file, fragment);
         } catch (TException e) {
+            invalidDeleteReport = deleteReports != null;
             throw new DorisConnectorException("Invalid Delta Lake file commit data", e);
+        }
+        if (deleteReports != null) {
+            try {
+                deleteReports.add(file);
+                rows = deleteReports.affectedRows();
+            } catch (RuntimeException failure) {
+                invalidDeleteReport = true;
+                throw failure;
+            }
+            return;
+        }
+        if (file.isSetEntryType() && file.getEntryType() != TDeltaLakeCommitEntryType.ADD_DATA_FILE) {
+            throw new DorisConnectorException("Unexpected Delta DELETE report in an append");
         }
         String relative = ownedRelativePath(file);
         if (!file.isSetRowCount() || file.getRowCount() <= 0 || !file.isSetFileSize() || file.getFileSize() <= 0
@@ -259,7 +283,14 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             // A static overwrite can remove existing files even when the SELECT produced no rows.
             boolean staticOverwrite = overwrite != null
                     && overwrite.mode() != DeltaLakeOverwrite.Mode.DYNAMIC_PARTITION;
-            if (!files.isEmpty() || staticOverwrite || delete != null && !delete.isEmpty()) {
+            if (invalidDeleteReport) {
+                throw new DorisConnectorException("Delta DELETE received an invalid file report");
+            }
+            if (deleteReports != null) {
+                deleteReports.validateComplete();
+            }
+            if (!files.isEmpty() || staticOverwrite || delete != null && !delete.isEmpty()
+                    || deleteReports != null && !deleteReports.changes().isEmpty()) {
                 runtime.execute(() -> {
                     publish();
                     return null;
@@ -288,6 +319,16 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     private void publish() throws IOException {
         Engine engine = storage.engine();
         Set<Path> checkedDirectories = new HashSet<>();
+        if (deleteReports != null) {
+            for (var output : deleteReports.vectors().entrySet()) {
+                checkPhysicalLocation(output.getKey(), checkedDirectories);
+                if (storage.io().getFileStatus(output.getKey()).getSize() != output.getValue().size) {
+                    throw new DorisConnectorException("Delta deletion vector size mismatch: " + output.getKey());
+                }
+            }
+            delete = DeltaKernelCompat.rowDelete(engine, base, deleteReports,
+                    runtime.storageContext.getStorageContext()::normalizeStorageUri);
+        }
         for (TDeltaLakeCommitData file : files.values()) {
             checkPhysicalLocation(file.getFilePath(), checkedDirectories);
         }
@@ -367,7 +408,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             }
             finish(State.COMMITTED);
             if (publish(result.getVersion())) {
-                DeltaKernelCompat.runCommitHooks(engine, base.getPath(), result);
+                DeltaKernelCompat.runCommitHooks(engine, base.getPath(), result, delete != null);
             }
             return;
         }
@@ -475,7 +516,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     }
 
     private String operationName() {
-        if (delete != null) {
+        if (delete != null || deleteReports != null) {
             return "Delta DELETE";
         }
         return overwrite == null ? "Delta INSERT" : "Delta OVERWRITE";
@@ -623,7 +664,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     }
 
     private void deleteOwnedFiles() {
-        if (files.isEmpty()) {
+        if (files.isEmpty() && (deleteReports == null || deleteReports.vectors().isEmpty())) {
             return;
         }
         // Glue CTAS uses the same INSERT transaction as ordinary DML. Preserve files on
@@ -637,10 +678,19 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                 Snapshot latest = verifyTableIdentity();
                 Set<URI> unreferenced = new HashSet<>();
                 files.values().forEach(file -> unreferenced.add(new Path(file.getFilePath()).toUri()));
+                if (deleteReports != null) {
+                    deleteReports.vectors().keySet().forEach(path -> unreferenced.add(new Path(path).toUri()));
+                }
                 // A replayed fragment can belong to a previous commit or to a retained historical version.
                 DeltaKernelCompat.excludeReferencedFiles(storage.engine(), base, unreferenced);
                 if (latest.getVersion() != base.getVersion() && !unreferenced.isEmpty()) {
                     DeltaKernelCompat.excludeReferencedFiles(storage.engine(), latest, unreferenced);
+                }
+                if (deleteReports != null && !unreferenced.isEmpty()) {
+                    // A shared DV can disappear from the current snapshot and still be needed
+                    // for time travel. Gaps in the retained history must preserve the files.
+                    DeltaKernelCompat.excludeHistoricalFiles(storage.engine(), base.getPath(),
+                            commitRange(0, latest.getVersion()), latest.getVersion(), unreferenced);
                 }
                 Set<Path> checkedDirectories = new HashSet<>();
                 for (URI candidate : unreferenced) {
@@ -651,13 +701,13 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                     } catch (FileNotFoundException | java.nio.file.NoSuchFileException missing) {
                         // No file remains to reclaim.
                     } catch (IOException | RuntimeException e) {
-                        LOG.warn("Could not remove aborted Delta INSERT file {}", path, e);
+                        LOG.warn("Could not remove aborted {} file {}", operationName(), path, e);
                     }
                 }
                 return null;
             });
         } catch (RuntimeException e) {
-            LOG.warn("Could not reclaim files from aborted Delta INSERT", e);
+            LOG.warn("Could not reclaim files from aborted {}", operationName(), e);
         }
     }
 
@@ -676,6 +726,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         schema = null;
         overwrite = null;
         delete = null;
+        deleteReports = null;
         readFence = DeltaLakeStatementScope.ReadFence.NONE;
         invalidate = null;
     }

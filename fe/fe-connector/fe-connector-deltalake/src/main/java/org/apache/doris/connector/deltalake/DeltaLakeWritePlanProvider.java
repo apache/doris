@@ -31,6 +31,7 @@ import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TDataSinkType;
 import org.apache.doris.thrift.TDeltaLakeTableSink;
+import org.apache.doris.thrift.TDeltaLakeWriteMode;
 import org.apache.doris.thrift.TFileCompressType;
 import org.apache.doris.thrift.TFileType;
 import org.apache.doris.thrift.TNetworkAddress;
@@ -202,6 +203,9 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     public ConnectorSinkPlan planWrite(ConnectorSession session, ConnectorWriteHandle handle) {
         rejectBranch(handle.getBranchName());
         WriteOperation operation = handle.getWriteOperation();
+        if (operation == WriteOperation.DELETE) {
+            return planDelete(session, handle);
+        }
         if (operation != WriteOperation.INSERT && operation != WriteOperation.OVERWRITE) {
             throw new DorisConnectorException("Unsupported Delta Lake write operation: " + handle.getWriteOperation());
         }
@@ -248,6 +252,36 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
                 DeltaLakeStatementScope.readFence(session, table, runtime),
                 () -> cache.invalidateTable(table.getDatabase(), table.getTable()));
         return new ConnectorSinkPlan(new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK).setDeltalakeTableSink(sink));
+    }
+
+    private ConnectorSinkPlan planDelete(ConnectorSession session, ConnectorWriteHandle handle) {
+        var table = (DeltaLakeTableHandle) handle.getTableHandle();
+        var scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
+        if (scan == null || handle.isOverwrite() || !handle.getStaticPartitionSpec().isEmpty()
+                || !handle.getStaticPartitionNullKeys().isEmpty()) {
+            throw new DorisConnectorException("Missing or invalid Delta DELETE target binding");
+        }
+        Snapshot base = pinnedSnapshot(session, table, runtime, cache);
+        scan.verify(session, table, base.getVersion());
+        DeltaKernelCompat.validateDelete(base, runtime.properties.getCatalogType());
+        verifyBinding(table, base, handle.getBoundWriteMetadataIdentity());
+        if (!DeltaKernelCompat.writesDeletionVectors(base)) {
+            throw new DorisConnectorException("Delta DELETE requires a copy-on-write plan for this table");
+        }
+        var targets = scan.candidates();
+        int prefix = DeltaKernelCompat.vectorPrefixLength(base);
+        var sink = new TDeltaLakeTableSink().setDbName(table.getDatabase()).setTbName(table.getTable())
+                .setWriteMode(TDeltaLakeWriteMode.DELETE_DV).setDeleteTargetFiles(targets)
+                .setTargetFileSizeBytes(targetFileSize(base)).setDvRandomPrefixLength(prefix);
+        var storage = runtime.execute(() -> runtime.writeStorage(table.reference()));
+        configureStorage(sink, base.getPath(), runtime.storageContext.getStorageContext(), storage.backendProperties());
+        var txn = (DeltaLakeConnectorTransaction) session.getCurrentTransaction()
+                .orElseThrow(() -> new DorisConnectorException("Delta Lake DELETE requires a bound transaction"));
+        txn.beginRowDelete(base, table, storage, DeltaLakeStatementScope.readFence(session, table, runtime),
+                new DeltaLakeDeleteReports(base.getPath(), session.getQueryId(), targets, prefix),
+                () -> cache.invalidateTable(table.getDatabase(), table.getTable()));
+        return new ConnectorSinkPlan(new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK)
+                .setRequiredWorkerCapability("deltalake-delete-dv").setDeltalakeTableSink(sink));
     }
 
     static void configureStorage(TDeltaLakeTableSink sink, String location, ConnectorStorageContext storage,

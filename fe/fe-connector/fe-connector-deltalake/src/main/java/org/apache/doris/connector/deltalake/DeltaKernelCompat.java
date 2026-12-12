@@ -73,6 +73,7 @@ import io.delta.kernel.internal.checksum.CRCInfo;
 import io.delta.kernel.internal.commit.DefaultFileSystemManagedTableOnlyCommitter;
 import io.delta.kernel.internal.data.DelegateRow;
 import io.delta.kernel.internal.data.GenericRow;
+import io.delta.kernel.internal.deletionvectors.Base85Codec;
 import io.delta.kernel.internal.fs.Path;
 import io.delta.kernel.internal.hook.CheckpointHook;
 import io.delta.kernel.internal.hook.ChecksumFullHook;
@@ -144,6 +145,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
@@ -163,6 +165,10 @@ final class DeltaKernelCompat {
     // parent's schema, so a populated child alone would publish {"cdc":{}}.
     private static final StructType CDC_FILE = AddCDCFile.FULL_SCHEMA.add("dataChange", BooleanType.BOOLEAN, false);
     private static final StructType CDC_ACTION = new StructType().add("cdc", CDC_FILE);
+    private static final StructType FILE_REFERENCE = new StructType().add("path", StringType.STRING)
+            .add("deletionVector", DeletionVectorDescriptor.READ_SCHEMA);
+    private static final StructType REFERENCES = new StructType().add("add", FILE_REFERENCE)
+            .add("remove", FILE_REFERENCE).add("cdc", new StructType().add("path", StringType.STRING));
     private static final Logger LOG = LogManager.getLogger(DeltaKernelCompat.class);
     static final String ENGINE_INFO = "Apache Doris";
     private static final int MAX_ALTER_RETRIES = 3;
@@ -554,6 +560,40 @@ final class DeltaKernelCompat {
         }
     }
 
+    static boolean writesDeletionVectors(Snapshot base) {
+        return base.getProtocol().supportsFeature(TableFeatures.DELETION_VECTORS_RW_FEATURE)
+                && TableConfig.DELETION_VECTORS_CREATION_ENABLED.fromMetadata(base.getMetadata());
+    }
+
+    static int vectorPrefixLength(Snapshot base) {
+        Map<String, String> properties = base.getTableProperties();
+        if (!Boolean.parseBoolean(properties.getOrDefault("delta.randomizeFilePrefixes", "false"))) {
+            return 0;
+        }
+        String value = properties.getOrDefault("delta.randomPrefixLength", "2");
+        try {
+            int length = Integer.parseInt(value);
+            if (length >= 0 && length <= 255) {
+                return length;
+            }
+        } catch (NumberFormatException ignored) {
+            // The directory component and the writer both require a bounded integral length.
+        }
+        throw new DorisConnectorException("Invalid Delta randomPrefixLength: " + value);
+    }
+
+    static UUID vectorUuid(String encoded) {
+        try {
+            UUID uuid = Base85Codec.decodeUUID(encoded);
+            if (encoded.equals(Base85Codec.encodeUUID(uuid))) {
+                return uuid;
+            }
+        } catch (RuntimeException e) {
+            throw new DorisConnectorException("Invalid Delta deletion vector UUID", e);
+        }
+        throw new DorisConnectorException("Noncanonical Delta deletion vector UUID");
+    }
+
     static String writeFingerprint(Snapshot snapshot) {
         return writeFingerprint(snapshot.getMetadata(), snapshot.getProtocol());
     }
@@ -795,12 +835,16 @@ final class DeltaKernelCompat {
                 .add("tags", new MapType(StringType.STRING, StringType.STRING, true));
         private static final StructType COMMIT = new StructType().add("commitInfo", INFO);
         private final BooleanSupplier cancelled;
+        private final List<Row> replacements = new ArrayList<>();
+        private final Set<URI> outputs = new HashSet<>();
+        final String tablePath;
         private final long readVersion;
         private final boolean trackRows;
         private long rows;
 
         DeleteFiles(Snapshot base, BooleanSupplier cancelled) {
             this.cancelled = cancelled;
+            tablePath = base.getPath();
             readVersion = base.getVersion();
             trackRows = TableConfig.ROW_TRACKING_ENABLED.fromMetadata(base.getMetadata());
         }
@@ -813,11 +857,41 @@ final class DeltaKernelCompat {
         Set<DeltaLakeCommitReceipt.LogicalFile> expectedRemovals() {
             Set<DeltaLakeCommitReceipt.LogicalFile> files = new HashSet<>();
             for (Row row : actions) {
-                var remove = new RemoveFile(row.getStruct(SingleAction.REMOVE_FILE_ORDINAL));
-                files.add(new DeltaLakeCommitReceipt.LogicalFile(remove.getPath(),
-                        remove.getDeletionVector().map(DeletionVectorDescriptor::getUniqueId).orElse(null)));
+                files.add(logicalFile(row.getStruct(SingleAction.REMOVE_FILE_ORDINAL)));
             }
             return files;
+        }
+
+        Set<DeltaLakeCommitReceipt.LogicalFile> expectedAdditions() {
+            Set<DeltaLakeCommitReceipt.LogicalFile> files = new HashSet<>();
+            for (Row row : replacements) {
+                files.add(logicalFile(row.getStruct(SingleAction.ADD_FILE_ORDINAL)));
+            }
+            return files;
+        }
+
+        boolean referencesOutput(Row action) {
+            if (outputs.isEmpty()) {
+                return false;
+            }
+            String path = action.getString(action.getSchema().indexOf("path"));
+            URI data = new Path(new Path(tablePath), new Path(URI.create(path))).toUri();
+            return outputs.contains(outputKey(data)) || outputs.contains(diskVector(action, tablePath));
+        }
+
+        private void updateVector(AddFile source, TDeltaLakeCommitData file) throws IOException {
+            var updated = new DeletionVectorDescriptor("u", file.getDvUuidEncoded(), Optional.of(file.getDvOffset()),
+                    file.getDvSizeInBytes(), file.getDvCardinality());
+            long old = source.getDeletionVector().map(DeletionVectorDescriptor::getCardinality).orElse(0L);
+            String stats = DeltaLakeDeleteReports.widenStats(source.getStatsJson().orElse(null),
+                    file.getSourceNumRecords(), old);
+            // Keep physical keys, tags, mtime, baseRowId and defaultRowCommitVersion unchanged.
+            Row copy = copyFileStruct(source.toRow());
+            var replacement = new DelegateRow(copy, Map.of(
+                    AddFile.FULL_SCHEMA.indexOf("dataChange"), true,
+                    AddFile.FULL_SCHEMA.indexOf("deletionVector"), updated.toRow(),
+                    AddFile.FULL_SCHEMA.indexOf("stats"), stats));
+            replacements.add(SingleAction.createAddFileSingleAction(replacement));
         }
 
         void checkCancelled() {
@@ -869,6 +943,53 @@ final class DeltaKernelCompat {
             return true;
         });
         return complete ? Optional.of(removed) : Optional.empty();
+    }
+
+    static DeleteFiles rowDelete(Engine engine, Snapshot base, DeltaLakeDeleteReports reports,
+            Function<String, String> normalize) throws IOException {
+        var result = new DeleteFiles(base, () -> Thread.currentThread().isInterrupted());
+        reports.vectors().keySet().forEach(path -> result.outputs.add(outputKey(new Path(path).toUri())));
+        var pending = new HashSet<>(reports.changes().keySet());
+        visitFiles(engine, base, add -> {
+            if (result.referencesOutput(add.toRow())) {
+                throw new DorisConnectorException("Delta DELETE output already belongs to a live file: "
+                        + add.getPath());
+            }
+            return reports.changes().containsKey(add.getPath());
+        }, add -> {
+            result.checkCancelled();
+            String path = add.getPath();
+            var target = reports.target(path);
+            var change = reports.changes().get(path);
+            var old = add.getDeletionVector().orElse(null);
+            var descriptor = encodeDeletionVector(old, base.getPath()).orElse(null);
+            if (descriptor != null && descriptor.isSetPath()) {
+                descriptor.setPath(normalize.apply(descriptor.getPath()));
+            }
+            if (!pending.remove(path) || !java.util.Objects.equals(descriptor, target.getExistingDeletionVector())
+                    || target.getFileSize() != add.getSize()
+                    || add.getNumRecords().orElse(change.getSourceNumRecords()) != change.getSourceNumRecords()) {
+                throw new DorisConnectorException("Delta DELETE source differs from its scan: " + path);
+            }
+            result.remove(add);
+            if (change.isSetDvUuidEncoded()) {
+                if (TableFeatures.isRowTrackingSupported(base.getProtocol())
+                        && (add.getBaseRowId().isEmpty() || add.getDefaultRowCommitVersion().isEmpty())) {
+                    throw new DorisConnectorException("Missing Delta row identity for DV update: " + path);
+                }
+                try {
+                    result.updateVector(add, change);
+                } catch (IOException e) {
+                    throw new DorisConnectorException("Invalid Delta DELETE source statistics: " + path, e);
+                }
+            }
+            return true;
+        });
+        if (!pending.isEmpty()) {
+            throw new DorisConnectorException("Inactive Delta DELETE target: " + pending.iterator().next());
+        }
+        result.rows = reports.affectedRows();
+        return result;
     }
 
     private static StructType checkpointStatsSchema(StructType schema) {
@@ -975,7 +1096,8 @@ final class DeltaKernelCompat {
     static WriteAttempt prepareWrite(Engine engine, Snapshot base, Committer committer,
             Collection<TDeltaLakeCommitData> files, FileRemovals removals,
             DeltaLakeUnityCatalog catalog, DeltaLakeTableHandle table) {
-        boolean mixedCdf = removals != null && !removals.isEmpty() && !files.isEmpty()
+        boolean hasAdd = !files.isEmpty() || removals instanceof DeleteFiles changes && !changes.replacements.isEmpty();
+        boolean mixedCdf = removals != null && !removals.isEmpty() && hasAdd
                 && TableConfig.CHANGE_DATA_FEED_ENABLED.fromMetadata(base.getMetadata());
         Committer publisher = (e, actions, metadata) -> {
             // Restore SingleAction rows before projecting DELETE's standalone commitInfo schema.
@@ -1015,6 +1137,9 @@ final class DeltaKernelCompat {
                 for (Row remove : removals.actions) {
                     actions.add(mixedCdf ? new CdfOverwriteRemoval(remove) : remove);
                 }
+            }
+            if (removals instanceof DeleteFiles delete) {
+                actions.addAll(delete.replacements);
             }
             for (TDeltaLakeCommitData file : files) {
                 DataFileStatus status = new DataFileStatus(file.getFilePath(), file.getFileSize(),
@@ -1081,13 +1206,60 @@ final class DeltaKernelCompat {
                         Row row = rows.next();
                         int ordinal = row.isNullAt(add) ? remove : add;
                         if (!row.isNullAt(ordinal)) {
-                            Row action = row.getStruct(ordinal);
-                            URI stored = URI.create(action.getString(action.getSchema().indexOf("path")));
-                            candidates.remove(new Path(table, new Path(stored)).toUri());
+                            excludeFile(table, row.getStruct(ordinal), candidates);
                         }
                     }
                 }
             }
+        }
+    }
+
+    private static void excludeFile(Path table, Row action, Set<URI> candidates) {
+        URI stored = URI.create(action.getString(action.getSchema().indexOf("path")));
+        candidates.remove(new Path(table, new Path(stored)).toUri());
+        URI vector = diskVector(action, table.toString());
+        if (vector != null) {
+            candidates.remove(vector);
+            if ("s3".equalsIgnoreCase(vector.getScheme())) {
+                candidates.remove(URI.create("s3a:" + vector.getRawSchemeSpecificPart()));
+            }
+        }
+    }
+
+    static void excludeHistoricalFiles(Engine engine, String path, CommitRange history, long latest,
+            Set<URI> candidates) throws IOException {
+        Path table = new Path(path);
+        long expected = 0;
+        for (FileStatus file : history.getDeltaFiles()) {
+            if (candidates.isEmpty()) {
+                return;
+            }
+            if (commitVersion(file) != expected++) {
+                throw new IOException("Incomplete Delta history while checking file references");
+            }
+            boolean nonempty = false;
+            try (var batches = engine.getJsonHandler().readJsonFiles(singleLogFile(file),
+                    REFERENCES, Optional.empty())) {
+                while (batches.hasNext() && !candidates.isEmpty()) {
+                    try (var rows = batches.next().getRows()) {
+                        while (rows.hasNext() && !candidates.isEmpty()) {
+                            Row row = rows.next();
+                            nonempty = true;
+                            for (int i = 0; i < REFERENCES.length(); i++) {
+                                if (!row.isNullAt(i)) {
+                                    excludeFile(table, row.getStruct(i), candidates);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!nonempty) {
+                throw new IOException("Empty Delta commit while checking file references: " + file.getPath());
+            }
+        }
+        if (!candidates.isEmpty() && expected != latest + 1) {
+            throw new IOException("Incomplete Delta history through version " + latest);
         }
     }
 
@@ -1127,8 +1299,21 @@ final class DeltaKernelCompat {
     }
 
     static void runCommitHooks(Engine engine, String path, TransactionCommitResult result) {
+        runCommitHooks(engine, path, result, false);
+    }
+
+    static void runCommitHooks(Engine engine, String path, TransactionCommitResult result, boolean delete) {
         for (PostCommitHook hook : result.getPostCommitHooks()) {
+            if (delete && (hook.getType() == PostCommitHook.PostCommitHookType.CHECKSUM_SIMPLE
+                    || hook.getType() == PostCommitHook.PostCommitHookType.CHECKSUM_FULL)) {
+                continue;
+            }
             runHook(engine, hook, result.getVersion(), new Path(path));
+        }
+        if (delete) {
+            // A DV replacement changes deleted-record metrics even when file count and bytes are unchanged.
+            Path table = new Path(path);
+            runHook(engine, new ChecksumFullHook(table, result.getVersion()), result.getVersion(), table);
         }
     }
 
@@ -1485,8 +1670,30 @@ final class DeltaKernelCompat {
         return DeletionVectorDescriptor.READ_SCHEMA;
     }
 
-    static String vectorId(Row row) {
-        return DeletionVectorDescriptor.fromRow(row).getUniqueId();
+    static DeltaLakeCommitReceipt.LogicalFile logicalFile(Row action) {
+        int dv = action.getSchema().indexOf("deletionVector");
+        String path = action.getString(action.getSchema().indexOf("path"));
+        if (action.isNullAt(dv)) {
+            return new DeltaLakeCommitReceipt.LogicalFile(path, null, 0, 0);
+        }
+        var descriptor = DeletionVectorDescriptor.fromRow(action.getStruct(dv));
+        return new DeltaLakeCommitReceipt.LogicalFile(path, descriptor.getUniqueId(),
+                descriptor.getSizeInBytes(), descriptor.getCardinality());
+    }
+
+    private static URI diskVector(Row action, String root) {
+        int dv = action.getSchema().indexOf("deletionVector");
+        if (dv < 0 || action.isNullAt(dv)) {
+            return null;
+        }
+        var descriptor = DeletionVectorDescriptor.fromRow(action.getStruct(dv));
+        return descriptor.isInline() ? null : outputKey(new Path(descriptor.getAbsolutePath(root)).toUri());
+    }
+
+    private static URI outputKey(URI path) {
+        // Compare log and Hadoop storage spellings without interpreting percent escapes twice.
+        return "s3a".equalsIgnoreCase(path.getScheme())
+                ? URI.create("s3:" + path.getRawSchemeSpecificPart()).normalize() : path.normalize();
     }
 
     static String dataPath(String tablePath, String encodedPath) {
