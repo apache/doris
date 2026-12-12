@@ -253,6 +253,15 @@ Status PageIO::read_and_decompress_page_(const PageReadOptions& opts, PageHandle
         page_slice = Slice(page->data(), footer->uncompressed_size() + footer_size + 4);
     }
 
+    // Pre-decoders subtract the trailer before examining the value payload.
+    // Reject a truncated sparse trailer here, before that subtraction can
+    // expose positions (or the footer) as bitshuffle/string payload bytes.
+    const uint64_t data_trailer_size =
+            static_cast<uint64_t>(footer->data_page_footer().nullmap_size()) +
+            footer->data_page_footer().sparse_positions_size();
+    if (data_trailer_size > page_slice.size - footer_size - 4) {
+        return Status::Corruption("Data page trailer exceeds page body");
+    }
     if (opts.pre_decode) {
         const auto* encoding_info = opts.encoding_info;
         if (footer->type() == DICTIONARY_PAGE) {
@@ -266,13 +275,13 @@ Status PageIO::read_and_decompress_page_(const PageReadOptions& opts, PageHandle
             RETURN_IF_ERROR(EncodingInfo::get(
                     dict_field_type, footer->dict_page_footer().encoding(), &encoding_info));
         }
-        if (encoding_info) {
+        if (encoding_info &&
+            footer->data_page_footer().sparse_layout() != DataPageFooterPB::SPARSE_BOOL) {
             auto* pre_decoder = encoding_info->get_data_page_pre_decoder();
             if (pre_decoder) {
                 SCOPED_CONCURRENCY_COUNT(ConcurrencyStatsManager::instance().page_io_pre_decode);
                 RETURN_IF_ERROR(pre_decoder->decode(
-                        &page, &page_slice,
-                        footer->data_page_footer().nullmap_size() + footer_size + 4,
+                        &page, &page_slice, data_trailer_size + footer_size + 4,
                         opts.use_page_cache, opts.type, opts.file_reader->path().native()));
             }
         }

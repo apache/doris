@@ -31,6 +31,8 @@
 #include "storage/segment/options.h"
 #include "storage/segment/page_builder.h"
 #include "storage/segment/page_decoder.h"
+#include "storage/segment/parsed_page.h"
+#include "storage/segment/sparse_page.h"
 
 using doris::segment_v2::PageBuilderOptions;
 using doris::segment_v2::PageDecoderOptions;
@@ -297,3 +299,156 @@ TEST_F(RlePageTest, TestRleBoolBlockEncoderSize) {
 }
 
 } // namespace doris
+
+namespace doris::segment_v2 {
+
+TEST(SparsePageTest, PositionWidthsRunsAndSeek) {
+    for (uint32_t rows : {65536, 65537, 100000}) {
+        faststring rle;
+        RleEncoder<bool> encoder(&rle, 1);
+        for (uint32_t i = 0; i < rows; ++i) {
+            encoder.Put(i != 0 && i != 31 && i != 32 && i != rows - 1);
+        }
+        encoder.Flush();
+        OwnedSlice encoded;
+        bool candidate;
+        ASSERT_TRUE(build_sparse_positions(Slice(rle), rows, true, &encoded, &candidate).ok());
+        ASSERT_TRUE(candidate);
+        ASSERT_EQ(encoded.slice().size, 4 * SparsePositions::width(rows));
+        SparsePositions positions;
+        ASSERT_TRUE(positions.init(encoded.slice(), rows).ok());
+        EXPECT_EQ(positions.at(0), 0);
+        EXPECT_EQ(positions.at(3), rows - 1);
+        EXPECT_EQ(positions.seek(31), 1);
+        bool is_null = true;
+        EXPECT_EQ(positions.next_run(&is_null, 10), 2);
+        EXPECT_FALSE(is_null);
+        EXPECT_EQ(positions.next_run(&is_null, rows), rows - 34);
+        EXPECT_TRUE(is_null);
+        EXPECT_EQ(positions.next_run(&is_null, 0), 0);
+        EXPECT_EQ(positions.next_run(&is_null, 10), 1);
+        EXPECT_FALSE(is_null);
+        EXPECT_EQ(positions.seek(rows), 4);
+        EXPECT_EQ(positions.next_run(&is_null, 10), 0);
+        EXPECT_EQ(positions.seek(1), 1);
+        EXPECT_EQ(positions.next_run(&is_null, 100), 30);
+        EXPECT_TRUE(is_null);
+    }
+}
+
+TEST(SparsePageTest, BoolBatchRowidsAndRewind) {
+    for (uint32_t rows : {4096, 70000}) {
+        faststring rle;
+        RleEncoder<bool> encoder(&rle, 1);
+        for (uint32_t row = 0; row < rows; ++row) {
+            encoder.Put(row % 137 == 0);
+        }
+        encoder.Flush();
+        OwnedSlice encoded;
+        bool candidate;
+        ASSERT_TRUE(build_sparse_positions(Slice(rle), rows, false, &encoded, &candidate).ok());
+        ASSERT_TRUE(candidate);
+        std::unique_ptr<PageDecoder> decoder;
+        ASSERT_TRUE(create_sparse_bool_decoder(encoded.slice(), rows, &decoder).ok());
+        auto column = ColumnUInt8::create();
+        MutableColumnPtr dst = std::move(column);
+        size_t count = rows;
+        ASSERT_TRUE(decoder->next_batch(&count, dst).ok());
+        ASSERT_EQ(count, rows);
+        for (size_t i = 0; i < rows; ++i) {
+            EXPECT_EQ(assert_cast<ColumnUInt8&>(*dst).get_data()[i], i % 137 == 0);
+        }
+        ASSERT_TRUE(decoder->seek_to_position_in_page(136).ok());
+        dst->clear();
+        count = 3;
+        ASSERT_TRUE(decoder->next_batch(&count, dst).ok());
+        EXPECT_EQ(assert_cast<ColumnUInt8&>(*dst).get_data()[1], 1);
+        const rowid_t picked[] = {10, 11, 147, 148, 284, rows + 10};
+        dst->clear();
+        count = std::size(picked);
+        ASSERT_TRUE(decoder->read_by_rowids(picked, 10, &count, dst).ok());
+        ASSERT_EQ(count, 5);
+        const auto& values = assert_cast<ColumnUInt8&>(*dst).get_data();
+        EXPECT_EQ(values[0], 1);
+        EXPECT_EQ(values[1], 0);
+        EXPECT_EQ(values[2], 1);
+        EXPECT_EQ(values[3], 0);
+        EXPECT_EQ(values[4], 1);
+        count = 10;
+        ASSERT_TRUE(decoder->next_batch(&count, dst).ok());
+        EXPECT_EQ(decoder->current_index(), 285);
+    }
+}
+
+TEST(SparsePageTest, EmptyDenseAndCorruptPositions) {
+    for (bool value : {true, false}) {
+        faststring rle;
+        RleEncoder<bool> encoder(&rle, 1);
+        encoder.Put(value, 1024);
+        encoder.Flush();
+        OwnedSlice encoded;
+        bool candidate;
+        ASSERT_TRUE(build_sparse_positions(Slice(rle), 1024, false, &encoded, &candidate).ok());
+        EXPECT_EQ(candidate, !value);
+        if (candidate) {
+            SparsePositions positions;
+            ASSERT_TRUE(positions.init(encoded.slice(), 1024).ok());
+            bool is_default = false;
+            EXPECT_EQ(positions.next_run(&is_default, 1024), 1024);
+            EXPECT_TRUE(is_default);
+            std::unique_ptr<PageDecoder> decoder;
+            ASSERT_TRUE(create_sparse_bool_decoder(encoded.slice(), 1024, &decoder).ok());
+            MutableColumnPtr column = ColumnUInt8::create();
+            size_t count = 1024;
+            ASSERT_TRUE(decoder->next_batch(&count, column).ok());
+            EXPECT_EQ(count, 1024);
+            for (auto bit : assert_cast<ColumnUInt8&>(*column).get_data()) {
+                EXPECT_EQ(bit, 0);
+            }
+        }
+    }
+    uint8_t bytes[4];
+    encode_fixed16_le(bytes, 3);
+    encode_fixed16_le(bytes + 2, 3);
+    SparsePositions positions;
+    EXPECT_FALSE(positions.init(Slice(bytes, 4), 10).ok());
+    encode_fixed16_le(bytes + 2, 2);
+    EXPECT_FALSE(positions.init(Slice(bytes, 4), 10).ok());
+    encode_fixed16_le(bytes + 2, 10);
+    EXPECT_FALSE(positions.init(Slice(bytes, 4), 10).ok());
+    EXPECT_FALSE(positions.init(Slice(bytes, 3), 10).ok());
+
+    const EncodingInfo* encoding;
+    ASSERT_TRUE(EncodingInfo::get(FieldType::OLAP_FIELD_TYPE_BOOL, RLE, &encoding).ok());
+    DataPageFooterPB footer;
+    footer.set_num_values(10);
+    footer.set_sparse_layout(DataPageFooterPB::SPARSE_BOOL);
+    footer.set_sparse_positions_size(20);
+    ParsedPage page;
+    EXPECT_FALSE(ParsedPage::create(PageHandle(), Slice(bytes, 4), footer, encoding, PagePointer(),
+                                    0, &page)
+                         .ok());
+    footer.set_sparse_positions_size(2);
+    footer.set_nullmap_size(1);
+    EXPECT_FALSE(ParsedPage::create(PageHandle(), Slice(bytes, 4), footer, encoding, PagePointer(),
+                                    0, &page)
+                         .ok());
+    // One non-NULL position but two stored values.
+    faststring payload;
+    RleEncoder<bool> encoder(&payload, 1);
+    encoder.Reserve(4, 0);
+    encoder.Put(false, 2);
+    encoder.Flush();
+    encode_fixed32_le(payload.data(), 2);
+    payload.append(bytes, 2);
+    footer.set_nullmap_size(0);
+    footer.set_sparse_layout(DataPageFooterPB::SPARSE_NULL);
+    EXPECT_FALSE(ParsedPage::create(PageHandle(), Slice(payload), footer, encoding, PagePointer(),
+                                    0, &page)
+                         .ok());
+    // An old reader sees UNKNOWN_ENCODING when parsing the new column marker.
+    EXPECT_FALSE(
+            EncodingInfo::get(FieldType::OLAP_FIELD_TYPE_BOOL, UNKNOWN_ENCODING, &encoding).ok());
+}
+
+} // namespace doris::segment_v2

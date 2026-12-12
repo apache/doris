@@ -782,7 +782,9 @@ void init_column_meta(ColumnMetaPB* meta, const TabletColumn& column) {
 // Appends the rows block by block to a ScalarColumnWriter, or to the OffsetColumnWriter of array
 // and map offsets, the way a Segment writer does, and keeps the pages it writes.
 Result<WrittenColumn> write_column(const PageFormatCase& page_case, const CaseInput& input,
-                                   const std::string& path) {
+                                   const std::string& path,
+                                   CompressionTypePB compression = NO_COMPRESSION,
+                                   size_t page_size = 0, size_t flush_rows = 0) {
     io::FileWriterPtr file;
     RETURN_IF_ERROR_RESULT(io::global_local_filesystem()->create_file(path, &file));
     PageRecordingFileWriter file_writer(std::move(file));
@@ -791,8 +793,12 @@ Result<WrittenColumn> write_column(const PageFormatCase& page_case, const CaseIn
     options.meta = &written.meta;
     init_column_meta(options.meta, input.column);
     options.meta->set_encoding(page_case.encoding);
+    options.meta->set_compression(compression);
     options.storage_format = page_case.storage_format;
     options.data_page_size = page_case.encoding == RLE ? kRlePageSize : kDataPageSize;
+    if (page_size != 0) {
+        options.data_page_size = page_size;
+    }
     options.dict_page_size = kDictPageSize;
     auto column = std::make_shared<TabletColumn>(input.column);
     std::unique_ptr<ColumnWriter> writer;
@@ -805,9 +811,15 @@ Result<WrittenColumn> write_column(const PageFormatCase& page_case, const CaseIn
 
     const size_t rows = input.rows();
     for (size_t row_pos = 0, block = 0; row_pos < rows; ++block) {
-        const size_t block_rows = std::min(kBlockRows[block % kBlockRows.size()], rows - row_pos);
+        size_t block_rows = std::min(kBlockRows[block % kBlockRows.size()], rows - row_pos);
+        if (flush_rows != 0) {
+            block_rows = std::min(block_rows, flush_rows - row_pos % flush_rows);
+        }
         RETURN_IF_ERROR_RESULT(writer->append(*input.data.column, row_pos, block_rows));
         row_pos += block_rows;
+        if (flush_rows != 0 && row_pos % flush_rows == 0) {
+            RETURN_IF_ERROR_RESULT(writer->finish_current_page());
+        }
     }
     RETURN_IF_ERROR_RESULT(writer->finish());
     RETURN_IF_ERROR_RESULT(writer->write_data());
@@ -953,7 +965,8 @@ Status check_rows_read(const CaseInput& input, const WrittenColumn& written,
 // batch, then two rows of every three by row id, so that the reads start and stop inside NULL
 // runs. Checks that both hold the rows written.
 Status verify_read_back(const CaseInput& input, const WrittenColumn& written,
-                        const std::string& path, const IColumn& prototype) {
+                        const std::string& path, const IColumn& prototype,
+                        ColumnPtr* decoded = nullptr) {
     io::FileReaderSPtr file_reader;
     RETURN_IF_ERROR(io::global_local_filesystem()->open_file(path, &file_reader));
     ColumnReaderOptions reader_options;
@@ -978,6 +991,9 @@ Status verify_read_back(const CaseInput& input, const WrittenColumn& written,
     // A ColumnDictI32 holds codes: compare the strings they stand for.
     read = read->convert_to_predicate_column_if_dictionary();
     RETURN_IF_ERROR(check_rows_read(input, written, rowids, *read));
+    if (decoded != nullptr) {
+        *decoded = read->get_ptr();
+    }
 
     // BinaryPrefixPageDecoder does not read by row id.
     if (written.meta.encoding() == PREFIX_ENCODING) {
@@ -990,7 +1006,63 @@ Status verify_read_back(const CaseInput& input, const WrittenColumn& written,
     picked->reserve(rowids.size());
     RETURN_IF_ERROR(iterator->read_by_rowids(rowids.data(), rowids.size(), picked));
     picked = picked->convert_to_predicate_column_if_dictionary();
-    return check_rows_read(input, written, rowids, *picked);
+    RETURN_IF_ERROR(check_rows_read(input, written, rowids, *picked));
+    if (written.meta.encoding() == SPARSE_ENCODING) {
+        if (!input.column.is_nullable()) {
+            // Gather to the end of a sparse BOOL page, then restart at precisely
+            // the first row of that gather. The page itself stays cached.
+            const std::vector<rowid_t> endpoints {4096, 8191};
+            auto batch = prototype.clone_empty();
+            RETURN_IF_ERROR(iterator->read_by_rowids(endpoints.data(), endpoints.size(), batch));
+            RETURN_IF_ERROR(check_rows_read(input, written, endpoints, *batch));
+            RETURN_IF_ERROR(iterator->seek_to_ordinal(endpoints.front()));
+            batch->clear();
+            size_t count = 1;
+            RETURN_IF_ERROR(iterator->next_batch(&count, batch, &has_null));
+            RETURN_IF_ERROR(check_rows_read(input, written, {endpoints.front()}, *batch));
+        }
+        // Seek backward, forward across pages and into the middle of both
+        // default and non-default runs. Batch sizes deliberately split runs.
+        for (ordinal_t first : {ordinal_t(input.rows() - 19), ordinal_t(7),
+                                ordinal_t(input.rows() / 2), ordinal_t(0)}) {
+            RETURN_IF_ERROR(iterator->seek_to_ordinal(first));
+            auto batch = prototype.clone_empty();
+            size_t count = 17;
+            RETURN_IF_ERROR(iterator->next_batch(&count, batch, &has_null));
+            std::vector<rowid_t> expected(count);
+            std::iota(expected.begin(), expected.end(), first);
+            batch = batch->convert_to_predicate_column_if_dictionary();
+            RETURN_IF_ERROR(check_rows_read(input, written, expected, *batch));
+        }
+        if (input.column.is_nullable()) {
+            auto* file_iterator = static_cast<FileColumnIterator*>(iterator.get());
+            file_iterator->_meta_read_mode = ColumnIterator::MetaReadMode::NULL_MAP_ONLY;
+            RETURN_IF_ERROR(iterator->seek_to_ordinal(0));
+            auto nulls = input.data.column->clone_empty();
+            size_t count = input.rows();
+            RETURN_IF_ERROR(iterator->next_batch(&count, nulls, &has_null));
+            if (count != input.rows()) {
+                return Status::InternalError("Sparse NULL-only read returned {} of {} rows", count,
+                                             input.rows());
+            }
+            const auto& expected = assert_cast<const ColumnNullable&>(*input.data.column);
+            const auto& actual = assert_cast<const ColumnNullable&>(*nulls);
+            for (size_t row = 0; row < count; ++row) {
+                if (expected.is_null_at(row) != actual.is_null_at(row)) {
+                    return Status::InternalError("Sparse NULL-only read differs at row {}", row);
+                }
+            }
+            nulls->clear();
+            RETURN_IF_ERROR(iterator->read_by_rowids(rowids.data(), rowids.size(), nulls));
+            for (size_t row = 0; row < rowids.size(); ++row) {
+                if (expected.is_null_at(rowids[row]) != actual.is_null_at(row)) {
+                    return Status::InternalError("Sparse NULL-only rowid read differs at row {}",
+                                                 row);
+                }
+            }
+        }
+    }
+    return Status::OK();
 }
 
 // The column a query that filters a string column reads it into, as
@@ -1004,13 +1076,13 @@ MutableColumnPtr dictionary_column(const CaseInput& input) {
 }
 
 // A page ends with its PageFooterPB, the footer length and the checksum.
-uint32_t page_rows(const std::string& page) {
+DataPageFooterPB data_footer(const std::string& page) {
     const size_t footer_size =
             decode_fixed32_le(reinterpret_cast<const uint8_t*>(page.data() + page.size() - 8));
     PageFooterPB footer;
     DORIS_CHECK(footer.ParseFromArray(page.data() + page.size() - 8 - footer_size,
                                       static_cast<int>(footer_size)));
-    return footer.data_page_footer().num_values();
+    return footer.data_page_footer();
 }
 
 void add_goldens(Goldens* goldens, const PageFormatCase& page_case, const WrittenColumn& written) {
@@ -1021,8 +1093,8 @@ void add_goldens(Goldens* goldens, const PageFormatCase& page_case, const Writte
     };
     for (size_t index = 0; index < written.data_pages.size(); ++index) {
         const auto& page = written.data_pages[index];
-        add_page(page,
-                 fmt::format("{} data_page_{:03} rows={}", page_case.name, index, page_rows(page)));
+        add_page(page, fmt::format("{} data_page_{:03} rows={}", page_case.name, index,
+                                   data_footer(page).num_values()));
     }
     if (!written.dict_page.empty()) {
         add_page(written.dict_page, fmt::format("{} dict_page", page_case.name));
@@ -1236,6 +1308,157 @@ TEST_F(PageFormatTest, RegisteredEncodingsKeepTheirPageBytes) {
     } else {
         const auto compared = compare_goldens(goldens);
         EXPECT_TRUE(compared.ok()) << compared;
+    }
+}
+
+// Exercise actual files, including pre-decoding and dictionary fallback. The
+// five row ranges contain all defaults, random exceptions, dense data, clustered
+// exceptions and random exceptions. Compaction uses the same column iterator
+// and writer, so rewriting the decoded column also checks that path's payload.
+TEST_F(PageFormatTest, SparsePagesRoundTripAndMixWithRegularPages) {
+    for (auto spec : kTypeSpecs) {
+        if (!spec.nullable) {
+            continue;
+        }
+        for (bool nullable : {true, false}) {
+            if (!nullable && spec.name != "bool") {
+                continue;
+            }
+            spec.nullable = nullable;
+            auto source = create_input(spec);
+            ASSERT_TRUE(source.has_value()) << source.error();
+            CaseInput input;
+            input.column = source->column;
+            auto data = source->data.column->clone_empty();
+            constexpr size_t page_rows_count = 4096;
+            for (size_t row = 0; row < 5 * page_rows_count; ++row) {
+                size_t page = row / page_rows_count;
+                bool exception = page == 2 || (page == 3 ? row % page_rows_count < 12
+                                                         : page != 0 && mix(row) % 128 == 0);
+                if (nullable) {
+                    if (!exception) {
+                        data->insert_default();
+                    } else {
+                        auto& dst = assert_cast<ColumnNullable&>(*data);
+                        const auto& src = assert_cast<const ColumnNullable&>(*source->data.column);
+                        dst.get_nested_column().insert_from(src.get_nested_column(),
+                                                            row % src.size());
+                        dst.get_null_map_data().push_back(0);
+                    }
+                } else {
+                    assert_cast<ColumnUInt8&>(*data).insert_value(exception &&
+                                                                  (page != 2 || mix(row) % 2 == 0));
+                }
+            }
+            input.data = {std::move(data), source->data.type, "v"};
+            auto encoding = EncodingInfo::get_v3_default_encoding(input.column.type());
+            PageFormatCase page_case {std::string(spec.name), encoding, TABLET_STORAGE_FORMAT_V3};
+            for (auto codec : {NO_COMPRESSION, LZ4F, ZSTD}) {
+                SCOPED_TRACE(fmt::format("{} nullable={} codec={}", spec.name, nullable,
+                                         CompressionTypePB_Name(codec)));
+                const auto path = fmt::format("{}/sparse_{}_{}_{}", kTestDir, spec.name, nullable,
+                                              int(codec));
+                test::set_config(config::enable_sparse_page_encoding, false);
+                auto regular = write_column(page_case, input, path + ".regular", codec, 1 << 20,
+                                            page_rows_count);
+                ASSERT_TRUE(regular.has_value()) << regular.error();
+                test::set_config(config::enable_sparse_page_encoding, true);
+                auto sparse = write_column(page_case, input, path, codec, 1 << 20, page_rows_count);
+                ASSERT_TRUE(sparse.has_value()) << sparse.error();
+                ASSERT_EQ(regular->meta.encoding(), encoding);
+                if (codec == NO_COMPRESSION) {
+                    ASSERT_EQ(sparse->meta.encoding(), SPARSE_ENCODING);
+                    EXPECT_EQ(sparse->meta.sparse_value_encoding(), encoding);
+                    const auto layout = nullable ? DataPageFooterPB::SPARSE_NULL
+                                                 : DataPageFooterPB::SPARSE_BOOL;
+                    for (const auto& page : sparse->data_pages) {
+                        const auto footer = data_footer(page);
+                        const auto range = footer.first_ordinal() / page_rows_count;
+                        // A dictionary filling up may split a range into shorter pages.
+                        // Only a full scattered range is guaranteed to favor positions.
+                        if (range != 1 && range != 4) {
+                            EXPECT_EQ(footer.sparse_layout(), DataPageFooterPB::NO_SPARSE_LAYOUT);
+                        } else if (footer.num_values() == page_rows_count) {
+                            EXPECT_EQ(footer.sparse_layout(), layout);
+                        }
+                    }
+                    if (spec.name == "bool") {
+                        auto v2 = page_case;
+                        v2.storage_format = TABLET_STORAGE_FORMAT_V2;
+                        auto old = write_column(v2, input, path + ".v2", codec, 1 << 20,
+                                                page_rows_count);
+                        ASSERT_TRUE(old.has_value()) << old.error();
+                        EXPECT_EQ(old->meta.encoding(), encoding);
+                        EXPECT_EQ(old->data_pages, regular->data_pages);
+                    }
+                }
+                auto bytes = [](const WrittenColumn& column) {
+                    size_t total = column.meta.ByteSizeLong();
+                    for (const auto& page : column.data_pages) {
+                        total += page.size();
+                    }
+                    return total + column.dict_page.size();
+                };
+                EXPECT_LE(bytes(*sparse), bytes(*regular));
+                ColumnPtr decoded;
+                auto status = verify_read_back(input, *sparse, path, *input.data.column, &decoded);
+                ASSERT_TRUE(status.ok()) << status;
+                CaseInput compacted = input;
+                compacted.data.column = std::move(decoded);
+                auto rewritten = write_column(page_case, compacted, path + ".rewrite", codec,
+                                              1 << 20, page_rows_count);
+                ASSERT_TRUE(rewritten.has_value()) << rewritten.error();
+                status = verify_read_back(input, *rewritten, path + ".rewrite", *input.data.column);
+                ASSERT_TRUE(status.ok()) << status;
+                status = verify_read_back(input, *regular, path + ".regular", *input.data.column);
+                ASSERT_TRUE(status.ok()) << status;
+                if (encoding == DICT_ENCODING) {
+                    status = verify_read_back(input, *sparse, path, *dictionary_column(input));
+                    ASSERT_TRUE(status.ok()) << status;
+                }
+                // Disabling writes must not prevent reading already written sparse pages.
+                test::set_config(config::enable_sparse_page_encoding, false);
+                status = verify_read_back(input, *sparse, path, *input.data.column);
+                ASSERT_TRUE(status.ok()) << status;
+            }
+        }
+    }
+}
+
+TEST_F(PageFormatTest, SparseNullablePositionWidthBoundary) {
+    test::set_config(config::enable_sparse_page_encoding, true);
+    for (const auto& spec : kTypeSpecs) {
+        if (spec.name != "double" && spec.name != "string") {
+            continue;
+        }
+        auto source = create_input(spec);
+        ASSERT_TRUE(source.has_value()) << source.error();
+        for (size_t rows : {65536, 65537}) {
+            SCOPED_TRACE(fmt::format("{} rows={}", spec.name, rows));
+            CaseInput input = *source;
+            auto data = source->data.column->clone_empty();
+            auto& dst = assert_cast<ColumnNullable&>(*data);
+            const auto& src = assert_cast<const ColumnNullable&>(*source->data.column);
+            for (size_t row = 0; row < rows; ++row) {
+                if (row % 1024 == 511 || row == rows - 1) {
+                    dst.get_nested_column().insert_from(src.get_nested_column(), row % src.size());
+                    dst.get_null_map_data().push_back(0);
+                } else {
+                    dst.insert_default();
+                }
+            }
+            input.data.column = std::move(data);
+            PageFormatCase page_case {std::string(spec.name),
+                                      EncodingInfo::get_v3_default_encoding(input.column.type()),
+                                      TABLET_STORAGE_FORMAT_V3};
+            auto path = fmt::format("{}/sparse_width_{}_{}", kTestDir, spec.name, rows);
+            auto written = write_column(page_case, input, path, NO_COMPRESSION, 1 << 20, rows);
+            ASSERT_TRUE(written.has_value()) << written.error();
+            ASSERT_EQ(written->meta.encoding(), SPARSE_ENCODING);
+            ASSERT_EQ(written->data_pages.size(), 1);
+            auto status = verify_read_back(input, *written, path, *input.data.column);
+            ASSERT_TRUE(status.ok()) << status;
+        }
     }
 }
 

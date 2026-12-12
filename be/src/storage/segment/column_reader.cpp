@@ -647,7 +647,16 @@ Status ColumnReader::init(const ColumnMetaPB* meta) {
     if (_type == FieldType::OLAP_FIELD_TYPE_NONE || _type == FieldType::OLAP_FIELD_TYPE_UNKNOWN) {
         return Status::NotSupported("unsupported typeinfo, type={}", meta->type());
     }
-    RETURN_IF_ERROR(EncodingInfo::get(_type, meta->encoding(), &_encoding_info));
+    auto value_encoding = meta->encoding();
+    if (value_encoding == SPARSE_ENCODING) {
+        if (!meta->has_sparse_value_encoding() ||
+            meta->sparse_value_encoding() == SPARSE_ENCODING ||
+            meta->sparse_value_encoding() == DEFAULT_ENCODING) {
+            return Status::Corruption("Sparse column has no concrete payload encoding");
+        }
+        value_encoding = meta->sparse_value_encoding();
+    }
+    RETURN_IF_ERROR(EncodingInfo::get(_type, value_encoding, &_encoding_info));
 
     for (int i = 0; i < meta->indexes_size(); i++) {
         const auto& index_meta = meta->indexes(i);
@@ -2981,7 +2990,9 @@ Status FileColumnIterator::_seek_to_pos_in_page(ParsedPage* page, ordinal_t offs
     }
 
     ordinal_t pos_in_data = offset_in_page;
-    if (_page.has_null) {
+    if (page->sparse_null) {
+        pos_in_data = page->sparse_positions.seek(cast_set<uint32_t>(offset_in_page));
+    } else if (page->has_null) {
         ordinal_t offset_in_data = 0;
         ordinal_t skips = offset_in_page;
 
@@ -3065,7 +3076,14 @@ Status FileColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* ha
 
             size_t nrows_in_page = std::min(remaining, _page.remaining());
             size_t nrows_to_read = nrows_in_page;
-            if (_page.has_null) {
+            if (_page.sparse_null) {
+                const size_t start = null_map_data.size();
+                null_map_data.resize(start + nrows_to_read);
+                *has_null |= _page.sparse_positions.decode(null_map_data.data() + start,
+                                                           nrows_to_read, true);
+                _page.offset_in_page += nrows_to_read;
+                _current_ordinal += nrows_to_read;
+            } else if (_page.has_null) {
                 while (nrows_to_read > 0) {
                     bool is_null = false;
                     size_t this_run = _page.null_decoder.GetNextRun(&is_null, nrows_to_read);
@@ -3112,7 +3130,7 @@ Status FileColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* ha
         if (_page.has_null) {
             while (nrows_to_read > 0) {
                 bool is_null = false;
-                size_t this_run = _page.null_decoder.GetNextRun(&is_null, nrows_to_read);
+                size_t this_run = _page.next_null_run(&is_null, nrows_to_read);
                 // we use num_rows only for CHECK
                 size_t num_rows = this_run;
                 if (!is_null) {
@@ -3182,7 +3200,14 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
 
             nrows_to_read = std::min(remaining, _page.remaining());
 
-            if (_page.has_null) {
+            if (_page.sparse_null) {
+                const size_t read = _page.sparse_positions.gather(
+                        rowids + total_read_count, _page.first_ordinal, nrows_to_read,
+                        null_map_data.data() + base_size + total_read_count, true);
+                _page.offset_in_page = _page.sparse_positions.row();
+                total_read_count += read;
+                remaining -= read;
+            } else if (_page.has_null) {
                 size_t already_read = 0;
                 while ((nrows_to_read - already_read) > 0) {
                     bool is_null = false;
@@ -3256,8 +3281,14 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
                 if (UNLIKELY(this_run == 0)) {
                     break;
                 }
-                this_run = _page.null_decoder.GetNextRun(&is_null, this_run);
                 size_t offset = total_read_count + already_read;
+                // A sparse trailer supports direct seek. Let the outer loop jump to
+                // the next requested row instead of stepping through an unselected gap.
+                if (_page.sparse_null &&
+                    rowids[offset] != _page.first_ordinal + _page.offset_in_page) {
+                    break;
+                }
+                this_run = _page.next_null_run(&is_null, this_run);
                 size_t this_read_count = 0;
                 rowid_t current_ordinal_in_page =
                         cast_set<uint32_t>(_page.offset_in_page + _page.first_ordinal);
@@ -3311,6 +3342,9 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
                 return _page.data_decoder->read_by_rowids(
                         &rowids[total_read_count], _page.first_ordinal, &nrows_to_read, values);
             }));
+            // Some decoders advance during a gather. A later seek back to the
+            // first requested row must not mistake the old offset for a cache hit.
+            _page.offset_in_page = _page.data_decoder->current_index();
             total_read_count += nrows_to_read;
             remaining -= nrows_to_read;
         }

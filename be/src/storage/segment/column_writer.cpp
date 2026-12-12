@@ -47,6 +47,7 @@
 #include "storage/segment/page_builder.h"
 #include "storage/segment/page_io.h"
 #include "storage/segment/page_pointer.h"
+#include "storage/segment/sparse_page.h"
 #include "storage/segment/variant/variant_column_writer_impl.h"
 #include "storage/storage_layout.h"
 #include "storage/tablet/tablet_schema.h"
@@ -775,6 +776,7 @@ Status ScalarColumnWriter::finish_current_page() {
     }
 
     _raw_data_bytes += _page_builder->get_raw_data_size();
+    const size_t non_null_rows = _page_builder->count();
 
     // build data page body : encoded values + [nullmap]
     std::vector<Slice> body;
@@ -807,6 +809,25 @@ Status ScalarColumnWriter::finish_current_page() {
     OwnedSlice compressed_body;
     RETURN_IF_ERROR(PageIO::compress_page_body(_compress_codec, _opts.compression_min_space_saving,
                                                body, &compressed_body));
+
+    if (config::enable_sparse_page_encoding &&
+        _opts.storage_format == TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3 &&
+        (!nullmap.slice().empty() ||
+         (!is_nullable() && _storage_type == FieldType::OLAP_FIELD_TYPE_BOOL &&
+          _encoding_info->encoding() == RLE))) {
+        OwnedSlice positions;
+        RETURN_IF_ERROR(try_encode_sparse_page(
+                encoded_values.slice(), nullmap.slice(), non_null_rows, _compress_codec,
+                _opts.compression_min_space_saving, &page->footer, &compressed_body, &positions));
+        if (!positions.slice().empty()) {
+            if (nullmap.slice().empty()) {
+                encoded_values = OwnedSlice();
+            }
+            nullmap = std::move(positions);
+            _opts.meta->set_encoding(SPARSE_ENCODING);
+            _opts.meta->set_sparse_value_encoding(_encoding_info->encoding());
+        }
+    }
     if (compressed_body.slice().empty()) {
         // page body is uncompressed
         page->data.emplace_back(std::move(encoded_values));
