@@ -42,8 +42,12 @@ public final class MysqlDollarQuoteProbe {
             + "(?!(?:GLOBAL|PASSWORD|LDAP_ADMIN_PASSWORD|PROPERTY)\\b)[a-z_][\\w$]*";
     private static final String VALUE = "(?:[+-]?\\d+(?:\\.\\d+)?|\\w+|'[^';]*'|\"[^\";]*\")";
     private static final String ASSIGNMENT = "(?:@[\\w$]+|" + SESSION_VARIABLE + ")\\s*=\\s*" + VALUE;
+    private static final String IDENTIFIER = "(?:[\\w$]+|`[\\w$.-]+`)";
+    private static final String CHARSET_NAME = "(?:\\w+|'\\w+'|\"\\w+\")";
+    private static final String NAMES_CLAUSE = "NAMES\\s+" + CHARSET_NAME + "(?:\\s+COLLATE\\s+" + CHARSET_NAME + ")?";
     private static final Pattern SESSION_SETUP = Pattern.compile(
-            "\\s*(?:USE\\s+(?:[\\w$]+|`[\\w$.-]+`)|SET\\s+(?:NAMES\\s+\\w+|"
+            "\\s*(?:USE\\s+" + IDENTIFIER + "(?:\\s*\\.\\s*" + IDENTIFIER + ")?"
+                    + "|SET\\s+(?:" + NAMES_CLAUSE + "|CHAR\\s*SET\\s+" + CHARSET_NAME + "|"
                     + ASSIGNMENT + "(?:\\s*,\\s*" + ASSIGNMENT + ")*+))\\s*+;?\\s*",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern COMMENT_OR_NUL = Pattern.compile("--|#|/\\*|\\*/|\\x00");

@@ -109,7 +109,9 @@ class MysqlDollarQuoteProbeTest {
         for (String sql : List.of("show databases", "show tables", "SET NAMES utf8mb4", "SET @a=1;",
                 " \tsEt  @init_command = 1; \r\n", "SET SESSION query_timeout = 1", "set @@session.autocommit=1",
                 "SET SQL_SAFE_UPDATES=1,SQL_SELECT_LIMIT=1000,MAX_JOIN_SIZE=1000000", "SET time_zone = '+08:00'",
-                "use db", "  UsE \t db; ")) {
+                "SET NAMES 'utf8mb4'", "SET NAMES utf8mb4 COLLATE utf8mb4_general_ci", "SET CHARSET utf8mb4",
+                "SET NAMES \"utf8mb4\" COLLATE 'utf8mb4_bin'", "SET CHAR SET 'utf8mb4'",
+                "use db", "  UsE \t db; ", "USE internal.information_schema", "USE `catalog`.`db`")) {
             MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
             Assertions.assertFalse(send(probe, sql));
             Assertions.assertFalse(send(probe, VERSION));
@@ -134,6 +136,8 @@ class MysqlDollarQuoteProbeTest {
                 "SET @a=1, GLOBAL x=2", "SET @a=1, PASSWORD='x'", "SET @a=1; SELECT 1", "SET @a=1;;",
                 "SET @a=';'", "SETTING a=1", "SET", "SET  ;", "SET NAMES", "SET @a=", "SET @a=1\0",
                 "SET @a=1 /*x*/", "SET @a=1 -- x", "SET @a=1 # comment", "/*x*/ SET @a=1",
+                "SET NAMES 'utf8mb4'; SELECT 1", "SET NAMES utf8mb4 COLLATE", "SET CHARSET utf8mb4, GLOBAL x=2",
+                "USE catalog.", "USE a.b.c", "USE a.b; SELECT 1",
                 "USER db", "USE ;", "USE db; SELECT 1", "USE db\0", "use db -- comment", "USE db extra")) {
             MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
             Assertions.assertFalse(send(probe, sql), sql);
