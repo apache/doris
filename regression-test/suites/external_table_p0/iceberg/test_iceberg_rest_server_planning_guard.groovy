@@ -54,7 +54,7 @@ suite("test_iceberg_rest_server_planning_guard", "p0,external") {
     sql "INSERT INTO rest_guard_client.rest_guard_db.populated VALUES (1), (2), (3), (4)"
     order_qt_client "SELECT * FROM rest_guard_client.rest_guard_db.populated ORDER BY id"
 
-    // Exercise the real /plan endpoint before testing rejection. A capability advertisement alone
+    // Exercise the real /plan endpoint before querying Doris. A capability advertisement alone
     // would not prove the selected image can plan this table using its own storage credentials.
     String tablePath = "/v1/namespaces/rest_guard_db/tables/populated"
     def connection = (HttpURLConnection) new URL("${uri}${tablePath}/plan").openConnection()
@@ -129,24 +129,21 @@ suite("test_iceberg_rest_server_planning_guard", "p0,external") {
             'use_path_style' = 'true', 'scan-planning-mode' = 'server',
             'meta.cache.iceberg.table.enable' = '${cacheEnabled}'
         )"""
-        test {
-            sql "SELECT * FROM ${catalog}.rest_guard_db.populated ORDER BY id"
-            exception "Iceberg server-side scan planning is not supported"
+        if (cacheEnabled == "true") {
+            order_qt_server_cached "SELECT * FROM ${catalog}.rest_guard_db.populated ORDER BY id"
+            order_qt_server_cached_empty "SELECT * FROM ${catalog}.rest_guard_db.empty_table"
+        } else {
+            order_qt_server_uncached "SELECT * FROM ${catalog}.rest_guard_db.populated ORDER BY id"
+            order_qt_server_uncached_empty "SELECT * FROM ${catalog}.rest_guard_db.empty_table"
         }
-        test {
-            sql "DESC ${catalog}.rest_guard_db.populated"
-            exception "Iceberg server-side scan planning is not supported"
-        }
-        test {
-            sql "SHOW CREATE TABLE ${catalog}.rest_guard_db.populated"
-            exception "Iceberg server-side scan planning is not supported"
+        sql "DESC ${catalog}.rest_guard_db.populated"
+        sql "SHOW CREATE TABLE ${catalog}.rest_guard_db.populated"
+        explain {
+            sql "SELECT * FROM ${catalog}.rest_guard_db.populated"
+            contains "scanPlanningMode=server"
         }
         test {
             sql "INSERT INTO ${catalog}.rest_guard_db.populated VALUES (99)"
-            exception "Iceberg server-side scan planning is not supported"
-        }
-        test {
-            sql "SELECT * FROM ${catalog}.rest_guard_db.empty_table"
             exception "Iceberg server-side scan planning is not supported"
         }
         test {
@@ -161,10 +158,14 @@ suite("test_iceberg_rest_server_planning_guard", "p0,external") {
         's3.endpoint' = 'http://${host}:${minioPort}', 's3.region' = 'us-east-1',
         'use_path_style' = 'true', 'scan-planning-mode' = 'server'
     )"""
-    test {
-        sql "SELECT * FROM rest_guard_restricted.rest_guard_db.populated ORDER BY id"
-        exception "Iceberg server-side scan planning is not supported"
-    }
+    // Read from storage even if the earlier admin queries warmed the same files.
+    sql "SET enable_file_cache = false"
+    sql "SET enable_parquet_file_page_cache = false"
+    sql "SET enable_page_cache = false"
+    // Restricted credentials cannot read manifests (403 above), only data files: server planning succeeds.
+    order_qt_server_restricted "SELECT * FROM rest_guard_restricted.rest_guard_db.populated ORDER BY id"
+    qt_server_restricted_count "SELECT COUNT(*) FROM rest_guard_restricted.rest_guard_db.populated"
+    order_qt_server_restricted_filter "SELECT id FROM rest_guard_restricted.rest_guard_db.populated WHERE id > 2 ORDER BY id"
     test {
         sql "SELECT * FROM rest_guard_restricted.rest_guard_db.`populated\$files`"
         exception "Iceberg server-side scan planning is not supported"

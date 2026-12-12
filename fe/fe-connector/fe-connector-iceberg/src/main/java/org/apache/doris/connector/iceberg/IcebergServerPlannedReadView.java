@@ -315,13 +315,21 @@ final class IcebergServerPlannedReadView implements Table, SupportsDistributedSc
         return delegate.uuid();
     }
 
+    TableMetadata metadata() {
+        return pinned;
+    }
+
+    int formatVersion() {
+        return pinned == null ? 2 : pinned.formatVersion();
+    }
+
     private TableScan configure(IcebergTableHandle handle, Schema selectedSchema) {
-        // RESTTable.newScan() binds the scan to the SDK table. useRef therefore resolves refs there.
+        // A ref can move after binding. Prefer its resolved snapshot over a live ref lookup.
         TableScan scan = delegate.newScan();
-        if (handle != null && handle.getRef() != null) {
-            scan = scan.useRef(handle.getRef());
-        } else if (handle != null && handle.getSnapshotId() >= 0) {
+        if (handle != null && handle.getSnapshotId() >= 0) {
             scan = scan.useSnapshot(handle.getSnapshotId());
+        } else if (handle != null && handle.getRef() != null) {
+            scan = scan.useRef(handle.getRef());
         } else {
             scan = pinSnapshot(scan);
         }

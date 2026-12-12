@@ -43,6 +43,7 @@ import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TIcebergDeleteFileDesc;
 import org.apache.doris.thrift.TIcebergFileDesc;
+import org.apache.doris.thrift.TIcebergResidualExpr;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -136,7 +137,9 @@ import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -263,6 +266,11 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     // per-statement scope and falls back to a direct remote load.
     private final IcebergTableCache tableCache;
     private final IcebergCatalogResourceTracker resourceTracker;
+
+    // FE-only EXPLAIN prop recording REST server-side scan planning mode.
+    static final String SERVER_PLANNING_MODE_PROP = "iceberg.scan_planning_mode";
+    // BE heartbeat capability required before emitting per-file residual expressions (field 15).
+    static final String BE_CAPABILITY_ICEBERG_SCAN_RESIDUAL = "iceberg-scan-residual";
 
     // FIX-SCAN-METRICS: per-query stash of the iceberg SDK scan diagnostics captured by the attached
     // IcebergScanProfileReporter during planScan, keyed by session queryId. fe-core drains it
@@ -439,18 +447,20 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     public List<ConnectorScanRange> planScan(ConnectorSession session, ConnectorScanRequest request) {
         IcebergTableHandle icebergHandle = (IcebergTableHandle) request.getTableHandle();
         try {
-            // The reuse key deliberately omits projected columns because they do not change Iceberg split
-            // planning. Reader compatibility still depends on whether metadata columns are requested, so
-            // validate every call before a cached range list can be returned.
+            // Validate reader compatibility even on a statement memo hit.
             validateMetadataColumnReader(session, request.getColumns());
             if (icebergHandle.isSystemTable()) {
-                return validateAvroReaders(request, planSystemTableScan(icebergHandle, request.getColumns(),
+                return validateReaders(request, planSystemTableScan(icebergHandle, request.getColumns(),
                         request.getFilter(), session, request.getScanContext()));
             }
+            Table table = resolveTable(session, icebergHandle);
+            // A REST plan can depend on the requested columns. The local manifest cache still
+            // shares its enumeration across projections.
+            Set<Integer> projection = IcebergScanPlanning.requiresServerSideScanPlanning(table)
+                    ? projectedFieldIds(pinnedSchema(table, icebergHandle), request.getColumns())
+                    : Collections.emptySet();
             if (session == null || !session.isExternalScanTaskReuseEnabled()) {
-                return validateAvroReaders(request, rejectRowIdScanWithoutPartitionData(request.getColumns(),
-                        planScanInternal(session, icebergHandle, request.getColumns(), request.getFilter(),
-                                request.isCountPushdown(), request.getCoarseSplitSize(), request.getScanContext())));
+                return planScanInternal(session, icebergHandle, table, request, projection).publish(request);
             }
             // Statement-scoped reuse: within one statement the identical scan (same table, same
             // snapshot/ref/schema pin, same filter, same COUNT pushdown) plans once and every
@@ -469,13 +479,14 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             // statement. Every scan of a statement is planned within one plan, so the memo is dropped
             // when planning ends.
             String memoKey = SCAN_REUSE_NAMESPACE + ":" + session.getCatalogId() + ":" + session.getQueryId();
-            Map<IcebergScanReuseKey, List<ConnectorScanRange>> scanReuse = session.getStatementScope()
+            Map<IcebergScanReuseKey, PlannedScanResult> scanReuse = session.getStatementScope()
                     .computeIfAbsentForPlanning(memoKey, () -> new ConcurrentHashMap<>());
-            IcebergScanReuseKey reuseKey = new IcebergScanReuseKey(icebergHandle, request);
-            return validateAvroReaders(request, rejectRowIdScanWithoutPartitionData(request.getColumns(),
-                    scanReuse.computeIfAbsent(reuseKey, k -> Collections.unmodifiableList(planScanInternal(session,
-                            icebergHandle, request.getColumns(), request.getFilter(), request.isCountPushdown(),
-                            request.getCoarseSplitSize(), request.getScanContext())))));
+            IcebergScanReuseKey reuseKey = new IcebergScanReuseKey(icebergHandle, request, projection);
+            PlannedScanResult planned = scanReuse.computeIfAbsent(reuseKey, k -> {
+                PlannedScanResult computed = planScanInternal(session, icebergHandle, table, request, projection);
+                return new PlannedScanResult(Collections.unmodifiableList(computed.ranges), computed.overlay);
+            });
+            return planned.publish(request);
         } catch (RuntimeException e) {
             // Normal data scans and native position_deletes run on File Scanner V2. Keep the serialized JNI
             // system-table route untouched because its deferred reads belong to the V1 scanner contract.
@@ -486,12 +497,18 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         }
     }
 
-    private static List<ConnectorScanRange> validateAvroReaders(ConnectorScanRequest request,
+    private static List<ConnectorScanRange> validateReaders(ConnectorScanRequest request,
             List<ConnectorScanRange> ranges) {
         // Recheck cached plans as well: backend eligibility belongs to this request, not the memo key.
         boolean supported = request.allBackendsSupport("native-avro-reader");
         for (ConnectorScanRange range : ranges) {
-            validateAvroReader(supported, (IcebergScanRange) range);
+            IcebergScanRange icebergRange = (IcebergScanRange) range;
+            validateAvroReader(supported, icebergRange);
+            if (icebergRange.getResidualExpr() != null && !request.isExplainOnly()
+                    && !request.allBackendsSupport(BE_CAPABILITY_ICEBERG_SCAN_RESIDUAL)) {
+                throw new DorisConnectorException("Iceberg per-file residual filter requires "
+                        + BE_CAPABILITY_ICEBERG_SCAN_RESIDUAL + " support on every eligible backend");
+            }
         }
         return ranges;
     }
@@ -533,6 +550,11 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                     && IcebergEncryptionRead.isEncrypted(base) ? 1 : -1;
         }
         Table table = resolveTable(session, iceHandle);
+        if (IcebergScanPlanning.requiresServerSideScanPlanning(table)) {
+            // Server-planned reads must stay synchronous so scan-scoped credentials can be finalized
+            // before dispatch and no local manifest I/O occurs before /plan.
+            return -1;
+        }
         TableScan scan = buildScan(table, iceHandle, filter, session);
         Snapshot snapshot = scan.snapshot();
         if (snapshot == null) {
@@ -590,8 +612,8 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             return false;
         }
         Table table = resolveTable(session, iceHandle);
-        if (IcebergEncryptionRead.isEncrypted(table)) {
-            // Metadata counts cannot authenticate every current file key, including independent delete keys.
+        if (IcebergEncryptionRead.isEncrypted(table) || IcebergScanPlanning.requiresServerSideScanPlanning(table)) {
+            // Server plans may add row filters. A local metadata count would skip them.
             return false;
         }
         TableScan scan = buildScan(table, iceHandle, filter, session);
@@ -632,6 +654,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                     metadataTable.schema(), request.getScanContext(), context);
         }
         Table table = resolveTable(session, iceHandle);
+        IcebergScanPlanning.rejectServerSideScanPlanning(table, table.name());
         Schema scanSchema = pinnedSchema(table, iceHandle);
         TableScan scan = buildScan(table, iceHandle, filter, session);
         int formatVersion = getFormatVersion(table);
@@ -921,7 +944,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                     IcebergScanRange range = buildRangeForTask(
                             iterator.next(), table, scanSnapshot, scanSchema, formatVersion, partitioned,
                             orderedPartitionKeys, zone, uriNormalizer, sliceSize, coarseSplitSize,
-                            rewriteScope, null, scratch, scanContext::checkCancelled);
+                            rewriteScope, null, scratch, scanContext::checkCancelled, null);
                     if (range != null) {
                         validateAvroReader(supportsAvro, range);
                         if (requiresRowId) {
@@ -965,31 +988,29 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         }
     }
 
-    private List<ConnectorScanRange> planScanInternal(
-            ConnectorSession session,
-            ConnectorTableHandle handle,
-            List<ConnectorColumnHandle> columns,
-            Optional<ConnectorExpression> filter,
-            boolean countPushdown, long coarseSplitSize, ConnectorScanContext scanContext) {
-        IcebergTableHandle iceHandle = (IcebergTableHandle) handle;
-        if (iceHandle.isResolvedEmptySnapshot() && !iceHandle.isSystemTable()) {
-            // Empty pins still need admission: otherwise COUNT/empty scans bypass the encryption fence.
-            resolveTable(session, iceHandle);
+    private PlannedScanResult planScanInternal(ConnectorSession session, IcebergTableHandle iceHandle,
+            Table table, ConnectorScanRequest request, Set<Integer> projection) {
+        Optional<ConnectorExpression> filter = request.getFilter();
+        boolean countPushdown = request.isCountPushdown();
+        long coarseSplitSize = request.getCoarseSplitSize();
+        ConnectorScanContext scanContext = request.getScanContext();
+        if (iceHandle.isResolvedEmptySnapshot()) {
             // Iceberg has no snapshot id that can represent "before the first commit". Returning no ranges is
             // the read-side MVCC fence; otherwise a refreshed Table would turn -1 into "latest" and expose a
             // concurrent first append to MERGE after its anti-join had already decided the row was absent. Static
             // metadata-history tables are exempt because their creation rows exist without a data snapshot.
-            return Collections.emptyList();
+            return new PlannedScanResult(Collections.emptyList(), null);
         }
-        if (iceHandle.isSystemTable()) {
-            // System tables take a metadata-table path, never the data-file path below (no count pushdown, no
-            // data-file ranges) — mirrors legacy IcebergScanNode branching on isSystemTable. $position_deletes
-            // then splits off again inside, onto BE's NATIVE reader; every other sys table stays on JNI.
-            return planSystemTableScan(iceHandle, columns, filter, session);
-        }
-        Table table = resolveTable(session, iceHandle);
         Schema scanSchema = pinnedSchema(table, iceHandle);
         TableScan scan = buildScan(table, iceHandle, filter, session);
+        if (IcebergScanPlanning.requiresServerSideScanPlanning(table)) {
+            // Keep the complete pinned schema for a residual on a non-projected column.
+            if (!projection.isEmpty()) {
+                scan = scan.project(TypeUtil.select(scanSchema, projection));
+            }
+            return planServerSideScan(session, table, scan, iceHandle, scanSchema, coarseSplitSize,
+                    scanContext);
+        }
         // FIX-SCAN-METRICS: attach a per-scan metrics reporter so the iceberg SDK's ScanReport (planning time,
         // data/delete files, scanned vs skipped manifests) is captured into the query profile — restores the
         // legacy IcebergScanNode scan-metrics profile the migration dropped. Attached HERE (the synchronous
@@ -1030,7 +1051,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                     table, scan, scanSchema, formatVersion, partitioned, orderedPartitionKeys, zone,
                     uriNormalizer, session, filter, iceHandle);
             if (countRanges.isPresent()) {
-                return countRanges.get();
+                return new PlannedScanResult(countRanges.get(), null);
             }
         }
 
@@ -1070,7 +1091,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 IcebergScanRange range = buildRangeForTask(
                         task, table, scan.snapshot(), scanSchema, formatVersion, partitioned,
                         orderedPartitionKeys, zone, uriNormalizer, plan.targetSplitSize, plan.coarseSplitSize,
-                        rewriteScope, rewritableDeleteSupply, scratch, scanContext::checkCancelled);
+                        rewriteScope, rewritableDeleteSupply, scratch, scanContext::checkCancelled, null);
                 if (range != null) {
                     ranges.add(range);
                 }
@@ -1098,7 +1119,217 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                     + "Maybe read Iceberg table with dropped old partition column. Cause: " + rootCauseMessage(e));
         }
         LOG.debug("Iceberg planScan produced {} ranges for table {}", ranges.size(), table.name());
-        return ranges;
+        return new PlannedScanResult(ranges, null);
+    }
+
+    /**
+     * Executes REST server-side scan planning via {@code RESTTableScan.planFiles()}:
+     * bypasses all local manifest reads, converts and enforces per-file residuals (gating on BE
+     * capability), binds scan-scoped credentials after planning, closes both inner task iterator
+     * (stopping worker threads) and outer iterable (cancelling server plan), and records scan metrics.
+     */
+    private PlannedScanResult planServerSideScan(
+            ConnectorSession session,
+            Table table,
+            TableScan scan,
+            IcebergTableHandle iceHandle,
+            Schema scanSchema,
+            long coarseSplitSize,
+            ConnectorScanContext scanContext) {
+        String qualifiedTable = iceHandle.getDbName() + "." + iceHandle.getTableName();
+        int formatVersion = getFormatVersion(table);
+        List<String> orderedPartitionKeys =
+                IcebergPartitionUtils.getIdentityPartitionColumns(table, scanSchema);
+        ZoneId zone = resolveSessionZone(session);
+        boolean partitioned = IcebergPartitionUtils.hasPartitionedSpec(table);
+        Map<String, List<TIcebergDeleteFileDesc>> rewritableDeleteSupply = formatVersion >= 3
+                ? IcebergStatementScope.rewritableDeleteSupply(session) : null;
+        Set<String> rewriteScope = iceHandle.getRewriteFileScope();
+
+        long startNanos = System.nanoTime();
+        // Keep only executable tasks. Close both SDK resources even if conversion fails mid-page.
+        List<FileScanTask> keptTasks = new ArrayList<>();
+        List<TIcebergResidualExpr> keptResiduals = new ArrayList<>();
+        List<String> plannedRawPaths = new ArrayList<>();
+        int taskCount = 0;
+        int nonTrivialResidualCount = 0;
+        IcebergScanCredentialResolver.ExtractedCredentials extractedCreds;
+        scanContext.checkCancelled();
+        try (CloseableIterable<FileScanTask> iterable = scan.planFiles();
+                CloseableIterator<FileScanTask> iterator = iterable.iterator()) {
+            extractedCreds = IcebergScanCredentialResolver.extractAfterPlanning(table, scan);
+            while (true) {
+                scanContext.checkCancelled();
+                if (!iterator.hasNext()) {
+                    break;
+                }
+                scanContext.checkCancelled();
+                FileScanTask task = iterator.next();
+                taskCount++;
+                if (rewriteScope != null && !rewriteScope.contains(task.file().path().toString())) {
+                    continue;
+                }
+                IcebergResidualConverter.ConversionResult residualResult =
+                        IcebergResidualConverter.convert(task.residual(), scanSchema, qualifiedTable);
+                if (residualResult.isAlwaysFalse()) {
+                    continue;
+                }
+                TIcebergResidualExpr residualExpr = residualResult.getExpr();
+                if (residualExpr != null) {
+                    nonTrivialResidualCount++;
+                }
+                validateServerEqualityDeleteSchema(task, scanSchema, qualifiedTable);
+                keptTasks.add(task);
+                keptResiduals.add(residualExpr);
+                plannedRawPaths.add(task.file().path().toString());
+                if (task.deletes() != null) {
+                    for (DeleteFile delete : task.deletes()) {
+                        plannedRawPaths.add(delete.path().toString());
+                    }
+                }
+            }
+        } catch (IOException | RuntimeException e) {
+            throw wrapServerPlanningFailure(qualifiedTable, e);
+        }
+        scanContext.checkCancelled();
+
+        // Resolve scan-scoped credentials after planning using the same URI normalizer as BE paths.
+        Map<String, String> tableVendedToken = context != null
+                ? extractVendedToken(table, restVendedCredentialsEnabled()) : Collections.emptyMap();
+        UnaryOperator<String> baseNormalizer = newUriNormalizer(tableVendedToken);
+        Map<String, String> scanRawToken = IcebergScanCredentialResolver.resolveForPaths(
+                extractedCreds, plannedRawPaths, baseNormalizer, qualifiedTable);
+        Map<String, String> effectiveToken = extractedCreds.isScanScoped() ? scanRawToken : tableVendedToken;
+        UnaryOperator<String> uriNormalizer = newUriNormalizer(effectiveToken);
+        Map<String, String> backendCredentialOverrides = Collections.emptyMap();
+        if (extractedCreds.isScanScoped() && !keptTasks.isEmpty()) {
+            backendCredentialOverrides = context == null ? Collections.emptyMap()
+                    : storage().vendStorageCredentials(scanRawToken);
+            if (backendCredentialOverrides.isEmpty()) {
+                throw new DorisConnectorException("Cannot normalize Iceberg scan credentials for " + qualifiedTable);
+            }
+            // A static access key pair must not inherit a previous identity's session token.
+            if (backendCredentialOverrides.containsKey("AWS_ACCESS_KEY")
+                    && !backendCredentialOverrides.containsKey("AWS_TOKEN")) {
+                backendCredentialOverrides = new HashMap<>(backendCredentialOverrides);
+                backendCredentialOverrides.put("AWS_TOKEN", "");
+            }
+        }
+
+        long fileSplitSize = sessionLong(session, FILE_SPLIT_SIZE, 0L);
+        long targetSplitSize = fileSplitSize > 0
+                ? fileSplitSize : determineTargetFileSplitSize(keptTasks, session);
+        long boundedCoarseSize = coarseSplitSize > 0
+                ? (fileSplitSize > 0 ? coarseSplitSize
+                        : determineTargetFileSplitSize(keptTasks, session, coarseSplitSize))
+                : coarseSplitSize;
+
+        PerFileScratch scratch = new PerFileScratch();
+        List<ConnectorScanRange> ranges = new ArrayList<>();
+        for (int i = 0; i < keptTasks.size(); i++) {
+            FileScanTask task = keptTasks.get(i);
+            TIcebergResidualExpr residualExpr = keptResiduals.get(i);
+            long splitTarget = selectFeSplitSize(task, targetSplitSize, boundedCoarseSize);
+            for (FileScanTask splitTask : task.split(splitTarget)) {
+                IcebergScanRange range = buildRangeForTask(
+                        splitTask, table, scan.snapshot(), scanSchema, formatVersion, partitioned, orderedPartitionKeys,
+                        zone, uriNormalizer, targetSplitSize, boundedCoarseSize, rewriteScope,
+                        rewritableDeleteSupply, scratch, scanContext::checkCancelled, residualExpr);
+                if (range != null) {
+                    ranges.add(range);
+                }
+            }
+        }
+
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos);
+        recordServerScanProfile(session, qualifiedTable, elapsedMs, taskCount,
+                ranges.size(), extractedCreds, nonTrivialResidualCount);
+        LOG.debug("Iceberg server-side planScan produced {} ranges ({} tasks, scanCreds={}, residuals={}) for {}",
+                ranges.size(), taskCount, extractedCreds.isScanScoped(),
+                nonTrivialResidualCount, qualifiedTable);
+        return new PlannedScanResult(ranges, backendCredentialOverrides);
+    }
+
+    private static void validateServerEqualityDeleteSchema(
+            FileScanTask task, Schema scanSchema, String tableName) {
+        if (task.deletes() == null || task.deletes().isEmpty()) {
+            return;
+        }
+        for (DeleteFile delete : task.deletes()) {
+            if (delete.content() != FileContent.EQUALITY_DELETES) {
+                continue;
+            }
+            List<Integer> fieldIds = delete.equalityFieldIds();
+            if (fieldIds == null) {
+                continue;
+            }
+            for (Integer fieldId : fieldIds) {
+                if (fieldId != null && scanSchema.findField(fieldId) == null) {
+                    throw new DorisConnectorException(
+                            "Iceberg server-side scan planning for table " + tableName
+                                    + " received equality delete referencing field id " + fieldId
+                                    + " which is not present in the pinned schema");
+                }
+            }
+        }
+    }
+
+    private void recordServerScanProfile(ConnectorSession session, String tableName, long elapsedMs,
+            int taskCount, int splitCount, IcebergScanCredentialResolver.ExtractedCredentials credentials,
+            int residualCount) {
+        if (session == null) {
+            return;
+        }
+        String queryId = session.getQueryId();
+        if (queryId == null || queryId.isEmpty()) {
+            return;
+        }
+        Map<String, String> rendered = new LinkedHashMap<>();
+        rendered.put("table", tableName);
+        rendered.put("planning_mode", "server");
+        rendered.put("planning", IcebergScanProfileReporter.prettyMs(elapsedMs));
+        rendered.put("file_scan_tasks", String.valueOf(taskCount));
+        rendered.put("splits", String.valueOf(splitCount));
+        rendered.put("scan_scoped_credentials", String.valueOf(credentials.isScanScoped()));
+        if (credentials.planFingerprint() != null) {
+            rendered.put("plan_fingerprint", credentials.planFingerprint());
+        }
+        rendered.put("residual_tasks", String.valueOf(residualCount));
+        ConnectorScanProfile profile = new ConnectorScanProfile(
+                IcebergScanProfileReporter.GROUP_NAME, "Table Scan (" + tableName + ")", rendered);
+        scanProfileStash.computeIfAbsent(queryId, k -> new CopyOnWriteArrayList<>()).add(profile);
+    }
+
+    private static RuntimeException wrapServerPlanningFailure(
+            String tableName, Throwable failure) {
+        if (failure instanceof CancellationException) {
+            return (CancellationException) failure;
+        }
+        if (failure instanceof DorisConnectorException) {
+            return (DorisConnectorException) failure;
+        }
+        StringBuilder msg = new StringBuilder("Iceberg REST server-side scan planning failed for table ")
+                .append(tableName);
+        msg.append(": ").append(failure.getMessage() != null ? failure.getMessage() : failure.getClass().getName());
+        return new DorisConnectorException(msg.toString(), failure);
+    }
+
+    private static final class PlannedScanResult {
+        private final List<ConnectorScanRange> ranges;
+        private final Map<String, String> overlay;
+
+        private PlannedScanResult(List<ConnectorScanRange> ranges, Map<String, String> overlay) {
+            this.ranges = ranges;
+            this.overlay = overlay == null ? Collections.emptyMap() : Map.copyOf(overlay);
+        }
+
+        List<ConnectorScanRange> publish(ConnectorScanRequest request) {
+            validateReaders(request, rejectRowIdScanWithoutPartitionData(request.getColumns(), ranges));
+            if (!overlay.isEmpty()) {
+                request.getScanContext().setStorageCredentialOverrides(overlay);
+            }
+            return ranges;
+        }
     }
 
     /**
@@ -1130,7 +1361,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             int formatVersion, boolean partitioned, List<String> orderedPartitionKeys, ZoneId zone,
             UnaryOperator<String> uriNormalizer, long targetSplitSize, long coarseSplitSize, Set<String> rewriteScope,
             Map<String, List<TIcebergDeleteFileDesc>> rewritableDeleteSupply, PerFileScratch scratch,
-            Runnable checkCancelled) {
+            Runnable checkCancelled, TIcebergResidualExpr residualExpr) {
         checkCancelled.run();
         DataFile dataFile = task.file();
         if (rewriteScope != null && !rewriteScope.contains(dataFile.path().toString())) {
@@ -1149,7 +1380,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         IcebergScanRange range = buildRange(
                 table, scanSchema, dataFile, task, formatVersion, partitioned, orderedPartitionKeys,
                 zone, uriNormalizer, -1, selectFeSplitSize(task, targetSplitSize, coarseSplitSize),
-                scratch, checkCancelled);
+                scratch, checkCancelled, residualExpr);
         if (rewritableDeleteSupply != null && firstSliceOfFile) {
             // Record this data file's non-equality delete supply keyed on its RAW path (the exact string the BE
             // matches a rewritable set against). An empty list (no old non-eq deletes) contributes nothing.
@@ -1604,8 +1835,6 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         Schema selectedSchema = handle.isSystemTable() ? table.schema() : pinnedSchema(table, handle);
         TableScan scan;
         if (!handle.isSystemTable() && IcebergScanPlanning.requiresServerSideScanPlanning(table)) {
-            // SchemaAwareDataTableScan.newScan keeps only the context and builds a local DataTableScan.
-            // The read view already applies useRef/useSnapshot/project; a second useSnapshot throws.
             scan = IcebergServerPlannedReadView.configureScan(table, handle, selectedSchema);
         } else {
             // Keep the SDK's native Table.newScan implementation unless an actual historical schema needs the
@@ -2164,14 +2393,14 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             UnaryOperator<String> uriNormalizer, long pushDownRowCount, long targetSplitSize,
             PerFileScratch scratch) {
         return buildRange(table, scanSchema, dataFile, task, formatVersion, partitioned, orderedPartitionKeys,
-                zone, uriNormalizer, pushDownRowCount, targetSplitSize, scratch, () -> { });
+                zone, uriNormalizer, pushDownRowCount, targetSplitSize, scratch, () -> { }, null);
     }
 
     private IcebergScanRange buildRange(Table table, Schema scanSchema, DataFile dataFile,
             FileScanTask task, int formatVersion, boolean partitioned,
             List<String> orderedPartitionKeys, ZoneId zone,
             UnaryOperator<String> uriNormalizer, long pushDownRowCount, long targetSplitSize,
-            PerFileScratch scratch, Runnable checkCancelled) {
+            PerFileScratch scratch, Runnable checkCancelled, TIcebergResidualExpr residualExpr) {
         checkCancelled.run();
         PerFileScratch file = (scratch != null && scratch.file == dataFile)
                 ? scratch
@@ -2199,6 +2428,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 .fileSize(dataFile.fileSizeInBytes())
                 .fileFormat(file.fileFormat)
                 .encryption(file.encryption)
+                .residualExpr(residualExpr)
                 .formatVersion(formatVersion)
                 .partitionSpecId(file.partitionSpecId)
                 .partitionDataJson(file.partitionDataJson)
@@ -2616,6 +2846,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         Table table = resolveTable(session, iceHandle);
         Map<String, String> props = new LinkedHashMap<>();
         boolean systemTable = iceHandle.isSystemTable();
+        boolean serverPlanned = !systemTable && IcebergScanPlanning.requiresServerSideScanPlanning(table);
         Schema scanSchema = null;
         TableScan exactScan = null;
         Set<Integer> applicableEqualityDeleteFieldIds = Collections.emptySet();
@@ -2623,13 +2854,19 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         if (!systemTable) {
             scanSchema = pinnedSchema(table, iceHandle);
             exactScan = buildScan(table, iceHandle, filter, session);
-            try {
-                applicableEqualityDeleteFieldIds = cachedApplicableEqualityDeleteFieldIds(
-                        table, exactScan, session, iceHandle);
-            } catch (RuntimeException e) {
-                throw IcebergExceptionUtils.wrapMetadataReadFailure(iceHandle, e);
+            if (!serverPlanned) {
+                try {
+                    applicableEqualityDeleteFieldIds = cachedApplicableEqualityDeleteFieldIds(
+                            table, exactScan, session, iceHandle);
+                } catch (RuntimeException e) {
+                    throw IcebergExceptionUtils.wrapMetadataReadFailure(iceHandle, e);
+                }
+                hasApplicableEqualityDeletes = !applicableEqualityDeleteFieldIds.isEmpty();
+            } else {
+                props.put(SERVER_PLANNING_MODE_PROP, "server");
+                props.put(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS,
+                        "Iceberg server-side scan filters");
             }
-            hasApplicableEqualityDeletes = !applicableEqualityDeleteFieldIds.isEmpty();
             Optional<Map<Integer, List<String>>> nameMapping = IcebergSchemaUtils.extractNameMapping(table);
             if (requiresCurrentScanSemantics(
                     table, exactScan, scanSchema, columns, hasApplicableEqualityDeletes, nameMapping)) {
@@ -2734,7 +2971,9 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 dict = IcebergSchemaUtils.encodeEqualitySchemaEvolutionProp(
                         table, scanSchema, equalityFields, appendRowLineage,
                         enableVarbinary, enableTimestampTz);
-            } else if (iceHandle.hasSnapshotPin()) {
+            } else if (serverPlanned || iceHandle.hasSnapshotPin()) {
+                // Server-planned residuals and equality deletes may reference unprojected columns by
+                // field id without reading local manifests, so emit the full pinned schema dictionary.
                 dict = IcebergSchemaUtils.encodeSchemaEvolutionProp(
                         table, scanSchema, Collections.emptyList(), appendRowLineage,
                         enableVarbinary, enableTimestampTz);
@@ -2814,7 +3053,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // Carry the queryId for the per-scan `manifest cache:` VERBOSE line ONLY when the cache is enabled
         // (omitted otherwise -> appendExplainInfo prints no line, legacy notContains parity). Skip system tables:
         // they have no manifest-level planning path. FE-only, like PUSHDOWN_PREDICATES_PROP.
-        if (!systemTable && isManifestCacheEnabled()) {
+        if (!systemTable && !serverPlanned && isManifestCacheEnabled()) {
             props.put(MANIFEST_CACHE_QUERYID_PROP, session.getQueryId());
         }
         return props;
@@ -3392,16 +3631,11 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         IcebergSchemaUtils.applySchemaEvolution(params, nodeProperties.get(SCHEMA_EVOLUTION_PROP));
     }
 
-    /**
-     * Re-emit the legacy {@code IcebergScanNode} {@code icebergPredicatePushdown=} EXPLAIN block from the
-     * {@link #PUSHDOWN_PREDICATES_PROP} prop (the pushed iceberg {@code Expression.toString()}s, newline-joined,
-     * serialized by {@link #getScanNodeProperties}). Connector-specific EXPLAIN delegated by the generic
-     * {@code PluginDrivenScanNode} (which owns the source-agnostic FileScanNode body). Byte-faithful to legacy
-     * {@code IcebergScanNode.getNodeExplainString}: each predicate double-prefix indented under the header; an
-     * absent prop (no pushed predicate, or another connector's props map) prints nothing.
-     */
     @Override
     public void appendExplainInfo(StringBuilder output, String prefix, Map<String, String> nodeProperties) {
+        if ("server".equals(nodeProperties.get(SERVER_PLANNING_MODE_PROP))) {
+            output.append(prefix).append("scanPlanningMode=server\n");
+        }
         // Per-scan manifest cache stats (VERBOSE only — the generic node calls this at VERBOSE). Emitted iff the
         // FE-only queryId prop is present (i.e. the cache is enabled), draining THIS scan's tally from the shared
         // per-catalog cache. Rendered BEFORE the pushdown block AND its early-return below, so a cache-enabled
@@ -3462,6 +3696,9 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      */
     private static int getFormatVersion(Table table) {
         int formatVersion = 2;
+        if (table instanceof IcebergServerPlannedReadView) {
+            return ((IcebergServerPlannedReadView) table).formatVersion();
+        }
         if (table instanceof BaseTable) {
             formatVersion = ((BaseTable) table).operations().current().formatVersion();
         } else if (table != null && table.properties() != null) {
@@ -4240,7 +4477,6 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                         () -> tableCache.borrow(
                                 TableIdentifier.of(handle.getDbName(), handle.getTableName()), directLoader),
                         directLoader);
-        rejectServerSideScanPlanning(raw, handle);
         IcebergEncryptionRead.check(raw, catalogProps, context);
         return wrapTableForScan(raw);
     }
@@ -4278,7 +4514,6 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      */
     Table wrapTableForScan(Table table) {
         if (IcebergScanPlanning.requiresServerSideScanPlanning(table)) {
-            // RESTTable is a BaseTable. Rebuilding it would drop RESTTable.newScan and report planning as allowed.
             return table;
         }
         table = IcebergSnapshotTableOperations.v4ReadTable(table);
@@ -4392,7 +4627,10 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         private final boolean countPushdown;
         private final long coarseSplitSize;
 
-        private IcebergScanReuseKey(IcebergTableHandle handle, ConnectorScanRequest request) {
+        private final Set<Integer> projection;
+
+        private IcebergScanReuseKey(IcebergTableHandle handle, ConnectorScanRequest request, Set<Integer> projection) {
+            this.projection = projection;
             this.dbName = handle.getDbName();
             this.tableName = handle.getTableName();
             this.snapshotId = handle.getSnapshotId();
@@ -4425,6 +4663,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                     && Objects.equals(dbName, that.dbName)
                     && Objects.equals(tableName, that.tableName)
                     && Objects.equals(ref, that.ref)
+                    && Objects.equals(projection, that.projection)
                     && Objects.equals(rewriteFileScope, that.rewriteFileScope)
                     && Objects.equals(filter, that.filter);
         }
@@ -4432,7 +4671,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         @Override
         public int hashCode() {
             return Objects.hash(dbName, tableName, snapshotId, ref, schemaId,
-                    rewriteFileScope, filter, countPushdown, coarseSplitSize);
+                    rewriteFileScope, filter, countPushdown, coarseSplitSize, projection);
         }
 
         @Override

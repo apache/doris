@@ -5,6 +5,35 @@
 3
 4
 
+-- !server_cached --
+1
+2
+3
+4
+
+-- !server_cached_empty --
+
+-- !server_uncached --
+1
+2
+3
+4
+
+-- !server_uncached_empty --
+
+-- !server_restricted --
+1
+2
+3
+4
+
+-- !server_restricted_count --
+4
+
+-- !server_restricted_filter --
+3
+4
+
 -- !client_after --
 1
 2
