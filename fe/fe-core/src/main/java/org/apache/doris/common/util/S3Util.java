@@ -433,11 +433,7 @@ public class S3Util {
     public static void validateAndTestEndpoint(String endpoint) throws UserException {
         HttpURLConnection connection = null;
         try {
-            String urlStr = endpoint;
-            // Add default protocol if not specified
-            if (!endpoint.startsWith("http://") && !endpoint.startsWith("https://")) {
-                urlStr = "http://" + endpoint;
-            }
+            String urlStr = buildEndpointUrl(endpoint);
             endpoint = endpoint.replaceFirst("^http://", "");
             endpoint = endpoint.replaceFirst("^https://", "");
             List<String> whiteList = new ArrayList<>(Arrays.asList(Config.s3_load_endpoint_white_list));
@@ -474,7 +470,7 @@ public class S3Util {
     }
 
     public static String buildEndpointUrl(String endpoint) {
-        if (endpoint.startsWith("http://") || endpoint.startsWith("https://")) {
+        if (endpoint.regionMatches(true, 0, "http://", 0, 7) || endpoint.regionMatches(true, 0, "https://", 0, 8)) {
             return endpoint;
         }
         return Config.s3_client_http_scheme + "://" + endpoint;
