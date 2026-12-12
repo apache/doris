@@ -26,6 +26,20 @@
 2
 2
 
+-- !mixed_match_consumers --
+1
+1
+1
+2
+2
+
+-- !match_above_topn --
+2
+2
+
+-- !seeded_sample --
+1	5
+
 -- !reachable_producer --
 1
 2

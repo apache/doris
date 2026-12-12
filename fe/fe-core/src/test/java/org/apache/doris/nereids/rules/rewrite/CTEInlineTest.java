@@ -246,6 +246,18 @@ public class CTEInlineTest extends TestWithFeService implements MemoPatternMatch
     }
 
     @Test
+    public void keepMixedMatchConsumersMaterialized() {
+        String consumers = "select id from c where c1 match 'hello' or id = 1 "
+                + "union all select id from %s where derived_msg match 'hello suffix' or id = 2 "
+                + "union all select id from c";
+        assertMaterializedConsumers(rewriteMatchCteQuery(
+                "with c as (select id, c1, concat(c1, ' suffix') as derived_msg from cte_inline_text) "
+                        + String.format(consumers, "c")), "c", 3);
+        assertMaterializedConsumers(rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text) "
+                + String.format(consumers, "(select id, concat(c1, ' suffix') as derived_msg from c) s")), "c", 3);
+    }
+
+    @Test
     public void ignoreMatchInUnusedProducer() {
         for (String tableSample : new String[] {"", " tablesample(1 rows)"}) {
             Plan plan = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text" + tableSample + "), "
@@ -263,11 +275,28 @@ public class CTEInlineTest extends TestWithFeService implements MemoPatternMatch
     }
 
     @Test
-    public void keepUnseededSampleMaterialized() {
-        Plan plan = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text tablesample(1 rows)) "
-                + "select id from c where c1 match 'hello' or id = 1 "
-                + "union all select id from c where id = 2");
-        assertMaterializedConsumers(plan, "c");
+    public void keepSampledCteMaterialized() {
+        for (String seed : new String[] {"", " repeatable 0"}) {
+            Plan plan = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text tablesample(1 rows)"
+                    + seed + ") select id from c where c1 match 'hello' or id = -1 "
+                    + "union all select id from c where id = 1 "
+                    + "union all select id from c where id = 2 "
+                    + "union all select id from c");
+            assertMaterializedConsumers(plan, "c", 4);
+        }
+    }
+
+    @Test
+    public void keepCteMaterializedWhenRowLimitBlocksMatch() {
+        for (String limit : new String[] {"limit 10", "order by abs(id) desc, id limit 10"}) {
+            Plan plan = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text " + limit + ") "
+                    + "select id from c where c1 match 'hello' or id = 1 union all select id from c");
+            assertMaterializedConsumers(plan, "c");
+        }
+        // The MATCH in the dependent producer is already below its row limit.
+        assertMatchCteInlined("with c as (select id, c1 from cte_inline_text), "
+                + "used as (select id from c where c1 match 'hello' order by abs(id) desc, id limit 10) "
+                + "select id from used union all select id from c where id = 2");
     }
 
     @Test
@@ -294,6 +323,17 @@ public class CTEInlineTest extends TestWithFeService implements MemoPatternMatch
         Assertions.assertEquals(4, consumers.size(), plan::treeString);
         Assertions.assertEquals(2, consumers.stream().filter(c -> c.getName().equals("c")).count(), plan::treeString);
         Assertions.assertEquals(2, consumers.stream().filter(c -> c.getName().equals("d")).count(), plan::treeString);
+    }
+
+    @Test
+    public void inlineCteWithIndependentMatchDespiteComputedSetBranch() {
+        Plan plan = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text), "
+                + "d as (select id, concat(c1, ' suffix') as c1 from cte_inline_text) "
+                + "select id from (select id, c1 from c union all select id, c1 from d) u "
+                + "where u.c1 match 'hello' or id = 1 "
+                + "union all select id from c where c1 match 'hello' union all select id from d");
+        assertMaterializedConsumers(plan, "d");
+        assertMatchOnOlapScan(plan);
     }
 
     @Test
@@ -362,8 +402,12 @@ public class CTEInlineTest extends TestWithFeService implements MemoPatternMatch
     }
 
     private void assertMaterializedConsumers(Plan plan, String name) {
+        assertMaterializedConsumers(plan, name, 2);
+    }
+
+    private void assertMaterializedConsumers(Plan plan, String name, int count) {
         List<LogicalCTEConsumer> consumers = plan.collectToList(p -> p instanceof LogicalCTEConsumer);
-        Assertions.assertEquals(2, consumers.size(), plan::treeString);
+        Assertions.assertEquals(count, consumers.size(), plan::treeString);
         Assertions.assertTrue(consumers.stream().allMatch(c -> c.getName().equals(name)), plan::treeString);
     }
 

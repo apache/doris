@@ -79,6 +79,69 @@ suite("test_cte_match_filter_inline") {
         SELECT k1 FROM c WHERE k1 = 2
     """
 
+    order_qt_mixed_match_consumers """
+        WITH c AS (
+            SELECT k1, msg, CONCAT(msg, ' suffix') AS derived_msg FROM cte_match_filter_inline_tbl
+        )
+        SELECT k1 FROM c WHERE msg MATCH 'hello' OR k1 = 1
+        UNION ALL SELECT k1 FROM c WHERE derived_msg MATCH 'hello suffix' OR k1 = 2
+        UNION ALL SELECT k1 FROM c
+    """
+
+    def topnMatchQuery = """
+        WITH c AS (
+            SELECT k1, msg FROM cte_match_filter_inline_tbl ORDER BY ABS(k1) DESC, k1 LIMIT 1
+        )
+        SELECT k1 FROM c WHERE msg MATCH 'hello' OR k1 = 2
+        UNION ALL SELECT k1 FROM c
+    """
+    explain {
+        sql "shape plan ${topnMatchQuery}"
+        contains("PhysicalCteProducer")
+        contains("PhysicalTopN")
+        // Count both the regular and the lazy-materializing OLAP scan.
+        multiContains("OlapScan[cte_match_filter_inline_tbl", 1)
+    }
+    order_qt_match_above_topn topnMatchQuery
+
+    sql "DROP TABLE IF EXISTS cte_match_filter_sample_tbl"
+    sql """
+        CREATE TABLE cte_match_filter_sample_tbl (
+            p INT,
+            id INT,
+            msg VARCHAR(100)
+        ) DUPLICATE KEY(p, id)
+        PARTITION BY LIST(p) (
+            PARTITION p1 VALUES IN (1),
+            PARTITION p2 VALUES IN (2)
+        )
+        DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1")
+    """
+    sql """
+        INSERT INTO cte_match_filter_sample_tbl VALUES
+        (1, 1, 'hello world'), (1, 2, 'other text'), (2, 3, 'hello world'), (2, 4, 'other text')
+    """
+    // Sampling must see both tablets' row counts to stop after the first one.
+    waitRowCountReady(context.dbName, "cte_match_filter_sample_tbl", 4)
+    def seededSampleQuery = """
+        WITH c AS (
+            SELECT p, id, msg FROM cte_match_filter_sample_tbl TABLESAMPLE(1 ROWS) REPEATABLE 0
+        )
+        SELECT COUNT(DISTINCT IF(branch IN (1, 2), branch, NULL)), COUNT(*)
+        FROM (
+            SELECT 0 AS branch, id FROM c WHERE msg MATCH 'hello' OR id = -1
+            UNION ALL SELECT 1, id FROM c WHERE p = 1
+            UNION ALL SELECT 2, id FROM c WHERE p = 2
+            UNION ALL SELECT 3, id FROM c
+        ) u
+    """
+    explain {
+        sql "shape plan ${seededSampleQuery}"
+        contains("PhysicalCteProducer")
+        multiContains("PhysicalOlapScan[cte_match_filter_sample_tbl]", 1)
+    }
+    order_qt_seeded_sample seededSampleQuery
+
     // An unused producer must not change the materialization of its dependencies.
     explain {
         sql """
