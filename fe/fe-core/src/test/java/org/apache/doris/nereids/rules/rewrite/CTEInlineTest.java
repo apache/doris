@@ -22,9 +22,16 @@ import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.expressions.CTEId;
+import org.apache.doris.nereids.trees.expressions.Match;
+import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanChecker;
@@ -37,6 +44,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 public class CTEInlineTest extends TestWithFeService implements MemoPatternMatchSupported {
     @Override
@@ -59,6 +67,14 @@ public class CTEInlineTest extends TestWithFeService implements MemoPatternMatch
                 + "DUPLICATE KEY(id)\n"
                 + "DISTRIBUTED BY HASH(id) BUCKETS 1\n"
                 + "PROPERTIES (\"replication_num\" = \"1\", \"inverted_index_storage_format\" = \"V3\")");
+        createTable("CREATE TABLE cte_inline_varchar (\n"
+                + "  id int NULL,\n"
+                + "  msg varchar(100) NULL,\n"
+                + "  INDEX idx_msg (msg) USING INVERTED PROPERTIES (\"parser\" = \"english\")\n"
+                + ") ENGINE=OLAP\n"
+                + "DUPLICATE KEY(id)\n"
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1\n"
+                + "PROPERTIES (\"replication_num\" = \"1\")");
         createTable("CREATE TABLE cte_inline_ann (\n"
                 + "  id int NOT NULL,\n"
                 + "  embedding array<float> NOT NULL,\n"
@@ -198,6 +214,236 @@ public class CTEInlineTest extends TestWithFeService implements MemoPatternMatch
             }
         } finally {
             connectContext.getSessionVariable().setDisableNereidsRules("");
+        }
+    }
+
+    @Test
+    public void projectMatchForSharedCte() {
+        Plan plan = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text) "
+                + "select * from c where c1 match_phrase 'hello world' union all select * from c where id > 1");
+        assertProjectedMatch(plan, "c", 2, 1);
+        Assertions.assertEquals(2, plan.getOutput().size(), plan::treeString);
+        Assertions.assertTrue(plan.anyMatch(p -> p instanceof LogicalOlapScan
+                && ((LogicalOlapScan) p).getVirtualColumns().stream()
+                        .anyMatch(expr -> expr.containsType(Match.class))), plan::treeString);
+    }
+
+    @Test
+    public void projectMatchForRenamedColumns() {
+        Plan plan = rewriteMatchCteQuery("with c as (select id, c1 as source_msg from cte_inline_text) "
+                + "select id from (select id, source_msg as msg from c) s where msg match 'hello' "
+                + "union all select id from c where id > 1");
+        assertProjectedMatch(plan, "c", 2, 1);
+    }
+
+    @Test
+    public void keepTransitiveDependenciesShared() {
+        Plan plan = rewriteMatchCteQuery("with base as (select id, c1 from cte_inline_text), "
+                + "c as (select id, c1 as msg from base) "
+                + "select id from c where msg match 'hello' "
+                + "union all select id from c where id > 1 union all select id from base where id = 1");
+        assertProjectedMatch(plan, "c", 2, 1);
+        assertProjectedMatch(plan, "base", 2, 0);
+    }
+
+    @Test
+    public void reuseMatchOutputOnlyForIdenticalPredicates() {
+        Plan plan = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text) "
+                + "select id from c where c1 match 'hello' "
+                + "union all select id from c where c1 match 'hello' and id = 1 "
+                + "union all select id from c where c1 match_all 'hello' "
+                + "union all select id from c");
+        assertProjectedMatch(plan, "c", 4, 2);
+        List<LogicalCTEConsumer> consumers = plan.collectToList(LogicalCTEConsumer.class::isInstance);
+        Assertions.assertEquals(1, consumers.stream().filter(c -> c.getOutput().stream()
+                .noneMatch(slot -> slot.getDataType() == BooleanType.INSTANCE)).count(), plan::treeString);
+    }
+
+    @Test
+    public void keepComputedMatchOperandAtConsumer() {
+        Plan plan = rewriteMatchCteQuery("with c as (select id, concat(c1, ' suffix') as msg from cte_inline_text) "
+                + "select id from c where msg match 'hello suffix' or id = 1 "
+                + "union all select id from c where id = 2");
+        assertProjectedMatch(plan, "c", 2, 0);
+    }
+
+    @Test
+    public void projectOnlySafeMatchForMixedConsumers() {
+        String consumers = "select id from c where c1 match 'hello' or id = 1 "
+                + "union all select id from %s where derived_msg match 'hello suffix' or id = 2 "
+                + "union all select id from c";
+        assertProjectedMatch(rewriteMatchCteQuery(
+                "with c as (select id, c1, concat(c1, ' suffix') as derived_msg from cte_inline_text) "
+                        + String.format(consumers, "c")), "c", 3, 1);
+        assertProjectedMatch(rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text) "
+                + String.format(consumers, "(select id, concat(c1, ' suffix') as derived_msg from c) s")), "c", 3, 1);
+    }
+
+    @Test
+    public void ignoreMatchInUnusedProducer() {
+        for (String tableSample : new String[] {"", " tablesample(1 rows)"}) {
+            Plan plan = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text" + tableSample + "), "
+                    + "unused as (select id from c where c1 match 'hello') "
+                    + "select count(*) from c l join c r on l.id = r.id");
+            assertProjectedMatch(plan, "c", 2, 0);
+        }
+    }
+
+    @Test
+    public void discoverMatchInReachableProducer() {
+        Plan plan = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text), "
+                + "used as (select id from c where c1 match 'hello') "
+                + "select id from used union all select id from c where id > 1");
+        assertProjectedMatch(plan, "c", 2, 1);
+    }
+
+    @Test
+    public void projectMatchWithoutDuplicatingSample() {
+        for (String seed : new String[] {"", " repeatable 0"}) {
+            Plan plan = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text tablesample(1 rows)"
+                    + seed + ") select id from c where c1 match 'hello' or id = -1 "
+                    + "union all select id from c where id = 1 "
+                    + "union all select id from c where id = 2 "
+                    + "union all select id from c");
+            assertProjectedMatch(plan, "c", 4, 1);
+        }
+    }
+
+    @Test
+    public void projectMatchWithoutDuplicatingRowLimitOrWindow() {
+        for (String body : new String[] {
+                "select id, c1 from cte_inline_text limit 10",
+                "select id, c1 from cte_inline_text order by abs(id) desc, id limit 10",
+                "select row_number() over (order by id) as id, c1 from cte_inline_text"}) {
+            Plan plan = rewriteMatchCteQuery("with c as (" + body + ") "
+                    + "select id from c where c1 match 'hello' or id = 1 union all select id from c");
+            assertProjectedMatch(plan, "c", 2, 1);
+            Assertions.assertEquals(1, plan.collectToList(LogicalOlapScan.class::isInstance).size(), plan::treeString);
+        }
+        Plan belowLimit = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text), "
+                + "used as (select id from c where c1 match 'hello' order by abs(id) desc, id limit 10) "
+                + "select id from used union all select id from c where id = 2");
+        assertProjectedMatch(belowLimit, "c", 2, 1);
+    }
+
+    @Test
+    public void keepMatchWithAnonymousSetOutput() {
+        // The set output has no source index/analyzer metadata. Leave it to the
+        // normal expression rewrites without synthesizing a producer MATCH.
+        Plan plan = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text) "
+                + "select id from (select id, c1 from c union all select id, c1 from c) u "
+                + "where u.c1 match 'hello' or id = -1");
+        assertProjectedMatch(plan, "c", 2, 0);
+    }
+
+    @Test
+    public void projectIndependentMatchDespiteComputedSetBranch() {
+        Plan plan = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text), "
+                + "d as (select id, concat(c1, ' suffix') as c1 from cte_inline_text) "
+                + "select id from (select id, c1 from c union all select id, c1 from d) u "
+                + "where u.c1 match 'hello' or id = 1 "
+                + "union all select id from c where c1 match 'hello' union all select id from d");
+        assertProjectedMatch(plan, "c", 2, 1);
+        assertProjectedMatch(plan, "d", 2, 0);
+    }
+
+    @Test
+    public void keepCastAliasMatchAtConsumer() {
+        // Casting drops the alias's original column metadata on either side.
+        assertProjectedMatch(rewriteMatchCteQuery("with c as (select id, msg from cte_inline_varchar) "
+                + "select id from (select id, cast(msg as string) as renamed_msg from c) s "
+                + "where renamed_msg match 'hello' or id = -1 union all select id from c where id > 1"), "c", 2, 0);
+        assertProjectedMatch(rewriteMatchCteQuery(
+                "with c as (select id, cast(msg as string) as renamed_msg from cte_inline_varchar) "
+                        + "select id from c where renamed_msg match 'hello' or id = -1 "
+                        + "union all select id from c where id > 1"), "c", 2, 0);
+    }
+
+    @Test
+    public void projectMatchInPushableJoinCondition() {
+        for (String join : new String[] {"join c r on l.id = r.id and l.c1 match 'hello'",
+                "join c r on l.id = r.id and r.c1 match 'hello'",
+                "left join c r on l.id = r.id and r.c1 match 'hello'"}) {
+            Plan plan = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text) "
+                    + "select l.id from c l " + join);
+            assertProjectedMatch(plan, "c", 2, 1);
+        }
+        Plan plan = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text) "
+                + "select l.id from c l left join c r on l.id = r.id and (l.c1 match 'hello' or l.id = 1)");
+        assertProjectedMatch(plan, "c", 2, 0);
+    }
+
+    @Test
+    public void keepUnrelatedMaterializedCte() {
+        String cte = "with c as (select id, c1 from cte_inline_text) ";
+        String consumers = "select id from c where id = 1 union all select id from c where id = 2";
+        assertProjectedMatch(rewriteMatchCteQuery(cte + consumers
+                + " union all select id from cte_inline_text where c1 match 'hello'"), "c", 2, 0);
+        assertProjectedMatch(rewriteMatchCteQuery(cte + consumers), "c", 2, 0);
+        assertProjectedMatch(rewriteMatchCteQuery(
+                "with c as (select id, c1 from cte_inline_text where c1 match 'hello') " + consumers), "c", 2, 0);
+        Plan plan = rewriteMatchCteQuery("with c as (select id, c1 from cte_inline_text), "
+                + "other as (select id, c1 from cte_inline_text) "
+                + "select id from c where c1 match 'hello' union all select id from c where id > 1 "
+                + "union all select id from other where id = 1 union all select id from other where id = 2");
+        assertProjectedMatch(plan, "c", 2, 1);
+        assertProjectedMatch(plan, "other", 2, 0);
+    }
+
+    @Test
+    public void shareNondeterministicProducerAndItsDependency() {
+        Plan plan = rewriteMatchCteQuery("with base as (select id, c1 from cte_inline_text), "
+                + "c as (select id, c1, rand() as r from base) "
+                + "select id, r from c where c1 match 'hello' "
+                + "union all select id, r from c union all select id, cast(0 as double) from base");
+        assertProjectedMatch(plan, "c", 2, 1);
+        assertProjectedMatch(plan, "base", 2, 0);
+        Assertions.assertEquals(1, plan.collectToList(LogicalOlapScan.class::isInstance).size(), plan::treeString);
+    }
+
+    private void assertProjectedMatch(Plan plan, String name, int consumerCount, int matchCount) {
+        List<LogicalCTEConsumer> consumers = plan.collectToList(p -> p instanceof LogicalCTEConsumer
+                && ((LogicalCTEConsumer) p).getName().equals(name));
+        Assertions.assertEquals(consumerCount, consumers.size(), plan::treeString);
+        CTEId cteId = consumers.get(0).getCteId();
+        List<LogicalCTEProducer<?>> producers = plan.collectToList(p -> p instanceof LogicalCTEProducer
+                && ((LogicalCTEProducer<?>) p).getCteId().equals(cteId));
+        Assertions.assertEquals(1, producers.size(), plan::treeString);
+        List<Slot> producerOutput = producers.get(0).getOutput();
+        Assertions.assertEquals(matchCount, producerOutput.stream()
+                .filter(slot -> slot.getDataType() == BooleanType.INSTANCE).count(), plan::treeString);
+        for (LogicalCTEConsumer consumer : consumers) {
+            Assertions.assertTrue(consumer.getConsumerToProducerOutputMap().values().stream()
+                    .filter(slot -> slot.getDataType() == BooleanType.INSTANCE)
+                    .allMatch(producerOutput::contains), plan::treeString);
+        }
+        if (matchCount > 0) {
+            Set<Slot> matchSlots = consumers.stream().flatMap(c -> c.getOutput().stream())
+                    .filter(slot -> slot.getDataType() == BooleanType.INSTANCE).collect(Collectors.toSet());
+            Assertions.assertTrue(plan.anyMatch(p -> p instanceof LogicalFilter
+                    && ((LogicalFilter<?>) p).getConjuncts().stream()
+                    .anyMatch(predicate -> predicate.getInputSlots().stream().anyMatch(matchSlots::contains))),
+                    plan::treeString);
+        }
+    }
+
+    private Plan rewriteMatchCteQuery(String sql) {
+        boolean oldEnableCteMaterialize = connectContext.getSessionVariable().enableCTEMaterialize;
+        int oldThreshold = connectContext.getSessionVariable().inlineCTEReferencedThreshold;
+        int oldInlineMode = connectContext.getSessionVariable().cteInlineMode;
+        String oldDisabledRules = String.join(",", connectContext.getSessionVariable().getDisableNereidsRuleNames());
+        connectContext.getSessionVariable().enableCTEMaterialize = true;
+        connectContext.getSessionVariable().inlineCTEReferencedThreshold = 1;
+        connectContext.getSessionVariable().cteInlineMode = -1;
+        // These FE UT tables have no data; retain the scans for plan assertions.
+        connectContext.getSessionVariable().setDisableNereidsRules("PRUNE_EMPTY_PARTITION");
+        try {
+            return PlanChecker.from(connectContext).analyze(sql).rewrite().getPlan();
+        } finally {
+            connectContext.getSessionVariable().enableCTEMaterialize = oldEnableCteMaterialize;
+            connectContext.getSessionVariable().inlineCTEReferencedThreshold = oldThreshold;
+            connectContext.getSessionVariable().cteInlineMode = oldInlineMode;
+            connectContext.getSessionVariable().setDisableNereidsRules(oldDisabledRules);
         }
     }
 }
