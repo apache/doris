@@ -111,7 +111,7 @@ public class PushDownJoinOtherCondition extends OneRewriteRuleFactory {
 
     // CTEInline runs before JOIN predicate pushdown and uses this same check
     // to identify MATCH predicates that can become filters on CTE consumers
-    // and decide whether their producers should be inlined.
+    // and replace them with references to Boolean results from their producers.
     // Return the eligible child, or null if the conjunct must stay on the join.
     static Plan getPushDownChild(LogicalJoin<?, ?> join, Expression conjunct) {
         if (join.isMarkJoin() || conjunct.containsVolatileOrNoneMovableExpression()) {
