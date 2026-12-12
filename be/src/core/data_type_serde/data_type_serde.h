@@ -481,10 +481,9 @@ public:
                                     get_name());
     }
 
-    // if jsonb is invalid, return nullptr
-    // if josnb is null json , return nullptr
-    // else return jsonb_value
-    static const JsonbValue* handle_jsonb_value(const StringRef& val);
+    // Return nullptr for invalid input. An opt-in string cast preserves JSON null
+    // as the text "null", while other conversions produce SQL NULL.
+    static const JsonbValue* handle_jsonb_value(const StringRef& val, bool keep_json_null = false);
 
     // Skip rows in source_null_map and insert NULL for each skipped row.
     virtual Status deserialize_column_from_jsonb_vector(
@@ -659,7 +658,8 @@ inline Status checkArrowStatus(const arrow::Status& status, const ColumnType& co
     return Status::OK();
 }
 
-inline const JsonbValue* DataTypeSerDe::handle_jsonb_value(const StringRef& val) {
+inline const JsonbValue* DataTypeSerDe::handle_jsonb_value(const StringRef& val,
+                                                           bool keep_json_null) {
     const JsonbDocument* doc = nullptr;
     if (val.size == 0) {
         return nullptr;
@@ -672,7 +672,7 @@ inline const JsonbValue* DataTypeSerDe::handle_jsonb_value(const StringRef& val)
     if (UNLIKELY(!value)) {
         return nullptr;
     }
-    if (value->isNull()) {
+    if (!keep_json_null && value->isNull()) {
         return nullptr;
     }
     return value;

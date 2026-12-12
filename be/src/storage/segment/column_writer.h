@@ -48,6 +48,7 @@
 #include "util/slice.h"                   // for OwnedSlice
 
 namespace doris {
+class RuntimeState;
 
 class BlockCompressionCodec;
 class TabletColumn;
@@ -684,6 +685,7 @@ private:
     ordinal_t _next_rowid = 0;
     size_t none_null_size = 0;
     VariantWriterInputFormat _input_format = VariantWriterInputFormat::UNSET;
+    std::unique_ptr<RuntimeState> _declared_cast_state;
     std::unique_ptr<VariantPathBuilder> _v2_builder;
     std::vector<ValueChunk> _chunks;
     size_t _chunk_row_begin = 0;
