@@ -645,6 +645,12 @@ public class SessionVariable implements Serializable, Writable {
 
     public static final String ENABLE_EXPR_ZONEMAP_FILTER = "enable_expr_zonemap_filter";
 
+    public static final String ENABLE_SCAN_CONJUNCT_REORDER = "enable_scan_conjunct_reorder";
+
+    public static final String ENABLE_SCAN_SELECTIVE_FILTER = "enable_scan_selective_filter";
+
+    public static final String ENABLE_SCAN_ADAPTIVE_REORDER = "enable_scan_adaptive_reorder";
+
     public static final String CHECK_ORC_INIT_SARGS_SUCCESS = "check_orc_init_sargs_success";
 
     public static final String INLINE_CTE_REFERENCED_THRESHOLD = "inline_cte_referenced_threshold";
@@ -2892,6 +2898,37 @@ public class SessionVariable implements Serializable, Writable {
                     + "The default value is true.",
             needForward = true)
     public boolean enableExprZonemapFilter = true;
+
+    @VarAttrDef.VarAttr(
+            name = ENABLE_SCAN_CONJUNCT_REORDER,
+            description = "Controls whether orc/parquet readers reorder filter conjuncts by a "
+                    + "structural cost estimate so cheap, highly selective predicates "
+                    + "run first (an expensive predicate is skipped when a cheap one "
+                    + "already filters the whole block). Reordering only changes "
+                    + "execution order, never the result set. The default value is false.",
+            needForward = true)
+    public boolean enableScanConjunctReorder = false;
+
+    @VarAttrDef.VarAttr(
+            name = ENABLE_SCAN_SELECTIVE_FILTER,
+            description = "Controls whether orc/parquet readers evaluate filters with a selection "
+                    + "vector: a later predicate is evaluated only on rows surviving the "
+                    + "earlier ones (instead of every predicate over all rows then AND), "
+                    + "so an expensive predicate runs only on the few surviving rows. It "
+                    + "changes execution only, never the result set. Default is false.",
+            needForward = true)
+    public boolean enableScanSelectiveFilter = false;
+
+    @VarAttrDef.VarAttr(
+            name = ENABLE_SCAN_ADAPTIVE_REORDER,
+            description = "Controls whether orc/parquet readers reorder filter conjuncts at runtime by "
+                    + "measured cost (time per row eliminated): once enough rows are seen, "
+                    + "the measured order overrides the static estimate, correcting for "
+                    + "skewed data or unknown UDF cost. Relies on enable_scan_selective_filter "
+                    + "to collect stats. Changes execution order only, never the result "
+                    + "set. Default is false.",
+            needForward = true)
+    public boolean enableScanAdaptiveReorder = false;
 
     @VarAttrDef.VarAttr(
             name = CHECK_ORC_INIT_SARGS_SUCCESS,
@@ -5379,6 +5416,30 @@ public class SessionVariable implements Serializable, Writable {
         this.enableExprZonemapFilter = enableExprZonemapFilter;
     }
 
+    public boolean isEnableScanConjunctReorder() {
+        return enableScanConjunctReorder;
+    }
+
+    public void setEnableScanConjunctReorder(boolean enableScanConjunctReorder) {
+        this.enableScanConjunctReorder = enableScanConjunctReorder;
+    }
+
+    public boolean isEnableScanSelectiveFilter() {
+        return enableScanSelectiveFilter;
+    }
+
+    public void setEnableScanSelectiveFilter(boolean enableScanSelectiveFilter) {
+        this.enableScanSelectiveFilter = enableScanSelectiveFilter;
+    }
+
+    public boolean isEnableScanAdaptiveReorder() {
+        return enableScanAdaptiveReorder;
+    }
+
+    public void setEnableScanAdaptiveReorder(boolean enableScanAdaptiveReorder) {
+        this.enableScanAdaptiveReorder = enableScanAdaptiveReorder;
+    }
+
     public boolean isCheckOrcInitSargsSuccess() {
         return checkOrcInitSargsSuccess;
     }
@@ -6098,6 +6159,9 @@ public class SessionVariable implements Serializable, Writable {
         tResult.setEnableParquetFilePageCache(enableParquetFilePageCache);
         tResult.setEnableOrcFilterByMinMax(enableOrcFilterByMinMax);
         tResult.setEnableExprZonemapFilter(enableExprZonemapFilter);
+        tResult.setEnableScanConjunctReorder(enableScanConjunctReorder);
+        tResult.setEnableScanSelectiveFilter(enableScanSelectiveFilter);
+        tResult.setEnableScanAdaptiveReorder(enableScanAdaptiveReorder);
         tResult.setFilePresignedUrlTtlSeconds(filePresignedUrlTtlSeconds);
         tResult.setEmbedMaxBatchSize(embedMaxBatchSize);
         tResult.setAiContextWindowSize(aiContextWindowSize);

@@ -547,6 +547,21 @@ struct TQueryOptions {
   240: optional i64 spill_analytic_sink_mem_limit_bytes = 67108864;
   // Absent in older FE requests: keep Parquet Bloom output opt-in.
   241: optional bool enable_parquet_write_bloom_filter = false;
+
+  // Whether orc/parquet readers evaluate filters with a selection vector, so a later
+  // predicate is evaluated only on rows surviving the earlier ones instead of every
+  // predicate over all rows. Changes execution only, never the result set. Default off; opt-in.
+  242: optional bool enable_scan_selective_filter = false;
+
+  // Whether orc/parquet readers reorder filter conjuncts at runtime by measured cost (time
+  // per row eliminated), overriding the static estimate once enough rows are measured.
+  // Relies on enable_scan_selective_filter to collect stats. Default off; opt-in.
+  243: optional bool enable_scan_adaptive_reorder = false;
+
+  // Whether orc/parquet readers reorder filter conjuncts by a structural cost estimate so
+  // cheap, highly selective predicates run first. Reordering only changes execution order,
+  // never the result set. Default off; opt-in.
+  244: optional bool enable_scan_conjunct_reorder = false;
   // For cloud, to control if the content would be written into file cache
   // In write path, to control if the content would be written into file cache.
   // In read path, read from file cache or remote storage when execute query.
