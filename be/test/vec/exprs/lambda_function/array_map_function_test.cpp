@@ -453,8 +453,8 @@ static void check_nested_int_array_result(const ColumnPtr& result) {
 
 TEST(ArrayMapFunctionTest, NestedLambdaWithSameArgumentNameUsesInnerScope) {
     auto int_type = std::make_shared<DataTypeInt32>();
-    auto array_int_type = std::make_shared<DataTypeArray>(int_type);
-    auto nested_array_int_type = std::make_shared<DataTypeArray>(array_int_type);
+    auto array_int_type = std::make_shared<DataTypeArray>(make_nullable(int_type));
+    auto nested_array_int_type = std::make_shared<DataTypeArray>(make_nullable(array_int_type));
 
     auto root =
             VLambdaFunctionCallExpr::create_shared(make_lambda_call_node(nested_array_int_type, 2));
@@ -497,7 +497,7 @@ TEST(ArrayMapFunctionTest, NestedLambdaWithSameArgumentNameUsesInnerScope) {
 
 TEST(ArrayMapFunctionTest, NamedLambdaWithFewerArgumentsThanArraysUsesDeclaredBindings) {
     auto int_type = std::make_shared<DataTypeInt32>();
-    auto array_int_type = std::make_shared<DataTypeArray>(int_type);
+    auto array_int_type = std::make_shared<DataTypeArray>(make_nullable(int_type));
 
     auto root = VLambdaFunctionCallExpr::create_shared(make_lambda_call_node(array_int_type, 3));
     auto lambda = VLambdaFunctionExpr::create_shared(make_lambda_expr_node(int_type, {"x"}));
@@ -538,9 +538,9 @@ TEST(ArrayMapFunctionTest, NamedLambdaWithFewerArgumentsThanArraysUsesDeclaredBi
 TEST(ArrayMapFunctionTest, NestedArraySortInsideArrayMapSkipsArrayMapArgumentInference) {
     auto int_type = std::make_shared<DataTypeInt32>();
     auto int8_type = std::make_shared<DataTypeInt8>();
-    auto array_int_type = std::make_shared<DataTypeArray>(int_type);
+    auto array_int_type = std::make_shared<DataTypeArray>(make_nullable(int_type));
     auto nullable_array_int_type = std::make_shared<DataTypeNullable>(array_int_type);
-    auto nested_array_int_type = std::make_shared<DataTypeArray>(array_int_type);
+    auto nested_array_int_type = std::make_shared<DataTypeArray>(make_nullable(array_int_type));
 
     auto root =
             VLambdaFunctionCallExpr::create_shared(make_lambda_call_node(nested_array_int_type, 2));
@@ -587,8 +587,8 @@ TEST(ArrayMapFunctionTest, NestedArraySortInsideArrayMapSkipsArrayMapArgumentInf
 TEST(ArrayMapFunctionTest, NestedArraySortComparatorCapturingOuterArgumentReturnsError) {
     auto int_type = std::make_shared<DataTypeInt32>();
     auto int8_type = std::make_shared<DataTypeInt8>();
-    auto array_int_type = std::make_shared<DataTypeArray>(int_type);
-    auto nested_array_int_type = std::make_shared<DataTypeArray>(array_int_type);
+    auto array_int_type = std::make_shared<DataTypeArray>(make_nullable(int_type));
+    auto nested_array_int_type = std::make_shared<DataTypeArray>(make_nullable(array_int_type));
 
     auto root =
             VLambdaFunctionCallExpr::create_shared(make_lambda_call_node(nested_array_int_type, 2));
@@ -634,7 +634,7 @@ TEST(ArrayMapFunctionTest,
      NestedArraySortComparatorNestedLambdaCapturingComparatorArgumentReturnsError) {
     auto int_type = std::make_shared<DataTypeInt32>();
     auto int8_type = std::make_shared<DataTypeInt8>();
-    auto array_int_type = std::make_shared<DataTypeArray>(int_type);
+    auto array_int_type = std::make_shared<DataTypeArray>(make_nullable(int_type));
 
     auto root = VLambdaFunctionCallExpr::create_shared(
             make_lambda_call_node(array_int_type, 2, "array_sort"));
@@ -677,7 +677,7 @@ TEST(ArrayMapFunctionTest,
 TEST(ArrayMapFunctionTest, NestedArraySortComparatorNestedLambdaCanShadowComparatorArgument) {
     auto int_type = std::make_shared<DataTypeInt32>();
     auto int8_type = std::make_shared<DataTypeInt8>();
-    auto array_int_type = std::make_shared<DataTypeArray>(int_type);
+    auto array_int_type = std::make_shared<DataTypeArray>(make_nullable(int_type));
 
     auto root = VLambdaFunctionCallExpr::create_shared(
             make_lambda_call_node(array_int_type, 2, "array_sort"));
@@ -712,7 +712,7 @@ TEST(ArrayMapFunctionTest,
      NestedArraySortComparatorNestedLambdaCapturingNonComparatorColumnReturnsError) {
     auto int_type = std::make_shared<DataTypeInt32>();
     auto int8_type = std::make_shared<DataTypeInt8>();
-    auto array_int_type = std::make_shared<DataTypeArray>(int_type);
+    auto array_int_type = std::make_shared<DataTypeArray>(make_nullable(int_type));
 
     auto root = VLambdaFunctionCallExpr::create_shared(
             make_lambda_call_node(array_int_type, 2, "array_sort"));
@@ -754,7 +754,7 @@ TEST(ArrayMapFunctionTest,
 TEST(ArrayMapFunctionTest, NestedArraySortComparatorNestedLambdaCapturingSlotRefReturnsError) {
     auto int_type = std::make_shared<DataTypeInt32>();
     auto int8_type = std::make_shared<DataTypeInt8>();
-    auto array_int_type = std::make_shared<DataTypeArray>(int_type);
+    auto array_int_type = std::make_shared<DataTypeArray>(make_nullable(int_type));
 
     auto root = VLambdaFunctionCallExpr::create_shared(
             make_lambda_call_node(array_int_type, 2, "array_sort"));
@@ -797,7 +797,7 @@ TEST(ArrayMapFunctionTest,
      NestedArraySortComparatorNestedLambdaWithoutArgumentMetadataReturnsError) {
     auto int_type = std::make_shared<DataTypeInt32>();
     auto int8_type = std::make_shared<DataTypeInt8>();
-    auto array_int_type = std::make_shared<DataTypeArray>(int_type);
+    auto array_int_type = std::make_shared<DataTypeArray>(make_nullable(int_type));
 
     auto root = VLambdaFunctionCallExpr::create_shared(
             make_lambda_call_node(array_int_type, 2, "array_sort"));
@@ -835,8 +835,8 @@ TEST(ArrayMapFunctionTest,
      NestedArraySortComparatorTwoLevelNestedLambdaCanCaptureOuterNestedArgument) {
     auto int_type = std::make_shared<DataTypeInt32>();
     auto int8_type = std::make_shared<DataTypeInt8>();
-    auto array_int_type = std::make_shared<DataTypeArray>(int_type);
-    auto nested_array_int_type = std::make_shared<DataTypeArray>(array_int_type);
+    auto array_int_type = std::make_shared<DataTypeArray>(make_nullable(int_type));
+    auto nested_array_int_type = std::make_shared<DataTypeArray>(make_nullable(array_int_type));
 
     auto root = VLambdaFunctionCallExpr::create_shared(
             make_lambda_call_node(array_int_type, 2, "array_sort"));
@@ -883,8 +883,8 @@ TEST(ArrayMapFunctionTest,
      NestedArraySortComparatorNestedLambdaCallWithoutArgumentMetadataReturnsError) {
     auto int_type = std::make_shared<DataTypeInt32>();
     auto int8_type = std::make_shared<DataTypeInt8>();
-    auto array_int_type = std::make_shared<DataTypeArray>(int_type);
-    auto nested_array_int_type = std::make_shared<DataTypeArray>(array_int_type);
+    auto array_int_type = std::make_shared<DataTypeArray>(make_nullable(int_type));
+    auto nested_array_int_type = std::make_shared<DataTypeArray>(make_nullable(array_int_type));
 
     auto root = VLambdaFunctionCallExpr::create_shared(
             make_lambda_call_node(array_int_type, 2, "array_sort"));
@@ -933,8 +933,8 @@ TEST(ArrayMapFunctionTest,
 
 TEST(ArrayMapFunctionTest, NestedLambdaCapturesOuterSlotRefFromInnerBody) {
     auto int_type = std::make_shared<DataTypeInt32>();
-    auto array_int_type = std::make_shared<DataTypeArray>(int_type);
-    auto nested_array_int_type = std::make_shared<DataTypeArray>(array_int_type);
+    auto array_int_type = std::make_shared<DataTypeArray>(make_nullable(int_type));
+    auto nested_array_int_type = std::make_shared<DataTypeArray>(make_nullable(array_int_type));
 
     auto root =
             VLambdaFunctionCallExpr::create_shared(make_lambda_call_node(nested_array_int_type, 2));
@@ -1003,7 +1003,7 @@ TEST(ArrayMapFunctionTest, NestedLambdaCapturesOuterSlotRefFromInnerBody) {
 
 TEST(ArrayMapFunctionTest, LegacySingleLambdaWithoutArgumentMetadataUsesColumnId) {
     auto int_type = std::make_shared<DataTypeInt32>();
-    auto array_int_type = std::make_shared<DataTypeArray>(int_type);
+    auto array_int_type = std::make_shared<DataTypeArray>(make_nullable(int_type));
 
     auto root = VLambdaFunctionCallExpr::create_shared(make_lambda_call_node(array_int_type, 2));
     auto lambda = VLambdaFunctionExpr::create_shared(
@@ -1038,8 +1038,8 @@ TEST(ArrayMapFunctionTest, LegacySingleLambdaWithoutArgumentMetadataUsesColumnId
 
 TEST(ArrayMapFunctionTest, LegacyNestedLambdaWithoutArgumentMetadataReturnsError) {
     auto int_type = std::make_shared<DataTypeInt32>();
-    auto array_int_type = std::make_shared<DataTypeArray>(int_type);
-    auto nested_array_int_type = std::make_shared<DataTypeArray>(array_int_type);
+    auto array_int_type = std::make_shared<DataTypeArray>(make_nullable(int_type));
+    auto nested_array_int_type = std::make_shared<DataTypeArray>(make_nullable(array_int_type));
 
     auto root =
             VLambdaFunctionCallExpr::create_shared(make_lambda_call_node(nested_array_int_type, 2));
@@ -1077,8 +1077,8 @@ TEST(ArrayMapFunctionTest, LegacyNestedLambdaWithoutArgumentMetadataReturnsError
 
 TEST(ArrayMapFunctionTest, NestedLambdaUsesOuterArgumentsAndInputSlotRefArray) {
     auto int_type = std::make_shared<DataTypeInt32>();
-    auto array_int_type = std::make_shared<DataTypeArray>(int_type);
-    auto nested_array_int_type = std::make_shared<DataTypeArray>(array_int_type);
+    auto array_int_type = std::make_shared<DataTypeArray>(make_nullable(int_type));
+    auto nested_array_int_type = std::make_shared<DataTypeArray>(make_nullable(array_int_type));
 
     auto root =
             VLambdaFunctionCallExpr::create_shared(make_lambda_call_node(nested_array_int_type, 3));
@@ -1160,9 +1160,10 @@ TEST(ArrayMapFunctionTest, NestedLambdaUsesOuterArgumentsAndInputSlotRefArray) {
 
 TEST(ArrayMapFunctionTest, ThreeLevelNestedLambdaCapturesAllOuterArguments) {
     auto int_type = std::make_shared<DataTypeInt32>();
-    auto array_int_type = std::make_shared<DataTypeArray>(int_type);
-    auto nested_array_int_type = std::make_shared<DataTypeArray>(array_int_type);
-    auto three_level_array_int_type = std::make_shared<DataTypeArray>(nested_array_int_type);
+    auto array_int_type = std::make_shared<DataTypeArray>(make_nullable(int_type));
+    auto nested_array_int_type = std::make_shared<DataTypeArray>(make_nullable(array_int_type));
+    auto three_level_array_int_type =
+            std::make_shared<DataTypeArray>(make_nullable(nested_array_int_type));
 
     auto root = VLambdaFunctionCallExpr::create_shared(
             make_lambda_call_node(three_level_array_int_type, 2));
@@ -1247,8 +1248,8 @@ TEST(ArrayMapFunctionTest, ThreeLevelNestedLambdaCapturesAllOuterArguments) {
 
 TEST(ArrayMapFunctionTest, NestedLambdaCapturesOuterArgumentWithSameElementType) {
     auto int_type = std::make_shared<DataTypeInt32>();
-    auto array_int_type = std::make_shared<DataTypeArray>(int_type);
-    auto nested_array_int_type = std::make_shared<DataTypeArray>(array_int_type);
+    auto array_int_type = std::make_shared<DataTypeArray>(make_nullable(int_type));
+    auto nested_array_int_type = std::make_shared<DataTypeArray>(make_nullable(array_int_type));
 
     auto root =
             VLambdaFunctionCallExpr::create_shared(make_lambda_call_node(nested_array_int_type, 2));
@@ -1314,8 +1315,8 @@ TEST(ArrayMapFunctionTest, NestedLambdaCapturesOuterArgumentWithSameElementType)
 
 TEST(ArrayMapFunctionTest, NestedLambdaCapturesOuterArgumentBeforeInnerArgument) {
     auto int_type = std::make_shared<DataTypeInt32>();
-    auto array_int_type = std::make_shared<DataTypeArray>(int_type);
-    auto nested_array_int_type = std::make_shared<DataTypeArray>(array_int_type);
+    auto array_int_type = std::make_shared<DataTypeArray>(make_nullable(int_type));
+    auto nested_array_int_type = std::make_shared<DataTypeArray>(make_nullable(array_int_type));
 
     auto root =
             VLambdaFunctionCallExpr::create_shared(make_lambda_call_node(nested_array_int_type, 2));
