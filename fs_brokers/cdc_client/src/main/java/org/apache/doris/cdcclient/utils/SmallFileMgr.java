@@ -30,7 +30,9 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.JarURLConnection;
 import java.net.URL;
+import java.net.URLConnection;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -98,16 +100,18 @@ public class SmallFileMgr {
         try {
             URL url = SmallFileMgr.class.getProtectionDomain().getCodeSource().getLocation();
             LOG.info("Get code source URL: {}", url);
-            // Spring Boot fat jar: jar:file:/path/to/app.jar!/BOOT-INF/classes!/
-            if ("jar".equals(url.getProtocol())) {
-                String path = url.getPath(); // file:/path/to/app.jar!/BOOT-INF/classes!/
-                int separator = path.indexOf("!");
-                if (separator > 0) {
-                    path = path.substring(0, separator); // file:/path/to/app.jar
-                }
-                url = new URL(path);
+            // Boot uses jar:file:/app.jar!/BOOT-INF/classes!/ or
+            // jar:nested:/app.jar/!BOOT-INF/classes/!/
+            // Resolve the physical archive through JarURLConnection rather than parsing either URL.
+            URLConnection connection = url.openConnection();
+            File file;
+            if (connection instanceof JarURLConnection jarConnection) {
+                String name = jarConnection.getJarFile().getName();
+                int separator = name.indexOf("!/");
+                file = new File(separator > 0 ? name.substring(0, separator) : name);
+            } else {
+                file = new File(url.toURI());
             }
-            File file = new File(url.toURI());
             // When running a JAR file, `file` refers to the JAR file itself, taking its parent
             // directory.
             // When running an IDE file, `file` refers to the classes directory, returning directly.
