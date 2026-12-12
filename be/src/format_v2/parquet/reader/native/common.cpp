@@ -74,8 +74,9 @@ bool should_use_fused_nullable_selection(size_t num_values, size_t num_nulls,
     constexpr size_t MIN_BATCH_VALUES = 1024;
     constexpr size_t MIN_NULL_RUNS = 32;
     constexpr size_t MAX_AVERAGE_NULL_RUN = 64;
-    constexpr size_t MIN_NULL_RATIO_DENOMINATOR = 10;
-    if (num_values < MIN_BATCH_VALUES || num_nulls < num_values / MIN_NULL_RATIO_DENOMINATOR) {
+    // Even a small fraction of isolated NULLs can split the batch into many runs.
+    // Use the actual fragmentation instead of estimating it from NULL density.
+    if (num_values < MIN_BATCH_VALUES || num_nulls == 0) {
         return false;
     }
     return num_null_runs >= std::max(MIN_NULL_RUNS, num_values / MAX_AVERAGE_NULL_RUN);

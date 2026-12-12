@@ -1054,10 +1054,7 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::_read_values(size_t num_
         SCOPED_RAW_TIMER(&_decode_null_map_time);
         if (use_fused_nullable_selection) {
             size_t num_filtered = 0;
-            // The fused path owns both the physical ranges and selected NULL layout. Restrict it
-            // to fragmented, materially nullable level plans: clustered, low-NULL, and no-NULL
-            // pages already collapse into a few cheap legacy runs, while fusing them adds planning
-            // branches without removing enough work to guarantee a win.
+            // Build the physical ranges and selected NULL layout directly from the runs.
             RETURN_IF_ERROR(build_filtered_nullable_selection(
                     _null_run_lengths, num_values, num_nulls, map_data_column, &filter_map,
                     _filter_map_index, &_materialization_state.selection,

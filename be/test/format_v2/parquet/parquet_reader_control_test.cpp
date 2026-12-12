@@ -253,11 +253,55 @@ TEST(NativeNullableSelectionTest, UsesDirectPhysicalCoordinatesWithoutNulls) {
 
 TEST(NativeNullableSelectionTest, EnablesFusionOnlyForMateriallyFragmentedNullableBatches) {
     EXPECT_FALSE(native::should_use_fused_nullable_selection(65536, 0, 3));
-    EXPECT_FALSE(native::should_use_fused_nullable_selection(65536, 655, 1311));
+    EXPECT_FALSE(native::should_use_fused_nullable_selection(65536, 655, 3));
+    EXPECT_TRUE(native::should_use_fused_nullable_selection(65536, 655, 1311));
     EXPECT_FALSE(native::should_use_fused_nullable_selection(65536, 32768, 3));
     EXPECT_FALSE(native::should_use_fused_nullable_selection(512, 256, 512));
+    EXPECT_TRUE(native::should_use_fused_nullable_selection(2048, 32, 65));
     EXPECT_TRUE(native::should_use_fused_nullable_selection(65536, 6553, 13107));
     EXPECT_TRUE(native::should_use_fused_nullable_selection(65536, 32768, 65536));
+}
+
+TEST(NativeNullableSelectionTest, IsolatedNullsKeepPhysicalRangesAndLogicalOffsets) {
+    // Each 64-row group starts with two retained values separated by a NULL.
+    constexpr size_t GROUPS = 32;
+    constexpr size_t ROWS = GROUPS * 64;
+    std::vector<uint16_t> runs {1};
+    std::vector<uint8_t> mask(ROWS + 1, 0);
+    NullMap expected;
+    for (size_t i = 0; i < GROUPS; ++i) {
+        runs.push_back(1);
+        runs.push_back(i + 1 == GROUPS ? 62 : 63);
+        mask[1 + i * 64] = 1;
+        mask[2 + i * 64] = i % 2;
+        mask[3 + i * 64] = 1;
+        expected.push_back(0);
+        if (i % 2 != 0) {
+            expected.push_back(1);
+        }
+        expected.push_back(0);
+    }
+    native::FilterMap filter;
+    ASSERT_TRUE(filter.init(mask.data(), mask.size(), false).ok());
+    ParquetSelection selection;
+    NullMap output {1};
+    NullMap selected;
+    size_t filtered = 0;
+    ASSERT_TRUE(native::build_filtered_nullable_selection(runs, ROWS, GROUPS, &output, &filter, 1,
+                                                          &selection, &selected, &filtered)
+                        .ok());
+    EXPECT_EQ(selection.total_values, ROWS - GROUPS);
+    EXPECT_EQ(selection.selected_values, 2 * GROUPS);
+    EXPECT_EQ(filtered, ROWS - expected.size());
+    EXPECT_EQ(selected, expected);
+    NullMap expected_output {1};
+    expected_output.insert(expected.begin(), expected.end());
+    EXPECT_EQ(output, expected_output);
+    ASSERT_EQ(selection.ranges.size(), GROUPS);
+    for (size_t i = 0; i < GROUPS; ++i) {
+        EXPECT_EQ(selection.ranges[i].first, i * 63);
+        EXPECT_EQ(selection.ranges[i].count, 2);
+    }
 }
 
 TEST(NativeNestedSelectionTest, BuildsSelectionAndCompactsSurvivingParentLevels) {
