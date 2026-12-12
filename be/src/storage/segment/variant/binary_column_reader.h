@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -102,6 +103,9 @@ public:
     Status healthy_status() const override;
 
     Status new_binary_column_iterator(ColumnIteratorUPtr* iter) const override;
+    // An empty mask selects all buckets. Otherwise at least one bucket must be selected.
+    Status new_binary_column_iterator(ColumnIteratorUPtr* iter,
+                                      std::span<const uint8_t> selected_buckets) const;
 
     Status add_binary_column_reader(std::shared_ptr<ColumnReader> reader, uint32_t index) override;
 
