@@ -34,6 +34,7 @@ template <typename T>
 class AtomicGauge;
 using IntGauge = AtomicGauge<int64_t>;
 class MetricEntity;
+class RuntimeState;
 template <typename T>
 class AtomicCounter;
 using IntAtomicCounter = AtomicCounter<int64_t>;
@@ -81,7 +82,7 @@ public:
 
     /// Atomically check the capacity limit and account `bytes` as used. Returns
     /// DISK_REACH_CAPACITY_LIMIT without accounting when the limit would be exceeded.
-    Status try_reserve(int64_t bytes);
+    Status try_reserve(int64_t bytes, RuntimeState* state = nullptr);
 
     /// Account bytes without checking capacity (part footers must allow closing an open part).
     void reserve(int64_t bytes);

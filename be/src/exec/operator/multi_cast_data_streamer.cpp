@@ -21,7 +21,9 @@
 #include <glog/logging.h>
 
 #include <iterator>
+#include <list>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include "common/config.h"
@@ -53,6 +55,7 @@ Status MultiCastDataStreamer::pull(RuntimeState* state, int sender_idx, Block* b
     MultiCastBlock* multi_cast_block = nullptr;
     {
         UniqueLock l(_mutex);
+        RETURN_IF_ERROR(_spill_status);
         for (auto it = _spill_readers[sender_idx].begin();
              it != _spill_readers[sender_idx].end();) {
             if ((*it)->all_data_read) {
@@ -70,9 +73,9 @@ Status MultiCastDataStreamer::pull(RuntimeState* state, int sender_idx, Block* b
                 * 1. `_eos` is true means no more data will be added into queue.
                 * 2. `_cached_blocks[sender_idx]` blocks recovered from spill.
                 * 3. `_spill_readers[sender_idx].empty()` means there are no blocks on disk.
-                * 4. `_sender_pos_to_read[sender_idx] == _multi_cast_blocks.end()` means no more blocks in queue.
+                * 4. No detached spill batch or newer in-memory blocks remain.
             */
-            *eos = _eos && _cached_blocks[sender_idx].empty() &&
+            *eos = _eos && !_spill_in_progress && _cached_blocks[sender_idx].empty() &&
                    _spill_readers[sender_idx].empty() &&
                    _sender_pos_to_read[sender_idx] == _multi_cast_blocks.end();
             return Status::OK();
@@ -127,6 +130,12 @@ Status MultiCastDataStreamer::pull(RuntimeState* state, int sender_idx, Block* b
             return run_spill_task(state, catch_exception_func);
         }
 
+        if (_spill_in_progress) {
+            _block_reading(sender_idx);
+            *eos = false;
+            return Status::OK();
+        }
+
         auto& pos_to_pull = _sender_pos_to_read[sender_idx];
         const auto end = _multi_cast_blocks.end();
         if (pos_to_pull == end) {
@@ -162,199 +171,159 @@ Status MultiCastDataStreamer::_copy_block(RuntimeState* state, int32_t sender_id
         block->get_by_position(i).column = block->get_by_position(i).column->clone_resized(rows);
     }
 
-    LockGuard l(_mutex);
-    multi_cast_block._un_finish_copy--;
-    auto copying_count = _copying_count.fetch_sub(1) - 1;
-    if (multi_cast_block._un_finish_copy == 0) {
-        DCHECK_EQ(_multi_cast_blocks.front()._un_finish_copy, 0);
-        DCHECK_EQ(&(_multi_cast_blocks.front()), &multi_cast_block);
-        _multi_cast_blocks.pop_front();
-        _write_dependency->set_ready();
-    } else if (copying_count == 0) {
-        bool spilled = false;
-        RETURN_IF_ERROR(_trigger_spill_if_need(state, &spilled));
-    }
-
-    return Status::OK();
-}
-
-Status MultiCastDataStreamer::_trigger_spill_if_need(RuntimeState* state, bool* triggered) {
-    if (!state->enable_spill()) {
-        *triggered = false;
-        return Status::OK();
-    }
-
-    SpillFileSPtr spill_file;
-    *triggered = false;
-    if (_cumulative_mem_size.load() >= config::exchg_node_buffer_size_bytes &&
-        _multi_cast_blocks.size() >= 4) {
-        _write_dependency->block();
-
-        if (_copying_count.load() != 0) {
-            return Status::OK();
-        }
-
-        bool has_reached_end = false;
-        std::vector<int64_t> distances(_cast_sender_count);
-        size_t total_count = _multi_cast_blocks.size();
-        for (int i = 0; i < _sender_pos_to_read.size(); ++i) {
-            distances[i] = std::distance(_multi_cast_blocks.begin(), _sender_pos_to_read[i]);
-            if (_sender_pos_to_read[i] == _multi_cast_blocks.end()) {
-                has_reached_end = true;
-                CHECK_EQ(distances[i], total_count);
-            }
-
-            if (!_spill_readers[i].empty()) {
-                CHECK_EQ(distances[i], 0);
-            }
-        }
-
-        if (has_reached_end) {
-            auto relative_path = fmt::format("{}/{}-{}-{}-{}", print_id(state->query_id()),
-                                             "MultiCastSender", _node_id, state->task_id(),
-                                             ExecEnv::GetInstance()->spill_file_mgr()->next_id());
-            RETURN_IF_ERROR(ExecEnv::GetInstance()->spill_file_mgr()->create_spill_file(
-                    relative_path, spill_file));
-
-            // Block all senders while spilling.
-            for (int i = 0; i < _sender_pos_to_read.size(); ++i) {
-                _block_reading(i);
-            }
-
-            // Write blocks to disk. _start_spill_task updates spill_file->_part_count.
-            RETURN_IF_ERROR(_start_spill_task(state, spill_file));
-            DCHECK_EQ(_multi_cast_blocks.size(), 0);
-
-            // Create readers AFTER writing so that _part_count is valid.
-            for (int i = 0; i < _sender_pos_to_read.size(); ++i) {
-                if (distances[i] < total_count) {
-                    auto reader = spill_file->create_reader(state, _source_operator_profiles[i]);
-                    auto reader_item = std::make_shared<SpillingReader>(
-                            std::move(reader), spill_file, distances[i], false);
-                    _spill_readers[i].emplace_back(std::move(reader_item));
-                }
-                _set_ready_for_read(i);
-            }
-
-            for (auto& pos : _sender_pos_to_read) {
-                pos = _multi_cast_blocks.end();
-            }
-            _cumulative_mem_size = 0;
-            *triggered = true;
-        }
-    }
-
-    return Status::OK();
-}
-
-Status MultiCastDataStreamer::_start_spill_task(RuntimeState* state, SpillFileSPtr spill_file) {
-    std::vector<Block> blocks;
-    for (auto& block : _multi_cast_blocks) {
-        DCHECK_GT(block._block->rows(), 0);
-        blocks.emplace_back(std::move(*block._block));
-    }
-
-    _multi_cast_blocks.clear();
-
-    auto* sink_profile = _sink_operator_profile;
-    auto spill_func = [state, blocks = std::move(blocks), spill_file = std::move(spill_file),
-                       sink_profile]() mutable {
-        const auto blocks_count = blocks.size();
-        SpillFileWriterSPtr writer;
-        RETURN_IF_ERROR(spill_file->create_writer(state, sink_profile, writer));
-        for (auto& block : blocks) {
-            if (state->is_cancelled()) break;
-            RETURN_IF_ERROR(writer->write_block(state, block));
-        }
-        RETURN_IF_ERROR(writer->close());
-        VLOG_DEBUG << "Query: " << print_id(state->query_id()) << " multi cast write "
-                   << blocks_count << " blocks";
-        return Status::OK();
-    };
-
-    auto exception_catch_func = [spill_func = std::move(spill_func),
-                                 query_id = print_id(state->query_id()), this]() mutable {
-        auto status = [&]() { RETURN_IF_CATCH_EXCEPTION(return spill_func()); }();
-        _write_dependency->set_ready();
-
-        if (!status.ok()) {
-            LOG(WARNING) << "Query: " << query_id
-                         << " multi cast write failed: " << status.to_string();
-        }
-        // _set_ready_for_read is called by _trigger_spill_if_need after readers
-        // are created with the correct part_count.
-        return status;
-    };
-
-    return run_spill_task(state, exception_catch_func);
-}
-
-Status MultiCastDataStreamer::push(RuntimeState* state, doris::Block* block, bool eos) {
-    auto rows = block->rows();
-    COUNTER_UPDATE(_process_rows, rows);
-
-    const auto block_mem_size = block->allocated_bytes();
-
+    SpillBatch batch;
     {
         LockGuard l(_mutex);
-        if (_pending_block) {
-            DCHECK_GT(_pending_block->rows(), 0);
-            const auto pending_size = _pending_block->allocated_bytes();
-            _cumulative_mem_size += pending_size;
-            _multi_cast_blocks.emplace_back(_pending_block.get(), _cast_sender_count, pending_size);
-            _pending_block.reset();
+        multi_cast_block._un_finish_copy--;
+        auto copying_count = _copying_count.fetch_sub(1) - 1;
+        if (multi_cast_block._un_finish_copy == 0) {
+            DCHECK_EQ(_multi_cast_blocks.front()._un_finish_copy, 0);
+            DCHECK_EQ(&(_multi_cast_blocks.front()), &multi_cast_block);
+            _multi_cast_blocks.pop_front();
+            _write_dependency->set_ready();
+        } else if (copying_count == 0) {
+            _prepare_spill(state, &batch);
+        }
+    }
+    return batch.blocks.empty() ? Status::OK() : _write_spill_batch(state, std::move(batch));
+}
 
-            auto last_elem = std::prev(_multi_cast_blocks.end());
-            for (int i = 0; i < _sender_pos_to_read.size(); ++i) {
-                if (_sender_pos_to_read[i] == _multi_cast_blocks.end()) {
-                    _sender_pos_to_read[i] = last_elem;
-                    _set_ready_for_read(i);
+void MultiCastDataStreamer::_prepare_spill(RuntimeState* state, SpillBatch* batch) {
+    if (!state->enable_spill() || _spill_in_progress || _eos ||
+        _cumulative_mem_size.load() < config::exchg_node_buffer_size_bytes ||
+        _multi_cast_blocks.size() < 4) {
+        return;
+    }
+    _write_dependency->block();
+    if (_copying_count.load() != 0) {
+        return;
+    }
+
+    const auto end = _multi_cast_blocks.end();
+    bool has_reached_end = false;
+    for (auto pos : _sender_pos_to_read) {
+        has_reached_end |= pos == end;
+    }
+    if (!has_reached_end) {
+        return;
+    }
+
+    batch->reader_offsets.reserve(_cast_sender_count);
+    for (int i = 0; i < _cast_sender_count; ++i) {
+        auto& pos = _sender_pos_to_read[i];
+        const auto offset = std::distance(_multi_cast_blocks.begin(), pos);
+        if (!_spill_readers[i].empty()) {
+            CHECK_EQ(offset, 0); // Older spill readers must precede the in-memory queue.
+        }
+        batch->reader_offsets.push_back(offset);
+        pos = end;
+    }
+    batch->blocks.splice(batch->blocks.end(), _multi_cast_blocks);
+    _cumulative_mem_size = 0;
+    _spill_in_progress = true;
+}
+
+Status MultiCastDataStreamer::_write_spill_batch(RuntimeState* state, SpillBatch batch) {
+    SpillFileSPtr spill_file;
+    // The detached list and its offsets belong to this call. Readers can continue draining
+    // older files and cached blocks without waiting for upload admission or multipart close.
+    auto write = [&]() -> Status {
+        auto* manager = ExecEnv::GetInstance()->spill_file_mgr();
+        auto path = fmt::format("{}/MultiCastSender-{}-{}-{}", print_id(state->query_id()),
+                                _node_id, state->task_id(), manager->next_id());
+        RETURN_IF_ERROR(manager->create_spill_file(path, spill_file));
+        SpillFileWriterSPtr writer;
+        RETURN_IF_ERROR(spill_file->create_writer(state, _sink_operator_profile, writer));
+        for (const auto& block : batch.blocks) {
+            RETURN_IF_CANCELLED(state);
+            RETURN_IF_ERROR(writer->write_block(state, *block._block));
+        }
+        RETURN_IF_ERROR(writer->close());
+        VLOG_DEBUG << "Query: " << print_id(state->query_id()) << " multi cast wrote "
+                   << batch.blocks.size() << " blocks";
+        return Status::OK();
+    };
+
+    std::vector<std::list<std::shared_ptr<SpillingReader>>> readers;
+    auto status = [&]() {
+        RETURN_IF_CATCH_EXCEPTION({
+            RETURN_IF_ERROR(run_spill_task(state, write));
+            // Reader construction is only valid after close has finalized the part count.
+            readers.resize(_cast_sender_count);
+            const auto block_count = static_cast<int64_t>(batch.blocks.size());
+            for (int i = 0; i < _cast_sender_count; ++i) {
+                const auto offset = batch.reader_offsets[i];
+                if (offset < block_count) {
+                    auto reader = spill_file->create_reader(state, _source_operator_profiles[i]);
+                    readers[i].emplace_back(std::make_shared<SpillingReader>(
+                            std::move(reader), spill_file, offset, false));
                 }
             }
-        }
+            return Status::OK();
+        });
+    }();
 
+    if (!status.ok()) {
+        LOG(WARNING) << "Query: " << print_id(state->query_id())
+                     << " multi cast write failed: " << status.to_string();
+    }
+    LockGuard l(_mutex);
+    _spill_status = status;
+    _spill_in_progress = false;
+    if (status.ok()) {
+        for (int i = 0; i < _cast_sender_count; ++i) {
+            _spill_readers[i].splice(_spill_readers[i].end(), readers[i]);
+            if (_eos) {
+                _dependencies[i]->set_always_ready();
+            } else {
+                _set_ready_for_read(i);
+            }
+        }
+    }
+    _write_dependency->set_ready();
+    return status;
+}
+
+Status MultiCastDataStreamer::push(RuntimeState* state, Block* block, bool eos) {
+    const auto rows = block->rows();
+    COUNTER_UPDATE(_process_rows, rows);
+    const auto block_mem_size = block->allocated_bytes();
+    SpillBatch batch;
+    {
+        LockGuard l(_mutex);
+        RETURN_IF_ERROR(_spill_status);
         _cumulative_mem_size += block_mem_size;
         COUNTER_SET(_peak_mem_usage,
                     std::max(_cumulative_mem_size.load(), _peak_mem_usage->value()));
-
         if (rows > 0) {
+            // Allocate the incoming node before detaching a batch. Splicing it after the
+            // detach cannot fail or expose it to readers before the preceding batch.
+            std::list<MultiCastBlock> incoming;
+            incoming.emplace_back(block, _cast_sender_count, block_mem_size);
             if (!eos) {
-                bool spilled = false;
-                RETURN_IF_ERROR(_trigger_spill_if_need(state, &spilled));
-                if (spilled) {
-                    _pending_block = Block::create_unique(block->get_columns_with_type_and_name());
-                    block->clear();
-                    return Status::OK();
-                }
+                _prepare_spill(state, &batch);
             }
-
-            _multi_cast_blocks.emplace_back(block, _cast_sender_count, block_mem_size);
-
-            // last elem
-            auto end = std::prev(_multi_cast_blocks.end());
-            for (int i = 0; i < _sender_pos_to_read.size(); ++i) {
-                if (_sender_pos_to_read[i] == _multi_cast_blocks.end()) {
-                    _sender_pos_to_read[i] = end;
-                    _set_ready_for_read(i);
-                }
+            if (!batch.blocks.empty()) {
+                _cumulative_mem_size = block_mem_size;
             }
-        } else if (eos) {
-            for (int i = 0; i < _sender_pos_to_read.size(); ++i) {
+            _multi_cast_blocks.splice(_multi_cast_blocks.end(), incoming);
+            for (int i = 0; i < _cast_sender_count; ++i) {
                 if (_sender_pos_to_read[i] == _multi_cast_blocks.end()) {
-                    _set_ready_for_read(i);
+                    _sender_pos_to_read[i] = std::prev(_multi_cast_blocks.end());
+                    if (!_spill_in_progress) {
+                        _set_ready_for_read(i);
+                    }
                 }
             }
         }
-
         _eos = eos;
-    }
-
-    if (eos) {
-        for (auto* read_dep : _dependencies) {
-            read_dep->set_always_ready();
+        if (eos && !_spill_in_progress) {
+            for (auto* dep : _dependencies) {
+                dep->set_always_ready();
+            }
         }
     }
-    return Status::OK();
+    return batch.blocks.empty() ? Status::OK() : _write_spill_batch(state, std::move(batch));
 }
 
 void MultiCastDataStreamer::_set_ready_for_read(int sender_idx) {

@@ -22,11 +22,13 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <chrono>
 #include <filesystem>
 #include <iterator>
 #include <limits>
 #include <list>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -44,6 +46,7 @@
 #include "io/fs/file_system.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/query_context.h"
+#include "runtime/runtime_state.h"
 #include "storage/options.h"
 #include "util/debug_points.h"
 #include "util/pretty_printer.h"
@@ -194,7 +197,7 @@ SpillFileManager::SpillFileManager(const std::vector<StorePath>& spill_store_pat
 
 SpillFileManager::SpillFileManager(
         std::unordered_map<std::string, std::unique_ptr<SpillDataDir>>&& spill_store_map)
-        : _spill_store_map(std::move(spill_store_map)), _stop_background_threads_latch(1) {
+        : _spill_store_map(std::move(spill_store_map)) {
     for (auto& [path, store] : _spill_store_map) {
         if (store->is_remote()) {
             auto* remote = dynamic_cast<RemoteSpillDataDir*>(store.get());
@@ -213,7 +216,11 @@ SpillFileManager::SpillFileManager(
 }
 
 void SpillFileManager::stop(int32_t max_work_time_ms) {
-    _stop_background_threads_latch.count_down();
+    {
+        std::lock_guard lock(_pending_spill_directories_mutex);
+        _stopping_gc = true;
+    }
+    _spill_gc_cv.notify_all();
     if (_spill_gc_thread) {
         _spill_gc_thread->join();
         _spill_gc_thread.reset();
@@ -224,7 +231,12 @@ void SpillFileManager::stop(int32_t max_work_time_ms) {
     if (max_work_time_ms > 0) {
         MonotonicStopWatch watch;
         watch.start();
-        _retry_pending_spill_directories(watch, int64_t(max_work_time_ms) * 1000000);
+        const int64_t budget_ns = int64_t(max_work_time_ms) * 1000000;
+        // Only local leftovers can be picked up at startup, so prefer remote work here.
+        _retry_pending_spill_directories(watch, budget_ns, true);
+        if (watch.elapsed_time() < budget_ns) {
+            _retry_pending_spill_directories(watch, budget_ns, false);
+        }
         if (auto remaining = pending_delete_dir_count(); remaining > 0) {
             LOG(WARNING) << "Spill cleanup incomplete at shutdown: " << remaining
                          << " directories remain after the final bounded pass";
@@ -232,10 +244,46 @@ void SpillFileManager::stop(int32_t max_work_time_ms) {
     }
 }
 
-void SpillFileManager::reclaim_spill_space() {
-    MonotonicStopWatch watch;
-    watch.start();
-    _retry_pending_spill_directories(watch, int64_t(config::spill_gc_work_time_ms) * 1000000);
+Status SpillFileManager::reclaim_spill_space(SpillDataDir* store, int64_t bytes,
+                                             RuntimeState* state) {
+    if (!store->is_remote()) {
+        MonotonicStopWatch watch;
+        watch.start();
+        _retry_pending_spill_directories(watch, int64_t(config::spill_gc_work_time_ms) * 1000000,
+                                         false, store, bytes);
+        return Status::OK();
+    }
+    if (state == nullptr) {
+        return Status::OK();
+    }
+
+    // Request a remote-only pass and leave network timeouts to the GC worker. Poll cancellation
+    // even when an object-store request outlives the admission deadline.
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    std::unique_lock lock(_pending_spill_directories_mutex);
+    RETURN_IF_CANCELLED(state);
+    if (_stopping_gc || (!_remote_gc_active && _pending_remote_spill_directories.empty())) {
+        return Status::OK();
+    }
+
+    auto target_epoch = _remote_gc_epoch + 1;
+    if (!_pending_remote_spill_directories.empty()) {
+        // In-flight GC owns a snapshot; newly queued files need a follow-up pass.
+        target_epoch += _remote_gc_active;
+        _remote_gc_requested = true;
+        _spill_gc_cv.notify_all();
+    }
+    while (!_stopping_gc && _remote_gc_epoch < target_epoch && store->reach_capacity_limit(bytes)) {
+        RETURN_IF_CANCELLED(state);
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline) {
+            break;
+        }
+        _spill_gc_cv.wait_until(lock, std::min(deadline, now + 10ms));
+    }
+    RETURN_IF_CANCELLED(state);
+    return Status::OK();
 }
 
 Status SpillFileManager::init() {
@@ -346,18 +394,39 @@ void SpillFileManager::update_spill_remote_read(int64_t bytes, int64_t get_reque
 
 size_t SpillFileManager::pending_delete_dir_count() {
     std::lock_guard lock(_pending_spill_directories_mutex);
-    return _pending_spill_directories.size();
+    return _pending_local_spill_directories.size() + _pending_remote_spill_directories.size();
 }
 
 // Retry failed query-directory deletions and clean up stale spill files.
 void SpillFileManager::_spill_gc_thread_callback() {
-    while (!_stop_background_threads_latch.wait_for(
-            std::chrono::milliseconds(config::spill_gc_interval_ms))) {
-        gc(config::spill_gc_work_time_ms);
+    auto next_gc = std::chrono::steady_clock::now();
+    auto schedule_periodic_gc = [&] {
+        next_gc = std::chrono::steady_clock::now() +
+                  std::chrono::milliseconds(config::spill_gc_interval_ms);
+    };
+    schedule_periodic_gc();
+    while (true) {
+        {
+            std::unique_lock lock(_pending_spill_directories_mutex);
+            _spill_gc_cv.wait_until(lock, next_gc,
+                                    [&] { return _stopping_gc || _remote_gc_requested; });
+            if (_stopping_gc) {
+                return;
+            }
+        }
+        const auto budget_ms = config::spill_gc_work_time_ms;
+        if (std::chrono::steady_clock::now() < next_gc) {
+            MonotonicStopWatch watch;
+            watch.start();
+            _retry_pending_spill_directories(watch, int64_t(budget_ms) * 1000000, true);
+            continue;
+        }
+        gc(budget_ms);
         for (auto& [path, dir] : _spill_store_map) {
             WARN_IF_ERROR(dir->update_capacity(), "failed to refresh spill store capacity");
         }
         _spill_pending_delete_dir_count_gauge->set_value(pending_delete_dir_count());
+        schedule_periodic_gc();
     }
 }
 
@@ -369,44 +438,42 @@ Status SpillFileManager::_init_spill_store_map() {
     return Status::OK();
 }
 
-std::vector<SpillDataDir*> SpillFileManager::_get_stores_for_spill(
-        TStorageMedium::type storage_medium) {
-    if (_remote_store != nullptr) {
-        // Query spill always uses object storage in remote mode. Local roots are reserved for
-        // external writers that need native file paths.
-        if (_remote_store->reach_capacity_limit(0)) {
-            return {};
+SpillDataDir* SpillFileManager::_get_local_store_for_spill() {
+    auto select_available = [&]() -> SpillDataDir* {
+        LocalSpillDataDir* best_ssd = nullptr;
+        LocalSpillDataDir* best_hdd = nullptr;
+        double best_ssd_usage = 0;
+        double best_hdd_usage = 0;
+        for (auto* store : _local_stores) {
+            if (store->reach_capacity_limit(0)) {
+                continue;
+            }
+            const auto usage = store->get_disk_usage(0);
+            if (store->storage_medium() == TStorageMedium::SSD) {
+                if (best_ssd == nullptr || usage < best_ssd_usage) {
+                    best_ssd = store;
+                    best_ssd_usage = usage;
+                }
+            } else if (store->storage_medium() == TStorageMedium::HDD &&
+                       (best_hdd == nullptr || usage < best_hdd_usage)) {
+                best_hdd = store;
+                best_hdd_usage = usage;
+            }
         }
-        return {_remote_store};
+        return best_ssd != nullptr ? best_ssd : best_hdd;
+    };
+    if (auto* store = select_available(); store != nullptr) {
+        return store;
     }
-    return _get_local_stores_for_spill(storage_medium);
-}
-
-std::vector<SpillDataDir*> SpillFileManager::_get_local_stores_for_spill(
-        TStorageMedium::type storage_medium) {
-    std::vector<std::pair<SpillDataDir*, double>> stores_with_usage;
+    // Consider every usable disk before making a caller wait for reclamation.
     for (auto* store : _local_stores) {
-        if (store->storage_medium() != storage_medium) {
-            continue;
-        }
-        if (store->reach_capacity_limit(0)) {
-            reclaim_spill_space();
-        }
-        if (!store->reach_capacity_limit(0)) {
-            stores_with_usage.emplace_back(store, store->get_disk_usage(0));
+        WARN_IF_ERROR(reclaim_spill_space(store, 0, nullptr),
+                      "failed to reclaim local spill space");
+        if (auto* available = select_available(); available != nullptr) {
+            return available;
         }
     }
-    if (stores_with_usage.empty()) {
-        return {};
-    }
-
-    std::ranges::sort(stores_with_usage, [](auto&& a, auto&& b) { return a.second < b.second; });
-
-    std::vector<SpillDataDir*> stores;
-    for (const auto& [store, _] : stores_with_usage) {
-        stores.emplace_back(store);
-    }
-    return stores;
+    return nullptr;
 }
 
 Status SpillFileManager::create_spill_file(const std::string& relative_path,
@@ -422,11 +489,11 @@ Status SpillFileManager::create_spill_file(const std::string& relative_path,
             return status;
         }
     }
-    auto data_dirs = _get_stores_for_spill(TStorageMedium::type::SSD);
-    if (data_dirs.empty()) {
-        data_dirs = _get_stores_for_spill(TStorageMedium::type::HDD);
-    }
-    if (data_dirs.empty()) {
+    // A remote file with no parts needs no capacity. Enforce the byte limit when the writer
+    // knows the reservation size and can wait for GC with its query cancellation state.
+    SpillDataDir* data_dir = _remote_store != nullptr ? static_cast<SpillDataDir*>(_remote_store)
+                                                      : _get_local_store_for_spill();
+    if (data_dir == nullptr) {
         auto status = Status::Error<ErrorCode::NO_AVAILABLE_ROOT_PATH>(
                 "no available disk can be used for spill.");
         LOG(WARNING) << "[spill][create] query_id="
@@ -437,8 +504,6 @@ Status SpillFileManager::create_spill_file(const std::string& relative_path,
         return status;
     }
 
-    // Select the first available data dir (sorted by usage ascending)
-    SpillDataDir* data_dir = data_dirs.front();
     auto fs = data_dir->is_remote() ? remote_fs : data_dir->fs();
     DORIS_CHECK(fs != nullptr);
     spill_file = std::make_shared<SpillFile>(data_dir, std::move(fs), relative_path);
@@ -462,7 +527,7 @@ Status SpillFileManager::_initialize_external_spill_session(ExternalSpillSession
     if (query_context == nullptr) {
         return Status::Cancelled("Query ended before the external spill session was initialized");
     }
-    auto* data_dir = _get_local_store_for_external_spill();
+    auto* data_dir = _get_local_store_for_spill();
     if (data_dir == nullptr) {
         return Status::Error<ErrorCode::NO_AVAILABLE_ROOT_PATH>(
                 "external spill requires an available local spill root");
@@ -501,16 +566,6 @@ void SpillFileManager::_release_external_spill_session(ExternalSpillSession* spi
     if (--it->second == 0) {
         _external_spill_directory_leases.erase(it);
     }
-}
-
-SpillDataDir* SpillFileManager::_get_local_store_for_external_spill() {
-    // External writers use native filesystem paths, not Doris FileSystem objects.
-    auto data_dirs = _get_local_stores_for_spill(TStorageMedium::type::SSD);
-    if (data_dirs.empty()) {
-        data_dirs = _get_local_stores_for_spill(TStorageMedium::type::HDD);
-    }
-    // Select the first available data dir (sorted by usage ascending).
-    return data_dirs.empty() ? nullptr : data_dirs.front();
 }
 
 void SpillFileManager::delete_spill_file(SpillFileSPtr spill_file) {
@@ -560,7 +615,9 @@ void SpillFileManager::_add_pending_directory(PendingSpillDirectory pending_dire
     // Normal SpillFile teardown uses this path too. A sibling-heavy backlog must not make
     // each producer scan all earlier entries while holding the shared queue mutex.
     std::lock_guard lock(_pending_spill_directories_mutex);
-    _pending_spill_directories.emplace_back(std::move(pending_directory));
+    auto& queue = pending_directory.data_dir->is_remote() ? _pending_remote_spill_directories
+                                                          : _pending_local_spill_directories;
+    queue.emplace_back(std::move(pending_directory));
 }
 
 std::list<SpillFileManager::PendingSpillDirectory> SpillFileManager::_coalesce_pending_directories(
@@ -657,18 +714,51 @@ Status SpillFileManager::_try_delete_spill_directory(
 }
 
 void SpillFileManager::_retry_pending_spill_directories(const MonotonicStopWatch& watch,
-                                                        int64_t max_work_time_ns) {
-    std::lock_guard gc_lock(_pending_spill_gc_mutex);
+                                                        int64_t max_work_time_ns, bool remote,
+                                                        SpillDataDir* local_target, int64_t bytes) {
+    std::lock_guard gc_lock(remote ? _remote_spill_gc_mutex : _local_spill_gc_mutex);
+    if (local_target != nullptr && !local_target->reach_capacity_limit(bytes)) {
+        return;
+    }
+    auto& queue = remote ? _pending_remote_spill_directories : _pending_local_spill_directories;
     std::list<PendingSpillDirectory> pending_directories;
+    bool admission_requested = false;
     {
         std::lock_guard lock(_pending_spill_directories_mutex);
-        pending_directories.swap(_pending_spill_directories);
+        if (queue.empty() && (!remote || !_remote_gc_requested)) {
+            return;
+        }
+        if (remote) {
+            admission_requested = std::exchange(_remote_gc_requested, false);
+            _remote_gc_active = true;
+        }
+        if (local_target == nullptr) {
+            pending_directories.swap(queue);
+        } else {
+            for (auto it = queue.begin(); it != queue.end();) {
+                auto current = it++;
+                if (current->data_dir == local_target) {
+                    pending_directories.splice(pending_directories.end(), queue, current);
+                }
+            }
+        }
     }
     DBUG_EXECUTE_IF("fault_inject::spill_file_manager::retry_pending_spill_directories_after_drain",
                     { DBUG_RUN_CALLBACK(); });
 
     // Index/coalesce only the owned batch, outside the producer mutex.
     pending_directories = _coalesce_pending_directories(std::move(pending_directories));
+    if (local_target != nullptr || admission_requested) {
+        // An empty/unrelated directory must not spend the single guaranteed admission attempt.
+        std::list<PendingSpillDirectory> uncharged;
+        for (auto it = pending_directories.begin(); it != pending_directories.end();) {
+            auto current = it++;
+            if (current->charged_bytes == 0) {
+                uncharged.splice(uncharged.end(), pending_directories, current);
+            }
+        }
+        pending_directories.splice(pending_directories.end(), uncharged);
+    }
     // Limit repeated warnings for a persistently unavailable directory while retaining it for
     // every subsequent retry.
     std::list<PendingSpillDirectory> untried_directories;
@@ -680,7 +770,9 @@ void SpillFileManager::_retry_pending_spill_directories(const MonotonicStopWatch
         // A remote deletion can wait for a request timeout: after the time slice is used up the
         // remaining directories are queued again without being tried, ahead of the ones that
         // just failed, so that a slow failing directory cannot starve the others.
-        if (tried > 0 && watch.elapsed_time() >= max_work_time_ns) {
+        if (tried > 0 &&
+            (watch.elapsed_time() >= max_work_time_ns ||
+             (local_target != nullptr && !local_target->reach_capacity_limit(bytes)))) {
             untried_directories.splice(untried_directories.end(), pending_directories);
             break;
         }
@@ -737,7 +829,14 @@ void SpillFileManager::_retry_pending_spill_directories(const MonotonicStopWatch
     untried_directories.splice(untried_directories.end(), failed_directories);
     {
         std::lock_guard lock(_pending_spill_directories_mutex);
-        _pending_spill_directories.splice(_pending_spill_directories.begin(), untried_directories);
+        queue.splice(queue.begin(), untried_directories);
+        if (remote) {
+            _remote_gc_active = false;
+            ++_remote_gc_epoch;
+        }
+    }
+    if (remote) {
+        _spill_gc_cv.notify_all();
     }
 }
 
@@ -760,7 +859,8 @@ void SpillFileManager::gc(int32_t max_work_time_ms) {
             LOG(INFO) << msg;
         }
     }};
-    _retry_pending_spill_directories(watch, max_work_time_ns);
+    _retry_pending_spill_directories(watch, max_work_time_ns, false);
+    _retry_pending_spill_directories(watch, max_work_time_ns, true);
     for (auto* store_dir : _local_stores) {
         SpillGcStats stats;
         _gc_spill_store(store_dir, watch, max_work_time_ns, &stats);

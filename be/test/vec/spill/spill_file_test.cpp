@@ -2114,6 +2114,30 @@ TEST_F(SpillFileTest, CapacityPressureReclaimsConsumedMergeInputsBeforeAdmission
     _data_dir_ptr->release(consumed_bytes);
 }
 
+TEST_F(SpillFileTest, CapacityRetrySkipsUnrelatedBacklogWithZeroGcBudget) {
+    auto* manager = ExecEnv::GetInstance()->spill_file_mgr();
+    manager->stop(0);
+    const auto budget = config::spill_gc_work_time_ms;
+    config::spill_gc_work_time_ms = 0;
+    Defer restore([&] { config::spill_gc_work_time_ms = budget; });
+
+    const auto unrelated_path = _data_dir_ptr->get_spill_data_path("empty_query");
+    const auto input_path = _data_dir_ptr->get_spill_data_path("consumed_query");
+    ASSERT_TRUE(create_empty_spill_test_file(unrelated_path + "/empty").ok());
+    ASSERT_TRUE(create_empty_spill_test_file(input_path + "/input/part").ok());
+    manager->delete_query_spill_directory("empty_query", _data_dir_ptr);
+    _data_dir_ptr->_spill_data_limit_bytes = 100;
+    _data_dir_ptr->reserve(100);
+    manager->queue_spill_directory_deletion(_data_dir_ptr, _data_dir_ptr->fs(),
+                                            input_path + "/input", 100, 0, "consumed_query");
+
+    ASSERT_TRUE(_data_dir_ptr->try_reserve(100).ok());
+    EXPECT_TRUE(std::filesystem::exists(unrelated_path));
+    EXPECT_FALSE(std::filesystem::exists(input_path + "/input"));
+    _data_dir_ptr->release(100);
+    manager->gc(1000);
+}
+
 TEST_F(SpillFileTest, CapacityPressureWaitsForAlreadyDrainedGcBatch) {
     auto* manager = ExecEnv::GetInstance()->spill_file_mgr();
     const auto path = _data_dir_ptr->get_spill_data_path("query_inflight");

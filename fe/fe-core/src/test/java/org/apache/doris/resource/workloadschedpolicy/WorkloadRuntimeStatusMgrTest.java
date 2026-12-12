@@ -354,6 +354,29 @@ public class WorkloadRuntimeStatusMgrTest {
     }
 
     @Test
+    public void testAlwaysOnAuditDispatchesWithoutMissingBackend() {
+        boolean originalAlwaysOn = Config.query_audit_always_on;
+        int originalAuditTimeout = Config.query_audit_log_timeout_ms;
+        int originalReportTimeout = Config.be_report_query_statistics_timeout_ms;
+        try {
+            Config.query_audit_always_on = true;
+            Config.query_audit_log_timeout_ms = 5000;
+            Config.be_report_query_statistics_timeout_ms = 60000;
+            AuditEvent event = new AuditEvent.AuditEventBuilder().setQueryId("q1").build();
+            mgr.submitFinishQueryToAudit(event, ImmutableSet.of(10001L));
+            event.pushToAuditLogQueueTime = System.currentTimeMillis() - 5500;
+
+            List<AuditEvent> events = Deencapsulation.invoke(mgr, "getQueryNeedAudit");
+            Assertions.assertEquals(1, events.size());
+            Assertions.assertSame(event, events.get(0));
+        } finally {
+            Config.query_audit_always_on = originalAlwaysOn;
+            Config.query_audit_log_timeout_ms = originalAuditTimeout;
+            Config.be_report_query_statistics_timeout_ms = originalReportTimeout;
+        }
+    }
+
+    @Test
     public void testExternalDmlAuditUsesBoundedFallback() {
         int originalAuditTimeout = Config.query_audit_log_timeout_ms;
         int originalReportTimeout = Config.be_report_query_statistics_timeout_ms;

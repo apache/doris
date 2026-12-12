@@ -24,6 +24,7 @@ import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.MasterDaemon;
 import org.apache.doris.plugin.AuditEvent;
 import org.apache.doris.qe.QeProcessorImpl;
+import org.apache.doris.qe.QueryAuditPolicy;
 import org.apache.doris.thrift.TQueryStatistics;
 import org.apache.doris.thrift.TQueryStatisticsResult;
 import org.apache.doris.thrift.TReportWorkloadRuntimeStatusParams;
@@ -171,8 +172,9 @@ public class WorkloadRuntimeStatusMgr extends MasterDaemon {
     private List<AuditEvent> getQueryNeedAudit() {
         long currentTime = System.currentTimeMillis();
         int queryAuditLogTimeout = Config.query_audit_log_timeout_ms;
-        long maximumWaitMs = Math.max(queryAuditLogTimeout,
-                Config.be_report_query_statistics_timeout_ms);
+        // Waiting for final BE counters is best effort and must not extend the always-on deadline.
+        long maximumWaitMs = QueryAuditPolicy.isAlwaysOn() ? queryAuditLogTimeout
+                : Math.max(queryAuditLogTimeout, Config.be_report_query_statistics_timeout_ms);
         Map<AuditEvent, Set<Long>> dueEventsAwaitingBackends = new IdentityHashMap<>();
         Set<AuditEvent> readyEvents = Collections.newSetFromMap(new IdentityHashMap<>());
 

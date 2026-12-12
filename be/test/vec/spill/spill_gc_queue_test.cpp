@@ -96,8 +96,8 @@ TEST_F(SpillGcQueueTest, EnqueueDefersCoalescingUntilGc) {
     }
     // Producer code preserves raw requests, even when a parent or duplicate is queued.
     EXPECT_EQ(manager->pending_delete_dir_count(), 3);
-    EXPECT_EQ(manager->_pending_spill_directories.front().dir, "query/run");
-    auto batch = _coalesce(std::move(manager->_pending_spill_directories));
+    EXPECT_EQ(manager->_pending_local_spill_directories.front().dir, "query/run");
+    auto batch = _coalesce(std::move(manager->_pending_local_spill_directories));
     ASSERT_EQ(batch.size(), 1);
     EXPECT_EQ(batch.front().dir, "query");
     EXPECT_EQ(batch.front().charged_bytes, 3);
@@ -184,7 +184,7 @@ TEST_F(SpillGcQueueTest, ConcurrentProducersPreserveEveryRequest) {
         producer.join();
     }
     EXPECT_EQ(manager->pending_delete_dir_count(), kQueries * (kFiles + 1));
-    auto batch = _coalesce(std::move(manager->_pending_spill_directories));
+    auto batch = _coalesce(std::move(manager->_pending_local_spill_directories));
     ASSERT_EQ(batch.size(), kQueries);
     for (const auto& entry : batch) {
         EXPECT_EQ(entry.charged_bytes, kFiles);

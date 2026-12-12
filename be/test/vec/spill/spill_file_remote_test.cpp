@@ -81,6 +81,7 @@
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
+#include "util/stopwatch.hpp"
 #include "util/threadpool.h"
 #include "util/uid_util.h"
 #include "vec/spill/spill_log_sink.h"
@@ -118,6 +119,7 @@ struct MockS3Store {
     std::atomic<bool> fail_deletes {false};
     std::atomic<bool> fail_lists {false};
     std::function<void()> before_get;
+    std::function<void()> before_delete;
     // Every delete request first sleeps this long, as against an unresponsive object store.
     std::atomic<int64_t> delete_delay_ms {0};
     // Guarded by mutex. Delete every other key, then report a per-key failure.
@@ -159,6 +161,7 @@ struct MockS3Store {
         fail_deletes = false;
         fail_lists = false;
         before_get = {};
+        before_delete = {};
         delete_delay_ms = 0;
         fail_delete_key.clear();
         block_uploads = false;
@@ -350,6 +353,9 @@ public:
     io::ObjStorageResponse delete_objects(const io::ObjStoragePath& opts,
                                           std::vector<std::string> objs) override {
         _store->delete_requests++;
+        if (_store->before_delete) {
+            _store->before_delete();
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(_store->delete_delay_ms.load()));
         if (_store->fail_deletes) {
             return make_error("injected delete failure");
@@ -369,6 +375,9 @@ public:
 
     io::ObjStorageResponse delete_object(const io::ObjStoragePath& opts) override {
         _store->delete_requests++;
+        if (_store->before_delete) {
+            _store->before_delete();
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(_store->delete_delay_ms.load()));
         if (_store->fail_deletes) {
             return make_error("injected delete failure");
@@ -579,7 +588,8 @@ protected:
 
     // Build a manager with one remote store and, optionally, a local root for external writers.
     void _create_manager(bool bind_fs = true, std::string vault_id = "vault-1",
-                         std::string local_path = "") {
+                         std::string local_path = "", bool run_background_gc = false,
+                         bool add_hdd = false) {
         auto store = std::make_unique<RemoteSpillDataDir>(std::move(vault_id));
         if (bind_fs) {
             if (store->_vault_id.empty()) {
@@ -598,12 +608,20 @@ protected:
             data_map.emplace(_local_test_path,
                              std::make_unique<LocalSpillDataDir>(
                                      _local_test_path, 128L * 1024 * 1024, TStorageMedium::SSD));
+            if (add_hdd) {
+                const auto hdd = _local_test_path + "/hdd";
+                ASSERT_TRUE(io::global_local_filesystem()->create_directory(hdd).ok());
+                data_map.emplace(hdd, std::make_unique<LocalSpillDataDir>(hdd, 128L * 1024 * 1024,
+                                                                          TStorageMedium::HDD));
+            }
         }
         _manager = new SpillFileManager(std::move(data_map));
         ExecEnv::GetInstance()->_spill_file_mgr = _manager;
         auto st = _manager->init();
         ASSERT_TRUE(st.ok()) << st;
-        _manager->stop(0); // Tests drive GC explicitly, without timing-dependent background passes.
+        if (!run_background_gc) {
+            _manager->stop(0); // Most tests drive GC explicitly.
+        }
     }
 
     void _destroy_manager() {
@@ -625,6 +643,8 @@ protected:
         EXPECT_EQ(_data_dir->spill_file_created_total->value(), created);
         EXPECT_EQ(_data_dir->spill_file_deleted_total->value(), deleted);
     }
+
+    void _check_remote_admission_while_delete_is_stalled(bool cancel);
 
     void _check_merged_lifecycle_retry(bool ancestor_first) {
         ASSERT_NO_FATAL_FAILURE(_create_manager());
@@ -1382,7 +1402,7 @@ TEST_F(SpillFileRemoteTest, PartialDeleteReconcilesOnlyRemainingObjectBytes) {
     _manager->gc(10000);
     const int64_t expected_charge = original_charge - (original_persisted - remaining_bytes);
     ASSERT_EQ(_data_dir->get_spill_data_bytes(), expected_charge);
-    ASSERT_EQ(_manager->_pending_spill_directories.front().charged_bytes, expected_charge);
+    ASSERT_EQ(_manager->_pending_remote_spill_directories.front().charged_bytes, expected_charge);
     ASSERT_EQ(_manager->pending_delete_dir_count(), 1);
     ASSERT_EQ(_manager->remote_spill_data_bytes(), remaining_bytes);
     ASSERT_EQ(
@@ -1449,6 +1469,65 @@ TEST_F(SpillFileRemoteTest, ExternalSpillSessionUsesLocalRootWhileQuerySpillUses
     query_spill.reset();
     spill_session.reset();
     query_ctx.reset();
+}
+
+TEST_F(SpillFileRemoteTest, LocalAdmissionDoesNotWaitForRemoteDelete) {
+    ASSERT_NO_FATAL_FAILURE(
+            _create_manager(true, "vault-1", "./ut_dir/spill_remote_and_local", false, true));
+    auto* ssd = _manager->_local_stores.front();
+    if (ssd->storage_medium() != TStorageMedium::SSD) {
+        ssd = _manager->_local_stores.back();
+    }
+    ssd->_spill_data_limit_bytes = 100;
+    ssd->reserve(101);
+    const auto consumed = ssd->get_spill_data_path("consumed");
+    ASSERT_TRUE(ssd->fs()->create_directory(consumed).ok());
+    _manager->queue_spill_directory_deletion(ssd, ssd->fs(), consumed, 101, 0, "consumed");
+
+    Status status;
+    std::mt19937 rng(370);
+    auto file =
+            _write_blocks("query_slow_vault/sort", {_random_string_block(rng, 16, 100)}, &status);
+    ASSERT_TRUE(status.ok()) << status;
+    file.reset();
+
+    std::promise<void> entered;
+    auto entered_future = entered.get_future();
+    std::promise<void> release;
+    auto release_future = release.get_future();
+    mock_store().before_delete = [&] {
+        entered.set_value();
+        release_future.wait();
+    };
+    // Skip the periodic local pass so both local admission paths run under remote pressure.
+    auto gc = std::async(std::launch::async, [&] {
+        MonotonicStopWatch watch;
+        watch.start();
+        _manager->_retry_pending_spill_directories(watch, 1000000000, true);
+    });
+    EXPECT_EQ(entered_future.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    auto admission = std::async(std::launch::async, [&] {
+        auto query_ctx = MockQueryContext::create(TUniqueId {});
+        std::unique_ptr<ExternalSpillSession> session;
+        RETURN_IF_ERROR(
+                _manager->create_external_spill_session("paimon", query_ctx.get(), &session));
+        std::vector<std::string> paths;
+        RETURN_IF_ERROR(session->get_paths(&paths));
+        EXPECT_EQ(paths.size(), 1);
+        EXPECT_TRUE(paths.front().starts_with(_local_test_path + "/hdd/spill/"));
+        EXPECT_EQ(ssd->get_spill_data_bytes(), 101); // Healthy HDD did not cause SSD cleanup.
+        RETURN_IF_ERROR(ssd->try_reserve(100));
+        ssd->release(100);
+        bool exists = true;
+        RETURN_IF_ERROR(ssd->fs()->exists(consumed, &exists));
+        EXPECT_FALSE(exists);
+        return Status::OK();
+    });
+    EXPECT_EQ(admission.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    release.set_value();
+    gc.get();
+    EXPECT_TRUE(admission.get().ok());
+    mock_store().before_delete = {};
 }
 
 TEST_F(SpillFileRemoteTest, NotReadyUntilVaultResolved) {
@@ -1947,6 +2026,94 @@ TEST_F(SpillFileRemoteTest, StorageLimitIsEnforced) {
     ASSERT_TRUE(_data_dir->update_capacity().ok());
     spill_file = _write_blocks("query_5/sort-1-0-2", {_random_string_block(rng, 64, 200)}, &st);
     ASSERT_TRUE(st.ok()) << st;
+}
+
+TEST_F(SpillFileRemoteTest, RemoteAdmissionReclaimsConsumedInputWithoutWaitingForPeriodicGc) {
+    const auto saved_interval = config::spill_gc_interval_ms;
+    config::spill_gc_interval_ms = 60000;
+    Defer restore([&] {
+        if (_manager != nullptr) {
+            _manager->stop(0);
+        }
+        config::spill_gc_interval_ms = saved_interval;
+    });
+    ASSERT_NO_FATAL_FAILURE(_create_manager(true, "vault-1", "", true));
+    std::mt19937 rng(372);
+    auto block = _random_string_block(rng, 16, 100);
+    Status status;
+    auto input = _write_blocks("query_remote_pressure/input", {block}, &status);
+    ASSERT_TRUE(status.ok()) << status;
+    const auto charge = _data_dir->get_spill_data_bytes();
+    ASSERT_GT(charge, 1);
+    // Also exercise creation while the existing charge exceeds a newly lowered cap.
+    config::spill_storage_limit_bytes = charge - 1;
+    ASSERT_TRUE(_data_dir->update_capacity().ok());
+    ASSERT_TRUE(_data_dir->reach_capacity_limit(0));
+    input.reset();
+
+    auto output = _write_blocks("query_remote_pressure/output", {block}, &status);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(_query_objects("query_remote_pressure"), _part_keys("output", 1));
+    EXPECT_EQ(_data_dir->get_spill_data_bytes(), charge);
+}
+
+void SpillFileRemoteTest::_check_remote_admission_while_delete_is_stalled(bool cancel) {
+    const auto saved_interval = config::spill_gc_interval_ms;
+    config::spill_gc_interval_ms = 60000;
+    Defer restore([&] {
+        if (_manager != nullptr) {
+            _manager->stop(0);
+        }
+        config::spill_gc_interval_ms = saved_interval;
+    });
+    ASSERT_NO_FATAL_FAILURE(_create_manager(true, "vault-1", "", true));
+    std::mt19937 rng(373);
+    Status status;
+    auto input = _write_blocks("query_remote_cancel/input", {_random_string_block(rng, 16, 100)},
+                               &status);
+    ASSERT_TRUE(status.ok()) << status;
+    const auto charge = _data_dir->get_spill_data_bytes();
+    config::spill_storage_limit_bytes = charge;
+    ASSERT_TRUE(_data_dir->update_capacity().ok());
+    input.reset();
+
+    std::promise<void> entered;
+    auto entered_future = entered.get_future();
+    std::promise<void> release;
+    auto release_future = release.get_future();
+    mock_store().before_delete = [&] {
+        entered.set_value();
+        release_future.wait();
+    };
+    auto reservation = std::async(std::launch::async, [&] {
+        SCOPED_ATTACH_TASK(_runtime_state.get());
+        return _data_dir->try_reserve(1, _runtime_state.get());
+    });
+    EXPECT_EQ(entered_future.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    if (cancel) {
+        _runtime_state->get_query_ctx()->cancel(Status::Cancelled("cancel admission"));
+        EXPECT_EQ(reservation.wait_for(std::chrono::seconds(1)), std::future_status::ready);
+    } else {
+        EXPECT_EQ(reservation.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    }
+    EXPECT_EQ(_data_dir->get_spill_data_bytes(), charge);
+    release.set_value();
+    auto result = reservation.get();
+    if (cancel) {
+        EXPECT_TRUE(result.is<ErrorCode::CANCELLED>()) << result;
+    } else {
+        EXPECT_TRUE(result.is<ErrorCode::DISK_REACH_CAPACITY_LIMIT>()) << result;
+    }
+    _manager->stop(0);
+    mock_store().before_delete = {};
+}
+
+TEST_F(SpillFileRemoteTest, RemoteAdmissionCanCancelDuringDelete) {
+    _check_remote_admission_while_delete_is_stalled(true);
+}
+
+TEST_F(SpillFileRemoteTest, RemoteAdmissionTimesOutDuringDelete) {
+    _check_remote_admission_while_delete_is_stalled(false);
 }
 
 TEST_F(SpillFileRemoteTest, TryReserveIsAtomic) {
@@ -2723,6 +2890,89 @@ TEST_F(SpillFileRemoteTest, MulticastRemoteInitializationDoesNotBlockSiblingOrPr
     EXPECT_EQ(streamer._spill_readers[0].front()->block_offset, 0);
     ASSERT_EQ(streamer._cached_blocks[0].size(), 1);
     EXPECT_EQ(streamer._cached_blocks[0].front().rows(), input.rows());
+}
+
+TEST_F(SpillFileRemoteTest, MulticastDrainsCachedBlocksDuringRemoteClose) {
+    ASSERT_NO_FATAL_FAILURE(_create_manager());
+    const auto old_threshold = config::exchg_node_buffer_size_bytes;
+    Defer restore([&] { config::exchg_node_buffer_size_bytes = old_threshold; });
+    config::exchg_node_buffer_size_bytes = 1024 * 1024;
+
+    auto options = _runtime_state->query_options();
+    options.__set_enable_spill(true);
+    _runtime_state->set_query_options(options);
+    ObjectPool pool;
+    MultiCastDataStreamer streamer(&pool, 2, 0);
+    auto fast = Dependency::create_shared(1, 1, "fast", true);
+    auto slow = Dependency::create_shared(1, 1, "slow", true);
+    auto producer = Dependency::create_shared(1, 1, "producer", true);
+    streamer.set_dep_by_sender_idx(0, fast.get());
+    streamer.set_dep_by_sender_idx(1, slow.get());
+    streamer.set_write_dependency(producer.get());
+    streamer.set_sink_profile(_profile.get());
+    streamer.set_source_profile(0, _profile.get());
+    streamer.set_source_profile(1, _profile.get());
+
+    for (int i = 0; i < 4; ++i) {
+        auto block = ColumnHelper::create_block<DataTypeString>({std::to_string(i)});
+        ASSERT_TRUE(streamer.push(_runtime_state.get(), &block, false).ok());
+        bool eos = false;
+        ASSERT_TRUE(streamer.pull(_runtime_state.get(), 0, &block, &eos).ok());
+        ASSERT_EQ(_column_values(block), std::vector<std::string> {std::to_string(i)});
+    }
+    {
+        LockGuard lock(streamer._mutex);
+        streamer._cached_blocks[1].push_back(ColumnHelper::create_block<DataTypeString>({"older"}));
+    }
+
+    config::exchg_node_buffer_size_bytes = 1;
+    mock_store().set_block_uploads(true);
+    auto pushing = std::async(std::launch::async, [&] {
+        SCOPED_ATTACH_TASK(_runtime_state.get());
+        auto block = ColumnHelper::create_block<DataTypeString>({"newer"});
+        return streamer.push(_runtime_state.get(), &block, false);
+    });
+    for (int i = 0; i < 500 && mock_store().put_requests == 0; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_GT(mock_store().put_requests, 0);
+    EXPECT_FALSE(producer->ready());
+    EXPECT_TRUE(slow->ready());
+
+    auto pulling = std::async(std::launch::async, [&] {
+        SCOPED_ATTACH_TASK(_runtime_state.get());
+        Block block;
+        bool eos = false;
+        RETURN_IF_ERROR(streamer.pull(_runtime_state.get(), 1, &block, &eos));
+        EXPECT_FALSE(eos);
+        EXPECT_FALSE(block.empty());
+        if (!block.empty()) {
+            EXPECT_EQ(_column_values(block), std::vector<std::string> {"older"});
+        }
+        block.clear();
+        RETURN_IF_ERROR(streamer.pull(_runtime_state.get(), 1, &block, &eos));
+        EXPECT_FALSE(eos);
+        EXPECT_TRUE(block.empty()); // Staged "newer" cannot overtake the detached batch.
+        EXPECT_FALSE(slow->ready());
+        return Status::OK();
+    });
+    EXPECT_EQ(pulling.wait_for(std::chrono::seconds(2)), std::future_status::ready);
+    mock_store().set_block_uploads(false);
+    ASSERT_TRUE(pushing.get().ok());
+    ASSERT_TRUE(pulling.get().ok());
+    Block eos_block;
+    ASSERT_TRUE(streamer.push(_runtime_state.get(), &eos_block, true).ok());
+    std::vector<std::string> seen;
+    bool eos = false;
+    for (int i = 0; i < 10 && !eos; ++i) {
+        Block block;
+        ASSERT_TRUE(streamer.pull(_runtime_state.get(), 1, &block, &eos).ok());
+        if (!block.empty()) {
+            seen.push_back(_column_values(block).front());
+        }
+    }
+    EXPECT_TRUE(eos);
+    EXPECT_EQ(seen, (std::vector<std::string> {"0", "1", "2", "3", "newer"}));
 }
 
 } // namespace doris::vectorized

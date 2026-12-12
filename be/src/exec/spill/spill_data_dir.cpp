@@ -81,7 +81,7 @@ bool SpillDataDir::reach_capacity_limit(int64_t incoming_data_size) {
     return _reach_limit_unlocked(incoming_data_size, l);
 }
 
-Status SpillDataDir::try_reserve(int64_t bytes) {
+Status SpillDataDir::try_reserve(int64_t bytes, RuntimeState* state) {
     auto reserve_once = [&]() {
         std::lock_guard<std::mutex> l(_mutex);
         if (_reach_limit_unlocked(bytes, l)) {
@@ -95,11 +95,11 @@ Status SpillDataDir::try_reserve(int64_t bytes) {
         return Status::OK();
     };
     auto status = reserve_once();
-    if (!status.ok() && !is_remote()) {
+    if (!status.ok()) {
         // Consumed merge inputs may still be queued or owned by an in-flight GC pass.
         // Reclaim outside the store mutex, then retry atomic admission before failing.
         if (auto* manager = ExecEnv::GetInstance()->spill_file_mgr(); manager != nullptr) {
-            manager->reclaim_spill_space();
+            RETURN_IF_ERROR(manager->reclaim_spill_space(this, bytes, state));
             status = reserve_once();
         }
     }

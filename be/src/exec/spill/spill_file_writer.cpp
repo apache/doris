@@ -264,7 +264,7 @@ Status SpillFileWriter::_write_block(RuntimeState* state, const Block& block) {
     COUNTER_UPDATE(_write_rows_counter, rows);
     COUNTER_UPDATE(_write_block_bytes_counter, block.bytes());
 
-    RETURN_IF_ERROR(_write_internal(block, spill_file));
+    RETURN_IF_ERROR(_write_internal(state, block, spill_file));
 
     // Auto-rotate if current part is full
     return _rotate_if_needed(spill_file);
@@ -319,7 +319,7 @@ Status SpillFileWriter::_close_impl(const std::shared_ptr<SpillFile>& spill_file
     return Status::OK();
 }
 
-Status SpillFileWriter::_write_internal(const Block& block,
+Status SpillFileWriter::_write_internal(RuntimeState* state, const Block& block,
                                         const std::shared_ptr<SpillFile>& spill_file) {
     size_t uncompressed_bytes = 0, compressed_bytes = 0;
 
@@ -350,7 +350,7 @@ Status SpillFileWriter::_write_internal(const Block& block,
         }
         // Capacity is checked and reserved atomically; concurrent writers cannot pass the
         // limit together.
-        RETURN_IF_ERROR(_data_dir->try_reserve(buff_size));
+        RETURN_IF_ERROR(_data_dir->try_reserve(buff_size, state));
 
         {
             Defer defer {[&]() {

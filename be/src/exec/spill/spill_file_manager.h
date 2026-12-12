@@ -18,6 +18,8 @@
 
 #pragma once
 #include <atomic>
+#include <condition_variable>
+#include <cstdint>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -45,6 +47,7 @@ class MetricEntity;
 struct MetricPrototype;
 class QueryContext;
 class ResourceContext;
+class RuntimeState;
 
 class LocalSpillDataDir;
 class RemoteSpillDataDir;
@@ -102,7 +105,7 @@ public:
     // A negative budget uses the graceful shutdown post-delay; zero only stops the worker.
     void stop(int32_t max_work_time_ms = -1);
 
-    void reclaim_spill_space();
+    Status reclaim_spill_space(SpillDataDir* store, int64_t bytes, RuntimeState* state);
 
     // Create SpillFile and register it
     // @param relative_path  Operator-formatted path under the spill root,
@@ -186,8 +189,9 @@ private:
     void _spill_gc_thread_callback();
     Status _try_delete_spill_directory(const PendingSpillDirectory& pending_directory);
     /// Process queued deletions within the GC work budget, retaining failures for retry.
-    void _retry_pending_spill_directories(const MonotonicStopWatch& watch,
-                                          int64_t max_work_time_ns);
+    void _retry_pending_spill_directories(const MonotonicStopWatch& watch, int64_t max_work_time_ns,
+                                          bool remote, SpillDataDir* local_target = nullptr,
+                                          int64_t bytes = 0);
     void _gc_spill_store(LocalSpillDataDir* store_dir, const MonotonicStopWatch& watch,
                          int64_t max_work_time_ns, SpillGcStats* stats);
     /// Append without scanning the backlog; coalescing runs only on a drained GC batch.
@@ -196,9 +200,7 @@ private:
             std::list<PendingSpillDirectory> pending_directories);
     Status _initialize_external_spill_session(ExternalSpillSession* spill_session);
     void _release_external_spill_session(ExternalSpillSession* spill_session);
-    std::vector<SpillDataDir*> _get_stores_for_spill(TStorageMedium::type storage_medium);
-    std::vector<SpillDataDir*> _get_local_stores_for_spill(TStorageMedium::type storage_medium);
-    SpillDataDir* _get_local_store_for_external_spill();
+    SpillDataDir* _get_local_store_for_spill();
 
     std::unordered_map<std::string, std::unique_ptr<SpillDataDir>> _spill_store_map;
     // Views of _spill_store_map by kind. With spill_storage_type=remote a BE has the remote store
@@ -206,15 +208,21 @@ private:
     std::vector<LocalSpillDataDir*> _local_stores;
     RemoteSpillDataDir* _remote_store = nullptr;
 
-    CountDownLatch _stop_background_threads_latch;
     std::shared_ptr<Thread> _spill_gc_thread;
 
-    // External spill leases defer query-directory deletion until native callbacks finish.
-    // Filesystem I/O never holds this mutex.
-    // Serialize GC consumers so admission retries also await an already drained batch.
-    std::mutex _pending_spill_gc_mutex;
+    // A local admission retry may wait for local GC, but never for an object-store request.
+    std::mutex _local_spill_gc_mutex;
+    std::mutex _remote_spill_gc_mutex;
+    // Protects both queues, external directory leases, and GC wakeup/progress state.
+    // Never held across filesystem I/O.
     std::mutex _pending_spill_directories_mutex;
-    std::list<PendingSpillDirectory> _pending_spill_directories;
+    std::condition_variable _spill_gc_cv;
+    bool _stopping_gc = false;
+    bool _remote_gc_requested = false;
+    bool _remote_gc_active = false;
+    uint64_t _remote_gc_epoch = 0;
+    std::list<PendingSpillDirectory> _pending_local_spill_directories;
+    std::list<PendingSpillDirectory> _pending_remote_spill_directories;
     std::unordered_map<std::string, size_t> _external_spill_directory_leases;
 
     std::atomic_uint64_t id_ = 0;
