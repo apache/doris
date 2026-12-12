@@ -212,8 +212,19 @@ void WorkloadGroupMgr::delete_workload_group_by_ids(std::set<uint64_t> used_wg_i
 }
 
 std::set<uint64_t> WorkloadGroupMgr::cgroup_ids_in_use_(std::set<uint64_t> published_wg_ids) {
-    std::shared_lock<std::shared_mutex> r_lock(_group_mutex);
-    for (const auto& [wg_id, wg] : _workload_groups) {
+    // Read the controllers after releasing the map lock, as delete_workload_group_by_ids() does
+    // when it stops schedulers: a group holds its scheduler lock while its schedulers stop and
+    // wait for the tasks still running on them, and publishes need the map lock meanwhile to
+    // update the other groups.
+    std::vector<WorkloadGroupPtr> workload_groups;
+    {
+        std::shared_lock<std::shared_mutex> r_lock(_group_mutex);
+        workload_groups.reserve(_workload_groups.size());
+        for (const auto& [wg_id, wg] : _workload_groups) {
+            workload_groups.push_back(wg);
+        }
+    }
+    for (const auto& wg : workload_groups) {
         if (auto cgroup_cpu_ctl = wg->get_cgroup_cpu_ctl_wptr().lock()) {
             published_wg_ids.insert(cgroup_cpu_ctl->wg_id());
         }
