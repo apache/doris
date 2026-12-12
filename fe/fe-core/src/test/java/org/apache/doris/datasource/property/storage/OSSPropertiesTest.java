@@ -36,6 +36,43 @@ public class OSSPropertiesTest {
     private static String hdfsPath = "";
 
     @Test
+    void bind_preservesExplicitStorageGateway() {
+        String gateway = "https://oss-gateway.example.com:8443";
+        OSSProperties props = OSSProperties.of(Map.of(
+                "s3.endpoint", gateway, "s3.region", "cn-beijing"));
+        Assertions.assertEquals(gateway, props.getEndpoint());
+        Assertions.assertEquals(gateway, props.hadoopStorageConfig.get("fs.oss.endpoint"));
+    }
+
+    @Test
+    void bind_usesDlfRegionForExplicitGateway() {
+        String gateway = "https://oss-gateway.example.com:8443";
+        OSSProperties props = OSSProperties.of(Map.of(
+                "fs.oss.endpoint", gateway, "dlf.endpoint", "dlf.cn-beijing.aliyuncs.com"));
+        Assertions.assertEquals(gateway, props.getEndpoint());
+        Assertions.assertEquals("cn-beijing", props.getRegion());
+    }
+
+    @Test
+    void bind_preservesExplicitAliyunS3Endpoint() {
+        String endpoint = "s3.cn-beijing.aliyuncs.com";
+        OSSProperties props = OSSProperties.of(Map.of(
+                "s3.endpoint", endpoint, "s3.region", "cn-beijing"));
+        Assertions.assertEquals(endpoint, props.getEndpoint());
+        Assertions.assertEquals(endpoint, props.hadoopStorageConfig.get("fs.oss.endpoint"));
+    }
+
+    @Test
+    void uriPlusDlfEndpoint_usesStorageHostAndRegionFromUri() {
+        OSSProperties properties = OSSProperties.of(Map.of(
+                "uri", "https://mybucket.oss-cn-hangzhou.aliyuncs.com/data/file.csv",
+                "dlf.endpoint", "dlf.cn-beijing.aliyuncs.com"));
+
+        Assertions.assertEquals("oss-cn-hangzhou.aliyuncs.com", properties.getEndpoint());
+        Assertions.assertEquals("cn-hangzhou", properties.getRegion());
+    }
+
+    @Test
     public void testBasicCreateTest() {
         Map<String, String> origProps = new HashMap<>();
         origProps.put("oss.endpoint", "https://oss.aliyuncs.com");

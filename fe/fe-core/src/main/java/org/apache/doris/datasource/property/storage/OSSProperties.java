@@ -45,11 +45,15 @@ public class OSSProperties extends AbstractS3CompatibleProperties {
 
     @Setter
     @Getter
-    @ConnectorProperty(names = {"oss.endpoint", "s3.endpoint", "AWS_ENDPOINT", "endpoint", "ENDPOINT", "dlf.endpoint",
-            "dlf.catalog.endpoint", "fs.oss.endpoint"},
+    @ConnectorProperty(names = {"oss.endpoint", "s3.endpoint", "AWS_ENDPOINT", "endpoint", "ENDPOINT",
+            "fs.oss.endpoint", "OSS_ENDPOINT"},
             required = false,
             description = "The endpoint of OSS.")
     protected String endpoint = "";
+
+    @ConnectorProperty(names = {"dlf.endpoint", "dlf.catalog.endpoint"}, required = false,
+            description = "The DLF metadata endpoint.")
+    private String dlfEndpoint = "";
 
     @Getter
     @ConnectorProperty(names = {"oss.access_key", "s3.access_key", "s3.access-key-id", "AWS_ACCESS_KEY", "access_key",
@@ -242,6 +246,7 @@ public class OSSProperties extends AbstractS3CompatibleProperties {
 
     @Override
     protected void setEndpointIfPossible() {
+        boolean hasExplicitEndpoint = StringUtils.isNotBlank(endpoint);
         if (StringUtils.isBlank(this.endpoint) && StringUtils.isNotBlank(this.region)) {
             if (isDlfMSType(origProps)) {
                 this.endpoint = getOssEndpoint(region, BooleanUtils.toBoolean(dlfAccessPublic));
@@ -264,19 +269,23 @@ public class OSSProperties extends AbstractS3CompatibleProperties {
             }
         }
         super.setEndpointIfPossible();
+        if (StringUtils.isBlank(region)) {
+            region = extractRegion(ENDPOINT_PATTERN, StringUtils.defaultString(endpoint))
+                    .or(() -> extractRegion(ENDPOINT_PATTERN, dlfEndpoint)).orElse("");
+        }
+        boolean standardEndpoint = STANDARD_ENDPOINT_PATTERN.matcher(StringUtils.defaultString(endpoint)).matches();
+        boolean metadataEndpoint = !standardEndpoint && StringUtils.isNotBlank(endpoint)
+                && extractRegion(ENDPOINT_PATTERN, endpoint).isPresent();
+        boolean needsDerivedEndpoint = !hasExplicitEndpoint && !standardEndpoint
+                && (StringUtils.isNotBlank(endpoint) || StringUtils.isNotBlank(dlfEndpoint));
+        if (StringUtils.isNotBlank(region) && (metadataEndpoint || needsDerivedEndpoint)) {
+            endpoint = getOssEndpoint(region, BooleanUtils.toBoolean(dlfAccessPublic));
+        }
     }
 
     @Override
     public String validateAndNormalizeUri(String uri) throws UserException {
         return super.validateAndNormalizeUri(rewriteOssBucketIfNecessary(uri));
-    }
-
-    @Override
-    public void initNormalizeAndCheckProps() {
-        super.initNormalizeAndCheckProps();
-        if (StringUtils.isBlank(endpoint) || !STANDARD_ENDPOINT_PATTERN.matcher(endpoint).matches()) {
-            this.endpoint = getOssEndpoint(region, BooleanUtils.toBoolean(dlfAccessPublic));
-        }
     }
 
     private static String getOssEndpoint(String region, boolean publicAccess) {
