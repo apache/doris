@@ -31,6 +31,7 @@ import org.apache.doris.common.util.HttpURLUtil;
 import org.apache.doris.common.util.MasterDaemon;
 import org.apache.doris.persist.HbPackage;
 import org.apache.doris.resource.Tag;
+import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FeDiskInfo;
 import org.apache.doris.service.FrontendOptions;
@@ -251,7 +252,9 @@ public class HeartbeatMgr extends MasterDaemon {
                 Backend be = nodeMgr.getBackend(hbResponse.getBeId());
                 if (be != null) {
                     long oldStartTime = be.getLastStartTime();
+                    boolean wasAlive = be.isAlive();
                     boolean isChanged = be.handleHbResponse(hbResponse, isReplay);
+                    dropStaleBackendAddress(be, oldStartTime, wasAlive);
                     if (DebugPointUtil.isEnable("HeartbeatMgr.abortTxnWhenCoordinateBeDown")) {
                         submitAbortTxnTaskByExecutor(() -> Env.getCurrentGlobalTransactionMgr()
                                     .abortTxnWhenCoordinateBeDown(be.getId(), be.getHost(), 100), "down");
@@ -351,12 +354,23 @@ public class HeartbeatMgr extends MasterDaemon {
 
         @Override
         public HeartbeatResponse call() {
+            if (!backend.isAlive()) {
+                // A dead BE may be a Pod that came back under a new IP: look it up before dialing the old one.
+                refreshAddress();
+            }
             HeartbeatResponse response = pingOnce();
             // We ping twice here to avoid immediately failure due to connection reset.
             if (response.getStatus() != HbStatus.OK) {
+                refreshAddress();
                 response = pingOnce();
             }
             return response;
+        }
+
+        private void refreshAddress() {
+            if (Config.enable_fqdn_mode && !FeConstants.runningUnitTest) {
+                Env.getCurrentEnv().getDnsCache().refreshNow(backend.getHost());
+            }
         }
 
         private HeartbeatResponse pingOnce() {
@@ -601,6 +615,23 @@ public class HeartbeatMgr extends MasterDaemon {
                     ClientPool.brokerPool.invalidateObject(addr, client);
                 }
             }
+        }
+    }
+
+    /**
+     * A new BE process, or a BE that died or came back, may sit behind a new IP. Drop what still points at the
+     * previous one. Runs for heartbeats on the master and for their replay on the other FEs.
+     */
+    private static void dropStaleBackendAddress(Backend be, long oldStartTime, boolean wasAlive) {
+        boolean restarted = oldStartTime > 0 && be.getLastStartTime() != oldStartTime;
+        if (restarted) {
+            // Channels to the previous process are broken even when its IP did not change.
+            BackendServiceProxy.removeChannels(be.getHost());
+        }
+        if (Config.enable_fqdn_mode && (restarted || wasAlive != be.isAlive())) {
+            // Only the master sends heartbeats, and it looks a dead BE up again before each one. The other FEs
+            // coordinate queries too, with their own DNSCache: this is their prompt to look the BE up again.
+            Env.getCurrentEnv().getDnsCache().refreshAsync(be.getHost());
         }
     }
 

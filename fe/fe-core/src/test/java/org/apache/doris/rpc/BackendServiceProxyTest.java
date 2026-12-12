@@ -266,9 +266,42 @@ public class BackendServiceProxyTest {
 
         // Verify serviceMap is now empty
         Assertions.assertEquals(0, serviceMap.size());
+        // The RPC failed, so the BE may have come back under a new IP: its name is looked up again.
+        Mockito.verify(mockDnsCache, Mockito.times(1)).refreshAsync(hostname);
 
         // Note: In a real test, you would verify client.shutdown() was called
         // This would require mocking the client creation process
+    }
+
+    /**
+     * A BE that moved to a new IP, or restarted, loses its channels in every proxy shard, internal and remote;
+     * channels to other BEs stay.
+     */
+    @Test
+    public void testRemoveChannelsDropsTheHostFromEveryShard() throws Exception {
+        TNetworkAddress be0 = new TNetworkAddress("be-0.be.test", 8060);
+        TNetworkAddress be1 = new TNetworkAddress("be-1.be.test", 8060);
+        Mockito.when(mockDnsCache.get("be-0.be.test")).thenReturn("10.0.0.1");
+        Mockito.when(mockDnsCache.get("be-1.be.test")).thenReturn("10.0.0.2");
+        BackendServiceProxy[] shards = {BackendServiceProxy.getInstance(), BackendServiceProxy.getInstance(false)};
+        try {
+            for (BackendServiceProxy shard : shards) {
+                Deencapsulation.invoke(shard, "getProxy", be0);
+                Deencapsulation.invoke(shard, "getProxy", be1);
+            }
+
+            BackendServiceProxy.removeChannels("be-0.be.test");
+
+            for (BackendServiceProxy shard : shards) {
+                Map<TNetworkAddress, Object> serviceMap = Deencapsulation.getField(shard, "serviceMap");
+                Assertions.assertFalse(serviceMap.containsKey(be0));
+                Assertions.assertTrue(serviceMap.containsKey(be1));
+            }
+        } finally {
+            // The shards are process-wide: leave them as they were.
+            BackendServiceProxy.removeChannels("be-0.be.test");
+            BackendServiceProxy.removeChannels("be-1.be.test");
+        }
     }
 
     /**

@@ -28,6 +28,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "common/status.h"
 
@@ -64,6 +65,16 @@ public:
     // get ip by hostname
     Status get(const std::string& hostname, std::string* ip);
 
+    // Ask the refresh thread to look hostname up again now instead of at its next periodic round,
+    // and return at once: callers may run on bthreads, which must not block on getaddrinfo.
+    // Callers use it when a connection to the cached IP stops working; a backend Pod recreated
+    // in Kubernetes keeps its hostname but gets a new IP. At most one such lookup per hostname
+    // is queued per kMinOnDemandRefreshInterval. A failed lookup keeps the cached IP and, unlike
+    // a periodic one, does not count towards eviction.
+    void refresh_async(const std::string& hostname);
+
+    static constexpr std::chrono::milliseconds kMinOnDemandRefreshInterval {1000};
+
 private:
     // Resolve hostname to IP address.
     // If resolution fails, falls back to cached IP if available.
@@ -71,6 +82,9 @@ private:
     // *is_fresh is set to true when DNS returned a live result, false when the
     // returned IP is the stale cached fallback from a failed lookup.
     std::string _resolve_hostname(const std::string& hostname, bool* is_fresh = nullptr);
+
+    // One lookup through the resolver (the test one, or getaddrinfo), no caching.
+    Status _lookup(const std::string& hostname, std::string* ip, int* gai_err);
 
     // update the ip of hostname in cache; out_state (if non-null) is set to the
     // current failure bookkeeping read under the same lock; out_ip (if non-null)
@@ -101,6 +115,9 @@ private:
     // one refresh cycle: update every cached hostname and evict if needed
     void _refresh_once();
 
+    // look up every hostname queued by refresh_async(); only a successful lookup changes the cache
+    void _refresh_pending();
+
     // a function for refresh daemon thread
     // update cache at fix internal
     void _refresh_cache();
@@ -125,6 +142,14 @@ private:
     // Run one refresh cycle synchronously (no sleep).  Only meaningful when
     // the object was constructed with the test constructor (no background thread).
     void refresh_for_test() { _refresh_once(); }
+
+    // Run the lookups queued by refresh_async() synchronously.
+    void refresh_pending_for_test() { _refresh_pending(); }
+
+    size_t pending_refresh_size_for_test() {
+        std::lock_guard<std::mutex> lk(_cv_mutex);
+        return _pending_refresh.size();
+    }
 
     // Backdate all negative-cache entries far into the past so they appear
     // expired without removing them.  Use this to simulate TTL expiry in tests
@@ -152,8 +177,13 @@ private:
     std::unordered_map<std::string, std::chrono::steady_clock::time_point> _negative_cache;
     mutable std::shared_mutex mutex;
     std::thread refresh_thread;
-    // Protects stop_refresh and signals _refresh_cache to wake early on destroy.
+    // Protects stop_refresh, _pending_refresh and _last_on_demand_refresh, and signals
+    // _refresh_cache to wake early on destroy or for an on-demand lookup.
     std::mutex _cv_mutex;
+    // hostnames queued by refresh_async()
+    std::unordered_set<std::string> _pending_refresh;
+    // hostname -> when refresh_async() last queued it
+    std::unordered_map<std::string, std::chrono::steady_clock::time_point> _last_on_demand_refresh;
     std::condition_variable _cv;
     std::atomic<bool> stop_refresh {false};
 };

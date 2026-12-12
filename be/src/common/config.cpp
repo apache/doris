@@ -308,6 +308,10 @@ DEFINE_mInt32(dns_cache_max_consecutive_failures, "30");
 // DNS cache: after eviction, block re-resolve attempts for this many seconds.
 // Set <= 0 to disable the negative cache (legacy behavior).
 DEFINE_mInt32(dns_cache_negative_ttl_seconds, "60");
+// DNS cache: seconds between two background lookups of every cached hostname.
+DEFINE_mInt32(dns_cache_refresh_interval_seconds, "60");
+DEFINE_Validator(dns_cache_refresh_interval_seconds,
+                 [](const int config) -> bool { return config > 0; });
 
 DEFINE_String(sys_log_dir, "");
 DEFINE_String(user_function_dir, "${DORIS_HOME}/lib/udf");
