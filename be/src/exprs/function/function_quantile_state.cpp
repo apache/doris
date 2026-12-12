@@ -143,18 +143,15 @@ public:
                                                : compression_data;
             auto compression_arg_val =
                     assert_cast<const ColumnFloat32&>(value_column).get_element(0);
-            if (compression_arg_val >= QUANTILE_STATE_COMPRESSION_MIN &&
+            // With low compression disabled, keep the historical fallback: a request for 128
+            // produces a 2048 state that older BEs can read.
+            const auto min_compression = config::enable_low_compression_quantile_state
+                                                 ? QUANTILE_STATE_COMPRESSION_MIN
+                                                 : QUANTILE_STATE_COMPRESSION_DEFAULT;
+            if (compression_arg_val >= min_compression &&
                 compression_arg_val <= QUANTILE_STATE_COMPRESSION_MAX) {
                 compression = compression_arg_val;
             }
-        }
-        // A mixed-version cluster cannot safely exchange newly created low-C states to old BEs.
-        if (compression < QUANTILE_STATE_COMPRESSION_DEFAULT &&
-            !config::enable_low_compression_quantile_state) {
-            return Status::InvalidArgument(
-                    "TO_QUANTILE_STATE compression below {} requires "
-                    "enable_low_compression_quantile_state after all readers are upgraded",
-                    QUANTILE_STATE_COMPRESSION_DEFAULT);
         }
         MutableColumnPtr column_result = get_return_type_impl({})->create_column();
         column_result->resize(input_rows_count);
