@@ -51,6 +51,7 @@
 #include "benchmark_zone_map_index.hpp"
 #include "binary_cast_benchmark.hpp"
 #include "parquet/benchmark_file_scanner_expr.hpp"
+#include "parquet/benchmark_parquet_bound_raw_comparison.hpp"
 #include "parquet/benchmark_parquet_decoder.hpp"
 #include "parquet/benchmark_parquet_kernels.hpp"
 #include "parquet/benchmark_parquet_reader.hpp"

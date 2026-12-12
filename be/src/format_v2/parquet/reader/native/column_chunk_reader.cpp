@@ -28,8 +28,10 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #include "common/compiler_util.h" // IWYU pragma: keep
 #include "core/column/column.h"
@@ -40,6 +42,7 @@
 #include "core/custom_allocator.h"
 #include "core/data_type_serde/data_type_serde.h"
 #include "core/data_type_serde/parquet_timestamp.h"
+#include "exprs/bound_raw_fixed_comparison.h"
 #include "exprs/vexpr.h"
 #include "format_v2/parquet/native_schema_desc.h"
 #include "format_v2/parquet/reader/native/decoder.h"
@@ -870,6 +873,17 @@ public:
               _projected_column(projected_column),
               _conversion_nulls(conversion_nulls) {
         DORIS_CHECK(_matches != nullptr);
+        // A selected page can deliver thousands of short spans. Bind each comparison once for
+        // this consumer so all those spans reuse its typed literal and validated column.
+        for (size_t i = 0; i < _conjuncts.size(); ++i) {
+            auto bound = BoundRawFixedComparison::bind(*_conjuncts[i], _data_type, _column_id);
+            if (bound) {
+                if (_bound_comparisons.empty()) {
+                    _bound_comparisons.resize(_conjuncts.size());
+                }
+                _bound_comparisons[i] = std::move(bound);
+            }
+        }
     }
 
     Status consume(const uint8_t* values, size_t num_values, size_t value_width) override {
@@ -895,10 +909,15 @@ public:
                 _matches->data()[old_size + row] = conversion_nulls[row] == 0 ? 1 : 0;
             }
         }
-        for (const auto& conjunct : _conjuncts) {
-            RETURN_IF_ERROR(conjunct->execute_on_raw_fixed_values(values, num_values, value_width,
-                                                                  _data_type, _column_id,
-                                                                  _matches->data() + old_size));
+        for (size_t i = 0; i < _conjuncts.size(); ++i) {
+            auto* matches = _matches->data() + old_size;
+            if (!_bound_comparisons.empty() && _bound_comparisons[i]) {
+                RETURN_IF_ERROR(
+                        _bound_comparisons[i]->execute(values, num_values, value_width, matches));
+            } else {
+                RETURN_IF_ERROR(_conjuncts[i]->execute_on_raw_fixed_values(
+                        values, num_values, value_width, _data_type, _column_id, matches));
+            }
         }
         if (_projected_column != nullptr) {
             const uint8_t* matches = _matches->data() + old_size;
@@ -939,6 +958,7 @@ private:
     IColumn::Filter* _matches;
     IColumn* _projected_column;
     IColumn::Filter* _conversion_nulls;
+    std::vector<std::optional<BoundRawFixedComparison>> _bound_comparisons;
 };
 
 class BinaryPredicateConsumer final : public ParquetFixedValueConsumer,

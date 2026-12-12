@@ -27,6 +27,7 @@
 #include <optional>
 #include <ostream>
 #include <set>
+#include <typeinfo>
 
 #include "common/config.h"
 #include "common/exception.h"
@@ -47,6 +48,7 @@
 #include "core/types.h"
 #include "exec/common/util.hpp"
 #include "exec/pipeline/pipeline_task.h"
+#include "exprs/bound_raw_fixed_comparison.h"
 #include "exprs/function/array/function_array_distance.h"
 #include "exprs/function/function_agg_state.h"
 #include "exprs/function/function_agg_state_finalize.h"
@@ -56,6 +58,7 @@
 #include "exprs/function/function_rpc.h"
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/function_context.h"
+#include "exprs/runtime_filter_expr.h"
 #include "exprs/varray_literal.h"
 #include "exprs/vcast_expr.h"
 #include "exprs/vexpr_context.h"
@@ -510,65 +513,95 @@ Status VectorizedFnCall::execute_column_impl(VExprContext* context, const Block*
     return _do_execute(context, block, selector, count, result_column, nullptr);
 }
 
-bool VectorizedFnCall::can_execute_on_raw_fixed_values(const DataTypePtr& data_type,
-                                                       int column_id) const {
-    if (data_type == nullptr || !raw_comparison_op(_function_name, false).has_value()) {
-        return false;
+std::optional<BoundRawFixedComparison> BoundRawFixedComparison::bind(const VExpr& expr,
+                                                                     const DataTypePtr& data_type,
+                                                                     int column_id) {
+    const auto* comparison = &expr;
+    VExprSPtr impl;
+    if (const auto* filter = dynamic_cast<const RuntimeFilterExpr*>(&expr)) {
+        // Raw spans have no NULL payload. Keep null-aware runtime filters on their original path.
+        if (filter->is_null_aware()) {
+            return std::nullopt;
+        }
+        impl = filter->get_impl();
+        comparison = impl.get();
     }
-    auto slot_literal = expr_zonemap::extract_slot_and_literal(_children);
+    if (comparison == nullptr || typeid(*comparison) != typeid(VectorizedFnCall)) {
+        return std::nullopt;
+    }
+    return _bind_comparison(static_cast<const VectorizedFnCall&>(*comparison), data_type,
+                            column_id);
+}
+
+std::optional<BoundRawFixedComparison> BoundRawFixedComparison::_bind_comparison(
+        const VectorizedFnCall& expr, const DataTypePtr& data_type, int column_id) {
+    const auto name = expr.function_name();
+    if (data_type == nullptr || !raw_comparison_op(name, false).has_value()) {
+        return std::nullopt;
+    }
+    auto slot_literal = expr_zonemap::extract_slot_and_literal(expr.children());
     if (!slot_literal.has_value() || slot_literal->slot_index != column_id ||
         slot_literal->literal.is_null()) {
-        return false;
+        return std::nullopt;
     }
     const auto raw_type = remove_nullable(data_type);
     if (!remove_nullable(slot_literal->slot_type)->equals(*raw_type) ||
         !remove_nullable(slot_literal->literal_type)->equals(*raw_type)) {
-        return false;
+        return std::nullopt;
     }
-    return raw_comparison_value_size(raw_type->get_primitive_type()) != 0;
+    const auto type = raw_type->get_primitive_type();
+    const size_t width = raw_comparison_value_size(type);
+    if (width == 0) {
+        return std::nullopt;
+    }
+    return BoundRawFixedComparison(std::move(slot_literal->literal), type,
+                                   *raw_comparison_op(name, slot_literal->literal_on_left), width);
+}
+
+bool VectorizedFnCall::can_execute_on_raw_fixed_values(const DataTypePtr& data_type,
+                                                       int column_id) const {
+    return BoundRawFixedComparison::_bind_comparison(*this, data_type, column_id).has_value();
 }
 
 Status VectorizedFnCall::execute_on_raw_fixed_values(const uint8_t* values, size_t num_values,
                                                      size_t value_width,
                                                      const DataTypePtr& data_type, int column_id,
                                                      uint8_t* matches) const {
-    if (!can_execute_on_raw_fixed_values(data_type, column_id)) {
+    const auto bound = BoundRawFixedComparison::_bind_comparison(*this, data_type, column_id);
+    if (!bound.has_value()) {
         return Status::NotSupported("Expression {} cannot evaluate raw fixed-width values",
                                     expr_name());
     }
+    return bound->execute(values, num_values, value_width, matches);
+}
+
+Status BoundRawFixedComparison::execute(const uint8_t* values, size_t num_values,
+                                        size_t value_width, uint8_t* matches) const {
     DORIS_CHECK(values != nullptr || num_values == 0);
     DORIS_CHECK(matches != nullptr || num_values == 0);
-    const auto slot_literal = expr_zonemap::extract_slot_and_literal(_children);
-    DORIS_CHECK(slot_literal.has_value());
-    const auto op = raw_comparison_op(_function_name, slot_literal->literal_on_left);
-    DORIS_CHECK(op.has_value());
-    const auto primitive_type = remove_nullable(data_type)->get_primitive_type();
-    const size_t expected_width = raw_comparison_value_size(primitive_type);
-    if (value_width != expected_width) {
+    if (value_width != _width) {
         return Status::Corruption("Raw expression width {} does not match expected {}", value_width,
-                                  expected_width);
+                                  _width);
     }
-    switch (primitive_type) {
+    if (num_values == 0) {
+        return Status::OK();
+    }
+    switch (_type) {
     case TYPE_INT:
-        execute_raw_comparison<int32_t, TYPE_INT>(values, num_values, slot_literal->literal, *op,
-                                                  matches);
+        execute_raw_comparison<int32_t, TYPE_INT>(values, num_values, _literal, _op, matches);
         break;
     case TYPE_BIGINT:
-        execute_raw_comparison<int64_t, TYPE_BIGINT>(values, num_values, slot_literal->literal, *op,
-                                                     matches);
+        execute_raw_comparison<int64_t, TYPE_BIGINT>(values, num_values, _literal, _op, matches);
         break;
     case TYPE_FLOAT:
-        execute_raw_comparison<float, TYPE_FLOAT>(values, num_values, slot_literal->literal, *op,
-                                                  matches);
+        execute_raw_comparison<float, TYPE_FLOAT>(values, num_values, _literal, _op, matches);
         break;
     case TYPE_DOUBLE:
-        execute_raw_comparison<double, TYPE_DOUBLE>(values, num_values, slot_literal->literal, *op,
-                                                    matches);
+        execute_raw_comparison<double, TYPE_DOUBLE>(values, num_values, _literal, _op, matches);
         break;
-#define EXECUTE_RAW_SCALAR_COMPARISON(TYPE)                                                 \
-    case TYPE:                                                                              \
-        execute_raw_scalar_comparison<TYPE>(values, num_values, slot_literal->literal, *op, \
-                                            matches);                                       \
+#define EXECUTE_RAW_SCALAR_COMPARISON(TYPE)                                              \
+    case TYPE:                                                                           \
+        execute_raw_scalar_comparison<TYPE>(values, num_values, _literal, _op, matches); \
         break
         EXECUTE_RAW_SCALAR_COMPARISON(TYPE_BOOLEAN);
         EXECUTE_RAW_SCALAR_COMPARISON(TYPE_TINYINT);
