@@ -147,6 +147,11 @@ TEST(ParquetBenchmarkScenariosTest, SelectionMatrixCoversIdentityAndSuccessiveCo
     }
 }
 
+TEST(ParquetBenchmarkScenariosTest, NonNullRangesCoverClusteredAndFragmentedMasks) {
+    EXPECT_EQ(NON_NULL_RANGE_SELECTIVITIES, (std::array {5, 25, 50, 90, 99}));
+    EXPECT_EQ(NON_NULL_RANGE_PATTERNS, (std::array {Pattern::CLUSTERED, Pattern::ALTERNATING}));
+}
+
 TEST(ParquetBenchmarkScenariosTest, NullableSelectionPairsLegacyAndFusedAcrossRowShapes) {
     const auto scenarios = nullable_selection_scenarios();
     EXPECT_EQ(scenarios.size(), size_t {200});
