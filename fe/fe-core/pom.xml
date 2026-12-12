@@ -36,6 +36,7 @@ under the License.
         <fe_ut_parallel>1</fe_ut_parallel>
         <!-- Set by run-fe-ut.sh; direct Maven invocations keep the JVM defaults. -->
         <fe.ut.jvm.args></fe.ut.jvm.args>
+        <fe.ut.jdk.opens></fe.ut.jdk.opens>
 
         <!--
           The LINEAGE plugin API version, declared exactly once. Filtered into this module's
@@ -50,6 +51,16 @@ under the License.
         <lineage.plugin.api.version>1.0</lineage.plugin.api.version>
     </properties>
     <profiles>
+        <profile>
+            <id>fe-ut-jdk21-opens</id>
+            <activation>
+                <jdk>[21,)</jdk>
+            </activation>
+            <properties>
+                <!-- Gson can reach Continuation through Thread while binding metadata lock fields. -->
+                <fe.ut.jdk.opens>--add-opens=java.base/jdk.internal.vm=ALL-UNNAMED</fe.ut.jdk.opens>
+            </properties>
+        </profile>
         <profile>
             <id>thirdparty</id>
             <activation>
@@ -1045,7 +1056,10 @@ under the License.
                     <reuseForks>false</reuseForks>
                     <useFile>false</useFile>
                     <argLine>
-                        -Xmx1024m ${fe.ut.jvm.args} --add-reads=org.apache.arrow.flight.core=ALL-UNNAMED --add-opens=java.base/java.nio=org.apache.arrow.memory.core,ALL-UNNAMED @{argLine}
+                        -Xmx1024m ${fe.ut.jvm.args} ${fe.ut.jdk.opens}
+                        --add-reads=org.apache.arrow.flight.core=ALL-UNNAMED
+                        --add-opens=java.base/java.nio=org.apache.arrow.memory.core,ALL-UNNAMED
+                        @{argLine}
                     </argLine>
                 </configuration>
             </plugin>
@@ -1061,7 +1075,7 @@ under the License.
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-compiler-plugin</artifactId>
                 <configuration>
-                    <release>17</release>
+                    <release>21</release>
                 </configuration>
                 <executions>
                     <!-- first: compile annotation and annotation processor -->

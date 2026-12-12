@@ -205,7 +205,10 @@ public abstract class Literal extends Expression implements LeafExpression {
         if (this instanceof NullLiteral) {
             return new NullLiteral(targetType);
         }
-        if (getDataType().isNumericType()) {
+        // FractionalLiteral checks integral bounds against the stored binary value.
+        boolean floatingToIntegral = targetType.isIntegralType()
+                && (this instanceof FloatLiteral || this instanceof DoubleLiteral);
+        if (getDataType().isNumericType() && !floatingToIntegral) {
             String desc = getStringValue();
             if (numericOverflow(desc, targetType)) {
                 throw new CastException(String.format("%s can't cast to %s, overflow.", desc, targetType));

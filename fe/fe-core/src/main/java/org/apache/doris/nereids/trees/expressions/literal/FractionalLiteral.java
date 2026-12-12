@@ -53,7 +53,16 @@ public abstract class FractionalLiteral extends NumericLiteral {
             if (!isFinite) {
                 throw new CastException(String.format("%s can't cast to %s in strict mode.", getValue(), targetType));
             }
-            BigDecimal decimal = new BigDecimal(value.toString());
+            if (targetType.isBigIntType() && !(value instanceof BigDecimal)) {
+                double floating = ((Number) value).doubleValue();
+                // Java saturates out-of-range casts. The positive bound is exclusive.
+                if (floating >= -0x1p63 && floating < 0x1p63) {
+                    return new BigIntLiteral((long) floating);
+                }
+            }
+            // Truncate the stored value, since a floating-point string can represent a nearby decimal.
+            BigDecimal decimal = value instanceof BigDecimal
+                    ? (BigDecimal) value : new BigDecimal(((Number) value).doubleValue());
             if (numericOverflow(decimal, targetType)) {
                 throw new CastException(String.format("%s can't cast to %s in strict mode.", getValue(), targetType));
             }

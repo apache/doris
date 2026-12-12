@@ -38,43 +38,56 @@ suite('test_simplify_comparison_predicate_int_vs_double') {
     """
 
 
-    explainAndOrderResult 'cast_bigint_as_double', """
+    // Preserve the value and shape of each floating comparison across JDK decimal renderings.
+    def normalizeFloatingComparison = { row ->
+        row.collect { cell ->
+            cell.replaceAll(/( as (DOUBLE|FLOAT)\) = )([-+]?\d+(?:\.\d+)?(?:[Ee][-+]?\d+)?)(?=\))/) { match, prefix, type, number ->
+                prefix + (type == 'DOUBLE' ? Double.toHexString(Double.parseDouble(number))
+                        : Float.toHexString(Float.parseFloat(number)))
+            }
+        }
+    }
+
+    def bigintAsDouble = """
         select *
         from tbl1_test_simplify_comparison_predicate_int_vs_double t1
              left join tbl2_test_simplify_comparison_predicate_int_vs_double t2
              on cast(t1.c_s as double) = t2.c_bigint
         where t1.c_s = '870479087484055553'
         """
+    quickRunTest('cast_bigint_as_double_shape', "explain shape plan ${bigintAsDouble}".toString(),
+            false, normalizeFloatingComparison)
+    order_qt_cast_bigint_as_double_result bigintAsDouble
 
     for (def delimit : [-(1L<<24), 1L<<24]) {
         for (def diff : [-10, 0, 10]) {
             def tag = "float_${delimit}_${diff}".replace('-', 'neg')
-            "qt_${tag}" """
+            quickRunTest(tag, """
                 explain shape plan
                 select c_bigint
                 from tbl2_test_simplify_comparison_predicate_int_vs_double
                 where cast(c_bigint as float) = cast('${delimit + diff}' as float)
-            """
+            """.toString(), false, normalizeFloatingComparison)
         }
     }
 
     for (def delimit : [-(1L<<53), 1L<<53]) {
         for (def diff : [-10, 0, 10]) {
             def tag = "double_${delimit}_${diff}".replace('-', 'neg')
-            "qt_${tag}" """
+            quickRunTest(tag, """
                 explain shape plan
                 select c_bigint
                 from tbl2_test_simplify_comparison_predicate_int_vs_double
                 where cast(c_bigint as double) = cast('${delimit + diff}' as double)
-            """
+            """.toString(), false, normalizeFloatingComparison)
 
             tag = "float_${delimit}_${diff}".replace('-', 'neg')
-            "qt_${tag}" """
+            quickRunTest(tag, """
                 explain shape plan
                 select c_bigint
                 from tbl2_test_simplify_comparison_predicate_int_vs_double
                 where cast(c_bigint as float) = cast('${delimit + diff}' as float)
-            """
+            """.toString(), false, normalizeFloatingComparison)
         }
     }
 

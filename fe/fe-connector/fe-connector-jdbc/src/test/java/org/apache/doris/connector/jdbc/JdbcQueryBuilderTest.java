@@ -40,6 +40,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.regex.Pattern;
 
 /**
  * Unit tests for {@link JdbcQueryBuilder}, focusing on LIMIT pushdown
@@ -53,6 +54,8 @@ class JdbcQueryBuilderTest {
 
     private static final String DB = "testdb";
     private static final String TABLE = "testtbl";
+    private static final Pattern POSTGRESQL_DOUBLE_CAST = Pattern.compile("CAST\\('([^']+)' AS DOUBLE PRECISION\\)");
+    private static final String DOUBLE_CAST_PLACEHOLDER = "CAST('<double>' AS DOUBLE PRECISION)";
 
     private JdbcQueryBuilder mysqlBuilder() {
         return new JdbcQueryBuilder(JdbcDbType.MYSQL);
@@ -282,30 +285,39 @@ class JdbcQueryBuilderTest {
         JdbcQueryBuilder builder = new JdbcQueryBuilder(JdbcDbType.POSTGRESQL);
         ConnectorColumnRef id = new ConnectorColumnRef("id", ConnectorType.of("BIGINT"));
         // A stripped CAST(id AS DOUBLE) must not turn this into a BIGINT/NUMERIC comparison.
-        // The exponent text as NUMERIC is 9223372036854774800, not the original 9223372036854774784.
-        ConnectorLiteral literal = ConnectorLiteral.ofDouble(0x1.fffffffffffffp62);
-        String typed = "CAST('9.2233720368547748E18' AS DOUBLE PRECISION)";
+        double value = 0x1.fffffffffffffp62;
+        ConnectorLiteral literal = ConnectorLiteral.ofDouble(value);
+        String typed = DOUBLE_CAST_PLACEHOLDER;
         for (ConnectorComparison.Operator op : Arrays.asList(ConnectorComparison.Operator.EQ,
                 ConnectorComparison.Operator.LT, ConnectorComparison.Operator.GT)) {
-            Assertions.assertEquals("SELECT * FROM \"testdb\".\"testtbl\" WHERE (\"id\" "
+            assertPostgresqlDoubleQuery("SELECT * FROM \"testdb\".\"testtbl\" WHERE (\"id\" "
                             + op.getSymbol() + " " + typed + ")",
                     builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.of(
-                            new ConnectorComparison(op, id, literal)), -1));
-            Assertions.assertEquals("SELECT * FROM \"testdb\".\"testtbl\" WHERE (" + typed
+                            new ConnectorComparison(op, id, literal)), -1), value);
+            assertPostgresqlDoubleQuery("SELECT * FROM \"testdb\".\"testtbl\" WHERE (" + typed
                             + " " + op.getSymbol() + " \"id\")",
                     builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.of(
-                            new ConnectorComparison(op, literal, id)), -1));
+                            new ConnectorComparison(op, literal, id)), -1), value);
         }
         for (boolean negated : Arrays.asList(false, true)) {
-            Assertions.assertEquals("SELECT * FROM \"testdb\".\"testtbl\" WHERE (\"id\""
+            assertPostgresqlDoubleQuery("SELECT * FROM \"testdb\".\"testtbl\" WHERE (\"id\""
                             + (negated ? " NOT IN (" : " IN (") + typed + "))",
                     builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.of(
-                            new ConnectorIn(id, Collections.singletonList(literal), negated)), -1));
+                            new ConnectorIn(id, Collections.singletonList(literal), negated)), -1), value);
         }
-        Assertions.assertEquals("SELECT * FROM \"testdb\".\"testtbl\" WHERE (\"id\" BETWEEN "
+        assertPostgresqlDoubleQuery("SELECT * FROM \"testdb\".\"testtbl\" WHERE (\"id\" BETWEEN "
                         + typed + " AND " + typed + ")",
                 builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.of(
-                        new ConnectorBetween(id, literal, literal)), -1));
+                        new ConnectorBetween(id, literal, literal)), -1), value);
+    }
+
+    private static void assertPostgresqlDoubleQuery(String expected, String actual, double value) {
+        String normalized = POSTGRESQL_DOUBLE_CAST.matcher(actual).replaceAll(match -> {
+            double parsed = Double.parseDouble(match.group(1));
+            Assertions.assertEquals(Double.doubleToRawLongBits(value), Double.doubleToRawLongBits(parsed), actual);
+            return DOUBLE_CAST_PLACEHOLDER;
+        });
+        Assertions.assertEquals(expected, normalized, actual);
     }
 
     @Test
