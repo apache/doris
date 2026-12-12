@@ -1245,7 +1245,7 @@ TEST_F(AnnIndexWriterTest, IvfClusterRowsSizesNlistFromSegmentRowsAndBuilds) {
     auto offsets = make_offsets(rows);
     ASSERT_TRUE(writer->add_array_values(sizeof(float),
                                          reinterpret_cast<const uint8_t*>(vectors.data()), nullptr,
-                                         offsets.data(), rows)
+                                         reinterpret_cast<const uint8_t*>(offsets.data()), rows)
                         .ok());
 
     ASSERT_TRUE(writer->_apply_adaptive_nlist().ok());
@@ -1273,7 +1273,7 @@ TEST_F(AnnIndexWriterTest, IvfMaxNlistCapsDerivedNlist) {
     auto offsets = make_offsets(rows);
     ASSERT_TRUE(writer->add_array_values(sizeof(float),
                                          reinterpret_cast<const uint8_t*>(vectors.data()), nullptr,
-                                         offsets.data(), rows)
+                                         reinterpret_cast<const uint8_t*>(offsets.data()), rows)
                         .ok());
     ASSERT_TRUE(writer->_apply_adaptive_nlist().ok());
     auto* faiss_index = dynamic_cast<FaissVectorIndex*>(writer->_vector_index.get());
@@ -1295,7 +1295,7 @@ TEST_F(AnnIndexWriterTest, IvfClusterRowsFullWorkflow) {
     auto offsets = make_offsets(rows);
     ASSERT_TRUE(writer->add_array_values(sizeof(float),
                                          reinterpret_cast<const uint8_t*>(vectors.data()), nullptr,
-                                         offsets.data(), rows)
+                                         reinterpret_cast<const uint8_t*>(offsets.data()), rows)
                         .ok());
     ASSERT_TRUE(writer->finish().ok());
 }
@@ -1318,7 +1318,7 @@ TEST_F(AnnIndexWriterTest, IvfClusterRowsSkipsSmallSegment) {
     auto offsets = make_offsets(rows);
     ASSERT_TRUE(writer->add_array_values(sizeof(float),
                                          reinterpret_cast<const uint8_t*>(vectors.data()), nullptr,
-                                         offsets.data(), rows)
+                                         reinterpret_cast<const uint8_t*>(offsets.data()), rows)
                         .ok());
     ASSERT_TRUE(writer->finish().ok());
     EXPECT_EQ(writer->_vector_index, nullptr);
