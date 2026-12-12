@@ -97,7 +97,7 @@ void close_task(PipelineTask* task, Status exec_status, PipelineFragmentContext*
 
 void TaskScheduler::_do_work(int index) {
     while (!_need_to_stop) {
-        auto task = _task_queue.take(index);
+        auto [task, level] = _task_queue.take(index);
         if (!task) {
             continue;
         }
@@ -130,6 +130,9 @@ void TaskScheduler::_do_work(int index) {
         int64_t exec_ns = 0;
         SCOPED_RAW_TIMER(&exec_ns);
         Defer task_running_defer {[&]() {
+            // Charge this dequeue before another worker can take ownership and change the task's
+            // thread ID. Use the level returned by our dequeue even if the task has been queued again.
+            _task_queue.update_statistics(task.get(), level, exec_ns);
             // If fragment is finished, fragment context will be de-constructed with all tasks in it.
             if (done || !status.ok()) {
                 auto id = task->pipeline_id();
@@ -139,7 +142,6 @@ void TaskScheduler::_do_work(int index) {
             } else {
                 task->set_running(false);
             }
-            _task_queue.update_statistics(task.get(), exec_ns);
         }};
         bool canceled = fragment_context->is_canceled();
 
