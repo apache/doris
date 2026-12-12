@@ -27,6 +27,10 @@ List the split-local runtime-filter expression lifecycle cases:
 be/output/lib/benchmark_test --benchmark_list_tests | grep '^FileScannerExpr/'
 ```
 
+The `ParquetReaderLocal/` cases vary the file width (2, 8 or 64 columns) for a
+PLAIN INT32 local scan, open to first block, LIMIT 1 and LIMIT 1000. Full scans project every
+column. The latency cases project two. Use `--benchmark_filter='^ParquetReaderLocal/'`.
+
 ## Decoder cases
 
 `ParquetDecoder` measures the native decoder with data generation and encoder setup outside the

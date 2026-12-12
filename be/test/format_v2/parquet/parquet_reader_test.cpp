@@ -5903,31 +5903,62 @@ TEST_F(NewParquetReaderTest, AllFixedWidthDictionaryTypesDecodeThroughDictionary
     EXPECT_EQ(profile.get_counter("DictFilterReadFailures")->value(), 0);
 }
 
+DORIS_TEST_CONFIG(NewParquetReaderTest, DictionaryPredicateReaderIsSharedOutsideMergeRangeReader) {
+    // Small HTTP files normally stage in memory, which also bypasses row-group merge reads.
+    config::in_memory_file_size = 0;
+}
+
 TEST_F(NewParquetReaderTest, DictionaryPredicateReaderIsSharedOutsideMergeRangeReader) {
+    using namespace format::parquet;
     write_dictionary_filter_with_trailing_column_parquet_file(_file_path);
 
     RuntimeProfile profile("new_parquet_reader_dictionary_filter_merge_profile");
-    auto reader = create_reader(0, -1, &profile);
+    io::FileReaderSPtr local;
+    ASSERT_TRUE(io::global_local_filesystem()->open_file(_file_path, &local).ok());
+    auto remote = std::make_shared<HttpPathFileReader>(std::move(local));
+    io::FileDescription description;
+    description.path = remote->path().native();
+    description.file_size = remote->size();
+    ParquetFileContext context;
+    ASSERT_TRUE(context.open(remote, nullptr, false, description).ok());
+    std::vector<std::unique_ptr<ParquetColumnSchema>> schema;
+    ASSERT_TRUE(build_parquet_column_schema(context.native_metadata->schema(), &schema).ok());
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    ASSERT_TRUE(reader->init(&state).ok());
 
-    std::vector<format::ColumnDefinition> schema;
-    ASSERT_TRUE(reader->get_schema(&schema).ok());
     auto request = std::make_shared<format::FileScanRequest>();
     request->predicate_columns = {field_projection(1)};
     request->non_predicate_columns = {field_projection(0), field_projection(2)};
     request->conjuncts.push_back(create_string_in_conjunct(1, {"az", "za"}));
-    use_schema_order_positions(request.get(), schema);
-    ASSERT_TRUE(reader->open(request).ok());
+    Block output;
+    for (const auto& column : schema) {
+        request->local_positions.emplace(format::LocalColumnId(column->local_id),
+                                         format::LocalIndex(output.columns()));
+        auto type = make_nullable(column->type);
+        output.insert({type->create_column(), type, column->name});
+    }
+    ParquetProfile counters;
+    counters.init(&profile);
+    auto plan = std::make_shared<RowGroupScanPlan>();
+    ASSERT_TRUE(plan_parquet_row_groups(*context.native_metadata, schema, *request, {}, false,
+                                        plan.get(), &state.timezone_obj(), &state, &context)
+                        .ok());
+    ParquetScanScheduler scheduler;
+    scheduler.set_merge_read_options(&profile, -1);
+    scheduler.set_scan_profile(counters.scan_profile());
+    scheduler.set_runtime_state(&state);
+    scheduler.set_timezone(&state.timezone_obj());
+    scheduler.set_plan(std::move(plan));
+    scheduler.set_scan_request(request);
 
     std::vector<int32_t> ids;
     std::vector<std::string> values;
     std::vector<int32_t> payloads;
     bool eof = false;
     while (!eof) {
-        Block block = build_file_block(schema);
+        Block block = output.clone_empty();
         size_t rows = 0;
-        ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+        auto status = scheduler.read_next_batch(context, schema, &block, &rows, &eof);
+        ASSERT_TRUE(status.ok()) << status;
         if (rows == 0) {
             continue;
         }
