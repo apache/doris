@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <memory>
 
+#include "common/cast_set.h"
 #include "common/config.h"
 #include "common/exception.h"
 #include "common/metrics/doris_metrics.h"
@@ -113,7 +114,12 @@ Status AnnIndexReader::query(io::IOContext* io_ctx, AnnTopNParam* param, AnnInde
         SCOPED_TIMER(&(stats->search_costs_ns));
         DCHECK(_vector_index != nullptr);
         const float* query_vec = param->query_value;
-        const int limit = static_cast<int>(param->limit);
+        // A segment cannot return more than its candidate rows. Clamp before narrowing:
+        // LIMIT 4294967297 over three candidates must search for three, not wrap to one.
+        // SegmentIterator normally falls back when k covers all candidates; keep this
+        // boundary safe for callers that query the reader directly as well.
+        const int limit =
+                cast_set<int>(std::min<uint64_t>(param->limit, param->roaring->cardinality()));
         IndexSearchResult index_search_result;
         if (_index_type == AnnIndexType::HNSW) {
             HNSWSearchParameters hnsw_search_params;
