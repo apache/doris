@@ -672,3 +672,12 @@ true
 -- !sql --
 
 
+-- !sql_bitmap_from_base64_empty --
+1	true	0	\N
+2	false	1	52922226
+3	true	0	\N
+4	false	0	
+5	true	0	\N
+6	true	0	\N
+7	false	1	4294967296
+

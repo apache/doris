@@ -2019,4 +2019,46 @@ TEST(BitmapValueTest, deserialize_consumes_actual_input_size) {
         EXPECT_EQ(cursor, concatenated.size());
     }
 }
+
+TEST(BitmapValueTest, deserialize_with_size_limit) {
+    auto check_round_trip = [](const BitmapValue& bitmap) {
+        size_t size = bitmap.getSizeInBytes();
+        // Fill the tail with a SINGLE32 type byte so an over-read would parse it.
+        std::string buf(size + 16, static_cast<char>(BitmapTypeCode::SINGLE32));
+        bitmap.write_to(buf.data());
+
+        BitmapValue decoded;
+        EXPECT_TRUE(decoded.deserialize(buf.data(), size));
+        EXPECT_EQ(decoded.cardinality(), bitmap.cardinality());
+        EXPECT_EQ(decoded.to_string(), bitmap.to_string());
+
+        EXPECT_FALSE(decoded.deserialize(buf.data(), size + 1));
+        EXPECT_TRUE(decoded.empty());
+        for (size_t len = 0; len < size; ++len) {
+            EXPECT_FALSE(decoded.deserialize(buf.data(), len)) << "len=" << len;
+            EXPECT_TRUE(decoded.empty());
+        }
+    };
+
+    // 33 values: one more than the SET type threshold, so these become BITMAP.
+    std::vector<uint64_t> bits32;
+    std::vector<uint64_t> bits64;
+    for (uint64_t i = 0; i < 33; ++i) {
+        bits32.push_back(i);
+        bits64.push_back(i + (uint64_t(1) << 32) * (i % 2));
+    }
+
+    for (bool enable_set : {false, true}) {
+        test::set_config(config::enable_set_in_bitmap_value, enable_set);
+        for (int16_t version : {int16_t(1), int16_t(2)}) {
+            test::set_config(config::bitmap_serialize_version, version);
+            check_round_trip(BitmapValue());
+            check_round_trip(BitmapValue(52922226));
+            check_round_trip(BitmapValue(uint64_t(1) << 40));
+            check_round_trip(BitmapValue({787843, 213133, 45435}));
+            check_round_trip(BitmapValue(bits32));
+            check_round_trip(BitmapValue(bits64));
+        }
+    }
+}
 } // namespace doris

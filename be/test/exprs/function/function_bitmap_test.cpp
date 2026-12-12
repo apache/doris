@@ -324,6 +324,32 @@ TEST(function_bitmap_test, function_bitmap_from_base64) {
         DataSet data_set = {{{base64_32_v2}, &bitmap32_3}, {{base64_64_v2}, &bitmap64_3}};
         static_cast<void>(check_function<DataTypeBitMap, true>(func_name, input_types, data_set));
     }
+    {
+        // The decode buffer is reused across rows of one block. An empty string
+        // must be NULL at the start of the block and after valid rows, and must
+        // not affect the rows that follow it.
+        DataSet data_set = {{{std::string("")}, Null()},
+                            {{bitmap32_base64_1}, &bitmap32_1},
+                            {{std::string("")}, Null()},
+                            {{std::string("")}, Null()},
+                            {{base64_empty}, &empty_bitmap},
+                            {{Null()}, Null()},
+                            {{std::string("")}, Null()},
+                            {{bitmap64_base64_1}, &bitmap64_1}};
+        static_cast<void>(check_function<DataTypeBitMap, true>(func_name, input_types, data_set));
+    }
+    {
+        // "AQ==" is a SINGLE32 type byte without its 4-byte value.
+        DataSet data_set = {{{bitmap32_base64_1}, &bitmap32_1}, {{std::string("AQ==")}, Null()}};
+        static_cast<void>(check_function<DataTypeBitMap, true>(func_name, input_types, data_set, -1,
+                                                               -1, true));
+    }
+    {
+        // "AAAA" decodes to three 0x00 bytes: an EMPTY bitmap followed by extra bytes.
+        DataSet data_set = {{{std::string("AAAA")}, Null()}};
+        static_cast<void>(check_function<DataTypeBitMap, true>(func_name, input_types, data_set, -1,
+                                                               -1, true));
+    }
 }
 
 TEST(function_bitmap_test, function_bitmap_and_count) {

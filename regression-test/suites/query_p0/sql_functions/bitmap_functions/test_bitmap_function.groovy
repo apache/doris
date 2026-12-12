@@ -1010,4 +1010,42 @@ suite("test_bitmap_function") {
         sql """ SELECT bitmap_from_base64('CQoL') AS result; """ 
         exception "bitmap_from_base64 decode failed"
     }
+
+    // An empty string must not reuse the bytes decoded for the previous row.
+    sql """ drop table if exists test_bitmap_from_base64_empty """
+    sql """
+        CREATE TABLE test_bitmap_from_base64_empty (
+            k INT,
+            v STRING
+        ) DUPLICATE KEY(k)
+        DISTRIBUTED BY HASH(k) BUCKETS 1
+        properties("replication_num" = "1");
+    """
+    sql """
+        INSERT INTO test_bitmap_from_base64_empty VALUES
+            (1, ''),
+            (2, 'AXKHJwM='),
+            (3, ''),
+            (4, 'AA=='),
+            (5, NULL),
+            (6, ''),
+            (7, 'AwAAAAABAAAA');
+    """
+    qt_sql_bitmap_from_base64_empty """
+        select k,
+               bitmap_from_base64(v) is null,
+               bitmap_count(bitmap_from_base64(v)),
+               bitmap_to_string(bitmap_from_base64(v))
+        from test_bitmap_from_base64_empty order by k;
+    """
+
+    // Truncated payload, and a valid payload followed by extra bytes.
+    test {
+        sql """ SELECT bitmap_from_base64('AQ==') AS result; """
+        exception "bitmap_from_base64 decode failed"
+    }
+    test {
+        sql """ SELECT bitmap_from_base64('AAAA') AS result; """
+        exception "bitmap_from_base64 decode failed"
+    }
 }
