@@ -114,7 +114,9 @@ public class IcebergWriteTransactionCoverageTest {
         long previousSnapshot = table.currentSnapshot().snapshotId();
 
         Writer transaction = transaction(catalog.loadTable(IDENTIFIER));
-        transaction.beginWrite(context(Operation.OVERWRITE), SessionVariable.ICEBERG_PARTITION_OVERWRITE_MODE_DYNAMIC);
+        // The convenience insert overload defaults to static overwrite; select dynamic mode explicitly.
+        transaction.beginWrite(context(Operation.OVERWRITE),
+                SessionVariable.ICEBERG_PARTITION_OVERWRITE_MODE_DYNAMIC);
         TIcebergCommitData westReplacement = data(ADDED, 1);
         westReplacement.setPartitionValues(Collections.singletonList("west"));
         TIcebergCommitData eastReplacement = data(SEED, 2);

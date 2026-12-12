@@ -59,10 +59,12 @@ import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TableScan;
+import org.apache.iceberg.Transactions;
 import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.exceptions.CleanableFailure;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.hadoop.HadoopFileIO;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
@@ -242,7 +244,7 @@ public class IcebergTransaction implements Transaction {
 
                 // For rewrite operations, we work directly on the main table
                 // No branch information needed
-                this.transaction = createTransactionTable(dorisTable, table).newTransaction();
+                this.transaction = newWriteTransaction(createTransactionTable(dorisTable, table));
                 LOG.info("Started rewrite transaction for table: {} (main table)",
                         dorisTable.getName());
                 return null;
@@ -733,6 +735,21 @@ public class IcebergTransaction implements Transaction {
         }
     }
 
+    private TableScan newWriteScan() {
+        FileIO writeIO = transaction.table().io();
+        if (!(writeIO instanceof IcebergAuthenticatedFileIO) || !(table instanceof HasTableOperations)) {
+            return table.newScan();
+        }
+        // TransactionTable cannot scan. Keep the original table's metadata and references, but use
+        // authenticated IO because the SDK can read multiple manifests on its shared planning pool.
+        TableOperations scanOperations = new IcebergAuthenticatedTableOperations(
+                ((HasTableOperations) table).operations(), writeIO);
+        Table scanTable = table instanceof BaseTable
+                ? new BaseTable(scanOperations, table.name(), ((BaseTable) table).reporter())
+                : new BaseTable(scanOperations, table.name());
+        return scanTable.newScan();
+    }
+
     /**
      * Create an Iceberg transaction whose final metadata CAS validates the statement-pinned
      * writer metadata against freshly loaded table metadata at every commit attempt.
@@ -744,20 +761,33 @@ public class IcebergTransaction implements Transaction {
      */
     @VisibleForTesting
     org.apache.iceberg.Transaction newWriteTransaction() {
-        if (!writeSchemaContext.isPresent()) {
-            return table.newTransaction();
+        return newWriteTransaction(table);
+    }
+
+    private org.apache.iceberg.Transaction newWriteTransaction(Table writeTable) {
+        if (!(writeTable instanceof HasTableOperations)) {
+            Preconditions.checkState(!writeSchemaContext.isPresent(),
+                    "Iceberg write table %s does not expose table operations", writeTable.name());
+            return writeTable.newTransaction();
         }
-        Preconditions.checkState(table instanceof HasTableOperations,
-                "Iceberg write table %s does not expose table operations", table.name());
-        TableOperations operations = ((HasTableOperations) table).operations();
-        BooleanSupplier requireCurrentPartitionSpec =
-                () -> insertCtx != null && insertCtx.isOverwrite();
-        Table validatingTable = new BaseTable(
-                new ValidatingTableOperations(
-                        operations, writeSchemaContext.get(), requireCurrentPartitionSpec,
-                        table.name()),
-                table.name());
-        return validatingTable.newTransaction();
+        TableOperations operations = ((HasTableOperations) writeTable).operations();
+        FileIO fileIO = operations.io();
+        if (fileIO.getClass() == HadoopFileIO.class && writableAuthenticator() != ExecutionAuthenticator.NO_OP) {
+            // SDK workers escape the caller's doAs. Only adapt stock Hadoop IO: wrapping subclasses
+            // bypasses plugin overrides, while no-op authentication needlessly duplicates manifest caches.
+            FileIO authenticatedIO = IcebergAuthenticatedFileIO.withAuthentication(
+                    (HadoopFileIO) fileIO, writableAuthenticator());
+            operations = new IcebergAuthenticatedTableOperations(operations, authenticatedIO);
+        } else if (!writeSchemaContext.isPresent()) {
+            return writeTable.newTransaction();
+        }
+        if (writeSchemaContext.isPresent()) {
+            operations = new ValidatingTableOperations(operations, writeSchemaContext.get(),
+                    () -> insertCtx != null && insertCtx.isOverwrite(), writeTable.name());
+        }
+        return writeTable instanceof BaseTable
+                ? Transactions.newTransaction(writeTable.name(), operations, ((BaseTable) writeTable).reporter())
+                : Transactions.newTransaction(writeTable.name(), operations);
     }
 
     /**
@@ -1248,7 +1278,7 @@ public class IcebergTransaction implements Transaction {
                     overwriteFiles = overwriteFiles.toBranch(branchName);
                 }
                 overwriteFiles = overwriteFiles.scanManifestsWith(ops.getThreadPoolWithPreAuth());
-                TableScan overwriteScan = table.newScan();
+                TableScan overwriteScan = newWriteScan();
                 if (branchName != null) {
                     overwriteScan = overwriteScan.useRef(branchName);
                 }
