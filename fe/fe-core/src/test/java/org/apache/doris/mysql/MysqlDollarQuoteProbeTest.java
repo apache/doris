@@ -92,6 +92,7 @@ class MysqlDollarQuoteProbeTest {
                 "SET SQL_SAFE_UPDATES=1,SQL_SELECT_LIMIT=1000,MAX_JOIN_SIZE=1000000", "SET time_zone = '+08:00'",
                 "SET NAMES 'utf8mb4'", "SET NAMES utf8mb4 COLLATE utf8mb4_general_ci", "SET CHARSET utf8mb4",
                 "SET NAMES \"utf8mb4\" COLLATE 'utf8mb4_bin'", "SET CHAR SET 'utf8mb4'",
+                "SET CHARACTER SET utf8mb4", "SET CHARACTER SET 'utf8mb4'",
                 "use db", "  UsE \t db; ", "USE internal.information_schema", "USE `catalog`.`db`")) {
             MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
             Assertions.assertFalse(send(probe, sql));
@@ -107,6 +108,19 @@ class MysqlDollarQuoteProbeTest {
     }
 
     @Test
+    void setupLimitCountsOnlyRemainingPayloadBytes() {
+        String setup = String.format("%-4096s", "SET @a=1");
+        MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();
+        Assertions.assertFalse(send(probe, setup));
+        Assertions.assertFalse(send(probe, VERSION));
+        Assertions.assertTrue(send(probe, PROBE));
+
+        probe = new MysqlDollarQuoteProbe();
+        Assertions.assertFalse(send(probe, setup + " "));
+        assertClosed(probe);
+    }
+
+    @Test
     void ordinarySqlPermanentlyClosesTheWindow() {
         for (String sql : List.of(VERSION + " ", VERSION + ";", VERSION + "\0", VERSION + "/*comment*/",
                 VERSION + ";select 1", " " + VERSION, "SELECT @@version_comment limit 1",
@@ -116,6 +130,7 @@ class MysqlDollarQuoteProbeTest {
                 "SET @a=';'", "SETTING a=1", "SET", "SET  ;", "SET NAMES", "SET @a=", "SET @a=1\0",
                 "SET @a=1 /*x*/", "SET @a=1 -- x", "SET @a=1 # comment", "/*x*/ SET @a=1",
                 "SET NAMES 'utf8mb4'; SELECT 1", "SET NAMES utf8mb4 COLLATE", "SET CHARSET utf8mb4, GLOBAL x=2",
+                "SET CHARACTERSET utf8mb4", "SET CHARACTER SET utf8mb4; SELECT 1",
                 "USE catalog.", "USE a.b.c", "USE a.b; SELECT 1",
                 "USER db", "USE ;", "USE db; SELECT 1", "USE db\0", "use db -- comment", "USE db extra")) {
             MysqlDollarQuoteProbe probe = new MysqlDollarQuoteProbe();

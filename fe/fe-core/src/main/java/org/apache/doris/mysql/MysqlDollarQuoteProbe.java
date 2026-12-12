@@ -26,6 +26,7 @@ import java.util.regex.Pattern;
 
 /** Recognizes the mysql CLI's startup capability check on one physical connection. */
 public final class MysqlDollarQuoteProbe {
+    private static final int MAX_SETUP_BYTES = 4 * 1024;
     private static final ByteBuffer PROBE = StandardCharsets.US_ASCII.encode("select $$");
     private static final ByteBuffer VERSION_COMMENT =
             StandardCharsets.US_ASCII.encode("select @@version_comment limit 1");
@@ -44,9 +45,10 @@ public final class MysqlDollarQuoteProbe {
     private static final String IDENTIFIER = "(?:[\\w$]+|`[\\w$.-]+`)";
     private static final String CHARSET_NAME = "(?:\\w+|'\\w+'|\"\\w+\")";
     private static final String NAMES_CLAUSE = "NAMES\\s+" + CHARSET_NAME + "(?:\\s+COLLATE\\s+" + CHARSET_NAME + ")?";
+    private static final String CHARSET_CLAUSE = "(?:CHARSET|CHAR(?:ACTER)?\\s+SET)\\s+" + CHARSET_NAME;
     private static final Pattern SESSION_SETUP = Pattern.compile(
             "\\s*(?:USE\\s+" + IDENTIFIER + "(?:\\s*\\.\\s*" + IDENTIFIER + ")?"
-                    + "|SET\\s+(?:" + NAMES_CLAUSE + "|CHAR\\s*SET\\s+" + CHARSET_NAME + "|"
+                    + "|SET\\s+(?:" + NAMES_CLAUSE + "|" + CHARSET_CLAUSE + "|"
                     + ASSIGNMENT + "(?:\\s*,\\s*" + ASSIGNMENT + ")*+))\\s*+;?\\s*",
             Pattern.CASE_INSENSITIVE);
     private static final Pattern COMMENT_OR_NUL = Pattern.compile("--|#|/\\*|\\*/|\\x00");
@@ -88,6 +90,10 @@ public final class MysqlDollarQuoteProbe {
         }
         if (payload.equals(SHOW_DATABASES) || payload.equals(SHOW_TABLES)) {
             return true;
+        }
+        // Avoid decoding a large first query twice after reconnect. It still runs as ordinary SQL.
+        if (payload.remaining() > MAX_SETUP_BYTES) {
+            return false;
         }
         CharBuffer sql = StandardCharsets.US_ASCII.decode(payload.duplicate());
         return SESSION_SETUP.matcher(sql).matches() && !COMMENT_OR_NUL.matcher(sql).find();
