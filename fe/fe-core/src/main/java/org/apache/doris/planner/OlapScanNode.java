@@ -142,6 +142,7 @@ public class OlapScanNode extends ScanNode {
     public static final String OLAP_START_TIMESTAMP = "startTimestamp";
     public static final String OLAP_END_TIMESTAMP = "endTimestamp";
     public static final String OLAP_INCREMENT_TYPE = "incrementType";
+    public static final String OLAP_CHANGELOG_SNAPSHOT = "changelogSnapshot";
 
     /*
      * When the field value is ON, the storage engine can return the data directly
@@ -609,6 +610,9 @@ public class OlapScanNode extends ScanNode {
                 }
                 if (changelogScanType != TChangelogScanType.NONE) {
                     paloRange.setChangelogScanType(changelogScanType);
+                    if (scanParams.getMapParams().containsKey(OLAP_CHANGELOG_SNAPSHOT)) {
+                        paloRange.setChangelogSnapshot(true);
+                    }
                 }
             }
 
