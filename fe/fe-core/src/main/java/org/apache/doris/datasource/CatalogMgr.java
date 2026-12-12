@@ -74,7 +74,9 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.locks.Lock;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
 /**
@@ -149,6 +151,90 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
         String catalogName = catalog.getName();
         if (!catalogName.equals(InternalCatalog.INTERNAL_CATALOG_NAME)) {
             ((ExternalCatalog) catalog).resetToUninitialized(false);
+        }
+    }
+
+    @FunctionalInterface
+    private interface CatalogMutationAction<E extends Exception> {
+        void run(CatalogIf catalog) throws E;
+    }
+
+    private <E extends Exception> void withCatalogForMutation(Supplier<CatalogIf> lookup,
+            CatalogMutationAction<E> action, Runnable afterMutation) throws E {
+        while (true) {
+            CatalogIf snapshot = lookup.get();
+            if (snapshot == null) {
+                writeLock();
+                try {
+                    if (lookup.get() != null) {
+                        continue;
+                    }
+                    action.run(null);
+                    afterMutation.run();
+                    return;
+                } finally {
+                    writeUnlock();
+                }
+            }
+            boolean managerLocked = false;
+            boolean lifecycleContended = false;
+            Lock lifecycleLock = snapshot instanceof ExternalCatalog
+                    ? Env.getCurrentEnv().getExtMetaCacheMgr().getCatalogLifecycleLock(snapshot.getId()) : null;
+            try {
+                try {
+                    // Remote initialization holds this monitor; never wait for it under the manager lock.
+                    synchronized (snapshot) {
+                        // HMS takes stripe -> monitor, while other catalogs still take monitor -> stripe.
+                        // Only nonblocking attempts are safe here; join a contended queue after releasing both.
+                        if (lifecycleLock != null && !lifecycleLock.tryLock()) {
+                            lifecycleContended = true;
+                        } else {
+                            try {
+                                managerLocked = lock.writeLock().tryLock();
+                                if (managerLocked) {
+                                    if (lookup.get() != snapshot) {
+                                        continue;
+                                    }
+                                    action.run(snapshot);
+                                }
+                            } finally {
+                                if (lifecycleLock != null) {
+                                    lifecycleLock.unlock();
+                                }
+                            }
+                        }
+                    }
+                } finally {
+                    if (managerLocked) {
+                        // Preserve journal order and publication-on-close-failure without pinning initialization.
+                        afterMutation.run();
+                    }
+                }
+                if (managerLocked) {
+                    return;
+                }
+            } finally {
+                if (managerLocked) {
+                    writeUnlock();
+                }
+            }
+            if (lifecycleContended) {
+                lifecycleLock.lock();
+                lifecycleLock.unlock();
+            } else {
+                writeLock();
+                writeUnlock();
+            }
+        }
+    }
+
+    private static final class CatalogPropertyUpdate {
+        private CatalogLog appliedLog;
+    }
+
+    private void journalCatalogPropertyUpdate(CatalogPropertyUpdate update) {
+        if (update.appliedLog != null) {
+            Env.getCurrentEnv().getEditLog().logCatalogLog(OperationType.OP_ALTER_CATALOG_PROPS, update.appliedLog);
         }
     }
 
@@ -469,27 +555,29 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
                 // write lock: run them on the snapshot, and apply below only if no other DDL changed it meanwhile.
                 ((ExternalCatalog) catalog).validatePropertiesBeforeUpdateUnlocked(oldProperties, preparedProperties);
             }
-            writeLock();
-            try {
-                if (nameToCatalog.get(catalogName) != catalog
-                        || !oldProperties.equals(catalog.getProperties())) {
-                    // The catalog was replaced or altered after the snapshot: check the current one again.
-                    continue;
+            Map<String, String> validatedUpdates = preparedProperties;
+            CatalogPropertyUpdate update = new CatalogPropertyUpdate();
+            this.<DdlException>withCatalogForMutation(() -> {
+                // A replacement requires fresh validation, not a wait for its unrelated initialization.
+                return nameToCatalog.get(catalogName) == catalog ? catalog : null;
+            }, current -> {
+                if (current != catalog || !oldProperties.equals(current.getProperties())) {
+                    return;
                 }
-                alterCatalogPropsLocked(catalog, preparedProperties, oldProperties);
+                alterCatalogPropsLocked(catalog, validatedUpdates, oldProperties, update);
+            }, () -> journalCatalogPropertyUpdate(update));
+            if (update.appliedLog != null) {
                 return;
-            } finally {
-                writeUnlock();
             }
         }
     }
 
     /**
-     * Journals and applies one ALTER CATALOG ... SET PROPERTIES. The caller holds the write lock and has already
+     * Applies one ALTER CATALOG ... SET PROPERTIES. The caller holds both locks and has already
      * run {@link ExternalCatalog#validatePropertiesBeforeUpdateUnlocked} on these same old properties.
      */
     private void alterCatalogPropsLocked(CatalogIf catalog, Map<String, String> newProperties,
-            Map<String, String> oldProperties) throws DdlException {
+            Map<String, String> oldProperties, CatalogPropertyUpdate update) throws DdlException {
         CatalogLog log = new CatalogLog();
         log.setCatalogId(catalog.getId());
         Map<String, String> loggedProperties = Maps.newHashMap(newProperties);
@@ -505,11 +593,9 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
             loggedProperties.put(CatalogProperty.ENABLE_MAPPING_TIMESTAMP_TZ, "true");
         }
         log.setNewProps(loggedProperties);
-        replayAlterCatalogProps(log, oldProperties, false);
+        applyAlterCatalogProps(log, oldProperties, false, update);
         if (!(catalog instanceof ExternalCatalog)) {
-            // External catalogs journal the committed change from the fenced helper once publication
-            // has happened; non-external catalogs only reach this point on success.
-            Env.getCurrentEnv().getEditLog().logCatalogLog(OperationType.OP_ALTER_CATALOG_PROPS, log);
+            update.appliedLog = log;
         }
     }
 
@@ -878,47 +964,64 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
      */
     public void replayAlterCatalogProps(CatalogLog log, Map<String, String> oldProperties, boolean isReplay)
             throws DdlException {
-        writeLock();
-        try {
-            CatalogIf catalog = idToCatalog.get(log.getCatalogId());
-            if (catalog instanceof LanceExternalCatalog
-                    && hasLanceIdentityKeyChange(catalog.getProperties(), log.getNewProps())) {
-                // Invalidate in-flight snapshots before a tentative mutation, even if validation
-                // rolls it back. A loader outside this lock may have observed the temporary target.
-                ((LanceExternalCatalog) catalog).advanceIndexTargetVersion();
-            }
-            if (catalog instanceof ExternalCatalog) {
-                // The tentative property window (legacy validators mutate the live CatalogProperty
-                // before commit/rollback) must be invisible to a concurrent lazy cache-group
-                // initialization of a sibling engine, or budget creation can observe the candidate
-                // catalog max-weight while another engine's group still pins the committed one.
-                // The lifecycle stripe is reentrant, so nested rollback/removal re-enters safely.
+        CatalogPropertyUpdate update = new CatalogPropertyUpdate();
+        if (isReplay) {
+            withCatalogForMutation(() -> idToCatalog.get(log.getCatalogId()), catalog -> {
+                applyAlterCatalogProps(log, oldProperties, true, update);
+            }, () -> { });
+        } else {
+            // Preserve the legacy direct-call validation contract; live ALTER uses the snapshot path above.
+            writeLock();
+            try {
+                applyAlterCatalogProps(log, oldProperties, false, update);
+            } finally {
                 try {
-                    Env.getCurrentEnv().getExtMetaCacheMgr().withCatalogLifecycleLock(catalog.getId(), () -> {
-                        try {
-                            alterExternalCatalogPropsFenced((ExternalCatalog) catalog, log,
-                                    oldProperties, isReplay);
-                        } catch (DdlException e) {
-                            throw new IllegalStateException(e);
-                        }
-                        return null;
-                    });
-                } catch (IllegalStateException e) {
-                    if (e.getCause() instanceof DdlException) {
-                        throw (DdlException) e.getCause();
-                    }
-                    throw e;
+                    journalCatalogPropertyUpdate(update);
+                } finally {
+                    writeUnlock();
                 }
-            } else {
-                catalog.modifyCatalogProps(log.getNewProps());
             }
-        } finally {
-            writeUnlock();
+        }
+    }
+
+    private void applyAlterCatalogProps(CatalogLog log, Map<String, String> oldProperties, boolean isReplay,
+            CatalogPropertyUpdate update) throws DdlException {
+        CatalogIf catalog = idToCatalog.get(log.getCatalogId());
+        if (catalog instanceof LanceExternalCatalog
+                && hasLanceIdentityKeyChange(catalog.getProperties(), log.getNewProps())) {
+            // Invalidate in-flight snapshots before a tentative mutation, even if validation
+            // rolls it back. A loader outside this lock may have observed the temporary target.
+            ((LanceExternalCatalog) catalog).advanceIndexTargetVersion();
+        }
+        if (catalog instanceof ExternalCatalog) {
+            // The tentative property window (legacy validators mutate the live CatalogProperty
+            // before commit/rollback) must be invisible to a concurrent lazy cache-group
+            // initialization of a sibling engine, or budget creation can observe the candidate
+            // catalog max-weight while another engine's group still pins the committed one.
+            // The lifecycle stripe is reentrant, so nested rollback/removal re-enters safely.
+            try {
+                Env.getCurrentEnv().getExtMetaCacheMgr().withCatalogLifecycleLock(catalog.getId(), () -> {
+                    try {
+                        alterExternalCatalogPropsFenced((ExternalCatalog) catalog, log,
+                                oldProperties, isReplay, update);
+                    } catch (DdlException e) {
+                        throw new IllegalStateException(e);
+                    }
+                    return null;
+                });
+            } catch (IllegalStateException e) {
+                if (e.getCause() instanceof DdlException) {
+                    throw (DdlException) e.getCause();
+                }
+                throw e;
+            }
+        } else {
+            catalog.modifyCatalogProps(log.getNewProps());
         }
     }
 
     private void alterExternalCatalogPropsFenced(ExternalCatalog externalCatalog, CatalogLog log,
-            Map<String, String> oldProperties, boolean isReplay) throws DdlException {
+            Map<String, String> oldProperties, boolean isReplay, CatalogPropertyUpdate update) throws DdlException {
         Map<String, String> newProps = log.getNewProps();
         if (!isReplay) {
             boolean tentativelyMutated = false;
@@ -987,7 +1090,7 @@ public class CatalogMgr implements Writable, GsonPostProcessable {
             if (!isReplay && currentEnv != null) {
                 // Publication has happened once modifyCatalogProps is reached; journal it even if the
                 // reset's own cleanup throws. Pre-publication validation failures never reach here.
-                currentEnv.getEditLog().logCatalogLog(OperationType.OP_ALTER_CATALOG_PROPS, log);
+                update.appliedLog = log;
             }
         }
     }

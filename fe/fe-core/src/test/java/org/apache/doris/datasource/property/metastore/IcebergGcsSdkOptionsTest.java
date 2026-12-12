@@ -17,6 +17,7 @@
 
 package org.apache.doris.datasource.property.metastore;
 
+import org.apache.doris.datasource.property.storage.GCSProperties;
 import org.apache.doris.datasource.property.storage.StorageProperties;
 
 import com.google.auth.oauth2.AccessToken;
@@ -84,8 +85,9 @@ class IcebergGcsSdkOptionsTest {
             Configuration conf = new Configuration(false);
             conf.set("fs.gs.impl", "example.GcsFileSystem");
             properties.toFileIOProperties(ImmutableList.of(), options, conf);
-            Assertions.assertEquals(alias.isEmpty() ? null : SDK_RESOLVER,
+            Assertions.assertEquals(alias.isEmpty() ? null : COMPAT_RESOLVER,
                     options.get(CatalogProperties.FILE_IO_IMPL), key + ": " + alias);
+            Assertions.assertEquals("fixture", options.get(key));
         }
     }
 
@@ -111,10 +113,13 @@ class IcebergGcsSdkOptionsTest {
     @ParameterizedTest
     @ValueSource(strings = {"gs://fixture-bucket/", "gs://another-bucket/", "s3://fixture-bucket/"})
     void honorsOnlyMatchingStorageCredentialOptions(String prefix) throws Exception {
+        Configuration conf = new Configuration(false);
+        conf.set("fs.gs.impl", "com.google.cloud.hadoop.fs.gcs.GoogleHadoopFileSystem");
+        conf.set("fs.gs.auth.type", "COMPUTE_ENGINE");
         try (ResolvingFileIO original = (ResolvingFileIO) CatalogUtil.loadFileIO(COMPAT_RESOLVER,
-                ImmutableMap.of(), new Configuration(false))) {
+                ImmutableMap.of(), conf)) {
             original.setCredentials(ImmutableList.of(StorageCredential.create(prefix,
-                    ImmutableMap.of("gcs.decryption-key", KEY))));
+                    ImmutableMap.of("gcs.decryption-key", KEY, "gcs.oauth2.token", "fixture-token"))));
             try (ResolvingFileIO restored = SerializationUtil.deserializeFromBytes(
                     SerializationUtil.serializeToBytes(original))) {
                 Assertions.assertEquals(LOCATION.startsWith(prefix) ? GCS : HADOOP,
@@ -125,9 +130,12 @@ class IcebergGcsSdkOptionsTest {
 
     @Test
     void restAuthenticationOptionsRetainLegacyHadoop() throws Exception {
+        Configuration conf = new Configuration(false);
+        // This test exercises a configured Hadoop storage identity independently of REST authentication.
+        conf.set("fs.gs.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem");
         try (ResolvingFileIO io = (ResolvingFileIO) CatalogUtil.loadFileIO(COMPAT_RESOLVER,
                 ImmutableMap.of("gcp.auth.credentials-json", "{\"type\":\"service_account\"}"),
-                new Configuration(false))) {
+                conf)) {
             Assertions.assertEquals(HADOOP, io.ioClass(LOCATION).getName());
         }
     }
@@ -184,8 +192,10 @@ class IcebergGcsSdkOptionsTest {
             options.put("gcs.service.host", "http://127.0.0.1:" + server.getAddress().getPort());
             options.put("gcs.decryption-key", KEY);
             options.put("gcs.user-project", "fixture-billing");
+            GCSProperties storage = (GCSProperties) StorageProperties.createPrimary(
+                    ImmutableMap.of("provider", "GCP", "gs.credential_provider_type", "DEFAULT"));
             try (ResolvingFileIO original = (ResolvingFileIO) CatalogUtil.loadFileIO(COMPAT_RESOLVER, options,
-                    new Configuration(false));
+                    storage.getHadoopStorageConfig());
                     ResolvingFileIO io = SerializationUtil.deserializeFromBytes(
                             SerializationUtil.serializeToBytes(original))) {
                 // Fail before any stream/ADC lookup if an incorrect resolver would escape the local fixture.
@@ -253,7 +263,7 @@ class IcebergGcsSdkOptionsTest {
             String bucket = "sdk-config-hmac-" + (alias.isEmpty() ? "default" : alias.contains(".") ? "alias" : "raw");
             String location = "gs://" + bucket + "/metadata.json";
             try (ResolvingFileIO io = (ResolvingFileIO) CatalogUtil.loadFileIO(
-                    options.get(CatalogProperties.FILE_IO_IMPL), options, conf)) {
+                    options.getOrDefault(CatalogProperties.FILE_IO_IMPL, COMPAT_RESOLVER), options, conf)) {
                 // Check the delegate before opening: an incorrect SDK route must not contact a real bucket.
                 Assertions.assertEquals(HADOOP, io.ioClass(location).getName());
                 try (SeekableInputStream input = io.newInputFile(location, content.length).newStream()) {

@@ -26,6 +26,7 @@ import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import org.apache.commons.lang3.StringUtils;
 import org.junit.jupiter.api.Assertions;
@@ -38,6 +39,50 @@ import java.util.Map;
 
 class DatasourcePropertyMaskingTest {
     private static final String MASK = PrintableMap.PASSWORD_MASK;
+
+    @Test
+    void gcsSdkEncryptionKeysAreMaskedInShowAndAudit() {
+        for (String key : ImmutableList.of("gcs.encryption-key", "GCS.DECRYPTION-KEY")) {
+            assertRendered(key, "fixture-csek-value", MASK);
+        }
+        assertRendered("gcs.project-id", "fixture-project", "fixture-project");
+        NeedAuditEncryption audit = () -> true;
+        for (String prefix : ImmutableList.of("CREATE CATALOG masking_catalog PROPERTIES ",
+                "ALTER CATALOG masking_catalog SET PROPERTIES ")) {
+            String masked = audit.geneEncryptionSQL(prefix
+                    + "('gcs.encryption-key'='fixture-write-csek','GCS.DECRYPTION-KEY'='fixture-read-csek',"
+                    + "'gcs.project-id'='fixture-project')");
+            Assertions.assertFalse(masked.contains("fixture-write-csek"), masked);
+            Assertions.assertFalse(masked.contains("fixture-read-csek"), masked);
+            Assertions.assertTrue(masked.contains(MASK), masked);
+            Assertions.assertTrue(masked.contains("fixture-project"), masked);
+        }
+    }
+
+    @Test
+    void googleCredentialJsonRemainsMaskedWithoutTheAdditionalNamePattern() {
+        String previousPattern = Config.datasource_sensitive_property_pattern;
+        try {
+            Config.datasource_sensitive_property_pattern = "(?!)";
+            String json = "{\"type\":\"service_account\",\"private_key\":\"fixture-json-secret\"}";
+            assertRendered("GCP.AUTH.CREDENTIALS-JSON", json, MASK);
+            assertRendered("gcs.oauth2.token", "fixture-oauth-secret", MASK);
+            assertRendered("gcs.project-id", "fixture-project", "fixture-project");
+            NeedAuditEncryption audit = () -> true;
+            for (String prefix : ImmutableList.of("CREATE CATALOG masking_catalog PROPERTIES ",
+                    "ALTER CATALOG masking_catalog SET PROPERTIES ")) {
+                String masked = audit.geneEncryptionSQL(prefix
+                        + "('gcp.auth.credentials-json'='" + json
+                        + "','gcs.oauth2.token'='fixture-oauth-secret','gcs.project-id'='fixture-project')");
+                Assertions.assertFalse(masked.contains("fixture-json-secret"), masked);
+                Assertions.assertFalse(masked.contains("fixture-oauth-secret"), masked);
+                Assertions.assertTrue(masked.contains(MASK), masked);
+                Assertions.assertTrue(masked.contains("fixture-project"), masked);
+            }
+        } finally {
+            Config.datasource_sensitive_property_pattern = previousPattern;
+        }
+    }
 
     private void assertRendered(String key, String value, String expected) {
         Map<String, String> properties = ImmutableMap.of(key, value);

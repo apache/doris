@@ -86,8 +86,14 @@ class IcebergScannerClassLoaderIT {
             Object io = resolver.getConstructor().newInstance();
             try {
                 Class<?> confType = Class.forName("org.apache.hadoop.conf.Configuration", true, loaders.parent);
+                Object configuration = confType.getConstructor(boolean.class).newInstance(false);
+                // Keep this package/loader check on the Hadoop branch with an explicit storage identity.
+                confType.getMethod("set", String.class, String.class).invoke(configuration,
+                        "fs.gs.impl", "com.google.cloud.hadoop.fs.gcs.GoogleHadoopFileSystem");
+                confType.getMethod("set", String.class, String.class).invoke(configuration,
+                        "fs.gs.auth.type", "COMPUTE_ENGINE");
                 resolver.getMethod("setConf", confType)
-                        .invoke(io, confType.getConstructor(boolean.class).newInstance(false));
+                        .invoke(io, configuration);
                 resolver.getMethod("initialize", Map.class).invoke(io, Collections.emptyMap());
                 Class<?> serialization = Class.forName(
                         "org.apache.iceberg.util.SerializationUtil", true, loaders.parent);

@@ -308,15 +308,13 @@ public abstract class AbstractIcebergProperties extends MetastoreProperties {
             Map<String, String> fileIOProperties, Configuration conf) {
         boolean rest = IcebergExternalCatalog.ICEBERG_REST.equals(getIcebergCatalogType());
         String ioImpl = fileIOProperties.get(CatalogProperties.FILE_IO_IMPL);
-        if (!ResolvingFileIO.class.getName().equals(ioImpl) && !(rest && ioImpl == null)) {
+        // Leave an absent REST choice unset: injecting a client value would override server defaults.
+        if (!ResolvingFileIO.class.getName().equals(ioImpl)) {
             return;
         }
-        if (rest && ((IcebergRestProperties) this).isIcebergRestVendedCredentialsEnabled()) {
-            return;
-        }
-        // SDK storage options (including encryption and billing) must retain their native semantics.
-        // REST-only gcp.auth.* options do not select a storage identity.
-        if (NativeGcsResolvingFileIO.hasSdkGcsProperties(fileIOProperties)) {
+        if (rest) {
+            // Table-load credentials arrive after catalog initialization and must be validated at their scope.
+            fileIOProperties.put(CatalogProperties.FILE_IO_IMPL, NativeGcsResolvingFileIO.class.getName());
             return;
         }
         AbstractS3CompatibleProperties s3Target = null;

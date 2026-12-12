@@ -68,8 +68,8 @@ class IcebergRestGcsFileIOTest {
         Map<String, String> options = new HashMap<>(properties.getIcebergRestCatalogProperties());
         Configuration configuration = new Configuration(false);
         properties.toFileIOProperties(ImmutableList.of(StorageProperties.createPrimary(raw)), options, configuration);
-        // The presence of iceberg-gcp must not replace an explicitly configured HMAC identity with ADC.
-        Assertions.assertEquals(GCS_RESOLVER, options.get(CatalogProperties.FILE_IO_IMPL));
+        // Keep server defaults eligible while carrying the HMAC identity into the eventual FileIO builder.
+        Assertions.assertNull(options.get(CatalogProperties.FILE_IO_IMPL));
         Assertions.assertEquals("org.apache.hadoop.fs.s3a.S3AFileSystem", configuration.get("fs.gs.impl"));
         Assertions.assertEquals("test-access-key", configuration.get("fs.s3a.access.key"));
     }
@@ -85,7 +85,7 @@ class IcebergRestGcsFileIOTest {
         Map<String, String> options = new HashMap<>(raw);
         options.putAll(properties.getIcebergRestCatalogProperties());
         properties.toFileIOProperties(ImmutableList.of(), options, new Configuration(false));
-        Assertions.assertEquals(GCS_RESOLVER, options.get(CatalogProperties.FILE_IO_IMPL));
+        Assertions.assertEquals(ioProperty.isEmpty() ? null : GCS_RESOLVER, options.get(CatalogProperties.FILE_IO_IMPL));
     }
 
     @ParameterizedTest
@@ -101,11 +101,11 @@ class IcebergRestGcsFileIOTest {
     }
 
     @Test
-    void doesNotChangeNonGcsDefaults() {
+    void restDefaultDefersFileIOChoiceUntilServerConfiguration() {
         IcebergRestProperties properties = properties(ImmutableMap.of());
         Map<String, String> options = new HashMap<>(properties.getIcebergRestCatalogProperties());
         properties.toFileIOProperties(ImmutableList.of(), options, new Configuration(false));
-        Assertions.assertFalse(options.containsKey(CatalogProperties.FILE_IO_IMPL));
+        Assertions.assertNull(options.get(CatalogProperties.FILE_IO_IMPL));
     }
 
     @ParameterizedTest
@@ -150,7 +150,7 @@ class IcebergRestGcsFileIOTest {
             configuration.setInt("fs.s3a.attempts.maximum", 1);
             configuration.set("fs.s3a.bucket.probe", "0");
             String ioImpl = options.getOrDefault(CatalogProperties.FILE_IO_IMPL,
-                    "org.apache.iceberg.io.ResolvingFileIO");
+                    GCS_RESOLVER);
             try (FileIO io = CatalogUtil.loadFileIO(ioImpl, options, configuration)) {
                 // Check the delegate before opening so an incorrect route cannot escape the local fixture.
                 Assertions.assertEquals("org.apache.iceberg.hadoop.HadoopFileIO",
@@ -182,11 +182,7 @@ class IcebergRestGcsFileIOTest {
         Map<String, String> options = new HashMap<>(raw);
         options.putAll(properties.getIcebergRestCatalogProperties());
         properties.toFileIOProperties(ImmutableList.of(), options, new Configuration(false));
-        if (ioProperty.isEmpty()) {
-            Assertions.assertFalse(options.containsKey(CatalogProperties.FILE_IO_IMPL));
-        } else {
-            Assertions.assertEquals("org.apache.iceberg.io.ResolvingFileIO", options.get(CatalogProperties.FILE_IO_IMPL));
-        }
+        Assertions.assertEquals(ioProperty.isEmpty() ? null : GCS_RESOLVER, options.get(CatalogProperties.FILE_IO_IMPL));
     }
 
     @Test
