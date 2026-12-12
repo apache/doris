@@ -72,9 +72,11 @@
 #include "exprs/vliteral.h"
 #include "exprs/vmatch_predicate.h"
 #include "exprs/vslot_ref.h"
-#include "io/cache/cached_remote_file_reader.h"
 #include "io/fs/file_reader.h"
+#include "io/fs/read_ahead_io_resources.h"
+#include "io/fs/read_ahead_metrics.h"
 #include "io/io_common.h"
+#include "runtime/exec_env.h"
 #include "runtime/query_context.h"
 #include "runtime/runtime_predicate.h"
 #include "runtime/runtime_state.h"
@@ -103,6 +105,8 @@
 #include "storage/predicate/like_column_predicate.h"
 #include "storage/predicate/shared_predicate.h"
 #include "storage/schema.h"
+#include "storage/segment/column_read_ahead.h"
+#include "storage/segment/column_read_ahead_controller.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/column_reader_cache.h"
 #include "storage/segment/condition_cache.h"
@@ -398,6 +402,16 @@ Status SegmentIterator::_init_impl(const StorageReadOptions& opts) {
     SCOPED_RAW_TIMER(&_opts.stats->segment_iterator_init_timer_ns);
     _inited = true;
     _file_reader = _segment->_file_reader;
+    if (_opts.io_ctx.query_read_ahead != nullptr &&
+        _opts.io_ctx.reader_type == ReaderType::READER_QUERY) {
+        if (_opts.stats->read_ahead_stats == nullptr) {
+            _opts.stats->read_ahead_stats = std::make_shared<io::ReadAheadStatistics>();
+        }
+        auto probe = _opts.use_page_cache ? make_storage_page_cache_probe(_file_reader)
+                                          : io::ReadAheadPageCacheProbe {};
+        _opts.file_read_ahead = io::FileReadAheadResources::create(
+                _file_reader, _opts.io_ctx, _opts.stats->read_ahead_stats, std::move(probe));
+    }
     _col_predicates.clear();
 
     for (const auto& predicate : opts.column_predicates) {
@@ -606,6 +620,8 @@ Status SegmentIterator::_lazy_init(Block* block) {
     _count_emit_shortcut = _should_engage_count_emit_shortcut(block);
     if (_count_emit_shortcut) {
         _count_emit_rows_remaining = _row_bitmap_cardinality;
+    } else {
+        _prepare_scan_read_ahead();
     }
 
     return Status::OK();
@@ -696,6 +712,47 @@ void SegmentIterator::_init_segment_prefetchers() {
                 }
             }
         }
+    }
+}
+
+void SegmentIterator::_prepare_scan_read_ahead() {
+    if (_opts.file_read_ahead == nullptr || _row_bitmap.isEmpty()) {
+        return;
+    }
+    const auto prepare_columns = [&](const auto& column_ids, ColumnReadAheadRole role) {
+        for (ColumnId cid : column_ids) {
+            DORIS_CHECK_LT(cid, _column_iterators.size());
+            if (_no_need_read_key_data_eligible(cid) || !_need_read_data(cid)) {
+                continue;
+            }
+            auto* column_iterator = _column_iterators[cid].get();
+            DORIS_CHECK(column_iterator != nullptr);
+            const ScanReadAheadHint request {
+                    .candidate_rows = &_row_bitmap,
+                    .role = role,
+                    .reverse = _opts.read_orderby_key_reverse,
+            };
+            const auto status = column_iterator->prepare_read_ahead(request);
+            if (!status.ok()) {
+                LOG_EVERY_N(WARNING, 100)
+                        << "failed to prepare column read-ahead; use the original read path: "
+                        << status;
+            }
+        }
+    };
+
+    const bool need_predicate_eval = _is_need_vec_eval || _is_need_short_eval;
+    if (need_predicate_eval) {
+        prepare_columns(_predicate_column_ids, ColumnReadAheadRole::EAGER);
+        prepare_columns(_non_predicate_column_ids, ColumnReadAheadRole::LAZY);
+    } else if (_is_need_expr_eval) {
+        prepare_columns(_predicate_column_ids, ColumnReadAheadRole::EAGER);
+    }
+
+    if (need_predicate_eval || _is_need_expr_eval) {
+        prepare_columns(_non_predicate_columns, ColumnReadAheadRole::LAZY);
+    } else {
+        prepare_columns(_predicate_column_ids, ColumnReadAheadRole::EAGER);
     }
 }
 
@@ -799,6 +856,7 @@ Status SegmentIterator::_prepare_seek(const StorageReadOptions::KeyRange& key_ra
                     .file_reader = _file_reader.get(),
                     .stats = _opts.stats,
                     .io_ctx = _opts.io_ctx,
+                    .file_read_ahead = _opts.file_read_ahead,
             };
             RETURN_IF_ERROR(_column_iterators[cid]->init(iter_opts));
         }
@@ -2094,6 +2152,7 @@ Status SegmentIterator::_init_return_column_iterators(uint64_t* total_raw_bytes)
                     .file_reader = _file_reader.get(),
                     .stats = _opts.stats,
                     .io_ctx = _opts.io_ctx,
+                    .file_read_ahead = _opts.file_read_ahead,
             };
             RETURN_IF_ERROR(_column_iterators[cid]->init(iter_opts));
             if (hint != nullptr) {
@@ -3787,6 +3846,7 @@ Status SegmentIterator::_construct_compound_expr_context() {
             .file_reader = _file_reader.get(),
             .stats = _opts.stats,
             .io_ctx = _opts.io_ctx,
+            .file_read_ahead = _opts.file_read_ahead,
     };
     auto inverted_index_context = std::make_shared<IndexExecContext>(
             _schema->column_ids(), _index_iterators, _storage_name_and_type,
@@ -3839,6 +3899,7 @@ Status SegmentIterator::_apply_expr_zonemap_to_row_ranges(const VExprContextSPtr
             .file_reader = _file_reader.get(),
             .stats = _opts.stats,
             .io_ctx = _opts.io_ctx,
+            .file_read_ahead = _opts.file_read_ahead,
     };
     for (const auto& [slot_index, slot_conjuncts] : ctxs_by_slot) {
         if (cast_set<size_t>(slot_index) >= _schema->num_column_ids()) {

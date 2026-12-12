@@ -36,6 +36,7 @@
 #include "cpp/obj-storage/client/obj_storage_client.h"
 #include "io/cache/block_file_cache.h"
 #include "io/fs/err_utils.h"
+#include "io/fs/read_io_trace.h"
 #include "io/io_common.h"
 #include "io/object_storage/obj_storage_client_holder.h"
 #include "runtime/file_scan_profile.h"
@@ -128,7 +129,7 @@ Status ObjStorageFileReader::close() {
 }
 
 Status ObjStorageFileReader::read_at_impl(size_t offset, Slice result, size_t* bytes_read,
-                                          const IOContext* /*io_ctx*/) {
+                                          const IOContext* io_ctx) {
     DCHECK(!closed());
     if (offset > _file_size) {
         return Status::InternalError(
@@ -183,10 +184,29 @@ Status ObjStorageFileReader::read_at_impl(size_t offset, Slice result, size_t* b
         }
         *bytes_read = 0;
         s3_file_reader_read_counter << 1;
+        const uint64_t trace_id = ReadIOTrace::next_id();
+        const int64_t trace_start_ns = trace_id != 0 ? MonotonicNanos() : 0;
         // clang-format off
         auto resp = client->get_object( { .bucket = _bucket, .key = _key, },
                 to, offset, bytes_req, bytes_read);
         // clang-format on
+        if (trace_id != 0) {
+            ReadIOTrace::record(
+                    {.event = "s3_get",
+                     .context = io_ctx,
+                     .file = _path.native(),
+                     .id = trace_id,
+                     .parent_id = io_ctx != nullptr ? io_ctx->read_trace_id : 0,
+                     .offset = offset,
+                     .size = bytes_req,
+                     .start_ns = trace_start_ns,
+                     .bytes = *bytes_read,
+                     .status = resp.status.code,
+                     .attempt = retry_count,
+                     .outcome = resp.status.code == ErrorCode::OK && *bytes_read == bytes_req
+                                        ? "success"
+                                        : "failed_or_short"});
+        }
         _read_stats.total_get_request_counter++;
         if (resp.status.code != ErrorCode::OK) {
             if (resp.http_code ==
