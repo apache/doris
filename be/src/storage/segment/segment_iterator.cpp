@@ -795,7 +795,9 @@ Status SegmentIterator::_get_row_ranges_by_keys() {
         return Status::OK();
     }
 
-    RowRanges result_ranges;
+    // Union ordinals directly: rebuilding RowRanges for each disjoint point copies
+    // 0 + 1 + ... + (N-1) intervals. Bitmap union also accepts overlapping/unsorted keys.
+    roaring::Roaring result_bitmap;
     for (auto& key_range : _opts.key_ranges) {
         rowid_t lower_rowid = 0;
         rowid_t upper_rowid = num_rows();
@@ -811,11 +813,10 @@ Status SegmentIterator::_get_row_ranges_by_keys() {
             RETURN_IF_ERROR(_lookup_ordinal(*key_range.lower_key, key_range.include_lower,
                                             upper_rowid, &lower_rowid));
         }
-        auto row_range = RowRanges::create_single(lower_rowid, upper_rowid);
-        RowRanges::ranges_union(result_ranges, row_range, &result_ranges);
+        result_bitmap.addRange(lower_rowid, upper_rowid);
     }
     size_t pre_size = _row_bitmap.cardinality();
-    _row_bitmap &= RowRanges::ranges_to_roaring(result_ranges);
+    _row_bitmap &= result_bitmap;
     _opts.stats->rows_key_range_filtered += (pre_size - _row_bitmap.cardinality());
 
     return Status::OK();

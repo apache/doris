@@ -1443,13 +1443,10 @@ public class OlapScanNode extends ScanNode {
             schema.indexDesc.add(tIndex);
         }
 
-        // ZORDER readers skip lexical key seeks. Publishing keys could discard an IN filter
-        // after prefix intersection, e.g. IN ('abc1', 'zzz') AND starts_with(k, 'abc').
-        // Shared-nothing rollups omit DataSortInfo and can retain lexical seek keys.
-        // Cloud rollups may inherit ZORDER; BE must still inspect captured rowsets
-        // and retain row filters when prefix ranges are inferred.
-        if ((selectedIndexId == olapTable.getBaseIndexId() && olapTable.isZOrderSort())
-                || olapTable.getBaseSchema().stream().anyMatch(Column::isClusterKey)) {
+        // Cloud rollups and recreated shared-nothing rollups can inherit ZORDER. The
+        // catalog has no per-index physical sort marker, so table-level ZORDER cannot
+        // establish that a selected rollup supports lexical seeks.
+        if (omitsSeekKeys()) {
             schema.keyColumnNames.clear();
             schema.keyColumnTypes.clear();
         }
@@ -1892,10 +1889,17 @@ public class OlapScanNode extends ScanNode {
         );
     }
 
+    private boolean omitsSeekKeys() {
+        return olapTable.isZOrderSort() || olapTable.getBaseSchema().stream().anyMatch(Column::isClusterKey);
+    }
+
     private void normalizeSchema(TNormalizedOlapScanNode normalizedOlapScanNode) {
         List<Column> columns = selectedIndexId == -1
                 ? olapTable.getBaseSchema() : olapTable.getSchemaByIndexId(selectedIndexId);
-        List<Column> keyColumns = columns.stream().filter(Column::isKey).collect(Collectors.toList());
+        // Match the wire seek policy. In particular, empty ZORDER keys change the digest
+        // from old plans that could cache an aggregate after dropping an exact row filter.
+        List<Column> keyColumns = omitsSeekKeys() ? Collections.emptyList()
+                : columns.stream().filter(Column::isKey).collect(Collectors.toList());
 
         normalizedOlapScanNode.setKeyColumnNames(
                 keyColumns.stream()

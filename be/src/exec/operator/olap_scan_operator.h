@@ -164,8 +164,7 @@ private:
     std::shared_ptr<ScanKeyMemory> _scan_key_memory;
     std::vector<std::unique_ptr<doris::OlapScanRange>> _cond_ranges;
     OlapScanKeys _scan_keys;
-    // Prefix intersections may make previously inexact scan keys exact. Keep independent row
-    // filters because legacy plans can describe keys that the physical reader does not seek.
+    // Enables accounting for native scan-key owners created after prefix intersection.
     bool _has_string_prefix_range = false;
     // If column id in this set, indicate that we need to read data after index filtering
     std::set<int32_t> _output_column_ids;

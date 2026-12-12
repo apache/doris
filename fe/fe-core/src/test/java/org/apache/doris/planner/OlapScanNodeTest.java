@@ -59,6 +59,7 @@ import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.system.Backend;
+import org.apache.doris.thrift.TNormalizedOlapScanNode;
 import org.apache.doris.thrift.TOlapScanNode;
 import org.apache.doris.thrift.TPaloScanRange;
 import org.apache.doris.thrift.TPartitionBoundary;
@@ -91,7 +92,7 @@ import java.util.stream.Collectors;
 
 public class OlapScanNodeTest {
     @Test
-    public void testRestoredZOrderBaseAndLexicalRollupScanKeys() {
+    public void testRestoredZOrderScanAndCacheKeys() throws Exception {
         for (TSortType sortType : List.of(TSortType.LEXICAL, TSortType.ZORDER)) {
             Column k1 = new Column("k1", Type.INT, true, null, false, null, "");
             Column k2 = new Column("k2", Type.INT, true, null, false, null, "");
@@ -102,8 +103,8 @@ public class OlapScanNodeTest {
             table.setBaseIndexId(10L);
             table.setIndexMeta(10L, "prefix_keys", base, 0, 0, (short) 2,
                     TStorageType.COLUMN, KeysType.DUP_KEYS);
-            // RollupJobV2 omits DataSortInfo for replica creation: this is lexical,
-            // independently of the base layout. Both integer keys are valid for old ZORDER.
+            // Rollup physical layout is not recorded in catalog index metadata. It can
+            // inherit table-level ZORDER during cloud creation or partition recreation.
             table.setIndexMeta(20L, "lexical_rollup", rollup, 0, 0, (short) 2,
                     TStorageType.COLUMN, KeysType.DUP_KEYS);
             TableProperty properties = new TableProperty(Maps.newHashMap(ImmutableMap.of(
@@ -120,7 +121,21 @@ public class OlapScanNodeTest {
                 scan.toThrift(plan);
                 TOlapScanNode node = plan.getOlapScanNode();
                 Assertions.assertEquals(2, node.getColumnsDescSize());
-                if (sortType == TSortType.ZORDER && selectedIndex == 10L) {
+                TNormalizedOlapScanNode normalized = new TNormalizedOlapScanNode();
+                var normalize = OlapScanNode.class.getDeclaredMethod("normalizeSchema", TNormalizedOlapScanNode.class);
+                normalize.setAccessible(true);
+                normalize.invoke(scan, normalized);
+                Assertions.assertEquals(node.getKeyColumnName(), normalized.getKeyColumnNames());
+                Assertions.assertEquals(node.getKeyColumnType(), normalized.getKeyColumnTypes());
+                TNormalizedOlapScanNode legacy = new TNormalizedOlapScanNode();
+                legacy.setKeyColumnNames(selectedIndex == 10L ? List.of("k1", "k2") : List.of("k2", "k1"));
+                legacy.setKeyColumnTypes(List.of(TPrimitiveType.INT, TPrimitiveType.INT));
+                if (sortType == TSortType.ZORDER) {
+                    Assertions.assertNotEquals(legacy, normalized);
+                } else {
+                    Assertions.assertEquals(legacy, normalized);
+                }
+                if (sortType == TSortType.ZORDER) {
                     Assertions.assertTrue(node.getKeyColumnName().isEmpty());
                     Assertions.assertTrue(node.getKeyColumnType().isEmpty());
                 } else {

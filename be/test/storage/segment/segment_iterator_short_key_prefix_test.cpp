@@ -178,7 +178,7 @@ class SegmentIteratorShortKeyPrefixLegacyPlanTest
         : public SegmentIteratorShortKeyPrefixTest,
           public testing::WithParamInterface<std::tuple<SortType, bool, bool, bool, bool>> {
 protected:
-    void check_plan(bool split_scanners);
+    void check_plan(bool split_scanners, bool with_prefix = true);
 
     Status build_legacy_segment(SortType sort_type) {
         TabletSchemaPB pb;
@@ -234,7 +234,8 @@ protected:
     }
 };
 
-void SegmentIteratorShortKeyPrefixLegacyPlanTest::check_plan(bool split_scanners) {
+void SegmentIteratorShortKeyPrefixLegacyPlanTest::check_plan(bool split_scanners,
+                                                             bool with_prefix) {
     const auto [sort_type, empty_keys, like, prefix_first, function_pushdown] = GetParam();
     ASSERT_TRUE(build_legacy_segment(sort_type).ok());
     ASSERT_EQ(_schema->sort_type(), sort_type);
@@ -337,6 +338,11 @@ void SegmentIteratorShortKeyPrefixLegacyPlanTest::check_plan(bool split_scanners
     if (split_scanners) {
         in_values.push_back(Field::create_field<TYPE_VARCHAR>("abc2"));
     }
+    if (!with_prefix) {
+        // Two points fit the cap without any inferred prefix. An old FE can send
+        // this exact IN list for physical ZORDER, which must still use one scanner.
+        in_values.erase(in_values.begin() + 1);
+    }
     auto in = make_in(0, std::move(in_values));
     auto k2 = make_in(1, {Field::create_field<TYPE_INT>(0)});
     auto id = make_in(2, {Field::create_field<TYPE_INT>(0)});
@@ -344,13 +350,28 @@ void SegmentIteratorShortKeyPrefixLegacyPlanTest::check_plan(bool split_scanners
     if (!split_scanners) {
         contexts.push_back(id);
     }
-    contexts.insert(prefix_first ? contexts.begin() : contexts.end(), prefix_context);
+    if (with_prefix) {
+        contexts.insert(prefix_first ? contexts.begin() : contexts.end(), prefix_context);
+    }
     for (const auto& ctx : contexts) {
         auto status = ctx->prepare(&state, row_desc);
         ASSERT_TRUE(status.ok()) << status;
         status = ctx->open(&state);
         ASSERT_TRUE(status.ok()) << status;
     }
+    auto meta = std::make_shared<RowsetMeta>();
+    meta->set_version(Version(1, 1));
+    meta->set_num_rows(4);
+    meta->set_num_segments(1);
+    meta->set_total_disk_size(int64_t(2) << 30);
+    UniqueRowsetIdGenerator ids(UniqueId::gen_uid());
+    meta->set_rowset_id(ids.next_id());
+    auto rowset = std::make_shared<BetaRowset>(_schema, meta, _dir.path().string());
+    RowsetReaderSharedPtr reader;
+    ASSERT_TRUE(rowset->create_reader(&reader).ok());
+    // Production captures the physical source before normalizing/removing predicates.
+    local->_read_sources.resize(1);
+    local->_read_sources[0].rs_splits.emplace_back(std::move(reader));
     local->_conjuncts = contexts;
     ASSERT_TRUE(local->_normalize_conjuncts(&state).ok());
     ASSERT_FALSE(local->_eos);
@@ -398,11 +419,6 @@ void SegmentIteratorShortKeyPrefixLegacyPlanTest::check_plan(bool split_scanners
         // A 2 GiB footprint crosses the real default key-partitioning threshold without
         // allocating a large segment. Each scanner gets the same captured read source.
         StorageEngine engine(EngineOptions {});
-        auto meta = std::make_shared<RowsetMeta>();
-        meta->set_version(Version(1, 1));
-        meta->set_num_rows(4);
-        meta->set_num_segments(1);
-        meta->set_total_disk_size(int64_t(2) << 30);
         // The latest tablet schema alone is not proof about every captured rowset.
         TabletSchemaPB latest_pb;
         _schema->to_schema_pb(&latest_pb);
@@ -412,14 +428,7 @@ void SegmentIteratorShortKeyPrefixLegacyPlanTest::check_plan(bool split_scanners
         auto tablet_meta = std::make_shared<TabletMeta>(latest_schema);
         ASSERT_TRUE(tablet_meta->add_rs_meta(meta).ok());
         auto tablet = std::make_shared<Tablet>(engine, tablet_meta, nullptr);
-        UniqueRowsetIdGenerator ids(UniqueId::gen_uid());
-        meta->set_rowset_id(ids.next_id());
-        auto rowset = std::make_shared<BetaRowset>(_schema, meta, _dir.path().string());
-        RowsetReaderSharedPtr reader;
-        ASSERT_TRUE(rowset->create_reader(&reader).ok());
         local->_tablets.push_back({tablet, 1});
-        local->_read_sources.resize(1);
-        local->_read_sources[0].rs_splits.emplace_back(std::move(reader));
         auto range = std::make_unique<TPaloScanRange>();
         range->__set_tablet_id(tablet->tablet_id());
         range->__set_version("1");
@@ -458,6 +467,16 @@ void SegmentIteratorShortKeyPrefixLegacyPlanTest::check_plan(bool split_scanners
     }
     for (int slot_index : split_scanners ? std::vector<int> {0} : std::vector<int> {0, 2}) {
         auto found = local->_slot_id_to_predicates.find(tuple->slots()[slot_index]->id());
+        if (!empty_keys && sort_type == SortType::LEXICAL) {
+            // The exact IN is subsumed; a pushed-down LIKE is not a seek bound
+            // and may still need this column's predicate list.
+            if (found != local->_slot_id_to_predicates.end()) {
+                EXPECT_TRUE(std::none_of(
+                        found->second.begin(), found->second.end(),
+                        [](const auto& pred) { return pred->type() == PredicateType::IN_LIST; }));
+            }
+            continue;
+        }
         ASSERT_NE(found, local->_slot_id_to_predicates.end());
         EXPECT_TRUE(std::any_of(found->second.begin(), found->second.end(), [](const auto& pred) {
             return pred->type() == PredicateType::IN_LIST;
@@ -473,10 +492,41 @@ TEST_P(SegmentIteratorShortKeyPrefixLegacyPlanTest, ScannerPartitionsReturnEachR
     ASSERT_NO_FATAL_FAILURE(check_plan(true));
 }
 
+TEST_P(SegmentIteratorShortKeyPrefixLegacyPlanTest, ScannerPartitionsWithoutInferredPrefix) {
+    ASSERT_NO_FATAL_FAILURE(check_plan(true, false));
+}
+
 INSTANTIATE_TEST_SUITE_P(LayoutAndPlan, SegmentIteratorShortKeyPrefixLegacyPlanTest,
                          testing::Combine(testing::Values(SortType::LEXICAL, SortType::ZORDER),
                                           testing::Bool(), testing::Bool(), testing::Bool(),
                                           testing::Bool()));
+
+TEST_F(SegmentIteratorShortKeyPrefixTest, DisjointUnsortedPointRanges) {
+    ASSERT_TRUE(build_segment().ok());
+    OlapReaderStatistics stats;
+    StorageReadOptions options(stats);
+    std::vector<std::unique_ptr<RowCursor>> cursors;
+    // Descending order prevents relying on planner order; adjacent and repeated
+    // ranges check union semantics in addition to 1024 alternating singleton rows.
+    std::vector<int32_t> expected;
+    for (int rid = 2046; rid >= 0; rid -= 2) {
+        auto key = std::make_unique<RowCursor>();
+        const auto prefix = rid < 1024 ? "aaa" : "abc";
+        ASSERT_TRUE(key->init_scan_key(_schema,
+                                       {Field::create_field<TYPE_VARCHAR>(
+                                               prefix + std::to_string(10000000 + rid) + "tail")})
+                            .ok());
+        options.key_ranges.emplace_back(key.get(), true, key.get(), true);
+        cursors.push_back(std::move(key));
+        expected.push_back(rid);
+    }
+    options.key_ranges.push_back(options.key_ranges.front());
+    std::sort(expected.begin(), expected.end());
+    std::vector<int32_t> actual;
+    ASSERT_TRUE(scan(options, actual).ok());
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(stats.rows_key_range_filtered, 4096 - expected.size());
+}
 
 TEST_F(SegmentIteratorShortKeyPrefixTest, LegacyZOrderRequiresInPredicateWhenSeeksAreSkipped) {
     ASSERT_TRUE(build_segment(SortType::ZORDER).ok());

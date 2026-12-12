@@ -848,6 +848,14 @@ bool OlapScanLocalState::_use_scan_parallelism_by_per_segment() {
                                [](const auto& ctx) { return is_match_expr(ctx->root()); });
 }
 
+// A source can contain old ZORDER rowsets even when the latest tablet schema is lexical.
+// Those readers ignore key bounds, so they need row filters and cannot be partitioned by key.
+static bool source_supports_key_seek(const TabletReadSource& source) {
+    return std::all_of(source.rs_splits.begin(), source.rs_splits.end(), [](const auto& split) {
+        return split.rs_reader->rowset()->tablet_schema()->sort_type() == SortType::LEXICAL;
+    });
+}
+
 Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
     if (_scan_ranges.empty()) {
         _eos = true;
@@ -1053,18 +1061,10 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
                     std::max(1, (int)(_tablets[scan_range_idx].tablet->tablet_footprint() /
                                       (config::doris_scan_range_max_mb << 20)));
         }
-        // A prefix intersection can reduce an over-budget IN set to multiple exact keys.
-        // ZORDER rowsets ignore lexical seek bounds, so splitting those keys would give
-        // each scanner the same full source (e.g. abc1/abc2 would each be returned twice).
-        // Check captured rowset schemas, not just the tablet's latest schema. Rowid-based
-        // parallel scanners above already own disjoint physical ranges.
-        const bool split_by_key =
-                !_has_string_prefix_range ||
-                std::all_of(_read_sources[scan_range_idx].rs_splits.begin(),
-                            _read_sources[scan_range_idx].rs_splits.end(), [](const auto& split) {
-                                return split.rs_reader->rowset()->tablet_schema()->sort_type() ==
-                                       SortType::LEXICAL;
-                            });
+        // Old FE plans can send multiple points without any prefix expression. ZORDER
+        // ignores those seeks, so every key-partitioned scanner would read the same rows.
+        // Rowid-based parallel scanners above already own disjoint physical ranges.
+        const bool split_by_key = source_supports_key_seek(_read_sources[scan_range_idx]);
         int64_t ranges_per_scanner =
                 split_by_key ? std::max(1, (int)ranges->size() /
                                                    std::min(scanners_per_tablet,
@@ -1578,10 +1578,11 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
                     },
                     value_range));
 
-            // Old FE plans can send keys for ZORDER readers, which skip lexical seeks.
-            // IN('abc1','zzz') exceeds budget 1 until a prefix intersection leaves {'abc1'}.
-            // Keep all row filters after inference: that point can also unlock later key columns.
-            if (key_to_erase.has_value() && !_has_string_prefix_range) {
+            // Only physical lexical readers enforce exact scan keys. Keeping the same
+            // filters there would eagerly read wide keys before selective residual filters;
+            // ZORDER must retain them because its readers skip lexical seeks altogether.
+            if (key_to_erase.has_value() &&
+                std::all_of(_read_sources.begin(), _read_sources.end(), source_supports_key_seek)) {
                 _slot_id_to_value_range.erase(*key_to_erase);
 
                 // Determine which predicates are subsumed by the scan key range and can

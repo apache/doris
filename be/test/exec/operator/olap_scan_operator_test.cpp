@@ -1315,7 +1315,7 @@ TEST_F(OlapScanPrefixRangeTest, IntersectionsPreserveNecessaryNotSufficientSeman
     EXPECT_TRUE(range().is_empty_value_range());
 }
 
-TEST_F(OlapScanPrefixRangeTest, ScanKeepsInPredicateAcrossPrefixBudgetBoundary) {
+TEST_F(OlapScanPrefixRangeTest, LexicalSeekSubsumesInPredicateAcrossPrefixBudgetBoundary) {
     _parent->_max_scan_key_num = 1;
     for (auto keys_type : {TKeysType::DUP_KEYS, TKeysType::AGG_KEYS, TKeysType::UNIQUE_KEYS}) {
         _parent->_olap_scan_node.__set_keyType(keys_type);
@@ -1348,6 +1348,11 @@ TEST_F(OlapScanPrefixRangeTest, ScanKeepsInPredicateAcrossPrefixBudgetBoundary) 
                 ASSERT_TRUE(normalize(function(name, pattern)).ok());
                 ASSERT_EQ(range().get_fixed_value_size(), seekable ? 1 : 2);
                 ASSERT_TRUE(_local->_build_key_ranges_and_filters().ok());
+                if (seekable) {
+                    EXPECT_EQ(_local->_slot_id_to_predicates.count(_slot->id()), 0);
+                    EXPECT_EQ(_local->_scan_keys.size(), 1);
+                    continue;
+                }
                 const auto& predicates = _local->_slot_id_to_predicates.at(_slot->id());
                 ASSERT_EQ(predicates.size(), 1);
                 EXPECT_EQ(predicates.front(), in);
@@ -1506,6 +1511,37 @@ TEST_F(OlapScanPrefixRangeTest, CompoundKeysRequireFixedLeftPrefix) {
     ASSERT_EQ(keys.size(), 1);
     EXPECT_EQ(keys[0]->begin_scan_range.size(), 1);
     EXPECT_EQ(keys[0]->end_scan_range.size(), 1);
+}
+
+TEST_F(OlapScanPrefixRangeTest, UnreachedPrefixDoesNotRetainExactLeadingRange) {
+    _parent->_olap_scan_node.__set_key_column_name({"v", "k"});
+    _parent->_olap_scan_node.__set_key_column_type(
+            {TPrimitiveType::VARCHAR, TPrimitiveType::VARCHAR});
+    auto* leading_slot = _parent->_output_tuple_desc->slots()[2];
+    auto& leading = std::get<ColumnValueRange<TYPE_VARCHAR>>(
+            _local->_slot_id_to_value_range.at(leading_slot->id()));
+    const std::string lower(60000, 'a');
+    const std::string upper(60000, 'z');
+    ASSERT_TRUE(leading.add_range(SQLFilterOp::FILTER_LARGER_OR_EQUAL, lower).ok());
+    ASSERT_TRUE(leading.add_range(SQLFilterOp::FILTER_LESS, upper).ok());
+    _local->_slot_id_to_predicates[leading_slot->id()] = {
+            create_comparison_predicate<PredicateType::GE>(
+                    leading_slot->id(), "v", leading_slot->type(),
+                    Field::create_field<TYPE_VARCHAR>(lower), false),
+            create_comparison_predicate<PredicateType::LT>(
+                    leading_slot->id(), "v", leading_slot->type(),
+                    Field::create_field<TYPE_VARCHAR>(upper), false)};
+    ASSERT_TRUE(normalize(function("starts_with", "abc")).ok());
+    ASSERT_TRUE(_local->_build_key_ranges_and_filters().ok());
+    EXPECT_EQ(_local->_slot_id_to_predicates.count(leading_slot->id()), 0);
+    std::vector<std::unique_ptr<OlapScanRange>> keys;
+    ASSERT_TRUE(_local->_scan_keys.get_key_range(&keys).ok());
+    ASSERT_EQ(keys.size(), 1);
+    ASSERT_EQ(keys.front()->begin_scan_range.size(), 1);
+    EXPECT_EQ(keys.front()->begin_scan_range.get_field(0).as_string_view(), lower);
+    EXPECT_EQ(keys.front()->end_scan_range.get_field(0).as_string_view(), upper);
+    // The later prefix remains a residual; the wide leading column can stay deferred.
+    EXPECT_EQ(_local->_slot_id_to_value_range.count(_slot->id()), 1);
 }
 
 TEST_F(OlapScanPrefixRangeTest, CompoundLeftRangeAndKeyBudgetDoNotConsumeLaterRange) {
