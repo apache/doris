@@ -117,6 +117,9 @@ public:
     Status clean_datasource();
 
 protected:
+    // Finalize any active transaction once and release the Java executor.
+    Status _close(bool commit);
+
     JdbcConnectorParam _conn_param;
 
 private:

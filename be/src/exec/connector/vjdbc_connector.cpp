@@ -68,6 +68,10 @@ JdbcConnector::~JdbcConnector() {
 }
 
 Status JdbcConnector::close(Status /*unused*/) {
+    return _close(false);
+}
+
+Status JdbcConnector::_close(bool commit) {
     SCOPED_RAW_TIMER(&_jdbc_statistic._connector_close_timer);
     if (_closed) {
         return Status::OK();
@@ -76,22 +80,43 @@ Status JdbcConnector::close(Status /*unused*/) {
         _closed = true;
         return Status::OK();
     }
+    // Explicit writer finalization is single-shot, even if cleanup fails.
+    // Other callers retain their existing ability to retry Java close.
+    _closed = _use_tranaction;
 
-    // Try to abort transaction and call Java close(), but don't block cleanup
+    Status status = Status::OK();
+    if (commit) {
+        status = finish_trans();
+    }
+    // A failed commit leaves the transaction active for best-effort rollback, not a commit retry.
     if (_is_in_transaction) {
-        Status abort_status = abort_trans();
-        if (!abort_status.ok()) {
-            LOG(WARNING) << "Failed to abort transaction: " << abort_status.to_string();
+        auto rollback_status = abort_trans();
+        _is_in_transaction = false;
+        if (status.ok()) {
+            status = std::move(rollback_status);
+        } else if (!rollback_status.ok()) {
+            LOG(WARNING) << "JDBC rollback after failed commit also failed: " << rollback_status;
         }
     }
 
+    // Always attempt to release the executor, even if transaction finalization failed.
     JNIEnv* env = nullptr;
-    RETURN_IF_ERROR(Jni::Env::Get(&env));
-    RETURN_IF_ERROR(
-            _executor_obj.call_nonvirtual_void_method(env, _executor_clazz, _executor_close_id)
-                    .call());
-    _closed = true;
-    return Status::OK();
+    auto close_status = Jni::Env::Get(&env);
+    if (close_status.ok()) {
+        close_status =
+                _executor_obj.call_nonvirtual_void_method(env, _executor_clazz, _executor_close_id)
+                        .call();
+        if (close_status.ok()) {
+            _closed = true;
+        }
+    }
+    if (!status.ok()) {
+        if (!close_status.ok()) {
+            LOG(WARNING) << "JDBC executor cleanup also failed: " << close_status;
+        }
+        return status;
+    }
+    return close_status;
 }
 
 Status JdbcConnector::open(RuntimeState* state, bool read) {

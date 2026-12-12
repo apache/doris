@@ -30,6 +30,7 @@
 namespace doris {
 
 class Block;
+class RuntimeState;
 
 class VJdbcTableWriter final : public AsyncResultWriter, public JdbcConnector {
 public:
@@ -38,19 +39,18 @@ public:
     VJdbcTableWriter(const TDataSink& t_sink, const VExprContextSPtrs& output_exprs,
                      std::shared_ptr<Dependency> dep, std::shared_ptr<Dependency> fin_dep);
 
-    // connect to jdbc server
-    Status open(RuntimeState* state, RuntimeProfile* operator_profile) override {
-        RETURN_IF_ERROR(JdbcConnector::open(state, false));
-        return init_to_write(operator_profile);
-    }
+    Status open(RuntimeState* state, RuntimeProfile* operator_profile) override;
 
     Status write(RuntimeState* state, Block& block) override;
 
-    Status finish(RuntimeState* state) override { return JdbcConnector::finish_trans(); }
-
-    Status close(Status s) override { return JdbcConnector::close(s); }
+    Status finish(RuntimeState* state) override;
+    Status close(Status status) override;
 
 private:
-    JdbcConnectorParam _param;
+    Status _transaction_status(Status status);
+
+    // Accessed only by the async writer thread, whose task context owns RuntimeState.
+    RuntimeState* _state = nullptr;
+    bool _successful_eos = false;
 };
 } // namespace doris

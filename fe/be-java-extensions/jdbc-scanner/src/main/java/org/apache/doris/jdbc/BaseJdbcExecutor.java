@@ -440,9 +440,9 @@ public abstract class BaseJdbcExecutor implements JdbcExecutor {
             if (conn != null) {
                 conn.setAutoCommit(false);
             }
-        } catch (SQLException e) {
+        } catch (SQLException | RuntimeException e) {
             connectionUnusable = true;
-            throw new JdbcExecutorException("JDBC executor open transaction has error: ", e);
+            throw cleanupException("JDBC executor open transaction failed", e);
         }
     }
 
@@ -478,9 +478,9 @@ public abstract class BaseJdbcExecutor implements JdbcExecutor {
             if (conn != null) {
                 conn.commit();
             }
-        } catch (SQLException e) {
+        } catch (SQLException | RuntimeException e) {
             connectionUnusable = true;
-            throw new JdbcExecutorException("JDBC executor commit transaction has error: ", e);
+            throw cleanupException("JDBC executor commit transaction failed", e);
         }
     }
 
@@ -489,9 +489,9 @@ public abstract class BaseJdbcExecutor implements JdbcExecutor {
             if (conn != null) {
                 conn.rollback();
             }
-        } catch (SQLException e) {
+        } catch (SQLException | RuntimeException e) {
             connectionUnusable = true;
-            throw new JdbcExecutorException("JDBC executor rollback transaction has error: ", e);
+            throw cleanupException("JDBC executor rollback transaction failed", e);
         }
     }
 
