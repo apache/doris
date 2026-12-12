@@ -97,10 +97,13 @@ taskset -c 8 be/output/lib/benchmark_test \
 `ParquetSelection` isolates the selection-vector paths used after raw and expression predicate
 evaluation. It covers implicit identity initialization, a filter indexed by source row, and a
 second compact filter applied after an earlier predicate has already made the selection sparse.
+The non-null range cases compare scalar run iteration and bitmap range construction on clustered
+and alternating masks at 5%, 25%, 50%, 90%, and 99% selectivity. Mask initialization and correctness
+checks run outside the timed range-construction loop.
 
 ```shell
 be/output/lib/benchmark_test \
-  --benchmark_filter='^ParquetSelection/(resize_identity|row_filter|cascade_filter)/' \
+  --benchmark_filter='^ParquetSelection/(resize_identity|row_filter|cascade_filter|non_null_ranges)/' \
   --benchmark_min_time=1s \
   --benchmark_repetitions=10 \
   --benchmark_report_aggregates_only=true

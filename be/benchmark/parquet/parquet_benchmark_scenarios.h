@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <set>
@@ -36,6 +37,9 @@ enum class Encoding {
 };
 enum class ValueType { INT32, INT64, FLOAT, DOUBLE, BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY };
 enum class Pattern { CLUSTERED, ALTERNATING };
+
+inline constexpr std::array NON_NULL_RANGE_SELECTIVITIES {5, 25, 50, 90, 99};
+inline constexpr std::array NON_NULL_RANGE_PATTERNS {Pattern::CLUSTERED, Pattern::ALTERNATING};
 enum class Projection { PREDICATE_ONLY, PREDICATE_PROJECTED };
 enum class SelectionOperation { RESIZE_IDENTITY, ROW_FILTER, CASCADE_FILTER };
 enum class ReaderOperation {
@@ -320,7 +324,8 @@ inline std::vector<ReaderScenario> reader_scenarios() {
             }
         }
     }
-    for (const auto type : {ValueType::INT32, ValueType::INT64, ValueType::FLOAT, ValueType::DOUBLE}) {
+    for (const auto type :
+         {ValueType::INT32, ValueType::INT64, ValueType::FLOAT, ValueType::DOUBLE}) {
         for (const int null_percent : {0, 10}) {
             for (const int selectivity : {10, 50}) {
                 auto scenario = baseline;
