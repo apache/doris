@@ -20,12 +20,14 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <string>
 #include <vector>
 
 #include "common/config.h"
 #include "cpp/sync_point.h"
 #include "io/fs/local_file_system.h"
+#include "load/group_commit/group_commit_mgr.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
 #include "testutil/test_config.h"
@@ -104,6 +106,185 @@ void WalManagerTest::init() {
           std::to_string(_version_1) + "_" + std::to_string(_backend_id) + "_" +
           std::to_string(_txn_id_2) + "_" + _label_2;
     std::filesystem::copy(src, dst);
+}
+
+TEST_F(WalManagerTest, DefaultWalRootSyncStopsAtStorePath) {
+    const auto store = std::filesystem::canonical(_wal_dir);
+    const auto root = store / "wal";
+    WalManager mgr(_env, "");
+    mgr._wal_dirs = {root.string()};
+
+    auto* sp = SyncPoint::get_instance();
+    const bool was_enabled = sp->get_enable();
+    sp->enable_processing();
+    Defer restore([&] {
+        if (!was_enabled) {
+            sp->disable_processing();
+        }
+    });
+    std::vector<io::Path> synced;
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "sync_dir",
+            [&](auto&& args) {
+                synced.push_back(try_any_cast<io::Path>(args[0]));
+                *try_any_cast_ret<Status>(args) = {Status::OK(), true};
+            },
+            &guard);
+
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        synced.clear();
+        ASSERT_TRUE(mgr._init_wal_dirs().ok());
+        EXPECT_EQ(synced, (std::vector<io::Path> {store}));
+        EXPECT_TRUE(std::filesystem::is_directory(root / "tmp"));
+    }
+}
+
+TEST_F(WalManagerTest, PersistNestedWalRootBeforeUse) {
+    const auto base = std::filesystem::canonical(_wal_dir);
+    const auto parent = base / "nested";
+    const auto root = parent / "wal";
+    auto* mgr = _env->wal_mgr();
+    mgr->_wal_dirs = {root.string()};
+
+    std::vector<io::Path> synced;
+    io::Path fail_at = base;
+    auto* sp = SyncPoint::get_instance();
+    const bool was_enabled = sp->get_enable();
+    sp->enable_processing();
+    Defer restore([&] {
+        if (!was_enabled) {
+            sp->disable_processing();
+        }
+    });
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "sync_dir",
+            [&](auto&& args) {
+                auto dir = try_any_cast<io::Path>(args[0]);
+                synced.push_back(dir);
+                auto st = dir == fail_at ? Status::IOError("directory sync failed") : Status::OK();
+                *try_any_cast_ret<Status>(args) = {st, true};
+            },
+            &guard);
+
+    ASSERT_FALSE(mgr->_init_wal_dirs().ok());
+    EXPECT_EQ(synced, (std::vector<io::Path> {base.parent_path(), base}));
+    EXPECT_TRUE(std::filesystem::is_directory(parent));
+    EXPECT_FALSE(std::filesystem::exists(root));
+
+    synced.clear();
+    fail_at = parent;
+    ASSERT_FALSE(mgr->_init_wal_dirs().ok());
+    EXPECT_EQ(synced, (std::vector<io::Path> {base, parent}));
+    EXPECT_TRUE(std::filesystem::is_directory(root));
+    EXPECT_FALSE(std::filesystem::exists(root / "tmp"));
+
+    synced.clear();
+    fail_at.clear();
+    mgr->_wal_dirs = {(root / ".").string()};
+    ASSERT_TRUE(mgr->_init_wal_dirs().ok());
+    EXPECT_EQ(synced, (std::vector<io::Path> {parent}));
+    EXPECT_TRUE(std::filesystem::is_directory(root / "tmp"));
+}
+
+TEST_F(WalManagerTest, SyncDirectoryEntriesAtCreation) {
+    const io::Path root = _wal_dir;
+    const auto db = root / "31";
+    const auto table = db / "47";
+    std::vector<io::Path> synced;
+    io::Path fail_at = db;
+    auto* sp = SyncPoint::get_instance();
+    const bool was_enabled = sp->get_enable();
+    sp->enable_processing();
+    Defer restore([&] {
+        if (!was_enabled) {
+            sp->disable_processing();
+        }
+    });
+    std::mutex lock;
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "sync_dir",
+            [&](auto&& args) {
+                std::lock_guard callback_lock(lock);
+                auto dir = try_any_cast<io::Path>(args[0]);
+                synced.push_back(dir);
+                if (dir == fail_at) {
+                    *try_any_cast_ret<Status>(args) = {Status::IOError("directory sync failed"),
+                                                       true};
+                }
+            },
+            &guard);
+
+    auto create = [&](int64_t id) -> Status {
+        std::string label = "sync_at_creation";
+        LoadBlockQueue queue(UniqueId(), label, id, 0, 1, std::make_shared<std::atomic_size_t>(0),
+                             false, 1000, 1024);
+        std::vector<TSlotDescriptor> slots;
+        RETURN_IF_ERROR(queue.create_wal(31, 47, id, label, _env->wal_mgr(), slots, 0));
+        RETURN_IF_ERROR(queue._v_wal_writer->sync());
+        RETURN_IF_ERROR(queue._v_wal_writer->sync());
+        return queue.close_wal();
+    };
+    // mkdir succeeded but syncing the table entry failed. Retry must sync db again.
+    EXPECT_FALSE(create(800).ok());
+    EXPECT_EQ(synced, (std::vector<io::Path> {root, db}));
+    fail_at = table;
+    synced.clear();
+    EXPECT_FALSE(create(800).ok());
+    EXPECT_EQ(synced, (std::vector<io::Path> {db, table}));
+    EXPECT_TRUE(std::filesystem::is_empty(table));
+    std::string path;
+    EXPECT_FALSE(_env->wal_mgr()->get_wal_path(800, path).ok());
+
+    // Recreate the empty table directory. Two creators must publish its name only once.
+    ASSERT_TRUE(std::filesystem::remove(table));
+    synced.clear();
+    fail_at.clear();
+    auto first = std::async(std::launch::async, create, 800);
+    auto second = std::async(std::launch::async, create, 801);
+    EXPECT_TRUE(first.get().ok());
+    EXPECT_TRUE(second.get().ok());
+    EXPECT_EQ(synced, (std::vector<io::Path> {db, table, table}));
+}
+
+TEST_F(WalManagerTest, ResyncEvictedWalDirectories) {
+    auto* mgr = _env->wal_mgr();
+    const io::Path db = io::Path(_wal_dir) / "31";
+    const auto table_count = mgr->_wal_table_directories.size() + 1;
+    size_t table_entry_syncs = 0;
+    auto* sp = SyncPoint::get_instance();
+    const bool was_enabled = sp->get_enable();
+    sp->enable_processing();
+    Defer restore([&] {
+        if (!was_enabled) {
+            sp->disable_processing();
+        }
+    });
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "sync_dir",
+            [&](auto&& args) {
+                if (try_any_cast<io::Path>(args[0]) == db) {
+                    ++table_entry_syncs;
+                }
+                *try_any_cast_ret<Status>(args) = {Status::OK(), true};
+            },
+            &guard);
+
+    for (size_t i = 0; i < table_count; ++i) {
+        ASSERT_TRUE(mgr->_sync_wal_parent_dir(db / std::to_string(i)).ok());
+    }
+    ASSERT_EQ(table_count, table_entry_syncs);
+
+    // The most recent table is still cached, but the cache cannot hold every table.
+    ASSERT_TRUE(mgr->_sync_wal_parent_dir(db / std::to_string(table_count - 1)).ok());
+    EXPECT_EQ(table_count, table_entry_syncs);
+    for (size_t i = 0; i < table_count; ++i) {
+        ASSERT_TRUE(mgr->_sync_wal_parent_dir(db / std::to_string(i)).ok());
+    }
+    EXPECT_GT(table_entry_syncs, table_count);
 }
 
 TEST_F(WalManagerTest, TestLastReplayWalFailedReason) {

@@ -46,10 +46,9 @@
 #include "util/debug_points.h"
 
 namespace doris::io {
-namespace {
 
 Status sync_dir(const io::Path& dirname) {
-    TEST_SYNC_POINT_RETURN_WITH_VALUE("sync_dir", Status::IOError(""));
+    TEST_SYNC_POINT_RETURN_WITH_VALUE("sync_dir", Status::IOError(""), dirname);
     int fd;
     RETRY_ON_EINTR(fd, ::open(dirname.c_str(), O_DIRECTORY | O_RDONLY));
     if (-1 == fd) {
@@ -67,8 +66,6 @@ Status sync_dir(const io::Path& dirname) {
 #endif
     return Status::OK();
 }
-
-} // namespace
 
 LocalFileWriter::LocalFileWriter(Path path, int fd, bool sync_data)
         : _path(std::move(path)), _fd(fd), _sync_data(sync_data) {
@@ -249,6 +246,38 @@ Status LocalFileWriter::_finalize() {
     return Status::OK();
 }
 
+Status LocalFileWriter::sync() {
+    if (_state != State::OPENED) {
+        return Status::InternalError("sync on closed file: {}", _path.native());
+    }
+    // A WAL leader can sync while another thread appends. Leave _dirty to the append and close paths.
+    if (_sync_status.ok()) {
+        _sync_status = _sync_file_data();
+    }
+    return _sync_status;
+}
+
+Status LocalFileWriter::sync_parent_dir() {
+    if (!_parent_dir_synced) {
+        RETURN_IF_ERROR(sync_dir(_path.parent_path()));
+        _parent_dir_synced = true;
+    }
+    return Status::OK();
+}
+
+Status LocalFileWriter::_sync_file_data() {
+    int rc;
+#ifdef __APPLE__
+    RETRY_ON_EINTR(rc, ::fcntl(_fd, F_FULLFSYNC));
+#else
+    RETRY_ON_EINTR(rc, ::fdatasync(_fd));
+#endif
+    if (rc < 0) {
+        return localfs_error(errno, fmt::format("failed to sync {}", _path.native()));
+    }
+    return Status::OK();
+}
+
 Status LocalFileWriter::_close(bool sync) {
     auto fd_reclaim_func = [&](Status st) {
         if (_fd > 0 && 0 != ::close(_fd)) {
@@ -258,22 +287,17 @@ Status LocalFileWriter::_close(bool sync) {
         _fd = -1;
         return st;
     };
+    if (!_sync_status.ok()) {
+        return fd_reclaim_func(_sync_status);
+    }
     if (sync && config::sync_file_on_close) {
-        if (_dirty) {
-#ifdef __APPLE__
-            if (fcntl(_fd, F_FULLFSYNC) < 0) [[unlikely]] {
-                return fd_reclaim_func(
-                        localfs_error(errno, fmt::format("failed to sync {}", _path.native())));
-            }
-#else
-            if (0 != ::fdatasync(_fd)) [[unlikely]] {
-                return fd_reclaim_func(
-                        localfs_error(errno, fmt::format("failed to sync {}", _path.native())));
-            }
-#endif
-            _dirty = false;
+        auto st = _dirty ? _sync_file_data() : Status::OK();
+        if (st.ok()) {
+            st = sync_parent_dir();
         }
-        RETURN_IF_ERROR(fd_reclaim_func(sync_dir(_path.parent_path())));
+        if (!st.ok()) {
+            return fd_reclaim_func(st);
+        }
     }
 
     DBUG_EXECUTE_IF("LocalFileWriter.close.failed", {

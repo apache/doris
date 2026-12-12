@@ -20,10 +20,12 @@
 #include <gen_cpp/DataSinks_types.h>
 
 #include <chrono>
+#include <mutex>
 #include <string>
 #include <thread>
 
 #include "common/cast_set.h"
+#include "common/config.h"
 #include "core/column/column_array.h"
 #include "core/column/column_nullable.h"
 #include "exec/sink/vtablet_block_convertor.h"
@@ -112,6 +114,13 @@ Status GroupCommitBlockSinkLocalState::close(RuntimeState* state, Status close_s
     SCOPED_TIMER(_close_timer);
     RETURN_IF_ERROR(Base::close(state, close_status));
     RETURN_IF_ERROR(close_status);
+    if (_wal_sync_waiter) {
+        std::lock_guard lock(_load_block_queue->mutex);
+        if (!_wal_sync_waiter->result) {
+            return Status::Cancelled("group commit load closed before WAL sync completed");
+        }
+        RETURN_IF_ERROR(*_wal_sync_waiter->result);
+    }
     // wait to wal
     auto st = Status::OK();
     if (_load_block_queue && (_load_block_queue->wait_internal_group_commit_finish ||
@@ -132,6 +141,26 @@ std::string GroupCommitBlockSinkLocalState::debug_string(int indentation_level) 
                    _load_block_queue ? _load_block_queue->debug_string() : "NULL",
                    _parent->cast<GroupCommitBlockSinkOperatorX>()._base_schema_version);
     return fmt::to_string(debug_string_buffer);
+}
+
+Status GroupCommitBlockSinkLocalState::_finish_load(const UniqueId& load_id) {
+    const bool is_async = _group_commit_mode == TGroupCommitMode::ASYNC_MODE;
+    bool sync_before_ack = false;
+    if (is_async) {
+        std::lock_guard lock(*config::get_mutable_string_config_lock());
+        sync_before_ack = config::group_commit_wal_sync_before_ack;
+    }
+    if (sync_before_ack || (is_async && _load_block_queue->uses_batch_writes())) {
+        _wal_sync_waiter = std::make_shared<WalSyncWaiter>();
+        _wal_sync_waiter->finish_dep = _finish_dependency;
+        RETURN_IF_ERROR(_load_block_queue->finish_wal_load(
+                load_id, _load_wal_end_offset, _wal_sync_waiter,
+                *_state->exec_env()->group_commit_mgr(), sync_before_ack));
+    } else {
+        RETURN_IF_ERROR(_load_block_queue->remove_load_id(load_id));
+    }
+    _load_id_removed = true;
+    return Status::OK();
 }
 
 Status GroupCommitBlockSinkLocalState::_add_block(RuntimeState* state,
@@ -168,7 +197,7 @@ Status GroupCommitBlockSinkLocalState::_add_block(RuntimeState* state,
         }
         RETURN_IF_ERROR(_load_block_queue->add_block(
                 state, output_block, _group_commit_mode == TGroupCommitMode::ASYNC_MODE,
-                _parent->cast<GroupCommitBlockSinkOperatorX>()._load_id));
+                _parent->cast<GroupCommitBlockSinkOperatorX>()._load_id, &_load_wal_end_offset));
     }
     return Status::OK();
 }
@@ -239,7 +268,8 @@ Status GroupCommitBlockSinkLocalState::_add_blocks(RuntimeState* state,
     }
     for (auto it = _blocks.begin(); it != _blocks.end(); ++it) {
         RETURN_IF_ERROR(_load_block_queue->add_block(
-                state, *it, _group_commit_mode == TGroupCommitMode::ASYNC_MODE, p._load_id));
+                state, *it, _group_commit_mode == TGroupCommitMode::ASYNC_MODE, p._load_id,
+                &_load_wal_end_offset));
     }
     _is_block_appended = true;
     _blocks.clear();
@@ -247,8 +277,7 @@ Status GroupCommitBlockSinkLocalState::_add_blocks(RuntimeState* state,
         if (dp->param<int64_t>("table_id", -1) == _table_id) {
             if (_load_block_queue) {
                 _remove_estimated_wal_bytes();
-                [[maybe_unused]] auto st = _load_block_queue->remove_load_id(p._load_id);
-                _load_id_removed = true;
+                RETURN_IF_ERROR(_finish_load(p._load_id));
             }
             if (ExecEnv::GetInstance()->group_commit_mgr()->debug_future.wait_for(
                         std ::chrono ::seconds(60)) == std ::future_status ::ready) {
@@ -426,8 +455,9 @@ Status GroupCommitBlockSinkOperatorX::sink_impl(RuntimeState* state, Block* inpu
                 RETURN_IF_ERROR(local_state._add_blocks(state, true));
             }
             local_state._remove_estimated_wal_bytes();
-            [[maybe_unused]] auto st = local_state._load_block_queue->remove_load_id(_load_id);
-            local_state._load_id_removed = true;
+            if (!local_state._load_id_removed) {
+                RETURN_IF_ERROR(local_state._finish_load(_load_id));
+            }
         }
         return Status::OK();
     };

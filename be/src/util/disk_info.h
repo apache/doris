@@ -100,6 +100,7 @@ private:
 
     static int _s_num_datanode_dirs;
 
+    static std::string resolve_disk_name(const std::string& device);
     static void get_device_names();
 };
 
