@@ -24,14 +24,17 @@
 #include <stdlib.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "common/config.h"
 #include "common/object_pool.h"
@@ -51,6 +54,7 @@
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
 #include "storage/data_dir.h"
+#include "storage/index/bloom_filter/bloom_filter.h"
 #include "storage/iterators.h"
 #include "storage/olap_define.h"
 #include "storage/options.h"
@@ -59,9 +63,11 @@
 #include "storage/schema.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_loader.h"
+#include "storage/segment/vertical_segment_writer.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_manager.h"
+#include "storage/tablet/tablet_schema_helper.h"
 #include "storage/tablet_info.h"
 #include "storage/task/engine_publish_version_task.h"
 #include "storage/txn/txn_manager.h"
@@ -474,6 +480,160 @@ TEST_F(SegmentCacheTest, vec_sequence_col) {
 
     res = engine_ref->tablet_manager()->drop_tablet(request.tablet_id, request.replica_id, false);
     ASSERT_TRUE(res.ok());
+}
+
+TabletSchemaSPtr create_schema(const std::vector<TabletColumnPtr>& columns, KeysType keys_type);
+void build_segment(VerticalSegmentWriterOptions opts, TabletSchemaSPtr build_schema,
+                   size_t segment_id, TabletSchemaSPtr query_schema, size_t nrows,
+                   std::function<void(size_t rid, int cid, Field& field)> generator,
+                   std::shared_ptr<segment_v2::Segment>* res, std::string segment_dir);
+
+class SegmentCacheMetaMemUsageTest : public ::testing::Test {
+protected:
+    static constexpr size_t kNumRows = 16384;
+
+    void SetUp() override {
+        auto fs = io::global_local_filesystem();
+        ASSERT_TRUE(fs->delete_directory(_dir).ok());
+        ASSERT_TRUE(fs->create_directory(_dir).ok());
+        ExecEnv::GetInstance()->set_storage_engine(
+                std::make_unique<StorageEngine>(EngineOptions {}));
+    }
+
+    void TearDown() override {
+        ExecEnv::GetInstance()->set_storage_engine(nullptr);
+        EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_dir).ok());
+    }
+
+    std::shared_ptr<segment_v2::Segment> build_int_segment(KeysType keys_type,
+                                                           FieldAggregationMethod agg_method,
+                                                           bool enable_mow, size_t segment_id) {
+        auto schema = create_schema(
+                {create_int_key(0, false), create_int_value(1, agg_method, false)}, keys_type);
+        schema->_num_short_key_columns = 1;
+
+        VerticalSegmentWriterOptions opts;
+        opts.enable_unique_key_merge_on_write = enable_mow;
+
+        auto generator = [](size_t rid, int cid, Field& field) {
+            field = Field::create_field<TYPE_INT>(static_cast<int32_t>(cid == 0 ? rid : rid * 10));
+        };
+
+        std::shared_ptr<segment_v2::Segment> seg;
+        build_segment(opts, schema, segment_id, schema, kNumRows, generator, &seg, _dir);
+        EXPECT_NE(seg, nullptr);
+        return seg;
+    }
+
+    static int64_t expected_base_estimate(const TabletSchemaSPtr& schema) {
+        return static_cast<int64_t>(sizeof(segment_v2::Segment)) +
+               std::min(static_cast<int>(schema->num_columns()),
+                        config::max_segment_partial_column_cache_size) *
+                       config::estimated_mem_per_column_reader;
+    }
+
+    static int64_t expected_short_key_estimate(size_t nrows) {
+        return static_cast<int64_t>((nrows + 1023) / 1024 * (36 + 4));
+    }
+
+    static int64_t expected_pk_bf_estimate(size_t nrows) {
+        return static_cast<int64_t>(segment_v2::BloomFilter::optimal_bit_num(nrows, 0.01) / 8);
+    }
+
+    const std::string _dir = "./ut_dir/segment_cache_meta_mem_usage_test";
+};
+
+TEST_F(SegmentCacheMetaMemUsageTest, NonMowSegmentsExcludePkBloomFilterCharge) {
+    struct Case {
+        KeysType keys_type;
+        FieldAggregationMethod agg_method;
+        size_t segment_id;
+    };
+    const std::vector<Case> cases = {
+            {DUP_KEYS, FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE, 0},
+            {AGG_KEYS, FieldAggregationMethod::OLAP_FIELD_AGGREGATION_SUM, 1},
+            {UNIQUE_KEYS, FieldAggregationMethod::OLAP_FIELD_AGGREGATION_REPLACE, 2},
+    };
+
+    const int64_t pk_bf_bytes = expected_pk_bf_estimate(kNumRows);
+    ASSERT_GT(pk_bf_bytes, 16384);
+
+    for (const auto& tc : cases) {
+        auto seg =
+                build_int_segment(tc.keys_type, tc.agg_method, /*enable_mow=*/false, tc.segment_id);
+        ASSERT_NE(seg, nullptr);
+        EXPECT_EQ(seg->_pk_index_meta, nullptr);
+
+        std::shared_ptr<SegmentFooterPB> footer;
+        ASSERT_TRUE(seg->_get_segment_footer(footer, nullptr, nullptr).ok());
+        EXPECT_TRUE(footer->has_short_key_index_page());
+
+        const int64_t expected = expected_base_estimate(seg->tablet_schema()) +
+                                 expected_short_key_estimate(kNumRows);
+        EXPECT_EQ(seg->meta_mem_usage(), expected);
+        EXPECT_LT(seg->meta_mem_usage(), pk_bf_bytes);
+
+        SegmentCache cache(1024 * 1024 * 1024, 10000);
+        SegmentCacheHandle handle;
+        const SegmentCache::CacheKey key(seg->rowset_id(), seg->id());
+        const size_t handle_bytes = sizeof(LRUHandle) - 1 + key.encode().size();
+        cache.insert(key, *new SegmentCache::CacheValue(seg), &handle);
+        EXPECT_EQ(cache.get_element_count(), 1);
+        EXPECT_EQ(cache.get_usage(), static_cast<int64_t>(handle_bytes + seg->cache_charge()));
+        EXPECT_EQ(cache.mem_consumption(),
+                  static_cast<int64_t>(handle_bytes + seg->meta_mem_usage()));
+    }
+}
+
+TEST_F(SegmentCacheMetaMemUsageTest, MowSegmentKeepsPkBloomFilterAndSkipsUnusedShortKey) {
+    auto seg =
+            build_int_segment(UNIQUE_KEYS, FieldAggregationMethod::OLAP_FIELD_AGGREGATION_REPLACE,
+                              /*enable_mow=*/true, 0);
+    ASSERT_NE(seg, nullptr);
+    ASSERT_NE(seg->_pk_index_meta, nullptr);
+
+    std::shared_ptr<SegmentFooterPB> footer;
+    ASSERT_TRUE(seg->_get_segment_footer(footer, nullptr, nullptr).ok());
+    EXPECT_FALSE(footer->has_short_key_index_page());
+
+    const int64_t expected = expected_base_estimate(seg->tablet_schema()) +
+                             static_cast<int64_t>(seg->_pk_index_meta->ByteSizeLong()) +
+                             expected_pk_bf_estimate(kNumRows);
+    EXPECT_EQ(seg->meta_mem_usage(), expected);
+
+    ASSERT_TRUE(seg->load_pk_index_and_bf(nullptr).ok());
+
+    SegmentCache cache(1024 * 1024 * 1024, 10000);
+    SegmentCacheHandle handle;
+    const SegmentCache::CacheKey key(seg->rowset_id(), seg->id());
+    const size_t handle_bytes = sizeof(LRUHandle) - 1 + key.encode().size();
+    cache.insert(key, *new SegmentCache::CacheValue(seg), &handle);
+    EXPECT_EQ(cache.get_element_count(), 1);
+    EXPECT_EQ(cache.get_usage(), static_cast<int64_t>(handle_bytes + seg->cache_charge()));
+    EXPECT_EQ(cache.mem_consumption(), static_cast<int64_t>(handle_bytes + seg->meta_mem_usage()));
+}
+
+TEST_F(SegmentCacheMetaMemUsageTest, NonMowSegmentRetainedUnderTightCacheBudget) {
+    auto seg = build_int_segment(DUP_KEYS, FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
+                                 /*enable_mow=*/false, 0);
+    ASSERT_NE(seg, nullptr);
+
+    const int64_t pk_bf_bytes = expected_pk_bf_estimate(kNumRows);
+    const size_t shard_budget = seg->cache_charge() + 4096;
+    // The per-shard budget fits the real non-MoW segment charge, but is strictly smaller than
+    // the phantom PK bloom filter estimate that previously evicted it immediately.
+    ASSERT_LT(static_cast<int64_t>(shard_budget), pk_bf_bytes);
+
+    SegmentCache cache(shard_budget * 64, 10000);
+    SegmentCacheHandle handle;
+    const SegmentCache::CacheKey key(seg->rowset_id(), seg->id());
+    cache.insert(key, *new SegmentCache::CacheValue(seg), &handle);
+    EXPECT_EQ(cache.get_element_count(), 1);
+
+    SegmentCacheHandle lookup_handle;
+    EXPECT_TRUE(cache.lookup(key, &lookup_handle));
+    ASSERT_EQ(lookup_handle.get_segments().size(), 1);
+    EXPECT_EQ(lookup_handle.get_segments().front().get(), seg.get());
 }
 
 } // namespace doris
