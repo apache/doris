@@ -229,7 +229,8 @@ Status HeartbeatServer::_heartbeat(const TMasterInfo& master_info) {
         } else {
             auto status = Status::InternalError(
                     "epoch is not greater than local. ignore heartbeat. current master host: {}, "
-                    "port: {}, sender master host: {}, port: {}, local epoch: {}, received epoch: {}",
+                    "port: {}, sender master host: {}, port: {}, local epoch: {}, received epoch: "
+                    "{}",
                     _cluster_info->master_fe_addr.hostname, _cluster_info->master_fe_addr.port,
                     master_info.network_address.hostname, master_info.network_address.port,
                     _fe_epoch, master_info.epoch);
