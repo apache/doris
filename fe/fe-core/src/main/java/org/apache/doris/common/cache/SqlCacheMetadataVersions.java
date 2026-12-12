@@ -17,104 +17,294 @@
 
 package org.apache.doris.common.cache;
 
+import org.apache.doris.catalog.Env;
+import org.apache.doris.cluster.ClusterNamespace;
+import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.nereids.SqlCacheContext.FullTableName;
+import org.apache.doris.qe.GlobalVariable;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.concurrent.atomic.AtomicLongArray;
+import java.util.function.Predicate;
 
-/** Process-local metadata revisions shared by SQL cache dependencies, independent of data versions. */
+/**
+ * Process-local metadata revisions shared by SQL cache dependencies, independent of data versions.
+ *
+ * <p>Why weak values: keeping a permanent tableId/name -> version map would leak memory as temporary
+ * or dropped tables accumulate. With {@code weakValues()}, a revision cell stays alive while any
+ * in-flight query snapshot or cached {@code SqlCacheContext} holds a strong reference to it, and is
+ * automatically reclaimed by GC once no query or cache entry references that scope.
+ *
+ * <p>Why two maps ({@code tableIds} and {@code names}): EditLog replay and refresh hooks do not
+ * always have both identities—some logs only carry {@code tableId} after a table is dropped/renamed,
+ * while cold external table refreshes and database/catalog invalidations only carry names.
+ *
+ * <p>Why pre-resolution watching ({@link Snapshot#watchTableName} / {@link Snapshot#watchTable})
+ * instead of a global counter or hash stripes: registering exact weak-value cells before resolving
+ * table metadata (and before acquiring table read locks for internal tables/MTMVs) ensures any
+ * concurrent invalidation on the same scope hits an existing cell directly, with zero cross-table
+ * interference and zero false misses from unrelated concurrent DDL.
+ */
 public final class SqlCacheMetadataVersions {
-    private static final int STRIPE_COUNT = 4096;
-    private static final int STRIPE_MASK = STRIPE_COUNT - 1;
-
-    private final AtomicLong changes = new AtomicLong();
     private final AtomicLong all = new AtomicLong();
-    // Bounded per-scope watermark stripes detect cold-table invalidations between snapshot() and addTable()
-    // without rejecting queries on unrelated concurrent DDL or retaining per-table tombstones.
-    private final AtomicLongArray tableIdStripes = new AtomicLongArray(STRIPE_COUNT);
-    private final AtomicLongArray nameStripes = new AtomicLongArray(STRIPE_COUNT);
-    // A dependency snapshot retains its revision cells. Unused scopes can be collected without tombstones.
+    private final Predicate<String> dbNameCaseInsensitive;
+    private final Predicate<String> tableNameCaseInsensitive;
+    // Each revision cell is strongly retained by live Snapshots (in-flight queries and cached
+    // SqlCacheContexts). Unused scopes are collected by GC without retaining tombstones.
     private final Cache<Long, AtomicLong> tableIds = Caffeine.newBuilder().weakValues().build();
     private final Cache<FullTableName, AtomicLong> names = Caffeine.newBuilder().weakValues().build();
+
+    public SqlCacheMetadataVersions() {
+        this(SqlCacheMetadataVersions::defaultDbNameCaseInsensitive,
+                SqlCacheMetadataVersions::defaultTableNameCaseInsensitive);
+    }
+
+    SqlCacheMetadataVersions(Predicate<String> tableNameCaseInsensitive) {
+        this(ignored -> false, tableNameCaseInsensitive);
+    }
+
+    SqlCacheMetadataVersions(Predicate<String> dbNameCaseInsensitive,
+            Predicate<String> tableNameCaseInsensitive) {
+        this.dbNameCaseInsensitive = dbNameCaseInsensitive;
+        this.tableNameCaseInsensitive = tableNameCaseInsensitive;
+    }
+
+    private static boolean defaultDbNameCaseInsensitive(String catalogName) {
+        Env env = Env.getCurrentEnv();
+        if (env == null || env.getCatalogMgr() == null) {
+            return false;
+        }
+        if (Env.getLowerCaseDatabaseNames(catalogName) != 0) {
+            return true;
+        }
+        CatalogIf<?> catalog = catalogName == null ? null : env.getCatalogMgr().getCatalog(catalogName);
+        return catalog instanceof ExternalCatalog
+                && Boolean.parseBoolean(((ExternalCatalog) catalog).getLowerCaseMetaNames());
+    }
+
+    private static boolean defaultTableNameCaseInsensitive(String catalogName) {
+        Env env = Env.getCurrentEnv();
+        if (env == null || env.getCatalogMgr() == null) {
+            return GlobalVariable.lowerCaseTableNames != 0;
+        }
+        if (Env.getLowerCaseTableNames(catalogName) != 0) {
+            return true;
+        }
+        CatalogIf<?> catalog = catalogName == null ? null : env.getCatalogMgr().getCatalog(catalogName);
+        return catalog instanceof ExternalCatalog
+                && Boolean.parseBoolean(((ExternalCatalog) catalog).getLowerCaseMetaNames());
+    }
+
+    private FullTableName normalizeName(FullTableName name) {
+        if (name == null) {
+            return null;
+        }
+        String db = name.db;
+        if (db != null) {
+            db = ClusterNamespace.getNameFromFullName(db);
+            if (dbNameCaseInsensitive.test(name.catalog)) {
+                db = db.toLowerCase(Locale.ROOT);
+            }
+        }
+        String table = name.table;
+        if (table != null && tableNameCaseInsensitive.test(name.catalog)) {
+            table = table.toLowerCase(Locale.ROOT);
+        }
+        if (Objects.equals(db, name.db) && Objects.equals(table, name.table)) {
+            return name;
+        }
+        return new FullTableName(name.catalog, db, table);
+    }
 
     public Snapshot snapshot() {
         return new Snapshot();
     }
 
     public void invalidateTable(long tableId, FullTableName name) {
-        long revision = changes.incrementAndGet();
         if (tableId != -1L) {
-            // Update the stripe before the weak-value cell so addTable() (cell registration then stripe read)
-            // cannot miss an invalidation that happened while no cell existed.
-            advanceStripe(tableIdStripes, stripeIndex(Long.hashCode(tableId)), revision);
-            advance(tableIds.getIfPresent(tableId), revision);
+            advance(tableIds.getIfPresent(tableId));
         }
         if (name != null) {
-            advanceStripe(nameStripes, stripeIndex(name.hashCode()), revision);
-            advance(names.getIfPresent(name), revision);
+            advance(names.getIfPresent(normalizeName(name)));
         }
     }
 
     public void invalidateNamespace(String catalog, String database) {
-        long revision = changes.incrementAndGet();
-        FullTableName scope = new FullTableName(catalog, database, null);
-        advanceStripe(nameStripes, stripeIndex(scope.hashCode()), revision);
-        advance(names.getIfPresent(scope), revision);
+        advance(names.getIfPresent(normalizeName(new FullTableName(catalog, database, null))));
     }
 
     public void invalidateAll() {
-        all.accumulateAndGet(changes.incrementAndGet(), Math::max);
+        all.incrementAndGet();
     }
 
-    private static int stripeIndex(int hash) {
-        int mixed = hash ^ (hash >>> 16);
-        return mixed & STRIPE_MASK;
-    }
-
-    private static void advanceStripe(AtomicLongArray stripes, int index, long revision) {
-        stripes.accumulateAndGet(index, revision, Math::max);
-    }
-
-    private static void advance(AtomicLong version, long revision) {
-        // Name-only/cold logs need not create revision cells when no query depends on that scope.
+    private static void advance(AtomicLong version) {
+        // Name-only/cold logs must not allocate revision cells when no query depends on that scope.
         if (version != null) {
-            version.accumulateAndGet(revision, Math::max);
+            version.incrementAndGet();
         }
     }
 
-    /** One query's captured revisions; no query/context is registered with the revision owner. */
+    /**
+     * One query's captured metadata revisions; no query/context is registered with the revision owner.
+     *
+     * <p>Two-phase capture separates speculative collection from actual cache dependencies:
+     * <ol>
+     *   <li>Before table resolution / read locking, {@link #watchTableName} and {@link #watchTable}
+     *       record baseline versions in the temporary {@code watched} map (including candidate MTMVs
+     *       that may not be selected by rewrite).</li>
+     *   <li>When binding or final scan collection confirms a table/MTMV is actually used,
+     *       {@link #addTable} promotes its pre-resolution baseline from {@code watched} into
+     *       {@code dependencies}.</li>
+     *   <li>Before cache publication, {@link #clearWatched} discards {@code watched} so unselected
+     *       candidate MTMVs neither bloat cached entries nor cause false invalidations.</li>
+     * </ol>
+     *
+     * <p>If an invalidation races between {@code isCurrent()} in {@code publishIfDependenciesValid}
+     * and {@code sqlCaches.put}, the shared {@code AtomicLong} cell has already been incremented while
+     * the cached snapshot retains the older baseline; the next lookup's {@code isCurrent()} check
+     * immediately detects the mismatch and evicts the stale entry.
+     */
     public final class Snapshot {
-        private final long start = changes.get();
         private final long allVersion = all.get();
+        private boolean valid = true;
+        private Map<AtomicLong, Long> watched;
+        // Maps each resolved tableId to the normalized lookup name(s) used to resolve it before locking.
+        // Keeping this association ensures addTable() also promotes the pre-lookup name watch into
+        // dependencies (catching ABA renames or swaps) instead of discarding it in clearWatched().
+        private Map<Long, Set<FullTableName>> watchedLookupNames;
+        // Tracks tableIds whose lookup name already disagreed with their canonical name during
+        // watchTable(). Keeping this scoped per tableId ensures a concurrent rename of an unused
+        // speculative MTMV candidate does not poison the query unless that tableId is promoted.
+        private Set<Long> mismatchedWatchedTableIds;
         private final Map<AtomicLong, Long> dependencies = new LinkedHashMap<>();
-        private boolean capturedBeforeChange = true;
 
-        public void addTable(long tableId, FullTableName name) {
-            FullTableName dbScope = new FullTableName(name.catalog, name.db, null);
-            FullTableName catalogScope = new FullTableName(name.catalog, null, null);
-            capture(tableIds.get(tableId, ignored -> new AtomicLong()));
-            capture(names.get(name, ignored -> new AtomicLong()));
-            capture(names.get(dbScope, ignored -> new AtomicLong()));
-            capture(names.get(catalogScope, ignored -> new AtomicLong()));
-            // Check only the stripes for this table's own scopes after registering weak-value cells.
-            // Any matching invalidation either updated a registered cell or raised its stripe above start.
-            capturedBeforeChange &= tableIdStripes.get(stripeIndex(Long.hashCode(tableId))) <= start;
-            capturedBeforeChange &= nameStripes.get(stripeIndex(name.hashCode())) <= start;
-            capturedBeforeChange &= nameStripes.get(stripeIndex(dbScope.hashCode())) <= start;
-            capturedBeforeChange &= nameStripes.get(stripeIndex(catalogScope.hashCode())) <= start;
+        /** Pre-register name/db/catalog cells before resolving a table from catalog or meta cache. */
+        public void watchTableName(FullTableName name) {
+            if (name == null) {
+                return;
+            }
+            watchNormalizedTableName(normalizeName(name));
         }
 
-        private void capture(AtomicLong version) {
-            dependencies.putIfAbsent(version, version.get());
+        private void watchNormalizedTableName(FullTableName normalized) {
+            if (normalized == null) {
+                return;
+            }
+            watch(names.get(normalized, ignored -> new AtomicLong()));
+            watch(names.get(new FullTableName(normalized.catalog, normalized.db, null), ignored -> new AtomicLong()));
+            watch(names.get(new FullTableName(normalized.catalog, null, null), ignored -> new AtomicLong()));
+        }
+
+        /** Pre-register tableId and canonical name cells before acquiring read locks or reading metadata. */
+        public void watchTable(long tableId, FullTableName name) {
+            watchTable(tableId, name, null);
+        }
+
+        /**
+         * Pre-register tableId and canonical name cells, and verify that the resolved table still
+         * matches the requested lookup name under the catalog's case-sensitivity rules.
+         *
+         * <p>If a concurrent leader rename (which may notify with only the new name) or table swap
+         * changed the object's name between {@code RelationUtil.getTable()} and this call, marking
+         * the snapshot invalid immediately rejects cache publication regardless of which name the
+         * invalidation hook reported.
+         */
+        public void watchTable(long tableId, FullTableName name, FullTableName lookupName) {
+            FullTableName normalizedCanonical = normalizeName(name);
+            FullTableName normalizedLookup = normalizeName(lookupName);
+            boolean mismatch = normalizedLookup != null
+                    && (normalizedCanonical == null || !normalizedCanonical.equals(normalizedLookup));
+            if (mismatch) {
+                if (tableId != -1L) {
+                    if (mismatchedWatchedTableIds == null) {
+                        mismatchedWatchedTableIds = new LinkedHashSet<>();
+                    }
+                    mismatchedWatchedTableIds.add(tableId);
+                } else {
+                    valid = false;
+                }
+            }
+            if (tableId != -1L) {
+                watch(tableIds.get(tableId, ignored -> new AtomicLong()));
+                if (normalizedLookup != null) {
+                    if (watchedLookupNames == null) {
+                        watchedLookupNames = new LinkedHashMap<>();
+                    }
+                    watchedLookupNames.computeIfAbsent(tableId, ignored -> new LinkedHashSet<>()).add(normalizedLookup);
+                }
+            }
+            if (normalizedCanonical != null) {
+                watchNormalizedTableName(normalizedCanonical);
+            }
+            if (normalizedLookup != null && !normalizedLookup.equals(normalizedCanonical)) {
+                watchNormalizedTableName(normalizedLookup);
+            }
+        }
+
+        /** Promote a confirmed table dependency into {@code dependencies}, preserving its watched baseline. */
+        public void addTable(long tableId, FullTableName name) {
+            FullTableName normalized = normalizeName(name);
+            if (tableId != -1L) {
+                if (mismatchedWatchedTableIds != null && mismatchedWatchedTableIds.contains(tableId)) {
+                    valid = false;
+                }
+                promote(tableIds.get(tableId, ignored -> new AtomicLong()));
+                if (watchedLookupNames != null) {
+                    Set<FullTableName> lookupNames = watchedLookupNames.get(tableId);
+                    if (lookupNames != null) {
+                        for (FullTableName lookupName : lookupNames) {
+                            if (!lookupName.equals(normalized)) {
+                                promoteNormalizedNameScopes(lookupName);
+                            }
+                        }
+                    }
+                }
+            }
+            promoteNormalizedNameScopes(normalized);
+        }
+
+        /** Release temporary pre-resolution watches before retaining this snapshot in the SQL cache. */
+        public void clearWatched() {
+            watched = null;
+            watchedLookupNames = null;
+            mismatchedWatchedTableIds = null;
+        }
+
+        private void promoteNormalizedNameScopes(FullTableName normalized) {
+            if (normalized == null) {
+                return;
+            }
+            promote(names.get(normalized, ignored -> new AtomicLong()));
+            promote(names.get(new FullTableName(normalized.catalog, normalized.db, null),
+                    ignored -> new AtomicLong()));
+            promote(names.get(new FullTableName(normalized.catalog, null, null), ignored -> new AtomicLong()));
+        }
+
+        private void watch(AtomicLong version) {
+            if (watched == null) {
+                watched = new LinkedHashMap<>();
+            }
+            watched.putIfAbsent(version, version.get());
+        }
+
+        private void promote(AtomicLong version) {
+            // Preserve the baseline observed before table resolution/locking if watched, so any
+            // concurrent invalidation between collection and late addTable (e.g. MTMV) is caught.
+            Long baseline = watched != null ? watched.get(version) : null;
+            dependencies.putIfAbsent(version, baseline != null ? baseline : version.get());
         }
 
         public boolean isCurrent() {
-            if (!capturedBeforeChange || allVersion != all.get()) {
+            if (!valid || allVersion != all.get()) {
                 return false;
             }
             for (Map.Entry<AtomicLong, Long> dependency : dependencies.entrySet()) {

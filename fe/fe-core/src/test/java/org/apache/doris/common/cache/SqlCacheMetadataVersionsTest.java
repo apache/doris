@@ -75,8 +75,10 @@ class SqlCacheMetadataVersionsTest {
     @Test
     void dependencyRecordedAfterRefreshCannotAdoptANewRevision() {
         SqlCacheMetadataVersions.Snapshot oldQuery = versions.snapshot();
+        oldQuery.watchTableName(table);
         versions.invalidateNamespace("catalog", "db");
         oldQuery.addTable(1L, table);
+        oldQuery.clearWatched();
         Assertions.assertFalse(oldQuery.isCurrent());
         Assertions.assertTrue(snapshot(1L, table).isCurrent());
     }
@@ -100,27 +102,80 @@ class SqlCacheMetadataVersionsTest {
     @Test
     void unrelatedTableChangeBeforeAddTableDoesNotInvalidateSnapshot() {
         SqlCacheMetadataVersions.Snapshot query = versions.snapshot();
+        query.watchTable(1L, table);
+        // Unrelated table in another db, another table in the same db, and even tableId=4097
+        // (which would collide in a 4096-stripe table) must never affect this snapshot.
         versions.invalidateTable(999L, new FullTableName("catalog", "other_db", "unrelated"));
+        versions.invalidateTable(4097L, new FullTableName("catalog", "db", "same_db_other"));
         versions.invalidateNamespace("catalog", "other_db");
         versions.invalidateNamespace("other_catalog", null);
         query.addTable(1L, table);
+        query.clearWatched();
         Assertions.assertTrue(query.isCurrent());
     }
 
     @Test
     void unrelatedTableChangeBeforeLateDependencyAddDoesNotInvalidateSnapshot() {
+        FullTableName mtmv = new FullTableName("catalog", "db", "mtmv1");
         SqlCacheMetadataVersions.Snapshot query = versions.snapshot();
+        query.watchTable(1L, table);
+        query.watchTable(2L, mtmv);
         query.addTable(1L, table);
         Assertions.assertTrue(query.isCurrent());
         versions.invalidateTable(999L, new FullTableName("catalog", "other_db", "unrelated"));
-        query.addTable(2L, new FullTableName("catalog", "db", "mtmv1"));
+        versions.invalidateTable(4098L, new FullTableName("catalog", "db", "other_table"));
+        query.addTable(2L, mtmv);
+        query.clearWatched();
         Assertions.assertTrue(query.isCurrent());
+    }
+
+    @Test
+    void unselectedWatchedCandidateMtmvChangeDoesNotInvalidateSnapshot() {
+        FullTableName selectedMv = new FullTableName("catalog", "db", "mv_selected");
+        FullTableName unusedMv = new FullTableName("catalog", "db", "mv_unused");
+        SqlCacheMetadataVersions.Snapshot query = versions.snapshot();
+        query.watchTable(1L, table);
+        query.watchTable(10L, selectedMv);
+        query.watchTable(11L, unusedMv);
+
+        // Unselected candidate MV changes during query execution.
+        versions.invalidateTable(11L, unusedMv);
+
+        query.addTable(1L, table);
+        query.addTable(10L, selectedMv);
+        query.clearWatched();
+        Assertions.assertTrue(query.isCurrent());
+
+        // Subsequent changes to the unselected MV still do not affect the cached query.
+        versions.invalidateTable(11L, unusedMv);
+        Assertions.assertTrue(query.isCurrent());
+
+        // Changes to the actually selected MV still invalidate the cached query.
+        versions.invalidateTable(10L, selectedMv);
+        Assertions.assertFalse(query.isCurrent());
+    }
+
+    @Test
+    void selectedWatchedMtmvInvalidatedBeforeLateAddTableInvalidatesSnapshot() {
+        FullTableName selectedMv = new FullTableName("catalog", "db", "mv_selected");
+        SqlCacheMetadataVersions.Snapshot query = versions.snapshot();
+        query.watchTable(1L, table);
+        query.watchTable(10L, selectedMv);
+        query.addTable(1L, table);
+
+        // Selected MV changes while the query is executing on BE, before addScanTable -> addUsedTable.
+        versions.invalidateTable(10L, selectedMv);
+
+        query.addTable(10L, selectedMv);
+        query.clearWatched();
+        Assertions.assertFalse(query.isCurrent());
     }
 
     @ParameterizedTest
     @CsvSource({"id", "name", "database", "catalog"})
-    void matchingScopeChangeBeforeAddTableStillInvalidatesSnapshot(String scope) {
+    void matchingScopeChangeAfterWatchStillInvalidatesSnapshot(String scope) {
         SqlCacheMetadataVersions.Snapshot oldQuery = versions.snapshot();
+        oldQuery.watchTable(1L, table);
         switch (scope) {
             case "id":
                 versions.invalidateTable(1L, null);
@@ -138,7 +193,205 @@ class SqlCacheMetadataVersionsTest {
                 throw new AssertionError(scope);
         }
         oldQuery.addTable(1L, table);
+        oldQuery.clearWatched();
         Assertions.assertFalse(oldQuery.isCurrent());
         Assertions.assertTrue(snapshot(1L, table).isCurrent());
+    }
+
+    @Test
+    void concurrentTableSwapOrRenameBetweenLookupAndWatchRejectsPublication() {
+        FullTableName nameA = new FullTableName("catalog", "db", "a");
+        FullTableName nameB = new FullTableName("catalog", "db", "b");
+
+        // Query starts resolving `a`: pre-resolution watch registers `a` before RelationUtil.getTable().
+        SqlCacheMetadataVersions.Snapshot query = versions.snapshot();
+        query.watchTableName(nameA);
+
+        // Concurrent table swap (ALTER TABLE a REPLACE WITH TABLE b) or follower rename replay moves
+        // tableId=100 from `a` to `b` before watchTable() runs, invalidating `a` and both IDs.
+        versions.invalidateTable(100L, nameA);
+        versions.invalidateTable(200L, nameB);
+
+        // Resumed query sees the post-swap canonical name `b` on tableId=100, while still carrying
+        // the original lookup name `a`.
+        query.watchTable(100L, nameB, nameA);
+        // Binding promotes only tableId=100 and its post-swap name `b`; the associated lookup name `a`
+        // must also be promoted with its pre-swap baseline so clearWatched() does not discard it.
+        query.addTable(100L, nameB);
+        query.clearWatched();
+        Assertions.assertFalse(query.isCurrent());
+
+        // Control: without a concurrent swap/rename, lookup name `a` matching canonical name `a` stays current.
+        SqlCacheMetadataVersions.Snapshot healthy = versions.snapshot();
+        healthy.watchTableName(nameA);
+        healthy.watchTable(100L, nameA, nameA);
+        healthy.addTable(100L, nameA);
+        healthy.clearWatched();
+        Assertions.assertTrue(healthy.isCurrent());
+    }
+
+    @Test
+    void leaderRenameNotifyingOnlyNewNameBetweenLookupAndWatchRejectsPublication() {
+        FullTableName oldName = new FullTableName("catalog", "db", "a");
+        FullTableName newName = new FullTableName("catalog", "db", "b");
+
+        SqlCacheMetadataVersions.Snapshot query = versions.snapshot();
+        query.watchTableName(oldName);
+
+        // Leader OLAP rename notifies with tableId and the *new* name `b`, leaving `a` untouched.
+        versions.invalidateTable(100L, newName);
+
+        // Resumed query observes canonical name `b` for lookup name `a` -> must reject publication.
+        query.watchTable(100L, newName, oldName);
+        query.addTable(100L, newName);
+        query.clearWatched();
+        Assertions.assertFalse(query.isCurrent());
+    }
+
+    @Test
+    void caseSensitiveModeIsolatesDistinctCaseOnlyTableNames() {
+        SqlCacheMetadataVersions caseSensitive = new SqlCacheMetadataVersions(catalog -> false);
+        FullTableName upper = new FullTableName("catalog", "db", "Sales");
+        FullTableName lower = new FullTableName("catalog", "db", "sales");
+
+        SqlCacheMetadataVersions.Snapshot query = caseSensitive.snapshot();
+        query.watchTableName(upper);
+
+        // Concurrent DDL on distinct table `sales` must not reject or invalidate `Sales`.
+        caseSensitive.invalidateTable(2L, lower);
+
+        query.watchTable(1L, upper, upper);
+        query.addTable(1L, upper);
+        query.clearWatched();
+        Assertions.assertTrue(query.isCurrent());
+
+        caseSensitive.invalidateTable(2L, lower);
+        Assertions.assertTrue(query.isCurrent());
+
+        // DDL on `Sales` itself still invalidates.
+        caseSensitive.invalidateTable(-1L, upper);
+        Assertions.assertFalse(query.isCurrent());
+    }
+
+    @Test
+    void caseInsensitiveModeMatchesDifferentSpellingsOnSwapAndInvalidation() {
+        SqlCacheMetadataVersions caseInsensitive = new SqlCacheMetadataVersions(catalog -> true);
+        FullTableName requested = new FullTableName("catalog", "db", "SALES");
+        FullTableName stored = new FullTableName("catalog", "db", "Sales");
+        FullTableName swapped = new FullTableName("catalog", "db", "Other");
+
+        // Normal lookup with different spelling stays current and is invalidated by stored spelling.
+        SqlCacheMetadataVersions.Snapshot healthy = caseInsensitive.snapshot();
+        healthy.watchTableName(requested);
+        healthy.watchTable(1L, stored, requested);
+        healthy.addTable(1L, stored);
+        healthy.clearWatched();
+        Assertions.assertTrue(healthy.isCurrent());
+        caseInsensitive.invalidateTable(-1L, new FullTableName("catalog", "db", "sales"));
+        Assertions.assertFalse(healthy.isCurrent());
+
+        // Concurrent swap under lower_case_table_names=2 rejects publication.
+        SqlCacheMetadataVersions.Snapshot swappedQuery = caseInsensitive.snapshot();
+        swappedQuery.watchTableName(requested);
+        caseInsensitive.invalidateTable(1L, stored);
+        swappedQuery.watchTable(1L, swapped, requested);
+        swappedQuery.addTable(1L, swapped);
+        swappedQuery.clearWatched();
+        Assertions.assertFalse(swappedQuery.isCurrent());
+    }
+
+    @Test
+    public void testCaseInsensitiveDatabaseNamesNormalizeTableAndNamespaceScopes() {
+        SqlCacheMetadataVersions dbCaseInsensitive = new SqlCacheMetadataVersions(
+                catalog -> "hms".equals(catalog),
+                ignored -> false);
+        FullTableName requested = new FullTableName("hms", "salesdb", "orders");
+        FullTableName stored = new FullTableName("hms", "SalesDB", "orders");
+
+        SqlCacheMetadataVersions.Snapshot validQuery = dbCaseInsensitive.snapshot();
+        validQuery.watchTableName(requested);
+        validQuery.watchTable(1L, stored, requested);
+        validQuery.addTable(1L, stored);
+        validQuery.clearWatched();
+        Assertions.assertTrue(validQuery.isCurrent());
+
+        dbCaseInsensitive.invalidateNamespace("hms", "SALESDB");
+        Assertions.assertFalse(validQuery.isCurrent());
+
+        // Case-sensitive catalogs must still keep distinct database spellings isolated.
+        SqlCacheMetadataVersions.Snapshot internalQuery = dbCaseInsensitive.snapshot();
+        FullTableName internalUpper = new FullTableName("internal", "SalesDB", "orders");
+        FullTableName internalLower = new FullTableName("internal", "salesdb", "orders");
+        internalQuery.watchTableName(internalUpper);
+        internalQuery.watchTable(2L, internalUpper, internalUpper);
+        internalQuery.addTable(2L, internalUpper);
+        internalQuery.clearWatched();
+
+        dbCaseInsensitive.invalidateNamespace("internal", "salesdb");
+        dbCaseInsensitive.invalidateTable(3L, internalLower);
+        Assertions.assertTrue(internalQuery.isCurrent());
+    }
+
+    @Test
+    public void testLeaderRenameBetweenNameSampleAndWatchInvalidatesViaOldName() {
+        SqlCacheMetadataVersions versions = new SqlCacheMetadataVersions();
+        FullTableName oldName = new FullTableName("internal", "db", "a");
+        FullTableName newName = new FullTableName("internal", "db", "b");
+
+        SqlCacheMetadataVersions.Snapshot snapshot = versions.snapshot();
+        snapshot.watchTableName(oldName);
+        // Simulate leader Env.renameTable calling onTableChanged(table, oldTableName) after the
+        // query sampled table.getName() == "a" but before watchTable() records tableId.
+        versions.invalidateTable(1L, oldName);
+        snapshot.watchTable(1L, oldName, oldName);
+        snapshot.addTable(1L, newName);
+        snapshot.clearWatched();
+
+        Assertions.assertFalse(snapshot.isCurrent());
+    }
+
+    @Test
+    public void testUnselectedCandidateRenameMismatchDoesNotPoisonQuery() {
+        SqlCacheMetadataVersions versions = new SqlCacheMetadataVersions();
+        FullTableName baseTable = new FullTableName("internal", "db", "base");
+        FullTableName mtmvLookup = new FullTableName("internal", "db", "mv_old");
+        FullTableName mtmvRenamed = new FullTableName("internal", "db", "mv_new");
+
+        SqlCacheMetadataVersions.Snapshot snapshot = versions.snapshot();
+        snapshot.watchTableName(baseTable);
+        snapshot.watchTable(1L, baseTable, baseTable);
+        snapshot.watchTable(2L, mtmvRenamed, mtmvLookup);
+
+        // Only base table is promoted; unselected renamed candidate is discarded in clearWatched().
+        snapshot.addTable(1L, baseTable);
+        snapshot.clearWatched();
+        Assertions.assertTrue(snapshot.isCurrent());
+
+        // If the renamed candidate IS promoted, the snapshot must be rejected.
+        SqlCacheMetadataVersions.Snapshot selectedSnapshot = versions.snapshot();
+        selectedSnapshot.watchTable(2L, mtmvRenamed, mtmvLookup);
+        selectedSnapshot.addTable(2L, mtmvRenamed);
+        selectedSnapshot.clearWatched();
+        Assertions.assertFalse(selectedSnapshot.isCurrent());
+    }
+
+    @Test
+    public void testTemporarilyUnavailableDatabasePreservesLookupWatchAndRejectsPublication() {
+        SqlCacheMetadataVersions versions = new SqlCacheMetadataVersions();
+        FullTableName oldLookup = new FullTableName("internal", "db_a", "t");
+        FullTableName recoveredName = new FullTableName("internal", "db_b", "t");
+
+        SqlCacheMetadataVersions.Snapshot snapshot = versions.snapshot();
+        snapshot.watchTableName(oldLookup);
+        // DROP DATABASE db_a / follower replayRenameDatabase invalidates db_a while making
+        // tableIf.getDatabase() temporarily null when watchTable() runs.
+        versions.invalidateNamespace("internal", "db_a");
+        snapshot.watchTable(1L, null, oldLookup);
+        // RECOVER DATABASE db_a AS db_b (or rename completion) re-registers the same tableId
+        // under db_b before binding calls addTable().
+        snapshot.addTable(1L, recoveredName);
+        snapshot.clearWatched();
+
+        Assertions.assertFalse(snapshot.isCurrent());
     }
 }
