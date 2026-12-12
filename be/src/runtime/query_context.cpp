@@ -67,6 +67,14 @@ public:
     std::unique_ptr<ThreadPoolToken> token_;
 };
 
+void QueryContext::init_runtime_predicates(const std::vector<TTopnFilterDesc>& topn_filter_descs) {
+    // Initialize before publishing QueryContext: scans can cache their comparison function
+    // before the source SortSink is initialized. The FE-selected mode stays immutable.
+    for (const auto& desc : topn_filter_descs) {
+        _runtime_predicates.try_emplace(desc.source_node_id, desc);
+    }
+}
+
 const std::string toString(QuerySource queryType) {
     switch (queryType) {
     case QuerySource::INTERNAL_FRONTEND:
