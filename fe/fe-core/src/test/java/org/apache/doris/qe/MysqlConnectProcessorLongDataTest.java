@@ -347,7 +347,7 @@ public class MysqlConnectProcessorLongDataTest {
             context.setSqlHash("another-command-hash");
             try (MockedConstruction<StmtExecutor> ignored = Mockito.mockConstruction(StmtExecutor.class,
                     (executor, construction) -> Mockito.doAnswer(invocation -> {
-                        Assertions.assertEquals("another-command-hash", context.getSqlHash());
+                        Assertions.assertEquals("effective-sql-conversion-fallback-hash", context.getSqlHash());
                         return null;
                     }).when(executor).execute())) {
                 ByteBuffer params = ByteBuffer.wrap(new byte[] {0, 1, 3, 0, 42, 0, 0, 0})

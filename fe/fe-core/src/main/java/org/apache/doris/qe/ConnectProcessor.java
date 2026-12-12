@@ -637,6 +637,8 @@ public abstract class ConnectProcessor {
             }
             // 0 for compatibility.
             int idx = request.isSetStmtIdx() ? request.getStmtIdx() : 0;
+            // Older forwarding FEs do not send the effective hash. They already forward the selected SQL.
+            ctx.setSqlHash(request.isSetSqlHash() ? request.getSqlHash() : DigestUtils.md5Hex(request.getSql()));
             executor = new StmtExecutor(ctx, new OriginStatement(request.getSql(), idx), true);
             // Set default catalog only if the catalog exists.
             if (request.isSetDefaultCatalog()) {

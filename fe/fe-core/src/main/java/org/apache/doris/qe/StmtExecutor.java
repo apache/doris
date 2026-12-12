@@ -1541,6 +1541,7 @@ public class StmtExecutor {
             LOG.debug("need to transfer to Master. stmt: {}", context.getStmtId());
         }
         masterOpExecutor.setMoreStmtExists(moreStmtExists);
+        masterOpExecutor.setSqlHash(context.getSqlHash());
         masterOpExecutor.execute();
         // A successful RPC can still carry a failed statement. Do not apply its local changes.
         if (MysqlStateType.ERR.name().equalsIgnoreCase(masterOpExecutor.getProxyStatus())) {
