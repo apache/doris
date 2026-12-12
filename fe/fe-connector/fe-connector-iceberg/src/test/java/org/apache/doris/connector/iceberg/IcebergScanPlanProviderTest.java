@@ -249,9 +249,48 @@ public class IcebergScanPlanProviderTest {
         for (long coarseSize : new long[] {0, 16 * mb}) {
             ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList())
                     .coarseSplitSize(coarseSize).build();
-            Assertions.assertEquals(2, provider.planScan(session, request).size());
-            Assertions.assertEquals(2, drain(provider.streamSplits(session, request)).size());
+            assertStoredParquetSplitRanges(provider.planScan(session, request), 16 * mb, fileSize);
+            assertStoredParquetSplitRanges(drain(provider.streamSplits(session, request)), 16 * mb, fileSize);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void coarseSplitsKeepEncryptedParquetStoredOffsets(boolean streaming) throws Exception {
+        Table table = createTable("encrypted_offsets", SCHEMA, PartitionSpec.unpartitioned());
+        long mb = 1024L * 1024L;
+        long fileSize = 96 * mb;
+        table.newAppend().appendFile(DataFiles.builder(table.spec())
+                .withPath("s3://bucket/encrypted.parquet").withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(fileSize).withRecordCount(4)
+                .withSplitOffsets(List.of(4L, 48 * mb))
+                .withEncryptionKeyMetadata(ByteBuffer.wrap(testKeyMetadata())).build()).commit();
+        ConnectorSession session = new FakeScanSession("UTC", Map.of("file_split_size", Long.toString(16 * mb)));
+        ConnectorScanRequest request = ConnectorScanRequest.builder(
+                new IcebergTableHandle("db1", "encrypted_offsets"), List.of()).coarseSplitSize(512 * mb).build();
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
+            IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                    IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")),
+                    opsReturning(fixture.importedTable(table)), EncryptedManifestFixture.verifiedContext());
+            List<ConnectorScanRange> ranges = streaming
+                    ? drain(provider.streamSplits(session, request)) : provider.planScan(session, request);
+            assertStoredParquetSplitRanges(ranges, 48 * mb, fileSize);
+            for (ConnectorScanRange range : ranges) {
+                TTableFormatFileDesc desc = new TTableFormatFileDesc();
+                range.populateRangeParams(desc, new TFileRangeDesc());
+                Assertions.assertTrue(desc.getIcebergParams().isSetEncryptionInfo());
+            }
+        }
+    }
+
+    private static void assertStoredParquetSplitRanges(List<ConnectorScanRange> ranges,
+            long secondOffset, long fileSize) {
+        // The first row group starts after the four-byte Parquet magic prefix.
+        Assertions.assertEquals(2, ranges.size());
+        Assertions.assertEquals(4L, ranges.get(0).getStart());
+        Assertions.assertEquals(secondOffset - 4, ranges.get(0).getLength());
+        Assertions.assertEquals(secondOffset, ranges.get(1).getStart());
+        Assertions.assertEquals(fileSize - secondOffset, ranges.get(1).getLength());
     }
 
     @Test
@@ -376,14 +415,7 @@ public class IcebergScanPlanProviderTest {
     @Test
     public void encryptedFileMetadataReachesEverySplitWithoutAffectingPlainFiles() {
         Table table = createTable("file_keys", SCHEMA, PartitionSpec.unpartitioned());
-        // StandardKeyMetadata v1: a 16-byte key, a one-byte AAD, and no file length.
-        byte[] metadata = new byte[22];
-        metadata[0] = 1;
-        metadata[1] = 32;
-        Arrays.fill(metadata, 2, 18, (byte) 7);
-        metadata[18] = 2;
-        metadata[19] = 2;
-        metadata[20] = 9;
+        byte[] metadata = testKeyMetadata();
         DataFile encrypted = DataFiles.builder(table.spec()).withPath("s3://bucket/encrypted.parquet")
                 .withFileSizeInBytes(96L << 20).withRecordCount(4).withFormat("parquet")
                 .withEncryptionKeyMetadata(ByteBuffer.wrap(metadata)).build();
@@ -420,6 +452,18 @@ public class IcebergScanPlanProviderTest {
             }
         }
         Assertions.assertTrue(encryptedSplits > 2);
+    }
+
+    private static byte[] testKeyMetadata() {
+        // StandardKeyMetadata v1: a synthetic 16-byte key, a one-byte AAD, and no file length.
+        byte[] metadata = new byte[22];
+        metadata[0] = 1;
+        metadata[1] = 32;
+        Arrays.fill(metadata, 2, 18, (byte) 7);
+        metadata[18] = 2;
+        metadata[19] = 2;
+        metadata[20] = 9;
+        return metadata;
     }
 
     @Test
