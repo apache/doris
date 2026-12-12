@@ -109,8 +109,10 @@ public class PushDownJoinOtherCondition extends OneRewriteRuleFactory {
         return !join.isMarkJoin();
     }
 
-    // Return the child on which this ON conjunct can become a filter,
-    // or null if it must remain on the join.
+    // CTEInline runs before JOIN predicate pushdown and uses this same check
+    // to identify MATCH predicates that can become filters on CTE consumers
+    // and decide whether their producers should be inlined.
+    // Return the eligible child, or null if the conjunct must stay on the join.
     static Plan getPushDownChild(LogicalJoin<?, ?> join, Expression conjunct) {
         if (join.isMarkJoin() || conjunct.containsVolatileOrNoneMovableExpression()) {
             return null;
