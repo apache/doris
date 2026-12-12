@@ -55,6 +55,8 @@ class IvmAggAvgProcessorTest extends IvmAggProcessorTestBase {
                 valueArg());
         List<NamedExpression> outputs = deltaOutputs(processor, target);
         assertTwoSumDeltaOutputs(outputs);
+        // AVG reuses the SUM delta, so its delete-side negation must also be widened to BIGINT.
+        Assertions.assertEquals(BigIntType.INSTANCE, outputs.get(0).child(0).child(0).getDataType());
 
         Map<String, Expression> finalByName = apply(processor, target,
                 ImmutableList.of(
