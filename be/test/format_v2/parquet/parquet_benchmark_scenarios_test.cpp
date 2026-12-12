@@ -25,9 +25,149 @@
 #include <set>
 #include <string>
 #include <tuple>
+#include <utility>
+#include <vector>
+
+#include "../../../benchmark/parquet/parquet_reader_boundary_cases.h"
 
 namespace doris::parquet_benchmark {
 namespace {
+
+TEST(ParquetBenchmarkScenariosTest, ReaderBoundaryMatrixCoversTargetedAxes) {
+    using namespace boundary;
+    std::set<std::string> names;
+    std::set<std::pair<size_t, Nulls>> null_batches;
+    std::set<std::tuple<ValueType, Codec, Stage>> codecs;
+    std::map<std::string, Stage> phases;
+    std::set<std::pair<std::vector<int>, bool>> projections;
+    std::set<std::tuple<int, int, bool, Nulls>> predicates;
+    for (const auto& c : cases()) {
+        ASSERT_TRUE(names.insert(c.name).second);
+        if (c.name.starts_with("phase/")) {
+            phases.emplace(c.name, c.stage);
+        }
+        if (c.name.starts_with("null_boundary/")) {
+            null_batches.emplace(c.batch, c.nulls);
+            ASSERT_EQ(c.columns.size(), 32);
+            EXPECT_EQ(c.row_id_column, c.columns.back());
+        }
+        if (c.name.starts_with("codec/")) {
+            codecs.emplace(c.physical, c.codec, c.stage);
+        }
+        if (c.stage == Stage::PROJECT) {
+            EXPECT_TRUE(projections.emplace(c.columns, c.evict).second);
+            EXPECT_EQ(c.evict, c.name.ends_with("/evict_hint"));
+        }
+        if (c.stage == Stage::PREDICATE_LIMIT) {
+            EXPECT_TRUE(
+                    predicates.emplace(c.null_percent, c.pass_percent, c.front, c.nulls).second);
+        }
+    }
+    for (size_t size : {127, 128, 129, 256, 2048}) {
+        for (auto layout : {Nulls::NONE, Nulls::ONE, Nulls::TAIL, Nulls::ALTERNATE}) {
+            EXPECT_TRUE(null_batches.contains({size, layout}));
+        }
+    }
+    for (auto type : {ValueType::INT64, ValueType::DOUBLE}) {
+        for (auto codec : {Codec::NONE, Codec::SNAPPY, Codec::ZSTD}) {
+            for (auto stage : {Stage::FIRST, Stage::SCAN}) {
+                EXPECT_TRUE(codecs.contains({type, codec, stage}));
+            }
+        }
+    }
+    // Codec cases also use FIRST, so check the dedicated phase names and their stages.
+    const std::map<std::string, Stage> expected_phases {
+            {"phase/open", Stage::OPEN},
+            {"phase/first_batch", Stage::FIRST},
+            {"phase/second_batch", Stage::SECOND},
+            {"phase/next_row_group", Stage::NEXT_GROUP}};
+    EXPECT_EQ(phases, expected_phases);
+    EXPECT_EQ(predicates.size(), 91);
+    for (int missing : {0, 1, 10, 50, 90}) {
+        for (int pass : {0, 1, 10, 50, 90, 100}) {
+            EXPECT_TRUE(predicates.contains({missing, pass, false, Nulls::SPREAD}));
+        }
+    }
+    EXPECT_TRUE(predicates.contains({100, 0, false, Nulls::SPREAD}));
+    // The same projected columns are used in both cache modes on Linux.
+    const std::vector<std::vector<int>> projected_columns {
+            {0, 1}, {0, 63}, {0, 1, 2, 3, 4, 5, 6, 7}, {0, 9, 18, 27, 36, 45, 54, 63}};
+    std::set<std::pair<std::vector<int>, bool>> expected_projections;
+    for (const auto& columns : projected_columns) {
+        expected_projections.emplace(columns, false);
+#ifdef __linux__
+        expected_projections.emplace(columns, true);
+#endif
+    }
+    EXPECT_EQ(projections, expected_projections);
+}
+
+TEST(ParquetBenchmarkScenariosTest, ReaderLimitFixturesKeepNullAndMatchCountsIndependent) {
+    using namespace boundary;
+    for (const auto& c : cases()) {
+        if (c.stage != Stage::PREDICATE_LIMIT) {
+            continue;
+        }
+        SCOPED_TRACE(c.name);
+        const size_t nulls = ROWS * c.null_percent / 100;
+        const size_t expected = (ROWS - nulls) * c.pass_percent / 100;
+        size_t seen_nulls = 0;
+        size_t seen_matches = 0;
+        size_t valid = 0;
+        for (size_t i = 0; i < ROWS; ++i) {
+            const bool missing = is_null(c, i);
+            // The match prefix uses the generated NULLs, so anchor the two layouts independently.
+            if (c.null_percent == 50) {
+                const bool expected_missing =
+                        c.nulls == Nulls::CLUSTER ? i % GROUP_ROWS < GROUP_ROWS / 2 : i % 2 == 1;
+                ASSERT_EQ(missing, expected_missing) << "row " << i;
+            }
+            const bool match = predicate_matches(c, i);
+            seen_nulls += missing;
+            seen_matches += match;
+            valid += !missing;
+            ASSERT_FALSE(missing && match);
+            const size_t prefix = c.front ? std::min(valid, expected)
+                                          : (nulls == ROWS ? 0 : valid * expected / (ROWS - nulls));
+            ASSERT_EQ(seen_matches, prefix);
+        }
+        EXPECT_EQ(seen_nulls, nulls);
+        EXPECT_EQ(seen_matches, expected);
+    }
+}
+
+TEST(ParquetBenchmarkScenariosTest, NullBoundaryFixturesRetainExactTailPositions) {
+    using namespace boundary;
+    // A total of 819 NULLs can pass even if one region contains all of them.
+    constexpr std::array<size_t, 8> tail_nulls {102, 102, 103, 102, 102, 103, 102, 103};
+    static_assert(tail_nulls.size() == ROWS / BATCH);
+    for (const auto& c : cases()) {
+        if (!c.name.starts_with("null_boundary/")) {
+            continue;
+        }
+        SCOPED_TRACE(c.name);
+        size_t nulls = 0;
+        for (size_t row = 0; row < ROWS; ++row) {
+            const bool missing = is_null(c, row);
+            nulls += missing;
+            if (c.nulls == Nulls::TAIL) {
+                ASSERT_EQ(missing, row % BATCH >= BATCH - tail_nulls[row / BATCH]) << "row " << row;
+            }
+        }
+        if (c.nulls == Nulls::TAIL) {
+            EXPECT_EQ(nulls, 819);
+        }
+        if (c.nulls == Nulls::NONE) {
+            EXPECT_EQ(nulls, 0);
+        }
+        if (c.nulls == Nulls::ONE) {
+            EXPECT_EQ(nulls, 1);
+        }
+        if (c.nulls == Nulls::ALTERNATE) {
+            EXPECT_EQ(nulls, ROWS / 2);
+        }
+    }
+}
 
 TEST(ParquetBenchmarkScenariosTest, DecoderMatrixCoversNativeEncodingAndTypeFamilies) {
     const auto scenarios = decoder_scenarios();

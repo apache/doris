@@ -213,6 +213,30 @@ inline void verify_fixture_encoding(const std::filesystem::path& path,
     }
 }
 
+inline void write_reader_fixture(const std::filesystem::path& temporary_path,
+                                 const arrow::Table& table, Encoding encoding,
+                                 ::parquet::Compression::type compression) {
+    const auto output_result = arrow::io::FileOutputStream::Open(temporary_path);
+    if (!output_result.ok()) {
+        throw std::runtime_error(output_result.status().ToString());
+    }
+    const auto output = *output_result;
+    ::parquet::WriterProperties::Builder properties;
+    properties.version(::parquet::ParquetVersion::PARQUET_2_6);
+    properties.data_page_version(::parquet::ParquetDataPageVersion::V2);
+    properties.compression(compression);
+    properties.disable_statistics();
+    if (encoding == Encoding::DICTIONARY) {
+        properties.enable_dictionary();
+    } else {
+        properties.disable_dictionary();
+        properties.encoding(file_encoding(encoding));
+    }
+    PARQUET_THROW_NOT_OK(::parquet::arrow::WriteTable(table, arrow::default_memory_pool(), output,
+                                                      READER_ROW_GROUP_ROWS, properties.build()));
+    PARQUET_THROW_NOT_OK(output->Close());
+}
+
 inline std::filesystem::path ensure_fixture(const ReaderScenario& scenario) {
     static std::mutex fixture_mutex;
     const auto directory =
@@ -239,25 +263,8 @@ inline std::filesystem::path ensure_fixture(const ReaderScenario& scenario) {
     }
     const auto table = arrow::Table::Make(arrow::schema(std::move(fields)), std::move(columns));
 
-    const auto output_result = arrow::io::FileOutputStream::Open(temporary_path);
-    if (!output_result.ok()) {
-        throw std::runtime_error(output_result.status().ToString());
-    }
-    const auto output = *output_result;
-    ::parquet::WriterProperties::Builder properties;
-    properties.version(::parquet::ParquetVersion::PARQUET_2_6);
-    properties.data_page_version(::parquet::ParquetDataPageVersion::V2);
-    properties.compression(::parquet::Compression::UNCOMPRESSED);
-    properties.disable_statistics();
-    if (scenario.encoding == Encoding::DICTIONARY) {
-        properties.enable_dictionary();
-    } else {
-        properties.disable_dictionary();
-        properties.encoding(file_encoding(scenario.encoding));
-    }
-    PARQUET_THROW_NOT_OK(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output,
-                                                      READER_ROW_GROUP_ROWS, properties.build()));
-    PARQUET_THROW_NOT_OK(output->Close());
+    write_reader_fixture(temporary_path, *table, scenario.encoding,
+                         ::parquet::Compression::UNCOMPRESSED);
     std::filesystem::rename(temporary_path, path);
     verify_fixture_encoding(path, scenario);
     return path;
@@ -447,7 +454,9 @@ struct ReaderSession {
 };
 
 inline std::unique_ptr<ReaderSession> open_reader(const std::filesystem::path& path,
-                                                  const ReaderScenario& scenario) {
+                                                  const ReaderScenario& scenario,
+                                                  const std::vector<int>& projection = {},
+                                                  std::shared_ptr<io::IOContext> io_ctx = nullptr) {
     auto session = std::make_unique<ReaderSession>();
     auto properties = std::make_shared<io::FileSystemProperties>();
     properties->system_type = TFileType::FILE_LOCAL;
@@ -457,13 +466,17 @@ inline std::unique_ptr<ReaderSession> open_reader(const std::filesystem::path& p
     description->range_start_offset = 0;
     description->range_size = -1;
     session->reader = std::make_unique<format::parquet::ParquetReader>(properties, description,
-                                                                       nullptr, nullptr);
+                                                                       std::move(io_ctx), nullptr);
     throw_if_error(session->reader->init(&session->runtime_state));
     throw_if_error(session->reader->get_schema(&session->schema));
 
     session->request = std::make_shared<format::FileScanRequest>();
     format::FileScanRequestBuilder request_builder(session->request.get());
-    if (scenario.operation == ReaderOperation::FULL_SCAN) {
+    if (!projection.empty()) {
+        for (int column : projection) {
+            throw_if_error(request_builder.add_non_predicate_column(format::LocalColumnId(column)));
+        }
+    } else if (scenario.operation == ReaderOperation::FULL_SCAN) {
         for (int column = 0; column < scenario.schema_width; ++column) {
             throw_if_error(request_builder.add_non_predicate_column(format::LocalColumnId(column)));
         }

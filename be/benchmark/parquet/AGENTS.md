@@ -367,3 +367,8 @@ before/after comparison are not collected.
 - Record the exact commit, compiler, build type, host topology, command, repetitions, cache state,
   and raw JSON for any claimed performance result.
 - Never claim a performance improvement from a smoke run or from incomparable machines.
+
+The additional `ParquetReaderBoundary/` family has 135 cases on Linux and 131 on other
+platforms. Use the README for the phase, NULL boundary, projection, codec and predicate LIMIT
+matrix and its counter definitions. Smoke this family separately and run the scenario matrix
+unit tests when changing its registration or data layout.
