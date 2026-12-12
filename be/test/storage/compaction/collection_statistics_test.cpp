@@ -46,6 +46,7 @@
 #include "storage/index/index_writer.h"
 #include "storage/index/inverted/inverted_index_cache.h"
 #include "storage/index/inverted/inverted_index_desc.h"
+#include "storage/index/inverted/norm_length_sums.h"
 #include "storage/index/inverted/util/term_iterator.h"
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_meta.h"
@@ -540,8 +541,8 @@ TEST_F(CollectionStatisticsTest, MissingFieldIndexPreservesOtherFieldStatistics)
     other_info.index_meta = tablet_schema->inverted_indexs(2).front();
     infos.emplace(L"2", std::move(other_info));
     for (int i = 0; i < 2; ++i) {
-        auto status =
-                stats_->process_segment(rowset, i, tablet_schema.get(), infos, nullptr, nullptr);
+        auto status = stats_->process_segment(rowset, i, tablet_schema.get(), infos, nullptr,
+                                              nullptr, false);
         ASSERT_TRUE(status.ok()) << status;
     }
     EXPECT_EQ(2u, stats_->get_doc_num());
@@ -1164,86 +1165,221 @@ TEST_F(CollectionStatisticsTest, CountListedDocsLeapsOrScansOverHiddenRows) {
               ErrorCode::INVERTED_INDEX_NOT_SUPPORTED);
 }
 
-TEST(CollectionStatisticsHiddenRowsTest, ExcludeHiddenDocsSumsNormsOfReturnedRows) {
-    const std::vector<uint64_t> norm_lengths {3, 5, 2, 7};
-    auto sum_of = [&norm_lengths](std::span<const uint32_t> docs, uint64_t* out) {
-        *out = 0;
-        for (const uint32_t doc : docs) {
-            *out += norm_lengths[doc];
+namespace {
+
+// The norms of a segment's documents, summed as the statistics sum a CLucene index's norms, and
+// how many documents each read of them covers.
+struct FakeNorms {
+    std::vector<uint64_t> lengths;
+    std::vector<size_t> reads {};
+
+    collection_statistics_detail::SumNormLengthsOf sum_of() {
+        return [this](std::span<const uint32_t> docs, uint64_t* out) {
+            *out = 0;
+            if (docs.empty()) {
+                return Status::OK();
+            }
+            reads.push_back(docs.size());
+            for (const uint32_t doc : docs) {
+                *out += lengths[doc];
+            }
+            return Status::OK();
+        };
+    }
+
+    // All documents' norms, then those of the NULL rows.
+    collection_statistics_detail::SumNonNullNormLengths sum_non_null() {
+        return [this](std::span<const uint32_t> null_docs, uint64_t* out) {
+            reads.push_back(lengths.size());
+            uint64_t all_lengths = 0;
+            for (const uint64_t length : lengths) {
+                all_lengths += length;
+            }
+            uint64_t null_lengths = 0;
+            RETURN_IF_ERROR(sum_of()(null_docs, &null_lengths));
+            *out = all_lengths - null_lengths;
+            return Status::OK();
+        };
+    }
+};
+
+// Reads `nulls` as a segment's NULL rows, counting the reads.
+collection_statistics_detail::ReadNullDocs read_nulls(const roaring::Roaring& nulls,
+                                                      int* reads = nullptr) {
+    return [nulls, reads](std::shared_ptr<const roaring::Roaring>* out) {
+        if (reads != nullptr) {
+            ++*reads;
         }
+        *out = std::make_shared<roaring::Roaring>(nulls);
         return Status::OK();
     };
+}
+
+} // namespace
+
+TEST(CollectionStatisticsHiddenRowsTest, ExcludeHiddenDocsSumsNormsOfReturnedRows) {
+    FakeNorms norms {.lengths = {3, 5, 2, 7}};
     const roaring::Roaring no_nulls;
+    segment_v2::NormLengthSums sums;
     SegmentScoringStats stats {.doc_count = 4, .token_count = 1000, .has_norms = true};
     const std::vector<uint32_t> hidden {1, 3};
-    ASSERT_TRUE(exclude_hidden_docs(hidden, no_nulls, 17, sum_of, &stats).ok());
+    ASSERT_TRUE(exclude_hidden_docs(L"f", hidden, read_nulls(no_nulls), norms.sum_non_null(),
+                                    norms.sum_of(), &sums, &stats)
+                        .ok());
     EXPECT_EQ(stats.doc_count, 2);
     EXPECT_EQ(stats.token_count, 5);
 
     // With nothing hidden the token count still comes from the norms, as on a replica that
     // compacted the hidden rows away.
     stats = {.doc_count = 4, .token_count = 1000, .has_norms = true};
-    ASSERT_TRUE(exclude_hidden_docs({}, no_nulls, 17, sum_of, &stats).ok());
+    ASSERT_TRUE(exclude_hidden_docs(L"f", {}, read_nulls(no_nulls), norms.sum_non_null(),
+                                    norms.sum_of(), &sums, &stats)
+                        .ok());
     EXPECT_EQ(stats.doc_count, 4);
     EXPECT_EQ(stats.token_count, 17);
 }
 
 TEST(CollectionStatisticsHiddenRowsTest, ExcludeHiddenDocsWithoutNormsCountsOneTokenPerRow) {
-    auto never = [](std::span<const uint32_t>, uint64_t*) {
-        ADD_FAILURE() << "an index without norms reads none";
-        return Status::OK();
-    };
+    FakeNorms norms {.lengths = {1, 1, 1, 1, 1}};
     SegmentScoringStats stats {.doc_count = 5, .token_count = 9, .has_norms = false};
     const std::vector<uint32_t> hidden {0, 4};
     roaring::Roaring nulls;
     nulls.add(1);
-    ASSERT_TRUE(exclude_hidden_docs(hidden, nulls, 0, never, &stats).ok());
+    int null_reads = 0;
+    segment_v2::NormLengthSums sums;
+    ASSERT_TRUE(exclude_hidden_docs(L"f", hidden, read_nulls(nulls, &null_reads),
+                                    norms.sum_non_null(), norms.sum_of(), &sums, &stats)
+                        .ok());
     EXPECT_EQ(stats.doc_count, 3);
     EXPECT_EQ(stats.token_count, 3);
+    // Without norms neither NULL rows nor norms are read.
+    EXPECT_EQ(null_reads, 0);
+    EXPECT_TRUE(norms.reads.empty());
 }
 
 TEST(CollectionStatisticsHiddenRowsTest, ExcludeHiddenDocsRejectsRowBeyondIndex) {
-    auto sum_of = [](std::span<const uint32_t>, uint64_t* out) {
-        *out = 0;
-        return Status::OK();
-    };
+    FakeNorms norms {.lengths = {1, 1}};
     SegmentScoringStats stats {.doc_count = 2, .token_count = 2, .has_norms = true};
     const std::vector<uint32_t> hidden {2};
-    const Status status = exclude_hidden_docs(hidden, roaring::Roaring {}, 2, sum_of, &stats);
+    segment_v2::NormLengthSums sums;
+    const Status status = exclude_hidden_docs(L"f", hidden, read_nulls(roaring::Roaring {}),
+                                              norms.sum_non_null(), norms.sum_of(), &sums, &stats);
     EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_FILE_CORRUPTED) << status;
 }
 
 // A NULL row is a document without tokens, though its norm stands for one: it stays in the
 // document count and its length is left out, hidden or not.
 TEST(CollectionStatisticsHiddenRowsTest, ExcludeHiddenDocsLeavesOutLengthsOfNullRows) {
-    const std::vector<uint64_t> norm_lengths {3, 5, 1, 7, 1};
-    std::vector<uint32_t> summed;
-    auto sum_of = [&](std::span<const uint32_t> docs, uint64_t* out) {
-        *out = 0;
-        for (const uint32_t doc : docs) {
-            summed.push_back(doc);
-            *out += norm_lengths[doc];
-        }
-        return Status::OK();
-    };
+    FakeNorms norms {.lengths = {3, 5, 1, 7, 1}};
     roaring::Roaring nulls;
     nulls.add(2);
     nulls.add(4);
-    // 3 + 5 + 7, the lengths of the non-NULL rows.
-    constexpr uint64_t kNonNullLengths = 15;
+    segment_v2::NormLengthSums sums;
 
     SegmentScoringStats stats {.doc_count = 5, .token_count = 1000, .has_norms = true};
-    ASSERT_TRUE(exclude_hidden_docs({}, nulls, kNonNullLengths, sum_of, &stats).ok());
+    ASSERT_TRUE(exclude_hidden_docs(L"f", {}, read_nulls(nulls), norms.sum_non_null(),
+                                    norms.sum_of(), &sums, &stats)
+                        .ok());
     EXPECT_EQ(stats.doc_count, 5);
+    // 3 + 5 + 7, the lengths of the non-NULL rows.
     EXPECT_EQ(stats.token_count, 15);
 
     stats = {.doc_count = 5, .token_count = 1000, .has_norms = true};
     const std::vector<uint32_t> hidden {1, 2};
-    ASSERT_TRUE(exclude_hidden_docs(hidden, nulls, kNonNullLengths, sum_of, &stats).ok());
+    ASSERT_TRUE(exclude_hidden_docs(L"f", hidden, read_nulls(nulls), norms.sum_non_null(),
+                                    norms.sum_of(), &sums, &stats)
+                        .ok());
     EXPECT_EQ(stats.doc_count, 3);
     EXPECT_EQ(stats.token_count, 10);
-    // Only the hidden non-NULL row's norm is read.
-    EXPECT_EQ(summed, std::vector<uint32_t> {1});
+    // The whole segment's norms, those of the NULL rows, then only that of the hidden non-NULL
+    // row.
+    EXPECT_EQ(norms.reads, (std::vector<size_t> {5, 2, 1}));
+}
+
+// The sums are kept with the index: a later query with the same hidden rows reads neither the
+// norms nor the NULL rows, and one with other hidden rows reads the NULL rows once and only the
+// norms of its hidden rows.
+TEST(CollectionStatisticsHiddenRowsTest, // NOLINT(readability-function-cognitive-complexity) --
+     ExcludeHiddenDocsKeepsSumsWithTheIndex) { // GoogleTest assertions inflate the metric.
+    FakeNorms norms {.lengths = {3, 5, 1, 7, 2, 4}};
+    roaring::Roaring nulls;
+    nulls.add(2);
+    int null_reads = 0;
+    segment_v2::NormLengthSums sums;
+    auto collect = [&](std::span<const uint32_t> hidden) {
+        SegmentScoringStats stats {.doc_count = 6, .token_count = 1000, .has_norms = true};
+        EXPECT_TRUE(exclude_hidden_docs(L"f", hidden, read_nulls(nulls, &null_reads),
+                                        norms.sum_non_null(), norms.sum_of(), &sums, &stats)
+                            .ok());
+        return std::make_pair(stats.doc_count, stats.token_count);
+    };
+
+    // Rows 1 and 2 hidden, 2 NULL: 3 + 7 + 2 + 4 tokens remain.
+    const std::vector<uint32_t> hidden {1, 2};
+    EXPECT_EQ(collect(hidden), std::make_pair(uint64_t {4}, uint64_t {16}));
+    EXPECT_EQ(null_reads, 1);
+    // The whole segment's norms, that of the NULL row, then that of the hidden non-NULL row 1.
+    EXPECT_EQ(norms.reads, (std::vector<size_t> {6, 1, 1}));
+
+    EXPECT_EQ(collect(hidden), std::make_pair(uint64_t {4}, uint64_t {16}));
+    EXPECT_EQ(null_reads, 1);
+    EXPECT_EQ(norms.reads.size(), 3);
+
+    const std::vector<uint32_t> other_hidden {0, 5};
+    EXPECT_EQ(collect(other_hidden), std::make_pair(uint64_t {4}, uint64_t {14}));
+    EXPECT_EQ(null_reads, 2);
+    EXPECT_EQ(norms.reads, (std::vector<size_t> {6, 1, 1, 2}));
+
+    // Nothing hidden needs only the kept non-NULL sum.
+    EXPECT_EQ(collect({}), std::make_pair(uint64_t {6}, uint64_t {21}));
+    EXPECT_EQ(null_reads, 2);
+    EXPECT_EQ(norms.reads.size(), 4);
+}
+
+// Sets of hidden rows that differ only in NULL rows, as at versions between which loads overwrote
+// only NULL rows, count the same norms: a set not seen yet reads the NULL rows but no norms.
+TEST(CollectionStatisticsHiddenRowsTest, // NOLINT(readability-function-cognitive-complexity) --
+     ExcludeHiddenDocsReusesSumAcrossNullOnlyChanges) { // GoogleTest assertions inflate the metric.
+    FakeNorms norms {.lengths = {3, 5, 1, 7, 2, 4}};
+    roaring::Roaring nulls;
+    nulls.add(2);
+    nulls.add(4);
+    int null_reads = 0;
+    segment_v2::NormLengthSums sums;
+    auto collect = [&](std::span<const uint32_t> hidden) {
+        SegmentScoringStats stats {.doc_count = 6, .token_count = 1000, .has_norms = true};
+        EXPECT_TRUE(exclude_hidden_docs(L"f", hidden, read_nulls(nulls, &null_reads),
+                                        norms.sum_non_null(), norms.sum_of(), &sums, &stats)
+                            .ok());
+        return std::make_pair(stats.doc_count, stats.token_count);
+    };
+
+    // Rows 1 and 2 hidden, 2 and 4 NULL: 3 + 7 + 4 tokens remain.
+    const std::vector<uint32_t> hidden {1, 2};
+    EXPECT_EQ(collect(hidden), std::make_pair(uint64_t {4}, uint64_t {14}));
+    EXPECT_EQ(null_reads, 1);
+    // The whole segment's norms, those of the NULL rows, then that of the hidden non-NULL row 1.
+    EXPECT_EQ(norms.reads, (std::vector<size_t> {6, 2, 1}));
+
+    // NULL row 4 hidden instead of 2, then both: the hidden non-NULL row is still 1.
+    const std::vector<uint32_t> other_null_hidden {1, 4};
+    EXPECT_EQ(collect(other_null_hidden), std::make_pair(uint64_t {4}, uint64_t {14}));
+    EXPECT_EQ(null_reads, 2);
+    const std::vector<uint32_t> both_nulls_hidden {1, 2, 4};
+    EXPECT_EQ(collect(both_nulls_hidden), std::make_pair(uint64_t {3}, uint64_t {14}));
+    EXPECT_EQ(null_reads, 3);
+    EXPECT_EQ(norms.reads.size(), 3);
+
+    // A set seen before reads neither NULL rows nor norms.
+    EXPECT_EQ(collect(other_null_hidden), std::make_pair(uint64_t {4}, uint64_t {14}));
+    EXPECT_EQ(null_reads, 3);
+    EXPECT_EQ(norms.reads.size(), 3);
+
+    // Only NULL rows hidden: no hidden row counts, and no norms are read.
+    const std::vector<uint32_t> only_nulls_hidden {2, 4};
+    EXPECT_EQ(collect(only_nulls_hidden), std::make_pair(uint64_t {4}, uint64_t {19}));
+    EXPECT_EQ(null_reads, 4);
+    EXPECT_EQ(norms.reads.size(), 3);
 }
 
 TEST_F(CollectionStatisticsTest, CollectWithCastWrappedSlotRef) {
