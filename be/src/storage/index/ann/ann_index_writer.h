@@ -41,6 +41,12 @@ public:
     static constexpr const char* MAX_DEGREE = "max_degree";
     static constexpr const char* EF_CONSTRUCTION = "ef_construction";
     static constexpr const char* NLIST = "nlist";
+    // IVF only, mutually exclusive with nlist (like Elasticsearch DiskBBQ's cluster_size): target
+    // number of vectors per inverted list. Each segment derives nlist = round(rows / ivf_cluster_rows),
+    // so lists keep the same size regardless of the segment size. FE writes the default into the
+    // index properties; the BE default only covers metadata created without it.
+    static constexpr const char* IVF_CLUSTER_ROWS = "ivf_cluster_rows";
+    static constexpr int64_t DEFAULT_IVF_CLUSTER_ROWS = 384;
     static constexpr const char* QUANTIZER = "quantizer";
     static constexpr const char* PQ_M = "pq_m";
     static constexpr const char* PQ_NBITS = "pq_nbits";
@@ -60,8 +66,12 @@ public:
     int64_t size() const override;
     Status finish() override;
 
+    // round(num_vectors / cluster_rows), clamped to [1, max_nlist].
+    static int64_t adaptive_ivf_nlist(int64_t num_vectors, int64_t cluster_rows, int64_t max_nlist);
+
 private:
     Status _build_and_save(Int64 min_train_rows, Int64 effective_min_rows);
+    Status _apply_adaptive_nlist();
     void _release_build_resources();
 
 #ifdef BE_TEST
@@ -79,6 +89,8 @@ private:
     int64_t _num_rows_in_data_file = 0;
     // Non-empty vector rows to write to this segment's ANN index file.
     int64_t _num_rows_in_index_file = 0;
+    // > 0 when the index sizes nlist per segment from ivf_cluster_rows (IVF without a fixed nlist).
+    int64_t _ivf_cluster_rows = 0;
     IndexFileWriter* _index_file_writer;
     const TabletIndex* _index_meta;
     std::shared_ptr<AnnIndexSink> _sink;

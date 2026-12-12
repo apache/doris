@@ -719,6 +719,42 @@ void FaissVectorIndex::build(const FaissBuildParameter& params) {
     }
 }
 
+int64_t FaissVectorIndex::ivf_nlist() const {
+    const auto* ivf = dynamic_cast<const faiss::IndexIVF*>(_index.get());
+    return ivf != nullptr ? static_cast<int64_t>(ivf->nlist) : 0;
+}
+
+int FaissVectorIndex::effective_ivf_nprobe(const IVFSearchParameters& params) const {
+    // Use the loaded index's real nlist: _params.ivf_nlist is unreliable for loaded indexes
+    // (load() leaves it at the default, see AnnIndexReader::load_index), and segments built
+    // with ivf_cluster_rows each have their own nlist.
+    const int64_t nlist = ivf_nlist();
+    int64_t nprobe = params.nprobe;
+    // A positive nprobe explicitly overrides the ratio retained in the session, e.g. 3 over 0.05.
+    if (params.nprobe == -1 && nlist > 0) {
+        nprobe = static_cast<int64_t>(std::ceil(params.nprobe_ratio * static_cast<double>(nlist)));
+    }
+    // FAISS asserts nprobe > 0; it caps the upper bound at nlist itself, but clamp anyway when known.
+    nprobe = std::max<int64_t>(nprobe, 1);
+    if (nlist > 0) {
+        nprobe = std::min(nprobe, nlist);
+    }
+    return static_cast<int>(nprobe);
+}
+
+void FaissVectorIndex::rebuild_ivf_with_nlist(int nlist) {
+    DCHECK(_params.index_type == FaissBuildParameter::IndexType::IVF ||
+           _params.index_type == FaissBuildParameter::IndexType::IVF_ON_DISK);
+    DCHECK(_index == nullptr || _index->ntotal == 0)
+            << "nlist can only be changed before vectors are added";
+    FaissBuildParameter params = _params;
+    params.ivf_nlist = nlist;
+    // The IVF index holds a raw pointer to the coarse quantizer: drop it first.
+    _index.reset();
+    _quantizer.reset();
+    build(params);
+}
+
 // TODO: Support batch search
 doris::Status FaissVectorIndex::ann_topn_search(const float* query_vec, int k,
                                                 const segment_v2::IndexSearchParameters& params,
@@ -776,7 +812,7 @@ doris::Status FaissVectorIndex::ann_topn_search(const float* query_vec, int k,
                     "IVF search parameters should not be null for IVF index");
         }
         faiss::SearchParametersIVF* param = new faiss::SearchParametersIVF();
-        param->nprobe = ivf_params->nprobe;
+        param->nprobe = effective_ivf_nprobe(*ivf_params);
         param->sel = id_sel.get();
         search_param.reset(param);
     } else {
@@ -929,7 +965,7 @@ doris::Status FaissVectorIndex::range_search(const float* query_vec, const float
         {
             // Engine prepare: set search parameters and bind selector
             SCOPED_RAW_TIMER(&result.engine_prepare_ns);
-            param->nprobe = ivf_params->nprobe;
+            param->nprobe = effective_ivf_nprobe(*ivf_params);
         }
         search_param.reset(param);
     } else {

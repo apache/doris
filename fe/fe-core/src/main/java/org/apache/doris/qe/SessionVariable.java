@@ -1042,6 +1042,7 @@ public class SessionVariable implements Serializable, Writable {
     public static final String HNSW_CHECK_RELATIVE_DISTANCE = "hnsw_check_relative_distance";
     public static final String HNSW_BOUNDED_QUEUE = "hnsw_bounded_queue";
     public static final String IVF_NPROBE = "ivf_nprobe";
+    public static final String IVF_NPROBE_RATIO = "ivf_nprobe_ratio";
     public static final String ANN_INDEX_CANDIDATE_ROWS_THRESHOLD =
             "ann_index_candidate_rows_threshold";
     public static final String ANN_INDEX_CANDIDATE_ROWS_PERCENT_THRESHOLD =
@@ -3879,7 +3880,7 @@ public class SessionVariable implements Serializable, Writable {
     })
     public boolean enableAddIndexForNewData = false;
 
-    @VariableMgr.VarAttr(name = HNSW_EF_SEARCH, needForward = true,
+    @VariableMgr.VarAttr(name = HNSW_EF_SEARCH, needForward = true, checker = "checkHnswEfSearch",
             description = {"HNSW 索引的 EF 搜索参数，控制搜索的精度和速度",
                     "HNSW index EF search parameter, controls the precision and speed of the search"})
     public int hnswEFSearch = 32;
@@ -3895,9 +3896,18 @@ public class SessionVariable implements Serializable, Writable {
     public boolean hnswBoundedQueue = true;
 
     @VariableMgr.VarAttr(name = IVF_NPROBE, needForward = true,
-            description = {"IVF 索引的 nprobe 参数，控制搜索时访问的聚类数量",
-                    "IVF index nprobe parameter, controls the number of clusters to search"})
-    public int ivfNprobe = 32;
+            checker = "checkIvfNprobe",
+            description = {"IVF absolute nprobe. -1 uses ivf_nprobe_ratio; a positive value overrides it",
+                    "IVF absolute nprobe. -1 uses ivf_nprobe_ratio; a positive value overrides it"})
+    public int ivfNprobe = -1;
+
+    @VariableMgr.VarAttr(name = IVF_NPROBE_RATIO, needForward = true,
+            checker = "checkIvfNprobeRatio",
+            description = {"Fraction of IVF lists to probe when ivf_nprobe is -1, in [0, 1]. "
+                    + "Zero probes one list.",
+                    "Fraction of IVF lists to probe when ivf_nprobe is -1, in [0, 1]. "
+                    + "Zero probes one list."})
+    public double ivfNprobeRatio = 0.05;
 
     @VariableMgr.VarAttr(name = ANN_INDEX_CANDIDATE_ROWS_THRESHOLD, needForward = true,
             checker = "checkAnnIndexCandidateRowsThreshold",
@@ -6161,6 +6171,7 @@ public class SessionVariable implements Serializable, Writable {
         tResult.setHnswCheckRelativeDistance(hnswCheckRelativeDistance);
         tResult.setHnswBoundedQueue(hnswBoundedQueue);
         tResult.setIvfNprobe(ivfNprobe);
+        tResult.setIvfNprobeRatio(ivfNprobeRatio);
         tResult.setAnnIndexCandidateRowsThreshold(annIndexCandidateRowsThreshold);
         tResult.setAnnIndexCandidateRowsPercentThreshold(annIndexCandidateRowsPercentThreshold);
         tResult.setMergeReadSliceSize(mergeReadSliceSizeBytes);
@@ -7101,6 +7112,34 @@ public class SessionVariable implements Serializable, Writable {
         if (value < 1 || value > 50000) {
             throw new UnsupportedOperationException("variant max sparse column statistics size is: "
                     + variantMaxSparseColumnStatisticsSize + " it must between 1 and 50000");
+        }
+    }
+
+    public void checkHnswEfSearch(String efSearch) {
+        int value = Integer.valueOf(efSearch);
+        if (value < 1) {
+            throw new UnsupportedOperationException(
+                    "hnsw_ef_search must be >= 1, got: " + efSearch);
+        }
+    }
+
+    public void checkIvfNprobe(String nprobe) {
+        int value = Integer.valueOf(nprobe);
+        if (value != -1 && value < 1) {
+            throw new UnsupportedOperationException(
+                    "ivf_nprobe must be -1 or >= 1, got: " + nprobe);
+        }
+    }
+
+    public void checkIvfNprobeRatio(String ratio) {
+        double value;
+        try {
+            value = Double.parseDouble(ratio);
+        } catch (NumberFormatException e) {
+            throw new UnsupportedOperationException("ivf_nprobe_ratio must be a number in [0, 1], got: " + ratio);
+        }
+        if (!(value >= 0.0 && value <= 1.0)) {
+            throw new UnsupportedOperationException("ivf_nprobe_ratio must be in [0, 1], got: " + ratio);
         }
     }
 

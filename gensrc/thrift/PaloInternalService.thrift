@@ -547,6 +547,10 @@ struct TQueryOptions {
   // Use the cache option range to avoid unrelated query-option IDs allocated on other branches.
   // Explicitly sent by new FEs; an omitted field keeps older-FE queries on the local policy.
   1007: optional bool enable_file_cache_io_adaptor = false;
+  // Fraction of IVF lists to probe per segment (0, 1]: nprobe = ceil(ratio * nlist of that segment).
+  // 0 keeps the absolute ivf_nprobe. Segments built with adaptive nlist differ in nlist, so a
+  // ratio keeps the probed fraction (and recall) consistent across segment sizes.
+  1009: optional double ivf_nprobe_ratio = 0.0;
 }
 
 

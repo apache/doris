@@ -737,6 +737,51 @@ public class VariableMgrTest {
     }
 
     @Test
+    public void testIvfNprobeDefaultsAfterUpgrade() {
+        SessionVariable defaults = VariableMgr.getDefaultSessionVariable();
+        int originalVersion = GlobalVariable.variableVersion;
+        int originalNprobe = defaults.ivfNprobe;
+        double originalRatio = defaults.ivfNprobeRatio;
+        try {
+            GlobalVariable.variableVersion = GlobalVariable.VARIABLE_VERSION_400;
+            defaults.ivfNprobe = 32;
+            defaults.ivfNprobeRatio = 0.0;
+
+            VariableMgr.forceUpdateVariables();
+
+            Assertions.assertEquals(GlobalVariable.CURRENT_VARIABLE_VERSION, GlobalVariable.variableVersion);
+            Assertions.assertEquals(-1, VariableMgr.newSessionVariable().ivfNprobe);
+            Assertions.assertEquals(0.05, VariableMgr.newSessionVariable().ivfNprobeRatio);
+        } finally {
+            defaults.ivfNprobe = originalNprobe;
+            defaults.ivfNprobeRatio = originalRatio;
+            GlobalVariable.variableVersion = originalVersion;
+        }
+    }
+
+    @Test
+    public void testIvfNprobeUpgradePreservesCustomRatio() {
+        SessionVariable defaults = VariableMgr.getDefaultSessionVariable();
+        int originalVersion = GlobalVariable.variableVersion;
+        int originalNprobe = defaults.ivfNprobe;
+        double originalRatio = defaults.ivfNprobeRatio;
+        try {
+            GlobalVariable.variableVersion = GlobalVariable.VARIABLE_VERSION_400;
+            defaults.ivfNprobe = 32;
+            defaults.ivfNprobeRatio = 0.2;
+
+            VariableMgr.forceUpdateVariables();
+
+            Assertions.assertEquals(-1, VariableMgr.newSessionVariable().ivfNprobe);
+            Assertions.assertEquals(0.2, VariableMgr.newSessionVariable().ivfNprobeRatio);
+        } finally {
+            defaults.ivfNprobe = originalNprobe;
+            defaults.ivfNprobeRatio = originalRatio;
+            GlobalVariable.variableVersion = originalVersion;
+        }
+    }
+
+    @Test
     public void testAutoCommitConvert() throws Exception {
         // boolean var with ConvertBoolToLongMethod annotation
         VariableExpr desc = new VariableExpr("autocommit");
