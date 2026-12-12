@@ -119,12 +119,6 @@ private:
 
     WorkloadGroupPtr get_or_create_workload_group(const WorkloadGroupInfo& workload_group_info);
 
-    // The ids of the cgroup directories that are still in use: the groups FE publishes, and the
-    // directory of every group this BE still holds. A group keeps the directory it was created
-    // with, so the internal normal group, created as INTERNAL_NORMAL_WG_ID when the BE starts,
-    // stays in that directory after it takes the id of FE's normal group.
-    std::set<uint64_t> cgroup_ids_in_use_(std::set<uint64_t> published_wg_ids);
-
     // ==================== handle_paused_queries() sub-routines ====================
     //
     // handle_paused_queries() is the top-level entry called periodically. It runs
