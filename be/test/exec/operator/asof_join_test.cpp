@@ -24,6 +24,7 @@
 // already supply pdqsort. Only this test pays for it.
 #include <pdqsort.h>
 
+#include <array>
 #include <initializer_list>
 #include <type_traits>
 #include <utility>
@@ -32,6 +33,7 @@
 #include "core/column/column_vector.h"
 #include "core/value/timestamp_ns_value.h"
 #include "core/value/timestamptz_value.h"
+#include "exec/common/asof_grouping.h"
 #include "exec/common/join_utils.h"
 
 namespace doris {
@@ -143,6 +145,62 @@ TEST_F(AsofIndexGroupFinalizeTest, UInt64GroupsAreSupported) {
     EXPECT_EQ(group.asof_values,
               (std::vector<uint64_t> {10000000001ULL, 20000000002ULL, 30000000003ULL}));
     EXPECT_EQ(group.row_indexes, (std::vector<uint32_t> {1, 2, 3}));
+}
+
+TEST(AsofDenseGroupingTest, EligibilityLimits) {
+    constexpr uint32_t limit = 1U << 18;
+    EXPECT_TRUE(use_dense_asof_grouping(limit, limit, false));
+    EXPECT_FALSE(use_dense_asof_grouping(limit - 1, limit, false));
+    EXPECT_FALSE(use_dense_asof_grouping(limit, limit + 1, false));
+    EXPECT_FALSE(use_dense_asof_grouping(limit, limit, true));
+}
+
+TEST(AsofDenseGroupingTest, MatchesChainOrderAndRetainsGroupsWithOnlyNullTimes) {
+    const std::array<uint32_t, 8> keys {0, 12, 10, 12, 14, 10, 14, 12};
+    const std::array<uint32_t, 6> bucket_heads {0, 5, 0, 7, 0, 6};
+    const std::array<uint64_t, 8> values {0, 40, 60, 40, 70, 20, 80, 50};
+    const std::array<uint8_t, 8> time_nulls {1, 0, 1, 0, 1, 0, 1, 0};
+    std::vector<AsofIndexGroup<uint64_t>> groups;
+    std::vector<uint32_t> row_to_group(keys.size());
+
+    group_dense_asof_rows(
+            keys, 10, bucket_heads, time_nulls.data(), [&](uint32_t row) { return values[row]; },
+            groups, row_to_group);
+
+    EXPECT_EQ(row_to_group, (std::vector<uint32_t> {0, 1, 0, 1, 2, 0, 2, 1}));
+    ASSERT_EQ(groups.size(), 3);
+    ASSERT_EQ(groups[0].entries.size(), 1);
+    EXPECT_EQ(groups[0].entries[0].row_index, 5);
+    EXPECT_EQ(groups[0].entries[0].asof_value, 20);
+    ASSERT_EQ(groups[1].entries.size(), 3);
+    EXPECT_EQ(groups[1].entries[0].row_index, 7);
+    EXPECT_EQ(groups[1].entries[1].row_index, 3);
+    EXPECT_EQ(groups[1].entries[2].row_index, 1);
+    EXPECT_EQ(groups[1].entries[0].asof_value, 50);
+    EXPECT_EQ(groups[1].entries[1].asof_value, 40);
+    EXPECT_EQ(groups[1].entries[2].asof_value, 40);
+    EXPECT_TRUE(groups[2].entries.empty());
+}
+
+TEST(AsofDenseGroupingTest, NonNullableTimesAndHighKeys) {
+    const std::array<uint32_t, 3> keys {0, UINT32_MAX, UINT32_MAX - 2};
+    const std::array<uint32_t, 4> bucket_heads {0, 2, 0, 1};
+    const std::array<int64_t, 3> values {0, -20, 10};
+    std::vector<AsofIndexGroup<int64_t>> groups;
+    std::vector<uint32_t> row_to_group(keys.size());
+
+    group_dense_asof_rows(
+            keys, UINT32_MAX - 2, bucket_heads, nullptr, [&](uint32_t row) { return values[row]; },
+            groups, row_to_group);
+
+    EXPECT_EQ(row_to_group, (std::vector<uint32_t> {0, 1, 0}));
+    ASSERT_EQ(groups.size(), 2);
+    ASSERT_EQ(groups[0].entries.size(), 1);
+    EXPECT_EQ(groups[0].entries[0].row_index, 2);
+    EXPECT_EQ(groups[0].entries[0].asof_value, 10);
+    ASSERT_EQ(groups[1].entries.size(), 1);
+    EXPECT_EQ(groups[1].entries[0].row_index, 1);
+    EXPECT_EQ(groups[1].entries[0].asof_value, -20);
 }
 
 class AsofIndexGroupBoundTest : public ::testing::Test {};

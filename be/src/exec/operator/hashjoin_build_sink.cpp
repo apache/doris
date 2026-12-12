@@ -18,13 +18,16 @@
 #include "exec/operator/hashjoin_build_sink.h"
 
 #include <cstdlib>
+#include <span>
 #include <string>
+#include <type_traits>
 #include <variant>
 
 #include "core/block/block.h"
 #include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
 #include "core/data_type/data_type_nullable.h"
+#include "exec/common/asof_grouping.h"
 #include "exec/common/hash_table/hash_map_util.h"
 #include "exec/common/template_helpers.hpp"
 #include "exec/operator/hashjoin_probe_operator.h"
@@ -430,8 +433,30 @@ Status HashJoinBuildSinkLocalState::build_asof_index(Block& block) {
                             };
                             std::vector<KeyGroupEntry> bucket_key_groups;
 
-                            {
+                            [&] {
                                 SCOPED_TIMER(_asof_index_group_timer);
+                                using HashTableContext = std::decay_t<decltype(hash_table_ctx)>;
+                                if constexpr (std::is_same_v<
+                                                      HashTableContext,
+                                                      DirectPrimaryTypeHashTableContext<UInt32>>) {
+                                    if (use_dense_asof_grouping(build_rows, bucket_size,
+                                                                hash_table->has_null_key())) {
+                                        const auto* time_nulls =
+                                                nullable_col
+                                                        ? nullable_col->get_null_map_data().data()
+                                                        : nullptr;
+                                        group_dense_asof_rows(
+                                                std::span {build_keys, build_rows},
+                                                hash_table_ctx._min_key,
+                                                std::span {first_array, bucket_size}, time_nulls,
+                                                [&](uint32_t row) {
+                                                    return key_getter(col_data[row]);
+                                                },
+                                                groups, _shared_state->asof_build_row_to_bucket);
+                                        return;
+                                    }
+                                }
+
                                 for (uint32_t bucket = 0; bucket <= bucket_size; ++bucket) {
                                     uint32_t row_idx = first_array[bucket];
                                     if (row_idx == 0) {
@@ -469,7 +494,7 @@ Status HashJoinBuildSinkLocalState::build_asof_index(Block& block) {
                                         row_idx = next_array[row_idx];
                                     }
                                 }
-                            }
+                            }();
 
                             // Sort each group by ASOF value only (pure integer comparison).
                             {
