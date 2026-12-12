@@ -22,6 +22,7 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_set>
+#include <utility>
 
 #include "cloud/cloud_tablet.h"
 #include "common/status.h"
@@ -109,6 +110,10 @@ private:
             VectorizedFnCall* fn_call, VExprContext* expr_ctx, Field& constant_val,
             const std::set<std::string> fn_name) const override;
 
+    Status _normalize_string_prefix_range(VExprContext* context, const VExprSPtr& root,
+                                          const SlotDescriptor* slot,
+                                          ColumnValueRangeType& range) override;
+
     bool _should_push_down_common_expr(const VExprSPtr& expr) override;
 
     enum class ExprStorageFilterCheckMode { HAS_SEGMENT_EVALUABLE_EXPR, HAS_NON_KEY_SLOT };
@@ -157,6 +162,8 @@ private:
     std::atomic_bool _sync_tablet = false;
     std::vector<std::unique_ptr<doris::OlapScanRange>> _cond_ranges;
     OlapScanKeys _scan_keys;
+    // Only used to tighten a terminal seek scope; never influences the point-key budget.
+    phmap::flat_hash_map<int, std::pair<std::string, std::string>> _slot_id_to_prefix_range;
     // If column id in this set, indicate that we need to read data after index filtering
     std::set<int32_t> _output_column_ids;
 

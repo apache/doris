@@ -20,23 +20,30 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <functional>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <set>
 #include <shared_mutex>
+#include <string_view>
+#include <type_traits>
+#include <variant>
 
 #include "cloud/cloud_meta_mgr.h"
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/cloud_tablet.h"
 #include "cloud/cloud_tablet_hotspot.h"
 #include "cloud/config.h"
+#include "core/data_type/primitive_type.h"
+#include "core/type_limit.h"
 #include "exec/operator/scan_operator.h"
 #include "exec/runtime_filter/runtime_filter_consumer_helper.h"
 #include "exec/scan/olap_scanner.h"
 #include "exec/scan/parallel_scanner_builder.h"
 #include "exec/scan/scan_key_bucket_pruner.h"
 #include "exprs/function/in.h"
+#include "exprs/function/like.h"
 #include "exprs/hybrid_set.h"
 #include "exprs/score_runtime.h"
 #include "exprs/vectorized_fn_call.h"
@@ -44,19 +51,31 @@
 #include "exprs/vexpr_context.h"
 #include "exprs/virtual_slot_ref.h"
 #include "exprs/vslot_ref.h"
+#include "gen_cpp/Types_types.h"
 #include "io/cache/block_file_cache_profile.h"
 #include "runtime/query_cache/query_cache.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
 #include "service/backend_options.h"
 #include "storage/index/ann/ann_topn_runtime.h"
+#include "storage/rowset/rowset.h"
+#include "storage/rowset/rowset_reader.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_manager.h"
+#include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "util/string_util.h"
 #include "util/to_string.h"
 
 namespace doris {
+namespace {
+// Stay within std::string's inline storage on both libstdc++ and libc++. A 128-byte
+// bound copied into 65,536 begin/end tuples already adds 16 MiB of untracked heap,
+// before get_key_range, scanners and row cursors copy it again. Inline bounds add
+// no string heap payload at any fanout; longer prefixes keep the ordinary scope.
+constexpr size_t MAX_STRING_PREFIX_RANGE_LENGTH = 15;
+} // namespace
 
 Status OlapScanLocalState::init(RuntimeState* state, LocalStateInfo& info) {
     const TOlapScanNode& olap_scan_node = _parent->cast<OlapScanOperatorX>()._olap_scan_node;
@@ -566,6 +585,117 @@ bool OlapScanLocalState::can_push_down_column_predicate(const SlotDescriptor* sl
     // condition additionally handles the current scan range's changelog merge mode.
     return Base::can_push_down_column_predicate(slot) &&
            (!_is_changelog_merge_scan() || _is_key_column(slot->col_name()));
+}
+
+Status OlapScanLocalState::_normalize_string_prefix_range(VExprContext* context,
+                                                          const VExprSPtr& root,
+                                                          const SlotDescriptor* slot,
+                                                          ColumnValueRangeType&) {
+    // A same-name UDF can accept keys outside the builtin prefix range (or NULL).
+    // Pruning those keys before evaluating the UDF would silently lose matching rows.
+    if (root->fn().binary_type != TFunctionBinaryType::BUILTIN) {
+        return Status::OK();
+    }
+    const auto& name = root->fn().name.function_name;
+    const auto& children = root->children();
+    const bool is_like = name == "like";
+    if ((!is_like && name != "starts_with") ||
+        (is_like ? children.size() != 2 && children.size() != 3 : children.size() != 2)) {
+        return Status::OK();
+    }
+    auto& p = _parent->cast<OlapScanOperatorX>();
+    const auto& scan_node = p._olap_scan_node;
+    // Aggregate fast paths can skip residual expression evaluation.
+    if (p._push_down_agg_type != TPushAggOp::NONE) {
+        return Status::OK();
+    }
+    if (children[0]->node_type() != TExprNodeType::SLOT_REF ||
+        slot->get_virtual_column_expr() != nullptr ||
+        slot->type()->get_primitive_type() != TYPE_VARCHAR ||
+        children[0]->data_type()->get_primitive_type() != TYPE_VARCHAR) {
+        return Status::OK();
+    }
+    // _is_key_column also accepts DUP value columns for predicate removal. Only actual physical
+    // VARCHAR sort keys have the byte ordering required here; CHAR seeks pad with zeroes.
+    // The OLAP planner pairs key names and types, as required by scan-key construction.
+    DORIS_CHECK(scan_node.key_column_type.size() == scan_node.key_column_name.size());
+    const auto key = std::find(scan_node.key_column_name.begin(), scan_node.key_column_name.end(),
+                               slot->col_name());
+    if (key == scan_node.key_column_name.end() ||
+        scan_node.key_column_type[key - scan_node.key_column_name.begin()] !=
+                TPrimitiveType::VARCHAR) {
+        return Status::OK();
+    }
+    if (!children[1]->is_constant() ||
+        !is_string_type(children[1]->data_type()->get_primitive_type())) {
+        return Status::OK();
+    }
+    std::shared_ptr<ConstantExprResult> constant;
+    RETURN_IF_ERROR(children[1]->get_const_col(context, &constant));
+    if (constant->column().is_null_at(0)) {
+        return Status::OK();
+    }
+    const auto value = constant->column().get_data_at(0);
+    if (value.empty()) {
+        return Status::OK();
+    }
+    // These native string bounds are also copied into scan keys. Do not let a generated
+    // constant (e.g. repeat('a', 64 * 1024 * 1024)) create equally large untracked owners.
+    // This is only an optimization budget: longer prefixes keep the original filtering path.
+    std::optional<std::string> prefix;
+    if (is_like) {
+        std::string_view pattern(value.data, value.size);
+        // Keep NUL-containing patterns on the existing LIKE execution path even with ESCAPE.
+        if (pattern.find('\0') != std::string_view::npos) {
+            return Status::OK();
+        }
+        std::string normalized_pattern;
+        if (children.size() == 3) {
+            // The existing escape normalizer copies the whole pattern (and can expand it).
+            // A long suffix is not worth materializing just to infer a small seek bound.
+            if (value.size > MAX_STRING_PREFIX_RANGE_LENGTH || !children[2]->is_constant() ||
+                !is_string_type(children[2]->data_type()->get_primitive_type())) {
+                return Status::OK();
+            }
+            std::shared_ptr<ConstantExprResult> escape;
+            RETURN_IF_ERROR(children[2]->get_const_col(context, &escape));
+            if (escape->column().is_null_at(0)) {
+                return Status::OK();
+            }
+            const auto escape_value = escape->column().get_data_at(0);
+            if (escape_value.size != 1 || static_cast<unsigned char>(escape_value.data[0]) > 0x7f) {
+                return Status::OK();
+            }
+            normalized_pattern = replace_pattern_by_escape(value, escape_value.data[0]);
+            pattern = normalized_pattern;
+        }
+        prefix = extract_like_literal_prefix(pattern, MAX_STRING_PREFIX_RANGE_LENGTH);
+    } else if (value.size <= MAX_STRING_PREFIX_RANGE_LENGTH) {
+        prefix = value.to_string();
+    }
+    if (!prefix) {
+        return Status::OK();
+    }
+    auto upper = next_lexicographic_prefix(*prefix);
+    // ColumnValueRange's string maximum is the single byte 0xff, not mathematical infinity.
+    // For example, 0xff 0x61 -> 0xff 0x62 cannot be represented; do not even add its lower bound.
+    // An upper bound equal to 0xff is safe because it is exclusive (e.g. prefix 0xfe).
+    if (!upper || *upper > type_limit<std::string>::max()) {
+        return Status::OK();
+    }
+    auto [it, inserted] =
+            _slot_id_to_prefix_range.try_emplace(slot->id(), std::move(*prefix), std::move(*upper));
+    if (!inserted) {
+        // Multiple conjuncts may tighten the same interval, e.g. 'ab' and 'abc'.
+        auto& [lower, higher] = it->second;
+        lower = std::max(lower, *prefix);
+        higher = std::min(higher, *upper);
+        if (lower >= higher) {
+            _eos = true;
+            _scan_dependency->set_ready();
+        }
+    }
+    return Status::OK();
 }
 
 Status OlapScanLocalState::_should_push_down_function_filter(VectorizedFnCall* fn_call,
@@ -1344,8 +1474,21 @@ inline std::string push_down_agg_to_string(const TPushAggOp::type& op) {
 /// At the end, _scan_keys.get_key_range() converts these into OlapScanRange objects.
 Status OlapScanLocalState::_build_key_ranges_and_filters() {
     auto& p = _parent->cast<OlapScanOperatorX>();
-    if (p._push_down_agg_type == TPushAggOp::NONE ||
-        p._push_down_agg_type == TPushAggOp::COUNT_ON_INDEX) {
+    // All readers share these keys and predicates. If any captured rowset ignores
+    // seeks, keep the predicates and leave the keys empty, so the fallback creates
+    // just one full-source scanner instead of scanning the source once per slice.
+    const bool build_scan_keys =
+            (p._push_down_agg_type == TPushAggOp::NONE ||
+             p._push_down_agg_type == TPushAggOp::COUNT_ON_INDEX) &&
+            (p._olap_scan_node.key_column_name.empty() ||
+             std::ranges::all_of(_read_sources, [](const auto& source) {
+                 return std::ranges::all_of(source.rs_splits, [](const auto& split) {
+                     return split.rs_reader->rowset()->tablet_schema()->supports_key_range_seek();
+                 });
+             }));
+    // Legacy layouts must still reach the common profile epilogue: tablet IDs
+    // identify the captured sources even when the key plan is empty.
+    if (build_scan_keys) {
         const std::vector<std::string>& column_names = p._olap_scan_node.key_column_name;
         const std::vector<TPrimitiveType::type>& column_types = p._olap_scan_node.key_column_type;
         DCHECK(column_types.size() == column_names.size());
@@ -1385,27 +1528,58 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
                         // because extend_scan_key method may change the first parameter.
                         // but the original range may be converted to olap filters, if it's not a exact_range.
                         auto temp_range = range;
-                        if (range.get_fixed_value_size() <= p._max_pushdown_conditions_per_column) {
-                            RETURN_IF_ERROR(
-                                    _scan_keys.extend_scan_key(temp_range, p._max_scan_key_num,
-                                                               &exact_range, &eos, &should_break));
-                            if (exact_range) {
-                                key_to_erase = iter->first;
-                                is_fixed_value_range = range.is_fixed_value_range();
-                            }
-                        } else {
-                            // if exceed max_pushdown_conditions_per_column, use whole_value_rang instead
-                            // and will not erase from _slot_id_to_value_range, it must be not exact_range
+                        const bool within_column_budget = range.get_fixed_value_size() <=
+                                                          p._max_pushdown_conditions_per_column;
+                        if (!within_column_budget) {
                             temp_range.set_whole_value_range();
-                            RETURN_IF_ERROR(
-                                    _scan_keys.extend_scan_key(temp_range, p._max_scan_key_num,
-                                                               &exact_range, &eos, &should_break));
+                        }
+                        if constexpr (std::is_same_v<std::decay_t<decltype(range)>,
+                                                     ColumnValueRange<TYPE_VARCHAR>>) {
+                            const auto prefix = _slot_id_to_prefix_range.find(iter->first);
+                            if (prefix != _slot_id_to_prefix_range.end()) {
+                                const auto& [lower, upper] = prefix->second;
+                                // Apply the ordinary Cartesian-product limit before intersecting.
+                                // VARCHAR can always coalesce a fixed set to a scope.
+                                if (temp_range.is_fixed_value_range() &&
+                                    temp_range.get_fixed_value_size() >
+                                            p._max_scan_key_num /
+                                                    std::max<size_t>(1, _scan_keys.size())) {
+                                    temp_range.convert_to_range_value();
+                                    exact_range = false;
+                                }
+                                if (temp_range.is_fixed_value_range()) {
+                                    // Keep the ordinary point count: shrinking a leading IN
+                                    // could make a later Cartesian product fit the budget.
+                                    const auto& values = temp_range.get_fixed_value_set();
+                                    const auto first = values.lower_bound(lower);
+                                    eos = first == values.end() || *first >= upper;
+                                } else {
+                                    RETURN_IF_ERROR(temp_range.add_range(
+                                            SQLFilterOp::FILTER_LARGER_OR_EQUAL, lower));
+                                    RETURN_IF_ERROR(
+                                            temp_range.add_range(SQLFilterOp::FILTER_LESS, upper));
+                                    eos = temp_range.is_empty_value_range();
+                                    // add_range can turn [abc, abc] into one fixed value.
+                                    // Encode that point, but still stop at this column just
+                                    // like the ordinary scope would.
+                                    should_break = temp_range.is_fixed_value_range();
+                                }
+                                if (eos) {
+                                    return Status::OK();
+                                }
+                            }
+                        }
+                        RETURN_IF_ERROR(_scan_keys.extend_scan_key(temp_range, p._max_scan_key_num,
+                                                                   &exact_range, &eos,
+                                                                   &should_break));
+                        if (within_column_budget && exact_range) {
+                            key_to_erase = iter->first;
+                            is_fixed_value_range = range.is_fixed_value_range();
                         }
                         return Status::OK();
                     },
                     value_range));
 
-            // Perform the erase operation after the visit is complete, still under lock
             if (key_to_erase.has_value()) {
                 _slot_id_to_value_range.erase(*key_to_erase);
 
@@ -1473,10 +1647,13 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
             _eos = true;
             _scan_dependency->set_ready();
         }
-    } else {
+    } else if (p._push_down_agg_type != TPushAggOp::NONE &&
+               p._push_down_agg_type != TPushAggOp::COUNT_ON_INDEX) {
         custom_profile()->add_info_string("PushDownAggregate",
                                           push_down_agg_to_string(p._push_down_agg_type));
     }
+
+    _slot_id_to_prefix_range.clear();
 
     if (state()->enable_profile()) {
         custom_profile()->add_info_string("KeyRanges", _scan_keys.debug_string());

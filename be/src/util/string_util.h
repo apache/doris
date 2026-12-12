@@ -26,9 +26,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -37,6 +39,10 @@
 #include "common/status.h"
 
 namespace doris {
+
+// The bytewise exclusive upper bound for strings starting with prefix, if finite.
+// For example, "ab" <= "abXYZ" < "ac"; trailing 0xff bytes carry and are truncated.
+std::optional<std::string> next_lexicographic_prefix(std::string_view prefix);
 
 inline std::string to_lower(const std::string& input) {
     std::string output;

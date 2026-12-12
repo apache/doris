@@ -21,6 +21,10 @@
 #include <gtest/gtest-test-part.h>
 #include <stdint.h>
 
+#include <string>
+#include <utility>
+#include <vector>
+
 #include "gtest/gtest_pred_impl.h"
 
 namespace doris {
@@ -213,6 +217,28 @@ TEST_F(StringUtilTest, safe_stoll) {
     auto out_of_range = safe_stoll("9223372036854775808", "content-length");
     EXPECT_FALSE(out_of_range.has_value());
     EXPECT_TRUE(out_of_range.error().is<ErrorCode::INVALID_ARGUMENT>());
+}
+
+TEST_F(StringUtilTest, NextLexicographicPrefix) {
+    const std::vector<std::pair<std::string, std::string>> cases {
+            {"abc", "abd"},
+            {std::string("a\xff", 2), "b"},
+            {std::string("a\xff\xff", 3), "b"},
+            {std::string("\x7f", 1), std::string("\x80", 1)},
+            {std::string("\xc3\xbf", 2), std::string("\xc3\xc0", 2)},
+            {std::string("a\0", 2), std::string("a\1", 2)}};
+    for (const auto& [prefix, expected] : cases) {
+        auto upper = next_lexicographic_prefix(prefix);
+        ASSERT_TRUE(upper.has_value());
+        EXPECT_EQ(*upper, expected);
+        for (const auto& suffix : {std::string(), std::string("tail"), std::string("\xff\0", 2)}) {
+            EXPECT_LE(prefix, prefix + suffix);
+            EXPECT_LT(prefix + suffix, *upper);
+        }
+    }
+    EXPECT_FALSE(next_lexicographic_prefix("").has_value());
+    EXPECT_FALSE(next_lexicographic_prefix(std::string("\xff", 1)).has_value());
+    EXPECT_FALSE(next_lexicographic_prefix(std::string("\xff\xff", 2)).has_value());
 }
 
 } // namespace doris

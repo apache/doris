@@ -501,6 +501,9 @@ public:
     size_t num_virtual_columns() const { return _num_virtual_columns; }
     KeysType keys_type() const { return _keys_type; }
     SortType sort_type() const { return _sort_type; }
+    bool supports_key_range_seek() const {
+        return _sort_type == SortType::LEXICAL && _cluster_key_uids.empty();
+    }
     size_t sort_col_num() const { return _sort_col_num; }
     CompressKind compress_kind() const { return _compress_kind; }
     size_t next_column_unique_id() const { return _next_column_unique_id; }
