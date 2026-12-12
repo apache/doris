@@ -17,32 +17,69 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.analysis.PartitionValue;
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.catalog.ColocateTableIndex;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.Index;
+import org.apache.doris.catalog.ListPartitionItem;
+import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.MaterializedIndex;
+import org.apache.doris.catalog.MaterializedIndex.IndexState;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.PartitionItem;
+import org.apache.doris.catalog.PartitionKey;
+import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.RowTtlConfig;
 import org.apache.doris.catalog.View;
+import org.apache.doris.catalog.info.IndexType;
+import org.apache.doris.catalog.info.TableNameInfo;
+import org.apache.doris.catalog.stream.OlapTableStream;
+import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.cache.NereidsSortedPartitionsCacheManager;
 import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.doris.RemoteDorisExternalCatalog;
+import org.apache.doris.datasource.doris.RemoteDorisExternalDatabase;
+import org.apache.doris.datasource.doris.RemoteOlapTable;
+import org.apache.doris.job.common.TaskStatus;
+import org.apache.doris.job.extensions.mtmv.MTMVTask;
 import org.apache.doris.journal.JournalEntity;
+import org.apache.doris.mtmv.MTMVAlterOpType;
+import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
+import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mtmv.MTMVRelationManager;
 import org.apache.doris.mtmv.MTMVService;
+import org.apache.doris.mtmv.ivm.IvmRefreshMethod;
+import org.apache.doris.nereids.NereidsPlanner;
+import org.apache.doris.nereids.OlapTableSqlCacheVersion;
 import org.apache.doris.nereids.SqlCacheContext;
 import org.apache.doris.nereids.SqlCacheContext.FullTableName;
 import org.apache.doris.nereids.SqlCacheContext.ScanTable;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.rules.expression.rules.SortedPartitionRanges;
 import org.apache.doris.nereids.stats.SimpleAggCacheMgr;
+import org.apache.doris.persist.AlterMTMV;
 import org.apache.doris.persist.AlterViewInfo;
 import org.apache.doris.persist.CreateTableInfo;
+import org.apache.doris.persist.DropPartitionInfo;
 import org.apache.doris.persist.EditLog;
+import org.apache.doris.persist.ModifyCommentOperationLog;
+import org.apache.doris.persist.ModifyTablePropertyOperationLog;
 import org.apache.doris.persist.OperationType;
+import org.apache.doris.persist.PartitionPersistInfo;
 import org.apache.doris.persist.ReplaceTableOperationLog;
 import org.apache.doris.persist.SetPartitionVersionOperationLog;
+import org.apache.doris.persist.TableAddOrDropInvertedIndicesInfo;
 import org.apache.doris.persist.TableInfo;
+import org.apache.doris.persist.TablePropertyInfo;
 import org.apache.doris.persist.TableRenameColumnInfo;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.cache.CacheAnalyzer;
@@ -56,6 +93,7 @@ import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Range;
 import com.google.gson.JsonObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -70,9 +108,15 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedList;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 class TableCacheInvalidationTest extends TestWithFeService {
     private final RecordingSimpleAggCache aggregates = new RecordingSimpleAggCache();
@@ -151,7 +195,7 @@ class TableCacheInvalidationTest extends TestWithFeService {
     }
 
     @Test
-    void replayRenameColumnInvalidatesAllTableCaches() throws Exception {
+    void replayRenameColumnInvalidatesSqlAndAggWhilePreservingSortedPartitions() throws Exception {
         warmBothTables();
         long dataVersion = target.getVisibleVersion();
         TableRenameColumnInfo info = new TableRenameColumnInfo(database.getId(), target.getId(), "v", "new_v",
@@ -160,22 +204,49 @@ class TableCacheInvalidationTest extends TestWithFeService {
         Assertions.assertNull(target.getColumn("v"));
         Assertions.assertNotNull(target.getColumn("new_v"));
         Assertions.assertEquals(dataVersion, target.getVisibleVersion());
-        assertTargetInvalidated();
+        NereidsSqlCacheManager manager = Env.getCurrentEnv().getSqlCacheManager();
+        Assertions.assertNull(manager.getSqlCaches().getIfPresent("target"));
+        Assertions.assertNotNull(manager.getSqlCaches().getIfPresent("control"));
+        Assertions.assertEquals(2, Env.getCurrentEnv().getSortedPartitionsCacheManager()
+                .getPartitionCaches().estimatedSize(),
+                "renaming a column does not change partition ranges and must preserve sorted partitions cache");
+        Assertions.assertTrue(aggregates.invalidated.contains(target.getId()));
+        Assertions.assertFalse(aggregates.invalidated.contains(control.getId()));
     }
 
     @Test
-    void replayRenameTableRemovesSortedEntryUnderOldName() throws Exception {
+    void replayRenameTableRemovesSortedEntryUnderOldNameAndPreservesSimpleAgg() throws Exception {
         warmBothTables();
-        List<String> namesAtNotification = new ArrayList<>();
-        aggregates.onInvalidate = () -> namesAtNotification.add(target.getName());
         replay(OperationType.OP_RENAME_TABLE,
                 TableInfo.createForTableRename(database.getId(), target.getId(), "target", "renamed"));
         Assertions.assertEquals("renamed", target.getName());
-        Assertions.assertEquals(ImmutableList.of("renamed"), namesAtNotification);
-        assertTargetInvalidated();
+        NereidsSqlCacheManager manager = Env.getCurrentEnv().getSqlCacheManager();
+        Assertions.assertNull(manager.getSqlCaches().getIfPresent("target"));
+        Assertions.assertNotNull(manager.getSqlCaches().getIfPresent("control"));
+        Assertions.assertEquals(1, Env.getCurrentEnv().getSortedPartitionsCacheManager()
+                .getPartitionCaches().estimatedSize());
+        Assertions.assertTrue(aggregates.invalidated.isEmpty(),
+                "SimpleAggCache keys by tableId and must survive table rename");
         getSQLPlanOrErrorMsg("SELECT id FROM cache_replay.renamed WHERE id=1");
         Assertions.assertEquals(2, Env.getCurrentEnv().getSortedPartitionsCacheManager()
                 .getPartitionCaches().estimatedSize());
+    }
+
+    @Test
+    void masterRenameTableInvalidatesOldNameAndPreservesSimpleAgg() throws Exception {
+        warmBothTables();
+        SqlCacheContext inFlight = prepareCachedQuery("SELECT id FROM target", target);
+        executeNereidsSql("ALTER TABLE cache_replay.target RENAME renamed");
+        Assertions.assertEquals("renamed", target.getName());
+        NereidsSqlCacheManager manager = Env.getCurrentEnv().getSqlCacheManager();
+        Assertions.assertNull(manager.getSqlCaches().getIfPresent("target"));
+        Assertions.assertNotNull(manager.getSqlCaches().getIfPresent("control"));
+        Assertions.assertFalse(inFlight.metadataVersionsMatch(),
+                "in-flight query bound to old table name must be rejected on master rename");
+        Assertions.assertEquals(1, Env.getCurrentEnv().getSortedPartitionsCacheManager()
+                .getPartitionCaches().estimatedSize());
+        Assertions.assertTrue(aggregates.invalidated.isEmpty(),
+                "SimpleAggCache keys by tableId and must survive master table rename");
     }
 
     @ParameterizedTest
@@ -501,6 +572,663 @@ class TableCacheInvalidationTest extends TestWithFeService {
         Env.getCurrentEnv().onDatabaseChanged(InternalCatalog.INTERNAL_CATALOG_NAME, "cache_replay");
         Assertions.assertNull(manager.getSqlCaches().getIfPresent("target"));
         Assertions.assertNotNull(manager.getSqlCaches().getIfPresent("constant"));
+    }
+
+    @Test
+    void masterAlterViewDefInvalidatesSqlCacheAndCommentPreservesCaches() throws Exception {
+        executeNereidsSql("DROP MATERIALIZED VIEW IF EXISTS cache_replay.master_view_mv");
+        executeNereidsSql("DROP VIEW IF EXISTS cache_replay.master_view");
+        createView("CREATE VIEW cache_replay.master_view AS SELECT id FROM cache_replay.target");
+        createMvByNereids("CREATE MATERIALIZED VIEW cache_replay.master_view_mv "
+                + "BUILD DEFERRED REFRESH COMPLETE ON MANUAL "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1') "
+                + "AS SELECT id FROM cache_replay.master_view");
+        View view = (View) database.getTableOrMetaException("master_view");
+        MTMV dependentMv = (MTMV) database.getTableOrMetaException("master_view_mv");
+        MTMVState initialState = dependentMv.getStatus().getState();
+        Assertions.assertNotEquals(MTMVState.SCHEMA_CHANGE, initialState);
+        warmBothTables();
+        SqlCacheContext viewContext = warmSql("master_view_query", target);
+        viewContext.addUsedView(view, view.getInlineViewDef());
+
+        executeNereidsSql("ALTER VIEW cache_replay.master_view MODIFY COMMENT 'doc only'");
+        Assertions.assertNotNull(Env.getCurrentEnv().getSqlCacheManager().getSqlCaches()
+                .getIfPresent("master_view_query"), "comment-only ALTER VIEW must preserve SQL cache");
+        Assertions.assertEquals(initialState, dependentMv.getStatus().getState(),
+                "comment-only ALTER VIEW must keep dependent MTMV state unchanged");
+        Assertions.assertEquals(2, Env.getCurrentEnv().getSortedPartitionsCacheManager()
+                .getPartitionCaches().estimatedSize());
+        Assertions.assertTrue(aggregates.invalidated.isEmpty());
+
+        replay(OperationType.OP_MODIFY_VIEW_DEF, new AlterViewInfo(database.getId(), view.getId(),
+                "", ImmutableList.of(), ImmutableMap.of(), "replayed doc only"));
+        Assertions.assertEquals(initialState, dependentMv.getStatus().getState(),
+                "replayed comment-only ALTER VIEW must keep dependent MTMV state unchanged");
+
+        executeNereidsSql("ALTER VIEW cache_replay.master_view AS SELECT v FROM cache_replay.target");
+        Assertions.assertNull(Env.getCurrentEnv().getSqlCacheManager().getSqlCaches()
+                .getIfPresent("master_view_query"), "master ALTER VIEW definition must invalidate SQL cache");
+        Assertions.assertFalse(viewContext.metadataVersionsMatch());
+        Assertions.assertEquals(MTMVState.SCHEMA_CHANGE, dependentMv.getStatus().getState(),
+                "ALTER VIEW definition change must mark dependent MTMV SCHEMA_CHANGE");
+        Assertions.assertNotNull(Env.getCurrentEnv().getSqlCacheManager().getSqlCaches().getIfPresent("control"));
+        Assertions.assertEquals(2, Env.getCurrentEnv().getSortedPartitionsCacheManager()
+                .getPartitionCaches().estimatedSize());
+        Assertions.assertTrue(aggregates.invalidated.isEmpty());
+    }
+
+    @Test
+    void masterAddAndDropConstraintInvalidatesSqlCache() throws Exception {
+        warmBothTables();
+        executeNereidsSql("ALTER TABLE cache_replay.target ADD CONSTRAINT pk_id PRIMARY KEY (id)");
+        NereidsSqlCacheManager manager = Env.getCurrentEnv().getSqlCacheManager();
+        Assertions.assertNull(manager.getSqlCaches().getIfPresent("target"),
+                "master ADD CONSTRAINT must invalidate SQL cache");
+        Assertions.assertNotNull(manager.getSqlCaches().getIfPresent("control"));
+        Assertions.assertEquals(2, Env.getCurrentEnv().getSortedPartitionsCacheManager()
+                .getPartitionCaches().estimatedSize(), "constraint change must preserve sorted partitions cache");
+        Assertions.assertTrue(aggregates.invalidated.isEmpty(),
+                "constraint change must preserve simple aggregate cache");
+
+        warmSql("target", target);
+        executeNereidsSql("ALTER TABLE cache_replay.control ADD CONSTRAINT fk_id FOREIGN KEY (id) "
+                + "REFERENCES cache_replay.target(id)");
+        Assertions.assertNull(manager.getSqlCaches().getIfPresent("control"),
+                "master ADD FK must invalidate child table SQL cache");
+        Assertions.assertNull(manager.getSqlCaches().getIfPresent("target"),
+                "master ADD FK must invalidate referenced PK table SQL cache");
+
+        warmSql("target", target);
+        warmSql("control", control);
+        executeNereidsSql("ALTER TABLE cache_replay.target DROP CONSTRAINT pk_id");
+        Assertions.assertNull(manager.getSqlCaches().getIfPresent("target"),
+                "master DROP PK must invalidate table SQL cache");
+        Assertions.assertNull(manager.getSqlCaches().getIfPresent("control"),
+                "master cascade DROP PK must invalidate referencing FK table SQL cache");
+        Assertions.assertEquals(2, Env.getCurrentEnv().getSortedPartitionsCacheManager()
+                .getPartitionCaches().estimatedSize());
+        Assertions.assertTrue(aggregates.invalidated.isEmpty());
+    }
+
+    @Test
+    void masterDatabaseDdlInvalidatesDatabaseCaches() throws Exception {
+        executeNereidsSql("DROP DATABASE IF EXISTS cache_db_ops FORCE");
+        executeNereidsSql("DROP DATABASE IF EXISTS cache_db_ops_renamed FORCE");
+        createDatabase("cache_db_ops");
+        createTable("CREATE TABLE cache_db_ops.t1 (id INT, v INT) DUPLICATE KEY(id) "
+                + "PARTITION BY RANGE(id) (PARTITION p1 VALUES LESS THAN (10)) "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num'='1')");
+        Database opsDb = Env.getCurrentInternalCatalog().getDbOrMetaException("cache_db_ops");
+        OlapTable t1 = (OlapTable) opsDb.getTableOrMetaException("t1");
+        getSQLPlanOrErrorMsg("SELECT id FROM cache_db_ops.t1 WHERE id=1");
+        getSQLPlanOrErrorMsg("SELECT id FROM cache_replay.control WHERE id=1");
+        warmSql("ops_t1", t1);
+        warmSql("control", control);
+        Assertions.assertEquals(2, Env.getCurrentEnv().getSortedPartitionsCacheManager()
+                .getPartitionCaches().estimatedSize());
+
+        executeNereidsSql("ALTER DATABASE cache_db_ops RENAME cache_db_ops_renamed");
+        NereidsSqlCacheManager manager = Env.getCurrentEnv().getSqlCacheManager();
+        Assertions.assertNull(manager.getSqlCaches().getIfPresent("ops_t1"),
+                "master RENAME DATABASE must invalidate database SQL cache");
+        Assertions.assertNotNull(manager.getSqlCaches().getIfPresent("control"));
+        Assertions.assertEquals(1, Env.getCurrentEnv().getSortedPartitionsCacheManager()
+                .getPartitionCaches().estimatedSize(),
+                "master RENAME DATABASE must invalidate database sorted partitions cache");
+
+        getSQLPlanOrErrorMsg("SELECT id FROM cache_db_ops_renamed.t1 WHERE id=1");
+        warmSql("ops_t1_renamed", t1);
+        executeNereidsSql("DROP DATABASE cache_db_ops_renamed");
+        Assertions.assertNull(manager.getSqlCaches().getIfPresent("ops_t1_renamed"),
+                "master DROP DATABASE must invalidate database SQL cache");
+        Assertions.assertNotNull(manager.getSqlCaches().getIfPresent("control"));
+        Assertions.assertEquals(1, Env.getCurrentEnv().getSortedPartitionsCacheManager()
+                .getPartitionCaches().estimatedSize(),
+                "master DROP DATABASE must invalidate database sorted partitions cache");
+    }
+
+    @Test
+    void masterRecoverPartitionAndTableInvalidateAllCaches() throws Exception {
+        executeNereidsSql("ALTER TABLE cache_replay.target DROP PARTITION p2");
+        warmBothTables();
+        aggregates.invalidated.clear();
+
+        executeNereidsSql("RECOVER PARTITION p2 FROM cache_replay.target");
+        assertTargetInvalidated();
+
+        executeNereidsSql("DROP TABLE cache_replay.target");
+        SqlCacheContext staleName = warmSql("target", target);
+        aggregates.invalidated.clear();
+        executeNereidsSql("RECOVER TABLE cache_replay.target");
+        Assertions.assertNull(Env.getCurrentEnv().getSqlCacheManager().getSqlCaches().getIfPresent("target"),
+                "master RECOVER TABLE must invalidate SQL cache");
+        Assertions.assertFalse(staleName.metadataVersionsMatch());
+        Assertions.assertTrue(aggregates.invalidated.contains(target.getId()));
+    }
+
+    @Test
+    void replayScopedInvalidationPreservesUnaffectedCaches() throws Exception {
+        executeNereidsSql("DROP VIEW IF EXISTS cache_replay.replay_comment_view");
+        createView("CREATE VIEW cache_replay.replay_comment_view AS SELECT id FROM cache_replay.target");
+        View view = (View) database.getTableOrMetaException("replay_comment_view");
+        warmBothTables();
+        SqlCacheContext viewContext = warmSql("view_comment_only", target);
+        viewContext.addUsedView(view, view.getInlineViewDef());
+
+        // Pure operational metadata and comment-only view replays must preserve all caches.
+        replay(OperationType.OP_MODIFY_TABLE_COLOCATE, new TablePropertyInfo(database.getId(), target.getId(),
+                new ColocateTableIndex.GroupId(database.getId(), 1L), ImmutableMap.of()));
+        replay(OperationType.OP_MODIFY_VIEW_DEF, new AlterViewInfo(database.getId(), view.getId(),
+                "", ImmutableList.of(), ImmutableMap.of(), "comment only"));
+        NereidsSqlCacheManager manager = Env.getCurrentEnv().getSqlCacheManager();
+        Assertions.assertNotNull(manager.getSqlCaches().getIfPresent("target"));
+        Assertions.assertNotNull(manager.getSqlCaches().getIfPresent("view_comment_only"));
+        Assertions.assertEquals(2, Env.getCurrentEnv().getSortedPartitionsCacheManager()
+                .getPartitionCaches().estimatedSize());
+        Assertions.assertTrue(aggregates.invalidated.isEmpty());
+
+        // Partition rename invalidates SQL cache while preserving sorted partitions and simple aggregates.
+        Partition p1 = target.getPartition("p1");
+        replay(OperationType.OP_RENAME_PARTITION, TableInfo.createForPartitionRename(
+                database.getId(), target.getId(), p1.getId(), "p1", "p1_renamed"));
+        Assertions.assertNull(manager.getSqlCaches().getIfPresent("target"));
+        Assertions.assertNotNull(manager.getSqlCaches().getIfPresent("control"));
+        Assertions.assertEquals(2, Env.getCurrentEnv().getSortedPartitionsCacheManager()
+                .getPartitionCaches().estimatedSize());
+        Assertions.assertTrue(aggregates.invalidated.isEmpty());
+
+        // Admin partition version change invalidates SQL and simple aggregates while preserving sorted partitions.
+        warmSql("target", target);
+        replay(OperationType.OP_SET_PARTITION_VERSION, new SetPartitionVersionOperationLog(
+                database.getFullName(), target.getName(), p1.getId(), 5L));
+        Assertions.assertNull(manager.getSqlCaches().getIfPresent("target"));
+        Assertions.assertTrue(aggregates.invalidated.contains(target.getId()));
+        Assertions.assertEquals(2, Env.getCurrentEnv().getSortedPartitionsCacheManager()
+                .getPartitionCaches().estimatedSize());
+    }
+
+    @Test
+    void commentAndOperationalPropertiesPreserveAllCaches() throws Exception {
+        warmBothTables();
+        executeNereidsSql("ALTER TABLE cache_replay.target MODIFY COMMENT 'table doc'");
+        executeNereidsSql("ALTER TABLE cache_replay.target MODIFY COLUMN v COMMENT 'col doc'");
+        executeNereidsSql("ALTER TABLE cache_replay.target SET ('disable_auto_compaction'='true')");
+        executeNereidsSql("ALTER TABLE cache_replay.target MODIFY DISTRIBUTION DISTRIBUTED BY HASH(id) BUCKETS 2");
+        replay(OperationType.OP_MODIFY_COMMENT,
+                ModifyCommentOperationLog.forTable(database.getId(), target.getId(), "replayed doc"));
+        replay(OperationType.OP_MODIFY_TABLE_PROPERTIES, new ModifyTablePropertyOperationLog(
+                database.getId(), target.getId(), target.getName(),
+                ImmutableMap.of("disable_auto_compaction", "false")));
+
+        NereidsSqlCacheManager manager = Env.getCurrentEnv().getSqlCacheManager();
+        Assertions.assertNotNull(manager.getSqlCaches().getIfPresent("target"),
+                "comment and operational properties must preserve SQL cache");
+        Assertions.assertEquals(2, Env.getCurrentEnv().getSortedPartitionsCacheManager()
+                .getPartitionCaches().estimatedSize(),
+                "comment and operational properties must preserve sorted partitions cache");
+        Assertions.assertTrue(aggregates.invalidated.isEmpty(),
+                "comment and operational properties must preserve simple aggregate cache");
+
+        replay(OperationType.OP_MODIFY_TABLE_PROPERTIES, new ModifyTablePropertyOperationLog(
+                database.getId(), target.getId(), target.getName(),
+                ImmutableMap.of(RowTtlConfig.TTL_PROPERTY, "1 DAY")));
+        Assertions.assertNull(manager.getSqlCaches().getIfPresent("target"),
+                "TTL property change must invalidate SQL cache");
+        Assertions.assertTrue(aggregates.invalidated.contains(target.getId()),
+                "TTL property change must invalidate simple aggregate cache");
+        Assertions.assertEquals(2, Env.getCurrentEnv().getSortedPartitionsCacheManager()
+                .getPartitionCaches().estimatedSize(),
+                "TTL property change must preserve sorted partitions cache");
+    }
+
+    @Test
+    void emptyAddPartitionPreservesSqlCacheUntilDataChanges() throws Exception {
+        String query = "SELECT id FROM target WHERE id >= 5";
+        prepareCachedQuery(query, target, "p1");
+        publishCachedQuery(false, query);
+        getSQLPlanOrErrorMsg("SELECT id FROM cache_replay.target WHERE id=1");
+        getSQLPlanOrErrorMsg("SELECT id FROM cache_replay.control WHERE id=1");
+        Assertions.assertEquals(2, Env.getCurrentEnv().getSortedPartitionsCacheManager()
+                .getPartitionCaches().estimatedSize());
+        assertCacheHit(query, true);
+
+        // Adding a temporary partition must not evict any cache.
+        executeNereidsSql("ALTER TABLE cache_replay.target ADD TEMPORARY PARTITION tp3 VALUES LESS THAN (30)");
+        assertCacheHit(query, true);
+        Assertions.assertEquals(2, Env.getCurrentEnv().getSortedPartitionsCacheManager()
+                .getPartitionCaches().estimatedSize());
+        Assertions.assertTrue(aggregates.invalidated.isEmpty());
+
+        // Adding a formal empty partition must invalidate sorted partitions cache so new ranges are visible,
+        // while preserving SQL cache and simple aggregate cache until data actually changes.
+        executeNereidsSql("ALTER TABLE cache_replay.target ADD PARTITION p3 VALUES LESS THAN (30)");
+        Assertions.assertEquals(1, Env.getCurrentEnv().getSortedPartitionsCacheManager()
+                .getPartitionCaches().estimatedSize(),
+                "formal ADD PARTITION must invalidate sorted partitions cache on master");
+        assertCacheHit(query, true);
+        Assertions.assertTrue(aggregates.invalidated.isEmpty(),
+                "empty ADD PARTITION must preserve simple aggregate cache");
+
+        // Once data is written into the newly added partition, table version advances and the changed
+        // partition topology version must invalidate the cached query so rows in p3 are never missed.
+        TransactionState transaction = committedTransaction(target, "p3");
+        transaction.setTransactionStatus(TransactionStatus.VISIBLE);
+        replay(OperationType.OP_UPSERT_TRANSACTION_STATE, transaction);
+        assertCacheHit(query, false);
+    }
+
+    @Test
+    void visibleDmlPreservesSortedPartitionsCache() throws Exception {
+        getSQLPlanOrErrorMsg("SELECT id FROM cache_replay.target WHERE id=1");
+        NereidsSortedPartitionsCacheManager sorted = Env.getCurrentEnv().getSortedPartitionsCacheManager();
+        Assertions.assertEquals(1, sorted.getPartitionCaches().estimatedSize());
+        Object beforeEntry = sorted.getPartitionCaches().asMap().values().iterator().next();
+
+        TransactionState transaction = committedTransaction(target, "p2");
+        transaction.setTransactionStatus(TransactionStatus.VISIBLE);
+        replay(OperationType.OP_UPSERT_TRANSACTION_STATE, transaction);
+
+        getSQLPlanOrErrorMsg("SELECT id FROM cache_replay.target WHERE id=1");
+        Assertions.assertEquals(1, sorted.getPartitionCaches().estimatedSize());
+        Object afterEntry = sorted.getPartitionCaches().asMap().values().iterator().next();
+        Assertions.assertSame(beforeEntry, afterEntry,
+                "DML visible version updates must reuse sorted partitions cache without rebuilding");
+    }
+
+    @Test
+    void dropTemporaryPartitionInvalidatesSqlCacheOnly() throws Exception {
+        executeNereidsSql("ALTER TABLE cache_replay.target ADD TEMPORARY PARTITION tp_drop VALUES LESS THAN (30)");
+        warmBothTables();
+        aggregates.invalidated.clear();
+
+        executeNereidsSql("ALTER TABLE cache_replay.target DROP TEMPORARY PARTITION tp_drop");
+        NereidsSqlCacheManager manager = Env.getCurrentEnv().getSqlCacheManager();
+        Assertions.assertNull(manager.getSqlCaches().getIfPresent("target"),
+                "master DROP TEMPORARY PARTITION must invalidate SQL cache");
+        Assertions.assertNotNull(manager.getSqlCaches().getIfPresent("control"));
+        Assertions.assertEquals(2, Env.getCurrentEnv().getSortedPartitionsCacheManager()
+                .getPartitionCaches().estimatedSize(),
+                "DROP TEMPORARY PARTITION must preserve sorted partitions cache");
+        Assertions.assertTrue(aggregates.invalidated.isEmpty(),
+                "DROP TEMPORARY PARTITION must preserve simple aggregate cache");
+
+        executeNereidsSql("ALTER TABLE cache_replay.target ADD TEMPORARY PARTITION tp_replay VALUES LESS THAN (40)");
+        Partition tpReplay = target.getPartition("tp_replay", true);
+        warmSql("target", target);
+        replay(OperationType.OP_DROP_PARTITION, new DropPartitionInfo(
+                database.getId(), target.getId(), tpReplay.getId(), "tp_replay",
+                true, true, -1L, 0L, target.getVisibleVersionTime()));
+        Assertions.assertNull(manager.getSqlCaches().getIfPresent("target"),
+                "replay DROP TEMPORARY PARTITION must invalidate SQL cache");
+        Assertions.assertEquals(2, Env.getCurrentEnv().getSortedPartitionsCacheManager()
+                .getPartitionCaches().estimatedSize());
+        Assertions.assertTrue(aggregates.invalidated.isEmpty());
+    }
+
+    @Test
+    void cloudAddPartitionReplayInvalidatesSqlAndAggregateCaches() throws Exception {
+        warmBothTables();
+        OlapTableSqlCacheVersion cachedVersion = new OlapTableSqlCacheVersion(target, target.getVisibleVersion());
+        long p1Id = target.getPartition("p1").getId();
+        cachedVersion.addScan(target, ImmutableMap.of(p1Id, target.getPartition(p1Id).getVisibleVersion()));
+        Assertions.assertTrue(cachedVersion.isUsable());
+
+        Partition p3 = new Partition(999001L, "p3_cloud",
+                new MaterializedIndex(target.getBaseIndexId(), IndexState.NORMAL),
+                target.getDefaultDistributionInfo());
+        Range<PartitionKey> range = Range.closedOpen(
+                PartitionKey.createPartitionKey(ImmutableList.of(new PartitionValue("20")),
+                        target.getPartitionInfo().getPartitionColumns()),
+                PartitionKey.createPartitionKey(ImmutableList.of(new PartitionValue("30")),
+                        target.getPartitionInfo().getPartitionColumns()));
+        PartitionPersistInfo addInfo = new PartitionPersistInfo(
+                database.getId(), target.getId(), p3, range, ListPartitionItem.DUMMY_ITEM,
+                target.getPartitionInfo().getDataProperty(p1Id),
+                target.getPartitionInfo().getReplicaAllocation(p1Id),
+                false, false, true);
+
+        String originalCloudId = Config.cloud_unique_id;
+        Config.cloud_unique_id = "test_cloud_unique_id";
+        try {
+            replay(OperationType.OP_ADD_PARTITION, addInfo);
+        } finally {
+            Config.cloud_unique_id = originalCloudId;
+        }
+        assertTargetInvalidated();
+        Assertions.assertFalse(cachedVersion.matches(target, target.getVisibleVersion()),
+                "cloud OP_ADD_PARTITION replay must reject cached SQL versions even at unchanged table version");
+    }
+
+    @Test
+    void sortedPartitionsLoadRejectsStaleSnapshotAfterConcurrentPartitionAdd() throws Exception {
+        OlapTable spyTable = Mockito.spy(target);
+        AtomicBoolean injected = new AtomicBoolean(false);
+        Mockito.doAnswer(invocation -> {
+            Pair<Object, Map<Long, PartitionItem>> snapshot = Pair.of(
+                    target.getPartitionTopologyVersion(),
+                    new HashMap<>(target.getPartitionInfo().getIdToItem(false)));
+            if (injected.compareAndSet(false, true)) {
+                executeNereidsSql("ALTER TABLE cache_replay.target ADD PARTITION p3 VALUES LESS THAN (30)");
+            }
+            return snapshot;
+        }).when(spyTable).getOriginPartitionsWithVersion(Mockito.any());
+
+        NereidsSortedPartitionsCacheManager sorted = Env.getCurrentEnv().getSortedPartitionsCacheManager();
+        sorted.invalidateAll();
+        connectContext.setThreadLocalInfo();
+        Optional<SortedPartitionRanges<?>> first = sorted.get(spyTable, null);
+        Assertions.assertFalse(first.isPresent(),
+                "stale partition snapshot built across concurrent ADD PARTITION must be discarded");
+        Assertions.assertEquals(0, sorted.getPartitionCaches().estimatedSize(),
+                "stale partition snapshot built across concurrent ADD PARTITION must not be cached");
+
+        Optional<SortedPartitionRanges<?>> second = sorted.get(spyTable, null);
+        Assertions.assertTrue(second.isPresent());
+        Assertions.assertEquals(1, sorted.getPartitionCaches().estimatedSize());
+    }
+
+    @Test
+    void onMtmvTaskResultAddedPreservesSelfRewriteCache() {
+        NereidsSqlCacheManager sql = Mockito.mock(NereidsSqlCacheManager.class);
+        MTMVService mtmvService = Mockito.mock(MTMVService.class);
+        MTMVRelationManager relations = Mockito.mock(MTMVRelationManager.class);
+        Env env = Mockito.mock(Env.class, Mockito.CALLS_REAL_METHODS);
+        Mockito.when(env.getSqlCacheManager()).thenReturn(sql);
+        Mockito.when(env.getMtmvService()).thenReturn(mtmvService);
+        Mockito.when(mtmvService.getRelationManager()).thenReturn(relations);
+
+        MTMV mtmv = Mockito.mock(MTMV.class);
+        Mockito.when(mtmv.getId()).thenReturn(12345L);
+        Mockito.when(mtmv.getName()).thenReturn("mv1");
+        Mockito.when(mtmv.getDatabase()).thenReturn(database);
+
+        env.onMtmvTaskResultAdded(mtmv);
+        Mockito.verify(sql).invalidateAboutTable(Mockito.eq(12345L), Mockito.any(FullTableName.class));
+        Mockito.verify(relations).invalidateRewriteCaches(
+                InternalCatalog.INTERNAL_CATALOG_NAME, "cache_replay", "mv1", false);
+        Mockito.verify(relations, Mockito.never()).invalidateRewriteCaches(
+                InternalCatalog.INTERNAL_CATALOG_NAME, "cache_replay", "mv1");
+    }
+
+    @Test
+    void simpleAggBoundExpectedTableUsesExecutedNereidsPlannerStatementContext() {
+        ConnectContext internalCtx = new ConnectContext();
+        internalCtx.getState().setInternal(true);
+        internalCtx.setEnv(Env.getCurrentEnv());
+        internalCtx.setCurrentUserIdentity(UserIdentity.ADMIN);
+        internalCtx.setStartTime();
+        internalCtx.setDatabase("cache_replay");
+        internalCtx.getSessionVariable().setDisableNereidsRules("REWRITE_SIMPLE_AGG_TO_CONSTANT");
+        internalCtx.getSessionVariable().enableSqlCache = false;
+        internalCtx.getSessionVariable().enableQueryCache = false;
+        internalCtx.getSessionVariable().enableMaterializedViewRewrite = false;
+        try (AutoCloseConnectContext r = new AutoCloseConnectContext(internalCtx)) {
+            StmtExecutor executor = new StmtExecutor(
+                    r.connectContext, "SELECT count(*) FROM `internal`.`cache_replay`.`target`");
+            executor.executeInternalQuery();
+            Assertions.assertInstanceOf(NereidsPlanner.class, executor.planner());
+            Assertions.assertTrue(r.connectContext.getStatementContext().getTables().isEmpty(),
+                    "NereidsParser replaces ConnectContext.statementContext with an empty parser context");
+            Assertions.assertTrue(SimpleAggCacheMgr.boundExpectedTable(executor.planner(), target.getId()),
+                    "boundExpectedTable must inspect the executed NereidsPlanner StatementContext");
+            Assertions.assertFalse(SimpleAggCacheMgr.boundExpectedTable(executor.planner(), control.getId()));
+            Assertions.assertFalse(SimpleAggCacheMgr.boundExpectedTable(null, target.getId()));
+        }
+    }
+
+    @Test
+    void remoteOlapTableSortedPartitionsCacheTracksRemotePartitionsAndTableId() throws Exception {
+        RemoteDorisExternalCatalog remoteCatalog = Mockito.mock(RemoteDorisExternalCatalog.class);
+        RemoteDorisExternalDatabase remoteDb = Mockito.mock(RemoteDorisExternalDatabase.class);
+        Mockito.when(remoteCatalog.getId()).thenReturn(88001L);
+        Mockito.when(remoteCatalog.getName()).thenReturn("remote_doris_ctl");
+        Mockito.when(remoteDb.getFullName()).thenReturn("cache_replay");
+        Mockito.when(remoteDb.getCatalog()).thenReturn(remoteCatalog);
+
+        long localExternalId = 990001L;
+        RemoteOlapTable remote1 = RemoteOlapTable.fromOlapTable(target);
+        remote1.setCatalog(remoteCatalog);
+        remote1.setDatabase(remoteDb);
+        remote1.setId(localExternalId);
+
+        NereidsSortedPartitionsCacheManager sorted = Env.getCurrentEnv().getSortedPartitionsCacheManager();
+        sorted.invalidateAll();
+        int originalInterval = connectContext.getSessionVariable().cacheSortedPartitionIntervalSecond;
+        connectContext.getSessionVariable().cacheSortedPartitionIntervalSecond = 60;
+        connectContext.setThreadLocalInfo();
+        try {
+            Optional<SortedPartitionRanges<?>> first = sorted.get(remote1, null);
+            Assertions.assertTrue(first.isPresent(),
+                    "RemoteOlapTable must warm sorted partitions even under a positive interval");
+
+            // A fresh RemoteOlapTable snapshot with unchanged remote partitions must hit the cached ranges.
+            RemoteOlapTable remoteSamePartitions = RemoteOlapTable.fromOlapTable(target);
+            remoteSamePartitions.setCatalog(remoteCatalog);
+            remoteSamePartitions.setDatabase(remoteDb);
+            remoteSamePartitions.setId(localExternalId);
+            Optional<SortedPartitionRanges<?>> second = sorted.get(remoteSamePartitions, null);
+            Assertions.assertTrue(second.isPresent());
+            Assertions.assertSame(first.get(), second.get(),
+                    "RemoteOlapTable DML-only refresh must reuse cached sorted partitions");
+
+            // Adding a remote partition must invalidate and rebuild the cached ranges.
+            executeNereidsSql("ALTER TABLE cache_replay.target ADD PARTITION p3 VALUES LESS THAN (30)");
+            RemoteOlapTable remoteAfterAdd = RemoteOlapTable.fromOlapTable(target);
+            remoteAfterAdd.setCatalog(remoteCatalog);
+            remoteAfterAdd.setDatabase(remoteDb);
+            remoteAfterAdd.setId(localExternalId);
+            Optional<SortedPartitionRanges<?>> third = sorted.get(remoteAfterAdd, null);
+            Assertions.assertTrue(third.isPresent());
+            Assertions.assertNotSame(first.get(), third.get(),
+                    "RemoteOlapTable partition addition must invalidate stale sorted partitions");
+
+            // A remote table drop+recreate changes remoteTableId even when local external table ID stays the same.
+            RemoteOlapTable remoteRecreated = RemoteOlapTable.fromOlapTable(control);
+            remoteRecreated.setName(target.getName());
+            remoteRecreated.setCatalog(remoteCatalog);
+            remoteRecreated.setDatabase(remoteDb);
+            remoteRecreated.setId(localExternalId);
+            Optional<SortedPartitionRanges<?>> fourth = sorted.get(remoteRecreated, null);
+            Assertions.assertTrue(fourth.isPresent());
+            Assertions.assertNotSame(third.get(), fourth.get(),
+                    "RemoteOlapTable remote table recreation must invalidate stale sorted partitions");
+        } finally {
+            connectContext.getSessionVariable().cacheSortedPartitionIntervalSecond = originalInterval;
+        }
+    }
+
+    @Test
+    void olapTableWrappersDelegatePartitionMetaVersionAndLoadTime() throws Exception {
+        executeNereidsSql("ALTER TABLE cache_replay.target ADD PARTITION p3 VALUES LESS THAN (30)");
+        NereidsSortedPartitionsCacheManager sorted = Env.getCurrentEnv().getSortedPartitionsCacheManager();
+        sorted.invalidateAll();
+        connectContext.setThreadLocalInfo();
+
+        Optional<SortedPartitionRanges<?>> baseRanges = sorted.get(target, null);
+        Assertions.assertTrue(baseRanges.isPresent());
+        Assertions.assertTrue(target.getPartitionTopologyVersion() > 0L);
+
+        OlapTableWrapper wrapper = new OlapTableWrapper(target, Collections.emptyMap());
+        Assertions.assertEquals(target.getPartitionTopologyVersion(), wrapper.getPartitionTopologyVersion());
+        Assertions.assertEquals(target.getSqlCacheTopologyVersion(), wrapper.getSqlCacheTopologyVersion());
+        Assertions.assertEquals(target.getPartitionMetaVersion(null), wrapper.getPartitionMetaVersion(null));
+        Assertions.assertEquals(target.getPartitionMetaLoadTimeMillis(null), wrapper.getPartitionMetaLoadTimeMillis(null));
+        Optional<SortedPartitionRanges<?>> wrapperRanges = sorted.get(wrapper, null);
+        Assertions.assertTrue(wrapperRanges.isPresent());
+        Assertions.assertSame(baseRanges.get(), wrapperRanges.get(),
+                "OlapTableWrapper must reuse originTable's sorted partitions cache entry");
+
+        OlapTableStream stream = new OlapTableStream(998877L, "target_stream", target);
+        OlapTableStreamWrapper streamWrapper = new OlapTableStreamWrapper(
+                stream, target, target.getPartitionIds());
+        Assertions.assertEquals(target.getPartitionMetaVersion(null), streamWrapper.getPartitionMetaVersion(null));
+        Assertions.assertEquals(target.getPartitionMetaLoadTimeMillis(null),
+                streamWrapper.getPartitionMetaLoadTimeMillis(null));
+        Optional<SortedPartitionRanges<?>> streamRanges = sorted.get(streamWrapper, null);
+        Assertions.assertTrue(streamRanges.isPresent());
+        executeNereidsSql("ALTER TABLE cache_replay.target ADD PARTITION p4 VALUES LESS THAN (40)");
+        Optional<SortedPartitionRanges<?>> streamRangesAfterAdd = sorted.get(streamWrapper, null);
+        Assertions.assertTrue(streamRangesAfterAdd.isPresent());
+        Assertions.assertNotSame(streamRanges.get(), streamRangesAfterAdd.get(),
+                "OlapTableStreamWrapper must invalidate sorted partitions when baseTable topology changes");
+    }
+
+    @Test
+    void alterMtmvAddTaskNoOpRefreshPreservesSqlCacheOnMasterAndReplay() throws Exception {
+        createMvByNereids("CREATE MATERIALIZED VIEW cache_replay.task_cache_mv "
+                + "BUILD DEFERRED REFRESH COMPLETE ON MANUAL "
+                + "DISTRIBUTED BY RANDOM BUCKETS 1 "
+                + "PROPERTIES ('replication_num' = '1') "
+                + "AS SELECT id, v FROM cache_replay.target");
+        MTMV mv = (MTMV) database.getTableOrMetaException("task_cache_mv");
+        Assertions.assertEquals(MTMVState.INIT, mv.getStatus().getState());
+        NereidsSqlCacheManager sql = Env.getCurrentEnv().getSqlCacheManager();
+
+        // 1. State transition INIT -> NORMAL must invalidate SQL cache even for a NOT_REFRESH task.
+        warmSql("mv", mv);
+        AlterMTMV initToNormal = buildMtmvTaskAlter(mv, TaskStatus.SUCCESS, MTMVTask.MTMVTaskRefreshMode.NOT_REFRESH);
+        Env.getCurrentEnv().getAlterInstance().processAlterMTMV(initToNormal, false);
+        Assertions.assertEquals(MTMVState.NORMAL, mv.getStatus().getState());
+        Assertions.assertNull(sql.getSqlCaches().getIfPresent("mv"),
+                "INIT -> NORMAL state transition must invalidate SQL cache");
+
+        // 2. No-op AUTO refresh (NORMAL -> NORMAL, NOT_REFRESH) must preserve SQL cache on Master and Follower.
+        warmSql("mv", mv);
+        AlterMTMV noOp = buildMtmvTaskAlter(mv, TaskStatus.SUCCESS, MTMVTask.MTMVTaskRefreshMode.NOT_REFRESH);
+        Env.getCurrentEnv().getAlterInstance().processAlterMTMV(noOp, false);
+        Assertions.assertNotNull(sql.getSqlCaches().getIfPresent("mv"),
+                "master no-op NOT_REFRESH ADD_TASK must preserve SQL cache");
+        replay(OperationType.OP_ALTER_MTMV, noOp);
+        Assertions.assertNotNull(sql.getSqlCaches().getIfPresent("mv"),
+                "replay no-op NOT_REFRESH ADD_TASK must preserve SQL cache");
+
+        // 2b. No-op IVM refresh (refreshMode == null, ivmRefreshMethod == NONE) must preserve SQL cache.
+        AlterMTMV ivmNoOp = buildMtmvTaskAlter(mv, TaskStatus.SUCCESS, null, IvmRefreshMethod.NONE);
+        Env.getCurrentEnv().getAlterInstance().processAlterMTMV(ivmNoOp, false);
+        Assertions.assertNotNull(sql.getSqlCaches().getIfPresent("mv"),
+                "master no-op IVM ADD_TASK must preserve SQL cache");
+        replay(OperationType.OP_ALTER_MTMV, ivmNoOp);
+        Assertions.assertNotNull(sql.getSqlCaches().getIfPresent("mv"),
+                "replay no-op IVM ADD_TASK must preserve SQL cache");
+
+        // 3. Failed refresh with unchanged state must preserve SQL cache on Master and Follower.
+        AlterMTMV failed = buildMtmvTaskAlter(mv, TaskStatus.FAILED, MTMVTask.MTMVTaskRefreshMode.COMPLETE);
+        Env.getCurrentEnv().getAlterInstance().processAlterMTMV(failed, false);
+        Assertions.assertNotNull(sql.getSqlCaches().getIfPresent("mv"),
+                "master failed ADD_TASK with unchanged state must preserve SQL cache");
+        replay(OperationType.OP_ALTER_MTMV, failed);
+        Assertions.assertNotNull(sql.getSqlCaches().getIfPresent("mv"),
+                "replay failed ADD_TASK with unchanged state must preserve SQL cache");
+
+        // 4. Successful COMPLETE refresh must invalidate SQL cache on both Master and Follower.
+        AlterMTMV complete = buildMtmvTaskAlter(mv, TaskStatus.SUCCESS, MTMVTask.MTMVTaskRefreshMode.COMPLETE);
+        Env.getCurrentEnv().getAlterInstance().processAlterMTMV(complete, false);
+        Assertions.assertNull(sql.getSqlCaches().getIfPresent("mv"),
+                "master COMPLETE ADD_TASK must invalidate SQL cache");
+        warmSql("mv", mv);
+        replay(OperationType.OP_ALTER_MTMV, complete);
+        Assertions.assertNull(sql.getSqlCaches().getIfPresent("mv"),
+                "replay COMPLETE ADD_TASK must invalidate SQL cache");
+
+        // 4b. Successful IVM incremental refresh (ivmRefreshMethod == INCREMENTAL) must invalidate SQL cache.
+        warmSql("mv", mv);
+        AlterMTMV ivmIncr = buildMtmvTaskAlter(mv, TaskStatus.SUCCESS, null, IvmRefreshMethod.INCREMENTAL);
+        Env.getCurrentEnv().getAlterInstance().processAlterMTMV(ivmIncr, false);
+        Assertions.assertNull(sql.getSqlCaches().getIfPresent("mv"),
+                "master IVM INCREMENTAL ADD_TASK must invalidate SQL cache");
+        warmSql("mv", mv);
+        replay(OperationType.OP_ALTER_MTMV, ivmIncr);
+        Assertions.assertNull(sql.getSqlCaches().getIfPresent("mv"),
+                "replay IVM INCREMENTAL ADD_TASK must invalidate SQL cache");
+    }
+
+    @Test
+    void combinedLightColumnAndIndexAlterInvalidatesSimpleAggOnMasterAndReplay() throws Exception {
+        executeNereidsSql("DROP TABLE IF EXISTS cache_replay.light_combo FORCE");
+        createTable("CREATE TABLE cache_replay.light_combo (id INT, v INT, s VARCHAR(32), u VARCHAR(32), w VARCHAR(32)) "
+                + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true')");
+        OlapTable combo = (OlapTable) database.getTableOrMetaException("light_combo");
+        NereidsSqlCacheManager sql = Env.getCurrentEnv().getSqlCacheManager();
+
+        // 1. Index-only light ALTER preserves simple aggregate cache on Master.
+        warmSql("combo", combo);
+        aggregates.invalidated.clear();
+        executeNereidsSql("ALTER TABLE cache_replay.light_combo ADD INDEX idx_s (s) USING INVERTED");
+        Assertions.assertNull(sql.getSqlCaches().getIfPresent("combo"),
+                "index-only light ALTER must invalidate SQL cache");
+        Assertions.assertFalse(aggregates.invalidated.contains(combo.getId()),
+                "index-only light ALTER must preserve simple aggregate cache");
+
+        // 2. Combined light DROP COLUMN + ADD INDEX invalidates simple aggregate cache on Master.
+        warmSql("combo", combo);
+        aggregates.invalidated.clear();
+        executeNereidsSql("ALTER TABLE cache_replay.light_combo DROP COLUMN v, ADD INDEX idx_u (u) USING INVERTED");
+        Assertions.assertNull(sql.getSqlCaches().getIfPresent("combo"),
+                "combined light column+index ALTER must invalidate SQL cache");
+        Assertions.assertTrue(aggregates.invalidated.contains(combo.getId()),
+                "combined light column+index ALTER must invalidate simple aggregate cache");
+
+        // 3. Replay of index-only OP_MODIFY_TABLE_ADD_OR_DROP_INVERTED_INDICES preserves simple aggregate cache.
+        warmSql("combo", combo);
+        aggregates.invalidated.clear();
+        Map<Long, LinkedList<Column>> unchangedSchema = new HashMap<>();
+        unchangedSchema.put(combo.getBaseIndexId(), new LinkedList<>(combo.getFullSchema()));
+        Index idxW = new Index(Env.getCurrentEnv().getNextId(), "idx_w",
+                ImmutableList.of("w"), IndexType.INVERTED, Collections.emptyMap(), "");
+        List<Index> indexesAfterW = new ArrayList<>(combo.getIndexes());
+        indexesAfterW.add(idxW);
+        TableAddOrDropInvertedIndicesInfo indexOnlyReplay = new TableAddOrDropInvertedIndicesInfo(
+                "", database.getId(), combo.getId(), unchangedSchema, indexesAfterW,
+                ImmutableList.of(idxW), false, Env.getCurrentEnv().getNextId());
+        replay(OperationType.OP_MODIFY_TABLE_ADD_OR_DROP_INVERTED_INDICES, indexOnlyReplay);
+        Assertions.assertNull(sql.getSqlCaches().getIfPresent("combo"),
+                "replay index-only light ALTER must invalidate SQL cache");
+        Assertions.assertFalse(aggregates.invalidated.contains(combo.getId()),
+                "replay index-only light ALTER must preserve simple aggregate cache");
+
+        // 4. Replay of combined column re-add + index change invalidates simple aggregate cache.
+        warmSql("combo", combo);
+        aggregates.invalidated.clear();
+        LinkedList<Column> schemaWithReaddedV = new LinkedList<>(combo.getFullSchema());
+        Column readdedV = new Column("v", PrimitiveType.INT);
+        readdedV.setUniqueId(combo.getIndexMetaByIndexId(combo.getBaseIndexId()).getMaxColUniqueId() + 1);
+        schemaWithReaddedV.add(readdedV);
+        Map<Long, LinkedList<Column>> changedSchema = new HashMap<>();
+        changedSchema.put(combo.getBaseIndexId(), schemaWithReaddedV);
+        Index idxV = new Index(Env.getCurrentEnv().getNextId(), "idx_v",
+                ImmutableList.of("v"), IndexType.INVERTED, Collections.emptyMap(), "");
+        List<Index> indexesAfterV = new ArrayList<>(combo.getIndexes());
+        indexesAfterV.add(idxV);
+        TableAddOrDropInvertedIndicesInfo combinedReplay = new TableAddOrDropInvertedIndicesInfo(
+                "", database.getId(), combo.getId(), changedSchema, indexesAfterV,
+                ImmutableList.of(idxV), false, Env.getCurrentEnv().getNextId());
+        replay(OperationType.OP_MODIFY_TABLE_ADD_OR_DROP_INVERTED_INDICES, combinedReplay);
+        Assertions.assertNull(sql.getSqlCaches().getIfPresent("combo"),
+                "replay combined light column+index ALTER must invalidate SQL cache");
+        Assertions.assertTrue(aggregates.invalidated.contains(combo.getId()),
+                "replay combined light column+index ALTER must invalidate simple aggregate cache");
+    }
+
+    private AlterMTMV buildMtmvTaskAlter(MTMV mv, TaskStatus status, MTMVTask.MTMVTaskRefreshMode refreshMode) {
+        return buildMtmvTaskAlter(mv, status, refreshMode, null);
+    }
+
+    private AlterMTMV buildMtmvTaskAlter(MTMV mv, TaskStatus status,
+            MTMVTask.MTMVTaskRefreshMode refreshMode, IvmRefreshMethod ivmRefreshMethod) {
+        MTMVRelation relation = mv.getRelation();
+        MTMVTask task = new MTMVTask(mv, relation, null);
+        task.setStatus(status);
+        task.setRefreshMode(refreshMode);
+        task.setIvmRefreshMethod(ivmRefreshMethod);
+        task.setStartTimeMs(1000L);
+        task.setFinishTimeMs(2000L);
+        AlterMTMV alter = new AlterMTMV(
+                new TableNameInfo(mv.getQualifiedDbName(), mv.getName()), MTMVAlterOpType.ADD_TASK);
+        alter.setTask(task);
+        alter.setRelation(relation);
+        alter.setPartitionSnapshots(Collections.emptyMap());
+        return alter;
     }
 
     @Test

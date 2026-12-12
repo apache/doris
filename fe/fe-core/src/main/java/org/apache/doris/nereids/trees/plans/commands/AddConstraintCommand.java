@@ -28,6 +28,7 @@ import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.Pair;
 import org.apache.doris.info.TableNameInfoUtils;
+import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.NereidsPlanner;
@@ -116,10 +117,13 @@ public class AddConstraintCommand extends Command implements ForwardWithSync {
     private void addConstraintAndInvalidate(
             TableNameInfo tableNameInfo, org.apache.doris.catalog.constraint.Constraint constraint)
             throws Exception {
+        List<BaseTableInfo> affectedTables = MTMVUtil.getConstraintRelatedBaseTables(tableNameInfo, constraint);
         List<MTMV> dependentMtmvs = MTMVUtil.getDependentMtmvsByConstraint(tableNameInfo, constraint);
         Env.getCurrentEnv().getConstraintManager().addConstraint(tableNameInfo, name, constraint, false);
         MTMVUtil.invalidateRewriteCachesBestEffort(dependentMtmvs,
                 String.format("after add constraint %s on table %s", constraint.getName(), tableNameInfo));
+        affectedTables.forEach(table -> Env.getCurrentEnv().onTableChanged(
+                table.getCtlName(), table.getDbName(), table.getTableName(), Env.SQL_ONLY_CACHES));
     }
 
     private Pair<ImmutableList<String>, TableIf> extractColumnsAndTable(ConnectContext ctx, LogicalPlan plan) {

@@ -19,10 +19,12 @@ package org.apache.doris.common.cache;
 
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.SupportBinarySearchFilteringPartitions;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ConfigBase.DefaultConfHandler;
+import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.nereids.rules.expression.rules.SortedPartitionRanges;
 import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
@@ -143,13 +145,28 @@ public class NereidsSortedPartitionsCacheManager {
             return null;
         }
 
-        Map<?, PartitionItem> unsortedMap = table.getOriginPartitions(scan);
+        Object version;
+        Map<?, PartitionItem> unsortedMap;
+        if (table instanceof OlapTable) {
+            Pair<Object, Map<Long, PartitionItem>> snapshot =
+                    ((OlapTable) table).getOriginPartitionsWithVersion(scan);
+            version = snapshot.first;
+            unsortedMap = snapshot.second;
+        } else {
+            version = table.getPartitionMetaVersion(scan);
+            unsortedMap = table.getOriginPartitions(scan);
+        }
         SortedPartitionRanges<?> sortedPartitionRanges = SortedPartitionRanges.build(unsortedMap);
         if (sortedPartitionRanges == null) {
             return null;
         }
+        if (table instanceof OlapTable && !Objects.equals(version, table.getPartitionMetaVersion(scan))) {
+            // Discard stale ranges so callers (such as DELETE without table read lock) fall back
+            // to pruning against the current partition map instead of seeing retired partition IDs.
+            return null;
+        }
         PartitionCacheContext context = new PartitionCacheContext(
-                table.getId(), table.getPartitionMetaVersion(scan), sortedPartitionRanges);
+                table.getId(), version, sortedPartitionRanges);
         partitionCaches.put(key, context);
         return sortedPartitionRanges;
     }
