@@ -60,6 +60,9 @@ be/output/lib/benchmark_test --benchmark_list_tests \
   | grep -c '^ParquetReader/'   # currently 185
 
 be/output/lib/benchmark_test --benchmark_list_tests \
+  | grep -c '^ParquetReaderLocal/'   # currently 12
+
+be/output/lib/benchmark_test --benchmark_list_tests \
   | grep -c '^FileScannerExpr/' # currently 8
 ```
 
@@ -96,6 +99,21 @@ be/output/lib/benchmark_test \
   --benchmark_min_time=0.001s \
   --benchmark_out=parquet-reader-smoke.json \
   --benchmark_out_format=json
+
+be/output/lib/benchmark_test \
+  --benchmark_filter='^ParquetReaderLocal/' \
+  --benchmark_min_time=0.001s \
+  --benchmark_out=parquet-reader-local-smoke.json \
+  --benchmark_out_format=json &&
+python3 - <<'PY_SMOKE'
+import json
+
+with open("parquet-reader-local-smoke.json") as report:
+    cases = json.load(report)["benchmarks"]
+names = {case["name"] for case in cases}
+if len(cases) != 12 or len(names) != 12 or any(case.get("error_occurred") for case in cases):
+    raise SystemExit("Expected 12 successful ParquetReaderLocal benchmarks")
+PY_SMOKE
 
 be/output/lib/benchmark_test \
   --benchmark_filter='^FileScannerExpr/' \

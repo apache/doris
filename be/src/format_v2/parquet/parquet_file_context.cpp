@@ -787,15 +787,44 @@ void ParquetFileContext::prefetch_ranges(const std::vector<ParquetPageCacheRange
     }
 }
 
+bool ParquetFileContext::is_local_file() const {
+    auto* tracing = typeid_cast<io::TracingFileReader*>(native_file.get());
+    const auto* underlying = tracing ? tracing->inner_reader().get() : native_file.get();
+    return typeid_cast<const io::LocalFileReader*>(underlying) != nullptr;
+}
+
+std::optional<size_t> ParquetFileContext::local_read_ahead_budget(
+        const std::vector<ParquetPageCacheRange>& ranges) const {
+    if (!is_local_file()) {
+        return std::nullopt;
+    }
+    if (ranges.empty()) {
+        return 0;
+    }
+    const auto group_limit =
+            static_cast<size_t>(std::max(0, config::parquet_rowgroup_max_buffer_mb)) << 20;
+    const auto column_limit = static_cast<size_t>(std::max(0, config::parquet_column_max_buffer_mb))
+                              << 20;
+    auto remaining = group_limit;
+    for (const auto& range : ranges) {
+        const auto bytes = std::min(cast_set<size_t>(range.size), column_limit);
+        if (bytes > remaining) {
+            // Each leaf retains its buffer for the row group. Use demand reads for wide scans
+            // so the first batch doesn't retain a chunk-sized buffer for every projected leaf.
+            return 0;
+        }
+        remaining -= bytes;
+    }
+    return group_limit;
+}
+
 bool ParquetFileContext::set_native_random_access_ranges(
         const std::vector<ParquetPageCacheRange>& ranges, size_t avg_io_size,
         RuntimeProfile* profile, int64_t merge_read_slice_size) {
     DORIS_CHECK(native_file != nullptr);
     // A local column stream can read straight into its own buffer. Merging it first
     // copies the same page through both the merge cache and the column buffer.
-    auto* tracing = typeid_cast<io::TracingFileReader*>(native_file.get());
-    auto* underlying = tracing ? tracing->inner_reader().get() : native_file.get();
-    if (typeid_cast<io::LocalFileReader*>(underlying) ||
+    if (is_local_file() ||
         !detail::should_use_merge_range_reader(
                 ranges, avg_io_size,
                 typeid_cast<io::InMemoryFileReader*>(native_file.get()) != nullptr)) {

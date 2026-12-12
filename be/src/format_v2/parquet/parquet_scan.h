@@ -314,7 +314,8 @@ private:
             const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema,
             const format::FileScanRequest& request,
             const std::vector<format::LocalColumnIndex>& physical_predicate_columns,
-            int row_group_idx, const tparquet::RowGroup& row_group_metadata);
+            int row_group_idx, const tparquet::RowGroup& row_group_metadata,
+            size_t* local_read_ahead_remaining);
 
     Status prefetch_current_row_group_columns(
             ParquetFileContext& file_context,

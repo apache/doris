@@ -785,6 +785,11 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::init(
         // turn off prefetch data when using MergeRangeFileReader
         prefetch_buffer_size = 0;
     }
+    if (auto* remaining = options.local_read_ahead_remaining) {
+        // Multiple readers can visit one leaf, so charge every actual stream against the budget.
+        prefetch_buffer_size = std::min(prefetch_buffer_size, *remaining);
+        *remaining -= prefetch_buffer_size;
+    }
     _stream_reader = std::make_unique<io::BufferedFileStreamReader>(file, chunk_start, chunk_len,
                                                                     prefetch_buffer_size);
     ParquetPageReadContext ctx(options.enable_page_cache, options.page_cache_file_key,

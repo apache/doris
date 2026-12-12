@@ -86,6 +86,7 @@
 #include "io/io_common.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
+#include "runtime/thread_context.h"
 #include "storage/index/zone_map/zonemap_eval_context.h"
 #include "storage/index/zone_map/zonemap_filter_result.h"
 #include "storage/segment/condition_cache.h"
@@ -6084,6 +6085,78 @@ TEST_F(NewParquetReaderTest, AllFixedWidthDictionaryTypesDecodeThroughDictionary
     EXPECT_EQ(profile.get_counter("DictFilterReadFailures")->value(), 0);
 }
 
+DORIS_TEST_CONFIG(NewParquetReaderTest, WideLocalFirstBlockReadsOnlyNeededPages) {
+    config::parquet_rowgroup_max_buffer_mb = 1;
+}
+
+TEST_F(NewParquetReaderTest, WideLocalFirstBlockReadsOnlyNeededPages) {
+    constexpr int columns = 8;
+    constexpr int rows_per_group = 64 * 1024;
+    std::vector<std::shared_ptr<arrow::Field>> fields;
+    std::vector<std::shared_ptr<arrow::Array>> arrays;
+    auto values = build_int32_array(std::vector<int32_t>(rows_per_group, 42));
+    for (int i = 0; i < columns; ++i) {
+        fields.push_back(arrow::field("c" + std::to_string(i), arrow::int32(), false));
+        arrays.push_back(values);
+    }
+    auto table = arrow::Table::Make(arrow::schema(fields), arrays);
+    auto out = arrow::io::FileOutputStream::Open(_file_path).ValueOrDie();
+    ::parquet::WriterProperties::Builder writer;
+    writer.disable_dictionary();
+    writer.disable_statistics();
+    writer.compression(::parquet::Compression::UNCOMPRESSED);
+    writer.data_pagesize(16 << 10);
+    writer.write_batch_size(1024);
+    PARQUET_THROW_NOT_OK(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), out,
+                                                      rows_per_group, writer.build()));
+    PARQUET_THROW_NOT_OK(out->Close());
+
+    for (int projected : {2, columns}) {
+        SCOPED_TRACE(projected);
+        io::FileReaderStats stats;
+        auto io_ctx = std::make_shared<io::IOContext>();
+        io_ctx->file_reader_stats = &stats;
+        auto reader = create_reader(0, -1, nullptr, false, io_ctx);
+        reader->set_batch_size(1);
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        ASSERT_TRUE(reader->init(&state).ok());
+        std::vector<format::ColumnDefinition> schema;
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        ASSERT_EQ(schema.size(), columns);
+        schema.resize(projected);
+        auto request = std::make_shared<format::FileScanRequest>();
+        for (int i = 0; i < projected; ++i) {
+            request->non_predicate_columns.push_back(field_projection(i));
+        }
+        use_schema_order_positions(request.get(), schema);
+        ASSERT_TRUE(reader->open(request).ok());
+        const size_t before = stats.read_bytes;
+        Block block = build_file_block(schema);
+        bool eof = false;
+        size_t rows = 0;
+        int64_t peak_memory_bytes = 0;
+        {
+            SCOPED_PEAK_MEM(&peak_memory_bytes);
+            ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+        }
+        ASSERT_EQ(rows, 1);
+        for (int i = 0; i < projected; ++i) {
+            EXPECT_EQ(nullable_nested_column<ColumnInt32>(block, i).get_element(0), 42);
+        }
+        const size_t first_block_bytes = stats.read_bytes - before;
+        if (projected == columns) {
+            // A wide projection needs one page per leaf for this batch, not eight whole chunks.
+            RecordProperty("wide_first_block_read_bytes", std::to_string(first_block_bytes));
+            RecordProperty("wide_first_block_peak_memory_bytes", std::to_string(peak_memory_bytes));
+            EXPECT_LT(first_block_bytes, 256U << 10);
+            EXPECT_GT(peak_memory_bytes, 0);
+            EXPECT_LT(peak_memory_bytes, 1L << 20);
+        } else {
+            EXPECT_GE(first_block_bytes, projected * rows_per_group * sizeof(int32_t));
+        }
+    }
+}
+
 DORIS_TEST_CONFIG(NewParquetReaderTest, DictionaryPredicateReaderIsSharedOutsideMergeRangeReader) {
     // Small HTTP files normally stage in memory, which also bypasses row-group merge reads.
     config::in_memory_file_size = 0;
@@ -6157,6 +6230,10 @@ TEST_F(NewParquetReaderTest, DictionaryPredicateReaderIsSharedOutsideMergeRangeR
     EXPECT_EQ(values, std::vector<std::string>({"az", "za"}));
     EXPECT_EQ(payloads, std::vector<int32_t>({20, 50}));
     EXPECT_EQ(profile.get_counter("RowsFilteredByDictFilter")->value(), 4);
+    // Count header reads across this fixed fixture, including the dictionary probe. Rebuilding
+    // the probed reader adds another dictionary read even when the surviving rows are unchanged.
+    ASSERT_NE(profile.get_counter("PageReadCount"), nullptr);
+    EXPECT_EQ(profile.get_counter("PageReadCount")->value(), 6);
     // The native dictionary probe keeps its reader and cursor for predicate data pages. Other
     // projected chunks still use the row-group merge reader, so probing never duplicates the
     // dictionary read or perturbs the merge range's sequential access order.
