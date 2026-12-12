@@ -390,14 +390,12 @@ CONF_Bool(enable_strict_instance_auth, "true");
 // Check if ip eq 127.0.0.1, ms/recycler exit
 CONF_Bool(enable_loopback_address_for_ms, "false");
 
-// delete_bitmap_lock version config
-// here is some examples:
-// 1. If instance1,instance2 use v2, config should be
-// delete_bitmap_lock_v2_white_list = instance1;instance2
-// 2. If all instance use v2, config should be
-// delete_bitmap_lock_v2_white_list = *
+// Default protocol for new locks in the compatibility release, and fallback for
+// existing locks without a recorded protocol. Use "*" for all V2 or a
+// semicolon-separated list of V2 instances. Keep the value fixed during rollout
+// on all Meta Service and Recycler processes, including across restarts.
 CONF_mString(delete_bitmap_lock_v2_white_list, "");
-// FOR DEBUGGING
+// For debugging, randomize the target protocol of a grant.
 CONF_mBool(use_delete_bitmap_lock_random_version, "false");
 
 // Which vaults should be recycled. If empty, recycle all vaults.

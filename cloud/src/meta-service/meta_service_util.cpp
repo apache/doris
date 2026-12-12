@@ -54,7 +54,6 @@
 #include "common/string_util.h"
 #include "common/util.h"
 #include "cpp/sync_point.h"
-#include "meta-service/delete_bitmap_lock_white_list.h"
 #include "meta-service/doris_txn.h"
 #include "meta-service/meta_service_helper.h"
 #include "meta-service/meta_service_schema.h"

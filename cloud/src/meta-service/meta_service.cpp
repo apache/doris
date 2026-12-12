@@ -60,7 +60,7 @@
 #include "common/string_util.h"
 #include "common/util.h"
 #include "cpp/sync_point.h"
-#include "meta-service/delete_bitmap_lock_white_list.h"
+#include "meta-service/delete_bitmap_lock.h"
 #include "meta-service/doris_txn.h"
 #include "meta-service/meta_service_helper.h"
 #include "meta-service/meta_service_schema.h"
@@ -88,10 +88,8 @@ MetaServiceImpl::MetaServiceImpl(std::shared_ptr<TxnKv> txn_kv,
           resource_mgr_(std::move(resource_mgr)),
           rate_limiter_(std::move(rate_limiter)),
           txn_lazy_committer_(std::make_shared<TxnLazyCommitter>(txn_kv_, resource_mgr_)),
-          delete_bitmap_lock_white_list_(std::make_shared<DeleteBitmapLockWhiteList>()),
           snapshot_manager_(std::move(snapshot_manager)) {
     rate_limiter_->init(this);
-    delete_bitmap_lock_white_list_->init();
 }
 
 MetaServiceImpl::~MetaServiceImpl() = default;
@@ -3701,79 +3699,10 @@ void MetaServiceImpl::get_tablet_stats(::google::protobuf::RpcController* contro
     }
 }
 
-static bool check_delete_bitmap_lock(MetaServiceCode& code, std::string& msg, std::stringstream& ss,
-                                     std::unique_ptr<Transaction>& txn, std::string& instance_id,
-                                     int64_t table_id, int64_t lock_id, int64_t lock_initiator,
-                                     std::string& lock_key, DeleteBitmapUpdateLockPB& lock_info,
-                                     std::string use_version, std::string log = "") {
-    std::string lock_val;
-    LOG(INFO) << "check_delete_bitmap_lock, table_id=" << table_id << " lock_id=" << lock_id
-              << " initiator=" << lock_initiator << " key=" << hex(lock_key) << log
-              << " use_version=" << use_version;
-    auto err = txn->get(lock_key, &lock_val);
-    TEST_SYNC_POINT_CALLBACK("check_delete_bitmap_lock.inject_get_lock_key_err", &err);
-    if (err == TxnErrorCode::TXN_KEY_NOT_FOUND) {
-        msg = "lock id key not found";
-        code = MetaServiceCode::LOCK_EXPIRED;
-        return false;
-    }
-    if (err != TxnErrorCode::TXN_OK) {
-        ss << "failed to get delete bitmap lock info, err=" << err;
-        msg = ss.str();
-        code = cast_as<ErrCategory::READ>(err);
-        return false;
-    }
-    if (!lock_info.ParseFromString(lock_val)) [[unlikely]] {
-        code = MetaServiceCode::PROTOBUF_PARSE_ERR;
-        msg = "failed to parse DeleteBitmapUpdateLockPB";
-        return false;
-    }
-    TEST_SYNC_POINT_CALLBACK("check_delete_bitmap_lock.set_lock_info", &lock_info);
-    if (lock_info.lock_id() != lock_id) {
-        ss << "lock id not match, locked by lock_id=" << lock_info.lock_id();
-        msg = ss.str();
-        code = MetaServiceCode::LOCK_EXPIRED;
-        return false;
-    }
-    if (use_version == "v2" && is_job_delete_bitmap_lock_id(lock_id)) {
-        std::string tablet_job_key = mow_tablet_job_key({instance_id, table_id, lock_initiator});
-        std::string tablet_job_val;
-        err = txn->get(tablet_job_key, &tablet_job_val);
-        if (err == TxnErrorCode::TXN_KEY_NOT_FOUND) {
-            ss << "tablet job key not found, table_id=" << table_id << " lock_id=" << lock_id
-               << " initiator=" << lock_initiator;
-            msg = ss.str();
-            code = MetaServiceCode::LOCK_EXPIRED;
-            return false;
-        }
-        if (err != TxnErrorCode::TXN_OK) {
-            ss << "failed to get mow tablet job info, err=" << err;
-            msg = ss.str();
-            code = cast_as<ErrCategory::READ>(err);
-            return false;
-        }
-        // not check expired time
-        return true;
-    } else {
-        bool found = false;
-        for (auto initiator : lock_info.initiators()) {
-            if (lock_initiator == initiator) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            msg = "lock initiator not exist";
-            code = MetaServiceCode::LOCK_EXPIRED;
-            return false;
-        }
-    }
-    return true;
-}
-
 void MetaServiceImpl::get_delete_bitmap_lock_version(std::string& use_version,
                                                      std::string& instance_id) {
-    use_version = delete_bitmap_lock_white_list_->get_delete_bitmap_lock_version(instance_id);
+    use_version =
+            delete_bitmap_lock_protocol_name(get_delete_bitmap_lock_target_protocol(instance_id));
 }
 
 static bool remove_pending_delete_bitmap(MetaServiceCode& code, std::string& msg,
@@ -4135,6 +4064,24 @@ static bool check_pre_rowset_aggregation(MetaServiceCode& code, std::string& msg
     return true;
 }
 
+static bool check_update_delete_bitmap_lock(MetaServiceCode& code, std::string& msg,
+                                            Transaction& txn, const std::string& instance_id,
+                                            const UpdateDeleteBitmapRequest& request,
+                                            std::optional<DeleteBitmapLockProtocol>& protocol) {
+    if (request.without_lock()) {
+        return true;
+    }
+    code = check_delete_bitmap_lock(txn, instance_id, request.table_id(), request.lock_id(),
+                                    request.initiator(), msg, &protocol);
+    if (code != MetaServiceCode::OK) {
+        LOG(WARNING) << "failed to check delete bitmap lock, table_id=" << request.table_id()
+                     << " tablet_id=" << request.tablet_id() << " lock_id=" << request.lock_id()
+                     << " initiator=" << request.initiator() << " msg=" << msg;
+        return false;
+    }
+    return true;
+}
+
 static bool commit_and_renew_delete_bitmap_txn(MetaServiceCode& code, std::string& msg,
                                                std::stringstream& ss,
                                                const std::shared_ptr<TxnKv>& txn_kv,
@@ -4142,8 +4089,7 @@ static bool commit_and_renew_delete_bitmap_txn(MetaServiceCode& code, std::strin
                                                UpdateDeleteBitmapTxnStats& txn_stats,
                                                const UpdateDeleteBitmapRequest* request,
                                                std::string& instance_id, size_t request_index,
-                                               std::string& use_version, std::string& log) {
-    auto table_id = request->table_id();
+                                               std::optional<DeleteBitmapLockProtocol>& protocol) {
     auto tablet_id = request->tablet_id();
     LOG(INFO) << "fdb txn size more than " << config::max_txn_commit_byte
               << ", current size: " << txn->approximate_bytes() << ", tablet_id: " << tablet_id
@@ -4185,19 +4131,7 @@ static bool commit_and_renew_delete_bitmap_txn(MetaServiceCode& code, std::strin
     if (!check_pre_rowset_aggregation(code, msg, txn.get(), request, instance_id)) {
         return false;
     }
-    if (!request->without_lock()) {
-        std::string lock_key = meta_delete_bitmap_update_lock_key({instance_id, table_id, -1});
-        DeleteBitmapUpdateLockPB lock_info;
-        if (!check_delete_bitmap_lock(code, msg, ss, txn, instance_id, table_id, request->lock_id(),
-                                      request->initiator(), lock_key, lock_info, use_version,
-                                      log)) {
-            LOG(WARNING) << "failed to check delete bitmap lock, table_id=" << table_id
-                         << " request lock_id=" << request->lock_id()
-                         << " request initiator=" << request->initiator() << " msg " << msg;
-            return false;
-        }
-    }
-    return true;
+    return check_update_delete_bitmap_lock(code, msg, *txn, instance_id, *request, protocol);
 }
 
 static bool check_delete_bitmap_rowset(MetaServiceCode& code, std::string& msg,
@@ -4350,8 +4284,8 @@ static bool check_delete_bitmap_prefix(MetaServiceCode& code, std::string& msg, 
 
 bool _write_delete_bitmap_kvs(MetaServiceCode& code, std::string& msg, std::stringstream& ss,
                               std::shared_ptr<TxnKv> txn_kv, std::unique_ptr<Transaction>& txn,
-                              std::string& use_version, std::set<std::string>& non_exist_rowset_ids,
-                              size_t i, std::string& log, KVStats& stats,
+                              std::optional<DeleteBitmapLockProtocol>& protocol,
+                              std::set<std::string>& non_exist_rowset_ids, size_t i, KVStats& stats,
                               const UpdateDeleteBitmapRequest* request, std::string& instance_id,
                               std::string& key, const std::string& val,
                               UpdateDeleteBitmapTxnStats& txn_stats, bool is_versioned_read,
@@ -4362,7 +4296,7 @@ bool _write_delete_bitmap_kvs(MetaServiceCode& code, std::string& msg, std::stri
     // or output rowset is published only after all fragments have been written.
     if (txn->approximate_bytes() + key.size() * 3 + val.size() > config::max_txn_commit_byte &&
         !commit_and_renew_delete_bitmap_txn(code, msg, ss, txn_kv, txn, stats, txn_stats, request,
-                                            instance_id, i, use_version, log)) {
+                                            instance_id, i, protocol)) {
         return false;
     }
 
@@ -4400,7 +4334,7 @@ bool _write_delete_bitmap_kvs(MetaServiceCode& code, std::string& msg, std::stri
                 config::max_txn_commit_byte) {
                 if (!commit_and_renew_delete_bitmap_txn(code, msg, ss, txn_kv, txn, stats,
                                                         txn_stats, request, instance_id, i,
-                                                        use_version, log)) {
+                                                        protocol)) {
                     return false;
                 }
                 counted_in_txn = false;
@@ -4438,7 +4372,8 @@ static bool commit_pre_rowset_delete_bitmap_removal(
         MetaServiceCode& code, std::string& msg, std::stringstream& ss,
         const std::shared_ptr<TxnKv>& txn_kv, std::unique_ptr<Transaction>& txn, KVStats& stats,
         UpdateDeleteBitmapTxnStats& txn_stats, const UpdateDeleteBitmapRequest* request,
-        const std::string& instance_id, const std::string& rowset_id) {
+        const std::string& instance_id, const std::string& rowset_id,
+        std::optional<DeleteBitmapLockProtocol>& protocol) {
     auto tablet_id = request->tablet_id();
     auto txn_size = txn->approximate_bytes();
     LOG(INFO) << "commit delete bitmap point deletes before transaction size exceeds limit, "
@@ -4472,14 +4407,16 @@ static bool commit_pre_rowset_delete_bitmap_removal(
         msg = "failed to init txn when removing pre rowsets delete bitmap";
         return false;
     }
-    return check_pre_rowset_aggregation(code, msg, txn.get(), request, instance_id);
+    return check_pre_rowset_aggregation(code, msg, txn.get(), request, instance_id) &&
+           check_update_delete_bitmap_lock(code, msg, *txn, instance_id, *request, protocol);
 }
 
 static bool remove_pre_rowset_delete_bitmap(
         MetaServiceCode& code, std::string& msg, std::stringstream& ss,
         const std::shared_ptr<TxnKv>& txn_kv, std::unique_ptr<Transaction>& txn, KVStats& stats,
         const UpdateDeleteBitmapRequest* request, const std::string& instance_id,
-        const std::set<std::string>& non_exist_rowset_ids, UpdateDeleteBitmapTxnStats& txn_stats) {
+        const std::set<std::string>& non_exist_rowset_ids, UpdateDeleteBitmapTxnStats& txn_stats,
+        std::optional<DeleteBitmapLockProtocol>& protocol) {
     if (!request->has_pre_rowset_agg_start_version() ||
         !request->has_pre_rowset_agg_end_version() ||
         request->pre_rowset_agg_start_version() >= request->pre_rowset_agg_end_version()) {
@@ -4537,7 +4474,7 @@ static bool remove_pre_rowset_delete_bitmap(
                     txn_size + key.size() * 3 > static_cast<size_t>(config::max_txn_commit_byte) &&
                     !commit_pre_rowset_delete_bitmap_removal(code, msg, ss, txn_kv, txn, stats,
                                                              txn_stats, request, instance_id,
-                                                             rowset_stats.rowset_id())) {
+                                                             rowset_stats.rowset_id(), protocol)) {
                     return false;
                 }
                 txn->remove(key);
@@ -4621,8 +4558,8 @@ void MetaServiceImpl::update_delete_bitmap(google::protobuf::RpcController* cont
         return;
     }
 
-    std::string use_version =
-            delete_bitmap_lock_white_list_->get_delete_bitmap_lock_version(instance_id);
+    // Later batches check the initial holder protocol even if the MS target changes.
+    std::optional<DeleteBitmapLockProtocol> protocol;
     RPC_RATE_LIMIT(update_delete_bitmap)
 
     uint64_t fdb_txn_size = 0;
@@ -4642,17 +4579,8 @@ void MetaServiceImpl::update_delete_bitmap(google::protobuf::RpcController* cont
 
     bool is_explicit_txn = (request->has_is_explicit_txn() && request->is_explicit_txn());
     bool is_first_sub_txn = (is_explicit_txn && request->txn_id() == request->lock_id());
-    std::string log = ", update delete bitmap for tablet " + std::to_string(tablet_id);
     if (!without_lock) {
-        // 1. Check whether the lock expires
-        std::string lock_key = meta_delete_bitmap_update_lock_key({instance_id, table_id, -1});
-        DeleteBitmapUpdateLockPB lock_info;
-        if (!check_delete_bitmap_lock(code, msg, ss, txn, instance_id, table_id, request->lock_id(),
-                                      request->initiator(), lock_key, lock_info, use_version,
-                                      log)) {
-            LOG(WARNING) << "failed to check delete bitmap lock, table_id=" << table_id
-                         << " request lock_id=" << request->lock_id()
-                         << " request initiator=" << request->initiator() << " msg " << msg;
+        if (!check_update_delete_bitmap_lock(code, msg, *txn, instance_id, *request, protocol)) {
             return;
         }
         // 2. Process pending delete bitmap
@@ -4766,10 +4694,9 @@ void MetaServiceImpl::update_delete_bitmap(google::protobuf::RpcController* cont
         auto& key = delete_bitmap_keys_v1[i];
         auto& val = request->segment_delete_bitmaps(i);
         bool is_versioned_read = is_version_read_enabled(instance_id);
-        if (!_write_delete_bitmap_kvs(code, msg, ss, txn_kv_, txn, use_version,
-                                      non_exist_rowset_ids, i, log, stats, request, instance_id,
-                                      key, val, txn_stats, is_versioned_read,
-                                      resource_mgr_.get()) ||
+        if (!_write_delete_bitmap_kvs(code, msg, ss, txn_kv_, txn, protocol, non_exist_rowset_ids,
+                                      i, stats, request, instance_id, key, val, txn_stats,
+                                      is_versioned_read, resource_mgr_.get()) ||
             code != MetaServiceCode::OK) {
             return;
         }
@@ -4788,17 +4715,16 @@ void MetaServiceImpl::update_delete_bitmap(google::protobuf::RpcController* cont
                   << request->delete_bitmap_storages(i).delete_bitmap().rowset_ids_size()
                   << ". key=" << hex(key) << ", value_size=" << val.size();
         bool is_versioned_read = is_version_read_enabled(instance_id);
-        if (!_write_delete_bitmap_kvs(code, msg, ss, txn_kv_, txn, use_version,
-                                      non_exist_rowset_ids, i, log, stats, request, instance_id,
-                                      key, val, txn_stats, is_versioned_read,
-                                      resource_mgr_.get()) ||
+        if (!_write_delete_bitmap_kvs(code, msg, ss, txn_kv_, txn, protocol, non_exist_rowset_ids,
+                                      i, stats, request, instance_id, key, val, txn_stats,
+                                      is_versioned_read, resource_mgr_.get()) ||
             code != MetaServiceCode::OK) {
             return;
         }
     }
 
     if (!remove_pre_rowset_delete_bitmap(code, msg, ss, txn_kv_, txn, stats, request, instance_id,
-                                         non_exist_rowset_ids, txn_stats)) {
+                                         non_exist_rowset_ids, txn_stats, protocol)) {
         return;
     }
     err = txn->commit();
@@ -4832,7 +4758,8 @@ void MetaServiceImpl::update_delete_bitmap(google::protobuf::RpcController* cont
               << " total_txn_put_bytes=" << txn_stats.total_txn_put_bytes
               << " total_txn_size=" << txn_stats.total_txn_size
               << " total_txn_count=" << txn_stats.total_txn_count << " instance_id=" << instance_id
-              << " use_version=" << use_version;
+              << " use_version="
+              << (protocol ? delete_bitmap_lock_protocol_name(*protocol) : "unlocked");
 }
 
 void MetaServiceImpl::get_delete_bitmap(google::protobuf::RpcController* controller,
@@ -5235,56 +5162,12 @@ void MetaServiceImpl::get_delete_bitmap(google::protobuf::RpcController* control
     }
 }
 
-static bool put_mow_tablet_job_key(MetaServiceCode& code, std::string& msg,
-                                   std::unique_ptr<Transaction>& txn, std::string& instance_id,
-                                   int64_t table_id, int64_t lock_id, int64_t initiator,
-                                   int64_t expiration, std::string& current_lock_msg) {
-    std::string tablet_job_key = mow_tablet_job_key({instance_id, table_id, initiator});
-    std::string tablet_job_val;
-    MowTabletJobPB mow_tablet_job;
-    mow_tablet_job.set_expiration(expiration);
-    mow_tablet_job.SerializeToString(&tablet_job_val);
-    if (tablet_job_val.empty()) {
-        code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
-        msg = "MowTabletJobPB serialization error";
-        return false;
-    }
-    txn->put(tablet_job_key, tablet_job_val);
-    LOG(INFO) << "xxx put tablet job key=" << hex(tablet_job_key) << " table_id=" << table_id
-              << " lock_id=" << lock_id << " initiator=" << initiator
-              << " expiration=" << expiration << ", " << current_lock_msg;
-    return true;
-}
-
-static bool put_delete_bitmap_update_lock_key(MetaServiceCode& code, std::string& msg,
-                                              std::unique_ptr<Transaction>& txn, int64_t table_id,
-                                              int64_t lock_id, int64_t initiator,
-                                              std::string& lock_key,
-                                              DeleteBitmapUpdateLockPB& lock_info,
-                                              std::string& current_lock_msg) {
-    std::string lock_val;
-    lock_info.SerializeToString(&lock_val);
-    if (lock_val.empty()) {
-        code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
-        msg = "DeleteBitmapUpdateLockPB serialization error";
-        return false;
-    }
-    txn->put(lock_key, lock_val);
-    LOG(INFO) << "xxx put lock_key=" << hex(lock_key) << " table_id=" << table_id
-              << " lock_id=" << lock_id << " initiator=" << initiator
-              << " initiators_size=" << lock_info.initiators_size() << ", " << current_lock_msg;
-    return true;
-}
-
-static bool can_load_force_take_delete_bitmap_lock(int64_t current_lock_id) {
-    return current_lock_id != SCHEMA_CHANGE_DELETE_BITMAP_LOCK_ID;
-}
-
 bool MetaServiceImpl::get_mow_tablet_stats_and_meta(MetaServiceCode& code, std::string& msg,
                                                     const GetDeleteBitmapUpdateLockRequest* request,
                                                     GetDeleteBitmapUpdateLockResponse* response,
-                                                    std::string& instance_id, std::string& lock_key,
-                                                    std::string lock_use_version, KVStats& stats) {
+                                                    std::string& instance_id,
+                                                    DeleteBitmapLockProtocol lock_protocol,
+                                                    KVStats& stats) {
     bool require_tablet_stats =
             request->has_require_compaction_stats() ? request->require_compaction_stats() : false;
     if (!require_tablet_stats) return true;
@@ -5560,10 +5443,10 @@ bool MetaServiceImpl::get_mow_tablet_stats_and_meta(MetaServiceCode& code, std::
             "cost={} ms",
             table_id, request->tablet_indexes().size(), read_stats_sw.elapsed_us() / 1000);
 
-    DeleteBitmapUpdateLockPB lock_info_tmp;
-    if (!check_delete_bitmap_lock(code, msg, ss, txn, instance_id, table_id, request->lock_id(),
-                                  request->initiator(), lock_key, lock_info_tmp,
-                                  lock_use_version)) {
+    std::optional<DeleteBitmapLockProtocol> protocol = lock_protocol;
+    code = check_delete_bitmap_lock(*txn, instance_id, table_id, request->lock_id(),
+                                    request->initiator(), msg, &protocol);
+    if (code != MetaServiceCode::OK) {
         LOG(WARNING) << "failed to check delete bitmap lock after get tablet stats and tablet "
                         "states, table_id="
                      << table_id << " request lock_id=" << request->lock_id()
@@ -5572,577 +5455,6 @@ bool MetaServiceImpl::get_mow_tablet_stats_and_meta(MetaServiceCode& code, std::
         return false;
     }
     return true;
-}
-
-void MetaServiceImpl::get_delete_bitmap_update_lock_v2(
-        google::protobuf::RpcController* controller,
-        const GetDeleteBitmapUpdateLockRequest* request,
-        GetDeleteBitmapUpdateLockResponse* response, ::google::protobuf::Closure* done,
-        std::string& instance_id, MetaServiceCode& code, std::string& msg, std::stringstream& ss,
-        KVStats& stats) {
-    VLOG_DEBUG << "get delete bitmap update lock in v2 for table=" << request->table_id()
-               << ",lock id=" << request->lock_id() << ",initiator=" << request->initiator();
-    auto table_id = request->table_id();
-    bool urgent = request->has_urgent() && request->urgent();
-    std::string lock_key = meta_delete_bitmap_update_lock_key({instance_id, table_id, -1});
-    bool first_retry = true;
-    int64_t retry = 0;
-    while (retry <= 1) {
-        retry++;
-        response->Clear();
-        std::unique_ptr<Transaction> txn;
-        TxnErrorCode err = txn_kv_->create_txn(&txn);
-        if (err != TxnErrorCode::TXN_OK) {
-            code = cast_as<ErrCategory::CREATE>(err);
-            msg = "failed to init txn";
-            return;
-        }
-        DORIS_CLOUD_DEFER {
-            if (txn == nullptr) return;
-            stats.get_bytes += txn->get_bytes();
-            stats.put_bytes += txn->put_bytes();
-            stats.del_bytes += txn->delete_bytes();
-            stats.get_counter += txn->num_get_keys();
-            stats.put_counter += txn->num_put_keys();
-            stats.del_counter += txn->num_del_keys();
-        };
-        std::string lock_val;
-        DeleteBitmapUpdateLockPB lock_info;
-        err = txn->get(lock_key, &lock_val);
-        if (err != TxnErrorCode::TXN_OK && err != TxnErrorCode::TXN_KEY_NOT_FOUND) {
-            ss << "failed to get delete bitmap update lock, instance_id=" << instance_id
-               << " table_id=" << table_id << " key=" << hex(lock_key) << " err=" << err;
-            msg = ss.str();
-            code = MetaServiceCode::KV_TXN_GET_ERR;
-            return;
-        }
-        using namespace std::chrono;
-        int64_t now = duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
-        int64_t expiration = now + request->expiration();
-        bool lock_key_not_found = false;
-        if (err == TxnErrorCode::TXN_KEY_NOT_FOUND) {
-            lock_key_not_found = true;
-            std::string current_lock_msg = "lock key not found";
-            lock_info.set_lock_id(request->lock_id());
-            // compaction does not use this expiration, only used when upgrade ms
-            lock_info.set_expiration(expiration);
-            if (!is_job_delete_bitmap_lock_id(request->lock_id())) {
-                lock_info.add_initiators(request->initiator());
-            } else {
-                // in normal case, this should remove 0 kvs
-                // but when upgrade ms, if there are ms with old and new versions, it works
-                std::string tablet_job_key_begin = mow_tablet_job_key({instance_id, table_id, 0});
-                std::string tablet_job_key_end =
-                        mow_tablet_job_key({instance_id, table_id, INT64_MAX});
-                txn->remove(tablet_job_key_begin, tablet_job_key_end);
-                LOG(INFO) << "remove mow tablet job kv, begin=" << hex(tablet_job_key_begin)
-                          << " end=" << hex(tablet_job_key_end) << " table_id=" << table_id;
-                if (!put_mow_tablet_job_key(code, msg, txn, instance_id, table_id,
-                                            request->lock_id(), request->initiator(), expiration,
-                                            current_lock_msg)) {
-                    return;
-                }
-            }
-            if (!put_delete_bitmap_update_lock_key(code, msg, txn, table_id, request->lock_id(),
-                                                   request->initiator(), lock_key, lock_info,
-                                                   current_lock_msg)) {
-                return;
-            }
-        } else if (err == TxnErrorCode::TXN_OK) {
-            if (!lock_info.ParseFromString(lock_val)) [[unlikely]] {
-                code = MetaServiceCode::PROTOBUF_PARSE_ERR;
-                msg = "failed to parse DeleteBitmapUpdateLockPB";
-                return;
-            }
-            if (urgent && can_load_force_take_delete_bitmap_lock(lock_info.lock_id())) {
-                // since currently only the FE Master initiates the lock request for import tasks,
-                // and it does so in a single-threaded manner, there is no need to check the lock id here
-                DCHECK(request->lock_id() > 0);
-                lock_info.clear_initiators();
-                std::string key0 = mow_tablet_job_key({instance_id, table_id, 0});
-                std::string key1 = mow_tablet_job_key(
-                        {instance_id, table_id, std::numeric_limits<int64_t>::max()});
-                txn->remove(key0, key1);
-                LOG(INFO) << "remove mow tablet job kv, begin=" << hex(key0) << " end=" << hex(key1)
-                          << " table_id=" << table_id;
-                std::string current_lock_msg =
-                        "original lock_id=" + std::to_string(lock_info.lock_id());
-                lock_info.set_lock_id(request->lock_id());
-                lock_info.set_expiration(expiration);
-                lock_info.add_initiators(request->initiator());
-                if (!put_delete_bitmap_update_lock_key(code, msg, txn, table_id, request->lock_id(),
-                                                       request->initiator(), lock_key, lock_info,
-                                                       current_lock_msg)) {
-                    return;
-                }
-                LOG(INFO) << "force take delete bitmap update lock, table_id=" << table_id
-                          << " lock_id=" << request->lock_id();
-            } else if (!is_job_delete_bitmap_lock_id(lock_info.lock_id())) {
-                if (lock_info.expiration() > 0 && lock_info.expiration() < now) {
-                    LOG(INFO) << "delete bitmap lock expired, continue to process. lock_id="
-                              << lock_info.lock_id() << " table_id=" << table_id
-                              << " expiration=" << lock_info.expiration() << " now=" << now
-                              << " initiator_size=" << lock_info.initiators_size();
-                    lock_info.clear_initiators();
-                } else if (lock_info.lock_id() != request->lock_id()) {
-                    ss << "already be locked by lock_id=" << lock_info.lock_id()
-                       << " expiration=" << lock_info.expiration() << " now=" << now
-                       << ", request lock_id=" << request->lock_id() << " table_id=" << table_id
-                       << " initiator=" << request->initiator();
-                    msg = ss.str();
-                    code = MetaServiceCode::LOCK_CONFLICT;
-                    return;
-                }
-                std::string current_lock_msg =
-                        "original lock_id=" + std::to_string(lock_info.lock_id());
-                lock_info.set_lock_id(request->lock_id());
-                // compaction does not use the expiration, only used when upgrade ms
-                lock_info.set_expiration(expiration);
-                if (!is_job_delete_bitmap_lock_id(request->lock_id())) {
-                    bool found = false;
-                    for (auto initiator : lock_info.initiators()) {
-                        if (request->initiator() == initiator) {
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (!found) {
-                        lock_info.add_initiators(request->initiator());
-                    }
-                } else {
-                    lock_key_not_found = true;
-                    // in normal case, this should remove 0 kvs
-                    // but when upgrade ms, if there are ms with old and new versions, it works
-                    std::string tablet_job_key_begin =
-                            mow_tablet_job_key({instance_id, table_id, 0});
-                    std::string tablet_job_key_end =
-                            mow_tablet_job_key({instance_id, table_id, INT64_MAX});
-                    txn->remove(tablet_job_key_begin, tablet_job_key_end);
-                    LOG(INFO) << "remove mow tablet job kv, begin=" << hex(tablet_job_key_begin)
-                              << " end=" << hex(tablet_job_key_end) << " table_id=" << table_id;
-                    if (!put_mow_tablet_job_key(code, msg, txn, instance_id, table_id,
-                                                request->lock_id(), request->initiator(),
-                                                expiration, current_lock_msg)) {
-                        return;
-                    }
-                }
-                if (!put_delete_bitmap_update_lock_key(code, msg, txn, table_id, request->lock_id(),
-                                                       request->initiator(), lock_key, lock_info,
-                                                       current_lock_msg)) {
-                    return;
-                }
-            } else {
-                if (request->lock_id() == lock_info.lock_id()) {
-                    std::string current_lock_msg =
-                            "locked by lock_id=" + std::to_string(lock_info.lock_id());
-                    if (!put_mow_tablet_job_key(code, msg, txn, instance_id, table_id,
-                                                request->lock_id(), request->initiator(),
-                                                expiration, current_lock_msg)) {
-                        return;
-                    }
-                } else {
-                    // check if compaction key is expired
-                    bool has_unexpired_compaction = false;
-                    int64_t unexpired_expiration = 0;
-                    std::string key0 = mow_tablet_job_key({instance_id, table_id, 0});
-                    std::string key1 = mow_tablet_job_key({instance_id, table_id + 1, 0});
-                    MowTabletJobPB mow_tablet_job;
-                    std::unique_ptr<RangeGetIterator> it;
-                    int64_t expired_job_num = 0;
-                    while (it == nullptr /* may be not init */ ||
-                           (it->more() && !has_unexpired_compaction)) {
-                        err = txn->get(key0, key1, &it);
-                        if (err != TxnErrorCode::TXN_OK) {
-                            code = cast_as<ErrCategory::READ>(err);
-                            ss << "internal error, failed to get mow tablet job, err=" << err;
-                            msg = ss.str();
-                            LOG(WARNING) << msg;
-                            return;
-                        }
-
-                        while (it->has_next() && !has_unexpired_compaction) {
-                            auto [k, v] = it->next();
-                            if (!mow_tablet_job.ParseFromArray(v.data(), v.size())) [[unlikely]] {
-                                code = MetaServiceCode::PROTOBUF_PARSE_ERR;
-                                msg = "failed to parse MowTabletJobPB";
-                                return;
-                            }
-                            if (mow_tablet_job.expiration() > 0 &&
-                                mow_tablet_job.expiration() < now) {
-                                LOG(INFO) << "remove mow tablet job lock. table_id=" << table_id
-                                          << " lock_id=" << lock_info.lock_id()
-                                          << " expiration=" << mow_tablet_job.expiration()
-                                          << " now=" << now << " key=" << hex(k);
-                                txn->remove(k);
-                                expired_job_num++;
-                            } else {
-                                has_unexpired_compaction = true;
-                                unexpired_expiration = mow_tablet_job.expiration();
-                            }
-                        }
-                        key0 = it->next_begin_key(); // Update to next smallest key for iteration
-                    }
-                    if (has_unexpired_compaction) {
-                        // TODO print initiator
-                        ss << "already be locked by lock_id=" << lock_info.lock_id()
-                           << " expiration=" << unexpired_expiration << " now=" << now
-                           << ". request lock_id=" << request->lock_id() << " table_id=" << table_id
-                           << " initiator=" << request->initiator();
-                        msg = ss.str();
-                        code = MetaServiceCode::LOCK_CONFLICT;
-                        return;
-                    }
-                    // all job is expired
-                    lock_info.set_lock_id(request->lock_id());
-                    lock_info.set_expiration(expiration);
-                    lock_info.clear_initiators();
-                    std::string current_lock_msg =
-                            std::to_string(expired_job_num) + " job is expired";
-                    if (!is_job_delete_bitmap_lock_id(request->lock_id())) {
-                        lock_info.add_initiators(request->initiator());
-                    } else {
-                        lock_key_not_found = true;
-                        if (!put_mow_tablet_job_key(code, msg, txn, instance_id, table_id,
-                                                    request->lock_id(), request->initiator(),
-                                                    expiration, current_lock_msg)) {
-                            return;
-                        }
-                    }
-                    if (!put_delete_bitmap_update_lock_key(code, msg, txn, table_id,
-                                                           request->lock_id(), request->initiator(),
-                                                           lock_key, lock_info, current_lock_msg)) {
-                        return;
-                    }
-                }
-            }
-        }
-
-        err = txn->commit();
-        TEST_SYNC_POINT_CALLBACK("get_delete_bitmap_update_lock:commit:conflict", &first_retry,
-                                 request, &err);
-        if (err == TxnErrorCode::TXN_OK) {
-            break;
-        } else if (err == TxnErrorCode::TXN_CONFLICT && urgent && request->lock_id() > 0 &&
-                   first_retry) {
-            g_bvar_delete_bitmap_lock_txn_put_conflict_counter << 1;
-            // fast retry for urgent request when TXN_CONFLICT
-            LOG(INFO) << "fast retry to get_delete_bitmap_update_lock, tablet_id="
-                      << request->table_id() << " lock_id=" << request->lock_id()
-                      << ", initiator=" << request->initiator() << "urgent=" << urgent
-                      << ", err=" << err;
-            first_retry = false;
-            continue;
-        } else if (err == TxnErrorCode::TXN_CONFLICT && lock_key_not_found &&
-                   is_job_delete_bitmap_lock_id(request->lock_id()) &&
-                   config::delete_bitmap_enable_retry_txn_conflict && first_retry) {
-            // if err is TXN_CONFLICT, and the lock id is -1, do a fast retry
-            if (err == TxnErrorCode::TXN_CONFLICT) {
-                g_bvar_delete_bitmap_lock_txn_put_conflict_counter << 1;
-            }
-            LOG(INFO) << "fast retry to get_delete_bitmap_update_lock, tablet_id="
-                      << request->table_id() << " lock_id=" << request->lock_id()
-                      << ", initiator=" << request->initiator() << ", err=" << err;
-            first_retry = false;
-            continue;
-        } else {
-            if (err == TxnErrorCode::TXN_CONFLICT) {
-                g_bvar_delete_bitmap_lock_txn_put_conflict_counter << 1;
-            }
-            code = cast_as<ErrCategory::COMMIT>(err);
-            ss << "failed to get_delete_bitmap_update_lock, lock_id=" << request->lock_id()
-               << ", initiator=" << request->initiator() << ", err=" << err;
-            msg = ss.str();
-            return;
-        }
-    }
-
-    if (!get_mow_tablet_stats_and_meta(code, msg, request, response, instance_id, lock_key, "v2",
-                                       stats)) {
-        return;
-    }
-}
-
-void MetaServiceImpl::get_delete_bitmap_update_lock_v1(
-        google::protobuf::RpcController* controller,
-        const GetDeleteBitmapUpdateLockRequest* request,
-        GetDeleteBitmapUpdateLockResponse* response, ::google::protobuf::Closure* done,
-        std::string& instance_id, MetaServiceCode& code, std::string& msg, std::stringstream& ss,
-        KVStats& stats) {
-    VLOG_DEBUG << "get delete bitmap update lock in v1 for table=" << request->table_id()
-               << ",lock id=" << request->lock_id() << ",initiator=" << request->initiator();
-    auto table_id = request->table_id();
-    bool urgent = request->has_urgent() && request->urgent();
-    std::string lock_key = meta_delete_bitmap_update_lock_key({instance_id, table_id, -1});
-    for (int retry = 0; retry <= 1; retry++) {
-        std::unique_ptr<Transaction> txn;
-        TxnErrorCode err = txn_kv_->create_txn(&txn);
-        if (err != TxnErrorCode::TXN_OK) {
-            code = cast_as<ErrCategory::CREATE>(err);
-            msg = "failed to init txn";
-            return;
-        }
-        DORIS_CLOUD_DEFER {
-            if (txn == nullptr) return;
-            stats.get_bytes += txn->get_bytes();
-            stats.put_bytes += txn->put_bytes();
-            stats.del_bytes += txn->delete_bytes();
-            stats.get_counter += txn->num_get_keys();
-            stats.put_counter += txn->num_put_keys();
-            stats.del_counter += txn->num_del_keys();
-        };
-        std::string lock_val;
-        DeleteBitmapUpdateLockPB lock_info;
-        err = txn->get(lock_key, &lock_val);
-        if (err != TxnErrorCode::TXN_OK && err != TxnErrorCode::TXN_KEY_NOT_FOUND) {
-            ss << "failed to get delete bitmap update lock, instance_id=" << instance_id
-               << " table_id=" << table_id << " key=" << hex(lock_key) << " err=" << err;
-            msg = ss.str();
-            code = MetaServiceCode::KV_TXN_GET_ERR;
-            return;
-        }
-        using namespace std::chrono;
-        int64_t now = duration_cast<seconds>(system_clock::now().time_since_epoch()).count();
-        if (err == TxnErrorCode::TXN_OK) {
-            if (!lock_info.ParseFromString(lock_val)) [[unlikely]] {
-                code = MetaServiceCode::PROTOBUF_PARSE_ERR;
-                msg = "failed to parse DeleteBitmapUpdateLockPB";
-                return;
-            }
-            if (urgent && can_load_force_take_delete_bitmap_lock(lock_info.lock_id())) {
-                // since currently only the FE Master initiates the lock request for import tasks,
-                // and it does so in a single-threaded manner, there is no need to check the lock id here
-                DCHECK(request->lock_id() > 0);
-                LOG(INFO) << "force take delete bitmap update lock, table_id=" << table_id
-                          << " lock_id=" << request->lock_id()
-                          << "prev_lock_id=" << lock_info.lock_id();
-                lock_info.clear_initiators();
-            } else if (lock_info.expiration() > 0 && lock_info.expiration() < now) {
-                LOG(INFO) << "delete bitmap lock expired, continue to process. lock_id="
-                          << lock_info.lock_id() << " table_id=" << table_id << " now=" << now;
-                lock_info.clear_initiators();
-            } else if (lock_info.lock_id() != request->lock_id()) {
-                ss << "already be locked. request lock_id=" << request->lock_id()
-                   << " locked by lock_id=" << lock_info.lock_id() << " table_id=" << table_id
-                   << " now=" << now << " expiration=" << lock_info.expiration();
-                msg = ss.str();
-                code = MetaServiceCode::LOCK_CONFLICT;
-                return;
-            }
-        }
-
-        lock_info.set_lock_id(request->lock_id());
-        lock_info.set_expiration(now + request->expiration());
-        bool found = false;
-        for (auto initiator : lock_info.initiators()) {
-            if (request->initiator() == initiator) {
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            lock_info.add_initiators(request->initiator());
-        }
-        lock_info.SerializeToString(&lock_val);
-        if (lock_val.empty()) {
-            code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
-            msg = "pb serialization error";
-            return;
-        }
-        txn->put(lock_key, lock_val);
-        LOG(INFO) << "xxx put lock_key=" << hex(lock_key) << " table_id=" << table_id
-                  << " lock_id=" << request->lock_id() << " initiator=" << request->initiator()
-                  << " initiators_size=" << lock_info.initiators_size();
-
-        err = txn->commit();
-        if (err != TxnErrorCode::TXN_OK) {
-            if (err == TxnErrorCode::TXN_CONFLICT) {
-                g_bvar_delete_bitmap_lock_txn_put_conflict_counter << 1;
-                if (retry == 0) {
-                    // do a fast retry
-                    response->Clear();
-                    code = MetaServiceCode::OK;
-                    msg.clear();
-                    continue;
-                }
-            }
-
-            code = cast_as<ErrCategory::COMMIT>(err);
-            ss << "failed to get_delete_bitmap_update_lock, err=" << err;
-            msg = ss.str();
-            return;
-        }
-        break;
-    }
-
-    if (!get_mow_tablet_stats_and_meta(code, msg, request, response, instance_id, lock_key, "v1",
-                                       stats)) {
-        return;
-    };
-}
-
-void MetaServiceImpl::remove_delete_bitmap_update_lock_v2(
-        google::protobuf::RpcController* controller,
-        const RemoveDeleteBitmapUpdateLockRequest* request,
-        RemoveDeleteBitmapUpdateLockResponse* response, ::google::protobuf::Closure* done,
-        std::string& instance_id, MetaServiceCode& code, std::string& msg, std::stringstream& ss,
-        KVStats& stats) {
-    VLOG_DEBUG << "remove delete bitmap update lock in v2 for table=" << request->table_id()
-               << ",lock id=" << request->lock_id() << ",initiator=" << request->initiator();
-    std::unique_ptr<Transaction> txn;
-    TxnErrorCode err = txn_kv_->create_txn(&txn);
-    if (err != TxnErrorCode::TXN_OK) {
-        code = cast_as<ErrCategory::CREATE>(err);
-        msg = "failed to init txn";
-        return;
-    }
-    DORIS_CLOUD_DEFER {
-        if (txn == nullptr) return;
-        stats.get_bytes += txn->get_bytes();
-        stats.put_bytes += txn->put_bytes();
-        stats.del_bytes += txn->delete_bytes();
-        stats.get_counter += txn->num_get_keys();
-        stats.put_counter += txn->num_put_keys();
-        stats.del_counter += txn->num_del_keys();
-    };
-    if (is_job_delete_bitmap_lock_id(request->lock_id())) {
-        std::string tablet_job_key =
-                mow_tablet_job_key({instance_id, request->table_id(), request->initiator()});
-        txn->remove(tablet_job_key);
-        LOG(INFO) << "remove tablet job lock, table_id=" << request->table_id()
-                  << " lock_id=" << request->lock_id() << " initiator=" << request->initiator()
-                  << " key=" << hex(tablet_job_key);
-    } else {
-        std::string lock_key =
-                meta_delete_bitmap_update_lock_key({instance_id, request->table_id(), -1});
-        std::string lock_val;
-        DeleteBitmapUpdateLockPB lock_info;
-        if (!check_delete_bitmap_lock(code, msg, ss, txn, instance_id, request->table_id(),
-                                      request->lock_id(), request->initiator(), lock_key, lock_info,
-                                      "v2", ", remove lock")) {
-            LOG(WARNING) << "failed to check delete bitmap tablet lock"
-                         << " table_id=" << request->table_id()
-                         << " tablet_id=" << request->tablet_id()
-                         << " request lock_id=" << request->lock_id()
-                         << " request initiator=" << request->initiator() << " msg " << msg;
-            return;
-        }
-        bool modify_initiators = false;
-        auto initiators = lock_info.mutable_initiators();
-        for (auto iter = initiators->begin(); iter != initiators->end(); iter++) {
-            if (*iter == request->initiator()) {
-                initiators->erase(iter);
-                modify_initiators = true;
-                break;
-            }
-        }
-        if (!modify_initiators) {
-            LOG(INFO) << "initiators don't have initiator=" << request->initiator()
-                      << ",initiators_size=" << lock_info.initiators_size() << ",just return";
-            return;
-        } else if (initiators->empty()) {
-            LOG(INFO) << "remove delete bitmap lock, table_id=" << request->table_id()
-                      << " lock_id=" << request->lock_id() << " key=" << hex(lock_key);
-            txn->remove(lock_key);
-        } else {
-            lock_info.SerializeToString(&lock_val);
-            if (lock_val.empty()) {
-                LOG(WARNING) << "failed to seiralize lock_info, table_id=" << request->table_id()
-                             << " key=" << hex(lock_key);
-                return;
-            }
-            LOG(INFO) << "remove delete bitmap lock initiator, table_id=" << request->table_id()
-                      << ", key=" << hex(lock_key) << " lock_id=" << request->lock_id()
-                      << " initiator=" << request->initiator()
-                      << " initiators_size=" << lock_info.initiators_size();
-            txn->put(lock_key, lock_val);
-        }
-    }
-    err = txn->commit();
-    if (err != TxnErrorCode::TXN_OK) {
-        if (err == TxnErrorCode::TXN_CONFLICT) {
-            g_bvar_delete_bitmap_lock_txn_remove_conflict_by_fail_counter << 1;
-        }
-        code = cast_as<ErrCategory::COMMIT>(err);
-        ss << "failed to remove delete bitmap tablet lock , err=" << err;
-        msg = ss.str();
-        return;
-    }
-}
-
-void MetaServiceImpl::remove_delete_bitmap_update_lock_v1(
-        google::protobuf::RpcController* controller,
-        const RemoveDeleteBitmapUpdateLockRequest* request,
-        RemoveDeleteBitmapUpdateLockResponse* response, ::google::protobuf::Closure* done,
-        std::string& instance_id, MetaServiceCode& code, std::string& msg, std::stringstream& ss,
-        KVStats& stats) {
-    VLOG_DEBUG << "remove delete bitmap update lock in v1 for table=" << request->table_id()
-               << ",lock id=" << request->lock_id() << ",initiator=" << request->initiator();
-    std::unique_ptr<Transaction> txn;
-    TxnErrorCode err = txn_kv_->create_txn(&txn);
-    if (err != TxnErrorCode::TXN_OK) {
-        code = cast_as<ErrCategory::CREATE>(err);
-        msg = "failed to init txn";
-        return;
-    }
-    DORIS_CLOUD_DEFER {
-        if (txn == nullptr) return;
-        stats.get_bytes += txn->get_bytes();
-        stats.put_bytes += txn->put_bytes();
-        stats.del_bytes += txn->delete_bytes();
-        stats.get_counter += txn->num_get_keys();
-        stats.put_counter += txn->num_put_keys();
-        stats.del_counter += txn->num_del_keys();
-    };
-    std::string lock_key =
-            meta_delete_bitmap_update_lock_key({instance_id, request->table_id(), -1});
-    std::string lock_val;
-    DeleteBitmapUpdateLockPB lock_info;
-    if (!check_delete_bitmap_lock(code, msg, ss, txn, instance_id, request->table_id(),
-                                  request->lock_id(), request->initiator(), lock_key, lock_info,
-                                  "v1")) {
-        LOG(WARNING) << "failed to check delete bitmap tablet lock"
-                     << " table_id=" << request->table_id() << " tablet_id=" << request->tablet_id()
-                     << " request lock_id=" << request->lock_id()
-                     << " request initiator=" << request->initiator() << " msg " << msg;
-        return;
-    }
-    bool modify_initiators = false;
-    auto initiators = lock_info.mutable_initiators();
-    for (auto iter = initiators->begin(); iter != initiators->end(); iter++) {
-        if (*iter == request->initiator()) {
-            initiators->erase(iter);
-            modify_initiators = true;
-            break;
-        }
-    }
-    if (!modify_initiators) {
-        LOG(INFO) << "initiators don't have initiator=" << request->initiator()
-                  << ",initiators_size=" << lock_info.initiators_size() << ",just return";
-        return;
-    } else if (initiators->empty()) {
-        LOG(INFO) << "remove delete bitmap lock, table_id=" << request->table_id()
-                  << " lock_id=" << request->lock_id() << " key=" << hex(lock_key);
-        txn->remove(lock_key);
-    } else {
-        lock_info.SerializeToString(&lock_val);
-        if (lock_val.empty()) {
-            LOG(WARNING) << "failed to seiralize lock_info, table_id=" << request->table_id()
-                         << " key=" << hex(lock_key);
-            return;
-        }
-        LOG(INFO) << "remove delete bitmap lock initiator, table_id=" << request->table_id()
-                  << ", key=" << hex(lock_key) << " lock_id=" << request->lock_id()
-                  << " initiator=" << request->initiator()
-                  << " initiators_size=" << lock_info.initiators_size();
-        txn->put(lock_key, lock_val);
-    }
-    err = txn->commit();
-    if (err != TxnErrorCode::TXN_OK) {
-        code = cast_as<ErrCategory::COMMIT>(err);
-        ss << "failed to remove delete bitmap tablet lock , err=" << err;
-        msg = ss.str();
-        return;
-    }
 }
 
 void MetaServiceImpl::get_delete_bitmap_update_lock(google::protobuf::RpcController* controller,
@@ -6168,24 +5480,82 @@ void MetaServiceImpl::get_delete_bitmap_update_lock(google::protobuf::RpcControl
         return;
     }
     RPC_RATE_LIMIT(get_delete_bitmap_update_lock)
-    std::string use_version =
-            delete_bitmap_lock_white_list_->get_delete_bitmap_lock_version(instance_id);
-    LOG(INFO) << "get_delete_bitmap_update_lock instance_id=" << instance_id
-              << " use_version=" << use_version;
-    if (use_version == "v2") {
-        get_delete_bitmap_update_lock_v2(controller, request, response, done, instance_id, code,
-                                         msg, ss, stats);
-    } else {
-        get_delete_bitmap_update_lock_v1(controller, request, response, done, instance_id, code,
-                                         msg, ss, stats);
+    DeleteBitmapLockProtocol granted_protocol;
+    bool first_retry = true;
+    for (;;) {
+        response->Clear();
+        std::unique_ptr<Transaction> grant_txn;
+        auto err = txn_kv_->create_txn(&grant_txn);
+        if (err != TxnErrorCode::TXN_OK) {
+            code = cast_as<ErrCategory::CREATE>(err);
+            msg = "failed to init delete bitmap lock transaction";
+            return;
+        }
+        DORIS_CLOUD_DEFER {
+            stats.get_bytes += grant_txn->get_bytes();
+            stats.put_bytes += grant_txn->put_bytes();
+            stats.del_bytes += grant_txn->delete_bytes();
+            stats.get_counter += grant_txn->num_get_keys();
+            stats.put_counter += grant_txn->num_put_keys();
+            stats.del_counter += grant_txn->num_del_keys();
+        };
+        const auto target_protocol = get_delete_bitmap_lock_target_protocol(instance_id);
+        bool new_v2_job_group = false;
+        code = acquire_delete_bitmap_lock(*grant_txn, instance_id, *request, target_protocol,
+                                          granted_protocol, new_v2_job_group, msg);
+        if (code != MetaServiceCode::OK) {
+            if (request->lock_id() > 0 && code == MetaServiceCode::KV_TXN_CONFLICT) {
+                code = MetaServiceCode::LOCK_CONFLICT;
+            }
+            return;
+        }
+
+        err = grant_txn->commit();
+        if (granted_protocol == DeleteBitmapUpdateLockPB::V2) {
+            TEST_SYNC_POINT_CALLBACK("get_delete_bitmap_update_lock:commit:conflict", &first_retry,
+                                     request, &err);
+        }
+        if (err == TxnErrorCode::TXN_OK) {
+            LOG(INFO) << "get delete bitmap update lock instance_id=" << instance_id
+                      << " table_id=" << request->table_id() << " lock_id=" << request->lock_id()
+                      << " initiator=" << request->initiator()
+                      << " use_version=" << delete_bitmap_lock_protocol_name(granted_protocol)
+                      << " target_version=" << delete_bitmap_lock_protocol_name(target_protocol);
+            break;
+        }
+        if (err == TxnErrorCode::TXN_MAYBE_COMMITTED) {
+            // The first transaction may have granted the lock. Check it in a
+            // fresh transaction before returning success or letting the caller retry.
+            std::unique_ptr<Transaction> check_txn;
+            std::optional<DeleteBitmapLockProtocol> protocol = granted_protocol;
+            std::string check_msg;
+            if (txn_kv_->create_txn(&check_txn) == TxnErrorCode::TXN_OK &&
+                check_delete_bitmap_lock(*check_txn, instance_id, request->table_id(),
+                                         request->lock_id(), request->initiator(), check_msg,
+                                         &protocol) == MetaServiceCode::OK) {
+                break;
+            }
+        }
+        if (err == TxnErrorCode::TXN_CONFLICT) {
+            g_bvar_delete_bitmap_lock_txn_put_conflict_counter << 1;
+            if (first_retry &&
+                (granted_protocol == DeleteBitmapUpdateLockPB::V1 || request->urgent() ||
+                 (new_v2_job_group && config::delete_bitmap_enable_retry_txn_conflict))) {
+                first_retry = false;
+                continue;
+            }
+        }
+        code = cast_as<ErrCategory::COMMIT>(err);
+        if (request->lock_id() > 0 && code == MetaServiceCode::KV_TXN_CONFLICT) {
+            // Load uses the FE lock retry policy instead of the MS RPC backoff.
+            code = MetaServiceCode::LOCK_CONFLICT;
+        }
+        msg = fmt::format("failed to get delete bitmap update lock, err={}", err);
+        return;
     }
 
-    if (request->lock_id() > 0 && code == MetaServiceCode::KV_TXN_CONFLICT) {
-        // For load, the only fdb txn conflict here is due to compaction(sc) job.
-        // We turn it into a lock conflict error to skip the MS RPC backoff becasue it's too long
-        // and totally let FE to control the retry backoff sleep time
-        code = MetaServiceCode::LOCK_CONFLICT;
-    }
+    get_mow_tablet_stats_and_meta(code, msg, request, response, instance_id, granted_protocol,
+                                  stats);
 }
 
 void MetaServiceImpl::remove_delete_bitmap_update_lock(
@@ -6206,16 +5576,30 @@ void MetaServiceImpl::remove_delete_bitmap_update_lock(
         return;
     }
     RPC_RATE_LIMIT(remove_delete_bitmap_update_lock)
-    std::string use_version =
-            delete_bitmap_lock_white_list_->get_delete_bitmap_lock_version(instance_id);
-    LOG(INFO) << "remove_delete_bitmap_update_lock instance_id=" << instance_id
-              << " use_version=" << use_version;
-    if (use_version == "v2") {
-        remove_delete_bitmap_update_lock_v2(controller, request, response, done, instance_id, code,
-                                            msg, ss, stats);
-    } else {
-        remove_delete_bitmap_update_lock_v1(controller, request, response, done, instance_id, code,
-                                            msg, ss, stats);
+    auto err = txn_kv_->create_txn(&txn);
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::CREATE>(err);
+        msg = "failed to init delete bitmap lock release transaction";
+        return;
+    }
+    code = release_delete_bitmap_lock(*txn, instance_id, request->table_id(), request->lock_id(),
+                                      request->initiator(), msg);
+    if (code == MetaServiceCode::LOCK_EXPIRED) {
+        // Repeated cleanup or cleanup after takeover has no effect on the new holder.
+        code = MetaServiceCode::OK;
+        msg.clear();
+        return;
+    }
+    if (code != MetaServiceCode::OK) {
+        return;
+    }
+    err = txn->commit();
+    if (err == TxnErrorCode::TXN_CONFLICT) {
+        g_bvar_delete_bitmap_lock_txn_remove_conflict_by_fail_counter << 1;
+    }
+    if (err != TxnErrorCode::TXN_OK) {
+        code = cast_as<ErrCategory::COMMIT>(err);
+        msg = fmt::format("failed to remove delete bitmap update lock, err={}", err);
     }
 }
 

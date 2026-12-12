@@ -686,9 +686,7 @@ InstanceRecycler::InstanceRecycler(std::shared_ptr<TxnKv> txn_kv, const Instance
           inverted_index_id_cache_(std::make_unique<InvertedIndexIdCache>(instance_id_, txn_kv_)),
           _thread_pool_group(std::move(thread_pool_group)),
           txn_lazy_committer_(std::move(txn_lazy_committer)),
-          delete_bitmap_lock_white_list_(std::make_shared<DeleteBitmapLockWhiteList>()),
           resource_mgr_(std::make_shared<ResourceManager>(txn_kv_)) {
-    delete_bitmap_lock_white_list_->init();
     resource_mgr_->init();
 
     snapshot_manager_ = create_snapshot_manager(txn_kv_);
@@ -2205,9 +2203,8 @@ int InstanceRecycler::abort_job_for_related_rowset(int64_t tablet_id, const std:
             req.mutable_job()->mutable_schema_change()->CopyFrom(*matched_schema_change);
         }
         req.set_action(FinishTabletJobRequest::ABORT);
-        _finish_tablet_job(&req, &res, instance_id_, txn, txn_kv_.get(),
-                           delete_bitmap_lock_white_list_.get(), resource_mgr_.get(), code, msg,
-                           ss);
+        _finish_tablet_job(&req, &res, instance_id_, txn, txn_kv_.get(), resource_mgr_.get(), code,
+                           msg, ss);
         if (code != MetaServiceCode::OK) {
             // These two codes mean that the job cannot be aborted anymore.
             // TABLET_NOT_FOUND means that the tablet has been dropped or recycled.
@@ -3456,8 +3453,8 @@ int InstanceRecycler::recycle_versions() {
         std::string lock_key = meta_delete_bitmap_update_lock_key({instance_id_, table_id, -1});
         txn->remove(lock_key);
         LOG(WARNING) << "remove delete bitmap update lock kv " << hex(lock_key);
-        std::string tablet_job_key_begin = mow_tablet_job_key({instance_id_, table_id, 0});
-        std::string tablet_job_key_end = mow_tablet_job_key({instance_id_, table_id, INT64_MAX});
+        auto [tablet_job_key_begin, tablet_job_key_end] =
+                mow_tablet_job_key_range(instance_id_, table_id);
         txn->remove(tablet_job_key_begin, tablet_job_key_end);
         LOG(WARNING) << "remove mow tablet job kv, begin=" << hex(tablet_job_key_begin)
                      << " end=" << hex(tablet_job_key_end) << " db_id=" << db_id
@@ -3566,9 +3563,8 @@ int InstanceRecycler::recycle_orphan_partitions() {
             std::string lock_key = meta_delete_bitmap_update_lock_key({instance_id_, table_id, -1});
             txn->remove(lock_key);
             LOG(WARNING) << "remove delete bitmap update lock kv " << hex(lock_key);
-            std::string tablet_job_key_begin = mow_tablet_job_key({instance_id_, table_id, 0});
-            std::string tablet_job_key_end =
-                    mow_tablet_job_key({instance_id_, table_id, INT64_MAX});
+            auto [tablet_job_key_begin, tablet_job_key_end] =
+                    mow_tablet_job_key_range(instance_id_, table_id);
             txn->remove(tablet_job_key_begin, tablet_job_key_end);
             LOG(WARNING) << "remove mow tablet job kv, begin=" << hex(tablet_job_key_begin)
                          << " end=" << hex(tablet_job_key_end) << " db_id=" << db_id

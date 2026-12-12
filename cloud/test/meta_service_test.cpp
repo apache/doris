@@ -6836,6 +6836,148 @@ void testGetDeleteBitmapUpdateLock(int lock_version, int job_lock_id) {
     remove_delete_bitmap_lock(meta_service.get(), table_id);
 }
 
+TEST(MetaServiceTest, DeleteBitmapLockProtocolForLegacyHolders) {
+    const auto original_white_list = config::delete_bitmap_lock_v2_white_list;
+    DORIS_CLOUD_DEFER {
+        config::delete_bitmap_lock_v2_white_list = original_white_list;
+    };
+    auto meta_service = get_meta_service();
+    auto& kv = meta_service->txn_kv();
+    const std::string instance_id = "legacy_delete_bitmap_lock";
+    constexpr int64_t table_id = 1001;
+    constexpr int64_t job_lock_id = COMPACTION_DELETE_BITMAP_LOCK_ID;
+    constexpr int64_t legacy_holder = 1;
+    constexpr int64_t new_holder = INT64_MAX;
+    const auto table_lock = meta_delete_bitmap_update_lock_key({instance_id, table_id, -1});
+
+    GetDeleteBitmapUpdateLockRequest request;
+    request.set_table_id(table_id);
+    request.set_lock_id(job_lock_id);
+    request.set_initiator(new_holder);
+    request.set_expiration(120);
+
+    for (auto legacy : {DeleteBitmapUpdateLockPB::V1, DeleteBitmapUpdateLockPB::V2}) {
+        const auto target = legacy == DeleteBitmapUpdateLockPB::V1 ? DeleteBitmapUpdateLockPB::V2
+                                                                   : DeleteBitmapUpdateLockPB::V1;
+        config::delete_bitmap_lock_v2_white_list =
+                legacy == DeleteBitmapUpdateLockPB::V2 ? "*" : "";
+        std::unique_ptr<Transaction> txn;
+        ASSERT_EQ(kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        DeleteBitmapUpdateLockPB unmarked;
+        unmarked.set_lock_id(job_lock_id);
+        if (legacy == DeleteBitmapUpdateLockPB::V1) {
+            unmarked.add_initiators(legacy_holder);
+        } else {
+            // The table expiration is already past, but the V2 job has no expiration.
+            unmarked.set_expiration(1);
+            MowTabletJobPB job;
+            job.set_expiration(-1);
+            txn->put(mow_tablet_job_key({instance_id, table_id, legacy_holder}),
+                     job.SerializeAsString());
+        }
+        txn->put(table_lock, unmarked.SerializeAsString());
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+        std::string msg;
+        DeleteBitmapLockProtocol granted;
+        bool new_group = false;
+        ASSERT_EQ(kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        ASSERT_EQ(acquire_delete_bitmap_lock(*txn, instance_id, request, target, granted, new_group,
+                                             msg),
+                  MetaServiceCode::OK)
+                << msg;
+        EXPECT_EQ(granted, legacy);
+        EXPECT_FALSE(new_group);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+        ASSERT_EQ(kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        ASSERT_EQ(release_delete_bitmap_lock(*txn, instance_id, table_id, job_lock_id,
+                                             legacy_holder, msg),
+                  MetaServiceCode::OK);
+        ASSERT_EQ(release_delete_bitmap_lock(*txn, instance_id, table_id, job_lock_id, new_holder,
+                                             msg),
+                  MetaServiceCode::OK);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+        ASSERT_EQ(kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+        ASSERT_EQ(acquire_delete_bitmap_lock(*txn, instance_id, request, target, granted, new_group,
+                                             msg),
+                  MetaServiceCode::OK)
+                << msg;
+        EXPECT_EQ(granted, target);
+        std::string value;
+        ASSERT_EQ(txn->get(table_lock, &value), TxnErrorCode::TXN_OK);
+        DeleteBitmapUpdateLockPB lock;
+        ASSERT_TRUE(lock.ParseFromString(value));
+        ASSERT_TRUE(lock.has_protocol_version());
+        EXPECT_EQ(lock.protocol_version(), target);
+        if (target == DeleteBitmapUpdateLockPB::V2) {
+            EXPECT_EQ(txn->get(mow_tablet_job_key({instance_id, table_id, new_holder}), &value),
+                      TxnErrorCode::TXN_OK);
+            ASSERT_EQ(release_delete_bitmap_lock(*txn, instance_id, table_id, job_lock_id,
+                                                 new_holder, msg),
+                      MetaServiceCode::OK);
+        }
+        txn->remove(table_lock);
+        ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    }
+}
+
+TEST(MetaServiceTest, DeleteBitmapLockProtocolDrainExpiredJobs) {
+    auto meta_service = get_meta_service();
+    auto& kv = meta_service->txn_kv();
+    const std::string instance_id = "delete_bitmap_lock_with_expired_jobs";
+    constexpr int64_t table_id = 1001;
+    constexpr int64_t job_lock_id = COMPACTION_DELETE_BITMAP_LOCK_ID;
+    const auto table_lock = meta_delete_bitmap_update_lock_key({instance_id, table_id, -1});
+    const auto expired_job = mow_tablet_job_key({instance_id, table_id, 1});
+    const auto live_job = mow_tablet_job_key({instance_id, table_id, INT64_MAX});
+    const auto other_table_job = mow_tablet_job_key({instance_id, table_id + 1, 1});
+
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    DeleteBitmapUpdateLockPB lock;
+    lock.set_lock_id(job_lock_id);
+    lock.set_protocol_version(DeleteBitmapUpdateLockPB::V2);
+    txn->put(table_lock, lock.SerializeAsString());
+    MowTabletJobPB job;
+    job.set_expiration(1);
+    txn->put(expired_job, job.SerializeAsString());
+    job.set_expiration(-1);
+    txn->put(live_job, job.SerializeAsString());
+    txn->put(other_table_job, job.SerializeAsString());
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    GetDeleteBitmapUpdateLockRequest request;
+    request.set_table_id(table_id);
+    request.set_lock_id(1200);
+    request.set_initiator(-1);
+    request.set_expiration(120);
+    DeleteBitmapLockProtocol granted;
+    bool new_group = false;
+    std::string msg;
+    ASSERT_EQ(kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    // The expired first entry must not hide a live one on the next page.
+    EXPECT_EQ(acquire_delete_bitmap_lock(*txn, instance_id, request, DeleteBitmapUpdateLockPB::V1,
+                                         granted, new_group, msg),
+              MetaServiceCode::LOCK_CONFLICT);
+    ASSERT_EQ(release_delete_bitmap_lock(*txn, instance_id, table_id, job_lock_id, INT64_MAX, msg),
+              MetaServiceCode::OK);
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+
+    ASSERT_EQ(kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    ASSERT_EQ(acquire_delete_bitmap_lock(*txn, instance_id, request, DeleteBitmapUpdateLockPB::V1,
+                                         granted, new_group, msg),
+              MetaServiceCode::OK)
+            << msg;
+    EXPECT_EQ(granted, DeleteBitmapUpdateLockPB::V1);
+    ASSERT_EQ(txn->commit(), TxnErrorCode::TXN_OK);
+    ASSERT_EQ(kv->create_txn(&txn), TxnErrorCode::TXN_OK);
+    std::string value;
+    EXPECT_EQ(txn->get(expired_job, &value), TxnErrorCode::TXN_KEY_NOT_FOUND);
+    EXPECT_EQ(txn->get(other_table_job, &value), TxnErrorCode::TXN_OK);
+}
+
 TEST(MetaServiceTest, GetDeleteBitmapUpdateLock) {
     testGetDeleteBitmapUpdateLock(2, COMPACTION_DELETE_BITMAP_LOCK_ID);
     testGetDeleteBitmapUpdateLock(2, SCHEMA_CHANGE_DELETE_BITMAP_LOCK_ID);
