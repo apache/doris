@@ -85,6 +85,32 @@ bool SlotPhraseWeight::lists_rows(const QueryExecutionContext& ctx,
     return source != nullptr && !_enable_scoring && _lists(*source);
 }
 
+// What the phrase's scorer costs (PhraseScorer::cost), from the documents of each slot, which the
+// dictionary gives without reading postings. A slot expanding a pattern reads the dictionary to
+// know its terms, so such a phrase has no estimate.
+std::optional<uint64_t> SlotPhraseWeight::estimated_cost(const QueryExecutionContext& ctx,
+                                                         const std::string& binding_key) const {
+    auto source = lookup_source(_field, ctx, binding_key);
+    if (source == nullptr) {
+        return 0;
+    }
+    const std::vector<PhraseSlot> slots = _slots();
+    std::vector<uint32_t> sizes;
+    for (const PhraseSlot& slot : slots) {
+        if (slot.expand.has_value()) {
+            return std::nullopt;
+        }
+        uint64_t rows = 0;
+        for (const std::string& term : slot.terms) {
+            uint64_t docs = 0;
+            THROW_IF_ERROR(source->doc_freq(term, &docs));
+            rows += docs;
+        }
+        sizes.push_back(static_cast<uint32_t>(std::min<uint64_t>(rows, ctx.segment_num_rows)));
+    }
+    return phrase_cost(sizes, ctx.segment_num_rows);
+}
+
 index_query::TruthSet SlotPhraseWeight::listed_rows(const QueryExecutionContext& ctx,
                                                     const std::string& binding_key,
                                                     const roaring::Roaring* candidates) {

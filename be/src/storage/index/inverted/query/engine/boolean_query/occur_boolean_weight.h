@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <cstdint>
+#include <optional>
 #include <variant>
 #include <vector>
 
@@ -63,7 +65,37 @@ public:
     // A row the Boolean does not match is FALSE, even where a clause's field is NULL.
     bool is_two_valued() const override { return true; }
 
+    // Unscored, a Boolean of two or more clauses, one of which lists its rows, lists its own
+    // among a set of candidates when it is an OR of SHOULD clauses one match satisfies, or an
+    // AND of MUST clauses. It reads its clauses each only on the rows still undecided: those no
+    // clause before matched for an OR, those every clause before kept for an AND (see
+    // listed_steps for the order).
+    bool lists_rows(const QueryExecutionContext& context,
+                    const std::string& binding_key) const override;
+    std::optional<uint64_t> estimated_cost(const QueryExecutionContext& context,
+                                           const std::string& binding_key) const override;
+    index_query::TruthSet listed_rows(const QueryExecutionContext& context,
+                                      const std::string& binding_key,
+                                      const roaring::Roaring* candidates) override;
+
 private:
+    // A clause listed_rows reads: through its scorer, or listing its own rows when it has none.
+    struct ListedStep {
+        size_t clause = 0;
+        uint64_t cost = 0;
+        ScorerPtr scorer;
+    };
+    // The clauses listed_rows reads, in order, or none when a clause decides every row: one
+    // matching every row for an OR, an empty one for an AND.
+    std::optional<std::vector<ListedStep>> listed_steps(const QueryExecutionContext& context,
+                                                        const std::string& binding_key,
+                                                        bool conjunction);
+
+    // The binding key clause `i` reads its field under.
+    const std::string& clause_key(size_t i, const std::string& binding_key) const {
+        return _binding_keys[i].empty() ? binding_key : _binding_keys[i];
+    }
+
     std::unordered_map<Occur, std::vector<ScorerPtr>> per_occur_scorers(
             const QueryExecutionContext& context, const std::string& binding_key = {});
     AllAndEmptyScorerCounts remove_and_count_all_and_empty_scorers(std::vector<ScorerPtr>& scorers,

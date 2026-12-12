@@ -156,9 +156,9 @@ TEST_F(RegexpQueryV2Test, test_rejects_expensive_bounded_repeat) {
         SCOPED_TRACE(pattern);
         auto query = std::make_shared<query_v2::ExpandQuery>(
                 context, field, index_query::TermPatternKind::kRegexp, anchored(pattern));
-        auto weight = query->weight(false);
         query_v2::QueryExecutionContext exec_ctx;
-        EXPECT_THROW(weight->scorer(exec_ctx), Exception);
+        // Rejected when the weight is built, before a Boolean can skip the clause.
+        EXPECT_THROW(query->weight(false)->scorer(exec_ctx), Exception);
     }
 }
 

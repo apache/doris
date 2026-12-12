@@ -94,4 +94,33 @@ TEST(TermPatternRegexpLiteral, RawNulEndsTheExpression) {
             << anchored.enumeration_prefix();
 }
 
+// validate returns the errors create returns, without compiling the pattern, so a query rejects
+// the pattern before it knows whether it reads the dictionary. Any other pattern passes, an
+// invalid regular expression included: it matches no term.
+TEST(TermPatternValidate, RejectsWhatCreateRejects) {
+    const std::string not_utf8 = "pay\xff*";
+    const std::vector<std::pair<TermPatternKind, std::string>> rejected = {
+            {TermPatternKind::kRegexp, "a{51}"},
+            {TermPatternKind::kRegexp, "x(ab){2,99}"},
+            {TermPatternKind::kWildcard, not_utf8}};
+    const std::vector<std::pair<TermPatternKind, std::string>> accepted = {
+            {TermPatternKind::kRegexp, "a{50}"},  {TermPatternKind::kRegexp, "(unclosed"},
+            {TermPatternKind::kWildcard, "pay*"}, {TermPatternKind::kPrefix, not_utf8},
+            {TermPatternKind::kSuffix, "roll"},   {TermPatternKind::kContains, "ayr"}};
+    for (const auto& [kind, pattern] : rejected) {
+        TermPattern created;
+        const Status create_status = TermPattern::create(kind, pattern, &created);
+        const Status status = TermPattern::validate(kind, pattern);
+        EXPECT_FALSE(status.ok()) << pattern;
+        EXPECT_FALSE(create_status.ok()) << pattern;
+        EXPECT_EQ(status.code(), create_status.code()) << pattern;
+        EXPECT_EQ(status.msg(), create_status.msg()) << pattern;
+    }
+    for (const auto& [kind, pattern] : accepted) {
+        TermPattern created;
+        EXPECT_TRUE(TermPattern::validate(kind, pattern).ok()) << pattern;
+        EXPECT_TRUE(TermPattern::create(kind, pattern, &created).ok()) << pattern;
+    }
+}
+
 } // namespace doris::index_query

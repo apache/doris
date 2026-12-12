@@ -39,12 +39,32 @@ Status collect_expanded_rows(index_query::IndexSource& source, index_query::Term
                              roaring::Roaring* rows) {
     std::vector<std::string> terms;
     RETURN_IF_ERROR(source.expand_terms(pattern, max_expansions, &terms));
+    if (terms.empty()) {
+        return Status::OK();
+    }
     index_query::RoaringDocIdSink sink(*rows);
     if (candidates == nullptr) {
         return source.collect_terms(terms, sink);
     }
-    std::vector<uint32_t> selected(candidates->cardinality());
-    candidates->toUint32Array(selected.data());
+    // Candidates holding most rows across most of the segment leave no block to skip, and
+    // checking each posting against them, or listing them for a batching source to read ahead
+    // for, costs more than collecting every posting and keeping the candidates after.
+    const uint64_t segment_rows = source.doc_count();
+    if (candidates->cardinality() * 2 >= segment_rows &&
+        (static_cast<uint64_t>(candidates->maximum()) - candidates->minimum() + 1) * 4 >=
+                segment_rows * 3) {
+        RETURN_IF_ERROR(source.collect_terms(terms, sink));
+        *rows &= *candidates;
+        return Status::OK();
+    }
+    // Only a source batching its reads (SNII) takes the candidates as a list to read ahead for.
+    std::vector<uint32_t> selected;
+    const std::vector<uint32_t>* read_ahead = nullptr;
+    if (source.batches_reads()) {
+        selected.resize(candidates->cardinality());
+        candidates->toUint32Array(selected.data());
+        read_ahead = &selected;
+    }
     return index_query::visit_term_postings(
             source, terms, /*scoring=*/false,
             [&sink, candidates](size_t, index_query::PostingsCursor* cursor) -> Status {
@@ -54,15 +74,19 @@ Status collect_expanded_rows(index_query::IndexSource& source, index_query::Term
                 return index_query::collect_postings<false>(postings, candidates, sink,
                                                             [](uint32_t, uint32_t, uint32_t) {});
             },
-            &selected);
+            read_ahead);
 }
 
+// The pattern is rejected here, not when the dictionary is read: a Boolean that the other
+// clauses already decide reads no row of this one.
 ExpandWeight::ExpandWeight(IndexQueryContextPtr context, std::wstring field,
                            index_query::TermPatternKind kind, std::string pattern)
         : _context(std::move(context)),
           _field(std::move(field)),
           _kind(kind),
-          _pattern(std::move(pattern)) {}
+          _pattern(std::move(pattern)) {
+    THROW_IF_ERROR(index_query::TermPattern::validate(_kind, _pattern));
+}
 
 std::shared_ptr<roaring::Roaring> ExpandWeight::_rows(const QueryExecutionContext& context,
                                                       const std::string& binding_key,

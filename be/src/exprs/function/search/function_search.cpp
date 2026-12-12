@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <iterator>
 #include <memory>
+#include <numeric>
 #include <optional>
 #include <roaring/roaring.hh>
 #include <string>
@@ -294,19 +295,157 @@ Clauses matching_clauses(const logical::Bool& boolean, bool scoring) {
     return kept;
 }
 
+// A phrase a phrase set can run: two or more clauses of one term each, matched in place.
+bool joins_phrase_set(const logical::Node& node) {
+    const auto* phrase = node.as<logical::Phrase>();
+    return phrase != nullptr && phrase->slots.size() > 1 && !phrase->prefix && !phrase->suffix &&
+           std::ranges::all_of(phrase->slots, [](const segment_v2::TermInfo& slot) {
+               return slot.is_single_term();
+           });
+}
+
+// The clauses of an unscored OR, or of an unscored OCCUR of SHOULD clauses that one match
+// satisfies, that are phrases of one field read one document at a time and share a word with
+// another of them: phrases joined by shared words run as one phrase set, which reads each word
+// once. A phrase that shares no word gains nothing from a set and runs on its own.
+std::vector<std::vector<size_t>> phrase_sets(const logical::Bool& boolean, const Clauses& clauses,
+                                             bool scoring, FieldReaderResolver& resolver) {
+    std::vector<std::vector<size_t>> sets;
+    const bool any_of = boolean.op == logical::BoolOp::kOr ||
+                        (boolean.op == logical::BoolOp::kOccur && boolean.min_should_match <= 1 &&
+                         std::ranges::all_of(clauses, [](const auto& clause) {
+                             return clause.first == logical::Occur::kShould;
+                         }));
+    if (scoring || !any_of || clauses.size() < 2) {
+        return sets;
+    }
+    // The phrases of each field.
+    std::vector<std::vector<size_t>> fields;
+    for (size_t i = 0; i < clauses.size(); ++i) {
+        const logical::Node& node = *clauses[i].second;
+        if (!joins_phrase_set(node)) {
+            continue;
+        }
+        const logical::FieldRef* field = node.field();
+        const FieldReaderBinding* binding = resolver.find_binding(field->binding);
+        if (binding == nullptr || binding->leaf_compiler == nullptr ||
+            !binding->leaf_compiler->compiles_phrase_sets()) {
+            continue;
+        }
+        auto same = std::ranges::find_if(fields, [&](const std::vector<size_t>& phrases) {
+            const logical::FieldRef* other = clauses[phrases.front()].second->field();
+            return other->name == field->name && other->binding == field->binding;
+        });
+        if (same == fields.end()) {
+            same = fields.emplace(fields.end());
+        }
+        same->push_back(i);
+    }
+    // The phrases of a field joined by shared words, each phrase with the first one holding a
+    // word of it.
+    for (const auto& phrases : fields) {
+        std::vector<size_t> group(phrases.size());
+        std::iota(group.begin(), group.end(), 0);
+        const auto root = [&group](size_t i) {
+            while (group[i] != i) {
+                i = group[i] = group[group[i]];
+            }
+            return i;
+        };
+        // The first phrase holding each word; a later phrase holding it joins that one's group.
+        std::unordered_map<std::string_view, size_t> owners;
+        for (size_t k = 0; k < phrases.size(); ++k) {
+            for (const auto& slot : clauses[phrases[k]].second->as<logical::Phrase>()->slots) {
+                const auto [owner, first] = owners.try_emplace(slot.get_single_term(), k);
+                if (!first) {
+                    group[root(k)] = root(owner->second);
+                }
+            }
+        }
+        std::vector<std::vector<size_t>> joined(phrases.size());
+        for (size_t k = 0; k < phrases.size(); ++k) {
+            joined[root(k)].push_back(phrases[k]);
+        }
+        for (auto& set : joined) {
+            if (set.size() > 1) {
+                sets.push_back(std::move(set));
+            }
+        }
+    }
+    return sets;
+}
+
+// Compiles the phrases `set` of `clauses` as one phrase set, kept at the set's first clause.
+Status compile_phrase_set(const Clauses& clauses, const std::vector<size_t>& set,
+                          const SearchLeafContext& ctx, FieldReaderResolver& resolver,
+                          std::vector<query_v2::QueryPtr>* queries,
+                          std::vector<std::string>* keys) {
+    std::vector<const logical::Node*> phrases;
+    for (size_t clause : set) {
+        phrases.push_back(clauses[clause].second.get());
+    }
+    const logical::FieldRef& field = phrases.front()->as<logical::Phrase>()->field;
+    const FieldReaderBinding* binding = resolver.find_binding(field.binding);
+    SearchLeafContext leaf_ctx = ctx;
+    RETURN_IF_ERROR(resolver.leaf_num_rows(field.name, &leaf_ctx.num_rows));
+    query_v2::QueryPtr query;
+    RETURN_IF_ERROR(binding->leaf_compiler->compile_phrase_set(phrases, leaf_ctx, &query));
+    RETURN_IF_ERROR(mask_null_rows(resolver, field.name, &query));
+    RETURN_IF_ERROR(resolver.map_leaf_query(field.name, &query));
+    (*queries)[set.front()] = std::move(query);
+    (*keys)[set.front()] = field.binding;
+    return Status::OK();
+}
+
 // AND, OR and NOT ignore the per-clause occur; OCCUR keeps it and the threshold. A Boolean
-// left with one clause after dropping clauses that only score is that clause, with its binding.
+// left with one clause after dropping clauses that only score, or after its phrases of one field
+// became a phrase set, is that clause, with its binding.
 Status compile_bool(const logical::Bool& boolean, const SearchLeafContext& ctx,
                     FieldReaderResolver& resolver, query_v2::QueryPtr* out,
                     std::string* binding_key) {
-    const Clauses clauses = matching_clauses(boolean, ctx.scoring);
+    Clauses clauses = matching_clauses(boolean, ctx.scoring);
     if (clauses.size() == 1 && boolean.clauses.size() > 1) {
         return compile_node(*clauses.front().second, ctx, resolver, out, binding_key);
     }
     std::vector<query_v2::QueryPtr> queries(clauses.size());
     std::vector<std::string> keys(clauses.size());
+    // A phrase set answers for all its clauses at the first of them; the others are dropped.
+    std::vector<bool> in_set(clauses.size(), false);
+    std::vector<bool> dropped(clauses.size(), false);
+    for (const auto& set : phrase_sets(boolean, clauses, ctx.scoring, resolver)) {
+        RETURN_IF_ERROR(compile_phrase_set(clauses, set, ctx, resolver, &queries, &keys));
+        for (size_t k = 0; k < set.size(); ++k) {
+            in_set[set[k]] = true;
+            dropped[set[k]] = k > 0;
+        }
+    }
     for (size_t i = 0; i < clauses.size(); ++i) {
-        RETURN_IF_ERROR(compile_node(*clauses[i].second, ctx, resolver, &queries[i], &keys[i]));
+        if (!in_set[i]) {
+            RETURN_IF_ERROR(compile_node(*clauses[i].second, ctx, resolver, &queries[i], &keys[i]));
+        }
+    }
+    // The clauses kept move forward in one pass, so a wide OR of many sets stays linear.
+    size_t kept = 0;
+    for (size_t i = 0; i < clauses.size(); ++i) {
+        if (dropped[i]) {
+            continue;
+        }
+        if (kept != i) {
+            clauses[kept] = std::move(clauses[i]);
+            queries[kept] = std::move(queries[i]);
+            keys[kept] = std::move(keys[i]);
+        }
+        ++kept;
+    }
+    clauses.erase(clauses.begin() + static_cast<ptrdiff_t>(kept), clauses.end());
+    queries.erase(queries.begin() + static_cast<ptrdiff_t>(kept), queries.end());
+    keys.erase(keys.begin() + static_cast<ptrdiff_t>(kept), keys.end());
+    if (queries.size() == 1 && boolean.clauses.size() > 1) {
+        *out = std::move(queries.front());
+        if (binding_key != nullptr) {
+            *binding_key = std::move(keys.front());
+        }
+        return Status::OK();
     }
     if (boolean.op == logical::BoolOp::kOccur) {
         auto builder = query_v2::create_occur_boolean_query_builder();

@@ -119,7 +119,8 @@ uint32_t PhraseScorer<TPostings>::size_hint() const {
 
 template <typename TPostings>
 uint64_t PhraseScorer<TPostings>::cost() const {
-    return static_cast<uint64_t>(_intersection_docset->size_hint()) * 10 * _num_clauses;
+    return static_cast<uint64_t>(_intersection_docset->size_hint()) * kPhrasePositionCost *
+           _num_clauses;
 }
 
 template <typename TPostings>

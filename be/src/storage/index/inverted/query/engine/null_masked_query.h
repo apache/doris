@@ -123,6 +123,13 @@ public:
         return _inner->lists_rows(context, binding_key);
     }
 
+    bool is_disjunction() const override { return _inner->is_disjunction(); }
+
+    std::optional<uint64_t> estimated_cost(const QueryExecutionContext& context,
+                                           const std::string& binding_key) const override {
+        return _inner->estimated_cost(context, binding_key);
+    }
+
     index_query::TruthSet listed_rows(const QueryExecutionContext& context,
                                       const std::string& binding_key,
                                       const roaring::Roaring* candidates) override {

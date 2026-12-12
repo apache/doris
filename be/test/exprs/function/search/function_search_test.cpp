@@ -82,12 +82,14 @@
 #include "storage/index/inverted/clucene/spi/clucene_index_source.h"
 #include "storage/index/inverted/inverted_index_iterator.h"
 #include "storage/index/inverted/query/engine/bit_set_query/bit_set_query.h"
+#include "storage/index/inverted/query/engine/boolean_query/operator_boolean_query.h"
 #include "storage/index/inverted/query/engine/collect/doc_set_collector.h"
 #include "storage/index/inverted/query/engine/collect/top_k_collector.h"
 #include "storage/index/inverted/query/engine/expand_query/expand_query.h"
 #include "storage/index/inverted/query/engine/phrase_query/multi_phrase_query.h"
 #include "storage/index/inverted/query/engine/phrase_query/multi_phrase_weight.h"
 #include "storage/index/inverted/query/engine/phrase_query/phrase_query.h"
+#include "storage/index/inverted/query/engine/phrase_query/phrase_set.h"
 #include "storage/index/inverted/query/logical/match_lowering.h"
 #include "storage/index/inverted/query/spi/fake_index_source.h"
 #include "storage/index/inverted/query_info_test_util.h"
@@ -2881,6 +2883,223 @@ static TSearchClause with_occur(TSearchClause clause, TSearchOccur::type occur) 
     clause.occur = occur;
     clause.__isset.occur = true;
     return clause;
+}
+
+// A body field whose index reads one document at a time, over four rows: 0 "hr intern",
+// 1 "intern hr", 2 "hr coordinator", 3 "payroll". Scored queries read fixed statistics.
+class PhraseSetSearchFixture {
+public:
+    PhraseSetSearchFixture() {
+        using Posting = index_query::testing::FakeIndexSource::Posting;
+        context = std::make_shared<IndexQueryContext>();
+        context->stats = &_stats;
+        context->collection_similarity = std::make_shared<CollectionSimilarity>();
+        context->collection_statistics = std::make_shared<FixedSearchStatistics>();
+        _properties = {{INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_STANDARD},
+                       {INVERTED_INDEX_PARSER_PHRASE_SUPPORT_KEY,
+                        INVERTED_INDEX_PARSER_PHRASE_SUPPORT_YES}};
+        _index_meta = make_test_inverted_index(19, _properties);
+        _index_file_reader = std::make_shared<RejectingCluceneIndexFileReader>();
+        _reader = std::make_shared<RecordingNativeInvertedIndexReader>(&_index_meta,
+                                                                       _index_file_reader);
+        auto& fake = *_reader->fake_source;
+        fake.set_doc_count(4);
+        fake.add("hr", std::vector<Posting> {{.doc = 0, .positions = {0}},
+                                             {.doc = 1, .positions = {1}},
+                                             {.doc = 2, .positions = {0}}});
+        fake.add("intern",
+                 std::vector<Posting> {{.doc = 0, .positions = {1}}, {.doc = 1, .positions = {0}}});
+        fake.add("coordinator", std::vector<Posting> {{.doc = 2, .positions = {1}}});
+        fake.add("payroll", std::vector<Posting> {{.doc = 3, .positions = {0}}});
+        _iterator.add_reader(segment_v2::InvertedIndexReaderType::FULLTEXT, _reader);
+        _data_type_with_names.emplace(
+                "body", IndexFieldNameAndTypePair {"body", std::make_shared<DataTypeString>()});
+        _iterators["body"] = &_iterator;
+        TSearchFieldBinding field_binding;
+        field_binding.field_name = "body";
+        field_binding.index_properties = _properties;
+        field_binding.__isset.index_properties = true;
+        resolver = std::make_unique<FieldReaderResolver>(
+                _data_type_with_names, _iterators, context,
+                std::vector<TSearchFieldBinding> {field_binding});
+    }
+
+    PhraseSetSearchFixture(const PhraseSetSearchFixture&) = delete;
+    PhraseSetSearchFixture& operator=(const PhraseSetSearchFixture&) = delete;
+
+    index_query::testing::FakeIndexSource& source() { return *_reader->fake_source; }
+
+    // Builds `root` into `query` and collects its rows into `rows`.
+    void build(FunctionSearch& search, const TSearchClause& root, bool scoring,
+               inverted_index::query_v2::QueryPtr* query, roaring::Roaring* rows) {
+        std::string binding_key;
+        auto status = search.build_query_recursive(root, context, *resolver, query, &binding_key,
+                                                   "OR", 0, 4, scoring);
+        ASSERT_TRUE(status.ok()) << status.to_string();
+        ASSERT_NE(nullptr, *query);
+        auto weight = (*query)->weight(scoring);
+        ASSERT_NE(nullptr, weight);
+        auto scorer = weight->scorer(
+                build_variant_search_query_execution_context(4, *resolver, &_nulls), binding_key);
+        ASSERT_NE(nullptr, scorer);
+        *rows = collect_docs(scorer);
+    }
+
+    std::shared_ptr<IndexQueryContext> context;
+    std::unique_ptr<FieldReaderResolver> resolver;
+
+private:
+    OlapReaderStatistics _stats;
+    std::map<std::string, std::string> _properties;
+    TabletIndex _index_meta;
+    std::shared_ptr<RejectingCluceneIndexFileReader> _index_file_reader;
+    std::shared_ptr<RecordingNativeInvertedIndexReader> _reader;
+    segment_v2::InvertedIndexIterator _iterator;
+    std::unordered_map<std::string, IndexFieldNameAndTypePair> _data_type_with_names;
+    std::unordered_map<std::string, IndexIterator*> _iterators;
+    SearchNullBitmapResolver _nulls;
+};
+
+static TSearchClause phrase_set_phrase(const std::string& value) {
+    return make_leaf_clause("PHRASE", value);
+}
+
+static TSearchClause phrase_set_boolean(const std::string& type,
+                                        std::vector<TSearchClause> children) {
+    return make_compound_clause(type, std::move(children));
+}
+
+// Unscored, phrases of one field under an OR that share a word run as one phrase set, beside
+// the other clauses; phrases that share no word keep their own queries. The rows are the same.
+TEST_F(FunctionSearchTest, TestOrOfPhrasesOfOneFieldRunsAsAPhraseSet) {
+    using inverted_index::query_v2::OperatorBooleanQuery;
+    using inverted_index::query_v2::PhraseQuery;
+    using inverted_index::query_v2::PhraseSetQuery;
+    PhraseSetSearchFixture fixture;
+    inverted_index::query_v2::QueryPtr query;
+    roaring::Roaring rows;
+
+    fixture.build(*function_search,
+                  phrase_set_boolean("OR", {phrase_set_phrase("hr intern"),
+                                            phrase_set_phrase("hr coordinator")}),
+                  /*scoring=*/false, &query, &rows);
+    EXPECT_NE(nullptr, std::dynamic_pointer_cast<PhraseSetQuery>(query));
+    expect_bitmap_eq(rows, {0, 2});
+
+    fixture.build(*function_search,
+                  phrase_set_boolean("OR", {phrase_set_phrase("hr intern"),
+                                            phrase_set_phrase("payroll coordinator")}),
+                  /*scoring=*/false, &query, &rows);
+    auto apart = std::dynamic_pointer_cast<OperatorBooleanQuery>(query);
+    ASSERT_NE(nullptr, apart);
+    EXPECT_NE(nullptr, std::dynamic_pointer_cast<PhraseQuery>(apart->_sub_queries[0]));
+    EXPECT_NE(nullptr, std::dynamic_pointer_cast<PhraseQuery>(apart->_sub_queries[1]));
+    expect_bitmap_eq(rows, {0});
+
+    fixture.build(*function_search,
+                  phrase_set_boolean("OR", {phrase_set_phrase("hr intern"),
+                                            make_leaf_clause("TERM", "payroll"),
+                                            phrase_set_phrase("hr coordinator")}),
+                  /*scoring=*/false, &query, &rows);
+    auto with_term = std::dynamic_pointer_cast<OperatorBooleanQuery>(query);
+    ASSERT_NE(nullptr, with_term);
+    ASSERT_EQ(2, with_term->_sub_queries.size());
+    EXPECT_NE(nullptr, std::dynamic_pointer_cast<PhraseSetQuery>(with_term->_sub_queries[0]));
+    EXPECT_EQ(nullptr, std::dynamic_pointer_cast<PhraseSetQuery>(with_term->_sub_queries[1]));
+    expect_bitmap_eq(rows, {0, 2, 3});
+}
+
+// Scored, or on a source that batches its reads, each phrase keeps its own query, with the same
+// rows.
+TEST_F(FunctionSearchTest, TestScoredOrBatchedPhrasesKeepTheirQueries) {
+    using inverted_index::query_v2::OperatorBooleanQuery;
+    using inverted_index::query_v2::PhraseQuery;
+    using inverted_index::query_v2::PhraseSetQuery;
+    PhraseSetSearchFixture fixture;
+    const auto two_phrases = phrase_set_boolean(
+            "OR", {phrase_set_phrase("hr intern"), phrase_set_phrase("hr coordinator")});
+    inverted_index::query_v2::QueryPtr query;
+    roaring::Roaring rows;
+
+    fixture.build(*function_search, two_phrases, /*scoring=*/true, &query, &rows);
+    EXPECT_EQ(nullptr, std::dynamic_pointer_cast<PhraseSetQuery>(query));
+    expect_bitmap_eq(rows, {0, 2});
+
+    fixture.source().batches = true;
+    fixture.build(*function_search, two_phrases, /*scoring=*/false, &query, &rows);
+    auto disjunction = std::dynamic_pointer_cast<OperatorBooleanQuery>(query);
+    ASSERT_NE(nullptr, disjunction);
+    EXPECT_NE(nullptr, std::dynamic_pointer_cast<PhraseQuery>(disjunction->_sub_queries[0]));
+    EXPECT_NE(nullptr, std::dynamic_pointer_cast<PhraseQuery>(disjunction->_sub_queries[1]));
+    expect_bitmap_eq(rows, {0, 2});
+}
+
+// An OCCUR of SHOULD phrases is the OR, unless two must match; beside a MUST clause, an unscored
+// query drops them.
+TEST_F(FunctionSearchTest, TestOccurOfShouldPhrasesRunsAsAPhraseSet) {
+    using inverted_index::query_v2::PhraseSetQuery;
+    PhraseSetSearchFixture fixture;
+    const auto occur = [](std::optional<int32_t> minimum, bool must) {
+        auto clause = make_compound_clause(
+                "OCCUR_BOOLEAN",
+                {with_occur(phrase_set_phrase("hr intern"), TSearchOccur::SHOULD),
+                 with_occur(phrase_set_phrase("hr coordinator"), TSearchOccur::SHOULD)});
+        if (must) {
+            clause.children.push_back(
+                    with_occur(make_leaf_clause("TERM", "intern"), TSearchOccur::MUST));
+        }
+        if (minimum.has_value()) {
+            clause.minimum_should_match = *minimum;
+            clause.__isset.minimum_should_match = true;
+        }
+        return clause;
+    };
+    inverted_index::query_v2::QueryPtr query;
+    roaring::Roaring rows;
+
+    fixture.build(*function_search, occur(std::nullopt, false), /*scoring=*/false, &query, &rows);
+    EXPECT_NE(nullptr, std::dynamic_pointer_cast<PhraseSetQuery>(query));
+    expect_bitmap_eq(rows, {0, 2});
+    fixture.build(*function_search, occur(1, false), /*scoring=*/false, &query, &rows);
+    EXPECT_NE(nullptr, std::dynamic_pointer_cast<PhraseSetQuery>(query));
+    expect_bitmap_eq(rows, {0, 2});
+    fixture.build(*function_search, occur(2, false), /*scoring=*/false, &query, &rows);
+    EXPECT_EQ(nullptr, std::dynamic_pointer_cast<PhraseSetQuery>(query));
+    expect_bitmap_eq(rows, {});
+    fixture.build(*function_search, occur(std::nullopt, true), /*scoring=*/false, &query, &rows);
+    EXPECT_EQ(nullptr, std::dynamic_pointer_cast<PhraseSetQuery>(query));
+    expect_bitmap_eq(rows, {0, 1});
+}
+
+// Under an AND, the set stands for the OR of its phrases; an AND of phrases keeps them.
+TEST_F(FunctionSearchTest, TestPhraseSetUnderAnAnd) {
+    using inverted_index::query_v2::OperatorBooleanQuery;
+    using inverted_index::query_v2::PhraseQuery;
+    using inverted_index::query_v2::PhraseSetQuery;
+    PhraseSetSearchFixture fixture;
+    inverted_index::query_v2::QueryPtr query;
+    roaring::Roaring rows;
+
+    fixture.build(*function_search,
+                  phrase_set_boolean(
+                          "AND", {make_leaf_clause("TERM", "intern"),
+                                  phrase_set_boolean("OR", {phrase_set_phrase("hr intern"),
+                                                            phrase_set_phrase("hr coordinator")})}),
+                  /*scoring=*/false, &query, &rows);
+    auto narrowed = std::dynamic_pointer_cast<OperatorBooleanQuery>(query);
+    ASSERT_NE(nullptr, narrowed);
+    EXPECT_NE(nullptr, std::dynamic_pointer_cast<PhraseSetQuery>(narrowed->_sub_queries[1]));
+    expect_bitmap_eq(rows, {0});
+
+    fixture.build(*function_search,
+                  phrase_set_boolean(
+                          "AND", {phrase_set_phrase("hr intern"), phrase_set_phrase("intern hr")}),
+                  /*scoring=*/false, &query, &rows);
+    auto conjunction = std::dynamic_pointer_cast<OperatorBooleanQuery>(query);
+    ASSERT_NE(nullptr, conjunction);
+    ASSERT_EQ(2, conjunction->_sub_queries.size());
+    EXPECT_NE(nullptr, std::dynamic_pointer_cast<PhraseQuery>(conjunction->_sub_queries[0]));
+    expect_bitmap_eq(rows, {});
 }
 
 // An unscored query never reads optional terms beside a required one: they cannot change which

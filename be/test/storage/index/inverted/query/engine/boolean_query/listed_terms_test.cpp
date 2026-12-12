@@ -424,9 +424,16 @@ TEST_F(ListedTermsTest, AConjunctionReadsExpansionsOnlyOnRemainingCandidates) {
         const auto rows = evaluate(make, input);
         EXPECT_EQ(rows.true_rows, roaring::Roaring::bitmapOf(2, 3U, 8U));
         EXPECT_EQ(rows.null_rows, roaring::Roaring::bitmapOf(2, 40U, 41U));
-        ASSERT_EQ(input->prefetches["a"].size(), 1U);
-        EXPECT_FALSE(input->prefetches["a"][0].whole);
-        EXPECT_EQ(input->prefetches["a"][0].candidates, (std::vector<uint32_t> {3, 8, 20, 40, 41}));
+        // Only a source batching its reads gets the candidates to read ahead for; another
+        // filters the expansion's postings by them.
+        if (batches) {
+            ASSERT_EQ(input->prefetches["a"].size(), 1U);
+            EXPECT_FALSE(input->prefetches["a"][0].whole);
+            EXPECT_EQ(input->prefetches["a"][0].candidates,
+                      (std::vector<uint32_t> {3, 8, 20, 40, 41}));
+        } else {
+            EXPECT_TRUE(input->prefetches["a"].empty());
+        }
     }
 }
 

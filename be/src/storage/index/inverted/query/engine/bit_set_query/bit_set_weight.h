@@ -17,7 +17,10 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
 
 #include "roaring/roaring.hh"
 #include "storage/index/inverted/query/engine/bit_set_query/bit_set_scorer.h"
@@ -39,6 +42,12 @@ public:
         }
         auto bitmap = _bitmap ? _bitmap : std::make_shared<roaring::Roaring>();
         return std::make_shared<BitSetScorer>(std::move(bitmap), _null_bitmap);
+    }
+
+    // The rows are already known.
+    std::optional<uint64_t> estimated_cost(const QueryExecutionContext& /*context*/,
+                                           const std::string& /*binding_key*/) const override {
+        return _bitmap == nullptr ? 0 : _bitmap->cardinality();
     }
 
 private:

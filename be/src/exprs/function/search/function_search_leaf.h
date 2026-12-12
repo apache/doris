@@ -22,6 +22,7 @@
 #include <roaring/roaring.hh>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "common/status.h"
 #include "core/data_type/data_type.h"
@@ -49,6 +50,19 @@ public:
 
     virtual Status compile(const index_query::logical::Node& leaf, const SearchLeafContext& ctx,
                            segment_v2::inverted_index::query_v2::QueryPtr* out) = 0;
+
+    // Whether unscored phrases of the field OR'ed together run as one phrase set.
+    virtual bool compiles_phrase_sets() const { return false; }
+
+    // Compiles unscored OR'ed phrases of the field, each of single terms, as one phrase set.
+    virtual Status compile_phrase_set(const std::vector<const index_query::logical::Node*>& phrases,
+                                      const SearchLeafContext& ctx,
+                                      segment_v2::inverted_index::query_v2::QueryPtr* out) {
+        (void)phrases;
+        (void)ctx;
+        (void)out;
+        return Status::NotSupported("this index does not run phrase sets");
+    }
 };
 
 // Compiles a leaf into the lazy query_v2 query the engine evaluates on the field's bound source,
@@ -60,6 +74,13 @@ public:
 
     Status compile(const index_query::logical::Node& leaf, const SearchLeafContext& ctx,
                    segment_v2::inverted_index::query_v2::QueryPtr* out) override;
+
+    // A source that batches its reads runs each phrase as its own query.
+    bool compiles_phrase_sets() const override { return !_source->batches_reads(); }
+
+    Status compile_phrase_set(const std::vector<const index_query::logical::Node*>& phrases,
+                              const SearchLeafContext& ctx,
+                              segment_v2::inverted_index::query_v2::QueryPtr* out) override;
 
 private:
     std::wstring _field;

@@ -152,7 +152,19 @@ void TermPattern::HyperscanDeleter::operator()(hs_scratch* scratch) const {
     hs_free_scratch(scratch);
 }
 
+Status TermPattern::validate(TermPatternKind kind, std::string_view pattern) {
+    if (kind == TermPatternKind::kWildcard && !WildcardMatcher(pattern).pattern_valid()) {
+        return Status::Error<ErrorCode::INVALID_ARGUMENT, false>(
+                "wildcard pattern is not valid UTF-8");
+    }
+    if (kind == TermPatternKind::kRegexp && is_hyperscan_regexp_expensive(pattern)) {
+        return Status::Error<ErrorCode::INVALID_ARGUMENT, false>(HYPERSCAN_BOUNDED_REPEAT_ERROR);
+    }
+    return Status::OK();
+}
+
 Status TermPattern::create(TermPatternKind kind, std::string_view pattern, TermPattern* out) {
+    RETURN_IF_ERROR(validate(kind, pattern));
     out->_kind = kind;
     if (kind == TermPatternKind::kPrefix) {
         out->_enumeration_prefix = pattern;
@@ -165,10 +177,6 @@ Status TermPattern::create(TermPatternKind kind, std::string_view pattern, TermP
     }
     if (kind == TermPatternKind::kWildcard) {
         out->_wildcard.emplace(pattern);
-        if (!out->_wildcard->pattern_valid()) {
-            return Status::Error<ErrorCode::INVALID_ARGUMENT, false>(
-                    "wildcard pattern is not valid UTF-8");
-        }
         out->_enumeration_prefix = pattern.substr(0, pattern.find_first_of("*?"));
         // A glob that starts with '*' or '?' enumerates the whole dictionary: "*cache*" visits
         // about two million terms of a 6M-row TextBench segment to keep three of them. The literal
@@ -179,9 +187,6 @@ Status TermPattern::create(TermPatternKind kind, std::string_view pattern, TermP
             out->_text = longest_literal_run(pattern);
         }
         return Status::OK();
-    }
-    if (is_hyperscan_regexp_expensive(pattern)) {
-        return Status::Error<ErrorCode::INVALID_ARGUMENT, false>(HYPERSCAN_BOUNDED_REPEAT_ERROR);
     }
     const std::string terminated(pattern);
     hs_database_t* database = nullptr;
