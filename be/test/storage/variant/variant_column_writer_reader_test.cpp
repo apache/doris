@@ -5642,18 +5642,16 @@ TEST_F(VariantColumnWriterReaderTest, test_write_data_normal) {
     EXPECT_TRUE(st.ok()) << st.msg();
     EXPECT_TRUE(assert_cast<DefaultValueColumnIterator*>(it1.get()) != nullptr);
 
-    // 13. check statistics size == limit
+    // 13. Emulate a shard at its statistics limit. No entry matches the queried key10.
     auto& variant_stats = variant_column_reader->_statistics;
-    EXPECT_TRUE(variant_stats->sparse_column_non_null_size.size() <
-                variant_column_reader->_variant_sparse_column_statistics_size);
-    auto limit = variant_column_reader->_variant_sparse_column_statistics_size -
-                 variant_stats->sparse_column_non_null_size.size();
-    for (int i = 0; i < limit; ++i) {
-        std::string key = parent_column.name_lower_case() + ".key10" + std::to_string(i);
-        variant_stats->sparse_column_non_null_size[key] = 10000;
+    auto uncapped_stats = *variant_stats;
+    const size_t limit = variant_column_reader->_variant_sparse_column_statistics_size;
+    EXPECT_LT(variant_stats->max_sparse_shard_statistics_size, limit);
+    VariantStatisticsPB capped_shard;
+    for (size_t i = 0; i < limit; ++i) {
+        (*capped_shard.mutable_sparse_column_non_null_size())["key10" + std::to_string(i)] = 10000;
     }
-    EXPECT_TRUE(variant_stats->sparse_column_non_null_size.size() ==
-                variant_column_reader->_variant_sparse_column_statistics_size);
+    variant_stats->merge_sparse_from_pb(capped_shard);
     EXPECT_TRUE(variant_column_reader->is_exceeded_sparse_column_limit());
 
     ColumnIteratorUPtr it2;
@@ -5856,10 +5854,7 @@ TEST_F(VariantColumnWriterReaderTest, test_write_data_normal) {
         EXPECT_TRUE(sparse_dst->size() == 1);
     }
 
-    for (int i = 0; i < limit; ++i) {
-        std::string key = parent_column.name_lower_case() + ".key10" + std::to_string(i);
-        variant_stats->sparse_column_non_null_size.erase(key);
-    }
+    *variant_stats = std::move(uncapped_stats);
 
     // 18. check compacton sparse extract column
     ColumnIteratorUPtr it6;

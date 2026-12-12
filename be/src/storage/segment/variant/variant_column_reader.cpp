@@ -283,17 +283,19 @@ bool VariantColumnReader::is_exceeded_sparse_column_limit() const {
 }
 
 bool VariantColumnReader::_is_exceeded_sparse_column_limit_unlocked() const {
-    const bool exceeded_sparse_column_limit = !_statistics->sparse_column_non_null_size.empty() &&
-                                              _statistics->sparse_column_non_null_size.size() >=
-                                                      _variant_sparse_column_statistics_size;
+    // The writer applies the limit to each shard, so the merged path count can reach it
+    // even when every shard recorded all its paths.
+    const bool exceeded_sparse_column_limit =
+            !_capped_sparse_shards_are_complete &&
+            _statistics->has_capped_sparse_statistics(_variant_sparse_column_statistics_size);
     DBUG_EXECUTE_IF("exceeded_sparse_column_limit_must_be_false", {
         if (exceeded_sparse_column_limit) {
-            throw doris::Exception(
-                    ErrorCode::INTERNAL_ERROR,
-                    "exceeded_sparse_column_limit_must_be_false, sparse_column_non_null_size: {} : "
-                    " _variant_sparse_column_statistics_size: {}",
-                    _statistics->sparse_column_non_null_size.size(),
-                    _variant_sparse_column_statistics_size);
+            throw doris::Exception(ErrorCode::INTERNAL_ERROR,
+                                   "exceeded_sparse_column_limit_must_be_false, "
+                                   "max_sparse_shard_statistics_size: {} : "
+                                   " _variant_sparse_column_statistics_size: {}",
+                                   _statistics->max_sparse_shard_statistics_size,
+                                   _variant_sparse_column_statistics_size);
         }
     })
     return exceeded_sparse_column_limit;
@@ -997,16 +999,10 @@ Status VariantColumnReader::_build_read_plan(ReadPlan* plan, const TabletColumn&
         return Status::OK();
     }
 
-    // Check if path is prefix, example sparse columns path: a.b.c, a.b.e, access prefix: a.b.
-    // Or access root path. If sparse stats reached the configured limit, an exact sparse path can
-    // still have unrecorded sparse children such as a.b.c.
-    const bool has_prefix_path = _has_prefix_path_unlocked(relative_path, opt->stats, &opt->io_ctx);
-    const bool sparse_stats_may_have_unrecorded_children =
-            exceeded_sparse_column_limit && existed_in_sparse_column;
-    if (has_prefix_path || sparse_stats_may_have_unrecorded_children) {
-        // Example {"b" : {"c":456,"e":7.111}}
-        // b.c is sparse column, b.e is subcolumn, so b is both the prefix of sparse column and
-        // subcolumn
+    // At the statistics limit, even a materialized leaf 'a' can have an unrecorded sparse
+    // descendant 'a.child'. Reconstruct the subtree before considering a single leaf reader.
+    if (exceeded_sparse_column_limit ||
+        _has_prefix_path_unlocked(relative_path, opt->stats, &opt->io_ctx)) {
         plan->kind = ReadKind::HIERARCHICAL;
         plan->type = create_variant_storage_type(target_col);
         plan->relative_path = relative_path;
@@ -1067,18 +1063,6 @@ Status VariantColumnReader::_build_read_plan(ReadPlan* plan, const TabletColumn&
             plan->relative_path = relative_path;
             plan->binary_column_reader = std::move(reader);
             plan->binary_cache_key = std::move(cache_key);
-            return Status::OK();
-        }
-
-        if (exceeded_sparse_column_limit) {
-            // Sparse stats are truncated, so a missing exact sparse path does not prove that the
-            // path is absent. It may still be nested under a recorded sparse object.
-            plan->kind = ReadKind::HIERARCHICAL;
-            plan->type = create_variant_storage_type(target_col);
-            plan->relative_path = relative_path;
-            plan->node = node;
-            plan->root = root;
-            plan->needs_root_merge = _needs_root_nested_group_merge(relative_path);
             return Status::OK();
         }
 
@@ -1346,6 +1330,30 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
     std::map<uint32_t, std::shared_ptr<ColumnReader>> tmp_sparse_readers;
     std::map<uint32_t, std::shared_ptr<ColumnReader>> tmp_doc_value_readers;
 
+    bool capped_shards_complete = true;
+    auto merge_sparse_stats = [&](const ColumnMetaPB& column) {
+        const auto& stats = column.variant_statistics();
+        _statistics->merge_sparse_from_pb(stats);
+        if (!capped_shards_complete ||
+            static_cast<size_t>(stats.sparse_column_non_null_size_size()) <
+                    _variant_sparse_column_statistics_size) {
+            return;
+        }
+        // A shard at the cap may still have counted every key. The MAP key child records the
+        // number of persisted entries across all rows. Old footers can omit that count.
+        if (!column.has_variant_statistics() ||
+            column.type() != static_cast<int>(FieldType::OLAP_FIELD_TYPE_MAP) ||
+            column.children_columns_size() == 0 || !column.children_columns(0).has_num_rows()) {
+            capped_shards_complete = false;
+            return;
+        }
+        uint64_t counted_keys = 0;
+        for (const auto& [path, count] : stats.sparse_column_non_null_size()) {
+            counted_keys += count;
+        }
+        capped_shards_complete = counted_keys == column.children_columns(0).num_rows();
+    };
+
     // helper to handle sparse meta (single or bucket) from a ColumnMetaPB
     auto handle_sparse_meta = [&](const ColumnMetaPB& col, bool* handled) -> Status {
         *handled = false;
@@ -1367,7 +1375,7 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
                 // Always load sparse stats from the sparse column's own meta.
                 // This is the authoritative source; root stats may duplicate these
                 // but the sparse column meta is canonical.
-                _statistics->merge_sparse_from_pb(col.variant_statistics());
+                merge_sparse_stats(col);
             }
             std::shared_ptr<ColumnReader> single_reader;
             RETURN_IF_ERROR(ColumnReader::create(opts, col, footer->num_rows(), file_reader,
@@ -1391,7 +1399,7 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
             DCHECK(col.has_variant_statistics()) << col.DebugString();
             if (should_record_path_stats) {
                 // Additively merge per-bucket sparse stats into the unified statistics.
-                _statistics->merge_sparse_from_pb(col.variant_statistics());
+                merge_sparse_stats(col);
             }
             std::shared_ptr<ColumnReader> reader;
             RETURN_IF_ERROR(ColumnReader::create(opts, col, num_rows, file_reader, &reader));
@@ -1494,6 +1502,10 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
                         .file_column_type = DataTypeFactory::instance().create_data_type(column_pb),
                         .footer_ordinal = ordinal});
     }
+
+    _capped_sparse_shards_are_complete =
+            capped_shards_complete &&
+            _statistics->has_capped_sparse_statistics(_variant_sparse_column_statistics_size);
 
     // finalize bucket readers if any
     // Stats have already been merged additively as each bucket column was processed.
