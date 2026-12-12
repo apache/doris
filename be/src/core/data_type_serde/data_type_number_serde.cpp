@@ -606,6 +606,23 @@ public:
     Status consume(const uint8_t* values, size_t num_values, size_t value_width) override {
         _logical_values.clear();
         _conversion_nulls.clear();
+        if constexpr (DorisType == TYPE_INT || DorisType == TYPE_BIGINT) {
+            constexpr auto physical_type =
+                    DorisType == TYPE_INT ? ParquetPhysicalType::INT32 : ParquetPhysicalType::INT64;
+            constexpr int32_t bit_width = sizeof(DorisCppType) * 8;
+            const bool identical_logical_type = _context.logical_integer_bit_width <= 0 ||
+                                                (_context.logical_integer_is_signed &&
+                                                 _context.logical_integer_bit_width == bit_width);
+            if (_context.encoding == ParquetValueEncoding::PLAIN &&
+                _context.physical_type == physical_type && identical_logical_type &&
+                (_context.logical_type == ParquetLogicalType::NONE ||
+                 _context.logical_type == ParquetLogicalType::INTEGER)) {
+                // Matching signed carriers can be compared directly and cannot produce
+                // conversion NULLs. Keep annotated narrowing and unsigned values on SerDe.
+                DORIS_CHECK_EQ(value_width, sizeof(DorisCppType));
+                return _consumer.consume(values, num_values, value_width, nullptr);
+            }
+        }
         _conversion_nulls.resize_fill(num_values, 0);
         ParquetMaterializationState state;
         state.enable_strict_mode = _enable_strict_mode;
