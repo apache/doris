@@ -366,19 +366,15 @@ TEST_F(WorkloadGroupManagerTest, get_or_create_workload_group) {
 // and still remove the directory of a group the publish drops.
 TEST_F(WorkloadGroupManagerTest, cgroup_cleanup_keeps_directory_of_internal_normal_group) {
     auto normal = _wg_manager->get_or_create_workload_group({.id = 1, .name = "normal"});
-    normal->_cgroup_cpu_ctl = std::make_shared<CgroupV2CpuCtl>(1);
     const uint64_t fe_normal_wg_id = 1765432100001;
     ASSERT_EQ(_wg_manager->get_or_create_workload_group({.id = fe_normal_wg_id, .name = "normal"}),
               normal);
     ASSERT_EQ(normal->id(), fe_normal_wg_id);
     // FE no longer publishes this group and it runs no query, so the publish drops it.
     const uint64_t dropped_wg_id = 12345;
-    auto dropped =
-            _wg_manager->get_or_create_workload_group({.id = dropped_wg_id, .name = "dropped"});
-    dropped->_cgroup_cpu_ctl = std::make_shared<CgroupV2CpuCtl>(dropped_wg_id);
+    _wg_manager->get_or_create_workload_group({.id = dropped_wg_id, .name = "dropped"});
 
     // The directories are empty, so the cleanup removes any of them that it tries to remove.
-    // No controller has the id of published_dir: only the published ids keep it.
     const auto query_path = std::filesystem::absolute(_test_dir) / "cgroup" / "query";
     const auto normal_dir = query_path / "1";
     const auto published_dir = query_path / std::to_string(fe_normal_wg_id);

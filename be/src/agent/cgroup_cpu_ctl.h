@@ -47,10 +47,6 @@ public:
     // for log
     void get_cgroup_cpu_info(uint64_t* cpu_shares, int* cpu_hard_limit);
 
-    // The id of the workload group the controller was created for. It names the cgroup
-    // directory, which stays the same when the group takes another id later.
-    uint64_t wg_id() const { return _wg_id; }
-
     static void init_doris_cgroup_path();
 
     // Removes the workload group directories under the query path whose id is not in

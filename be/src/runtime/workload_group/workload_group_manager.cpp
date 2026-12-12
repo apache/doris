@@ -138,6 +138,8 @@ void WorkloadGroupMgr::reset_workload_group_id(std::string workload_group_name, 
     }
     if (wg_ptr) {
         _workload_groups.erase(old_wg_id);
+        // The group stays in the cgroup directory of the id it was created with, which
+        // delete_workload_group_by_ids() keeps only for the internal normal group.
         wg_ptr->set_id(new_id);
         _workload_groups[wg_ptr->id()] = wg_ptr;
         LOG(INFO) << "workload group's id changed, before: " << old_wg_id
@@ -193,11 +195,13 @@ void WorkloadGroupMgr::delete_workload_group_by_ids(std::set<uint64_t> used_wg_i
     // Using cgdelete has no such issue.
     {
         if (!config::doris_cgroup_cpu_path.empty()) {
+            // The BE creates the internal normal group as INTERNAL_NORMAL_WG_ID, and the group's
+            // threads join the directory of that id. They stay there after
+            // reset_workload_group_id() gives the group the id of FE's normal group, and FE never
+            // publishes INTERNAL_NORMAL_WG_ID, so keep that directory.
+            used_wg_id.insert(INTERNAL_NORMAL_WG_ID);
             std::lock_guard<std::shared_mutex> write_lock(_clear_cgroup_lock);
-            // Collect the ids under the lock: ids collected before another publish's cleanup can
-            // still include a group that publish dropped, and would keep the group's directory.
-            std::set<uint64_t> cgroup_ids_in_use = cgroup_ids_in_use_(used_wg_id);
-            Status ret = CgroupCpuCtl::delete_unused_cgroup_path(cgroup_ids_in_use);
+            Status ret = CgroupCpuCtl::delete_unused_cgroup_path(used_wg_id);
             if (!ret.ok()) {
                 LOG(WARNING) << "[topic_publish_wg]" << ret.to_string();
             }
@@ -209,27 +213,6 @@ void WorkloadGroupMgr::delete_workload_group_by_ids(std::set<uint64_t> used_wg_i
                   << time_cost_ms << " ms, deleted group size:" << deleted_task_groups.size()
                   << ", before wg size=" << old_wg_size << ", after wg size=" << new_wg_size;
     }
-}
-
-std::set<uint64_t> WorkloadGroupMgr::cgroup_ids_in_use_(std::set<uint64_t> published_wg_ids) {
-    // Read the controllers after releasing the map lock, as delete_workload_group_by_ids() does
-    // when it stops schedulers: a group holds its scheduler lock while its schedulers stop and
-    // wait for the tasks still running on them, and publishes need the map lock meanwhile to
-    // update the other groups.
-    std::vector<WorkloadGroupPtr> workload_groups;
-    {
-        std::shared_lock<std::shared_mutex> r_lock(_group_mutex);
-        workload_groups.reserve(_workload_groups.size());
-        for (const auto& [wg_id, wg] : _workload_groups) {
-            workload_groups.push_back(wg);
-        }
-    }
-    for (const auto& wg : workload_groups) {
-        if (auto cgroup_cpu_ctl = wg->get_cgroup_cpu_ctl_wptr().lock()) {
-            published_wg_ids.insert(cgroup_cpu_ctl->wg_id());
-        }
-    }
-    return published_wg_ids;
 }
 
 void WorkloadGroupMgr::do_sweep() {
