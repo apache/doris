@@ -2275,8 +2275,8 @@ int InstanceRecycler::abort_job_for_related_rowset(int64_t tablet_id, const std:
     } else {
         // clang-format off
         LOG(INFO) << "there is no job for related rowset, recheck recycle rowset before deletion"
-                  << ", instance_id=" << instance_id_ 
-                  << ", tablet_id=" << tablet_idx.tablet_id() 
+                  << ", instance_id=" << instance_id_
+                  << ", tablet_id=" << tablet_idx.tablet_id()
                   << ", job_id=" << job_id
                   << ", rowset_id=" << rowset_id;
         // clang-format on
@@ -3966,7 +3966,8 @@ int InstanceRecycler::delete_rowset_data(const RowsetMetaCloudPB& rs_meta_pb) {
         DeleteBitmapStorageType delete_bitmap_storage_type = DeleteBitmapStorageType::NOT_FOUND;
         std::vector<std::string> rowset_dbm_keys;
         if (decrement_delete_bitmap_packed_file_ref_counts(
-                    tablet_id, rowset_id, &delete_bitmap_storage_type, nullptr) != 0) {
+                    tablet_id, rowset_id, &delete_bitmap_storage_type, nullptr,
+                    rs_meta_pb.reference_instance_id()) != 0) {
             LOG_WARNING("failed to decrement delete bitmap packed file ref count")
                     .tag("instance_id", instance_id_)
                     .tag("tablet_id", tablet_id)
@@ -4224,19 +4225,24 @@ int InstanceRecycler::decrement_packed_file_ref_counts(const doris::RowsetMetaCl
 
 int InstanceRecycler::decrement_delete_bitmap_packed_file_ref_counts(
         int64_t tablet_id, const std::string& rowset_id, DeleteBitmapStorageType* out_storage_type,
-        std::vector<std::string>* keys) {
+        std::vector<std::string>* keys, std::string_view reference_instance_id) {
     TEST_SYNC_POINT("InstanceRecycler::decrement_delete_bitmap_packed_file_ref_counts");
     if (out_storage_type) {
         *out_storage_type = DeleteBitmapStorageType::NOT_FOUND;
     }
 
+    std::string_view target_instance_id =
+            reference_instance_id.empty() ? std::string_view(instance_id_) : reference_instance_id;
+
     // Get delete bitmap storage info from FDB
-    std::string dbm_key = versioned::meta_delete_bitmap_key({instance_id_, tablet_id, rowset_id});
+    std::string dbm_key =
+            versioned::meta_delete_bitmap_key({target_instance_id, tablet_id, rowset_id});
     std::unique_ptr<Transaction> txn;
     TxnErrorCode err = txn_kv_->create_txn(&txn);
     if (err != TxnErrorCode::TXN_OK) {
         LOG_WARNING("failed to create txn when getting delete bitmap storage")
                 .tag("instance_id", instance_id_)
+                .tag("ref_instance_id", target_instance_id)
                 .tag("tablet_id", tablet_id)
                 .tag("rowset_id", rowset_id)
                 .tag("err", err);
@@ -4249,6 +4255,7 @@ int InstanceRecycler::decrement_delete_bitmap_packed_file_ref_counts(
         // No delete bitmap for this rowset, nothing to do
         LOG_INFO("delete bitmap not found, skip packed file ref count decrement")
                 .tag("instance_id", instance_id_)
+                .tag("ref_instance_id", target_instance_id)
                 .tag("tablet_id", tablet_id)
                 .tag("rowset_id", rowset_id);
         return 0;
@@ -4302,6 +4309,7 @@ int InstanceRecycler::decrement_delete_bitmap_packed_file_ref_counts(
 
     LOG_INFO("decrementing delete bitmap packed file ref count")
             .tag("instance_id", instance_id_)
+            .tag("ref_instance_id", target_instance_id)
             .tag("tablet_id", tablet_id)
             .tag("rowset_id", rowset_id)
             .tag("packed_file_path", packed_file_path);
@@ -4313,18 +4321,20 @@ int InstanceRecycler::decrement_delete_bitmap_packed_file_ref_counts(
         if (err != TxnErrorCode::TXN_OK) {
             LOG_WARNING("failed to create txn for delete bitmap packed file update")
                     .tag("instance_id", instance_id_)
+                    .tag("ref_instance_id", target_instance_id)
                     .tag("tablet_id", tablet_id)
                     .tag("rowset_id", rowset_id)
                     .tag("err", err);
             return -1;
         }
 
-        std::string packed_key = packed_file_key({instance_id_, packed_file_path});
+        std::string packed_key = packed_file_key({target_instance_id, packed_file_path});
         std::string packed_val;
         err = update_txn->get(packed_key, &packed_val);
         if (err == TxnErrorCode::TXN_KEY_NOT_FOUND) {
             LOG_WARNING("packed file info not found for delete bitmap")
                     .tag("instance_id", instance_id_)
+                    .tag("ref_instance_id", target_instance_id)
                     .tag("tablet_id", tablet_id)
                     .tag("rowset_id", rowset_id)
                     .tag("packed_file_path", packed_file_path);
@@ -4638,7 +4648,8 @@ int InstanceRecycler::delete_rowset_data(
             std::vector<std::string> rowset_dbm_keys;
             if (decrement_delete_bitmap_packed_file_ref_counts(
                         tablet_id, rowset_id, &delete_bitmap_storage_type,
-                        delete_bitmap_key_groups ? &rowset_dbm_keys : nullptr) != 0) {
+                        delete_bitmap_key_groups ? &rowset_dbm_keys : nullptr,
+                        rs.reference_instance_id()) != 0) {
                 LOG_WARNING("failed to decrement delete bitmap packed file ref count")
                         .tag("instance_id", instance_id_)
                         .tag("tablet_id", tablet_id)
@@ -5285,9 +5296,9 @@ int InstanceRecycler::recycle_tablet(int64_t tablet_id, RecyclerMetricsContext& 
         if (should_delete_dbm == 1) {
             DeleteBitmapStorageType delete_bitmap_storage_type = DeleteBitmapStorageType::NOT_FOUND;
             std::vector<std::string> rowset_dbm_keys;
-            if (decrement_delete_bitmap_packed_file_ref_counts(tablet_id, rs_meta.rowset_id_v2(),
-                                                               &delete_bitmap_storage_type,
-                                                               nullptr) != 0) {
+            if (decrement_delete_bitmap_packed_file_ref_counts(
+                        tablet_id, rs_meta.rowset_id_v2(), &delete_bitmap_storage_type, nullptr,
+                        rs_meta.reference_instance_id()) != 0) {
                 LOG_WARNING("failed to decrement delete bitmap packed file ref count")
                         .tag("instance_id", instance_id_)
                         .tag("tablet_id", tablet_id)
@@ -5351,7 +5362,8 @@ int InstanceRecycler::recycle_tablet(int64_t tablet_id, RecyclerMetricsContext& 
             return -1;
         }
         if (decrement_delete_bitmap_packed_file_ref_counts(tablet_id, rs_meta.rowset_id_v2(),
-                                                           nullptr) != 0) {
+                                                           nullptr, nullptr,
+                                                           rs_meta.reference_instance_id()) != 0) {
             LOG_WARNING("failed to decrement delete bitmap packed file ref count")
                     .tag("instance_id", instance_id_)
                     .tag("tablet_id", tablet_id)
