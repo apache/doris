@@ -25,14 +25,18 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.datasource.hive.HMSCachedClient;
 import org.apache.doris.datasource.hive.HMSExternalCatalog;
+import org.apache.doris.datasource.hive.HMSExternalDatabase;
 import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.hive.HiveExternalMetaCache;
 import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
 import org.apache.doris.datasource.metacache.MetaCache;
 import org.apache.doris.datasource.operations.ExternalMetadataOps;
 import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
+import org.apache.doris.datasource.paimon.PaimonUtils;
 import org.apache.doris.datasource.property.metastore.AbstractPaimonProperties;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.nereids.exceptions.NotSupportedException;
@@ -46,14 +50,33 @@ import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.google.common.collect.ImmutableMap;
 import mockit.Mock;
 import mockit.MockUp;
+import org.apache.hadoop.hive.metastore.api.StorageDescriptor;
+import org.apache.paimon.catalog.FileSystemCatalog;
+import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.GenericRow;
+import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.schema.Schema;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.Table;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
+import org.apache.paimon.table.source.Split;
+import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -539,6 +562,102 @@ public class CatalogMgrTest {
         order.verify(cacheMgr).invalidateRowCountCache(catalogId);
         order.verify(catalog).modifyCatalogProps(newProperties);
         order.verify(cacheMgr).onCatalogOperationalContextChanged(catalogId);
+    }
+
+    @Test
+    void testHmsPartitionEventsRefreshWarmPaimonReads(@TempDir java.nio.file.Path warehouse) throws Exception {
+        CatalogMgr catalogMgr = new CatalogMgr();
+        HMSExternalCatalog catalog = Mockito.mock(HMSExternalCatalog.class);
+        HMSExternalDatabase db = Mockito.mock(HMSExternalDatabase.class);
+        HMSCachedClient client = Mockito.mock(HMSCachedClient.class);
+        long catalogId = 180L;
+        Mockito.when(catalog.getId()).thenReturn(catalogId);
+        Mockito.when(catalog.getName()).thenReturn("hms");
+        Mockito.when(catalog.getProperties()).thenReturn(Collections.singletonMap(
+                "meta.cache.paimon.snapshot.ttl-second", "600"));
+        Mockito.when(catalog.getExecutionAuthenticator()).thenReturn(new ExecutionAuthenticator() { });
+        Mockito.when(db.getFullName()).thenReturn("db");
+        Mockito.when(db.getRemoteName()).thenReturn("db");
+        Mockito.when(db.getId()).thenReturn(181L);
+        Mockito.when(db.getCatalog()).thenReturn(catalog);
+        Mockito.doReturn(db).when(catalog).getDbNullable("db");
+        Mockito.doReturn(db).when(catalog).getDbOrAnalysisException("db");
+        Mockito.doReturn(Optional.of(db)).when(catalog).getDb("db");
+        Mockito.when(catalog.getClient()).thenReturn(client);
+        org.apache.hadoop.hive.metastore.api.Table remote = new org.apache.hadoop.hive.metastore.api.Table();
+        StorageDescriptor formats = new StorageDescriptor();
+        formats.setInputFormat("org.apache.paimon.hive.mapred.PaimonInputFormat");
+        formats.setOutputFormat("org.apache.paimon.hive.mapred.PaimonOutputFormat");
+        remote.setSd(formats);
+        Mockito.when(client.getTable("db", "events")).thenReturn(remote);
+        HMSExternalTable hmsTable = new HMSExternalTable(182L, "events", "events", catalog, db);
+        Mockito.when(db.getTableNullable("events")).thenReturn(hmsTable);
+        Mockito.when(db.getTable("events")).thenReturn(Optional.of(hmsTable));
+        addNamedCatalog(catalogMgr, catalog);
+
+        Env env = Mockito.mock(Env.class);
+        ExternalMetaCacheMgr cacheMgr = new ExternalMetaCacheMgr(true);
+        Mockito.when(env.getCatalogMgr()).thenReturn(catalogMgr);
+        Mockito.when(env.getExtMetaCacheMgr()).thenReturn(cacheMgr);
+        Identifier table = Identifier.create("db", "events");
+
+        try (FileSystemCatalog storage = new FileSystemCatalog(LocalFileIO.create(), new Path(warehouse.toUri()));
+                MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            try {
+                storage.createDatabase("db", false);
+                storage.createTable(table, Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("part", DataTypes.INT())
+                        .partitionKeys("part")
+                        .option("metastore.partitioned-table", "true")
+                        .build(), false);
+                Mockito.when(catalog.reloadPaimonTable(Mockito.any())).thenAnswer(call -> storage.getTable(table));
+                appendPaimonRow((FileStoreTable) storage.getTable(table), 1, 1);
+                ExternalTable reader = hmsTable.getReadTable();
+                Assertions.assertEquals(Collections.singletonList(1), readLatestPaimonIds(reader));
+
+                appendPaimonRow((FileStoreTable) storage.getTable(table), 2, 2);
+                Assertions.assertEquals(Collections.singletonList(1), readLatestPaimonIds(reader));
+                catalogMgr.addExternalPartitions("hms", "db", "events", Collections.singletonList("part=2"), 1, false);
+                Assertions.assertEquals(Arrays.asList(1, 2), readLatestPaimonIds(reader));
+
+                appendPaimonRow((FileStoreTable) storage.getTable(table), 3, 2);
+                new RefreshManager().refreshPartitions(
+                        "hms", "db", "events", Collections.singletonList("part=2"), 2, false);
+                Assertions.assertEquals(Arrays.asList(1, 2, 3), readLatestPaimonIds(reader));
+
+                try (BatchTableCommit commit = ((FileStoreTable) storage.getTable(table))
+                        .newBatchWriteBuilder().newCommit()) {
+                    commit.truncatePartitions(Collections.singletonList(Collections.singletonMap("part", "2")));
+                }
+                catalogMgr.dropExternalPartitions(
+                        "hms", "db", "events", Collections.singletonList("part=2"), 3, false);
+                Assertions.assertEquals(Collections.singletonList(1), readLatestPaimonIds(reader));
+            } finally {
+                cacheMgr.removeCatalog(catalogId);
+            }
+        }
+    }
+
+    private static void appendPaimonRow(FileStoreTable table, int id, int part) throws Exception {
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+            write.write(GenericRow.of(id, part));
+            commit.commit(write.prepareCommit());
+        }
+    }
+
+    private static List<Integer> readLatestPaimonIds(ExternalTable reader) throws Exception {
+        Table snapshot = PaimonUtils.getLatestSnapshotCacheValue(reader).getSnapshot().getTable();
+        List<Integer> ids = new ArrayList<>();
+        for (Split split : snapshot.newReadBuilder().newScan().plan().splits()) {
+            try (RecordReader<InternalRow> rows = snapshot.newReadBuilder().newRead().createReader(split)) {
+                rows.forEachRemaining(row -> ids.add(row.getInt(0)));
+            }
+        }
+        Collections.sort(ids);
+        return ids;
     }
 
     @Test
