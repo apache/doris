@@ -131,14 +131,15 @@ be/output/lib/benchmark_test \
   --benchmark_out_format=json
 ```
 
-The projected integer filter cases apply two predicates to different PLAIN INT32 or INT64
-columns. Both predicate columns are returned alongside a lazy payload column. The cases use
-deterministic fragmented matches, 10% or 50% per-predicate selectivity, and 0% or 10% input NULLs.
-The reader validates fixture encodings and the selected row count outside the timed scan.
+The projected fixed-width filter cases apply two predicates to different PLAIN columns of
+the same type (INT32, INT64, FLOAT, or DOUBLE). Both predicate columns are returned alongside a
+lazy payload column. The cases use deterministic fragmented matches, 10% or 50% per-predicate
+selectivity, and 0% or 10% input NULLs.
+The reader validates fixture encodings, selected row count, and projected values outside the timed scan.
 
 ```shell
 be/output/lib/benchmark_test \
-  --benchmark_filter='^ParquetReader/projected_integer_filters/' \
+  --benchmark_filter='^ParquetReader/projected_fixed_width_filters/' \
   --benchmark_min_time=1s \
   --benchmark_repetitions=10
 ```

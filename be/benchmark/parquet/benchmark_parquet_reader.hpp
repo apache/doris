@@ -56,6 +56,7 @@
 #include "runtime/runtime_state.h"
 #include "storage/index/zone_map/zonemap_eval_context.h"
 #include "storage/index/zone_map/zonemap_filter_result.h"
+#include "util/unaligned.h"
 
 namespace doris::parquet_benchmark {
 namespace reader_detail {
@@ -123,7 +124,9 @@ inline std::shared_ptr<arrow::Array> build_value_array(const ReaderScenario& sce
     case ValueType::INT64:
         return build_numeric_array<arrow::Int64Builder, int64_t>(scenario, stride);
     case ValueType::FLOAT:
-        return build_numeric_array<arrow::FloatBuilder, float>(scenario);
+        return build_numeric_array<arrow::FloatBuilder, float>(scenario, stride);
+    case ValueType::DOUBLE:
+        return build_numeric_array<arrow::DoubleBuilder, double>(scenario, stride);
     case ValueType::BYTE_ARRAY:
         return build_string_array(scenario.null_percent, scenario.null_pattern);
     default:
@@ -139,6 +142,8 @@ inline std::shared_ptr<arrow::DataType> arrow_value_type(ValueType value_type) {
         return arrow::int64();
     case ValueType::FLOAT:
         return arrow::float32();
+    case ValueType::DOUBLE:
+        return arrow::float64();
     case ValueType::BYTE_ARRAY:
         return arrow::utf8();
     default:
@@ -165,8 +170,8 @@ inline ::parquet::Encoding::type file_encoding(Encoding encoding) {
 }
 
 inline std::string fixture_name(const ReaderScenario& scenario) {
-    if (scenario.operation == ReaderOperation::PROJECTED_INTEGER_FILTERS) {
-        return "projected_integer_filters_v1_" + to_string(scenario.value_type) + "_null" +
+    if (scenario.operation == ReaderOperation::PROJECTED_FIXED_WIDTH_FILTERS) {
+        return "projected_fixed_width_filters_v1_" + to_string(scenario.value_type) + "_null" +
                std::to_string(scenario.null_percent) + ".parquet";
     }
     if (scenario.null_layout != NullLayout::ORIGINAL) {
@@ -195,7 +200,7 @@ inline void verify_fixture_encoding(const std::filesystem::path& path,
         for (int column = 0; column < metadata->num_columns(); ++column) {
             const auto encodings = metadata->RowGroup(row_group)->ColumnChunk(column)->encodings();
             const bool unexpected_encoding =
-                    scenario.operation == ReaderOperation::PROJECTED_INTEGER_FILTERS &&
+                    scenario.operation == ReaderOperation::PROJECTED_FIXED_WIDTH_FILTERS &&
                     std::ranges::any_of(encodings, [](const auto encoding) {
                         return encoding != ::parquet::Encoding::PLAIN &&
                                encoding != ::parquet::Encoding::RLE;
@@ -225,7 +230,7 @@ inline std::filesystem::path ensure_fixture(const ReaderScenario& scenario) {
     std::filesystem::remove(temporary_path);
     const auto values = build_value_array(scenario);
     const auto second_predicate_values =
-            scenario.operation == ReaderOperation::PROJECTED_INTEGER_FILTERS
+            scenario.operation == ReaderOperation::PROJECTED_FIXED_WIDTH_FILTERS
                     ? build_value_array(scenario, SECOND_PREDICATE_VALUE_STRIDE)
                     : values;
     std::vector<std::shared_ptr<arrow::Field>> fields;
@@ -391,6 +396,14 @@ inline VExprSPtr make_reader_literal(const ReaderScenario& scenario, const DataT
         return VLiteral::create_shared(
                 remove_nullable(type),
                 Field::create_field<TYPE_BIGINT>(scenario.selectivity_percent));
+    case ValueType::FLOAT:
+        return VLiteral::create_shared(
+                remove_nullable(type),
+                Field::create_field<TYPE_FLOAT>(scenario.selectivity_percent));
+    case ValueType::DOUBLE:
+        return VLiteral::create_shared(
+                remove_nullable(type),
+                Field::create_field<TYPE_DOUBLE>(scenario.selectivity_percent));
     case ValueType::BYTE_ARRAY:
         return VLiteral::create_shared(
                 remove_nullable(type),
@@ -469,7 +482,7 @@ inline std::unique_ptr<ReaderSession> open_reader(const std::filesystem::path& p
             throw_if_error(request_builder.add_non_predicate_column(format::LocalColumnId(column)));
         }
     } else if (scenario.operation == ReaderOperation::PREDICATE_SCAN ||
-               scenario.operation == ReaderOperation::PROJECTED_INTEGER_FILTERS) {
+               scenario.operation == ReaderOperation::PROJECTED_FIXED_WIDTH_FILTERS) {
         const auto add_predicate = [&](int column) {
             const auto column_id = format::LocalColumnId(column);
             throw_if_error(request_builder.add_predicate_column(column_id));
@@ -486,7 +499,7 @@ inline std::unique_ptr<ReaderSession> open_reader(const std::filesystem::path& p
             session->opened_conjuncts.push_back(std::move(context));
         };
         add_predicate(scenario.predicate_position);
-        if (scenario.operation == ReaderOperation::PROJECTED_INTEGER_FILTERS) {
+        if (scenario.operation == ReaderOperation::PROJECTED_FIXED_WIDTH_FILTERS) {
             add_predicate(1);
         }
         if (scenario.projection == Projection::PREDICATE_ONLY) {
@@ -582,7 +595,7 @@ inline int projected_columns(const ReaderScenario& scenario) {
     if (scenario.operation == ReaderOperation::COMPLEX_RESIDUAL_SCAN) {
         return 4;
     }
-    if (scenario.operation == ReaderOperation::PROJECTED_INTEGER_FILTERS) {
+    if (scenario.operation == ReaderOperation::PROJECTED_FIXED_WIDTH_FILTERS) {
         return 3;
     }
     return std::min(2, scenario.schema_width);
@@ -594,6 +607,10 @@ inline size_t value_width(const ReaderScenario& scenario) {
         return sizeof(int32_t);
     case ValueType::INT64:
         return sizeof(int64_t);
+    case ValueType::FLOAT:
+        return sizeof(float);
+    case ValueType::DOUBLE:
+        return sizeof(double);
     case ValueType::BYTE_ARRAY:
         return 3;
     default:
@@ -601,28 +618,76 @@ inline size_t value_width(const ReaderScenario& scenario) {
     }
 }
 
-inline void verify_projected_integer_filters(const std::filesystem::path& fixture,
-                                             const ReaderScenario& scenario) {
+template <typename T>
+void verify_projected_values(ReaderSession* session, const ReaderScenario& scenario) {
     const auto upper_bound = static_cast<size_t>(scenario.selectivity_percent);
-    size_t expected = 0;
-    for (size_t row = 0; row < READER_ROWS; ++row) {
-        expected += !is_null_row(row, scenario) && row % 100 < upper_bound &&
-                    (row * SECOND_PREDICATE_VALUE_STRIDE) % 100 < upper_bound;
+    std::vector<std::array<T, 3>> expected;
+    for (size_t source_row = 0; source_row < READER_ROWS; ++source_row) {
+        const size_t first = source_row % 100;
+        const size_t second = (source_row * SECOND_PREDICATE_VALUE_STRIDE) % 100;
+        if (!is_null_row(source_row, scenario) && first < upper_bound && second < upper_bound) {
+            expected.push_back(
+                    {static_cast<T>(first), static_cast<T>(second), static_cast<T>(first)});
+        }
     }
+    bool eof = false;
+    size_t position = 0;
+    while (!eof) {
+        auto block = make_block(session->schema);
+        size_t rows = 0;
+        throw_if_error(session->reader->get_block(&block, &rows, &eof));
+        if (rows > expected.size() - position) {
+            throw std::runtime_error("projected fixed-width filter returned too many rows");
+        }
+        for (size_t row = 0; row < rows; ++row, ++position) {
+            for (size_t column = 0; column < expected[position].size(); ++column) {
+                const auto& values = *block.get_by_position(column).column;
+                if (values.is_null_at(row)) {
+                    throw std::runtime_error(
+                            "projected fixed-width filter returned an unexpected NULL");
+                }
+                const auto value = values.get_data_at(row);
+                if (value.size != sizeof(T) ||
+                    unaligned_load<T>(value.data) != expected[position][column]) {
+                    throw std::runtime_error(
+                            "projected fixed-width filter returned an unexpected value");
+                }
+            }
+        }
+    }
+    if (position != expected.size()) {
+        throw std::runtime_error("projected fixed-width filter returned too few rows");
+    }
+}
+
+inline void verify_projected_fixed_width_filters(const std::filesystem::path& fixture,
+                                                 const ReaderScenario& scenario) {
     auto session = open_reader(fixture, scenario);
-    const auto actual = scan_reader(session.get(), scenario);
-    throw_if_error(session->reader->close());
-    if (actual != expected) {
-        throw std::runtime_error("projected integer filter benchmark returned unexpected rows");
+    switch (scenario.value_type) {
+    case ValueType::INT32:
+        verify_projected_values<int32_t>(session.get(), scenario);
+        break;
+    case ValueType::INT64:
+        verify_projected_values<int64_t>(session.get(), scenario);
+        break;
+    case ValueType::FLOAT:
+        verify_projected_values<float>(session.get(), scenario);
+        break;
+    case ValueType::DOUBLE:
+        verify_projected_values<double>(session.get(), scenario);
+        break;
+    default:
+        throw std::logic_error("unsupported fixed-width filter benchmark value type");
     }
+    throw_if_error(session->reader->close());
 }
 
 inline void run_reader(benchmark::State& state, ReaderScenario scenario) {
     std::filesystem::path fixture;
     try {
         fixture = ensure_fixture(scenario);
-        if (scenario.operation == ReaderOperation::PROJECTED_INTEGER_FILTERS) {
-            verify_projected_integer_filters(fixture, scenario);
+        if (scenario.operation == ReaderOperation::PROJECTED_FIXED_WIDTH_FILTERS) {
+            verify_projected_fixed_width_filters(fixture, scenario);
         }
         size_t selected_rows = 0;
         for (auto _ : state) {

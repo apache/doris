@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <type_traits>
 #include <utility>
 
 #include "common/compiler_util.h" // IWYU pragma: keep
@@ -50,6 +51,7 @@
 #include "util/bit_util.h"
 #include "util/block_compression.h"
 #include "util/cpu_info.h"
+#include "util/simd/bits.h"
 #include "util/simd/parquet_kernels.h"
 #include "util/unaligned.h"
 
@@ -563,7 +565,7 @@ Status decode_selected_non_null_values(IColumn& column, const DataTypeSerDe& ser
                                 state);
 }
 
-template <typename Visitor>
+template <bool FIXED_WIDTH_ONLY = false, typename Visitor>
 bool visit_nullable_expandable_column(IColumn& column, Visitor&& visitor) {
 #define VISIT_COLUMN(TYPE)                                   \
     if (auto* typed = check_and_get_column<TYPE>(&column)) { \
@@ -596,10 +598,12 @@ bool visit_nullable_expandable_column(IColumn& column, Visitor&& visitor) {
     VISIT_COLUMN(ColumnDecimal128V2)
     VISIT_COLUMN(ColumnDecimal128V3)
     VISIT_COLUMN(ColumnDecimal256)
-    VISIT_COLUMN(ColumnString)
-    VISIT_COLUMN(ColumnString64)
-    VISIT_COLUMN(ColumnVarbinary)
-    VISIT_COLUMN(ColumnDictI32)
+    if constexpr (!FIXED_WIDTH_ONLY) {
+        VISIT_COLUMN(ColumnString)
+        VISIT_COLUMN(ColumnString64)
+        VISIT_COLUMN(ColumnVarbinary)
+        VISIT_COLUMN(ColumnDictI32)
+    }
 #undef VISIT_COLUMN
     return false;
 }
@@ -781,29 +785,68 @@ Status decode_prepared_nullable_values(IColumn& column, const DataTypeSerDe& ser
 }
 
 template <typename ColumnType>
-bool append_selected_fixed_values(IColumn& projected, const uint8_t* values, size_t num_values,
-                                  const uint8_t* matches) {
+void append_fixed_width_matches(ColumnType& column, ColumnNullable* nullable, const uint8_t* values,
+                                size_t num_values, const uint8_t* matches) {
+    using ValueType = typename ColumnType::value_type;
+    auto& output = column.get_data();
+    const size_t survivors =
+            num_values - simd::count_zero_num(reinterpret_cast<const int8_t*>(matches), num_values);
+    if (survivors == 0) {
+        return;
+    }
+    const size_t old_size = output.size();
+    const size_t output_end = old_size + survivors;
+    output.resize(output_end);
+    if (survivors == num_values) {
+        std::memcpy(output.data() + old_size, values, survivors * sizeof(ValueType));
+    } else {
+        size_t next = old_size;
+        // The counted survivors bound the output. Once the last survivor is written, skip
+        // the rejected tail so tentative stores cannot write past the sized column.
+        for (size_t row = 0; next < output_end; ++row) {
+            output[next] = unaligned_load<ValueType>(values + row * sizeof(ValueType));
+            next += matches[row] != 0;
+        }
+    }
+    if (nullable != nullptr) {
+        nullable->push_false_to_nullmap(survivors);
+    }
+}
+
+template <typename ColumnType>
+bool try_append_fixed_width_matches(IColumn& projected, const uint8_t* values, size_t num_values,
+                                    const uint8_t* matches) {
     auto* nullable = check_and_get_column<ColumnNullable>(&projected);
     auto* column = check_and_get_column<ColumnType>(
             nullable == nullptr ? &projected : &nullable->get_nested_column());
     if (column == nullptr) {
         return false;
     }
-    using ValueType = typename ColumnType::value_type;
-    auto& output = column->get_data();
-    const size_t old_size = output.size();
-    output.resize(old_size + num_values);
-    size_t next = old_size;
-    // A rejected value's tentative write is overwritten by the next survivor or trimmed.
-    for (size_t row = 0; row < num_values; ++row) {
-        output[next] = unaligned_load<ValueType>(values + row * sizeof(ValueType));
-        next += matches[row] != 0;
-    }
-    output.resize(next);
-    if (nullable != nullptr) {
-        nullable->push_false_to_nullmap(next - old_size);
-    }
+    append_fixed_width_matches(*column, nullable, values, num_values, matches);
     return true;
+}
+
+// Keep broad type dispatch out of the integer predicate loop.
+bool NO_INLINE append_other_fixed_width_matches(IColumn& projected, const uint8_t* values,
+                                                size_t num_values, size_t value_width,
+                                                const uint8_t* matches) {
+    auto* nullable = check_and_get_column<ColumnNullable>(&projected);
+    IColumn& nested = nullable == nullptr ? projected : nullable->get_nested_column();
+    bool appended = false;
+    visit_nullable_expandable_column<true>(nested, [&](auto& column) {
+        using ColumnType = std::remove_reference_t<decltype(column)>;
+        using ValueType = typename ColumnType::value_type;
+        // Tentative writes are cheap for word-sized values. Larger values use the contiguous
+        // run fallback, which copies only survivors.
+        if constexpr (std::is_trivially_copyable_v<ValueType> &&
+                      sizeof(ValueType) <= sizeof(uint64_t)) {
+            if (value_width == sizeof(ValueType)) {
+                append_fixed_width_matches(column, nullable, values, num_values, matches);
+                appended = true;
+            }
+        }
+    });
+    return appended;
 }
 
 class FixedWidthPredicateConsumer final : public ParquetFixedValueConsumer,
@@ -851,12 +894,15 @@ public:
         }
         if (_projected_column != nullptr) {
             const uint8_t* matches = _matches->data() + old_size;
-            if (num_values != 0 && ((value_width == sizeof(int32_t) &&
-                                     append_selected_fixed_values<ColumnInt32>(
-                                             *_projected_column, values, num_values, matches)) ||
-                                    (value_width == sizeof(int64_t) &&
-                                     append_selected_fixed_values<ColumnInt64>(
-                                             *_projected_column, values, num_values, matches)))) {
+            if (num_values != 0 &&
+                ((value_width == sizeof(int32_t) &&
+                  try_append_fixed_width_matches<ColumnInt32>(*_projected_column, values,
+                                                              num_values, matches)) ||
+                 (value_width == sizeof(int64_t) &&
+                  try_append_fixed_width_matches<ColumnInt64>(*_projected_column, values,
+                                                              num_values, matches)) ||
+                 append_other_fixed_width_matches(*_projected_column, values, num_values,
+                                                  value_width, matches))) {
                 return Status::OK();
             }
             size_t row = 0;
