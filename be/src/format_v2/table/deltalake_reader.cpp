@@ -19,6 +19,9 @@
 
 #include <algorithm>
 
+#include "core/column/column_nullable.h"
+#include "core/column/column_struct.h"
+#include "core/column/column_vector.h"
 #include "format/table/deletion_vector_reader.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/parquet/parquet_reader.h"
@@ -211,6 +214,62 @@ void DeltaReader::configure_mapper_options(TableColumnMapperOptions* options) co
 Status DeltaReader::customize_file_scan_request(FileScanRequest* file_request) {
     RETURN_IF_ERROR(TableReader::customize_file_scan_request(file_request));
     file_request->variant_schema_overrides = _variant_schema_overrides;
+    _row_id_output.reset();
+    const auto& delta = _current_file_range_desc.table_format_params.deltalake_params;
+    if (!delta.__isset.original_file_path) {
+        if (_current_file_range_desc.table_format_params.table_format_type == "deltalake_delete") {
+            return Status::InvalidArgument("Missing Delta DELETE log path for {}",
+                                           _current_file_range_desc.path);
+        }
+        return Status::OK();
+    }
+    const auto& mappings = _data_reader.column_mapper->mappings();
+    for (size_t i = 0; i < mappings.size(); ++i) {
+        if (mappings[i].virtual_column_type == TableVirtualColumnType::ICEBERG_ROWID) {
+            _row_id_output = i;
+            break;
+        }
+    }
+    if (!_row_id_output || delta.original_file_path.empty()) {
+        return Status::InvalidArgument("Invalid Delta DELETE row locator for {}",
+                                       _current_file_range_desc.path);
+    }
+    // A DV predicate may already own this file-local column. Reuse its position so that
+    // physical offsets survive row-group pruning, page skipping and the deletion filter.
+    const auto position = LocalColumnId(ROW_POSITION_COLUMN_ID);
+    _append_file_scan_column(file_request, position, &file_request->non_predicate_columns);
+    _position_in_file_block = file_request->local_positions.at(position).value();
+    return Status::OK();
+}
+
+Status DeltaReader::materialize_virtual_columns(Block* block) {
+    if (!_row_id_output) {
+        return Status::OK();
+    }
+    const auto& positions = assert_cast<const ColumnInt64&>(
+            *_data_reader.block_template.get_by_position(_position_in_file_block).column);
+    const size_t rows = block->rows();
+    DORIS_CHECK(positions.size() == rows);
+    auto column = block->get_by_position(*_row_id_output).type->create_column();
+    auto* nullable = check_and_get_column<ColumnNullable>(column.get());
+    auto& row_id = assert_cast<ColumnStruct&>(nullable != nullptr ? nullable->get_nested_column()
+                                                                  : *column);
+    DORIS_CHECK(row_id.tuple_size() == 2);
+    const auto& path =
+            _current_file_range_desc.table_format_params.deltalake_params.original_file_path;
+    auto& files = row_id.get_column(0);
+    auto& offsets = row_id.get_column(1);
+    files.reserve(rows);
+    offsets.reserve(rows);
+    for (size_t i = 0; i < rows; ++i) {
+        files.insert_data(path.data(), path.size());
+        const int64_t offset = positions.get_element(i);
+        offsets.insert_data(reinterpret_cast<const char*>(&offset), sizeof(offset));
+    }
+    if (nullable != nullptr) {
+        nullable->get_null_map_data().resize_fill(rows, 0);
+    }
+    block->replace_by_position(*_row_id_output, std::move(column));
     return Status::OK();
 }
 

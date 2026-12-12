@@ -33,6 +33,7 @@ import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.handle.NamedColumnHandle;
+import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion;
@@ -101,6 +102,18 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
     @Override
     public ConnectorTransaction beginTransaction(ConnectorSession session) {
         return new DeltaLakeConnectorTransaction(session.allocateTransactionId(), runtime, session.getQueryId());
+    }
+
+    @Override
+    public void validateRowLevelDmlMode(ConnectorSession session, ConnectorTableHandle handle,
+            WriteOperation operation) {
+        DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle;
+        if (operation != WriteOperation.DELETE || table.kind() != DeltaLakeTableKind.DATA || table.isTimeTravel()) {
+            throw new DorisConnectorException("Delta Lake only supports DELETE on a current data table");
+        }
+        Snapshot base = DeltaLakeWritePlanProvider.pinnedSnapshot(session, table, runtime, metaCache);
+        DeltaKernelCompat.validateDelete(base, properties.getCatalogType());
+        DeltaLakeStatementScope.beginDelete(session, table, runtime, base);
     }
 
     @Override
@@ -381,6 +394,11 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
         Map<String, ConnectorColumnHandle> columns = new LinkedHashMap<>();
         for (ConnectorColumn column : getTableSchema(session, handle).getColumns()) {
             columns.put(column.getName(), new NamedColumnHandle(column.getName()));
+        }
+        DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle;
+        DeltaLakeDeleteScan scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
+        if (scan != null && scan.owns(session, table)) {
+            columns.put(DeltaLakeDeleteScan.ROW_ID, DeltaLakeDeleteScan.Locator.INSTANCE);
         }
         return columns;
     }

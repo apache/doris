@@ -38,13 +38,15 @@ TEST(FileScanOperatorDeltaLakeTest, DispatchesNativeReaderRegardlessOfDeprecated
         FileScannerV2 scanner(&state, &profile, nullptr);
         scanner._params = &params;
         TTableFormatFileDesc table;
-        table.__set_table_format_type("deltalake");
-        TFileRangeDesc range;
-        range.__set_table_format_params(table);
-        std::unique_ptr<format::TableReader> reader;
-        ASSERT_TRUE(validate_file_scan_support(params, &range).ok());
-        ASSERT_TRUE(scanner._create_table_reader_for_format(range, &reader).ok());
-        EXPECT_NE(dynamic_cast<format::deltalake::DeltaReader*>(reader.get()), nullptr);
+        for (const auto* name : {"deltalake", "deltalake_delete"}) {
+            table.__set_table_format_type(name);
+            TFileRangeDesc range;
+            range.__set_table_format_params(table);
+            std::unique_ptr<format::TableReader> reader;
+            ASSERT_TRUE(validate_file_scan_support(params, &range).ok());
+            ASSERT_TRUE(scanner._create_table_reader_for_format(range, &reader).ok());
+            EXPECT_NE(dynamic_cast<format::deltalake::DeltaReader*>(reader.get()), nullptr);
+        }
     }
 }
 
@@ -55,6 +57,8 @@ TEST(FileScanOperatorDeltaLakeTest, MissingSnapshotFilesFailEvenWhenDirectoryRea
     range.__set_table_format_params(table);
     EXPECT_FALSE(can_ignore_not_found_file(range, true));
     EXPECT_FALSE(can_ignore_not_found_file(range, false));
+    range.table_format_params.__set_table_format_type("deltalake_delete");
+    EXPECT_FALSE(can_ignore_not_found_file(range, true));
 }
 
 } // namespace doris

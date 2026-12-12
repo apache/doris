@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "common/config.h"
+#include "common/consts.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/column/column_array.h"
@@ -256,6 +257,38 @@ protected:
                 }
             }
         }
+    }
+
+    void project_position() {
+        auto column = typed_column(
+                -1, BeConsts::ICEBERG_ROWID_COL,
+                std::make_shared<DataTypeStruct>(DataTypes {std::make_shared<DataTypeString>(),
+                                                            std::make_shared<DataTypeInt64>()},
+                                                 Strings {"file_path", "row_position"}));
+        column.is_synthesized = true;
+        columns = {column};
+    }
+
+    void check_positions(deltalake::DeltaReader& reader, const std::string& log_path,
+                         const std::vector<int64_t>& expected) {
+        std::vector<int64_t> positions;
+        bool eos = false;
+        while (!eos) {
+            Block block;
+            block.insert({columns[0].type->create_column(), columns[0].type, columns[0].name});
+            auto status = reader.get_block(&block, &eos);
+            ASSERT_TRUE(status.ok()) << status;
+            const auto& output =
+                    assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+            const auto& tuple = assert_cast<const ColumnStruct&>(output.get_nested_column());
+            const auto offsets = remove_nullable(tuple.get_column_ptr(1));
+            for (size_t i = 0; i < block.rows(); ++i) {
+                ASSERT_FALSE(output.is_null_at(i));
+                EXPECT_EQ(log_path, tuple.get_column(0).get_data_at(i).to_string());
+                positions.push_back(offsets->get_int(i));
+            }
+        }
+        EXPECT_EQ(expected, positions);
     }
 
     RuntimeProfile profile {"delta_test"};
@@ -666,6 +699,59 @@ TEST_F(DeltaReaderTest, DeletionVectorsUseFileGlobalPositionsAcrossByteRanges) {
         read(&reader, &changed_ids);
     }
     EXPECT_EQ(changed_ids, (std::vector<std::optional<int64_t>> {7, 14}));
+    ASSERT_TRUE(reader.close().ok());
+
+    // A position-only DELETE does not read a user column to carry row counts.
+    project_position();
+    deltalake::DeltaReader target;
+    ASSERT_TRUE(init(&target).ok());
+    target.set_batch_size(2);
+    for (int group = metadata->num_row_groups() - 1; group >= 0; --group) {
+        const auto chunk = metadata->RowGroup(group)->ColumnChunk(0);
+        auto params = table_params(disk_dv(2));
+        params.__set_table_format_type("deltalake_delete");
+        const std::string log_path = "p=a%2Fb/part%20one.parquet";
+        params.deltalake_params.__set_original_file_path(log_path);
+        auto options = split(params, path.c_str());
+        options.current_range.__set_start_offset(chunk->data_page_offset());
+        options.current_range.__set_size(chunk->total_compressed_size());
+        ASSERT_TRUE(target.prepare_split(options).ok());
+        std::vector<int64_t> expected;
+        for (int64_t id = 5 * group; id < 5 * (group + 1); ++id) {
+            if (id != 0 && id != 7 && id != 14) {
+                expected.push_back(id);
+            }
+        }
+        check_positions(target, log_path, expected);
+    }
+    ASSERT_TRUE(target.close().ok());
+}
+
+TEST_F(DeltaReaderTest, DeleteLocatorRequiresLogPathAndResetsAcrossFiles) {
+    project_position();
+    deltalake::DeltaReader reader;
+    ASSERT_TRUE(init(&reader).ok());
+    reader.set_batch_size(3);
+    std::vector<int64_t> expected(50);
+    std::iota(expected.begin(), expected.end(), 0);
+    for (const auto* log_path : {"p=a%20b/one.parquet", "p=a%2520b/two.parquet"}) {
+        auto params = table_params();
+        params.__set_table_format_type("deltalake_delete");
+        params.deltalake_params.__set_original_file_path(log_path);
+        ASSERT_TRUE(reader.prepare_split(split(params)).ok());
+        check_positions(reader, log_path, expected);
+    }
+    auto bad = table_params();
+    bad.__set_table_format_type("deltalake_delete");
+    auto status = reader.prepare_split(split(bad));
+    if (status.ok()) {
+        bool eos = false;
+        Block block;
+        block.insert({columns[0].type->create_column(), columns[0].type, columns[0].name});
+        status = reader.get_block(&block, &eos);
+    }
+    EXPECT_NE(status.to_string().find("Missing Delta DELETE log path"), std::string::npos)
+            << status;
     ASSERT_TRUE(reader.close().ok());
 }
 

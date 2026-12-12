@@ -42,6 +42,7 @@ final class DeltaLakeStatementScope {
     static final String DATA_SNAPSHOT_NAMESPACE = "deltalake.data-snapshot";
     static final String FILE_COUNT_NAMESPACE = "deltalake.file-count";
     static final String HANDLE_VIEW_NAMESPACE = "deltalake.handle-view";
+    private static final String DELETE_NAMESPACE = "deltalake.delete-scan";
 
     /** Observed only at this statement's fixed table identity/version; never a cross-query cache. */
     static final class FileCount {
@@ -108,6 +109,38 @@ final class DeltaLakeStatementScope {
     }
 
     private record ReadTable(String location, String tableId) {
+    }
+
+    private record DeleteTarget(ReadTable table, DeltaLakeDeleteScan scan) {
+    }
+
+    static DeltaLakeDeleteScan beginDelete(ConnectorSession session, DeltaLakeTableHandle handle,
+            DeltaLakeRuntime runtime, Snapshot base) {
+        if (session == null || session.getStatementScope() == ConnectorStatementScope.NONE) {
+            throw new DorisConnectorException("Delta DELETE requires a statement scope");
+        }
+        // Unlike the split-planning memo, this survives endPlanning until planWrite binds the transaction.
+        ReadTable table = new ReadTable(memo(session).location(session, handle, runtime), handle.getTableId());
+        DeleteTarget target = session.getStatementScope().computeIfAbsent(DELETE_NAMESPACE + ":" + session.getQueryId(),
+                () -> new DeleteTarget(table, new DeltaLakeDeleteScan(session, handle, base)));
+        if (!target.table().equals(table)) {
+            throw new DorisConnectorException("Delta DELETE target changed during planning");
+        }
+        target.scan().verify(session, handle, base.getVersion());
+        return target.scan();
+    }
+
+    static DeltaLakeDeleteScan deleteScan(ConnectorSession session, DeltaLakeTableHandle handle,
+            DeltaLakeRuntime runtime) {
+        if (session == null || handle.isTimeTravel()) {
+            return null;
+        }
+        DeleteTarget target = session.getStatementScope().getIfPresent(DELETE_NAMESPACE + ":" + session.getQueryId());
+        if (target == null || !target.table().tableId().equals(handle.getTableId())) {
+            return null;
+        }
+        return target.table().location().equals(memo(session).location(session, handle, runtime))
+                ? target.scan() : null;
     }
 
     private static final class DataSnapshots {

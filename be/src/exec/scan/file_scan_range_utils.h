@@ -95,7 +95,8 @@ inline bool can_ignore_not_found_file(const TFileRangeDesc& range, bool ignore_n
     // delete file would silently return a partial snapshot.
     const auto& table = range.table_format_params.table_format_type;
     return ignore_not_found &&
-           !(range.__isset.table_format_params && (table == "iceberg" || table == "deltalake"));
+           !(range.__isset.table_format_params &&
+             (table == "iceberg" || table == "deltalake" || table == "deltalake_delete"));
 }
 
 } // namespace doris

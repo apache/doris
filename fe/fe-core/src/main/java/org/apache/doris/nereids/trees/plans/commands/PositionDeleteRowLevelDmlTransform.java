@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.plans.commands;
 
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.common.Pair;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
@@ -31,6 +32,7 @@ import org.apache.doris.datasource.connector.converter.WriteConstraintExtractor;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenMetadata;
+import org.apache.doris.datasource.systable.SysTable;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -130,6 +132,19 @@ public class PositionDeleteRowLevelDmlTransform implements RowLevelDmlTransform 
         ExternalTable externalTable = (ExternalTable) args.getTable();
         switch (op) {
             case DELETE:
+                // RelationUtil returns the base table when a requested name resolves to its system
+                // table. An actual data table named e.g. "orders$files" resolves under its own name.
+                String name = args.getNameParts().get(args.getNameParts().size() - 1);
+                Pair<String, String> parts = SysTable.getTableNameWithSysTableName(name);
+                if (!parts.second.isEmpty() && parts.first.equalsIgnoreCase(externalTable.getName())) {
+                    throw new AnalysisException("Cannot DELETE from a system table: " + name);
+                }
+                // A partition name list is not a filter on an external scan. Dropping it here would
+                // turn DELETE FROM t PARTITION(p) into an unqualified whole-table delete.
+                if (args.isTempPart() || !args.getPartitions().isEmpty()) {
+                    throw new AnalysisException(
+                            "Position DELETE does not support partition name lists; use a WHERE predicate");
+                }
                 return new ExternalRowLevelDeletePlanBuilder(
                         args.getNameParts(), args.getTableAlias(), args.isTempPart(),
                         args.getPartitions(), args.getLogicalQuery())

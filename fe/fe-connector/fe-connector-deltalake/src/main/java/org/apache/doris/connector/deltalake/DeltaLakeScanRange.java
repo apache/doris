@@ -167,6 +167,9 @@ final class DeltaLakeScanRange implements ConnectorScanRange {
 
     @Override
     public String getTableFormatType() {
+        if (descriptor.isSetOriginalFilePath()) {
+            return "deltalake_delete";
+        }
         // An older BE must reject CDF splits instead of silently treating them as ordinary data.
         return descriptor.isSetCdf() ? "deltalake_cdf" : "deltalake";
     }

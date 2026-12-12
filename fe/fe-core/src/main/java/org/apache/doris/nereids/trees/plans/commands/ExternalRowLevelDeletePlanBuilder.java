@@ -24,7 +24,6 @@ import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
-import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeOperation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelDeleteSink;
@@ -38,23 +37,7 @@ import com.google.common.collect.ImmutableList;
 import java.util.List;
 import java.util.Optional;
 
-/**
- * DELETE plan synthesizer for Iceberg tables, invoked by
- * PositionDeleteRowLevelDmlTransform.synthesize via {@link #completeQueryPlan}.
- *
- * It rewrites a DELETE into an insert-shaped plan that generates
- * position DeleteFile entries instead of data files.
- *
- * Example:
- *   DELETE FROM iceberg_table WHERE id = 1
- *
- * This will:
- *   1. Scan rows matching the WHERE condition
- *   2. Generate DeleteFile containing the matching rows
- *   3. Commit the DeleteFile to Iceberg table using RowDelta API
- *
- * The legacy Command execution half was removed as dead code.
- */
+/** Projects the operation and a connector-defined row locator for each matching target row. */
 public class ExternalRowLevelDeletePlanBuilder {
 
     protected final List<String> nameParts;
@@ -85,12 +68,12 @@ public class ExternalRowLevelDeletePlanBuilder {
      */
     // package-visible: the generic RowLevelDmlCommand shell delegates synthesis here.
     LogicalPlan completeQueryPlan(ConnectContext ctx, LogicalPlan logicalQuery,
-                                         ExternalTable icebergTable) {
+                                         ExternalTable targetTable) {
         // The row shape and conflict fence must come from one cache generation; otherwise a replacement
         // between planning and beginWrite could become the new baseline instead of aborting the stale DELETE.
         PluginDrivenExternalTable.WriteSchemaSnapshot writeSchema =
-                ((PluginDrivenExternalTable) icebergTable).getWriteSchemaSnapshot();
-        LogicalPlan queryPlan = buildPositionDeletePlan(ctx, logicalQuery, icebergTable);
+                ((PluginDrivenExternalTable) targetTable).getWriteSchemaSnapshot();
+        LogicalPlan queryPlan = buildPositionDeletePlan(logicalQuery, targetTable);
 
         // Convert output to NamedExpression list
         List<NamedExpression> outputExprs;
@@ -106,10 +89,10 @@ public class ExternalRowLevelDeletePlanBuilder {
 
         // Wrap query plan with LogicalExternalRowLevelDeleteSink
         LogicalExternalRowLevelDeleteSink<LogicalPlan> deleteSink = new LogicalExternalRowLevelDeleteSink<>(
-                (ExternalDatabase) icebergTable.getDatabase(),
-                icebergTable,
+                (ExternalDatabase) targetTable.getDatabase(),
+                targetTable,
                 writeSchema.getWriteMetadataIdentity(),
-                ConnectorWriteSchemaUtils.pinAndGet(ctx, icebergTable),  // cols
+                ConnectorWriteSchemaUtils.pinAndGet(ctx, targetTable),  // cols
                 outputExprs,  // outputExprs
                 Optional.empty(),  // groupExpression
                 Optional.empty(),  // logicalProperties
@@ -119,35 +102,16 @@ public class ExternalRowLevelDeletePlanBuilder {
         return deleteSink;
     }
 
-    /**
-     * Build query plan for position delete.
-     * Add $row_id column to select list.
-     *
-     * This follows Trino's approach:
-     * 1. Original query filters rows based on WHERE clause
-     * 2. We project $row_id metadata column from matching rows
-     * 3. The $row_id contains (file_path, row_position, partition_spec_id, partition_data)
-     * 4. These will be written to Position Delete file
-     */
-    private LogicalPlan buildPositionDeletePlan(ConnectContext ctx, LogicalPlan logicalQuery,
-                                                ExternalTable icebergTable) {
-        // Step 1: Inject $row_id metadata column into the scan
-        LogicalPlan planWithRowId = RowLevelDmlRowIdUtils.injectRowIdColumn(logicalQuery);
-
-        // Step 2: Project operation + __DORIS_ICEBERG_ROWID_COL__
-        Optional<Slot> rowIdSlot = Optional.empty();
-        if (!RowLevelDmlRowIdUtils.hasUnboundPlan(planWithRowId)) {
-            rowIdSlot = RowLevelDmlRowIdUtils.findRowIdSlot(planWithRowId.getOutput());
-        }
+    private LogicalPlan buildPositionDeletePlan(LogicalPlan logicalQuery, ExternalTable targetTable) {
+        LogicalPlan planWithRowId = RowLevelDmlRowIdUtils.injectRowIdColumn(logicalQuery, targetTable);
         NamedExpression operationColumn = new UnboundAlias(
                 new TinyIntLiteral(MergeOperation.DELETE_OPERATION_NUMBER),
                 MergeOperation.OPERATION_COLUMN);
-        NamedExpression rowIdColumn = rowIdSlot.isPresent()
-                ? (NamedExpression) rowIdSlot.get()
-                : new UnboundSlot(Column.ICEBERG_ROWID_COL);
-        List<NamedExpression> projectItems = ImmutableList.of(operationColumn, rowIdColumn);
-
-        return new LogicalProject<>(projectItems, planWithRowId);
+        // In DELETE FROM t a USING t b both scans have the same table ID. Let the analyzer bind
+        // the qualified reference to a's slot, even if b also exposes its own row locator.
+        List<String> qualifier = tableAlias == null ? nameParts : ImmutableList.of(tableAlias);
+        NamedExpression rowIdColumn = new UnboundSlot(ImmutableList.<String>builder()
+                .addAll(qualifier).add(Column.ICEBERG_ROWID_COL).build());
+        return new LogicalProject<>(ImmutableList.of(operationColumn, rowIdColumn), planWithRowId);
     }
-
 }

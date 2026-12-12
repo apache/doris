@@ -34,6 +34,7 @@ import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.LogicalProperties;
@@ -53,6 +54,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelDeleteSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSink;
 import org.apache.doris.planner.DataSink;
 import org.apache.doris.planner.PlanFragment;
@@ -239,6 +241,30 @@ public class PositionDeleteRowLevelDmlTransformTest {
     }
 
     @Test
+    public void systemTableLookupCannotDeleteFromTheResolvedBaseTable() {
+        PluginDrivenExternalTable table = pluginTable(true, false);
+        Mockito.when(table.getName()).thenReturn("orders");
+        RowLevelDmlArgs args = RowLevelDmlArgs.forDelete(table, ImmutableList.of("db", "orders$files"), null,
+                false, ImmutableList.of(), (LogicalPlan) filterOver(table, "id"));
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                () -> transform.synthesize(null, args, RowLevelDmlOp.DELETE));
+        Assertions.assertTrue(error.getMessage().contains("system table"));
+    }
+
+    @Test
+    public void namedOrTemporaryPartitionsCannotFallThroughToAnUnrestrictedDelete() {
+        PluginDrivenExternalTable table = pluginTable(true, false);
+        LogicalPlan query = (LogicalPlan) filterOver(table, "id");
+        for (boolean temporary : new boolean[] {false, true}) {
+            RowLevelDmlArgs args = RowLevelDmlArgs.forDelete(table, ImmutableList.of("db", "t"), null,
+                    temporary, temporary ? ImmutableList.of() : ImmutableList.of("p1"), query);
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> transform.synthesize(null, args, RowLevelDmlOp.DELETE));
+            Assertions.assertTrue(error.getMessage().contains("partition name lists"));
+        }
+    }
+
+    @Test
     public void synthesizeDeleteOnPluginTableBuildsSinkTargetingIt() {
         // Post-flip: synthesize must accept a PluginDrivenExternalTable (instead of CCE on the legacy
         // (IcebergExternalTable) cast) and build a re-parameterized LogicalExternalRowLevelDeleteSink that targets it.
@@ -269,6 +295,15 @@ public class PositionDeleteRowLevelDmlTransformTest {
         Assertions.assertEquals("uuid-u0/schema-1",
                 ((LogicalExternalRowLevelDeleteSink<?>) plan).getBoundWriteMetadataIdentity());
         Mockito.verify(table, Mockito.times(1)).getWriteSchemaSnapshot();
+        LogicalProject<?> project = (LogicalProject<?>) plan.child(0);
+        Assertions.assertEquals(ImmutableList.of("db", "t", Column.ICEBERG_ROWID_COL),
+                ((UnboundSlot) project.getProjects().get(1)).getNameParts());
+        RowLevelDmlArgs aliased = RowLevelDmlArgs.forDelete(table, ImmutableList.of("db", "t"), "victim",
+                false, ImmutableList.of(), query, true);
+        LogicalProject<?> aliasProject = (LogicalProject<?>) transform.synthesize(context, aliased,
+                RowLevelDmlOp.DELETE).child(0);
+        Assertions.assertEquals(ImmutableList.of("victim", Column.ICEBERG_ROWID_COL),
+                ((UnboundSlot) aliasProject.getProjects().get(1)).getNameParts());
     }
 
     @Test

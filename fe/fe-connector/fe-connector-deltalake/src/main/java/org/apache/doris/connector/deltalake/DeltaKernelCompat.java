@@ -21,6 +21,7 @@ import org.apache.doris.connector.cache.JvmSizeUtils;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.thrift.TDeltaLakeCommitData;
+import org.apache.doris.thrift.TDeltaLakeDeleteTargetFile;
 import org.apache.doris.thrift.TDeltaLakeDeletionVectorDesc;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -540,6 +541,15 @@ final class DeltaKernelCompat {
 
     static void validateAppend(Snapshot snapshot, DeltaLakeCatalogType type) {
         validateDdl(snapshot.getPath(), snapshot.getProtocol(), snapshot.getMetadata(), type);
+    }
+
+    static void validateDelete(Snapshot snapshot, DeltaLakeCatalogType type) {
+        checkAppendOnly(snapshot.getMetadata(), true);
+        validateAppend(snapshot, type);
+        if (snapshot.getSchema().fieldNames().stream().anyMatch(DeltaLakeDeleteScan.ROW_ID::equalsIgnoreCase)) {
+            throw new DorisConnectorException("Delta DELETE row locator conflicts with an existing column: "
+                    + DeltaLakeDeleteScan.ROW_ID);
+        }
     }
 
     static String writeFingerprint(Snapshot snapshot) {
@@ -1258,6 +1268,21 @@ final class DeltaKernelCompat {
 
     static FileStatus fileStatus(Row file) {
         return InternalScanFileUtils.getAddFileStatus(file);
+    }
+
+    static String originalFilePath(Row row) {
+        return InternalScanFileUtils.getFilePath(row);
+    }
+
+    static void fillDeleteTarget(Row row, TDeltaLakeDeleteTargetFile target) {
+        long deleted = deletionCardinality(row);
+        OptionalLong count = numRecords(row);
+        if (deleted < 0 || count.isPresent() && deleted > count.getAsLong()) {
+            throw new DorisConnectorException("Invalid Delta DELETE file statistics: " + target.getOriginalFilePath());
+        }
+        count.ifPresent(target::setNumRecords);
+        InternalScanFileUtils.getBaseRowId(row).ifPresent(target::setBaseRowId);
+        InternalScanFileUtils.getDefaultRowCommitVersion(row).ifPresent(target::setDefaultRowCommitVersion);
     }
 
     static Map<String, String> partitionValues(Row file) {

@@ -468,9 +468,12 @@ class DeltaLakeWritePlanProviderTest {
         var system = metadata.getSysTableHandle(session, request.table(), "detail").orElseThrow();
         Assertions.assertThrows(DorisConnectorException.class,
                 () -> writes.getWriteColumns(session, system, Optional.empty()));
-        Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session,
-                new Request(request.table(), request.columns(), request.identity(), Map.of(),
-                        WriteOperation.DELETE, false, Optional.empty())));
+        var delete = new Request(request.table(), request.columns(), request.identity(), Map.of(),
+                WriteOperation.DELETE, false, Optional.empty());
+        Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, delete));
+        StringBuilder explain = new StringBuilder();
+        writes.appendExplainInfo(explain, "", session, delete);
+        Assertions.assertTrue(explain.toString().contains("DELTA LAKE DELETE"), explain::toString);
     }
 
     @ParameterizedTest

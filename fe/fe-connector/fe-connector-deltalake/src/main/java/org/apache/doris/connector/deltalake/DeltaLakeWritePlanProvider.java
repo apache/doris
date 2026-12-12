@@ -74,6 +74,26 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     }
 
     @Override
+    public List<ConnectorColumn> getSyntheticWriteColumns(ConnectorSession session, ConnectorTableHandle handle) {
+        if (handle instanceof DeltaLakeCreation) {
+            return List.of();
+        }
+        DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle;
+        DeltaLakeDeleteScan scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
+        return scan != null && scan.owns(session, table) ? List.of(DeltaLakeDeleteScan.COLUMN) : List.of();
+    }
+
+    @Override
+    public Set<String> getRowLevelWriteConstraintExcludedColumns() {
+        return Set.of(DeltaLakeDeleteScan.ROW_ID);
+    }
+
+    @Override
+    public String getRowLevelDmlLabelPrefix(WriteOperation operation) {
+        return "deltalake_" + operation.name().toLowerCase(Locale.ROOT);
+    }
+
+    @Override
     public boolean requiresParallelWrite() {
         return true;
     }
@@ -331,7 +351,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
             ConnectorWriteHandle handle) {
         DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle.getTableHandle();
         Snapshot snapshot = pinnedSnapshot(session, table, runtime, cache);
-        String operation = "INSERT";
+        String operation = handle.getWriteOperation() == WriteOperation.DELETE ? "DELETE" : "INSERT";
         if (isOverwrite(handle)) {
             boolean explicit = !handle.getStaticPartitionSpec().isEmpty()
                     || !handle.getStaticPartitionNullKeys().isEmpty();
