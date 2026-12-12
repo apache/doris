@@ -65,6 +65,7 @@ import org.apache.doris.nereids.trees.plans.commands.ForwardWithSync;
 import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.commands.info.DMLCommandType;
 import org.apache.doris.nereids.trees.plans.commands.insert.AbstractInsertExecutor.InsertExecutorListener;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.UnboundLogicalSink;
@@ -335,7 +336,7 @@ public class InsertIntoTableCommand extends Command
             BuildInsertExecutorResult buildResult;
             try {
                 // use originLogicalQuery to build logicalQuery again.
-                buildResult = initPlanOnce(ctx, stmtExecutor, targetTableIf);
+                buildResult = initPlanOnce(ctx, stmtExecutor, targetTableIf, needBeginTransaction);
             } catch (InsertTargetSchemaChangedException exception) {
                 LOG.warn("insert plan failed {} times. query id is {}. {}",
                         retryTimes, DebugUtil.printId(ctx.queryId()), exception.getMessage());
@@ -456,7 +457,7 @@ public class InsertIntoTableCommand extends Command
     }
 
     private BuildInsertExecutorResult initPlanOnce(ConnectContext ctx,
-            StmtExecutor stmtExecutor, TableIf targetTableIf) throws Throwable {
+            StmtExecutor stmtExecutor, TableIf targetTableIf, boolean needBeginTransaction) throws Throwable {
         InsertUtils.pinConnectorWriteSchema(
                 ctx.getStatementContext(), targetTableIf, originLogicalQuery, branchName);
         InsertUtils.checkNormalizedWriteGeneration(ctx.getStatementContext(), targetTableIf, insertCtx);
@@ -487,7 +488,8 @@ public class InsertIntoTableCommand extends Command
         }
         LogicalPlanAdapter logicalPlanAdapter
                 = new LogicalPlanAdapter(logicalQuery.get(), ctx.getStatementContext());
-        return planInsertExecutor(ctx, stmtExecutor, logicalPlanAdapter, targetTableIf, normalizedTargetSchema);
+        return planInsertExecutor(ctx, stmtExecutor, logicalPlanAdapter, targetTableIf,
+                normalizedTargetSchema, needBeginTransaction);
     }
 
     static void checkCloudTableStreamPartitionLimit(List<TableStreamUpdateInfo> infos) {
@@ -683,7 +685,7 @@ public class InsertIntoTableCommand extends Command
     private BuildInsertExecutorResult planInsertExecutor(
             ConnectContext ctx, StmtExecutor stmtExecutor,
             LogicalPlanAdapter logicalPlanAdapter, TableIf targetTableIf,
-            List<Column> normalizedTargetSchema) throws Throwable {
+            List<Column> normalizedTargetSchema, boolean needBeginTransaction) throws Throwable {
         LogicalPlan logicalPlan = logicalPlanAdapter.getLogicalPlan();
         List<String> targetQualifier = InsertUtils.getTargetTableQualified(originLogicalQuery, ctx);
 
@@ -712,6 +714,11 @@ public class InsertIntoTableCommand extends Command
                     }
                 }
                 super.analyze(showPlanProcess);
+                if (needBeginTransaction && Config.isNotCloudMode() && !ctx.isTxnModel()
+                        && !ctx.getStatementContext().isIvmMTMVRewrite() && targetTableIf instanceof OlapTable) {
+                    checkTableStreamTargetVisibility((OlapTable) targetTableIf,
+                            getCascadesContext().getRewritePlan());
+                }
             }
 
             @Override
@@ -741,6 +748,24 @@ public class InsertIntoTableCommand extends Command
         // apply insert plan Statistic
         applyInsertPlanStatistic(planner);
         return build;
+    }
+
+    /**
+     * Check under the planner's table read locks, which also protect the target versions used by the scan.
+     * A stream can already reflect a committed insert while a self-read still sees the old target rows.
+     */
+    static void checkTableStreamTargetVisibility(OlapTable target, Plan analyzedPlan) {
+        if (!analyzedPlan.anyMatch(plan -> plan instanceof LogicalOlapScan
+                && !(plan instanceof LogicalOlapTableStreamScan)
+                && ((LogicalOlapScan) plan).getTable().getId() == target.getId())) {
+            return;
+        }
+        if (!StreamConsumptionInfoExtractor.extract(analyzedPlan).isEmpty()
+                && target.getAllPartitions().stream()
+                        .anyMatch(partition -> partition.getCommittedVersion() > partition.getVisibleVersion())) {
+            throw new AnalysisException("INSERT reads its Table Stream consumption target " + target.getName()
+                    + " with committed data that is not visible yet. Retry after the target data is visible.");
+        }
     }
 
     private void applyInsertPlanStatistic(FastInsertIntoValuesPlanner planner) {

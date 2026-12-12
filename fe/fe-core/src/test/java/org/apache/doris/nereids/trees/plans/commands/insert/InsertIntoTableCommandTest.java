@@ -18,13 +18,20 @@
 package org.apache.doris.nereids.trees.plans.commands.insert;
 
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.catalog.stream.OlapTableStreamWrapper;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.doris.RemoteDorisExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.TreeNode;
+import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PlanType;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSink;
@@ -45,6 +52,8 @@ import org.mockito.Mockito;
 import org.mockito.MockitoAnnotations;
 import org.mockito.internal.util.collections.Sets;
 
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -73,6 +82,36 @@ class InsertIntoTableCommandTest {
     @BeforeEach
     public void setUp() {
         MockitoAnnotations.openMocks(this);
+    }
+
+    @Test
+    void testStreamSelfReadRequiresVisibleTarget() {
+        Partition partition = Mockito.mock(Partition.class);
+        Mockito.when(partition.getCommittedVersion()).thenReturn(3L);
+        Mockito.when(partition.getVisibleVersion()).thenReturn(2L);
+        Mockito.when(olapTable.getId()).thenReturn(46L);
+        Mockito.when(olapTable.getAllPartitions()).thenReturn(List.of(partition));
+
+        LogicalOlapScan targetScan = Mockito.mock(LogicalOlapScan.class);
+        Mockito.when(targetScan.getTable()).thenReturn(olapTable);
+        LogicalOlapTableStreamScan streamScan = Mockito.mock(LogicalOlapTableStreamScan.class);
+        OlapTableStreamWrapper stream = Mockito.mock(OlapTableStreamWrapper.class);
+        Mockito.when(streamScan.getTable()).thenReturn(stream);
+        Mockito.when(stream.getOutputUpdateMap()).thenReturn(Map.of(12L, Pair.of(100L, 200L)));
+        Mockito.when(logicalPlan.anyMatch(ArgumentMatchers.any())).thenAnswer(invocation ->
+                invocation.<Predicate<TreeNode<Plan>>>getArgument(0).test(targetScan));
+        Mockito.when(logicalPlan.<LogicalOlapTableStreamScan>collectToList(ArgumentMatchers.any()))
+                .thenReturn(List.of(streamScan));
+
+        Assertions.assertThrows(AnalysisException.class,
+                () -> InsertIntoTableCommand.checkTableStreamTargetVisibility(olapTable, logicalPlan));
+        Mockito.when(streamScan.isSnapshot()).thenReturn(true);
+        Assertions.assertDoesNotThrow(
+                () -> InsertIntoTableCommand.checkTableStreamTargetVisibility(olapTable, logicalPlan));
+        Mockito.when(streamScan.isSnapshot()).thenReturn(false);
+        Mockito.when(partition.getVisibleVersion()).thenReturn(3L);
+        Assertions.assertDoesNotThrow(
+                () -> InsertIntoTableCommand.checkTableStreamTargetVisibility(olapTable, logicalPlan));
     }
 
     @Test
