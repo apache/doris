@@ -225,6 +225,36 @@ public class IcebergScanPlanProviderTest {
     }
 
     @Test
+    public void coarseSplitsKeepSmallParquetFilesWithStoredOffsetsWhole() throws Exception {
+        Table table = createTable("t1", SCHEMA, PartitionSpec.unpartitioned());
+        long mb = 1024L * 1024L;
+        long fileSize = 32 * mb;
+        table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db/t1/data.parquet", fileSize,
+                List.of(4L, 16 * mb), null)).commit();
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Collections.emptyMap()), opsReturning(table));
+        ConnectorSession session = new FakeScanSession("UTC", Map.of("file_split_size", Long.toString(16 * mb)));
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "t1");
+
+        ConnectorScanRequest coarse = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                .coarseSplitSize(64 * mb).build();
+        for (List<ConnectorScanRange> ranges : List.of(
+                provider.planScan(session, coarse), drain(provider.streamSplits(session, coarse)))) {
+            Assertions.assertEquals(1, ranges.size());
+            Assertions.assertEquals(0, ranges.get(0).getStart());
+            Assertions.assertEquals(fileSize, ranges.get(0).getLength());
+            Assertions.assertTrue(ranges.get(0).supportsBeSplitRefinement());
+        }
+
+        for (long coarseSize : new long[] {0, 16 * mb}) {
+            ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                    .coarseSplitSize(coarseSize).build();
+            Assertions.assertEquals(2, provider.planScan(session, request).size());
+            Assertions.assertEquals(2, drain(provider.streamSplits(session, request)).size());
+        }
+    }
+
+    @Test
     public void avroSplitCountIsBoundedWithAndWithoutSdkOffsets() throws Exception {
         long mb = 1024L * 1024L;
         for (List<Long> offsets : Arrays.asList(Collections.<Long>emptyList(), List.of(64L, 256 * mb, 768 * mb))) {

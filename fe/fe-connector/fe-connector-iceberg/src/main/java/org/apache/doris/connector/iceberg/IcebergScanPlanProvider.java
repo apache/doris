@@ -3387,11 +3387,13 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         if (task.file().format() == FileFormat.AVRO) {
             return AvroFileSplitSize.bounded(task.length(), fallbackSize);
         }
-        if (coarseSize <= 0 || !task.deletes().isEmpty()) {
-            return fallbackSize;
-        }
+        return canUseCoarseSplit(task, coarseSize) ? coarseSize : fallbackSize;
+    }
+
+    private static boolean canUseCoarseSplit(FileScanTask task, long coarseSize) {
         FileFormat format = task.file().format();
-        return format == FileFormat.PARQUET || format == FileFormat.ORC ? coarseSize : fallbackSize;
+        return coarseSize > 0 && (format == FileFormat.PARQUET || format == FileFormat.ORC)
+                && task.deletes().isEmpty();
     }
 
     private static CloseableIterable<FileScanTask> splitFileTasks(
@@ -3403,6 +3405,12 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                     // Iceberg's offset-aware splitter ignores targetSize and emits every stored
                     // offset. Keep such Avro files whole rather than rewalking their prefix per block.
                     if (hasExcessAvroOffsets(task.file())) {
+                        return Collections.singletonList(task);
+                    }
+                    if (canUseCoarseSplit(task, coarseSize) && task.start() == 0
+                            && task.length() == task.file().fileSizeInBytes() && task.length() <= coarseSize) {
+                        // The SDK ignores the target size when offsets are stored in the file metadata.
+                        // Keep the whole file so the BE can coalesce adjacent physical granules.
                         return Collections.singletonList(task);
                     }
                     return task.split(selectFeSplitSize(task, fallbackSize, coarseSize));
