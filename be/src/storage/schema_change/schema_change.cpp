@@ -22,11 +22,14 @@
 #include <thrift/protocol/TDebugProtocol.h>
 
 #include <algorithm>
+#include <chrono>
 #include <exception>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <roaring/roaring.hh>
+#include <thread>
 #include <tuple>
 #include <utility>
 
@@ -985,35 +988,80 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
     // begin to find deltas to convert from base tablet to new tablet so that
     // obtain base tablet and new tablet's push lock and header write lock to prevent loading data
     {
-        std::lock_guard base_tablet_lock(_base_tablet->get_push_lock());
-        std::lock_guard new_tablet_lock(_new_tablet->get_push_lock());
-        std::lock_guard base_tablet_wlock(_base_tablet->get_header_lock());
+        std::unique_lock base_tablet_lock(_base_tablet->get_push_lock());
+        std::unique_lock new_tablet_lock(_new_tablet->get_push_lock());
+        std::unique_lock base_tablet_wlock(_base_tablet->get_header_lock());
         SCOPED_SIMPLE_TRACE_IF_TIMEOUT(TRACE_TABLET_LOCK_THRESHOLD);
-        std::lock_guard new_tablet_wlock(_new_tablet->get_header_lock());
+        std::unique_lock new_tablet_wlock(_new_tablet->get_header_lock());
 
         do {
             RowsetSharedPtr max_rowset;
-            // get history data to be converted and it will check if there is hold in base tablet
-            res = _get_versions_to_be_changed(&versions_to_be_changed, &max_rowset);
-            if (!res) {
-                LOG(WARNING) << "fail to get version to be changed. res=" << res;
+            static constexpr auto kWaitBaseVersionTimeout = std::chrono::seconds(10);
+            static constexpr auto kWaitBaseVersionInterval = std::chrono::milliseconds(50);
+            std::optional<std::chrono::steady_clock::time_point> wait_deadline;
+
+            while (true) {
+                versions_to_be_changed.clear();
+                max_rowset.reset();
+                // get history data to be converted and it will check if there is hold in base tablet
+                res = _get_versions_to_be_changed(&versions_to_be_changed, &max_rowset);
+                if (!res) {
+                    LOG(WARNING) << "fail to get version to be changed. res=" << res;
+                    break;
+                }
+
+                DBUG_EXECUTE_IF("SchemaChangeJob.process_alter_tablet.alter_fail", {
+                    res = Status::InternalError(
+                            "inject alter tablet failed. base_tablet={}, new_tablet={}",
+                            request.base_tablet_id, request.new_tablet_id);
+                    LOG(WARNING) << "inject error. res=" << res;
+                    break;
+                });
+
+                int64_t required_version = request.alter_version;
+                if (_new_tablet->enable_unique_key_merge_on_write()) {
+                    required_version =
+                            std::max(required_version,
+                                     _new_tablet->schema_change_max_missing_version_unlocked());
+                }
+                int64_t base_max_version = max_rowset == nullptr ? 0 : max_rowset->end_version();
+                // History must cover the gaps admitted by publish scheduling.
+                if (max_rowset != nullptr && base_max_version >= required_version) {
+                    break;
+                }
+
+                // If base already satisfies FE's alter_version but lags behind the shadow
+                // tablet's missing-version bound, freeze further advances and wait outside
+                // tablet locks for the in-flight base publish to land.
+                if (_new_tablet->enable_unique_key_merge_on_write() && max_rowset != nullptr &&
+                    base_max_version >= request.alter_version && !_local_storage_engine.stopped()) {
+                    if (!wait_deadline.has_value()) {
+                        wait_deadline = std::chrono::steady_clock::now() + kWaitBaseVersionTimeout;
+                    }
+                    if (std::chrono::steady_clock::now() < *wait_deadline) {
+                        _new_tablet->set_schema_change_conversion_started_unlocked();
+                        new_tablet_wlock.unlock();
+                        base_tablet_wlock.unlock();
+                        new_tablet_lock.unlock();
+                        base_tablet_lock.unlock();
+
+                        std::this_thread::sleep_for(kWaitBaseVersionInterval);
+
+                        base_tablet_lock.lock();
+                        new_tablet_lock.lock();
+                        base_tablet_wlock.lock();
+                        new_tablet_wlock.lock();
+                        continue;
+                    }
+                }
+
+                res = Status::InternalError(
+                        "base tablet's max version={} is less than required version={} "
+                        "(request alter_version={})",
+                        base_max_version, required_version, request.alter_version);
                 break;
             }
-
-            DBUG_EXECUTE_IF("SchemaChangeJob.process_alter_tablet.alter_fail", {
-                res = Status::InternalError(
-                        "inject alter tablet failed. base_tablet={}, new_tablet={}",
-                        request.base_tablet_id, request.new_tablet_id);
-                LOG(WARNING) << "inject error. res=" << res;
-                break;
-            });
-
-            // should check the max_version >= request.alter_version, if not the convert is useless
-            if (max_rowset == nullptr || max_rowset->end_version() < request.alter_version) {
-                res = Status::InternalError(
-                        "base tablet's max version={} is less than request version={}",
-                        (max_rowset == nullptr ? 0 : max_rowset->end_version()),
-                        request.alter_version);
+            if (!res) {
                 break;
             }
             // before calculating version_to_be_changed,
@@ -1108,6 +1156,9 @@ Status SchemaChangeJob::_do_process_alter_tablet(const TAlterTabletReqV2& reques
                     LOG(WARNING) << "failed to init rowset reader: " << _base_tablet->tablet_id();
                     break;
                 }
+            }
+            if (res.ok() && _new_tablet->enable_unique_key_merge_on_write()) {
+                _new_tablet->set_schema_change_conversion_started_unlocked();
             }
         } while (false);
     }
