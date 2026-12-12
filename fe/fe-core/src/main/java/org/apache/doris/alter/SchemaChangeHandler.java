@@ -2697,9 +2697,11 @@ public class SchemaChangeHandler extends AlterHandler {
                         }
                         Set<String> specifiedPartitions = new HashSet<>(dropIndexOp.getPartitionNames());
                         for (String partName : specifiedPartitions) {
-                            if (olapTable.getPartition(partName) == null) {
+                            Partition partition = olapTable.getPartition(partName);
+                            if (partition == null) {
                                 throw new DdlException("partition " + partName + " does not exist");
                             }
+                            checkPartitionHoldsOnlyLocalData(olapTable, partition);
                         }
 
                         alterIndexes.add(found);
@@ -4113,6 +4115,62 @@ public class SchemaChangeHandler extends AlterHandler {
                 && ((Config.isNotCloudMode() && indexChangeJob.hasAlterInvertedIndex(alterIndexes))
                 || Config.isCloudMode())
                 && !indexChangeJob.isDone();
+    }
+
+    // Throws if the BE can keep rowsets of the partition in remote storage, where it does not drop an index.
+    // New tablets of a partition without its own storage policy get the table's policy, so that one counts too.
+    static void checkPartitionHoldsOnlyLocalData(OlapTable olapTable, Partition partition) throws DdlException {
+        String storagePolicy = olapTable.getPartitionInfo().getDataProperty(partition.getId()).getStoragePolicy();
+        if (!Strings.isNullOrEmpty(storagePolicy) || !Strings.isNullOrEmpty(olapTable.getStoragePolicy())
+                || partition.getRemoteDataSize() > 0) {
+            throw new DdlException("DROP INDEX ON PARTITION is not supported for partition " + partition.getName()
+                    + " because it has a storage policy or data in remote storage");
+        }
+    }
+
+    public void checkCanSetStoragePolicy(Database db, OlapTable olapTable, String storagePolicy)
+            throws DdlException {
+        checkCanSetStoragePolicy(db, olapTable, null, storagePolicy);
+    }
+
+    // Throws if a storage policy is set on a partition with an unfinished DROP INDEX ... PARTITION job, since
+    // rowsets that cool before the job runs would keep the index. Jobs are matched by partition ID because a
+    // partition can be renamed while its job is unfinished.
+    public void checkCanSetStoragePolicy(Database db, OlapTable olapTable, Collection<String> partitionNames,
+            String storagePolicy) throws DdlException {
+        if (Strings.isNullOrEmpty(storagePolicy)) {
+            return;
+        }
+        olapTable.readLock();
+        try {
+            Set<Long> partitionIds;
+            if (partitionNames == null) {
+                partitionIds = new HashSet<>(olapTable.getPartitionIds());
+            } else {
+                partitionIds = Sets.newHashSetWithExpectedSize(partitionNames.size());
+                for (String partitionName : partitionNames) {
+                    Partition partition = olapTable.getPartition(partitionName);
+                    if (partition != null) {
+                        partitionIds.add(partition.getId());
+                    }
+                }
+            }
+            if (partitionIds.isEmpty()) {
+                return;
+            }
+            for (IndexChangeJob indexChangeJob : ImmutableList.copyOf(indexChangeJobs.values())) {
+                if (indexChangeJob.getDbId() == db.getId() && indexChangeJob.getTableId() == olapTable.getId()
+                        && !indexChangeJob.isDone() && partitionIds.contains(indexChangeJob.getPartitionId())
+                        && indexChangeJob.isPartitionIndexDrop(olapTable)) {
+                    throw new DdlException("partition "
+                            + olapTable.getPartition(indexChangeJob.getPartitionId()).getName() + " of table "
+                            + olapTable.getName() + " has an unfinished DROP INDEX ... PARTITION job,"
+                            + " please set the storage policy after it finishes.");
+                }
+            }
+        } finally {
+            olapTable.readUnlock();
+        }
     }
 
     // schema change job is not allowed when index change job is running

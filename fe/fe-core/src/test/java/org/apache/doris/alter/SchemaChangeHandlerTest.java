@@ -29,8 +29,10 @@ import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Table;
+import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.info.ColumnPosition;
 import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.common.Config;
@@ -50,6 +52,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.task.UpdateTabletMetaInfoTask;
+import org.apache.doris.transaction.TransactionState;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.Lists;
@@ -74,6 +77,7 @@ import java.util.stream.Collectors;
 
 public class SchemaChangeHandlerTest extends TestWithFeService {
     private static final Logger LOG = LogManager.getLogger(SchemaChangeHandlerTest.class);
+    private static final String DROP_INDEX_COOLED_POLICY = "sc_drop_index_cooled_policy";
     private int jobSize = 0;
 
     @Override
@@ -1641,6 +1645,309 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         Assertions.assertEquals(indexChangeJobCount + 1, handler.getIndexChangeJobs().size());
         Assertions.assertEquals(Lists.newArrayList("idx_v1", "idx_v2"),
                 tbl.getIndexes().stream().map(Index::getIndexName).collect(Collectors.toList()));
+    }
+
+    @Test
+    public void testDropIndexOnPartitionRejectsPartitionThatMayHoldRemoteData() throws Exception {
+        boolean enableStoragePolicy = Config.enable_storage_policy;
+        Config.enable_storage_policy = true;
+        try {
+            createDropIndexCooledPolicy();
+            String tableName = "sc_drop_index_cooled";
+            dropTable("test." + tableName, false);
+            createTable("CREATE TABLE test." + tableName + " (k1 INT, v1 STRING,"
+                    + " INDEX idx_v1 (v1) USING INVERTED) ENGINE=OLAP\n"
+                    + "DUPLICATE KEY(k1)\n"
+                    + "PARTITION BY RANGE(k1) ("
+                    + "PARTITION p1 VALUES LESS THAN (\"10\") (\"storage_policy\" = \"sc_drop_index_cooled_policy\"),"
+                    + " PARTITION p2 VALUES LESS THAN (\"20\"), PARTITION p3 VALUES LESS THAN (\"30\"))\n"
+                    + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                    + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+            Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+            OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+            SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+
+            // p1 has a storage policy, so its rowsets can move to remote storage at any time. p2 has no policy but
+            // reports remote data, as a partition does whose policy was cancelled after some data cooled.
+            Assertions.assertEquals("sc_drop_index_cooled_policy",
+                    tbl.getPartitionInfo().getDataProperty(tbl.getPartition("p1").getId()).getStoragePolicy());
+            Partition p2 = tbl.getPartition("p2");
+            Assertions.assertEquals("", tbl.getPartitionInfo().getDataProperty(p2.getId()).getStoragePolicy());
+            Tablet p2Tablet = p2.getBaseIndex().getTablets().get(0);
+            Replica p2Replica = p2Tablet.getReplicas().get(0);
+            p2Tablet.setCooldownConf(p2Replica.getId(), 1L);
+            p2Replica.setRemoteDataSize(1024L);
+            Assertions.assertEquals(1024L, p2.getRemoteDataSize());
+
+            int indexChangeJobCount = handler.getIndexChangeJobs().size();
+            String[][] partitionsAndError = {
+                    {"p1", "partition p1 because it has a storage policy or data in remote storage"},
+                    {"p2", "partition p2 because it has a storage policy or data in remote storage"},
+                    {"p3, p1", "partition p1 because it has a storage policy or data in remote storage"}};
+            for (String[] pe : partitionsAndError) {
+                String sql = "ALTER TABLE test." + tableName + " DROP INDEX idx_v1 PARTITION (" + pe[0] + ")";
+                Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(sql, connectContext));
+                Assertions.assertTrue(e.getMessage().contains("DROP INDEX ON PARTITION is not supported for " + pe[1]),
+                        e.getMessage());
+            }
+            Assertions.assertEquals(indexChangeJobCount, handler.getIndexChangeJobs().size());
+
+            // A partition that can only hold local data still gets its partition scoped drop job.
+            alterTable("ALTER TABLE test." + tableName + " DROP INDEX idx_v1 PARTITION (p3)", connectContext);
+            Assertions.assertEquals(indexChangeJobCount + 1, handler.getIndexChangeJobs().size());
+            Assertions.assertEquals(Lists.newArrayList("idx_v1"),
+                    tbl.getIndexes().stream().map(Index::getIndexName).collect(Collectors.toList()));
+        } finally {
+            Config.enable_storage_policy = enableStoragePolicy;
+        }
+    }
+
+    @Test
+    public void testDropIndexOnPartitionRejectsPartitionGettingTablePolicy() throws Exception {
+        boolean enableStoragePolicy = Config.enable_storage_policy;
+        Config.enable_storage_policy = true;
+        try {
+            createDropIndexCooledPolicy();
+            String tableName = "sc_drop_index_table_policy";
+            dropTable("test." + tableName, false);
+            createTable("CREATE TABLE test." + tableName + " (k1 INT, v1 STRING,"
+                    + " INDEX idx_v1 (v1) USING INVERTED) ENGINE=OLAP\n"
+                    + "DUPLICATE KEY(k1)\n"
+                    + "PARTITION BY RANGE(k1) (PARTITION p1 VALUES LESS THAN (\"10\"))\n"
+                    + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                    + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true',"
+                    + " 'storage_policy' = '" + DROP_INDEX_COOLED_POLICY + "');");
+            // An empty storage policy leaves the new partition's data property empty, but its tablets still get
+            // the table's policy.
+            alterTable("ALTER TABLE test." + tableName + " ADD PARTITION p2 VALUES LESS THAN (\"20\")"
+                    + " DISTRIBUTED BY HASH(k1) BUCKETS 1 PROPERTIES ('storage_policy' = '')", connectContext);
+            Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+            OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+            Assertions.assertEquals("",
+                    tbl.getPartitionInfo().getDataProperty(tbl.getPartition("p2").getId()).getStoragePolicy());
+
+            SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+            int indexChangeJobCount = handler.getIndexChangeJobs().size();
+            String sql = "ALTER TABLE test." + tableName + " DROP INDEX idx_v1 PARTITION (p2)";
+            Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(sql, connectContext));
+            Assertions.assertTrue(e.getMessage().contains("DROP INDEX ON PARTITION is not supported for partition p2"
+                    + " because it has a storage policy or data in remote storage"), e.getMessage());
+            Assertions.assertEquals(indexChangeJobCount, handler.getIndexChangeJobs().size());
+        } finally {
+            Config.enable_storage_policy = enableStoragePolicy;
+        }
+    }
+
+    @Test
+    public void testStoragePolicyRejectedWhileDropIndexOnPartitionIsUnfinished() throws Exception {
+        boolean enableStoragePolicy = Config.enable_storage_policy;
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        Config.enable_storage_policy = true;
+        // Do not send the tablet meta updates to the mocked backend.
+        FeConstants.runningUnitTest = true;
+        String tableName = "sc_drop_index_pending_policy";
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        long txnId = -1;
+        try {
+            createDropIndexCooledPolicy();
+            dropTable("test." + tableName, false);
+            createTable("CREATE TABLE test." + tableName + " (k1 INT, v1 STRING,"
+                    + " INDEX idx_v1 (v1) USING INVERTED) ENGINE=OLAP\n"
+                    + "DUPLICATE KEY(k1)\n"
+                    + "PARTITION BY RANGE(k1) ("
+                    + "PARTITION p1 VALUES LESS THAN (\"10\"), PARTITION p2 VALUES LESS THAN (\"20\"))\n"
+                    + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                    + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+            OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+            // A load that began before the drop keeps its job waiting.
+            txnId = beginLoad(db, tbl);
+            alterTable("ALTER TABLE test." + tableName + " DROP INDEX idx_v1 PARTITION (p1)", connectContext);
+            List<IndexChangeJob> jobs = getIndexChangeJobs(tbl);
+            Assertions.assertEquals(1, jobs.size());
+            IndexChangeJob job = jobs.get(0);
+            job.run();
+            Assertions.assertEquals(IndexChangeJob.JobState.WAITING_TXN, job.getJobState());
+
+            String setPolicy = " SET ('storage_policy' = '" + DROP_INDEX_COOLED_POLICY + "')";
+            for (String sql : Lists.newArrayList(
+                    "ALTER TABLE test." + tableName + " MODIFY PARTITION (p1)" + setPolicy,
+                    "ALTER TABLE test." + tableName + " MODIFY PARTITION (*)" + setPolicy,
+                    "ALTER TABLE test." + tableName + setPolicy)) {
+                Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(sql, connectContext), sql);
+                Assertions.assertTrue(e.getMessage().contains("partition p1 of table " + tableName
+                        + " has an unfinished DROP INDEX ... PARTITION job"), e.getMessage());
+            }
+            Assertions.assertEquals("", getPartitionStoragePolicy(tbl, "p1"));
+            Assertions.assertEquals("", getPartitionStoragePolicy(tbl, "p2"));
+            Assertions.assertEquals("", tbl.getStoragePolicy());
+
+            // A partition without such a job can get a storage policy, and so can p1 once its job is done.
+            alterTable("ALTER TABLE test." + tableName + " MODIFY PARTITION (p2)" + setPolicy, connectContext);
+            Assertions.assertEquals(DROP_INDEX_COOLED_POLICY, getPartitionStoragePolicy(tbl, "p2"));
+            job.cancel("test");
+            alterTable("ALTER TABLE test." + tableName + " MODIFY PARTITION (p1)" + setPolicy, connectContext);
+            Assertions.assertEquals(DROP_INDEX_COOLED_POLICY, getPartitionStoragePolicy(tbl, "p1"));
+        } finally {
+            if (txnId >= 0) {
+                Env.getCurrentGlobalTransactionMgr().abortTransaction(db.getId(), txnId, "test done");
+            }
+            FeConstants.runningUnitTest = runningUnitTest;
+            Config.enable_storage_policy = enableStoragePolicy;
+        }
+    }
+
+    @Test
+    public void testStoragePolicyRejectedAfterRenamingPartitionWithRunningDropIndexJob() throws Exception {
+        boolean enableStoragePolicy = Config.enable_storage_policy;
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        Config.enable_storage_policy = true;
+        // Keep the index tasks and tablet meta updates out of the mocked backend.
+        FeConstants.runningUnitTest = true;
+        String tableName = "sc_drop_index_renamed_policy";
+        IndexChangeJob job = null;
+        try {
+            createDropIndexCooledPolicy();
+            dropTable("test." + tableName, false);
+            createTable("CREATE TABLE test." + tableName + " (k1 INT, v1 STRING,"
+                    + " INDEX idx_v1 (v1) USING INVERTED) ENGINE=OLAP\n"
+                    + "DUPLICATE KEY(k1)\n"
+                    + "PARTITION BY RANGE(k1) ("
+                    + "PARTITION p1 VALUES LESS THAN (\"10\"), PARTITION p2 VALUES LESS THAN (\"20\"))\n"
+                    + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                    + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+            Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+            OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+
+            alterTable("ALTER TABLE test." + tableName + " DROP INDEX idx_v1 PARTITION (p1)", connectContext);
+            List<IndexChangeJob> jobs = getIndexChangeJobs(tbl);
+            Assertions.assertEquals(1, jobs.size());
+            job = jobs.get(0);
+            job.run();
+            Assertions.assertEquals(IndexChangeJob.JobState.RUNNING, job.getJobState());
+
+            // Renaming the partition updates the table catalog while the job keeps its creation-time partitionName.
+            alterTable("ALTER TABLE test." + tableName + " RENAME PARTITION p1 p_new", connectContext);
+            Assertions.assertEquals("p1", job.getPartitionName());
+            Assertions.assertNull(tbl.getPartition("p1"));
+            Assertions.assertNotNull(tbl.getPartition("p_new"));
+
+            String setPolicy = " SET ('storage_policy' = '" + DROP_INDEX_COOLED_POLICY + "')";
+            for (String sql : Lists.newArrayList(
+                    "ALTER TABLE test." + tableName + " MODIFY PARTITION (p_new)" + setPolicy,
+                    "ALTER TABLE test." + tableName + " MODIFY PARTITION (*)" + setPolicy,
+                    "ALTER TABLE test." + tableName + setPolicy)) {
+                Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(sql, connectContext), sql);
+                Assertions.assertTrue(e.getMessage().contains("partition p_new of table " + tableName
+                        + " has an unfinished DROP INDEX ... PARTITION job"), e.getMessage());
+            }
+            Assertions.assertEquals("", getPartitionStoragePolicy(tbl, "p_new"));
+            Assertions.assertEquals("", getPartitionStoragePolicy(tbl, "p2"));
+            Assertions.assertEquals("", tbl.getStoragePolicy());
+
+            alterTable("ALTER TABLE test." + tableName + " MODIFY PARTITION (p2)" + setPolicy, connectContext);
+            Assertions.assertEquals(DROP_INDEX_COOLED_POLICY, getPartitionStoragePolicy(tbl, "p2"));
+            job.cancel("test");
+            alterTable("ALTER TABLE test." + tableName + " MODIFY PARTITION (p_new)" + setPolicy, connectContext);
+            Assertions.assertEquals(DROP_INDEX_COOLED_POLICY, getPartitionStoragePolicy(tbl, "p_new"));
+        } finally {
+            if (job != null && !job.isDone()) {
+                job.cancel("test done");
+            }
+            FeConstants.runningUnitTest = runningUnitTest;
+            Config.enable_storage_policy = enableStoragePolicy;
+        }
+    }
+
+    @Test
+    public void testDropIndexOnPartitionJobCancelledIfPartitionMayHoldRemoteDataWhenItStarts() throws Exception {
+        boolean enableStoragePolicy = Config.enable_storage_policy;
+        boolean runningUnitTest = FeConstants.runningUnitTest;
+        Config.enable_storage_policy = true;
+        // Keep the index tasks out of the mocked backend.
+        FeConstants.runningUnitTest = true;
+        String tableName = "sc_drop_index_recheck";
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        long txnId = -1;
+        try {
+            createDropIndexCooledPolicy();
+            dropTable("test." + tableName, false);
+            createTable("CREATE TABLE test." + tableName + " (k1 INT, v1 STRING, v2 STRING,"
+                    + " INDEX idx_v1 (v1) USING INVERTED, INDEX idx_v2 (v2) USING INVERTED) ENGINE=OLAP\n"
+                    + "DUPLICATE KEY(k1)\n"
+                    + "PARTITION BY RANGE(k1) (PARTITION p1 VALUES LESS THAN (\"10\"),"
+                    + " PARTITION p2 VALUES LESS THAN (\"20\"), PARTITION p3 VALUES LESS THAN (\"30\"))\n"
+                    + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                    + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+            OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+            txnId = beginLoad(db, tbl);
+            alterTable("ALTER TABLE test." + tableName + " DROP INDEX idx_v1 PARTITION (p1, p2, p3)", connectContext);
+
+            // While the jobs wait for the load, p1 gets a storage policy that reached the BE before the drop
+            // checked it, and p2 reports data that cooled before its policy was cancelled.
+            tbl.getPartitionInfo().getDataProperty(tbl.getPartition("p1").getId())
+                    .setStoragePolicy(DROP_INDEX_COOLED_POLICY);
+            Tablet p2Tablet = tbl.getPartition("p2").getBaseIndex().getTablets().get(0);
+            Replica p2Replica = p2Tablet.getReplicas().get(0);
+            p2Tablet.setCooldownConf(p2Replica.getId(), 1L);
+            p2Replica.setRemoteDataSize(1024L);
+            // A table wide drop removes idx_v2 from the schema, so its jobs run wherever the data is.
+            alterTable("ALTER TABLE test." + tableName + " DROP INDEX idx_v2", connectContext);
+            // The light index change records a schema change job, which the other tests count.
+            jobSize++;
+            Env.getCurrentGlobalTransactionMgr().abortTransaction(db.getId(), txnId, "let the jobs start");
+            txnId = -1;
+
+            List<IndexChangeJob> jobs = getIndexChangeJobs(tbl);
+            Assertions.assertEquals(6, jobs.size());
+            for (IndexChangeJob job : jobs) {
+                job.run();
+                String indexName = ((List<Index>) Deencapsulation.getField(job, "alterInvertedIndexes")).get(0)
+                        .getIndexName();
+                String partitionName = job.getPartitionName();
+                String errMsg = Deencapsulation.getField(job, "errMsg");
+                if (indexName.equals("idx_v1") && !partitionName.equals("p3")) {
+                    Assertions.assertEquals(IndexChangeJob.JobState.CANCELLED, job.getJobState(), partitionName);
+                    Assertions.assertTrue(errMsg.contains("DROP INDEX ON PARTITION is not supported for partition "
+                            + partitionName + " because it has a storage policy or data in remote storage"), errMsg);
+                } else {
+                    Assertions.assertEquals(IndexChangeJob.JobState.RUNNING, job.getJobState(),
+                            indexName + " " + partitionName + " " + errMsg);
+                }
+            }
+        } finally {
+            if (txnId >= 0) {
+                Env.getCurrentGlobalTransactionMgr().abortTransaction(db.getId(), txnId, "test done");
+            }
+            FeConstants.runningUnitTest = runningUnitTest;
+            Config.enable_storage_policy = enableStoragePolicy;
+        }
+    }
+
+    private void createDropIndexCooledPolicy() throws Exception {
+        executeSql("CREATE RESOURCE IF NOT EXISTS \"sc_drop_index_cooled_resource\" PROPERTIES("
+                + "\"type\"=\"s3\", \"AWS_REGION\"=\"bj\", \"AWS_ENDPOINT\"=\"bj.s3.example\","
+                + "\"AWS_ROOT_PATH\"=\"path/to/root\", \"AWS_SECRET_KEY\"=\"sk\", \"AWS_ACCESS_KEY\"=\"ak\","
+                + "\"AWS_BUCKET\"=\"test-bucket\", \"s3_validity_check\"=\"false\")");
+        executeSql("CREATE STORAGE POLICY IF NOT EXISTS " + DROP_INDEX_COOLED_POLICY + " PROPERTIES("
+                + "\"storage_resource\"=\"sc_drop_index_cooled_resource\","
+                + "\"cooldown_datetime\"=\"2999-01-01 00:00:00\")");
+    }
+
+    private static long beginLoad(Database db, OlapTable tbl) throws Exception {
+        return Env.getCurrentGlobalTransactionMgr().beginTransaction(db.getId(), Lists.newArrayList(tbl.getId()),
+                "sc_drop_index_load_" + System.nanoTime(),
+                new TransactionState.TxnCoordinator(TransactionState.TxnSourceType.FE, 0, "localfe",
+                        System.currentTimeMillis()),
+                TransactionState.LoadJobSourceType.FRONTEND, Config.stream_load_default_timeout_second);
+    }
+
+    private static List<IndexChangeJob> getIndexChangeJobs(OlapTable tbl) {
+        return Env.getCurrentEnv().getSchemaChangeHandler().getIndexChangeJobs().values().stream()
+                .filter(job -> job.getTableId() == tbl.getId()).collect(Collectors.toList());
+    }
+
+    private static String getPartitionStoragePolicy(OlapTable tbl, String partitionName) {
+        return tbl.getPartitionInfo().getDataProperty(tbl.getPartition(partitionName).getId()).getStoragePolicy();
     }
 
     @Test

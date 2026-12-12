@@ -186,6 +186,11 @@ public class IndexChangeJob implements Writable {
         return false;
     }
 
+    // A DROP INDEX ... PARTITION job keeps the index in the table schema, a table wide drop removes it.
+    public boolean isPartitionIndexDrop(OlapTable olapTable) {
+        return isDropOp && hasAlterInvertedIndex(olapTable.getIndexes());
+    }
+
     public void setCloudClusterName(String cloudClusterName) {
         this.cloudClusterName = cloudClusterName;
     }
@@ -348,6 +353,11 @@ public class IndexChangeJob implements Writable {
         try {
             int originSchemaHash = olapTable.getSchemaHashByIndexId(originIndexId);
             Partition partition = olapTable.getPartition(partitionId);
+            // A storage policy can reach the BE before the FE meta, and remote data sizes come from tablet
+            // reports, so check the partition again before sending the tasks.
+            if (isPartitionIndexDrop(olapTable)) {
+                SchemaChangeHandler.checkPartitionHoldsOnlyLocalData(olapTable, partition);
+            }
             MaterializedIndex origIdx = partition.getIndex(originIndexId);
             for (Tablet originTablet : origIdx.getTablets()) {
                 long taskSignature = Env.getCurrentEnv().getNextId();
