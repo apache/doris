@@ -205,12 +205,10 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         // isOverwrite() boolean, so an overwriting INSERT is promoted to the OVERWRITE operation the
         // transaction switches on at commit time (Append vs ReplacePartitions / OverwriteFiles).
         IcebergWriteSchemaContext schemaContext = handle.getWriteOperation() == WriteOperation.REWRITE
-                ? null : resolveWriteSchema(session, tableHandle, handle.getBranchName());
-        if (schemaContext != null) {
-            // REWRITE resolves and validates its schema after beginWrite.
-            validateVariantWrite(handle, schemaContext);
-            validateSpatialWrite(handle, schemaContext);
-        }
+                ? transaction.getRewriteSchemaContext()
+                : resolveWriteSchema(session, tableHandle, handle.getBranchName());
+        validateVariantWrite(handle, schemaContext);
+        validateSpatialWrite(handle, schemaContext);
         validateNestedPartitionWriteCompatibility(handle, schemaContext);
         IcebergWriteContext writeContext = buildWriteContext(handle, schemaContext);
         transaction.beginWrite(session, tableHandle.getDbName(), tableHandle.getTableName(), writeContext);
@@ -240,13 +238,6 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         Map<String, List<TIcebergDeleteFileDesc>> rewritableDeletes =
                 IcebergStatementScope.rewritableDeleteSupply(session);
 
-        if (writeOp == WriteOperation.REWRITE) {
-            schemaContext = IcebergWriteSchemaContext.create(table, tableHandle.getTableName(), Optional.empty(),
-                    mappingVarbinaryEnabled(), mappingTimestampTzEnabled());
-            validateVariantWrite(handle, schemaContext);
-            validateSpatialWrite(handle, schemaContext);
-            validateNestedPartitionWriteCompatibility(handle, schemaContext);
-        }
         TDataSink dataSink = buildDataSink(writeContext.getWriteOperation(), table, tableHandle, handle,
                 rewritableDeletes, schemaContext);
         SortOrder fileSortOrder = SortOrder.unsorted();
@@ -983,15 +974,27 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         if (handle.isOverwrite()) {
             throw new DorisConnectorException("REWRITE writes cannot be overwrite operations");
         }
+        // Each group binds its sorter in a separate scope. A concurrent ASC-to-DESC change must not label
+        // files sorted by the new order with the old order pinned by rewrite planning.
+        if (table.sortOrder().orderId() != rewriteSchemaContext.getSortOrder().orderId()) {
+            throw new DorisConnectorException("Iceberg sort order changed during rewrite planning for "
+                    + tableHandle.getTableName() + "; retry the statement");
+        }
         TIcebergTableSink tSink = buildSink(table, tableHandle, handle, rewriteSchemaContext);
+        // An evolved unpartitioned spec may have a nonzero ID. Keep the explicit definition on the wire too.
+        PartitionSpec outputSpec = rewriteSchemaContext.getPartitionSpec();
+        tSink.setPartitionSpecId(outputSpec.specId());
+        tSink.setPartitionSpecsJson(Collections.singletonMap(
+                outputSpec.specId(), rewriteSchemaContext.getPartitionSpecJson()));
         tSink.setWriteType(TIcebergWriteType.REWRITE);
-        if (IcebergWriterHelper.getFormatVersion(table) >= 3) {
+        if (rewriteSchemaContext.getFormatVersion() >= 3) {
             // iceberg v3 format requires the row-lineage fields when rewriting data files.
-            Schema rewriteSchema = IcebergWriterHelper.appendRowLineageFieldsForV3(table.schema());
+            Schema rewriteSchema = rewriteSchemaContext.getMergeSchema();
             tSink.setSchemaJson(SchemaParser.toJson(rewriteSchema));
             // #65782: the collect flag must reflect the same (v3-appended) schema the sink advertises.
-            tSink.setCollectColumnStats(IcebergWriterHelper.shouldCollectColumnStats(table, rewriteSchema));
-            tSink.setNanCountFieldIds(IcebergWriterHelper.nanCountFieldIds(table, rewriteSchema));
+            tSink.setCollectColumnStats(
+                    IcebergWriterHelper.shouldCollectColumnStats(rewriteSchemaContext, rewriteSchema));
+            tSink.setNanCountFieldIds(IcebergWriterHelper.nanCountFieldIds(rewriteSchemaContext, rewriteSchema));
         }
         return tSink;
     }

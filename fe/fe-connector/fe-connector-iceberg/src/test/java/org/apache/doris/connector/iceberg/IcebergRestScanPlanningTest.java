@@ -29,11 +29,15 @@ import org.apache.doris.kerberos.HadoopAuthenticator;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SupportsDistributedScanPlanning;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableOperations;
+import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
@@ -42,6 +46,8 @@ import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
 import org.apache.iceberg.rest.Endpoint;
 import org.apache.iceberg.rest.RESTCatalog;
+import org.apache.iceberg.rest.requests.UpdateTableRequest;
+import org.apache.iceberg.rest.requests.UpdateTableRequestParser;
 import org.apache.iceberg.rest.responses.ConfigResponse;
 import org.apache.iceberg.rest.responses.ConfigResponseParser;
 import org.apache.iceberg.rest.responses.LoadTableResponse;
@@ -57,6 +63,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.PrivilegedExceptionAction;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** Exercises actual SDK RESTTable capabilities across Doris read ownership boundaries. */
@@ -225,6 +232,49 @@ public class IcebergRestScanPlanningTest {
         }
     }
 
+    @Test
+    public void restRewriteCommitsWithCatalogMetadataAndProtectsOutputSpec() throws Exception {
+        try (InMemoryCatalog storage = new InMemoryCatalog()) {
+            storage.initialize("storage", Map.of());
+            storage.createNamespace(Namespace.of("db"));
+            Table backing = storage.createTable(ID, new Schema(Types.NestedField.required(1, "id",
+                    Types.IntegerType.get())), PartitionSpec.unpartitioned(),
+                    Map.of("format-version", "2", "write.format.default", "parquet"));
+            DataFile source = DataFiles.builder(backing.spec()).withPath("memory://old.parquet")
+                    .withRecordCount(1).withFileSizeInBytes(100).build();
+            backing.newAppend().appendFile(source).commit();
+            backing.updateSpec().addField("id").commit();
+            int unused = backing.spec().specId();
+            backing.updateSpec().removeField("id").commit();
+
+            try (RestFixture fixture = new RestFixture(false, true, false, backing)) {
+                Table table = fixture.load();
+                fixture.io(table).manifestIO = backing.io();
+                IcebergWriteSchemaContext unusedContext = IcebergWriteSchemaContext.create(table, "t",
+                        Optional.empty(), table.specs().get(unused), false, false);
+                DorisConnectorException rejected = Assertions.assertThrows(DorisConnectorException.class,
+                        () -> IcebergConnectorTransaction.openTransaction(table, null, unusedContext, false,
+                                null, null, true));
+                Assertions.assertTrue(rejected.getMessage().contains("no manifest in the current main snapshot"));
+                Assertions.assertEquals(0, fixture.commitRequests.get());
+
+                IcebergWriteSchemaContext usedContext = IcebergWriteSchemaContext.create(table, "t",
+                        Optional.empty(), table.specs().get(source.specId()), false, false);
+                Transaction txn = IcebergConnectorTransaction.openTransaction(table, null, usedContext, false,
+                        null, null, true);
+                DataFile output = DataFiles.builder(usedContext.getPartitionSpec()).withPath("memory://new.parquet")
+                        .withRecordCount(1).withFileSizeInBytes(100).build();
+                txn.newRewrite().validateFromSnapshot(table.currentSnapshot().snapshotId())
+                        .deleteFile(source).addFile(output).commit();
+                txn.commitTransaction();
+                Assertions.assertEquals(1, fixture.commitRequests.get());
+                Assertions.assertFalse(backing.specs().containsKey(unused));
+                Assertions.assertEquals("memory://new.parquet",
+                        backing.currentSnapshot().addedDataFiles(backing.io()).iterator().next().location());
+            }
+        }
+    }
+
     private static void reject(Executable action) {
         DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, action);
         Assertions.assertEquals("Iceberg server-side scan planning is not supported for table db.t; "
@@ -236,8 +286,14 @@ public class IcebergRestScanPlanningTest {
         private final HttpServer server;
         private final RESTCatalog catalog = new RESTCatalog();
         private final AtomicInteger planRequests = new AtomicInteger();
+        private final AtomicInteger commitRequests = new AtomicInteger();
 
         private RestFixture(boolean serverOverride, boolean populated, boolean serverPlanning) throws IOException {
+            this(serverOverride, populated, serverPlanning, null);
+        }
+
+        private RestFixture(boolean serverOverride, boolean populated, boolean serverPlanning, Table writable)
+                throws IOException {
             byte[] loadResponse;
             try (InMemoryCatalog storage = new InMemoryCatalog()) {
                 storage.initialize("storage", Map.of());
@@ -257,7 +313,8 @@ public class IcebergRestScanPlanningTest {
                 loadResponse = LoadTableResponseParser.toJson(response.build()).getBytes(StandardCharsets.UTF_8);
             }
             byte[] config = ConfigResponseParser.toJson(ConfigResponse.builder()
-                    .withEndpoints(List.of(Endpoint.V1_LOAD_TABLE, Endpoint.V1_SUBMIT_TABLE_SCAN_PLAN)).build())
+                    .withEndpoints(List.of(Endpoint.V1_LOAD_TABLE, Endpoint.V1_SUBMIT_TABLE_SCAN_PLAN,
+                            Endpoint.V1_UPDATE_TABLE)).build())
                     .getBytes(StandardCharsets.UTF_8);
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.createContext("/v1/", exchange -> {
@@ -267,7 +324,25 @@ public class IcebergRestScanPlanningTest {
                 if (path.equals("/v1/config")) {
                     response = config;
                 } else if (path.equals("/v1/namespaces/db/tables/t")) {
-                    response = loadResponse;
+                    if (writable == null) {
+                        response = loadResponse;
+                    } else {
+                        TableOperations ops = ((BaseTable) writable).operations();
+                        if (exchange.getRequestMethod().equals("POST")) {
+                            commitRequests.incrementAndGet();
+                            UpdateTableRequest update = UpdateTableRequestParser.fromJson(
+                                    new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+                            // Metadata-only cleanup runs after the client's final GET, before applying its POST.
+                            writable.expireSnapshots().cleanExpiredMetadata(true).commit();
+                            TableMetadata current = ops.refresh();
+                            update.requirements().forEach(requirement -> requirement.validate(current));
+                            TableMetadata.Builder updated = TableMetadata.buildFrom(current);
+                            update.updates().forEach(change -> change.applyTo(updated));
+                            ops.commit(current, updated.build());
+                        }
+                        response = LoadTableResponseParser.toJson(LoadTableResponse.builder()
+                                .withTableMetadata(ops.current()).build()).getBytes(StandardCharsets.UTF_8);
+                    }
                 } else {
                     planRequests.incrementAndGet();
                     response = new byte[0];
@@ -324,20 +399,31 @@ public class IcebergRestScanPlanningTest {
 
     public static class RecordingFileIO implements FileIO {
         private final AtomicInteger reads = new AtomicInteger();
+        private FileIO manifestIO;
 
         @Override
         public InputFile newInputFile(String path) {
+            if (manifestIO != null && path.endsWith(".avro")) {
+                return manifestIO.newInputFile(path);
+            }
             reads.incrementAndGet();
             throw new AssertionError("Unexpected local metadata read: " + path);
         }
 
         @Override
         public OutputFile newOutputFile(String path) {
+            if (manifestIO != null && path.endsWith(".avro")) {
+                return manifestIO.newOutputFile(path);
+            }
             throw new UnsupportedOperationException();
         }
 
         @Override
         public void deleteFile(String path) {
+            if (manifestIO != null && path.endsWith(".avro")) {
+                manifestIO.deleteFile(path);
+                return;
+            }
             throw new UnsupportedOperationException();
         }
     }
