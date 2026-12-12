@@ -125,8 +125,7 @@ const DataTypePtr& nothing_type() {
 DataTypePtr path_least_common_type(const DataTypePtr& left, const DataTypePtr& right);
 
 bool date_fits_doris_range(int32_t days) {
-    const cctz::civil_day civil = cctz::civil_day(1970, 1, 1) + days;
-    return civil.year() >= 1 && civil.year() <= 9999;
+    return epoch_days_to_daynr(days) != 0;
 }
 
 std::pair<int64_t, uint32_t> split_epoch_micros(int64_t micros) {
@@ -706,15 +705,14 @@ void append_date(VariantRef value, IColumn* target) {
         throw Exception(ErrorCode::INVALID_ARGUMENT,
                         "Cannot append Variant value to DATEV2 path builder");
     }
-    const cctz::civil_day civil = cctz::civil_day(1970, 1, 1) + value.get_date();
-    if (civil.year() < 1 || civil.year() > 9999) {
+    const int64_t daynr = epoch_days_to_daynr(value.get_date());
+    if (daynr == 0) {
+        // A Gregorian DATE such as 0000-02-29 cannot be stored in a DATEV2 path.
         throw Exception(ErrorCode::INVALID_ARGUMENT,
-                        "Variant date is outside the Doris DATEV2 range");
+                        "Variant date cannot be represented as Doris DATEV2");
     }
     DateV2Value<DateV2ValueType> converted;
-    converted.unchecked_set_time(static_cast<uint16_t>(civil.year()),
-                                 static_cast<uint8_t>(civil.month()),
-                                 static_cast<uint8_t>(civil.day()), 0, 0, 0);
+    DORIS_CHECK(converted.get_date_from_daynr(daynr));
     assert_cast<ColumnDateV2&>(*target).insert_value(converted);
 }
 
