@@ -133,7 +133,7 @@ public class HeartbeatMgrTest {
 
     @SuppressWarnings("unchecked")
     @Test
-    public void testSetMasterHttpPort() throws Exception {
+    public void testSetMasterHeartbeatOptions() throws Exception {
         int originalHttpPort = Config.http_port;
         int originalHttpsPort = Config.https_port;
         boolean originalEnableHttps = Config.enable_https;
@@ -151,6 +151,8 @@ public class HeartbeatMgrTest {
             AtomicReference<TMasterInfo> masterInfo =
                     (AtomicReference<TMasterInfo>) masterInfoField.get(null);
             Assertions.assertEquals(8030, masterInfo.get().getHttpPort());
+            Assertions.assertTrue(masterInfo.get().isSetEnableAdaptiveDictionaryIds());
+            Assertions.assertTrue(masterInfo.get().isEnableAdaptiveDictionaryIds());
 
             // enable_https=true: must send https_port to BEs so small_file_mgr can connect
             Config.enable_https = true;

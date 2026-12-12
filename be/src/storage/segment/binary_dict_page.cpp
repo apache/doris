@@ -28,7 +28,9 @@
 #include "common/config.h"
 #include "common/logging.h"
 #include "common/status.h"
+#include "core/assert_cast.h"
 #include "core/column/column.h"
+#include "core/column/column_dictionary.h"
 #include "core/column/column_string.h"
 #include "storage/segment/binary_plain_page_v2.h"
 #include "storage/segment/binary_plain_page_v3.h"
@@ -41,6 +43,32 @@ namespace doris {
 struct StringRef;
 
 namespace segment_v2 {
+namespace {
+
+Status append_narrow_dictionary_codes(ColumnDictI32& column, const uint8_t* ids, size_t id_size,
+                                      size_t count, const StringRef* dict, uint32_t dict_size) {
+    if (column.dict_size() == 0) {
+        column.insert_many_dict_data(dict, dict_size);
+    }
+
+    auto& codes = column.get_data();
+    const size_t previous_size = codes.size();
+    RETURN_IF_CATCH_EXCEPTION({ codes.resize(previous_size + count); });
+    auto* output = codes.data() + previous_size;
+
+    // Widen directly into the final column, with one width check for the batch.
+    if (id_size == sizeof(uint8_t)) {
+        std::copy_n(ids, count, output);
+    } else {
+        DCHECK_EQ(id_size, sizeof(uint16_t));
+        for (size_t i = 0; i < count; ++i) {
+            output[i] = decode_fixed16_le(ids + i * sizeof(uint16_t));
+        }
+    }
+    return Status::OK();
+}
+
+} // namespace
 
 BinaryDictPageBuilder::BinaryDictPageBuilder(const PageBuilderOptions& options)
         : _options(options),
@@ -159,7 +187,13 @@ Status BinaryDictPageBuilder::finish(OwnedSlice* slice) {
     _finished = true;
 
     OwnedSlice data_slice;
-    RETURN_IF_ERROR(_data_page_builder->finish(&data_slice));
+    if (_encoding_type == DICT_ENCODING && _options.enable_narrow_dictionary_ids) {
+        auto* builder = static_cast<BitshufflePageBuilder<FieldType::OLAP_FIELD_TYPE_INT>*>(
+                _data_page_builder.get());
+        RETURN_IF_ERROR(builder->finish_dictionary_ids(&data_slice));
+    } else {
+        RETURN_IF_ERROR(_data_page_builder->finish(&data_slice));
+    }
     // TODO(gaodayue) separate page header and content to avoid this copy
     RETURN_IF_CATCH_EXCEPTION(
             { _buffer.append(data_slice.slice().data, data_slice.slice().size); });
@@ -245,7 +279,8 @@ Status BinaryDictPageDecoder::init() {
         return Status::Corruption("invalid encoding type:{}", _encoding_type);
     }
 
-    RETURN_IF_ERROR(_data_page_decoder->init());
+    RETURN_IF_ERROR(is_dict_encoding() ? _bit_shuffle_ptr->_init(true)
+                                       : _data_page_decoder->init());
     _parsed = true;
     return Status::OK();
 }
@@ -264,6 +299,19 @@ void BinaryDictPageDecoder::set_dict_decoder(uint32_t num_dict_items, StringRef*
     _num_dict_items = num_dict_items;
     _dict_word_info = dict_word_info;
 };
+
+int32_t BinaryDictPageDecoder::_dictionary_id_at(size_t index) const {
+    const auto* data = reinterpret_cast<const uint8_t*>(_bit_shuffle_ptr->get_data(0));
+    switch (_bit_shuffle_ptr->_size_of_element) {
+    case 1:
+        return data[index];
+    case 2:
+        return decode_fixed16_le(data + index * sizeof(uint16_t));
+    default:
+        DCHECK_EQ(_bit_shuffle_ptr->_size_of_element, sizeof(int32_t));
+        return reinterpret_cast<const int32_t*>(data)[index];
+    }
+}
 
 Status BinaryDictPageDecoder::next_batch(size_t* n, MutableColumnPtr& dst) {
     if (!is_dict_encoding()) {
@@ -290,24 +338,35 @@ Status BinaryDictPageDecoder::next_batch(size_t* n, MutableColumnPtr& dst) {
         // it to a predicate column (ColumnString) first. This is a no-op for
         // non-dictionary columns; a Nullable never reaches a page decoder.
         dst = dst->convert_to_predicate_column_if_dictionary();
-        const auto* data_array = reinterpret_cast<const int32_t*>(_bit_shuffle_ptr->get_data(0));
         size_t start_index = _bit_shuffle_ptr->_cur_index;
         // Reuse _buffer (int32_t vector) to store uint32_t lengths.
         // int32_t and uint32_t have the same size/alignment, and string
         // lengths are always non-negative, so the bit patterns are identical.
         _buffer.resize(max_fetch);
         for (size_t i = 0; i < max_fetch; ++i) {
-            int32_t codeword = data_array[start_index + i];
+            int32_t codeword = _dictionary_id_at(start_index + i);
             _buffer[i] = static_cast<int32_t>(_dict_word_info[codeword].size);
         }
         dst->insert_offsets_from_lengths(reinterpret_cast<const uint32_t*>(_buffer.data()),
                                          max_fetch);
-    } else {
+    } else if (_bit_shuffle_ptr->_size_of_element == sizeof(int32_t)) {
         const auto* data_array = reinterpret_cast<const int32_t*>(_bit_shuffle_ptr->get_data(0));
+        dst->insert_many_dict_data(data_array, _bit_shuffle_ptr->_cur_index, _dict_word_info,
+                                   max_fetch, _num_dict_items);
+    } else if (dst->is_column_dictionary()) {
+        auto& column = assert_cast<ColumnDictI32&>(*dst);
+        const auto id_size = _bit_shuffle_ptr->_size_of_element;
+        const auto* data = reinterpret_cast<const uint8_t*>(_bit_shuffle_ptr->get_data(0));
+        const auto* ids = data + _bit_shuffle_ptr->_cur_index * id_size;
+        RETURN_IF_ERROR(append_narrow_dictionary_codes(column, ids, id_size, max_fetch,
+                                                       _dict_word_info, _num_dict_items));
+    } else {
+        RETURN_IF_CATCH_EXCEPTION({ _buffer.resize(max_fetch); });
         size_t start_index = _bit_shuffle_ptr->_cur_index;
-
-        dst->insert_many_dict_data(data_array, start_index, _dict_word_info, max_fetch,
-                                   _num_dict_items);
+        for (size_t i = 0; i < max_fetch; ++i) {
+            _buffer[i] = _dictionary_id_at(start_index + i);
+        }
+        dst->insert_many_dict_data(_buffer.data(), 0, _dict_word_info, max_fetch, _num_dict_items);
     }
 
     _bit_shuffle_ptr->_cur_index += max_fetch;
@@ -337,7 +396,6 @@ Status BinaryDictPageDecoder::read_by_rowids(const rowid_t* rowids, ordinal_t pa
         // ColumnDictI32 does not implement insert_offsets_from_lengths, so convert
         // it to a predicate column (ColumnString) first.
         dst = dst->convert_to_predicate_column_if_dictionary();
-        const auto* data_array = reinterpret_cast<const int32_t*>(_bit_shuffle_ptr->get_data(0));
         size_t read_count = 0;
         _buffer.resize(total);
         for (size_t i = 0; i < total; ++i) {
@@ -345,7 +403,7 @@ Status BinaryDictPageDecoder::read_by_rowids(const rowid_t* rowids, ordinal_t pa
             if (ord >= _bit_shuffle_ptr->_num_elements) [[unlikely]] {
                 break;
             }
-            int32_t codeword = data_array[ord];
+            int32_t codeword = _dictionary_id_at(ord);
             _buffer[read_count] = static_cast<int32_t>(_dict_word_info[codeword].size);
             read_count++;
         }
@@ -357,7 +415,6 @@ Status BinaryDictPageDecoder::read_by_rowids(const rowid_t* rowids, ordinal_t pa
         return Status::OK();
     }
 
-    const auto* data_array = reinterpret_cast<const int32_t*>(_bit_shuffle_ptr->get_data(0));
     size_t read_count = 0;
     _buffer.resize(total);
     for (size_t i = 0; i < total; ++i) {
@@ -366,7 +423,7 @@ Status BinaryDictPageDecoder::read_by_rowids(const rowid_t* rowids, ordinal_t pa
             break;
         }
 
-        _buffer[read_count++] = data_array[ord];
+        _buffer[read_count++] = _dictionary_id_at(ord);
     }
 
     if (LIKELY(read_count > 0)) {

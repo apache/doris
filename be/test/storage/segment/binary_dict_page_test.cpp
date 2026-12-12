@@ -19,6 +19,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <fstream>
 #include <iostream>
 #include <memory>
@@ -26,6 +28,7 @@
 
 #include "common/config.h"
 #include "common/logging.h"
+#include "core/column/column_dictionary.h"
 #include "core/column/column_string.h"
 #include "runtime/exec_env.h"
 #include "storage/olap_common.h"
@@ -35,9 +38,11 @@
 #include "storage/segment/binary_plain_page_v2_pre_decoder.h"
 #include "storage/segment/binary_plain_page_v3.h"
 #include "storage/segment/binary_plain_page_v3_pre_decoder.h"
+#include "storage/segment/bitshuffle_page.h"
 #include "storage/segment/page_builder.h"
 #include "storage/segment/page_decoder.h"
 #include "storage/types.h"
+#include "util/coding.h"
 #include "util/debug_util.h"
 
 namespace doris {
@@ -570,6 +575,126 @@ private:
 };
 
 // Local behavior tests - test specific config behavior
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions keep every width and read mode in one shared-dictionary test.
+TEST_F(BinaryDictPageTest, MixedDictionaryIdWidths) {
+    const auto words = generate_test_data(65537, "word", 5, 20);
+    std::vector<Slice> values;
+    values.reserve(words.size());
+    for (const auto& word : words) {
+        values.emplace_back(word);
+    }
+    values[0] = Slice("", 0);
+
+    PageBuilderOptions options;
+    options.enable_narrow_dictionary_ids = true;
+    options.data_page_size = 1024 * 1024;
+    options.dict_page_size = 2 * 1024 * 1024;
+
+    PageBuilder* builder_ptr = nullptr;
+    ASSERT_TRUE(BinaryDictPageBuilder::create(&builder_ptr, options).ok());
+    std::unique_ptr<BinaryDictPageBuilder> builder(
+            static_cast<BinaryDictPageBuilder*>(builder_ptr));
+    constexpr std::array<size_t, 4> page_counts {256, 1, 65279, 1};
+    constexpr std::array<uint32_t, 4> widths {1, 2, 2, 4};
+    std::array<OwnedSlice, page_counts.size()> pages;
+    size_t first_row = 0;
+    for (size_t i = 0; i < pages.size(); ++i) {
+        size_t count = page_counts[i];
+        ASSERT_TRUE(
+                builder->add(reinterpret_cast<const uint8_t*>(values.data() + first_row), &count)
+                        .ok());
+        ASSERT_EQ(count, page_counts[i]);
+        ASSERT_TRUE(builder->finish(&pages[i]).ok());
+        const Slice slice = pages[i].slice();
+        const auto* header =
+                reinterpret_cast<const uint8_t*>(slice.data + BINARY_DICT_PAGE_HEADER_SIZE);
+        EXPECT_EQ(decode_fixed32_le(header + BITSHUFFLE_PAGE_HEADER_SIZE - 4), widths[i]);
+        ASSERT_TRUE(builder->reset().ok());
+        first_row += count;
+    }
+    ASSERT_EQ(first_row, values.size());
+
+    // All pages refer to the same dictionary, including pages written before it grew.
+    OwnedSlice dictionary;
+    ASSERT_TRUE(builder->get_dictionary_page(&dictionary).ok());
+    Slice dictionary_slice = dictionary.slice();
+    std::unique_ptr<DataPage> decoded_dictionary;
+    auto dict_decoder =
+            create_dict_page_decoder(dictionary_slice, PLAIN_ENCODING, decoded_dictionary);
+    ASSERT_NE(dict_decoder, nullptr);
+    ASSERT_EQ(dict_decoder->count(), values.size());
+    std::vector<StringRef> dict_words(dict_decoder->count());
+    ASSERT_TRUE(dict_decoder->get_dict_word_info(dict_words.data()).ok());
+
+    MutableColumnPtr codes = ColumnDictI32::create();
+    codes->reserve(values.size() + 1);
+    codes->insert_default();
+    first_row = 0;
+    for (size_t i = 0; i < pages.size(); ++i) {
+        Slice page = pages[i].slice();
+        std::unique_ptr<DataPage> decoded_page;
+        ASSERT_TRUE(apply_pre_decode(page, decoded_page).ok());
+
+        BinaryDictPageDecoder decoder(page, {});
+        ASSERT_TRUE(decoder.init().ok());
+        decoder.set_dict_decoder(dict_words.size(), dict_words.data());
+        const size_t count = page_counts[i];
+        for (size_t read = 0; read < count;) {
+            const size_t expected_batch = std::min(size_t {127}, count - read);
+            size_t batch = expected_batch;
+            ASSERT_TRUE(decoder.next_batch(&batch, codes).ok());
+            ASSERT_EQ(batch, expected_batch);
+            read += batch;
+        }
+
+        const auto last_row = static_cast<rowid_t>(first_row + count - 1);
+        const auto expected = values[last_row].to_string();
+        MutableColumnPtr strings = ColumnString::create();
+        size_t one_row = 1;
+        ASSERT_TRUE(decoder.read_by_rowids(&last_row, first_row, &one_row, strings).ok());
+        ASSERT_EQ(one_row, 1);
+        EXPECT_EQ(strings->get_data_at(0).to_string(), expected);
+
+        PageDecoderOptions offsets_options;
+        offsets_options.only_read_offsets = true;
+        BinaryDictPageDecoder offsets_decoder(page, offsets_options);
+        ASSERT_TRUE(offsets_decoder.init().ok());
+        offsets_decoder.set_dict_decoder(dict_words.size(), dict_words.data());
+        ASSERT_TRUE(offsets_decoder.seek_to_position_in_page(count - 1).ok());
+        MutableColumnPtr offsets = ColumnString::create();
+        one_row = 1;
+        ASSERT_TRUE(offsets_decoder.next_batch(&one_row, offsets).ok());
+        ASSERT_EQ(one_row, 1);
+        EXPECT_EQ(assert_cast<const ColumnString&>(*offsets).get_offsets().back(), expected.size());
+
+        offsets = ColumnString::create();
+        one_row = 1;
+        ASSERT_TRUE(offsets_decoder.read_by_rowids(&last_row, first_row, &one_row, offsets).ok());
+        ASSERT_EQ(one_row, 1);
+        EXPECT_EQ(assert_cast<const ColumnString&>(*offsets).get_offsets().back(), expected.size());
+
+        first_row += count;
+    }
+
+    const auto& actual = assert_cast<const ColumnDictI32&>(*codes).get_data();
+    ASSERT_EQ(actual.size(), values.size() + 1);
+    EXPECT_EQ(actual[0], -1);
+    for (size_t i = 0; i < values.size(); ++i) {
+        ASSERT_EQ(actual[i + 1], static_cast<int32_t>(i));
+    }
+}
+
+TEST_F(BinaryDictPageTest, NarrowDictionaryIdsDisabledByDefault) {
+    const std::vector<Slice> values {Slice("word", 4)};
+    auto builder = create_and_add_data(values, PageBuilderOptions {});
+    ASSERT_NE(builder, nullptr);
+    OwnedSlice page;
+    ASSERT_TRUE(builder->finish(&page).ok());
+    const auto* header =
+            reinterpret_cast<const uint8_t*>(page.slice().data + BINARY_DICT_PAGE_HEADER_SIZE);
+    EXPECT_EQ(decode_fixed32_le(header + BITSHUFFLE_PAGE_HEADER_SIZE - 4), 4);
+}
+
 TEST_F(BinaryDictPageTest, TestConfigUsePlainBinaryV2False) {
     std::vector<Slice> slices;
     slices.emplace_back("apple");

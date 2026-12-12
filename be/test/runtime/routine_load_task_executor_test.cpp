@@ -69,7 +69,8 @@ public:
         k_stream_load_rollback_result = TLoadTxnRollbackResult();
         k_stream_load_put_result = TStreamLoadPutResult();
 
-        _env->set_cluster_info(new ClusterInfo());
+        _previous_cluster_info = _env->cluster_info();
+        _env->set_cluster_info(&_cluster_info);
         _env->set_new_load_stream_mgr(NewLoadStreamMgr::create_unique());
         _env->set_stream_load_executor(StreamLoadExecutor::create_unique(_env));
 
@@ -78,10 +79,14 @@ public:
     }
 
     void TearDown() override {
-        delete _env->cluster_info();
         _env->clear_new_load_stream_mgr();
         _env->clear_stream_load_executor();
+        _env->set_cluster_info(_previous_cluster_info);
     }
+
+private:
+    ClusterInfo _cluster_info {};
+    ClusterInfo* _previous_cluster_info = nullptr;
 };
 
 TEST_F(RoutineLoadTaskExecutorTest, LegacyTaskUsesHeartbeatToken) {

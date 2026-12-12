@@ -118,6 +118,7 @@ public class HeartbeatMgr extends MasterDaemon {
         tMasterInfo.setHttpPort(HttpURLUtil.getHttpPort());
         long flags = heartbeatFlags.getHeartbeatFlags();
         tMasterInfo.setHeartbeatFlags(flags);
+        tMasterInfo.setEnableAdaptiveDictionaryIds(true);
         if (Config.isCloudMode()) {
             // Set the endpoint for the metadata service in cloud mode
             tMasterInfo.setMetaServiceEndpoint(Config.meta_service_endpoint);

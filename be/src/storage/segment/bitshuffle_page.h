@@ -25,6 +25,7 @@
 #include <cstring>
 #include <ostream>
 #include <type_traits>
+#include <utility>
 
 #include "common/cast_set.h"
 #include "common/compiler_util.h" // IWYU pragma: keep
@@ -79,7 +80,7 @@ void warn_with_bitshuffle_error(int64_t val);
 //      integer type, then we may choose to encode that smaller type
 //      to save CPU costs.
 //
-//      This is currently only implemented in the UINT32 page type.
+//      Dictionary pages use widths 1, 2, and 4 for their unsigned on-disk IDs.
 //
 //   NOTE: all on-disk ints are encoded little-endian
 //
@@ -188,6 +189,36 @@ public:
     uint64_t get_raw_data_size() const override { return _raw_data_size; }
 
 private:
+    friend class BinaryDictPageBuilder;
+
+    Status finish_dictionary_ids(OwnedSlice* slice)
+        requires(Type == FieldType::OLAP_FIELD_TYPE_INT)
+    {
+        // Choose a width from the IDs in this page, even when the shared dictionary is larger.
+        auto* data = _data.data();
+        uint32_t max_id = 0;
+        for (size_t i = 0; i < _count; ++i) {
+            max_id = std::max(max_id, decode_fixed32_le(data + i * SIZE_OF_TYPE));
+        }
+
+        int width = SIZE_OF_TYPE;
+        if (max_id <= UINT8_MAX) {
+            width = sizeof(uint8_t);
+            for (size_t i = 0; i < _count; ++i) {
+                data[i] = static_cast<uint8_t>(decode_fixed32_le(data + i * SIZE_OF_TYPE));
+            }
+        } else if (max_id <= UINT16_MAX) {
+            width = sizeof(uint16_t);
+            for (size_t i = 0; i < _count; ++i) {
+                encode_fixed16_le(
+                        data + i * sizeof(uint16_t),
+                        static_cast<uint16_t>(decode_fixed32_le(data + i * SIZE_OF_TYPE)));
+            }
+        }
+        RETURN_IF_CATCH_EXCEPTION({ *slice = _finish(width); });
+        return Status::OK();
+    }
+
     BitshufflePageBuilder(const PageBuilderOptions& options)
             : _options(options), _count(0), _remain_element_capacity(0), _finished(false) {}
 
@@ -296,7 +327,10 @@ public:
               _size_of_element(0),
               _cur_index(0) {}
 
-    Status init() override {
+    Status init() override { return _init(false); }
+
+private:
+    Status _init(bool allow_narrow_dictionary_ids) {
         CHECK(!_parsed);
         size_t unused;
         RETURN_IF_ERROR(parse_bit_shuffle_header(_data, _num_elements, unused,
@@ -311,9 +345,11 @@ public:
             return Status::InternalError(ss.str());
         }
 
-        // Currently, only the UINT32 block encoder supports expanding size:
+        const bool narrow_dictionary_ids =
+                allow_narrow_dictionary_ids && (_size_of_element == 1 || _size_of_element == 2);
         if (UNLIKELY(Type != FieldType::OLAP_FIELD_TYPE_UNSIGNED_INT &&
-                     _size_of_element != SIZE_OF_TYPE)) {
+                     std::cmp_not_equal(_size_of_element, SIZE_OF_TYPE) &&
+                     !narrow_dictionary_ids)) {
             return Status::InternalError(
                     "invalid size info. size of element:{}, SIZE_OF_TYPE:{}, type:{}",
                     _size_of_element, SIZE_OF_TYPE, Type);
@@ -326,6 +362,7 @@ public:
         return Status::OK();
     }
 
+public:
     // If the page only contains null, then _num_elements == 0, and the nullmap has
     // some value. But in _seek_columns --> seek_to_ordinal --> _seek_to_pos_in_page
     // in this call stack it will pass pos == 0 to this method. Although we can add some

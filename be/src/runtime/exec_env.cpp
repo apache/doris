@@ -105,6 +105,10 @@ Status ExecEnv::get_tablet_meta(int64_t tablet_id, TabletMetaSharedPtr* tablet_m
     return storage_engine->get_tablet_meta(tablet_id, tablet_meta, force_use_only_cached);
 }
 
+bool ExecEnv::adaptive_dictionary_ids_enabled() const {
+    return _cluster_info != nullptr && _cluster_info->adaptive_dictionary_ids_enabled();
+}
+
 const std::string& ExecEnv::token() const {
     return _cluster_info->token;
 }
