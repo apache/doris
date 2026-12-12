@@ -636,16 +636,16 @@ public:
         // The page holds only 'a\0b', so every predicate below has to keep the page.
         const auto a = Field::create_field<PType>(cut_value);
         ComparisonPredicateBase<PType, PredicateType::GT> gt(0, "", a);
-        EXPECT_TRUE(gt.evaluate_and(zone_map));
+        EXPECT_NE(ZoneMapFilterResult::kNoMatch, gt.evaluate_zonemap_filter(zone_map));
         ComparisonPredicateBase<PType, PredicateType::NE> ne(0, "", a);
-        EXPECT_TRUE(ne.evaluate_and(zone_map));
+        EXPECT_NE(ZoneMapFilterResult::kNoMatch, ne.evaluate_zonemap_filter(zone_map));
         ComparisonPredicateBase<PType, PredicateType::EQ> eq(0, "",
                                                              Field::create_field<PType>(value));
-        EXPECT_TRUE(eq.evaluate_and(zone_map));
+        EXPECT_NE(ZoneMapFilterResult::kNoMatch, eq.evaluate_zonemap_filter(zone_map));
 
         // ... and 'a\0b' <= 'a' matches nothing, so this one may drop it.
         ComparisonPredicateBase<PType, PredicateType::LE> le(0, "", a);
-        EXPECT_FALSE(le.evaluate_and(zone_map));
+        EXPECT_EQ(ZoneMapFilterResult::kNoMatch, le.evaluate_zonemap_filter(zone_map));
     }
 
     io::FileSystemSPtr _fs;
@@ -1609,8 +1609,10 @@ TEST_F(ColumnZoneMapTest, TimeStampNsWriteReadFilter) {
 
     const auto epoch = Field::create_field<TYPE_TIMESTAMP_NS>(TimeStampNsValue(0));
     ComparisonPredicateBase<TYPE_TIMESTAMP_NS, PredicateType::EQ> epoch_predicate(0, "", epoch);
-    EXPECT_FALSE(epoch_predicate.evaluate_and(negative_page_zone_map));
-    EXPECT_TRUE(epoch_predicate.evaluate_and(nonnegative_page_zone_map));
+    EXPECT_EQ(ZoneMapFilterResult::kNoMatch,
+              epoch_predicate.evaluate_zonemap_filter(negative_page_zone_map));
+    EXPECT_NE(ZoneMapFilterResult::kNoMatch,
+              epoch_predicate.evaluate_zonemap_filter(nonnegative_page_zone_map));
 }
 
 // Regression test for "all-null page after a value page" — int variant.
@@ -1856,6 +1858,16 @@ TEST_F(ColumnZoneMapTest, FromProtoGivesUpTheRangeForAMaxThatCarriedPastItsEnd) 
     std::string short_ff = "abc";
     short_ff.push_back(static_cast<char>(0xff));
     EXPECT_FALSE(reads_back_as_pass_all("abc", short_ff));
+
+    // A writer before the carry fix stored rows `prefix || 0x00` and `prefix || 0xff` as the
+    // single-value zone `prefix || 0x00`, since its raise wrapped the 0xff. A raised max never
+    // equals the min, so equal bounds of the cut length mean exactly that.
+    std::string wrapped(MAX_ZONE_MAP_INDEX_SIZE - 1, 'a');
+    wrapped.push_back('\0');
+    EXPECT_TRUE(reads_back_as_pass_all(wrapped, wrapped));
+
+    // Equal bounds below the cut length are an exact single value.
+    EXPECT_FALSE(reads_back_as_pass_all("abc", "abc"));
 }
 
 } // namespace segment_v2

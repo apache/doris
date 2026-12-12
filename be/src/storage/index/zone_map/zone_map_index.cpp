@@ -109,6 +109,16 @@ Status ZoneMap::from_proto(const ZoneMapPB& zone_map, const DataTypePtr& data_ty
             zone_map_info.pass_all = true;
         }
 
+        // A cut max is raised above the cut min, so the two are never equal once the max reaches
+        // the cut length. Equal bounds of that length come from a writer before the carry fix,
+        // whose raise wrapped a last byte of 0xff: `prefix || 0x00` and `prefix || 0xff` rows
+        // both leave the single-value zone `prefix || 0x00`. Give up the range, or a proof that
+        // the zone holds one value (`NOT IN`, `!=`) would drop the `0xff` rows.
+        if (!zone_map_info.pass_all && is_string_type(field_type) &&
+            zone_map.max().size() == MAX_ZONE_MAP_INDEX_SIZE && zone_map.min() == zone_map.max()) {
+            zone_map_info.pass_all = true;
+        }
+
         // NaN and infinity only set the flags below, never min/max, so a page holding nothing
         // else leaves both at the values add_values() starts from: min = DBL_MAX and
         // max = -DBL_MAX, neither of which is a value in the page.
