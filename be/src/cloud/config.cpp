@@ -17,12 +17,136 @@
 
 #include "cloud/config.h"
 
+#include <atomic>
+#include <mutex>
+#include <shared_mutex>
+
+#include "common/logging.h"
 #include "common/status.h"
 
 namespace doris::config {
 
 DEFINE_String(deploy_mode, "");
-DEFINE_mString(cloud_unique_id, "");
+DEFINE_String(cloud_unique_id, "");
+
+namespace {
+// Serializes all runtime cloud_unique_id updates (local rotation and FE heartbeat sync),
+// including disk reads/persists, so an in-flight heartbeat can never overwrite a rotated ID.
+// Always acquired outside g_cloud_unique_id_mtx / custom_conf_lock / mutable_string_config_lock.
+std::mutex g_cloud_unique_id_update_mtx;
+// Readers-writer lock protecting g_runtime_cloud_unique_id against concurrent
+// RPC reads (CloudMetaMgr) and runtime updates (rotation / FE heartbeat).
+std::shared_mutex g_cloud_unique_id_mtx;
+// Non-empty runtime cloud_unique_id populated after startup by set_cloud_unique_id().
+// Startup config::cloud_unique_id itself is never mutated at runtime to avoid
+// std::string data races and to keep existing UTs that assign config::cloud_unique_id
+// directly working when no runtime override has occurred.
+std::string g_runtime_cloud_unique_id;
+// True once set_cloud_unique_id() has stored a non-empty runtime ID; directs readers
+// to use g_runtime_cloud_unique_id instead of falling back to config::cloud_unique_id.
+std::atomic<bool> g_cloud_unique_id_overridden {false};
+// True while a local /api/rotate_cloud_unique_id change (from_rotate=true) is awaiting FE
+// heartbeat convergence; blocks stale FE heartbeats until FE delivers the active ID.
+std::atomic<bool> g_cloud_unique_id_rotated {false};
+} // namespace
+
+bool is_cloud_unique_id_set() {
+    return g_cloud_unique_id_overridden.load(std::memory_order_acquire) || !cloud_unique_id.empty();
+}
+
+std::string get_cloud_unique_id() {
+    std::shared_lock lock(g_cloud_unique_id_mtx);
+    if (g_cloud_unique_id_overridden.load(std::memory_order_acquire)) {
+        return g_runtime_cloud_unique_id;
+    }
+    return cloud_unique_id;
+}
+
+void set_cloud_unique_id(const std::string& new_id, bool from_rotate) {
+    DCHECK(!new_id.empty());
+    {
+        std::unique_lock lock(g_cloud_unique_id_mtx);
+        g_runtime_cloud_unique_id = new_id;
+        g_cloud_unique_id_overridden.store(true, std::memory_order_release);
+        if (from_rotate) {
+            g_cloud_unique_id_rotated.store(true, std::memory_order_release);
+        }
+    }
+    if (full_conf_map != nullptr) {
+        std::lock_guard<std::mutex> conf_lock(*get_mutable_string_config_lock());
+        (*full_conf_map)["cloud_unique_id"] = new_id;
+    }
+}
+
+bool is_cloud_unique_id_rotated() {
+    return g_cloud_unique_id_rotated.load(std::memory_order_acquire);
+}
+
+Status update_cloud_unique_id_from_heartbeat(const std::string& new_id, bool* updated) {
+    if (updated != nullptr) {
+        *updated = false;
+    }
+    if (new_id.empty()) {
+        return Status::OK();
+    }
+    std::lock_guard<std::mutex> update_lock(g_cloud_unique_id_update_mtx);
+    if (get_cloud_unique_id() == new_id) {
+        // FE heartbeat has converged to our active runtime ID; lift any pending local-rotation
+        // fence so future authoritative rotations can propagate via heartbeat.
+        g_cloud_unique_id_rotated.store(false, std::memory_order_release);
+        return Status::OK();
+    }
+    if (is_cloud_unique_id_rotated()) {
+        return Status::OK();
+    }
+    // Persist before publishing runtime state so transient disk failures leave the old
+    // runtime ID intact and subsequent heartbeats will retry persistence.
+    RETURN_IF_ERROR(config::persist_config("cloud_unique_id", new_id));
+    set_cloud_unique_id(new_id, /*from_rotate=*/false);
+    if (updated != nullptr) {
+        *updated = true;
+    }
+    return Status::OK();
+}
+
+Status rotate_cloud_unique_id_from_config(const std::string& base_conf_path,
+                                          const std::string& custom_conf_path, bool* changed) {
+    if (changed != nullptr) {
+        *changed = false;
+    }
+    std::lock_guard<std::mutex> update_lock(g_cloud_unique_id_update_mtx);
+    if (!is_cloud_mode()) {
+        return Status::InvalidArgument("cloud_unique_id rotation requires cloud mode");
+    }
+    std::string new_id;
+    bool found = false;
+    Status read_st = config::read_effective_string_config("cloud_unique_id", &new_id, &found,
+                                                          base_conf_path, custom_conf_path);
+    if (!read_st.ok()) {
+        return Status::InternalError("Failed to read configured cloud_unique_id");
+    }
+    if (!found || new_id.empty()) {
+        return Status::InvalidArgument("Configured cloud_unique_id must not be empty");
+    }
+    bool is_changed = (new_id != get_cloud_unique_id());
+    if (!is_changed) {
+        // Keep no-op reloads completely side-effect free so future heartbeat updates remain enabled.
+        return Status::OK();
+    }
+    set_cloud_unique_id(new_id, /*from_rotate=*/true);
+    if (changed != nullptr) {
+        *changed = true;
+    }
+    return Status::OK();
+}
+
+void reset_cloud_unique_id_override_for_test() {
+    std::lock_guard<std::mutex> update_lock(g_cloud_unique_id_update_mtx);
+    std::unique_lock lock(g_cloud_unique_id_mtx);
+    g_runtime_cloud_unique_id.clear();
+    g_cloud_unique_id_overridden.store(false, std::memory_order_release);
+    g_cloud_unique_id_rotated.store(false, std::memory_order_release);
+}
 DEFINE_mString(meta_service_endpoint, "");
 DEFINE_mBool(enable_meta_service_endpoint_consistency_check, "true");
 DEFINE_Bool(meta_service_connection_pooled, "true");

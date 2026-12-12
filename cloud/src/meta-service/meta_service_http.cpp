@@ -42,6 +42,7 @@
 #include <vector>
 
 #include "common/http_helper.h"
+#include "common/http_token_manager.h"
 #include "common/logging.h"
 #include "meta-service/meta_service_helper.h"
 #include "meta-store/txn_kv.h"
@@ -140,8 +141,12 @@ static std::string format_http_request(brpc::Controller* cntl) {
     for (auto it = request.HeaderBegin(); it != request.HeaderEnd(); ++it) {
         ss << "\n" << it->first << ":" << it->second;
     }
-    std::string body = cntl->request_attachment().to_string();
-    ss << "\nbody=" << (body.empty() ? "(empty)" : body);
+    if (split_http_api_path(unresolved_path).route == "rotate_cloud_unique_id") {
+        ss << "\nbody=(redacted)";
+    } else {
+        std::string body = cntl->request_attachment().to_string();
+        ss << "\nbody=" << (body.empty() ? "(empty)" : body);
+    }
     return ss.str();
 }
 
@@ -162,7 +167,7 @@ void MetaServiceImpl::http(::google::protobuf::RpcController* controller,
 
     // Auth
     auto token = http_query(cntl->http_request().uri(), "token");
-    if (token != config::http_token) {
+    if (!HttpTokenManager::instance().verify(token)) {
         std::string body = token.empty() ? "incorrect token, token=(not given)" : "incorrect token";
         cntl->http_response().set_status_code(403);
         cntl->response_attachment().append(body);
@@ -170,7 +175,7 @@ void MetaServiceImpl::http(::google::protobuf::RpcController* controller,
         LOG(WARNING) << "failed to handle http from " << cntl->remote_side() << " request: " << path
                      << " ret=403 msg: " << body;
         VLOG_DEBUG << "http request details from " << cntl->remote_side()
-                   << hide_ak(encryt_sk(format_http_request(cntl)));
+                   << hide_cloud_unique_ids(hide_ak(encryt_sk(format_http_request(cntl))));
         return;
     }
 
@@ -194,7 +199,7 @@ void MetaServiceImpl::http(::google::protobuf::RpcController* controller,
     LOG(INFO) << (ret == 200 ? "succ to " : "failed to ") << __PRETTY_FUNCTION__ << " "
               << cntl->remote_side() << " request: " << path << " ret=" << ret << " msg=" << msg;
     VLOG_DEBUG << "http request details from " << cntl->remote_side()
-               << hide_ak(encryt_sk(format_http_request(cntl)));
+               << hide_cloud_unique_ids(hide_ak(encryt_sk(format_http_request(cntl))));
 }
 
 } // namespace doris::cloud

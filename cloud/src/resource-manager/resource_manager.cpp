@@ -19,9 +19,12 @@
 
 #include <gen_cpp/cloud.pb.h>
 
+#include <chrono>
 #include <mutex>
 #include <regex>
 #include <sstream>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "common/logging.h"
 #include "common/string_util.h"
@@ -35,6 +38,350 @@
 namespace doris::cloud {
 
 static std::atomic_int64_t seq = 0;
+
+namespace {
+
+// Scans all InstanceKeyInfo entries strictly within the caller's single FDB transaction.
+int scan_all_instances_in_txn(Transaction* txn,
+                              std::unordered_map<std::string, InstanceInfoPB>* instances) {
+    InstanceKeyInfo key0_info {""};
+    InstanceKeyInfo key1_info {"\xff"}; // instance id are human readable strings
+    std::string key0;
+    std::string key1;
+    instance_key(key0_info, &key0);
+    instance_key(key1_info, &key1);
+
+    std::unique_ptr<RangeGetIterator> it;
+    while (it == nullptr || it->more()) {
+        TxnErrorCode err = txn->get(key0, key1, &it, false, 10000);
+        if (err != TxnErrorCode::TXN_OK) {
+            LOG(WARNING) << "internal error, failed to get instance, err=" << err;
+            return -1;
+        }
+
+        while (it->has_next()) {
+            auto [k, v] = it->next();
+            if (!it->has_next()) {
+                key0 = k;
+            }
+            InstanceInfoPB inst;
+            if (!inst.ParseFromArray(v.data(), v.size())) {
+                LOG(WARNING) << "malformed instance, unable to deserialize, key=" << hex(k);
+                return -1;
+            }
+
+            std::string_view key(k);
+            std::string instance_id;
+            if (!decode_instance_key(&key, &instance_id)) {
+                LOG(WARNING) << "failed to decode instance key, key=" << hex(k);
+                return -2;
+            }
+            instances->emplace(std::move(instance_id), std::move(inst));
+        }
+        key0.push_back('\x00'); // Update to next smallest key for iteration
+    }
+    return 0;
+}
+
+// Reject characters that FE (java.util.Properties + resolveEnvValue + trim) or BE
+// (Properties::load + trim + replaceenv) would alter or split when reloading from conf files.
+bool is_valid_config_roundtrip_cloud_unique_id(std::string_view id) {
+    if (id.empty()) {
+        return false;
+    }
+    for (unsigned char ch : id) {
+        if (ch <= 0x20 || ch >= 0x7f || ch == '\\' || ch == '$' || ch == '#') {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::pair<MetaServiceCode, std::string> validate_rotate_cloud_unique_id_requests(
+        const std::vector<RotateCloudUniqueIdNodeReq>& req_nodes,
+        std::vector<std::string>* unique_instance_ids) {
+    if (req_nodes.empty()) {
+        return {MetaServiceCode::INVALID_ARGUMENT, "nodes must not be empty"};
+    }
+
+    std::unordered_set<std::string> seen_node_keys;
+    std::unordered_map<std::string, std::string> batch_id_to_instance;
+    std::unordered_set<std::string> seen_instances;
+    for (const auto& req : req_nodes) {
+        if (req.instance_id.empty()) {
+            return {MetaServiceCode::INVALID_ARGUMENT, "instance_id must not be empty"};
+        }
+        if (req.cluster_id.empty() && req.cluster_name.empty()) {
+            return {MetaServiceCode::INVALID_ARGUMENT,
+                    "cluster_id or cluster_name must not be empty"};
+        }
+        if (req.host.empty()) {
+            return {MetaServiceCode::INVALID_ARGUMENT, "host must not be empty"};
+        }
+        if (req.port <= 0 || req.port > 65535) {
+            return {MetaServiceCode::INVALID_ARGUMENT, "port must be in range [1, 65535]"};
+        }
+        if (req.new_cloud_unique_id.empty()) {
+            return {MetaServiceCode::INVALID_ARGUMENT, "new_cloud_unique_id must not be empty"};
+        }
+        if (!is_valid_config_roundtrip_cloud_unique_id(req.new_cloud_unique_id)) {
+            return {MetaServiceCode::INVALID_ARGUMENT,
+                    "new_cloud_unique_id must contain only printable non-whitespace ASCII "
+                    "characters excluding backslash, dollar, and hash"};
+        }
+        auto [is_degraded, encoded_instance_id] =
+                ResourceManager::get_instance_id_by_cloud_unique_id(req.new_cloud_unique_id);
+        if (is_degraded && encoded_instance_id != req.instance_id) {
+            return {MetaServiceCode::INVALID_ARGUMENT,
+                    "new_cloud_unique_id encodes a different instance_id"};
+        }
+
+        std::string node_key = fmt::format("{}\x1f{}\x1f{}\x1f{}\x1f{}", req.instance_id,
+                                           req.cluster_id, req.cluster_name, req.host, req.port);
+        if (!seen_node_keys.insert(node_key).second) {
+            return {MetaServiceCode::INVALID_ARGUMENT,
+                    fmt::format("duplicate node in request: instance_id={} cluster_id={} "
+                                "cluster_name={} host={} port={}",
+                                req.instance_id, req.cluster_id, req.cluster_name, req.host,
+                                req.port)};
+        }
+
+        auto [id_it, inserted] =
+                batch_id_to_instance.emplace(req.new_cloud_unique_id, req.instance_id);
+        if (!inserted && id_it->second != req.instance_id) {
+            return {MetaServiceCode::INVALID_ARGUMENT,
+                    "new_cloud_unique_id cannot be shared across different instances"};
+        }
+
+        if (seen_instances.insert(req.instance_id).second) {
+            unique_instance_ids->push_back(req.instance_id);
+        }
+    }
+    return {MetaServiceCode::OK, ""};
+}
+
+struct RotationTarget {
+    ClusterPB* cluster = nullptr;
+    NodeInfoPB* node = nullptr;
+};
+
+bool has_active_previous_cloud_unique_id(const NodeInfoPB& node, int64_t now_ms,
+                                         int64_t* expire_at_ms = nullptr) {
+    if (!node.has_previous_cloud_unique_id() || node.previous_cloud_unique_id().empty() ||
+        !node.has_cloud_unique_id_mtime()) {
+        return false;
+    }
+    int64_t exp = node.cloud_unique_id_mtime() + ResourceManager::kCloudUniqueIdGracePeriodMs;
+    if (expire_at_ms != nullptr) {
+        *expire_at_ms = exp;
+    }
+    return now_ms < exp;
+}
+
+std::pair<MetaServiceCode, std::string> check_cross_instance_id_occupancy(
+        const std::unordered_map<std::string, InstanceInfoPB>& all_instances,
+        const std::vector<RotateCloudUniqueIdNodeReq>& req_nodes, int64_t cur_ms) {
+    // validate_rotate_cloud_unique_id_requests already verified each new_cloud_unique_id maps to
+    // a single instance_id within the batch, so we can check all existing nodes in O(N + M).
+    std::unordered_map<std::string_view, std::string_view> target_id_to_instance;
+    target_id_to_instance.reserve(req_nodes.size());
+    for (const auto& req : req_nodes) {
+        target_id_to_instance.emplace(req.new_cloud_unique_id, req.instance_id);
+    }
+
+    auto has_conflict = [&](std::string_view existing_id, std::string_view owner_inst_id) {
+        if (existing_id.empty()) {
+            return false;
+        }
+        auto it = target_id_to_instance.find(existing_id);
+        return it != target_id_to_instance.end() && it->second != owner_inst_id;
+    };
+
+    for (const auto& [inst_id, inst_pb] : all_instances) {
+        if ((inst_pb.has_status() && inst_pb.status() == InstanceInfoPB::DELETED) ||
+            (inst_pb.has_successor_instance_id() && !inst_pb.successor_instance_id().empty())) {
+            continue;
+        }
+        for (const auto& cluster : inst_pb.clusters()) {
+            for (const auto& node : cluster.nodes()) {
+                if (has_conflict(node.cloud_unique_id(), inst_id) ||
+                    (has_active_previous_cloud_unique_id(node, cur_ms) &&
+                     has_conflict(node.previous_cloud_unique_id(), inst_id))) {
+                    return {MetaServiceCode::INVALID_ARGUMENT,
+                            "new_cloud_unique_id is already occupied by another instance"};
+                }
+            }
+        }
+    }
+    return {MetaServiceCode::OK, ""};
+}
+
+std::pair<MetaServiceCode, std::string> locate_rotation_target_node(
+        InstanceInfoPB& inst_pb, const RotateCloudUniqueIdNodeReq& req, RotationTarget& target) {
+    target = {};
+    ClusterPB* target_cluster = nullptr;
+    int cluster_match_count = 0;
+    for (auto& cluster : *inst_pb.mutable_clusters()) {
+        bool matches = false;
+        if (!req.cluster_id.empty()) {
+            matches = (cluster.cluster_id() == req.cluster_id) &&
+                      (req.cluster_name.empty() || cluster.cluster_name() == req.cluster_name);
+        } else {
+            matches = (cluster.cluster_name() == req.cluster_name);
+        }
+        if (matches) {
+            target_cluster = &cluster;
+            ++cluster_match_count;
+        }
+    }
+    if (cluster_match_count == 0) {
+        return {MetaServiceCode::CLUSTER_NOT_FOUND,
+                fmt::format("cluster not found, instance_id={} cluster_id={} cluster_name={}",
+                            req.instance_id, req.cluster_id, req.cluster_name)};
+    }
+    if (cluster_match_count > 1) {
+        return {MetaServiceCode::INVALID_ARGUMENT,
+                fmt::format("cluster selector is not unique, instance_id={} cluster_id={} "
+                            "cluster_name={}",
+                            req.instance_id, req.cluster_id, req.cluster_name)};
+    }
+    if (!target_cluster->has_type() || (target_cluster->type() != ClusterPB::SQL &&
+                                        target_cluster->type() != ClusterPB::COMPUTE)) {
+        return {MetaServiceCode::INVALID_ARGUMENT,
+                fmt::format("unsupported cluster type for cloud_unique_id rotation, "
+                            "instance_id={} cluster_id={} cluster_name={}",
+                            req.instance_id, req.cluster_id, req.cluster_name)};
+    }
+
+    NodeInfoPB* matched_node = nullptr;
+    int match_count = 0;
+    for (auto& node : *target_cluster->mutable_nodes()) {
+        bool port_match =
+                (target_cluster->type() == ClusterPB::SQL)
+                        ? (node.has_edit_log_port() && node.edit_log_port() == req.port)
+                        : (node.has_heartbeat_port() && node.heartbeat_port() == req.port);
+        if (!port_match) {
+            continue;
+        }
+        bool host_match = (node.has_host() && node.host() == req.host) ||
+                          (node.has_ip() && node.ip() == req.host);
+        if (!host_match) {
+            continue;
+        }
+        matched_node = &node;
+        ++match_count;
+    }
+    if (match_count == 0) {
+        return {MetaServiceCode::INVALID_ARGUMENT,
+                fmt::format("node not found, instance_id={} cluster_id={} cluster_name={} "
+                            "host={} port={}",
+                            req.instance_id, req.cluster_id, req.cluster_name, req.host, req.port)};
+    }
+    if (match_count > 1) {
+        return {MetaServiceCode::INVALID_ARGUMENT,
+                fmt::format("node location is not unique, instance_id={} cluster_id={} "
+                            "cluster_name={} host={} port={}",
+                            req.instance_id, req.cluster_id, req.cluster_name, req.host, req.port)};
+    }
+    target = {target_cluster, matched_node};
+    return {MetaServiceCode::OK, ""};
+}
+
+std::pair<MetaServiceCode, std::string> apply_node_cloud_unique_id_rotation(
+        NodeInfoPB& matched_node, const std::string& new_id, int64_t cur_ms,
+        int64_t* effective_mtime_ms, bool* changed) {
+    *changed = false;
+    if (matched_node.cloud_unique_id() == new_id) {
+        // Idempotent retry: preserve existing mtime and expiry without reviving expired IDs.
+        *effective_mtime_ms =
+                matched_node.has_cloud_unique_id_mtime()
+                        ? matched_node.cloud_unique_id_mtime()
+                        : (matched_node.has_mtime() ? matched_node.mtime() * 1000 : 0);
+        return {MetaServiceCode::OK, ""};
+    }
+
+    if (has_active_previous_cloud_unique_id(matched_node, cur_ms)) {
+        return {MetaServiceCode::INVALID_ARGUMENT,
+                "Previous cloud_unique_id grace period has not ended"};
+    }
+
+    // Intentionally keep only a single previous generation (no unbounded revoked ID history).
+    // Under the default enable_check_instance_id=true whitelist check, generations older than
+    // previous (e.g. A after A -> B -> C) are already rejected without a persisted blacklist.
+    // Non-default weak paths (enable_check_instance_id=false or get_cluster with explicit
+    // instance_id) already accept arbitrary unregistered IDs and only reject the immediate
+    // expired previous_cloud_unique_id.
+    std::string old_id = matched_node.cloud_unique_id();
+    matched_node.set_previous_cloud_unique_id(old_id);
+    matched_node.set_cloud_unique_id(new_id);
+    matched_node.set_cloud_unique_id_mtime(cur_ms);
+    matched_node.set_mtime(cur_ms / 1000);
+    *effective_mtime_ms = cur_ms;
+    *changed = true;
+    return {MetaServiceCode::OK, ""};
+}
+
+} // namespace
+
+int64_t ResourceManager::now_ms() {
+    int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+    TEST_SYNC_POINT_CALLBACK("ResourceManager::now_ms", &now);
+    return now;
+}
+
+bool ResourceManager::is_node_cloud_unique_id_valid(const NodeInfoPB& node,
+                                                    std::string_view cloud_unique_id,
+                                                    int64_t now_ms) {
+    if (cloud_unique_id.empty()) {
+        return false;
+    }
+    if (node.cloud_unique_id() == cloud_unique_id) {
+        return true;
+    }
+    return has_active_previous_cloud_unique_id(node, now_ms) &&
+           node.previous_cloud_unique_id() == cloud_unique_id;
+}
+
+// Checks only the immediate expired previous_cloud_unique_id generation; older generations
+// after A -> B -> C are rejected by the default enable_check_instance_id=true whitelist check
+// without maintaining an unbounded persisted revocation history.
+bool ResourceManager::is_node_cloud_unique_id_expired_previous(const NodeInfoPB& node,
+                                                               std::string_view cloud_unique_id,
+                                                               int64_t now_ms) {
+    if (cloud_unique_id.empty()) {
+        return false;
+    }
+    return node.has_previous_cloud_unique_id() &&
+           node.previous_cloud_unique_id() == cloud_unique_id && node.has_cloud_unique_id_mtime() &&
+           now_ms >= node.cloud_unique_id_mtime() + kCloudUniqueIdGracePeriodMs;
+}
+
+bool ResourceManager::is_expired_previous_cloud_unique_id(const std::string& cloud_unique_id,
+                                                          const std::string& instance_id) {
+    if (cloud_unique_id.empty() || instance_id.empty() || txn_kv_ == nullptr) {
+        return false;
+    }
+    InstanceInfoPB instance;
+    auto [code, msg] = get_instance(nullptr, instance_id, &instance);
+    if (code != TxnErrorCode::TXN_OK) {
+        return false;
+    }
+    int64_t cur_ms = now_ms();
+    bool has_expired_previous = false;
+    for (const auto& cluster : instance.clusters()) {
+        for (const auto& node : cluster.nodes()) {
+            if (is_node_cloud_unique_id_valid(node, cloud_unique_id, cur_ms)) {
+                return false;
+            }
+            if (is_node_cloud_unique_id_expired_previous(node, cloud_unique_id, cur_ms)) {
+                has_expired_previous = true;
+            }
+        }
+    }
+    return has_expired_previous;
+}
 
 int ResourceManager::init() {
     // Scan all instances
@@ -106,10 +453,11 @@ int ResourceManager::init() {
         key0.push_back('\x00'); // Update to next smallest key for iteration
     }
 
+    int64_t cur_ms = now_ms();
     std::unique_lock l(mtx_);
     for (auto& [inst_id, inst] : instances) {
         for (auto& c : inst.clusters()) {
-            add_cluster_to_index_no_lock(inst_id, c);
+            add_cluster_to_index_no_lock(inst_id, c, cur_ms);
         }
         if (inst.has_multi_version_status()) {
             instance_multi_version_status_[inst_id] = inst.multi_version_status();
@@ -130,9 +478,19 @@ std::string ResourceManager::get_node(const std::string& cloud_unique_id,
         LOG(INFO) << "cloud_unique_id not found in node cache";
         return "cloud_unique_id not found";
     }
+    int64_t cur_ms = now_ms();
     nodes->reserve(nodes->size() + node_info_.count(cloud_unique_id));
+    bool found = false;
     for (auto i = s; i != e; ++i) {
+        if (i->second.is_previous && cur_ms >= i->second.expire_at_ms) {
+            continue;
+        }
         nodes->emplace_back(i->second); // Just copy, it's cheap
+        found = true;
+    }
+    if (!found) {
+        LOG(INFO) << "cloud_unique_id not found in node cache";
+        return "cloud_unique_id not found";
     }
     return "";
 }
@@ -195,6 +553,10 @@ bool ResourceManager::validate_nodes(const ClusterPB& cluster, std::string* err,
     int follower_num = 0;
 
     for (auto& n : cluster.nodes()) {
+        if (n.has_previous_cloud_unique_id() || n.has_cloud_unique_id_mtime()) {
+            *err = "previous_cloud_unique_id and cloud_unique_id_mtime are server-managed";
+            return false;
+        }
         // check here cloud_unique_id
         std::string cloud_unique_id = n.cloud_unique_id();
         auto [is_degrade_format, instance_id] = get_instance_id_by_cloud_unique_id(cloud_unique_id);
@@ -499,6 +861,7 @@ std::pair<MetaServiceCode, std::string> ResourceManager::add_cluster(const std::
     //               and updating it after persistence for the cloud_unique_id
     //               to add is a fairly fine solution.
     {
+        int64_t cur_ms = now_ms();
         std::shared_lock l(mtx_);
         // Check uniqueness of cloud_unique_id to add, cloud unique ids are not
         // shared between instances
@@ -507,6 +870,9 @@ std::pair<MetaServiceCode, std::string> ResourceManager::add_cluster(const std::
             auto [start, end] = node_info_.equal_range(i.cloud_unique_id());
             if (start == node_info_.end() || start->first != i.cloud_unique_id()) continue;
             for (auto it = start; it != end; ++it) {
+                if (it->second.is_previous && cur_ms >= it->second.expire_at_ms) {
+                    continue;
+                }
                 if (it->second.instance_id != instance_id) {
                     // different instance, but has same cloud_unique_id
                     ss << "cloud_unique_id is already occupied by an instance,"
@@ -607,6 +973,10 @@ std::pair<MetaServiceCode, std::string> ResourceManager::add_cluster(const std::
 
     auto to_add_cluster = instance.add_clusters();
     to_add_cluster->CopyFrom(cluster.cluster);
+    for (auto& n : *to_add_cluster->mutable_nodes()) {
+        n.clear_previous_cloud_unique_id();
+        n.clear_cloud_unique_id_mtime();
+    }
     // create compute cluster, set it status normal as default value
     if (cluster.cluster.type() == ClusterPB::COMPUTE) {
         to_add_cluster->set_cluster_status(ClusterStatus::NORMAL);
@@ -950,7 +1320,7 @@ std::string ResourceManager::update_cluster(
 }
 
 void ResourceManager::add_cluster_to_index_no_lock(const std::string& instance_id,
-                                                   const ClusterPB& c) {
+                                                   const ClusterPB& c, int64_t cur_ms) {
     auto type = c.has_type() ? c.type() : -1;
     Role role = (type == ClusterPB::SQL
                          ? Role::SQL_SERVER
@@ -964,13 +1334,27 @@ void ResourceManager::add_cluster_to_index_no_lock(const std::string& instance_i
                     .instance_id = instance_id,
                     .cluster_name = c.cluster_name(),
                     .cluster_id = c.cluster_id(),
-                    .node_info = i};
+                    .node_info = i,
+                    .is_previous = false,
+                    .expire_at_ms = 0};
         LOG(WARNING) << (existed ? "duplicated cloud_unique_id " : "")
                      << "instance_id=" << instance_id << " cluster_id=" << c.cluster_id()
                      << " node_host=" << i.host() << " node_ip=" << i.ip()
                      << " heartbeat_port=" << i.heartbeat_port()
                      << " edit_log_port=" << i.edit_log_port();
         node_info_.insert({i.cloud_unique_id(), std::move(n)});
+
+        int64_t expire_at_ms = 0;
+        if (has_active_previous_cloud_unique_id(i, cur_ms, &expire_at_ms)) {
+            NodeInfo prev {.role = role,
+                           .instance_id = instance_id,
+                           .cluster_name = c.cluster_name(),
+                           .cluster_id = c.cluster_id(),
+                           .node_info = i,
+                           .is_previous = true,
+                           .expire_at_ms = expire_at_ms};
+            node_info_.insert({i.previous_cloud_unique_id(), std::move(prev)});
+        }
     }
 }
 
@@ -1146,11 +1530,15 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
     check_func check_to_add = [&](const NodeInfo& n) -> std::string {
         std::string err;
         std::stringstream s;
+        int64_t cur_ms = now_ms();
         auto [start, end] = node_info_.equal_range(n.node_info.cloud_unique_id());
         if (start == node_info_.end() || start->first != n.node_info.cloud_unique_id()) {
             return "";
         }
         for (auto it = start; it != end; ++it) {
+            if (it->second.is_previous && cur_ms >= it->second.expire_at_ms) {
+                continue;
+            }
             if (it->second.instance_id != n.instance_id) {
                 // different instance, but has same cloud_unique_id
                 s << "cloud_unique_id is already occupied by an instance,"
@@ -1216,7 +1604,10 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
         node.set_mtime(time);
         copied_original_cluster.CopyFrom(c);
         auto& change_cluster = const_cast<std::decay_t<decltype(c)>&>(c);
-        change_cluster.add_nodes()->CopyFrom(node);
+        auto* added_node = change_cluster.add_nodes();
+        added_node->CopyFrom(node);
+        added_node->clear_previous_cloud_unique_id();
+        added_node->clear_cloud_unique_id_mtime();
         copied_cluster.CopyFrom(change_cluster);
         change_from_to_clusters.emplace_back(std::move(copied_original_cluster),
                                              std::move(copied_cluster));
@@ -1249,8 +1640,12 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
             return std::string("not found ,") + err;
         }
 
+        int64_t cur_ms = now_ms();
         bool found = false;
         for (auto it = start; it != end; ++it) {
+            if (it->second.is_previous && cur_ms >= it->second.expire_at_ms) {
+                continue;
+            }
             const auto& m_node = it->second.node_info;
             if (m_node.has_ip() && n.node_info.has_ip()) {
                 std::string m_endpoint =
@@ -1312,6 +1707,7 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
         const auto& ni = n.node_info;
         // c.nodes: cluster registered nodes
         NodeInfoPB copy_node;
+        int64_t cur_ms = now_ms();
         for (auto& cn : c.nodes()) {
             idx++;
             if (cn.has_ip() && ni.has_ip()) {
@@ -1325,7 +1721,9 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
                         (ni.has_heartbeat_port() ? std::to_string(ni.heartbeat_port())
                                                  : std::to_string(ni.edit_log_port()));
 
-                if (ni.cloud_unique_id() == cn.cloud_unique_id() && cn_endpoint == ni_endpoint) {
+                if ((ni.cloud_unique_id() == cn.cloud_unique_id() ||
+                     is_node_cloud_unique_id_valid(cn, ni.cloud_unique_id(), cur_ms)) &&
+                    cn_endpoint == ni_endpoint) {
                     copy_node.CopyFrom(cn);
                     found = true;
                     break;
@@ -1343,7 +1741,8 @@ std::string ResourceManager::modify_nodes(const std::string& instance_id,
                         (ni.has_heartbeat_port() ? std::to_string(ni.heartbeat_port())
                                                  : std::to_string(ni.edit_log_port()));
 
-                if (ni.cloud_unique_id() == cn.cloud_unique_id() &&
+                if ((ni.cloud_unique_id() == cn.cloud_unique_id() ||
+                     is_node_cloud_unique_id_valid(cn, ni.cloud_unique_id(), cur_ms)) &&
                     cn_endpoint_host == ni_endpoint_host) {
                     copy_node.CopyFrom(cn);
                     found = true;
@@ -1487,8 +1886,9 @@ void ResourceManager::refresh_instance(const std::string& instance_id,
     // If successor_instance_id is set, it means this instance has a successor instance,
     // so we do not need to add its clusters to the index again.
     if (!instance.has_successor_instance_id()) {
+        int64_t cur_ms = now_ms();
         for (int i = 0; i < instance.clusters_size(); ++i) {
-            add_cluster_to_index_no_lock(instance_id, instance.clusters(i));
+            add_cluster_to_index_no_lock(instance_id, instance.clusters(i), cur_ms);
         }
     }
 
@@ -1596,6 +1996,158 @@ bool ResourceManager::get_source_snapshot_info(const std::string& instance_id,
     *source_instance_id = it->second.first;
     *snapshot_versionstamp = it->second.second;
     return true;
+}
+
+std::pair<MetaServiceCode, std::string> ResourceManager::rotate_cloud_unique_id(
+        const std::vector<RotateCloudUniqueIdNodeReq>& req_nodes,
+        std::vector<RotateCloudUniqueIdNodeResult>* result,
+        std::vector<std::string>* modified_instances) {
+    // 1. Validate request structure, duplicates, and cross-instance collisions within the batch.
+    std::vector<std::string> unique_instance_ids;
+    if (auto [code, msg] =
+                validate_rotate_cloud_unique_id_requests(req_nodes, &unique_instance_ids);
+        code != MetaServiceCode::OK) {
+        return {code, std::move(msg)};
+    }
+
+    int64_t cur_ms = now_ms();
+
+    // 2. Open a single FDB transaction, read the instance update key so concurrent rotations
+    //    conflict on commit (atomic_add alone adds no read conflict in FDB), and scan all
+    //    instances authoritatively in the same transaction to enforce cross-instance uniqueness.
+    std::unique_ptr<Transaction> txn;
+    TxnErrorCode err = txn_kv_->create_txn(&txn);
+    if (err != TxnErrorCode::TXN_OK) {
+        LOG(WARNING) << "failed to create txn for rotate_cloud_unique_id, err=" << err;
+        return {MetaServiceCode::KV_TXN_CREATE_ERR, "Failed to persist cloud_unique_id rotation"};
+    }
+
+    // Intentionally only enforce cross-instance full-scan + global update_key read conflict on
+    // this low-frequency rotation path. Regular multi-tenant provisioning paths (add_cluster /
+    // modify_nodes / create_instance_impl) intentionally use blind atomic_add without scanning
+    // all instances: adding global read conflicts there would serialize unrelated tenants and
+    // is disproportionate to the negligible chance of concurrent custom-ID collision.
+    std::string update_key_val;
+    TxnErrorCode update_get_err =
+            txn->get(system_meta_service_instance_update_key(), &update_key_val);
+    if (update_get_err != TxnErrorCode::TXN_OK &&
+        update_get_err != TxnErrorCode::TXN_KEY_NOT_FOUND) {
+        LOG(WARNING) << "failed to read instance update key for rotate_cloud_unique_id, err="
+                     << update_get_err;
+        return {MetaServiceCode::KV_TXN_GET_ERR, "Failed to persist cloud_unique_id rotation"};
+    }
+
+    std::unordered_map<std::string, InstanceInfoPB> all_instances;
+    if (scan_all_instances_in_txn(txn.get(), &all_instances) != 0) {
+        return {MetaServiceCode::KV_TXN_GET_ERR, "Failed to persist cloud_unique_id rotation"};
+    }
+
+    for (const auto& inst_id : unique_instance_ids) {
+        auto it = all_instances.find(inst_id);
+        if (it == all_instances.end()) {
+            return {MetaServiceCode::CLUSTER_NOT_FOUND,
+                    fmt::format("instance not found, instance_id={}", inst_id)};
+        }
+        if (it->second.has_status() && it->second.status() == InstanceInfoPB::DELETED) {
+            return {MetaServiceCode::CLUSTER_NOT_FOUND,
+                    fmt::format("instance has been deleted, instance_id={}", inst_id)};
+        }
+        if (it->second.has_successor_instance_id() && !it->second.successor_instance_id().empty()) {
+            return {MetaServiceCode::INVALID_ARGUMENT,
+                    fmt::format("instance has been superseded, instance_id={} "
+                                "successor_instance_id={}",
+                                inst_id, it->second.successor_instance_id())};
+        }
+    }
+
+    // 3. Check cross-instance occupancy authoritatively against all instances read in this txn.
+    if (auto [code, msg] = check_cross_instance_id_occupancy(all_instances, req_nodes, cur_ms);
+        code != MetaServiceCode::OK) {
+        return {code, std::move(msg)};
+    }
+
+    // 4. Locate every node uniquely and stage all transitions before committing.
+    std::vector<RotateCloudUniqueIdNodeResult> staged_result;
+    staged_result.reserve(req_nodes.size());
+    std::unordered_set<std::string> dirty_instances;
+    std::unordered_set<const NodeInfoPB*> seen_target_nodes;
+    for (const auto& req : req_nodes) {
+        RotationTarget target;
+        if (auto [code, msg] =
+                    locate_rotation_target_node(all_instances.at(req.instance_id), req, target);
+            code != MetaServiceCode::OK) {
+            return {code, std::move(msg)};
+        }
+        if (!seen_target_nodes.insert(target.node).second) {
+            return {MetaServiceCode::INVALID_ARGUMENT,
+                    fmt::format("duplicate target node in request: instance_id={} cluster_id={} "
+                                "cluster_name={} host={} port={}",
+                                req.instance_id, target.cluster->cluster_id(),
+                                target.cluster->cluster_name(), req.host, req.port)};
+        }
+
+        int64_t effective_mtime_ms = 0;
+        bool changed = false;
+        if (auto [code, msg] = apply_node_cloud_unique_id_rotation(
+                    *target.node, req.new_cloud_unique_id, cur_ms, &effective_mtime_ms, &changed);
+            code != MetaServiceCode::OK) {
+            return {code, std::move(msg)};
+        }
+        if (changed) {
+            dirty_instances.insert(req.instance_id);
+        }
+
+        staged_result.push_back({.instance_id = req.instance_id,
+                                 .cluster_id = target.cluster->cluster_id(),
+                                 .cluster_name = target.cluster->cluster_name(),
+                                 .host = req.host,
+                                 .port = req.port,
+                                 .mtime = effective_mtime_ms});
+    }
+
+    // 5. Commit all modified instances atomically in one FDB transaction.
+    if (!dirty_instances.empty()) {
+        for (const auto& inst_id : unique_instance_ids) {
+            if (!dirty_instances.contains(inst_id)) {
+                continue;
+            }
+            std::string key;
+            instance_key({inst_id}, &key);
+            std::string val = all_instances.at(inst_id).SerializeAsString();
+            if (val.empty()) {
+                return {MetaServiceCode::PROTOBUF_SERIALIZE_ERR,
+                        "Failed to persist cloud_unique_id rotation"};
+            }
+            txn->put(key, val);
+        }
+        txn->atomic_add(system_meta_service_instance_update_key(), 1);
+        TEST_SYNC_POINT("ResourceManager::rotate_cloud_unique_id:before_commit");
+        err = TxnErrorCode::TXN_OK;
+        TEST_SYNC_POINT_CALLBACK("ResourceManager::rotate_cloud_unique_id:commit", &err);
+        if (err == TxnErrorCode::TXN_OK) {
+            err = txn->commit();
+        }
+        if (err != TxnErrorCode::TXN_OK) {
+            LOG(WARNING) << "failed to commit rotate_cloud_unique_id txn, err=" << err;
+            return {MetaServiceCode::KV_TXN_COMMIT_ERR,
+                    "Failed to persist cloud_unique_id rotation"};
+        }
+
+        for (const auto& inst_id : unique_instance_ids) {
+            if (!dirty_instances.contains(inst_id)) {
+                continue;
+            }
+            refresh_instance(inst_id, all_instances.at(inst_id));
+            if (modified_instances != nullptr) {
+                modified_instances->push_back(inst_id);
+            }
+        }
+    }
+
+    if (result != nullptr) {
+        *result = std::move(staged_result);
+    }
+    return {MetaServiceCode::OK, "OK"};
 }
 
 } // namespace doris::cloud
