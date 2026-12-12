@@ -219,9 +219,6 @@ final class IcebergStatementScope {
                 () -> {
                     TrackedTable loaded = trackedTable(resourceTracker, loader, cleanupFactory, true);
                     try {
-                        // Reject before the tracked owner is stored. Failure closes the FileIO and catalog lease
-                        // here; a read view would keep that owner alive until statement teardown.
-                        IcebergScanPlanning.rejectServerSideScanPlanning(loaded.table(), dbName + "." + tableName);
                         loaded.table = snapshotReadTable(loaded.table());
                         return loaded;
                     } catch (RuntimeException | Error failure) {

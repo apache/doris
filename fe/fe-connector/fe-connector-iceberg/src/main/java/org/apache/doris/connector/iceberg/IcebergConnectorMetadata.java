@@ -1031,6 +1031,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 // Schema binding, column handles and split planning must all see one base generation; an
                 // independently refreshed session catalog can otherwise pair old tuple slots with new rows.
                 Table base = resolveTableForRead(session, handle);
+                IcebergScanPlanning.rejectServerSideScanPlanning(base,
+                        handle.getDbName() + "." + handle.getTableName());
                 return MetadataTableUtils.createMetadataTableInstance(
                         base, MetadataTableType.from(handle.getSysTableName()));
             });
@@ -2446,6 +2448,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         }
         // Candidate planning and delete-manifest reads fan out onto Iceberg's shared worker pool, which needs the
         // plugin Kerberos FileIO; the caller-thread executeAuthenticated scope does not cover those workers.
+        IcebergScanPlanning.rejectServerSideScanPlanning(table, table.name());
         Table scanTable = wrapTableForScan(table);
         if (hasLiveDeleteFiles(scanTable, base)) {
             // The affected-row count is only exact when nothing was hidden before: legacy position deletes,
@@ -3320,6 +3323,9 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
      */
     private static int getFormatVersion(Table table) {
         int formatVersion = 2;
+        if (table instanceof IcebergServerPlannedReadView) {
+            return ((IcebergServerPlannedReadView) table).formatVersion();
+        }
         if (table instanceof BaseTable) {
             formatVersion = ((BaseTable) table).operations().current().formatVersion();
         } else if (table != null && table.properties() != null) {

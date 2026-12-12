@@ -143,7 +143,7 @@ public class IcebergRestScanPlanningTest {
     }
 
     @Test
-    public void trackedReadsReleaseRejectedTablesButWritableTablesRemainAvailable() throws Exception {
+    public void trackedReadsRetainTheOwnerUntilStatementClose() throws Exception {
         try (RestFixture fixture = new RestFixture(true, true, true)) {
             for (ConnectorStatementScope scope : List.of(ConnectorStatementScope.NONE, new TestStatementScope())) {
                 ConnectorSession session = new ScopeSession(1L, "q", scope);
@@ -157,15 +157,17 @@ public class IcebergRestScanPlanningTest {
                             () -> table, ignored -> tableCleanups::incrementAndGet, value -> value);
                     assertReadView(table, view);
                 } else {
-                    reject(() -> IcebergStatementScope.withTrackedTable(session, "db", "t", tracker,
-                            () -> table, ignored -> tableCleanups::incrementAndGet, value -> value));
+                    Table view = IcebergStatementScope.withTrackedTable(session, "db", "t", tracker,
+                            () -> table, ignored -> tableCleanups::incrementAndGet, value -> value);
+                    assertReadView(table, view);
+                    Assertions.assertEquals(0, tableCleanups.get());
                 }
-                Assertions.assertEquals(1, tableCleanups.get());
+                Assertions.assertEquals(scope == ConnectorStatementScope.NONE ? 1 : 0, tableCleanups.get());
                 Assertions.assertSame(table,
                         IcebergStatementScope.sharedWritableTable(session, "db", "t", () -> table));
                 scope.closeAll();
                 tracker.close(catalogCleanups::incrementAndGet);
-                Assertions.assertEquals(1, tableCleanups.get(), "failed scope load must not retain a close callback");
+                Assertions.assertEquals(1, tableCleanups.get(), "statement close must release the load exactly once");
                 Assertions.assertEquals(1, catalogCleanups.get());
                 Assertions.assertEquals(0, fixture.io(table).reads.get());
             }
@@ -205,7 +207,7 @@ public class IcebergRestScanPlanningTest {
     }
 
     @Test
-    public void scanAndMetadataTableRejectThroughBothAcquisitionPaths() throws Exception {
+    public void metadataTableRejectsThroughBothAcquisitionPaths() throws Exception {
         try (RestFixture fixture = new RestFixture(true, true, true)) {
             for (boolean cached : new boolean[] {false, true}) {
                 for (ConnectorStatementScope scope : List.of(ConnectorStatementScope.NONE, new TestStatementScope())) {
@@ -218,11 +220,17 @@ public class IcebergRestScanPlanningTest {
                         IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
                                 IcebergCatalogProperties.of(Map.of()), ignored -> ops, null, null,
                                 cached ? cache : null);
-                        reject(() -> provider.planScan(session, ConnectorScanRequest.builder(
-                                new IcebergTableHandle("db", "t"), List.of()).build()));
-                        reject(() -> provider.planScan(session, ConnectorScanRequest.builder(
-                                IcebergTableHandle.forSystemTable("db", "t", "files", -1L, null, -1L),
-                                List.of()).build()));
+                        IcebergTableHandle files = IcebergTableHandle.forSystemTable("db", "t", "files",
+                                -1L, null, -1L);
+                        IcebergConnectorMetadata metadata = new IcebergConnectorMetadata(ops,
+                                IcebergCatalogProperties.of(Map.of()), new RecordingConnectorContext(),
+                                new IcebergLatestSnapshotCache(0L, 1), cached ? cache : null);
+                        RuntimeException error = Assertions.assertThrows(RuntimeException.class,
+                                () -> metadata.getTableSchema(session, files));
+                        Assertions.assertInstanceOf(DorisConnectorException.class, error.getCause());
+                        Assertions.assertTrue(error.getMessage().contains(
+                                "Iceberg server-side scan planning is not supported"), error.getMessage());
+                        reject(() -> provider.planScan(session, ConnectorScanRequest.builder(files, List.of()).build()));
                         Assertions.assertEquals(0, fixture.io(table).reads.get());
                     } finally {
                         scope.closeAll();
@@ -342,6 +350,12 @@ public class IcebergRestScanPlanningTest {
             IcebergTableHandle byRef = new IcebergTableHandle("db", "t")
                     .withSnapshot(tagged, "hour", taggedSchema);
             Schema historical = view.schemas().get(taggedSchema);
+            // Move the tag on the live REST table after this handle was bound.
+            Table latest = fixture.storage.loadTable(ID);
+            latest.manageSnapshots().replaceTag("hour", latest.currentSnapshot().snapshotId()).commit();
+            fixture.publish();
+            sdk.refresh();
+            Assertions.assertNotEquals(tagged, sdk.refs().get("hour").snapshotId());
             TableScan refScan = IcebergServerPlannedReadView.configureScan(view, byRef, historical);
             Assertions.assertEquals("org.apache.iceberg.rest.RESTTableScan", refScan.getClass().getName());
             Assertions.assertSame(sdk, refScan.table());
