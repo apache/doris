@@ -161,6 +161,7 @@ public class InsertOverwriteTableCommand extends Command
     private final Optional<LogicalPlan> cte;
     private AtomicBoolean isCancelled = new AtomicBoolean(false);
     private AtomicBoolean isRunning = new AtomicBoolean(false);
+    private volatile boolean overwritePublished = false;
     private Optional<String> branchName;
     private Optional<Plan> lineagePlan = Optional.empty();
 
@@ -179,6 +180,10 @@ public class InsertOverwriteTableCommand extends Command
 
     public void setLabelName(Optional<String> labelName) {
         this.labelName = labelName;
+    }
+
+    public boolean isOverwritePublished() {
+        return overwritePublished;
     }
 
     public boolean isAutoDetectOverwrite(LogicalPlan logicalQuery) {
@@ -319,6 +324,7 @@ public class InsertOverwriteTableCommand extends Command
                 publishTheOverwrite(targetTable, insertCtx, ctx,
                         () -> insertOverwriteManager.replacePartitionsOfTaskGroup(groupId, (OlapTable) targetTable,
                                 isForceDropPartition()));
+                overwritePublished = true;
                 insertOverwriteManager.finishTaskGroup(groupId);
             } else {
                 // it's overwrite table(as all partitions) or specific partition(s)
@@ -370,6 +376,7 @@ public class InsertOverwriteTableCommand extends Command
                 publishTheOverwrite(targetTable, insertCtx, ctx,
                         () -> InsertOverwriteUtil.replacePartition(targetTable, replacedPartitionNames,
                                 tempPartitionNames, isForceDropPartition()));
+                overwritePublished = true;
                 if (isCancelled.get()) {
                     LOG.info("insert overwrite is cancelled before taskSuccess, do nothing, queryId: {}",
                             ctx.getQueryIdentifier());
