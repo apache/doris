@@ -4821,7 +4821,7 @@ TEST_F(ParquetScanTest, ProjectedPlainIntegerFiltersKeepLazyPayloadAligned) {
         arrow::Int64Builder second;
         ASSERT_TRUE(second.Append(10).ok());
         ASSERT_TRUE(second.Append(90).ok());
-        ASSERT_TRUE(second.Append(20).ok());
+        ASSERT_TRUE(second.Append(60).ok());
         ASSERT_TRUE((with_null ? second.AppendNull() : second.Append(80)).ok());
         ASSERT_TRUE(second.Append(30).ok());
         ASSERT_TRUE(second.Append(70).ok());
@@ -4866,6 +4866,70 @@ TEST_F(ParquetScanTest, ProjectedPlainIntegerFiltersKeepLazyPayloadAligned) {
                             : (ColumnInt32::Container {200, 400, 600}));
         EXPECT_EQ(counter_value(profile, "FixedWidthPredicateDirectBatches"), 2);
     }
+}
+
+TEST_F(ParquetScanTest, ProjectedPlainBooleanAndFloatingFiltersPreserveRows) {
+    auto verify = [&]<PrimitiveType Type, typename Builder>(Builder& values, const Field& bound) {
+        using ColumnType = typename PrimitiveTypeTraits<Type>::ColumnType;
+        auto array = finish_array(&values);
+        auto table =
+                arrow::Table::Make(arrow::schema({arrow::field("value", array->type(), true),
+                                                  arrow::field("payload", arrow::int32(), false)}),
+                                   {array, build_int32_array({10, 20, 30, 40, 50, 60})});
+        write_table(_file_path, table, 6, false, false, false, std::nullopt,
+                    ::parquet::ParquetDataPageVersion::V1);
+        RuntimeProfile profile("profile");
+        auto reader = create_reader(0, -1, &profile);
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        ASSERT_TRUE(reader->init(&state).ok());
+        std::vector<format::ColumnDefinition> schema;
+        ASSERT_TRUE(reader->get_schema(&schema).ok());
+        auto request = std::make_shared<format::FileScanRequest>();
+        format::FileScanRequestBuilder builder(request.get());
+        ASSERT_TRUE(builder.add_predicate_column(format::LocalColumnId(0)).ok());
+        ASSERT_TRUE(builder.add_non_predicate_column(format::LocalColumnId(1)).ok());
+        constexpr bool IS_BOOLEAN = Type == TYPE_BOOLEAN;
+        auto conjunct = VExprContext::create_shared(create_binary_predicate(
+                IS_BOOLEAN ? "eq" : "gt", IS_BOOLEAN ? TExprOpcode::EQ : TExprOpcode::GT,
+                VSlotRef::create_shared(0, 0, -1, schema[0].type, "value"),
+                VLiteral::create_shared(remove_nullable(schema[0].type), bound)));
+        ASSERT_TRUE(conjunct->prepare(&state, RowDescriptor()).ok());
+        ASSERT_TRUE(conjunct->open(&state).ok());
+        DEFER({ conjunct->close(); });
+        request->conjuncts.push_back(conjunct);
+        ASSERT_TRUE(reader->open(request).ok());
+
+        Block block = build_file_block(schema);
+        size_t rows = 0;
+        bool eof = false;
+        ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+        ASSERT_EQ(rows, 2);
+        const auto& nullable = assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+        EXPECT_EQ(nullable.get_null_map_data(), (IColumn::Filter {0, 0}));
+        EXPECT_EQ(assert_cast<const ColumnType&>(nullable.get_nested_column()).get_data(),
+                  (typename ColumnType::Container {1, IS_BOOLEAN ? 1 : 2}));
+        EXPECT_EQ(int32_data_column(*block.get_by_position(1).column).get_data(),
+                  (ColumnInt32::Container {20, 50}));
+        EXPECT_EQ(counter_value(profile, "FixedWidthPredicateDirectBatches"), 1);
+    };
+
+    arrow::BooleanBuilder flag;
+    ASSERT_TRUE(flag.AppendValues(std::vector<uint8_t> {0, 1, 0, 0, 1, 0},
+                                  std::vector<bool> {true, true, false, true, true, true})
+                        .ok());
+    verify.template operator()<TYPE_BOOLEAN>(flag, Field::create_field<TYPE_BOOLEAN>(1));
+
+    arrow::FloatBuilder f32;
+    ASSERT_TRUE(f32.AppendValues(std::vector<float> {-1, 1, 0, -2, 2, 0},
+                                 std::vector<bool> {true, true, false, true, true, true})
+                        .ok());
+    verify.template operator()<TYPE_FLOAT>(f32, Field::create_field<TYPE_FLOAT>(0));
+
+    arrow::DoubleBuilder f64;
+    ASSERT_TRUE(f64.AppendValues(std::vector<double> {-1, 1, 0, -2, 2, 0},
+                                 std::vector<bool> {true, true, false, true, true, true})
+                        .ok());
+    verify.template operator()<TYPE_DOUBLE>(f64, Field::create_field<TYPE_DOUBLE>(0));
 }
 
 TEST_F(ParquetScanTest, ProjectedByteStreamSplitUsesFixedWidthFilterAndProjectPath) {
