@@ -54,10 +54,10 @@ be/output/lib/benchmark_test --benchmark_list_tests \
   | grep -c '^ParquetKernel/'   # currently 292
 
 be/output/lib/benchmark_test --benchmark_list_tests \
-  | grep -c '^ParquetSelection/' # currently 25
+  | grep -c '^ParquetSelection/' # currently 45
 
 be/output/lib/benchmark_test --benchmark_list_tests \
-  | grep -c '^ParquetReader/'   # currently 169
+  | grep -c '^ParquetReader/'   # currently 185
 
 be/output/lib/benchmark_test --benchmark_list_tests \
   | grep -c '^FileScannerExpr/' # currently 8
@@ -160,11 +160,13 @@ identical physical ranges and null maps before timing. Treat no-NULL, low-NULL, 
 level-plan cases as negative controls: production fusion is gated to batches with at least 1,024
 rows, at least 10% NULLs, and materially fragmented definition-level runs.
 
-`ParquetSelection` contains 25 cases that isolate the selection-vector work used by Parquet
+`ParquetSelection` contains 25 row-selection cases that isolate the selection-vector work used by Parquet
 predicate evaluation. It measures identity initialization, one raw-row filter, and two successive
 filters. The filter matrix covers 0%, 1%, 10%, 50%, 90%, and 100% selectivity with clustered and
 alternating matches. These cases include `SelectionVector::resize()` in the timed region because
-initializing a new batch is part of the production predicate path.
+initializing a new batch is part of the production predicate path. Twenty non-null range cases
+compare scalar run iteration and bitmap range construction at five selectivities with clustered or
+alternating masks. They time range construction and exclude input initialization.
 
 `FileScannerExpr` contains eight cases that clone, prepare, and open an already-prepared
 `VDirectInPredicate` with 128, 1,024, 8,192, or 65,536 integer set values. Each cardinality registers
@@ -173,10 +175,10 @@ fragment-level materialization are outside the timed region. The cases model the
 split-local expression lifecycle only; they do not include scanner scheduling or file reads.
 
 `ParquetReader` deliberately uses a single-variable matrix rather than a Cartesian product. After
-deduplication it contains 167 cases covering:
+deduplication it contains 183 cases covering:
 
-- operations: open-to-first-block, full scan, predicate scan, complex residual scan, limit 1, and
-  limit 1000;
+- operations: open-to-first-block, full scan, predicate scan, projected fixed-width filters,
+  complex residual scan, limit 1, and limit 1000;
 - file encodings: PLAIN, dictionary, BYTE_STREAM_SPLIT, and DELTA_BINARY_PACKED;
 - null ratios: 0%, 1%, 10%, 50%, and 90%;
 - null shapes: clustered and alternating;
@@ -232,8 +234,10 @@ ${TMPDIR:-/tmp}/doris_parquet_reader_benchmark/
 Fixture contents and writer settings are:
 
 - 16,384 rows and 4 row groups of 4,096 rows each;
-- all columns are nullable INT32 and reuse the same deterministic Arrow array;
-- every non-null value is `row % 100`;
+- columns are nullable and normally reuse the same deterministic Arrow array with value
+  `row % 100`;
+- projected fixed-width filter cases use three PLAIN columns of the same type (INT32, INT64,
+  FLOAT, or DOUBLE), with `(row * 37) % 100` for the second predicate column;
 - the predicate is `value < selectivity_percent`, so the threshold maps directly to the intended
   non-null selectivity;
 - the complex residual scan evaluates a production expression tree whose first child is
@@ -350,7 +354,7 @@ be simulated by silently changing the local reader benchmark.
 
 ## Current validation record
 
-The current expected registration counts are 228 decoder, 92 kernel, 25 selection, 169 reader, and
+The current expected registration counts are 228 decoder, 92 kernel, 25 selection, 185 reader, and
 8 expression-lifecycle cases. A smoke run is an execution record only, not a reviewed performance
 baseline, because repetitions, host isolation, warmups, cache control, `perf` data, variance, and
 before/after comparison are not collected.

@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <set>
@@ -36,12 +37,16 @@ enum class Encoding {
 };
 enum class ValueType { INT32, INT64, FLOAT, DOUBLE, BYTE_ARRAY, FIXED_LEN_BYTE_ARRAY };
 enum class Pattern { CLUSTERED, ALTERNATING };
+
+inline constexpr std::array NON_NULL_RANGE_SELECTIVITIES {5, 25, 50, 90, 99};
+inline constexpr std::array NON_NULL_RANGE_PATTERNS {Pattern::CLUSTERED, Pattern::ALTERNATING};
 enum class Projection { PREDICATE_ONLY, PREDICATE_PROJECTED };
 enum class SelectionOperation { RESIZE_IDENTITY, ROW_FILTER, CASCADE_FILTER };
 enum class ReaderOperation {
     OPEN_TO_FIRST_BLOCK,
     FULL_SCAN,
     PREDICATE_SCAN,
+    PROJECTED_FIXED_WIDTH_FILTERS,
     COMPLEX_RESIDUAL_SCAN,
     LIMIT_1,
     LIMIT_1000
@@ -62,6 +67,17 @@ struct DecoderScenario {
     ValueType value_type;
 };
 
+enum class NullLayout {
+    ORIGINAL,
+    SPREAD,
+    SHUFFLED,
+    BATCH_HEAD,
+    BATCH_MIDDLE,
+    BATCH_TAIL,
+    FILE_CLUSTER,
+    SHORT_CLUSTERS
+};
+
 struct ReaderScenario {
     ReaderOperation operation;
     Encoding encoding;
@@ -72,6 +88,8 @@ struct ReaderScenario {
     int schema_width;
     int predicate_position;
     ValueType value_type = ValueType::INT32;
+    NullLayout null_layout = NullLayout::ORIGINAL;
+    size_t null_rows = 0;
 };
 
 struct KernelScenario {
@@ -306,6 +324,20 @@ inline std::vector<ReaderScenario> reader_scenarios() {
             }
         }
     }
+    for (const auto type :
+         {ValueType::INT32, ValueType::INT64, ValueType::FLOAT, ValueType::DOUBLE}) {
+        for (const int null_percent : {0, 10}) {
+            for (const int selectivity : {10, 50}) {
+                auto scenario = baseline;
+                scenario.operation = ReaderOperation::PROJECTED_FIXED_WIDTH_FILTERS;
+                scenario.null_percent = null_percent;
+                scenario.selectivity_percent = selectivity;
+                scenario.schema_width = 3;
+                scenario.value_type = type;
+                add(scenario);
+            }
+        }
+    }
     return scenarios;
 }
 
@@ -417,6 +449,8 @@ inline std::string to_string(ReaderOperation value) {
         return "predicate_scan";
     case ReaderOperation::COMPLEX_RESIDUAL_SCAN:
         return "complex_residual_scan";
+    case ReaderOperation::PROJECTED_FIXED_WIDTH_FILTERS:
+        return "projected_fixed_width_filters";
     case ReaderOperation::LIMIT_1:
         return "limit_1";
     case ReaderOperation::LIMIT_1000:

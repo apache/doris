@@ -98,6 +98,7 @@ import com.google.common.collect.ImmutableSet;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.iceberg.AppendFiles;
+import org.apache.iceberg.BaseFileScanTask;
 import org.apache.iceberg.BaseMetadataTable;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.BatchScan;
@@ -116,8 +117,10 @@ import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.MetadataTableType;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.PartitionSpecParser;
 import org.apache.iceberg.PositionDeletesScanTask;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SnapshotSummary;
@@ -129,6 +132,7 @@ import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.expressions.ResidualEvaluator;
 import org.apache.iceberg.hadoop.HadoopTables;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
@@ -4799,6 +4803,38 @@ public class IcebergScanNodeTest {
         Mockito.when(task.deletes()).thenReturn(Collections.emptyList());
         Mockito.when(dataFile.format()).thenReturn(FileFormat.AVRO);
         Assert.assertEquals(64 * MB, node.selectFeSplitSize(task, 64 * MB));
+    }
+
+    @Test
+    public void testIcebergKeepsWholeFileWithSplitOffsetsWhenBeCanRefine() throws Exception {
+        SessionVariable sv = new SessionVariable();
+        sv.setFileSplitSize(16 * MB);
+        sv.setFileSplitSizeOnFe(64 * MB);
+        TestIcebergScanNode node = new TestIcebergScanNode(sv);
+
+        Schema schema = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()));
+        PartitionSpec spec = PartitionSpec.unpartitioned();
+        DataFile dataFile = DataFiles.builder(spec)
+                .withPath("file:///warehouse/data.parquet")
+                .withFormat(FileFormat.PARQUET)
+                .withFileSizeInBytes(32 * MB)
+                .withRecordCount(1000)
+                .withSplitOffsets(ImmutableList.of(4L, 16 * MB))
+                .build();
+        FileScanTask task = new BaseFileScanTask(dataFile, new DeleteFile[0], SchemaParser.toJson(schema),
+                PartitionSpecParser.toJson(spec), ResidualEvaluator.of(spec, Expressions.alwaysTrue(), true));
+        TableScan scan = Mockito.mock(TableScan.class);
+        Mockito.when(scan.planFiles()).thenAnswer(ignored ->
+                CloseableIterable.withNoopClose(ImmutableList.of(task)));
+
+        try (CloseableIterable<FileScanTask> tasks = splitFiles(node, scan)) {
+            Assert.assertEquals(ImmutableList.of(task), ImmutableList.copyOf(tasks));
+        }
+
+        sv.setFileSplitSizeOnFe(16 * MB);
+        try (CloseableIterable<FileScanTask> tasks = splitFiles(node, scan)) {
+            Assert.assertEquals(2, ImmutableList.copyOf(tasks).size());
+        }
     }
 
     @Test

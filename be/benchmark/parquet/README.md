@@ -27,6 +27,10 @@ List the split-local runtime-filter expression lifecycle cases:
 be/output/lib/benchmark_test --benchmark_list_tests | grep '^FileScannerExpr/'
 ```
 
+The `ParquetReaderLocal/` cases vary the file width (2, 8 or 64 columns) for a
+PLAIN INT32 local scan, open to first block, LIMIT 1 and LIMIT 1000. Full scans project every
+column. The latency cases project two. Use `--benchmark_filter='^ParquetReaderLocal/'`.
+
 ## Decoder cases
 
 `ParquetDecoder` measures the native decoder with data generation and encoder setup outside the
@@ -93,10 +97,13 @@ taskset -c 8 be/output/lib/benchmark_test \
 `ParquetSelection` isolates the selection-vector paths used after raw and expression predicate
 evaluation. It covers implicit identity initialization, a filter indexed by source row, and a
 second compact filter applied after an earlier predicate has already made the selection sparse.
+The non-null range cases compare scalar run iteration and bitmap range construction on clustered
+and alternating masks at 5%, 25%, 50%, 90%, and 99% selectivity. Mask initialization and correctness
+checks run outside the timed range-construction loop.
 
 ```shell
 be/output/lib/benchmark_test \
-  --benchmark_filter='^ParquetSelection/(resize_identity|row_filter|cascade_filter)/' \
+  --benchmark_filter='^ParquetSelection/(resize_identity|row_filter|cascade_filter|non_null_ranges)/' \
   --benchmark_min_time=1s \
   --benchmark_repetitions=10 \
   --benchmark_report_aggregates_only=true
@@ -125,6 +132,19 @@ be/output/lib/benchmark_test \
   --benchmark_min_time=0.1s \
   --benchmark_out=parquet-reader.json \
   --benchmark_out_format=json
+```
+
+The projected fixed-width filter cases apply two predicates to different PLAIN columns of
+the same type (INT32, INT64, FLOAT, or DOUBLE). Both predicate columns are returned alongside a
+lazy payload column. The cases use deterministic fragmented matches, 10% or 50% per-predicate
+selectivity, and 0% or 10% input NULLs.
+The reader validates fixture encodings, selected row count, and projected values outside the timed scan.
+
+```shell
+be/output/lib/benchmark_test \
+  --benchmark_filter='^ParquetReader/projected_fixed_width_filters/' \
+  --benchmark_min_time=1s \
+  --benchmark_repetitions=10
 ```
 
 The complex-residual case uses a production compound `AND` tree. Its first child,
@@ -170,3 +190,10 @@ be/output/lib/benchmark_test \
 
 These cases do not execute `FileScannerV2`, schedule splits, or read Parquet files. They isolate the
 expression lifecycle visible in scanner profiles so it can be compared without I/O noise.
+
+Use `--benchmark_filter='^ParquetReaderNullLayout/'` for the 428 no-predicate local full scans.
+Each case reads 16,384 rows from 32 nullable columns at a batch size of 2,048. Names encode
+the physical encoding, exact NULL count per column and layout. The four encodings are PLAIN,
+dictionary, DELTA_BINARY_PACKED (INT32) and BYTE_STREAM_SPLIT (FLOAT). At each interior count,
+the suite tests evenly spaced, seeded shuffled, batch head/middle/tail, one file-wide cluster
+and short clusters. The all-valid and all-NULL endpoints each need just one layout.

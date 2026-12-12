@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <type_traits>
 #include <utility>
 
 #include "common/compiler_util.h" // IWYU pragma: keep
@@ -50,6 +51,7 @@
 #include "util/bit_util.h"
 #include "util/block_compression.h"
 #include "util/cpu_info.h"
+#include "util/simd/bits.h"
 #include "util/simd/parquet_kernels.h"
 #include "util/unaligned.h"
 
@@ -563,7 +565,7 @@ Status decode_selected_non_null_values(IColumn& column, const DataTypeSerDe& ser
                                 state);
 }
 
-template <typename Visitor>
+template <bool FIXED_WIDTH_ONLY = false, typename Visitor>
 bool visit_nullable_expandable_column(IColumn& column, Visitor&& visitor) {
 #define VISIT_COLUMN(TYPE)                                   \
     if (auto* typed = check_and_get_column<TYPE>(&column)) { \
@@ -596,10 +598,12 @@ bool visit_nullable_expandable_column(IColumn& column, Visitor&& visitor) {
     VISIT_COLUMN(ColumnDecimal128V2)
     VISIT_COLUMN(ColumnDecimal128V3)
     VISIT_COLUMN(ColumnDecimal256)
-    VISIT_COLUMN(ColumnString)
-    VISIT_COLUMN(ColumnString64)
-    VISIT_COLUMN(ColumnVarbinary)
-    VISIT_COLUMN(ColumnDictI32)
+    if constexpr (!FIXED_WIDTH_ONLY) {
+        VISIT_COLUMN(ColumnString)
+        VISIT_COLUMN(ColumnString64)
+        VISIT_COLUMN(ColumnVarbinary)
+        VISIT_COLUMN(ColumnDictI32)
+    }
 #undef VISIT_COLUMN
     return false;
 }
@@ -780,6 +784,71 @@ Status decode_prepared_nullable_values(IColumn& column, const DataTypeSerDe& ser
     return Status::OK();
 }
 
+template <typename ColumnType>
+void append_fixed_width_matches(ColumnType& column, ColumnNullable* nullable, const uint8_t* values,
+                                size_t num_values, const uint8_t* matches) {
+    using ValueType = typename ColumnType::value_type;
+    auto& output = column.get_data();
+    const size_t survivors =
+            num_values - simd::count_zero_num(reinterpret_cast<const int8_t*>(matches), num_values);
+    if (survivors == 0) {
+        return;
+    }
+    const size_t old_size = output.size();
+    const size_t output_end = old_size + survivors;
+    output.resize(output_end);
+    if (survivors == num_values) {
+        std::memcpy(output.data() + old_size, values, survivors * sizeof(ValueType));
+    } else {
+        size_t next = old_size;
+        // The counted survivors bound the output. Once the last survivor is written, skip
+        // the rejected tail so tentative stores cannot write past the sized column.
+        for (size_t row = 0; next < output_end; ++row) {
+            output[next] = unaligned_load<ValueType>(values + row * sizeof(ValueType));
+            next += matches[row] != 0;
+        }
+    }
+    if (nullable != nullptr) {
+        nullable->push_false_to_nullmap(survivors);
+    }
+}
+
+template <typename ColumnType>
+bool try_append_fixed_width_matches(IColumn& projected, const uint8_t* values, size_t num_values,
+                                    const uint8_t* matches) {
+    auto* nullable = check_and_get_column<ColumnNullable>(&projected);
+    auto* column = check_and_get_column<ColumnType>(
+            nullable == nullptr ? &projected : &nullable->get_nested_column());
+    if (column == nullptr) {
+        return false;
+    }
+    append_fixed_width_matches(*column, nullable, values, num_values, matches);
+    return true;
+}
+
+// Keep broad type dispatch out of the integer predicate loop.
+bool NO_INLINE append_other_fixed_width_matches(IColumn& projected, const uint8_t* values,
+                                                size_t num_values, size_t value_width,
+                                                const uint8_t* matches) {
+    auto* nullable = check_and_get_column<ColumnNullable>(&projected);
+    IColumn& nested = nullable == nullptr ? projected : nullable->get_nested_column();
+    bool appended = false;
+    visit_nullable_expandable_column<true>(nested, [&](auto& column) {
+        using ColumnType = std::remove_reference_t<decltype(column)>;
+        using ValueType = typename ColumnType::value_type;
+        // Tentative writes are cheap for word-sized values. Larger values use the contiguous
+        // run fallback, which copies only survivors.
+        if constexpr (std::is_trivially_copyable_v<ValueType> &&
+                      sizeof(ValueType) <= sizeof(uint64_t)) {
+            if (value_width == sizeof(ValueType)) {
+                append_fixed_width_matches(column, nullable, values, num_values, matches);
+                appended = true;
+            }
+        }
+    });
+    return appended;
+}
+
 class FixedWidthPredicateConsumer final : public ParquetFixedValueConsumer,
                                           public ParquetLogicalValueConsumer {
 public:
@@ -804,11 +873,13 @@ public:
         const size_t old_size = _matches->size();
         _matches->resize_fill(old_size + num_values, 1);
         if (_conversion_nulls != nullptr) {
-            const size_t old_null_size = _conversion_nulls->size();
-            _conversion_nulls->resize_fill(old_null_size + num_values, 0);
+            // Keep an absent conversion mask implicit. A subsequent span reporting NULLs still
+            // needs explicit zeroes for all preceding spans.
             if (conversion_nulls != nullptr) {
-                std::memcpy(_conversion_nulls->data() + old_null_size, conversion_nulls,
-                            num_values);
+                _conversion_nulls->resize_fill(old_size + num_values, 0);
+                std::memcpy(_conversion_nulls->data() + old_size, conversion_nulls, num_values);
+            } else if (!_conversion_nulls->empty()) {
+                _conversion_nulls->resize_fill(old_size + num_values, 0);
             }
         }
         if (conversion_nulls != nullptr) {
@@ -822,6 +893,18 @@ public:
                                                                   _matches->data() + old_size));
         }
         if (_projected_column != nullptr) {
+            const uint8_t* matches = _matches->data() + old_size;
+            if (num_values != 0 &&
+                ((value_width == sizeof(int32_t) &&
+                  try_append_fixed_width_matches<ColumnInt32>(*_projected_column, values,
+                                                              num_values, matches)) ||
+                 (value_width == sizeof(int64_t) &&
+                  try_append_fixed_width_matches<ColumnInt64>(*_projected_column, values,
+                                                              num_values, matches)) ||
+                 append_other_fixed_width_matches(*_projected_column, values, num_values,
+                                                  value_width, matches))) {
+                return Status::OK();
+            }
             size_t row = 0;
             while (row < num_values) {
                 while (row < num_values && (*_matches)[old_size + row] == 0) {
@@ -1789,6 +1872,68 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::materialize_values(
 }
 
 template <bool IN_COLLECTION, bool OFFSET_INDEX>
+Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::materialize_flat_numeric(
+        IColumn& values, const DataTypeSerDe& serde, ParquetDecodeContext& context,
+        ParquetMaterializationState& state, const uint8_t* nulls, size_t num_values,
+        size_t num_nulls) {
+    SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
+    if (num_values > _remaining_num_values || (_empty_value_section && num_values != num_nulls)) {
+        return Status::Corruption("Invalid Parquet page value count for flat numeric column");
+    }
+    RETURN_IF_ERROR(translate_value_encoding(_current_encoding, &context.encoding));
+    SCOPED_RAW_TIMER(&_chunk_statistics.materialization_time);
+    if (num_nulls == num_values) {
+        values.insert_many_defaults(num_values);
+    } else {
+        const size_t old_size = values.size();
+        const size_t physical = num_values - num_nulls;
+        // Identity numeric conversions cannot introduce NULLs. The decoder still performs
+        // the encoding-specific bounds checks, including validation of dictionary indices.
+        RETURN_IF_ERROR(
+                serde.read_column_from_parquet(values, *_page_decoder, context, physical, state));
+        if (num_nulls != 0) {
+            auto expand = [&](auto& typed) {
+                auto& data = typed.get_data();
+                data.resize(old_size + num_values);
+                // The compact prefix before the first NULL is already at its final offsets.
+                // A single NULL run needs only one overlapping move of the remaining values.
+                const auto* first = static_cast<const uint8_t*>(memchr(nulls, 1, num_values));
+                const size_t prefix = first - nulls;
+                auto* tail = data.data() + old_size + prefix;
+                const size_t remaining = physical - prefix;
+                if (num_nulls == 1 || memchr(first, 0, num_nulls) == nullptr) {
+                    if (remaining != 0) {
+                        memmove(tail + num_nulls, tail, remaining * sizeof(*tail));
+                    }
+                    memset(tail, 0, num_nulls * sizeof(*tail));
+                    return;
+                }
+                simd::expand_nullable_values(reinterpret_cast<uint8_t*>(tail), remaining, first,
+                                             num_values - prefix, sizeof(*tail));
+            };
+            switch (context.physical_type) {
+            case ParquetPhysicalType::INT32:
+                expand(assert_cast<ColumnInt32&>(values));
+                break;
+            case ParquetPhysicalType::INT64:
+                expand(assert_cast<ColumnInt64&>(values));
+                break;
+            case ParquetPhysicalType::FLOAT:
+                expand(assert_cast<ColumnFloat32&>(values));
+                break;
+            case ParquetPhysicalType::DOUBLE:
+                expand(assert_cast<ColumnFloat64&>(values));
+                break;
+            default:
+                return Status::InternalError("Unexpected Parquet flat numeric output type");
+            }
+        }
+    }
+    _remaining_num_values -= num_values;
+    return Status::OK();
+}
+
+template <bool IN_COLLECTION, bool OFFSET_INDEX>
 bool ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::supports_fused_nullable_selection(
         IColumn& column) const {
     return visit_nullable_expandable_column(column, [](auto&) {});
@@ -1944,6 +2089,7 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_fixed_width_values
     selected_nulls->clear();
     selected_nulls->reserve(select_vector.num_values() - select_vector.num_filtered());
     size_t physical_cursor = 0;
+    const bool has_nulls = select_vector.num_nulls() != 0;
     auto build_selection = [&]<bool HAS_FILTER>() {
         ColumnSelectVector::DataReadType read_type;
         while (const size_t run_length = select_vector.get_next_run<HAS_FILTER>(&read_type)) {
@@ -1957,7 +2103,9 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_fixed_width_values
                     selection.ranges.push_back({.first = physical_cursor, .count = run_length});
                 }
                 selection.selected_values += run_length;
-                selected_nulls->resize_fill(selected_nulls->size() + run_length, 0);
+                if (has_nulls) {
+                    selected_nulls->resize_fill(selected_nulls->size() + run_length, 0);
+                }
                 physical_cursor += run_length;
                 break;
             case ColumnSelectVector::NULL_DATA:
@@ -1971,12 +2119,19 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_fixed_width_values
             }
         }
     };
-    if (select_vector.has_filter()) {
-        build_selection.template operator()<true>();
+    if (select_vector.has_filter() && !has_nulls) {
+        selection = select_vector.consume_filtered_non_null_selection();
     } else {
-        build_selection.template operator()<false>();
+        if (select_vector.has_filter()) {
+            build_selection.template operator()<true>();
+        } else {
+            build_selection.template operator()<false>();
+        }
+        selection.total_values = physical_cursor;
     }
-    selection.total_values = physical_cursor;
+    if (!has_nulls) {
+        selected_nulls->resize_fill(selection.selected_values, 0);
+    }
     DORIS_CHECK_EQ(selection.total_values, select_vector.num_values() - select_vector.num_nulls());
     DORIS_CHECK_EQ(selected_nulls->size(),
                    select_vector.num_values() - select_vector.num_filtered());
@@ -2061,24 +2216,31 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_fixed_width_values
     const bool raw_null_match = std::ranges::all_of(raw_conjuncts, [](const auto& conjunct) {
         return conjunct->raw_predicate_result_for_null();
     });
-    row_filter->reserve(selected_nulls->size());
-    size_t physical_row = 0;
-    for (size_t logical_row = 0; logical_row < selected_nulls->size(); ++logical_row) {
-        uint8_t& is_null = (*selected_nulls)[logical_row];
-        if (is_null != 0) {
-            row_filter->push_back(raw_null_match ? 1 : 0);
-        } else {
-            if (!physical_conversion_nulls->empty() &&
-                (*physical_conversion_nulls)[physical_row] != 0) {
-                is_null = 1;
-                row_filter->push_back(raw_null_match ? 1 : 0);
-                ++physical_row;
-                continue;
-            }
-            row_filter->push_back((*physical_matches)[physical_row++]);
+    if (physical_conversion_nulls->empty() && selected_nulls->size() == physical_matches->size()) {
+        // Logical and physical coordinates match when no selected row is NULL.
+        if (!physical_matches->empty()) {
+            row_filter->insert(physical_matches->begin(), physical_matches->end());
         }
+    } else {
+        row_filter->reserve(selected_nulls->size());
+        size_t physical_row = 0;
+        for (size_t logical_row = 0; logical_row < selected_nulls->size(); ++logical_row) {
+            uint8_t& is_null = (*selected_nulls)[logical_row];
+            if (is_null != 0) {
+                row_filter->push_back(raw_null_match ? 1 : 0);
+            } else {
+                if (!physical_conversion_nulls->empty() &&
+                    (*physical_conversion_nulls)[physical_row] != 0) {
+                    is_null = 1;
+                    row_filter->push_back(raw_null_match ? 1 : 0);
+                    ++physical_row;
+                    continue;
+                }
+                row_filter->push_back((*physical_matches)[physical_row++]);
+            }
+        }
+        DORIS_CHECK_EQ(physical_row, physical_matches->size());
     }
-    DORIS_CHECK_EQ(physical_row, physical_matches->size());
     for (const auto& conjunct : null_map_conjuncts) {
         RETURN_IF_ERROR(conjunct->execute_on_null_map(
                 selected_nulls->data(), selected_nulls->size(), _field_schema->data_type, column_id,

@@ -2327,6 +2327,108 @@ TEST_F(NewParquetReaderTest, UuidPlainDictionaryNullableAndMappingMatrix) {
     }
 }
 
+TEST_F(NewParquetReaderTest, FlatNullableNumbersKeepPhysicalValuesAlignedAcrossBatches) {
+    constexpr size_t rows_per_layout = 256;
+    constexpr size_t num_rows = rows_per_layout * 7;
+    auto is_null = [&](size_t row) {
+        const size_t pos = row % rows_per_layout;
+        switch (row / rows_per_layout) {
+        case 0:
+            return false;
+        case 1:
+            return pos == 0;
+        case 2:
+            return pos == rows_per_layout - 1;
+        case 3:
+            return pos >= 64 && pos < 96;
+        case 4:
+            return pos % 3 == 0;
+        case 5:
+            return true;
+        default:
+            return pos != 127;
+        }
+    };
+    arrow::Int32Builder integers;
+    arrow::DoubleBuilder doubles;
+    for (size_t row = 0; row < num_rows; ++row) {
+        if (is_null(row)) {
+            ASSERT_TRUE(integers.AppendNull().ok());
+            ASSERT_TRUE(doubles.AppendNull().ok());
+        } else {
+            ASSERT_TRUE(integers.Append(static_cast<int32_t>(row)).ok());
+            ASSERT_TRUE(doubles.Append(static_cast<double>(row) + 0.25).ok());
+        }
+    }
+    const auto table = arrow::Table::Make(
+            arrow::schema({arrow::field("i", arrow::int32()), arrow::field("d", arrow::float64())}),
+            {finish_array(&integers), finish_array(&doubles)});
+    for (const bool dictionary : {false, true}) {
+        ::parquet::WriterProperties::Builder props;
+        props.data_page_version(::parquet::ParquetDataPageVersion::V2);
+        if (dictionary) {
+            props.enable_dictionary();
+        } else {
+            props.disable_dictionary();
+            props.encoding("i", ::parquet::Encoding::DELTA_BINARY_PACKED);
+            props.encoding("d", ::parquet::Encoding::BYTE_STREAM_SPLIT);
+        }
+        auto output = arrow::io::FileOutputStream::Open(_file_path).ValueOrDie();
+        ASSERT_TRUE(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), output, 1024,
+                                                 props.build())
+                            .ok());
+        ASSERT_TRUE(output->Close().ok());
+        for (size_t batch : {127, 128, 129, 256, 511}) {
+            SCOPED_TRACE(testing::Message() << "dictionary=" << dictionary << " batch=" << batch);
+            RuntimeState state {TQueryOptions(), TQueryGlobals()};
+            auto reader = create_reader();
+            reader->set_batch_size(batch);
+            ASSERT_TRUE(reader->init(&state).ok());
+            std::vector<format::ColumnDefinition> schema;
+            ASSERT_TRUE(reader->get_schema(&schema).ok());
+            auto request = std::make_shared<format::FileScanRequest>();
+            format::FileScanRequestBuilder builder(request.get());
+            for (const auto& column : schema) {
+                ASSERT_TRUE(builder.add_non_predicate_column(format::LocalColumnId(column.local_id))
+                                    .ok());
+            }
+            ASSERT_TRUE(reader->open(request).ok());
+            size_t consumed = 0;
+            bool eof = false;
+            while (!eof) {
+                Block block;
+                for (const auto& column : schema) {
+                    block.insert({column.type->create_column(), column.type, column.name});
+                }
+                size_t rows = 0;
+                auto status = reader->get_block(&block, &rows, &eof);
+                ASSERT_TRUE(status.ok()) << status;
+                ASSERT_LE(rows + consumed, num_rows);
+                const auto& ints =
+                        assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+                const auto& floats =
+                        assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+                for (size_t i = 0; i < rows; ++i) {
+                    const auto row = consumed + i;
+                    ASSERT_EQ(ints.is_null_at(i), is_null(row));
+                    ASSERT_EQ(floats.is_null_at(i), is_null(row));
+                    if (!is_null(row)) {
+                        ASSERT_EQ(assert_cast<const ColumnInt32&>(ints.get_nested_column())
+                                          .get_element(i),
+                                  row);
+                        ASSERT_EQ(assert_cast<const ColumnFloat64&>(floats.get_nested_column())
+                                          .get_element(i),
+                                  row + 0.25);
+                    }
+                }
+                consumed += rows;
+            }
+            EXPECT_EQ(consumed, num_rows);
+            EXPECT_TRUE(reader->close().ok());
+        }
+    }
+}
+
 TEST_F(NewParquetReaderTest, ReadsNullableBooleanDictionaryFromExternalWriter) {
     const char* source_root = std::getenv("ROOT");
     ASSERT_NE(source_root, nullptr);
@@ -5312,30 +5414,60 @@ TEST_F(NewParquetReaderTest, AllFixedWidthDictionaryTypesDecodeThroughDictionary
 }
 
 TEST_F(NewParquetReaderTest, DictionaryPredicateReaderIsSharedOutsideMergeRangeReader) {
+    using namespace format::parquet;
+    // Small HTTP files normally stage in memory, which also bypasses row-group merge reads.
+    const int32_t previous_size = config::in_memory_file_size;
+    Defer restore_size {[&] { config::in_memory_file_size = previous_size; }};
+    config::in_memory_file_size = 0;
     write_dictionary_filter_with_trailing_column_parquet_file(_file_path);
 
     RuntimeProfile profile("new_parquet_reader_dictionary_filter_merge_profile");
-    auto reader = create_reader(0, -1, &profile);
+    io::FileReaderSPtr local;
+    ASSERT_TRUE(io::global_local_filesystem()->open_file(_file_path, &local).ok());
+    auto remote = std::make_shared<HttpPathFileReader>(std::move(local));
+    io::FileDescription description;
+    description.path = remote->path().native();
+    description.file_size = remote->size();
+    ParquetFileContext context;
+    ASSERT_TRUE(context.open(remote, nullptr, false, description).ok());
+    std::vector<std::unique_ptr<ParquetColumnSchema>> schema;
+    ASSERT_TRUE(build_parquet_column_schema(context.native_metadata->schema(), &schema).ok());
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    ASSERT_TRUE(reader->init(&state).ok());
 
-    std::vector<format::ColumnDefinition> schema;
-    ASSERT_TRUE(reader->get_schema(&schema).ok());
     auto request = std::make_shared<format::FileScanRequest>();
     request->predicate_columns = {field_projection(1)};
     request->non_predicate_columns = {field_projection(0), field_projection(2)};
     request->conjuncts.push_back(create_string_in_conjunct(1, {"az", "za"}));
-    use_schema_order_positions(request.get(), schema);
-    ASSERT_TRUE(reader->open(request).ok());
+    Block output;
+    for (const auto& column : schema) {
+        request->local_positions.emplace(format::LocalColumnId(column->local_id),
+                                         format::LocalIndex(output.columns()));
+        auto type = make_nullable(column->type);
+        output.insert({type->create_column(), type, column->name});
+    }
+    ParquetProfile counters;
+    counters.init(&profile);
+    auto plan = std::make_shared<RowGroupScanPlan>();
+    ASSERT_TRUE(plan_parquet_row_groups(*context.native_metadata, schema, *request, {}, false,
+                                        plan.get(), &state.timezone_obj(), &state, &context)
+                        .ok());
+    ParquetScanScheduler scheduler;
+    scheduler.set_merge_read_options(&profile, -1);
+    scheduler.set_scan_profile(counters.scan_profile());
+    scheduler.set_runtime_state(&state);
+    scheduler.set_timezone(&state.timezone_obj());
+    scheduler.set_plan(std::move(plan));
+    scheduler.set_scan_request(request);
 
     std::vector<int32_t> ids;
     std::vector<std::string> values;
     std::vector<int32_t> payloads;
     bool eof = false;
     while (!eof) {
-        Block block = build_file_block(schema);
+        Block block = output.clone_empty();
         size_t rows = 0;
-        ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+        auto status = scheduler.read_next_batch(context, schema, &block, &rows, &eof);
+        ASSERT_TRUE(status.ok()) << status;
         if (rows == 0) {
             continue;
         }

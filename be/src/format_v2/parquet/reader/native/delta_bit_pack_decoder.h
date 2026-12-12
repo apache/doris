@@ -783,9 +783,26 @@ Status DeltaBitPackDecoder<T>::_get_internal(T* buffer, uint32_t num_values,
         }
 
         uint32_t values_decode = std::min(_values_remaining_current_mini_block, num_values - i);
-        for (uint32_t j = 0; j < values_decode; ++j) {
-            if (!_bit_reader->GetValue(_delta_bit_width, buffer + i + j)) {
+        if (_delta_bit_width == 0) {
+            std::fill_n(buffer + i, values_decode, 0);
+        } else if (values_decode >= 32 && _values_remaining_current_mini_block % 8 == 0) {
+            // Mini-blocks start on a byte boundary and contain a multiple of 32 values.
+            // Advance by the exact bit count: a caller can stop midway through this mini-block.
+            const auto available = _bit_reader->bytes_left();
+            const auto* input = _bit_reader->buffer() + (_bit_reader->max_bytes() - available);
+            const auto unpacked =
+                    BitPacking::UnpackValues(_delta_bit_width, input, available, values_decode,
+                                             reinterpret_cast<UT*>(buffer + i));
+            if (unpacked.second != values_decode ||
+                !_bit_reader->Advance(static_cast<int64_t>(values_decode) * _delta_bit_width)) {
                 return Status::IOError("Get batch EOF");
+            }
+        } else {
+            // Short or unaligned reads must resume at the current bit offset.
+            for (uint32_t j = 0; j < values_decode; ++j) {
+                if (!_bit_reader->GetValue(_delta_bit_width, buffer + i + j)) {
+                    return Status::IOError("Get batch EOF");
+                }
             }
         }
         // Parquet defines this recurrence with wrapping integer arithmetic. The SIMD kernel keeps

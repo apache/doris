@@ -23,9 +23,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <numeric>
+#include <random>
 #include <string>
 #include <vector>
 
+#include "format_v2/parquet/reader/native/common.h"
 #include "format_v2/parquet/selection_vector.h"
 #include "parquet_benchmark_scenarios.h"
 
@@ -155,6 +157,143 @@ inline void run_selection(benchmark::State& state, const SelectionScenario& scen
             benchmark::Counter::kIsIterationInvariantRate | benchmark::Counter::kInvert);
 }
 
+inline ParquetSelection consume_scalar_non_null_ranges(
+        format::parquet::native::ColumnSelectVector& input) {
+    using ReadType = format::parquet::native::ColumnSelectVector::DataReadType;
+    ParquetSelection output;
+    ReadType type;
+    while (const size_t count = input.get_next_run<true>(&type)) {
+        if (type == ReadType::CONTENT) {
+            output.ranges.push_back({.first = output.total_values, .count = count});
+            output.selected_values += count;
+        }
+        output.total_values += count;
+    }
+    return output;
+}
+
+template <bool UseBitmap>
+void run_non_null_ranges(benchmark::State& state, int selectivity, Pattern pattern) {
+    using format::parquet::native::ColumnSelectVector;
+    using format::parquet::native::FilterMap;
+
+    const auto mask = make_filter(SELECTION_ROWS, selectivity, pattern);
+    const std::vector<uint16_t> runs {SELECTION_ROWS};
+    FilterMap filter;
+    auto status = filter.init(mask.data(), mask.size(), false);
+    if (!status.ok()) {
+        state.SkipWithError(status.to_string().c_str());
+        return;
+    }
+
+    ColumnSelectVector input;
+    const auto consume = [&] {
+        if constexpr (UseBitmap) {
+            return input.consume_filtered_non_null_selection();
+        } else {
+            return consume_scalar_non_null_ranges(input);
+        }
+    };
+    status = input.init(runs, SELECTION_ROWS, nullptr, &filter, 0);
+    if (!status.ok()) {
+        state.SkipWithError(status.to_string().c_str());
+        return;
+    }
+    const auto actual = consume();
+    std::vector<size_t> expected_rows;
+    for (size_t row = 0; row < mask.size(); ++row) {
+        if (mask[row] != 0) {
+            expected_rows.push_back(row);
+        }
+    }
+    std::vector<size_t> actual_rows;
+    for (const auto& range : actual.ranges) {
+        for (size_t row = range.first; row < range.first + range.count; ++row) {
+            actual_rows.push_back(row);
+        }
+    }
+    if (actual.total_values != SELECTION_ROWS || actual.selected_values != expected_rows.size() ||
+        actual_rows != expected_rows) {
+        state.SkipWithError("non-null selection produced unexpected physical ranges");
+        return;
+    }
+
+    for (auto _ : state) {
+        state.PauseTiming();
+        status = input.init(runs, SELECTION_ROWS, nullptr, &filter, 0);
+        state.ResumeTiming();
+        if (!status.ok()) {
+            state.SkipWithError(status.to_string().c_str());
+            return;
+        }
+        const auto selection = consume();
+        benchmark::DoNotOptimize(selection.ranges.data());
+        benchmark::ClobberMemory();
+    }
+    state.SetItemsProcessed(static_cast<int64_t>(state.iterations() * SELECTION_ROWS));
+    state.SetBytesProcessed(static_cast<int64_t>(state.iterations() * SELECTION_ROWS));
+    state.counters["ranges"] = static_cast<double>(actual.ranges.size());
+}
+
+// Isolate position-mask compaction without charging the first predicate in a cascade. Reset
+// the borrowed buffer in the timed loop so every iteration sees the same sparse row indices.
+inline void run_compact_position_mask(benchmark::State& state) {
+    using Selection = format::parquet::SelectionVector;
+    const size_t rows = state.range(0);
+    const auto selectivity = static_cast<unsigned>(state.range(1));
+    const bool sparse_input = state.range(2) != 0;
+    std::minstd_rand rng(17);
+    std::vector<uint8_t> filter(rows);
+    std::vector<Selection::Index> input(rows);
+    std::vector<Selection::Index> expected;
+    for (size_t i = 0; i < rows; ++i) {
+        input[i] = static_cast<Selection::Index>(i * (sparse_input ? 2 : 1));
+        filter[i] = rng() % 100 < selectivity;
+        if (filter[i]) {
+            expected.push_back(input[i]);
+        }
+    }
+
+    Selection selection;
+    std::vector<Selection::Index> scratch(rows);
+    size_t selected_rows = 0;
+    for (auto _ : state) {
+        if (sparse_input) {
+            std::copy(input.begin(), input.end(), scratch.begin());
+            selection.initialize(scratch.data(), rows);
+        } else {
+            selection.resize(rows);
+        }
+        selected_rows = compact_with_selection_filter(&selection, filter.data(), rows);
+        benchmark::DoNotOptimize(selected_rows);
+        benchmark::ClobberMemory();
+    }
+
+    if (selected_rows != expected.size()) {
+        state.SkipWithError("Unexpected compacted selection size");
+        return;
+    }
+    for (size_t i = 0; i < selected_rows; ++i) {
+        if (selection.get_index(i) != expected[i]) {
+            state.SkipWithError("Unexpected compacted row index");
+            return;
+        }
+    }
+    state.SetItemsProcessed(state.iterations() * rows);
+}
+
+BENCHMARK(run_compact_position_mask)
+        ->Name("ParquetSelection/compact_position_mask")
+        ->Args({31, 50, 0})
+        ->Args({33, 50, 0})
+        ->Args({4096, 5, 0})
+        ->Args({4096, 50, 0})
+        ->Args({4096, 95, 0})
+        ->Args({4096, 5, 1})
+        ->Args({4096, 50, 1})
+        ->Args({4096, 95, 1})
+        ->Unit(benchmark::kNanosecond);
+
 inline bool register_selection_benchmarks() {
     for (const auto& scenario : selection_scenarios()) {
         const std::string name = "ParquetSelection/" + to_string(scenario.operation) + "/sel_" +
@@ -163,6 +302,18 @@ inline bool register_selection_benchmarks() {
         benchmark::RegisterBenchmark(name.c_str(), [=](benchmark::State& state) {
             run_selection(state, scenario);
         })->Unit(benchmark::kNanosecond);
+    }
+    for (const int selectivity : NON_NULL_RANGE_SELECTIVITIES) {
+        for (const auto pattern : NON_NULL_RANGE_PATTERNS) {
+            const std::string prefix = "ParquetSelection/non_null_ranges/sel_" +
+                                       std::to_string(selectivity) + "/" + to_string(pattern) + "/";
+            benchmark::RegisterBenchmark((prefix + "scalar").c_str(), [=](benchmark::State& state) {
+                run_non_null_ranges<false>(state, selectivity, pattern);
+            })->Unit(benchmark::kNanosecond);
+            benchmark::RegisterBenchmark((prefix + "bitmap").c_str(), [=](benchmark::State& state) {
+                run_non_null_ranges<true>(state, selectivity, pattern);
+            })->Unit(benchmark::kNanosecond);
+        }
     }
     return true;
 }
