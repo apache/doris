@@ -233,9 +233,9 @@ Status VDeltaLakeDeleteWriter::_open(RuntimeProfile* profile) {
     if (cow &&
         (!_sink->__isset.cow_write_schema || _sink->cow_write_schema.root_field.fields.empty() ||
          !_sink->__isset.cow_scan_params || !_sink->__isset.target_file_size_bytes ||
-         !_sink->__isset.change_data_feed_enabled || _sink->change_data_feed_enabled ||
-         _sink->__isset.materialized_row_id_column_name ||
-         _sink->__isset.materialized_row_commit_version_column_name)) {
+         !_sink->__isset.change_data_feed_enabled ||
+         _sink->__isset.materialized_row_id_column_name !=
+                 _sink->__isset.materialized_row_commit_version_column_name)) {
         return Status::InvalidArgument(
                 "Missing or unsupported Delta copy-on-write schema or features");
     }
@@ -346,7 +346,12 @@ Status VDeltaLakeDeleteWriter::_finish_writes() {
         }
         COUNTER_UPDATE(_bitmap_bytes, hits.getSizeInBytes());
         auto affected = static_cast<int64_t>(hits.cardinality());
+        std::shared_ptr<DeletionVector> new_deletes;
         if (source.__isset.existing_deletion_vector) {
+            if (cow && _sink->change_data_feed_enabled) {
+                // Never send already deleted rows to the change feed.
+                new_deletes = std::make_shared<DeletionVector>(hits);
+            }
             DeletionVector previous;
             RETURN_IF_ERROR(read_delta_vector(source.existing_deletion_vector, params, _state,
                                               _profile, &context.io_ctx, &previous));
@@ -368,9 +373,16 @@ Status VDeltaLakeDeleteWriter::_finish_writes() {
         const int64_t survivors = count - static_cast<int64_t>(hits.cardinality());
         if (cow || survivors == 0) {
             report.__set_entry_type(TDeltaLakeCommitEntryType::REMOVE_WHOLE_FILE);
-            if (cow && survivors > 0) {
-                RETURN_IF_ERROR(cow->rewrite(
-                        source, std::make_shared<DeletionVector>(std::move(hits)), survivors));
+            if (cow && (survivors > 0 || _sink->change_data_feed_enabled)) {
+                auto merged = std::make_shared<DeletionVector>(std::move(hits));
+                if (survivors > 0) {
+                    RETURN_IF_ERROR(cow->rewrite(source, merged, survivors, false));
+                }
+                if (_sink->change_data_feed_enabled) {
+                    // Explicit CDC suppresses inference for the entire commit, including full removals.
+                    RETURN_IF_ERROR(cow->rewrite(source, new_deletes ? new_deletes : merged,
+                                                 affected, true));
+                }
             }
         } else {
             hits.runOptimize();
@@ -387,7 +399,8 @@ Status VDeltaLakeDeleteWriter::_finish_writes() {
     COUNTER_UPDATE(_read_bytes, context.file_reader_stats.read_bytes);
     RETURN_IF_CANCELLED(_state);
     for (auto& entry : reports) {
-        if (entry.entry_type == TDeltaLakeCommitEntryType::ADD_DATA_FILE) {
+        if (entry.entry_type == TDeltaLakeCommitEntryType::ADD_DATA_FILE ||
+            entry.entry_type == TDeltaLakeCommitEntryType::ADD_CDC_FILE) {
             COUNTER_UPDATE(_files, 1);
             COUNTER_UPDATE(_bytes, entry.file_size);
         }

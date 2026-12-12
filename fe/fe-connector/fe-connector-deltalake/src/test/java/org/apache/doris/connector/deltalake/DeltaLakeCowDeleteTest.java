@@ -26,6 +26,7 @@ import org.apache.doris.thrift.TDeltaLakeCommitEntryType;
 import org.apache.doris.thrift.TDeltaLakeDeleteTargetFile;
 import org.apache.doris.thrift.TDeltaLakeWriteMode;
 
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.commit.CommitFailedException;
 import io.delta.kernel.expressions.Column;
@@ -52,11 +53,15 @@ class DeltaLakeCowDeleteTest extends DeltaLakeWriteTestBase {
     private String dir;
 
     private void fixture(String partition) throws Exception {
+        fixture(partition, false);
+    }
+
+    private void fixture(String partition, boolean cdf) throws Exception {
         table = warehouse.resolve("db/t");
         location = table.toUri().toString();
         DeltaKernelCompat.createTable(runtime.engine, location, DATA.add("p", StringType.STRING),
-                DataLayoutSpec.partitioned(List.of(new Column("p"))), Map.of("delta.enableDeletionVectors", "false"),
-                null);
+                DataLayoutSpec.partitioned(List.of(new Column("p"))), Map.of("delta.enableDeletionVectors", "false",
+                        "delta.enableChangeDataFeed", Boolean.toString(cdf)), null);
         dir = "p=" + (partition == null || partition.isEmpty() ? "__HIVE_DEFAULT_PARTITION__" : partition) + "/";
         String value = partition == null ? null : partition.replace("%2F", "/");
         log(1, Map.of("add", Map.of("path", SOURCE, "size", 35, "partitionValues", Collections.singletonMap("p", value),
@@ -72,7 +77,7 @@ class DeltaLakeCowDeleteTest extends DeltaLakeWriteTestBase {
     private DeltaLakeConnectorTransaction transaction(Snapshot snapshot) throws Exception {
         var txn = new DeltaLakeConnectorTransaction(1, runtime, QUERY);
         var reports = new DeltaLakeDeleteReports(base.getPath(), QUERY, Map.of(SOURCE, target), 0,
-                DeltaLakeWriteSchema.from(base));
+                DeltaLakeWriteSchema.from(base), DeltaKernelCompat.changeDataFeedEnabled(base));
         txn.beginRowDelete(snapshot, null, new DeltaLakeUnityCatalog.WriteStorage(
                         runtime.engine, runtime.fileIO(), Map.of()),
                 DeltaLakeStatementScope.ReadFence.NONE, reports, invalidations::incrementAndGet);
@@ -85,6 +90,133 @@ class DeltaLakeCowDeleteTest extends DeltaLakeWriteTestBase {
                 .setFilePath(base.getPath() + "/" + relative)
                 .setEntryType(TDeltaLakeCommitEntryType.ADD_DATA_FILE)
                 .setReferencedDataFilePath(SOURCE).setPartitionNullMask(target.getPartitionNullMask());
+    }
+
+    private TDeltaLakeCommitData change(int sequence) throws Exception {
+        String relative = "_change_data/" + dir + name(QUERY, sequence).replace("part-", "cdc-");
+        return data(relative, target.getPartitionValues())
+                .setFilePath(base.getPath() + "/" + relative).setEntryType(TDeltaLakeCommitEntryType.ADD_CDC_FILE)
+                .setReferencedDataFilePath(SOURCE).setPartitionNullMask(target.getPartitionNullMask());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void publishesAllChangesInTheSameCommitAndRecoversOnce(boolean full) throws Exception {
+        fixture("a%2Fb", true);
+        var attempts = new AtomicInteger();
+        var txn = transaction(withCommitter(base, (engine, actions, metadata) -> {
+            attempts.incrementAndGet();
+            base.getCommitter().commit(engine, actions, metadata);
+            throw new CommitFailedException(true, true, "response lost");
+        }));
+        int hits = full ? 3 : 1;
+        for (int i = 0; i < hits; i++) {
+            var cdc = change(i);
+            txn.addCommitData(serialize(cdc));
+            txn.addCommitData(serialize(cdc));
+        }
+        txn.addCommitData(serialize(remove.setAffectedRows(hits)));
+        for (int i = 0; i < 3 - hits; i++) {
+            txn.addCommitData(serialize(survivor(i)));
+        }
+        Assertions.assertEquals(hits, txn.getUpdateCnt());
+        txn.commit();
+        txn.commit();
+        Assertions.assertEquals(1, attempts.get());
+        Assertions.assertEquals(1, actions(2, "remove").size());
+        Assertions.assertEquals(3 - hits, actions(2, "add").size());
+        Assertions.assertEquals(hits, actions(2, "cdc").size());
+        for (var cdc : actions(2, "cdc")) {
+            Assertions.assertTrue(cdc.get("path").asText().startsWith("_change_data/p=a%252Fb/cdc-"));
+            Assertions.assertEquals("a/b", cdc.path("partitionValues").path("p").asText());
+            Assertions.assertFalse(cdc.get("dataChange").asBoolean());
+            Assertions.assertTrue(cdc.get("size").asLong() > 0);
+        }
+        Assertions.assertEquals(2, latest().getVersion());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing", "tooMany", "wrongDirectory", "wrongWriter", "unexpected"})
+    void requiresOneCdcRowPerNewDeleteAndRejectsUnownedPaths(String problem) throws Exception {
+        fixture("home", !"unexpected".equals(problem));
+        var txn = transaction(base);
+        txn.addCommitData(serialize(remove));
+        txn.addCommitData(serialize(survivor(1)));
+        txn.addCommitData(serialize(survivor(2)));
+        if (!"missing".equals(problem)) {
+            var cdc = change(1);
+            if ("tooMany".equals(problem)) {
+                txn.addCommitData(serialize(cdc.setRowCount(2)));
+            } else {
+                if ("wrongDirectory".equals(problem)) {
+                    cdc.setFilePath(cdc.getFilePath().replace("_change_data/", ""));
+                }
+                if ("wrongWriter".equals(problem)) {
+                    cdc.setFilePath(cdc.getFilePath().replace("00000-a-b-", "00000-e-f-"));
+                }
+                Assertions.assertThrows(DorisConnectorException.class, () -> txn.addCommitData(serialize(cdc)));
+            }
+        }
+        Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+        Assertions.assertFalse(Files.exists(version(2)));
+        Assertions.assertFalse(Files.exists(table.resolve(dir + name(QUERY, 1))));
+    }
+
+    @Test
+    void pausedRowTrackingIsRejectedBeforeAnyWriterCanAllocateNewRanges() throws Exception {
+        fixture("abc");
+        var metadata = actions(0, "metaData").get(0);
+        ((ObjectNode) metadata.get("configuration")).put("delta.rowTrackingSuspended", "true");
+        log(2, Map.of("metaData", metadata));
+        Snapshot suspended = latest();
+        var failure = Assertions.assertThrows(DorisConnectorException.class,
+                () -> DeltaKernelCompat.validateDelete(suspended, DeltaLakeCatalogType.FILESYSTEM));
+        Assertions.assertTrue(failure.getMessage().contains("suspended"));
+        Assertions.assertFalse(Files.exists(version(3)));
+    }
+
+    @Test
+    void sameIdWithWrongCdcSizeOrPartitionCannotProveACommit() throws Exception {
+        fixture("p", true);
+        var reports = new DeltaLakeDeleteReports(base.getPath(), QUERY, Map.of(SOURCE, target), 0,
+                DeltaLakeWriteSchema.from(base), true);
+        reports.add(remove.setAffectedRows(3));
+        var cdc = change(1).setRowCount(3);
+        reports.addData(cdc);
+        reports.validateComplete();
+        String path = cdc.getFilePath().substring(base.getPath().length() + 1);
+        var changes = DeltaKernelCompat.rowDelete(runtime.engine, base, reports, Map.of(), Map.of(path, cdc),
+                value -> value);
+        var receipt = new DeltaLakeCommitReceipt(DeltaKernelCompat.filesystemCommitSource(base.getPath()),
+                DeltaKernelCompat.commitProbe(null, changes, java.util.Set.of()));
+        var info = Map.of("commitInfo", Map.of("txnId", "mine"));
+        var removal = Map.of("remove", Map.of("path", SOURCE, "deletionTimestamp", changes.timestamp,
+                "dataChange", true));
+        log(2, info, removal);
+        log(3, info, removal, Map.of("cdc", Map.of("path", path, "size", cdc.getFileSize() + 1,
+                "partitionValues", Map.of("p", "p"), "dataChange", false)));
+        log(4, info, removal, Map.of("cdc", Map.of("path", path, "size", cdc.getFileSize(),
+                "partitionValues", Map.of("p", "other"), "dataChange", false)));
+        for (long version : List.of(2L, 3L, 4L)) {
+            Assertions.assertEquals(DeltaLakeCommitReceipt.Verdict.UNKNOWN,
+                    receipt.verify(runtime.engine, version, "mine", DeltaKernelCompat.tableId(base)).verdict());
+        }
+        Assertions.assertEquals(DeltaLakeCommitReceipt.Verdict.UNKNOWN,
+                receipt.verify(runtime.engine, 3, "other", DeltaKernelCompat.tableId(base)).verdict());
+    }
+
+    @Test
+    void historicalCdcReferencesSurviveRollbackEvenWithoutOrdinaryDataActions() throws Exception {
+        fixture("p", true);
+        var txn = transaction(base);
+        var cdc = change(1);
+        txn.addCommitData(serialize(cdc));
+        String path = cdc.getFilePath().substring(base.getPath().length() + 1);
+        log(2, Map.of("cdc", Map.of("path", path, "size", cdc.getFileSize(),
+                "partitionValues", Map.of("p", "p"), "dataChange", false)));
+        log(3, Map.of("commitInfo", Map.of("txnId", "later")));
+        txn.rollback();
+        Assertions.assertTrue(Files.isRegularFile(table.resolve(path)));
     }
 
     @ParameterizedTest

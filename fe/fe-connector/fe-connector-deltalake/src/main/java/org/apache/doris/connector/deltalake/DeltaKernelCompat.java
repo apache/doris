@@ -23,6 +23,7 @@ import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.thrift.TDeltaLakeCommitData;
 import org.apache.doris.thrift.TDeltaLakeDeleteTargetFile;
 import org.apache.doris.thrift.TDeltaLakeDeletionVectorDesc;
+import org.apache.doris.thrift.TDeltaLakeTableSink;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -554,6 +555,19 @@ final class DeltaKernelCompat {
     static void validateDelete(Snapshot snapshot, DeltaLakeCatalogType type) {
         checkAppendOnly(snapshot.getMetadata(), true);
         validateAppend(snapshot, type);
+        // Kernel 4.4.1 always assigns ranges when the protocol supports row tracking.
+        // Spark can suspend range assignment while removing the feature.
+        if (Boolean.parseBoolean(snapshot.getTableProperties().get("delta.rowTrackingSuspended"))) {
+            throw new DorisConnectorException("Cannot DELETE while Delta row tracking is suspended");
+        }
+        if (rowTrackingEnabled(snapshot)) {
+            if (!supportsRowTracking(snapshot)) {
+                throw new DorisConnectorException("Delta row tracking is enabled without protocol support");
+            }
+            MaterializedRowTrackingColumn.validateRowTrackingConfigsNotMissing(
+                    snapshot.getMetadata(), snapshot.getPath());
+            MaterializedRowTrackingColumn.throwIfColumnNamesConflictWithSchema(snapshot.getMetadata());
+        }
         if (snapshot.getSchema().fieldNames().stream().anyMatch(DeltaLakeDeleteScan.ROW_ID::equalsIgnoreCase)) {
             throw new DorisConnectorException("Delta DELETE row locator conflicts with an existing column: "
                     + DeltaLakeDeleteScan.ROW_ID);
@@ -567,6 +581,20 @@ final class DeltaKernelCompat {
 
     static boolean supportsRowTracking(Snapshot base) {
         return TableFeatures.isRowTrackingSupported(base.getProtocol());
+    }
+
+    static boolean rowTrackingEnabled(Snapshot base) {
+        return TableConfig.ROW_TRACKING_ENABLED.fromMetadata(base.getMetadata());
+    }
+
+    static void configureRowTracking(Snapshot base, TDeltaLakeTableSink sink) {
+        Map<String, String> config = base.getMetadata().getConfiguration();
+        String id = MaterializedRowTrackingColumn.MATERIALIZED_ROW_ID.getPhysicalColumnName(config);
+        String version = MaterializedRowTrackingColumn.MATERIALIZED_ROW_COMMIT_VERSION.getPhysicalColumnName(config);
+        if (id.isBlank() || version.isBlank() || id.equalsIgnoreCase(version)) {
+            throw new DorisConnectorException("Invalid Delta materialized row tracking column names");
+        }
+        sink.setMaterializedRowIdColumnName(id).setMaterializedRowCommitVersionColumnName(version);
     }
 
     static int vectorPrefixLength(Snapshot base) {
@@ -842,6 +870,7 @@ final class DeltaKernelCompat {
         private final List<Row> replacements = new ArrayList<>();
         private final Map<String, Map<String, String>> sourcePartitions = new HashMap<>();
         private final Set<String> newData = new HashSet<>();
+        private final List<DeltaLakeCommitReceipt.ChangeFile> changes = new ArrayList<>();
         private final Set<URI> outputs = new HashSet<>();
         final String tablePath;
         private final long readVersion;
@@ -852,7 +881,7 @@ final class DeltaKernelCompat {
             this.cancelled = cancelled;
             tablePath = base.getPath();
             readVersion = base.getVersion();
-            trackRows = TableConfig.ROW_TRACKING_ENABLED.fromMetadata(base.getMetadata());
+            trackRows = rowTrackingEnabled(base);
         }
 
         long affectedRows() {
@@ -886,6 +915,10 @@ final class DeltaKernelCompat {
             String path = action.getString(action.getSchema().indexOf("path"));
             URI data = new Path(new Path(tablePath), new Path(URI.create(path))).toUri();
             return outputs.contains(outputKey(data)) || outputs.contains(diskVector(action, tablePath));
+        }
+
+        Set<DeltaLakeCommitReceipt.ChangeFile> expectedChanges() {
+            return new HashSet<>(changes);
         }
 
         private void updateVector(AddFile source, TDeltaLakeCommitData file) throws IOException {
@@ -964,13 +997,15 @@ final class DeltaKernelCompat {
     }
 
     static DeleteFiles rowDelete(Engine engine, Snapshot base, DeltaLakeDeleteReports reports,
-            Map<String, TDeltaLakeCommitData> files, Function<String, String> normalize) throws IOException {
+            Map<String, TDeltaLakeCommitData> files, Map<String, TDeltaLakeCommitData> changeFiles,
+            Function<String, String> normalize) throws IOException {
         var result = new DeleteFiles(base, () -> Thread.currentThread().isInterrupted());
         reports.vectors().keySet().forEach(path -> result.outputs.add(outputKey(new Path(path).toUri())));
         files.forEach((relative, file) -> {
             result.newData.add(appendPath(relative));
             result.outputs.add(outputKey(new Path(file.getFilePath()).toUri()));
         });
+        changeFiles.values().forEach(file -> result.outputs.add(outputKey(new Path(file.getFilePath()).toUri())));
         var pending = new HashSet<>(reports.changes().keySet());
         visitFiles(engine, base, add -> {
             if (result.referencesOutput(add.toRow())) {
@@ -1013,6 +1048,9 @@ final class DeltaKernelCompat {
         if (!pending.isEmpty()) {
             throw new DorisConnectorException("Inactive Delta DELETE target: " + pending.iterator().next());
         }
+        changeFiles.forEach((relative, file) -> result.changes.add(new DeltaLakeCommitReceipt.ChangeFile(
+                appendPath(relative), file.getFileSize(),
+                result.sourcePartitions.get(file.getReferencedDataFilePath()))));
         result.rows = reports.affectedRows();
         return result;
     }
@@ -1130,6 +1168,12 @@ final class DeltaKernelCompat {
             if (removals instanceof DeleteFiles delete) {
                 delete.checkCancelled();
                 outgoing = outgoing.map(delete::forPublication);
+                if (!delete.changes.isEmpty()) {
+                    // Kernel 4.4.1's SingleAction has an empty cdc struct. Append standalone,
+                    // complete CDC actions only after all SingleAction projections, before atomic publication.
+                    outgoing = outgoing.combine(Utils.toCloseableIterator(delete.changes.iterator())
+                            .map(file -> cdcAction(file.path(), file.partitions(), file.size())));
+                }
             }
             return committer.commit(e, outgoing, metadata);
         };

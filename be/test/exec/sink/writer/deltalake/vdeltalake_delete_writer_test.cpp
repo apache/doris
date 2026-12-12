@@ -17,13 +17,16 @@
 
 #include "exec/sink/writer/deltalake/vdeltalake_delete_writer.h"
 
+#include <arrow/array/array_binary.h>
 #include <arrow/array/array_primitive.h>
 #include <arrow/io/file.h>
+#include <arrow/scalar.h>
 #include <arrow/table.h>
 #include <gen_cpp/DataSinks_types.h>
 #include <gtest/gtest.h>
 #include <parquet/arrow/reader.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -461,6 +464,143 @@ protected:
 
     arrow::MemoryPool* previous = nullptr;
 };
+
+TEST_F(VDeltaLakeCowWriterTest, ExplicitChangeFilesIncludeEveryNewDeleteEvenWhenNoSurvivorsRemain) {
+    sink->__set_change_data_feed_enabled(true);
+    const auto foreign = root / "_change_data" / "prior.parquet";
+    std::filesystem::create_directories(foreign.parent_path());
+    std::ofstream(foreign) << "prior";
+    sink->__set_target_file_size_bytes(1024 * 1024);
+    target("all").__set_existing_deletion_vector(old());
+    target("some").__set_existing_deletion_vector(old(true));
+    std::vector<std::pair<std::string, int64_t>> hits {{"some", 5}, {"some", 11}, {"some", 5}};
+    for (int i = 1; i < 50; ++i) {
+        hits.emplace_back("all", i);
+    }
+    auto block = input(hits);
+    VDeltaLakeDeleteWriter writer(sink, exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    ASSERT_TRUE(writer.write_prepared_block(block).ok());
+    auto status = writer.close(Status::OK());
+    ASSERT_TRUE(status.ok()) << status;
+    auto data = reports();
+    ASSERT_EQ(5, data.size());
+    int64_t deletes = 0;
+    std::map<std::string, std::vector<int64_t>> changes;
+    for (const auto& item : data) {
+        if (item.entry_type == TDeltaLakeCommitEntryType::REMOVE_WHOLE_FILE) {
+            deletes += item.affected_rows;
+        } else if (item.entry_type == TDeltaLakeCommitEntryType::ADD_CDC_FILE) {
+            EXPECT_TRUE(item.file_path.starts_with(table + "_change_data/cdc-"));
+            EXPECT_FALSE(item.__isset.column_stats);
+            check_ids(item, &changes[item.referenced_data_file_path]);
+            auto raw = arrow::io::ReadableFile::Open(output(item).string());
+            ASSERT_TRUE(raw.ok());
+            auto reader = ::parquet::arrow::OpenFile(*raw, arrow::default_memory_pool());
+            ASSERT_TRUE(reader.ok());
+            auto content = (*reader)->ReadTable();
+            ASSERT_TRUE(content.ok());
+            ASSERT_EQ(2, (*content)->num_columns());
+            EXPECT_EQ("_change_type", (*content)->field(1)->name());
+            for (const auto& chunk : (*content)->column(1)->chunks()) {
+                const auto& column = static_cast<const arrow::StringArray&>(*chunk);
+                for (int64_t i = 0; i < column.length(); ++i) {
+                    EXPECT_EQ("delete", column.GetString(i));
+                }
+            }
+        } else {
+            ASSERT_EQ(TDeltaLakeCommitEntryType::ADD_DATA_FILE, item.entry_type);
+            EXPECT_EQ("some", item.referenced_data_file_path);
+            EXPECT_EQ(47, item.row_count);
+        }
+    }
+    EXPECT_EQ(51, deletes);
+    ASSERT_EQ(49, changes.at("all").size());
+    for (int i = 1; i < 50; ++i) {
+        EXPECT_EQ(i, changes.at("all")[i - 1]);
+    }
+    EXPECT_EQ((std::vector<int64_t> {5, 11}), changes.at("some"));
+    state.finalize_external_file_report_cleanup(ExternalFileReportOutcome::REJECTED);
+    for (const auto& item : data) {
+        if (item.__isset.file_path) {
+            EXPECT_FALSE(std::filesystem::exists(output(item)));
+        }
+    }
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) {
+        EXPECT_TRUE(entry.is_directory() || entry.path() == foreign) << entry.path();
+    }
+    EXPECT_EQ("prior", read(foreign));
+}
+
+TEST_F(VDeltaLakeCowWriterTest, RepeatedRewritesPreferOldMaterializedIdsToNewDefaultRanges) {
+    sink->__set_target_file_size_bytes(1024 * 1024);
+    sink->__set_materialized_row_id_column_name("_row-id-col-1");
+    sink->__set_materialized_row_commit_version_column_name("_row-version-col-1");
+    auto& original = target("old");
+    original.__set_existing_deletion_vector(old());
+    original.__set_base_row_id(100);
+    original.__set_default_row_commit_version(7);
+    for (int round = 0; round < 2; ++round) {
+        const std::string name = round == 0 ? "old" : "next";
+        RuntimeProfile stats("lineage " + name);
+        VDeltaLakeDeleteWriter writer(sink, exprs);
+        ASSERT_TRUE(writer.open(&state, &stats).ok());
+        auto block = input({{name, 3}});
+        ASSERT_TRUE(writer.write_prepared_block(block).ok());
+        auto status = writer.close(Status::OK());
+        ASSERT_TRUE(status.ok()) << status;
+        auto all = reports();
+        auto it = std::ranges::find_if(all, [&](const auto& entry) {
+            return entry.entry_type == TDeltaLakeCommitEntryType::ADD_DATA_FILE &&
+                   entry.referenced_data_file_path == name;
+        });
+        ASSERT_NE(all.end(), it);
+        const auto path = output(*it);
+        auto input_file = arrow::io::ReadableFile::Open(path.string());
+        ASSERT_TRUE(input_file.ok());
+        auto reader = ::parquet::arrow::OpenFile(*input_file, arrow::default_memory_pool());
+        ASSERT_TRUE(reader.ok());
+        auto content = (*reader)->ReadTable();
+        ASSERT_TRUE(content.ok());
+        auto data = *content;
+        ASSERT_EQ(3, data->num_columns());
+        EXPECT_EQ(48 - round, data->num_rows());
+        EXPECT_EQ("_row-id-col-1", data->field(1)->name());
+        EXPECT_EQ("_row-version-col-1", data->field(2)->name());
+        for (int64_t i = 0; i < data->num_rows(); ++i) {
+            auto id = data->column(0)->GetScalar(i);
+            auto row_id = data->column(1)->GetScalar(i);
+            auto version = data->column(2)->GetScalar(i);
+            ASSERT_TRUE(id.ok() && row_id.ok() && version.ok());
+            ASSERT_TRUE((*id)->is_valid && (*row_id)->is_valid && (*version)->is_valid);
+            EXPECT_EQ(100 + static_cast<const arrow::Int64Scalar&>(**id).value,
+                      static_cast<const arrow::Int64Scalar&>(**row_id).value);
+            EXPECT_EQ(7, static_cast<const arrow::Int64Scalar&>(**version).value);
+        }
+        if (round == 0) {
+            auto& rewritten = target("next", it->row_count);
+            rewritten.__set_physical_file_path(path.string());
+            rewritten.__set_file_size(it->file_size);
+            rewritten.__set_base_row_id(150);
+            rewritten.__set_default_row_commit_version(8);
+        }
+    }
+}
+
+TEST_F(VDeltaLakeCowWriterTest, TrackingRequiresBothNamesAndPhysicalDefaults) {
+    auto& file = target("tracked");
+    file.__set_default_row_commit_version(1);
+    sink->__set_materialized_row_id_column_name("rid");
+    VDeltaLakeDeleteWriter writer(sink, exprs);
+    ASSERT_FALSE(writer.open(&state, &profile).ok());
+    sink->__set_materialized_row_commit_version_column_name("version");
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    auto block = input({{"tracked", 1}});
+    ASSERT_TRUE(writer.write_prepared_block(block).ok());
+    ASSERT_FALSE(writer.close(Status::OK()).ok());
+    EXPECT_TRUE(reports().empty());
+    EXPECT_TRUE(std::filesystem::is_empty(root));
+}
 
 TEST_F(VDeltaLakeCowWriterTest, ReopensAllRowsWithoutRevivingPriorDeletesAndRollsSurvivors) {
     target("source").__set_existing_deletion_vector(old());

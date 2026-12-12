@@ -46,23 +46,26 @@ final class DeltaLakeDeleteReports {
     private final Map<String, TDeltaLakeDeleteTargetFile> candidates;
     private final int prefixLength;
     private final DeltaLakeWriteSchema rewrite;
+    private final boolean cdf;
     private final Map<String, Long> survivors = new HashMap<>();
+    private final Map<String, Long> changeRows = new HashMap<>();
     private final Map<String, TDeltaLakeCommitData> changes = new HashMap<>();
     private final Map<String, VectorFile> vectors = new HashMap<>();
     private long deleted;
 
     DeltaLakeDeleteReports(String location, String queryId, Map<String, TDeltaLakeDeleteTargetFile> candidates,
             int prefixLength) {
-        this(location, queryId, candidates, prefixLength, null);
+        this(location, queryId, candidates, prefixLength, null, false);
     }
 
     DeltaLakeDeleteReports(String location, String queryId, Map<String, TDeltaLakeDeleteTargetFile> candidates,
-            int prefixLength, DeltaLakeWriteSchema rewrite) {
+            int prefixLength, DeltaLakeWriteSchema rewrite, boolean cdf) {
         this.root = location.endsWith("/") ? location : location + "/";
         this.queryId = queryId;
         this.candidates = candidates;
         this.prefixLength = prefixLength;
         this.rewrite = rewrite;
+        this.cdf = cdf;
     }
 
     DeltaLakeWriteSchema rewriteSchema() {
@@ -141,7 +144,14 @@ final class DeltaLakeDeleteReports {
                 || !target.getPartitionNullMask().equals(file.getPartitionNullMask())) {
             throw new DorisConnectorException("Invalid replacement file or Delta partition for " + path);
         }
-        survivors.merge(path, file.getRowCount(), Math::addExact);
+        if (file.getEntryType() == TDeltaLakeCommitEntryType.ADD_CDC_FILE) {
+            if (!cdf || file.isSetColumnStats()) {
+                throw new DorisConnectorException("Unexpected Delta CDC output for " + path);
+            }
+            changeRows.merge(path, file.getRowCount(), Math::addExact);
+        } else {
+            survivors.merge(path, file.getRowCount(), Math::addExact);
+        }
     }
 
     private void addFrame(TDeltaLakeCommitData item) {
@@ -187,7 +197,8 @@ final class DeltaLakeDeleteReports {
 
     void validateComplete() {
         if (rewrite != null) {
-            if (!changes.keySet().containsAll(survivors.keySet())) {
+            if (!changes.keySet().containsAll(survivors.keySet())
+                    || !changes.keySet().containsAll(changeRows.keySet())) {
                 throw new DorisConnectorException("Delta replacement without a source removal");
             }
             for (var entry : changes.entrySet()) {
@@ -197,6 +208,9 @@ final class DeltaLakeDeleteReports {
                 long expected = entry.getValue().getSourceNumRecords() - old - entry.getValue().getAffectedRows();
                 if (survivors.getOrDefault(path, 0L) != expected) {
                     throw new DorisConnectorException("Delta rewrite survivor count mismatch: " + path);
+                }
+                if (cdf && changeRows.getOrDefault(path, 0L) != entry.getValue().getAffectedRows()) {
+                    throw new DorisConnectorException("Delta rewrite CDC count mismatch: " + path);
                 }
             }
         }

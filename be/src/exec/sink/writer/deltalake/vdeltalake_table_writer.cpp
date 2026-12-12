@@ -413,7 +413,8 @@ Status VDeltaLakeTableWriter::partition_constant(RuntimeState* state, const Data
 }
 
 std::string VDeltaLakeTableWriter::relative_path(RuntimeState* state,
-                                                 const TDeltaLakeTableSink& sink, const Key& key) {
+                                                 const TDeltaLakeTableSink& sink, const Key& key,
+                                                 bool cdc) {
     std::string path;
     if (sink.column_mapping_mode != TDeltaLakeColumnMappingMode::NONE) {
         path = fmt::format("{:02x}/", UUIDGenerator::instance()->next_uuid().data[0]);
@@ -423,7 +424,8 @@ std::string VDeltaLakeTableWriter::relative_path(RuntimeState* state,
                     VHiveUtils::escape_path_name(key[i].value_or("")) + "/";
         }
     }
-    return fmt::format("{}part-00000-{}-{}-{}.c000{}.parquet", path, print_id(state->query_id()),
+    return fmt::format("{}{}{}-00000-{}-{}-{}.c000{}.parquet", cdc ? "_change_data/" : "", path,
+                       cdc ? "cdc" : "part", print_id(state->query_id()),
                        print_id(state->fragment_instance_id()),
                        next_file_sequence.fetch_add(1, std::memory_order_relaxed),
                        codec_name(sink.__isset.compression_type ? sink.compression_type

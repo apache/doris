@@ -106,7 +106,7 @@ void HeartbeatServer::heartbeat(THeartbeatResult& heartbeat_result,
         // Reader enum support cannot be inferred from a release version during rolling upgrades.
         heartbeat_result.backend_info.__set_supports_paimon_rust_reader(true);
         heartbeat_result.backend_info.__set_connector_capabilities(
-                {"deltalake-delete-dv", "deltalake-delete-cow"});
+                {"deltalake-delete-dv", "deltalake-delete-cow", "deltalake-delete-cow-v2"});
     }
     watch.stop();
     if (watch.elapsed_time() > 1000L * 1000L * 1000L) {

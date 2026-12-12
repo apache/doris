@@ -38,7 +38,7 @@ public:
 
     using Key = DorisVector<std::optional<std::string>>;
     static std::string relative_path(RuntimeState* state, const TDeltaLakeTableSink& sink,
-                                     const Key& key);
+                                     const Key& key, bool cdc = false);
     static Status partition_constant(RuntimeState* state,
                                      const std::shared_ptr<const IDataType>& type,
                                      const schema::external::TField& field,

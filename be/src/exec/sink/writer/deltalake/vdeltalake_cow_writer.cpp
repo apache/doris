@@ -22,10 +22,13 @@
 #include <algorithm>
 
 #include "core/block/materialize_block.h"
+#include "core/column/column_const.h"
+#include "core/column/column_string.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "exec/sink/writer/deltalake/delta_write_validator.h"
@@ -107,10 +110,10 @@ Status delta_rewrite_column(const TFieldPtr& ref, ColumnDefinition* column) {
 // Closed files remain owned by the local DELETE writer until the final report.
 class DeltaRewriteFile {
 public:
-    DeltaRewriteFile(VDeltaLakeCowWriter& owner, const TDeltaLakeDeleteTargetFile& source)
-            : _owner(owner), _source(source) {}
+    DeltaRewriteFile(VDeltaLakeCowWriter& owner, const TDeltaLakeDeleteTargetFile& source, bool cdc)
+            : _owner(owner), _source(source), _cdc(cdc) {}
 
-    Status run(std::shared_ptr<DeletionVector> excluded, int64_t expected_rows) {
+    Status run(std::shared_ptr<DeletionVector> positions, int64_t expected_rows) {
         format::SplitReadOptions options;
         RETURN_IF_ERROR(_projection(&options));
         const auto& params = _owner.params;
@@ -145,7 +148,8 @@ public:
                                      .runtime_state = _owner.state,
                                      .scanner_profile = _owner.profile}));
         reader.set_batch_size(_owner.state->batch_size());
-        auto status = reader.prepare_rewrite(options, std::move(excluded));
+        auto status =
+                reader.prepare_rewrite(options, std::move(positions), _cdc, std::move(_tracking));
         if (status.ok()) {
             status = _copy(reader);
         }
@@ -161,6 +165,19 @@ public:
     }
 
 private:
+    void _append_hidden(const std::string& name, TPrimitiveType::type type) {
+        auto field = std::make_shared<schema::external::TField>();
+        field->__set_name(name);
+        field->__set_is_optional(true);
+        // Hidden fields are addressed by physical name in all mapping modes. The
+        // Parquet writer uses -1 to omit the field ID.
+        field->__set_id(-1);
+        TColumnType column;
+        column.__set_type(type);
+        field->__set_type(column);
+        _schema.root_field.fields.emplace_back().__set_field_ptr(field);
+    }
+
     Status _projection(format::SplitReadOptions* options) {
         const auto& sink = _owner.sink;
         const auto& fields = sink.cow_write_schema.root_field.fields;
@@ -201,6 +218,21 @@ private:
         if (_columns.empty()) {
             return Status::InvalidArgument("Delta rewrite has no physical columns");
         }
+        if (_cdc) {
+            _append_hidden("_change_type", TPrimitiveType::STRING);
+        } else if (sink.__isset.materialized_row_id_column_name) {
+            if (!_source.__isset.base_row_id || !_source.__isset.default_row_commit_version ||
+                _source.base_row_id < 0 || _source.default_row_commit_version < 0) {
+                return Status::DataQualityError("Missing Delta row identity for {}",
+                                                _source.original_file_path);
+            }
+            _tracking.emplace(format::deltalake::DeltaReader::RowTracking {
+                    sink.materialized_row_id_column_name,
+                    sink.materialized_row_commit_version_column_name, _source.base_row_id,
+                    _source.default_row_commit_version});
+            _append_hidden(_tracking->id_name, TPrimitiveType::BIGINT);
+            _append_hidden(_tracking->version_name, TPrimitiveType::BIGINT);
+        }
         _schema.root_field.__isset.fields = true;
         _schema.__isset.root_field = true;
         return Status::OK();
@@ -218,6 +250,12 @@ private:
             if (block.rows() == 0) {
                 continue;
             }
+            if (_cdc) {
+                auto change = ColumnString::create();
+                change->insert_data("delete", 6);
+                block.insert({ColumnConst::create(std::move(change), block.rows()),
+                              std::make_shared<DataTypeString>(), "_change_type"});
+            }
             materialize_block_inplace(block);
             RETURN_IF_ERROR(deltalake::validate_write_block(_schema, block));
             if (_writer && _writer->should_roll(_owner.sink.target_file_size_bytes)) {
@@ -227,9 +265,9 @@ private:
                 _writer = std::make_unique<VDeltaLakePartitionWriter>();
                 // These blocks are already projected. DeltaArrowBlockConvertor binds the
                 // physical schema directly and must never evaluate the DELETE locator expressions.
-                RETURN_IF_ERROR(_writer->open(
-                        _owner.state, _owner.sink, _schema, _no_exprs,
-                        VDeltaLakeTableWriter::relative_path(_owner.state, _owner.sink, _key)));
+                RETURN_IF_ERROR(_writer->open(_owner.state, _owner.sink, _schema, _no_exprs,
+                                              VDeltaLakeTableWriter::relative_path(
+                                                      _owner.state, _owner.sink, _key, _cdc)));
             }
             RETURN_IF_ERROR(_writer->write(block));
         }
@@ -241,12 +279,14 @@ private:
             return Status::OK();
         }
         TDeltaLakeCommitData report;
-        report.__set_entry_type(TDeltaLakeCommitEntryType::ADD_DATA_FILE);
+        report.__set_entry_type(_cdc ? TDeltaLakeCommitEntryType::ADD_CDC_FILE
+                                     : TDeltaLakeCommitEntryType::ADD_DATA_FILE);
         report.__set_referenced_data_file_path(_source.original_file_path);
         report.__set_partition_values(_source.partition_values);
         report.__set_partition_null_mask(_source.partition_null_mask);
         int64_t stats_ns = 0;
-        RETURN_IF_ERROR(_writer->finish(&report, _owner.sink.collect_column_stats, &stats_ns));
+        RETURN_IF_ERROR(
+                _writer->finish(&report, !_cdc && _owner.sink.collect_column_stats, &stats_ns));
         _rows += report.row_count;
         _owner.reports.emplace_back(std::move(report));
         _writer->transfer_cleanup(_owner.cleanups);
@@ -256,6 +296,8 @@ private:
 
     VDeltaLakeCowWriter& _owner;
     const TDeltaLakeDeleteTargetFile& _source;
+    const bool _cdc;
+    std::optional<format::deltalake::DeltaReader::RowTracking> _tracking;
     VDeltaLakeTableWriter::Key _key;
     schema::external::TSchema _schema;
     std::vector<ColumnDefinition> _columns;
@@ -267,9 +309,9 @@ private:
 } // namespace
 
 Status VDeltaLakeCowWriter::rewrite(const TDeltaLakeDeleteTargetFile& source,
-                                    std::shared_ptr<DeletionVector> excluded,
-                                    int64_t expected_rows) {
-    return DeltaRewriteFile(*this, source).run(std::move(excluded), expected_rows);
+                                    std::shared_ptr<DeletionVector> positions,
+                                    int64_t expected_rows, bool cdc) {
+    return DeltaRewriteFile(*this, source, cdc).run(std::move(positions), expected_rows);
 }
 
 } // namespace doris

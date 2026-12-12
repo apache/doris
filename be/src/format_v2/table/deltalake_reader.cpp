@@ -18,10 +18,12 @@
 #include "format_v2/table/deltalake_reader.h"
 
 #include <algorithm>
+#include <limits>
 
 #include "core/column/column_nullable.h"
 #include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_number.h"
 #include "format/table/deletion_vector_reader.h"
 #include "format_v2/column_mapper.h"
 #include "format_v2/parquet/parquet_reader.h"
@@ -57,6 +59,7 @@ Status DeltaReader::prepare_split(const SplitReadOptions& options) {
         SCOPED_TIMER(_profile.total_timer);
         SCOPED_TIMER(_profile.prepare_split_timer);
         _split_schema_id = -1;
+        _rewrite_tracking.reset();
         const auto& params = options.current_range.table_format_params;
         if (params.__isset.deltalake_params && params.deltalake_params.__isset.schema_id) {
             _split_schema_id = params.deltalake_params.schema_id;
@@ -114,11 +117,14 @@ Status DeltaReader::prepare_split(const SplitReadOptions& options) {
 }
 
 Status DeltaReader::prepare_rewrite(const SplitReadOptions& options,
-                                    std::shared_ptr<DeletionVector> excluded) {
+                                    std::shared_ptr<DeletionVector> positions, bool keep_only,
+                                    std::optional<RowTracking> tracking) {
     // The new split resets the previous predicate. get_block() opens the Parquet reader
     // lazily, so install this private union before it builds the position predicate.
     RETURN_IF_ERROR(prepare_split(options));
-    _deletion_vector = std::move(excluded);
+    _deletion_vector = std::move(positions);
+    _deletion_vector_keep_only = keep_only;
+    _rewrite_tracking = std::move(tracking);
     return Status::OK();
 }
 
@@ -224,6 +230,33 @@ Status DeltaReader::customize_file_scan_request(FileScanRequest* file_request) {
     RETURN_IF_ERROR(TableReader::customize_file_scan_request(file_request));
     file_request->variant_schema_overrides = _variant_schema_overrides;
     _row_id_output.reset();
+    if (_rewrite_tracking) {
+        // Materialized lineage has physical names from the log and no mapping IDs, even
+        // on an ID-mapped table. Read the two leaves directly by file-local ordinal.
+        auto bind = [&](const std::string& name, std::optional<size_t>* index) -> Status {
+            index->reset();
+            for (const auto& field : _data_reader.file_schema) {
+                if (field.column_type != ColumnType::DATA_COLUMN || field.name != name) {
+                    continue;
+                }
+                if (index->has_value() ||
+                    remove_nullable(field.type)->get_primitive_type() != TYPE_BIGINT) {
+                    return Status::DataQualityError("Invalid Delta materialized tracking column {}",
+                                                    name);
+                }
+                const auto id = LocalColumnId(field.local_id);
+                _append_file_scan_column(file_request, id, &file_request->non_predicate_columns);
+                *index = file_request->local_positions.at(id).value();
+            }
+            return Status::OK();
+        };
+        RETURN_IF_ERROR(bind(_rewrite_tracking->id_name, &_materialized_id));
+        RETURN_IF_ERROR(bind(_rewrite_tracking->version_name, &_materialized_version));
+        const auto position = LocalColumnId(ROW_POSITION_COLUMN_ID);
+        _append_file_scan_column(file_request, position, &file_request->non_predicate_columns);
+        _position_in_file_block = file_request->local_positions.at(position).value();
+        return Status::OK();
+    }
     const auto& delta = _current_file_range_desc.table_format_params.deltalake_params;
     if (!delta.__isset.original_file_path) {
         if (_current_file_range_desc.table_format_params.table_format_type == "deltalake_delete") {
@@ -249,6 +282,46 @@ Status DeltaReader::customize_file_scan_request(FileScanRequest* file_request) {
     _append_file_scan_column(file_request, position, &file_request->non_predicate_columns);
     _position_in_file_block = file_request->local_positions.at(position).value();
     return Status::OK();
+}
+
+Status DeltaReader::finalize_chunk(Block* block, size_t rows) {
+    RETURN_IF_ERROR(TableReader::finalize_chunk(block, rows));
+    if (!_rewrite_tracking) {
+        return Status::OK();
+    }
+    const Block& file = _data_reader.block_template;
+    const auto& positions =
+            assert_cast<const ColumnInt64&>(*file.get_by_position(_position_in_file_block).column);
+    const auto& tracking = *_rewrite_tracking;
+    auto append = [&](const std::string& name, std::optional<size_t> index, bool row_id) -> Status {
+        ColumnPtr old = index ? file.get_by_position(*index).column : nullptr;
+        const auto* stored =
+                old ? &assert_cast<const ColumnInt64&>(*remove_nullable(old)) : nullptr;
+        auto values = ColumnInt64::create();
+        values->reserve(rows);
+        for (size_t i = 0; i < rows; ++i) {
+            int64_t value;
+            if (old && !old->is_null_at(i)) {
+                value = stored->get_element(i);
+            } else if (row_id) {
+                const int64_t pos = positions.get_element(i);
+                if (pos < 0 || pos > std::numeric_limits<int64_t>::max() - tracking.base_id) {
+                    return Status::DataQualityError("Invalid Delta row ID at position {}", pos);
+                }
+                value = tracking.base_id + pos;
+            } else {
+                value = tracking.default_version;
+            }
+            if (value < 0) {
+                return Status::DataQualityError("Negative Delta tracking value for {}", name);
+            }
+            values->insert_value(value);
+        }
+        block->insert({std::move(values), std::make_shared<DataTypeInt64>(), name});
+        return Status::OK();
+    };
+    RETURN_IF_ERROR(append(tracking.id_name, _materialized_id, true));
+    return append(tracking.version_name, _materialized_version, false);
 }
 
 Status DeltaReader::materialize_virtual_columns(Block* block) {

@@ -80,7 +80,9 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     private final long transactionId;
     private final DeltaLakeRuntime runtime;
     private final Pattern fileName;
+    private final Pattern cdcName;
     private final Map<String, TDeltaLakeCommitData> files = new LinkedHashMap<>();
+    private final Map<String, TDeltaLakeCommitData> changeFiles = new LinkedHashMap<>();
     private Snapshot base;
     private DeltaLakeTableHandle table;
     private DeltaLakeUnityCatalog.WriteStorage storage;
@@ -102,8 +104,10 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         if (queryId == null || !QUERY_ID.matcher(queryId).matches()) {
             throw new DorisConnectorException("A Delta write requires a valid Doris query ID");
         }
-        fileName = Pattern.compile("part-00000-" + Pattern.quote(queryId) + "-" + HEX_HALF + "-" + HEX_HALF
-                + "-(?:0|[1-9][0-9]{0,19})\\.c000(?:\\.(?:snappy|zstd|gz|lz4))?\\.parquet");
+        String suffix = "-00000-" + Pattern.quote(queryId) + "-" + HEX_HALF + "-" + HEX_HALF
+                + "-(?:0|[1-9][0-9]{0,19})\\.c000(?:\\.(?:snappy|zstd|gz|lz4))?\\.parquet";
+        fileName = Pattern.compile("part" + suffix);
+        cdcName = Pattern.compile("cdc" + suffix);
     }
 
     synchronized void beginWrite(Snapshot snapshot, DeltaLakeWriteSchema binding, String location,
@@ -168,7 +172,8 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         }
         if (deleteReports != null) {
             try {
-                if (file.getEntryType() == TDeltaLakeCommitEntryType.ADD_DATA_FILE) {
+                if (file.getEntryType() == TDeltaLakeCommitEntryType.ADD_DATA_FILE
+                        || file.getEntryType() == TDeltaLakeCommitEntryType.ADD_CDC_FILE) {
                     addDataFile(file);
                 } else {
                     deleteReports.add(file);
@@ -193,7 +198,8 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             throw new DorisConnectorException("Invalid Delta Lake file size, row count or modification time: "
                     + file.getFilePath());
         }
-        TDeltaLakeCommitData previous = files.get(relative);
+        var outputs = file.getEntryType() == TDeltaLakeCommitEntryType.ADD_CDC_FILE ? changeFiles : files;
+        TDeltaLakeCommitData previous = outputs.get(relative);
         if (previous != null) {
             if (!previous.equals(file)) {
                 throw new DorisConnectorException("Inconsistent duplicate Delta file report: " + relative);
@@ -205,7 +211,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         } else {
             rows = Math.addExact(rows, file.getRowCount());
         }
-        files.put(relative, file);
+        outputs.put(relative, file);
         if (deleteReports == null && probe == null) {
             probe = DeltaKernelCompat.appendPath(relative);
         }
@@ -217,13 +223,17 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             throw new DorisConnectorException("Delta file is outside the INSERT table: " + path);
         }
         String relative = path.substring(root.length());
-        String[] parts = relative.split("/", -1);
+        boolean cdc = file.getEntryType() == TDeltaLakeCommitEntryType.ADD_CDC_FILE;
+        if (cdc && !relative.startsWith("_change_data/")) {
+            throw new DorisConnectorException("Delta CDC output is outside _change_data: " + path);
+        }
+        String[] parts = (cdc ? relative.substring("_change_data/".length()) : relative).split("/", -1);
         List<String> partitions = DeltaLakePartitionValues.fields(base).stream()
                 .map(field -> field.getName()).toList();
         if (!file.isSetPartitionValues() || !file.isSetPartitionNullMask()
                 || file.getPartitionValuesSize() != partitions.size()
                 || file.getPartitionNullMaskSize() != partitions.size()
-                || !fileName.matcher(parts[parts.length - 1]).matches()) {
+                || !(cdc ? cdcName : fileName).matcher(parts[parts.length - 1]).matches()) {
             throw new DorisConnectorException("Invalid Delta INSERT file name or partition arity: " + path);
         }
         if (DeltaKernelCompat.hasColumnMapping(base)) {
@@ -339,10 +349,11 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                     throw new DorisConnectorException("Delta deletion vector size mismatch: " + output.getKey());
                 }
             }
-            delete = DeltaKernelCompat.rowDelete(engine, base, deleteReports, files,
+            delete = DeltaKernelCompat.rowDelete(engine, base, deleteReports, files, changeFiles,
                     runtime.storageContext.getStorageContext()::normalizeStorageUri);
         }
-        for (TDeltaLakeCommitData file : files.values()) {
+        for (TDeltaLakeCommitData file : com.google.common.collect.Iterables.concat(
+                files.values(), changeFiles.values())) {
             checkPhysicalLocation(file.getFilePath(), checkedDirectories);
             if (deleteReports != null
                     && storage.io().getFileStatus(file.getFilePath()).getSize() != file.getFileSize()) {
@@ -681,7 +692,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     }
 
     private void deleteOwnedFiles() {
-        if (files.isEmpty() && (deleteReports == null || deleteReports.vectors().isEmpty())) {
+        if (files.isEmpty() && changeFiles.isEmpty() && (deleteReports == null || deleteReports.vectors().isEmpty())) {
             return;
         }
         // Glue CTAS uses the same INSERT transaction as ordinary DML. Preserve files on
@@ -695,6 +706,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                 Snapshot latest = verifyTableIdentity();
                 Set<URI> unreferenced = new HashSet<>();
                 files.values().forEach(file -> unreferenced.add(new Path(file.getFilePath()).toUri()));
+                changeFiles.values().forEach(file -> unreferenced.add(new Path(file.getFilePath()).toUri()));
                 if (deleteReports != null) {
                     deleteReports.vectors().keySet().forEach(path -> unreferenced.add(new Path(path).toUri()));
                 }
@@ -737,6 +749,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             }
         }
         files.clear();
+        changeFiles.clear();
         base = null;
         table = null;
         storage = null;

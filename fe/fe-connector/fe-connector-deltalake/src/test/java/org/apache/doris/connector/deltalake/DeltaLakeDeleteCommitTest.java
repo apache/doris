@@ -273,7 +273,7 @@ class DeltaLakeDeleteCommitTest extends DeltaLakeWriteTestBase {
         var accepted = reports();
         accepted.add(first);
         accepted.add(second);
-        var changes = DeltaKernelCompat.rowDelete(runtime.engine, base, accepted, Map.of(), path -> path);
+        var changes = DeltaKernelCompat.rowDelete(runtime.engine, base, accepted, Map.of(), Map.of(), path -> path);
         var receipt = new DeltaLakeCommitReceipt(DeltaKernelCompat.filesystemCommitSource(base.getPath()),
                 DeltaKernelCompat.commitProbe(null, changes, Set.of()));
         var old = Map.of("storageType", "i", "pathOrInlineDv", Base85Codec.encodeBytes(OLD),
