@@ -23,8 +23,10 @@
 #include "common/cast_set.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
+#include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
+#include "runtime/runtime_state.h"
 #include "storage/olap_common.h"
 #include "storage/segment/column_reader.h"
 #include "storage/tablet/tablet_schema.h"
@@ -80,13 +82,40 @@ public:
     int finalize_count = 0;
 };
 
-TabletSchemaSPtr make_tablet_schema() {
+class TrackingDeferredColumnIterator final : public ColumnIterator {
+public:
+    Status seek_to_ordinal(ordinal_t ord) override {
+        seek_ordinals.push_back(ord);
+        return Status::OK();
+    }
+
+    Status next_batch(size_t* count, MutableColumnPtr& dst, bool* has_null) override {
+        *has_null = false;
+        batch_counts.push_back(*count);
+        dst->insert_many_defaults(*count);
+        return Status::OK();
+    }
+
+    Status read_by_rowids(const rowid_t* rowids, size_t count, MutableColumnPtr& dst) override {
+        gathered_rowids.assign(rowids, rowids + count);
+        dst->insert_many_defaults(count);
+        return Status::OK();
+    }
+
+    ordinal_t get_current_ordinal() const override { return 0; }
+
+    std::vector<ordinal_t> seek_ordinals;
+    std::vector<size_t> batch_counts;
+    std::vector<rowid_t> gathered_rowids;
+};
+
+TabletSchemaSPtr make_tablet_schema(const char* type = "INT") {
     TabletSchemaPB schema_pb;
     schema_pb.set_keys_type(KeysType::DUP_KEYS);
     auto* col = schema_pb.add_column();
     col->set_unique_id(0);
     col->set_name("c0");
-    col->set_type("INT");
+    col->set_type(type);
     col->set_is_key(true);
     col->set_is_nullable(false);
 
@@ -174,6 +203,53 @@ TEST_F(SegmentIteratorLazyPrunedTest, emptySelectionStillFinalizesLazyPlaceholde
               (std::vector<ColumnIterator::ReadPhase> {ColumnIterator::ReadPhase::LAZY}));
     EXPECT_EQ(tracking_iter->phase(), ColumnIterator::ReadPhase::NORMAL);
     EXPECT_EQ(block.get_by_position(0).column->size(), 0);
+}
+
+static void check_deferred_read_dispatch(const char* type, MutableColumnPtr dst,
+                                         std::vector<rowid_t> rowids, bool read_for_predicate,
+                                         bool expect_sequential) {
+    auto tablet_schema = make_tablet_schema(type);
+    auto schema = make_read_schema(tablet_schema);
+    RuntimeState state;
+    TQueryOptions query_options;
+    query_options.__set_enable_no_need_read_data_opt(false);
+    state.set_query_options(query_options);
+
+    OlapReaderStatistics stats;
+    StorageReadOptions opts(stats);
+    opts.runtime_state = &state;
+    SegmentIterator iter(nullptr, schema, opts);
+    auto reader = std::make_unique<TrackingDeferredColumnIterator>();
+    auto* observed = reader.get();
+    iter._column_iterators[0] = std::move(reader);
+    iter._current_columns.emplace_back(std::move(dst));
+    uint16_t selection[] = {0, 2, 3};
+    ASSERT_TRUE(iter._read_columns_by_rowids({0}, rowids, selection, std::size(selection),
+                                             &iter._current_columns, false, read_for_predicate)
+                        .ok());
+    EXPECT_EQ(3, iter._current_columns[0]->size());
+    const auto expected_batches =
+            expect_sequential ? std::vector<size_t> {3} : std::vector<size_t> {};
+    const auto expected_seeks =
+            expect_sequential ? std::vector<ordinal_t> {rowids[0]} : std::vector<ordinal_t> {};
+    EXPECT_EQ(expected_batches, observed->batch_counts);
+    EXPECT_EQ(expected_seeks, observed->seek_ordinals);
+    EXPECT_EQ(expect_sequential ? std::vector<rowid_t> {}
+                                : (std::vector<rowid_t> {rowids[0], rowids[2], rowids[3]}),
+              observed->gathered_rowids);
+}
+
+TEST_F(SegmentIteratorLazyPrunedTest, contiguousDeferredColumnsUseSequentialRead) {
+    check_deferred_read_dispatch("VARCHAR", ColumnString::create(), {100, 999, 101, 102}, false,
+                                 true);
+    check_deferred_read_dispatch("INT", ColumnInt32::create(), {100, 999, 101, 102}, false, true);
+}
+
+TEST_F(SegmentIteratorLazyPrunedTest, sparseDuplicateAndPredicateColumnsUseRowids) {
+    check_deferred_read_dispatch("VARCHAR", ColumnString::create(), {100, 101, 102, 104}, false,
+                                 false);
+    check_deferred_read_dispatch("INT", ColumnInt32::create(), {100, 101, 100, 102}, false, false);
+    check_deferred_read_dispatch("INT", ColumnInt32::create(), {100, 999, 101, 102}, true, false);
 }
 
 } // namespace doris::segment_v2

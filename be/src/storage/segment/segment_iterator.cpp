@@ -2993,17 +2993,20 @@ Status SegmentIterator::_read_columns_by_rowids(const std::vector<ColumnId>& rea
                                                 bool read_for_predicate) {
     SCOPED_RAW_TIMER(&_opts.stats->lazy_read_ns);
     std::vector<rowid_t> rowids(select_size);
+    bool continuous = !read_for_predicate && select_size > 1;
 
     if (init_condition_cache) {
         DCHECK(_condition_cache);
         auto& condition_cache = *_condition_cache;
         for (size_t i = 0; i < select_size; ++i) {
             rowids[i] = rowid_vector[sel_rowid_idx[i]];
+            continuous = continuous && rowids[i] == static_cast<ordinal_t>(rowids.front()) + i;
             condition_cache[rowids[i] / SegmentIterator::CONDITION_CACHE_OFFSET] = true;
         }
     } else {
         for (size_t i = 0; i < select_size; ++i) {
             rowids[i] = rowid_vector[sel_rowid_idx[i]];
+            continuous = continuous && rowids[i] == static_cast<ordinal_t>(rowids.front()) + i;
         }
     }
 
@@ -3041,8 +3044,26 @@ Status SegmentIterator::_read_columns_by_rowids(const std::vector<ColumnId>& rea
                                      ? ColumnIterator::ReadPhase::PREDICATE
                                      : ColumnIterator::ReadPhase::NORMAL};
 
-        RETURN_IF_ERROR(
-                column_iter->read_by_rowids(rowids.data(), select_size, _current_columns[cid]));
+        auto& dst = _current_columns[cid];
+        if (continuous) {
+            // The sequential reader advances across pages after a single ordinal seek.
+            ++_opts.stats->block_lazy_read_seek_num;
+            if (_opts.runtime_state && _opts.runtime_state->enable_profile()) {
+                SCOPED_RAW_TIMER(&_opts.stats->block_lazy_read_seek_ns);
+                RETURN_IF_ERROR(column_iter->seek_to_ordinal(rowids.front()));
+            } else {
+                RETURN_IF_ERROR(column_iter->seek_to_ordinal(rowids.front()));
+            }
+
+            size_t rows_read = select_size;
+            RETURN_IF_ERROR(column_iter->next_batch(&rows_read, dst));
+            if (rows_read != select_size) {
+                return Status::InternalError("Expected {} contiguous rows, read {} for column {}",
+                                             select_size, rows_read, cid);
+            }
+        } else {
+            RETURN_IF_ERROR(column_iter->read_by_rowids(rowids.data(), select_size, dst));
+        }
     }
 
     return Status::OK();
