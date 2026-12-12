@@ -44,25 +44,32 @@ bool SegmentCache::lookup(const SegmentCache::CacheKey& key, SegmentCacheHandle*
 
 void SegmentCache::insert(const SegmentCache::CacheKey& key, SegmentCache::CacheValue& value,
                           SegmentCacheHandle* handle) {
-    // Keep the cache weakly referenced: the cache owns the segment. The raw segment
-    // pointer is only compared while its own initialization invokes the callback.
-    value.segment->set_cache_charge_callback([cache = std::weak_ptr<Cache>(_cache),
-                                              encoded_key = key.encode(),
-                                              segment = value.segment.get()](size_t charge) {
-        auto owner = cache.lock();
-        if (!owner) {
-            return; // The Segment may outlive the cache during shutdown.
-        }
-        auto* entry = owner->lookup(encoded_key);
-        if (entry == nullptr) {
-            return; // Already evicted.
-        }
-        // Another instance of this segment may have replaced the cached entry.
-        if (static_cast<CacheValue*>(owner->value(entry))->segment.get() == segment) {
-            owner->update_charge(entry, charge);
-        }
-        owner->release(entry);
-    });
+    // Keep the cache weakly referenced: the cache owns the segment. The CacheValue address
+    // identifies the entry, and the raw segment pointer is only compared while its own
+    // initialization invokes the callback.
+    value.segment->set_cache_charge_callback(
+            [cache = std::weak_ptr<Cache>(_cache), encoded_key = key.encode(),
+             cached_value = &value,
+             segment = value.segment.get()](size_t charge, size_t meta_tracking_delta) {
+                auto owner = cache.lock();
+                if (!owner) {
+                    return; // The Segment may outlive the cache during shutdown.
+                }
+                // Never lookup() here: this charge is a maintenance update, not a read. lookup()
+                // would count a hit/miss on every lazy initialization (a cold read of an admitted
+                // segment would report two requests) and would move the key to the front of the
+                // LRU-K visits list, delaying admission of the segments actually requested.
+                owner->update_charge_if_resident(encoded_key, cached_value, charge);
+                // Metadata materialized after insert (every segment in the cache) is now
+                // resident, so charge it to this value's trackers: exceed_prune_limit() reads
+                // mem_consumption() and the memory profile attributes cached bytes via
+                // value_mem_consumption(). The value destructor releases the grown amount. PK
+                // pages pass 0 here; they are tracked by PKIndexPageCache and must not enter the
+                // cache value trackers. Reaching this line means the entry still holds this
+                // value, because the segment has a single CacheValue and the resident entry is
+                // identified by its address.
+                cached_value->add_tracking_bytes(meta_tracking_delta);
+            });
     auto* lru_handle =
             LRUCachePolicy::insert(key.encode(), &value, value.segment->cache_charge(),
                                    value.segment->meta_mem_usage(), CachePriority::NORMAL);

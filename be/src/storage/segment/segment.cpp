@@ -373,8 +373,13 @@ int64_t Segment::get_metadata_size() const {
 
 void Segment::update_metadata_size() {
     MetadataAdder::update_metadata_size();
-    g_segment_estimate_mem_bytes << _meta_mem_usage - _tracked_meta_mem_usage;
-    _tracked_meta_mem_usage = _meta_mem_usage;
+    const int64_t cur = _meta_mem_usage.load(std::memory_order_relaxed);
+    g_segment_estimate_mem_bytes << cur - _tracked_meta_mem_usage;
+    _tracked_meta_mem_usage = cur;
+}
+
+size_t Segment::_grow_cache_charge(size_t delta) {
+    return _cache_charge.fetch_add(delta, std::memory_order_relaxed) + delta;
 }
 
 Status Segment::_open(OlapReaderStatistics* stats, const io::IOContext* source_io_ctx) {
@@ -394,20 +399,31 @@ Status Segment::_open(OlapReaderStatistics* stats, const io::IOContext* source_i
     // Footer is seperated to StoragePageCache so we don't need to add it to _meta_mem_usage
     // _meta_mem_usage += footer_pb_shared->ByteSizeLong();
     if (_pk_index_meta != nullptr) {
-        _meta_mem_usage += _pk_index_meta->ByteSizeLong();
+        _meta_mem_usage.fetch_add(static_cast<int64_t>(_pk_index_meta->ByteSizeLong()),
+                                  std::memory_order_relaxed);
     }
 
-    _meta_mem_usage += sizeof(*this);
-    _meta_mem_usage += std::min(static_cast<int>(_tablet_schema->num_columns()),
-                                config::max_segment_partial_column_cache_size) *
-                       config::estimated_mem_per_column_reader;
+    _meta_mem_usage.fetch_add(static_cast<int64_t>(sizeof(*this)), std::memory_order_relaxed);
+    _meta_mem_usage.fetch_add(
+            static_cast<int64_t>(std::min(static_cast<int>(_tablet_schema->num_columns()),
+                                          config::max_segment_partial_column_cache_size) *
+                                 config::estimated_mem_per_column_reader),
+            std::memory_order_relaxed);
 
     // 1024 comes from VerticalSegmentWriterOptions
-    _meta_mem_usage += (_num_rows + 1023) / 1024 * (36 + 4);
+    _meta_mem_usage.fetch_add(static_cast<int64_t>((_num_rows + 1023) / 1024 * (36 + 4)),
+                              std::memory_order_relaxed);
     // 0.01 comes from PrimaryKeyIndexBuilder::init
-    _meta_mem_usage += BloomFilter::optimal_bit_num(_num_rows, 0.01) / 8;
+    _meta_mem_usage.fetch_add(
+            static_cast<int64_t>(BloomFilter::optimal_bit_num(_num_rows, 0.01) / 8),
+            std::memory_order_relaxed);
 
     update_metadata_size();
+
+    // Seed the eviction weight with the pre-publish estimate. All later lazy increments
+    // are applied with _grow_cache_charge(), so cache_charge() is a single atomic value
+    // from insert onward. This runs before SegmentCache::insert publishes the segment.
+    _cache_charge.store(meta_mem_usage(), std::memory_order_relaxed);
 
     return Status::OK();
 }
@@ -709,8 +725,11 @@ Status Segment::_load_pk_bloom_filter(OlapReaderStatistics* stats,
     if (_pk_index_meta == nullptr) {
         // for BE UT "segment_cache_test"
         return _load_pk_bf_once.call([this] {
-            _meta_mem_usage += 100;
+            _meta_mem_usage.fetch_add(100, std::memory_order_relaxed);
             update_metadata_size();
+            // Keep the eviction-weight counter consistent with meta_mem_usage(); the mock
+            // never publishes to SegmentCache, but cache_charge() must still reflect it.
+            _grow_cache_charge(100);
             return Status::OK();
         });
     }
@@ -745,10 +764,13 @@ Status Segment::load_index(OlapReaderStatistics* stats, const io::IOContext* sou
             _pk_index_reader = std::make_unique<PrimaryKeyIndexReader>();
             RETURN_IF_ERROR(_pk_index_reader->parse_index(_file_reader, *_pk_index_meta, stats,
                                                           source_io_ctx));
-            _pk_index_cache_bytes.store(_pk_index_reader->get_memory_size(),
-                                        std::memory_order_relaxed);
+            const size_t pk_bytes = _pk_index_reader->get_memory_size();
+            _pk_index_cache_bytes.store(pk_bytes, std::memory_order_relaxed);
+            const size_t new_charge = _grow_cache_charge(pk_bytes);
             if (_cache_charge_callback) {
-                _cache_charge_callback(cache_charge());
+                // PK pages are tracked by PKIndexPageCache, so they only grow the eviction
+                // weight; the cache value tracker delta is 0 (see SegmentCache::insert).
+                _cache_charge_callback(new_charge, /*meta_tracking_delta=*/0);
             }
             return Status::OK();
         } else {
@@ -851,6 +873,25 @@ Status Segment::_create_column_meta(const SegmentFooterPB& footer) {
     // Initialize column meta accessor which internally maintains uid -> column_ordinal mapping.
     _column_meta_accessor = std::make_unique<ColumnMetaAccessor>();
     RETURN_IF_ERROR(_column_meta_accessor->init(footer, _file_reader));
+
+    // Bill the resident external-meta offset table (one shared copy per segment) into the
+    // segment cache weight. Previously it was held by the accessor and re-copied by every
+    // variant root reader, none of it counted in _meta_mem_usage / cache_charge() / the
+    // global estimate. This runs lazily after SegmentCache insertion, so push the updated
+    // charge through the callback, mirroring load_index().
+    const auto& ext_ptrs = _column_meta_accessor->external_meta_pointers();
+    if (ext_ptrs != nullptr) {
+        const size_t ext_bytes = ext_ptrs->bytes_used();
+        _meta_mem_usage.fetch_add(static_cast<int64_t>(ext_bytes), std::memory_order_relaxed);
+        update_metadata_size();
+        // Grow the eviction weight by exactly this delta (no torn meta+pk snapshot), and
+        // hand the same bytes to the cache value tracker so pruning and the memory profile
+        // see the metadata the segment now really holds.
+        const size_t new_charge = _grow_cache_charge(ext_bytes);
+        if (_cache_charge_callback) {
+            _cache_charge_callback(new_charge, /*meta_tracking_delta=*/ext_bytes);
+        }
+    }
 
     _column_reader_cache = std::make_unique<ColumnReaderCache>(
             _column_meta_accessor.get(), _tablet_schema, _file_reader, _num_rows,

@@ -55,10 +55,10 @@ Status VariantExternalMetaReader::_find_key_meta(const SegmentFooterPB& footer, 
     return Status::OK();
 }
 
-Status VariantExternalMetaReader::init_from_footer(std::shared_ptr<const SegmentFooterPB> footer,
-                                                   const io::FileReaderSPtr& file_reader,
-                                                   int32_t root_uid, OlapReaderStatistics* stats,
-                                                   const io::IOContext* source_io_ctx) {
+Status VariantExternalMetaReader::init_from_footer(
+        std::shared_ptr<const SegmentFooterPB> footer, const io::FileReaderSPtr& file_reader,
+        int32_t root_uid, OlapReaderStatistics* stats, const io::IOContext* source_io_ctx,
+        std::shared_ptr<const ExternalColMetaUtil::ExternalMetaPointers> shared_ptrs) {
     _footer = std::move(footer);
     _file_reader = file_reader;
 
@@ -69,10 +69,18 @@ Status VariantExternalMetaReader::init_from_footer(std::shared_ptr<const Segment
         return Status::OK();
     }
 
-    // Parse external Column Meta Region pointers and uid->col_id map.
-    RETURN_IF_ERROR(ExternalColMetaUtil::parse_external_meta_pointers(*_footer, &_meta_ptrs));
+    // Adopt the segment's shared offset table when provided; otherwise parse a local copy
+    // (standalone callers / tests without an accessor). Sharing avoids one allocation per
+    // cached variant root reader.
+    if (shared_ptrs != nullptr) {
+        _meta_ptrs = std::move(shared_ptrs);
+    } else {
+        auto local = std::make_shared<ExternalColMetaUtil::ExternalMetaPointers>();
+        RETURN_IF_ERROR(ExternalColMetaUtil::parse_external_meta_pointers(*_footer, local.get()));
+        _meta_ptrs = std::move(local);
+    }
     std::unordered_map<int32_t, size_t> uid2colid;
-    RETURN_IF_ERROR(ExternalColMetaUtil::parse_uid_to_colid_map(*_footer, _meta_ptrs, &uid2colid));
+    RETURN_IF_ERROR(ExternalColMetaUtil::parse_uid_to_colid_map(*_footer, *_meta_ptrs, &uid2colid));
     auto it = uid2colid.find(root_uid);
     if (it == uid2colid.end()) {
         return Status::Corruption("root uid {} not found in external uid->col_id map", root_uid);
@@ -133,8 +141,8 @@ Status VariantExternalMetaReader::lookup_meta_by_path(const std::string& rel_pat
 
     // 3. Derive column id from root_col_id and key ordinal, then read ColumnMetaPB.
     auto col_id = _root_col_id + 1 + ordinal;
-    return ExternalColMetaUtil::read_col_meta(_file_reader, *_footer, _meta_ptrs, col_id, out_meta,
-                                              stats, source_io_ctx);
+    return ExternalColMetaUtil::read_col_meta(_file_reader, *_meta_ptrs, col_id, out_meta, stats,
+                                              source_io_ctx);
 }
 
 Status VariantExternalMetaReader::load_all(SubcolumnColumnMetaInfo* out_meta_tree,
@@ -161,8 +169,8 @@ Status VariantExternalMetaReader::load_all(SubcolumnColumnMetaInfo* out_meta_tre
             auto col_id = _root_col_id + 1 + ordinal;
 
             ColumnMetaPB meta;
-            RETURN_IF_ERROR(ExternalColMetaUtil::read_col_meta(
-                    _file_reader, *_footer, _meta_ptrs, col_id, &meta, stats, source_io_ctx));
+            RETURN_IF_ERROR(ExternalColMetaUtil::read_col_meta(_file_reader, *_meta_ptrs, col_id,
+                                                               &meta, stats, source_io_ctx));
 
             if (!meta.has_column_path_info()) {
                 continue;

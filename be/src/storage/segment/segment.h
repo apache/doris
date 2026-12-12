@@ -217,16 +217,29 @@ public:
 
     // Including the column reader memory.
     // another method `get_metadata_size` not include the column reader, only the segment object itself.
-    int64_t meta_mem_usage() const { return _meta_mem_usage; }
+    int64_t meta_mem_usage() const { return _meta_mem_usage.load(std::memory_order_relaxed); }
 
     // PK pages are tracked by PKIndexPageCache, but their pinned bytes must also
     // count toward SegmentCache eviction. Do not add these bytes to metadata tracking.
-    size_t cache_charge() const {
-        return _meta_mem_usage + _pk_index_cache_bytes.load(std::memory_order_relaxed);
-    }
+    //
+    // cache_charge() is the SegmentCache eviction weight. It is backed by a single
+    // monotonic atomic (_cache_charge) instead of summing _meta_mem_usage and
+    // _pk_index_cache_bytes on read: the offset table and the pk pages are materialized
+    // lazily on two independent DorisCallOnce paths after the segment is published, and
+    // a two-load snapshot can miss one of the two increments when those paths race. Each
+    // path then publishes a partial weight, and LRUCache::update_charge keeps only the
+    // larger partial value, so the entry stays resident short of its true weight.
+    // Accumulating every post-publish increment into one counter makes the published
+    // weight converge to the full value regardless of interleaving, while _meta_mem_usage
+    // and _pk_index_cache_bytes still drive their own memory tracking.
+    size_t cache_charge() const { return _cache_charge.load(std::memory_order_relaxed); }
 
     // Install before publishing this segment in SegmentCache; immutable afterwards.
-    void set_cache_charge_callback(std::function<void(size_t)> callback) {
+    // `charge` is the new eviction weight; `meta_tracking_delta` is the metadata bytes
+    // added since insert that must also be applied to the cache value's memory trackers
+    // (0 for the pk-index path, whose pages are tracked by PKIndexPageCache).
+    void set_cache_charge_callback(
+            std::function<void(size_t charge, size_t meta_tracking_delta)> callback) {
         DCHECK(!_cache_charge_callback);
         _cache_charge_callback = std::move(callback);
     }
@@ -283,6 +296,10 @@ private:
                          OlapReaderStatistics* stats = nullptr,
                          const io::IOContext* io_ctx = nullptr) const;
     Status _create_column_meta(const SegmentFooterPB& footer);
+    // Atomically grow the eviction weight by `delta` and return the new total. Each
+    // post-publish lazy init calls this exactly once, so the published weight cannot
+    // lose or double-count an increment even when two inits race.
+    size_t _grow_cache_charge(size_t delta);
     Status _load_pk_bloom_filter(OlapReaderStatistics* stats,
                                  const io::IOContext* io_ctx = nullptr);
     Status _write_error_file(size_t file_size, size_t offset, size_t bytes_read, char* data,
@@ -329,10 +346,21 @@ private:
     // 1. Tracking memory use by segment meta data such as footer or index page.
     // 2. Tracking memory use by segment column reader
     // The memory consumed by querying is tracked in segment iterator.
-    int64_t _meta_mem_usage;
+    // Written during _open() (pre-publish, single-threaded) and again lazily in
+    // _create_column_meta() (post-publish) for the external-meta offset table. Must be
+    // atomic to avoid a C++ data race with the global-estimate read in update_metadata_size().
+    std::atomic<int64_t> _meta_mem_usage;
     int64_t _tracked_meta_mem_usage = 0;
+    // PK pages pinned by load_index(); tracked by PKIndexPageCache separately, so these
+    // bytes never enter _meta_mem_usage or the cache value tracker, only the eviction
+    // weight via _cache_charge.
     std::atomic<size_t> _pk_index_cache_bytes {0};
-    std::function<void(size_t)> _cache_charge_callback;
+    // Single source of the SegmentCache eviction weight. Initialized to meta_mem_usage()
+    // at the end of _open() (pre-publish) and grown monotonically by every post-publish
+    // lazy init (_create_column_meta offset table, load_index pk pages). One atomic load
+    // in cache_charge() cannot tear the snapshot the way summing two counters can.
+    std::atomic<size_t> _cache_charge {0};
+    std::function<void(size_t, size_t)> _cache_charge_callback;
 
     RowsetId _rowset_id;
     TabletSchemaSPtr _tablet_schema;
