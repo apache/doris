@@ -46,23 +46,25 @@ void SegmentCache::insert(const SegmentCache::CacheKey& key, SegmentCache::Cache
                           SegmentCacheHandle* handle) {
     // Keep the cache weakly referenced: the cache owns the segment. The raw segment
     // pointer is only compared while its own initialization invokes the callback.
-    value.segment->set_cache_charge_callback([cache = std::weak_ptr<Cache>(_cache),
-                                              encoded_key = key.encode(),
-                                              segment = value.segment.get()](size_t charge) {
-        auto owner = cache.lock();
-        if (!owner) {
-            return; // The Segment may outlive the cache during shutdown.
-        }
-        auto* entry = owner->lookup(encoded_key);
-        if (entry == nullptr) {
-            return; // Already evicted.
-        }
-        // Another instance of this segment may have replaced the cached entry.
-        if (static_cast<CacheValue*>(owner->value(entry))->segment.get() == segment) {
-            owner->update_charge(entry, charge);
-        }
-        owner->release(entry);
-    });
+    value.segment->set_cache_charge_callback(
+            [cache = std::weak_ptr<Cache>(_cache), encoded_key = key.encode(),
+             segment = value.segment.get()](size_t charge, size_t meta_tracking_delta) {
+                static_cast<void>(meta_tracking_delta);
+                auto owner = cache.lock();
+                if (!owner) {
+                    return; // The Segment may outlive the cache during shutdown.
+                }
+                auto* entry = owner->lookup(encoded_key);
+                if (entry == nullptr) {
+                    return; // Already evicted.
+                }
+                auto* cached = static_cast<CacheValue*>(owner->value(entry));
+                // Another instance of this segment may have replaced the cached entry.
+                if (cached != nullptr && cached->segment.get() == segment) {
+                    owner->update_charge(entry, charge);
+                }
+                owner->release(entry);
+            });
     auto* lru_handle =
             LRUCachePolicy::insert(key.encode(), &value, value.segment->cache_charge(),
                                    value.segment->meta_mem_usage(), CachePriority::NORMAL);

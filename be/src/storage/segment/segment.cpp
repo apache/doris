@@ -378,6 +378,10 @@ void Segment::update_metadata_size() {
     _tracked_meta_mem_usage = cur;
 }
 
+size_t Segment::_grow_cache_charge(size_t delta) {
+    return _cache_charge.fetch_add(delta, std::memory_order_relaxed) + delta;
+}
+
 Status Segment::_open(OlapReaderStatistics* stats, const io::IOContext* source_io_ctx) {
     std::shared_ptr<SegmentFooterPB> footer_pb_shared;
     RETURN_IF_ERROR(_get_segment_footer(footer_pb_shared, stats, source_io_ctx));
@@ -415,6 +419,11 @@ Status Segment::_open(OlapReaderStatistics* stats, const io::IOContext* source_i
             std::memory_order_relaxed);
 
     update_metadata_size();
+
+    // Seed the eviction weight with the pre-publish estimate. All later lazy increments
+    // are applied with _grow_cache_charge(), so cache_charge() is a single atomic value
+    // from insert onward. This runs before SegmentCache::insert publishes the segment.
+    _cache_charge.store(meta_mem_usage(), std::memory_order_relaxed);
 
     return Status::OK();
 }
@@ -718,6 +727,9 @@ Status Segment::_load_pk_bloom_filter(OlapReaderStatistics* stats,
         return _load_pk_bf_once.call([this] {
             _meta_mem_usage.fetch_add(100, std::memory_order_relaxed);
             update_metadata_size();
+            // Keep the eviction-weight counter consistent with meta_mem_usage(); the mock
+            // never publishes to SegmentCache, but cache_charge() must still reflect it.
+            _grow_cache_charge(100);
             return Status::OK();
         });
     }
@@ -752,10 +764,13 @@ Status Segment::load_index(OlapReaderStatistics* stats, const io::IOContext* sou
             _pk_index_reader = std::make_unique<PrimaryKeyIndexReader>();
             RETURN_IF_ERROR(_pk_index_reader->parse_index(_file_reader, *_pk_index_meta, stats,
                                                           source_io_ctx));
-            _pk_index_cache_bytes.store(_pk_index_reader->get_memory_size(),
-                                        std::memory_order_relaxed);
+            const size_t pk_bytes = _pk_index_reader->get_memory_size();
+            _pk_index_cache_bytes.store(pk_bytes, std::memory_order_relaxed);
+            const size_t new_charge = _grow_cache_charge(pk_bytes);
             if (_cache_charge_callback) {
-                _cache_charge_callback(cache_charge());
+                // PK pages are tracked by PKIndexPageCache, so they only grow the eviction
+                // weight; the cache value tracker delta is 0 (see SegmentCache::insert).
+                _cache_charge_callback(new_charge, /*meta_tracking_delta=*/0);
             }
             return Status::OK();
         } else {
@@ -866,11 +881,15 @@ Status Segment::_create_column_meta(const SegmentFooterPB& footer) {
     // charge through the callback, mirroring load_index().
     const auto& ext_ptrs = _column_meta_accessor->external_meta_pointers();
     if (ext_ptrs != nullptr) {
-        _meta_mem_usage.fetch_add(static_cast<int64_t>(ext_ptrs->bytes_used()),
-                                  std::memory_order_relaxed);
+        const size_t ext_bytes = ext_ptrs->bytes_used();
+        _meta_mem_usage.fetch_add(static_cast<int64_t>(ext_bytes), std::memory_order_relaxed);
         update_metadata_size();
+        // Grow the eviction weight by exactly this delta (no torn meta+pk snapshot), and
+        // hand the same bytes to the cache value tracker so pruning and the memory profile
+        // see the metadata the segment now really holds.
+        const size_t new_charge = _grow_cache_charge(ext_bytes);
         if (_cache_charge_callback) {
-            _cache_charge_callback(cache_charge());
+            _cache_charge_callback(new_charge, /*meta_tracking_delta=*/ext_bytes);
         }
     }
 

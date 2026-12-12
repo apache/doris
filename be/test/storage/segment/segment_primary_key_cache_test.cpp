@@ -26,6 +26,9 @@
 #include "io/fs/local_file_system.h"
 #include "runtime/exec_env.h"
 #include "storage/index/primary_key_index.h"
+#include "storage/iterators.h"
+#include "storage/segment/column_meta_accessor.h"
+#include "storage/segment/external_col_meta_util.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_loader.h"
 #include "storage/segment/vertical_segment_writer.h"
@@ -185,6 +188,51 @@ TEST_F(SegmentPrimaryKeyCacheTest, FailedIndexLoadDoesNotPinPartialRoots) {
     PrimaryKeyIndexReader reader;
     EXPECT_FALSE(reader.parse_index(_segment->file_reader(), meta, nullptr).ok());
     EXPECT_EQ(reader._index_reader, nullptr);
+}
+
+// F-08 regression: the eviction weight must equal the seed plus every post-publish increment,
+// applied exactly once. The offset table (_create_column_meta) and the PK pages (load_index) both
+// grow the cached segment's weight after insert. Before the fix cache_charge() summed two atomics,
+// so a publisher could read the other counter before its increment; LRUCache::update_charge keeps
+// only the larger published charge, leaving the entry resident short of its true weight whenever
+// the meta-only snapshot published before the full one. A single monotonic counter published on
+// each increment cannot lose that increment, so the total always equals meta + pk.
+TEST_F(SegmentPrimaryKeyCacheTest, lazy_init_eviction_weight_is_order_independent) {
+    const auto charge_after_both = [](const std::shared_ptr<segment_v2::Segment>& segment) {
+        return static_cast<size_t>(segment->meta_mem_usage()) +
+               segment->_pk_index_cache_bytes.load();
+    };
+
+    SegmentCache cache(1024L * 1024 * 1024, 10000);
+    SegmentCacheHandle handle;
+    const SegmentCache::CacheKey key(_segment->rowset_id(), _segment->id());
+    cache.insert(key, *new SegmentCache::CacheValue(_segment), &handle);
+    ASSERT_EQ(cache.get_element_count(), 1);
+    const size_t seed = _segment->cache_charge();
+    ASSERT_EQ(seed, static_cast<size_t>(_segment->meta_mem_usage()));
+
+    // PK pages publish first.
+    ASSERT_TRUE(_segment->load_index(nullptr).ok());
+    const size_t pk_bytes = _segment->_pk_index_cache_bytes.load();
+    ASSERT_GT(pk_bytes, 0);
+    EXPECT_EQ(_segment->cache_charge(), seed + pk_bytes);
+
+    // Offset-table path publishes last (creating a column iterator runs _create_column_meta).
+    OlapReaderStatistics stats;
+    StorageReadOptions read_options(stats);
+    ColumnIteratorUPtr iter;
+    ASSERT_TRUE(_segment->new_column_iterator(_schema->column(1), &iter, &read_options).ok());
+    const auto& ext_ptrs = _segment->_column_meta_accessor->external_meta_pointers();
+    const size_t ext_bytes = ext_ptrs == nullptr ? 0 : ext_ptrs->bytes_used();
+    // Every increment applied exactly once: seed + pk + offset table (when present).
+    EXPECT_EQ(_segment->cache_charge(), seed + pk_bytes + ext_bytes);
+    EXPECT_EQ(_segment->cache_charge(), charge_after_both(_segment));
+
+    // Re-running a completed lazy path must not double count.
+    ASSERT_TRUE(_segment->load_index(nullptr).ok());
+    EXPECT_EQ(_segment->cache_charge(), seed + pk_bytes + ext_bytes);
+    // PK bytes count toward the eviction weight only, never metadata tracking.
+    EXPECT_EQ(_segment->meta_mem_usage(), static_cast<int64_t>(seed + ext_bytes));
 }
 
 } // namespace doris
