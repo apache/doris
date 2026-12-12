@@ -68,6 +68,7 @@ import org.apache.doris.thrift.TOlapTablePartition;
 import org.apache.doris.thrift.TPrivilegeCtrl;
 import org.apache.doris.thrift.TPrivilegeHier;
 import org.apache.doris.thrift.TPrivilegeType;
+import org.apache.doris.thrift.TReplacePartitionRequest;
 import org.apache.doris.thrift.TRollbackTxnRequest;
 import org.apache.doris.thrift.TSchemaTableName;
 import org.apache.doris.thrift.TSchemaTableRequestParams;
@@ -822,6 +823,49 @@ public class FrontendServiceImplTest extends TestWithFeService {
             db.unregisterTable(spyTable.getName());
             db.registerTable(table);
         }
+    }
+
+    /**
+     * A BE sends createPartition and replacePartition to the FE it takes for the master, which can be a follower
+     * for a while after a master switch. Status is optional in both results, and a BE that finds it unset reads
+     * the default status code, OK, as if the partitions were made. So a follower must answer NOT_MASTER.
+     */
+    @Test
+    public void testPartitionRpcsOnFollowerReturnNotMaster() throws Exception {
+        createTable("CREATE TABLE test.partition_rpc_on_follower (event_day DATETIME NOT NULL, id INT) "
+                + "DUPLICATE KEY(event_day, id) "
+                + "AUTO PARTITION BY RANGE (date_trunc(event_day, 'day')) () "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num' = '1')");
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("test");
+        OlapTable table = (OlapTable) db.getTableOrAnalysisException("partition_rpc_on_follower");
+        FrontendServiceImpl impl = new FrontendServiceImpl(exeEnv);
+        Assertions.assertEquals(TStatusCode.OK,
+                impl.createPartition(createPartitionRequest(db, table, "2023-08-07 00:00:00")).getStatus()
+                        .getStatusCode());
+        Partition existing = table.getPartition("p20230807000000");
+        TReplacePartitionRequest replaceRequest = new TReplacePartitionRequest();
+        replaceRequest.setDbId(db.getId());
+        replaceRequest.setTableId(table.getId());
+        replaceRequest.setPartitionIds(Collections.singletonList(existing.getId()));
+        replaceRequest.setOverwriteGroupId(1L);
+
+        Env followerEnv = Mockito.spy(Env.getCurrentEnv());
+        Mockito.doReturn(false).when(followerEnv).isMaster();
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class, Mockito.CALLS_REAL_METHODS)) {
+            env.when(Env::getCurrentEnv).thenReturn(followerEnv);
+
+            assertNotMaster(impl.createPartition(createPartitionRequest(db, table, "2023-08-08 00:00:00"))
+                    .getStatus());
+            assertNotMaster(impl.replacePartition(replaceRequest).getStatus());
+        }
+        Assertions.assertEquals(Collections.singletonList(existing), new ArrayList<>(table.getPartitions()));
+        Assertions.assertFalse(table.existTempPartitions());
+    }
+
+    private static void assertNotMaster(TStatus status) {
+        Assertions.assertNotNull(status, "the result must carry a status");
+        Assertions.assertEquals(TStatusCode.NOT_MASTER, status.getStatusCode());
+        Assertions.assertEquals(Collections.singletonList("FE is not master"), status.getErrorMsgs());
     }
 
     @Test
