@@ -189,6 +189,15 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         return id + ":" + version + ":" + fingerprint + ":" + target;
     }
 
+    static String verifyBinding(DeltaLakeTableHandle table, Snapshot base, String boundIdentity) {
+        String fingerprint = DeltaKernelCompat.writeFingerprint(base);
+        if (!identity(DeltaKernelCompat.tableId(base), base.getVersion(), fingerprint,
+                table.reference()).equals(boundIdentity)) {
+            throw new DorisConnectorException("Delta Lake write metadata changed after binding; retry the statement");
+        }
+        return fingerprint;
+    }
+
     @Override
     public ConnectorSinkPlan planWrite(ConnectorSession session, ConnectorWriteHandle handle) {
         rejectBranch(handle.getBranchName());
@@ -203,17 +212,15 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         if (overwrite) {
             DeltaKernelCompat.checkAppendOnly(base.getMetadata(), true);
         }
-        String fingerprint = DeltaKernelCompat.writeFingerprint(base);
         // An append can rebase across data-only commits. It cannot reuse expressions bound
         // before a change to schema, logical/physical column mapping, partitioning or protocol.
         try {
+            String fingerprint = verifyBinding(table, base, handle.getBoundWriteMetadataIdentity());
             Snapshot current = runtime.execute(() -> latest(table, runtime));
             if (current.getVersion() != table.getVersion()) {
                 cache.invalidateTable(table.getDatabase(), table.getTable());
             }
-            if (!identity(DeltaKernelCompat.tableId(base), base.getVersion(), fingerprint, table.reference())
-                    .equals(handle.getBoundWriteMetadataIdentity())
-                    || !fingerprint.equals(DeltaKernelCompat.writeFingerprint(current))) {
+            if (!fingerprint.equals(DeltaKernelCompat.writeFingerprint(current))) {
                 throw new DorisConnectorException(
                         "Delta Lake write metadata changed after binding; retry the statement");
             }
