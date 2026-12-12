@@ -48,6 +48,9 @@ struct FileWriterOptions {
     bool sync_file_data = true;              // Whether flush data into storage system
     uint64_t file_cache_expiration_time = 0; // Absolute time, 0 means no TTL
     uint64_t approximate_bytes_to_write = 0; // Approximate bytes to write, used for file cache
+    // The file is the output of a background task (compaction, schema change) and not of a load.
+    // Object storage writers keep such writes off the upload and close pools of load writes.
+    bool background_write = false;
 };
 
 struct AsyncCloseStatusPack {

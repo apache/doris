@@ -2012,6 +2012,19 @@ DECLARE_mInt64(hdfs_jni_write_max_retry_time);
 DECLARE_Int64(min_nonblock_close_thread_num);
 // The max thread num for NonBlockCloseThreadPool
 DECLARE_Int64(max_nonblock_close_thread_num);
+// Upload the parts of compaction and schema change output, and run the async close of those
+// files, on CompactionS3FileUploadThreadPool and CompactionNonBlockCloseThreadPool instead of
+// the pools load writes use, so that a compaction burst cannot queue ahead of load segment
+// closes. Read when a file writer is created.
+DECLARE_mBool(enable_separate_compaction_s3_upload_pool);
+// The max thread num for CompactionS3FileUploadThreadPool
+DECLARE_Int64(compaction_s3_upload_thread_num);
+// The max thread num for CompactionNonBlockCloseThreadPool
+DECLARE_Int64(compaction_nonblock_close_thread_num);
+// Max number of compaction and schema change upload parts per BE that are submitted and whose
+// buffer (s3_write_buffer_size each) is not freed yet. A writer that reaches the bound waits
+// before it submits its next part. <= 0 means no bound.
+DECLARE_mInt64(compaction_s3_upload_max_inflight_parts);
 // The possibility that mem allocator throws an exception during memory allocation
 // This config is for test usage, be careful when changing it.
 DECLARE_mDouble(mem_alloc_fault_probability);

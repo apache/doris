@@ -2044,6 +2044,18 @@ DEFINE_mInt64(hdfs_jni_write_max_retry_time, "3");
 DEFINE_Int64(min_nonblock_close_thread_num, "12");
 // The max thread num for NonBlockCloseThreadPool
 DEFINE_Int64(max_nonblock_close_thread_num, "64");
+// Whether compaction and schema change S3 writes use their own upload and close pools
+DEFINE_mBool(enable_separate_compaction_s3_upload_pool, "true");
+// The max thread num for CompactionS3FileUploadThreadPool
+DEFINE_Int64(compaction_s3_upload_thread_num, "64");
+DEFINE_Validator(compaction_s3_upload_thread_num,
+                 [](const int64_t config) -> bool { return config > 0; });
+// The max thread num for CompactionNonBlockCloseThreadPool
+DEFINE_Int64(compaction_nonblock_close_thread_num, "64");
+DEFINE_Validator(compaction_nonblock_close_thread_num,
+                 [](const int64_t config) -> bool { return config > 0; });
+// The max number of compaction and schema change upload parts in flight per BE, <= 0 for no bound
+DEFINE_mInt64(compaction_s3_upload_max_inflight_parts, "256");
 // The possibility that mem allocator throws an exception during memory allocation
 // This config is for test usage, be careful when changing it.
 DEFINE_mDouble(mem_alloc_fault_probability, "0.0");

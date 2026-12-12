@@ -59,7 +59,13 @@ public:
     Status close(bool non_block = false) override;
     Status try_finish_close() override;
 
+    // Whether the parts and the async close of this file run on the compaction pools and its
+    // submitted parts are bounded by UploadBufferInflightLimiter::compaction().
+    bool is_background_write() const { return _background_write; }
+
 private:
+    ThreadPool* _upload_thread_pool() const;
+    ThreadPool* _close_thread_pool() const;
     Status _close_impl();
     [[nodiscard]] std::string _dump_completed_part() const;
     void _wait_until_finish(std::string_view task_name);
@@ -101,6 +107,9 @@ private:
     // Because hive committers have best-effort semantics,
     // this shortens the inconsistent time window.
     bool _used_by_s3_committer;
+    // FileWriterOptions::background_write && config::enable_separate_compaction_s3_upload_pool
+    // at construction.
+    bool _background_write;
     std::unique_ptr<AsyncCloseStatusPack> _async_close_pack;
     State _state {State::OPENED};
     std::shared_ptr<ObjStorageClientHolder> _obj_client;
