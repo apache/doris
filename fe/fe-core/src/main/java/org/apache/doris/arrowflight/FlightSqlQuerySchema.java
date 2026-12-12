@@ -139,9 +139,13 @@ final class FlightSqlQuerySchema {
             context.setExecutor(null);
             context.setStatementContext(null);
             // Match execution's HTTP/plugin conversion before the dialect parser sees the SQL.
-            String converted = SqlDialectHelper.convertSqlByDialect(query, context.getSessionVariable());
+            SqlDialectHelper.ConversionResult conversion =
+                    SqlDialectHelper.convertSqlByDialectWithResult(query, context.getSessionVariable());
+            String converted = conversion.getSql();
             try {
-                statements = new NereidsParser().parseSQL(converted, context.getSessionVariable());
+                statements = conversion.isConverted()
+                        ? new NereidsParser().parseSQL(converted)
+                        : new NereidsParser().parseSQL(converted, context.getSessionVariable());
             } catch (Exception convertedError) {
                 if (!context.getSessionVariable().isRetryOriginSqlOnConvertFail() || converted.equals(query)) {
                     throw convertedError;
@@ -152,7 +156,7 @@ final class FlightSqlQuerySchema {
                     failed.close();
                     context.setStatementContext(null);
                 }
-                statements = new NereidsParser().parseSQL(query, context.getSessionVariable());
+                statements = new NereidsParser().parseSQL(query);
             }
             if (statements.isEmpty()) {
                 throw new UndiscoverableSchemaException("Schema discovery requires a statement");

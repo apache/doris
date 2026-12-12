@@ -285,7 +285,9 @@ public abstract class ConnectProcessor {
             }
         }
 
-        String convertedStmt = SqlDialectHelper.convertSqlByDialect(originStmt, ctx.getSessionVariable());
+        SqlDialectHelper.ConversionResult conversionResult =
+                SqlDialectHelper.convertSqlByDialectWithResult(originStmt, ctx.getSessionVariable());
+        String convertedStmt = conversionResult.getSql();
         String sqlHash = DigestUtils.md5Hex(convertedStmt);
         ctx.setSqlHash(sqlHash);
 
@@ -312,7 +314,13 @@ public abstract class ConnectProcessor {
         }
 
         if (stmts == null) {
-            stmts = parseWithFallback(originStmt, convertedStmt, sessionVariable);
+            // Keep invoking the 3-arg overload when no text rewrite occurred so subclasses
+            // overriding parseWithFallback(originStmt, convertedStmt, sessionVariable) still run.
+            if (conversionResult.isConverted()) {
+                stmts = parseWithFallback(originStmt, convertedStmt, true, sessionVariable);
+            } else {
+                stmts = parseWithFallback(originStmt, convertedStmt, sessionVariable);
+            }
             if (stmts == null || stmts.isEmpty()) {
                 return;
             }
@@ -475,8 +483,21 @@ public abstract class ConnectProcessor {
      */
     protected List<StatementBase> parseWithFallback(String originStmt, String convertedStmt,
             SessionVariable sessionVariable) throws ConnectionException {
+        return parseWithFallback(originStmt, convertedStmt, !convertedStmt.equals(originStmt), sessionVariable);
+    }
+
+    /**
+     * Parse converted SQL statement with fallback to original SQL.
+     *
+     * @param alreadyConverted true when a text-rewrite dialect plugin already converted the SQL
+     *        into Doris syntax, so parse-phase dialect plugins must not reinterpret it
+     */
+    protected List<StatementBase> parseWithFallback(String originStmt, String convertedStmt,
+            boolean alreadyConverted, SessionVariable sessionVariable) throws ConnectionException {
         try {
-            return new NereidsParser().parseSQL(convertedStmt, sessionVariable);
+            return alreadyConverted
+                    ? new NereidsParser().parseSQL(convertedStmt)
+                    : new NereidsParser().parseSQL(convertedStmt, sessionVariable);
         } catch (Exception e) {
             if (VariableMgr.isAuditPolicyRejection(e)) {
                 handleAuditPolicyParseRejection(e, convertedStmt, sessionVariable);
@@ -526,7 +547,7 @@ public abstract class ConnectProcessor {
         if (sessionVariable.isRetryOriginSqlOnConvertFail()
                 && !convertedStmt.equals(originStmt)) {
             try {
-                List<StatementBase> stmts = new NereidsParser().parseSQL(originStmt, sessionVariable);
+                List<StatementBase> stmts = new NereidsParser().parseSQL(originStmt);
                 // Update sqlHash to use original statement hash when retry succeeds
                 String originalSqlHash = DigestUtils.md5Hex(originStmt);
                 ctx.setSqlHash(originalSqlHash);
