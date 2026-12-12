@@ -44,7 +44,8 @@ TEST(ParquetBenchmarkScenariosTest, ReaderBoundaryMatrixCoversTargetedAxes) {
         ++stages[c.stage];
         if (c.name.starts_with("null_boundary/")) {
             null_batches.emplace(c.batch, c.nulls);
-            EXPECT_EQ(c.columns.size(), 32);
+            ASSERT_EQ(c.columns.size(), 32);
+            EXPECT_EQ(c.row_id_column, c.columns.back());
         }
         if (c.name.starts_with("codec/")) {
             codecs.emplace(c.physical, c.codec, c.stage);
@@ -99,6 +100,12 @@ TEST(ParquetBenchmarkScenariosTest, ReaderLimitFixturesKeepNullAndMatchCountsInd
         size_t valid = 0;
         for (size_t i = 0; i < ROWS; ++i) {
             const bool missing = is_null(c, i);
+            // The match prefix uses the generated NULLs, so anchor the two layouts independently.
+            if (c.null_percent == 50) {
+                const bool expected_missing =
+                        c.nulls == Nulls::CLUSTER ? i % GROUP_ROWS < GROUP_ROWS / 2 : i % 2 == 1;
+                ASSERT_EQ(missing, expected_missing) << "row " << i;
+            }
             const bool match = predicate_matches(c, i);
             seen_nulls += missing;
             seen_matches += match;
@@ -115,6 +122,9 @@ TEST(ParquetBenchmarkScenariosTest, ReaderLimitFixturesKeepNullAndMatchCountsInd
 
 TEST(ParquetBenchmarkScenariosTest, NullBoundaryFixturesRetainExactTailPositions) {
     using namespace boundary;
+    // A total of 819 NULLs can pass even if one region contains all of them.
+    constexpr std::array<size_t, 8> tail_nulls {102, 102, 103, 102, 102, 103, 102, 103};
+    static_assert(tail_nulls.size() == ROWS / BATCH);
     for (const auto& c : cases()) {
         if (!c.name.starts_with("null_boundary/")) {
             continue;
@@ -122,12 +132,10 @@ TEST(ParquetBenchmarkScenariosTest, NullBoundaryFixturesRetainExactTailPositions
         SCOPED_TRACE(c.name);
         size_t nulls = 0;
         for (size_t row = 0; row < ROWS; ++row) {
-            if (!is_null(c, row)) {
-                continue;
-            }
-            ++nulls;
-            if (c.nulls == Nulls::TAIL && row % BATCH != BATCH - 1) {
-                ASSERT_TRUE(is_null(c, row + 1));
+            const bool missing = is_null(c, row);
+            nulls += missing;
+            if (c.nulls == Nulls::TAIL) {
+                ASSERT_EQ(missing, row % BATCH >= BATCH - tail_nulls[row / BATCH]) << "row " << row;
             }
         }
         if (c.nulls == Nulls::TAIL) {

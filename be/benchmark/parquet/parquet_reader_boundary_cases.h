@@ -50,6 +50,7 @@ struct Case {
     int null_percent = 0;
     int pass_percent = 0;
     bool front = false;
+    int row_id_column = -1;
 };
 
 // The floor differences distribute exactly the requested number of NULLs.
@@ -137,6 +138,7 @@ inline std::vector<Case> cases() {
             Case c {"null_boundary/" + std::to_string(batch) + "/" + label, Stage::SCAN};
             c.batch = batch;
             c.nulls = nulls;
+            c.row_id_column = c.width - 1;
             c.columns.clear();
             for (int i = 0; i < c.width; ++i) {
                 c.columns.push_back(i);

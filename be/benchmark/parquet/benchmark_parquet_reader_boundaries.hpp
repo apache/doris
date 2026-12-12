@@ -39,6 +39,10 @@ inline double column_value(const Case& c, int col, size_t row) {
     if (c.stage == Stage::PREDICATE_LIMIT) {
         return col == 0 ? !predicate_matches(c, row) : static_cast<double>(row);
     }
+    // A periodic payload cannot distinguish rows separated by a full period.
+    if (col == c.row_id_column) {
+        return static_cast<double>(row);
+    }
     if (c.stage == Stage::PROJECT) {
         return static_cast<double>(row % 100 + col);
     }
@@ -86,17 +90,21 @@ inline ReaderScenario reader_scenario(const Case& c) {
 
 inline std::filesystem::path fixture(const Case& c) {
     const auto dir = std::filesystem::temp_directory_path() / "doris_parquet_reader_benchmark";
-    const auto path = dir / fmt::format("boundary_v1_{}_{}_{}_{}_{}_{}_{}_{}.parquet", c.width,
-                                        static_cast<int>(c.physical), static_cast<int>(c.codec),
-                                        static_cast<int>(c.nulls), c.null_percent, c.pass_percent,
-                                        c.front, c.stage == Stage::PROJECT);
+    // Include the row-ID column in the cache key so old periodic fixtures cannot be reused.
+    const auto version = c.row_id_column == -1 ? "v1" : fmt::format("v2_rowid{}", c.row_id_column);
+    const auto path =
+            dir / fmt::format("boundary_{}_{}_{}_{}_{}_{}_{}_{}_{}.parquet", version, c.width,
+                              static_cast<int>(c.physical), static_cast<int>(c.codec),
+                              static_cast<int>(c.nulls), c.null_percent, c.pass_percent, c.front,
+                              c.stage == Stage::PROJECT);
     if (!std::filesystem::exists(path)) {
         std::filesystem::create_directories(dir);
         const auto tmp = path.string() + "." + std::to_string(getpid()) + ".tmp";
         std::vector<std::shared_ptr<arrow::Field>> fields;
         std::vector<std::shared_ptr<arrow::Array>> columns;
         for (int col = 0; col < c.width; ++col) {
-            if (col > 0 && c.stage != Stage::PREDICATE_LIMIT && c.stage != Stage::PROJECT) {
+            if (col > 0 && col != c.row_id_column && c.stage != Stage::PREDICATE_LIMIT &&
+                c.stage != Stage::PROJECT) {
                 columns.push_back(columns.front());
             } else {
                 switch (c.physical) {
@@ -274,6 +282,7 @@ inline Sample sample(const Case& c, const std::filesystem::path& path) {
     };
     std::unique_ptr<reader_detail::ReaderSession> session;
     measure([&] { session = reader_detail::open_reader(path, scenario, projection, io_ctx); });
+    bool eof = false;
     if (c.stage != Stage::OPEN) {
         session->reader->set_batch_size(c.batch);
         Block block;
@@ -281,7 +290,6 @@ inline Sample sample(const Case& c, const std::filesystem::path& path) {
             const auto& def = session->schema[col];
             block.insert({def.type->create_column(), def.type, def.name});
         }
-        bool eof = false;
         size_t next_row = 0;
         auto read = [&] {
             block.clear_column_data();
@@ -310,6 +318,13 @@ inline Sample sample(const Case& c, const std::filesystem::path& path) {
         });
     }
     reader_detail::throw_if_error(session->reader->close());
+    if constexpr (Validate) {
+        // The last match can precede EOF by entire row groups.
+        if (c.stage == Stage::PREDICATE_LIMIT && total_matches(c) < LIMIT &&
+            (!eof || out.io.read_rows != ROWS)) {
+            throw std::runtime_error("predicate LIMIT did not consume the full fixture before EOF");
+        }
+    }
     return out;
 }
 

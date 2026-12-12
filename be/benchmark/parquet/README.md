@@ -200,10 +200,13 @@ rows, including NULLs, over the entire fixture.
 Use the manual **Time** column for elapsed time and `thread_cpu_us` for CPU time inside
 the same region. Reader close, fixture generation, correctness checks and cache preparation
 are outside timing. Except for the open case, reader setup is also outside timing. An
-untimed run checks materialized values and order and records `read_at_calls`, `read_at_bytes`
-and pre-filter `input_rows` from the Doris file reader. The predicate cases also report
-fixture match and NULL counts, logical `output_rows` capped at LIMIT, and physical
-`materialized_rows` including the rest of the final batch. `input_row_groups` is derived
+untimed run checks the sequence of materialized values and NULL bits. The last column in the
+NULL boundary fixtures and the predicate payload identify each non-NULL row by its source
+position. The untimed run records `read_at_calls`, `read_at_bytes` and pre-filter `input_rows`
+from the Doris file reader. If fewer than 1,000 rows match, it verifies EOF after all 16,384
+input rows. The predicate cases also report fixture match and NULL counts, logical
+`output_rows` capped at LIMIT, and physical `materialized_rows` including the rest of the
+final batch. `input_row_groups` is derived
 from consumed input rows for these sequential, equal-sized groups with pruning statistics
 and dictionary encoding disabled.
 
