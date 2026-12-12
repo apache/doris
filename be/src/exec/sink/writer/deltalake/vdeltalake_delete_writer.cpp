@@ -1,0 +1,357 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+#include "exec/sink/writer/deltalake/vdeltalake_delete_writer.h"
+
+#include <gen_cpp/DataSinks_types.h>
+#include <openssl/sha.h>
+
+#include <algorithm>
+#include <limits>
+
+#include "core/block/materialize_block.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
+#include "core/column/column_struct.h"
+#include "core/column/column_vector.h"
+#include "exec/common/endian.h"
+#include "exec/sink/writer/deletion_vector_writer.h"
+#include "exec/sink/writer/deltalake/vdeltalake_partition_writer.h"
+#include "format/parquet/parquet_thrift_util.h"
+#include "format/table/deletion_vector_reader.h"
+#include "format/table/iceberg_delete_file_reader_helper.h"
+#include "format_v2/table/deltalake_reader.h"
+#include "io/file_factory.h"
+#include "io/fs/file_writer.h"
+#include "runtime/runtime_state.h"
+#include "util/uid_util.h"
+#include "util/uuid_generator.h"
+
+namespace doris {
+namespace {
+
+constexpr int8_t DELTA_DELETE_OPERATION = 2; // MergeOperation.DELETE_OPERATION_NUMBER
+
+// Delta Kernel's Base85Codec encodes the UUID as four big-endian, zero-padded base-85 words.
+std::string delta_encode_uuid(const boost::uuids::uuid& uuid) {
+    constexpr std::string_view alphabet =
+            "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-:+=^!/*?&<>()[]{}@%$#";
+    std::string encoded(20, '0');
+    for (int word = 0; word < 4; ++word) {
+        uint32_t value = BigEndian::Load32(uuid.data + 4 * word);
+        for (int digit = 4; digit >= 0; --digit) {
+            encoded[5 * word + digit] = alphabet[value % 85];
+            value /= 85;
+        }
+    }
+    return encoded;
+}
+
+// The first six bytes bind the remaining ten random UUID bytes to this query. Keep the
+// version and variant bits intact. FE verifies this binding before assuming file ownership.
+boost::uuids::uuid delta_vector_uuid(const std::string& query_id) {
+    auto uuid = UUIDGenerator::instance()->next_uuid();
+    std::string input(query_id);
+    input.append(reinterpret_cast<const char*>(uuid.data + 6), 10);
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256(reinterpret_cast<const unsigned char*>(input.data()), input.size(), digest);
+    std::copy_n(digest, 6, uuid.data);
+    return uuid;
+}
+
+std::string delta_vector_prefix(size_t length) {
+    std::string prefix;
+    while (prefix.size() < length) {
+        auto random = UUIDGenerator::instance()->next_uuid();
+        prefix.append(boost::uuids::to_string(random), 0,
+                      std::min<size_t>(8, length - prefix.size()));
+    }
+    return prefix;
+}
+
+Status delta_physical_rows(const TDeltaLakeDeleteTargetFile& source,
+                           const TFileScanRangeParams& params, RuntimeProfile* profile,
+                           io::IOContext* io_ctx, int64_t* count) {
+    if (source.__isset.num_records) {
+        *count = source.num_records;
+        return Status::OK();
+    }
+    // The hit count cannot distinguish a full deletion from a partial deletion.
+    io::FileSystemProperties properties {params.file_type, params.properties, params.hdfs_params,
+                                         params.broker_addresses};
+    io::FileDescription desc;
+    desc.path = source.physical_file_path;
+    auto file = DORIS_TRY(FileFactory::create_file_reader(properties, desc,
+                                                          io::FileReaderOptions::DEFAULT, profile));
+    if (file->size() != source.file_size || file->size() < PARQUET_FOOTER_SIZE) {
+        return Status::DataQualityError("Delta DELETE source size changed: {}",
+                                        source.original_file_path);
+    }
+    std::unique_ptr<FileMetaData> metadata;
+    size_t bytes = 0;
+    RETURN_IF_ERROR(parse_thrift_footer(file, &metadata, &bytes, io_ctx, true, true));
+    *count = metadata->to_thrift().num_rows;
+    return Status::OK();
+}
+
+Status read_delta_vector(const TDeltaLakeDeletionVectorDesc& dv, const TFileScanRangeParams& params,
+                         RuntimeState* state, RuntimeProfile* profile, io::IOContext* io_ctx,
+                         DeletionVector* previous) {
+    DeleteFileDesc desc;
+    RETURN_IF_ERROR(format::deltalake::DeltaReader::describe_deletion_vector(dv, &desc));
+    if (desc.inline_data.has_value()) {
+        const auto& data = *desc.inline_data;
+        RETURN_IF_ERROR(
+                decode_portable_deletion_vector_payload(data.data(), data.size(), previous));
+    } else {
+        DeletionVectorReader reader(state, profile, params, desc, io_ctx);
+        RETURN_IF_ERROR(reader.open());
+        std::vector<char> buffer(desc.size);
+        RETURN_IF_ERROR(reader.read_at(desc.start_offset, {buffer.data(), buffer.size()}));
+        RETURN_IF_ERROR(
+                decode_iceberg_deletion_vector_buffer(buffer.data(), buffer.size(), previous));
+    }
+    if (previous->cardinality() != *desc.expected_cardinality) {
+        return Status::DataQualityError(
+                "Delta DELETE existing vector cardinality mismatch: expected {}, found {}",
+                dv.cardinality, previous->cardinality());
+    }
+    return Status::OK();
+}
+
+// Exactly one physical owner, even when several source files share this .bin. Delay the
+// reports until all their file sizes are final and every file has closed successfully.
+class DeltaVectorPack {
+public:
+    DeltaVectorPack(const TDeltaLakeTableSink& sink, RuntimeState* state,
+                    DorisVector<std::function<void()>>& cleanups)
+            : _sink(sink), _query_id(print_id(state->query_id())), _cleanups(cleanups) {
+        if (_sink.__isset.target_file_size_bytes) {
+            _target_size = std::min(_target_size, _sink.target_file_size_bytes);
+        }
+    }
+
+    Status append(const DeletionVector& rows, size_t frame_size, TDeltaLakeCommitData* report) {
+        // The target size is soft for a single frame. Neither offsets nor lengths may wrap i32.
+        if (_output && _offset + static_cast<int64_t>(frame_size) > _target_size) {
+            RETURN_IF_ERROR(finish());
+        }
+        if (!_output) {
+            const auto prefix = delta_vector_prefix(_sink.dv_random_prefix_length);
+            const auto uuid = delta_vector_uuid(_query_id);
+            _encoded = prefix + delta_encode_uuid(uuid);
+            const std::string path =
+                    fmt::format("{}deletion_vector_{}.bin", prefix.empty() ? "" : prefix + "/",
+                                boost::uuids::to_string(uuid));
+            _output = std::make_unique<DeltaLakeOutputFile>();
+            RETURN_IF_ERROR(_output->open(_sink, path));
+            RETURN_IF_ERROR(_output->writer()->append(Slice("\x01", 1)));
+            _offset = 1;
+            _first = reports.size();
+        }
+        std::vector<char> frame(frame_size);
+        encode_portable_deletion_vector_frame(rows, frame);
+        RETURN_IF_ERROR(_output->writer()->append(Slice(frame.data(), frame.size())));
+        report->__set_entry_type(TDeltaLakeCommitEntryType::UPDATE_DELETION_VECTOR);
+        report->__set_file_path(_output->commit_path());
+        report->__set_dv_uuid_encoded(_encoded);
+        report->__set_dv_offset(static_cast<int32_t>(_offset));
+        report->__set_dv_size_in_bytes(static_cast<int32_t>(frame_size - 8));
+        report->__set_dv_cardinality(static_cast<int64_t>(rows.cardinality()));
+        _offset += static_cast<int64_t>(frame.size());
+        return Status::OK();
+    }
+
+    Status finish() {
+        if (!_output) {
+            return Status::OK();
+        }
+        RETURN_IF_ERROR(_output->writer()->close());
+        _output->transfer_cleanup(_cleanups);
+        for (size_t i = _first; i < reports.size(); ++i) {
+            if (reports[i].entry_type == TDeltaLakeCommitEntryType::UPDATE_DELETION_VECTOR) {
+                reports[i].__set_file_size(_offset);
+            }
+        }
+        ++files;
+        bytes += _offset;
+        _output.reset();
+        return Status::OK();
+    }
+
+    DorisVector<TDeltaLakeCommitData> reports;
+    int64_t bytes = 0;
+    int64_t files = 0;
+
+private:
+    const TDeltaLakeTableSink& _sink;
+    const std::string _query_id;
+    DorisVector<std::function<void()>>& _cleanups;
+    std::unique_ptr<DeltaLakeOutputFile> _output;
+    std::string _encoded;
+    size_t _first = 0;
+    int64_t _offset = 0;
+    int64_t _target_size = std::numeric_limits<int32_t>::max();
+};
+
+} // namespace
+
+Status VDeltaLakeDeleteWriter::_open(RuntimeProfile* profile) {
+    if (!_sink->__isset.write_mode || _sink->write_mode != TDeltaLakeWriteMode::DELETE_DV) {
+        return Status::NotSupported("Unsupported Delta Lake DELETE mode {}",
+                                    static_cast<int>(_sink->write_mode));
+    }
+    if (!_sink->__isset.delete_target_files || _sink->__isset.write_schema ||
+        !_sink->__isset.file_type || _sink->output_path.empty() ||
+        _sink->original_output_path.empty() || _exprs.size() != 2 ||
+        !_sink->__isset.dv_random_prefix_length || _sink->dv_random_prefix_length < 0 ||
+        _sink->dv_random_prefix_length > 255 ||
+        (_sink->__isset.target_file_size_bytes && _sink->target_file_size_bytes <= 0)) {
+        return Status::InvalidArgument("Invalid Delta Lake DELETE sink or target files");
+    }
+    _profile = profile;
+    _rows = ADD_COUNTER(profile, "DeletedRows", TUnit::UNIT);
+    _files = ADD_COUNTER(profile, "WriteFileCount", TUnit::UNIT);
+    _bytes = ADD_COUNTER(profile, "WrittenBytes", TUnit::BYTES);
+    _bitmap_bytes = ADD_COUNTER(profile, "DeletePositionBitmapBytes", TUnit::BYTES);
+    _read_bytes = ADD_COUNTER(profile, "DeleteReadBytes", TUnit::BYTES);
+    _close_time = ADD_TIMER(profile, "CloseTime");
+    return Status::OK();
+}
+
+Status VDeltaLakeDeleteWriter::_write(Block block) {
+    RETURN_IF_CANCELLED(_state);
+    if (block.columns() != 2) {
+        return Status::InvalidArgument("Delta DELETE expects operation and row ID");
+    }
+    materialize_block_inplace(block);
+    const auto& operation = block.get_by_position(0).column;
+    const auto& locator = block.get_by_position(1).column;
+    const auto* ops = check_and_get_column<ColumnInt8>(remove_nullable(operation).get());
+    const auto* ids = check_and_get_column<ColumnStruct>(remove_nullable(locator).get());
+    if (!ops || !ids || ids->tuple_size() != 2 || operation->has_null() || locator->has_null()) {
+        return Status::InvalidArgument("Invalid Delta DELETE operation or row ID column");
+    }
+    const auto& paths = ids->get_column_ptr(0);
+    const auto& positions = ids->get_column_ptr(1);
+    const auto* files = check_and_get_column<ColumnString>(remove_nullable(paths).get());
+    const auto* rows = check_and_get_column<ColumnInt64>(remove_nullable(positions).get());
+    if (!files || !rows || paths->has_null() || positions->has_null()) {
+        return Status::InvalidArgument("Delta DELETE requires non-null file_path and row_position");
+    }
+    std::string_view last_path;
+    DeletionVector* bitmap = nullptr;
+    for (size_t i = 0; i < block.rows(); ++i) {
+        auto path = files->get_data_at(i).to_string_view();
+        int64_t position = rows->get_element(i);
+        if (ops->get_element(i) != DELTA_DELETE_OPERATION || position < 0 || path.empty()) {
+            return Status::InvalidArgument("Invalid Delta DELETE operation {} or position {} in {}",
+                                           ops->get_element(i), position, path);
+        }
+        // Most input blocks name one file. Copy its log path only on the first hit.
+        if (path != last_path) {
+            auto it = _positions.find(path);
+            if (it == _positions.end()) {
+                auto candidate = _sink->delete_target_files.find(std::string(path));
+                if (candidate == _sink->delete_target_files.end() ||
+                    candidate->second.original_file_path != path ||
+                    candidate->second.physical_file_path.empty() ||
+                    candidate->second.file_size <= 0) {
+                    return Status::InvalidArgument("Unknown Delta DELETE target: {}", path);
+                }
+                it = _positions.try_emplace(candidate->first).first;
+            }
+            bitmap = &it->second;
+            last_path = path;
+        }
+        bitmap->add(static_cast<uint64_t>(position));
+    }
+    return Status::OK();
+}
+
+Status VDeltaLakeDeleteWriter::_frame_size(size_t bitmap_size, size_t* bytes) {
+    if (bitmap_size > std::numeric_limits<int32_t>::max() - 4) {
+        return Status::NotSupported("Delta deletion vector size exceeds the signed 32-bit range");
+    }
+    return validate_delta_deletion_vector_read_range(1, static_cast<int32_t>(bitmap_size + 4),
+                                                     *bytes);
+}
+
+Status VDeltaLakeDeleteWriter::_finish_writes() {
+    SCOPED_TIMER(_close_time);
+    auto params = build_iceberg_delete_scan_range_params(_sink->hadoop_config, _sink->file_type,
+                                                         _sink->broker_addresses);
+    IcebergDeleteFileIOContext context(_state);
+    DeltaVectorPack pack(*_sink, _state, _closed_files);
+    // A small hit set can merge into a much larger old vector. Release the merged
+    // bitmap as soon as its frame has been written, before opening the next one.
+    while (!_positions.empty()) {
+        RETURN_IF_CANCELLED(_state);
+        auto current = _positions.extract(_positions.begin());
+        const auto& path = current.key();
+        auto& hits = current.mapped();
+        const auto& source = _sink->delete_target_files.at(path);
+        int64_t count = 0;
+        RETURN_IF_ERROR(delta_physical_rows(source, params, _profile, &context.io_ctx, &count));
+        if (count <= 0 || hits.maximum() >= static_cast<uint64_t>(count)) {
+            return Status::DataQualityError("Delta DELETE position outside {} rows in {}", count,
+                                            path);
+        }
+        COUNTER_UPDATE(_bitmap_bytes, hits.getSizeInBytes());
+        auto affected = static_cast<int64_t>(hits.cardinality());
+        if (source.__isset.existing_deletion_vector) {
+            DeletionVector previous;
+            RETURN_IF_ERROR(read_delta_vector(source.existing_deletion_vector, params, _state,
+                                              _profile, &context.io_ctx, &previous));
+            if (!previous.isEmpty() && previous.maximum() >= static_cast<uint64_t>(count)) {
+                return Status::DataQualityError(
+                        "Delta DELETE existing vector outside {} rows in {}", count, path);
+            }
+            auto old_count = previous.cardinality();
+            hits |= previous;
+            if (hits.cardinality() != old_count + affected) {
+                return Status::DataQualityError("Delta DELETE overlaps the existing vector in {}",
+                                                path);
+            }
+        }
+        TDeltaLakeCommitData report;
+        report.__set_referenced_data_file_path(path);
+        report.__set_source_num_records(count);
+        report.__set_affected_rows(affected);
+        if (hits.cardinality() == static_cast<uint64_t>(count)) {
+            report.__set_entry_type(TDeltaLakeCommitEntryType::REMOVE_WHOLE_FILE);
+        } else {
+            hits.runOptimize();
+            size_t frame_size = 0;
+            RETURN_IF_ERROR(_frame_size(hits.getSizeInBytes(true), &frame_size));
+            RETURN_IF_ERROR(pack.append(hits, frame_size, &report));
+        }
+        pack.reports.emplace_back(std::move(report));
+        COUNTER_UPDATE(_rows, affected);
+    }
+    RETURN_IF_ERROR(pack.finish());
+    COUNTER_UPDATE(_files, pack.files);
+    COUNTER_UPDATE(_bytes, pack.bytes);
+    COUNTER_UPDATE(_read_bytes, context.file_reader_stats.read_bytes);
+    RETURN_IF_CANCELLED(_state);
+    for (auto& entry : pack.reports) {
+        RETURN_IF_ERROR(_state->add_deltalake_commit_datas(std::move(entry)));
+    }
+    return Status::OK();
+}
+
+} // namespace doris

@@ -36,10 +36,8 @@
 #include "core/value/timestamptz_value.h"
 #include "exec/sink/writer/deltalake/delta_write_validator.h"
 #include "exec/sink/writer/deltalake/vdeltalake_partition_writer.h"
-#include "exec/sink/writer/external_file_writer_compatibility.h"
 #include "exec/sink/writer/vhive_utils.h"
 #include "exprs/function/cast/cast_parameters.h"
-#include "exprs/vexpr_context.h"
 #include "runtime/runtime_state.h"
 #include "util/uid_util.h"
 #include "util/utf8_check.h"
@@ -266,15 +264,11 @@ std::string_view codec_name(TFileCompressType::type compression) {
 } // namespace
 
 VDeltaLakeTableWriter::VDeltaLakeTableWriter(const TDataSink& sink, const VExprContextSPtrs& exprs)
-        : _sink(sink.deltalake_table_sink), _exprs(exprs) {}
+        : VDeltaLakeWriter(exprs), _sink(sink.deltalake_table_sink) {}
 
-VDeltaLakeTableWriter::~VDeltaLakeTableWriter() {
-    _abort();
-}
+VDeltaLakeTableWriter::~VDeltaLakeTableWriter() = default;
 
-Status VDeltaLakeTableWriter::open(RuntimeState* state, RuntimeProfile* profile) {
-    _state = state;
-    RETURN_IF_ERROR(validate_external_file_report_ack(state->query_options()));
+Status VDeltaLakeTableWriter::_open(RuntimeProfile* profile) {
     // A DELETE also has two output expressions. Matching the arity of a two-column
     // destination does not make the operation and row ID a valid append payload.
     if (_sink.__isset.write_mode && _sink.write_mode != TDeltaLakeWriteMode::APPEND) {
@@ -334,36 +328,10 @@ Status VDeltaLakeTableWriter::open(RuntimeState* state, RuntimeProfile* profile)
     _rows = ADD_COUNTER(profile, "WrittenRows", TUnit::UNIT);
     _files = ADD_COUNTER(profile, "WriteFileCount", TUnit::UNIT);
     _bytes = ADD_COUNTER(profile, "WrittenBytes", TUnit::BYTES);
-    _write_time = ADD_TIMER(profile, "WriteTime");
     _close_time = ADD_TIMER(profile, "CloseTime");
     _validate_time = ADD_TIMER(profile, "ValidateTime");
     _stats_time = ADD_TIMER(profile, "CollectStatisticsTime");
     return Status::OK();
-}
-
-Status VDeltaLakeTableWriter::write(RuntimeState* state, Block& block) {
-    if (block.rows() == 0) {
-        return Status::OK();
-    }
-    Block output;
-    auto status = VExprContext::get_output_block_after_execute_exprs(_exprs, block, &output, false);
-    if (!status.ok()) {
-        _abort();
-        return status;
-    }
-    return write_prepared_block(output);
-}
-
-Status VDeltaLakeTableWriter::write_prepared_block(Block& block) {
-    if (block.rows() == 0) {
-        return Status::OK();
-    }
-    SCOPED_TIMER(_write_time);
-    auto status = _write(block);
-    if (!status.ok()) {
-        _abort();
-    }
-    return status;
 }
 
 Status VDeltaLakeTableWriter::_write(Block block) {
@@ -498,49 +466,15 @@ Status VDeltaLakeTableWriter::_finish(const Key& key, VDeltaLakePartitionWriter*
     return Status::OK();
 }
 
-Status VDeltaLakeTableWriter::close(Status status) {
-    if (_state && status.ok()) {
-        for (auto& [key, writer] : _writers) {
-            status = _finish(key, writer.get());
-            if (!status.ok()) {
-                break;
-            }
-        }
+Status VDeltaLakeTableWriter::_finish_writes() {
+    for (auto& [key, writer] : _writers) {
+        RETURN_IF_ERROR(_finish(key, writer.get()));
     }
-    if (!status.ok()) {
-        _abort();
-    } else {
-        _writers.clear();
-        if (!_deferred) {
-            _handoff();
-        }
-    }
-    return status;
+    return Status::OK();
 }
 
-void VDeltaLakeTableWriter::_abort() {
+void VDeltaLakeTableWriter::_reset() {
     _writers.clear();
-    for (auto& cleanup : _closed_files) {
-        cleanup();
-    }
-    _closed_files.clear();
-}
-
-void VDeltaLakeTableWriter::_handoff() {
-    while (!_closed_files.empty()) {
-        // Keep a rollback owner until the callback is successfully installed in the shared report.
-        _state->add_rejected_external_file_report_cleanup(_closed_files.back());
-        _closed_files.pop_back();
-    }
-}
-
-void VDeltaLakeTableWriter::finish_deferred_file_cleanup(Status status) {
-    if (status.ok()) {
-        _handoff();
-    } else {
-        _abort();
-    }
-    _deferred = false;
 }
 
 } // namespace doris

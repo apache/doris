@@ -19,54 +19,40 @@
 
 #include <gen_cpp/DataSinks_types.h>
 
-#include <functional>
 #include <optional>
 #include <set>
 
-#include "core/custom_allocator.h"
-#include "exprs/vexpr_fwd.h"
-#include "runtime/runtime_profile.h"
+#include "exec/sink/writer/deltalake/vdeltalake_writer.h"
 
 namespace doris {
 class Block;
 class RuntimeState;
 class VDeltaLakePartitionWriter;
 
-class VDeltaLakeTableWriter {
+class VDeltaLakeTableWriter final : public VDeltaLakeWriter {
 public:
     VDeltaLakeTableWriter(const TDataSink& sink, const VExprContextSPtrs& exprs);
-    ~VDeltaLakeTableWriter();
-
-    Status open(RuntimeState* state, RuntimeProfile* profile);
-    Status write(RuntimeState* state, Block& block);
-    Status write_prepared_block(Block& block);
-    Status close(Status status);
-    void defer_file_cleanup_until_outer_close() { _deferred = true; }
-    void finish_deferred_file_cleanup(Status status);
+    ~VDeltaLakeTableWriter() override;
 
 private:
     using Key = DorisVector<std::optional<std::string>>;
-    Status _write(Block block);
+    Status _open(RuntimeProfile* profile) override;
+    Status _write(Block block) override;
+    Status _finish_writes() override;
+    void _reset() override;
     Status _finish(const Key& key, VDeltaLakePartitionWriter* writer);
     Status _write_partition(const Key& key, Block& block);
-    void _abort();
-    void _handoff();
     std::string _relative_path(const Key& key);
 
     const TDeltaLakeTableSink _sink;
-    const VExprContextSPtrs& _exprs;
     VExprContextSPtrs _file_exprs;
     schema::external::TSchema _file_schema;
     std::set<size_t> _partition_indices;
-    RuntimeState* _state = nullptr;
     DorisMap<Key, std::unique_ptr<VDeltaLakePartitionWriter>> _writers;
-    DorisVector<std::function<void()>> _closed_files;
-    bool _deferred = false;
     int64_t _target_size = 0;
     RuntimeProfile::Counter* _rows = nullptr;
     RuntimeProfile::Counter* _files = nullptr;
     RuntimeProfile::Counter* _bytes = nullptr;
-    RuntimeProfile::Counter* _write_time = nullptr;
     RuntimeProfile::Counter* _close_time = nullptr;
     RuntimeProfile::Counter* _validate_time = nullptr;
     RuntimeProfile::Counter* _stats_time = nullptr;

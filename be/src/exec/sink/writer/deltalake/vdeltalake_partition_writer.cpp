@@ -35,20 +35,17 @@ std::string append_relative_path(const std::string& root, const std::string& rel
 }
 } // namespace
 
-VDeltaLakePartitionWriter::VDeltaLakePartitionWriter() = default;
+DeltaLakeOutputFile::DeltaLakeOutputFile() = default;
 
-VDeltaLakePartitionWriter::~VDeltaLakePartitionWriter() {
+DeltaLakeOutputFile::~DeltaLakeOutputFile() {
     if (_owns_file) {
-        // Finish/destroy the underlying upload before deleting, including failures in open or close.
-        _parquet.reset();
         _file.reset();
         WARN_IF_ERROR(_fs->delete_file(_path), "delete uncommitted Delta Lake file");
     }
 }
 
-Status VDeltaLakePartitionWriter::open(RuntimeState* state, const TDeltaLakeTableSink& sink,
-                                       const schema::external::TSchema& schema,
-                                       const VExprContextSPtrs& exprs, std::string relative_path) {
+Status DeltaLakeOutputFile::open(const TDeltaLakeTableSink& sink,
+                                 const std::string& relative_path) {
     _path = append_relative_path(sink.output_path, relative_path);
     _commit_path = append_relative_path(sink.original_output_path, relative_path);
     io::FSPropertiesRef properties(sink.file_type);
@@ -56,9 +53,6 @@ Status VDeltaLakePartitionWriter::open(RuntimeState* state, const TDeltaLakeTabl
     if (!sink.broker_addresses.empty()) {
         properties.broker_addresses = &sink.broker_addresses;
     }
-    auto compression = DORIS_TRY(ParquetBuildHelper::to_parquet_compression_type(
-            sink.__isset.compression_type ? sink.compression_type
-                                          : TFileCompressType::SNAPPYBLOCK));
     _fs = DORIS_TRY(FileFactory::create_fs(properties, {.path = _path, .fs_name = {}}));
     if (sink.file_type == TFileType::FILE_LOCAL || sink.file_type == TFileType::FILE_HDFS) {
         RETURN_IF_ERROR(_fs->create_directory(io::Path(_path).parent_path()));
@@ -66,12 +60,34 @@ Status VDeltaLakePartitionWriter::open(RuntimeState* state, const TDeltaLakeTabl
     io::FileWriterOptions file_options {.used_by_s3_committer = false};
     RETURN_IF_ERROR(_fs->create_file(_path, &_file, &file_options));
     _owns_file = true;
+    return Status::OK();
+}
+
+void DeltaLakeOutputFile::transfer_cleanup(DorisVector<std::function<void()>>& cleanups) {
+    _file.reset();
+    cleanups.emplace_back([fs = _fs, path = _path] {
+        WARN_IF_ERROR(fs->delete_file(path), "delete rejected Delta Lake file");
+    });
+    _owns_file = false;
+}
+
+VDeltaLakePartitionWriter::VDeltaLakePartitionWriter() = default;
+
+VDeltaLakePartitionWriter::~VDeltaLakePartitionWriter() = default;
+
+Status VDeltaLakePartitionWriter::open(RuntimeState* state, const TDeltaLakeTableSink& sink,
+                                       const schema::external::TSchema& schema,
+                                       const VExprContextSPtrs& exprs, std::string relative_path) {
+    auto compression = DORIS_TRY(ParquetBuildHelper::to_parquet_compression_type(
+            sink.__isset.compression_type ? sink.compression_type
+                                          : TFileCompressType::SNAPPYBLOCK));
+    RETURN_IF_ERROR(_output.open(sink, relative_path));
     ParquetFileOptions options {.compression_type = compression,
                                 .parquet_version = TParquetVersion::PARQUET_2_LATEST,
                                 .parquet_disable_dictionary = false,
                                 .enable_int96_timestamps = false};
-    _parquet = std::make_unique<VDeltaLakeParquetWriter>(state, _file.get(), exprs, options, schema,
-                                                         sink);
+    _parquet = std::make_unique<VDeltaLakeParquetWriter>(state, _output.writer(), exprs, options,
+                                                         schema, sink);
     return _parquet->open();
 }
 
@@ -104,22 +120,18 @@ Status VDeltaLakePartitionWriter::finish(TDeltaLakeCommitData* data, bool collec
         SCOPED_RAW_TIMER(stats_ns);
         RETURN_IF_ERROR(_parquet->collect_file_statistics_after_close(&stats, &rows));
     }
-    data->__set_file_path(_commit_path);
+    data->__set_file_path(_output.commit_path());
     data->__set_row_count(rows);
     data->__set_file_size(_parquet->written_len());
     if (collect_stats) {
         data->__set_column_stats(stats);
     }
     _parquet.reset();
-    _file.reset();
     return Status::OK();
 }
 
 void VDeltaLakePartitionWriter::transfer_cleanup(DorisVector<std::function<void()>>& cleanups) {
-    cleanups.emplace_back([fs = _fs, path = _path] {
-        WARN_IF_ERROR(fs->delete_file(path), "delete rejected Delta Lake file");
-    });
-    _owns_file = false;
+    _output.transfer_cleanup(cleanups);
 }
 
 } // namespace doris

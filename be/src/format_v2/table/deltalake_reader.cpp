@@ -289,8 +289,10 @@ Status DeltaReader::_parse_deletion_vector_file(const TTableFormatFileDesc& t_de
 
 Status DeltaReader::describe_deletion_vector(const TDeltaLakeDeletionVectorDesc& dv,
                                              DeleteFileDesc* desc) {
-    DORIS_CHECK(dv.__isset.size_in_bytes);
-    DORIS_CHECK(dv.__isset.cardinality);
+    if (!dv.__isset.size_in_bytes || !dv.__isset.cardinality ||
+        dv.__isset.inline_data == dv.__isset.path || (dv.__isset.path && dv.path.empty())) {
+        return Status::DataQualityError("Missing or conflicting Delta deletion vector fields");
+    }
     if (dv.cardinality < 0) {
         return Status::DataQualityError("Delta deletion vector cardinality is negative: {}",
                                         dv.cardinality);
@@ -301,7 +303,6 @@ Status DeltaReader::describe_deletion_vector(const TDeltaLakeDeletionVectorDesc&
     desc->format = DeleteFileDesc::Format::DELTA;
     desc->expected_cardinality = static_cast<uint64_t>(dv.cardinality);
     if (dv.__isset.inline_data) {
-        DORIS_CHECK(!dv.__isset.path);
         if (dv.inline_data.size() != static_cast<size_t>(dv.size_in_bytes)) {
             return Status::DataQualityError(
                     "Inline Delta deletion vector size mismatch, expected: {}, actual: {}",
@@ -313,7 +314,6 @@ Status DeltaReader::describe_deletion_vector(const TDeltaLakeDeletionVectorDesc&
         // performing I/O. Binary strings, including embedded NULs, are valid KV-cache keys.
         desc->key = "deltalake_dv_inline_" + dv.inline_data;
     } else {
-        DORIS_CHECK(dv.__isset.path);
         desc->path = dv.path;
         desc->start_offset = dv.__isset.offset ? dv.offset : 0;
         desc->size = static_cast<int64_t>(bytes_read);

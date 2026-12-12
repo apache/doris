@@ -23,7 +23,8 @@
 
 namespace doris {
 
-class VDeltaLakeTableWriter;
+class VDeltaLakeWriter;
+class TDeltaLakeTableSink;
 class DeltaLakeTableSinkOperatorX;
 
 class DeltaLakeTableSinkLocalState final : public PipelineXSinkLocalState<FakeSharedState> {
@@ -44,7 +45,7 @@ private:
     Status close_writer(Status status);
 
     VExprContextSPtrs _output_vexpr_ctxs;
-    std::unique_ptr<VDeltaLakeTableWriter> _writer;
+    std::unique_ptr<VDeltaLakeWriter> _writer;
     bool _writer_closed = false;
     Status _writer_close_status;
 };
@@ -66,6 +67,7 @@ private:
     friend class DeltaLakeTableSinkLocalState;
     const RowDescriptor& _row_desc;
     const std::vector<TExpr>& _t_output_exprs;
+    std::shared_ptr<const TDeltaLakeTableSink> _delete_sink;
     VExprContextSPtrs _output_vexpr_ctxs;
 };
 

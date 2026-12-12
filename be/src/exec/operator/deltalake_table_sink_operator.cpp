@@ -17,6 +17,7 @@
 
 #include "exec/operator/deltalake_table_sink_operator.h"
 
+#include "exec/sink/writer/deltalake/vdeltalake_delete_writer.h"
 #include "exec/sink/writer/deltalake/vdeltalake_table_writer.h"
 
 namespace doris {
@@ -29,6 +30,11 @@ DeltaLakeTableSinkLocalState::~DeltaLakeTableSinkLocalState() = default;
 
 Status DeltaLakeTableSinkOperatorX::init(const TDataSink& sink) {
     RETURN_IF_ERROR(Base::init(sink));
+    const auto& target = sink.deltalake_table_sink;
+    if (target.__isset.write_mode && target.write_mode != TDeltaLakeWriteMode::APPEND) {
+        // Do not duplicate the candidate map for each parallel driver.
+        _delete_sink = std::make_shared<const TDeltaLakeTableSink>(target);
+    }
     return VExpr::create_expr_trees(_t_output_exprs, _output_vexpr_ctxs);
 }
 
@@ -40,7 +46,12 @@ Status DeltaLakeTableSinkOperatorX::prepare(RuntimeState* state) {
 
 Status DeltaLakeTableSinkLocalState::init(RuntimeState* state, LocalSinkStateInfo& info) {
     RETURN_IF_ERROR(Base::init(state, info));
-    _writer = std::make_unique<VDeltaLakeTableWriter>(info.tsink, _output_vexpr_ctxs);
+    const auto& target = _parent->cast<Parent>()._delete_sink;
+    if (target) {
+        _writer = std::make_unique<VDeltaLakeDeleteWriter>(target, _output_vexpr_ctxs);
+    } else {
+        _writer = std::make_unique<VDeltaLakeTableWriter>(info.tsink, _output_vexpr_ctxs);
+    }
     _writer->defer_file_cleanup_until_outer_close();
     return Status::OK();
 }
