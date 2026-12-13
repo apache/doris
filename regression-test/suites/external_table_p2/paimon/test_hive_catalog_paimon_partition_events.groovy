@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.hadoop.hive.metastore.api.ThriftHiveMetastore
+import org.apache.thrift.protocol.TBinaryProtocol
+import org.apache.thrift.transport.TSocket
+
 suite("test_hive_catalog_paimon_partition_events", "p2,external,paimon,hive") {
     if (!["enableHiveTest", "enablePaimonTest"].every {
         "true".equalsIgnoreCase(context.config.otherConfigs.get(it))
@@ -66,26 +70,36 @@ suite("test_hive_catalog_paimon_partition_events", "p2,external,paimon,hive") {
         def firstSnapshot = previous
 
         // Commit through the filesystem so no HMS table event can invalidate the reader.
-        // The metadata-only probe partition never contains Paimon data.
-        def probe = "${warehouse}/${db}.db/probe"
+        // Hive 3 rejects partition DDL on non-native tables. Use the same metastore RPCs
+        // as an external writer, keeping the probe separate from Paimon's data partitions.
         def notifications = [
-            "ADD PARTITION (region='probe') LOCATION '${probe}/a'",
-            "PARTITION (region='probe') SET LOCATION '${probe}/b'",
-            "DROP PARTITION (region='probe')"
+            add: { client -> client.append_partition(db, "events", ["probe"]) },
+            alter: { client ->
+                def partition = client.get_partition(db, "events", ["probe"])
+                partition.putToParameters("event_marker", "changed")
+                client.alter_partition(db, "events", partition)
+            },
+            drop: { client -> assertTrue(client.drop_partition(db, "events", ["probe"], false)) }
         ]
-        notifications.eachWithIndex { clause, i ->
+        notifications.eachWithIndex { name, notifyMetastore, i ->
             sql "INSERT INTO ${physical} VALUES (${i + 2}, 'west')"
             def expected = rows(physical)
             assertEquals(previous.size() + 1, expected.size())
             assertEquals(previous, rows(read))
-            hive_docker "ALTER TABLE ${db}.events ${clause};"
+            def transport = new TSocket(host, hmsPort as int, 30000)
+            try {
+                transport.open()
+                notifyMetastore(new ThriftHiveMetastore.Client(new TBinaryProtocol(transport)))
+            } finally {
+                transport.close()
+            }
             long deadline = System.nanoTime() + 60000000000L
             def observed = rows(read)
             while (observed != expected && System.nanoTime() < deadline) {
                 sleep(1000)
                 observed = rows(read)
             }
-            assertEquals(expected, observed, clause.toString())
+            assertEquals(expected, observed, name)
             assertEquals(firstSnapshot, rows("${read} FOR VERSION AS OF 1"))
             assertEquals(sql("SHOW PARTITIONS FROM ${physical}"), sql("SHOW PARTITIONS FROM ${read}"))
             previous = expected
