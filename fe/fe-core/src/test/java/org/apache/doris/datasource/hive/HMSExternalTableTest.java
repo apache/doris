@@ -73,6 +73,8 @@ public class HMSExternalTableTest {
         HMSExternalCatalog catalog = Mockito.mock(HMSExternalCatalog.class);
         HMSExternalDatabase db = Mockito.mock(HMSExternalDatabase.class);
         HMSCachedClient client = Mockito.mock(HMSCachedClient.class);
+        Mockito.when(catalog.getName()).thenReturn("mixed");
+        Mockito.doReturn(catalog).when(db).getCatalog();
         Mockito.when(db.getFullName()).thenReturn("local_db");
         Mockito.when(db.getRemoteName()).thenReturn("remote_db");
         Mockito.doReturn(db).when(catalog).getDbOrAnalysisException("local_db");
@@ -87,6 +89,11 @@ public class HMSExternalTableTest {
         HMSExternalTable table = new HMSExternalTable(2L, "local_table", "remote_table", catalog, db);
         Assertions.assertEquals(HMSExternalTable.DLAType.PAIMON, table.getDlaType());
         Assertions.assertEquals("paimon", table.getMetaCacheEngine());
+        org.apache.doris.nereids.exceptions.AnalysisException rejection = Assertions.assertThrows(
+                org.apache.doris.nereids.exceptions.AnalysisException.class,
+                () -> HMSExternalTable.checkWriteTarget(table, "INSERT INTO"));
+        Assertions.assertTrue(rejection.getMessage().contains("INSERT INTO on 'mixed.local_db.local_table'"));
+        Assertions.assertFalse(rejection.getMessage().contains("remote_table"));
         PaimonExternalTable reader = (PaimonExternalTable) table.getReadTable();
         Assertions.assertSame(reader, table.getReadTable());
         Assertions.assertSame(catalog, reader.getCatalog());

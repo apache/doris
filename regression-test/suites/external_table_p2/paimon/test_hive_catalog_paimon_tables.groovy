@@ -98,7 +98,7 @@ suite("test_hive_catalog_paimon_tables", "p2,external,paimon") {
 
         test {
             sql "DROP DATABASE ${mixed}.${db} FORCE"
-            exception "Use a Paimon catalog"
+            exception "Paimon tables are read-only in a Hive catalog"
         }
         assertEquals([[1]], sql("SELECT id FROM ${facts}"))
         sql "REFRESH DATABASE ${mixed}.${db}"
@@ -115,28 +115,28 @@ suite("test_hive_catalog_paimon_tables", "p2,external,paimon") {
         def beforeSnapshots = sql("SELECT snapshot_id FROM ${pk}\$snapshots ORDER BY snapshot_id")
         test {
             sql "INSERT OVERWRITE TABLE ${events} VALUES (3, 'invalid')"
-            exception "not a Hive table"
+            exception "Paimon tables are read-only in a Hive catalog"
         }
         test {
             sql "DELETE FROM ${events} WHERE id=1"
-            exception "delete command could be only used on olap table"
+            exception "Paimon tables are read-only in a Hive catalog"
         }
         test {
             sql "UPDATE ${events} SET payload='invalid' WHERE id=1"
-            exception "target table in update command should be an olapTable"
+            exception "Paimon tables are read-only in a Hive catalog"
         }
         test {
             sql "ALTER TABLE ${events} ADD COLUMN forbidden INT NULL"
-            exception "Add column operation is not supported"
+            exception "Paimon tables are read-only in a Hive catalog"
         }
         test {
             sql "INSERT INTO ${events} VALUES (3, 'invalid')"
-            exception "not a Hive table"
+            exception "Paimon tables are read-only in a Hive catalog"
         }
         ["TRUNCATE TABLE", "DROP TABLE"].each { operation ->
             test {
                 sql "${operation} ${events}"
-                exception "Use a Paimon catalog"
+                exception "Paimon tables are read-only in a Hive catalog"
             }
         }
         sql "REFRESH TABLE ${pk}"

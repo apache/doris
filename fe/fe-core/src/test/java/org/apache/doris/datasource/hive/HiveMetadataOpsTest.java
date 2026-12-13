@@ -40,6 +40,9 @@ public class HiveMetadataOpsTest {
         HMSCachedClient client = Mockito.mock(HMSCachedClient.class);
         HMSExternalTable hive = Mockito.mock(HMSExternalTable.class);
         HMSExternalTable paimon = Mockito.mock(HMSExternalTable.class);
+        Mockito.when(catalog.getName()).thenReturn("mixed");
+        Mockito.when(db.getFullName()).thenReturn("db");
+        Mockito.when(catalog.fromRemoteTableName("db", "z_paimon")).thenReturn("local_events");
         Mockito.doReturn(db).when(catalog).getDbNullable("db");
         Mockito.when(db.getRemoteName()).thenReturn("db");
         Mockito.doReturn(hive).when(db).getTableOrDdlException("a_hive");
@@ -62,6 +65,8 @@ public class HiveMetadataOpsTest {
         HiveMetadataOps ops = new HiveMetadataOps(catalog, client);
         RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
                 () -> ops.dropDbImplWithResolvedName("db", false, true));
+        Assertions.assertTrue(failure.getMessage().contains("DROP DATABASE FORCE"));
+        Assertions.assertTrue(failure.getMessage().contains("mixed.db.local_events"));
         Assertions.assertTrue(failure.getMessage().contains("Use a Paimon catalog"));
         Mockito.verify(client, Mockito.never()).dropTable(Mockito.anyString(), Mockito.anyString());
         Mockito.verify(client, Mockito.never()).dropDatabase(Mockito.anyString());

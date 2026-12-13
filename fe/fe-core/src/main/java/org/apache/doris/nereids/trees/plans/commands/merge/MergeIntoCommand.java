@@ -23,6 +23,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.iceberg.IcebergExternalTable;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
@@ -171,6 +172,7 @@ public class MergeIntoCommand extends Command implements ForwardWithSync, Explai
 
     private OlapTable getTargetTable(ConnectContext ctx) {
         TableIf table = getTargetTableIf(ctx);
+        HMSExternalTable.checkWriteTarget(table, "MERGE INTO");
         if (!(table instanceof OlapTable) || !((OlapTable) table).getEnableUniqueKeyMergeOnWrite()) {
             throw new AnalysisException("merge into command only support MOW unique key olapTable");
         }

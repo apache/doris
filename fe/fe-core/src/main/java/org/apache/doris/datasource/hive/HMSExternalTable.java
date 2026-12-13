@@ -29,6 +29,7 @@ import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.ScalarType;
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
@@ -309,6 +310,19 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
         // compatible with flink hive catalog
         return (paras != null && "hudi".equalsIgnoreCase(paras.get("flink.connector")))
                 || (inputFormatName != null && SUPPORTED_HUDI_FILE_FORMATS.contains(inputFormatName));
+    }
+
+    /** Check the catalog-resident write target, never the reader used by a SELECT source. */
+    public static void checkWriteTarget(TableIf target, String operation) {
+        if (target instanceof HMSExternalTable && ((HMSExternalTable) target).getDlaType() == DLAType.PAIMON) {
+            throw new org.apache.doris.nereids.exceptions.AnalysisException(
+                    paimonReadOnlyMessage(operation, target.getNameWithFullQualifiers()));
+        }
+    }
+
+    public static String paimonReadOnlyMessage(String operation, String qualifiedName) {
+        return "Cannot execute " + operation + " on '" + qualifiedName
+                + "'. Paimon tables are read-only in a Hive catalog. Use a Paimon catalog for supported writes.";
     }
 
     public ExternalTable getReadTable() {

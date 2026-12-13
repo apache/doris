@@ -292,6 +292,7 @@ public class InsertIntoTableCommand extends Command implements NeedAuditEncrypti
                         targetDatabase.getFullName()
                                 + "." + Util.getTempTableDisplayName(targetTableIf.getName()));
             }
+            HMSExternalTable.checkWriteTarget(targetTableIf, "INSERT INTO");
             BuildInsertExecutorResult buildResult;
             try {
                 // use originLogicalQuery to build logicalQuery again.

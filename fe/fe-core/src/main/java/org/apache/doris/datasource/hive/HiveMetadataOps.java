@@ -157,7 +157,12 @@ public class HiveMetadataOps implements ExternalMetadataOps {
                 // would skip the database-level invalidation and edit log.
                 for (String remoteTableName : remoteTableNames) {
                     try {
-                        checkPaimonReadOnly(client.getTable(remoteDbName, remoteTableName));
+                        if (PaimonDlaTable.matches(client.getTable(remoteDbName, remoteTableName))) {
+                            String target = String.join(".", catalog.getName(), dorisDb.getFullName(),
+                                    catalog.fromRemoteTableName(remoteDbName, remoteTableName));
+                            throw new DdlException(HMSExternalTable.paimonReadOnlyMessage(
+                                    "DROP DATABASE FORCE", target));
+                        }
                     } catch (HMSClientException e) {
                         if (!(e.getCause() instanceof NoSuchObjectException)) {
                             throw e;
@@ -332,7 +337,7 @@ public class HiveMetadataOps implements ExternalMetadataOps {
             }
         }
         Table remoteTable = client.getTable(dorisTable.getRemoteDbName(), dorisTable.getRemoteName());
-        checkPaimonReadOnly(remoteTable);
+        checkPaimonReadOnly(remoteTable, dorisTable, "DROP TABLE");
         if (AcidUtils.isTransactionalTable(remoteTable)) {
             throw new DdlException("Not support drop hive transactional table.");
         }
@@ -362,17 +367,21 @@ public class HiveMetadataOps implements ExternalMetadataOps {
     public void truncateTableImpl(ExternalTable dorisTable, List<String> partitions)
             throws DdlException {
         try {
-            checkPaimonReadOnly(client.getTable(dorisTable.getRemoteDbName(), dorisTable.getRemoteName()));
+            Table remoteTable = client.getTable(dorisTable.getRemoteDbName(), dorisTable.getRemoteName());
+            checkPaimonReadOnly(remoteTable, dorisTable,
+                    partitions == null ? "TRUNCATE TABLE" : "TRUNCATE TABLE PARTITION");
             client.truncateTable(dorisTable.getRemoteDbName(), dorisTable.getRemoteName(), partitions);
         } catch (Exception e) {
             throw new DdlException(e.getMessage(), e);
         }
     }
 
-    private static void checkPaimonReadOnly(Table remoteTable) throws DdlException {
-        // Hive DDL can remove Paimon data files without committing a Paimon snapshot.
+    private static void checkPaimonReadOnly(Table remoteTable, ExternalTable target, String operation)
+            throws DdlException {
+        // Recheck the live HMS descriptor before destructive DDL, even when a cached table has a different format.
         if (PaimonDlaTable.matches(remoteTable)) {
-            throw new DdlException("Use a Paimon catalog to modify Paimon tables");
+            throw new DdlException(HMSExternalTable.paimonReadOnlyMessage(
+                    operation, target.getNameWithFullQualifiers()));
         }
     }
 
