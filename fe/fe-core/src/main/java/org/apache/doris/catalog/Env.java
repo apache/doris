@@ -900,7 +900,7 @@ public class Env {
         this.dnsCache = new DNSCache();
         // A host that moved to a new IP must not keep RPC channels to the old one.
         this.dnsCache.addAddressChangeListener(
-                (hostname, oldIp, newIp) -> BackendServiceProxy.removeChannels(hostname));
+                (hostname, oldIp, newIp) -> BackendServiceProxy.removeChannels(hostname, oldIp));
         this.sqlCacheManager = new NereidsSqlCacheManager();
         this.sortedPartitionsCacheManager = new NereidsSortedPartitionsCacheManager();
         this.mtmvCacheManager = new MTMVCacheManager();

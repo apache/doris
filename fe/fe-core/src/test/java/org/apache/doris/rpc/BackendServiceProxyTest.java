@@ -26,6 +26,7 @@ import org.apache.doris.thrift.TNetworkAddress;
 
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import io.grpc.ManagedChannel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -35,6 +36,8 @@ import org.mockito.Mockito;
 
 import java.lang.reflect.Constructor;
 import java.net.UnknownHostException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -107,8 +110,8 @@ public class BackendServiceProxyTest {
         // Verify client was created
         Assertions.assertNotNull(client);
 
-        // Verify DNS cache was called
-        Mockito.verify(mockDnsCache, Mockito.times(1)).get(hostname);
+        // Creation rechecks the cached address after acquiring the shard lock.
+        Mockito.verify(mockDnsCache, Mockito.times(2)).get(hostname);
 
         // Verify the client is stored in serviceMap
         Map<TNetworkAddress, Object> serviceMap = Deencapsulation.getField(proxy, "serviceMap");
@@ -140,7 +143,7 @@ public class BackendServiceProxyTest {
             Assertions.assertTrue(e.getMessage().contains("DNS cache returned empty IP address"), "Exception message should mention DNS cache");
         }
 
-        // Verify DNS cache was called
+        // No channel creation on a failed lookup.
         Mockito.verify(mockDnsCache, Mockito.times(1)).get(hostname);
     }
 
@@ -166,8 +169,8 @@ public class BackendServiceProxyTest {
         // Verify client was created
         Assertions.assertNotNull(client);
 
-        // Verify DNS cache was called
-        Mockito.verify(mockDnsCache, Mockito.times(1)).get(hostname);
+        // Creation rechecks the cached address after acquiring the shard lock.
+        Mockito.verify(mockDnsCache, Mockito.times(2)).get(hostname);
     }
 
     /**
@@ -199,8 +202,8 @@ public class BackendServiceProxyTest {
         // Verify a new client was created
         Assertions.assertNotNull(client2);
 
-        // Verify DNS cache was called twice
-        Mockito.verify(mockDnsCache, Mockito.times(2)).get(hostname);
+        // Both creations recheck the IP under the shard lock.
+        Mockito.verify(mockDnsCache, Mockito.times(4)).get(hostname);
 
         // Verify serviceMap still has one entry but with new client
         Assertions.assertEquals(1, serviceMap.size());
@@ -235,8 +238,8 @@ public class BackendServiceProxyTest {
         // Should reuse the same client
         Assertions.assertSame(client1, client2, "Client should be reused when IP hasn't changed");
 
-        // DNS cache should be called twice (once per getProxy call)
-        Mockito.verify(mockDnsCache, Mockito.times(2)).get(hostname);
+        // Cache hits need just one read. Only creation rechecks the address.
+        Mockito.verify(mockDnsCache, Mockito.times(3)).get(hostname);
     }
 
     /**
@@ -273,34 +276,41 @@ public class BackendServiceProxyTest {
         // This would require mocking the client creation process
     }
 
-    /**
-     * A BE that moved to a new IP, or restarted, loses its channels in every proxy shard, internal and remote;
-     * channels to other BEs stay.
-     */
     @Test
-    public void testRemoveChannelsDropsTheHostFromEveryShard() throws Exception {
-        TNetworkAddress be0 = new TNetworkAddress("be-0.be.test", 8060);
-        TNetworkAddress be1 = new TNetworkAddress("be-1.be.test", 8060);
-        Mockito.when(mockDnsCache.get("be-0.be.test")).thenReturn("10.0.0.1");
-        Mockito.when(mockDnsCache.get("be-1.be.test")).thenReturn("10.0.0.2");
+    public void testRemoveChannelsPreservesReplacementInEveryShard() throws Exception {
+        String host = "be-0.be.test";
+        TNetworkAddress stale = new TNetworkAddress(host, 8060);
+        TNetworkAddress fresh = new TNetworkAddress(host, 8061);
+        TNetworkAddress other = new TNetworkAddress("be-1.be.test", 8060);
         BackendServiceProxy[] shards = {BackendServiceProxy.getInstance(), BackendServiceProxy.getInstance(false)};
         try {
+            Mockito.when(mockDnsCache.get(host)).thenReturn("10.0.0.1");
+            Mockito.when(mockDnsCache.get(other.hostname)).thenReturn("10.0.0.1");
+            List<ManagedChannel> oldChannels = new ArrayList<>();
             for (BackendServiceProxy shard : shards) {
-                Deencapsulation.invoke(shard, "getProxy", be0);
-                Deencapsulation.invoke(shard, "getProxy", be1);
+                BackendServiceClient client = Deencapsulation.invoke(shard, "getProxy", stale);
+                oldChannels.add(Deencapsulation.getField(client, "channel"));
+                Deencapsulation.invoke(shard, "getProxy", other);
             }
-
-            BackendServiceProxy.removeChannels("be-0.be.test");
-
+            // DNS is published before the listener runs. A concurrent query already uses the new IP.
+            Mockito.when(mockDnsCache.get(host)).thenReturn("10.0.0.2");
+            for (BackendServiceProxy shard : shards) {
+                Deencapsulation.invoke(shard, "getProxy", fresh);
+            }
+            BackendServiceProxy.removeChannels(host, "10.0.0.1");
+            for (ManagedChannel channel : oldChannels) {
+                Assertions.assertTrue(channel.isShutdown());
+            }
             for (BackendServiceProxy shard : shards) {
                 Map<TNetworkAddress, Object> serviceMap = Deencapsulation.getField(shard, "serviceMap");
-                Assertions.assertFalse(serviceMap.containsKey(be0));
-                Assertions.assertTrue(serviceMap.containsKey(be1));
+                Assertions.assertFalse(serviceMap.containsKey(stale));
+                Assertions.assertTrue(serviceMap.containsKey(fresh));
+                Assertions.assertTrue(serviceMap.containsKey(other));
             }
         } finally {
-            // The shards are process-wide: leave them as they were.
-            BackendServiceProxy.removeChannels("be-0.be.test");
-            BackendServiceProxy.removeChannels("be-1.be.test");
+            BackendServiceProxy.removeChannels(host, "10.0.0.1");
+            BackendServiceProxy.removeChannels(host, "10.0.0.2");
+            BackendServiceProxy.removeChannels(other.hostname, "10.0.0.1");
         }
     }
 

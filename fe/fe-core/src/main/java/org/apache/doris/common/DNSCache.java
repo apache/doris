@@ -27,6 +27,7 @@ import java.net.InetAddress;
 import java.net.UnknownHostException;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ScheduledExecutorService;
@@ -62,6 +63,7 @@ public class DNSCache {
     private final ConcurrentHashMap<String, Long> lastOnDemandRefreshMs = new ConcurrentHashMap<>();
     // hostname -> lock that orders the lookups and cache updates of that host
     private final ConcurrentHashMap<String, Object> updateLocks = new ConcurrentHashMap<>();
+    private final Set<String> pendingRefreshes = ConcurrentHashMap.newKeySet();
     private final List<AddressChangeListener> listeners = new CopyOnWriteArrayList<>();
     private final ScheduledExecutorService executor = ThreadPoolManager.newDaemonScheduledThreadPool(1,
             "dns_cache_pool", true);
@@ -89,7 +91,14 @@ public class DNSCache {
      * @return The IP address for the given hostname.
      */
     public String get(String hostname) {
-        return cache.computeIfAbsent(hostname, this::resolveHostname);
+        String ip = cache.get(hostname);
+        if (ip != null) {
+            return ip;
+        }
+        // A first lookup can race a refresh triggered by follower replay.
+        synchronized (updateLocks.computeIfAbsent(hostname, host -> new Object())) {
+            return cache.computeIfAbsent(hostname, this::resolveHostname);
+        }
     }
 
     /**
@@ -99,16 +108,21 @@ public class DNSCache {
      * The lookup blocks the caller, so RPC paths use {@link #refreshAsync(String)}.
      */
     public String refreshNow(String hostname) {
-        if (claimOnDemandRefresh(hostname)) {
-            update(hostname);
-        }
+        update(hostname, true);
         return get(hostname);
     }
 
     /** Same as {@link #refreshNow(String)}, but the lookup runs on the cache's own thread. */
     public void refreshAsync(String hostname) {
-        if (claimOnDemandRefresh(hostname)) {
-            executor.execute(() -> update(hostname));
+        // Keep one job per host, including while the resolver is blocked.
+        if (pendingRefreshes.add(hostname)) {
+            executor.execute(() -> {
+                try {
+                    update(hostname, true);
+                } finally {
+                    pendingRefreshes.remove(hostname);
+                }
+            });
         }
     }
 
@@ -124,19 +138,6 @@ public class DNSCache {
                     e);
             return null;
         }
-    }
-
-    private boolean claimOnDemandRefresh(String hostname) {
-        long now = System.currentTimeMillis();
-        boolean[] claimed = {false};
-        lastOnDemandRefreshMs.compute(hostname, (host, last) -> {
-            if (last != null && now - last < MIN_ON_DEMAND_REFRESH_INTERVAL_MS) {
-                return last;
-            }
-            claimed[0] = true;
-            return now;
-        });
-        return claimed[0];
     }
 
     /**
@@ -179,13 +180,24 @@ public class DNSCache {
      * so that connections to the old IP are dropped. Updates of one host are ordered, so that a slow lookup that
      * finishes late cannot put back an IP that a newer lookup already replaced.
      */
-    private void update(String hostname) {
-        String oldIp;
-        String newIp;
+    private void update(String hostname, boolean onDemand) {
         synchronized (updateLocks.computeIfAbsent(hostname, host -> new Object())) {
-            newIp = resolveHostname(hostname);
-            oldIp = cache.put(hostname, newIp);
+            if (onDemand) {
+                long now = System.currentTimeMillis();
+                Long last = lastOnDemandRefreshMs.get(hostname);
+                if (last != null && now - last < MIN_ON_DEMAND_REFRESH_INTERVAL_MS) {
+                    return;
+                }
+                lastOnDemandRefreshMs.put(hostname, now);
+            }
+            String newIp = resolveHostname(hostname);
+            String oldIp = cache.put(hostname, newIp);
+            // Deliver transitions in order. The listener only starts shutdown and never waits for RPCs.
+            notifyAddressChange(hostname, oldIp, newIp);
         }
+    }
+
+    private void notifyAddressChange(String hostname, String oldIp, String newIp) {
         if (newIp.equals(oldIp) || (oldIp == null && newIp.isEmpty())) {
             return;
         }
@@ -211,7 +223,7 @@ public class DNSCache {
      */
     private void refresh() {
         for (String hostname : cache.keySet()) {
-            update(hostname);
+            update(hostname, false);
         }
     }
 }

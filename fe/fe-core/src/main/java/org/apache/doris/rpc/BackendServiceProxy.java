@@ -19,6 +19,7 @@ package org.apache.doris.rpc;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.DNSCache;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.datasource.InternalCatalog;
@@ -181,30 +182,26 @@ public class BackendServiceProxy {
         }
     }
 
-    /**
-     * Close the channels to hostname in every proxy shard, so that the next RPC to it dials the IP that DNSCache
-     * holds now. Used when the IP of the host changed or a new BE process started there; a channel left in another
-     * shard would keep dialing the old IP until an RPC happens to use it.
-     */
-    public static void removeChannels(String hostname) {
+    /** Retire only channels still dialing the old IP. A query may already have installed a replacement. */
+    public static void removeChannels(String hostname, String oldIp) {
         int removed = 0;
         for (BackendServiceProxy proxy : Holder.proxies) {
-            removed += proxy.removeChannelsTo(hostname);
+            removed += proxy.removeChannelsTo(hostname, oldIp);
         }
         for (BackendServiceProxy proxy : Holder.remoteProxies) {
-            removed += proxy.removeChannelsTo(hostname);
+            removed += proxy.removeChannelsTo(hostname, oldIp);
         }
         if (removed > 0) {
-            LOG.info("removed {} channels to {}", removed, hostname);
+            LOG.info("Removed stale channels, host={}, oldIp={}, count={}", hostname, oldIp, removed);
         }
     }
 
-    private int removeChannelsTo(String hostname) {
+    private int removeChannelsTo(String hostname, String oldIp) {
         List<BackendServiceClient> removed = new ArrayList<>();
         lock.lock();
         try {
             serviceMap.entrySet().removeIf(entry -> {
-                if (!entry.getKey().hostname.equals(hostname)) {
+                if (!entry.getKey().hostname.equals(hostname) || !entry.getValue().realIp.equals(oldIp)) {
                     return false;
                 }
                 removed.add(entry.getValue().client);
@@ -213,10 +210,7 @@ public class BackendServiceProxy {
         } finally {
             lock.unlock();
         }
-        // shutdown() waits for the calls in flight; the caller (a heartbeat or the DNS cache thread) must not.
-        for (BackendServiceClient client : removed) {
-            grpcThreadPool.execute(client::shutdown);
-        }
+        removed.forEach(BackendServiceClient::shutdownAsync);
         return removed.size();
     }
 
@@ -227,7 +221,8 @@ public class BackendServiceProxy {
     }
 
     private BackendServiceClient getProxy(TNetworkAddress address) throws UnknownHostException {
-        String realIp = Env.getCurrentEnv().getDnsCache().get(address.hostname);
+        DNSCache dnsCache = Env.getCurrentEnv().getDnsCache();
+        String realIp = dnsCache.get(address.hostname);
 
         // Check if DNS resolution failed (returns empty string)
         if (realIp.isEmpty() && Config.enable_fqdn_mode) {
@@ -247,6 +242,9 @@ public class BackendServiceProxy {
         BackendServiceClient removedClient = null;
         lock.lock();
         try {
+            // The IP may have changed while waiting for the shard lock. The first get populated
+            // the cache, so this read never resolves a name under the lock.
+            realIp = dnsCache.get(address.hostname);
             serviceClientExtIp = serviceMap.get(address);
             if (serviceClientExtIp != null && !serviceClientExtIp.realIp.equals(realIp)) {
                 LOG.warn("Cached ip changed, before ip: {}, curIp: {}", serviceClientExtIp.realIp, realIp);

@@ -232,14 +232,10 @@ public:
                 return stub_ptr;
             }
             // IP changed or client unhealthy, need to remove old entry
-            if (need_remove) {
+            if (channel_failed) {
+                erase(host, port, purpose);
+            } else if (need_remove) {
                 stub_map.erase(host_port);
-            }
-            if (channel_failed && dns_cache != nullptr) {
-                // The peer may have come back under a new IP (a recreated Pod keeps its hostname).
-                // The lookup runs in the background, so this rebuild may still dial the cached IP;
-                // a later one picks up the new IP once the lookup finishes.
-                dns_cache->refresh_async(host);
             }
         }
 
@@ -332,6 +328,11 @@ public:
         std::string host_port = fmt::format("{}:{}", host, port);
         auto& stub_map =
                 purpose == client::RpcPurpose::EXTERNAL_SERVICE ? _external_stub_map : _stub_map;
+        // Tablet writers and the fragment manager evict a failed peer directly after a
+        // failed handshake. The next get_client() misses the stub and cannot see its failure.
+        if (auto* dns_cache = ExecEnv::GetInstance()->dns_cache()) {
+            dns_cache->refresh_async(host);
+        }
         return stub_map.erase(host_port);
     }
 

@@ -21,8 +21,13 @@
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 
+#include <utility>
+
 #include "common/metrics/doris_metrics.h"
 #include "gtest/gtest_pred_impl.h"
+#include "runtime/exec_env.h"
+#include "util/defer_op.h"
+#include "util/dns_cache.h"
 
 namespace doris {
 
@@ -59,6 +64,31 @@ TEST_F(BrpcClientCacheTest, normal) {
     address.port = 123;
     auto stub3 = cache.get_client(address);
     EXPECT_EQ(stub1, stub3);
+}
+
+TEST_F(BrpcClientCacheTest, FailedHandshakeEvictionRefreshesHostname) {
+    std::string ip = "127.0.0.1";
+    DNSCache dns([&](const std::string&, std::string& out, bool, int* error) {
+        out = ip;
+        *error = 0;
+        return Status::OK();
+    });
+    auto* env = ExecEnv::GetInstance();
+    auto* previous_dns = std::exchange(env->_dns_cache, &dns);
+    Defer restore_dns {[&] { env->_dns_cache = previous_dns; }};
+
+    BrpcClientCache<PBackendService_Stub> cache;
+    const std::string host = "be-0.be.test";
+    ASSERT_NE(nullptr, cache.get_client(host, 8060));
+    ip = "127.0.0.2";
+    // VNodeChannel::open_wait evicts the failed stub before the next load.
+    ASSERT_EQ(1U, cache.erase(host, 8060));
+    ASSERT_EQ(1U, dns.pending_refresh_size_for_test());
+    dns.refresh_pending_for_test();
+    ASSERT_NE(nullptr, cache.get_client(host, 8060));
+    std::string resolved;
+    ASSERT_TRUE(dns.get(host, &resolved).ok());
+    EXPECT_EQ(ip, resolved);
 }
 
 TEST_F(BrpcClientCacheTest, invalid) {

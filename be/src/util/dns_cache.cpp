@@ -409,8 +409,13 @@ void DNSCache::_refresh_pending() {
 }
 
 void DNSCache::_refresh_cache() {
-    auto next_refresh = std::chrono::steady_clock::now() +
-                        std::chrono::seconds(config::dns_cache_refresh_interval_seconds);
+    auto next_deadline = [] {
+        // set_config can roll back the proposed interval if persistence fails.
+        std::lock_guard<std::mutex> lock(*config::get_mutable_string_config_lock());
+        return std::chrono::steady_clock::now() +
+               std::chrono::seconds(config::dns_cache_refresh_interval_seconds);
+    };
+    auto next_refresh = next_deadline();
     while (!stop_refresh) {
         {
             std::unique_lock<std::mutex> lk(_cv_mutex);
@@ -425,8 +430,7 @@ void DNSCache::_refresh_cache() {
         _refresh_pending();
         if (std::chrono::steady_clock::now() >= next_refresh) {
             _refresh_once();
-            next_refresh = std::chrono::steady_clock::now() +
-                           std::chrono::seconds(config::dns_cache_refresh_interval_seconds);
+            next_refresh = next_deadline();
         }
     }
 }

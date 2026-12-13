@@ -31,7 +31,6 @@ import org.apache.doris.common.util.HttpURLUtil;
 import org.apache.doris.common.util.MasterDaemon;
 import org.apache.doris.persist.HbPackage;
 import org.apache.doris.resource.Tag;
-import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FeDiskInfo;
 import org.apache.doris.service.FrontendOptions;
@@ -254,7 +253,17 @@ public class HeartbeatMgr extends MasterDaemon {
                     long oldStartTime = be.getLastStartTime();
                     boolean wasAlive = be.isAlive();
                     boolean isChanged = be.handleHbResponse(hbResponse, isReplay);
-                    dropStaleBackendAddress(be, oldStartTime, wasAlive);
+                    if (!Env.isCheckpointThread()) {
+                        // A successful retry can reach a new process without a BAD heartbeat.
+                        boolean restarted = oldStartTime > 0 && be.getLastStartTime() != oldStartTime;
+                        if (restarted || hbResponse.getStatus() != HbStatus.OK) {
+                            ClientPool.backendPool.clearPool(new TNetworkAddress(be.getHost(), be.getBePort()));
+                        }
+                        // Serving followers replay heartbeats but never send their own.
+                        if (Config.enable_fqdn_mode && (restarted || wasAlive != be.isAlive())) {
+                            Env.getCurrentEnv().getDnsCache().refreshAsync(be.getHost());
+                        }
+                    }
                     if (DebugPointUtil.isEnable("HeartbeatMgr.abortTxnWhenCoordinateBeDown")) {
                         submitAbortTxnTaskByExecutor(() -> Env.getCurrentGlobalTransactionMgr()
                                     .abortTxnWhenCoordinateBeDown(be.getId(), be.getHost(), 100), "down");
@@ -274,8 +283,6 @@ public class HeartbeatMgr extends MasterDaemon {
                                     "restart");
                         }
                     } else {
-                        // invalid all connections cached in ClientPool
-                        ClientPool.backendPool.clearPool(new TNetworkAddress(be.getHost(), be.getBePort()));
                         long lostTimeMs = System.currentTimeMillis() - be.getLastUpdateMs();
                         long timeoutMs = Config.abort_txn_after_lost_heartbeat_time_second * 1000L;
                         boolean nonNormalCloudCluster = Config.isCloudMode()
@@ -615,23 +622,6 @@ public class HeartbeatMgr extends MasterDaemon {
                     ClientPool.brokerPool.invalidateObject(addr, client);
                 }
             }
-        }
-    }
-
-    /**
-     * A new BE process, or a BE that died or came back, may sit behind a new IP. Drop what still points at the
-     * previous one. Runs for heartbeats on the master and for their replay on the other FEs.
-     */
-    private static void dropStaleBackendAddress(Backend be, long oldStartTime, boolean wasAlive) {
-        boolean restarted = oldStartTime > 0 && be.getLastStartTime() != oldStartTime;
-        if (restarted) {
-            // Channels to the previous process are broken even when its IP did not change.
-            BackendServiceProxy.removeChannels(be.getHost());
-        }
-        if (Config.enable_fqdn_mode && (restarted || wasAlive != be.isAlive())) {
-            // Only the master sends heartbeats, and it looks a dead BE up again before each one. The other FEs
-            // coordinate queries too, with their own DNSCache: this is their prompt to look the BE up again.
-            Env.getCurrentEnv().getDnsCache().refreshAsync(be.getHost());
         }
     }
 

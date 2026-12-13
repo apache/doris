@@ -23,6 +23,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -34,6 +35,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -437,6 +439,26 @@ public class DNSCacheTest {
         refreshMethod.setAccessible(true);
         refreshMethod.invoke(dnsCache);
         Assertions.assertEquals(Collections.singletonList("be-0.be.test 10.0.0.1 10.0.0.2"), changes);
+    }
+
+    @Test
+    public void testQueuedRefreshIsCoalescedAndRateLimitedAtExecution() throws Exception {
+        String host = "be-0.be.test";
+        ScheduledThreadPoolExecutor executor = Mockito.mock(ScheduledThreadPoolExecutor.class);
+        try (MockedStatic<ThreadPoolManager> pools = Mockito.mockStatic(ThreadPoolManager.class)) {
+            pools.when(() -> ThreadPoolManager.newDaemonScheduledThreadPool(1, "dns_cache_pool", true))
+                    .thenReturn(executor);
+            DNSCache cache = new DNSCache();
+            netUtilsMockedStatic.when(() -> NetUtils.getIpByHost(host, 0)).thenReturn("10.0.0.2");
+            cache.refreshAsync(host);
+            cache.refreshAsync(host);
+            ArgumentCaptor<Runnable> queued = ArgumentCaptor.forClass(Runnable.class);
+            Mockito.verify(executor).execute(queued.capture());
+            // A heartbeat can refresh immediately even if the worker is busy with a different host.
+            Assertions.assertEquals("10.0.0.2", cache.refreshNow(host));
+            queued.getValue().run();
+            netUtilsMockedStatic.verify(() -> NetUtils.getIpByHost(host, 0), Mockito.times(1));
+        }
     }
 
     /**
