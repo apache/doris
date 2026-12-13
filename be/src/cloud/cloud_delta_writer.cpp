@@ -86,7 +86,8 @@ Status CloudDeltaWriter::write(const Block* block, const DorisVector<uint32_t>& 
     CHECK(_is_init || _is_cancelled);
     {
         SCOPED_TIMER(_wait_flush_limit_timer);
-        while (_memtable_writer->flush_running_count() >= config::memtable_flush_running_count_limit) {
+        while (_memtable_writer->flush_running_count() >=
+               config::memtable_flush_running_count_limit) {
             RETURN_IF_ERROR(_get_load_cancel_status());
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
