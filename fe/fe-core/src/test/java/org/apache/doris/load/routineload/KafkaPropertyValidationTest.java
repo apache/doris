@@ -35,6 +35,8 @@ import org.apache.doris.persist.AlterRoutineLoadJobOperationLog;
 import org.apache.doris.persist.EditLog;
 import org.apache.doris.qe.OriginStatement;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
@@ -49,11 +51,11 @@ import java.util.Map;
 import java.util.Optional;
 
 public class KafkaPropertyValidationTest {
-    private static final List<String> DEFAULT_BLOCKED_KEYS = List.of(
+    private static final List<String> DEFAULT_BLOCKED_KEYS = ImmutableList.of(
             "sasl.kerberos.kinit.cmd", "sasl.kerberos.keytab", "plugin.library.paths", "ssl.engine.location");
 
     private Map<String, String> alterKafkaProperty(String key, String value) throws UserException {
-        KafkaDataSourceProperties data = new KafkaDataSourceProperties(Map.of("property." + key, value));
+        KafkaDataSourceProperties data = new KafkaDataSourceProperties(ImmutableMap.of("property." + key, value));
         data.setAlter(true);
         data.setTimezone("UTC");
         data.analyze();
@@ -63,7 +65,7 @@ public class KafkaPropertyValidationTest {
         Deencapsulation.setField(job, "state", RoutineLoadJob.JobState.PAUSED);
         AlterRoutineLoadCommand command = Mockito.mock(AlterRoutineLoadCommand.class);
         Mockito.when(command.getDataSourceProperties()).thenReturn(data);
-        Mockito.when(command.getAnalyzedJobProperties()).thenReturn(Map.of());
+        Mockito.when(command.getAnalyzedJobProperties()).thenReturn(ImmutableMap.of());
         Env env = Mockito.mock(Env.class);
         try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
             envStatic.when(Env::getCurrentEnv).thenReturn(env);
@@ -76,7 +78,7 @@ public class KafkaPropertyValidationTest {
     @Test
     public void testDefaultBlacklist() throws Exception {
         for (String key : DEFAULT_BLOCKED_KEYS) {
-            for (String suffix : List.of("", "\0suffix")) {
+            for (String suffix : ImmutableList.of("", "\0suffix")) {
                 AnalysisException error = Assertions.assertThrows(AnalysisException.class,
                         () -> alterKafkaProperty(key + suffix, "unused"));
                 Assertions.assertTrue(error.getMessage().contains("Kafka property '" + key + "'"));
@@ -132,7 +134,7 @@ public class KafkaPropertyValidationTest {
             Mockito.when(table.getName()).thenReturn("test_table");
 
             String key = "plugin.library.paths";
-            for (boolean fromCreate : List.of(true, false)) {
+            for (boolean fromCreate : ImmutableList.of(true, false)) {
                 KafkaRoutineLoadJob job = new KafkaRoutineLoadJob(1L, "test_job", 1L, 2L,
                         "127.0.0.1:9092", "test_topic", UserIdentity.ADMIN);
                 String sql = "CREATE ROUTINE LOAD test_db.test_job ON test_table COLUMNS(id) "
@@ -144,7 +146,7 @@ public class KafkaPropertyValidationTest {
                         : RoutineLoadJob.JobState.PAUSED;
                 Deencapsulation.setField(job, "state", initialState);
                 if (fromCreate) {
-                    Deencapsulation.setField(job, "customProperties", Map.of(key, "unused"));
+                    Deencapsulation.setField(job, "customProperties", ImmutableMap.of(key, "unused"));
                 } else {
                     Deencapsulation.setField(job, "pauseReason",
                             new ErrorReason(InternalErrorCode.PARTITIONS_ERR, "previous pause"));
@@ -157,17 +159,18 @@ public class KafkaPropertyValidationTest {
                 Assertions.assertEquals("id", restored.getColumnExprDescs().descs.get(0).getColumnName());
 
                 if (!fromCreate) {
-                    KafkaDataSourceProperties historical = new KafkaDataSourceProperties(Map.of("property." + key,
-                            "unused"));
-                    Deencapsulation.setField(historical, "customKafkaProperties", Map.of(key, "unused"));
-                    restored.replayModifyProperties(new AlterRoutineLoadJobOperationLog(1L, Map.of(), historical));
+                    KafkaDataSourceProperties historical = new KafkaDataSourceProperties(
+                            ImmutableMap.of("property." + key, "unused"));
+                    Deencapsulation.setField(historical, "customKafkaProperties", ImmutableMap.of(key, "unused"));
+                    restored.replayModifyProperties(
+                            new AlterRoutineLoadJobOperationLog(1L, ImmutableMap.of(), historical));
                     Assertions.assertEquals("previous pause", restored.getPauseReason().getMsg());
                     restored.updateState(RoutineLoadJob.JobState.NEED_SCHEDULE, null, false);
                     Assertions.assertEquals(RoutineLoadJob.JobState.NEED_SCHEDULE, restored.getState());
                 }
                 Assertions.assertEquals("unused", restored.getCustomProperties().get("property." + key));
                 KafkaProgress progress = (KafkaProgress) restored.getProgress();
-                Assertions.assertEquals(Map.of(0, 42L), progress.getOffsetByPartition());
+                Assertions.assertEquals(ImmutableMap.of(0, 42L), progress.getOffsetByPartition());
             }
         }
     }
