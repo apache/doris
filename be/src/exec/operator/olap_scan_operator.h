@@ -22,6 +22,7 @@
 #include <shared_mutex>
 #include <string>
 #include <unordered_set>
+#include <utility>
 
 #include "cloud/cloud_tablet.h"
 #include "common/status.h"
@@ -140,7 +141,24 @@ private:
     // Whether each segment should be scanned by a scanner of its own.
     bool _use_scan_parallelism_by_per_segment();
 
-    Status _build_key_ranges_and_filters();
+    struct StringPrefixRange {
+        std::string lower;
+        std::string upper;
+        // Exact VARCHAR prefix conjuncts parked out of _conjuncts before normal predicate
+        // dispatch. Cleared when _build_key_ranges_and_filters proves scan keys capture
+        // [lower, upper) exactly; otherwise dispatched through the normal pushdown path.
+        VExprContextSPtrs deferred_exact_conjuncts;
+    };
+    using StringPrefixRanges = phmap::flat_hash_map<int, StringPrefixRange>;
+
+    Status _try_extract_string_prefix(VExprContext* conjunct, int* slot_id, std::string* lower,
+                                      std::string* upper, bool* is_exact, bool* extracted);
+
+    Status _collect_string_prefix_ranges(StringPrefixRanges* prefix_ranges);
+
+    Status _build_key_ranges_and_filters(StringPrefixRanges* prefix_ranges = nullptr);
+
+    Status _dispatch_deferred_conjuncts(RuntimeState* state, StringPrefixRanges* prefix_ranges);
 
     bool _is_tablet_pruned_by_runtime_filter(int64_t partition_id, int32_t bucket_seq,
                                              int32_t bucket_num) const;

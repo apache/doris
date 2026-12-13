@@ -53,6 +53,7 @@
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/function/string_hex_util.h"
 #include "util/string_search.hpp"
+#include "util/string_util.h"
 #include "util/url_coding.h"
 #include "util/utf8_check.h"
 
@@ -1470,7 +1471,7 @@ public:
         if (zone_map.max_value < lower) {
             return ZoneMapFilterResult::kNoMatch;
         }
-        auto upper_prefix = _next_prefix_for_starts_with_zonemap(prefix);
+        auto upper_prefix = next_lexicographic_prefix(prefix);
         if (upper_prefix.has_value() &&
             !(zone_map.min_value < Field::create_field<TYPE_STRING>(*upper_prefix))) {
             return ZoneMapFilterResult::kNoMatch;
@@ -1499,24 +1500,6 @@ public:
 
         const auto prefix = slot_literal->literal.as_string_view();
         return !prefix.empty();
-    }
-
-private:
-    static std::optional<std::string> _next_prefix_for_starts_with_zonemap(
-            std::string_view prefix) {
-        // ZoneMap string bounds are compared by bytewise Field ordering. For starts_with(s, p),
-        // the safe upper bound is the next byte string after p: p <= s < next_prefix(p).
-        // For example, starts_with(s, "ab") can use the range "ab" <= s < "ac".
-        std::string upper(prefix);
-        for (auto i = static_cast<int64_t>(upper.size()) - 1; i >= 0; --i) {
-            auto byte = static_cast<unsigned char>(upper[i]);
-            if (byte != std::numeric_limits<unsigned char>::max()) {
-                upper[i] = static_cast<char>(byte + 1);
-                upper.resize(i + 1);
-                return upper;
-            }
-        }
-        return std::nullopt;
     }
 };
 
