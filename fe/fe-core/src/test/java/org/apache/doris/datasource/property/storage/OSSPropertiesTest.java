@@ -20,6 +20,7 @@ package org.apache.doris.datasource.property.storage;
 import org.apache.doris.common.ExceptionChecker;
 import org.apache.doris.common.UserException;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -38,7 +39,7 @@ public class OSSPropertiesTest {
     @Test
     void bind_preservesExplicitStorageGateway() {
         String gateway = "https://oss-gateway.example.com:8443";
-        OSSProperties props = OSSProperties.of(Map.of(
+        OSSProperties props = OSSProperties.of(ImmutableMap.of(
                 "s3.endpoint", gateway, "s3.region", "cn-beijing"));
         Assertions.assertEquals(gateway, props.getEndpoint());
         Assertions.assertEquals(gateway, props.hadoopStorageConfig.get("fs.oss.endpoint"));
@@ -47,7 +48,7 @@ public class OSSPropertiesTest {
     @Test
     void bind_usesDlfRegionForExplicitGateway() {
         String gateway = "https://oss-gateway.example.com:8443";
-        OSSProperties props = OSSProperties.of(Map.of(
+        OSSProperties props = OSSProperties.of(ImmutableMap.of(
                 "fs.oss.endpoint", gateway, "dlf.endpoint", "dlf.cn-beijing.aliyuncs.com"));
         Assertions.assertEquals(gateway, props.getEndpoint());
         Assertions.assertEquals("cn-beijing", props.getRegion());
@@ -56,7 +57,7 @@ public class OSSPropertiesTest {
     @Test
     void bind_preservesExplicitAliyunS3Endpoint() {
         String endpoint = "s3.cn-beijing.aliyuncs.com";
-        OSSProperties props = OSSProperties.of(Map.of(
+        OSSProperties props = OSSProperties.of(ImmutableMap.of(
                 "s3.endpoint", endpoint, "s3.region", "cn-beijing"));
         Assertions.assertEquals(endpoint, props.getEndpoint());
         Assertions.assertEquals(endpoint, props.hadoopStorageConfig.get("fs.oss.endpoint"));
@@ -64,7 +65,7 @@ public class OSSPropertiesTest {
 
     @Test
     void uriPlusDlfEndpoint_usesStorageHostAndRegionFromUri() {
-        OSSProperties properties = OSSProperties.of(Map.of(
+        OSSProperties properties = OSSProperties.of(ImmutableMap.of(
                 "uri", "https://mybucket.oss-cn-hangzhou.aliyuncs.com/data/file.csv",
                 "dlf.endpoint", "dlf.cn-beijing.aliyuncs.com"));
 

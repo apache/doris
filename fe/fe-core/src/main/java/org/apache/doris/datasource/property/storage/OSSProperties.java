@@ -271,7 +271,7 @@ public class OSSProperties extends AbstractS3CompatibleProperties {
         super.setEndpointIfPossible();
         if (StringUtils.isBlank(region)) {
             region = extractRegion(ENDPOINT_PATTERN, StringUtils.defaultString(endpoint))
-                    .or(() -> extractRegion(ENDPOINT_PATTERN, dlfEndpoint)).orElse("");
+                    .orElseGet(() -> extractRegion(ENDPOINT_PATTERN, dlfEndpoint).orElse(""));
         }
         boolean standardEndpoint = STANDARD_ENDPOINT_PATTERN.matcher(StringUtils.defaultString(endpoint)).matches();
         boolean metadataEndpoint = !standardEndpoint && StringUtils.isNotBlank(endpoint)
