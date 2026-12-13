@@ -142,28 +142,27 @@ public class KafkaPropertyValidationTest {
                         + (fromCreate ? ", \"property.plugin.library.paths\" = \"unused\"" : "") + ")";
                 job.setOrigStmt(new OriginStatement(sql, 0));
                 ((KafkaProgress) job.getProgress()).addPartitionOffset(Pair.of(0, 42L));
-                RoutineLoadJob.JobState initialState = fromCreate ? RoutineLoadJob.JobState.RUNNING
-                        : RoutineLoadJob.JobState.PAUSED;
-                Deencapsulation.setField(job, "state", initialState);
+                job.updateState(RoutineLoadJob.JobState.RUNNING, null, true);
                 if (fromCreate) {
                     Deencapsulation.setField(job, "customProperties", ImmutableMap.of(key, "unused"));
-                } else {
-                    Deencapsulation.setField(job, "pauseReason",
-                            new ErrorReason(InternalErrorCode.PARTITIONS_ERR, "previous pause"));
                 }
                 ByteArrayOutputStream image = new ByteArrayOutputStream();
                 job.write(new DataOutputStream(image));
                 KafkaRoutineLoadJob restored = (KafkaRoutineLoadJob) RoutineLoadJob.read(
                         new DataInputStream(new ByteArrayInputStream(image.toByteArray())));
-                Assertions.assertEquals(initialState, restored.getState());
+                Assertions.assertEquals(RoutineLoadJob.JobState.RUNNING, restored.getState());
                 Assertions.assertEquals("id", restored.getColumnExprDescs().descs.get(0).getColumnName());
 
                 if (!fromCreate) {
+                    // The 4.2 job image omits the pause reason. Replay PAUSE before the historical ALTER.
+                    restored.updateState(RoutineLoadJob.JobState.PAUSED,
+                            new ErrorReason(InternalErrorCode.PARTITIONS_ERR, "previous pause"), true);
                     KafkaDataSourceProperties historical = new KafkaDataSourceProperties(
                             ImmutableMap.of("property." + key, "unused"));
                     Deencapsulation.setField(historical, "customKafkaProperties", ImmutableMap.of(key, "unused"));
                     restored.replayModifyProperties(
                             new AlterRoutineLoadJobOperationLog(1L, ImmutableMap.of(), historical));
+                    Assertions.assertEquals(RoutineLoadJob.JobState.PAUSED, restored.getState());
                     Assertions.assertEquals("previous pause", restored.getPauseReason().getMsg());
                     restored.updateState(RoutineLoadJob.JobState.NEED_SCHEDULE, null, false);
                     Assertions.assertEquals(RoutineLoadJob.JobState.NEED_SCHEDULE, restored.getState());
