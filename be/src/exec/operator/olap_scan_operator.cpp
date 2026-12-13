@@ -25,18 +25,23 @@
 #include <optional>
 #include <set>
 #include <shared_mutex>
+#include <string_view>
+#include <type_traits>
 
 #include "cloud/cloud_meta_mgr.h"
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/cloud_tablet.h"
 #include "cloud/cloud_tablet_hotspot.h"
 #include "cloud/config.h"
+#include "core/data_type/primitive_type.h"
+#include "core/type_limit.h"
 #include "exec/operator/scan_operator.h"
 #include "exec/runtime_filter/runtime_filter_consumer_helper.h"
 #include "exec/scan/olap_scanner.h"
 #include "exec/scan/parallel_scanner_builder.h"
 #include "exec/scan/scan_key_bucket_pruner.h"
 #include "exprs/function/in.h"
+#include "exprs/function/like.h"
 #include "exprs/hybrid_set.h"
 #include "exprs/score_runtime.h"
 #include "exprs/vectorized_fn_call.h"
@@ -44,6 +49,7 @@
 #include "exprs/vexpr_context.h"
 #include "exprs/virtual_slot_ref.h"
 #include "exprs/vslot_ref.h"
+#include "gen_cpp/Types_types.h"
 #include "io/cache/block_file_cache_profile.h"
 #include "runtime/query_cache/query_cache.h"
 #include "runtime/runtime_profile.h"
@@ -54,9 +60,82 @@
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_manager.h"
 #include "storage/utils.h"
+#include "util/string_util.h"
 #include "util/to_string.h"
 
 namespace doris {
+namespace {
+// Cap each extracted literal prefix to 128 bytes (covers UUIDs, URLs, long composite IDs while
+// bounding scan-key string copies). Longer prefixes truncate to a sound 128-byte necessary prefix.
+constexpr size_t kMaxStringPrefixBytes = 128;
+
+Status extract_conjunct_string_prefix(VExprContext* ctx, const VExprSPtr& root, bool is_like,
+                                      bool is_char, std::optional<std::string>* prefix,
+                                      bool* is_exact) {
+    *is_exact = false;
+    const auto& children = root->children();
+    if (!children[1]->is_constant() ||
+        !is_string_type(children[1]->data_type()->get_primitive_type())) {
+        return Status::OK();
+    }
+    std::shared_ptr<ConstantExprResult> constant;
+    RETURN_IF_ERROR(children[1]->get_const_col(ctx, &constant));
+    if (constant->column().is_null_at(0)) {
+        return Status::OK();
+    }
+    const auto value = constant->column().get_data_at(0);
+    if (value.empty()) {
+        return Status::OK();
+    }
+    if (!is_like) {
+        // CHAR strips trailing '\0' on read (strnlen), so logical CHAR values never contain '\0'.
+        if (is_char &&
+            std::string_view(value.data, value.size).find('\0') != std::string_view::npos) {
+            return Status::OK();
+        }
+        const size_t len = std::min<size_t>(value.size, kMaxStringPrefixBytes);
+        *prefix = std::string(value.data, len);
+        *is_exact = !is_char && value.size <= kMaxStringPrefixBytes;
+        return Status::OK();
+    }
+    bool like_exact = false;
+    *prefix = extract_like_literal_prefix(std::string_view(value.data, value.size),
+                                          kMaxStringPrefixBytes, &like_exact);
+    *is_exact = !is_char && like_exact;
+    return Status::OK();
+}
+
+template <PrimitiveType T>
+Status apply_string_prefix_range(OlapScanKeys& scan_keys, ColumnValueRange<T>& temp_range,
+                                 int32_t max_scan_key_num, const std::string& lower,
+                                 const std::string& upper, bool* exact_range, bool* eos,
+                                 bool* should_break, bool* stop_after_column,
+                                 bool* prefix_covered) {
+    *prefix_covered = false;
+    scan_keys.apply_fixed_value_budget(temp_range, max_scan_key_num, exact_range, should_break);
+    if (*should_break) {
+        return Status::OK();
+    }
+    if (temp_range.is_fixed_value_range()) {
+        // Keep the ordinary point count so prefix inference never alters downstream
+        // Cartesian-product budgets; short-circuit when no fixed value falls within [lower, upper).
+        const auto& values = temp_range.get_fixed_value_set();
+        const auto first = values.lower_bound(lower);
+        *eos = first == values.end() || *first >= upper;
+        *prefix_covered = !(*eos) && !temp_range.contain_null() && !values.empty() &&
+                          *values.begin() >= lower && *values.rbegin() < upper;
+        return Status::OK();
+    }
+    RETURN_IF_ERROR(temp_range.add_range(SQLFilterOp::FILTER_LARGER_OR_EQUAL, lower));
+    RETURN_IF_ERROR(temp_range.add_range(SQLFilterOp::FILTER_LESS, upper));
+    *eos = temp_range.is_empty_value_range();
+    *prefix_covered = !(*eos);
+    // add_range can collapse [abc, abc] into a single fixed point; encode that point in
+    // extend_scan_key first, then stop at this column like an ordinary scope range would.
+    *stop_after_column = temp_range.is_fixed_value_range();
+    return Status::OK();
+}
+} // namespace
 
 Status OlapScanLocalState::init(RuntimeState* state, LocalStateInfo& info) {
     const TOlapScanNode& olap_scan_node = _parent->cast<OlapScanOperatorX>()._olap_scan_node;
@@ -538,13 +617,210 @@ static Status validate_residual_scan_conjuncts(RuntimeState* state,
 
 Status OlapScanLocalState::_process_conjuncts(RuntimeState* state) {
     SCOPED_TIMER(_process_conjunct_timer);
+    // Collect necessary VARCHAR/CHAR prefix bounds from static LIKE / starts_with conjuncts
+    // before ScanLocalState::_process_conjuncts moves pushed LIKE filters to _stale_expr_ctxs.
+    // Exact VARCHAR prefix conjuncts are temporarily parked out of _conjuncts so they can be
+    // dropped cleanly if _scan_keys captures them exactly, or dispatched through the normal
+    // pushdown path otherwise.
+    StringPrefixRanges prefix_ranges;
+    if (state->enable_short_key_string_prefix_pruning()) {
+        RETURN_IF_ERROR(_collect_string_prefix_ranges(&prefix_ranges));
+    }
     RETURN_IF_ERROR(ScanLocalState::_process_conjuncts(state));
     if (ScanLocalState::_eos) {
         return Status::OK();
     }
     auto& p = _parent->cast<OlapScanOperatorX>();
     RETURN_IF_ERROR(validate_residual_scan_conjuncts(state, p._push_down_agg_type, _conjuncts));
-    RETURN_IF_ERROR(_build_key_ranges_and_filters());
+    RETURN_IF_ERROR(_build_key_ranges_and_filters(&prefix_ranges));
+    if (ScanLocalState::_eos) {
+        return Status::OK();
+    }
+    RETURN_IF_ERROR(_dispatch_deferred_conjuncts(state, &prefix_ranges));
+    return Status::OK();
+}
+
+Status OlapScanLocalState::_try_extract_string_prefix(VExprContext* conjunct, int* slot_id,
+                                                      std::string* lower, std::string* upper,
+                                                      bool* is_exact, bool* extracted) {
+    *extracted = false;
+    *is_exact = false;
+    if (!conjunct || !conjunct->root()) {
+        return Status::OK();
+    }
+    const auto& root = conjunct->root();
+    // Skip non-builtin UDFs, RF wrappers, and 3-arg LIKE ... ESCAPE.
+    if (root->is_rf_wrapper() || root->node_type() != TExprNodeType::FUNCTION_CALL ||
+        root->fn().binary_type != TFunctionBinaryType::BUILTIN) {
+        return Status::OK();
+    }
+    const auto& name = root->fn().name.function_name;
+    const bool is_like = (name == "like");
+    const auto& children = root->children();
+    if ((!is_like && name != "starts_with") || children.size() != 2 ||
+        children[0]->node_type() != TExprNodeType::SLOT_REF) {
+        return Status::OK();
+    }
+    auto& p = _parent->cast<OlapScanOperatorX>();
+    const auto& scan_node = p._olap_scan_node;
+    const auto* slot_ref = assert_cast<const VSlotRef*>(children[0].get());
+    const auto slot_it = p._slot_id_to_slot_desc.find(slot_ref->slot_id());
+    if (slot_it == p._slot_id_to_slot_desc.end()) {
+        return Status::OK();
+    }
+    const SlotDescriptor* slot = slot_it->second;
+    const PrimitiveType slot_type = slot->type()->get_primitive_type();
+    const bool is_char = (slot_type == TYPE_CHAR);
+    if (slot->get_virtual_column_expr() != nullptr || (slot_type != TYPE_VARCHAR && !is_char) ||
+        children[0]->data_type()->get_primitive_type() != slot_type ||
+        !can_push_down_column_predicate(slot)) {
+        return Status::OK();
+    }
+    // Only physical VARCHAR/CHAR sort keys are ordered bytewise on disk (CHAR pads with 0x00,
+    // preserving bytewise order for logical non-NUL strings); value columns are not sort keys.
+    const auto key_it = std::find(scan_node.key_column_name.begin(),
+                                  scan_node.key_column_name.end(), slot->col_name());
+    const TPrimitiveType::type expected_key_type =
+            is_char ? TPrimitiveType::CHAR : TPrimitiveType::VARCHAR;
+    if (key_it == scan_node.key_column_name.end() ||
+        scan_node.key_column_type[key_it - scan_node.key_column_name.begin()] !=
+                expected_key_type) {
+        return Status::OK();
+    }
+    std::optional<std::string> prefix;
+    RETURN_IF_ERROR(
+            extract_conjunct_string_prefix(conjunct, root, is_like, is_char, &prefix, is_exact));
+    if (!prefix) {
+        return Status::OK();
+    }
+    auto next_upper = next_lexicographic_prefix(*prefix);
+    // ColumnValueRange<TYPE_VARCHAR/TYPE_CHAR>::TYPE_MAX is the single byte 0xff, not infinity.
+    // An upper bound > 0xff (e.g. 0xff 0x61 -> 0xff 0x62) cannot be represented; 0xff is safe
+    // because the upper bound is exclusive (e.g. prefix 0xfe).
+    if (!next_upper || *next_upper > type_limit<std::string>::max()) {
+        return Status::OK();
+    }
+    *slot_id = slot->id();
+    *lower = std::move(*prefix);
+    *upper = std::move(*next_upper);
+    *extracted = true;
+    return Status::OK();
+}
+
+Status OlapScanLocalState::_collect_string_prefix_ranges(StringPrefixRanges* prefix_ranges) {
+    auto& p = _parent->cast<OlapScanOperatorX>();
+    const auto& scan_node = p._olap_scan_node;
+    // Aggregate fast paths can skip residual expression evaluation.
+    if (p._push_down_agg_type != TPushAggOp::NONE || scan_node.key_column_name.empty()) {
+        return Status::OK();
+    }
+    DORIS_CHECK(scan_node.key_column_type.size() == scan_node.key_column_name.size());
+    // Lazily verify that every scanned segment will execute lexical short-key seeks: MoW PK
+    // lookups encode markers/sequence columns, and legacy ZORDER / cluster-key segments skip
+    // _get_row_ranges_by_keys(). Queries without exact prefixes never run this check.
+    auto can_erase_exact = [&, cached = std::optional<bool>()]() mutable -> bool {
+        if (cached.has_value()) {
+            return *cached;
+        }
+        if ((scan_node.keyType == TKeysType::UNIQUE_KEYS &&
+             scan_node.__isset.enable_unique_key_merge_on_write &&
+             scan_node.enable_unique_key_merge_on_write) ||
+            (!_scan_ranges.empty() && !_prepared)) {
+            return cached.emplace(false);
+        }
+        auto is_lexical_short_key = [](const TabletSchemaSPtr& schema) {
+            return schema != nullptr && schema->sort_type() == SortType::LEXICAL &&
+                   schema->cluster_key_uids().empty();
+        };
+        const bool ok =
+                std::ranges::all_of(_tablets,
+                                    [&](const auto& t) {
+                                        return t.tablet &&
+                                               is_lexical_short_key(t.tablet->tablet_schema());
+                                    }) &&
+                std::ranges::all_of(_read_sources, [&](const auto& src) {
+                    return std::ranges::all_of(src.rs_splits, [&](const auto& split) {
+                        return split.rs_reader && split.rs_reader->rowset() &&
+                               is_lexical_short_key(split.rs_reader->rowset()->tablet_schema());
+                    });
+                });
+        return cached.emplace(ok);
+    };
+
+    for (auto conjunct_it = _conjuncts.begin(); conjunct_it != _conjuncts.end();) {
+        int slot_id = -1;
+        std::string lower;
+        std::string upper;
+        bool is_exact = false;
+        bool extracted = false;
+        RETURN_IF_ERROR(_try_extract_string_prefix(conjunct_it->get(), &slot_id, &lower, &upper,
+                                                   &is_exact, &extracted));
+        if (!extracted) {
+            ++conjunct_it;
+            continue;
+        }
+        auto it = prefix_ranges->find(slot_id);
+        if (it == prefix_ranges->end()) {
+            it = prefix_ranges
+                         ->emplace(slot_id, StringPrefixRange {.lower = std::move(lower),
+                                                               .upper = std::move(upper),
+                                                               .deferred_exact_conjuncts = {}})
+                         .first;
+        } else {
+            // Multiple prefix conjuncts on the same key tighten the interval; lower >= upper
+            // marks an unsatisfiable intersection handled in _build_key_ranges_and_filters.
+            auto& entry = it->second;
+            entry.lower = std::max(entry.lower, lower);
+            entry.upper = std::min(entry.upper, upper);
+        }
+        if (is_exact && can_erase_exact()) {
+            it->second.deferred_exact_conjuncts.emplace_back(std::move(*conjunct_it));
+            conjunct_it = _conjuncts.erase(conjunct_it);
+            continue;
+        }
+        ++conjunct_it;
+    }
+    return Status::OK();
+}
+
+Status OlapScanLocalState::_dispatch_deferred_conjuncts(RuntimeState* state,
+                                                        StringPrefixRanges* prefix_ranges) {
+    auto& p = _parent->cast<OlapScanOperatorX>();
+    bool appended_residual = false;
+    for (auto& [slot_id, entry] : *prefix_ranges) {
+        if (entry.deferred_exact_conjuncts.empty()) {
+            continue;
+        }
+        auto* slot = p._slot_id_to_slot_desc.at(slot_id);
+        for (auto& conjunct : entry.deferred_exact_conjuncts) {
+            PushDownType pdt = PushDownType::UNACCEPTABLE;
+            if (state->enable_function_pushdown()) {
+                RETURN_IF_ERROR(_normalize_function_filters(conjunct.get(), slot,
+                                                            _slot_id_to_predicates[slot_id], &pdt));
+            }
+            if (pdt == PushDownType::ACCEPTABLE) {
+                _stale_expr_ctxs.emplace_back(std::move(conjunct));
+            } else if (_should_push_down_common_expr(conjunct->root())) {
+                _common_expr_ctxs_push_down.emplace_back(std::move(conjunct));
+            } else {
+                _conjuncts.emplace_back(std::move(conjunct));
+                appended_residual = true;
+            }
+        }
+        entry.deferred_exact_conjuncts.clear();
+    }
+    if (appended_residual && state->enable_profile()) {
+        std::string message;
+        for (const auto& conjunct : _conjuncts) {
+            if (conjunct->root()) {
+                if (!message.empty()) {
+                    message += ", ";
+                }
+                message += conjunct->root()->debug_string();
+            }
+        }
+        custom_profile()->add_info_string("RemainedPredicates", message);
+    }
     return Status::OK();
 }
 
@@ -1342,8 +1618,19 @@ inline std::string push_down_agg_to_string(const TPushAggOp::type& op) {
 ///   - The fixed-value set exceeds max_scan_key_num (should_break or fall back to range)
 ///
 /// At the end, _scan_keys.get_key_range() converts these into OlapScanRange objects.
-Status OlapScanLocalState::_build_key_ranges_and_filters() {
+Status OlapScanLocalState::_build_key_ranges_and_filters(StringPrefixRanges* prefix_ranges) {
     auto& p = _parent->cast<OlapScanOperatorX>();
+    // Contradictory prefix bounds on any physical VARCHAR/CHAR key (e.g. starts_with(k, 'abc') AND
+    // starts_with(k, 'abd')) prove the scan is empty even if earlier key columns have no filter.
+    if (prefix_ranges != nullptr) {
+        for (const auto& [slot_id, bounds] : *prefix_ranges) {
+            if (bounds.lower >= bounds.upper) {
+                _eos = true;
+                _scan_dependency->set_ready();
+                return Status::OK();
+            }
+        }
+    }
     if (p._push_down_agg_type == TPushAggOp::NONE ||
         p._push_down_agg_type == TPushAggOp::COUNT_ON_INDEX) {
         const std::vector<std::string>& column_names = p._olap_scan_node.key_column_name;
@@ -1361,6 +1648,7 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
         bool should_break = false;
 
         bool eos = false;
+        bool seen_char_key = false;
         for (int column_index = 0; column_index < column_names.size() &&
                                    !_scan_keys.has_range_value() && !eos && !should_break;
              ++column_index) {
@@ -1378,6 +1666,7 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
 
             std::optional<int> key_to_erase;
             bool is_fixed_value_range = false;
+            bool erase_deferred_prefix = false;
 
             RETURN_IF_ERROR(std::visit(
                     [&](auto&& range) {
@@ -1385,21 +1674,44 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
                         // because extend_scan_key method may change the first parameter.
                         // but the original range may be converted to olap filters, if it's not a exact_range.
                         auto temp_range = range;
-                        if (range.get_fixed_value_size() <= p._max_pushdown_conditions_per_column) {
-                            RETURN_IF_ERROR(
-                                    _scan_keys.extend_scan_key(temp_range, p._max_scan_key_num,
-                                                               &exact_range, &eos, &should_break));
-                            if (exact_range) {
-                                key_to_erase = iter->first;
-                                is_fixed_value_range = range.is_fixed_value_range();
-                            }
-                        } else {
-                            // if exceed max_pushdown_conditions_per_column, use whole_value_rang instead
-                            // and will not erase from _slot_id_to_value_range, it must be not exact_range
+                        const bool within_column_budget = range.get_fixed_value_size() <=
+                                                          p._max_pushdown_conditions_per_column;
+                        if (!within_column_budget) {
+                            // If exceeding max_pushdown_conditions_per_column, fall back to a
+                            // whole range and keep the original column predicates intact.
                             temp_range.set_whole_value_range();
-                            RETURN_IF_ERROR(
-                                    _scan_keys.extend_scan_key(temp_range, p._max_scan_key_num,
-                                                               &exact_range, &eos, &should_break));
+                        }
+                        bool stop_after_column = false;
+                        bool prefix_covered = false;
+                        using RangeType = std::decay_t<decltype(range)>;
+                        if constexpr (std::is_same_v<RangeType, ColumnValueRange<TYPE_VARCHAR>> ||
+                                      std::is_same_v<RangeType, ColumnValueRange<TYPE_CHAR>>) {
+                            // A preceding CHAR key stops decoding at the first embedded NUL,
+                            // so distinct physical CHAR keys can compare equal during in-block
+                            // binary search and break compound order on subsequent keys.
+                            if (!seen_char_key && prefix_ranges != nullptr) {
+                                if (const auto prefix = prefix_ranges->find(iter->first);
+                                    prefix != prefix_ranges->end()) {
+                                    RETURN_IF_ERROR(apply_string_prefix_range(
+                                            _scan_keys, temp_range, p._max_scan_key_num,
+                                            prefix->second.lower, prefix->second.upper,
+                                            &exact_range, &eos, &should_break, &stop_after_column,
+                                            &prefix_covered));
+                                    if (eos || should_break) {
+                                        return Status::OK();
+                                    }
+                                }
+                            }
+                        }
+                        bool extend_should_break = false;
+                        RETURN_IF_ERROR(_scan_keys.extend_scan_key(temp_range, p._max_scan_key_num,
+                                                                   &exact_range, &eos,
+                                                                   &extend_should_break));
+                        should_break = extend_should_break || stop_after_column;
+                        if (within_column_budget && exact_range && !extend_should_break) {
+                            key_to_erase = iter->first;
+                            is_fixed_value_range = range.is_fixed_value_range();
+                            erase_deferred_prefix = prefix_covered;
                         }
                         return Status::OK();
                     },
@@ -1407,6 +1719,9 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
 
             // Perform the erase operation after the visit is complete, still under lock
             if (key_to_erase.has_value()) {
+                if (erase_deferred_prefix && prefix_ranges != nullptr) {
+                    prefix_ranges->at(*key_to_erase).deferred_exact_conjuncts.clear();
+                }
                 _slot_id_to_value_range.erase(*key_to_erase);
 
                 // Determine which predicates are subsumed by the scan key range and can
@@ -1467,6 +1782,7 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
                     _slot_id_to_predicates[*key_to_erase] = new_predicates;
                 }
             }
+            seen_char_key |= (column_types[column_index] == TPrimitiveType::CHAR);
             // lock is released here when it goes out of scope
         }
         if (eos) {

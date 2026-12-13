@@ -496,6 +496,9 @@ public class SessionVariable implements Serializable, Writable {
 
     public static final String ENABLE_SEGMENT_LIMIT_PUSHDOWN = "enable_segment_limit_pushdown";
 
+    public static final String ENABLE_SHORT_KEY_STRING_PREFIX_PRUNING =
+            "enable_short_key_string_prefix_pruning";
+
     public static final String FRAGMENT_TRANSMISSION_COMPRESSION_CODEC = "fragment_transmission_compression_codec";
 
     public static final String ENABLE_LOCAL_EXCHANGE = "enable_local_exchange";
@@ -2353,6 +2356,12 @@ public class SessionVariable implements Serializable, Writable {
             description = "Set whether to push down LIMIT into SegmentIterator.")
     public boolean enableSegmentLimitPushdown = true;
 
+    @VarAttrDef.VarAttr(name = ENABLE_SHORT_KEY_STRING_PREFIX_PRUNING, fuzzy = true, needForward = true,
+            description = "Enable short-key range pruning and exact VARCHAR predicate elimination "
+                    + "for constant LIKE and starts_with prefix predicates. "
+                    + "Set to false for legacy ZORDER tables.")
+    public boolean enableShortKeyStringPrefixPruning = true;
+
     @VarAttrDef.VarAttr(name = ENABLE_LOCAL_EXCHANGE, needForward = true, fuzzy = false, flag = VarAttrDef.INVISIBLE,
             varType = VariableAnnotation.DEPRECATED)
     public boolean enableLocalExchange = true;
@@ -4049,6 +4058,7 @@ public class SessionVariable implements Serializable, Writable {
         this.parallelPipelineTaskNum = random.nextInt(8);
         this.parallelPrepareThreshold = random.nextInt(32) + 1;
         this.enableSegmentLimitPushdown = random.nextBoolean();
+        this.enableShortKeyStringPrefixPruning = random.nextBoolean();
         this.enableLocalExchange = random.nextBoolean();
         this.enableSharedExchangeSinkBuffer = random.nextBoolean();
         this.useSerialExchange = random.nextBoolean();
@@ -6057,6 +6067,7 @@ public class SessionVariable implements Serializable, Writable {
 
         tResult.setEnableFunctionPushdown(enableFunctionPushdown);
         tResult.setEnableSegmentLimitPushdown(enableSegmentLimitPushdown);
+        tResult.setEnableShortKeyStringPrefixPruning(enableShortKeyStringPrefixPruning);
         tResult.setCheckOverflowForDecimal(checkOverflowForDecimal);
         tResult.setFragmentTransmissionCompressionCodec(fragmentTransmissionCompressionCodec.trim().toLowerCase());
         tResult.setEnableLocalExchange(enableLocalExchange);

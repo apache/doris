@@ -547,6 +547,9 @@ struct TQueryOptions {
   240: optional i64 spill_analytic_sink_mem_limit_bytes = 67108864;
   // Absent in older FE requests: keep Parquet Bloom output opt-in.
   241: optional bool enable_parquet_write_bloom_filter = false;
+  // Enable OLAP short-key prefix pruning and exact VARCHAR prefix predicate elimination for
+  // constant LIKE / starts_with predicates. Can be disabled for legacy ZORDER tables.
+  242: optional bool enable_short_key_string_prefix_pruning = true;
   // For cloud, to control if the content would be written into file cache
   // In write path, to control if the content would be written into file cache.
   // In read path, read from file cache or remote storage when execute query.
