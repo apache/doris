@@ -1,0 +1,235 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//   http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+#include "exec/runtime_filter/runtime_int32_set.h"
+
+#include <gtest/gtest.h>
+
+#include <array>
+#include <barrier>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <thread>
+#include <utility>
+
+#include "core/column/column_nullable.h"
+#include "exec/runtime_filter/runtime_filter_wrapper.h"
+#include "runtime/thread_context.h"
+
+namespace doris {
+namespace {
+
+template <size_t Rows>
+std::array<uint8_t, Rows> probe(const HybridSetBase& set, const std::array<int32_t, Rows>& values,
+                                std::array<uint8_t, Rows> matches) {
+    std::array<uint8_t, Rows * sizeof(int32_t) + 1> unaligned {};
+    std::memcpy(unaligned.data() + 1, values.data(), Rows * sizeof(int32_t));
+    set.find_batch_raw_fixed(unaligned.data() + 1, Rows, sizeof(int32_t), matches.data());
+    return matches;
+}
+
+void prime_bitmap(const RuntimeInt32Set& set) {
+    // A large initial probe enables the bitmap for the signed and mutation tests' short probes.
+    probe(set, std::array<int32_t, 128> {}, std::array<uint8_t, 128> {});
+}
+
+TEST(RuntimeInt32SetTest, ExactSignedMembershipAndExistingMask) {
+    RuntimeInt32Set set(true);
+    for (int32_t i = -128; i < 128; i += 2) {
+        set.insert(&i);
+    }
+    set.insert(static_cast<const void*>(nullptr));
+    prime_bitmap(set);
+    const std::array<int32_t, 9> values {
+            std::numeric_limits<int32_t>::min(), -129, -128, -127, -2, 0, 126, 128,
+            std::numeric_limits<int32_t>::max()};
+    const std::array<uint8_t, 9> input {1, 1, 1, 1, 1, 0, 0xFF, 1, 1};
+    const std::array<uint8_t, 9> expected {0, 0, 1, 0, 1, 0, 1, 0, 0};
+    EXPECT_EQ(probe(set, values, input), expected);
+    EXPECT_TRUE(set.contain_null());
+}
+
+TEST(RuntimeInt32SetTest, WideAndSmallSetsUseExactFallback) {
+    RuntimeInt32Set set(false);
+    const std::array<int32_t, 4> values {std::numeric_limits<int32_t>::min(), -1, 10000000, 17};
+    const std::array<uint8_t, 4> input {1, 1, 1, 0};
+    set.insert(&values[0]);
+    EXPECT_EQ(probe(set, values, input), (std::array<uint8_t, 4> {1, 0, 0, 0}));
+    for (int32_t i = 0; i < 65; ++i) {
+        set.insert(&i);
+    }
+    set.insert(&values[2]);
+    prime_bitmap(set);
+    EXPECT_EQ(probe(set, values, input), (std::array<uint8_t, 4> {1, 0, 1, 0}));
+    EXPECT_EQ(probe(set, values, input), (std::array<uint8_t, 4> {1, 0, 1, 0}));
+}
+
+TEST(RuntimeInt32SetTest, WrapperBuildsBitmapAfterALargeEnoughProbe) {
+    const RuntimeFilterParams params {.filter_type = RuntimeFilterType::IN_FILTER,
+                                      .column_return_type = TYPE_INT,
+                                      .max_in_num = 64};
+    RuntimeFilterWrapper wrapper(&params);
+    auto keys = ColumnInt32::create();
+    for (int32_t i = 0; i < 64; ++i) {
+        keys->insert_value(i * 2);
+    }
+    ASSERT_TRUE(wrapper.insert(std::move(keys), 0).ok());
+    auto set = std::dynamic_pointer_cast<RuntimeInt32Set>(wrapper.hybrid_set());
+    ASSERT_NE(set, nullptr);
+    EXPECT_EQ(probe(*set, std::array<int32_t, 1> {0}, {1}), (std::array<uint8_t, 1> {1}));
+    EXPECT_FALSE(set->_bitmap_ready.load());
+
+    std::array<int32_t, 64> values;
+    std::array<uint8_t, 64> input;
+    std::array<uint8_t, 64> expected;
+    for (size_t row = 0; row < values.size(); ++row) {
+        values[row] = static_cast<int32_t>(row);
+        input[row] = row != 0;
+        expected[row] = input[row] && row % 2 == 0;
+    }
+    EXPECT_EQ(probe(*set, values, input), expected);
+    EXPECT_TRUE(set->_bitmap_ready.load());
+    EXPECT_EQ(set->_bitmap.span, 127U);
+    EXPECT_EQ(probe(*set, std::array<int32_t, 1> {1}, {1}), (std::array<uint8_t, 1> {0}));
+}
+
+TEST(RuntimeInt32SetTest, CachesDensityRejectionWithinSpanCap) {
+    RuntimeInt32Set set(false);
+    std::array<int32_t, 64> values;
+    std::array<uint8_t, 64> input;
+    std::array<uint8_t, 64> expected;
+    for (size_t row = 0; row < values.size(); ++row) {
+        const int32_t key = static_cast<int32_t>(row) * 1024;
+        set.insert(&key);
+        values[row] = key + static_cast<int32_t>(row % 2);
+        input[row] = 1;
+        expected[row] = row % 2 == 0;
+    }
+    // The 64,513-value span fits the absolute cap but exceeds the per-key word budget.
+    EXPECT_EQ(probe(set, values, input), expected);
+    EXPECT_TRUE(set._bitmap_ready.load());
+    EXPECT_EQ(set._bitmap.span, 0U);
+    EXPECT_EQ(probe(set, values, input), expected);
+}
+
+TEST(RuntimeInt32SetTest, BitmapChargeFollowsAllocationTrackerAcrossThreads) {
+    auto set = std::make_shared<RuntimeInt32Set>(false);
+    std::array<int32_t, 64> values;
+    std::array<uint8_t, 64> matches;
+    for (size_t row = 0; row < values.size(); ++row) {
+        values[row] = static_cast<int32_t>(row) * 2;
+        set->insert(&values[row]);
+    }
+    matches.fill(1);
+    auto owner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                  "runtime-in-bitmap-owner", 16);
+    owner->set_enable_check_limit(true);
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+        EXPECT_EQ(probe(*set, values, matches), matches);
+        // Two words fill the limit. The next checked allocation must see their charge.
+        EXPECT_EQ(owner->consumption(), 16);
+        EXPECT_FALSE(owner->check_limit(1).ok());
+    }
+
+    auto cleanup = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "runtime-in-bitmap-cleanup");
+    std::jthread worker([last_owner = std::move(set), cleanup]() mutable {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(cleanup);
+        last_owner.reset();
+    });
+    worker.join();
+    EXPECT_EQ(owner->consumption(), 0);
+}
+
+TEST(RuntimeInt32SetTest, ProbeAfterInsertMergeAndClear) {
+    RuntimeInt32Set set(true);
+    for (int32_t i = 0; i < 64; ++i) {
+        set.insert(&i);
+    }
+    prime_bitmap(set);
+    const std::array<int32_t, 4> values {0, 64, 65, 66};
+    const std::array<uint8_t, 4> input {1, 1, 1, 1};
+    EXPECT_EQ(probe(set, values, input), (std::array<uint8_t, 4> {1, 0, 0, 0}));
+
+    int32_t next = 64;
+    HybridSetBase& base = set;
+    base.insert(&next, sizeof(next));
+    EXPECT_FALSE(set._bitmap_ready.load());
+    prime_bitmap(set);
+    EXPECT_EQ(probe(set, values, input), (std::array<uint8_t, 4> {1, 1, 0, 0}));
+
+    auto data = ColumnInt32::create();
+    data->get_data().push_back(65);
+    data->get_data().push_back(66);
+    auto null_map = ColumnUInt8::create();
+    null_map->get_data().push_back(0);
+    null_map->get_data().push_back(1);
+    set.insert_fixed_len(ColumnNullable::create(std::move(data), std::move(null_map)), 0);
+    EXPECT_TRUE(set.contain_null());
+    EXPECT_FALSE(set._bitmap_ready.load());
+    prime_bitmap(set);
+    EXPECT_EQ(probe(set, values, input), (std::array<uint8_t, 4> {1, 1, 1, 0}));
+
+    HybridSet<TYPE_INT> other(false);
+    other.insert(&values[3]);
+    base.insert(&other);
+    EXPECT_FALSE(set._bitmap_ready.load());
+    prime_bitmap(set);
+    EXPECT_EQ(probe(set, values, input), input);
+
+    set.clear();
+    for (int32_t i = 100; i < 164; ++i) {
+        set.insert(&i);
+    }
+    EXPECT_EQ(probe(set, values, input), (std::array<uint8_t, 4> {}));
+}
+
+TEST(RuntimeInt32SetTest, ConcurrentFirstProbe) {
+    RuntimeInt32Set set(false);
+    for (int32_t i = -64; i < 64; ++i) {
+        set.insert(&i);
+    }
+    std::array<int32_t, 132> values;
+    std::array<uint8_t, 132> input;
+    std::array<uint8_t, 132> expected;
+    for (size_t row = 0; row < values.size(); ++row) {
+        values[row] = static_cast<int32_t>(row) - 66;
+        input[row] = row % 2;
+        expected[row] = input[row] && values[row] >= -64 && values[row] < 64;
+    }
+    std::array<std::jthread, 4> workers;
+    std::array<decltype(input), 4> results {};
+    std::barrier start(workers.size());
+    for (size_t i = 0; i < workers.size(); ++i) {
+        workers[i] = std::jthread([&, i] {
+            start.arrive_and_wait();
+            results[i] = probe(set, values, input);
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
+    }
+    for (const auto& result : results) {
+        EXPECT_EQ(result, expected);
+    }
+    EXPECT_TRUE(set._bitmap_ready.load());
+    EXPECT_EQ(set._bitmap.span, 128U);
+}
+
+} // namespace
+} // namespace doris

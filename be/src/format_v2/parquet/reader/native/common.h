@@ -79,6 +79,7 @@ public:
     bool has_filter() const { return _has_filter; }
 
     size_t compact_non_null_indices(std::span<uint32_t> indices);
+    ParquetSelection consume_filtered_non_null_selection();
 
     template <bool has_filter>
     size_t get_next_run(DataReadType* data_read_type) {

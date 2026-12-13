@@ -4234,6 +4234,75 @@ TEST(ParquetV2NativeDecoderTest, FixedWidthFilterContinuesAfterOffsetIndexFallba
     check_fixed_width_filter_across_pages(true);
 }
 
+TEST(ParquetV2NativeDecoderTest, SparseNonNullFilterAcrossPageFragmentsPreservesCursor) {
+    constexpr size_t page_rows = 40;
+    constexpr size_t first_read = 72;
+    std::vector<int32_t> values(page_rows);
+    std::iota(values.begin(), values.end(), 0);
+    auto bytes = serialize_plain_int32_page(values);
+    std::iota(values.begin(), values.end(), page_rows);
+    const auto second_page = serialize_plain_int32_page(values);
+    bytes.insert(bytes.end(), second_page.begin(), second_page.end());
+
+    tparquet::ColumnChunk chunk;
+    chunk.meta_data.__set_type(tparquet::Type::INT32);
+    chunk.meta_data.__set_codec(tparquet::CompressionCodec::UNCOMPRESSED);
+    chunk.meta_data.__set_num_values(2 * page_rows);
+    chunk.meta_data.__set_total_compressed_size(bytes.size());
+    chunk.meta_data.__set_data_page_offset(0);
+    chunk.meta_data.__set_encodings({tparquet::Encoding::PLAIN});
+    NativeFieldSchema field;
+    field.physical_type = tparquet::Type::INT32;
+    field.data_type = std::make_shared<DataTypeInt32>();
+    field.parquet_schema.__set_type(tparquet::Type::INT32);
+    field.parquet_schema.__set_repetition_type(tparquet::FieldRepetitionType::REQUIRED);
+    auto file = std::make_shared<NativeDecoderMemoryFileReader>(bytes);
+    const auto ranges = segment_v2::RowRanges::create_single(0, 2 * page_rows);
+    auto native = std::make_unique<ScalarColumnReader<false, false>>(ranges, 2 * page_rows, chunk,
+                                                                     nullptr, nullptr, nullptr);
+    ASSERT_TRUE(native->init(file, &field,
+                             ColumnReaderOptions {.max_buf_size = bytes.size(),
+                                                  .page_cache_file_key = {},
+                                                  .enable_strict_mode = true})
+                        .ok());
+    ParquetColumnSchema schema;
+    schema.name = "value";
+    schema.type = field.data_type;
+    NativeColumnReader reader(schema, schema.type, schema.type, nullptr, {});
+    reader._native_reader = std::move(native);
+    reader._row_group_rows = 2 * page_rows;
+
+    const VExprSPtrs predicates {create_int32_raw_comparison(0, "ge", TExprOpcode::GE, 39)};
+    std::array<uint8_t, first_read> sparse {};
+    for (const size_t row : {1, 31, 39, 40, 42, 71}) {
+        sparse[row] = 1;
+    }
+    auto projected = ColumnInt32::create();
+    IColumn::Filter row_filter;
+    int64_t rows = 0;
+    bool used_filter = false;
+    DirectPredicateExecutionKind kind = DirectPredicateExecutionKind::NONE;
+    auto read = [&](size_t count, const uint8_t* mask) {
+        return reader.read_with_fixed_width_filter(count, mask, false, predicates, 0,
+                                                   projected.get(), &row_filter, &rows,
+                                                   &used_filter, &kind);
+    };
+
+    ASSERT_TRUE(read(sparse.size(), sparse.data()).ok());
+    EXPECT_TRUE(used_filter);
+    EXPECT_EQ(rows, first_read);
+    EXPECT_EQ(row_filter, (IColumn::Filter {0, 0, 1, 1, 1, 1}));
+    EXPECT_EQ(projected->get_data(), (ColumnInt32::Container {39, 40, 42, 71}));
+
+    // The second request starts at the unread tail of the second page.
+    const std::array<uint8_t, 2 * page_rows - first_read> tail {1, 0, 0, 0, 0, 0, 0, 1};
+    ASSERT_TRUE(read(tail.size(), tail.data()).ok());
+    EXPECT_TRUE(used_filter);
+    EXPECT_EQ(rows, tail.size());
+    EXPECT_EQ(row_filter, (IColumn::Filter {1, 1}));
+    EXPECT_EQ(projected->get_data(), (ColumnInt32::Container {39, 40, 42, 71, 72, 79}));
+}
+
 TEST(ParquetV2NativeDecoderTest, LazyFlatIndexedFallbackUsesReconciledFirstPageRange) {
     const auto first_page = serialize_plain_int32_page({10, 11});
     const auto second_page = serialize_plain_int32_page({20});

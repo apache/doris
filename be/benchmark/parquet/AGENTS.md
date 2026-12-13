@@ -54,7 +54,7 @@ be/output/lib/benchmark_test --benchmark_list_tests \
   | grep -c '^ParquetKernel/'   # currently 292
 
 be/output/lib/benchmark_test --benchmark_list_tests \
-  | grep -c '^ParquetSelection/' # currently 25
+  | grep -c '^ParquetSelection/' # currently 45
 
 be/output/lib/benchmark_test --benchmark_list_tests \
   | grep -c '^ParquetReader/'   # currently 185
@@ -160,11 +160,15 @@ identical physical ranges and null maps before timing. Treat no-NULL, low-NULL, 
 level-plan cases as negative controls: production fusion is gated to batches with at least 1,024
 rows, at least 10% NULLs, and materially fragmented definition-level runs.
 
-`ParquetSelection` contains 25 cases that isolate the selection-vector work used by Parquet
+`ParquetSelection` contains 25 row-selection cases that isolate the selection-vector work used by Parquet
 predicate evaluation. It measures identity initialization, one raw-row filter, and two successive
 filters. The filter matrix covers 0%, 1%, 10%, 50%, 90%, and 100% selectivity with clustered and
 alternating matches. These cases include `SelectionVector::resize()` in the timed region because
-initializing a new batch is part of the production predicate path.
+initializing a new batch is part of the production predicate path. Eight position-mask compaction
+cases cover dense and sparse inputs. Twenty non-null range cases compare scalar run iteration
+with the production range builder at five selectivities with
+clustered or alternating masks. The production cases are named `bitmap` on AVX2 builds and
+`scalar_fallback` on other builds. They time range construction and exclude input initialization.
 
 `FileScannerExpr` contains eight cases that clone, prepare, and open an already-prepared
 `VDirectInPredicate` with 128, 1,024, 8,192, or 65,536 integer set values. Each cardinality registers
@@ -352,7 +356,7 @@ be simulated by silently changing the local reader benchmark.
 
 ## Current validation record
 
-The current expected registration counts are 228 decoder, 292 kernel, 25 selection, 185 reader, and
+The current expected registration counts are 228 decoder, 292 kernel, 53 selection, 185 reader, and
 8 expression-lifecycle cases. A smoke run is an execution record only, not a reviewed performance
 baseline, because repetitions, host isolation, warmups, cache control, `perf` data, variance, and
 before/after comparison are not collected.

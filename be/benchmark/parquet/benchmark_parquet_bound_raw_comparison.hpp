@@ -19,7 +19,6 @@
 
 #include <benchmark/benchmark.h>
 
-#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -71,7 +70,7 @@ static void raw_min_max_short_spans(benchmark::State& state, bool bind_once) {
                 bind_once ? BoundRawFixedComparison::bind(*filter, type, 0) : std::nullopt;
         if (bind_once && !bound) {
             state.SkipWithError("Could not bind MIN runtime filter");
-            break;
+            return;
         }
         for (size_t row = 0; row < rows; row += span_size) {
             const auto* raw = reinterpret_cast<const uint8_t*>(values.data() + row);
@@ -81,14 +80,18 @@ static void raw_min_max_short_spans(benchmark::State& state, bool bind_once) {
                                                                 type, 0, matches.data() + row);
             if (!status.ok()) {
                 state.SkipWithError(status.to_string().c_str());
-                break;
+                return;
             }
         }
         benchmark::DoNotOptimize(matches.data());
         benchmark::ClobberMemory();
     }
-    if (std::count(matches.begin(), matches.end(), uint8_t {1}) != rows / 2) {
-        state.SkipWithError("Unexpected MIN runtime filter result");
+    // The complementary mask has the same number of matches for this input.
+    for (size_t row = 0; row < rows; ++row) {
+        if (matches[row] != static_cast<uint8_t>(values[row] >= static_cast<int32_t>(rows / 2))) {
+            state.SkipWithError("Unexpected MIN runtime filter result");
+            return;
+        }
     }
     state.SetItemsProcessed(state.iterations() * rows);
 }
