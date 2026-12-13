@@ -50,9 +50,12 @@
 #include "runtime/runtime_state.h"
 #include "service/backend_options.h"
 #include "storage/index/ann/ann_topn_runtime.h"
+#include "storage/rowset/rowset.h"
+#include "storage/rowset/rowset_reader.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_manager.h"
+#include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
 #include "util/to_string.h"
 
@@ -1344,8 +1347,20 @@ inline std::string push_down_agg_to_string(const TPushAggOp::type& op) {
 /// At the end, _scan_keys.get_key_range() converts these into OlapScanRange objects.
 Status OlapScanLocalState::_build_key_ranges_and_filters() {
     auto& p = _parent->cast<OlapScanOperatorX>();
-    if (p._push_down_agg_type == TPushAggOp::NONE ||
-        p._push_down_agg_type == TPushAggOp::COUNT_ON_INDEX) {
+    const bool allow_scan_keys_by_agg = p._push_down_agg_type == TPushAggOp::NONE ||
+                                        p._push_down_agg_type == TPushAggOp::COUNT_ON_INDEX;
+    // Scan keys are shared across all captured rowsets and exact scan keys subsume
+    // column predicates. If any captured rowset ignores key-range seeks (e.g. ZORDER
+    // or cluster-key layout), keep _scan_keys empty so exact predicates remain active
+    // and non-parallel fallback creates one full-source scanner instead of duplicating
+    // the entire read source across multiple key-partitioned scanners.
+    const bool all_rowsets_support_seek =
+            std::ranges::all_of(_read_sources, [](const auto& source) {
+                return std::ranges::all_of(source.rs_splits, [](const auto& split) {
+                    return split.rs_reader->rowset()->tablet_schema()->supports_key_range_seek();
+                });
+            });
+    if (allow_scan_keys_by_agg && all_rowsets_support_seek) {
         const std::vector<std::string>& column_names = p._olap_scan_node.key_column_name;
         const std::vector<TPrimitiveType::type>& column_types = p._olap_scan_node.key_column_type;
         DCHECK(column_types.size() == column_names.size());
@@ -1473,7 +1488,7 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
             _eos = true;
             _scan_dependency->set_ready();
         }
-    } else {
+    } else if (!allow_scan_keys_by_agg) {
         custom_profile()->add_info_string("PushDownAggregate",
                                           push_down_agg_to_string(p._push_down_agg_type));
     }

@@ -581,9 +581,8 @@ Status SegmentIterator::_lazy_init(Block* block) {
     _row_bitmap.addRange(0, _segment->num_rows());
     _init_row_bitmap_by_condition_cache();
 
-    // z-order can not use prefix index
-    if (_segment->_tablet_schema->sort_type() != SortType::ZORDER &&
-        _segment->_tablet_schema->cluster_key_uids().empty()) {
+    // Non-lexical (e.g. ZORDER) and cluster-key segments cannot use primary-key range seeks.
+    if (_segment->_tablet_schema->supports_key_range_seek()) {
         RETURN_IF_ERROR(_get_row_ranges_by_keys());
     }
     RETURN_IF_ERROR(_get_row_ranges_by_column_conditions());

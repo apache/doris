@@ -490,4 +490,134 @@ TEST_P(OlapScanRuntimePredicateTest, FixedRangeRemovesOnlyStaticPredicate) {
 INSTANTIATE_TEST_SUITE_P(Bounds, OlapScanRuntimePredicateTest,
                          testing::Combine(testing::Bool(), testing::Bool()));
 
+class OlapScanKeySeekLayoutTest : public testing::Test {
+protected:
+    void SetUp() override {
+        _state = std::make_shared<MockRuntimeState>();
+        DescriptorTblBuilder desc_builder(&_pool);
+        desc_builder.declare_tuple() << TupleDescBuilder::SlotType {
+                std::make_shared<DataTypeString>(64, TYPE_VARCHAR), "k"};
+        _descs = desc_builder.build();
+        ASSERT_NE(_descs, nullptr);
+        _slot = _descs->get_tuple_descriptor(0)->slots()[0];
+
+        TOlapScanNode scan_node;
+        scan_node.__set_tuple_id(0);
+        scan_node.__set_keyType(TKeysType::DUP_KEYS);
+        scan_node.__set_key_column_name({"k"});
+        scan_node.__set_key_column_type({TPrimitiveType::VARCHAR});
+
+        TPlanNode plan_node;
+        plan_node.__set_node_id(0);
+        plan_node.__set_node_type(TPlanNodeType::OLAP_SCAN_NODE);
+        plan_node.__set_num_children(0);
+        plan_node.__set_row_tuples({0});
+        plan_node.__set_limit(-1);
+        plan_node.__set_olap_scan_node(scan_node);
+
+        _parent = std::make_shared<OlapScanOperatorX>(&_pool, plan_node, 0, *_descs, 1,
+                                                      TQueryCacheParam {});
+        _parent->_push_down_agg_type = TPushAggOp::NONE;
+        _parent->_max_scan_key_num = 48;
+        _parent->_max_pushdown_conditions_per_column = 1024;
+        _parent->_colname_to_slot_id = {{"k", _slot->id()}};
+        _parent->_slot_id_to_slot_desc = {{_slot->id(), _slot}};
+    }
+
+    RowsetReaderSharedPtr make_reader(SortType sort_type, bool with_cluster_key) {
+        TabletSchemaPB schema_pb;
+        schema_pb.set_keys_type(with_cluster_key ? UNIQUE_KEYS : DUP_KEYS);
+        schema_pb.set_sort_type(sort_type);
+        if (with_cluster_key) {
+            schema_pb.add_cluster_key_uids(1);
+        }
+        auto schema = std::make_shared<TabletSchema>();
+        schema->init_from_pb(schema_pb);
+        EXPECT_EQ(schema->supports_key_range_seek(),
+                  sort_type == SortType::LEXICAL && !with_cluster_key);
+        auto rowset = std::make_shared<BetaRowset>(schema, std::make_shared<RowsetMeta>(), "");
+        RowsetReaderSharedPtr reader;
+        EXPECT_TRUE(rowset->create_reader(&reader).ok());
+        return reader;
+    }
+
+    ObjectPool _pool;
+    DescriptorTbl* _descs = nullptr;
+    SlotDescriptor* _slot = nullptr;
+    std::shared_ptr<MockRuntimeState> _state;
+    std::shared_ptr<OlapScanOperatorX> _parent;
+};
+
+TEST_F(OlapScanKeySeekLayoutTest, NonSeekableAndMixedRowsetsRetainPredicatesAndProfile) {
+    struct Case {
+        const char* name;
+        std::vector<std::pair<SortType, bool>> layouts;
+        bool expect_seek;
+    };
+    const std::vector<Case> cases {
+            {"zorder_only", {{SortType::ZORDER, false}}, false},
+            {"cluster_key_only", {{SortType::LEXICAL, true}}, false},
+            {"mixed_lexical_and_zorder",
+             {{SortType::LEXICAL, false}, {SortType::ZORDER, false}},
+             false},
+            {"lexical_only", {{SortType::LEXICAL, false}}, true},
+    };
+
+    for (const auto& tc : cases) {
+        for (bool profile_enabled : {false, true}) {
+            SCOPED_TRACE(testing::Message() << tc.name << ":profile=" << profile_enabled);
+            auto options = _state->query_options();
+            options.__set_enable_profile(profile_enabled);
+            _state->set_query_options(options);
+
+            auto local = OlapScanLocalState::create_shared(_state.get(), _parent.get());
+            local->_custom_profile = std::make_unique<RuntimeProfile>("KeySeekLayoutTest");
+            local->_scan_dependency = Dependency::create_shared(0, 0, "Scan", false);
+            local->_read_sources.resize(1);
+            for (const auto& [sort_type, cluster_key] : tc.layouts) {
+                local->_read_sources[0].rs_splits.emplace_back(make_reader(sort_type, cluster_key));
+            }
+            for (int64_t tid : {17, 23}) {
+                auto sr = std::make_unique<TPaloScanRange>();
+                sr->__set_tablet_id(tid);
+                local->_scan_ranges.push_back(std::move(sr));
+            }
+
+            ColumnValueRange<TYPE_VARCHAR> range("k", false, 0, 0);
+            ASSERT_TRUE(range.add_fixed_value("abc1").ok());
+            local->_slot_id_to_value_range[_slot->id()] = std::move(range);
+            auto eq = create_comparison_predicate<PredicateType::EQ>(
+                    _slot->id(), "k", _slot->type(), Field::create_field<TYPE_VARCHAR>("abc1"),
+                    false);
+            local->_slot_id_to_predicates[_slot->id()].push_back(eq);
+
+            ASSERT_TRUE(local->_build_key_ranges_and_filters().ok());
+            EXPECT_EQ(local->_scan_keys.size(), tc.expect_seek ? 1 : 0);
+            if (tc.expect_seek) {
+                EXPECT_EQ(local->_slot_id_to_predicates.count(_slot->id()), 0);
+            } else {
+                ASSERT_EQ(local->_slot_id_to_predicates.count(_slot->id()), 1);
+                ASSERT_EQ(local->_slot_id_to_predicates.at(_slot->id()).size(), 1);
+                EXPECT_EQ(local->_slot_id_to_predicates.at(_slot->id()).front(), eq);
+            }
+            // Fallback must never log a misleading PushDownAggregate=NONE entry.
+            EXPECT_EQ(local->custom_profile()->get_info_string("PushDownAggregate"), nullptr);
+
+            const auto* key_ranges = local->custom_profile()->get_info_string("KeyRanges");
+            const auto* tablet_ids = local->custom_profile()->get_info_string("TabletIds");
+            if (profile_enabled) {
+                ASSERT_NE(key_ranges, nullptr);
+                ASSERT_NE(tablet_ids, nullptr);
+                EXPECT_EQ(*tablet_ids, "[17, 23]");
+                if (!tc.expect_seek) {
+                    EXPECT_EQ(*key_ranges, "ScanKeys:");
+                }
+            } else {
+                EXPECT_EQ(key_ranges, nullptr);
+                EXPECT_EQ(tablet_ids, nullptr);
+            }
+        }
+    }
+}
+
 } // namespace doris
