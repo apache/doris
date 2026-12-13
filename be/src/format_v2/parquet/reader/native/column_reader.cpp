@@ -886,7 +886,12 @@ void ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::release_batch_scratch(
         _serde->release_parquet_raw_predicate_scratch(0);
     }
     if (aggregate_over_budget() && _chunk_reader != nullptr) {
-        _chunk_reader->release_decoder_scratch(0);
+        // Smaller scratch buffers can put this reader back under budget. Recheck before
+        // scheduling the live decompression allocation for release at the next page boundary.
+        _chunk_reader->release_decoder_scratch(0, false);
+        if (aggregate_over_budget()) {
+            _chunk_reader->release_decompression_scratch(0);
+        }
     }
     if (release_selection) {
         _select_vector = ColumnSelectVector();

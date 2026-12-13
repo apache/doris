@@ -32,7 +32,10 @@
 namespace doris::parquet_benchmark {
 namespace dictionary_id_compaction {
 
-// Model the previous selection planning and compaction on already-decoded, validated IDs.
+// Synthetic range-copy baseline for already-decoded IDs. It models the previous fragmented
+// branch's planning and compaction only when that branch would bulk-decode the fragment.
+// At 4,096 rows the clustered masks and the 1% and 90% interleaved masks would previously
+// use direct range decoding, so their scores do not quantify a reader-level improvement.
 inline size_t compact_with_ranges(format::parquet::native::ColumnSelectVector& selection,
                                   uint32_t* ids) {
     using SelectVector = format::parquet::native::ColumnSelectVector;
@@ -103,7 +106,7 @@ inline void benchmark_compaction(benchmark::State& state, bool direct) {
     state.SetItemsProcessed(state.iterations() * rows);
 }
 
-BENCHMARK_CAPTURE(benchmark_compaction, DictionaryIdsViaRanges, false)
+BENCHMARK_CAPTURE(benchmark_compaction, DictionaryIdsSyntheticRangeCopy, false)
         ->ArgsProduct({{1, 10, 50, 90}, {0, 1}})
         ->ArgNames({"keep_pct", "interleaved"});
 BENCHMARK_CAPTURE(benchmark_compaction, DictionaryIdsInPlace, true)

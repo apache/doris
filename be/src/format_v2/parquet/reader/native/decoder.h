@@ -27,6 +27,7 @@
 #include <limits>
 #include <memory>
 #include <ostream>
+#include <span>
 #include <vector>
 
 #ifdef __AVX2__
@@ -147,6 +148,9 @@ public:
     uint64_t dictionary_generation() const override { return _dictionary_generation; }
 
     Status decode_dictionary_indices(size_t num_values, std::vector<uint32_t>* indices) override;
+    Status decode_dictionary_indices_into(std::span<uint32_t> indices, size_t row_offset);
+    Status decode_selected_dictionary_indices_into(const ParquetSelection& selection,
+                                                   std::span<uint32_t> indices);
 
     Status decode_selected_dictionary_indices(const ParquetSelection& selection,
                                               std::vector<uint32_t>* indices) override;

@@ -48,6 +48,7 @@ import org.apache.doris.thrift.TTableFormatFileDesc;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.FluentIterable;
+import com.google.common.primitives.Longs;
 import org.apache.iceberg.BaseFileScanTask;
 import org.apache.iceberg.BaseMetadataTable;
 import org.apache.iceberg.BaseTable;
@@ -516,6 +517,12 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     @Override
     public long streamingSplitEstimate(ConnectorSession session, ConnectorTableHandle handle,
             Optional<ConnectorExpression> filter, boolean countPushdown) {
+        return streamingSplitEstimate(session, handle, filter, countPushdown, 0);
+    }
+
+    @Override
+    public long streamingSplitEstimate(ConnectorSession session, ConnectorTableHandle handle,
+            Optional<ConnectorExpression> filter, boolean countPushdown, int eagerFileLimit) {
         IcebergTableHandle iceHandle = (IcebergTableHandle) handle;
         if (iceHandle.isResolvedEmptySnapshot() && !iceHandle.isSystemTable()) {
             resolveTable(session, iceHandle);
@@ -532,7 +539,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         Table table = resolveTable(session, iceHandle);
         TableScan scan = buildScan(table, iceHandle, filter, session);
         Snapshot snapshot = scan.snapshot();
-        if (snapshot == null) {
+        if (snapshot == null || preferEagerSplits(snapshot, eagerFileLimit)) {
             return -1;
         }
         boolean encrypted = IcebergEncryptionRead.isEncrypted(table);
@@ -576,6 +583,21 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             throw IcebergExceptionUtils.wrapMetadataReadFailure(iceHandle, e);
         }
         return fileCount >= threshold ? fileCount : -1;
+    }
+
+    private static boolean preferEagerSplits(Snapshot snapshot, int eagerFileLimit) {
+        Map<String, String> summary = snapshot.summary();
+        if (eagerFileLimit <= 0 || summary == null) {
+            return false;
+        }
+        String dataCount = summary.get("total-data-files");
+        String deleteCount = summary.get("total-delete-files");
+        Long dataFiles = dataCount == null ? null : Longs.tryParse(dataCount);
+        Long deleteFiles = deleteCount == null ? null : Longs.tryParse(deleteCount);
+        // Eager planning exposes the file ranges to one backend up front, so downstream
+        // parallelism does not inherit a single placeholder range from streaming planning.
+        return dataFiles != null && deleteFiles != null && dataFiles > 0 && deleteFiles >= 0
+                && dataFiles <= eagerFileLimit && deleteFiles <= eagerFileLimit - dataFiles;
     }
 
     @Override

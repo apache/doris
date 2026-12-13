@@ -247,6 +247,12 @@ public:
     // Returns whether the current page's cache payload is decompressed
     bool is_cache_payload_decompressed() const { return _is_cache_payload_decompressed; }
 
+    size_t page_value_count() const {
+        return _cur_page_header.__isset.data_page_header_v2
+                       ? _cur_page_header.data_page_header_v2.num_values
+                       : _cur_page_header.data_page_header.num_values;
+    }
+
     size_t start_row() const { return _start_row; }
 
     size_t end_row() const { return _end_row; }
@@ -273,6 +279,10 @@ public:
     // Accessors for cache handle
     bool has_page_cache_handle() const { return _page_cache_handle.cache() != nullptr; }
     const doris::PageCacheHandle& page_cache_handle() const { return _page_cache_handle; }
+    void retain_decompressed_page(doris::PageCacheHandle handle) {
+        _page_cache_handle = std::move(handle);
+        _is_cache_payload_decompressed = true;
+    }
     StoragePageCache::CacheKey make_page_cache_key(int64_t offset) const {
         return _page_cache_key_builder.make_key(_end_offset, offset);
     }

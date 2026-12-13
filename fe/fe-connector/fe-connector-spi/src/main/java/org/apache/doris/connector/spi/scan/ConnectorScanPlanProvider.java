@@ -458,6 +458,12 @@ public interface ConnectorScanPlanProvider {
         return -1;
     }
 
+    /** Estimate streaming splits with the engine's eager planning budget for a single backend. */
+    default long streamingSplitEstimate(ConnectorSession session, ConnectorTableHandle handle,
+            Optional<ConnectorExpression> filter, boolean countPushdown, int eagerFileLimit) {
+        return streamingSplitEstimate(session, handle, filter, countPushdown);
+    }
+
     /**
      * Whether this connector can answer the current table-level COUNT(*) without decoding data files.
      * The default is false; connectors may use snapshot metadata to prove the stronger condition.

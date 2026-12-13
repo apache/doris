@@ -29,6 +29,7 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -702,6 +703,89 @@ std::vector<uint8_t> serialize_page(tparquet::PageHeader header,
     DORIS_CHECK(serializer.serialize(&header, &bytes).ok());
     bytes.insert(bytes.end(), payload.begin(), payload.end());
     return bytes;
+}
+
+Status read_rejected_dictionary_id(const std::vector<uint8_t>& data, bool read_prefix) {
+    tparquet::DictionaryPageHeader dictionary;
+    dictionary.__set_num_values(1);
+    dictionary.__set_encoding(tparquet::Encoding::PLAIN);
+    tparquet::PageHeader dictionary_header;
+    dictionary_header.__set_type(tparquet::PageType::DICTIONARY_PAGE);
+    dictionary_header.__set_compressed_page_size(sizeof(int32_t));
+    dictionary_header.__set_uncompressed_page_size(sizeof(int32_t));
+    dictionary_header.__set_dictionary_page_header(dictionary);
+    const auto dictionary_page =
+            serialize_page(dictionary_header, std::vector<uint8_t>(sizeof(int32_t)));
+    std::vector<uint8_t> bytes {0};
+    bytes.insert(bytes.end(), dictionary_page.begin(), dictionary_page.end());
+    const auto data_offset = bytes.size();
+    tparquet::DataPageHeader data_page;
+    data_page.__set_num_values(4);
+    data_page.__set_encoding(tparquet::Encoding::RLE_DICTIONARY);
+    data_page.__set_definition_level_encoding(tparquet::Encoding::RLE);
+    data_page.__set_repetition_level_encoding(tparquet::Encoding::RLE);
+    tparquet::PageHeader data_header;
+    data_header.__set_type(tparquet::PageType::DATA_PAGE);
+    data_header.__set_compressed_page_size(cast_set<int32_t>(data.size()));
+    data_header.__set_uncompressed_page_size(cast_set<int32_t>(data.size()));
+    data_header.__set_data_page_header(data_page);
+    const auto page = serialize_page(data_header, data);
+    bytes.insert(bytes.end(), page.begin(), page.end());
+
+    tparquet::ColumnChunk chunk;
+    chunk.meta_data.__set_type(tparquet::Type::INT32);
+    chunk.meta_data.__set_codec(tparquet::CompressionCodec::UNCOMPRESSED);
+    chunk.meta_data.__set_num_values(4);
+    chunk.meta_data.__set_total_compressed_size(bytes.size() - 1);
+    chunk.meta_data.__set_dictionary_page_offset(1);
+    chunk.meta_data.__set_data_page_offset(data_offset);
+    chunk.meta_data.__set_encodings(
+            {tparquet::Encoding::PLAIN, tparquet::Encoding::RLE_DICTIONARY});
+    NativeFieldSchema field;
+    field.physical_type = tparquet::Type::INT32;
+    field.data_type = std::make_shared<DataTypeInt32>();
+    field.parquet_schema.__set_type(tparquet::Type::INT32);
+    field.parquet_schema.__set_repetition_type(tparquet::FieldRepetitionType::REQUIRED);
+    auto file = std::make_shared<NativeDecoderMemoryFileReader>(std::move(bytes));
+    const auto ranges = RowRanges::create_single(0, 4);
+    ScalarColumnReader<false, false> reader(ranges, 4, chunk, nullptr, nullptr, nullptr);
+    RETURN_IF_ERROR(reader.init(file, &field, ColumnReaderOptions {.max_buf_size = file->size()}));
+    auto output = ColumnInt32::create();
+    IColumn::Filter result;
+    auto read = [&](std::span<const uint8_t> mask) {
+        reader.reset_filter_map_index();
+        FilterMap filter;
+        RETURN_IF_ERROR(filter.init(mask.data(), mask.size(), false));
+        auto typed_dictionary = ColumnInt32::create();
+        typed_dictionary->insert_value(0);
+        size_t survivors = 0;
+        size_t rows = 0;
+        bool eof = false;
+        bool direct = false;
+        bool used = false;
+        return reader.read_dictionary_filter(IColumn::Filter {1}, filter, mask.size(),
+                                             typed_dictionary.get(), output.get(), nullptr, &result,
+                                             &survivors, &rows, &eof, &direct, &used);
+    };
+    if (read_prefix) {
+        RETURN_IF_ERROR(read(std::array<uint8_t, 2> {1, 1}));
+        return read(std::array<uint8_t, 2> {1, 0});
+    }
+    return read(std::array<uint8_t, 4> {1, 0, 1, 1});
+}
+
+TEST(ParquetV2NativeDecoderTest, DictionaryFilterRejectsInvalidIdOnDiscardedRow) {
+    // Four one-value RLE runs with bit width 2. The invalid ID is on the discarded row.
+    const auto status = read_rejected_dictionary_id({2, 2, 0, 2, 3, 2, 0, 2, 0}, false);
+    EXPECT_TRUE(status.is<ErrorCode::CORRUPTION>()) << status;
+    EXPECT_NE(status.to_string().find("dictionary index 3 at row 1"), std::string::npos) << status;
+}
+
+TEST(ParquetV2NativeDecoderTest, DictionaryFilterReportsPartialDecodePosition) {
+    // The page declares four IDs but has three, so the second read starts at row two and reads one.
+    const auto status = read_rejected_dictionary_id({2, 6, 0}, true);
+    EXPECT_TRUE(status.is<ErrorCode::IO_ERROR>()) << status;
+    EXPECT_NE(status.to_string().find("at row 2: 1 of 2"), std::string::npos) << status;
 }
 
 TEST(ParquetV2NativeDecoderTest, BooleanDictionaryAcrossPagesAndPlainFallback) {

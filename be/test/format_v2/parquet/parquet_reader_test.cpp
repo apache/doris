@@ -5302,6 +5302,85 @@ TEST_F(NewParquetReaderTest, UnknownMtimeUsesPageCacheForImmutableFile) {
     EXPECT_GT(second_profile.get_counter("PageCacheHitCount")->value(), 0);
 }
 
+TEST_F(NewParquetReaderTest, SnappyDataPageCachePreservesValuesAndNulls) {
+    const auto schema = arrow::schema({arrow::field("id", arrow::int32(), true)});
+    std::vector<std::optional<int32_t>> values;
+    for (int32_t row = 0; row < 8192; ++row) {
+        values.emplace_back(row % 4 == 0 ? std::nullopt : std::optional<int32_t>(row % 17));
+    }
+    const auto table = arrow::Table::Make(schema, {build_nullable_int32_array(values)});
+
+    const double old_threshold = config::parquet_page_cache_decompress_threshold;
+    config::parquet_page_cache_decompress_threshold = 32.0;
+    Defer restore_threshold(
+            [&] { config::parquet_page_cache_decompress_threshold = old_threshold; });
+
+    for (const auto version :
+         {::parquet::ParquetDataPageVersion::V1, ::parquet::ParquetDataPageVersion::V2}) {
+        _file_path = (_test_dir / (version == ::parquet::ParquetDataPageVersion::V1
+                                           ? "snappy_v1.parquet"
+                                           : "snappy_v2.parquet"))
+                             .string();
+        auto file = arrow::io::FileOutputStream::Open(_file_path);
+        ASSERT_TRUE(file.ok()) << file.status();
+        ::parquet::WriterProperties::Builder properties;
+        properties.data_page_version(version);
+        properties.compression(::parquet::Compression::SNAPPY);
+        properties.disable_dictionary();
+        PARQUET_THROW_NOT_OK(::parquet::arrow::WriteTable(
+                *table, arrow::default_memory_pool(), *file, values.size(), properties.build()));
+        ASSERT_TRUE((*file)->Close().ok());
+
+        for (bool warm : {false, true}) {
+            RuntimeProfile profile("snappy_data_page_cache");
+            auto reader = create_reader(0, -1, &profile, false, nullptr, std::nullopt, true);
+            TQueryOptions options;
+            options.__set_enable_parquet_file_page_cache(true);
+            RuntimeState state {options, TQueryGlobals()};
+            ASSERT_TRUE(reader->init(&state).ok());
+            std::vector<format::ColumnDefinition> columns;
+            ASSERT_TRUE(reader->get_schema(&columns).ok());
+            auto request = std::make_shared<format::FileScanRequest>();
+            request->non_predicate_columns = {field_projection(0)};
+            ASSERT_TRUE(reader->open(request).ok());
+
+            size_t offset = 0;
+            bool eof = false;
+            while (!eof) {
+                Block block = build_file_block(columns);
+                size_t rows = 0;
+                ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+                ASSERT_LE(offset + rows, values.size());
+                if (rows == 0) {
+                    continue;
+                }
+                const auto& column =
+                        assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+                const auto& data = assert_cast<const ColumnInt32&>(column.get_nested_column());
+                for (size_t row = 0; row < rows; ++row) {
+                    const auto& value = values[offset++];
+                    EXPECT_EQ(column.is_null_at(row), !value.has_value());
+                    if (value) {
+                        EXPECT_EQ(data.get_element(row), *value);
+                    }
+                }
+            }
+            EXPECT_EQ(offset, values.size());
+            const auto* count = profile.get_counter("DecompressCount");
+            ASSERT_NE(count, nullptr);
+            const auto* cache =
+                    profile.get_counter(warm ? "PageCacheHitCount" : "PageCacheWriteCount");
+            ASSERT_NE(cache, nullptr);
+            EXPECT_GT(cache->value(), 0);
+            if (warm) {
+                EXPECT_EQ(count->value(), 0);
+            } else {
+                EXPECT_GT(count->value(), 0);
+            }
+        }
+    }
+}
+
 TEST_F(NewParquetReaderTest, ReadPredicateAndNonPredicateColumnsWithSelection) {
     RuntimeProfile profile("new_parquet_reader_filter_profile");
     auto reader = create_reader(0, -1, &profile);

@@ -2278,9 +2278,11 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         // scans below the partition-batch threshold.
         if (hasSlots) {
             boolean countPushdown = isTableLevelCountStarPushdown();
+            int eagerFileLimit = backendPolicy != null && backendPolicy.numBackends() == 1
+                    ? Math.min(64, sessionVariable.getSplitInitialBatchSize()) : 0;
             long estimate = readMetadata(() -> onPluginClassLoader(scanProvider,
-                    () -> scanProvider.streamingSplitEstimate(
-                            connectorSession, currentHandle, buildRemainingFilter(), countPushdown)));
+                    () -> scanProvider.streamingSplitEstimate(connectorSession, currentHandle,
+                            buildRemainingFilter(), countPushdown, eagerFileLimit)));
             if (estimate >= 0) {
                 // Streaming does not know the final scanned-partition count before dispatch. Partition
                 // rules need that count now; use synchronous planning, which publishes the connector count.
