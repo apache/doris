@@ -104,7 +104,8 @@ public class HMSExternalCatalogLifecycleTest {
         Catalog sdk = Mockito.mock(Catalog.class);
         Mockito.doReturn(new PaimonHmsReadOps(sdk, catalog.getExecutionAuthenticator(), catalog.getProperties()))
                 .when(catalog).createPaimonReadOps();
-        NameMapping names = new NameMapping(catalog.getId(), "local_db", "local_table", "remote_db", "remote_table");
+        long catalogId = catalog.getId();
+        NameMapping names = new NameMapping(catalogId, "local_db", "local_table", "remote_db", "remote_table");
         Identifier main = Identifier.create("remote_db", "remote_table");
         Identifier branch = new Identifier("remote_db", "remote_table", "audit", null);
         Table mainTable = Mockito.mock(Table.class);
@@ -119,8 +120,8 @@ public class HMSExternalCatalogLifecycleTest {
             mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
             CatalogMgr manager = Mockito.mock(CatalogMgr.class);
             Mockito.when(env.getCatalogMgr()).thenReturn(manager);
-            Mockito.doReturn(catalog).when(manager).getCatalogOrException(Mockito.eq(catalog.getId()), Mockito.any());
-            new PaimonTableLoader().invalidateCatalog(catalog.getId());
+            Mockito.doReturn(catalog).when(manager).getCatalogOrException(Mockito.eq(catalogId), Mockito.any());
+            new PaimonTableLoader().invalidateCatalog(catalogId);
             Mockito.verify(catalog, Mockito.never()).createPaimonReadOps();
             Assert.assertSame(mainTable, PaimonTableLoader.load(catalog, names, null));
             Assert.assertSame(branchTable, PaimonTableLoader.load(catalog, names, "audit"));
