@@ -439,8 +439,9 @@ Status TableFunctionLocalState::_get_expanded_block_block_fast_path(
                     << "nested data must be contiguous across child rows";
         }
 
-        // Map each produced output row back to its source child row for copying non-table-function
-        // columns via insert_indices_from().
+        // For arrays [10, 20] and [30], insert_indices_from() uses row IDs [0, 0, 1]
+        // to repeat child values. Skip this vector when no child values are copied.
+        // POSEXPLODE still needs positions [0, 1, 0] within the individual arrays.
         if (!p._child_columns.empty()) {
             segment_ctx.seg_row_ids.insert(segment_ctx.seg_row_ids.end(), take_count,
                                            cast_set<uint32_t>(child_row));
@@ -560,6 +561,8 @@ Status TableFunctionLocalState::get_expanded_block(RuntimeState* state, Block* o
 
     _copy_output_slots(columns, p);
 
+    // A generated column already has one entry per expanded row. A legacy placeholder
+    // can still be empty here, even at position 0, so use the generator to size it.
     size_t row_size = columns[p._first_fn_column]->size();
     for (auto index : p._default_columns) {
         columns[index]->insert_many_defaults(row_size - columns[index]->size());
@@ -742,7 +745,8 @@ Status TableFunctionLocalState::_get_expanded_block_for_outer_conjuncts(RuntimeS
         }
 
         if (-1 == _cur_child_offset) {
-            // Finished handling current child block,
+            // A single array can span several batches. Wait until all its elements have
+            // been tested before emitting one NULL-extended row for an unmatched child.
             auto child_block_row_count = _child_block->rows();
             DorisVector<uint32_t> null_row_indices;
             for (uint32_t i = 0; i != child_block_row_count; i++) {
@@ -755,6 +759,8 @@ Status TableFunctionLocalState::_get_expanded_block_for_outer_conjuncts(RuntimeS
                         output_block, p._output_slots);
                 auto& m_block2 = scoped_mutable_block2.mutable_block();
                 MutableColumns& columns2 = m_block2.mutable_columns();
+                // For [arr, id] -> [id, x], copy id from position 1 to position 0
+                // even when no x matched. Only the generated x is NULL-extended.
                 for (const auto& [input, output] : p._child_columns) {
                     auto src_column = _child_block->get_by_position(input).column;
                     columns2[output]->insert_indices_from(
@@ -840,6 +846,9 @@ Status TableFunctionOperatorX::init(const TPlanNode& tnode, RuntimeState* state)
     }
 
     const auto& node = tnode.table_function_node;
+    // During a BE-first upgrade an older FE omits child_slot_ids. For COUNT(*) both
+    // versions can send empty outputSlotIds, but only an explicit child_slot_ids=[]
+    // tells us that the FE removed every child column from the expanded row.
     if (node.__isset.child_slot_ids) {
         _child_slot_ids.emplace(node.child_slot_ids.begin(), node.child_slot_ids.end());
     } else {
@@ -858,20 +867,28 @@ Status TableFunctionOperatorX::prepare(doris::RuntimeState* state) {
     for (auto* fn : _fns) {
         RETURN_IF_ERROR(fn->prepare());
     }
-    // Functions read the child block. Predicates and projections read the expanded block.
+    // UNNEST(arr) AS u(x) reads arr from the child's projected block. For COUNT(x)
+    // the expanded block contains only x, so binding the call against it would lose arr.
+    // The ON predicate, e.g. x > k, needs the expanded layout with the generated x.
     const auto& input_desc = _child->operator_row_desc_after_projection();
     RETURN_IF_ERROR(VExpr::prepare(_vfn_ctxs, state, input_desc));
 
     RETURN_IF_ERROR(
             VExpr::prepare(_expand_conjuncts_ctxs, state, operator_row_desc_before_projection()));
 
-    // get current all output slots
+    // Flatten row_tuples in descriptor order. The generated columns always come last.
     for (const auto& tuple_desc : operator_row_desc_before_projection().tuple_descriptors()) {
         for (const auto& slot_desc : tuple_desc->slots()) {
             _output_slots.push_back(slot_desc);
         }
     }
 
+    // Suppose the child provides [arr, id] and the function generates x.
+    //   Full layout, only x used    [default, default, x]   first generator at 2
+    //   Compact, only x used        [x]                     first generator at 0
+    //   Compact, id and x used      [id, x]                 first generator at 1
+    // In the last case the FE assigned a fresh output slot to id. Look up its
+    // original slot ID in input_desc to obtain the mapping {input=1, output=0}.
     _first_fn_column =
             _child_slot_ids ? cast_set<int>(_child_slot_ids->size()) : input_desc.num_slots();
     if (_output_slots.size() != _first_fn_column + _fn_num) {

@@ -1955,9 +1955,13 @@ struct TTableFunctionNode {
     1: optional list<Exprs.TExpr> fnCallExprList
     2: optional list<Types.TSlotId> outputSlotIds
     3: optional list<Exprs.TExpr> expand_conjuncts
-    // Child slots to replicate, in output order, followed in row_tuples by all
-    // generator results. Empty keeps only generator results. Absent means the
-    // legacy full-width layout with default values for unused child slots.
+    // TPlanNode.row_tuples describes the expanded row before projection. All
+    // generator results follow the child columns, even when outputSlotIds is empty.
+    //   Unset   Keep the full child layout. Use outputSlotIds to decide which
+    //           child values to copy and fill unused columns with defaults.
+    //   []      Output only generator results.
+    //   [a, b]  Copy child slot IDs a and b to output positions 0 and 1.
+    //           The destination slots have their own IDs in row_tuples.
     4: optional list<Types.TSlotId> child_slot_ids
 }
 

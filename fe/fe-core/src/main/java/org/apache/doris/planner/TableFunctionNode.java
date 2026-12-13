@@ -43,9 +43,12 @@ public class TableFunctionNode extends PlanNode {
     private ArrayList<Expr> fnCallExprList;
     private List<TupleId> lateralViewTupleIds;
 
-    // Slots used by predicates and projections. Generators still produce all their columns.
+    // The tuples in tupleIds describe the complete row before projection. Once a project is attached,
+    // outputSlotIds lists the slots in that row read by predicates or projections.
+    // COUNT(*) can leave this list empty even though the row still has a generator column.
     private List<SlotId> outputSlotIds;
-    // Null keeps the original child layout. An empty list drops all child columns.
+    // Source slot IDs in the child's output, ordered by destination in the compact tuple.
+    // Null keeps the full child layout. An empty list removes the child tuple entirely.
     private List<Integer> childSlotIds;
     private List<Expr> expandConjuncts;
 
@@ -67,7 +70,9 @@ public class TableFunctionNode extends PlanNode {
         tupleIds.clear();
         if (childOutput != null) {
             tupleIds.add(childOutput.getId());
-            // Rebind existing predicates. Projections are translated later, functions keep the original slots.
+            // WHERE predicates attached to this node and the lateral join's ON condition read expanded rows.
+            // Rewrite their existing SlotRefs here. fnCallExprList reads the original child
+            // and must keep its references even when the same column also occurs in a predicate.
             conjuncts = Expr.cloneList(conjuncts, replacements);
             expandConjuncts = Expr.cloneList(expandConjuncts, replacements);
         }
@@ -127,6 +132,8 @@ public class TableFunctionNode extends PlanNode {
         msg.table_function_node = new TTableFunctionNode();
         msg.table_function_node.setFnCallExprList(ExprToThriftVisitor.treesToThrift(fnCallExprList));
         msg.table_function_node.setExpandConjuncts(ExprToThriftVisitor.treesToThrift(expandConjuncts));
+        // Serialize an empty list explicitly. Omitting it would make the BE expect the
+        // full child layout used by plans sent by an older FE during a rolling upgrade.
         if (childSlotIds != null) {
             msg.table_function_node.setChildSlotIds(childSlotIds);
         }

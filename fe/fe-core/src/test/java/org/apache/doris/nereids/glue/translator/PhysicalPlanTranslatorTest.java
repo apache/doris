@@ -810,6 +810,8 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
         createTable("create table test_db.tf_pruning(id int, arr array<int>, k int) "
                 + "duplicate key(id) distributed by hash(id) buckets 1 properties('replication_num' = '1')");
         String from = " from test_db.tf_pruning t, unnest(t.arr) u(x)";
+        // Both counts drop the child tuple. Only COUNT(x) reads the generated slot.
+        // In both plans the serialized UNNEST call must still resolve arr against the child.
         for (String count : ImmutableList.of("count(x)", "count(*)")) {
             Planner planner = getSQLPlanner("select " + count + from + " where t.id > 100");
             TableFunctionNode node = getTableFunctionNode(planner);
@@ -826,6 +828,8 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
                     .anyMatch(slot -> slot.getId().asInt() == argument));
         }
 
+        // k is needed only by ON. The source list must identify the child's k while
+        // the serialized predicate must reference the new k in the expanded row.
         Planner outer = getSQLPlanner("select count(*) from test_db.tf_pruning t "
                 + "left join lateral unnest(t.arr) u(x) on x > t.k");
         TableFunctionNode node = getTableFunctionNode(outer);

@@ -30,6 +30,8 @@ suite("test_table_function_child_pruning", "unnest") {
             (102, [], 22), (103, NULL, 33), (104, [30,40], 50)
     """
 
+    // After id > 100, the two nonempty arrays produce five rows. The NULL element
+    // contributes to COUNT(*) but leaves COUNT(x) at four.
     qt_generated_only """
         SELECT count(x) FROM tf_child_pruning t, unnest(t.arr) u(x) WHERE t.id > 100
     """
@@ -79,6 +81,8 @@ suite("test_table_function_child_pruning", "unnest") {
     qt_multiple_batches """
         SELECT count(x), sum(k), sum(x) FROM tf_child_pruning t, unnest(t.arr) u(x) WHERE id = 105
     """
+    // All 10001 elements fail x > k. Across all batches the join must preserve
+    // k = 10002 exactly once and return NULL for x.
     qt_outer_no_match """
         SELECT count(*), count(x), sum(k)
         FROM tf_child_pruning t LEFT JOIN LATERAL unnest(t.arr) u(x) ON x > t.k WHERE id = 105

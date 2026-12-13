@@ -1389,7 +1389,8 @@ struct UnnestTest : public ::testing::Test {
         return table_func_op;
     }
 
-    // Put the array before the retained id so the child and output positions differ.
+    // The child rows are ([1, 2], 2) and ([3], 4). Keeping only id moves it from
+    // column 1 to column 0 and exposes any copy that assumes identical positions.
     void expand_with_layout(TPlanNode& node, Block* result) {
         TDescriptorTable descriptors;
         descriptors.tupleDescriptors = {tuple0, tuple1, tuple2};
@@ -1489,7 +1490,8 @@ TEST_F(UnnestTest, pruned_outer_predicate_and_unmatched_row) {
     node.row_tuples = {tuple2.id, tuple1.id};
     node.table_function_node.__set_child_slot_ids({slot_desc_id.id});
     node.table_function_node.outputSlotIds = {slot_desc_id_2.id, slot_desc_unnest_tag.id};
-    // tag = id must read the compact output, while explode(tags) reads the child.
+    // Evaluate tag = id on the compact row. The first child matches tag 2.
+    // The second has only tag 3, so the left join must emit (4, NULL) exactly once.
     auto& id = node.table_function_node.expand_conjuncts[0].nodes[2].slot_ref;
     id.slot_id = slot_desc_id_2.id;
     id.tuple_id = tuple2.id;

@@ -1589,6 +1589,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 .map(e -> ExpressionTranslator.translate(e, context))
                 .collect(Collectors.toCollection(ArrayList::new));
         TupleDescriptor tupleDescriptor = generateTupleDesc(generate.getGeneratorOutput(), null, context);
+        // Start with the full row. Only a project attached to this node can tell us which
+        // child values it will read after expansion. The function calls above keep their input slots.
         List<TupleId> childOutputTupleIds = currentFragment.getPlanRoot().getOutputTupleIds();
         List<SlotId> outputSlotIds = Stream.concat(childOutputTupleIds.stream(),
                         Stream.of(tupleDescriptor.getId()))
@@ -2195,11 +2197,23 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         return inputFragment;
     }
 
-    // Replicate only child slots read after expansion. Bind the function arguments before
-    // replacing the child slots, and bind projections afterwards (including common expressions).
+    /**
+     * Choose which child values to repeat for each row produced by a table function.
+     * For example, consider a child with slots [id#0, arr#1] and UNNEST(arr) producing x#2.
+     * The numbers below are example slot IDs.
+     * <ul>
+     *   <li>COUNT(x) needs only [x#2] after expansion. The function still reads arr#1.</li>
+     *   <li>COUNT(*) can project a constant, but the generator still produces [x#2] to carry
+     *       the expanded row count. An empty array contributes no rows to an inner UNNEST.</li>
+     *   <li>SUM(id), SUM(x) need [id#3, x#2]. The BE copies id#0 into the new slot id#3
+     *       for each element. Both slots represent the same Nereids ExprId.</li>
+     * </ul>
+     */
     private void pruneTableFunctionChildSlots(TableFunctionNode node, PhysicalProject<?> project,
             PlanTranslatorContext context) {
         Set<ExprId> required = project.getInputSlots().stream().map(Slot::getExprId).collect(Collectors.toSet());
+        // Predicates already have physical SlotIds. Compare them with project inputs by ExprId.
+        // Even for COUNT(*), LEFT JOIN LATERAL ... ON x > k needs k to decide which rows match.
         Set<SlotId> predicateSlots = Sets.newHashSet();
         node.getConjuncts().forEach(expr -> Expr.extractSlots(expr, predicateSlots));
         node.getExpandConjuncts().forEach(expr -> Expr.extractSlots(expr, predicateSlots));
@@ -2211,9 +2225,12 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 .filter(slot -> required.contains(context.findExprId(slot.getId())))
                 .collect(Collectors.toList());
         if (retained.size() == childSlots.size()) {
+            // The original tuples already describe the desired row. Keep their slot IDs.
             return;
         }
 
+        // Build a separate tuple so the child and the function arguments keep their descriptors.
+        // sourceIds[i] identifies the child value that fills slot i of the new tuple.
         List<Integer> sourceIds = new ArrayList<>(retained.size());
         TupleDescriptor output = retained.isEmpty() ? null : context.generateTupleDesc();
         ExprSubstitutionMap replacements = new ExprSubstitutionMap();
@@ -2249,6 +2266,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         }
 
         if (inputPlanNode instanceof TableFunctionNode) {
+            // createSlotDesc updates the ExprId mapping. Translate every projection layer,
+            // including common expressions, only after the retained slots have their new IDs.
             pruneTableFunctionChildSlots((TableFunctionNode) inputPlanNode, project, context);
         }
 
@@ -2379,7 +2398,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             for (Expr expr : expandConjuncts) {
                 Expr.extractSlots(expr, requiredSlotIdSet);
             }
-            // Later projection layers can also reference intermediate slots.
+            // A later layer may read a temporary slot for x + k. That slot is created by
+            // the first projection, so only x and k belong to the table function's row here.
             tableFunctionNode.setOutputSlotIds(tableFunctionNode.getTupleIds().stream()
                     .flatMap(id -> context.getTupleDesc(id).getSlots().stream())
                     .map(SlotDescriptor::getId).filter(requiredSlotIdSet::contains)

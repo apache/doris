@@ -147,16 +147,21 @@ public:
 private:
     friend class TableFunctionLocalState;
 
-    // Input positions refer to the child block. Output positions can differ
-    // after pruning, e.g. [arr, id] -> [id, explode(arr)] copies column 1 to 0.
+    // prepare() resolves slot IDs once. All expansion paths then use these zero-based
+    // block positions, including the path that emits unmatched left join rows.
     struct ChildColumnMapping {
         int input;
         int output;
     };
+    // In a compact plan, entry i is the source slot ID for expanded column i.
+    // An omitted list keeps the original positions of every child column.
     std::optional<DorisVector<SlotId>> _child_slot_ids;
     DorisVector<ChildColumnMapping> _child_columns;
+    // The first generator follows all child columns in the expanded block, including
+    // any legacy placeholders. Counting just the copied columns would miss those.
     int _first_fn_column = 0;
-    // Only old plans need placeholders for unused child columns.
+    // For the full layout, the bitmap is indexed by slot ID and the list below
+    // holds the output positions that need defaults instead of copied values.
     std::vector<bool> _output_slot_ids;
     DorisVector<int> _default_columns;
 
