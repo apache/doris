@@ -3387,11 +3387,13 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         if (task.file().format() == FileFormat.AVRO) {
             return AvroFileSplitSize.bounded(task.length(), fallbackSize);
         }
-        if (coarseSize <= 0 || !task.deletes().isEmpty()) {
-            return fallbackSize;
-        }
+        return canUseCoarseSplit(task, coarseSize) ? coarseSize : fallbackSize;
+    }
+
+    private static boolean canUseCoarseSplit(FileScanTask task, long coarseSize) {
         FileFormat format = task.file().format();
-        return format == FileFormat.PARQUET || format == FileFormat.ORC ? coarseSize : fallbackSize;
+        return coarseSize > 0 && (format == FileFormat.PARQUET || format == FileFormat.ORC)
+                && task.deletes().isEmpty();
     }
 
     private static CloseableIterable<FileScanTask> splitFileTasks(
@@ -3400,9 +3402,18 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // Preserve the SDK iterable's lazy enumeration and close ownership while selecting per file.
         Iterable<FileScanTask> splits = FluentIterable.from(tasks)
                 .transformAndConcat(task -> {
+                    DataFile file = task.file();
                     // Iceberg's offset-aware splitter ignores targetSize and emits every stored
                     // offset. Keep such Avro files whole rather than rewalking their prefix per block.
-                    if (hasExcessAvroOffsets(task.file())) {
+                    if (hasExcessAvroOffsets(file)) {
+                        return Collections.singletonList(task);
+                    }
+                    // The BE keeps a single reader for encrypted Parquet, so preserve its SDK splits.
+                    if (canUseCoarseSplit(task, coarseSize) && task.start() == 0
+                            && task.length() == file.fileSizeInBytes() && task.length() <= coarseSize
+                            && (file.format() != FileFormat.PARQUET || file.keyMetadata() == null)) {
+                        // The SDK ignores the target size when offsets are stored in the file metadata.
+                        // Keep the whole file so the BE can coalesce adjacent physical granules.
                         return Collections.singletonList(task);
                     }
                     return task.split(selectFeSplitSize(task, fallbackSize, coarseSize));
