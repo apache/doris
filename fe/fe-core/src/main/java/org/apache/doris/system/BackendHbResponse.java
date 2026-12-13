@@ -53,6 +53,8 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
     private long beMemory = 0;
     @SerializedName("supportsPaimonRustReader")
     private boolean supportsPaimonRustReader;
+    @SerializedName("supportsSearchAnalyzer")
+    private boolean supportsSearchAnalyzer;
 
     public BackendHbResponse() {
         super(HeartbeatResponse.Type.BACKEND);
@@ -160,6 +162,14 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
 
     public void setPaimonRustReaderSupported(boolean supported) {
         this.supportsPaimonRustReader = supported;
+    }
+
+    public boolean isSearchAnalyzerSupported() {
+        return supportsSearchAnalyzer;
+    }
+
+    public void setSearchAnalyzerSupported(boolean supported) {
+        this.supportsSearchAnalyzer = supported;
     }
 
     @Override

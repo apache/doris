@@ -47,7 +47,9 @@
 #include "storage/index/inverted/analyzer/analyzer.h"
 #include "storage/index/inverted/inverted_index_reader.h"
 #include "storage/schema.h"
+#include "util/hash_util.hpp"
 #include "util/json/path_in_data.h"
+#include "util/thrift_util.h"
 
 namespace doris {
 class RowDescriptor;
@@ -59,7 +61,9 @@ namespace doris {
 
 using namespace doris::segment_v2;
 
-VMatchPredicate::VMatchPredicate(const TExprNode& node) : VExpr(node) {
+VMatchPredicate::VMatchPredicate(const TExprNode& node)
+        : VExpr(node),
+          _has_analyzer_options(node.node_type == TExprNodeType::MATCH_PRED_WITH_OPTIONS) {
     const auto resolved = AnalyzerConfigParser::parse(
             node.match_predicate.analyzer_name, node.match_predicate.parser_type,
             node.match_predicate.parser_mode, node.match_predicate.parser_lowercase,
@@ -99,7 +103,7 @@ VMatchPredicate::VMatchPredicate(const TExprNode& node) : VExpr(node) {
                             .analyzer_key;
         }
         if (bound_name != resolved.provider_name) {
-            // Reader selection and query tokenization must use the same policy binding.
+            // Reader selection and row tokenization must use the same policy binding.
             _analyzer_ctx->analyzer_key =
                     AnalyzerConfigParser::parse(bound_name, node.match_predicate.parser_type,
                                                 node.match_predicate.parser_mode,
@@ -113,9 +117,23 @@ VMatchPredicate::VMatchPredicate(const TExprNode& node) : VExpr(node) {
     _analyzer_ctx->char_filter_map = std::move(config.char_filter_map);
     _analyzer_ctx->analyzer = _analyzer;
     _analyzer_ctx->analyzer_provider = _analyzer_provider;
+    if (node.match_predicate.__isset.search_analyzer) {
+        _analyzer_ctx->search_analyzer =
+                inverted_index::InvertedIndexAnalyzer::create_search_analyzer(
+                        node.match_predicate.search_analyzer);
+    }
+    ThriftSerializer serializer(false, 256);
+    THROW_IF_ERROR(
+            serializer.serialize(&node.match_predicate, &_analyzer_ctx->match_predicate_key));
 }
 
 VMatchPredicate::~VMatchPredicate() = default;
+
+uint64_t VMatchPredicate::get_digest(uint64_t seed) const {
+    seed = VExpr::get_digest(seed);
+    const auto& key = _analyzer_ctx->match_predicate_key;
+    return seed == 0 ? 0 : HashUtil::hash64(key.data(), key.size(), seed);
+}
 
 Status VMatchPredicate::prepare(RuntimeState* state, const RowDescriptor& desc,
                                 VExprContext* context) {

@@ -30,6 +30,7 @@ import org.apache.doris.common.io.Writable;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.ShowResultSet;
+import org.apache.doris.thrift.TSearchAnalyzer;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -44,6 +45,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.stream.Collectors;
 
@@ -204,6 +206,44 @@ public class IndexPolicyMgr implements Writable, GsonPostProcessable {
             validateReferencedComponentsUsableLocked(analyzerName, policy);
         } finally {
             readUnlock();
+        }
+    }
+
+    /** Pin a query-only analyzer and all its references to the same catalog snapshot. */
+    public TSearchAnalyzer bindSearchAnalyzer(String name) throws DdlException {
+        readLock();
+        try {
+            String builtin = resolveTopLevelBuiltinLocked(name, IndexPolicy.BUILTIN_ANALYZERS);
+            if (builtin != null) {
+                if ("none".equals(builtin)) {
+                    throw new DdlException("search_analyzer must tokenize text, 'none' is not supported");
+                }
+                return new TSearchAnalyzer().setName(builtin);
+            }
+            validateAnalyzerExists(name);
+            IndexPolicy analyzer = getPolicyByNameLocked(name);
+            Map<String, Long> components = new TreeMap<>();
+            Map<String, String> props = analyzer.getProperties();
+            bindComponents(props.get(IndexPolicy.PROP_TOKENIZER), IndexPolicyTypeEnum.TOKENIZER, components);
+            bindComponents(props.get(IndexPolicy.PROP_CHAR_FILTER), IndexPolicyTypeEnum.CHAR_FILTER, components);
+            bindComponents(props.get(IndexPolicy.PROP_TOKEN_FILTER), IndexPolicyTypeEnum.TOKEN_FILTER, components);
+            return new TSearchAnalyzer().setName(analyzer.getName()).setPolicyId(analyzer.getId())
+                    .setComponentIds(components);
+        } finally {
+            readUnlock();
+        }
+    }
+
+    private void bindComponents(String names, IndexPolicyTypeEnum type, Map<String, Long> components)
+            throws DdlException {
+        if (names == null || names.isEmpty()) {
+            return;
+        }
+        for (String reference : names.split(",")) {
+            String name = reference.trim();
+            validatePolicyReference(name, type);
+            IndexPolicy policy = getPolicyByNameLocked(name);
+            components.put(name, policy == null ? 0L : policy.getId());
         }
     }
 

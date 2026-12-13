@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <roaring/roaring.hh>
 #include <set>
 #include <string>
@@ -79,15 +80,21 @@ namespace doris {
 // Serializes the entire TSearchParam via Thrift binary protocol so that
 // every field (DSL, AST root, field bindings, default_operator,
 // minimum_should_match, etc.) is included automatically.
-static std::string build_dsl_signature(const TSearchParam& param) {
+std::string FunctionSearch::dsl_cache_signature(const TSearchParam& param,
+                                                bool has_analyzer_options) {
     ThriftSerializer ser(false, 1024);
     TSearchParam copy = param;
     std::string sig;
     auto st = ser.serialize(&copy, &sig);
     if (UNLIKELY(!st.ok())) {
-        LOG(WARNING) << "build_dsl_signature: Thrift serialization failed: " << st.to_string()
+        LOG(WARNING) << "dsl_cache_signature: Thrift serialization failed: " << st.to_string()
                      << ", caching disabled for this query";
         return "";
+    }
+    // An index-only override can have the same Thrift payload as a legacy
+    // expression. A serialized struct ends in STOP (zero).
+    if (has_analyzer_options) {
+        sig.push_back(1);
     }
     return sig;
 }
@@ -249,14 +256,21 @@ Status FunctionSearch::evaluate_inverted_index_with_search_param(
         InvertedIndexResultBitmap& bitmap_result, bool enable_cache,
         const IndexExecContext* index_exec_ctx,
         const std::unordered_map<std::string, int>& field_name_to_column_id,
-        const std::shared_ptr<IndexQueryContext>& index_query_context) const {
+        const std::shared_ptr<IndexQueryContext>& index_query_context,
+        const SearchAnalyzerBinding* analyzers) const {
     // VSearchExpr enters here directly, outside IFunction::execute() and its exception boundary,
     // so this is where a failure inside the search, such as an analyzer whose first token
     // stream throws, has to become a Status.
     try {
+        // Direct callers without a VSearchExpr must validate Q before cache lookup too.
+        std::optional<SearchAnalyzerBinding> local_binding;
+        if (!analyzers && search_param.__isset.search_analyzer) {
+            analyzers = &local_binding.emplace(search_param);
+        }
         return evaluate_inverted_index_with_search_param_unguarded(
                 search_param, data_type_with_names, std::move(iterators), num_rows, bitmap_result,
-                enable_cache, index_exec_ctx, field_name_to_column_id, index_query_context);
+                enable_cache, index_exec_ctx, field_name_to_column_id, index_query_context,
+                analyzers);
     } catch (const CLuceneError& e) {
         return Status::Error<ErrorCode::INVERTED_INDEX_ANALYZER_ERROR>("search failed: {}",
                                                                        e.what());
@@ -274,7 +288,8 @@ Status FunctionSearch::evaluate_inverted_index_with_search_param_unguarded(
         InvertedIndexResultBitmap& bitmap_result, bool enable_cache,
         const IndexExecContext* index_exec_ctx,
         const std::unordered_map<std::string, int>& field_name_to_column_id,
-        const std::shared_ptr<IndexQueryContext>& index_query_context) const {
+        const std::shared_ptr<IndexQueryContext>& index_query_context,
+        const SearchAnalyzerBinding* analyzers) const {
     const bool is_nested_query = search_param.root.clause_type == "NESTED";
     if (is_nested_query && !is_nested_group_search_supported()) {
         return Status::NotSupported(
@@ -301,7 +316,7 @@ Status FunctionSearch::evaluate_inverted_index_with_search_param_unguarded(
     bool cache_usable = false;
     if (dsl_cache) {
         seg_prefix = extract_segment_prefix(iterators);
-        dsl_sig = build_dsl_signature(search_param);
+        dsl_sig = dsl_cache_signature(search_param, analyzers != nullptr);
         if (!seg_prefix.empty() && !dsl_sig.empty()) {
             dsl_cache_key = InvertedIndexQueryCache::CacheKey {
                     seg_prefix, "__search_dsl_2vl__", InvertedIndexQueryType::SEARCH_DSL_QUERY,
@@ -346,7 +361,7 @@ Status FunctionSearch::evaluate_inverted_index_with_search_param_unguarded(
 
     // Pass field_bindings to resolver for variant subcolumn detection
     FieldReaderResolver resolver(*effective_data_type_with_names, iterators, context,
-                                 search_param.field_bindings);
+                                 search_param.field_bindings, analyzers);
 
     if (is_nested_query) {
         std::shared_ptr<roaring::Roaring> row_bitmap;
@@ -784,6 +799,14 @@ Status FunctionSearch::build_leaf_query(const TSearchClause& clause,
     std::wstring field_wstr = binding.stored_field_wstr;
     std::wstring value_wstr = StringHelper::to_wstring(value);
 
+    auto analyze_value = [&]() {
+        if (const auto* ctx = resolver.query_analyzer()) {
+            return inverted_index::InvertedIndexAnalyzer::get_query_tokens(value, *ctx);
+        }
+        return inverted_index::InvertedIndexAnalyzer::get_analyse_result(value,
+                                                                         binding.index_properties);
+    };
+
     auto make_term_query = [&](const std::wstring& term) -> query_v2::QueryPtr {
         return std::make_shared<query_v2::TermQuery>(context, field_wstr, term);
     };
@@ -798,9 +821,7 @@ Status FunctionSearch::build_leaf_query(const TSearchClause& clause,
                 return finish_leaf_query(make_term_query(value_wstr));
             }
 
-            std::vector<TermInfo> term_infos =
-                    inverted_index::InvertedIndexAnalyzer::get_analyse_result(
-                            value, binding.index_properties);
+            auto term_infos = analyze_value();
             if (term_infos.empty()) {
                 LOG(WARNING) << "search: No terms found after tokenization for TERM query, field="
                              << field_name << ", value='" << value
@@ -920,9 +941,7 @@ Status FunctionSearch::build_leaf_query(const TSearchClause& clause,
                 return finish_leaf_query(make_term_query(value_wstr));
             }
 
-            std::vector<TermInfo> term_infos =
-                    inverted_index::InvertedIndexAnalyzer::get_analyse_result(
-                            value, binding.index_properties);
+            auto term_infos = analyze_value();
             if (term_infos.empty()) {
                 LOG(WARNING) << "search: tokenization yielded no terms for clause '" << clause_type
                              << "', field=" << field_name << ", returning empty BitSetQuery";

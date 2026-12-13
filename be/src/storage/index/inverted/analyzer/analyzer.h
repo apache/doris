@@ -18,6 +18,7 @@
 #pragma once
 
 #include <memory>
+#include <string_view>
 #include <vector>
 
 #include "storage/index/inverted/analyzer/analyzer_provider.h"
@@ -36,6 +37,10 @@ class Analyzer;
 }
 } // namespace lucene
 
+namespace doris {
+class TSearchAnalyzer;
+}
+
 namespace doris::segment_v2::inverted_index {
 
 using AnalyzerPtr = std::shared_ptr<lucene::analysis::Analyzer>;
@@ -43,6 +48,10 @@ using AnalyzerPtr = std::shared_ptr<lucene::analysis::Analyzer>;
 class InvertedIndexAnalyzer {
 public:
     static ReaderPtr create_reader(const CharFilterMap& char_filter_map);
+
+    static AnalyzerProviderPtr create_search_analyzer(const TSearchAnalyzer& binding);
+    static std::vector<TermInfo> get_query_tokens(std::string_view value,
+                                                  const InvertedIndexAnalyzerCtx& ctx);
 
     static bool is_builtin_analyzer(const std::string& analyzer_name);
     static AnalyzerPtr create_builtin_analyzer(InvertedIndexParserType parser_type,

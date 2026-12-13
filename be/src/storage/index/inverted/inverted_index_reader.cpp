@@ -415,15 +415,10 @@ Status FullTextIndexReader::query(const IndexQueryContextPtr& context,
                 // Keyword index: all strings (including empty) are valid tokens for exact match.
                 // Empty string is a valid value in keyword index and should be matchable.
                 query_info.term_infos.emplace_back(search_str);
-            } else if (analyzer_ctx != nullptr && analyzer_ctx->analyzer != nullptr) {
-                // Use analyzer from query context for consistent behavior across all segments.
-                // This ensures that the query uses the same analyzer settings (e.g., lowercase)
-                // regardless of how each segment's index was originally built.
-                auto reader = inverted_index::InvertedIndexAnalyzer::create_reader(
-                        analyzer_ctx->char_filter_map);
-                reader->init(search_str.data(), static_cast<int32_t>(search_str.size()), true);
-                query_info.term_infos = inverted_index::InvertedIndexAnalyzer::get_analyse_result(
-                        reader, analyzer_ctx->analyzer.get());
+            } else if (analyzer_ctx != nullptr &&
+                       (analyzer_ctx->search_analyzer || analyzer_ctx->analyzer)) {
+                query_info.term_infos = inverted_index::InvertedIndexAnalyzer::get_query_tokens(
+                        search_str, *analyzer_ctx);
             } else {
                 // No analyzer context available, use index's own analyzer as fallback
                 query_info.term_infos = inverted_index::InvertedIndexAnalyzer::get_analyse_result(
@@ -448,15 +443,20 @@ Status FullTextIndexReader::query(const IndexQueryContextPtr& context,
         query_info.field_name = StringUtil::string_to_wstring(column_name);
 
         // cache_key
-        std::string str_tokens = query_info.generate_tokens_key();
-        if (query_type == InvertedIndexQueryType::MATCH_PHRASE_QUERY) {
-            str_tokens += " " + std::to_string(query_info.slop);
-            str_tokens += " " + std::to_string(query_info.ordered);
-        } else if (query_type == InvertedIndexQueryType::MATCH_PHRASE_PREFIX_QUERY ||
-                   query_type == InvertedIndexQueryType::MATCH_REGEXP_QUERY) {
-            str_tokens += " " + std::to_string(queryOptions.inverted_index_max_expansions);
+        if (analyzer_ctx && analyzer_ctx->search_analyzer) {
+            cache_key = {index_file_key, column_name, query_type, std::move(search_str),
+                         analyzer_ctx->match_predicate_key};
+        } else {
+            std::string str_tokens = query_info.generate_tokens_key();
+            if (query_type == InvertedIndexQueryType::MATCH_PHRASE_QUERY) {
+                str_tokens += " " + std::to_string(query_info.slop);
+                str_tokens += " " + std::to_string(query_info.ordered);
+            } else if (query_type == InvertedIndexQueryType::MATCH_PHRASE_PREFIX_QUERY ||
+                       query_type == InvertedIndexQueryType::MATCH_REGEXP_QUERY) {
+                str_tokens += " " + std::to_string(queryOptions.inverted_index_max_expansions);
+            }
+            cache_key = {index_file_key, column_name, query_type, std::move(str_tokens)};
         }
-        cache_key = {index_file_key, column_name, query_type, std::move(str_tokens)};
 
         if (IndexReaderHelper::is_need_similarity_score(query_type, &_index_meta)) {
             query_info.is_similarity_score = true;

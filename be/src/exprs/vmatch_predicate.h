@@ -58,6 +58,8 @@ public:
     const std::string& expr_name() const override;
     const std::string& function_name() const;
     [[nodiscard]] const std::string& get_analyzer_key() const override;
+    uint64_t get_digest(uint64_t seed) const override;
+    bool has_analyzer_options() const { return _has_analyzer_options; }
     [[nodiscard]] const InvertedIndexAnalyzerCtx* query_analyzer_ctx() const {
         return _analyzer_ctx.get();
     }
@@ -80,5 +82,6 @@ private:
 
     // Runtime context: holds raw pointer to analyzer and necessary runtime info
     InvertedIndexAnalyzerCtxSPtr _analyzer_ctx;
+    const bool _has_analyzer_options;
 };
 } // namespace doris

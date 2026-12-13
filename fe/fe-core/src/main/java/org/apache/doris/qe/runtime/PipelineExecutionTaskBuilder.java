@@ -56,6 +56,15 @@ public class PipelineExecutionTaskBuilder {
 
     private PipelineExecutionTask buildTask(CoordinatorContext coordinatorContext,
             Map<DistributedPlanWorker, TPipelineFragmentParamsList> workerToFragmentsParam) {
+        if (coordinatorContext.requiresSearchAnalyzer) {
+            for (DistributedPlanWorker worker : workerToFragmentsParam.keySet()) {
+                Backend backend = ((BackendWorker) worker).getBackend();
+                if (!backend.isSearchAnalyzerSupported()) {
+                    throw new IllegalStateException("MATCH and SEARCH analyzer options require an upgraded backend"
+                            + " with a fresh capability heartbeat. Check backend " + backend.getId());
+                }
+            }
+        }
         BackendServiceProxy backendServiceProxy = BackendServiceProxy.getInstance();
         PipelineExecutionTask pipelineExecutionTask = new PipelineExecutionTask(
                 coordinatorContext,

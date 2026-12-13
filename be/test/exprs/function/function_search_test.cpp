@@ -41,6 +41,7 @@
 #include "storage/index/inverted/query_v2/phrase_query/multi_phrase_query.h"
 #include "storage/index/inverted/query_v2/phrase_query/multi_phrase_weight.h"
 #include "storage/index/inverted/query_v2/phrase_query/phrase_query.h"
+#include "storage/index/inverted/query_v2/term_query/term_query.h"
 #include "storage/segment/variant/nested_group_provider.h"
 
 namespace doris {
@@ -892,6 +893,94 @@ TEST_F(FunctionSearchTest, TestMalformedSearchClauses) {
 
     auto query_type3 = function_search->analyze_field_query_type("title", malformed_clause3);
     EXPECT_EQ(segment_v2::InvertedIndexQueryType::EQUAL_QUERY, query_type3);
+}
+
+TEST_F(FunctionSearchTest, CacheSignatureIncludesQueryPolicyAndComponentIds) {
+    TSearchParam param;
+    param.original_dsl = "body:hello";
+    param.root.__set_clause_type("TERM");
+    param.root.__set_field_name("body");
+    param.root.__set_value("hello");
+    auto signature = [&] { return FunctionSearch::dsl_cache_signature(param, true); };
+    const auto original = signature();
+    ASSERT_FALSE(original.empty());
+    EXPECT_NE(original, FunctionSearch::dsl_cache_signature(param, false));
+    TSearchAnalyzer binding;
+    binding.__set_name("custom");
+    binding.__set_policy_id(123);
+    binding.__set_component_ids({{"tokenizer", 456}});
+    param.__set_search_analyzer(binding);
+    const auto overridden = signature();
+    ASSERT_FALSE(overridden.empty());
+    EXPECT_NE(original, overridden);
+    param.search_analyzer.component_ids["tokenizer"] = 457;
+    EXPECT_NE(overridden, signature());
+    param.search_analyzer = binding;
+    param.search_analyzer.policy_id = 124;
+    EXPECT_NE(overridden, signature());
+}
+
+TEST_F(FunctionSearchTest, QueryAnalyzerKeepsReaderSelectionAndIndexFiltersSeparate) {
+    TSearchFieldBinding field;
+    field.__set_field_name("content");
+    field.__set_index_properties({{"parser", "standard"},
+                                  {"char_filter_type", "char_replace"},
+                                  {"char_filter_pattern", "X"},
+                                  {"char_filter_replacement", " "}});
+    TSearchParam param;
+    param.__set_field_bindings({field});
+    TSearchAnalyzer query;
+    query.__set_name("standard");
+    param.__set_search_analyzer(query);
+    SearchAnalyzerBinding analyzers(param);
+    auto type = InvertedIndexQueryType::MATCH_ANY_QUERY;
+    EXPECT_EQ(build_analyzer_key_from_properties(field.index_properties),
+              analyzers.index_key("content", type));
+    EXPECT_TRUE(analyzers.index_key("content", InvertedIndexQueryType::EQUAL_QUERY).empty());
+    EXPECT_TRUE(analyzers.index_key("other", type).empty());
+
+    auto context = std::make_shared<IndexQueryContext>();
+    std::unordered_map<std::string, IndexFieldNameAndTypePair> names {{"content", {"1", nullptr}}};
+    std::unordered_map<std::string, IndexIterator*> iterators;
+    FieldReaderResolver legacy(names, iterators, context);
+    FieldReaderResolver overridden(names, iterators, context, param.field_bindings, &analyzers);
+    FieldReaderBinding binding;
+    binding.logical_field_name = "content";
+    binding.stored_field_name = "1";
+    binding.stored_field_wstr = L"1";
+    binding.index_properties = field.index_properties;
+    binding.query_type = type;
+    binding.binding_key = legacy.binding_key_for("1", type);
+    // As in TestBuildLeafQueryPhrase, the query builder never dereferences the reader.
+    auto* dummy_reader = reinterpret_cast<lucene::index::IndexReader*>(0x1);
+    binding.lucene_reader = std::shared_ptr<lucene::index::IndexReader>(
+            dummy_reader, [](lucene::index::IndexReader*) {});
+    legacy._cache[binding.binding_key] = binding;
+    overridden._cache[binding.binding_key] = binding;
+    TSearchClause clause;
+    clause.__set_field_name("content");
+    clause.__set_value("RedXBlue");
+    for (auto* resolver : {&legacy, &overridden, &legacy}) {
+        clause.__set_clause_type("ANY");
+        inverted_index::query_v2::QueryPtr out;
+        std::string key;
+        auto st =
+                function_search->build_leaf_query(clause, context, *resolver, &out, &key, "OR", 0);
+        ASSERT_TRUE(st.ok()) << st;
+        ASSERT_EQ(binding.binding_key, key);
+        ASSERT_NE(nullptr, out);
+        using inverted_index::query_v2::TermQuery;
+        if (resolver == &overridden) {
+            auto term = std::dynamic_pointer_cast<TermQuery>(out);
+            ASSERT_NE(nullptr, term);
+            EXPECT_EQ(L"redxblue", term->_term);
+        } else {
+            using inverted_index::query_v2::OperatorBooleanQuery;
+            auto terms = std::dynamic_pointer_cast<OperatorBooleanQuery>(out);
+            ASSERT_NE(nullptr, terms);
+            EXPECT_EQ(2U, terms->_sub_queries.size());
+        }
+    }
 }
 
 TEST_F(FunctionSearchTest, TestEmptySearchParam) {

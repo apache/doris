@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include <future>
 #include <memory>
 #include <set>
 #include <string>
@@ -543,6 +544,52 @@ TEST_F(InvertedIndexIteratorTest, MatchBindsDistinctIkModesAndLowercaseStates) {
         ASSERT_TRUE(selected.has_value()) << selected.error();
         EXPECT_EQ(*selected, readers[i]);
     }
+}
+
+TEST_F(InvertedIndexIteratorTest, QueryOverrideKeepsIndexAnalysisAndReaderIdentity) {
+    using inverted_index::InvertedIndexAnalyzer;
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::MATCH_PRED_WITH_OPTIONS);
+    node.__set_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
+    node.__set_num_children(2);
+    TMatchPredicate match;
+    match.__set_analyzer_name("standard");
+    match.__set_parser_type("standard");
+    node.__set_match_predicate(match);
+    node.match_predicate.__set_parser_lowercase(false);
+    node.match_predicate.__set_char_filter_map({{"char_filter_type", "char_replace"},
+                                                {"char_filter_pattern", "X"},
+                                                {"char_filter_replacement", " "}});
+    auto original = VMatchPredicate::create_shared(node);
+    TSearchAnalyzer query;
+    query.__set_name("standard");
+    node.match_predicate.__set_search_analyzer(query);
+    auto overridden = VMatchPredicate::create_shared(node);
+    EXPECT_EQ(original->get_analyzer_key(), overridden->get_analyzer_key());
+    EXPECT_NE(original->get_digest(42), overridden->get_digest(42));
+    const auto* ctx = overridden->query_analyzer_ctx();
+    const std::string value = "RedXBlue";
+    auto reader = InvertedIndexAnalyzer::create_reader(ctx->char_filter_map);
+    reader->init(value.data(), static_cast<int32_t>(value.size()), true);
+    auto written = InvertedIndexAnalyzer::get_analyse_result(reader, ctx->get_analyzer().get());
+    ASSERT_EQ(2, written.size());
+    EXPECT_EQ("Red", written[0].get_single_term());
+    EXPECT_EQ("Blue", written[1].get_single_term());
+    auto queried = InvertedIndexAnalyzer::get_query_tokens(value, *ctx);
+    ASSERT_EQ(1, queried.size());
+    EXPECT_EQ("redxblue", queried.front().get_single_term());
+    EXPECT_TRUE(InvertedIndexAnalyzer::get_query_tokens("!!!", *ctx).empty());
+
+    // Concurrent predicates for the same field must not change the index's filter or each other.
+    auto analyze = [&value](const InvertedIndexAnalyzerCtx* analyzer) {
+        return InvertedIndexAnalyzer::get_query_tokens(value, *analyzer);
+    };
+    auto first = std::async(std::launch::async, analyze, original->query_analyzer_ctx());
+    auto second = std::async(std::launch::async, analyze, ctx);
+    EXPECT_EQ(2, first.get().size());
+    auto result = second.get();
+    ASSERT_EQ(1, result.size());
+    EXPECT_EQ("redxblue", result[0].get_single_term());
 }
 
 TEST_F(InvertedIndexIteratorTest, MatchBindsEffectiveOuterCharacterFilters) {

@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.rules.analysis;
 
 import org.apache.doris.analysis.ArithmeticExpr.Operator;
+import org.apache.doris.analysis.MatchOptions;
 import org.apache.doris.analysis.SetType;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FunctionRegistry;
@@ -61,6 +62,8 @@ import org.apache.doris.nereids.trees.expressions.InSubquery;
 import org.apache.doris.nereids.trees.expressions.IntegralDivide;
 import org.apache.doris.nereids.trees.expressions.LessThanEqual;
 import org.apache.doris.nereids.trees.expressions.Match;
+import org.apache.doris.nereids.trees.expressions.MatchAll;
+import org.apache.doris.nereids.trees.expressions.MatchAny;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
@@ -84,6 +87,7 @@ import org.apache.doris.nereids.trees.expressions.functions.udf.UdfBuilder;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.typecoercion.ImplicitCastInputTypes;
 import org.apache.doris.nereids.trees.plans.PlaceholderId;
@@ -544,6 +548,13 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
     @Override
     public Expression visitUnboundFunction(UnboundFunction unboundFunction, ExpressionRewriteContext context) {
+        if (unboundFunction.arity() == 3 && StringUtils.isEmpty(unboundFunction.getDbName())) {
+            String name = unboundFunction.getName();
+            if ("match".equalsIgnoreCase(name) || "match_any".equalsIgnoreCase(name)
+                    || "match_all".equalsIgnoreCase(name)) {
+                return bindMatchFunction(unboundFunction, context);
+            }
+        }
         unboundFunction = preProcessUnboundFunction(unboundFunction, context);
 
         // bind function
@@ -943,11 +954,39 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                 inSubquery.isNot());
     }
 
+    private Expression bindMatchFunction(UnboundFunction function, ExpressionRewriteContext context) {
+        Expression argument = function.child(2);
+        Expression options = ExpressionUtils.foldConstantArgument(argument.accept(this, context));
+        if (function.isDistinct() || !(options instanceof StringLikeLiteral)) {
+            throw new AnalysisException("MATCH(column, query, options) requires a constant JSON string");
+        }
+        boolean all = "match_all".equalsIgnoreCase(function.getName());
+        // PREPARE only needs the output schema. visitPlaceholder supplies a temporary numeric
+        // string there. EXECUTE re-analyzes the original function with the actual JSON value.
+        if (context != null && context.cascadesContext.getStatementContext().isPrepareStage()
+                && argument.anyMatch(Placeholder.class::isInstance)) {
+            return visitMatch(all ? new MatchAll(function.child(0), function.child(1))
+                    : new MatchAny(function.child(0), function.child(1)), context);
+        }
+        MatchOptions parsed;
+        try {
+            parsed = MatchOptions.parse(((StringLikeLiteral) options).getStringValue());
+        } catch (IllegalArgumentException e) {
+            throw new AnalysisException(e.getMessage(), e);
+        }
+        List<Expression> children = function.children().subList(0, 2);
+        return visitMatch(all ? new MatchAll(children, parsed) : new MatchAny(children, parsed), context);
+    }
+
     @Override
     public Expression visitMatch(Match match, ExpressionRewriteContext context) {
         Expression left = match.left().accept(this, context);
         Expression right = match.right().accept(this, context);
 
+        if (match.getOptions() != null && (!(left instanceof SlotReference)
+                || !left.getDataType().isStringLikeType() || ((SlotReference) left).hasSubColPath())) {
+            throw new AnalysisException("MATCH with analyzer options requires a STRING or VARCHAR column");
+        }
         // check child type
         if (!left.getDataType().isStringLikeType()
                 && !(left.getDataType() instanceof ArrayType

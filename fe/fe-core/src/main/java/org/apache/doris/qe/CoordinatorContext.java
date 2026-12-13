@@ -98,6 +98,7 @@ public class CoordinatorContext {
     public final List<RuntimeFilter> runtimeFilters;
     public final List<TopnFilter> topnFilters;
     public final List<ScanNode> scanNodes;
+    public final boolean requiresSearchAnalyzer;
     public final Supplier<Long> timeoutDeadline = Suppliers.memoize(this::computeTimeoutDeadline);
     public final Supplier<Integer> instanceNum = Suppliers.memoize(this::computeInstanceNum);
     public final Supplier<Set<TUniqueId>> instanceIds = Suppliers.memoize(this::getInstanceIds);
@@ -128,7 +129,9 @@ public class CoordinatorContext {
             ExecutionProfile executionProfile,
             TQueryGlobals queryGlobals,
             TQueryOptions queryOptions,
-            TDescriptorTable descriptorTable) {
+            TDescriptorTable descriptorTable,
+            boolean requiresSearchAnalyzer) {
+        this.requiresSearchAnalyzer = requiresSearchAnalyzer;
         this.connectContext = connectContext;
         this.fragments = fragments;
         this.distributedPlans = distributedPlans;
@@ -170,6 +173,7 @@ public class CoordinatorContext {
         this.descriptorTable = descriptorTable;
         this.executionProfile = executionProfile;
 
+        this.requiresSearchAnalyzer = false;
         this.connectContext = ConnectContext.get();
         this.runtimeFilters = ImmutableList.of();
         this.topnFilters = ImmutableList.of();
@@ -294,7 +298,8 @@ public class CoordinatorContext {
                 coordinator, connectContext,
                 planner.getDistributedPlans().valueList(),
                 planner.getFragments(), planner.getRuntimeFilters(), planner.getTopnFilters(),
-                planner.getScanNodes(), executionProfile, queryGlobals, queryOptions, descriptorTable
+                planner.getScanNodes(), executionProfile, queryGlobals, queryOptions, descriptorTable,
+                planner.getCascadesContext().getStatementContext().requiresSearchAnalyzer()
         );
     }
 

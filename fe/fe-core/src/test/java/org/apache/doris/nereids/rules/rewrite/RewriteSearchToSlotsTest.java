@@ -259,6 +259,14 @@ public class RewriteSearchToSlotsTest {
         SearchDslParser.QsPlan normalizedPlan = searchExpression.getQsPlan();
         Assertions.assertEquals("name", normalizedPlan.getFieldBindings().get(0).getFieldName());
         Assertions.assertEquals("name", normalizedPlan.getRoot().getField());
+
+        String options = "{\"index_analyzers\":{\"Name\":\"standard\"},\"search_analyzer\":\"english\"}";
+        Search configured = new Search(new StringLiteral("NAME:alice"), new StringLiteral(options));
+        SearchExpression bound = (SearchExpression) rewriteMethod.invoke(rewriteRule, configured, scan);
+        Assertions.assertEquals("standard", bound.getQsPlan().getIndexAnalyzer("name"));
+        Assertions.assertEquals("english", bound.getQsPlan().getSearchAnalyzer());
+        Assertions.assertEquals(options, bound.getOptionsJson().get());
+        Assertions.assertTrue(bound.toSql().contains("index_analyzers"));
     }
 
     @Test

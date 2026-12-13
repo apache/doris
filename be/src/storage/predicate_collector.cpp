@@ -23,6 +23,7 @@
 
 #include "common/exception.h"
 #include "exec/common/variant_util.h"
+#include "exprs/function/variant_inverted_index_search.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
@@ -182,11 +183,7 @@ Result<std::vector<TermInfo>> analyze_plain_query(const std::string& value,
                                                   const InvertedIndexAnalyzerCtx& analyzer_ctx) {
     DORIS_CHECK(analyzer_ctx.analyzer_provider != nullptr);
     try {
-        auto analyzer = analyzer_ctx.analyzer_provider->get_analyzer();
-        auto reader =
-                inverted_index::InvertedIndexAnalyzer::create_reader(analyzer_ctx.char_filter_map);
-        reader->init(value.data(), static_cast<int32_t>(value.size()), true);
-        return inverted_index::InvertedIndexAnalyzer::get_analyse_result(reader, analyzer.get());
+        return inverted_index::InvertedIndexAnalyzer::get_query_tokens(value, analyzer_ctx);
     } catch (const CLuceneError& error) {
         return ResultError(Status::Error<ErrorCode::INVERTED_INDEX_ANALYZER_ERROR>(
                 "Analyze scoring query failed: {}", error.what()));
@@ -203,6 +200,34 @@ Result<std::vector<TermInfo>> analyze_plain_query(
         return ResultError(std::move(context.error()));
     }
     return analyze_plain_query(value, context.value());
+}
+
+// 4.1 keeps one BM25 statistics entry per field. Never combine terms from
+// different physical indexes when either predicate selects an analyzer.
+Status collect_scoring_terms(CollectInfoMap* infos, const std::wstring& field,
+                             const TabletIndex* index, bool has_options,
+                             const std::vector<std::shared_ptr<const TabletIndex>>& owned_indexes,
+                             const std::vector<TermInfo>& terms) {
+    auto [it, inserted] = infos->try_emplace(field);
+    auto& info = it->second;
+    if (inserted) {
+        info.index_meta = index;
+        for (const auto& owned : owned_indexes) {
+            if (owned.get() == index) {
+                info.owned_index_meta = owned;
+                break;
+            }
+        }
+    } else {
+        info.has_multiple_indexes |= info.index_meta->index_id() != index->index_id();
+    }
+    info.has_analyzer_options |= has_options;
+    if (info.has_analyzer_options && info.has_multiple_indexes) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
+                "Scoring predicates for one field select different inverted indexes");
+    }
+    info.term_infos.insert(terms.begin(), terms.end());
+    return Status::OK();
 }
 
 } // namespace
@@ -279,7 +304,8 @@ Status MatchPredicateCollector::collect(RuntimeState* state, const TabletSchemaS
 #endif
 
     const InvertedIndexAnalyzerCtx* match_analyzer_ctx = nullptr;
-    if (const auto* match = dynamic_cast<const VMatchPredicate*>(expr.get())) {
+    const auto* match = dynamic_cast<const VMatchPredicate*>(expr.get());
+    if (match != nullptr) {
         match_analyzer_ctx = match->query_analyzer_ctx();
         DORIS_CHECK(match_analyzer_ctx != nullptr);
         const auto* selected = DORIS_TRY(select_index_meta(
@@ -316,21 +342,9 @@ Status MatchPredicateCollector::collect(RuntimeState* state, const TabletSchemaS
                 build_field_name(index_meta->col_unique_ids()[0], index_suffix_path);
         std::wstring ws_field_name = StringHelper::to_wstring(field_name);
 
-        auto iter = collect_infos->find(ws_field_name);
-        if (iter == collect_infos->end()) {
-            CollectInfo collect_info;
-            collect_info.term_infos.insert(term_infos.begin(), term_infos.end());
-            collect_info.index_meta = index_meta;
-            for (const auto& owned_index_meta : owned_index_metas) {
-                if (owned_index_meta.get() == index_meta) {
-                    collect_info.owned_index_meta = owned_index_meta;
-                    break;
-                }
-            }
-            (*collect_infos)[ws_field_name] = std::move(collect_info);
-        } else {
-            iter->second.term_infos.insert(term_infos.begin(), term_infos.end());
-        }
+        RETURN_IF_ERROR(collect_scoring_terms(collect_infos, ws_field_name, index_meta,
+                                              match && match->has_analyzer_options(),
+                                              owned_index_metas, term_infos));
     }
 
     return Status::OK();
@@ -347,7 +361,8 @@ Status SearchPredicateCollector::collect(RuntimeState* state, const TabletSchema
 
     const TSearchParam& search_param = search_expr->get_search_param();
 
-    RETURN_IF_ERROR(collect_from_clause(search_param.root, state, tablet_schema, collect_infos));
+    RETURN_IF_ERROR(collect_from_clause(search_param.root, state, tablet_schema, collect_infos,
+                                        search_expr->analyzer_binding()));
 
     return Status::OK();
 }
@@ -355,7 +370,8 @@ Status SearchPredicateCollector::collect(RuntimeState* state, const TabletSchema
 Status SearchPredicateCollector::collect_from_clause(const TSearchClause& clause,
                                                      RuntimeState* state,
                                                      const TabletSchemaSPtr& tablet_schema,
-                                                     CollectInfoMap* collect_infos) {
+                                                     CollectInfoMap* collect_infos,
+                                                     const SearchAnalyzerBinding* analyzers) {
     const std::string& clause_type = clause.clause_type;
     // Lucene pure NOT injects a fieldless constant-score match-all child.
     if (clause_type == "MATCH_ALL_DOCS") {
@@ -367,19 +383,20 @@ Status SearchPredicateCollector::collect_from_clause(const TSearchClause& clause
     if (category == ClauseTypeCategory::COMPOUND) {
         if (clause.__isset.children) {
             for (const auto& child_clause : clause.children) {
-                RETURN_IF_ERROR(
-                        collect_from_clause(child_clause, state, tablet_schema, collect_infos));
+                RETURN_IF_ERROR(collect_from_clause(child_clause, state, tablet_schema,
+                                                    collect_infos, analyzers));
             }
         }
         return Status::OK();
     }
 
-    return collect_from_leaf(clause, state, tablet_schema, collect_infos);
+    return collect_from_leaf(clause, state, tablet_schema, collect_infos, analyzers);
 }
 
 Status SearchPredicateCollector::collect_from_leaf(const TSearchClause& clause, RuntimeState* state,
                                                    const TabletSchemaSPtr& tablet_schema,
-                                                   CollectInfoMap* collect_infos) {
+                                                   CollectInfoMap* collect_infos,
+                                                   const SearchAnalyzerBinding* analyzers) {
     if (!clause.__isset.field_name || !clause.__isset.value) {
         return Status::InvalidArgument("Search clause missing field_name or value");
     }
@@ -418,8 +435,9 @@ Status SearchPredicateCollector::collect_from_leaf(const TSearchClause& clause, 
         } else if (clause_type == "ALL") {
             query_type = InvertedIndexQueryType::MATCH_ALL_QUERY;
         }
-        const auto* selected =
-                DORIS_TRY(select_index_meta(index_metas, column.type(), query_type, "", ""));
+        auto analyzer_key = analyzers ? analyzers->index_key(field_name, query_type) : "";
+        const auto* selected = DORIS_TRY(
+                select_index_meta(index_metas, column.type(), query_type, analyzer_key, ""));
         index_metas = {selected};
     }
 
@@ -432,36 +450,24 @@ Status SearchPredicateCollector::collect_from_leaf(const TSearchClause& clause, 
                     "search field={}",
                     field_name);
         }
-        std::set<TermInfo, TermInfoComparer> term_infos;
+        std::vector<TermInfo> term_infos;
         if (!InvertedIndexAnalyzer::should_analyzer(index_meta->properties()) ||
             clause_type == "MATCH" ||
             (category == ClauseTypeCategory::NON_TOKENIZED && clause_type != "TERM")) {
             // Keyword indexes store the whole value, including whitespace and case.
-            term_infos.insert(TermInfo(value));
+            term_infos.emplace_back(value);
         } else {
-            auto analyzed_terms = DORIS_TRY(analyze_plain_query(value, index_meta->properties()));
-            term_infos.insert(analyzed_terms.begin(), analyzed_terms.end());
+            term_infos = DORIS_TRY(analyzers && analyzers->query
+                                           ? analyze_plain_query(value, *analyzers->query)
+                                           : analyze_plain_query(value, index_meta->properties()));
         }
 
         std::string lucene_field_name =
                 build_field_name(index_meta->col_unique_ids()[0], index_suffix_path);
         std::wstring ws_field_name = StringHelper::to_wstring(lucene_field_name);
 
-        auto iter = collect_infos->find(ws_field_name);
-        if (iter == collect_infos->end()) {
-            CollectInfo collect_info;
-            collect_info.term_infos = std::move(term_infos);
-            collect_info.index_meta = index_meta;
-            for (const auto& owned : owned_index_metas) {
-                if (owned.get() == index_meta) {
-                    collect_info.owned_index_meta = owned;
-                    break;
-                }
-            }
-            (*collect_infos)[ws_field_name] = std::move(collect_info);
-        } else {
-            iter->second.term_infos.insert(term_infos.begin(), term_infos.end());
-        }
+        RETURN_IF_ERROR(collect_scoring_terms(collect_infos, ws_field_name, index_meta,
+                                              analyzers != nullptr, owned_index_metas, term_infos));
     }
 
     return Status::OK();

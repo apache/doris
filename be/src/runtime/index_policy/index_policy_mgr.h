@@ -33,6 +33,8 @@
 
 namespace doris {
 
+class TSearchAnalyzer;
+
 using Policys = std::unordered_map<int64_t, TIndexPolicy>;
 using AnalyzerPtr = std::shared_ptr<lucene::analysis::Analyzer>;
 using AnalyzerProviderPtr = segment_v2::inverted_index::AnalyzerProviderPtr;
@@ -52,6 +54,7 @@ public:
             const std::string& name,
             const std::map<std::string, std::string>& outer_char_filter_map = {},
             std::string* resolved_name = nullptr, std::string* legacy_name = nullptr);
+    AnalyzerProviderPtr get_search_analyzer_provider(const TSearchAnalyzer& binding);
 
 private:
     segment_v2::inverted_index::CustomAnalyzerConfigPtr build_analyzer_config_from_policy(
