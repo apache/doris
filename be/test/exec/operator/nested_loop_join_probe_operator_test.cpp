@@ -15,10 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include "exec/operator/nested_loop_join_probe_operator.h"
+
 #include <gtest/gtest.h>
 
 #include <cstddef>
 #include <cstdint>
+#include <set>
 
 #include "core/assert_cast.h"
 #include "core/block/block.h"
@@ -28,6 +31,51 @@
 #include "core/data_type/data_type_number.h"
 
 namespace doris {
+
+TEST(NestedLoopJoinProbeTest, ScalarCrossJoinReferencesProbeColumnsAndBroadcastsBuildRow) {
+    const DataTypePtr int_type = std::make_shared<DataTypeInt32>();
+    Block probe {{ColumnInt32::create(4, 11), int_type, "probe"}};
+    Block build {{ColumnInt32::create(1, 29), int_type, "build"}};
+    Block output {{int_type->create_column(), int_type, "probe"},
+                  {int_type->create_column(), int_type, "build"}};
+
+    NestedLoopJoinProbeLocalState::_materialize_scalar_cross_join(output, probe, build, nullptr);
+
+    ASSERT_EQ(output.rows(), 4);
+    EXPECT_EQ(output.get_by_position(0).column.get(), probe.get_by_position(0).column.get());
+    for (size_t row = 0; row < output.rows(); ++row) {
+        EXPECT_EQ(output.get_by_position(1).column->get_int(row), 29);
+    }
+
+    auto writable = IColumn::mutate(std::move(output.get_by_position(0).column));
+    assert_cast<ColumnInt32&>(*writable).get_data()[0] = 7;
+    EXPECT_EQ(probe.get_by_position(0).column->get_int(0), 11);
+}
+
+TEST(NestedLoopJoinProbeTest, ScalarCrossJoinPreservesNullScalarAndSkipsProjectedOutColumns) {
+    const DataTypePtr int_type = std::make_shared<DataTypeInt32>();
+    const DataTypePtr nullable_type = make_nullable(int_type);
+    auto scalar = nullable_type->create_column();
+    scalar->insert_default();
+    Block probe {{ColumnInt32::create(3, 11), int_type, "probe"},
+                 {ColumnInt32::create(3, 42), int_type, "unused"}};
+    Block build {{std::move(scalar), nullable_type, "build"}};
+    Block output {{int_type->create_column(), int_type, "probe"},
+                  {int_type->create_column(), int_type, "unused"},
+                  {nullable_type->create_column(), nullable_type, "build"}};
+    const std::set<int> materialized_columns {0, 2};
+
+    NestedLoopJoinProbeLocalState::_materialize_scalar_cross_join(output, probe, build,
+                                                                  &materialized_columns);
+
+    ASSERT_EQ(output.rows(), 3);
+    EXPECT_EQ(output.get_by_position(0).column.get(), probe.get_by_position(0).column.get());
+    EXPECT_TRUE(is_column_const(*output.get_by_position(1).column));
+    EXPECT_EQ(output.get_by_position(1).column->size(), 3);
+    for (size_t row = 0; row < output.rows(); ++row) {
+        EXPECT_TRUE(output.get_by_position(2).column->is_null_at(row));
+    }
+}
 
 class NLJAppendProbeDataWithNullTest : public testing::Test {};
 
