@@ -359,11 +359,8 @@ TEST_F(WorkloadGroupManagerTest, get_or_create_workload_group) {
     ASSERT_EQ(wg->id(), 0);
 }
 
-// The BE creates the internal normal group as id 1 at startup, and its threads join the cgroup
-// directory query/1. When FE publishes its normal group, the group takes FE's id but stays in
-// query/1, which FE never publishes. The cleanup after a publish must keep that directory instead
-// of failing to remove it on every publish, keep the directory of every id FE publishes as before,
-// and still remove the directory of a group the publish drops.
+// Here the FE publishes only the normal group's new id. Its threads still use query/1.
+// Keep both query/1 and the directory for the published id. Remove the dropped group's directory.
 TEST_F(WorkloadGroupManagerTest, cgroup_cleanup_keeps_directory_of_internal_normal_group) {
     auto normal = _wg_manager->get_or_create_workload_group({.id = 1, .name = "normal"});
     const uint64_t fe_normal_wg_id = 1765432100001;
