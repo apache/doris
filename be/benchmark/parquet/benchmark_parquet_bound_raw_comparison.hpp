@@ -96,7 +96,18 @@ static void raw_min_max_short_spans(benchmark::State& state, bool bind_once) {
     state.SetItemsProcessed(state.iterations() * rows);
 }
 
-BENCHMARK_CAPTURE(raw_min_max_short_spans, BindPerSpan, false)->Arg(1)->Arg(8)->Arg(32)->Arg(128);
-BENCHMARK_CAPTURE(raw_min_max_short_spans, BindOnce, true)->Arg(1)->Arg(8)->Arg(32)->Arg(128);
+// A full-batch span binds only once in either variant and serves as the dense control.
+BENCHMARK_CAPTURE(raw_min_max_short_spans, BindPerSpan, false)
+        ->Arg(1)
+        ->Arg(8)
+        ->Arg(32)
+        ->Arg(128)
+        ->Arg(4096);
+BENCHMARK_CAPTURE(raw_min_max_short_spans, BindOnce, true)
+        ->Arg(1)
+        ->Arg(8)
+        ->Arg(32)
+        ->Arg(128)
+        ->Arg(4096);
 
 } // namespace doris::parquet_benchmark
