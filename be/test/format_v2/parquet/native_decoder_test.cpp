@@ -749,7 +749,9 @@ Status read_rejected_dictionary_id(const std::vector<uint8_t>& data, bool read_p
     auto file = std::make_shared<NativeDecoderMemoryFileReader>(std::move(bytes));
     const auto ranges = RowRanges::create_single(0, 4);
     ScalarColumnReader<false, false> reader(ranges, 4, chunk, nullptr, nullptr, nullptr);
-    RETURN_IF_ERROR(reader.init(file, &field, ColumnReaderOptions {.max_buf_size = file->size()}));
+    ColumnReaderOptions options;
+    options.max_buf_size = file->size();
+    RETURN_IF_ERROR(reader.init(file, &field, options));
     auto output = ColumnInt32::create();
     IColumn::Filter result;
     auto read = [&](std::span<const uint8_t> mask) {
