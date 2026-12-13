@@ -848,6 +848,23 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
         Assertions.assertFalse(full.treeToThrift().getNodes().get(0).table_function_node.isSetChildSlotIds());
     }
 
+    @Test
+    public void testTableFunctionCteProjectionOwnership() throws Exception {
+        createTable("create table test_db.tf_cte(id int, n int) "
+                + "duplicate key(id) distributed by hash(id) buckets 1 properties('replication_num' = '1')");
+        String generate = " from test_db.tf_cte lateral view explode_numbers(n) v as x) ";
+        // Both consumers must see the shared [id, n, x], even if the first sink only reads x.
+        TableFunctionNode shared = getTableFunctionNode(getSQLPlanner("with c as (select *" + generate
+                + "select x + 1 from c union all select id + n from c"));
+        Assertions.assertFalse(shared.treeToThrift().getNodes().get(0).table_function_node.isSetChildSlotIds());
+        Assertions.assertEquals(2, shared.getTupleIds().size());
+
+        // A project inside the producer can still remove n before the fragment is shared.
+        TableFunctionNode pruned = getTableFunctionNode(getSQLPlanner("with c as (select id, x" + generate
+                + "select x + 1 from c union all select id + 2 from c"));
+        Assertions.assertEquals(1, pruned.treeToThrift().getNodes().get(0).table_function_node.getChildSlotIdsSize());
+    }
+
     private TableFunctionNode getTableFunctionNode(Planner planner) {
         Set<TableFunctionNode> nodes = Sets.newHashSet();
         for (PlanFragment fragment : planner.getFragments()) {

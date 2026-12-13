@@ -23,6 +23,7 @@
 #include <gtest/gtest.h>
 
 #include <memory>
+#include <string_view>
 #include <vector>
 
 #include "core/block/block.h"
@@ -1352,29 +1353,27 @@ struct UnnestTest : public ::testing::Test {
         // end of tplan_node_table_function_node
     }
 
+    std::shared_ptr<TableFunctionOperatorX> init_test_operator(DescriptorTbl* desc_tbl,
+                                                               const TPlanNode& node) {
+        runtime_state->set_desc_tbl(desc_tbl);
+        auto op = std::make_shared<TableFunctionOperatorX>(obj_pool.get(), node, 0, *desc_tbl);
+        auto child = std::make_shared<MockSourceOperator>();
+        child->_row_descriptor = RowDescriptor(*desc_tbl, {tuple0.id});
+        EXPECT_TRUE(op->set_child(child));
+        EXPECT_TRUE(op->init(node, runtime_state.get()).ok());
+        return op;
+    }
+
     std::shared_ptr<TableFunctionOperatorX> create_test_operators(
             DescriptorTbl* desc_tbl, const TPlanNode& tplan_node_table_function_node) {
-        runtime_state->set_desc_tbl(desc_tbl);
-        RowDescriptor mock_row_desc(runtime_state->desc_tbl(), {tuple0.id});
         LocalStateInfo local_state_info {.parent_profile = runtime_profile.get(),
                                          .scan_ranges = {},
                                          .shared_state = nullptr,
                                          .shared_state_map = {},
                                          .task_idx = 0};
         PipelineXLocalStateBase* local_state = nullptr;
-        std::shared_ptr<TableFunctionOperatorX> table_func_op;
-        std::shared_ptr<MockSourceOperator> mock_source_operator;
-
-        table_func_op = std::make_shared<TableFunctionOperatorX>(
-                obj_pool.get(), tplan_node_table_function_node, 0, *desc_tbl);
-
-        mock_source_operator = std::make_shared<MockSourceOperator>();
-        mock_source_operator->_row_descriptor = mock_row_desc;
-        EXPECT_TRUE(table_func_op->set_child(mock_source_operator));
-
-        auto st = table_func_op->init(tplan_node_table_function_node, runtime_state.get());
-        EXPECT_TRUE(st.ok());
-        st = table_func_op->prepare(runtime_state.get());
+        auto table_func_op = init_test_operator(desc_tbl, tplan_node_table_function_node);
+        auto st = table_func_op->prepare(runtime_state.get());
         EXPECT_TRUE(st.ok());
 
         st = table_func_op->setup_local_state(runtime_state.get(), local_state_info);
@@ -1482,6 +1481,64 @@ TEST_F(UnnestTest, empty_child_slot_ids_keep_only_generator) {
     EXPECT_TRUE(ColumnHelper::column_equal(
             block.get_by_position(0).column,
             ColumnHelper::create_nullable_column<DataTypeInt32>({1, 2, 3}, {0, 0, 0})));
+}
+
+TEST_F(UnnestTest, compact_mapping_follows_source_list_order) {
+    // The child has [id, tags, k]. Request [k, id, tag] to distinguish the wire
+    // order from both descriptor order and ascending slot IDs.
+    auto k = slot_desc_id;
+    k.id = slot_id++;
+    k.colName = "k";
+    k.col_unique_id = col_unique_id++;
+    auto output_k = k;
+    output_k.id = slot_id++;
+    output_k.parent = tuple2.id;
+    TDescriptorTable descriptors;
+    descriptors.tupleDescriptors = {tuple0, tuple1, tuple2};
+    descriptors.slotDescriptors = {slot_desc_id,         slot_desc_tags, k,
+                                   slot_desc_unnest_tag, output_k,       slot_desc_id_2};
+    setup_exec_env();
+    DescriptorTbl* desc;
+    ASSERT_TRUE(DescriptorTbl::create(obj_pool.get(), descriptors, &desc).ok());
+    TPlanNode node;
+    setup_explode_plan_node(node, false);
+    node.projections.clear();
+    node.row_tuples = {tuple2.id, tuple1.id};
+    node.table_function_node.__set_child_slot_ids({k.id, slot_desc_id.id});
+    node.table_function_node.outputSlotIds = {output_k.id, slot_desc_id_2.id,
+                                              slot_desc_unnest_tag.id};
+    auto op = create_test_operators(desc, node);
+    ASSERT_EQ(2, op->_child_columns.size());
+    EXPECT_EQ(2, op->_child_columns[0].input);
+    EXPECT_EQ(0, op->_child_columns[0].output);
+    EXPECT_EQ(0, op->_child_columns[1].input);
+    EXPECT_EQ(1, op->_child_columns[1].output);
+}
+
+TEST_F(UnnestTest, reject_invalid_compact_layout) {
+    TDescriptorTable descriptors;
+    descriptors.tupleDescriptors = {tuple0, tuple1, tuple2};
+    descriptors.slotDescriptors = {slot_desc_id, slot_desc_tags, slot_desc_unnest_tag,
+                                   slot_desc_id_2};
+    setup_exec_env();
+    DescriptorTbl* desc;
+    ASSERT_TRUE(DescriptorTbl::create(obj_pool.get(), descriptors, &desc).ok());
+    TPlanNode node;
+    setup_explode_plan_node(node, false);
+    node.projections.clear();
+    node.row_tuples = {tuple2.id, tuple1.id};
+
+    // The expanded row has a child column, so an empty source list cannot fill it.
+    node.table_function_node.__set_child_slot_ids({});
+    auto wrong_width = init_test_operator(desc, node)->prepare(runtime_state.get());
+    ASSERT_FALSE(wrong_width.ok());
+    EXPECT_NE(std::string_view::npos, wrong_width.msg().find("2 output slots for 0 child columns"));
+
+    // The destination ID exists in the descriptor table but not in the child's row.
+    node.table_function_node.__set_child_slot_ids({slot_desc_id_2.id});
+    auto missing_source = init_test_operator(desc, node)->prepare(runtime_state.get());
+    ASSERT_FALSE(missing_source.ok());
+    EXPECT_NE(std::string_view::npos, missing_source.msg().find("cannot find child slot"));
 }
 
 TEST_F(UnnestTest, pruned_outer_predicate_and_unmatched_row) {

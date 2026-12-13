@@ -21,7 +21,6 @@ import org.apache.doris.analysis.AggregateInfo;
 import org.apache.doris.analysis.AnalyticWindow;
 import org.apache.doris.analysis.AssertNumRowsElement;
 import org.apache.doris.analysis.Expr;
-import org.apache.doris.analysis.ExprSubstitutionMap;
 import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.analysis.GroupingInfo;
 import org.apache.doris.analysis.JoinOperator;
@@ -2233,14 +2232,16 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         // sourceIds[i] identifies the child value that fills slot i of the new tuple.
         List<Integer> sourceIds = new ArrayList<>(retained.size());
         TupleDescriptor output = retained.isEmpty() ? null : context.generateTupleDesc();
-        ExprSubstitutionMap replacements = new ExprSubstitutionMap();
+        Map<SlotId, SlotRef> replacements = new HashMap<>();
         Map<ExprId, Slot> slots = project.child().getOutput().stream()
                 .collect(Collectors.toMap(Slot::getExprId, s -> s, (existing, replacement) -> existing));
         for (SlotDescriptor source : retained) {
             sourceIds.add(source.getId().asInt());
             ExprId exprId = context.findExprId(source.getId());
-            SlotDescriptor target = context.createSlotDesc(output, (SlotReference) slots.get(exprId));
-            replacements.put(new SlotRef(source), new SlotRef(target));
+            context.createSlotDesc(output, (SlotReference) slots.get(exprId));
+            if (predicateSlots.contains(source.getId())) {
+                replacements.put(source.getId(), context.findSlotRef(exprId));
+            }
         }
         node.setChildProjection(sourceIds, output, replacements);
     }
@@ -2265,7 +2266,9 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             inputPlanNode = selectNode;
         }
 
-        if (inputPlanNode instanceof TableFunctionNode) {
+        // Each CTE consumer projects into its own multicast sink. Pruning the shared producer
+        // for a consumer of x would remove id and n needed by another consumer of id + n.
+        if (!(inputFragment instanceof MultiCastPlanFragment) && inputPlanNode instanceof TableFunctionNode) {
             // createSlotDesc updates the ExprId mapping. Translate every projection layer,
             // including common expressions, only after the retained slots have their new IDs.
             pruneTableFunctionChildSlots((TableFunctionNode) inputPlanNode, project, context);

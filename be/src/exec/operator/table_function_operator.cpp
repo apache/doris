@@ -17,6 +17,8 @@
 
 #include "exec/operator/table_function_operator.h"
 
+#include <parallel_hashmap/phmap.h>
+
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -896,22 +898,35 @@ Status TableFunctionOperatorX::prepare(doris::RuntimeState* state) {
                 "Table function node {} has {} output slots for {} child columns and {} functions",
                 node_id(), _output_slots.size(), _first_fn_column, _fn_num);
     }
-    for (int output = 0; output < _first_fn_column; ++output) {
-        if (_child_slot_ids) {
-            const auto id = (*_child_slot_ids)[output];
-            const int input = input_desc.get_column_id(id);
-            if (input < 0) {
-                return Status::InternalError("Table function node {} cannot find child slot {}",
-                                             node_id(), id);
-            }
-            _child_columns.push_back({input, output});
-        } else {
+    if (!_child_slot_ids) {
+        for (int output = 0; output < _first_fn_column; ++output) {
             const auto id = _output_slots[output]->id();
             if (id < _output_slot_ids.size() && _output_slot_ids[id]) {
                 _child_columns.push_back({output, output});
             } else {
                 _default_columns.push_back(output);
             }
+        }
+    } else if (!_child_slot_ids->empty()) {
+        // Index the child once. Repeated get_column_id() calls would rescan the entire
+        // prefix for every retained slot. The FE list determines the destination order.
+        phmap::flat_hash_map<SlotId, int> input_positions;
+        input_positions.reserve(input_desc.num_slots());
+        int input = 0;
+        for (const auto* tuple : input_desc.tuple_descriptors()) {
+            for (const auto* slot : tuple->slots()) {
+                input_positions.try_emplace(slot->id(), input++);
+            }
+        }
+        _child_columns.reserve(_child_slot_ids->size());
+        for (int output = 0; output < _first_fn_column; ++output) {
+            const auto id = (*_child_slot_ids)[output];
+            const auto it = input_positions.find(id);
+            if (it == input_positions.end()) {
+                return Status::InternalError("Table function node {} cannot find child slot {}",
+                                             node_id(), id);
+            }
+            _child_columns.push_back({it->second, output});
         }
     }
 

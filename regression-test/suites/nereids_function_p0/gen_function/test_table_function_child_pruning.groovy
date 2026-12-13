@@ -76,6 +76,19 @@ suite("test_table_function_child_pruning", "unnest") {
     order_qt_keep_all """
         SELECT t.id, t.arr, t.k, x FROM tf_child_pruning t, unnest(t.arr) u(x)
     """
+    // Removing arr from [id, arr, k] must move k next to id without swapping their values.
+    order_qt_two_retained """
+        SELECT t.id, t.k, x FROM tf_child_pruning t, unnest(t.arr) u(x)
+    """
+    // The two sinks project disjoint columns from one producer. Only id 101 generates
+    // rows here, so the first sink returns 1..15 and the second returns 116 fifteen times.
+    order_qt_shared_producer """
+        WITH c AS (
+            SELECT id, k, x FROM tf_child_pruning
+            LATERAL VIEW explode_numbers(k) v AS x WHERE k <= 15
+        )
+        SELECT x + 1 FROM c UNION ALL SELECT id + k FROM c
+    """
 
     sql "INSERT INTO tf_child_pruning VALUES (105, array_range(0, 10001), 10002)"
     qt_multiple_batches """

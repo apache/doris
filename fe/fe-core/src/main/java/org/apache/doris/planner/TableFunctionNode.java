@@ -18,10 +18,10 @@
 package org.apache.doris.planner;
 
 import org.apache.doris.analysis.Expr;
-import org.apache.doris.analysis.ExprSubstitutionMap;
 import org.apache.doris.analysis.ExprToSqlVisitor;
 import org.apache.doris.analysis.ExprToThriftVisitor;
 import org.apache.doris.analysis.SlotId;
+import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.ToSqlParams;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
@@ -38,6 +38,7 @@ import com.google.common.collect.Lists;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 public class TableFunctionNode extends PlanNode {
     private ArrayList<Expr> fnCallExprList;
@@ -65,7 +66,7 @@ public class TableFunctionNode extends PlanNode {
     }
 
     public void setChildProjection(List<Integer> childSlotIds, TupleDescriptor childOutput,
-            ExprSubstitutionMap replacements) {
+            Map<SlotId, SlotRef> replacements) {
         this.childSlotIds = childSlotIds;
         tupleIds.clear();
         if (childOutput != null) {
@@ -73,10 +74,23 @@ public class TableFunctionNode extends PlanNode {
             // WHERE predicates attached to this node and the lateral join's ON condition read expanded rows.
             // Rewrite their existing SlotRefs here. fnCallExprList reads the original child
             // and must keep its references even when the same column also occurs in a predicate.
-            conjuncts = Expr.cloneList(conjuncts, replacements);
-            expandConjuncts = Expr.cloneList(expandConjuncts, replacements);
+            if (!replacements.isEmpty()) {
+                conjuncts.replaceAll(expr -> rebindPredicateSlots(expr, replacements));
+                expandConjuncts.replaceAll(expr -> rebindPredicateSlots(expr, replacements));
+            }
         }
         tupleIds.addAll(lateralViewTupleIds);
+    }
+
+    // Replace references in the predicate trees owned by this node. Never mutate a SlotRef
+    // shared with the child or function arguments. In x > k, only k needs a new binding.
+    private static Expr rebindPredicateSlots(Expr expr, Map<SlotId, SlotRef> replacements) {
+        if (expr instanceof SlotRef) {
+            SlotRef slot = (SlotRef) expr;
+            return replacements.getOrDefault(slot.getSlotId(), slot);
+        }
+        expr.getChildren().replaceAll(child -> rebindPredicateSlots(child, replacements));
+        return expr;
     }
 
     public void setOutputSlotIds(List<SlotId> outputSlotIds) {
