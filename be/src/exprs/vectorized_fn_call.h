@@ -41,6 +41,7 @@ class TExprNode;
 namespace doris {
 
 class Block;
+class BoundRawFixedComparison;
 class VExprContext;
 
 class VectorizedFnCall : public VExpr {
@@ -132,6 +133,8 @@ protected:
     std::string _function_name;
 
 private:
+    friend class BoundRawFixedComparison;
+
     Status _do_execute(VExprContext* context, const Block* block, const Selector* selector,
                        size_t count, ColumnPtr& result_column, ColumnPtr* arg_column) const;
 };

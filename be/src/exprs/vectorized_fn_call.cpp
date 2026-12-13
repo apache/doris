@@ -27,6 +27,7 @@
 #include <optional>
 #include <ostream>
 #include <set>
+#include <string_view>
 #include <typeinfo>
 
 #include "common/config.h"
@@ -535,7 +536,8 @@ std::optional<BoundRawFixedComparison> BoundRawFixedComparison::bind(const VExpr
 
 std::optional<BoundRawFixedComparison> BoundRawFixedComparison::_bind_comparison(
         const VectorizedFnCall& expr, const DataTypePtr& data_type, int column_id) {
-    const auto name = expr.function_name();
+    // Rejected predicates such as IS NOT NULL should reach the null-map path without a name copy.
+    const std::string_view name = expr._function_name;
     if (data_type == nullptr || !raw_comparison_op(name, false).has_value()) {
         return std::nullopt;
     }

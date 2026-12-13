@@ -77,6 +77,8 @@ public:
     size_t num_filtered() const { return _num_filtered; }
     bool has_filter() const { return _has_filter; }
 
+    ParquetSelection consume_filtered_non_null_selection();
+
     template <bool has_filter>
     size_t get_next_run(DataReadType* data_read_type) {
         DCHECK_EQ(_has_filter, has_filter);
