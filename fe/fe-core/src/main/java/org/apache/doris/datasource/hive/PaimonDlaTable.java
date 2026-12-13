@@ -26,7 +26,6 @@ import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.mtmv.MTMVRefreshContext;
 import org.apache.doris.mtmv.MTMVSnapshotIf;
 
-import lombok.Getter;
 import org.apache.hadoop.hive.metastore.api.StorageDescriptor;
 import org.apache.hadoop.hive.metastore.api.Table;
 
@@ -36,12 +35,16 @@ import java.util.Optional;
 import java.util.Set;
 
 class PaimonDlaTable extends HMSDlaTable {
-    @Getter
     private final PaimonExternalTable readTable;
 
     PaimonDlaTable(HMSExternalTable table) {
         super(table);
         readTable = new PaimonExternalTable(table);
+    }
+
+    @Override
+    PaimonExternalTable getReadTable() {
+        return readTable;
     }
 
     static boolean matches(Table table) {

@@ -23,9 +23,13 @@ import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.ExternalRowCountCache;
 import org.apache.doris.datasource.NameMapping;
+import org.apache.doris.datasource.hive.HMSExternalCatalog;
+import org.apache.doris.datasource.hive.HMSExternalDatabase;
+import org.apache.doris.datasource.hive.HMSExternalTable;
 import org.apache.doris.datasource.metacache.paimon.PaimonLatestSnapshotProjectionLoader;
 import org.apache.doris.datasource.metacache.paimon.PaimonPartitionInfoLoader;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
@@ -107,9 +111,40 @@ public class PaimonExternalTableTest {
             ShowPartitionsCommand command = new ShowPartitionsCommand(
                     new TableNameInfo("ctl", "db", "table"), null, null, -1, 0, false);
             Deencapsulation.setField(command, "catalog", catalog);
+            Deencapsulation.setField(command, "paimonTable", table);
             Assert.assertSame(failure, Assert.assertThrows(RuntimeException.class,
                     () -> Deencapsulation.invoke(command, "handleShowPaimonTablePartitions")));
             Assert.assertEquals(missingTable ? 1 : 0, repairs.get());
+        }
+    }
+
+    @Test
+    public void testHmsPartitionMetadataRepairsOnlyTheSourceAndOnlyForMissingTables() {
+        HMSExternalCatalog catalog = Mockito.mock(HMSExternalCatalog.class);
+        HMSExternalDatabase db = Mockito.mock(HMSExternalDatabase.class);
+        Mockito.doReturn(catalog).when(db).getCatalog();
+        Mockito.when(db.getFullName()).thenReturn("local");
+        Mockito.when(db.getRemoteName()).thenReturn("remote");
+        HMSExternalTable owner = new HMSExternalTable(10L, "events", "remote_events", catalog, db);
+        PaimonExternalTable reader = new PaimonExternalTable(owner);
+        AtomicInteger repairs = new AtomicInteger();
+        Mockito.when(db.observeTableLookup(owner)).thenReturn(Optional.of(repairs::incrementAndGet));
+        RuntimeException timeout = new RuntimeException(new java.net.SocketTimeoutException());
+        RuntimeException missing = new RuntimeException(new org.apache.paimon.catalog.Catalog.TableNotExistException(
+                new org.apache.paimon.catalog.Identifier("remote", "remote_events")));
+        PaimonSnapshotCacheValue unsupported = new PaimonSnapshotCacheValue(
+                PaimonPartitionInfo.UNPRUNABLE, new PaimonSnapshot(1L, 0L, Mockito.mock(Table.class)));
+        try (MockedStatic<PaimonUtils> utils = Mockito.mockStatic(PaimonUtils.class)) {
+            utils.when(() -> PaimonUtils.getSnapshotCacheValue(Optional.empty(), reader))
+                    .thenReturn(unsupported).thenThrow(timeout).thenThrow(missing);
+            Assert.assertThrows(AnalysisException.class, reader::getPartitionMetadataSnapshot);
+            Assert.assertSame(timeout, Assert.assertThrows(RuntimeException.class,
+                    reader::getPartitionMetadataSnapshot));
+            Assert.assertEquals(0, repairs.get());
+            Assert.assertSame(missing, Assert.assertThrows(RuntimeException.class,
+                    reader::getPartitionMetadataSnapshot));
+            Assert.assertEquals(1, repairs.get());
+            Mockito.verify(db, Mockito.never()).observeTableLookup(Mockito.same(reader));
         }
     }
 

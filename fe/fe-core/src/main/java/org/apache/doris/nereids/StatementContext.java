@@ -32,7 +32,7 @@ import org.apache.doris.common.IdGenerator;
 import org.apache.doris.common.Pair;
 import org.apache.doris.datasource.ExternalScanTaskCacheKey;
 import org.apache.doris.datasource.ExternalTable;
-import org.apache.doris.datasource.hive.HMSExternalTable;
+import org.apache.doris.datasource.ExternalUtil;
 import org.apache.doris.datasource.iceberg.IcebergWriteSchemaContext;
 import org.apache.doris.datasource.mvcc.EmptyMvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
@@ -562,11 +562,7 @@ public class StatementContext implements Closeable {
         return tables.computeIfAbsent(
                 tableQualifier, k -> {
                     TableIf table = RelationUtil.getTable(k, connectContext.getEnv(), unboundRelation);
-                    // Bind the format-specific reader before snapshot preloading and relation planning.
-                    if (tableFrom == TableFrom.QUERY && table instanceof HMSExternalTable) {
-                        return ((HMSExternalTable) table).getReadTable();
-                    }
-                    return table;
+                    return tableFrom == TableFrom.QUERY ? ExternalUtil.resolveForRead(table) : table;
                 });
     }
 

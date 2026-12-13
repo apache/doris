@@ -95,6 +95,28 @@ suite("test_hive_catalog_paimon_cache", "p2,external,paimon") {
         sql "REFRESH TABLE ${readDb}.events"
         assertEquals([[9, "new table"]], sql("SELECT id, new_col FROM ${readDb}.events"))
         assertEquals([[1L]], sql("SELECT snapshot_id FROM ${readDb}.events\$snapshots"))
+
+        // A name can be rebound to a different format without changing the HMS catalog.
+        sql "DROP TABLE ${writeDb}.events"
+        sql "REFRESH DATABASE ${readDb}"
+        sql "CREATE TABLE ${readDb}.events (hive_id INT) ENGINE=hive PROPERTIES ('file_format'='parquet')"
+        try {
+            sql "INSERT INTO ${readDb}.events VALUES (10)"
+            sql "REFRESH TABLE ${readDb}.events"
+            assertEquals([[10]], sql("SELECT hive_id FROM ${readDb}.events"))
+        } finally {
+            sql "DROP TABLE IF EXISTS ${readDb}.events"
+        }
+        sql "REFRESH DATABASE ${writeDb}"
+        sql """CREATE TABLE ${writeDb}.events (id INT, region STRING) ENGINE=paimon
+               PARTITION BY (region) () PROPERTIES ('metastore.partitioned-table'='true')"""
+        sql "INSERT INTO ${writeDb}.events VALUES (11,'north'), (12,'south')"
+        sql "REFRESH DATABASE ${readDb}"
+        assertEquals(sql("SELECT id FROM ${writeDb}.events ORDER BY id"), selectIds("events"))
+        assertEquals(sql("SHOW PARTITIONS FROM ${writeDb}.events"), sql("SHOW PARTITIONS FROM ${readDb}.events"))
+        assertEquals(sql("SELECT DISTINCT region FROM ${writeDb}.events ORDER BY region"),
+                sql("""SELECT region FROM partition_values('catalog'='${mixed}', 'database'='${db}',
+                        'table'='events') ORDER BY region"""))
     } finally {
         try {
             if (databaseCreated) {

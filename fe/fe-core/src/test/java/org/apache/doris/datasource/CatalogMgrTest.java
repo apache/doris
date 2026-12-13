@@ -36,6 +36,7 @@ import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
 import org.apache.doris.datasource.metacache.MetaCache;
 import org.apache.doris.datasource.operations.ExternalMetadataOps;
 import org.apache.doris.datasource.paimon.PaimonExternalCatalog;
+import org.apache.doris.datasource.paimon.PaimonHmsReadOps;
 import org.apache.doris.datasource.paimon.PaimonUtils;
 import org.apache.doris.datasource.property.metastore.AbstractPaimonProperties;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
@@ -612,7 +613,10 @@ public class CatalogMgrTest {
                         .partitionKeys("part")
                         .option("metastore.partitioned-table", "true")
                         .build(), false);
-                Mockito.when(catalog.reloadPaimonTable(Mockito.any())).thenAnswer(call -> storage.getTable(table));
+                PaimonHmsReadOps readerOps = Mockito.mock(PaimonHmsReadOps.class);
+                Mockito.when(catalog.getPaimonReadOps()).thenReturn(readerOps);
+                Mockito.when(readerOps.loadTable(Mockito.any(), Mockito.isNull()))
+                        .thenAnswer(call -> storage.getTable(table));
                 appendPaimonRow((FileStoreTable) storage.getTable(table), 1, 1);
                 ExternalTable reader = hmsTable.getReadTable();
                 Assertions.assertEquals(Collections.singletonList(1), readLatestPaimonIds(reader));

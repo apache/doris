@@ -59,7 +59,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Predicate;
 
 // The subclasses of this class are all deprecated, only for meta persistence compatibility.
-public class PaimonExternalCatalog extends ExternalCatalog implements PaimonCatalogAccess {
+public class PaimonExternalCatalog extends ExternalCatalog {
     private static final Logger LOG = LogManager.getLogger(PaimonExternalCatalog.class);
     public static final String PAIMON_CATALOG_TYPE = "paimon.catalog.type";
     public static final String PAIMON_FILESYSTEM = "filesystem";
@@ -403,11 +403,7 @@ public class PaimonExternalCatalog extends ExternalCatalog implements PaimonCata
     }
 
     private Table copyWithCatalogTableOptions(Table table) {
-        Map<String, String> tableOptions = paimonProperties.getTableOptionsForCopy();
-        // This handle is relation-neutral. Runtime validation and CPU-local capping belong
-        // to the final relation copy, where relation options can override physical values.
-        return tableOptions.isEmpty() ? table : PaimonScanParams.copyWithHistoricalSchema(
-                table, PaimonScanParams.withCatalogOptions(tableOptions, tableOptions));
+        return PaimonReaderOptions.copyWithCatalogOptions(table, paimonProperties.getTableOptionsForCopy());
     }
 
     private RuntimeException tableLoadException(NameMapping nameMapping, String queryType, Exception e) {

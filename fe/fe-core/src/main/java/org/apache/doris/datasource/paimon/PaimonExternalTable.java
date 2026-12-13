@@ -33,6 +33,7 @@ import org.apache.doris.datasource.SchemaCacheKey;
 import org.apache.doris.datasource.SchemaCacheValue;
 import org.apache.doris.datasource.hive.HMSExternalCatalog;
 import org.apache.doris.datasource.hive.HMSExternalTable;
+import org.apache.doris.datasource.metacache.paimon.PaimonTableLoader;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccUtil;
@@ -240,7 +241,7 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
             try {
                 Table baseTable = getBasePaimonTable();
                 String branch = PaimonUtil.resolvePaimonBranch(scanParams.get(), baseTable);
-                Table table = ((PaimonCatalogAccess) catalog).getPaimonTable(getOrBuildNameMapping(), branch, null);
+                Table table = PaimonTableLoader.load(catalog, getOrBuildNameMapping(), branch);
                 Optional<Snapshot> latestSnapshot = table.latestSnapshot();
                 long latestSnapshotId = PaimonSnapshot.INVALID_SNAPSHOT_ID;
                 if (latestSnapshot.isPresent()) {
@@ -383,6 +384,18 @@ public class PaimonExternalTable extends ExternalTable implements MTMVRelatedTab
     public MTMVSnapshotIf getTableSnapshot(MTMVRefreshContext context, Optional<MvccSnapshot> snapshot)
             throws AnalysisException {
         return getTableSnapshot(snapshot);
+    }
+
+    /** Pin partition names, typed values and columns together for SHOW and metadata TVFs. */
+    public PaimonMvccSnapshot getPartitionMetadataSnapshot() throws AnalysisException {
+        PaimonSnapshotCacheValue value = getOrFetchSnapshotCacheValue(Optional.empty());
+        // A collision in display names or unsupported type disables the entire partition projection.
+        // Reporting its empty map would make a populated table look empty.
+        if (value.getPartitionInfo().getPruningStatus() == PaimonPartitionInfo.PruningStatus.UNPRUNABLE) {
+            throw new AnalysisException("Cannot list Paimon partitions for " + getNameWithFullQualifiers()
+                    + " because the partition metadata cannot be represented. Use the $partitions system table.");
+        }
+        return new PaimonMvccSnapshot(value);
     }
 
     public Map<String, Partition> getPartitionSnapshot(

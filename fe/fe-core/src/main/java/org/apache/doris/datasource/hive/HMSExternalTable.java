@@ -313,7 +313,7 @@ public class HMSExternalTable extends ExternalTable implements MTMVRelatedTableI
 
     public ExternalTable getReadTable() {
         makeSureInitialized();
-        return dlaType == DLAType.PAIMON ? getPaimonReadTable() : this;
+        return dlaTable.getReadTable();
     }
 
     private PaimonExternalTable getPaimonReadTable() {

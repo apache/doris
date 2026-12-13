@@ -33,18 +33,31 @@ suite("test_paimon_hms_catalog", "p2,external,paimon,new_catalog_property") {
                 assertTrue(sql("SHOW DATABASES FROM ${catalog}").any { it[0] == dbName })
                 assertTrue(sql("SHOW TABLES FROM ${catalog}.${dbName}").any { it[0] == "external_test_table" })
             }
+            logger.info("Checking Paimon HMS reads and scan plans for ${prefix}")
             sql "SET enable_paimon_rust_reader=false"
             def expected = [["11111111", "${dbName}_test".toString()]] * fixtureRowCounts[dbName]
             [false, true].each { forceJni ->
                 sql "SET force_jni_scanner=${forceJni}"
-                [dedicatedTable, mixedTable].each { table ->
-                    assertEquals(expected, sql("SELECT * FROM ${table} ORDER BY 1, 2")
-                            .collect { row -> row.collect { it.toString() } })
+                def plans = [dedicatedTable, mixedTable].collect { table ->
+                    def scan = "SELECT * FROM ${table} ORDER BY 1, 2"
+                    def plan = sql("EXPLAIN VERBOSE ${scan}").collect { it[0] }.join("\n")
+                    def splits = plan =~ /paimonNativeReadSplits=(\d+)\/(\d+)/
+                    assertTrue(splits.find(), "No Paimon scan for ${table}")
+                    int nativeCount = splits.group(1).toInteger()
+                    int total = splits.group(2).toInteger()
+                    assertTrue(total > 0)
+                    if (forceJni || dbName == "hdfs_db") {
+                        assertEquals(forceJni ? 0 : total, nativeCount)
+                    }
+                    logger.info("${prefix} ${table} forceJni=${forceJni} native=${nativeCount}/${total}")
+                    assertEquals(expected, sql(scan).collect { row -> row.collect { it.toString() } })
+                    return [nativeCount, total]
                 }
-            }
-            ["FOR VERSION AS OF 1", "@incr('startTimestamp'='876488912')"].each { scanParams ->
-                assertEquals(sql("SELECT * FROM ${dedicatedTable} ${scanParams} ORDER BY 1, 2"),
-                        sql("SELECT * FROM ${mixedTable} ${scanParams} ORDER BY 1, 2"))
+                assertEquals(plans[0], plans[1])
+                ["FOR VERSION AS OF 1", "@incr('startTimestamp'='876488912')"].each { scanParams ->
+                    assertEquals(sql("SELECT * FROM ${dedicatedTable} ${scanParams} ORDER BY 1, 2"),
+                            sql("SELECT * FROM ${mixedTable} ${scanParams} ORDER BY 1, 2"))
+                }
             }
             assertEquals(sql("SELECT snapshot_id, schema_id FROM ${dedicatedTable}\$snapshots ORDER BY snapshot_id"),
                     sql("SELECT snapshot_id, schema_id FROM ${mixedTable}\$snapshots ORDER BY snapshot_id"))
@@ -215,15 +228,21 @@ suite("test_paimon_hms_catalog", "p2,external,paimon,new_catalog_property") {
         [type: "gcs_s3", fs: "gs", db: "gcs_db", warehouse: gcs_warehouse_properties,
                 connection: hms, storage: gcs_storage_s3_properties, available: hasCredentials([gcs_ak, gcs_sk])]
     ]
-    cases.each { entry ->
-        if (!entry.available) {
-            logger.info("Skipping Paimon HMS case ${entry.type}: fixture or credentials are unavailable")
-            return
+    def settings = ["force_jni_scanner", "enable_paimon_rust_reader"]
+    def saved = settings.collectEntries { [(it): sql("SELECT @@${it}")[0][0]] }
+    try {
+        cases.each { entry ->
+            if (!entry.available) {
+                logger.info("Skipping Paimon HMS case ${entry.type}: fixture or credentials are unavailable")
+                return
+            }
+            testQuery(entry.connection, entry.storage, entry.warehouse, entry.type, entry.db)
+            if (entry.fs) {
+                testQuery(entry.connection, "'fs.${entry.fs}.support'='true', ${entry.storage}",
+                        entry.warehouse, "support_${entry.type}", entry.db)
+            }
         }
-        testQuery(entry.connection, entry.storage, entry.warehouse, entry.type, entry.db)
-        if (entry.fs) {
-            testQuery(entry.connection, "'fs.${entry.fs}.support'='true', ${entry.storage}",
-                    entry.warehouse, "support_${entry.type}", entry.db)
-        }
+    } finally {
+        saved.each { key, value -> sql "SET ${key}=${value}" }
     }
 }

@@ -21,6 +21,11 @@ import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 import org.apache.doris.common.security.authentication.HadoopAuthenticator;
 import org.apache.doris.common.security.authentication.HadoopExecutionAuthenticator;
 import org.apache.doris.common.util.LocationPath;
+import org.apache.doris.datasource.CatalogProperty;
+import org.apache.doris.datasource.property.metastore.AbstractHiveProperties;
+import org.apache.doris.datasource.property.metastore.HMSBaseProperties;
+import org.apache.doris.datasource.property.metastore.HiveHMSProperties;
+import org.apache.doris.datasource.property.storage.HdfsProperties;
 import org.apache.doris.datasource.property.storage.StorageProperties;
 
 import org.apache.hadoop.conf.Configuration;
@@ -55,6 +60,35 @@ public final class PaimonHmsReadCatalog extends HiveCatalog {
         super(io, hiveConf, context.options().get(HiveCatalogOptions.METASTORE_CLIENT_CLASS), context, warehouse);
         this.storageAuthenticator = storageAuthenticator;
         this.hivePool = new DorisPaimonHivePool(hiveConf, context.options());
+    }
+
+    public static PaimonHmsReadCatalog create(AbstractHiveProperties hmsProperties,
+            CatalogProperty catalogProperty) throws IOException {
+        if (!(hmsProperties instanceof HiveHMSProperties)) {
+            throw new IllegalArgumentException("Reading Paimon tables requires a Hive Metastore thrift endpoint");
+        }
+        Configuration conf = new Configuration(hmsProperties.getHiveConf());
+        Options options = new Options();
+        catalogProperty.getHadoopProperties().forEach((key, value) -> {
+            conf.set(key, value);
+            if (key.startsWith("fs.s3a.")) {
+                options.set(key, value);
+            }
+        });
+        String warehouse = catalogProperty.getProperties().get("warehouse");
+        if (warehouse != null) {
+            options.set(CatalogOptions.WAREHOUSE, warehouse);
+        }
+        options.set(CatalogOptions.METASTORE, HiveCatalogOptions.IDENTIFIER);
+        options.set(CatalogOptions.URI, hmsProperties.getHiveConf().get(HMSBaseProperties.HIVE_METASTORE_URIS));
+        options.set(HiveCatalogOptions.LOCATION_IN_PROPERTIES,
+                Boolean.parseBoolean(catalogProperty.getProperties().get("location-in-properties")));
+        // The Doris cache owns REFRESH and snapshot generations for this catalog. A raw HiveCatalog
+        // loads the current table on each Doris cache miss without a second SDK table cache.
+        HdfsProperties hdfs = (HdfsProperties) catalogProperty.getStoragePropertiesMap()
+                .get(StorageProperties.Type.HDFS);
+        return create(options, hmsProperties.getHiveConf(), conf,
+                hdfs == null ? null : hdfs.getHadoopAuthenticator());
     }
 
     public static PaimonHmsReadCatalog create(Options options, HiveConf metastoreConf, Configuration storageConf,

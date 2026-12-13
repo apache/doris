@@ -19,9 +19,12 @@ package org.apache.doris.datasource.hive;
 
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
+import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.hudi.HudiExternalMetaCache;
+import org.apache.doris.datasource.metacache.paimon.PaimonTableLoader;
+import org.apache.doris.datasource.paimon.PaimonHmsReadOps;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 
 import org.apache.paimon.catalog.Catalog;
@@ -32,6 +35,15 @@ import org.junit.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 
 public class HMSExternalCatalogLifecycleTest {
@@ -90,7 +102,8 @@ public class HMSExternalCatalogLifecycleTest {
         HMSExternalCatalog catalog = Mockito.spy(new TestCatalog());
         Mockito.doNothing().when(catalog).makeSureInitialized();
         Catalog sdk = Mockito.mock(Catalog.class);
-        Mockito.doReturn(sdk).when(catalog).createPaimonHiveCatalog();
+        Mockito.doReturn(new PaimonHmsReadOps(sdk, catalog.getExecutionAuthenticator(), catalog.getProperties()))
+                .when(catalog).createPaimonReadOps();
         NameMapping names = new NameMapping(catalog.getId(), "local_db", "local_table", "remote_db", "remote_table");
         Identifier main = Identifier.create("remote_db", "remote_table");
         Identifier branch = new Identifier("remote_db", "remote_table", "audit", null);
@@ -104,14 +117,74 @@ public class HMSExternalCatalogLifecycleTest {
         Mockito.when(env.getExtMetaCacheMgr()).thenReturn(Mockito.mock(ExternalMetaCacheMgr.class));
         try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
             mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
-            catalog.invalidatePaimonCatalog();
-            Mockito.verify(catalog, Mockito.never()).createPaimonHiveCatalog();
-            Assert.assertSame(mainTable, catalog.reloadPaimonTable(names));
-            Assert.assertSame(branchTable, catalog.getPaimonTable(names, "audit", null));
-            Mockito.verify(catalog).createPaimonHiveCatalog();
+            CatalogMgr manager = Mockito.mock(CatalogMgr.class);
+            Mockito.when(env.getCatalogMgr()).thenReturn(manager);
+            Mockito.doReturn(catalog).when(manager).getCatalogOrException(Mockito.eq(catalog.getId()), Mockito.any());
+            new PaimonTableLoader().invalidateCatalog(catalog.getId());
+            Mockito.verify(catalog, Mockito.never()).createPaimonReadOps();
+            Assert.assertSame(mainTable, PaimonTableLoader.load(catalog, names, null));
+            Assert.assertSame(branchTable, PaimonTableLoader.load(catalog, names, "audit"));
+            Mockito.verify(catalog).createPaimonReadOps();
+            PaimonHmsReadOps retired = catalog.getPaimonReadOps();
             catalog.onClose();
+            Assert.assertThrows(IllegalStateException.class, () -> retired.loadTable(names, null));
             catalog.onClose();
             Mockito.verify(sdk).close();
+        }
+    }
+
+    @Test
+    public void testValidateHmsReaderOptionsOnlyOnNewProperties() throws Exception {
+        String batch = "paimon.table-option.read.batch-size";
+        Map<String, String> props = new HashMap<>();
+        props.put("type", "hms");
+        props.put("hive.metastore.uris", "thrift://localhost:9083");
+        props.put(batch, "0");
+        HMSExternalCatalog catalog = new HMSExternalCatalog(7L, "mixed", null, props, "");
+        Assert.assertThrows(IllegalArgumentException.class, catalog::checkProperties);
+        Assert.assertThrows(IllegalArgumentException.class, () ->
+                catalog.validatePropertiesBeforeUpdate(props, Collections.singletonMap(batch, "0")));
+        // An unrelated ALTER must still work on an old image with an invalid legacy option.
+        Assert.assertTrue(catalog.validatePropertiesBeforeUpdate(props,
+                Collections.singletonMap("file.meta.cache.ttl-second", "30")));
+        Assert.assertTrue(catalog.validatePropertiesBeforeUpdate(props, Collections.singletonMap(batch, "1024")));
+        Assert.assertEquals("0", catalog.getProperties().get(batch));
+    }
+
+    @Test
+    public void testRetiringPaimonReaderWaitsForInFlightLookup() throws Exception {
+        Catalog sdk = Mockito.mock(Catalog.class);
+        Table table = Mockito.mock(Table.class);
+        CountDownLatch loading = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        CountDownLatch closing = new CountDownLatch(1);
+        Mockito.when(sdk.getTable(Identifier.create("db", "events"))).thenAnswer(call -> {
+            loading.countDown();
+            Assert.assertTrue(release.await(10, TimeUnit.SECONDS));
+            return table;
+        });
+        PaimonHmsReadOps ops = new PaimonHmsReadOps(sdk, new ExecutionAuthenticator() { }, Collections.emptyMap());
+        NameMapping names = new NameMapping(1L, "db", "events", "db", "events");
+        ExecutorService executor = Executors.newFixedThreadPool(2);
+        try {
+            Future<Table> load = executor.submit(() -> ops.loadTable(names, null));
+            Assert.assertTrue(loading.await(10, TimeUnit.SECONDS));
+            Future<?> close = executor.submit(() -> {
+                closing.countDown();
+                ops.close();
+                return null;
+            });
+            Assert.assertTrue(closing.await(10, TimeUnit.SECONDS));
+            Assert.assertThrows(TimeoutException.class, () -> close.get(100, TimeUnit.MILLISECONDS));
+            Mockito.verify(sdk, Mockito.never()).close();
+            release.countDown();
+            Assert.assertSame(table, load.get(10, TimeUnit.SECONDS));
+            close.get(10, TimeUnit.SECONDS);
+            Mockito.verify(sdk).close();
+            Assert.assertThrows(IllegalStateException.class, () -> ops.loadTable(names, null));
+        } finally {
+            release.countDown();
+            executor.shutdownNow();
         }
     }
 
@@ -120,7 +193,7 @@ public class HMSExternalCatalogLifecycleTest {
         private boolean lifecycleFenceHeld;
 
         private TestCatalog() {
-            super(7L, "hms-lifecycle", null, java.util.Collections.emptyMap(), "");
+            super(7L, "hms-lifecycle", null, Collections.emptyMap(), "");
             initialized = true;
             executionAuthenticator = authenticator;
         }

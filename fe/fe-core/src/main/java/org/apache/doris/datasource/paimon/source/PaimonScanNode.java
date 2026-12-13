@@ -35,7 +35,6 @@ import org.apache.doris.datasource.FileQueryScanNode;
 import org.apache.doris.datasource.credentials.CredentialUtils;
 import org.apache.doris.datasource.credentials.VendedCredentialsFactory;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
-import org.apache.doris.datasource.paimon.PaimonCatalogAccess;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.datasource.paimon.PaimonReaderOptions;
@@ -1325,10 +1324,7 @@ public class PaimonScanNode extends FileQueryScanNode {
 
     @VisibleForTesting
     Map<String, String> getBackendPaimonOptions() {
-        if (source == null) {
-            return Collections.emptyMap();
-        }
-        if (!(source.getCatalog() instanceof PaimonCatalogAccess)) {
+        if (source == null || source.getCatalog() == null) {
             return Collections.emptyMap();
         }
         ExternalCatalog catalog = source.getCatalog();

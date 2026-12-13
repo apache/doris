@@ -23,6 +23,7 @@ import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.mtmv.MTMVBaseTableIf;
 import org.apache.doris.mtmv.MTMVRefreshContext;
@@ -51,6 +52,11 @@ public abstract class HMSDlaTable implements MTMVBaseTableIf {
 
     public HMSDlaTable(HMSExternalTable table) {
         this.hmsTable = table;
+    }
+
+    // Most formats use the original HMS table throughout planning.
+    ExternalTable getReadTable() {
+        return hmsTable;
     }
 
     abstract Map<String, PartitionItem> getAndCopyPartitionItems(Optional<MvccSnapshot> snapshot)

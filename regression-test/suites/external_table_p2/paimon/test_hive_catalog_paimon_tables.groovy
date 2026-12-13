@@ -109,6 +109,26 @@ suite("test_hive_catalog_paimon_tables", "p2,external,paimon") {
         sql "REFRESH TABLE ${mixed}.${db}.append_events"
         assertEquals([[1, null], [3, null], [4, 42]], sql("""SELECT id, extra FROM ${mixed}.${db}.append_events
                                                             WHERE region='east' ORDER BY id"""))
+        sql "INSERT INTO ${facts} SELECT id FROM ${events} WHERE id=2"
+        assertEquals(sql("SELECT id FROM ${pk} ORDER BY id"), sql("SELECT id FROM ${facts} ORDER BY id"))
+        def beforeSchema = sql("DESC ${pk}")
+        def beforeSnapshots = sql("SELECT snapshot_id FROM ${pk}\$snapshots ORDER BY snapshot_id")
+        test {
+            sql "INSERT OVERWRITE TABLE ${events} VALUES (3, 'invalid')"
+            exception "not a Hive table"
+        }
+        test {
+            sql "DELETE FROM ${events} WHERE id=1"
+            exception "delete command could be only used on olap table"
+        }
+        test {
+            sql "UPDATE ${events} SET payload='invalid' WHERE id=1"
+            exception "target table in update command should be an olapTable"
+        }
+        test {
+            sql "ALTER TABLE ${events} ADD COLUMN forbidden INT NULL"
+            exception "Add column operation is not supported"
+        }
         test {
             sql "INSERT INTO ${events} VALUES (3, 'invalid')"
             exception "not a Hive table"
@@ -119,6 +139,9 @@ suite("test_hive_catalog_paimon_tables", "p2,external,paimon") {
                 exception "Use a Paimon catalog"
             }
         }
+        sql "REFRESH TABLE ${pk}"
+        assertEquals(beforeSchema, sql("DESC ${pk}"))
+        assertEquals(beforeSnapshots, sql("SELECT snapshot_id FROM ${pk}\$snapshots ORDER BY snapshot_id"))
         assertEquals([[1, "new"], [2, "other"]], sql("SELECT * FROM ${pk} ORDER BY id"))
     } finally {
         try {
