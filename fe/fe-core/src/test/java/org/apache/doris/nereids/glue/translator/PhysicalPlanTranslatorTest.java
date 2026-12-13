@@ -75,6 +75,7 @@ import org.apache.doris.planner.Planner;
 import org.apache.doris.planner.RepeatNode;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.planner.ScanNode;
+import org.apache.doris.planner.TableFunctionNode;
 import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TOlapScanNode;
 import org.apache.doris.thrift.TPlanNode;
@@ -802,5 +803,53 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
             connectContext.getSessionVariable().topNLazyMaterializationThreshold =
                     originTopnLazyMaterializationThreshold;
         }
+    }
+
+    @Test
+    public void testTableFunctionChildPruning() throws Exception {
+        createTable("create table test_db.tf_pruning(id int, arr array<int>, k int) "
+                + "duplicate key(id) distributed by hash(id) buckets 1 properties('replication_num' = '1')");
+        String from = " from test_db.tf_pruning t, unnest(t.arr) u(x)";
+        for (String count : ImmutableList.of("count(x)", "count(*)")) {
+            Planner planner = getSQLPlanner("select " + count + from + " where t.id > 100");
+            TableFunctionNode node = getTableFunctionNode(planner);
+            TPlanNode plan = node.treeToThrift().getNodes().get(0);
+            Assertions.assertTrue(plan.table_function_node.isSetChildSlotIds());
+            Assertions.assertTrue(plan.table_function_node.getChildSlotIds().isEmpty());
+            Assertions.assertEquals(1, node.getTupleIds().size());
+            SlotDescriptor result = planner.getDescTable().getTupleDesc(node.getTupleIds().get(0)).getSlots().get(0);
+            Assertions.assertEquals(count.equals("count(*)") ? 0 : 1, plan.table_function_node.getOutputSlotIdsSize());
+            int argument = plan.table_function_node.getFnCallExprList().get(0).nodes.get(1).slot_ref.slot_id;
+            Assertions.assertNotEquals(result.getId().asInt(), argument);
+            Assertions.assertTrue(node.getChild(0).getOutputTupleIds().stream()
+                    .flatMap(id -> planner.getDescTable().getTupleDesc(id).getSlots().stream())
+                    .anyMatch(slot -> slot.getId().asInt() == argument));
+        }
+
+        Planner outer = getSQLPlanner("select count(*) from test_db.tf_pruning t "
+                + "left join lateral unnest(t.arr) u(x) on x > t.k");
+        TableFunctionNode node = getTableFunctionNode(outer);
+        TPlanNode plan = node.treeToThrift().getNodes().get(0);
+        Assertions.assertEquals(2, node.getTupleIds().size());
+        List<SlotDescriptor> retained = outer.getDescTable().getTupleDesc(node.getTupleIds().get(0)).getSlots();
+        Assertions.assertEquals(1, retained.size());
+        Assertions.assertEquals("k", retained.get(0).getLabel());
+        int output = retained.get(0).getId().asInt();
+        Assertions.assertEquals(1, plan.table_function_node.getChildSlotIdsSize());
+        Assertions.assertNotEquals(output, plan.table_function_node.getChildSlotIds().get(0).intValue());
+        Assertions.assertTrue(plan.table_function_node.getExpandConjuncts().get(0).nodes.stream()
+                .anyMatch(expr -> expr.slot_ref != null && expr.slot_ref.slot_id == output));
+
+        TableFunctionNode full = getTableFunctionNode(getSQLPlanner("select id, arr, k, x" + from));
+        Assertions.assertFalse(full.treeToThrift().getNodes().get(0).table_function_node.isSetChildSlotIds());
+    }
+
+    private TableFunctionNode getTableFunctionNode(Planner planner) {
+        Set<TableFunctionNode> nodes = Sets.newHashSet();
+        for (PlanFragment fragment : planner.getFragments()) {
+            fragment.getPlanRoot().collect(TableFunctionNode.class, nodes);
+        }
+        Assertions.assertEquals(1, nodes.size());
+        return nodes.iterator().next();
     }
 }

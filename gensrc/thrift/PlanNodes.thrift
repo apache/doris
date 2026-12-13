@@ -1955,6 +1955,10 @@ struct TTableFunctionNode {
     1: optional list<Exprs.TExpr> fnCallExprList
     2: optional list<Types.TSlotId> outputSlotIds
     3: optional list<Exprs.TExpr> expand_conjuncts
+    // Child slots to replicate, in output order, followed in row_tuples by all
+    // generator results. Empty keeps only generator results. Absent means the
+    // legacy full-width layout with default values for unused child slots.
+    4: optional list<Types.TSlotId> child_slot_ids
 }
 
 // This contains all of the information computed by the plan as part of the resource

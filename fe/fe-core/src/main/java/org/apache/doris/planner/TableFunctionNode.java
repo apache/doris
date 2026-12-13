@@ -18,10 +18,12 @@
 package org.apache.doris.planner;
 
 import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.ExprSubstitutionMap;
 import org.apache.doris.analysis.ExprToSqlVisitor;
 import org.apache.doris.analysis.ExprToThriftVisitor;
 import org.apache.doris.analysis.SlotId;
 import org.apache.doris.analysis.ToSqlParams;
+import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
@@ -41,30 +43,35 @@ public class TableFunctionNode extends PlanNode {
     private ArrayList<Expr> fnCallExprList;
     private List<TupleId> lateralViewTupleIds;
 
-    // The output slot ids of TableFunctionNode
-    // Only the slot whose id is in this list will be output by TableFunctionNode
-    private List<SlotId> outputSlotIds = Lists.newArrayList();
+    // Slots used by predicates and projections. Generators still produce all their columns.
+    private List<SlotId> outputSlotIds;
+    // Null keeps the original child layout. An empty list drops all child columns.
+    private List<Integer> childSlotIds;
     private List<Expr> expandConjuncts;
 
     public TableFunctionNode(PlanNodeId id, PlanNode inputNode, TupleId lateralViewTupleId,
             ArrayList<Expr> fnCallExprList, List<SlotId> outputSlotIds, List<Expr> expandConjuncts) {
         super(id, "TABLE FUNCTION NODE");
-        if (inputNode.outputTupleDesc != null) {
-            tupleIds.add(inputNode.outputTupleDesc.getId());
-        } else {
-            List<TupleId> childOutputTupleIds = inputNode.getOutputTupleIds();
-            if (childOutputTupleIds != null && !childOutputTupleIds.isEmpty()) {
-                tupleIds.addAll(childOutputTupleIds);
-            } else {
-                tupleIds.addAll(inputNode.getOutputTupleIds());
-            }
-        }
+        tupleIds.addAll(inputNode.getOutputTupleIds());
         tupleIds.add(lateralViewTupleId);
         this.lateralViewTupleIds = Lists.newArrayList(lateralViewTupleId);
         this.fnCallExprList = fnCallExprList;
         this.outputSlotIds = outputSlotIds;
         this.children.add(inputNode);
         this.expandConjuncts = expandConjuncts;
+    }
+
+    public void setChildProjection(List<Integer> childSlotIds, TupleDescriptor childOutput,
+            ExprSubstitutionMap replacements) {
+        this.childSlotIds = childSlotIds;
+        tupleIds.clear();
+        if (childOutput != null) {
+            tupleIds.add(childOutput.getId());
+            // Rebind existing predicates. Projections are translated later, functions keep the original slots.
+            conjuncts = Expr.cloneList(conjuncts, replacements);
+            expandConjuncts = Expr.cloneList(expandConjuncts, replacements);
+        }
+        tupleIds.addAll(lateralViewTupleIds);
     }
 
     public void setOutputSlotIds(List<SlotId> outputSlotIds) {
@@ -120,6 +127,9 @@ public class TableFunctionNode extends PlanNode {
         msg.table_function_node = new TTableFunctionNode();
         msg.table_function_node.setFnCallExprList(ExprToThriftVisitor.treesToThrift(fnCallExprList));
         msg.table_function_node.setExpandConjuncts(ExprToThriftVisitor.treesToThrift(expandConjuncts));
+        if (childSlotIds != null) {
+            msg.table_function_node.setChildSlotIds(childSlotIds);
+        }
         for (SlotId slotId : outputSlotIds) {
             msg.table_function_node.addToOutputSlotIds(slotId.asInt());
         }

@@ -1389,6 +1389,40 @@ struct UnnestTest : public ::testing::Test {
         return table_func_op;
     }
 
+    // Put the array before the retained id so the child and output positions differ.
+    void expand_with_layout(TPlanNode& node, Block* result) {
+        TDescriptorTable descriptors;
+        descriptors.tupleDescriptors = {tuple0, tuple1, tuple2};
+        descriptors.slotDescriptors = {slot_desc_tags, slot_desc_id, slot_desc_unnest_tag,
+                                       slot_desc_id_2};
+        setup_exec_env();
+        DescriptorTbl* desc;
+        ASSERT_TRUE(DescriptorTbl::create(obj_pool.get(), descriptors, &desc).ok());
+        // Inspect the block before the common projection step.
+        node.projections.clear();
+        auto op = create_test_operators(desc, node);
+        auto& state = op->get_local_state(runtime_state.get());
+        auto nested = ColumnInt32::create();
+        nested->insert_value(1);
+        nested->insert_value(2);
+        nested->insert_value(3);
+        auto offsets = ColumnOffset64::create();
+        offsets->insert_value(2);
+        offsets->insert_value(3);
+        auto array = create_nullable_nested_array_column(std::move(nested), std::move(offsets));
+        auto int_type = make_nullable(std::make_shared<DataTypeInt32>());
+        auto array_type = make_nullable(std::make_shared<DataTypeArray>(int_type));
+        state._child_block->insert({make_nullable(std::move(array)), array_type, "tags"});
+        state._child_block->insert(
+                {ColumnHelper::create_nullable_column<DataTypeInt32>({2, 4}, {0, 0}), int_type,
+                 "id"});
+        state._child_eos = true;
+        ASSERT_TRUE(op->push(runtime_state.get(), state._child_block.get(), true).ok());
+        bool eos = false;
+        ASSERT_TRUE(op->pull(runtime_state.get(), result, &eos).ok());
+        EXPECT_TRUE(eos);
+    }
+
     TTypeNode type_node_bool;
     TTypeNode type_node_int;
     TTypeNode type_node_arr;
@@ -1419,6 +1453,56 @@ struct UnnestTest : public ::testing::Test {
     std::shared_ptr<QueryContext> query_ctx;
     std::shared_ptr<RuntimeProfile> runtime_profile;
 };
+
+TEST_F(UnnestTest, legacy_empty_output_slots_keep_placeholders) {
+    TPlanNode node;
+    setup_explode_plan_node(node, false);
+    node.table_function_node.outputSlotIds.clear();
+    Block block;
+    ASSERT_NO_FATAL_FAILURE(expand_with_layout(node, &block));
+    ASSERT_EQ(3, block.columns());
+    ASSERT_EQ(3, block.rows());
+    EXPECT_TRUE(block.get_by_position(0).column->is_null_at(0));
+    EXPECT_TRUE(block.get_by_position(1).column->is_null_at(0));
+    EXPECT_TRUE(ColumnHelper::column_equal(
+            block.get_by_position(2).column,
+            ColumnHelper::create_nullable_column<DataTypeInt32>({1, 2, 3}, {0, 0, 0})));
+}
+
+TEST_F(UnnestTest, empty_child_slot_ids_keep_only_generator) {
+    TPlanNode node;
+    setup_explode_plan_node(node, false);
+    node.row_tuples = {tuple1.id};
+    node.table_function_node.outputSlotIds.clear();
+    node.table_function_node.__set_child_slot_ids({});
+    Block block;
+    ASSERT_NO_FATAL_FAILURE(expand_with_layout(node, &block));
+    ASSERT_EQ(1, block.columns());
+    EXPECT_TRUE(ColumnHelper::column_equal(
+            block.get_by_position(0).column,
+            ColumnHelper::create_nullable_column<DataTypeInt32>({1, 2, 3}, {0, 0, 0})));
+}
+
+TEST_F(UnnestTest, pruned_outer_predicate_and_unmatched_row) {
+    TPlanNode node;
+    setup_plan_node(node, true);
+    node.row_tuples = {tuple2.id, tuple1.id};
+    node.table_function_node.__set_child_slot_ids({slot_desc_id.id});
+    node.table_function_node.outputSlotIds = {slot_desc_id_2.id, slot_desc_unnest_tag.id};
+    // tag = id must read the compact output, while explode(tags) reads the child.
+    auto& id = node.table_function_node.expand_conjuncts[0].nodes[2].slot_ref;
+    id.slot_id = slot_desc_id_2.id;
+    id.tuple_id = tuple2.id;
+    Block block;
+    ASSERT_NO_FATAL_FAILURE(expand_with_layout(node, &block));
+    ASSERT_EQ(2, block.columns());
+    EXPECT_TRUE(ColumnHelper::column_equal(
+            block.get_by_position(0).column,
+            ColumnHelper::create_nullable_column<DataTypeInt32>({2, 4}, {0, 0})));
+    EXPECT_TRUE(ColumnHelper::column_equal(
+            block.get_by_position(1).column,
+            ColumnHelper::create_nullable_column<DataTypeInt32>({2, 0}, {0, 1})));
+}
 
 TEST_F(UnnestTest, inner) {
     TDescriptorTable desc_table;

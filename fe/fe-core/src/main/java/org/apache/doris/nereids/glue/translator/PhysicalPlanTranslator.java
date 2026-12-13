@@ -21,6 +21,7 @@ import org.apache.doris.analysis.AggregateInfo;
 import org.apache.doris.analysis.AnalyticWindow;
 import org.apache.doris.analysis.AssertNumRowsElement;
 import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.ExprSubstitutionMap;
 import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.analysis.GroupingInfo;
 import org.apache.doris.analysis.JoinOperator;
@@ -1589,9 +1590,6 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 .collect(Collectors.toCollection(ArrayList::new));
         TupleDescriptor tupleDescriptor = generateTupleDesc(generate.getGeneratorOutput(), null, context);
         List<TupleId> childOutputTupleIds = currentFragment.getPlanRoot().getOutputTupleIds();
-        if (childOutputTupleIds == null || childOutputTupleIds.isEmpty()) {
-            childOutputTupleIds = currentFragment.getPlanRoot().getOutputTupleIds();
-        }
         List<SlotId> outputSlotIds = Stream.concat(childOutputTupleIds.stream(),
                         Stream.of(tupleDescriptor.getId()))
                 .map(id -> context.getTupleDesc(id).getSlots())
@@ -2197,7 +2195,39 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
         return inputFragment;
     }
 
-    // TODO: generate expression mapping when be project could do in ExecNode.
+    // Replicate only child slots read after expansion. Bind the function arguments before
+    // replacing the child slots, and bind projections afterwards (including common expressions).
+    private void pruneTableFunctionChildSlots(TableFunctionNode node, PhysicalProject<?> project,
+            PlanTranslatorContext context) {
+        Set<ExprId> required = project.getInputSlots().stream().map(Slot::getExprId).collect(Collectors.toSet());
+        Set<SlotId> predicateSlots = Sets.newHashSet();
+        node.getConjuncts().forEach(expr -> Expr.extractSlots(expr, predicateSlots));
+        node.getExpandConjuncts().forEach(expr -> Expr.extractSlots(expr, predicateSlots));
+        predicateSlots.forEach(id -> required.add(context.findExprId(id)));
+
+        List<SlotDescriptor> childSlots = context.getTupleDesc(node.getChild(0)).stream()
+                .flatMap(tuple -> tuple.getSlots().stream()).collect(Collectors.toList());
+        List<SlotDescriptor> retained = childSlots.stream()
+                .filter(slot -> required.contains(context.findExprId(slot.getId())))
+                .collect(Collectors.toList());
+        if (retained.size() == childSlots.size()) {
+            return;
+        }
+
+        List<Integer> sourceIds = new ArrayList<>(retained.size());
+        TupleDescriptor output = retained.isEmpty() ? null : context.generateTupleDesc();
+        ExprSubstitutionMap replacements = new ExprSubstitutionMap();
+        Map<ExprId, Slot> slots = project.child().getOutput().stream()
+                .collect(Collectors.toMap(Slot::getExprId, s -> s, (existing, replacement) -> existing));
+        for (SlotDescriptor source : retained) {
+            sourceIds.add(source.getId().asInt());
+            ExprId exprId = context.findExprId(source.getId());
+            SlotDescriptor target = context.createSlotDesc(output, (SlotReference) slots.get(exprId));
+            replacements.put(new SlotRef(source), new SlotRef(target));
+        }
+        node.setChildProjection(sourceIds, output, replacements);
+    }
+
     @Override
     public PlanFragment visitPhysicalProject(PhysicalProject<? extends Plan> project, PlanTranslatorContext context) {
         if (project.child(0) instanceof AbstractPhysicalJoin) {
@@ -2216,6 +2246,10 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             SelectNode selectNode = createSelectNode(project, inputPlanNode, context);
             addPlanRoot(inputFragment, selectNode, project);
             inputPlanNode = selectNode;
+        }
+
+        if (inputPlanNode instanceof TableFunctionNode) {
+            pruneTableFunctionChildSlots((TableFunctionNode) inputPlanNode, project, context);
         }
 
         List<Expr> projectionExprs = null;
@@ -2345,7 +2379,11 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             for (Expr expr : expandConjuncts) {
                 Expr.extractSlots(expr, requiredSlotIdSet);
             }
-            tableFunctionNode.setOutputSlotIds(Lists.newArrayList(requiredSlotIdSet));
+            // Later projection layers can also reference intermediate slots.
+            tableFunctionNode.setOutputSlotIds(tableFunctionNode.getTupleIds().stream()
+                    .flatMap(id -> context.getTupleDesc(id).getSlots().stream())
+                    .map(SlotDescriptor::getId).filter(requiredSlotIdSet::contains)
+                    .collect(Collectors.toList()));
         }
 
         if (inputPlanNode instanceof ScanNode) {
