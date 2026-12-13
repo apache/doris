@@ -179,6 +179,11 @@ public:
                               ParquetDecodeContext& context, ParquetMaterializationState& state,
                               ColumnSelectVector& select_vector);
 
+    Status materialize_flat_numeric(IColumn& values, const DataTypeSerDe& serde,
+                                    ParquetDecodeContext& context,
+                                    ParquetMaterializationState& state, const uint8_t* nulls,
+                                    size_t num_values, size_t num_nulls);
+
     bool supports_fused_nullable_selection(IColumn& column) const;
 
     Status materialize_fused_nullable_values(MutableColumnPtr& doris_column,

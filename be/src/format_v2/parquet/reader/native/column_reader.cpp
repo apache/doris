@@ -62,6 +62,16 @@ ParquetTimeUnit parquet_time_unit(const tparquet::TimeUnit& unit) {
     return ParquetTimeUnit::UNKNOWN;
 }
 
+bool is_identity_numeric(const ParquetDecodeContext& context, PrimitiveType target) {
+    if (context.logical_type != ParquetLogicalType::NONE || context.dictionary_index_only) {
+        return false;
+    }
+    return (target == TYPE_INT && context.physical_type == ParquetPhysicalType::INT32) ||
+           (target == TYPE_BIGINT && context.physical_type == ParquetPhysicalType::INT64) ||
+           (target == TYPE_FLOAT && context.physical_type == ParquetPhysicalType::FLOAT) ||
+           (target == TYPE_DOUBLE && context.physical_type == ParquetPhysicalType::DOUBLE);
+}
+
 template <typename T>
 bool release_vector_if_oversized(std::vector<T>* values, size_t max_retained_bytes) {
     DORIS_CHECK(values != nullptr);
@@ -995,12 +1005,29 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::_read_values(size_t num_
     NullMap* map_data_column = nullptr;
     doris_column = IColumn::mutate(std::move(doris_column));
     if (is_column_nullable(*doris_column)) {
-        SCOPED_RAW_TIMER(&_decode_null_map_time);
         auto mutable_column = doris_column->assert_mutable();
         auto* nullable_column = assert_cast<ColumnNullable*>(mutable_column.get());
 
         data_column = nullable_column->get_nested_column_ptr();
         map_data_column = &(nullable_column->get_null_map_data());
+        if (!IN_COLLECTION && !filter_map.has_filter() && !data_column->is_column_dictionary() &&
+            num_values >= 128 && _chunk_reader->max_rep_level() == 0 &&
+            _chunk_reader->max_def_level() == 1 && _field_schema->definition_level == 1 &&
+            is_identity_numeric(_decode_context, type->get_primitive_type())) {
+            const size_t offset = map_data_column->size();
+            map_data_column->resize(offset + num_values);
+            auto* nulls = map_data_column->data() + offset;
+            {
+                SCOPED_RAW_TIMER(&_decode_null_map_time);
+                RETURN_IF_ERROR(_chunk_reader->def_level_decoder().read_flat_nulls(
+                        nulls, num_values, &num_nulls));
+            }
+            _filter_map_index += num_values;
+            return _chunk_reader->materialize_flat_numeric(*data_column, *_serde, _decode_context,
+                                                           _materialization_state, nulls,
+                                                           num_values, num_nulls);
+        }
+        SCOPED_RAW_TIMER(&_decode_null_map_time);
         if (_chunk_reader->max_def_level() > 0) {
             LevelDecoder& def_decoder = _chunk_reader->def_level_decoder();
             size_t has_read = 0;
