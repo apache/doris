@@ -332,6 +332,24 @@ Status ColumnSelectVector::init(const std::vector<uint16_t>& run_length_null_map
     return Status::OK();
 }
 
+size_t ColumnSelectVector::compact_non_null_indices(std::span<uint32_t> indices) {
+    DCHECK(_has_filter);
+    DCHECK_EQ(_num_nulls, 0);
+    DCHECK_EQ(_read_index, 0);
+    DCHECK_EQ(indices.size(), _num_values);
+    _read_index = _num_values;
+    if (_num_filtered == 0) {
+        return _num_values;
+    }
+    size_t kept = 0;
+    for (size_t i = 0; i < indices.size(); ++i) {
+        indices[kept] = indices[i];
+        kept += _data_map[i] == CONTENT;
+    }
+    DCHECK_EQ(kept, _num_values - _num_filtered);
+    return kept;
+}
+
 void ColumnSelectVector::reset(bool has_filter) {
     _data_map.clear();
     _run_length_null_map = nullptr;
