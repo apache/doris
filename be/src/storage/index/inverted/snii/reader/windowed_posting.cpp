@@ -37,14 +37,6 @@ using format::WindowMeta;
 
 namespace {
 
-Status checked_add(uint64_t lhs, uint64_t rhs, const char* message, uint64_t* out) {
-    if (rhs > std::numeric_limits<uint64_t>::max() - lhs) {
-        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(message);
-    }
-    *out = lhs + rhs;
-    return Status::OK();
-}
-
 // Validates that [off, off+len) fits within [0, total).
 Status in_bounds(uint64_t off, uint64_t len, uint64_t total) {
     if (off > total || len > total - off) {
@@ -274,43 +266,19 @@ Status prelude_abs_offset(const LogicalIndexReader& idx, const DictEntry& entry,
 
 Status check_window_directory(const FrqPreludeReader& prelude, const DictEntry& entry,
                               uint64_t doc_count) {
-    uint64_t frq_len = 0;
-    RETURN_IF_ERROR(checked_add(entry.prelude_len, prelude.dd_block_len(),
-                                "windowed_posting: windowed frq length overflow", &frq_len));
-    if (frq_len != entry.frq_len) {
+    // Check the remaining length by subtraction so a corrupt length cannot wrap the sum.
+    if (entry.prelude_len > entry.frq_len ||
+        prelude.dd_block_len() != entry.frq_len - entry.prelude_len) {
         return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
                 "windowed_posting: windowed dd block does not tile entry");
     }
-    uint64_t dd_bytes = 0;
-    uint64_t prx_bytes = 0;
-    uint64_t docs = 0;
-    uint32_t previous_last_docid = 0;
-    for (uint32_t window = 0; window < prelude.n_windows(); ++window) {
-        WindowMeta meta;
-        RETURN_IF_ERROR(prelude.window(window, &meta));
-        if (meta.doc_count == 0 || meta.dd_off != dd_bytes || meta.prx_off != prx_bytes) {
-            return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
-                    "windowed_posting: non-contiguous window metadata");
-        }
-        if ((window == 0 && meta.win_base != 0) ||
-            (window != 0 &&
-             (meta.win_base != previous_last_docid || meta.last_docid <= previous_last_docid))) {
-            return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
-                    "windowed_posting: invalid window docid chain");
-        }
-        if (meta.last_docid >= doc_count) {
-            return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
-                    "windowed_posting: window last docid outside the document domain");
-        }
-        RETURN_IF_ERROR(checked_add(dd_bytes, meta.dd_disk_len,
-                                    "windowed_posting: window dd bytes overflow", &dd_bytes));
-        RETURN_IF_ERROR(checked_add(prx_bytes, meta.prx_len,
-                                    "windowed_posting: window prx bytes overflow", &prx_bytes));
-        RETURN_IF_ERROR(checked_add(docs, meta.doc_count,
-                                    "windowed_posting: window doc count overflow", &docs));
-        previous_last_docid = meta.last_docid;
+    // The decoder enforces increasing last docids, so the final window bounds all of them.
+    const uint32_t n = prelude.n_windows();
+    if (n != 0 && prelude.window_last_docid(n - 1) >= doc_count) {
+        return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
+                "windowed_posting: window last docid outside the document domain");
     }
-    if (dd_bytes != prelude.dd_block_len() || prx_bytes != entry.prx_len || docs != entry.df) {
+    if (prelude.prx_block_len() != entry.prx_len || prelude.total_doc_count() != entry.df) {
         return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
                 "windowed_posting: window directory totals differ from the entry");
     }

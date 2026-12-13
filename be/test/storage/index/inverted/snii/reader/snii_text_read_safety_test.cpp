@@ -291,6 +291,33 @@ TEST(SniiTextReadSafety, IntactPostingsListTheirRows) {
     }
 }
 
+TEST(SniiTextReadSafety, SharedPreludeIsCheckedAgainstEachEntry) {
+    std::vector<uint8_t> image;
+    ASSERT_TRUE(write_container({body_index()}, &image).ok());
+    OpenedIndex opened;
+    ASSERT_TRUE(open_text_index(image, &opened).ok());
+    TermHit gap;
+    ASSERT_TRUE(find_term(opened.index, "gap", &gap).ok());
+    uint64_t offset = 0;
+    format::FrqPreludeReader prelude;
+    ASSERT_TRUE(read_prelude(image, opened.index, gap, &offset, &prelude).ok());
+    ASSERT_TRUE(check_window_directory(prelude, gap.entry, kDocCount).ok());
+
+    auto entry = gap.entry;
+    ++entry.prx_len;
+    EXPECT_TRUE(is_corrupted(check_window_directory(prelude, entry, kDocCount)));
+    entry = gap.entry;
+    ++entry.frq_len;
+    EXPECT_TRUE(is_corrupted(check_window_directory(prelude, entry, kDocCount)));
+    entry = gap.entry;
+    // Without a bounds check, unsigned subtraction would recover the expected DD length.
+    ASSERT_GT(prelude.dd_block_len(), 0);
+    entry.prelude_len = std::numeric_limits<uint64_t>::max();
+    entry.frq_len = prelude.dd_block_len() - 1;
+    EXPECT_TRUE(is_corrupted(check_window_directory(prelude, entry, kDocCount)));
+    EXPECT_TRUE(is_corrupted(check_window_directory(prelude, gap.entry, kDocCount - 1)));
+}
+
 // Raising the document count of the window that misses a row makes it claim every row of its
 // range, so a reader that does not add the counts up against df lists the missing row.
 TEST(SniiTextReadSafety, WindowedPostingHoldingMoreRowsThanDfIsCorrupted) {
