@@ -1426,6 +1426,8 @@ public class StatementContextTest {
         Mockito.when(cascadesContext.getRecursiveCteContext()).thenReturn(Optional.empty());
         Mockito.when(cascadesContext.getCteContext()).thenReturn(new CTEContext());
         Mockito.when(connectContext.getStatementContext()).thenReturn(statementContext);
+        // The collector asks the statement to qualify a name, which honors an enclosing view's saved namespace.
+        Mockito.when(statementContext.qualifyViewRelation(relation.getNameParts())).thenReturn(qualifier);
         Mockito.when(statementContext.getAndCacheTable(Mockito.eq(qualifier),
                 Mockito.eq(StatementContext.TableFrom.QUERY), Mockito.eq(Optional.of(relation))))
                 .thenReturn(hiveExternalTable);

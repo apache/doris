@@ -153,9 +153,11 @@ final class LanceDdl {
         ConnectorColumn current = requireColumn(columns(session, table), column.getName());
         boolean typeChanged = !LanceWriteSchema.sameType(current.getType(), column.getType());
         boolean nullabilityChanged = column.isNullableSpecified() && column.isNullable() != current.isNullable();
-        if (typeChanged && current.getType().getTypeName().equals("JSONB")) {
-            // The SDK's physical UTF8 cast does not remove the JSON extension metadata.
-            throw new DorisConnectorException("Lance MODIFY COLUMN cannot change a JSONB extension type");
+        if (typeChanged && (current.getType().getTypeName().equals("JSONB")
+                || current.getType().getTypeName().equals("UUID"))) {
+            // Physical casts retain extension metadata and would mislabel the replacement storage.
+            throw new DorisConnectorException("Lance MODIFY COLUMN cannot change a "
+                    + current.getType().getTypeName() + " extension type");
         }
         if (typeChanged && nullabilityChanged) {
             // The SDK commits these operations separately. Refuse the combination instead of leaving a

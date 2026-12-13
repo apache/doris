@@ -32,7 +32,9 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_spatial.h"
+#include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_uuid.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/data_type/primitive_type.h"
 #include "format/parquet/schema_desc.h"
@@ -47,6 +49,72 @@
 #include "util/thrift_util.h"
 
 namespace doris::format::parquet {
+
+TEST(ParquetSchemaTest, TableUuidOverrideOnlyReinterpretsUnannotatedFixed16) {
+    for (int length : {8, 16, 32}) {
+        for (bool binary : {false, true}) {
+            ParquetColumnSchema schema;
+            schema.local_id = 0;
+            schema.type = std::make_shared<DataTypeString>();
+            schema.type_descriptor.doris_type = schema.type;
+            schema.type_descriptor.physical_type =
+                    binary ? tparquet::Type::FIXED_LEN_BYTE_ARRAY : tparquet::Type::BYTE_ARRAY;
+            schema.type_descriptor.fixed_length = length;
+            format::ColumnDefinition column;
+            column.local_id = 0;
+            column.type = make_nullable(std::make_shared<DataTypeUUID>());
+            const bool expected = binary && length == 16;
+            EXPECT_EQ(apply_uuid_types(&column, &schema), expected);
+            EXPECT_EQ(remove_nullable(column.type)->get_primitive_type(),
+                      expected ? TYPE_UUID : TYPE_STRING);
+            EXPECT_EQ(schema.type_descriptor.is_uuid, expected);
+            EXPECT_FALSE(schema.type->is_nullable());
+        }
+    }
+    ParquetColumnSchema ordinary;
+    ordinary.local_id = 0;
+    ordinary.type = std::make_shared<DataTypeString>();
+    ordinary.type_descriptor.physical_type = tparquet::Type::FIXED_LEN_BYTE_ARRAY;
+    ordinary.type_descriptor.fixed_length = 16;
+    format::ColumnDefinition column;
+    column.local_id = 0;
+    column.type = make_nullable(std::make_shared<DataTypeString>());
+    EXPECT_FALSE(apply_uuid_types(&column, &ordinary));
+    EXPECT_EQ(remove_nullable(column.type)->get_primitive_type(), TYPE_STRING);
+}
+
+TEST(ParquetSchemaTest, TableUuidOverrideRebuildsParentsAndKeepsTextUuidCasts) {
+    ParquetColumnSchema root;
+    root.local_id = 0;
+    root.kind = ParquetColumnSchemaKind::STRUCT;
+    const auto text = make_nullable(std::make_shared<DataTypeString>());
+    root.type = make_nullable(
+            std::make_shared<DataTypeStruct>(DataTypes {text, text}, Strings {"fixed", "text"}));
+    format::ColumnDefinition column;
+    column.local_id = 0;
+    column.type = root.type;
+    for (int i = 0; i < 2; ++i) {
+        auto child = std::make_unique<ParquetColumnSchema>();
+        child->local_id = i;
+        child->name = i == 0 ? "fixed" : "text";
+        child->type = text;
+        child->type_descriptor.physical_type =
+                i == 0 ? tparquet::Type::FIXED_LEN_BYTE_ARRAY : tparquet::Type::BYTE_ARRAY;
+        child->type_descriptor.fixed_length = 16;
+        root.children.push_back(std::move(child));
+        format::ColumnDefinition leaf;
+        leaf.local_id = i;
+        leaf.type = make_nullable(std::make_shared<DataTypeUUID>());
+        column.children.push_back(std::move(leaf));
+    }
+    ASSERT_TRUE(apply_uuid_types(&column, &root));
+    const auto& type = assert_cast<const DataTypeStruct&>(*remove_nullable(column.type));
+    EXPECT_EQ(remove_nullable(type.get_element(0))->get_primitive_type(), TYPE_UUID);
+    EXPECT_EQ(remove_nullable(type.get_element(1))->get_primitive_type(), TYPE_STRING);
+    EXPECT_TRUE(root.children[0]->type_descriptor.is_uuid);
+    EXPECT_FALSE(root.children[1]->type_descriptor.is_uuid);
+    EXPECT_EQ(root.children[0]->type_descriptor.doris_type->get_primitive_type(), TYPE_UUID);
+}
 
 TEST(ParquetSchemaTest, RawByteArraysAlwaysPreserveBinarySemantics) {
     for (bool nullable : {false, true}) {

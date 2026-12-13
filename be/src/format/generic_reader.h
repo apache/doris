@@ -26,7 +26,7 @@ namespace doris {
 
 class Block;
 
-// Shared block interface for metadata scans and the JDBC scanner. File scans use format::TableReader.
+// Shared block interface for metadata scans and the JDBC scanner. File scans use format::NativeTableReader.
 class GenericReader : public ProfileCollector {
 public:
     ~GenericReader() override = default;

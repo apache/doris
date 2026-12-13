@@ -31,6 +31,7 @@
 #include <thread>
 
 #include "common/config.h"
+#include "cpp/sync_point.h"
 #include "gtest/gtest_pred_impl.h"
 #include "io/fs/file_reader_writer_fwd.h"
 #include "io/fs/local_file_system.h"
@@ -357,6 +358,55 @@ TEST_F(BufferedReaderTest, test_miss) {
     EXPECT_TRUE(st.ok());
     EXPECT_STREQ("bdfhjlnprt", std::string((char*)buf, 10).c_str());
     EXPECT_EQ(45, bytes_read);
+}
+
+class FailingPrefetchReader : public MockOffsetFileReader {
+public:
+    FailingPrefetchReader() : MockOffsetFileReader(1024) {}
+
+private:
+    Status read_at_impl(size_t, Slice, size_t* bytes_read, const io::IOContext*) override {
+        *bytes_read = 0;
+        return Status::IOError<false>("prefetch read failed");
+    }
+};
+
+TEST_F(BufferedReaderTest, PrefetchFailureBeforeSubmitReturnsIsPreserved) {
+    auto* pool = ExecEnv::GetInstance()->buffered_reader_prefetch_thread_pool();
+    auto* sp = SyncPoint::get_instance();
+    sp->set_call_back("PrefetchBuffer::after_submit", [pool](auto&&) { pool->wait(); });
+    sp->enable_processing();
+    Defer cleanup {[&] {
+        sp->disable_processing();
+        sp->clear_call_back("PrefetchBuffer::after_submit");
+    }};
+    auto buffer = std::make_shared<io::PrefetchBuffer>(
+            io::PrefetchRange(0, 1024), 1024, 1024, std::make_shared<FailingPrefetchReader>(),
+            std::make_shared<io::IOContext>(), [](auto&) {});
+    // Complete the worker's failed read before the submitting thread handles its OK result.
+    buffer->reset_offset(0);
+    char data[1];
+    size_t bytes_read = 0;
+    auto status = buffer->read_buffer(0, data, sizeof(data), &bytes_read);
+    EXPECT_TRUE(status.is<ErrorCode::IO_ERROR>()) << status;
+    EXPECT_EQ(status.msg(), "prefetch read failed");
+    EXPECT_EQ(bytes_read, 0);
+    buffer->close();
+}
+
+TEST_F(BufferedReaderTest, PrefetchSubmissionFailureIsNotMaskedByTimeout) {
+    auto* pool = ExecEnv::GetInstance()->buffered_reader_prefetch_thread_pool();
+    pool->shutdown();
+    auto buffer = std::make_shared<io::PrefetchBuffer>(
+            io::PrefetchRange(0, 1024), 1024, 1024, std::make_shared<FailingPrefetchReader>(),
+            std::make_shared<io::IOContext>(), [](auto&) {});
+    buffer->reset_offset(0);
+    char data[1];
+    size_t bytes_read = 0;
+    auto status = buffer->read_buffer(0, data, sizeof(data), &bytes_read);
+    EXPECT_TRUE(status.is<ErrorCode::SERVICE_UNAVAILABLE>()) << status;
+    EXPECT_EQ(bytes_read, 0);
+    buffer->close();
 }
 
 // A read timeout must not let close/destruction release the scanner's borrowed state.

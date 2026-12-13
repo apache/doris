@@ -425,6 +425,10 @@ public:
         return nested_function->needs_deserialize_and_merge_scratch();
     }
 
+    size_t deserialize_and_merge_scratch_size(size_t num_rows) const override {
+        return nested_function->deserialize_and_merge_scratch_size(num_rows);
+    }
+
     void deserialize_and_merge_vec(const AggregateDataPtr* places, size_t offset,
                                    AggregateDataPtr rhs, const IColumn* column, Arena& arena,
                                    size_t num_rows) const override {
@@ -458,13 +462,7 @@ private:
                                                NestFunction>) {
             // Some functions, such as ForEachV2, inherit a helper for their parent class.
             // Do not instantiate a new helper for these subclasses.
-            if constexpr (std::is_same_v<decltype(&NestFunction::deserialize_and_merge_vec),
-                                         decltype(&IAggregateFunctionHelper<
-                                                  NestFunction>::deserialize_and_merge_vec)> &&
-                          std::is_same_v<
-                                  decltype(&NestFunction::deserialize_and_merge_vec_selected),
-                                  decltype(&IAggregateFunctionHelper<
-                                           NestFunction>::deserialize_and_merge_vec_selected)>) {
+            if constexpr (NestFunction::uses_default_string_merge_reader()) {
                 // Both methods must use the default String reader. Check the reader methods,
                 // not the function name or state size, so specialized readers keep their contract.
                 // Read NULL marks in the decode loop. This avoids a second pass and a pointer

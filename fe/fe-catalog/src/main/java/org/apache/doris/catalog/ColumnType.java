@@ -200,7 +200,7 @@ public abstract class ColumnType {
     }
 
     private static boolean checkSupportSchemaChangeForNestedPrimitive(Type checkType, Type other,
-            boolean allowDecimalPrecisionPromotion) throws DdlException {
+            boolean allowNestedTypePromotion) throws DdlException {
         if (checkType.getPrimitiveType() == PrimitiveType.VARCHAR
                 && other.getPrimitiveType() == PrimitiveType.VARCHAR) {
             checkForTypeLengthChange(checkType, other);
@@ -211,15 +211,21 @@ public abstract class ColumnType {
             return true;
         }
 
-        if (allowDecimalPrecisionPromotion && isSupportedIcebergNestedDecimalPromotion(checkType, other)) {
-            return true;
+        // An internal table applies a complex-column type change as a light schema change, which only
+        // updates the metadata: old segments keep their nested values in the original encoding, and BE
+        // decodes them with the new type. Changing a nested value's type (for example ARRAY<INT> to
+        // ARRAY<BIGINT>) would therefore misread the old data, so only the Iceberg check may promote.
+        if (!allowNestedTypePromotion) {
+            return false;
         }
-        return isSupportedStrictNestedPrimitivePromotion(checkType, other);
+        return isSupportedIcebergNestedDecimalPromotion(checkType, other)
+                || isSupportedStrictNestedPrimitivePromotion(checkType, other);
     }
 
-    // This strict nested promotion rule is shared by internal table complex type schema change and
-    // Iceberg complex column schema evolution. Do not reuse schemaChangeMatrix here, because it
-    // includes Doris internal cast/rewrite conversions that are not valid nested metadata changes.
+    // Strict nested promotion rule for Iceberg complex column schema evolution. Internal tables do not
+    // use it, see checkSupportSchemaChangeForNestedPrimitive. Do not reuse schemaChangeMatrix here,
+    // because it includes Doris internal cast/rewrite conversions that are not valid nested metadata
+    // changes.
     static boolean isSupportedStrictNestedPrimitivePromotion(Type src, Type dst) {
         return isSupportedStrictNestedIntegerPromotion(src.getPrimitiveType(), dst.getPrimitiveType())
                 || isSupportedStrictNestedFloatingPointPromotion(src.getPrimitiveType(), dst.getPrimitiveType());
@@ -277,7 +283,7 @@ public abstract class ColumnType {
     }
 
     private static void validateStructFieldCompatibility(StructField originalField, StructField newField,
-            boolean allowDecimalPrecisionPromotion) throws DdlException {
+            boolean allowNestedTypePromotion) throws DdlException {
         // check field name
         if (!originalField.getName().equals(newField.getName())) {
             throw new DdlException(
@@ -290,7 +296,7 @@ public abstract class ColumnType {
 
         // deal with type change
         if (!originalType.equals(newType)) {
-            checkSupportSchemaChangeForComplexType(originalType, newType, true, allowDecimalPrecisionPromotion);
+            checkSupportSchemaChangeForComplexType(originalType, newType, true, allowNestedTypePromotion);
         }
     }
 
@@ -307,7 +313,7 @@ public abstract class ColumnType {
     }
 
     private static void checkSupportSchemaChangeForComplexType(Type checkType, Type other, boolean nested,
-            boolean allowDecimalPrecisionPromotion) throws DdlException {
+            boolean allowNestedTypePromotion) throws DdlException {
         if (checkType.isStructType() && other.isStructType()) {
             StructType thisStructType = (StructType) checkType;
             StructType otherStructType = (StructType) other;
@@ -327,7 +333,7 @@ public abstract class ColumnType {
                 StructField originalField = originalFields.get(i);
                 StructField newField = newFields.get(i);
 
-                validateStructFieldCompatibility(originalField, newField, allowDecimalPrecisionPromotion);
+                validateStructFieldCompatibility(originalField, newField, allowNestedTypePromotion);
                 existingNames.add(originalField.getName());
             }
 
@@ -343,17 +349,17 @@ public abstract class ColumnType {
                 throw new DdlException("Cannot change " + checkType.toSql() + " to " + other.toSql());
             }
             checkSupportSchemaChangeForComplexType(((ArrayType) checkType).getItemType(),
-                    ((ArrayType) other).getItemType(), true, allowDecimalPrecisionPromotion);
+                    ((ArrayType) other).getItemType(), true, allowNestedTypePromotion);
         } else if (checkType.isMapType() && other.isMapType()) {
             checkSupportSchemaChangeForComplexType(((MapType) checkType).getKeyType(),
-                    ((MapType) other).getKeyType(), true, allowDecimalPrecisionPromotion);
+                    ((MapType) other).getKeyType(), true, allowNestedTypePromotion);
             checkSupportSchemaChangeForComplexType(((MapType) checkType).getValueType(),
-                    ((MapType) other).getValueType(), true, allowDecimalPrecisionPromotion);
+                    ((MapType) other).getValueType(), true, allowNestedTypePromotion);
         } else {
             // Support safe type promotions for nested primitive types
             // if nested is false, we do not check return value.
             if (nested && !checkSupportSchemaChangeForNestedPrimitive(checkType, other,
-                    allowDecimalPrecisionPromotion)) {
+                    allowNestedTypePromotion)) {
                 throw new DdlException(
                         "Cannot change " + checkType.toSql() + " to " + other.toSql() + " in nested types");
             }

@@ -467,6 +467,7 @@ DEFINE_mBool(enable_low_cardinality_optimize, "true");
 DEFINE_Bool(enable_low_cardinality_cache_code, "true");
 
 DEFINE_mBool(enable_adaptive_batch_size, "true");
+DEFINE_mBool(enable_new_block_iterator, "true");
 
 // be policy
 // whether check compaction checksum
@@ -1333,9 +1334,9 @@ DEFINE_mInt64(file_cache_background_block_lru_update_queue_max_size, "500000");
 DEFINE_mBool(enable_file_cache_async_touch_on_get_or_set, "false");
 DEFINE_mBool(enable_reader_dryrun_when_download_file_cache, "true");
 DEFINE_mInt64(file_cache_background_monitor_interval_ms, "5000");
-DEFINE_mInt64(file_cache_background_ttl_gc_interval_ms, "180000");
-DEFINE_mInt64(file_cache_background_ttl_info_update_interval_ms, "180000");
-DEFINE_mInt64(file_cache_background_tablet_id_flush_interval_ms, "1000");
+DEFINE_mInt64(file_cache_tablet_policy_refresh_interval_s, "1800");
+DEFINE_mInt64(file_cache_tablet_policy_refresh_batch, "64");
+DEFINE_mInt64(file_cache_queue_sweep_batch_blocks, "2000");
 DEFINE_mInt64(file_cache_background_lru_dump_interval_ms, "60000");
 // dump queue only if the queue update specific times through several dump intervals
 DEFINE_mInt64(file_cache_background_lru_dump_update_cnt_threshold, "1000");
@@ -1486,6 +1487,9 @@ DEFINE_mInt32(snii_inline_read_max_segments, "16");
 // of a larger fetch+decompress unit per cold dict-block miss. Write side
 // only; the block size is self-described by the on-disk directory.
 DEFINE_mInt32(snii_target_dict_block_bytes, "0");
+// The DICT gram summary costs about one byte per key and skips about 99 of 100 blocks for a
+// word-sized literal on tokenized text; it is not written where it could not skip blocks.
+DEFINE_mBool(snii_dict_gram_summary, "true");
 // SNII's index-build share of the process memory limit, as a percent -- the
 // index-build analogue of load_process_max_memory_limit_percent. Once live SNII
 // index-build memory crosses this share, the largest reclaimable posting arenas
@@ -2184,6 +2188,10 @@ DEFINE_mBool(enable_prefill_all_dbm_agg_cache_after_compaction, "true");
 DEFINE_mInt64(ann_index_build_min_segment_rows, "0");
 DEFINE_Validator(ann_index_build_min_segment_rows,
                  [](const int64_t config) -> bool { return config >= 0; });
+// Maximum number of inverted lists derived from ivf_cluster_rows for one ANN segment.
+DEFINE_mInt32(ann_index_ivf_max_nlist, "65536");
+DEFINE_Validator(ann_index_ivf_max_nlist,
+                 [](const int32_t value) -> bool { return value > 0 && value <= 65536; });
 // Opt in to empty arrays in ANN-indexed columns after upgrading all FEs and BEs. Empty rows have no
 // vector and retain their physical rowids. Once such data is written, keep this enabled for
 // subsequent index writes, including compaction, index rebuilds and Group Commit WAL replay.
@@ -2775,6 +2783,8 @@ Status set_fuzzy_configs() {
     fuzzy_field_and_value["enable_query_segment_file_cache_prefetch"] =
             ((distribution(*generator) % 2) == 0) ? "true" : "false";
     fuzzy_field_and_value["enable_compaction_segment_file_cache_prefetch"] =
+            ((distribution(*generator) % 2) == 0) ? "true" : "false";
+    fuzzy_field_and_value["enable_new_block_iterator"] =
             ((distribution(*generator) % 2) == 0) ? "true" : "false";
 
     // external

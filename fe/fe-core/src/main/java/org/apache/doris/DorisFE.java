@@ -34,6 +34,7 @@ import org.apache.doris.common.util.JdkUtils;
 import org.apache.doris.common.util.NetUtils;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.scan.FileCacheAdmissionManager;
+import org.apache.doris.foundation.fs.ObjectStorageEndpoint;
 import org.apache.doris.httpv2.HttpServer;
 import org.apache.doris.journal.bdbje.BDBDebugger;
 import org.apache.doris.journal.bdbje.BDBTool;
@@ -176,6 +177,7 @@ public class DorisFE {
             }
 
             overwriteConfigs();
+            System.setProperty(ObjectStorageEndpoint.DEFAULT_SCHEME_PROPERTY, Config.s3_client_http_scheme);
 
             // check it after Config is initialized, otherwise the config 'check_java_version' won't work.
             if (!JdkUtils.checkJavaVersion()) {

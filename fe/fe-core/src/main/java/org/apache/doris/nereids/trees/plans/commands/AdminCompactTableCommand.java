@@ -26,8 +26,6 @@ import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.info.TableRefInfo;
 import org.apache.doris.mysql.privilege.PrivPredicate;
-import org.apache.doris.nereids.trees.expressions.EqualTo;
-import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.qe.ConnectContext;
@@ -39,24 +37,13 @@ import java.util.List;
  * AdminCompactTableCommand
  */
 public class AdminCompactTableCommand extends Command implements ForwardWithSync {
-    private TableRefInfo tableRefInfo;
-    private EqualTo where;
+    private final TableRefInfo tableRefInfo;
+    private final String compactionType;
 
-    /**
-     * compact type
-     */
-    public enum CompactionType {
-        CUMULATIVE,
-        BASE,
-        FULL
-    }
-
-    private CompactionType typeFilter;
-
-    public AdminCompactTableCommand(TableRefInfo tableRefInfo, EqualTo where) {
+    public AdminCompactTableCommand(TableRefInfo tableRefInfo, String compactionType) {
         super(PlanType.ADD_CONSTRAINT_COMMAND);
         this.tableRefInfo = tableRefInfo;
-        this.where = where;
+        this.compactionType = compactionType;
     }
 
     @Override
@@ -64,7 +51,7 @@ public class AdminCompactTableCommand extends Command implements ForwardWithSync
         validate(ctx);
         String dbName = tableRefInfo.getTableNameInfo().getDb();
         String tableName = tableRefInfo.getTableNameInfo().getTbl();
-        String type = getCompactionType();
+        String type = CompactionType.normalize(compactionType);
         List<String> partitionNames = tableRefInfo.getPartitionNamesInfo().getPartitionNames();
         ctx.getEnv().compactTable(dbName, tableName, type, partitionNames);
     }
@@ -85,46 +72,10 @@ public class AdminCompactTableCommand extends Command implements ForwardWithSync
         } else {
             throw new AnalysisException("No partition selected for compaction");
         }
-
-        // analyze where clause if not null
-        if (where == null) {
-            throw new AnalysisException("Compaction type must be specified in"
-                + " Where clause like: type = 'BASE/CUMULATIVE/FULL'");
-        }
-
-        if (!analyzeWhere()) {
-            throw new AnalysisException(
-                "Where clause should looks like: type = 'BASE/CUMULATIVE/FULL'");
-        }
-    }
-
-    private boolean analyzeWhere() {
-        try {
-            typeFilter = CompactionType.valueOf(((StringLiteral) where.right()).getStringValue().toUpperCase());
-        } catch (Exception e) {
-            return false;
-        }
-
-        return typeFilter == CompactionType.CUMULATIVE
-                || typeFilter == CompactionType.BASE
-                || typeFilter == CompactionType.FULL;
     }
 
     @Override
     public <R, C> R accept(PlanVisitor<R, C> visitor, C context) {
         return visitor.visitAdminCompactTableCommand(this, context);
-    }
-
-    private String getCompactionType() {
-        switch (typeFilter) {
-            case CUMULATIVE:
-                return "cumulative";
-            case BASE:
-                return "base";
-            case FULL:
-                return "full";
-            default:
-                throw new IllegalStateException("unexpected compaction type: " + typeFilter);
-        }
     }
 }

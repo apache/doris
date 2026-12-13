@@ -17,11 +17,11 @@
 
 #pragma once
 
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 
 namespace doris::format::wal {
 
-class WalTableReader final : public TableReader {
+class WalTableReader final : public NativeTableReader {
 public:
     Status annotate_projected_column(const TFileScanSlotInfo& slot_info,
                                      ProjectedColumnBuildContext* context,
@@ -29,8 +29,9 @@ public:
 
 protected:
     Status create_file_reader(std::unique_ptr<FileReader>* reader) override;
-    TableColumnMappingMode mapping_mode() const override {
-        return TableColumnMappingMode::BY_FIELD_ID;
+    Status plan_file_mapping(TableFileMappingPlan* plan) override {
+        plan->options.mode = TableColumnMappingMode::BY_FIELD_ID;
+        return Status::OK();
     }
 };
 

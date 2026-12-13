@@ -134,6 +134,29 @@ TEST_F(PathInDataTest, AssignmentOperatorIsTyped) {
     }
 }
 
+TEST_F(PathInDataTest, AssignmentDistinguishesRootFromEmptyKey) {
+    PathInData target("a.b", false);
+    target = PathInData {};
+    EXPECT_TRUE(target.empty());
+    EXPECT_TRUE(target.get_path().empty());
+    EXPECT_TRUE(target.get_parts().empty());
+
+    target = PathInData("", false);
+    EXPECT_FALSE(target.empty());
+    EXPECT_TRUE(target.get_path().empty());
+    ASSERT_EQ(target.get_parts().size(), 1);
+    EXPECT_TRUE(target.get_parts().front().key.empty());
+}
+
+TEST_F(PathInDataTest, AssignmentRecomputesNestedFlag) {
+    PathInData target(PathInData::Parts {{"a", true, 0}});
+    ASSERT_TRUE(target.has_nested_part());
+    target = PathInData("b", false);
+    EXPECT_FALSE(target.has_nested_part());
+    ASSERT_EQ(target.get_parts().size(), 1);
+    EXPECT_EQ(target.get_parts().front().key, "b");
+}
+
 TEST_F(PathInDataTest, CopyPopFrontIsTyped) {
     PathInData original("a.b.c.d", true);
     PathInData result = original.copy_pop_front();

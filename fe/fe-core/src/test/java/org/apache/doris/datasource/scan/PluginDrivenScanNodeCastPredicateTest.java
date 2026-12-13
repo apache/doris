@@ -64,7 +64,8 @@ public class PluginDrivenScanNodeCastPredicateTest extends TestWithFeService {
         FeConstants.runningUnitTest = true;
         createDatabase("db1");
         createTables("create table db1.cast_predicates (id int, code string, amount decimal(10, 2),"
-                + " arr array<int>, m map<string, int>, s struct<f:int>)"
+                + " arr array<int>, m map<string, int>, s struct<f:int>, u uuid, v uuid, a int, b int, c int, d int,"
+                + " au array<uuid>, atxt array<string>, mu map<string,array<uuid>>, st struct<f:array<uuid>>)"
                 + " distributed by hash(id) properties('replication_num' = '1')");
     }
 
@@ -165,6 +166,99 @@ public class PluginDrivenScanNodeCastPredicateTest extends TestWithFeService {
 
         // A cast between two ARRAY types keeps the value a list, so it is an ordinary cast.
         Assertions.assertTrue(filter.isPresent());
+        Assertions.assertNull(Deencapsulation.getField(node, "filteredToOriginalIndex"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"cast(u as string) <> '00112233445566778899aabbccddeeff'",
+            "'00112233445566778899aabbccddeeff' <> cast(u as string)",
+            "cast(u as string) in ('00112233445566778899aabbccddeeff')",
+            "cast(u as string) is not null", "cast(u as string) like '0011%'",
+            "cast(u as string) <> code", "cast(code as uuid) = u",
+            "cast(u as string) <> '00112233445566778899aabbccddeeff' or id = 1"})
+    public void uuidValueCastsStayLocalEvenWhenTheConnectorAcceptsCasts(String predicate) throws Exception {
+        List<Expr> conjuncts = planConjuncts(predicate);
+        Assertions.assertTrue(conjuncts.stream().anyMatch(PluginDrivenScanNode::containsCastExpr), predicate);
+        List<Expr> before = Expr.cloneList(conjuncts);
+        PluginDrivenScanNode node = nodeWith(conjuncts, true);
+        Optional<ConnectorExpression> filter = Deencapsulation.invoke(node, "buildRemainingFilter");
+        Assertions.assertFalse(filter.isPresent(), predicate);
+        // A stripped UUID cast changes comparison semantics, so its source LIMIT must stay off too.
+        Assertions.assertEquals(Collections.emptyList(),
+                Deencapsulation.getField(node, "filteredToOriginalIndex"), predicate);
+        Assertions.assertEquals(before, conjuncts, predicate);
+    }
+
+    @Test
+    public void uuidCastDoesNotBlockAnIndependentPlainConjunct() throws Exception {
+        List<Expr> conjuncts = planConjuncts("cast(u as string) <> code and id = 1");
+        int plainIndex = PluginDrivenScanNode.containsCastExpr(conjuncts.get(0)) ? 1 : 0;
+        PluginDrivenScanNode node = nodeWith(conjuncts, true);
+        Optional<ConnectorExpression> filter = Deencapsulation.invoke(node, "buildRemainingFilter");
+        Assertions.assertTrue(filter.isPresent());
+        Assertions.assertEquals(Collections.singletonList(plainIndex),
+                Deencapsulation.getField(node, "filteredToOriginalIndex"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"cast(au as array<string>) <> atxt", "atxt <> cast(au as array<string>)",
+            "cast(atxt as array<uuid>) = au", "cast(mu as map<string,array<string>>) is not null",
+            "cast(st as struct<f:array<string>>) is not null",
+            "cast(au as array<string>) <> atxt or id = 1"})
+    public void nestedUuidValueCastsStayLocal(String predicate) throws Exception {
+        List<Expr> conjuncts = planConjuncts(predicate);
+        Assertions.assertTrue(conjuncts.stream().anyMatch(PluginDrivenScanNode::containsCastExpr), predicate);
+        List<Expr> before = Expr.cloneList(conjuncts);
+        PluginDrivenScanNode node = nodeWith(conjuncts, true);
+        Optional<ConnectorExpression> filter = Deencapsulation.invoke(node, "buildRemainingFilter");
+        Assertions.assertFalse(filter.isPresent(), predicate);
+        Assertions.assertEquals(Collections.emptyList(),
+                Deencapsulation.getField(node, "filteredToOriginalIndex"), predicate);
+        Assertions.assertEquals(before, conjuncts, predicate);
+    }
+
+    @Test
+    public void nestedUuidCastKeepsIndependentConjunctPushable() throws Exception {
+        List<Expr> conjuncts = planConjuncts("cast(au as array<string>) <> atxt and id = 1");
+        int plainIndex = PluginDrivenScanNode.containsCastExpr(conjuncts.get(0)) ? 1 : 0;
+        PluginDrivenScanNode node = nodeWith(conjuncts, true);
+        Optional<ConnectorExpression> filter = Deencapsulation.invoke(node, "buildRemainingFilter");
+        Assertions.assertTrue(filter.isPresent());
+        Assertions.assertEquals(Collections.singletonList(plainIndex),
+                Deencapsulation.getField(node, "filteredToOriginalIndex"));
+    }
+
+    @Test
+    public void identityNestedUuidCastRemainsPushable() throws Exception {
+        List<Expr> conjuncts = planConjuncts("cast(au as array<uuid>) = au");
+        Assertions.assertFalse(conjuncts.stream().anyMatch(PluginDrivenScanNode::containsUuidValueCast));
+        PluginDrivenScanNode node = nodeWith(conjuncts, true);
+        Optional<ConnectorExpression> filter = Deencapsulation.invoke(node, "buildRemainingFilter");
+        Assertions.assertTrue(filter.isPresent());
+        Assertions.assertNull(Deencapsulation.getField(node, "filteredToOriginalIndex"));
+    }
+
+    @Test
+    public void uuidComparisonInsideCaseKeepsItsPredicateAndLimitLocal() throws Exception {
+        String predicate = "(case when u > v then a when id < 0 then b else c end) = d";
+        PluginDrivenScanNode node = nodeWith(planConjuncts(predicate), true);
+        Optional<ConnectorExpression> filter = Deencapsulation.invoke(node, "buildRemainingFilter");
+        Assertions.assertFalse(filter.isPresent());
+        Assertions.assertEquals(Collections.emptyList(), Deencapsulation.getField(node, "filteredToOriginalIndex"));
+
+        List<Expr> conjuncts = planConjuncts(predicate + " and id > 0");
+        node = nodeWith(conjuncts, true);
+        filter = Deencapsulation.invoke(node, "buildRemainingFilter");
+        Assertions.assertTrue(filter.isPresent());
+        Assertions.assertInstanceOf(ConnectorComparison.class, filter.get());
+        List<Integer> indices = Deencapsulation.getField(node, "filteredToOriginalIndex");
+        Assertions.assertEquals(1, indices.size());
+        ConnectorComparison comparison = (ConnectorComparison) filter.get();
+        Assertions.assertEquals("id", ((ConnectorColumnRef) comparison.getLeft()).getColumnName());
+
+        node = nodeWith(planConjuncts("(case when a > b then a when id < 0 then b else c end) = d"), true);
+        filter = Deencapsulation.invoke(node, "buildRemainingFilter");
+        Assertions.assertTrue(filter.isPresent(), "ordinary integer CASE remains available for pushdown");
         Assertions.assertNull(Deencapsulation.getField(node, "filteredToOriginalIndex"));
     }
 

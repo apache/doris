@@ -17,6 +17,7 @@
 
 #include "core/data_type/data_type_varbinary.h"
 
+#include <gen_cpp/Exprs_types.h>
 #include <gen_cpp/data.pb.h>
 #include <gen_cpp/types.pb.h>
 #include <glog/logging.h>
@@ -92,6 +93,12 @@ FieldWithDataType DataTypeVarbinary::get_field_with_data_type(const IColumn& col
 void DataTypeVarbinary::to_protobuf(PTypeDesc* ptype, PTypeNode* node,
                                     PScalarType* scalar_type) const {
     scalar_type->set_len(_len);
+}
+
+Field DataTypeVarbinary::get_field(const TExprNode& node) const {
+    DCHECK_EQ(node.node_type, TExprNodeType::VARBINARY_LITERAL);
+    DCHECK(node.__isset.varbinary_literal);
+    return Field::create_field<TYPE_VARBINARY>(doris::StringView(node.varbinary_literal.value));
 }
 
 } // namespace doris

@@ -52,6 +52,7 @@
 #include "testutil/creators.h"
 #include "testutil/test_config.h"
 #include "util/countdown_latch.h"
+#include "util/debug_points.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -813,6 +814,28 @@ TEST_F(MemTableFlushExecutorGroupFlushTest, SharedCancellationDuringGroupFlush) 
     EXPECT_FALSE(group_writer->context().allocated_lsn_map->contains_segment(
             data_writer->last_segment_id()));
     drop_tablet(ctx.request);
+}
+
+TEST(FlushTokenStatusTest, SubmissionFailureSurvivesLaterFaultInjection) {
+    class UnusedTask : public Runnable {
+    public:
+        void run() override { ADD_FAILURE() << "shutdown pool must reject this task"; }
+    };
+    std::unique_ptr<ThreadPool> pool;
+    ASSERT_TRUE(ThreadPoolBuilder("FlushStatusTest").build(&pool).ok());
+    pool->shutdown();
+    auto token = FlushToken::create_shared(pool.get(), nullptr);
+    auto first = token->_submit_sub_tasks(pool.get(), {std::make_shared<UnusedTask>()});
+    ASSERT_TRUE(first.is<ErrorCode::SERVICE_UNAVAILABLE>()) << first;
+
+    test::set_config(config::enable_debug_points, true);
+    DebugPoints::instance()->add("FlushToken.submit_flush_error");
+    Defer cleanup {[&] { DebugPoints::instance()->remove("FlushToken.submit_flush_error"); }};
+    // submit() used to replace the pool failure with the injected IOError under a shared lock.
+    auto status = token->submit(nullptr);
+    EXPECT_EQ(status.code(), first.code());
+    EXPECT_EQ(status.msg(), first.msg());
+    EXPECT_EQ(token->wait().msg(), first.msg());
 }
 
 } // namespace doris

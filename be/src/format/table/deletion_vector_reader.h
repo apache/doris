@@ -118,8 +118,7 @@ private:
     void _merge_io_statistics();
     Status _create_file_reader();
     Status _open_encryption();
-    Status _read_physical(size_t offset, Slice result);
-    Status _decrypt_block(size_t index);
+    Status _read_fully(size_t offset, Slice result);
 
 private:
     RuntimeState* _state = nullptr;
@@ -137,11 +136,6 @@ private:
     io::FileDescription _file_description;
     io::FileReaderSPtr _file_reader;
     ShardedKVCache* _cache = nullptr;
-    struct AuthenticatedBlock;
-    struct AuthenticatedBlockCache;
-    std::shared_ptr<AuthenticatedBlockCache> _block_cache;
-    struct EncryptionState;
-    std::shared_ptr<EncryptionState> _encryption;
     bool _is_opened = false;
 };
 } // namespace doris
