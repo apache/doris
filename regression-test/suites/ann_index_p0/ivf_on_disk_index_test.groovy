@@ -16,6 +16,7 @@
 // under the License.
 
 suite ("ivf_on_disk_index_test") {
+    sql "set ann_index_max_distance_computations = 0;"
     sql "set enable_segment_limit_pushdown=true;"
 
     // ========== IVF_ON_DISK with L2 distance ==========
