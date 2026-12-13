@@ -604,12 +604,11 @@ public class PluginDrivenExternalTable extends ExternalTable {
      * paimon-only engine-name gate, which doubled as the JDBC/ES credential-leak guard).
      */
     public boolean supportsShowCreateDdl() {
-        if (!(catalog instanceof PluginDrivenExternalCatalog)) {
-            return false;
-        }
-        Connector connector = ((PluginDrivenExternalCatalog) catalog).getConnector();
-        return connector != null
-                && connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_SHOW_CREATE_DDL);
+        return hasCapability(ConnectorCapability.SUPPORTS_SHOW_CREATE_DDL);
+    }
+
+    public boolean supportsPartitionStats() {
+        return hasCapability(ConnectorCapability.SUPPORTS_PARTITION_STATS);
     }
 
     /**
@@ -880,7 +879,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
         }
         return new PluginDrivenSchemaCacheValue(columns, partitionColumns, partitionColumnRemoteNames,
                 tableSchema.getProperties(), tableSchema.getTableCapabilities(),
-                tableSchema.getWriteMetadataIdentity(), displayColumns);
+                tableSchema.getWriteMetadataIdentity(), displayColumns, tableSchema.getDelegation());
     }
 
     /**
@@ -2096,18 +2095,16 @@ public class PluginDrivenExternalTable extends ExternalTable {
                 : super.getEngine();
     }
 
-    /**
-     * What {@code SHOW CREATE TABLE} prints after {@code ENGINE=}. Deliberately the same string as
-     * {@link #getEngine()}: one connector, one engine name, however the user reaches it.
-     *
-     * <p>It is display only, and was never round-trippable — an HMS catalog prints {@code hms} here while the
-     * name it accepts back in {@code CREATE TABLE ... ENGINE=} is {@code hive}. Connectors that render their
-     * own DDL ({@code ConnectorTableMetadataOps#renderShowCreateTableDdl}, which hive does) never reach this
-     * at all; their statement carries no {@code ENGINE=} clause.</p>
-     */
+    /** Only a gateway with multiple CREATE engines needs the table schema to render ENGINE. */
     @Override
     public String getEngineTableTypeName() {
-        return getEngine();
+        PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
+        Map<String, String> engines = pluginCatalog.getDelegatedCreateTableEngines();
+        if (engines.isEmpty()) {
+            return getEngine();
+        }
+        return getSchemaCacheValue().map(value -> ((PluginDrivenSchemaCacheValue) value).getDelegatedConnectorType())
+                .map(engines::get).orElseGet(this::getEngine);
     }
 
     @Override

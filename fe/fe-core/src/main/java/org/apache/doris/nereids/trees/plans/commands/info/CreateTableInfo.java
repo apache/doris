@@ -882,10 +882,8 @@ public class CreateTableInfo {
      * which data source: an explicitly written name is handed to the target catalog, which alone knows whether
      * it is its own ({@link CatalogIf#validateCreateTableEngine}). An omitted clause is always legal.</p>
      *
-     * <p>Only the internal catalog still needs a name downstream — {@code InternalCatalog.createTable}
-     * dispatches on it — so it keeps being padded with {@code olap}. An external target simply carries no
-     * engine name: nothing past analysis reads one (the connector request is built from columns, partitioning,
-     * bucketing and properties), which is why the engine can stop inventing one.</p>
+     * <p>InternalCatalog dispatches on the engine name, defaulting to {@code olap}. An external catalog
+     * receives the explicit name, if any, so a gateway can delegate creation to a sibling plugin.</p>
      */
     private CatalogIf<?> resolveTargetCatalog() {
         Preconditions.checkArgument(!Strings.isNullOrEmpty(ctlName));

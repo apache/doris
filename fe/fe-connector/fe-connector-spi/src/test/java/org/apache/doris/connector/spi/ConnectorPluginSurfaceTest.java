@@ -96,7 +96,7 @@ public class ConnectorPluginSurfaceTest {
             version.load(in);
         }
         // Major 48 adds the versioned view metadata read API.
-        Assertions.assertEquals("48.0", version.getProperty("api.version"));
+        Assertions.assertEquals("49.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
@@ -123,6 +123,9 @@ public class ConnectorPluginSurfaceTest {
             ConnectorStatementScope.class,
             ConnectorStatementScopes.class,
             Connector.class,
+            SiblingConnector.class,
+            org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest.class,
+            org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest.Builder.class,
             ConnectorColumnHandle.class,
             ConnectorColumn.class,
             ConnectorViewOps.class,
@@ -132,6 +135,7 @@ public class ConnectorPluginSurfaceTest {
             ConnectorViewMetadata.Version.class,
             ConnectorType.class,
             ConnectorTableSchema.class,
+            ConnectorTableSchema.Delegation.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.class,
             org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion.class,
             org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot.Builder.class,
