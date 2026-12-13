@@ -54,7 +54,7 @@ be/output/lib/benchmark_test --benchmark_list_tests \
   | grep -c '^ParquetKernel/'   # currently 292
 
 be/output/lib/benchmark_test --benchmark_list_tests \
-  | grep -c '^ParquetSelection/' # currently 45
+  | grep -c '^ParquetSelection/' # currently 53
 
 be/output/lib/benchmark_test --benchmark_list_tests \
   | grep -c '^ParquetReader/'   # currently 185

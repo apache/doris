@@ -25,6 +25,7 @@
 #include <mutex>
 #include <utility>
 
+#include "common/exception.h"
 #include "core/allocator.h"
 #include "exprs/hybrid_set.h"
 #include "runtime/thread_context.h"
@@ -119,7 +120,7 @@ private:
         std::lock_guard lock(_bitmap_mutex);
         if (!_bitmap_ready.load(std::memory_order_relaxed)) {
             _bitmap = _build_bitmap();
-            // Cache rejected spans too, so sparse build keys never trigger a second traversal.
+            // Cache rejections so later probes do not repeat the key traversal or admission check.
             _bitmap_ready.store(true, std::memory_order_release);
         }
     }
@@ -149,7 +150,22 @@ private:
         // Bitmap allocations fit below the usual accounting batch size, but their charge must
         // be visible to later scanners and checked allocations while the shared bitmap is live.
         memory.flush_untracked_mem();
-        auto* data = static_cast<uint64_t*>(Allocator<true>().alloc(bytes));
+        // The hash set already answers this probe when the query cannot afford the optional index.
+        if (!deleter.tracker->check_limit(bytes).ok()) {
+            return {};
+        }
+        uint64_t* data;
+        try {
+            ++enable_thread_catch_bad_alloc;
+            Defer restore_alloc_check {[] { --enable_thread_catch_bad_alloc; }};
+            data = static_cast<uint64_t*>(Allocator<true>().alloc(bytes));
+        } catch (const Exception& e) {
+            // Other scanners can consume the available headroom after our initial check.
+            if (e.code() != ErrorCode::MEM_ALLOC_FAILED) {
+                throw;
+            }
+            return {};
+        }
         Bitmap result {.base = static_cast<uint32_t>(min),
                        .span = static_cast<uint32_t>(span),
                        .words = {data, std::move(deleter)}};

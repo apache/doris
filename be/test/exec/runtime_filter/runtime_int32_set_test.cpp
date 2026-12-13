@@ -26,6 +26,7 @@
 #include <thread>
 #include <utility>
 
+#include "common/exception.h"
 #include "core/column/column_nullable.h"
 #include "exec/runtime_filter/runtime_filter_wrapper.h"
 #include "runtime/thread_context.h"
@@ -154,6 +155,39 @@ TEST(RuntimeInt32SetTest, BitmapChargeFollowsAllocationTrackerAcrossThreads) {
     });
     worker.join();
     EXPECT_EQ(owner->consumption(), 0);
+}
+
+TEST(RuntimeInt32SetTest, FallsBackWhenBitmapExceedsQueryLimit) {
+    RuntimeInt32Set set(false);
+    std::array<int32_t, 1024> values;
+    std::array<uint8_t, 1024> matches;
+    std::array<uint8_t, 1024> expected;
+    for (size_t row = 0; row < values.size(); ++row) {
+        const int32_t key = static_cast<int32_t>(row) * 512;
+        set.insert(&key);
+        values[row] = key + static_cast<int32_t>(row % 2);
+        matches[row] = row != 0;
+        expected[row] = matches[row] && row % 2 == 0;
+    }
+    // The bitmap needs 65,480 bytes. The hash set is already built when the limit applies.
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "runtime-in-bitmap-budget", 32 * 1024);
+    tracker->set_enable_check_limit(true);
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    ++enable_thread_catch_bad_alloc;
+    Defer restore_alloc_check {[&] { --enable_thread_catch_bad_alloc; }};
+
+    std::array<uint8_t, 1024> actual;
+    ASSERT_NO_THROW(actual = probe(set, values, matches));
+    EXPECT_EQ(actual, expected);
+    EXPECT_TRUE(set._bitmap_ready.load());
+    EXPECT_FALSE(set._bitmap.words);
+    EXPECT_EQ(tracker->consumption(), 0);
+
+    // Once rejected, the immutable filter keeps using the hash set on subsequent probes.
+    tracker->set_limit(128 * 1024);
+    EXPECT_EQ(probe(set, values, matches), expected);
+    EXPECT_FALSE(set._bitmap.words);
 }
 
 TEST(RuntimeInt32SetTest, ProbeAfterInsertMergeAndClear) {
