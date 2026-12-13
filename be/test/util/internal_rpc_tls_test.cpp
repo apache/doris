@@ -81,10 +81,12 @@ namespace {
 int start_internal_rpc_tls_test_server(brpc::Server& server,
                                        const brpc::ServerOptions* options = nullptr) {
     const int result = server.Start("127.0.0.1:0", options);
+#if defined(DORIS_LSAN_ENABLED) && (defined(__linux__) || defined(__APPLE__))
     if (result == 0) {
         // After Join, brpc 1.4 retains the pool so late bthreads can still use its mutex.
-        ANNOTATE_LEAKING_OBJECT_PTR(server._keytable_pool);
+        __lsan_ignore_object(server._keytable_pool);
     }
+#endif
     return result;
 }
 
