@@ -1316,7 +1316,8 @@ Status CloudStorageEngine::_submit_changelog_compaction_task(const CloudTabletSP
 }
 
 Status CloudStorageEngine::_submit_full_compaction_task(const CloudTabletSPtr& tablet,
-                                                        int trigger_method) {
+                                                        int trigger_method,
+                                                        int32_t max_segments_per_rowset) {
     using namespace std::chrono;
     {
         std::lock_guard lock(_compaction_mtx);
@@ -1328,8 +1329,8 @@ Status CloudStorageEngine::_submit_full_compaction_task(const CloudTabletSPtr& t
                     tablet->tablet_id());
         }
     }
-    //auto compaction = std::make_shared<CloudFullCompaction>(tablet);
     auto compaction = std::make_shared<CloudFullCompaction>(*this, tablet);
+    compaction->set_max_segments_per_rowset(max_segments_per_rowset);
     auto st = compaction->prepare_compact();
     if (!st.ok()) {
         long now = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
@@ -1409,7 +1410,8 @@ Status CloudStorageEngine::_submit_full_compaction_task(const CloudTabletSPtr& t
 
 Status CloudStorageEngine::submit_compaction_task(const CloudTabletSPtr& tablet,
                                                   CompactionType compaction_type,
-                                                  int trigger_method) {
+                                                  int trigger_method,
+                                                  int32_t max_segments_per_rowset) {
     DCHECK(compaction_type == CompactionType::CUMULATIVE_COMPACTION ||
            compaction_type == CompactionType::BASE_COMPACTION ||
            compaction_type == CompactionType::CHANGELOG_COMPACTION ||
@@ -1425,7 +1427,8 @@ Status CloudStorageEngine::submit_compaction_task(const CloudTabletSPtr& tablet,
         RETURN_IF_ERROR(_submit_changelog_compaction_task(tablet, trigger_method));
         return Status::OK();
     case CompactionType::FULL_COMPACTION:
-        RETURN_IF_ERROR(_submit_full_compaction_task(tablet, trigger_method));
+        RETURN_IF_ERROR(
+                _submit_full_compaction_task(tablet, trigger_method, max_segments_per_rowset));
         return Status::OK();
     default:
         return Status::InternalError("unknown compaction type!");

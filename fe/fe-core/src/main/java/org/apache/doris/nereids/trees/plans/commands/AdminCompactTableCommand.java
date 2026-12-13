@@ -32,18 +32,19 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
 
 import java.util.List;
+import java.util.Map;
 
 /**
  * AdminCompactTableCommand
  */
 public class AdminCompactTableCommand extends Command implements ForwardWithSync {
     private final TableRefInfo tableRefInfo;
-    private final String compactionType;
+    private final Map<String, String> properties;
 
-    public AdminCompactTableCommand(TableRefInfo tableRefInfo, String compactionType) {
+    public AdminCompactTableCommand(TableRefInfo tableRefInfo, Map<String, String> properties) {
         super(PlanType.ADD_CONSTRAINT_COMMAND);
         this.tableRefInfo = tableRefInfo;
-        this.compactionType = compactionType;
+        this.properties = properties;
     }
 
     @Override
@@ -51,9 +52,10 @@ public class AdminCompactTableCommand extends Command implements ForwardWithSync
         validate(ctx);
         String dbName = tableRefInfo.getTableNameInfo().getDb();
         String tableName = tableRefInfo.getTableNameInfo().getTbl();
-        String type = CompactionType.normalize(compactionType);
+        String type = CompactionType.normalize(properties.get("type"));
         List<String> partitionNames = tableRefInfo.getPartitionNamesInfo().getPartitionNames();
-        ctx.getEnv().compactTable(dbName, tableName, type, partitionNames);
+        ctx.getEnv().compactTable(dbName, tableName, type, partitionNames,
+                CompactionType.maxSegmentsPerRowset(type, properties));
     }
 
     private void validate(ConnectContext ctx) throws UserException {

@@ -644,6 +644,57 @@ TEST_F(OrderedDataCompactionTest, RowTtlCompactionSnapshotsMutablePolicy) {
     EXPECT_EQ(100, tablet->tablet_schema()->row_ttl_duration_us());
 }
 
+DORIS_TEST_CONFIG(OrderedDataCompactionTest, FullCompactionSegmentLimit) {
+    config::vertical_compaction_max_segment_size = 100;
+}
+
+TEST_F(OrderedDataCompactionTest, FullCompactionSegmentLimit) {
+    auto schema = create_schema();
+    auto tablet = create_tablet(*schema, false, 10000, false);
+    FullCompaction compaction(*engine_ref, tablet);
+    compaction._input_row_num = 101;
+    compaction._input_rowsets_data_size = 1020;
+    const auto default_rows = compaction.get_avg_segment_rows();
+    ASSERT_LT(default_rows, 51);
+    compaction.set_max_segments_per_rowset(2);
+    EXPECT_EQ(51, compaction.get_avg_segment_rows());
+    compaction.set_max_segments_per_rowset(100);
+    EXPECT_EQ(default_rows, compaction.get_avg_segment_rows());
+    compaction.set_max_segments_per_rowset(1);
+    EXPECT_EQ(101, compaction.get_avg_segment_rows());
+    compaction._input_row_num = static_cast<int64_t>(INT32_MAX) + 1;
+    EXPECT_EQ(INT32_MAX, compaction.get_avg_segment_rows());
+    EXPECT_EQ(100, config::vertical_compaction_max_segment_size);
+}
+
+TEST_F(OrderedDataCompactionTest, FullCompactionRewritesExcessSegments) {
+    auto schema = create_schema();
+    auto tablet = create_tablet(*schema, false, 10000, false);
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(tablet->tablet_path()).ok());
+    std::vector<std::vector<std::vector<std::tuple<int64_t, int64_t>>>> data;
+    generate_input_data(2, 2, 100, data);
+    auto first = create_rowset(schema, tablet, NONOVERLAPPING, data[0], Version(2, 3));
+    FullCompaction compaction(*engine_ref, tablet);
+    compaction._input_rowsets = {first};
+    EXPECT_FALSE(compaction.needs_full_compaction());
+    compaction.set_max_segments_per_rowset(2);
+    EXPECT_FALSE(compaction.needs_full_compaction());
+    compaction.set_max_segments_per_rowset(1);
+    EXPECT_TRUE(compaction.needs_full_compaction());
+
+    compaction._input_row_num = first->num_rows();
+    compaction._output_rowset = first;
+    const auto status = compaction.check_correctness();
+    compaction._output_rowset.reset();
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(std::string::npos, status.to_string().find("max_segments_per_rowset=1, actual=2"));
+
+    compaction.set_max_segments_per_rowset(2);
+    compaction._input_rowsets.push_back(
+            create_rowset(schema, tablet, NONOVERLAPPING, data[1], Version(4, 5)));
+    EXPECT_TRUE(compaction.needs_full_compaction());
+}
+
 TEST_F(OrderedDataCompactionTest, test_01) {
     auto num_input_rowset = 5;
     auto num_segments = 2;

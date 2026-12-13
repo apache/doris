@@ -1706,7 +1706,8 @@ void submit_table_compaction_callback(StorageEngine& engine, const TAgentTaskReq
         tablet_ptr->set_last_full_compaction_schedule_time(UnixMillis());
         Status status = engine.submit_compaction_task(tablet_ptr, CompactionType::FULL_COMPACTION,
                                                       /*force=*/false, /*eager=*/true,
-                                                      /*trigger_method=*/TriggerMethod::MANUAL);
+                                                      /*trigger_method=*/TriggerMethod::MANUAL,
+                                                      compaction_req.max_segments_per_rowset);
         if (!status.ok()) {
             LOG(WARNING) << "failed to submit full compaction task. tablet_id="
                          << tablet_ptr->tablet_id() << ", error=" << status;
@@ -1779,8 +1780,8 @@ void cloud_submit_table_compaction_callback(CloudStorageEngine& engine,
         break;
     }
 
-    Status status = engine.submit_compaction_task(tablet, compaction_type,
-                                                  /*trigger_method=*/1);
+    Status status = engine.submit_compaction_task(tablet, compaction_type, /*trigger_method=*/1,
+                                                  compaction_req.max_segments_per_rowset);
     if (!status.ok()) {
         LOG(WARNING) << "failed to submit cloud compaction task. tablet_id=" << tablet->tablet_id()
                      << ", type=" << compaction_req.type << ", error=" << status;

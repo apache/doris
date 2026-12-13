@@ -139,7 +139,7 @@ public:
                              std::vector<std::shared_ptr<CloudCumulativeCompaction>>& res);
 
     Status submit_compaction_task(const CloudTabletSPtr& tablet, CompactionType compaction_type,
-                                  int trigger_method = 0);
+                                  int trigger_method = 0, int32_t max_segments_per_rowset = 0);
 
     Status get_compaction_status_json(std::string* result);
 
@@ -227,7 +227,8 @@ private:
             const CloudTabletSPtr& tablet, int trigger_method = 0,
             CompactionType compaction_type = CompactionType::CUMULATIVE_COMPACTION);
     Status _submit_changelog_compaction_task(const CloudTabletSPtr& tablet, int trigger_method = 0);
-    Status _submit_full_compaction_task(const CloudTabletSPtr& tablet, int trigger_method = 0);
+    Status _submit_full_compaction_task(const CloudTabletSPtr& tablet, int trigger_method,
+                                        int32_t max_segments_per_rowset);
     Status _request_tablet_global_compaction_lock(ReaderType compaction_type,
                                                   const CloudTabletSPtr& tablet,
                                                   std::shared_ptr<CloudCompactionMixin> compaction);

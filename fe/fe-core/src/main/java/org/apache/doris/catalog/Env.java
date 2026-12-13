@@ -7686,7 +7686,7 @@ public class Env {
         return result;
     }
 
-    public void compactTablet(long tabletId, String type) throws DdlException {
+    public void compactTablet(long tabletId, String type, Integer maxSegmentsPerRowset) throws DdlException {
         TabletMeta tabletMeta = getCurrentInvertedIndex().getTabletMeta(tabletId);
         if (tabletMeta == null) {
             throw new DdlException("Unknown tablet: " + tabletId);
@@ -7723,7 +7723,8 @@ public class Env {
                     db.getFullName(), olapTable.getName(), tabletId, type);
             for (Replica replica : tablet.getReplicas()) {
                 batchTask.addTask(new CompactionTask(replica.getBackendIdWithoutException(), db.getId(),
-                        olapTable.getId(), partition.getId(), index.getId(), tabletId, schemaHash, type));
+                        olapTable.getId(), partition.getId(), index.getId(), tabletId, schemaHash, type,
+                        maxSegmentsPerRowset));
             }
         } finally {
             olapTable.readUnlock();
@@ -7735,8 +7736,8 @@ public class Env {
         AgentTaskExecutor.submit(batchTask);
     }
 
-    public void compactTable(String dbName, String tableName, String type, List<String> partitionNames)
-            throws DdlException {
+    public void compactTable(String dbName, String tableName, String type, List<String> partitionNames,
+                             Integer maxSegmentsPerRowset) throws DdlException {
         Database db = getInternalCatalog().getDbOrDdlException(dbName);
         OlapTable olapTable = db.getOlapTableOrDdlException(tableName);
 
@@ -7756,7 +7757,7 @@ public class Env {
                         for (Replica replica : tablet.getReplicas()) {
                             CompactionTask compactionTask = new CompactionTask(replica.getBackendIdWithoutException(),
                                     db.getId(), olapTable.getId(), partition.getId(), idx.getId(), tablet.getId(),
-                                    olapTable.getSchemaHashByIndexId(idx.getId()), type);
+                                    olapTable.getSchemaHashByIndexId(idx.getId()), type, maxSegmentsPerRowset);
                             batchTask.addTask(compactionTask);
                         }
                     }

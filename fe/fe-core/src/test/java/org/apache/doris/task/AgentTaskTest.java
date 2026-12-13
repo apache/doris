@@ -22,6 +22,7 @@ import org.apache.doris.binlog.BinlogTestUtils;
 import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.BinlogConfig;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.PartitionKey;
@@ -31,8 +32,13 @@ import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.TabletBinlogConfig;
 import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.MarkedCountDownLatch;
 import org.apache.doris.metric.MetricRepo;
+import org.apache.doris.resource.Tag;
+import org.apache.doris.system.Backend;
+import org.apache.doris.system.BackendHbResponse;
+import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TAgentTaskRequest;
 import org.apache.doris.thrift.TBackend;
 import org.apache.doris.thrift.TCompressionType;
@@ -47,6 +53,8 @@ import com.google.common.collect.Range;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.lang.reflect.Method;
 import java.util.Arrays;
@@ -99,6 +107,32 @@ public class AgentTaskTest {
     private AgentTask cloneTask;
     private AgentTask cancelDeleteTask;
     private AgentTask storageMediaMigrationTask;
+
+    @Test
+    public void testCompactionSegmentLimit() throws DdlException {
+        CompactionTask ordinary = new CompactionTask(backendId1, dbId, tableId, partitionId, indexId1,
+                tabletId1, schemaHash1, "full", null);
+        Assertions.assertFalse(ordinary.toThrift().isSetMaxSegmentsPerRowset());
+
+        Backend backend = new Backend(backendId1, "127.0.0.1", 9050);
+        SystemInfoService service = Mockito.mock(SystemInfoService.class);
+        Mockito.when(service.getBackend(backendId1)).thenReturn(backend);
+        long now = System.currentTimeMillis();
+        BackendHbResponse response = new BackendHbResponse(backendId1, 9060, 8040, 8060, now, now,
+                "fixture-version", Tag.VALUE_MIX, 0, 0, false, 8070);
+        response.setCompactionSegmentLimitSupported(true);
+        backend.handleHbResponse(response, false);
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class)) {
+            env.when(Env::getCurrentSystemInfo).thenReturn(service);
+            CompactionTask limited = new CompactionTask(backendId1, dbId, tableId, partitionId, indexId1,
+                    tabletId1, schemaHash1, "full", 3);
+            Assertions.assertEquals(3, limited.toThrift().getMaxSegmentsPerRowset());
+            response.setCompactionSegmentLimitSupported(false);
+            backend.handleHbResponse(response, false);
+            Assertions.assertThrows(DdlException.class, () -> new CompactionTask(backendId1, dbId, tableId,
+                    partitionId, indexId1, tabletId1, schemaHash1, "full", 3));
+        }
+    }
 
     @BeforeEach
     public void setUp() throws AnalysisException {

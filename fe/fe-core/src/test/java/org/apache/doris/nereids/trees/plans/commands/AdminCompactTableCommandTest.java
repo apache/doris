@@ -24,6 +24,8 @@ import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class AdminCompactTableCommandTest extends TestWithFeService {
     @Override
@@ -64,5 +66,21 @@ public class AdminCompactTableCommandTest extends TestWithFeService {
     public void testInvalidCompactionType() {
         assertAnalysisError("ADMIN COMPACT TABLE test_admin_compact.part_tbl PARTITION p1 PROPERTIES ('type' = 'xxx')",
                 "Unknown compaction type 'xxx'");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0", "-1", "1.5", "", "2147483648"})
+    public void testInvalidSegmentLimit(String limit) {
+        assertAnalysisError("ADMIN COMPACT TABLE test_admin_compact.part_tbl PARTITION p1"
+                + " PROPERTIES ('type' = 'FULL', 'max_segments_per_rowset' = '" + limit + "')",
+                "max_segments_per_rowset must be a positive 32-bit integer");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"BASE", "cumulative"})
+    public void testSegmentLimitRequiresFull(String type) {
+        assertAnalysisError("ADMIN COMPACT TABLE test_admin_compact.part_tbl PARTITION p1"
+                + " PROPERTIES ('type' = '" + type + "', 'max_segments_per_rowset' = '1')",
+                "max_segments_per_rowset requires compaction type FULL");
     }
 }
