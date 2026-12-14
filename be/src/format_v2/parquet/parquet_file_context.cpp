@@ -35,6 +35,7 @@
 #include "io/fs/buffered_reader.h"
 #include "io/fs/file_meta_cache.h"
 #include "io/fs/file_reader.h"
+#include "io/fs/local_file_reader.h"
 #include "io/fs/tracing_file_reader.h"
 #include "io/io_common.h"
 #include "runtime/exec_env.h"
@@ -644,11 +645,49 @@ void ParquetFileContext::prefetch_ranges(const std::vector<ParquetPageCacheRange
     }
 }
 
+bool ParquetFileContext::is_local_file() const {
+    auto* tracing = typeid_cast<io::TracingFileReader*>(native_file.get());
+    const auto* underlying = tracing ? tracing->inner_reader().get() : native_file.get();
+    return typeid_cast<const io::LocalFileReader*>(underlying) != nullptr;
+}
+
+std::optional<ParquetLocalReadAhead> ParquetFileContext::local_read_ahead_budget(
+        const std::vector<ParquetPageCacheRange>& ranges, int64_t merge_read_slice_size) const {
+    if (!is_local_file()) {
+        return std::nullopt;
+    }
+    const auto group_limit =
+            static_cast<size_t>(std::max(0, config::parquet_rowgroup_max_buffer_mb)) << 20;
+    const auto column_limit = static_cast<size_t>(std::max(0, config::parquet_column_max_buffer_mb))
+                              << 20;
+    // Local streams bypass the merge reader but still honor its configured speculative I/O cap.
+    // Reads for an individual page can exceed the cap when the decoder needs the page in full.
+    const size_t slice_limit = merge_read_slice_size < 0 ? io::MergeRangeFileReader::READ_SLICE_SIZE
+                                                         : cast_set<size_t>(merge_read_slice_size);
+    const size_t max_per_column = std::min(column_limit, slice_limit);
+    ParquetLocalReadAhead budget {ranges.empty() ? 0 : group_limit, max_per_column};
+    auto remaining = group_limit;
+    for (const auto& range : ranges) {
+        const auto bytes = std::min(cast_set<size_t>(range.size), max_per_column);
+        if (bytes > remaining) {
+            // Each leaf retains its buffer for the row group. Use demand reads for wide scans
+            // so the first batch doesn't retain a chunk-sized buffer for every projected leaf.
+            budget.remaining = 0;
+            break;
+        }
+        remaining -= bytes;
+    }
+    return budget;
+}
+
 bool ParquetFileContext::set_native_random_access_ranges(
         const std::vector<ParquetPageCacheRange>& ranges, size_t avg_io_size,
         RuntimeProfile* profile, int64_t merge_read_slice_size) {
     DORIS_CHECK(native_file != nullptr);
-    if (!detail::should_use_merge_range_reader(
+    // A local column stream can read straight into its own buffer. Merging it first
+    // copies the same page through both the merge cache and the column buffer.
+    if (is_local_file() ||
+        !detail::should_use_merge_range_reader(
                 ranges, avg_io_size,
                 typeid_cast<io::InMemoryFileReader*>(native_file.get()) != nullptr)) {
         native_row_group_file = native_file;

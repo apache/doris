@@ -54,10 +54,13 @@ be/output/lib/benchmark_test --benchmark_list_tests \
   | grep -c '^ParquetKernel/'   # currently 292
 
 be/output/lib/benchmark_test --benchmark_list_tests \
-  | grep -c '^ParquetSelection/' # currently 25
+  | grep -c '^ParquetSelection/' # currently 53
 
 be/output/lib/benchmark_test --benchmark_list_tests \
   | grep -c '^ParquetReader/'   # currently 185
+
+be/output/lib/benchmark_test --benchmark_list_tests \
+  | grep -c '^ParquetReaderLocal/'   # currently 12
 
 be/output/lib/benchmark_test --benchmark_list_tests \
   | grep -c '^FileScannerExpr/' # currently 8
@@ -96,6 +99,21 @@ be/output/lib/benchmark_test \
   --benchmark_min_time=0.001s \
   --benchmark_out=parquet-reader-smoke.json \
   --benchmark_out_format=json
+
+be/output/lib/benchmark_test \
+  --benchmark_filter='^ParquetReaderLocal/' \
+  --benchmark_min_time=0.001s \
+  --benchmark_out=parquet-reader-local-smoke.json \
+  --benchmark_out_format=json &&
+python3 - <<'PY_SMOKE'
+import json
+
+with open("parquet-reader-local-smoke.json") as report:
+    cases = json.load(report)["benchmarks"]
+names = {case["name"] for case in cases}
+if len(cases) != 12 or len(names) != 12 or any(case.get("error_occurred") for case in cases):
+    raise SystemExit("Expected 12 successful ParquetReaderLocal benchmarks")
+PY_SMOKE
 
 be/output/lib/benchmark_test \
   --benchmark_filter='^FileScannerExpr/' \
@@ -160,11 +178,13 @@ identical physical ranges and null maps before timing. Treat no-NULL, low-NULL, 
 level-plan cases as negative controls: production fusion is gated to batches with at least 1,024
 rows, at least 10% NULLs, and materially fragmented definition-level runs.
 
-`ParquetSelection` contains 25 cases that isolate the selection-vector work used by Parquet
+`ParquetSelection` contains 25 row-selection cases that isolate the selection-vector work used by Parquet
 predicate evaluation. It measures identity initialization, one raw-row filter, and two successive
 filters. The filter matrix covers 0%, 1%, 10%, 50%, 90%, and 100% selectivity with clustered and
 alternating matches. These cases include `SelectionVector::resize()` in the timed region because
-initializing a new batch is part of the production predicate path.
+initializing a new batch is part of the production predicate path. Twenty non-null range cases
+compare scalar run iteration and bitmap range construction at five selectivities with clustered or
+alternating masks. They time range construction and exclude input initialization.
 
 `FileScannerExpr` contains eight cases that clone, prepare, and open an already-prepared
 `VDirectInPredicate` with 128, 1,024, 8,192, or 65,536 integer set values. Each cardinality registers
@@ -352,7 +372,7 @@ be simulated by silently changing the local reader benchmark.
 
 ## Current validation record
 
-The current expected registration counts are 228 decoder, 92 kernel, 25 selection, 185 reader, and
+The current expected registration counts are 228 decoder, 92 kernel, 53 selection, 185 reader, and
 8 expression-lifecycle cases. A smoke run is an execution record only, not a reviewed performance
 baseline, because repetitions, host isolation, warmups, cache control, `perf` data, variance, and
 before/after comparison are not collected.

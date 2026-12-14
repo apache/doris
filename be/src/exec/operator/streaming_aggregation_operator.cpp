@@ -19,16 +19,23 @@
 
 #include <gen_cpp/Metrics_types.h>
 
+#include <array>
 #include <memory>
 #include <utility>
 
 #include "common/cast_set.h"
 #include "common/compiler_util.h" // IWYU pragma: keep
+#include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
+#include "core/column/column_vector.h"
+#include "cpp/sync_point.h"
+#include "exec/operator/file_scan_operator.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/streaming_agg_min_reduction.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "exprs/vectorized_agg_fn.h"
 #include "exprs/vslot_ref.h"
+#include "util/defer_op.h"
 
 namespace doris {
 #include "common/compile_check_begin.h"
@@ -167,8 +174,6 @@ Status StreamingAggLocalState::do_pre_agg(RuntimeState* state, Block* input_bloc
     }
     RETURN_IF_ERROR(_pre_agg_with_serialized_key(input_block, output_block));
 
-    // pre stream agg need use _num_row_return to decide whether to do pre stream agg
-    _cur_num_rows_returned += output_block->rows();
     make_nullable_output_key(output_block);
     _update_memusage_with_serialized_key();
     return Status::OK();
@@ -210,7 +215,7 @@ bool StreamingAggLocalState::_should_expand_preagg_hash_tables() {
                         // were aggregated into it. Exclude passed through rows from this calculation since
                         // they were not in hash tables.
                         const int64_t input_rows = _input_num_rows;
-                        const int64_t aggregated_input_rows = input_rows - _cur_num_rows_returned;
+                        const int64_t aggregated_input_rows = input_rows - _bypassed_input_rows;
                         // TODO chenhao
                         //  const int64_t expected_input_rows = estimated_input_cardinality_ - num_rows_returned_;
                         double current_reduction = static_cast<double>(aggregated_input_rows) /
@@ -295,6 +300,49 @@ bool StreamingAggLocalState::_should_not_do_pre_agg(size_t rows) {
     return ret_flag;
 }
 
+namespace {
+
+// Use an exact adjacent-key test. The input need not be globally sorted, and the final
+// aggregate still merges all partial states for a key, including non-adjacent runs.
+IColumn::Selector find_bigint_runs(const IColumn& column, uint32_t rows) {
+    const IColumn* data = &column;
+    if (column.is_nullable()) {
+        const auto& nullable = assert_cast<const ColumnNullable&>(column);
+        if (nullable.has_null()) {
+            return {};
+        }
+        data = &nullable.get_nested_column();
+    }
+    const auto* numbers = dynamic_cast<const ColumnInt64*>(data);
+    if (numbers == nullptr || rows < 256) {
+        return {};
+    }
+    const auto& values = numbers->get_data();
+    size_t sample_runs = 1;
+    constexpr uint32_t sample_size = 64;
+    for (uint32_t row = 1; row < sample_size; ++row) {
+        sample_runs += values[row] != values[row - 1];
+    }
+    if (sample_runs > sample_size / 2) {
+        return {};
+    }
+
+    IColumn::Selector starts;
+    starts.reserve(rows / 2);
+    starts.push_back(0);
+    for (uint32_t row = 1; row < rows; ++row) {
+        if (values[row] != values[row - 1]) {
+            if (starts.size() == rows / 2) {
+                return {};
+            }
+            starts.push_back(row);
+        }
+    }
+    return starts;
+}
+
+} // namespace
+
 Status StreamingAggLocalState::_pre_agg_with_serialized_key(doris::Block* in_block,
                                                             doris::Block* out_block) {
     SCOPED_TIMER(_build_timer);
@@ -321,9 +369,33 @@ Status StreamingAggLocalState::_pre_agg_with_serialized_key(doris::Block* in_blo
     }
 
     uint32_t rows = (uint32_t)in_block->rows();
-    _places.resize(rows);
 
     if (_should_not_do_pre_agg(rows)) {
+        // Runs may emit fewer rows than they received, but none reached the hash table.
+        _bypassed_input_rows += rows;
+        if (key_size == 1 && p._is_first_phase && limit < 0 && _aggregate_evaluators.size() == 1 &&
+            is_decimal(
+                    remove_nullable(_aggregate_evaluators[0]->data_type())->get_primitive_type())) {
+            auto* evaluator = _aggregate_evaluators[0];
+            const auto& function = evaluator->function();
+            const auto name = function->get_name();
+            if (name == "sum" || name == "NullableV2(sum)") {
+                const auto starts = find_bigint_runs(*key_columns[0], rows);
+                if (!starts.empty()) {
+                    auto key_column = key_columns[0]->clone_empty();
+                    key_column->insert_indices_from(*key_columns[0], starts.begin(), starts.end());
+                    auto values = function->create_serialize_column();
+                    values->reserve(starts.size());
+                    RETURN_IF_ERROR(
+                            evaluator->streaming_agg_serialize_runs(in_block, starts, *values));
+                    *out_block =
+                            Block({{std::move(key_column), _probe_expr_ctxs[0]->root()->data_type(),
+                                    _probe_expr_ctxs[0]->root()->expr_name()},
+                                   {std::move(values), function->get_serialized_type(), ""}});
+                    return Status::OK();
+                }
+            }
+        }
         if (limit > 0) {
             DCHECK(do_sort_limit);
             if (need_do_sort_limit == -1) {
@@ -390,6 +462,7 @@ Status StreamingAggLocalState::_pre_agg_with_serialized_key(doris::Block* in_blo
         }
         out_block->swap(Block(columns_with_schema));
     } else {
+        _places.resize(rows);
         bool need_agg = true;
         if (need_do_sort_limit != 1) {
             _emplace_into_hash_table(_places.data(), key_columns, rows);
@@ -740,9 +813,107 @@ bool StreamingAggLocalState::_do_limit_filter(size_t num_rows, ColumnRawPtrs& ke
     return false;
 }
 
+namespace {
+
+constexpr size_t MAX_COMPACT_STRING_GROUPS = 16;
+
+const uint8_t* single_byte_string_data(const IColumn& column, uint32_t rows) {
+    const IColumn* values = &column;
+    if (column.is_nullable()) {
+        const auto& nullable = assert_cast<const ColumnNullable&>(column);
+        if (nullable.has_null()) {
+            return nullptr;
+        }
+        values = &nullable.get_nested_column();
+    }
+    const auto* strings = dynamic_cast<const ColumnString*>(values);
+    if (strings == nullptr || strings->get_chars().size() != rows) {
+        return nullptr;
+    }
+    // Equal total length alone also allows mixtures of empty strings and longer values.
+    const auto& offsets = strings->get_offsets();
+    bool single_byte = true;
+    for (uint32_t i = 0; i < rows; ++i) {
+        single_byte &= offsets[i] == i + 1;
+    }
+    return single_byte ? strings->get_chars().data() : nullptr;
+}
+
+size_t compact_short_string_groups(const ColumnRawPtrs& columns, uint32_t rows,
+                                   PaddedPODArray<uint8_t>& group_ids,
+                                   std::array<uint32_t, MAX_COMPACT_STRING_GROUPS>& first_rows) {
+    if (columns.size() != 2 || rows < 256) {
+        return 0;
+    }
+    const auto* left = single_byte_string_data(*columns[0], rows);
+    const auto* right = single_byte_string_data(*columns[1], rows);
+    if (left == nullptr || right == nullptr) {
+        return 0;
+    }
+
+    // Probe only one representative of each exact byte pair in the regular aggregate hash table.
+    // The compact IDs are local to this block. The hash table still uses the original SQL keys.
+    constexpr size_t SLOT_COUNT = 2 * MAX_COMPACT_STRING_GROUPS;
+    struct Entry {
+        uint16_t bytes = 0;
+        uint8_t group = 0;
+    };
+    std::array<Entry, SLOT_COUNT> slots {};
+    size_t groups = 0;
+    group_ids.resize(rows);
+    for (uint32_t row = 0; row < rows; ++row) {
+        const auto bytes =
+                static_cast<uint16_t>((static_cast<uint16_t>(left[row]) << 8) | right[row]);
+        size_t slot = (left[row] * 13U + right[row]) & (SLOT_COUNT - 1);
+        while (slots[slot].group != 0 && slots[slot].bytes != bytes) {
+            slot = (slot + 1) & (SLOT_COUNT - 1);
+        }
+        if (slots[slot].group == 0) {
+            if (groups == MAX_COMPACT_STRING_GROUPS) {
+                return 0;
+            }
+            first_rows[groups] = row;
+            slots[slot] = {bytes, static_cast<uint8_t>(++groups)};
+        }
+        group_ids[row] = slots[slot].group - 1;
+    }
+    return groups;
+}
+
+} // namespace
+
 void StreamingAggLocalState::_emplace_into_hash_table(AggregateDataPtr* places,
                                                       ColumnRawPtrs& key_columns,
                                                       const uint32_t num_rows) {
+    // Release optional IDs before the ordinary hash path allocates serialized keys.
+    {
+        PaddedPODArray<uint8_t> group_ids;
+        std::array<uint32_t, MAX_COMPACT_STRING_GROUPS> first_rows;
+        const auto groups =
+                compact_short_string_groups(key_columns, num_rows, group_ids, first_rows);
+        if (groups != 0) {
+            TEST_SYNC_POINT_CALLBACK("StreamingAggLocalState::compact_string_keys");
+            MutableColumns representatives;
+            ColumnRawPtrs representative_keys;
+            for (const auto* column : key_columns) {
+                auto compact = column->clone_empty();
+                for (size_t group = 0; group < groups; ++group) {
+                    compact->insert_from(*column, first_rows[group]);
+                }
+                representative_keys.push_back(compact.get());
+                representatives.push_back(std::move(compact));
+            }
+            std::array<AggregateDataPtr, MAX_COMPACT_STRING_GROUPS> representative_places;
+            _emplace_into_hash_table(representative_places.data(), representative_keys,
+                                     cast_set<uint32_t>(groups));
+            for (uint32_t row = 0; row < num_rows; ++row) {
+                places[row] = representative_places[group_ids[row]];
+            }
+            COUNTER_UPDATE(_hash_table_input_counter, num_rows - groups);
+            return;
+        }
+    }
+
     std::visit(Overload {[&](std::monostate& arg) -> void {
                              throw doris::Exception(ErrorCode::INTERNAL_ERROR,
                                                     "uninited hash table");
@@ -801,19 +972,43 @@ void StreamingAggOperatorX::update_operator(const TPlanNode& tnode,
                                             bool require_bucket_distribution) {
     _followed_by_shuffled_operator = followed_by_shuffled_operator;
     _require_bucket_distribution = require_bucket_distribution;
-    _partition_exprs =
-            tnode.__isset.distribute_expr_lists &&
-                            (StatefulOperatorX<
-                                     StreamingAggLocalState>::_followed_by_shuffled_operator ||
-                             std::any_of(
-                                     tnode.agg_node.aggregate_functions.begin(),
-                                     tnode.agg_node.aggregate_functions.end(),
-                                     [](const TExpr& texpr) -> bool {
-                                         return texpr.nodes[0].fn.name.function_name.starts_with(
-                                                 DISTINCT_FUNCTION_PREFIX);
-                                     }))
-                    ? tnode.distribute_expr_lists[0]
-                    : tnode.agg_node.grouping_exprs;
+    const auto& aggregates = tnode.agg_node.aggregate_functions;
+    _has_distinct_aggregate =
+            std::any_of(aggregates.begin(), aggregates.end(), [](const TExpr& expr) {
+                return expr.nodes[0].fn.name.function_name.starts_with(DISTINCT_FUNCTION_PREFIX);
+            });
+    _partition_exprs = tnode.__isset.distribute_expr_lists &&
+                                       (_followed_by_shuffled_operator || _has_distinct_aggregate)
+                               ? tnode.distribute_expr_lists[0]
+                               : tnode.agg_node.grouping_exprs;
+}
+
+DataDistribution StreamingAggOperatorX::required_data_distribution(RuntimeState* state) const {
+    if (_child && _child->is_hash_join_probe() &&
+        state->enable_streaming_agg_hash_join_force_passthrough()) {
+        return DataDistribution(ExchangeType::PASSTHROUGH);
+    }
+    // Partial aggregation over a file scan can aggregate blocks independently and merge
+    // their states downstream. A serial scan source only needs block-level fan-out here.
+    if (!state->enable_local_exchange_before_streaming_agg() && _is_first_phase &&
+        !_needs_finalize && !_followed_by_shuffled_operator && !_require_bucket_distribution &&
+        !_has_distinct_aggregate && !_do_sort_limit && !_aggregate_evaluators.empty() && _child &&
+        _child->is_serial_operator() && dynamic_cast<const FileScanOperatorX*>(_child.get())) {
+        return DataDistribution(ExchangeType::PASSTHROUGH);
+    }
+    // Keep streaming aggregation on its inherited distribution unless the dedicated switch
+    // explicitly enables a local hash exchange.
+    if (!state->enable_local_exchange_before_streaming_agg() &&
+        !child_breaks_local_key_distribution(state)) {
+        return StatefulOperatorX<StreamingAggLocalState>::required_data_distribution(state);
+    }
+    if (_partition_exprs.empty()) {
+        return _needs_finalize
+                       ? DataDistribution(ExchangeType::NOOP)
+                       : StatefulOperatorX<StreamingAggLocalState>::required_data_distribution(
+                                 state);
+    }
+    return DataDistribution(ExchangeType::HASH_SHUFFLE, _partition_exprs);
 }
 
 Status StreamingAggOperatorX::init(const TPlanNode& tnode, RuntimeState* state) {

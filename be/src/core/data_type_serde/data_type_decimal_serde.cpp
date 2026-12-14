@@ -536,14 +536,33 @@ private:
         const size_t old_size = _data.size();
         _data.resize(old_size + num_values);
         constexpr int32_t SOURCE_DIGITS = std::numeric_limits<SourceType>::digits10 + 1;
-        if (_context.decimal_scale == _target_scale &&
-            SOURCE_DIGITS <= static_cast<int32_t>(_target_precision)) {
-            // The complete physical domain fits the target at the same scale, so narrowing cannot
-            // precede a failure check and the hot same-scale path needs no wide arithmetic.
+        if (_context.decimal_scale == _target_scale) {
+            if (SOURCE_DIGITS <= static_cast<int32_t>(_target_precision)) {
+                // The complete physical domain fits the target at the same scale.
+                for (size_t row = 0; row < num_values; ++row) {
+                    const auto source_value =
+                            unaligned_load<SourceType>(values + row * sizeof(SourceType));
+                    _data[old_size + row] = FieldType {NativeType(source_value)};
+                }
+                return Status::OK();
+            }
+
+            // Here the decimal precision bound fits in the physical integer. Check the
+            // original value before any narrowing, including when the target is Decimal32.
+            const auto limit = static_cast<SourceType>(parquet_decimal_limit<T>(_target_precision));
             for (size_t row = 0; row < num_values; ++row) {
                 const auto source_value =
                         unaligned_load<SourceType>(values + row * sizeof(SourceType));
-                _data[old_size + row] = FieldType {NativeType(source_value)};
+                if (LIKELY(source_value >= -limit && source_value <= limit)) {
+                    _data[old_size + row] = FieldType {static_cast<NativeType>(source_value)};
+                    continue;
+                }
+                if (_state != nullptr && _state->mark_conversion_failure(old_size + row)) {
+                    _data[old_size + row] = FieldType();
+                    continue;
+                }
+                _data.resize(old_size);
+                return Status::DataQualityError("Parquet decimal value is out of range");
             }
             return Status::OK();
         }

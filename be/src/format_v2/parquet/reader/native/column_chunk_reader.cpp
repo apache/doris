@@ -28,8 +28,12 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <span>
 #include <type_traits>
 #include <utility>
+#include <variant>
+#include <vector>
 
 #include "common/compiler_util.h" // IWYU pragma: keep
 #include "core/column/column.h"
@@ -40,6 +44,11 @@
 #include "core/custom_allocator.h"
 #include "core/data_type_serde/data_type_serde.h"
 #include "core/data_type_serde/parquet_timestamp.h"
+#include "exprs/bloom_filter_func.h"
+#include "exprs/bound_raw_fixed_comparison.h"
+#include "exprs/runtime_filter_expr.h"
+#include "exprs/vbloom_predicate.h"
+#include "exprs/vdirect_in_predicate.h"
 #include "exprs/vexpr.h"
 #include "format_v2/parquet/native_schema_desc.h"
 #include "format_v2/parquet/reader/native/decoder.h"
@@ -862,6 +871,37 @@ public:
               _projected_column(projected_column),
               _conversion_nulls(conversion_nulls) {
         DORIS_CHECK(_matches != nullptr);
+        // Short selected spans share the validated column and immutable runtime filter.
+        for (size_t i = 0; i < _conjuncts.size(); ++i) {
+            const auto& expr = *_conjuncts[i];
+            BoundPredicate bound;
+            if (auto comparison = BoundRawFixedComparison::bind(expr, _data_type, _column_id)) {
+                bound = std::move(*comparison);
+            } else if (const auto* filter = dynamic_cast<const RuntimeFilterExpr*>(&expr);
+                       filter != nullptr && !filter->is_null_aware()) {
+                const auto impl = filter->get_impl();
+                if (const auto* bloom = dynamic_cast<const VBloomPredicate*>(impl.get());
+                    bloom != nullptr &&
+                    bloom->can_execute_on_raw_fixed_values(_data_type, _column_id)) {
+                    bound = bloom->get_bloom_filter_func();
+                } else if (const auto* in = dynamic_cast<const VDirectInPredicate*>(impl.get());
+                           in != nullptr) {
+                    const auto type = remove_nullable(_data_type)->get_primitive_type();
+                    if ((type == TYPE_INT || type == TYPE_BIGINT) &&
+                        in->can_execute_on_raw_fixed_values(_data_type, _column_id)) {
+                        bound = BoundIntegerIn {in->get_set_func(), type == TYPE_INT
+                                                                            ? sizeof(int32_t)
+                                                                            : sizeof(int64_t)};
+                    }
+                }
+            }
+            if (!std::holds_alternative<std::monostate>(bound)) {
+                if (_bound_predicates.empty()) {
+                    _bound_predicates.resize(_conjuncts.size());
+                }
+                _bound_predicates[i] = std::move(bound);
+            }
+        }
     }
 
     Status consume(const uint8_t* values, size_t num_values, size_t value_width) override {
@@ -887,10 +927,31 @@ public:
                 _matches->data()[old_size + row] = conversion_nulls[row] == 0 ? 1 : 0;
             }
         }
-        for (const auto& conjunct : _conjuncts) {
-            RETURN_IF_ERROR(conjunct->execute_on_raw_fixed_values(values, num_values, value_width,
-                                                                  _data_type, _column_id,
-                                                                  _matches->data() + old_size));
+        for (size_t i = 0; i < _conjuncts.size(); ++i) {
+            auto* matches = _matches->data() + old_size;
+            if (!_bound_predicates.empty()) {
+                const auto& bound = _bound_predicates[i];
+                if (const auto* comparison = std::get_if<BoundRawFixedComparison>(&bound)) {
+                    RETURN_IF_ERROR(comparison->execute(values, num_values, value_width, matches));
+                    continue;
+                }
+                if (const auto* bloom = std::get_if<std::shared_ptr<BloomFilterFuncBase>>(&bound)) {
+                    RETURN_IF_ERROR((*bloom)->find_batch_raw_fixed(values, num_values, value_width,
+                                                                   matches));
+                    continue;
+                }
+                if (const auto* in = std::get_if<BoundIntegerIn>(&bound)) {
+                    if (UNLIKELY(value_width != in->width)) {
+                        return Status::Corruption(
+                                "Raw direct IN width {} does not match expected {}", value_width,
+                                in->width);
+                    }
+                    in->filter->find_batch_raw_fixed(values, num_values, value_width, matches);
+                    continue;
+                }
+            }
+            RETURN_IF_ERROR(_conjuncts[i]->execute_on_raw_fixed_values(
+                    values, num_values, value_width, _data_type, _column_id, matches));
         }
         if (_projected_column != nullptr) {
             const uint8_t* matches = _matches->data() + old_size;
@@ -931,6 +992,15 @@ private:
     IColumn::Filter* _matches;
     IColumn* _projected_column;
     IColumn::Filter* _conversion_nulls;
+    struct BoundIntegerIn {
+        std::shared_ptr<HybridSetBase> filter;
+        size_t width;
+    };
+    using BoundPredicate = std::variant<std::monostate, BoundRawFixedComparison,
+                                        std::shared_ptr<BloomFilterFuncBase>, BoundIntegerIn>;
+
+    // The bound predicates remain live while the column output and conversion buffers grow.
+    DorisVector<BoundPredicate> _bound_predicates;
 };
 
 class BinaryPredicateConsumer final : public ParquetFixedValueConsumer,
@@ -1426,36 +1496,35 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::load_page_data() {
             bool page_has_compression = header->__isset.data_page_header || is_v2_compressed;
 
             if (page_has_compression) {
-                // Decompress payload for immediate decoding
-                RETURN_IF_ERROR(validate_compressed_page_size(
-                        _metadata.codec, compressed_data, static_cast<size_t>(uncompressed_size)));
-                _reserve_decompress_buf(uncompressed_size);
-                _page_data = Slice(_decompress_buf.get(), uncompressed_size);
-                _page_uses_decompress_buf = true;
-                _active_decompress_bytes = static_cast<size_t>(uncompressed_size);
-                SCOPED_RAW_TIMER(&_chunk_statistics.decompress_time);
-                _chunk_statistics.decompress_cnt++;
-                RETURN_IF_ERROR(_block_compress_codec->decompress(compressed_data, &_page_data));
-                if (UNLIKELY(_page_data.size != static_cast<size_t>(uncompressed_size))) {
-                    return Status::Corruption("Parquet page decompressed to {} bytes, expected {}",
-                                              _page_data.size, uncompressed_size);
-                }
-
-                // Decide whether to cache decompressed payload or compressed payload based on threshold
-                bool cache_payload_decompressed = should_cache_decompressed(
+                const auto payload_size = static_cast<size_t>(uncompressed_size);
+                RETURN_IF_ERROR(validate_compressed_page_size(_metadata.codec, compressed_data,
+                                                              payload_size));
+                const bool cache_payload_decompressed = should_cache_decompressed(
                         header, _metadata, _page_read_ctx.data_page_v2_always_compressed);
+                // Cache insertion may return a handle for a page that was never admitted.
+                // Keep the decoder's live buffer under the query limiter in either case.
+                _reserve_decompress_buf(payload_size);
+                Slice payload(_decompress_buf.get(), payload_size);
+                _page_uses_decompress_buf = true;
+                _active_decompress_bytes = payload_size;
+                {
+                    SCOPED_RAW_TIMER(&_chunk_statistics.decompress_time);
+                    ++_chunk_statistics.decompress_cnt;
+                    RETURN_IF_ERROR(_block_compress_codec->decompress(compressed_data, &payload));
+                }
+                if (UNLIKELY(payload.size != payload_size)) {
+                    return Status::Corruption("Parquet page decompressed to {} bytes, expected {}",
+                                              payload.size, payload_size);
+                }
+                _page_data = payload;
 
                 if (prepare_cache_payload) {
                     if (cache_payload_decompressed) {
                         _insert_page_into_cache(level_bytes, _page_data);
-                        _chunk_statistics.page_cache_decompressed_write_counter += 1;
-                    } else {
-                        if (config::enable_parquet_cache_compressed_pages) {
-                            // cache the compressed payload as-is (header | levels | compressed_payload)
-                            _insert_page_into_cache(
-                                    level_bytes, Slice(compressed_data.data, compressed_data.size));
-                            _chunk_statistics.page_cache_compressed_write_counter += 1;
-                        }
+                        ++_chunk_statistics.page_cache_decompressed_write_counter;
+                    } else if (config::enable_parquet_cache_compressed_pages) {
+                        _insert_page_into_cache(level_bytes, compressed_data);
+                        ++_chunk_statistics.page_cache_compressed_write_counter;
                     }
                 }
             } else {
@@ -2119,15 +2188,19 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_fixed_width_values
             }
         }
     };
-    if (select_vector.has_filter()) {
-        build_selection.template operator()<true>();
+    if (select_vector.has_filter() && !has_nulls) {
+        selection = select_vector.consume_filtered_non_null_selection();
     } else {
-        build_selection.template operator()<false>();
+        if (select_vector.has_filter()) {
+            build_selection.template operator()<true>();
+        } else {
+            build_selection.template operator()<false>();
+        }
+        selection.total_values = physical_cursor;
     }
     if (!has_nulls) {
         selected_nulls->resize_fill(selection.selected_values, 0);
     }
-    selection.total_values = physical_cursor;
     DORIS_CHECK_EQ(selection.total_values, select_vector.num_values() - select_vector.num_nulls());
     DORIS_CHECK_EQ(selected_nulls->size(),
                    select_vector.num_values() - select_vector.num_filtered());
@@ -2251,11 +2324,12 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_fixed_width_values
 namespace {
 
 template <typename ColumnType>
-bool try_filter_and_project_dictionary_values(
-        const IColumn* typed_dictionary, IColumn* projected_values,
-        const std::vector<uint32_t>& selected_dictionary_indices,
-        const NullMap& nullable_selection_nulls, const IColumn::Filter& dictionary_filter,
-        IColumn::Filter* row_filter, size_t* survivor_count) {
+bool try_filter_and_project_dictionary_values(const IColumn* typed_dictionary,
+                                              IColumn* projected_values,
+                                              std::span<const uint32_t> selected_dictionary_indices,
+                                              const NullMap& nullable_selection_nulls,
+                                              const IColumn::Filter& dictionary_filter,
+                                              IColumn::Filter* row_filter, size_t* survivor_count) {
     if (typed_dictionary == nullptr || projected_values == nullptr) {
         return false;
     }
@@ -2267,6 +2341,32 @@ bool try_filter_and_project_dictionary_values(
 
     const auto& dictionary_data = dictionary->get_data();
     auto& projected_data = projected->get_data();
+    if (nullable_selection_nulls.empty()) {
+        const size_t count = selected_dictionary_indices.size();
+        if (count == 0) {
+            *survivor_count = 0;
+            return true;
+        }
+        const size_t start = projected_data.size();
+        const size_t filter_start = row_filter->size();
+        projected_data.resize(start + count);
+        row_filter->resize(filter_start + count);
+        auto* output = projected_data.data() + start;
+        auto* matches = row_filter->data() + filter_start;
+        size_t survivors = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const uint32_t id = selected_dictionary_indices[i];
+            const bool keep = dictionary_filter[id] != 0;
+            // A tentative write for a filtered ID is overwritten by a survivor or trimmed.
+            output[survivors] = dictionary_data[id];
+            matches[i] = keep;
+            survivors += keep;
+        }
+        projected_data.resize(start + survivors);
+        *survivor_count = survivors;
+        return true;
+    }
+
     projected_data.reserve(projected_data.size() + selected_dictionary_indices.size());
     row_filter->reserve(row_filter->size() + nullable_selection_nulls.size());
     size_t physical_row = 0;
@@ -2292,7 +2392,7 @@ bool try_filter_and_project_dictionary_values(
 
 bool try_filter_and_project_fixed_width_dictionary(
         const IColumn* typed_dictionary, IColumn* projected_values,
-        const std::vector<uint32_t>& selected_dictionary_indices,
+        std::span<const uint32_t> selected_dictionary_indices,
         const NullMap& nullable_selection_nulls, const IColumn::Filter& dictionary_filter,
         IColumn::Filter* row_filter, size_t* survivor_count) {
 #define TRY_FIXED_WIDTH_DICTIONARY_COLUMN(ColumnType)                                       \
@@ -2359,63 +2459,88 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_dictionary_indices
                                   dictionary_filter.size(), _page_decoder->dictionary_size());
     }
 
-    ParquetSelection selection;
+    auto& dictionary_decoder = static_cast<BaseDictDecoder&>(*_page_decoder);
     _nullable_selection_nulls.clear();
-    _nullable_selection_nulls.reserve(select_vector.num_values() - select_vector.num_filtered());
-    size_t physical_cursor = 0;
-    auto build_selection = [&]<bool HAS_FILTER>() {
-        ColumnSelectVector::DataReadType read_type;
-        while (const size_t run_length = select_vector.get_next_run<HAS_FILTER>(&read_type)) {
-            switch (read_type) {
-            case ColumnSelectVector::CONTENT:
-                if (!selection.ranges.empty() &&
-                    selection.ranges.back().first + selection.ranges.back().count ==
-                            physical_cursor) {
-                    selection.ranges.back().count += run_length;
-                } else {
-                    selection.ranges.push_back({.first = physical_cursor, .count = run_length});
-                }
-                selection.selected_values += run_length;
-                _nullable_selection_nulls.resize_fill(_nullable_selection_nulls.size() + run_length,
-                                                      0);
-                physical_cursor += run_length;
-                break;
-            case ColumnSelectVector::NULL_DATA:
-                _nullable_selection_nulls.resize_fill(_nullable_selection_nulls.size() + run_length,
-                                                      1);
-                break;
-            case ColumnSelectVector::FILTERED_CONTENT:
-                physical_cursor += run_length;
-                break;
-            case ColumnSelectVector::FILTERED_NULL:
-                break;
-            }
-        }
-    };
-    if (select_vector.has_filter()) {
-        build_selection.template operator()<true>();
-    } else {
-        build_selection.template operator()<false>();
-    }
-    selection.total_values = physical_cursor;
-    DORIS_CHECK_EQ(selection.total_values, select_vector.num_values() - select_vector.num_nulls());
-    DORIS_CHECK_EQ(_nullable_selection_nulls.size(),
-                   select_vector.num_values() - select_vector.num_filtered());
-    if (UNLIKELY(_empty_value_section && selection.total_values != 0)) {
+    _selected_dictionary_indices.clear();
+    const size_t num_values = select_vector.num_values();
+    const size_t num_nulls = select_vector.num_nulls();
+    const size_t num_selected = num_values - select_vector.num_filtered();
+    if (UNLIKELY(_empty_value_section && num_values != num_nulls)) {
         return Status::Corruption(
                 "Parquet definition levels require {} values from an empty value section",
-                selection.total_values);
+                num_values - num_nulls);
     }
-
-    _selected_dictionary_indices.clear();
-    if (selection.selected_values == 0) {
-        RETURN_IF_ERROR(_page_decoder->skip_values(selection.total_values));
+    if (num_nulls == 0) {
+        // Even skipped dictionary IDs must be validated. Decode them in one batch, then
+        // compact the same buffer in row order without constructing short decode ranges.
+        if (num_selected == 0) {
+            RETURN_IF_ERROR(_page_decoder->skip_values(num_values));
+        } else {
+            SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
+            _selected_dictionary_indices.resize(num_values);
+            const size_t row_offset = _page_reader->page_value_count() - _remaining_num_values;
+            RETURN_IF_ERROR(dictionary_decoder.decode_dictionary_indices_into(
+                    _selected_dictionary_indices, row_offset));
+            if (select_vector.has_filter()) {
+                _selected_dictionary_indices.resize(
+                        select_vector.compact_non_null_indices(_selected_dictionary_indices));
+            }
+        }
+        DORIS_CHECK_EQ(_selected_dictionary_indices.size(), num_selected);
     } else {
-        SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
-        RETURN_IF_ERROR(_page_decoder->decode_selected_dictionary_indices(
-                selection, &_selected_dictionary_indices));
+        ParquetSelection selection;
+        _nullable_selection_nulls.reserve(select_vector.num_values() -
+                                          select_vector.num_filtered());
+        size_t physical_cursor = 0;
+        auto build_selection = [&]<bool HAS_FILTER>() {
+            ColumnSelectVector::DataReadType read_type;
+            while (const size_t run_length = select_vector.get_next_run<HAS_FILTER>(&read_type)) {
+                switch (read_type) {
+                case ColumnSelectVector::CONTENT:
+                    if (!selection.ranges.empty() &&
+                        selection.ranges.back().first + selection.ranges.back().count ==
+                                physical_cursor) {
+                        selection.ranges.back().count += run_length;
+                    } else {
+                        selection.ranges.push_back({.first = physical_cursor, .count = run_length});
+                    }
+                    selection.selected_values += run_length;
+                    _nullable_selection_nulls.resize_fill(
+                            _nullable_selection_nulls.size() + run_length, 0);
+                    physical_cursor += run_length;
+                    break;
+                case ColumnSelectVector::NULL_DATA:
+                    _nullable_selection_nulls.resize_fill(
+                            _nullable_selection_nulls.size() + run_length, 1);
+                    break;
+                case ColumnSelectVector::FILTERED_CONTENT:
+                    physical_cursor += run_length;
+                    break;
+                case ColumnSelectVector::FILTERED_NULL:
+                    break;
+                }
+            }
+        };
+        if (select_vector.has_filter()) {
+            build_selection.template operator()<true>();
+        } else {
+            build_selection.template operator()<false>();
+        }
+        selection.total_values = physical_cursor;
+        DORIS_CHECK_EQ(selection.total_values,
+                       select_vector.num_values() - select_vector.num_nulls());
+        DORIS_CHECK_EQ(_nullable_selection_nulls.size(),
+                       select_vector.num_values() - select_vector.num_filtered());
+        if (selection.selected_values == 0) {
+            RETURN_IF_ERROR(_page_decoder->skip_values(selection.total_values));
+        } else {
+            SCOPED_RAW_TIMER(&_chunk_statistics.decode_value_time);
+            _selected_dictionary_indices.resize(selection.selected_values);
+            RETURN_IF_ERROR(dictionary_decoder.decode_selected_dictionary_indices_into(
+                    selection, _selected_dictionary_indices));
+        }
+        DORIS_CHECK_EQ(_selected_dictionary_indices.size(), selection.selected_values);
     }
-    DORIS_CHECK_EQ(_selected_dictionary_indices.size(), selection.selected_values);
 
     const bool direct_fixed_width_projection = try_filter_and_project_fixed_width_dictionary(
             typed_dictionary, projected_values, _selected_dictionary_indices,
@@ -2423,9 +2548,23 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::filter_dictionary_indices
     auto* matched =
             matched_dictionary_ids == nullptr ? nullptr : &matched_dictionary_ids->get_data();
     if (!direct_fixed_width_projection && matched != nullptr) {
-        matched->reserve(matched->size() + selection.selected_values);
+        matched->reserve(matched->size() + _selected_dictionary_indices.size());
     }
-    if (!direct_fixed_width_projection) {
+    if (!direct_fixed_width_projection && _nullable_selection_nulls.empty()) {
+        const size_t filter_start = row_filter->size();
+        row_filter->resize(filter_start + num_selected);
+        size_t survivors = 0;
+        for (size_t i = 0; i < num_selected; ++i) {
+            const uint32_t id = _selected_dictionary_indices[i];
+            const bool keep = dictionary_filter[id] != 0;
+            (*row_filter)[filter_start + i] = keep;
+            if (keep && matched != nullptr) {
+                matched->push_back(cast_set<int32_t>(id));
+            }
+            survivors += keep;
+        }
+        *survivor_count = survivors;
+    } else if (!direct_fixed_width_projection) {
         row_filter->reserve(row_filter->size() + _nullable_selection_nulls.size());
         size_t physical_row = 0;
         size_t survivors = 0;

@@ -236,6 +236,25 @@ public:
     void streaming_agg_serialize_to_column(const IColumn** columns, MutableColumnPtr& dst,
                                            const size_t num_rows, Arena& arena) const override {
         const auto* src_nullable_col = assert_cast<const ColumnNullable*>(columns[0]);
+        const IColumn* src_nested_column = &src_nullable_col->get_nested_column();
+        if constexpr (requires { requires NestFunction::supports_null_free_streaming_serialize; }) {
+            if (!src_nullable_col->has_null()) {
+                // The nested aggregate can directly encode a one-row state. No
+                // temporary state or per-row add is needed when all rows are present.
+                if constexpr (result_is_nullable) {
+                    auto& dst_nullable_col = assert_cast<ColumnNullable&>(*dst);
+                    auto nested_col = dst_nullable_col.get_nested_column().assert_mutable();
+                    nested_function->streaming_agg_serialize_to_column(&src_nested_column,
+                                                                       nested_col, num_rows, arena);
+                    dst_nullable_col.get_null_map_column().insert_range_from(
+                            src_nullable_col->get_null_map_column(), 0, num_rows);
+                } else {
+                    nested_function->streaming_agg_serialize_to_column(&src_nested_column, dst,
+                                                                       num_rows, arena);
+                }
+                return;
+            }
+        }
         const auto* __restrict src_null_map_data = src_nullable_col->get_null_map_data().data();
 
         size_t nested_size = nested_function->size_of_data();
@@ -264,7 +283,6 @@ public:
                 }
             }
         }};
-        const IColumn* src_nested_column = &src_nullable_col->get_nested_column();
         if (src_nullable_col->has_null()) {
             for (size_t i = 0; i < num_rows; ++i) {
                 if (!src_null_map_data[i]) {

@@ -586,6 +586,54 @@ TEST(DataTypeSerDeParquetTest, DecimalUsesWideIntermediateBeforeNarrowing) {
     }
 }
 
+TEST(DataTypeSerDeParquetTest, SameScaleInt64DecimalChecksBothPrecisionBounds) {
+    constexpr int64_t limit = 999999999999999;
+    DataTypeDecimal64 type(15, 2);
+    ParquetDecodeContext context {.physical_type = ParquetPhysicalType::INT64,
+                                  .logical_type = ParquetLogicalType::DECIMAL,
+                                  .decimal_precision = 15,
+                                  .decimal_scale = 2};
+    const std::vector<int64_t> values {limit,     -limit - 1, -limit,
+                                       limit + 1, 0,          std::numeric_limits<int64_t>::min()};
+    for (auto encoding : {ParquetValueEncoding::PLAIN, ParquetValueEncoding::DICTIONARY}) {
+        context.encoding = encoding;
+        TestParquetDecodeSource source;
+        if (encoding == ParquetValueEncoding::DICTIONARY) {
+            source.set_fixed_dictionary(values, {0, 1, 2, 3, 4, 5});
+        } else {
+            source.set_fixed_values(values);
+        }
+        auto column = type.create_column();
+        IColumn::Filter nulls(values.size(), 0);
+        ParquetMaterializationState state;
+        state.conversion_failure_null_map = &nulls;
+        ASSERT_TRUE(
+                type.get_serde()
+                        ->read_column_from_parquet(*column, source, context, values.size(), state)
+                        .ok());
+        EXPECT_EQ(nulls, IColumn::Filter({0, 1, 0, 1, 0, 1}));
+        const auto& data = assert_cast<const ColumnDecimal64&>(*column).get_data();
+        ASSERT_EQ(data.size(), values.size());
+        EXPECT_EQ(data[0].value, limit);
+        EXPECT_EQ(data[2].value, -limit);
+        EXPECT_EQ(data[4].value, 0);
+    }
+
+    context.encoding = ParquetValueEncoding::PLAIN;
+    TestParquetDecodeSource source;
+    source.set_fixed_values<int64_t>({1, limit, limit + 1});
+    auto column = type.create_column();
+    ParquetMaterializationState strict_state;
+    ASSERT_TRUE(type.get_serde()
+                        ->read_column_from_parquet(*column, source, context, 1, strict_state)
+                        .ok());
+    EXPECT_FALSE(type.get_serde()
+                         ->read_column_from_parquet(*column, source, context, 2, strict_state)
+                         .ok());
+    ASSERT_EQ(column->size(), 1);
+    EXPECT_EQ(assert_cast<const ColumnDecimal64&>(*column).get_data()[0].value, 1);
+}
+
 TEST(DataTypeSerDeParquetTest, FixedBinaryDecimalValidatesPrecisionBeforeNarrowing) {
     const std::vector<uint8_t> values {
             0x00, 0x98, 0x96, 0x7F, //  9,999,999: valid Decimal(7, 2) boundary.
