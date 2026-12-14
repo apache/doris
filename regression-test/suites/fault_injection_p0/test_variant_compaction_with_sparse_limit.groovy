@@ -41,11 +41,8 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
         }
 
 
-        int max_subcolumns_count = Math.floor(Math.random() * 5)
+        int max_subcolumns_count = 2
         int max_sparse_column_statistics_size = 2
-        if (max_subcolumns_count == 1) {
-            max_subcolumns_count = 20
-        }
         // Compaction changes physical statistics without changing the query result.
         sql "set enable_sql_cache = false"
         sql "set debug_variant_doc_hash_shard_count = 1"
@@ -102,10 +99,14 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
             }
         }
         def key_types = ["DUPLICATE", "UNIQUE", "AGGREGATE"]
-        // def key_types = ["AGGREGATE"]
+        // Always exercise a complete shard at the limit on DUPLICATE. Vary the other layouts.
+        def otherBudgets = [0, 3, 4, 20]
+        Collections.shuffle(otherBudgets)
         for (int i = 0; i < key_types.size(); i++) {
             def tableName = "simple_variant_${key_types[i]}"
-            // 1. simple cases
+            if (i > 0) {
+                max_subcolumns_count = otherBudgets.pop()
+            }
             create_table.call(tableName, "1", key_types[i])
             def insert = {
                 sql """insert into ${tableName} values (1,  ${variantV2Function}('{"x" : [1]}')),(13,  ${variantV2Function}('{"a" : 1}'));"""
