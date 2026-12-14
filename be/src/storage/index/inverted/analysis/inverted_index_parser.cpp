@@ -132,23 +132,26 @@ bool is_variant_path_index(const TabletIndex& index_meta) {
 }
 } // namespace
 
-bool should_write_index_norms(const TabletIndex& index_meta) {
+bool should_write_index_norms(const TabletIndex& index_meta,
+                              std::optional<bool> skip_norms_for_variant) {
     // An explicit index policy takes precedence: a cluster can skip norms by default while
     // retaining BM25 on variant paths that set "norms" = "true".
     const auto& properties = index_meta.properties();
     if (auto it = properties.find(INVERTED_INDEX_NORMS_KEY); it != properties.end()) {
         return it->second == INVERTED_INDEX_PARSER_TRUE;
     }
-    if (is_variant_path_index(index_meta) && config::inverted_index_skip_norms_for_variant) {
-        return false;
+    if (!is_variant_path_index(index_meta)) {
+        return true;
     }
-    return true;
+    // value_or would read the live setting even when the writer supplied a snapshot.
+    return skip_norms_for_variant.has_value() ? !*skip_norms_for_variant
+                                              : !config::inverted_index_skip_norms_for_variant;
 }
 
-bool should_write_sparse_index_norms(const TabletIndex& index_meta) {
+bool should_write_sparse_index_norms(const TabletIndex& index_meta, bool sparse_norms_for_variant) {
     // A variant path is usually absent from most rows of a segment, so dense norms are mostly the
     // default byte of rows that can never match.
-    return is_variant_path_index(index_meta) && config::inverted_index_sparse_norms_for_variant;
+    return sparse_norms_for_variant && is_variant_path_index(index_meta);
 }
 
 CharFilterMap get_parser_char_filter_map_from_properties(

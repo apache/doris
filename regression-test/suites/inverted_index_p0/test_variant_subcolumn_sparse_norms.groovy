@@ -21,7 +21,7 @@
 // between two loads give the same score() results, also on a merge-on-write table with deleted
 // rows, whose statistics subtract the norms of the hidden rows. An ordinary column index keeps
 // dense norms.
-// It flips a BE config, so it must not share the cluster with other suites.
+// It changes BE settings, so it must not share the cluster with other suites.
 suite("test_variant_subcolumn_sparse_norms", "p0,nonConcurrent") {
     if (isCloudMode()) {
         return
@@ -30,6 +30,8 @@ suite("test_variant_subcolumn_sparse_norms", "p0,nonConcurrent") {
     sql """ set enable_match_without_inverted_index = false """
     sql """ set debug_variant_enable_typed_paths_to_sparse = false """
     sql """ set debug_variant_enable_doc_mode = false """
+    // The short batches must materialize o_text. A zero subcolumn limit leaves it unindexed.
+    sql """ set debug_variant_doc_materialization_min_rows = 0 """
 
     // Rows without s_note leave gaps that dense norms fill with the default byte. The values hold
     // 1 to 30 words, so some lengths are above 23, where the norm byte rounds the length.
@@ -61,7 +63,7 @@ suite("test_variant_subcolumn_sparse_norms", "p0,nonConcurrent") {
                 content TEXT,
                 v variant<
                     's_*' : text,
-                    PROPERTIES("variant_max_subcolumns_count"="0")
+                    PROPERTIES("variant_max_subcolumns_count"="2048")
                 >,
                 INDEX idx_content (content) USING INVERTED PROPERTIES(
                     "parser"="english",
@@ -132,107 +134,112 @@ suite("test_variant_subcolumn_sparse_norms", "p0,nonConcurrent") {
     }
     def anyVariantPath = { found -> found.any { suffix, hasFile -> suffix != "" && hasFile } }
 
-    // dense norms, the baseline
-    createDuplicateTable("test_variant_sparse_norms_dense")
-    insertFirstBatch("test_variant_sparse_norms_dense")
-    insertSecondBatch("test_variant_sparse_norms_dense")
-    sql " sync "
-    def denseScores = scoresOf("test_variant_sparse_norms_dense")
-
-    order_qt_dense_s_note """ ${scoreQueries("test_variant_sparse_norms_dense")[0]} """
-    order_qt_dense_s_host_phrase """ ${scoreQueries("test_variant_sparse_norms_dense")[1]} """
-    order_qt_dense_o_text """ ${scoreQueries("test_variant_sparse_norms_dense")[2]} """
-    order_qt_dense_content """ ${scoreQueries("test_variant_sparse_norms_dense")[3]} """
-
-    setBeConfigTemporary([inverted_index_sparse_norms_for_variant: true]) {
-        // sparse norms for every segment
-        createDuplicateTable("test_variant_sparse_norms_sparse")
-        insertFirstBatch("test_variant_sparse_norms_sparse")
-        insertSecondBatch("test_variant_sparse_norms_sparse")
+    setBeConfigTemporary([
+            inverted_index_skip_norms_for_variant: false,
+            inverted_index_sparse_norms_for_variant: false
+    ]) {
+        // dense norms, the baseline
+        createDuplicateTable("test_variant_sparse_norms_dense")
+        insertFirstBatch("test_variant_sparse_norms_dense")
+        insertSecondBatch("test_variant_sparse_norms_dense")
         sql " sync "
+        def denseScores = scoresOf("test_variant_sparse_norms_dense")
 
-        def nrs = filesBySuffixOf("test_variant_sparse_norms_sparse", ".nrs")
-        def nrm = filesBySuffixOf("test_variant_sparse_norms_sparse", ".nrm")
-        logger.info("sparse table: .nrs by suffix ${nrs}, .nrm by suffix ${nrm}")
-        assertTrue(anyVariantPath(nrs))
-        assertFalse(anyVariantPath(nrm))
-        // the ordinary column index keeps dense norms
-        assertEquals(true, nrm[""])
-        assertEquals(false, nrs[""])
+        order_qt_dense_s_note """ ${scoreQueries("test_variant_sparse_norms_dense")[0]} """
+        order_qt_dense_s_host_phrase """ ${scoreQueries("test_variant_sparse_norms_dense")[1]} """
+        order_qt_dense_o_text """ ${scoreQueries("test_variant_sparse_norms_dense")[2]} """
+        order_qt_dense_content """ ${scoreQueries("test_variant_sparse_norms_dense")[3]} """
 
-        order_qt_sparse_s_note """ ${scoreQueries("test_variant_sparse_norms_sparse")[0]} """
-        order_qt_sparse_s_host_phrase """ ${scoreQueries("test_variant_sparse_norms_sparse")[1]} """
-        order_qt_sparse_o_text """ ${scoreQueries("test_variant_sparse_norms_sparse")[2]} """
-        order_qt_sparse_content """ ${scoreQueries("test_variant_sparse_norms_sparse")[3]} """
-        assertEquals(denseScores, scoresOf("test_variant_sparse_norms_sparse"))
-    }
+        setBeConfigTemporary([inverted_index_sparse_norms_for_variant: true]) {
+            // sparse norms for every segment
+            createDuplicateTable("test_variant_sparse_norms_sparse")
+            insertFirstBatch("test_variant_sparse_norms_sparse")
+            insertSecondBatch("test_variant_sparse_norms_sparse")
+            sql " sync "
 
-    // one dense segment and one sparse segment in the same tablet
-    createDuplicateTable("test_variant_sparse_norms_mixed")
-    insertFirstBatch("test_variant_sparse_norms_mixed")
-    setBeConfigTemporary([inverted_index_sparse_norms_for_variant: true]) {
-        insertSecondBatch("test_variant_sparse_norms_mixed")
-    }
-    sql " sync "
-    assertTrue(anyVariantPath(filesBySuffixOf("test_variant_sparse_norms_mixed", ".nrs")))
-    assertTrue(anyVariantPath(filesBySuffixOf("test_variant_sparse_norms_mixed", ".nrm")))
-    order_qt_mixed_s_note """ ${scoreQueries("test_variant_sparse_norms_mixed")[0]} """
-    order_qt_mixed_o_text """ ${scoreQueries("test_variant_sparse_norms_mixed")[2]} """
-    assertEquals(denseScores, scoresOf("test_variant_sparse_norms_mixed"))
+            def nrs = filesBySuffixOf("test_variant_sparse_norms_sparse", ".nrs")
+            def nrm = filesBySuffixOf("test_variant_sparse_norms_sparse", ".nrm")
+            logger.info("sparse table: .nrs by suffix ${nrs}, .nrm by suffix ${nrm}")
+            assertTrue(anyVariantPath(nrs))
+            assertFalse(anyVariantPath(nrm))
+            // the ordinary column index keeps dense norms
+            assertEquals(true, nrm[""])
+            assertEquals(false, nrs[""])
 
-    // A merge-on-write table with deleted rows: the statistics subtract the norm lengths of the
-    // hidden rows, which read the norms of single rows.
-    def createMowTable = { tableName ->
-        sql "DROP TABLE IF EXISTS ${tableName}"
-        sql """
-            CREATE TABLE ${tableName} (
-                id INT,
-                content TEXT,
-                v variant<
-                    's_*' : text,
-                    PROPERTIES("variant_max_subcolumns_count"="0")
-                >,
-                INDEX idx_content (content) USING INVERTED PROPERTIES(
-                    "parser"="english",
-                    "support_phrase"="true"
-                ),
-                INDEX idx_v_s (v) USING INVERTED PROPERTIES(
-                    "parser"="english",
-                    "support_phrase"="true",
-                    "field_pattern"="s_*"
-                ),
-                INDEX idx_v (v) USING INVERTED PROPERTIES(
-                    "parser"="english",
-                    "support_phrase"="true"
+            order_qt_sparse_s_note """ ${scoreQueries("test_variant_sparse_norms_sparse")[0]} """
+            order_qt_sparse_s_host_phrase """ ${scoreQueries("test_variant_sparse_norms_sparse")[1]} """
+            order_qt_sparse_o_text """ ${scoreQueries("test_variant_sparse_norms_sparse")[2]} """
+            order_qt_sparse_content """ ${scoreQueries("test_variant_sparse_norms_sparse")[3]} """
+            assertEquals(denseScores, scoresOf("test_variant_sparse_norms_sparse"))
+        }
+
+        // one dense segment and one sparse segment in the same tablet
+        createDuplicateTable("test_variant_sparse_norms_mixed")
+        insertFirstBatch("test_variant_sparse_norms_mixed")
+        setBeConfigTemporary([inverted_index_sparse_norms_for_variant: true]) {
+            insertSecondBatch("test_variant_sparse_norms_mixed")
+        }
+        sql " sync "
+        assertTrue(anyVariantPath(filesBySuffixOf("test_variant_sparse_norms_mixed", ".nrs")))
+        assertTrue(anyVariantPath(filesBySuffixOf("test_variant_sparse_norms_mixed", ".nrm")))
+        order_qt_mixed_s_note """ ${scoreQueries("test_variant_sparse_norms_mixed")[0]} """
+        order_qt_mixed_o_text """ ${scoreQueries("test_variant_sparse_norms_mixed")[2]} """
+        assertEquals(denseScores, scoresOf("test_variant_sparse_norms_mixed"))
+
+        // A merge-on-write table with deleted rows: the statistics subtract the norm lengths of the
+        // hidden rows, which read the norms of single rows.
+        def createMowTable = { tableName ->
+            sql "DROP TABLE IF EXISTS ${tableName}"
+            sql """
+                CREATE TABLE ${tableName} (
+                    id INT,
+                    content TEXT,
+                    v variant<
+                        's_*' : text,
+                        PROPERTIES("variant_max_subcolumns_count"="2048")
+                    >,
+                    INDEX idx_content (content) USING INVERTED PROPERTIES(
+                        "parser"="english",
+                        "support_phrase"="true"
+                    ),
+                    INDEX idx_v_s (v) USING INVERTED PROPERTIES(
+                        "parser"="english",
+                        "support_phrase"="true",
+                        "field_pattern"="s_*"
+                    ),
+                    INDEX idx_v (v) USING INVERTED PROPERTIES(
+                        "parser"="english",
+                        "support_phrase"="true"
+                    )
+                ) ENGINE=OLAP UNIQUE KEY(id)
+                DISTRIBUTED BY HASH(id) BUCKETS 1
+                PROPERTIES (
+                    "replication_allocation" = "tag.location.default: 1",
+                    "disable_auto_compaction" = "true",
+                    "enable_unique_key_merge_on_write" = "true",
+                    "inverted_index_storage_format" = "V3"
                 )
-            ) ENGINE=OLAP UNIQUE KEY(id)
-            DISTRIBUTED BY HASH(id) BUCKETS 1
-            PROPERTIES (
-                "replication_allocation" = "tag.location.default: 1",
-                "disable_auto_compaction" = "true",
-                "enable_unique_key_merge_on_write" = "true",
-                "inverted_index_storage_format" = "V3"
-            )
-        """
-    }
-    createMowTable("test_variant_sparse_norms_mow_dense")
-    insertFirstBatch("test_variant_sparse_norms_mow_dense")
-    insertSecondBatch("test_variant_sparse_norms_mow_dense")
-    sql "delete from test_variant_sparse_norms_mow_dense where id in (3, 9)"
-    sql " sync "
-    def mowDenseScores = scoresOf("test_variant_sparse_norms_mow_dense")
-    order_qt_mow_dense_s_note """ ${scoreQueries("test_variant_sparse_norms_mow_dense")[0]} """
-    order_qt_mow_dense_o_text """ ${scoreQueries("test_variant_sparse_norms_mow_dense")[2]} """
-
-    setBeConfigTemporary([inverted_index_sparse_norms_for_variant: true]) {
-        createMowTable("test_variant_sparse_norms_mow_sparse")
-        insertFirstBatch("test_variant_sparse_norms_mow_sparse")
-        insertSecondBatch("test_variant_sparse_norms_mow_sparse")
-        sql "delete from test_variant_sparse_norms_mow_sparse where id in (3, 9)"
+            """
+        }
+        createMowTable("test_variant_sparse_norms_mow_dense")
+        insertFirstBatch("test_variant_sparse_norms_mow_dense")
+        insertSecondBatch("test_variant_sparse_norms_mow_dense")
+        sql "delete from test_variant_sparse_norms_mow_dense where id in (3, 9)"
         sql " sync "
-        assertTrue(anyVariantPath(filesBySuffixOf("test_variant_sparse_norms_mow_sparse", ".nrs")))
-        order_qt_mow_sparse_s_note """ ${scoreQueries("test_variant_sparse_norms_mow_sparse")[0]} """
-        order_qt_mow_sparse_o_text """ ${scoreQueries("test_variant_sparse_norms_mow_sparse")[2]} """
-        assertEquals(mowDenseScores, scoresOf("test_variant_sparse_norms_mow_sparse"))
+        def mowDenseScores = scoresOf("test_variant_sparse_norms_mow_dense")
+        order_qt_mow_dense_s_note """ ${scoreQueries("test_variant_sparse_norms_mow_dense")[0]} """
+        order_qt_mow_dense_o_text """ ${scoreQueries("test_variant_sparse_norms_mow_dense")[2]} """
+
+        setBeConfigTemporary([inverted_index_sparse_norms_for_variant: true]) {
+            createMowTable("test_variant_sparse_norms_mow_sparse")
+            insertFirstBatch("test_variant_sparse_norms_mow_sparse")
+            insertSecondBatch("test_variant_sparse_norms_mow_sparse")
+            sql "delete from test_variant_sparse_norms_mow_sparse where id in (3, 9)"
+            sql " sync "
+            assertTrue(anyVariantPath(filesBySuffixOf("test_variant_sparse_norms_mow_sparse", ".nrs")))
+            order_qt_mow_sparse_s_note """ ${scoreQueries("test_variant_sparse_norms_mow_sparse")[0]} """
+            order_qt_mow_sparse_o_text """ ${scoreQueries("test_variant_sparse_norms_mow_sparse")[2]} """
+            assertEquals(mowDenseScores, scoresOf("test_variant_sparse_norms_mow_sparse"))
+        }
     }
 }

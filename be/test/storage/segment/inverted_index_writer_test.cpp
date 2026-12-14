@@ -653,9 +653,11 @@ public:
     }
 
     // Helper method to create an inverted index with tokenization enabled
-    void create_tokenized_index(std::string_view rowset_id, int seg_id, bool enable_analyzer,
-                                const std::string& index_suffix = "",
-                                const std::map<std::string, std::string>& extra_properties = {}) {
+    void create_tokenized_index(
+            std::string_view rowset_id, int seg_id, bool enable_analyzer,
+            const std::string& index_suffix = "",
+            const std::map<std::string, std::string>& extra_properties = {},
+            InvertedIndexStorageFormatPB format = InvertedIndexStorageFormatPB::V2) {
         auto tablet_schema = create_schema();
 
         // Create index meta with tokenization setting
@@ -695,9 +697,9 @@ public:
         auto fs = io::global_local_filesystem();
         Status sts = fs->create_file(index_path, &file_writer, &opts);
         ASSERT_TRUE(sts.ok()) << sts;
-        auto index_file_writer = std::make_unique<IndexFileWriter>(
-                fs, index_path_prefix, std::string {rowset_id}, seg_id,
-                InvertedIndexStorageFormatPB::V2, std::move(file_writer));
+        auto index_file_writer =
+                std::make_unique<IndexFileWriter>(fs, index_path_prefix, std::string {rowset_id},
+                                                  seg_id, format, std::move(file_writer));
 
         // Get field for column c2
         const TabletColumn& column = tablet_schema->column(1); // c2 is the second column
@@ -2449,10 +2451,14 @@ void read_norms_through_reader(lucene::store::Directory* dir, NormsLayoutView* v
     _CLLDELETE(terms);
 
     view->has_norms = reader->hasNorms(field.c_str());
+    if (!view->has_norms) {
+        return;
+    }
     view->token_count = reader->sumTotalTermFreq(field.c_str());
     view->copied_norms.assign(reader->maxDoc(), 0);
     reader->norms(field.c_str(), view->copied_norms.data());
     const uint8_t* cached = reader->norms(field.c_str());
+    ASSERT_NE(cached, nullptr);
     view->cached_norms.assign(cached, cached + reader->maxDoc());
 }
 
@@ -2553,6 +2559,33 @@ TEST_F(InvertedIndexWriterTest, SparseNormsDecodeToDenseNorms) {
     ASSERT_NO_FATAL_FAILURE(check_sparse_norms_layout(this, -1));
     // three: 1000 buffered documents flush the norms buffers twice before the writer closes
     ASSERT_NO_FATAL_FAILURE(check_sparse_norms_layout(this, 1000));
+}
+
+// Explicit norms override the skip default. With both switches on, only an opted-in
+// VARIANT path writes norms, and they must still be sparse and readable.
+TEST_F(InvertedIndexWriterTest, SparseNormsRespectExplicitNorms) {
+    test::set_config(config::inverted_index_skip_norms_for_variant, true);
+    test::set_config(config::inverted_index_sparse_norms_for_variant, true);
+
+    auto check_path = [&](const std::string& rowset,
+                          const std::map<std::string, std::string>& properties, bool expect_norms) {
+        SCOPED_TRACE(rowset);
+        ASSERT_NO_FATAL_FAILURE(create_tokenized_index(rowset, 0, true, "v.s_host", properties,
+                                                       InvertedIndexStorageFormatPB::V3));
+        NormsLayoutView view;
+        ASSERT_NO_FATAL_FAILURE(read_norms_layout_index(this, rowset, "v.s_host", &view));
+        EXPECT_FALSE(view.has_file_ending(".nrm"));
+        EXPECT_EQ(view.has_file_ending(".nrs"), expect_norms);
+        EXPECT_EQ(view.has_norms, expect_norms);
+        if (expect_norms) {
+            // create_tokenized_index writes three two-token documents.
+            EXPECT_EQ(view.cached_norms, std::vector<uint8_t>(3, 2));
+            EXPECT_EQ(view.copied_norms, view.cached_norms);
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(check_path("sparse_norms_on", {{"norms", "true"}}, true));
+    ASSERT_NO_FATAL_FAILURE(check_path("sparse_norms_off", {{"norms", "false"}}, false));
+    ASSERT_NO_FATAL_FAILURE(check_path("sparse_norms_default", {}, false));
 }
 
 // The config leaves an ordinary column index and a V2 variant path index dense: only a V3 field
