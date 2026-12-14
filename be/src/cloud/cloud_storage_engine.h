@@ -33,6 +33,7 @@
 #include "cloud/config.h"
 #include "io/cache/block_file_cache_factory.h"
 #include "storage/compaction/compaction.h"
+#include "storage/compaction_task_types.h"
 #include "storage/storage_engine.h"
 #include "storage/storage_policy.h"
 #include "util/threadpool.h"
@@ -139,7 +140,8 @@ public:
                              std::vector<std::shared_ptr<CloudCumulativeCompaction>>& res);
 
     Status submit_compaction_task(const CloudTabletSPtr& tablet, CompactionType compaction_type,
-                                  int trigger_method = 0, int32_t max_segments_per_rowset = 0);
+                                  TriggerMethod trigger_method = TriggerMethod::AUTO,
+                                  int32_t max_segments_per_rowset = 0);
 
     Status get_compaction_status_json(std::string* result);
 
@@ -222,12 +224,14 @@ private:
     std::vector<CloudTabletSPtr> _generate_cloud_compaction_tasks(CompactionType compaction_type,
                                                                   bool check_score);
     Status _adjust_compaction_thread_num();
-    Status _submit_base_compaction_task(const CloudTabletSPtr& tablet, int trigger_method = 0);
+    Status _submit_base_compaction_task(const CloudTabletSPtr& tablet,
+                                        TriggerMethod trigger_method);
     Status _submit_cumulative_compaction_task(
-            const CloudTabletSPtr& tablet, int trigger_method = 0,
+            const CloudTabletSPtr& tablet, TriggerMethod trigger_method,
             CompactionType compaction_type = CompactionType::CUMULATIVE_COMPACTION);
-    Status _submit_changelog_compaction_task(const CloudTabletSPtr& tablet, int trigger_method = 0);
-    Status _submit_full_compaction_task(const CloudTabletSPtr& tablet, int trigger_method,
+    Status _submit_changelog_compaction_task(const CloudTabletSPtr& tablet,
+                                             TriggerMethod trigger_method);
+    Status _submit_full_compaction_task(const CloudTabletSPtr& tablet, TriggerMethod trigger_method,
                                         int32_t max_segments_per_rowset);
     Status _request_tablet_global_compaction_lock(ReaderType compaction_type,
                                                   const CloudTabletSPtr& tablet,

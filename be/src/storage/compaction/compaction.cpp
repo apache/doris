@@ -2332,13 +2332,17 @@ Status Compaction::check_correctness() {
                 _tablet->tablet_id(), _input_row_num, _stats.merged_rows, _stats.filtered_rows,
                 _output_rowset->num_rows());
     }
+    // 2. Check the actual segment count before publishing the rowset. Vertical compaction
+    // targets the requested count via get_avg_segment_rows(), but the per-segment row cap
+    // or the primary key index memory limit on cluster key tables can force extra splits.
+    // Non-vertical compaction skips that estimate and splits on writer size and row limits.
     if (_max_segments_per_rowset > 0 && _output_rowset->num_segments() > _max_segments_per_rowset) {
         return Status::Error<TOO_MANY_SEGMENTS>(
                 "Full compaction exceeded segment limit: tablet_id={}, max_segments_per_rowset={}, "
                 "actual={}",
                 _tablet->tablet_id(), _max_segments_per_rowset, _output_rowset->num_segments());
     }
-    // 2. check variant column path stats
+    // 3. check variant column path stats
     RETURN_IF_ERROR(variant_util::VariantCompactionUtil::check_path_stats(_input_rowsets,
                                                                           _output_rowset, _tablet));
     return Status::OK();

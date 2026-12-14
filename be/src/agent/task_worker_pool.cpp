@@ -1780,7 +1780,7 @@ void cloud_submit_table_compaction_callback(CloudStorageEngine& engine,
         break;
     }
 
-    Status status = engine.submit_compaction_task(tablet, compaction_type, /*trigger_method=*/1,
+    Status status = engine.submit_compaction_task(tablet, compaction_type, TriggerMethod::MANUAL,
                                                   compaction_req.max_segments_per_rowset);
     if (!status.ok()) {
         LOG(WARNING) << "failed to submit cloud compaction task. tablet_id=" << tablet->tablet_id()
