@@ -25,15 +25,16 @@ examples in combination with actual usage scenarios.
 
 # Method to realize
 
-1.flink doris connector(recommend)
+## Flink Doris Connector (Doris versions before 5.0 only)
 
-Realized through flink doris connector
+`FlinkDorisConnectorAnalyze` uses `DorisSourceFunction` from connector 1.0.3.
+Doris 5.0 removed the BE Thrift scanner that this source uses. For Doris 5.0
+and later, choose a connector that supports Arrow Flight SQL. For DataStream,
+use `DorisSource` with `DorisReadOptions.builder().setUseFlightSql(true)`.
+For Flink SQL, set `'source.use-flight-sql' = 'true'`. Verify that the job
+uses Flight SQL without falling back to Thrift.
 
-**Note:** Because the Flink doris connector jar package is not in the Maven central warehouse, you need to compile it
-separately and add it to the classpath of your project. Refer to the compilation and use of Flink doris connector:
-[Flink doris connector]: https://doris.apache.org/zh-CN/docs/dev/ecosystem/flink-doris-connector
-
-2.flink jdbc connector
+## Flink JDBC connector
 
 First. Load doris related configuration
 

@@ -81,7 +81,6 @@ enum class QuerySource {
     STREAM_LOAD,
     GROUP_COMMIT_LOAD,
     ROUTINE_LOAD,
-    EXTERNAL_CONNECTOR,
     EXTERNAL_FRONTEND
 };
 

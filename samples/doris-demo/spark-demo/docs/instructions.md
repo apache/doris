@@ -19,6 +19,13 @@ under the License.
 
 # Instructions for use
 
+> **Doris versions before 5.0 only.** The connector DataFrame, Spark SQL and RDD
+> examples use Spark Doris Connector 1.0.1, which reads through the BE Thrift
+> scanner removed in Doris 5.0. For Doris 5.0 and later, choose compatible
+> Spark and connector versions and set `doris.read.mode=arrow`. Verify that the
+> job uses Arrow Flight SQL without falling back to Thrift. The JDBC reads
+> are independent of this connector.
+
 This series of sample codes mainly shows how to use spark and spark doris connector to read data from doris table.
 here give some code examples using java and scala language.
 

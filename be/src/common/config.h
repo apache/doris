@@ -931,14 +931,6 @@ DECLARE_mInt32(max_consumer_num_per_group);
 // this should be larger than FE config 'max_routine_load_task_num_per_be' (default 5)
 DECLARE_Int32(max_routine_load_thread_pool_size);
 
-// max external scan cache batch count, means cache max_memory_cache_batch_count * batch_size row
-// default is 20, batch_size's default value is 1024 means 20 * 1024 rows will be cached
-DECLARE_mInt32(max_memory_sink_batch_count);
-
-// This configuration is used for the context gc thread schedule period
-// note: unit is minute, default is 5min
-DECLARE_mInt32(scan_context_gc_interval_min);
-
 // es scroll keep-alive
 DECLARE_String(es_scroll_keepalive);
 
