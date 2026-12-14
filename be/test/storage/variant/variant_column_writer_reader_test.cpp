@@ -552,6 +552,9 @@ TEST(VariantPathBuilderTest, DeclaredTypeMatrixPreservesValuesAcrossBatchesAndAr
                 single[index] = target->to_string(data.get_nested_column(), 0);
             }
         }
+        if (target->get_primitive_type() == TYPE_DECIMAL32) {
+            EXPECT_EQ(single[static_cast<size_t>(VariantPrimitiveId::DECIMAL4)], "1.25");
+        }
         if (target->get_primitive_type() != TYPE_STRING) {
             EXPECT_FALSE(single[static_cast<size_t>(VariantPrimitiveId::BINARY)].has_value());
             EXPECT_FALSE(
@@ -637,6 +640,9 @@ TEST(VariantPathBuilderTest, DeclaredConversionKeepsRowsAtPendingBatchBoundary) 
         // The first value enters the pending buffer. Include direct values and NULL conversion
         // results on both sides of its automatic flush at 4096 input rows.
         ASSERT_TRUE(builder.append(values.value_at(row % values.num_rows()), row).ok());
+        if (row == 4095) {
+            EXPECT_EQ(builder.non_null_rows(), 2731);
+        }
     }
     ASSERT_TRUE(builder.flush_declared().ok());
     ColumnPtr result;
@@ -10129,6 +10135,34 @@ TEST_F(VariantColumnWriterReaderTest, test_variant_subcolumn_writer_chunks_large
     EXPECT_EQ(chunked_rows.back(), ref_rows.back());
 }
 
+TEST_F(VariantColumnWriterReaderTest, DeclaredV2SubcolumnParsesTextualInnerArrays) {
+    // Existing schemas may contain nested declarations that new DDL no longer accepts.
+    ColumnPB path;
+    construct_column(&path, -1, "ARRAY", "payload", 0, false, true);
+    path.set_pattern_type(PatternTypePB::MATCH_NAME);
+    auto* inner = path.add_children_columns();
+    construct_column(inner, -1, "ARRAY", "payload.item", 0, false, true);
+    construct_column(inner->add_children_columns(), -1, "INT", "payload.item.item", 0, false, true);
+    TabletColumn declared;
+    declared.init_from_pb(path);
+    init_extracted_variant_schema(11412, &declared);
+
+    ColumnPtr source;
+    DataTypePtr source_type;
+    const std::vector<std::string> jsons {R"([[1],"[2]"])", R"(["[]",[3]])"};
+    ASSERT_TRUE(create_variant_writer_source(VariantWriterInput::V2, jsons, 0, false, {}, &source,
+                                             &source_type)
+                        .ok());
+    SegmentFooterPB footer;
+    std::string file_path;
+    ASSERT_TRUE(write_extracted_variant_segment(source, source_type, "declared_nested", &footer,
+                                                &file_path)
+                        .ok());
+    std::vector<std::string> rows;
+    ASSERT_TRUE(read_extracted_variant_rows(footer, file_path, &rows).ok());
+    EXPECT_THAT(rows, testing::ElementsAre("[[1], [2]]", "[[], [3]]"));
+}
+
 TEST_F(VariantColumnWriterReaderTest, DeclaredV2SubcolumnKeepsValidIpAcrossChunks) {
     ColumnPB path_pb;
     path_pb.set_unique_id(-1);
@@ -10156,10 +10190,18 @@ TEST_F(VariantColumnWriterReaderTest, DeclaredV2SubcolumnKeepsValidIpAcrossChunk
     for (const size_t batch_rows : {size_t(1), jsons.size()}) {
         SegmentFooterPB footer;
         std::string file_path;
-        ASSERT_TRUE(write_extracted_variant_segment(source, source_type,
-                                                    "declared_ip_" + std::to_string(batch_rows),
-                                                    &footer, &file_path, 0, batch_rows)
+        size_t chunks = 0;
+        ASSERT_TRUE(write_extracted_variant_segment(
+                            source, source_type, "declared_ip_" + std::to_string(batch_rows),
+                            &footer, &file_path, 0, batch_rows,
+                            [&](ColumnWriter* writer) {
+                                chunks = assert_cast<VariantSubcolumnWriter*>(writer)
+                                                 ->num_chunks_for_test();
+                            })
                             .ok());
+        if (batch_rows == 1) {
+            EXPECT_GE(chunks, 2);
+        }
         EXPECT_EQ(footer.columns(0).type(), static_cast<int>(FieldType::OLAP_FIELD_TYPE_IPV4));
         std::vector<std::string> rows;
         ASSERT_TRUE(read_extracted_variant_rows(footer, file_path, &rows).ok());

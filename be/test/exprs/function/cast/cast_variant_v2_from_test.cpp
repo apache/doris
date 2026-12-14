@@ -608,6 +608,8 @@ TEST(CastVariantV2FromTest, ArrayDimensionMismatchNullsTheElement) {
         auto row = builder.begin_row();
         auto array = row.start_array();
         row.add_int(1);
+        // SQL CAST parses textual arrays only at the root, unlike declared storage paths.
+        row.add_string(StringRef("[2]"));
         array.finish();
         row.finish();
     }
@@ -636,11 +638,11 @@ TEST(CastVariantV2FromTest, ArrayDimensionMismatchNullsTheElement) {
     const auto& top_nullable = nullable_result(cast.column);
     EXPECT_EQ(top_nullable.get_null_map_data(), (PaddedPODArray<uint8_t> {0, 0, 0}));
     const auto& top = assert_cast<const ColumnArray&>(top_nullable.get_nested_column());
-    EXPECT_EQ(top.size_at(0), 1);
+    EXPECT_EQ(top.size_at(0), 2);
     EXPECT_EQ(top.size_at(1), 1);
     EXPECT_EQ(top.size_at(2), 1);
     const auto& inner_nullable = assert_cast<const ColumnNullable&>(top.get_data());
-    EXPECT_EQ(inner_nullable.get_null_map_data(), (PaddedPODArray<uint8_t> {1, 1, 0}));
+    EXPECT_EQ(inner_nullable.get_null_map_data(), (PaddedPODArray<uint8_t> {1, 1, 1, 0}));
 }
 
 TEST(CastVariantV2FromTest, DeeperArrayElementMismatchNullsTheElement) {
