@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -29,6 +30,7 @@
 #include <vector>
 
 #include "cctz/time_zone.h"
+#include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
@@ -39,6 +41,7 @@
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
 #include "format_v2/column_data.h"
+#include "format_v2/table/paimon_rust_predicate_converter.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
@@ -65,22 +68,20 @@ TFileRangeDesc make_rust_range() {
     std::string encoded;
     base64_encode("dummy-split-bytes", &encoded);
     paimon_params.__set_paimon_split(encoded);
-    paimon_params.__set_paimon_table("/paimon/warehouse/db.db/t");
-    paimon_params.__set_db_name("db");
-    paimon_params.__set_table_name("t");
-    paimon_params.__set_paimon_table_schema_json("{}");
     table_format_params.__set_paimon_params(paimon_params);
     range.__set_table_format_params(table_format_params);
     return range;
 }
 
-// A range whose table path carries the given URI scheme — the production
-// shape FE ships in paimon_table (PaimonScanNode sets it from the catalog's
-// table location).
-TFileRangeDesc make_rust_range_with_table_path(const std::string& table_path) {
-    auto range = make_rust_range();
-    range.table_format_params.paimon_params.__set_paimon_table(table_path);
-    return range;
+TPaimonTableDesc make_table_descriptor() {
+    TPaimonTableDesc descriptor;
+    descriptor.__set_table_path("/paimon/warehouse/db.db/t");
+    descriptor.__set_schema_json("{}");
+    descriptor.__set_database_name("db");
+    descriptor.__set_table_name("t");
+    descriptor.__set_branch("main");
+    descriptor.__set_storage_options({});
+    return descriptor;
 }
 
 } // namespace
@@ -88,6 +89,7 @@ TFileRangeDesc make_rust_range_with_table_path(const std::string& table_path) {
 class PaimonRustTableReaderTest : public testing::Test {
 protected:
     void SetUp() override {
+        _scan_params.__set_paimon_table_desc(make_table_descriptor());
         _query_options.__set_batch_size(3);
         _runtime_state = RuntimeState::create_unique(_query_options, _query_globals);
     }
@@ -97,7 +99,7 @@ protected:
         return reader->init({.projected_columns = {_projected_column},
                              .conjuncts = {},
                              .format = FileFormat::JNI,
-                             .scan_params = nullptr,
+                             .scan_params = &_scan_params,
                              .io_ctx = nullptr,
                              .runtime_state = _runtime_state.get(),
                              .scanner_profile = nullptr,
@@ -105,6 +107,7 @@ protected:
                              .push_down_count_columns = std::move(count_columns)});
     }
 
+    TFileScanRangeParams _scan_params;
     TQueryOptions _query_options;
     TQueryGlobals _query_globals;
     std::unique_ptr<RuntimeState> _runtime_state;
@@ -113,6 +116,9 @@ protected:
 
 TEST_F(PaimonRustTableReaderTest, ValidatesRustSplit) {
     PaimonRustTableReader reader;
+    // This helper bypasses NativeTableReader::init, which normally assigns _scan_params.
+    // Explicitly supply the missing-descriptor case instead of reading an uninitialized pointer.
+    reader.TEST_set_scan_params(nullptr);
 
     // Missing paimon_split.
     auto range = make_rust_range();
@@ -121,34 +127,40 @@ TEST_F(PaimonRustTableReaderTest, ValidatesRustSplit) {
     EXPECT_FALSE(status.ok());
     EXPECT_NE(status.to_string().find("missing paimon_split"), std::string::npos) << status;
 
-    // Missing paimon_table (table path).
+    // The table is a scan-level descriptor; old per-split metadata is insufficient.
     range = make_rust_range();
-    range.table_format_params.paimon_params.__isset.paimon_table = false;
+    EXPECT_FALSE(reader.TEST_validate_rust_split(range).ok());
+    reader.TEST_set_scan_params(&_scan_params);
+    _scan_params.__isset.paimon_table_desc = false;
     status = reader.TEST_validate_rust_split(range);
     EXPECT_FALSE(status.ok());
-    EXPECT_NE(status.to_string().find("missing paimon_table"), std::string::npos) << status;
+    EXPECT_NE(status.to_string().find("missing scan-level paimon_table_desc"), std::string::npos);
+    _scan_params.__isset.paimon_table_desc = true;
 
-    // Missing db_name.
-    range = make_rust_range();
-    range.table_format_params.paimon_params.__isset.db_name = false;
-    status = reader.TEST_validate_rust_split(range);
-    EXPECT_FALSE(status.ok());
-    EXPECT_NE(status.to_string().find("missing db_name"), std::string::npos) << status;
-
-    // Missing table_name.
-    range = make_rust_range();
-    range.table_format_params.paimon_params.__isset.table_name = false;
-    status = reader.TEST_validate_rust_split(range);
-    EXPECT_FALSE(status.ok());
-    EXPECT_NE(status.to_string().find("missing table_name"), std::string::npos) << status;
-
-    // Missing paimon_table_schema_json.
-    range = make_rust_range();
-    range.table_format_params.paimon_params.__isset.paimon_table_schema_json = false;
-    status = reader.TEST_validate_rust_split(range);
-    EXPECT_FALSE(status.ok());
-    EXPECT_NE(status.to_string().find("missing paimon_table_schema_json"), std::string::npos)
-            << status;
+    auto& descriptor = _scan_params.paimon_table_desc;
+    // Reject missing or empty fields before crossing the FFI boundary.
+    for (const auto field : {"table_path", "schema_json", "database_name", "table_name", "branch",
+                             "storage_options"}) {
+        descriptor = make_table_descriptor();
+        const std::string name(field);
+        if (name == "table_path") {
+            descriptor.__isset.table_path = false;
+        } else if (name == "schema_json") {
+            descriptor.__set_schema_json("");
+        } else if (name == "database_name") {
+            descriptor.__isset.database_name = false;
+        } else if (name == "table_name") {
+            descriptor.__set_table_name("");
+        } else if (name == "branch") {
+            descriptor.__isset.branch = false;
+        } else {
+            descriptor.__isset.storage_options = false;
+        }
+        status = reader.TEST_validate_rust_split(range);
+        EXPECT_FALSE(status.ok()) << name;
+        EXPECT_NE(status.to_string().find("missing " + name), std::string::npos) << status;
+    }
+    descriptor = make_table_descriptor();
 
     // A mismatched reader_type is a protocol error.
     range = make_rust_range();
@@ -184,8 +196,8 @@ TEST_F(PaimonRustTableReaderTest, AdaptiveBatchSizeBoundsWideStringReads) {
     options.current_split_format = FileFormat::JNI;
     options.all_runtime_filters_applied = true;
     auto& params = options.current_range.table_format_params.paimon_params;
-    params.__set_paimon_table(std::filesystem::canonical(fixture).string());
-    params.__set_paimon_table_schema_json(read_file(fixture / "schema/schema-0"));
+    _scan_params.paimon_table_desc.__set_table_path(std::filesystem::canonical(fixture).string());
+    _scan_params.paimon_table_desc.__set_schema_json(read_file(fixture / "schema/schema-0"));
     params.__set_paimon_split(encoded);
 
     const auto value_column = make_column("v", std::make_shared<DataTypeString>());
@@ -193,7 +205,7 @@ TEST_F(PaimonRustTableReaderTest, AdaptiveBatchSizeBoundsWideStringReads) {
     ASSERT_TRUE(reader.init({.projected_columns = {_projected_column, value_column},
                              .conjuncts = {},
                              .format = FileFormat::JNI,
-                             .scan_params = nullptr,
+                             .scan_params = &_scan_params,
                              .io_ctx = nullptr,
                              .runtime_state = _runtime_state.get(),
                              .scanner_profile = nullptr})
@@ -243,6 +255,391 @@ TEST_F(PaimonRustTableReaderTest, AdaptiveBatchSizeBoundsWideStringReads) {
     ASSERT_TRUE(reader.close().ok());
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): keep one reader's abort/reopen lifecycle together.
+TEST_F(PaimonRustTableReaderTest, FailedOpenAndPartialBatchAbortDoNotContaminateTheNextSplit) {
+    const auto fixture = std::filesystem::path("be/test/exec/test_data/paimon_rust_batch_size");
+    const auto read_file = [](const std::filesystem::path& path) {
+        std::ifstream input(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+    };
+    auto split = read_file(fixture / "split.bin");
+    const auto placeholder = split.find("__BUCKET__");
+    ASSERT_NE(placeholder, std::string::npos);
+    ASSERT_GE(placeholder, 2);
+    const auto bucket = std::filesystem::canonical(fixture / "bucket-0").string();
+    ASSERT_LT(bucket.size(), 65536);
+    const std::string length = {static_cast<char>(bucket.size() >> 8),
+                                static_cast<char>(bucket.size() & 0xff)};
+    split.replace(placeholder - 2, 2 + std::string("__BUCKET__").size(), length + bucket);
+    std::string encoded;
+    base64_encode(split, &encoded);
+    _scan_params.paimon_table_desc.__set_table_path(std::filesystem::canonical(fixture).string());
+    _scan_params.paimon_table_desc.__set_schema_json(read_file(fixture / "schema/schema-0"));
+
+    PaimonRustTableReader reader;
+    ASSERT_TRUE(reader.init({.projected_columns = {_projected_column},
+                             .conjuncts = {},
+                             .format = FileFormat::JNI,
+                             .scan_params = &_scan_params,
+                             .io_ctx = nullptr,
+                             .runtime_state = _runtime_state.get(),
+                             .scanner_profile = nullptr})
+                        .ok());
+    SplitReadOptions options;
+    options.current_range = make_rust_range();
+    options.current_split_format = FileFormat::JNI;
+    options.all_runtime_filters_applied = true;
+    ASSERT_FALSE(reader.prepare_split(options).ok());
+    ASSERT_TRUE(reader.abort_split().ok());
+    options.current_range.table_format_params.paimon_params.__set_paimon_split(encoded);
+    ASSERT_TRUE(reader.prepare_split(options).ok());
+    // The stream was opened with three rows per batch. Consume only one so abort
+    // must release an imported batch whose unread rows belong to the old split.
+    reader.set_batch_size(1);
+    Block block({ColumnWithTypeAndName(_projected_column.type->create_column(),
+                                       _projected_column.type, "k")});
+    bool eos = false;
+    ASSERT_TRUE(reader.get_block(&block, &eos).ok());
+    ASSERT_EQ(block.rows(), 1);
+    ASSERT_FALSE(eos);
+    ASSERT_NE(reader._pending_record_batch, nullptr);
+    ASSERT_EQ(reader._pending_record_batch_offset, 1);
+    ASSERT_TRUE(reader.abort_split().ok());
+    ASSERT_EQ(reader._pending_record_batch, nullptr);
+    ASSERT_EQ(reader._pending_record_batch_offset, 0);
+    ASSERT_TRUE(reader.abort_split().ok());
+
+    reader.set_batch_size(7);
+    ASSERT_TRUE(reader.prepare_split(options).ok());
+    size_t total = 0;
+    eos = false;
+    while (!eos) {
+        ASSERT_TRUE(reader.get_block(&block, &eos).ok());
+        ASSERT_LE(block.rows(), 7);
+        const auto& keys = assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+        for (size_t row = 0; row < block.rows(); ++row) {
+            ASSERT_FALSE(keys.is_null_at(row));
+            EXPECT_EQ(keys.get_nested_column().get_int(row), total + row);
+        }
+        total += block.rows();
+    }
+    EXPECT_EQ(total, 65);
+    ASSERT_TRUE(reader.close().ok());
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(PaimonRustTableReaderTest, ValidatesVectorSplit) {
+    PaimonRustTableReader reader;
+    reader.TEST_set_scan_params(&_scan_params);
+
+    auto make_vector_range = [] {
+        // Vector mode: paimon_split is deliberately an empty string (FE avoids
+        // serializing the same DataSplit twice) and the payload is the serialized
+        // BucketVectorSearchSplit.
+        auto range = make_rust_range();
+        range.table_format_params.paimon_params.__set_paimon_split("");
+        TPaimonVectorPayload payload;
+        payload.__set_payload_type(TPaimonVectorPayloadType::BUCKET_SPLIT_BYTES);
+        payload.__set_bytes("PKVSPLIT-dummy");
+        range.table_format_params.paimon_params.__set_vector_payload(payload);
+        return range;
+    };
+
+    // Missing vector_payload: a protocol error, not a fall-through to the empty
+    // paimon_split check (whose error text would point the reader at the wrong field).
+    auto range = make_vector_range();
+    range.table_format_params.paimon_params.__isset.vector_payload = false;
+    auto status = reader.TEST_validate_rust_split(range);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("missing vector_payload"), std::string::npos) << status;
+
+    // Missing optional payload members must fail before opening the Rust reader.
+    range = make_vector_range();
+    range.table_format_params.paimon_params.vector_payload.__isset.payload_type = false;
+    status = reader.TEST_validate_rust_split(range);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("missing payload_type"), std::string::npos) << status;
+
+    range = make_vector_range();
+    range.table_format_params.paimon_params.vector_payload.__isset.bytes = false;
+    status = reader.TEST_validate_rust_split(range);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("missing or empty bytes"), std::string::npos) << status;
+
+    // Empty payload bytes are equally a protocol error.
+    range = make_vector_range();
+    range.table_format_params.paimon_params.vector_payload.bytes.clear();
+    status = reader.TEST_validate_rust_split(range);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("missing or empty bytes"), std::string::npos) << status;
+
+    // A complete vector range validates cleanly -- including the empty paimon_split,
+    // which the normal path would reject.
+    EXPECT_TRUE(reader.TEST_validate_rust_split(make_vector_range()).ok());
+}
+
+TEST_F(PaimonRustTableReaderTest, OrdinaryScanKeepsSyntheticDistanceNamedColumn) {
+    // __paimon_search_score_to_dis is also a legal Paimon user column name. The
+    // synthetic-distance exclusion must therefore apply ONLY to a real vector
+    // split: an ordinary rust scan of `SELECT id, __paimon_search_score_to_dis`
+    // over a table that really has such a column must keep reading it (skipping
+    // it would drop the column from the read projection and fill NULLs through
+    // _fill_non_arrow_columns).
+    PaimonRustTableReader reader;
+    // Projection construction consults scan_params to distinguish SQL and TVF
+    // distances. Follow the production lifecycle so that pointer is initialized.
+    ASSERT_TRUE(
+            reader.init({.projected_columns = {make_column("id", std::make_shared<DataTypeInt32>()),
+                                               make_column(kPaimonSearchDistanceColumn,
+                                                           std::make_shared<DataTypeString>())},
+                         .conjuncts = {},
+                         .format = FileFormat::JNI,
+                         .scan_params = nullptr,
+                         .io_ctx = nullptr,
+                         .runtime_state = _runtime_state.get(),
+                         .scanner_profile = nullptr})
+                    .ok());
+
+    // Ordinary split: the same-named real column rides in the projection.
+    TFileRangeDesc ordinary = make_rust_range();
+    auto ordinaryColumns = reader.TEST_build_read_columns(ordinary);
+    ASSERT_EQ(2u, ordinaryColumns.size());
+    EXPECT_EQ("id", ordinaryColumns[0]);
+    EXPECT_EQ(kPaimonSearchDistanceColumn, ordinaryColumns[1]);
+
+    // Vector split (empty paimon_split + vector_payload): the synthetic slot is
+    // reader-produced by paimon-rust itself, so it must NOT be requested.
+    TFileRangeDesc vectorRange = make_rust_range();
+    vectorRange.table_format_params.paimon_params.__set_paimon_split("");
+    TPaimonVectorPayload payload;
+    payload.__set_payload_type(TPaimonVectorPayloadType::BUCKET_SPLIT_BYTES);
+    payload.__set_bytes("PKVSPLIT-dummy");
+    vectorRange.table_format_params.paimon_params.__set_vector_payload(payload);
+    auto vectorColumns = reader.TEST_build_read_columns(vectorRange);
+    ASSERT_EQ(1u, vectorColumns.size());
+    EXPECT_EQ("id", vectorColumns[0]);
+}
+
+// ---------------------------------------------------------------- score -> distance
+//
+// paimon-rust encodes the distance as a score per metric (see
+// convert_distance_to_score in crates/paimon/src/lumina/reader.rs); the reader has
+// to undo exactly that so the column means what the Doris function returns. For l2
+// the score is 1/(1 + SQUARED distance), hence sqrt(1/score - 1). The reference
+// points below are exact in binary floating point.
+
+using ScoreTransform = PaimonRustTableReader::ScoreTransform;
+static constexpr auto L2 = ScoreTransform::L2;
+static constexpr auto INNER_PRODUCT = ScoreTransform::InnerProduct;
+
+// A one-column block holding `scores` in a (possibly nullable) FLOAT column,
+// standing in for what the arrow fill loop leaves in the distance column.
+static Block _score_block(const std::vector<float>& scores, bool nullable) {
+    DataTypePtr type = std::make_shared<DataTypeFloat32>();
+    if (nullable) {
+        type = std::make_shared<DataTypeNullable>(type);
+    }
+    MutableColumnPtr column = type->create_column();
+    for (float score : scores) {
+        column->insert_data(reinterpret_cast<const char*>(&score), sizeof(float));
+    }
+    Block block;
+    block.insert(ColumnWithTypeAndName(std::move(column), type, kPaimonSearchDistanceColumn));
+    return block;
+}
+
+// The float at `row` of the block's only column, whether nullable or not.
+static float _score_at(const Block& block, size_t row) {
+    const auto& column = block.get_by_position(0).column;
+    if (const auto* nullable = check_and_get_column<ColumnNullable>(column.get())) {
+        return assert_cast<const ColumnFloat32&>(nullable->get_nested_column()).get_data()[row];
+    }
+    return assert_cast<const ColumnFloat32&>(*column).get_data()[row];
+}
+
+TEST_F(PaimonRustTableReaderTest, ConvertScoreToDistanceL2) {
+    // score 1.0 -> squared 0 -> distance 0 (an exact hit)
+    // score 0.5 -> squared 1 -> distance 1
+    // score 0.2 -> squared 4 -> distance 2
+    //
+    // Keep the score == 1.0 row: it is the legal boundary, sitting immediately next
+    // to the score > 1 corruption case below, and 1/1 - 1 is exactly 0 in floating
+    // point. A guard phrased as "sqrt(radicand) if radicand > 0, else sentinel"
+    // passes every other case here while misreporting exact hits as corrupt.
+    Block block = _score_block({1.0F, 0.5F, 0.2F}, /*nullable=*/false);
+    PaimonRustTableReader::_convert_score_to_distance(&block, 0, 0, 3, L2);
+
+    EXPECT_FLOAT_EQ(0.0F, _score_at(block, 0));
+    EXPECT_FLOAT_EQ(1.0F, _score_at(block, 1));
+    EXPECT_FLOAT_EQ(2.0F, _score_at(block, 2));
+}
+
+TEST_F(PaimonRustTableReaderTest, ConvertScoreToDistanceClampsCatastrophicCancellation) {
+    // The lumina kernel computes squared L2 as ||a||^2 + ||b||^2 - 2<a,b>, which can
+    // yield a small negative residual when a ~= b, i.e. score slightly ABOVE 1. That
+    // is a near-exact hit, not corruption: it clamps to distance 0. Only a score past
+    // kScoreAboveOneTolerance maps to kCorruptScoreDistance.
+    Block block = _score_block({1.0F + 1e-4F, 1.0F + 5e-2F}, /*nullable=*/false);
+    PaimonRustTableReader::_convert_score_to_distance(&block, 0, 0, 2, L2);
+
+    EXPECT_FLOAT_EQ(0.0F, _score_at(block, 0));
+    EXPECT_FLOAT_EQ(PaimonRustTableReader::kCorruptScoreDistance, _score_at(block, 1));
+}
+
+TEST_F(PaimonRustTableReaderTest, ConvertScoreToDistanceSkipsRowsBeforeOffset) {
+    // Block columns are append-only and a block is reused across get_block calls
+    // when a batch is fully filtered out, so rows converted by an earlier call must
+    // be left alone. Here rows 0-1 already hold distances; only the two raw scores
+    // appended after them may be touched.
+    Block block = _score_block({0.0F, 2.0F, 0.5F, 0.2F}, /*nullable=*/false);
+    PaimonRustTableReader::_convert_score_to_distance(&block, 0, /*row_offset=*/2,
+                                                      /*num_rows=*/2, L2);
+
+    // Untouched: converting again would turn distance 2.0 into sqrt(1/2 - 1) garbage.
+    EXPECT_FLOAT_EQ(0.0F, _score_at(block, 0));
+    EXPECT_FLOAT_EQ(2.0F, _score_at(block, 1));
+    // Converted.
+    EXPECT_FLOAT_EQ(1.0F, _score_at(block, 2));
+    EXPECT_FLOAT_EQ(2.0F, _score_at(block, 3));
+}
+
+TEST_F(PaimonRustTableReaderTest, ConvertScoreToDistanceNullable) {
+    // FE declares the score column non-nullable, but the slot decides the actual
+    // block column, so the nullable shape must work too: null rows stay null and
+    // their payload is not read.
+    Block block = _score_block({0.5F, 0.0F, 0.2F}, /*nullable=*/true);
+    auto nullable = IColumn::mutate(std::move(block.get_by_position(0).column));
+    assert_cast<ColumnNullable*>(nullable.get())->get_null_map_data()[1] = 1;
+    block.get_by_position(0).column = std::move(nullable);
+
+    PaimonRustTableReader::_convert_score_to_distance(&block, 0, 0, 3, L2);
+
+    EXPECT_FLOAT_EQ(1.0F, _score_at(block, 0));
+    EXPECT_FLOAT_EQ(2.0F, _score_at(block, 2));
+    const auto* null_column =
+            check_and_get_column<ColumnNullable>(block.get_by_position(0).column.get());
+    ASSERT_NE(null_column, nullptr);
+    EXPECT_EQ(1, null_column->get_null_map_data()[1]);
+}
+
+TEST_F(PaimonRustTableReaderTest, ConvertScoreToDistanceFlagsOutOfRangeScores) {
+    // A well-formed index keeps d >= 0 and score in (0, 1], but the distances
+    // come out of the closed-source lumina kernel unclamped, and a score of
+    // exactly 0 is also REACHABLE from a genuine huge distance: the exact
+    // fallback (vector-index.search-mode=full) computes squared L2 in f32, so
+    // norms above ~1.8e19 overflow to +inf and 1/(1+d^2) rounds to 0. Every
+    // out-of-range case maps to kCorruptScoreDistance (+inf): it sorts LAST in
+    // an ASC Top-N, so it can never displace a valid closer row, and it cannot
+    // invert the coordinator's final ordering the way a negative sentinel
+    // (row 0 beating real finite distances) did.
+    Block block = _score_block({0.0F, -1.0F, 1.5F, 0.5F}, /*nullable=*/false);
+    PaimonRustTableReader::_convert_score_to_distance(&block, 0, 0, 4, L2);
+
+    EXPECT_FLOAT_EQ(PaimonRustTableReader::kCorruptScoreDistance, _score_at(block, 0));
+    EXPECT_FLOAT_EQ(PaimonRustTableReader::kCorruptScoreDistance, _score_at(block, 1));
+    EXPECT_FLOAT_EQ(PaimonRustTableReader::kCorruptScoreDistance, _score_at(block, 2));
+    // A legal score between the corrupt rows still converts exactly.
+    EXPECT_FLOAT_EQ(1.0F, _score_at(block, 3));
+    for (size_t i = 0; i < 3; ++i) {
+        EXPECT_TRUE(std::isinf(_score_at(block, i))) << "row " << i;
+    }
+}
+
+TEST_F(PaimonRustTableReaderTest, ConvertScoreToDistanceEmptyBatch) {
+    // An empty batch must be a no-op rather than an out-of-range write.
+    Block block = _score_block({0.5F}, /*nullable=*/false);
+    PaimonRustTableReader::_convert_score_to_distance(&block, 0, /*row_offset=*/1,
+                                                      /*num_rows=*/0, L2);
+    EXPECT_FLOAT_EQ(0.5F, _score_at(block, 0));
+}
+
+TEST_F(PaimonRustTableReaderTest, ConvertScoreToDistanceInnerProductIsIdentity) {
+    // For inner_product the score IS the value the Doris function returns, so every
+    // row must survive untouched -- including negative and out-of-(0,1] values, which
+    // are legal here (an inner product is unbounded) and must NOT be mistaken for
+    // the out-of-range l2 scores that get a corruption sentinel.
+    Block block = _score_block({0.5F, 0.0F, -3.25F, 42.0F}, /*nullable=*/false);
+    PaimonRustTableReader::_convert_score_to_distance(&block, 0, 0, 4, INNER_PRODUCT);
+
+    EXPECT_FLOAT_EQ(0.5F, _score_at(block, 0));
+    EXPECT_FLOAT_EQ(0.0F, _score_at(block, 1));
+    EXPECT_FLOAT_EQ(-3.25F, _score_at(block, 2));
+    EXPECT_FLOAT_EQ(42.0F, _score_at(block, 3));
+}
+
+// ---------------------------------------------------------------- metric parsing
+
+TEST_F(PaimonRustTableReaderTest, TvfDistancesPreserveLanceMetricContract) {
+    for (bool nullable : {false, true}) {
+        auto l2 = _score_block({1.0F, 0.2F, 0.1F}, nullable);
+        ScoreTransform transform;
+        ASSERT_TRUE(
+                PaimonRustTableReader::parse_score_transform(TVectorMetric::L2, &transform, true)
+                        .ok());
+        PaimonRustTableReader::_convert_score_to_distance(&l2, 0, 0, 3, transform);
+        EXPECT_FLOAT_EQ(0.0F, _score_at(l2, 0));
+        EXPECT_FLOAT_EQ(4.0F, _score_at(l2, 1));
+        EXPECT_FLOAT_EQ(9.0F, _score_at(l2, 2));
+        auto dot = _score_block({-2.0F, 0.0F, 3.0F}, nullable);
+        ASSERT_TRUE(PaimonRustTableReader::parse_score_transform(TVectorMetric::DOT_PRODUCT,
+                                                                 &transform, true)
+                            .ok());
+        PaimonRustTableReader::_convert_score_to_distance(&dot, 0, 1, 2, transform);
+        EXPECT_FLOAT_EQ(-2.0F, _score_at(dot, 0));
+        EXPECT_FLOAT_EQ(0.0F, _score_at(dot, 1));
+        EXPECT_FLOAT_EQ(-3.0F, _score_at(dot, 2));
+    }
+}
+
+TEST_F(PaimonRustTableReaderTest, ParseScoreTransformAcceptsSupportedMetrics) {
+    ScoreTransform transform = INNER_PRODUCT;
+    ASSERT_TRUE(PaimonRustTableReader::parse_score_transform(TVectorMetric::L2, &transform).ok());
+    EXPECT_EQ(L2, transform);
+
+    ASSERT_TRUE(PaimonRustTableReader::parse_score_transform(TVectorMetric::DOT_PRODUCT, &transform)
+                        .ok());
+    EXPECT_EQ(INNER_PRODUCT, transform);
+}
+
+TEST_F(PaimonRustTableReaderTest, ParseScoreTransformRejectsUnsupportedMetrics) {
+    // Must fail rather than fall back to l2: guessing would sqrt an inner product,
+    // or return a cosine score where a distance was promised. v1 does not push
+    // cosine down, so seeing it here means FE and BE disagree.
+    ScoreTransform transform = L2;
+    for (auto metric : {TVectorMetric::COSINE, TVectorMetric::DEFAULT, TVectorMetric::HAMMING}) {
+        auto status = PaimonRustTableReader::parse_score_transform(metric, &transform);
+        EXPECT_FALSE(status.ok()) << "metric " << static_cast<int>(metric) << " must be rejected";
+        EXPECT_NE(status.to_string().find("unsupported distance metric"), std::string::npos)
+                << status;
+    }
+}
+
+// ------------------------------------------------- arrow field -> block column
+
+TEST_F(PaimonRustTableReaderTest, ArrowFieldToBlockColumnRenamesScoreField) {
+    // FE names the output column "..._to_dis" because the reader turns the score
+    // into a distance, but paimon-rust keeps emitting the Arrow field as
+    // "__paimon_search_score". The fill loop silently skips Arrow fields it cannot
+    // match, so if this mapping regressed the distance column would come back
+    // empty rather than error out -- hence the explicit assertion.
+    EXPECT_EQ(kPaimonSearchDistanceColumn,
+              PaimonRustTableReader::arrow_field_to_block_column(kPaimonRustScoreField));
+    // paimon-rust may return the canonical (any-case) field name.
+    EXPECT_EQ(kPaimonSearchDistanceColumn,
+              PaimonRustTableReader::arrow_field_to_block_column("__Paimon_Search_Score"));
+}
+
+TEST_F(PaimonRustTableReaderTest, ArrowFieldToBlockColumnLowercasesOtherFields) {
+    // Ordinary table columns are only case-folded: paimon-rust resolves projections
+    // case-insensitively and returns the table's canonical casing, while block
+    // columns are FE-normalized to lowercase.
+    EXPECT_EQ("is_qt", PaimonRustTableReader::arrow_field_to_block_column("is_QT"));
+    EXPECT_EQ("id", PaimonRustTableReader::arrow_field_to_block_column("id"));
+    // Not the score field, so it must NOT be rewritten to the distance column.
+    EXPECT_EQ("__paimon_search_score_extra",
+              PaimonRustTableReader::arrow_field_to_block_column("__paimon_search_score_extra"));
+}
+
 TEST_F(PaimonRustTableReaderTest, TableLevelCountEmitsSyntheticRows) {
     // COUNT(*) with a table-level row count takes the base-class metadata path:
     // prepare_split never opens the rust pipeline and get_block emits synthetic rows.
@@ -255,7 +652,7 @@ TEST_F(PaimonRustTableReaderTest, TableLevelCountEmitsSyntheticRows) {
     options.all_runtime_filters_applied = true;
     options.current_range.table_format_params.__set_table_level_row_count(5);
     ASSERT_TRUE(reader.prepare_split(options).ok());
-    EXPECT_TRUE(reader.current_split_uses_metadata_count());
+    EXPECT_TRUE(reader.current_split_uses_aggregate_pushdown());
 
     Block block = Block({ColumnWithTypeAndName(_projected_column.type->create_column(),
                                                _projected_column.type, _projected_column.name)});
@@ -293,7 +690,7 @@ TEST_F(PaimonRustTableReaderTest, TableLevelCountDisabledByConjuncts) {
 
     const auto status = reader.prepare_split(options);
     EXPECT_FALSE(status.ok());
-    EXPECT_FALSE(reader.current_split_uses_metadata_count());
+    EXPECT_FALSE(reader.current_split_uses_aggregate_pushdown());
 
     Block block = Block({ColumnWithTypeAndName(_projected_column.type->create_column(),
                                                _projected_column.type, _projected_column.name)});
@@ -311,7 +708,7 @@ TEST_F(PaimonRustTableReaderTest, FailedSplitOpenIsIncludedInRustTotalTime) {
     ASSERT_TRUE(reader.init({.projected_columns = {_projected_column},
                              .conjuncts = {},
                              .format = FileFormat::JNI,
-                             .scan_params = nullptr,
+                             .scan_params = &_scan_params,
                              .io_ctx = nullptr,
                              .runtime_state = _runtime_state.get(),
                              .scanner_profile = &profile})
@@ -409,7 +806,7 @@ TEST_F(PaimonRustTableReaderTest, DirectPathTruncatesBoundedStringColumns) {
     // Utf8, so the direct Arrow path must enforce truncate_char_or_varchar_
     // columns itself: a value written under an old wider schema and read into
     // a column narrowed to VARCHAR(3) truncates to "abc" — the semantics
-    // TableReader::finalize_chunk applies on the normal path, which this
+    // NativeTableReader::materialize_output applies on the normal path, which this
     // direct path bypasses. Unbounded STRING columns and non-string columns
     // stay untouched, and with the option off nothing truncates.
     const auto fill_block = [] {
@@ -514,207 +911,6 @@ TEST_F(PaimonRustTableReaderTest, OptionLogRendersKeysOnly) {
                 << rendered;
     }
     EXPECT_EQ(rendered.find("admin"), std::string::npos) << rendered;
-}
-
-TEST_F(PaimonRustTableReaderTest, MapsAnonymousAndAssumeRoleProviderModes) {
-    // The FE storage-properties channel marks anonymous access with
-    // AWS_CREDENTIALS_PROVIDER_TYPE=ANONYMOUS and assume-role with
-    // AWS_ROLE_ARN / AWS_EXTERNAL_ID; the pinned rust S3 parser reads
-    // s3.anonymous (skip_signature) and the s3.assumed.role.* family, so the
-    // bridge must map both — without the mapping, anonymous catalogs would
-    // consult the ambient credential chain and role-only catalogs would
-    // never assume the requested role. The ambient JVM provider modes (ENV,
-    // SYSTEM_PROPERTIES, WEB_IDENTITY, CONTAINER, INSTANCE_PROFILE) have no
-    // rust equivalent and are gated away from the rust reader on the FE.
-    TFileScanRangeParams params;
-    params.properties["AWS_CREDENTIALS_PROVIDER_TYPE"] = "ANONYMOUS";
-    params.properties["AWS_ROLE_ARN"] = "arn:aws:iam::123:role/reader";
-    params.properties["AWS_EXTERNAL_ID"] = "external-123";
-    params.properties["AWS_ACCESS_KEY"] = "admin";
-    params.properties["AWS_SECRET_KEY"] = "password";
-    params.properties["AWS_ENDPOINT"] = "http://127.0.0.1:19001";
-    params.properties["AWS_REGION"] = "us-east-1";
-    params.properties["use_path_style"] = "true";
-    params.__isset.properties = true;
-
-    PaimonRustTableReader reader;
-    const auto options = reader.TEST_build_options(
-            &params, make_rust_range_with_table_path("s3://bucket/wh/db.db/t"));
-    EXPECT_EQ(options.at("s3.anonymous"), "true");
-    EXPECT_EQ(options.at("s3.assumed.role.arn"), "arn:aws:iam::123:role/reader");
-    EXPECT_EQ(options.at("s3.assumed.role.externalId"), "external-123");
-    // Static credentials and connection settings keep mapping (regression
-    // for the base remap).
-    EXPECT_EQ(options.at("s3.access-key"), "admin");
-    EXPECT_EQ(options.at("s3.secret-key"), "password");
-    EXPECT_EQ(options.at("s3.endpoint"), "http://127.0.0.1:19001");
-    EXPECT_EQ(options.at("s3.region"), "us-east-1");
-    EXPECT_EQ(options.at("s3.path-style-access"), "true");
-}
-
-TEST_F(PaimonRustTableReaderTest, StaticCredentialsMapWithoutProviderMode) {
-    // Default shape: no provider-mode marker, plain static credentials.
-    TFileScanRangeParams params;
-    params.properties["AWS_ACCESS_KEY"] = "admin";
-    params.properties["AWS_SECRET_KEY"] = "password";
-    params.__isset.properties = true;
-
-    PaimonRustTableReader reader;
-    const auto options = reader.TEST_build_options(
-            &params, make_rust_range_with_table_path("s3://bucket/wh/db.db/t"));
-    EXPECT_EQ(options.at("s3.access-key"), "admin");
-    EXPECT_EQ(options.at("s3.secret-key"), "password");
-    EXPECT_EQ(options.count("s3.anonymous"), 0);
-}
-
-TEST_F(PaimonRustTableReaderTest, OssSchemeMapsToOssFileIOKeys) {
-    // The pinned storage dispatcher selects the parser from the table path's
-    // URI scheme: oss:// tables read the OSS parser, which requires
-    // fs.oss.endpoint / fs.oss.accessKeyId / fs.oss.accessKeySecret (plus
-    // optional fs.oss.securityToken for STS). A production-shaped FE map
-    // (OSSProperties emits the AWS_* aliases plus the connection settings)
-    // must therefore map to the fs.oss.* family — mapping everything to
-    // s3.* leaves OSS catalogs failing to open ("Missing required OSS
-    // config: fs.oss.endpoint").
-    TFileRangeDesc range;
-    TTableFormatFileDesc table_format_params;
-    TPaimonFileDesc paimon_params;
-    paimon_params.__set_paimon_table("oss://bucket/wh/db.db/t");
-    table_format_params.__set_paimon_params(paimon_params);
-    range.__set_table_format_params(table_format_params);
-
-    TFileScanRangeParams params;
-    params.properties["AWS_ENDPOINT"] = "http://oss.internal:8080";
-    params.properties["AWS_ACCESS_KEY"] = "oss-admin";
-    params.properties["AWS_SECRET_KEY"] = "oss-password";
-    params.properties["AWS_TOKEN"] = "oss-sts-token";
-    params.properties["AWS_REGION"] = "cn-beijing";
-    params.properties["use_path_style"] = "true";
-    params.__isset.properties = true;
-
-    PaimonRustTableReader reader;
-    const auto options = reader.TEST_build_options(&params, range);
-    EXPECT_EQ(options.at("fs.oss.endpoint"), "http://oss.internal:8080");
-    EXPECT_EQ(options.at("fs.oss.accessKeyId"), "oss-admin");
-    EXPECT_EQ(options.at("fs.oss.accessKeySecret"), "oss-password");
-    EXPECT_EQ(options.at("fs.oss.securityToken"), "oss-sts-token");
-    // The OSS parser reads no s3.* keys; nothing but the fs.oss.* family may
-    // be synthesized for this scheme.
-    EXPECT_EQ(options.count("s3.access-key"), 0);
-    EXPECT_EQ(options.count("s3.endpoint"), 0);
-    EXPECT_EQ(options.count("s3.path-style-access"), 0);
-}
-
-TEST_F(PaimonRustTableReaderTest, OssSchemeKeepsNativeFsOssKeysUnmapped) {
-    // Native fs.oss.* options (delivered by configs that already speak the
-    // paimon-java OSS dialect) must pass through untouched instead of being
-    // remapped into the s3.* family.
-    TFileRangeDesc range;
-    TTableFormatFileDesc table_format_params;
-    TPaimonFileDesc paimon_params;
-    paimon_params.__set_paimon_table("oss://bucket/wh/db.db/t");
-    table_format_params.__set_paimon_params(paimon_params);
-    range.__set_table_format_params(table_format_params);
-
-    TFileScanRangeParams params;
-    params.properties["fs.oss.endpoint"] = "http://oss.internal:8080";
-    params.properties["fs.oss.accessKeyId"] = "oss-admin";
-    params.properties["fs.oss.accessKeySecret"] = "oss-password";
-    params.__isset.properties = true;
-
-    PaimonRustTableReader reader;
-    const auto options = reader.TEST_build_options(&params, range);
-    EXPECT_EQ(options.at("fs.oss.endpoint"), "http://oss.internal:8080");
-    EXPECT_EQ(options.at("fs.oss.accessKeyId"), "oss-admin");
-    EXPECT_EQ(options.at("fs.oss.accessKeySecret"), "oss-password");
-    EXPECT_EQ(options.count("s3.access-key"), 0);
-}
-
-TEST_F(PaimonRustTableReaderTest, S3aSchemeMapsToS3FileIOKeys) {
-    // The crate dispatches both s3:// and s3a:// to the S3 parser, so the
-    // legacy Hadoop-style spelling must translate to the s3.* family too.
-    TFileScanRangeParams params;
-    params.properties["AWS_ACCESS_KEY"] = "admin";
-    params.properties["AWS_SECRET_KEY"] = "password";
-    params.properties["AWS_ENDPOINT"] = "http://127.0.0.1:19001";
-    params.__isset.properties = true;
-
-    PaimonRustTableReader reader;
-    const auto options = reader.TEST_build_options(
-            &params, make_rust_range_with_table_path("s3a://bucket/wh/db.db/t"));
-    EXPECT_EQ(options.at("s3.access-key"), "admin");
-    EXPECT_EQ(options.at("s3.secret-key"), "password");
-    EXPECT_EQ(options.at("s3.endpoint"), "http://127.0.0.1:19001");
-}
-
-TEST_F(PaimonRustTableReaderTest, UnverifiedSchemesPassThroughWithoutS3Aliases) {
-    // libpaimon_c.a compiles in separate COS, OBS, GCS and Azdls parsers,
-    // each reading its own key family (fs.cosn.userinfo.* / fs.obs.* /
-    // gcs.* / azure.*), while Doris's FE normalizes those object stores'
-    // credentials into the AWS_* aliases (the *Properties storage classes).
-    // The bridge only implements the s3.* / fs.oss.* translations, and the
-    // FE gates every other scheme to JNI before the split is encoded — so
-    // here nothing may be synthesized for them: a production-shaped AWS_*
-    // map must pass through untouched instead of being silently translated
-    // into s3.* keys its scheme's parser ignores (which would fail the open
-    // with a misleading auth error, e.g. "Missing required COS config").
-    const std::vector<std::string> gated_schemes {
-            "cosn://bucket/wh/db.db/t",  "cos://bucket/wh/db.db/t", "obs://bucket/wh/db.db/t",
-            "gs://bucket/wh/db.db/t",    "gcs://bucket/wh/db.db/t", "abfs://bucket/wh/db.db/t",
-            "abfss://bucket/wh/db.db/t", "az://bucket/wh/db.db/t",  "azure://bucket/wh/db.db/t"};
-    for (const auto& table_path : gated_schemes) {
-        TFileScanRangeParams params;
-        params.properties["AWS_CREDENTIALS_PROVIDER_TYPE"] = "DEFAULT";
-        params.properties["AWS_ACCESS_KEY"] = "admin";
-        params.properties["AWS_SECRET_KEY"] = "password";
-        params.properties["AWS_ENDPOINT"] = "http://127.0.0.1:19001";
-        params.properties["AWS_REGION"] = "us-east-1";
-        params.properties["AWS_TOKEN"] = "sts-token";
-        params.properties["use_path_style"] = "true";
-        params.__isset.properties = true;
-
-        PaimonRustTableReader reader;
-        const auto options =
-                reader.TEST_build_options(&params, make_rust_range_with_table_path(table_path));
-        // No key of the s3.* / fs.oss.* families is synthesized for a scheme
-        // whose parser reads neither.
-        for (const char* key :
-             {"s3.access-key", "s3.secret-key", "s3.session.token", "s3.endpoint", "s3.region",
-              "s3.path-style-access", "s3.anonymous", "s3.assumed.role.arn",
-              "s3.assumed.role.externalId", "fs.oss.endpoint", "fs.oss.accessKeyId",
-              "fs.oss.accessKeySecret"}) {
-            EXPECT_EQ(options.count(key), 0) << "scheme " << table_path << " synthesized " << key;
-        }
-        // The FE-supplied property map passes through untouched.
-        EXPECT_EQ(options.at("AWS_ACCESS_KEY"), "admin");
-        EXPECT_EQ(options.at("AWS_SECRET_KEY"), "password");
-        EXPECT_EQ(options.at("AWS_ENDPOINT"), "http://127.0.0.1:19001");
-    }
-}
-
-TEST_F(PaimonRustTableReaderTest, HdfsAndLocalSchemesPassThroughHadoopConf) {
-    // hdfs:// tables read their hadoop conf as delivered (the native HDFS
-    // parser has its own config keys) and credential-free local paths need
-    // nothing at all: no AWS_* -> s3.* aliasing may be synthesized for
-    // either, even if an S3-shaped property map is present.
-    const std::vector<std::string> passthrough_schemes {"hdfs://nn/wh/db.db/t",
-                                                        "/paimon/warehouse/db.db/t"};
-    for (const auto& table_path : passthrough_schemes) {
-        TFileScanRangeParams params;
-        params.properties["AWS_ACCESS_KEY"] = "admin";
-        params.properties["AWS_SECRET_KEY"] = "password";
-        params.properties["AWS_ENDPOINT"] = "http://127.0.0.1:19001";
-        params.__isset.properties = true;
-
-        PaimonRustTableReader reader;
-        const auto options =
-                reader.TEST_build_options(&params, make_rust_range_with_table_path(table_path));
-        EXPECT_EQ(options.count("s3.access-key"), 0) << table_path;
-        EXPECT_EQ(options.count("s3.secret-key"), 0) << table_path;
-        EXPECT_EQ(options.count("s3.endpoint"), 0) << table_path;
-        EXPECT_EQ(options.count("fs.oss.accessKeyId"), 0) << table_path;
-        EXPECT_EQ(options.at("AWS_ACCESS_KEY"), "admin");
-    }
 }
 
 } // namespace doris::format::paimon

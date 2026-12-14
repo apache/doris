@@ -384,6 +384,7 @@ void Recycler::recycle_callback() {
             std::lock_guard lock(mtx_);
             // skip instance in recycling
             if (recycling_instance_map_.count(instance_id)) continue;
+            g_bvar_recycler_instance_recycle_task_active.put({instance_id}, 0);
         }
         if (!config::enable_recycler) {
             LOG(WARNING) << "Skip recycle instance_id=" << instance_id
@@ -415,6 +416,7 @@ void Recycler::recycle_callback() {
         auto ctime_ms = duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
         g_bvar_recycler_instance_recycle_start_ts.put({instance_id}, ctime_ms);
         g_bvar_recycler_instance_recycle_task_status.put({"submitted"}, 1);
+        g_bvar_recycler_instance_recycle_task_active.put({instance_id}, 1);
         ret = instance_recycler->do_recycle();
         // If instance recycler has been aborted, don't finish this job
 
@@ -427,6 +429,7 @@ void Recycler::recycle_callback() {
         }
         {
             std::lock_guard lock(mtx_);
+            g_bvar_recycler_instance_recycle_task_active.put({instance_id}, 0);
             recycling_instance_map_.erase(instance_id);
         }
 
@@ -5833,6 +5836,7 @@ int InstanceRecycler::recycle_rowsets() {
     };
 
     std::vector<std::string> rowset_keys;
+    int64_t num_compacted_in_batch = 0;
     std::vector<std::string> rowset_keys_to_mark_recycled;
     std::vector<std::string> rowset_keys_to_abort_job;
     // rowset_id -> rowset_meta
@@ -6004,7 +6008,9 @@ int InstanceRecycler::recycle_rowsets() {
                 return -1;
             }
         } else {
-            num_compacted += rowset.type() == RecycleRowsetPB::COMPACT;
+            bool is_compacted = rowset.type() == RecycleRowsetPB::COMPACT;
+            num_compacted += is_compacted;
+            num_compacted_in_batch += is_compacted;
             rowset_keys.emplace_back(k);
             rowsets.emplace(rowset_meta->rowset_id_v2(), std::move(*rowset_meta));
             if (rowset_meta->num_segments() <= 0) { // Skip empty rowset
@@ -6025,6 +6031,7 @@ int InstanceRecycler::recycle_rowsets() {
         std::vector<std::string> mark_keys_to_process;
         std::vector<std::string> abort_job_keys_to_process;
         rowset_keys_to_delete.swap(rowset_keys);
+        int64_t compacted_rowsets_to_delete = std::exchange(num_compacted_in_batch, 0);
         rowsets_to_delete.swap(rowsets);
         mark_keys_to_process.swap(rowset_keys_to_mark_recycled);
         abort_job_keys_to_process.swap(rowset_keys_to_abort_job);
@@ -6037,7 +6044,8 @@ int InstanceRecycler::recycle_rowsets() {
                                                &num_recycled, &metrics_context);
         }
         worker_pool->submit([&, rowset_keys_to_delete = std::move(rowset_keys_to_delete),
-                             rowsets_to_delete = std::move(rowsets_to_delete)]() mutable {
+                             rowsets_to_delete = std::move(rowsets_to_delete),
+                             compacted_rowsets_to_delete]() mutable {
             std::vector<std::vector<std::string>> versioned_delete_bitmap_key_groups;
             if (delete_rowset_data(rowsets_to_delete, RowsetRecyclingState::FORMAL_ROWSET,
                                    metrics_context, &versioned_delete_bitmap_key_groups) != 0) {
@@ -6056,6 +6064,10 @@ int InstanceRecycler::recycle_rowsets() {
                 return;
             }
             num_recycled.fetch_add(rowset_keys_to_delete.size(), std::memory_order_relaxed);
+            if (compacted_rowsets_to_delete > 0) {
+                g_bvar_compaction_recycle_rowset_kv_remove_total.put({instance_id_},
+                                                                     compacted_rowsets_to_delete);
+            }
             metrics_context.total_recycled_num.fetch_add(rowset_keys_to_delete.size(),
                                                          std::memory_order_relaxed);
             metrics_context.report();
@@ -8623,6 +8635,12 @@ int InstanceRecycler::classify_rowset_task_by_ref_count(
                     .tag("ref_count", ref_count - 1)
                     .tag("ref_count_key", hex(rowset_ref_count_key));
 
+            if (!task.versioned_rowset_key.empty()) {
+                versioned::document_remove<RowsetMetaCloudPB>(txn.get(), task.versioned_rowset_key,
+                                                              task.versionstamp);
+                LOG_INFO("remove versioned meta rowset key in classification phase")
+                        .tag("key", hex(task.versioned_rowset_key));
+            }
             if (!task.recycle_rowset_key.empty()) {
                 txn->remove(task.recycle_rowset_key);
                 LOG_INFO("remove recycle rowset key in classification phase")

@@ -27,6 +27,7 @@
 
 #include "common/config.h"
 #include "common/status.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 using namespace config;
@@ -106,6 +107,7 @@ protected:
 };
 
 TEST_F(ConfigOnUpdateTest, Int64Callback) {
+    test::expect_config_change(cfg_on_update_int64);
     // Initial value should be 100
     EXPECT_EQ(cfg_on_update_int64, 100);
     EXPECT_EQ(g_int64_callback_count, 0);
@@ -130,8 +132,14 @@ TEST_F(ConfigOnUpdateTest, Int64Callback) {
     EXPECT_EQ(g_int64_new_val, 300);
 }
 
-TEST_F(ConfigOnUpdateTest, ConcurrentPersistentFailurePreservesSuccessfulUpdate) {
+// The persistent update fails: be_custom.conf cannot be created under /dev/null.
+DORIS_TEST_CONFIG(ConfigOnUpdateTest, ConcurrentPersistentFailurePreservesSuccessfulUpdate) {
     cfg_on_update_concurrent = 1;
+    config::custom_config_dir = "/dev/null";
+}
+
+TEST_F(ConfigOnUpdateTest, ConcurrentPersistentFailurePreservesSuccessfulUpdate) {
+    test::expect_config_change(cfg_on_update_concurrent);
     g_concurrent_callback_value.store(0);
     g_concurrent_callback_count.store(0);
     g_persistent_update_entered.store(false);
@@ -141,7 +149,6 @@ TEST_F(ConfigOnUpdateTest, ConcurrentPersistentFailurePreservesSuccessfulUpdate)
     const std::string field = "cfg_on_update_concurrent";
     std::map<std::string, std::string> conf_map {{field, "1"}};
     auto* saved_conf_map = std::exchange(config::full_conf_map, &conf_map);
-    std::string saved_conf_dir = std::exchange(config::custom_config_dir, "/dev/null");
 
     Status persistent_status;
     std::thread persistent_writer(
@@ -167,7 +174,6 @@ TEST_F(ConfigOnUpdateTest, ConcurrentPersistentFailurePreservesSuccessfulUpdate)
     persistent_writer.join();
     nonpersistent_writer.join();
     g_pause_persistent_update.store(false);
-    config::custom_config_dir = std::move(saved_conf_dir);
     config::full_conf_map = saved_conf_map;
 
     EXPECT_FALSE(persistent_status.ok());
@@ -179,6 +185,7 @@ TEST_F(ConfigOnUpdateTest, ConcurrentPersistentFailurePreservesSuccessfulUpdate)
 }
 
 TEST_F(ConfigOnUpdateTest, StringCallback) {
+    test::expect_config_change(cfg_on_update_string);
     // Initial value should be "default"
     EXPECT_EQ(cfg_on_update_string, "default");
     EXPECT_EQ(g_string_callback_count, 0);
@@ -195,6 +202,7 @@ TEST_F(ConfigOnUpdateTest, StringCallback) {
 }
 
 TEST_F(ConfigOnUpdateTest, BoolCallback) {
+    test::expect_config_change(cfg_on_update_bool);
     // Initial value should be false
     EXPECT_EQ(cfg_on_update_bool, false);
     EXPECT_EQ(g_bool_callback_count, 0);

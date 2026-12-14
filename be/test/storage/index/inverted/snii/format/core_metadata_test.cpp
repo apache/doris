@@ -50,7 +50,8 @@ CoreMetadata sample_core(IndexConfig index_config = IndexConfig::kDocsOnly) {
                              .norms = {},
                              .null_bitmap = {.offset = 41, .length = 42},
                              .bsbf = {.offset = 51, .length = 52},
-                             .sparse_norms = {}};
+                             .sparse_norms = {},
+                             .dict_gram_summary = {.offset = 71, .length = 72}};
     // Norms require positions for BM25 frequencies; docs-only samples omit them.
     if (has_positions(index_config)) {
         metadata.section_refs.norms = {.offset = 31, .length = 32};
@@ -114,6 +115,10 @@ void expect_core_eq(const CoreMetadata& expected, const CoreMetadata& actual) {
     EXPECT_EQ(expected.section_refs.bsbf.length, actual.section_refs.bsbf.length);
     EXPECT_EQ(expected.section_refs.sparse_norms.offset, actual.section_refs.sparse_norms.offset);
     EXPECT_EQ(expected.section_refs.sparse_norms.length, actual.section_refs.sparse_norms.length);
+    EXPECT_EQ(expected.section_refs.dict_gram_summary.offset,
+              actual.section_refs.dict_gram_summary.offset);
+    EXPECT_EQ(expected.section_refs.dict_gram_summary.length,
+              actual.section_refs.dict_gram_summary.length);
     EXPECT_EQ(expected.gram_scheme, actual.gram_scheme);
 }
 
@@ -123,6 +128,18 @@ CoreMetadata sample_sparse_core() {
     metadata.section_refs.norms = {};
     metadata.section_refs.sparse_norms = {.offset = 61, .length = 62};
     return metadata;
+}
+
+// An index without a gram summary omits the field and decodes to an empty region.
+TEST(SniiCoreMetadata, OmitsAbsentDictGramSummary) {
+    auto metadata = sample_core();
+    metadata.section_refs.dict_gram_summary = {};
+    ByteSink sink;
+    ASSERT_TRUE(encode_core_metadata(metadata, &sink).ok());
+    CoreMetadata decoded;
+    ASSERT_TRUE(decode_core_metadata(sink.view(), &decoded).ok());
+    EXPECT_EQ(decoded.section_refs.dict_gram_summary.offset, 0U);
+    EXPECT_EQ(decoded.section_refs.dict_gram_summary.length, 0U);
 }
 
 // Since A2, core metadata forbids norms on docs-only segments: norms require positions.

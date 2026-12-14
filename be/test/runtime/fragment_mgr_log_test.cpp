@@ -28,6 +28,7 @@
 #include "common/logging.h"
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 
 namespace doris {
@@ -35,8 +36,6 @@ namespace doris {
 class FragmentMgrLogTest : public testing::Test, public google::LogSink {
 public:
     void SetUp() override {
-        _old_debug_points = config::enable_debug_points;
-        config::enable_debug_points = true;
         // Stop after request logging, before creating a query context or dispatching any work.
         DebugPoints::instance()->add("FragmentMgr._get_query_ctx.failed");
         _old_vlog_level = google::SetVLOGLevel("fragment_mgr", 10);
@@ -50,7 +49,6 @@ public:
         google::RemoveLogSink(this);
         google::SetVLOGLevel("fragment_mgr", _old_vlog_level);
         DebugPoints::instance()->remove("FragmentMgr._get_query_ctx.failed");
-        config::enable_debug_points = _old_debug_points;
     }
 
     void send(google::LogSeverity /*severity*/, const char* /*full_filename*/,
@@ -90,9 +88,12 @@ protected:
 private:
     std::mutex _mutex;
     std::string _messages;
-    bool _old_debug_points = false;
     int _old_vlog_level = 0;
 };
+
+DORIS_TEST_SUITE_CONFIG(FragmentMgrLogTest) {
+    config::enable_debug_points = true;
+}
 
 TEST_F(FragmentMgrLogTest, PipelineRequestOmitsCredentials) {
     TPipelineFragmentParams params;

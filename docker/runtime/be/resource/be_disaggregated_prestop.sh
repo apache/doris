@@ -56,4 +56,8 @@ eval echo "[be_disaggregated_prestop.sh] ${kill_time} kubelet kill call the be_d
 #eval echo "[be_disaggregated_prestop.sh] ${kill_time} kubelet kill call the be_prestop.sh to stop be service." 2>&1
 eval echo "[be_disaggregated_prestop.sh] ${kill_time} kubelet kill call the be_disaggregated_prestop.sh to stop be service ." >> "/proc/1/fd/1"
 
+# be_disaggregated_entrypoint.sh waits for this hook before the container exits; otherwise kubelet
+# kills the hook when the BE stops and reports FailedPreStopHook (exit code 137).
+{ echo $$ > "$DORIS_HOME/bin/prestop.pid"; } 2>/dev/null
+trap 'rm -f "$DORIS_HOME/bin/prestop.pid"' EXIT
 $DORIS_HOME/bin/stop_be.sh --grace

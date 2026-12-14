@@ -43,7 +43,7 @@ ARG ARTIFACT_SOURCE=image
 ARG FE_IMAGE=apache/doris:fe-${DORIS_VERSION}
 ARG BE_IMAGE=apache/doris:be-${DORIS_VERSION}
 ARG MS_IMAGE=apache/doris:ms-${DORIS_VERSION}
-ARG BASE_IMAGE=eclipse-temurin:17.0.21_9-jre-resolute@sha256:2e6cde8b9d2138aa6393216ca79567095d0a63b1907f898a04cb4c2ddfb60e11
+ARG BASE_IMAGE=eclipse-temurin:17.0.21.1_2-jre-resolute@sha256:56f93f071f9d14ff2994654fffae14db6d0d875f6cf13f50ec4ebf4e73ba6738
 
 # ============================ artifact sources ==============================
 # Two interchangeable ways to get fe/, be/ and ms/ into /artifacts. Everything

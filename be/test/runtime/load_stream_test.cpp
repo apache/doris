@@ -49,6 +49,7 @@
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet_info.h"
 #include "storage/txn/txn_manager.h"
+#include "testutil/test_config.h"
 #include "util/debug/leakcheck_disabler.h"
 
 using namespace brpc;
@@ -431,7 +432,7 @@ public:
             options.connection_type = "single";
             options.timeout_ms = 10000 /*milliseconds*/;
             options.max_retry = 3;
-            CHECK_EQ(0, channel.Init("127.0.0.1:18947", nullptr));
+            CHECK_EQ(0, channel.Init(_server_addr, nullptr));
 
             // Normally, you should not call a Channel directly, but instead construct
             // a stub Service wrapping it. stub can be shared by all threads as well.
@@ -586,7 +587,7 @@ public:
         srand(time(nullptr));
         char buffer[MAX_PATH_LEN];
         EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
-        config::storage_root_path = std::string(buffer) + "/data_test";
+        test::set_config(config::storage_root_path, std::string(buffer) + "/data_test");
 
         auto st = io::global_local_filesystem()->delete_directory(config::storage_root_path);
         ASSERT_TRUE(st.ok()) << st;
@@ -614,8 +615,12 @@ public:
         server_options.idle_timeout_sec = 300;
         {
             debug::ScopedLeakCheckDisabler disable_lsan;
-            CHECK_EQ(0, _server->Start("127.0.0.1:18947", &server_options));
+            // Port 0 lets the OS pick a free port. A fixed one fails to bind whenever another
+            // process, such as a second test process, is listening on it, and the CHECK then
+            // aborts the whole test binary.
+            CHECK_EQ(0, _server->Start("127.0.0.1:0", &server_options));
         }
+        _server_addr = _server->listen_address();
 
         for (int i = 0; i < 3; i++) {
             TCreateTabletReq request;
@@ -664,6 +669,8 @@ public:
 
     ExecEnv* _env;
     brpc::Server* _server;
+    // Where SetUp() started _server; MockSinkClient connects here.
+    static inline butil::EndPoint _server_addr;
     StreamService* _stream_service;
 
     FifoThreadPool _heavy_work_pool;
@@ -1391,8 +1398,7 @@ TEST_F(LoadStreamMgrTest, incremental_close_race_orhpans_streams) {
 
     // Enable the debug point: non-last incremental streams sleep 3s.
     auto debug_point_name = std::string("LoadStream.close_load.delay_incremental_register");
-    bool saved_debug_points = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     auto* debug_points = DebugPoints::instance();
     debug_points->add(debug_point_name);
     ASSERT_TRUE(debug_points->is_enable(debug_point_name)) << "debug point was not registered!";
@@ -1407,8 +1413,13 @@ TEST_F(LoadStreamMgrTest, incremental_close_race_orhpans_streams) {
     wait_for_ack(1);
     EXPECT_GE(g_response_stat.num, 1);
 
-    // Let the delayed streams wake up (3s sleep + small margin).
-    bthread_usleep(4 * 1000 * 1000);
+    // Let the delayed streams wake up (3s sleep), then wait for them to drain. Poll rather than
+    // trust one long sleep: a signal can end it early, and TearDown() must wait until the delayed
+    // stream handlers have left the server.
+    bthread_usleep(3 * 1000 * 1000);
+    for (int i = 0; i < 30000 && _load_stream_mgr->get_load_stream_num() != 0; i++) {
+        bthread_usleep(1000);
+    }
 
     // On the fixed code the latch drains all delayed streams, so no
     // orphan remains and LoadStream is properly destroyed.
@@ -1417,7 +1428,6 @@ TEST_F(LoadStreamMgrTest, incremental_close_race_orhpans_streams) {
                             << "remaining=" << remaining;
 
     debug_points->remove(debug_point_name);
-    config::enable_debug_points = saved_debug_points;
 }
 
 } // namespace doris

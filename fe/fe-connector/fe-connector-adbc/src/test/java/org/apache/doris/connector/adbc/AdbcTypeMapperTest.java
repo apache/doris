@@ -54,6 +54,35 @@ class AdbcTypeMapperTest {
     }
 
     @Test
+    void canonicalUuidRetainsItsLogicalTypeAndValidatesStorage() {
+        ConnectorType uuid = ConnectorType.of("UUID");
+        for (ArrowType storage : List.of(new ArrowType.FixedSizeBinary(16),
+                org.apache.arrow.vector.extension.UuidType.INSTANCE)) {
+            Field field = new Field("u", new FieldType(true, storage, null,
+                    Map.of("ARROW:extension:name", "arrow.uuid")), List.of());
+            Assertions.assertEquals(uuid, AdbcTypeMapper.toDorisType("u", field));
+            Assertions.assertEquals(ConnectorType.arrayOf(uuid), AdbcTypeMapper.toDorisType("a",
+                    nested("a", ArrowType.List.INSTANCE, List.of(field))));
+            Assertions.assertEquals(ConnectorType.structOf(Arrays.asList("u"), List.of(uuid)),
+                    AdbcTypeMapper.toDorisType("s", nested("s", ArrowType.Struct.INSTANCE, List.of(field))));
+            Field entries = nested("entries", ArrowType.Struct.INSTANCE,
+                    List.of(leaf("key", ArrowType.Utf8.INSTANCE), field));
+            Assertions.assertEquals(ConnectorType.mapOf(ConnectorType.of("STRING"), uuid),
+                    AdbcTypeMapper.toDorisType("m", nested("m", new ArrowType.Map(false), List.of(entries))));
+        }
+        Assertions.assertEquals(uuid, map(org.apache.arrow.vector.extension.UuidType.INSTANCE));
+        Field conflicting = new Field("u", new FieldType(true, org.apache.arrow.vector.extension.UuidType.INSTANCE,
+                null, Map.of("ARROW:extension:name", "arrow.json")), List.of());
+        Assertions.assertTrue(rejectionOf("u", conflicting).contains("u"));
+        for (ArrowType storage : List.of(new ArrowType.FixedSizeBinary(15), ArrowType.Binary.INSTANCE)) {
+            Field invalid = new Field("u", new FieldType(true, storage, null,
+                    Map.of("ARROW:extension:name", "arrow.uuid")), List.of());
+            Assertions.assertTrue(rejectionOf("u", invalid).contains("u"));
+        }
+        Assertions.assertEquals(ConnectorType.of("STRING"), map(new ArrowType.FixedSizeBinary(16)));
+    }
+
+    @Test
     void nativeVariantKeepsItsLogicalTypeInsideContainers() {
         Field variant = new Field("v", new FieldType(true, ArrowType.Struct.INSTANCE, null,
                 Map.of("ARROW:extension:name", "arrow.parquet.variant")),
@@ -206,11 +235,49 @@ class AdbcTypeMapperTest {
     }
 
     @Test
+    void nestedListViewsFailSchemaMappingWhileRootViewsRemainReadable() {
+        Field uuid = leaf("element", org.apache.arrow.vector.extension.UuidType.INSTANCE);
+        for (ArrowType viewType : List.of(ArrowType.ListView.INSTANCE, ArrowType.LargeListView.INSTANCE)) {
+            Field view = nested("items", viewType, List.of(uuid));
+            Assertions.assertEquals(ConnectorType.arrayOf(ConnectorType.of("UUID")),
+                    AdbcTypeMapper.toDorisType("items", view));
+
+            Field struct = nested("payload", ArrowType.Struct.INSTANCE, List.of(view));
+            String error = rejectionOf("payload", struct);
+            Assertions.assertTrue(error.contains("payload.items"), error);
+            Assertions.assertTrue(error.contains(viewType.toString()), error);
+
+            Field outerList = nested("payload", ArrowType.List.INSTANCE, List.of(view));
+            Assertions.assertTrue(rejectionOf("payload", outerList).contains("payload"));
+            Field entries = nested("entries", ArrowType.Struct.INSTANCE,
+                    List.of(Field.notNullable("key", ArrowType.Utf8.INSTANCE), view));
+            Field map = nested("payload", new ArrowType.Map(false), List.of(entries));
+            Assertions.assertTrue(rejectionOf("payload", map).contains("payload.value"));
+        }
+    }
+
+    @Test
     void runEndEncodedMapsToItsValueType() {
         Field field = nested("c", new ArrowType.RunEndEncoded(),
                 List.of(leaf("run_ends", new ArrowType.Int(32, true)),
                         leaf("values", ArrowType.Utf8.INSTANCE)));
         Assertions.assertEquals(ConnectorType.of("STRING"), AdbcTypeMapper.toDorisType("c", field));
+    }
+
+    @Test
+    void runEndEncodedUuidIsRejectedDuringSchemaMapping() {
+        Field runEnds = leaf("run_ends", new ArrowType.Int(32, true));
+        Field annotated = new Field("values", new FieldType(true, new ArrowType.FixedSizeBinary(16), null,
+                Map.of("ARROW:extension:name", "arrow.uuid")), List.of());
+        Field extension = leaf("values", org.apache.arrow.vector.extension.UuidType.INSTANCE);
+        for (Field values : List.of(annotated, extension, nested("values", ArrowType.Struct.INSTANCE,
+                List.of(extension)))) {
+            Field encoded = nested("encoded", new ArrowType.RunEndEncoded(), List.of(runEnds, values));
+            String message = rejectionOf("encoded", encoded);
+            Assertions.assertTrue(message.contains("run-end encoded UUID"), message);
+            Assertions.assertTrue(rejectionOf("outer",
+                    nested("outer", ArrowType.Struct.INSTANCE, List.of(encoded))).contains("outer.encoded"));
+        }
     }
 
     @Test

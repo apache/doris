@@ -14,6 +14,6 @@ jobs:
     if: >-
       github.event.review.user.login == 'github-actions[bot]' ||
       (vars.DORIS_REVIEW_APP_BOT != '' && github.event.review.user.login == vars.DORIS_REVIEW_APP_BOT)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - run: echo 'Requesting a code review status update.'

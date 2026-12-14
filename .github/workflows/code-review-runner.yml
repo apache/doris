@@ -57,22 +57,23 @@ jobs:
       group: code-review-pr-${{ github.event.issue.number }}
       cancel-in-progress: false
       queue: max
-    timeout-minutes: 238
+    timeout-minutes: 10
+    outputs:
+      superseded: ${{ steps.submit.outputs.superseded }}
     permissions:
+      actions: read
       contents: read
       pull-requests: read
       statuses: write
       id-token: write
-    outputs:
-      aggregate_head: ${{ steps.review.outputs.aggregate_head }}
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.workflow_sha || github.sha }}
           persist-credentials: false
           sparse-checkout: .github/scripts
-      - name: Run cloud review and update its source status
-        id: review
+      - name: Submit the review to FC
+        id: submit
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.issue.number }}
@@ -81,11 +82,13 @@ jobs:
         run: python3 .github/scripts/debug_review.py
 
   aggregate-review:
-    needs: cloud-review
-    if: always() && needs.cloud-review.outputs.aggregate_head != ''
+    needs: [review-inputs, cloud-review]
+    if: >-
+      always() && needs.review-inputs.outputs.head != '' &&
+      needs.cloud-review.result != 'skipped' && needs.cloud-review.outputs.superseded != 'true'
     uses: ./.github/workflows/code-review-aggregate-status.yml
     with:
-      head_sha: ${{ needs.cloud-review.outputs.aggregate_head }}
+      head_sha: ${{ needs.review-inputs.outputs.head }}
     permissions:
       contents: read
       pull-requests: read

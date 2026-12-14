@@ -36,6 +36,7 @@
 #include "io/fs/read_io_trace_test_util.h"
 #include "io/io_common.h"
 #include "runtime/runtime_profile.h"
+#include "testutil/test_config.h"
 #include "util/countdown_latch.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
@@ -142,17 +143,9 @@ TEST_F(S3FileReaderTest, TraceClipsEOFAndLabelsReadSources) {
 
 TEST_F(S3FileReaderTest, CollectsRetryStatistics) {
     ReadIOTraceCapture trace;
-    const auto old_retries = config::max_s3_client_retry;
-    const auto old_base_wait = config::s3_read_base_wait_time_ms;
-    const auto old_max_wait = config::s3_read_max_wait_time_ms;
-    Defer restore {[&]() {
-        config::max_s3_client_retry = old_retries;
-        config::s3_read_base_wait_time_ms = old_base_wait;
-        config::s3_read_max_wait_time_ms = old_max_wait;
-    }};
-    config::max_s3_client_retry = 1;
-    config::s3_read_base_wait_time_ms = 1;
-    config::s3_read_max_wait_time_ms = 2;
+    test::set_config(config::max_s3_client_retry, 1);
+    test::set_config(config::s3_read_base_wait_time_ms, 1);
+    test::set_config(config::s3_read_max_wait_time_ms, 2);
     auto holder = std::make_shared<ObjStorageClientHolder>(ObjStorageClientConfig {});
     auto client = std::make_shared<MockRangeReadS3Client>();
     auto replacement = std::make_shared<MockRangeReadS3Client>();

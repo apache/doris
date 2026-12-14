@@ -51,6 +51,7 @@
 #include "cpp/sync_point.h"
 #include "io/cache/block_file_cache_downloader.h"
 #include "io/cache/block_file_cache_factory.h"
+#include "io/cache/tablet_cache_policy_registry.h"
 #include "storage/compaction/compaction.h"
 #include "storage/compaction/cumulative_compaction_time_series_policy.h"
 #include "storage/index/inverted/common/inverted_index_desc.h"
@@ -851,9 +852,6 @@ Result<std::unique_ptr<RowsetWriter>> CloudTablet::create_rowset_writer(
     context.partition_id = partition_id();
     context.enable_unique_key_merge_on_write = enable_unique_key_merge_on_write();
     context.encrypt_algorithm = tablet_meta()->encryption_algorithm();
-    if (context.write_changelog_opt().enable) {
-        context.write_changelog_opt().set_need_before(binlog_config().need_historical_value());
-    }
     context.inverted_index_storage_format = tablet_meta()->inverted_index_storage_format();
     context.persist_inverted_index_storage_format =
             tablet_meta()->has_inverted_index_storage_format();
@@ -896,7 +894,6 @@ Result<std::unique_ptr<RowsetWriter>> CloudTablet::create_transient_rowset_write
     context.is_transient_rowset_writer = true;
     if (rowset.rowset_meta() != nullptr && rowset.rowset_meta()->is_changelog()) {
         context.write_changelog_opt().enable = true;
-        context.write_changelog_opt().set_need_before(binlog_config().need_historical_value());
     }
     context.rowset_id = rowset.rowset_id();
     context.tablet_id = tablet_id();
@@ -1702,6 +1699,10 @@ Status CloudTablet::sync_meta() {
             _tablet_meta->set_binlog_config(new_binlog_config);
         }
     }
+    // Reported on every refresh, not only when the TTL changed here: the registry compares with
+    // what it holds, so a policy it lost or never learned is put back by the next refresh.
+    io::TabletCachePolicyRegistry::instance()->upsert(
+            tablet_id(), {new_ttl_seconds, tablet_meta->creation_time()});
 
     last_sync_tablet_meta_time_s = ::time(nullptr);
     return Status::OK();

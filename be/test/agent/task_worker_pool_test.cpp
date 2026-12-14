@@ -32,6 +32,7 @@
 #include "runtime/exec_env.h"
 #include "storage/options.h"
 #include "storage/storage_engine.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
 
@@ -112,9 +113,7 @@ TEST(TaskWorkerPoolTest, PreSubmitCallbackWithDedup) {
 class CloudCommittedRowsetTaskTest : public testing::TestWithParam<bool> {};
 
 TEST_P(CloudCommittedRowsetTaskTest, ReleasesSignatureAfterCallback) {
-    const bool original_enabled = config::enable_cloud_make_rs_visible_on_be;
-    Defer restore_config = [&] { config::enable_cloud_make_rs_visible_on_be = original_enabled; };
-    config::enable_cloud_make_rs_visible_on_be = GetParam();
+    test::set_config(config::enable_cloud_make_rs_visible_on_be, GetParam());
 
     CloudStorageEngine engine(EngineOptions {});
     std::atomic_int callback_count {0};

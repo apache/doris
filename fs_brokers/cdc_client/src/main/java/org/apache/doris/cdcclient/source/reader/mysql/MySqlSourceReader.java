@@ -67,7 +67,6 @@ import org.apache.flink.cdc.connectors.mysql.source.utils.ChunkUtils;
 import org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils;
 import org.apache.flink.cdc.connectors.mysql.source.utils.StatementUtils;
 import org.apache.flink.cdc.connectors.mysql.source.utils.TableDiscoveryUtils;
-import org.apache.flink.cdc.connectors.mysql.table.StartupMode;
 import org.apache.flink.cdc.connectors.mysql.table.StartupOptions;
 import org.apache.flink.table.catalog.ObjectPath;
 import org.apache.flink.table.types.logical.RowType;
@@ -95,6 +94,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import static io.debezium.connector.mysql.MySqlStreamingChangeEventSource.EXCLUDE_HEARTBEAT_FROM_EVENT_COUNT;
+import static io.debezium.connector.mysql.MySqlStreamingChangeEventSource.VECTOR_METADATA_USES_TAG_12;
 import static org.apache.doris.cdcclient.common.Constants.DEBEZIUM_HEARTBEAT_INTERVAL_MS;
 import static org.apache.doris.cdcclient.utils.ConfigUtil.is13Timestamp;
 import static org.apache.doris.cdcclient.utils.ConfigUtil.isJson;
@@ -138,6 +138,8 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
     private BinlogSplitReader binlogReader;
     private MySqlBinlogSplit binlogSplit;
     private MySqlBinlogSplitState binlogSplitState;
+    // Null until detected; snapshot and binlog preparation serialize the first query.
+    private volatile Boolean vectorMetadataUsesTag12;
 
     public MySqlSourceReader() {
         this.serializer = new MySqlDebeziumJsonDeserializer();
@@ -162,8 +164,7 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
      * PKs go through a single splitChunks() call returning all chunks at once, so batchSize is only
      * effective on the uneven path.
      *
-     * <p>Only INITIAL/SNAPSHOT startup modes go through the chunk path; other modes return a single
-     * BinlogSplit instead.
+     * <p>FE decides when snapshots are needed, including for tables added to an incremental job.
      */
     @Override
     public List<AbstractSourceSplit> getSourceSplits(FetchTableSplitsRequest ftsReq) {
@@ -174,16 +175,6 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
                 ftsReq.getNextSplitId(),
                 java.util.Arrays.toString(ftsReq.getNextSplitStart()));
         MySqlSourceConfig sourceConfig = getSourceConfig(ftsReq);
-        StartupMode startupMode = sourceConfig.getStartupOptions().startupMode;
-
-        if (!startupMode.equals(StartupMode.INITIAL) && !startupMode.equals(StartupMode.SNAPSHOT)) {
-            BinlogSplit binlogSplit = new BinlogSplit();
-            binlogSplit.setSplitId(BINLOG_SPLIT_ID);
-            binlogSplit.setStartingOffset(
-                    sourceConfig.getStartupOptions().binlogOffset.getOffset());
-            return Collections.singletonList(binlogSplit);
-        }
-
         String database = ftsReq.getConfig().get(DataSourceConfigKeys.DATABASE);
         TableId tableId = TableId.parse(database + "." + ftsReq.getSnapshotTable());
         int batchSize = ftsReq.getBatchSize() == null ? 100 : ftsReq.getBatchSize();
@@ -278,6 +269,8 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
 
     @Override
     public SplitReadResult prepareAndSubmitSplit(JobBaseRecordRequest baseReq) throws Exception {
+        // Load tableSchemas from FE if available (avoids re-discover on restart).
+        tryLoadTableSchemasFromRequest(baseReq);
         Map<String, Object> offsetMeta = baseReq.getMeta();
         if (offsetMeta == null || offsetMeta.isEmpty()) {
             throw new RuntimeException("miss meta offset");
@@ -435,8 +428,6 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
     /** Prepare binlog split */
     private synchronized SplitReadResult prepareBinlogSplit(
             Map<String, Object> offsetMeta, JobBaseRecordRequest baseReq) throws Exception {
-        // Load tableSchemas from FE if available (avoids re-discover on restart)
-        tryLoadTableSchemasFromRequest(baseReq);
         Tuple2<MySqlSplit, Boolean> splitFlag = createBinlogSplit(offsetMeta, baseReq);
         MySqlBinlogSplit newBinlogSplit = (MySqlBinlogSplit) splitFlag.f0;
 
@@ -720,8 +711,7 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
         SnapshotSplit snapshotSplit = objectMapper.convertValue(offset, SnapshotSplit.class);
         TableId tableId = TableId.parse(snapshotSplit.getTableId());
         List<String> splitKeys = snapshotSplit.getSplitKey();
-        Map<TableId, TableChanges.TableChange> tableSchemas = getTableSchemas(jobConfig);
-        TableChanges.TableChange tableChange = tableSchemas.get(tableId);
+        TableChanges.TableChange tableChange = getTableSchema(tableId, jobConfig);
         Preconditions.checkNotNull(
                 tableChange, "Can not find table " + tableId + " in job " + jobConfig.getJobId());
         // only support one split key
@@ -754,6 +744,10 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
     private Tuple2<MySqlSplit, Boolean> createBinlogSplit(
             Map<String, Object> meta, JobBaseConfig config) {
         MySqlSourceConfig sourceConfig = getSourceConfig(config);
+        // Added-table snapshots may finish before their schemas have been committed to FE.
+        for (String table : sourceConfig.getTableList()) {
+            getTableSchema(TableId.parse(table), config);
+        }
         BinlogOffset offsetConfig = null;
         if (sourceConfig.getStartupOptions() != null) {
             offsetConfig = sourceConfig.getStartupOptions().binlogOffset;
@@ -902,7 +896,7 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
     }
 
     private MySqlSourceConfig getSourceConfig(JobBaseConfig config, int subtaskId) {
-        return generateMySqlConfig(config.getConfig(), config.getJobId(), subtaskId);
+        return generateMySqlConfig(config.getConfig(), config.getJobId(), subtaskId, true);
     }
 
     private MySqlSourceConfig generateMySqlConfig(JobBaseConfig config) {
@@ -912,6 +906,11 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
     // Per-subtask config so each reader binds a distinct server_id from the resolved range.
     private MySqlSourceConfig generateMySqlConfig(
             Map<String, String> cdcConfig, String jobId, int subtaskId) {
+        return generateMySqlConfig(cdcConfig, jobId, subtaskId, false);
+    }
+
+    private MySqlSourceConfig generateMySqlConfig(
+            Map<String, String> cdcConfig, String jobId, int subtaskId, boolean detectPolarDb) {
         MySqlSourceConfigFactory configFactory = new MySqlSourceConfigFactory();
         // Stream snapshot rows instead of buffering the entire split in Connector/J.
         configFactory.fetchSize(Integer.MIN_VALUE);
@@ -1008,6 +1007,9 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
         dbzProps.setProperty(
                 EXCLUDE_HEARTBEAT_FROM_EVENT_COUNT,
                 Boolean.toString(excludeHeartbeatFromEventCount()));
+        dbzProps.setProperty(
+                VECTOR_METADATA_USES_TAG_12,
+                Boolean.toString(Boolean.TRUE.equals(vectorMetadataUsesTag12)));
 
         if (cdcConfig.containsKey(DataSourceConfigKeys.SSL_MODE)) {
             String normalized =
@@ -1069,7 +1071,33 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
         configFactory.skipSnapshotBackfill(
                 Boolean.parseBoolean(cdcConfig.get(DataSourceConfigKeys.SKIP_SNAPSHOT_BACKFILL)));
 
-        return configFactory.createConfig(subtaskId);
+        MySqlSourceConfig sourceConfig = configFactory.createConfig(subtaskId);
+        if (detectPolarDb && vectorMetadataUsesTag12 == null) {
+            vectorMetadataUsesTag12 = isPolarDb(sourceConfig, jobId);
+            if (vectorMetadataUsesTag12) {
+                // Debezium copied the properties before detection; refresh only this first config.
+                dbzProps.setProperty(VECTOR_METADATA_USES_TAG_12, "true");
+                return configFactory.debeziumProperties(dbzProps).createConfig(subtaskId);
+            }
+        }
+        return sourceConfig;
+    }
+
+    boolean isPolarDb(MySqlSourceConfig sourceConfig, String jobId) {
+        try (MySqlConnection connection = DebeziumUtils.createMySqlConnection(sourceConfig)) {
+            // shortcut: PolarDB uses tag 12 for VECTOR; revisit if its format changes.
+            boolean polarDb =
+                    connection.queryAndMap(
+                            "SHOW VARIABLES LIKE 'polardb_version'", ResultSet::next);
+            LOG.info(
+                    "Using {} TABLE_MAP metadata format for job {}",
+                    polarDb ? "PolarDB VECTOR tag 12" : "MySQL",
+                    jobId);
+            return polarDb;
+        } catch (SQLException e) {
+            throw new RuntimeException(
+                    "Failed to detect TABLE_MAP metadata format for job " + jobId, e);
+        }
     }
 
     private BinlogOffset initializeEffectiveOffset(
@@ -1255,6 +1283,27 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
         BinlogOffset binlogOffset1 = new BinlogOffset(offsetFirst);
         BinlogOffset binlogOffset2 = new BinlogOffset(offsetSecond);
         return binlogOffset1.compareTo(binlogOffset2);
+    }
+
+    private TableChanges.TableChange getTableSchema(TableId tableId, JobBaseConfig config) {
+        Map<TableId, TableChanges.TableChange> schemas = getTableSchemas(config);
+        TableChanges.TableChange tableChange = schemas.get(tableId);
+        if (tableChange == null) {
+            // Preserve the retained tables' offset-aligned schemas when adding a missing table.
+            MySqlSourceConfig sourceConfig = getSourceConfig(config);
+            try (MySqlConnection jdbc = DebeziumUtils.createMySqlConnection(sourceConfig)) {
+                MySqlSchema schema =
+                        new MySqlSchema(sourceConfig, DebeziumUtils.isTableIdCaseSensitive(jdbc));
+                MySqlPartition partition =
+                        new MySqlPartition(sourceConfig.getMySqlConnectorConfig().getLogicalName());
+                tableChange = schema.getTableSchema(partition, jdbc, tableId);
+                schemas.put(tableId, tableChange);
+                schemaReportRequired = true;
+            } catch (Exception e) {
+                throw new RuntimeException("Failed to resolve table schema for " + tableId, e);
+            }
+        }
+        return tableChange;
     }
 
     private Map<TableId, TableChanges.TableChange> getTableSchemas(JobBaseConfig config) {

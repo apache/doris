@@ -16,7 +16,7 @@ PR Type:
 
 Problem Summary:
 
-<!-- Two to five sentences: the problem or need and who is affected; the approach in one sentence; when the diff is larger than that suggests, what else it had to handle, or that most of it is tests; and what existing users see after an upgrade. -->
+<!-- Two to five sentences: the problem or need and who is affected; the approach in one sentence; when the diff is larger than that suggests, what else it had to handle, or that most of it is tests; and what existing users see after an upgrade. Then, whenever the change can be shown in a few lines, one concrete example: the statement and its results before and after, copied from a run. When users who upgrade and change no settings can see any difference, list each one in a table: Case | Before | After | To keep the old behavior. -->
 
 ### Details
 
@@ -25,7 +25,7 @@ For a diff of more than about 300 changed lines, start with "- **Change map:**":
 Then answer each field of your PR type on its own line, as "- **Field:** answer", in this order:
   Bugfix: Frequency, Root cause, Why existing tests missed it, Fix, Other paths and branches
   Performance: Why it was slow, Optimization, Results, Applicability and cost
-  Feature: Scope, Design, Usage, Default behavior, Compatibility
+  Feature: Scope, Design, Usage, Interface changes, Default behavior, Compatibility
   Enhancement: Before and after, Configs and defaults, Impact on existing users
   Refactor: Moves vs. logic changes, Behavior change, Compatibility, Performance impact, Rollback
   Test, adding tests: Scenarios, What existing tests miss, Fails when broken
@@ -34,6 +34,7 @@ Then answer each field of your PR type on its own line, as "- **Field:** answer"
   Revert: Why not fix forward, Original author notified, Follow-up
   Release/Dependency: Versions, Upstream changes, Compatibility, Rollback
   Other: Why Other
+Any type adds "- **Interface changes:**" when the PR adds or changes a name that users type, set, or read, such as syntax, a property, a config, a session variable, or an error message: a table with one row per name, its values, and its default.
 "None" is a valid answer when it is true. Don't restate the diff.
 -->
 
@@ -51,7 +52,7 @@ Then answer each field of your PR type on its own line, as "- **Field:** answer"
 
 ### Check List (For Author)
 
-<!-- Behavior changed: "No", or "Yes (see Details)" with a Behavior change field in Details. -->
+<!-- Behavior changed: "No", or "Yes (see Problem Summary)" with each difference in the table there. -->
 <!-- Does this need documentation: "No", or "Yes" with the apache/doris-website PR or the plan. -->
 <!-- Pre-submission status: "Ready"; "Partially verified: " and what is not verified; or "Not ready: " and why, for a Draft PR. -->
 
@@ -61,7 +62,7 @@ Then answer each field of your PR type on its own line, as "- **Field:** answer"
 
 ### AI Disclosure
 
-<!-- Tool: the agent and model, or None. Generated: the parts it wrote (code, tests, this description), or None. Human review: what you reviewed of the generated parts, or "Not applicable" without AI tools. You may add "- Prompts:" to summarize how you directed the agent. -->
+<!-- Tool: the agent and model, or None. Generated: the parts it wrote (code, tests, this description), or None. Human review: what you reviewed of the generated parts, or "Not applicable" without AI tools. When an agent wrote code or tests, add "- Process:" with four sub-items that show how the work was done: Investigated (what was researched or tried), Weighed (the options compared, the one taken, and who took it: you, or the agent), Checked (what the self-review covered), and Not examined (where the work stopped). You may add "- Prompts:" to summarize how you directed the agent. -->
 
 - Tool:
 - Generated:

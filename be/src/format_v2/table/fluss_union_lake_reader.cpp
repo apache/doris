@@ -348,7 +348,7 @@ TFileRangeDesc FlussUnionLakeReader::tail_scan_range(const Tail& tail) {
 }
 
 Status FlussUnionLakeReader::init(format::TableReadOptions&& options) {
-    RETURN_IF_ERROR(format::TableReader::init(std::move(options)));
+    RETURN_IF_ERROR(format::TableReaderRuntime::init(std::move(options)));
     RETURN_IF_ERROR(_resolve_union_properties());
     _init_union_profile();
 
@@ -368,7 +368,7 @@ Status FlussUnionLakeReader::init(format::TableReadOptions&& options) {
             .io_ctx = _io_ctx,
             .runtime_state = _runtime_state,
             .scanner_profile = _scanner_profile,
-            .parquet_profile_cache = _parquet_profile_cache,
+            .file_reader_services = _file_reader_services,
             .file_slot_descs = _file_slot_descs,
             // Aggregate pushdown is withheld from the lake half on purpose. A COUNT answered from
             // paimon's own file metadata would count the very rows this reader is about to suppress,
@@ -487,7 +487,7 @@ Status FlussUnionLakeReader::refresh_conjuncts(
         VExprContextSPtrs conjuncts, std::optional<uint64_t> condition_cache_digest,
         bool all_runtime_filters_applied,
         std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot) {
-    RETURN_IF_ERROR(format::TableReader::refresh_conjuncts(
+    RETURN_IF_ERROR(format::TableReaderRuntime::refresh_conjuncts(
             std::move(conjuncts), condition_cache_digest, all_runtime_filters_applied,
             predicate_snapshot));
     if (_lake_reader == nullptr) {
@@ -795,7 +795,7 @@ Status FlussUnionLakeReader::_read_tail_keys(const Tail& tail, SuppressionKeys* 
             .io_ctx = _io_ctx,
             .runtime_state = _runtime_state,
             .scanner_profile = _scanner_profile,
-            .parquet_profile_cache = _parquet_profile_cache,
+            .file_reader_services = _file_reader_services,
     }));
     // Not the adaptive size the lake half is being read at: this is a bounded pass over key columns
     // only, and its batches have nothing to do with how wide the lake's rows turned out to be.
@@ -1009,9 +1009,9 @@ bool FlussUnionLakeReader::current_split_pruned() const {
     return _lake_reader->current_split_pruned();
 }
 
-bool FlussUnionLakeReader::current_split_uses_metadata_count() const {
+bool FlussUnionLakeReader::current_split_uses_aggregate_pushdown() const {
     DORIS_CHECK(_lake_reader != nullptr);
-    return _lake_reader->current_split_uses_metadata_count();
+    return _lake_reader->current_split_uses_aggregate_pushdown();
 }
 
 Status FlussUnionLakeReader::abort_split() {
@@ -1033,7 +1033,7 @@ Status FlussUnionLakeReader::close() {
 }
 
 void FlussUnionLakeReader::set_batch_size(size_t batch_size) {
-    format::TableReader::set_batch_size(batch_size);
+    format::TableReaderRuntime::set_batch_size(batch_size);
     if (_lake_reader != nullptr) {
         _lake_reader->set_batch_size(_batch_size);
     }
