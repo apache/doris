@@ -118,8 +118,10 @@ Status cast_array_rows(RuntimeState* state, ValueAt value_at, size_t rows, const
 
     ColumnPtr converted;
     if (element_type->get_primitive_type() == TYPE_ARRAY) {
+        // SQL CAST parses array text only at the root. Legacy declared paths also parse
+        // strings at nested array levels, as the JSONB array reader did.
         RETURN_IF_ERROR(cast_array_rows(state, read_refs(elements), elements.size(), element_type,
-                                        {}, cast_leaf, nullptr, &converted));
+                                        {}, cast_leaf, SqlRoot ? nullptr : cast_text, &converted));
     } else {
         RETURN_IF_ERROR(cast_leaf(state, elements, element_type, &converted));
     }
