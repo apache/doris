@@ -40,6 +40,7 @@ services:
       - ./cache/paimon/paimon-vector-2.1.1.jar:/opt/spark/jars/paimon-vector-2.1.1.jar:ro
       - ./cache/paimon/paimon-vector-index-java-0.5.0.jar:/opt/spark/jars/paimon-vector-index-java-0.5.0.jar:ro
     environment:
+      - ICEBERG_PREBAKE_RESTORED=${ICEBERG_PREBAKE_RESTORED:-0}
       - AWS_ACCESS_KEY_ID=admin
       - AWS_SECRET_ACCESS_KEY=password
       - AWS_REGION=us-east-1
@@ -243,6 +244,7 @@ services:
     image: doristhirdpartydocker/mc:RELEASE.2025-01-17T23-25-50Z@sha256:b55b1283c0b81b8bb473c94133d4e00a552518c4796a954ddb04bb7b6e05927d
     container_name: doris--iceberg-mc
     environment:
+      - ICEBERG_PREBAKE_RESTORED=${ICEBERG_PREBAKE_RESTORED:-0}
       - AWS_ACCESS_KEY_ID=admin
       - AWS_SECRET_ACCESS_KEY=password
       - AWS_REGION=us-east-1
@@ -251,27 +253,8 @@ services:
     volumes:
       - ./data:/mnt/data
       - ./scripts/preinstalled_data/:/mnt/preinstalled_data
-    # The lance fixture is mirrored, not copied: this bucket is not recreated between runs, and a
-    # Lance dataset or Directory catalog names its version files u64::MAX - version so that a listing
-    # returns the newest first, so a leftover file from an earlier fixture would win over the one just
-    # published. --remove makes the prefix match the committed fixture exactly.
-    entrypoint: >
-      /bin/sh -c "
-      until (/usr/bin/mc config host add minio http://minio:9000 admin password) do echo '...waiting...' && sleep 1; done;
-      if /usr/bin/mc ls minio/warehouse > /dev/null 2>&1; then
-        echo 'minio/warehouse already exists, skipping creation and copy.';
-      else
-        echo 'Creating minio/warehouse and copying data...';
-        /usr/bin/mc mb minio/warehouse;
-        /usr/bin/mc policy set public minio/warehouse;
-        /usr/bin/mc cp -r /mnt/data/input/minio/warehouse/* minio/warehouse/;
-      fi;
-      /usr/bin/mc mirror --overwrite --remove /mnt/preinstalled_data/lance_uuid/ minio/warehouse/lance_uuid/ || exit 1;
-      /usr/bin/mc mirror --overwrite --remove /mnt/preinstalled_data/lance/ minio/warehouse/lance/ &&
-      /usr/bin/mc mv --recursive minio/warehouse/lance/unicode_branch.lance/tree/dev_u1c89/ minio/warehouse/lance/unicode_branch.lance/tree/devᲉ/ || exit 1;
-      /usr/bin/mc cp -r /mnt/preinstalled_data/iceberg/ minio/warehouse/wh/multi_catalog/;
-      /usr/bin/mc cp -r /mnt/preinstalled_data/paimon/ minio/warehouse/wh/;
-      "
+      - ./scripts/init-warehouse.sh:/mnt/init-warehouse.sh:ro
+    entrypoint: ["/bin/sh", "/mnt/init-warehouse.sh"]
 
   encryption-hms:
     image: apache/hive:4.0.0@sha256:c0b241c544d341c16a6d8cafcb801a071be9b02054a5add255e9a0e826095e88

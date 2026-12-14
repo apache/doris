@@ -16,6 +16,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
+rm -f /mnt/SUCCESS || exit 1
 export SPARK_MASTER_HOST=doris--spark-iceberg
 
 # wait iceberg-rest start
@@ -56,14 +57,18 @@ load_fixture_sql() {
     echo "Loaded ${dataset} fixture SQL in $(( $(date +%s) - start_time )) seconds"
 }
 
-load_fixture_sql iceberg org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
-load_fixture_sql paimon org.apache.paimon.spark.extensions.PaimonSparkSessionExtensions
-load_fixture_sql iceberg_load org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
+if [ "${ICEBERG_PREBAKE_RESTORED:-0}" != "1" ]; then
+    load_fixture_sql iceberg org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
+    load_fixture_sql paimon org.apache.paimon.spark.extensions.PaimonSparkSessionExtensions
+    load_fixture_sql iceberg_load org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions
 
-spark-sql \
-  --master "spark://${SPARK_MASTER_HOST}:7077" \
-  --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions \
-  -e "CREATE DATABASE IF NOT EXISTS demo.default"
+    spark-sql \
+      --master "spark://${SPARK_MASTER_HOST}:7077" \
+      --conf spark.sql.extensions=org.apache.iceberg.spark.extensions.IcebergSparkSessionExtensions \
+      -e "CREATE DATABASE IF NOT EXISTS demo.default"
+else
+    echo "Restored Iceberg snapshot: skipping fixture SQL"
+fi
 
 start-thriftserver.sh \
   --master "spark://${SPARK_MASTER_HOST}:7077" \
@@ -95,4 +100,7 @@ done
 
 touch /mnt/SUCCESS;
 
-tail -f /dev/null
+# PID 1 must handle TERM while waiting or Docker will eventually send KILL.
+trap 'stop-thriftserver.sh && stop-history-server.sh && stop-worker.sh && stop-master.sh && exit 0; exit 1' TERM
+tail -f /dev/null &
+wait "$!"

@@ -609,17 +609,6 @@ prepare_juicefs_meta_for_hive() {
     JFS_META_FORMATTED=1
 }
 
-render_uid_template() {
-    local template_file="$1"
-    local output_file="$2"
-    local replacement="${CONTAINER_UID//\\/\\\\}"
-
-    replacement="${replacement//&/\\&}"
-    replacement="${replacement//|/\\|}"
-
-    sed "s|doris--|${replacement}|g" "${template_file}" >"${output_file}"
-}
-
 compose_cmd() {
     local compose_file="$1"
     local env_file="$2"
@@ -1461,11 +1450,35 @@ start_hive_stack() {
     echo "[$(date '+%H:%M:%S')] [${hive_version}] data refresh done took=$(( $(date +%s) - _t_data ))s"
 }
 
+reset_iceberg_stack() {
+    local dir="$1"
+    compose_down_stack "$dir/iceberg.yaml" "$dir/iceberg.env" --volumes --remove-orphans || return 1
+    if [[ -d "$dir/data" ]]; then
+        reset_data_dirs "$dir/data" || return 1
+        rmdir "$dir/data" || return 1
+    fi
+}
+
+start_restored_iceberg() {
+    local dir="$1"
+    bash "$dir/prebake.sh" restore "${ICEBERG_PREBAKE_CANDIDATE:-}" || return $?
+    export ICEBERG_PREBAKE_RESTORED=1
+    bash "$dir/prepare-jars.sh" || return 1
+    bash "$dir/prepare-paimon-jars.sh" || return 1
+    compose_up_stack "$dir/iceberg.yaml" "$dir/iceberg.env" -d --wait || return 1
+    bash "$dir/scripts/verify-fixture.sh" --mode full || return 1
+}
+
 start_iceberg() {
     local iceberg_dir="${ROOT}/docker-compose/iceberg"
     local compose_file="${iceberg_dir}/iceberg.yaml"
     local env_file="${iceberg_dir}/iceberg.env"
     local clean_reset="${ICEBERG_CLEAN_RESET:-0}"
+    local prebake="${THIRD_PARTY_PREBAKE_ENABLED:-0}" status
+    export ICEBERG_PREBAKE_RESTORED=0
+    if [[ "$HOST_OS" == Linux ]] && command -v flock >/dev/null; then
+        lock_iceberg_dir "$iceberg_dir" || return 1
+    fi
 
     if [[ "${HOST_OS}" == "Darwin" ]]; then
         export ICEBERG_POSTGRES_IMAGE="${ICEBERG_POSTGRES_IMAGE:-postgres:14@sha256:c0e9c0e9bac7e4c1834b698217a03ee5c708de30d313c84a506972de0e24b059}"
@@ -1484,21 +1497,40 @@ start_iceberg() {
         return 1
     fi
 
-    if [[ "${clean_reset}" == "1" ]]; then
-        compose_down_stack "${compose_file}" "${env_file}" --volumes --remove-orphans
-        if [[ -d "${iceberg_dir}/data" ]]; then
-            reset_data_dirs "${iceberg_dir:?}/data"
-            rmdir "${iceberg_dir}/data"
+    if [[ "$prebake" != 0 && "$prebake" != 1 ]]; then
+        echo "ERROR: Invalid THIRD_PARTY_PREBAKE_ENABLED (expected 0 or 1)" >&2
+        return 1
+    fi
+    if [[ "$clean_reset" == 1 ]]; then
+        reset_iceberg_stack "$iceberg_dir" || return 1
+        if [[ "$prebake" == 1 ]]; then
+            if start_restored_iceberg "$iceberg_dir"; then
+                echo "Iceberg prebake hit"
+                return 0
+            else
+                status=$?
+            fi
+            # Never continue from a failed cleanup or an interrupted restore.
+            if [[ $status == 70 || $status -ge 128 ]]; then
+                echo "Iceberg restore cleanup failed or interrupted (exit $status)" >&2
+                return "$status"
+            fi
+            export ICEBERG_PREBAKE_RESTORED=0
+            reset_iceberg_stack "$iceberg_dir" || return 1
+            echo "Iceberg prebake failed (exit $status), falling back to clean build" >&2
         fi
     fi
 
-    bash "${iceberg_dir}/prepare-data.sh"
-    bash "${iceberg_dir}/prepare-jars.sh"
-    bash "${iceberg_dir}/prepare-paimon-jars.sh"
+    bash "${iceberg_dir}/prepare-data.sh" || return 1
+    bash "${iceberg_dir}/prepare-jars.sh" || return 1
+    bash "${iceberg_dir}/prepare-paimon-jars.sh" || return 1
     if [[ "${clean_reset}" != "1" ]]; then
-        compose_down_stack "${compose_file}" "${env_file}" --remove-orphans
+        compose_down_stack "${compose_file}" "${env_file}" --remove-orphans || return 1
     fi
-    compose_up_stack "${compose_file}" "${env_file}" -d --wait
+    compose_up_stack "${compose_file}" "${env_file}" -d --wait || return 1
+    if [[ "$prebake" == 1 && "$clean_reset" == 1 ]]; then
+        bash "$iceberg_dir/scripts/verify-fixture.sh" --mode full || return 1
+    fi
 }
 
 start_hudi() {
