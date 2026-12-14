@@ -139,7 +139,8 @@ public class Coordinator implements CoordInterface {
                 this, jobId, queryId, fragments, distributedPlans, scanNodes,
                 descTable, timezone, loadZeroTolerance, enableProfile
         );
-        // same reason in `setForInsert`
+        // same reason as in `setForInsert`, without its opt-out: a broker load does not run in the
+        // submitter's session
         this.coordinatorContext.queryOptions.setDisableFileCache(true);
         this.needEnqueue = false;
         syncLocalShufflePlannerOption();
@@ -605,9 +606,10 @@ public class Coordinator implements CoordInterface {
         JobProcessor jobProc = new LoadProcessor(this.coordinatorContext, jobId);
         this.coordinatorContext.setJobProcessor(jobProc);
         // Set this field to true to avoid data entering the normal cache LRU queue.
-        // enable_file_cache_for_insert_source opts OUT of that protection: recurring
-        // INSERT ... SELECT / CTAS whose source working set is shared with interactive
-        // queries (and re-read every cycle) benefits from normal-queue retention.
+        // enable_file_cache_for_insert_source opts OUT of that protection: a recurring statement
+        // with a non-result sink (INSERT ... SELECT, CTAS, MERGE INTO, WARM UP SELECT, ...) whose
+        // source working set is shared with interactive queries (and re-read every cycle) benefits
+        // from normal-queue retention.
         // connectContext is never null here: both callers are the ConnectContext constructors, after
         // CoordinatorContext.buildForSql has already dereferenced it.
         if (!this.coordinatorContext.connectContext.getSessionVariable().enableFileCacheForInsertSource) {
