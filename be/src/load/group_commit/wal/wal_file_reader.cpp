@@ -95,14 +95,6 @@ Status WalFileReader::read_block(PBlock& block) {
     uint8_t row_len_buf[WalWriter::LENGTH_SIZE];
     RETURN_IF_ERROR(
             file_reader->read_at(_offset, {row_len_buf, WalWriter::LENGTH_SIZE}, &bytes_read));
-    if (bytes_read != WalWriter::LENGTH_SIZE) {
-        LOG(WARNING) << "ignore incomplete wal tail, path=" << _file_name
-                     << ", file_size=" << file_size << ", read_offset=" << _offset
-                     << ", expected_length_bytes=" << WalWriter::LENGTH_SIZE
-                     << ", read_length_bytes=" << bytes_read;
-        _offset = file_size;
-        return Status::EndOfFile("end of wal file");
-    }
     _offset += WalWriter::LENGTH_SIZE;
     size_t block_len = decode_fixed64_le(row_len_buf);
     if (block_len == 0) {
