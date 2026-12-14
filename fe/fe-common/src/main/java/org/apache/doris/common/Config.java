@@ -533,32 +533,19 @@ public class Config extends ConfigBase {
         return kept.toString();
     }
 
-    /** Boot-time check of the two compressed-protocol configs, the rules ADMIN SET applies at runtime. */
+    /**
+     * Boot-time check of mysql_compression_algorithms, the rules ADMIN SET applies at runtime: loading the config
+     * files does not run its callback. The zlib level's range is declared on its field and checked on loading.
+     */
     public static void validateMysqlCompressionConfig() throws ConfigException {
         mysql_compression_algorithms = normalizeMysqlCompressionAlgorithms(mysql_compression_algorithms);
-        if (mysql_zlib_compression_level < 1 || mysql_zlib_compression_level > 9) {
-            throw new ConfigException("mysql_zlib_compression_level must be between 1 and 9, got "
-                    + mysql_zlib_compression_level);
-        }
     }
 
-    @ConfField(mutable = true, masterOnly = false, callback = MysqlZlibCompressionLevelConfHandler.class,
+    @ConfField(minValue = "1", maxValue = "9", mutable = true, masterOnly = false,
             description = "The zlib level (1-9) used for the compressed MySQL packets sent to the client. 1 is the "
             + "fastest; on text result sets it already shrinks the wire 3-4x, while level 6 costs about 2.5x the CPU "
             + "for a slightly better ratio. A change applies to new connections only.")
     public static int mysql_zlib_compression_level = 1;
-
-    /** Rejects a zlib level outside 1-9. */
-    public static class MysqlZlibCompressionLevelConfHandler implements ConfHandler {
-        @Override
-        public void handle(Field field, String value) throws Exception {
-            int parsed = Integer.parseInt(value.trim());
-            if (parsed < 1 || parsed > 9) {
-                throw new ConfigException(field.getName() + " must be between 1 and 9");
-            }
-            field.setInt(null, parsed);
-        }
-    }
 
     @ConfField(description = "The connection timeout of thrift client, in milliseconds. 0 means no timeout.")
     public static int thrift_client_timeout_ms = 0;

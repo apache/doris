@@ -117,8 +117,9 @@ public class MysqlChannel implements BytesChannel {
     protected static final int COMPRESSED_HEADER_LEN = 7;
     // the MySQL server's threshold: a frame shorter than this is sent raw rather than compressed
     protected static final int MIN_COMPRESS_LENGTH = 50;
-    // scratch buffers larger than this after an outsized frame are dropped, so an idle connection keeps
-    // at most the size of its send buffer per buffer
+    // the size of the send buffer: an inbound scratch array larger than this is dropped once the packet it carried
+    // is complete and nothing is left to read, so an idle connection keeps none; an outbound one is dropped by a
+    // later frame that needs no more than this, so only the last frame sent can have left one behind
     private static final int SCRATCH_RETAIN_BYTES = 2 * 1024 * 1024;
     // the zlib level negotiated for this connection, or -1 while the client did not ask for compression
     private int negotiatedCompressionLevel = -1;
@@ -443,6 +444,17 @@ public class MysqlChannel implements BytesChannel {
         // so the first packet of our reply is numbered from the frames we read
         sequenceId = compressedSequenceId;
         wireSequenceId = sequenceId;
+        // a frame is refused at its header, before an array is sized or a payload byte read, when it declares
+        // more than one packet of max_allowed_packet plus that packet's 4-byte header (a frame carrying a single
+        // packet of exactly the limit passes)
+        // with the default limit (16 MiB) no frame can exceed it, so this only bites when the limit was lowered
+        long frameLimit = (long) context.getSessionVariable().getMaxAllowedPacket() + PACKET_HEADER_LEN;
+        if (compressedLen > frameLimit || uncompressedLen > frameLimit) {
+            refusePacketTooLarge();
+        }
+        // the previous frame is used up (readAllInflated reads a frame only then): its view is let go before the
+        // arrays are sized, so its array is never held beside two new ones
+        inflated = null;
         // both scratch arrays see every frame, so an outsized one is let go even when the next frames
         // only use the other array
         inboundCompressed = scratch(inboundCompressed, compressedLen);
@@ -462,6 +474,27 @@ public class MysqlChannel implements BytesChannel {
             MetricRepo.COUNTER_MYSQL_COMPRESSED_RECV_BYTES.increase((long) COMPRESSED_HEADER_LEN + compressedLen);
         }
         return true;
+    }
+
+    // Called when a packet is complete: once the frames read hold nothing more, the connection waits for its next
+    // command without an outsized inbound array (the next frame sizes them again).
+    private void releaseInboundScratch() {
+        if (inflated != null && inflated.hasRemaining()) {
+            return;
+        }
+        inflated = null;
+        if (inboundCompressed != null && inboundCompressed.length > SCRATCH_RETAIN_BYTES) {
+            inboundCompressed = null;
+        }
+        if (inboundPlain != null && inboundPlain.length > SCRATCH_RETAIN_BYTES) {
+            inboundPlain = null;
+        }
+    }
+
+    // the bytes the inbound scratch arrays hold on to between packets, for tests
+    int inboundScratchBytes() {
+        return (inboundCompressed == null ? 0 : inboundCompressed.length)
+                + (inboundPlain == null ? 0 : inboundPlain.length);
     }
 
     private void inflate(ByteBuffer payload, byte[] out, int uncompressedLen) throws IOException {
@@ -596,6 +629,9 @@ public class MysqlChannel implements BytesChannel {
             }
             if (packetLen != MAX_PHYSICAL_PACKET_LENGTH) {
                 result.flip();
+                if (compressionActive) {
+                    releaseInboundScratch();
+                }
                 return result;
             }
         }
@@ -665,20 +701,7 @@ public class MysqlChannel implements BytesChannel {
         long required = (long) result.position() + packetLen;
         int maxPacketSize = context.getSessionVariable().getMaxAllowedPacket();
         if (required > maxPacketSize) {
-            String message = ErrorCode.ERR_NET_PACKET_TOO_LARGE.formatErrorMsg();
-            // while compressed, sequenceId already follows the frames read (readCompressedFrame): the reply
-            // starts at it, as every other reply of a compressed session does
-            int errorSequenceId = compressionActive ? sequenceId : (sequenceId + 1) & 0xff;
-            reset();
-            setSequenceId(errorSequenceId);
-            context.getState().setError(ErrorCode.ERR_NET_PACKET_TOO_LARGE, message);
-            try {
-                MysqlProto.sendResponsePacket(context);
-            } finally {
-                context.setKilled();
-                close();
-            }
-            throw new IOException(message);
+            refusePacketTooLarge();
         }
         if ((result.capacity() - result.position()) < packetLen) {
             long capacity = packetLen < MAX_PHYSICAL_PACKET_LENGTH ? required : required + packetLen;
@@ -688,6 +711,25 @@ public class MysqlChannel implements BytesChannel {
         }
         result.limit((int) required);
         return result;
+    }
+
+    // Answers a packet, or a compressed frame, larger than max_allowed_packet with ER_NET_PACKET_TOO_LARGE and
+    // ends the connection, so the rest of it is never read. Always throws.
+    private void refusePacketTooLarge() throws IOException {
+        String message = ErrorCode.ERR_NET_PACKET_TOO_LARGE.formatErrorMsg();
+        // while compressed, sequenceId already follows the frames read (readCompressedFrame): the reply
+        // starts at it, as every other reply of a compressed session does
+        int errorSequenceId = compressionActive ? sequenceId : (sequenceId + 1) & 0xff;
+        reset();
+        setSequenceId(errorSequenceId);
+        context.getState().setError(ErrorCode.ERR_NET_PACKET_TOO_LARGE, message);
+        try {
+            MysqlProto.sendResponsePacket(context);
+        } finally {
+            context.setKilled();
+            close();
+        }
+        throw new IOException(message);
     }
 
     protected void realNetSend(ByteBuffer buffer) throws IOException {

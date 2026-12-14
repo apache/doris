@@ -86,6 +86,8 @@ public class MysqlChannelCompressionTest {
     private static final class Harness {
         final ByteArrayOutputStream wire = new ByteArrayOutputStream();
         final ByteBuffer input;
+        final StreamConnection connection;
+        final ConnectContext context;
         final MysqlChannel channel;
 
         Harness(byte[] inputBytes) throws IOException {
@@ -95,7 +97,7 @@ public class MysqlChannelCompressionTest {
         /** With {@code tls}, the channel is in SSL mode over an identity cipher: records are real, keys are not. */
         Harness(byte[] inputBytes, boolean tls) throws IOException {
             input = ByteBuffer.wrap(inputBytes);
-            StreamConnection connection = Mockito.mock(StreamConnection.class);
+            connection = Mockito.mock(StreamConnection.class);
             Mockito.when(connection.getPeerAddress()).thenReturn(new java.net.InetSocketAddress("127.0.0.1", 3306));
             ConduitStreamSinkChannel sink = Mockito.mock(ConduitStreamSinkChannel.class);
             Mockito.when(connection.getSinkChannel()).thenReturn(sink);
@@ -121,8 +123,10 @@ public class MysqlChannelCompressionTest {
                 buffer.put(bytes);
                 return len;
             });
-            ConnectContext ctx = new ConnectContext(connection);
-            channel = tls ? new FakeTlsChannel(connection, ctx) : new MysqlChannel(connection, ctx);
+            context = new ConnectContext(connection);
+            // without TLS the channel is the context's own, so a reply sent through the context (an error
+            // answered by MysqlProto) lands on it as well
+            channel = tls ? new FakeTlsChannel(connection, context) : context.getMysqlChannel();
         }
 
         /**
@@ -414,6 +418,20 @@ public class MysqlChannelCompressionTest {
     }
 
     @Test
+    public void testReadRefusesAFrameThatDeclaresMoreThanItInflatesTo() throws Exception {
+        byte[] plain = packet(0, textPayload(300));
+        byte[] wire = frame(0, plain, true);
+        // declare one byte more than the stream inflates to: the stream ends before the declared length
+        wire[4] = (byte) (plain.length + 1);
+        wire[5] = (byte) ((plain.length + 1) >> 8);
+        Harness harness = new Harness(wire);
+        harness.negotiateAndStart();
+        harness.channel.setSequenceId(0);
+        IOException e = Assertions.assertThrows(IOException.class, harness.channel::fetchOnePacket);
+        Assertions.assertTrue(e.getMessage().contains("header declared"), e.getMessage());
+    }
+
+    @Test
     public void testCompressedSequenceResetsWithThePacketSequence() throws Exception {
         // a command (frame 0) answered on the same connection: the response frames continue the counter, and
         // the next command boundary resets both counters to 0
@@ -451,6 +469,111 @@ public class MysqlChannelCompressionTest {
         Assertions.assertEquals(2, reply.get(0).seq, "the reply's frame continues the frame count");
         byte[] plain = reply.get(0).plain();
         Assertions.assertEquals(2, plain[3] & 0xFF, "the reply's first packet is numbered from the frames read");
+    }
+
+    /** Error 1153 in one compressed frame numbered from the frames read, then the end of the connection. */
+    private static void assertPacketTooLarge(Harness harness, int before, int framesRead) throws Exception {
+        Assertions.assertTrue(harness.context.isKilled());
+        Mockito.verify(harness.connection).close();
+        Assertions.assertNull(harness.channel.fetchOnePacket());
+        List<Frame> reply = decodeFrames(harness.wireBytes(), before);
+        Assertions.assertEquals(1, reply.size(), "the error travels in one compressed frame");
+        Assertions.assertEquals(framesRead, reply.get(0).seq, "the error's frame continues the frame count");
+        byte[] error = reply.get(0).plain();
+        Assertions.assertEquals(framesRead, error[3] & 0xFF, "the error packet is numbered from the frames read");
+        Assertions.assertEquals(0xFF, error[4] & 0xFF);
+        Assertions.assertEquals(1153, (error[5] & 0xFF) | ((error[6] & 0xFF) << 8));
+    }
+
+    @Test
+    public void testFrameLargerThanTheLimitIsRefusedAtItsHeader() throws Exception {
+        // with max_allowed_packet at 64 a frame may declare at most 68 bytes, one packet of the limit and its
+        // header: a raw frame of 69 bytes, and a deflated one that is short on the wire but declares 69 bytes once
+        // inflated, are refused at the 7-byte frame header, before one payload byte is read
+        int limit = 64;
+        byte[] raw = frame(0, packet(0, new byte[limit + 1]), false);
+        byte[] deflated = frame(0, packet(0, new byte[limit + 1]), true);
+        Assertions.assertTrue(deflated.length - HEADER <= limit + 4, "the deflated fixture must be short on the wire");
+        for (byte[] wire : new byte[][] {raw, deflated}) {
+            Harness harness = new Harness(wire);
+            harness.negotiateAndStart();
+            harness.context.getSessionVariable().maxAllowedPacket = limit;
+            harness.channel.setSequenceId(0);
+            int before = harness.wireBytes().length;
+
+            Assertions.assertThrows(IOException.class, harness.channel::fetchOnePacket);
+            Assertions.assertEquals(HEADER, harness.input.position(), "only the frame header is read");
+            assertPacketTooLarge(harness, before, 1);
+        }
+    }
+
+    @Test
+    public void testFrameCarryingOnePacketOfTheLimitIsAccepted() throws Exception {
+        // a frame holding a single packet of exactly max_allowed_packet, raw or deflated, is that packet and its
+        // 4-byte header: it passes the frame check, and the packet passes its own
+        int limit = 64;
+        byte[] payload = new byte[limit];
+        Arrays.fill(payload, (byte) 'x');
+        for (boolean deflate : new boolean[] {false, true}) {
+            byte[] wire = frame(0, packet(0, payload), deflate);
+            int plainLength = deflate ? (wire[4] & 0xFF) | ((wire[5] & 0xFF) << 8) : wire.length - HEADER;
+            Assertions.assertEquals(limit + 4, plainLength, "the frame carries the packet and its header, no more");
+            Harness harness = new Harness(wire);
+            harness.negotiateAndStart();
+            harness.context.getSessionVariable().maxAllowedPacket = limit;
+            harness.channel.setSequenceId(0);
+            Assertions.assertArrayEquals(payload, remaining(harness.channel.fetchOnePacket()));
+            Assertions.assertFalse(harness.context.isKilled());
+        }
+    }
+
+    @Test
+    public void testOversizedPacketIsRefusedAtItsHeaderWhileCompressed() throws Exception {
+        // every frame is within a max_allowed_packet of 64, but the packet header declares 100 bytes. The header
+        // shares a frame with the first 50 bytes of the body, or is split over two frames; either way the refusal
+        // comes at the packet header, so the frames holding only body bytes are never read, and the error is
+        // numbered from the frames read, as every reply of a compressed session is (2 after two frames, where the
+        // packet counter alone would give 1)
+        byte[] oversized = packet(0, textPayload(100));
+        for (boolean splitHeader : new boolean[] {false, true}) {
+            byte[] headerFrames = splitHeader
+                    ? concat(frame(0, Arrays.copyOfRange(oversized, 0, 2), false),
+                            frame(1, Arrays.copyOfRange(oversized, 2, 4), false))
+                    : frame(0, Arrays.copyOfRange(oversized, 0, 54), false);
+            byte[] bodyFrames = splitHeader
+                    ? concat(frame(2, Arrays.copyOfRange(oversized, 4, 54), false),
+                            frame(3, Arrays.copyOfRange(oversized, 54, oversized.length), false))
+                    : frame(1, Arrays.copyOfRange(oversized, 54, oversized.length), false);
+            int framesRead = splitHeader ? 2 : 1;
+            Harness harness = new Harness(concat(headerFrames, bodyFrames));
+            harness.negotiateAndStart();
+            harness.context.getSessionVariable().maxAllowedPacket = 64;
+            harness.channel.setSequenceId(0);
+            int before = harness.wireBytes().length;
+
+            Assertions.assertThrows(IOException.class, harness.channel::fetchOnePacket);
+            Assertions.assertEquals(headerFrames.length, harness.input.position(),
+                    "nothing past the frames that hold the header is read");
+            assertPacketTooLarge(harness, before, framesRead);
+        }
+    }
+
+    @Test
+    public void testOutsizedInboundArraysAreDroppedOnceTheirPacketsAreRead() throws Exception {
+        // one frame, raw or deflated, carrying a 3 MiB packet and a small one: its arrays stay while it still has
+        // a packet to give, and once both packets are read the connection keeps no array of that size
+        byte[] big = textPayload(3 * 1024 * 1024);
+        byte[] small = "abc".getBytes(StandardCharsets.UTF_8);
+        for (boolean deflate : new boolean[] {false, true}) {
+            Harness harness = new Harness(frame(0, concat(packet(0, big), packet(1, small)), deflate));
+            harness.negotiateAndStart();
+            harness.channel.setSequenceId(0);
+            Assertions.assertArrayEquals(big, remaining(harness.channel.fetchOnePacket()));
+            Assertions.assertTrue(harness.channel.inboundScratchBytes() > big.length, "the frame still holds a packet");
+            Assertions.assertArrayEquals(small, remaining(harness.channel.fetchOnePacket()));
+            Assertions.assertTrue(harness.channel.inboundScratchBytes() < big.length,
+                    "no array the size of the large packet is kept");
+        }
     }
 
     @Test

@@ -547,10 +547,10 @@ public class ConfigTest {
         Assertions.assertEquals(0, Config.mysql_compat_var_whitelist.length, "array length should be 0");
     }
 
-    // The MySQL compressed-protocol configs validate at runtime: only zlib (or nothing) can be offered,
-    // and the zlib level stays within 1-9.
+    // The MySQL compressed-protocol configs are validated at startup and at runtime: only zlib (or nothing) can be
+    // offered, and the zlib level stays within its declared range 1-9.
     @Test
-    public void testMysqlCompressionConfigsAreValidated() throws ConfigException {
+    public void testMysqlCompressionConfigsAreValidated() throws Exception {
         String savedAlgorithms = Config.mysql_compression_algorithms;
         int savedLevel = Config.mysql_zlib_compression_level;
         try {
@@ -573,10 +573,18 @@ public class ConfigTest {
             Config.mysql_compression_algorithms = "zlib,zstd";
             Assertions.assertThrows(ConfigException.class, Config::validateMysqlCompressionConfig);
             Config.mysql_compression_algorithms = "";
-            Config.mysql_zlib_compression_level = 0;
-            Assertions.assertThrows(ConfigException.class, Config::validateMysqlCompressionConfig);
-            Config.mysql_zlib_compression_level = 1;
-            Config.validateMysqlCompressionConfig();
+            // the zlib level's declared range holds for the config files as it does for ADMIN SET
+            Config config = new Config();
+            for (String outOfRange : new String[] {"0", "10"}) {
+                Path file = configFile("mysql_zlib_compression_level=" + outOfRange + "\n");
+                Assertions.assertThrows(IllegalArgumentException.class, () -> config.init(file.toString()));
+                Assertions.assertEquals(savedLevel, Config.mysql_zlib_compression_level,
+                        "a refused value leaves the old one");
+            }
+            config.init(configFile("mysql_zlib_compression_level=9\n").toString());
+            Assertions.assertEquals(9, Config.mysql_zlib_compression_level);
+            config.init(configFile("mysql_zlib_compression_level=1\n").toString());
+            Assertions.assertEquals(1, Config.mysql_zlib_compression_level);
 
             ConfigBase.setMutableConfig("mysql_zlib_compression_level", "6");
             Assertions.assertEquals(6, Config.mysql_zlib_compression_level);
