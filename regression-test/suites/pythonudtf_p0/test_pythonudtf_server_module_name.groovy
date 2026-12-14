@@ -63,7 +63,7 @@ suite("test_pythonudtf_server_module_name") {
             sql """SELECT tmp.original, tmp.computed
                    FROM udtf_server_module_name_test
                    LATERAL VIEW py_server_name_importlib_udtf(val) tmp AS original, computed"""
-            exception "conflicting top-level module names:"
+            exception "conflicting top-level module names: base64, importlib, inspect, ipaddress, types."
         }
         qt_pkg_inspect """
             SELECT tmp.original, tmp.computed

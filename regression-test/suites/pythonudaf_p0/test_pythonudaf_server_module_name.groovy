@@ -63,7 +63,7 @@ suite("test_pythonudaf_server_module_name") {
 
         test {
             sql "SELECT py_server_name_types_state_udaf(val) FROM udaf_server_module_name_test"
-            exception "conflicting top-level module names:"
+            exception "conflicting top-level module names: datetime, json, os, pathlib, pickle, types."
         }
 
         order_qt_object_states """
