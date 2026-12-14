@@ -1010,13 +1010,12 @@ Status VariantColumnReader::_build_read_plan(ReadPlan* plan, const TabletColumn&
         plan->needs_root_merge = _needs_root_nested_group_merge(relative_path);
         return Status::OK();
     };
-    // Data reads must reconstruct possible unrecorded descendants. An inherited index
-    // describes the exact physical leaf, so preserve its original binding when only the cap
-    // forced the data read to use a subtree.
+    // Data reads must reconstruct possible unrecorded descendants. Inherited and field_pattern
+    // indexes describe the physical leaf. Checking only the parent would miss field_pattern
+    // indexes, which find_subcolumn_tablet_indexes resolves separately.
     const bool sparse_may_hide_children =
-            exceeded_sparse_column_limit &&
-            (!for_index_binding || existed_in_sparse_column ||
-             _tablet_schema->inverted_indexs(target_col.parent_unique_id()).empty());
+            exceeded_sparse_column_limit && (!for_index_binding || existed_in_sparse_column ||
+                                             !_tablet_schema->has_inverted_index());
     if (sparse_may_hide_children ||
         _has_prefix_path_unlocked(relative_path, opt->stats, &opt->io_ctx)) {
         return build_hierarchical_plan();

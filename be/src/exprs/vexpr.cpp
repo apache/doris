@@ -69,6 +69,7 @@
 #include "exprs/vstruct_literal.h"
 #include "storage/index/ann/ann_search_params.h"
 #include "storage/index/ann/ann_topn_runtime.h"
+#include "storage/index/index_iterator.h"
 #include "storage/index/inverted/analysis/inverted_index_parser.h"
 #include "storage/index/zone_map/zonemap_eval_context.h"
 #include "storage/segment/column_reader.h"
@@ -1042,10 +1043,17 @@ Status VExpr::_evaluate_inverted_index(VExprContext* context, const FunctionBase
         }
     }
 
-    // is null or is not null has no arguments
-    if (iterators.empty() || (arguments.empty() && !(function->get_name() == "is_not_null_pred" ||
-                                                     function->get_name() == "is_null_pred"))) {
-        return Status::OK(); // Nothing to evaluate or no literals to compare against
+    if (iterators.empty()) {
+        return Status::OK();
+    }
+    if (arguments.empty()) {
+        // Only NULL predicates can use an index without a literal. For {"a":{"child":30}},
+        // the physical leaf a is NULL but the subtree is not.
+        if ((function->get_name() != "is_not_null_pred" &&
+             function->get_name() != "is_null_pred") ||
+            iterators.front()->variant_leaf_type()) {
+            return Status::OK();
+        }
     }
 
     const InvertedIndexAnalyzerCtx* analyzer_ctx = nullptr;

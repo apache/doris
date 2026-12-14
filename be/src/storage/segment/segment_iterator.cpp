@@ -1442,6 +1442,12 @@ bool SegmentIterator::_check_apply_by_inverted_index(std::shared_ptr<ColumnPredi
         return false;
     }
 
+    // A physical NULL leaf can have a non-NULL sparse descendant.
+    if ((pred->type() == PredicateType::IS_NULL || pred->type() == PredicateType::IS_NOT_NULL) &&
+        _index_iterators[pred_column_id]->variant_leaf_type()) {
+        return false;
+    }
+
     if (_inverted_index_not_support_pred_type(pred->type())) {
         return false;
     }
@@ -2167,6 +2173,7 @@ Status SegmentIterator::_init_index_iterators() {
             std::vector<const TabletIndex*> inverted_indexs;
             // Keep shared_ptr alive to prevent use-after-free when accessing raw pointers
             TabletIndexes inverted_indexs_holder;
+            DataTypePtr variant_leaf_type;
             // If the column is an extracted column, we need to find the sub-column in the parent column reader.
             std::shared_ptr<ColumnReader> column_reader;
             if (column.is_extracted_column()) {
@@ -2185,6 +2192,9 @@ Status SegmentIterator::_init_index_iterators() {
                             /*for_index_binding=*/true);
                     if (st.ok() && inferred_type != nullptr) {
                         data_type = inferred_type;
+                        if (inferred_type->get_primitive_type() != PrimitiveType::TYPE_VARIANT) {
+                            variant_leaf_type = inferred_type;
+                        }
                     }
                 }
                 inverted_indexs_holder = variant_reader->find_subcolumn_tablet_indexes(
@@ -2233,6 +2243,7 @@ Status SegmentIterator::_init_index_iterators() {
             }
             if (_index_iterators[cid] != nullptr) {
                 _index_iterators[cid]->set_context(_index_query_context);
+                _index_iterators[cid]->set_variant_leaf_type(variant_leaf_type);
             }
         }
     }
