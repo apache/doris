@@ -575,6 +575,43 @@ public class SuUserNarrowingTest extends TestWithFeService {
         }
     }
 
+    /**
+     * The roles column of SHOW GRANTS. A session that is not narrowed lists the account's stored role
+     * grants as the stored set iterates them, which is the order of a hash set: the expected string is
+     * taken from the stored set, never written down. A narrowed session lists only its narrowed roles.
+     */
+    @Test
+    public void testShowGrantsListsStoredRolesInStoredOrderUnlessNarrowed() throws Exception {
+        addUser("order_person", true);
+        createRole("order_north");
+        createRole("order_south");
+        createRole("order_elm");
+        grantRole("GRANT 'order_north','order_south','order_elm' TO 'order_person'@'%'");
+        UserIdentity person = ident("order_person");
+        UserRoleManager userRoleManager = Deencapsulation.getField(Env.getCurrentEnv().getAuth(), "userRoleManager");
+
+        ConnectContext ctx = new ConnectContext();
+        ctx.setCurrentUserIdentity(person);
+        ctx.setThreadLocalInfo();
+        try {
+            String stored = String.join(",", userRoleManager.getRolesByUser(person,
+                    ctx.getSessionVariable().showUserDefaultRole));
+            Assertions.assertEquals(Sets.newHashSet("order_north", "order_south", "order_elm"),
+                    Sets.newHashSet(stored.split(",")));
+            Assertions.assertEquals(stored, shownRoles(person));
+
+            ctx.setSessionRoleOverride(Sets.newHashSet("order_north", "order_elm"));
+            Assertions.assertEquals(Sets.newHashSet("order_north", "order_elm"),
+                    Sets.newHashSet(shownRoles(person).split(",")));
+
+            ctx.setSessionRoleOverride(null);
+            Assertions.assertEquals(stored, shownRoles(person));
+        } finally {
+            ctx.setSessionRoleOverride(null);
+            connectContext.setThreadLocalInfo();
+        }
+    }
+
     @Test
     public void testSyntheticBaselineRoleCannotBeNamed() {
         // the default-role prefix keeps it out of CREATE ROLE, out of row-policy binding (which
