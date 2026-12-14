@@ -22,10 +22,13 @@
 
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <unordered_set>
 #include <vector>
 
 #include "common/status.h"
 #include "storage/olap_common.h"
+#include "storage/rowset/rowset_fwd.h"
 #include "storage/tablet/tablet_fwd.h"
 
 namespace doris {
@@ -66,6 +69,8 @@ public:
     std::shared_ptr<CloudTablet> get_tablet_if_cached(int64_t tablet_id);
 
     void erase_tablet(int64_t tablet_id);
+
+    void recycle_cached_data_on_drop(const std::vector<RowsetSharedPtr>& rowsets);
 
     void vacuum_stale_rowsets(const CountDownLatch& stop_latch);
 
@@ -111,7 +116,14 @@ public:
     void put_tablet_for_UT(std::shared_ptr<CloudTablet> tablet);
 
 private:
+    void _vacuum_dropped_rowsets(const CountDownLatch& stop_latch);
+
     CloudStorageEngine& _engine;
+
+    // Keep just the busy rowsets alive across tablet eviction. Duplicate DROP
+    // snapshots must not pin each other's references to the same object.
+    std::mutex _dropped_rowsets_lock;
+    std::unordered_set<RowsetSharedPtr> _dropped_rowsets;
 
     class TabletMap;
     std::unique_ptr<TabletMap> _tablet_map;
