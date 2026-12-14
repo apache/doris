@@ -32,6 +32,7 @@
 #include <optional>
 #include <span>
 #include <type_traits>
+#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -44,12 +45,14 @@
 #include "core/custom_allocator.h"
 #include "core/data_type_serde/data_type_serde.h"
 #include "core/data_type_serde/parquet_timestamp.h"
+#include "exprs/raw_fixed_comparison.h"
+#include "exprs/runtime_filter_expr.h"
+#include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr.h"
 #include "format_v2/parquet/native_schema_desc.h"
 #include "format_v2/parquet/reader/native/decoder.h"
 #include "format_v2/parquet/reader/native/level_decoder.h"
 #include "format_v2/parquet/reader/native/page_reader.h"
-#include "format_v2/parquet/reader/native/raw_fixed_comparison.h"
 #include "io/fs/buffered_reader.h"
 #include "runtime/runtime_profile.h"
 #include "storage/cache/page_cache.h"
@@ -878,7 +881,7 @@ public:
         // A selected page can deliver thousands of short spans. Bind each comparison once for
         // this consumer so all those spans reuse its typed literal and validated column.
         for (size_t i = 0; i < _conjuncts.size(); ++i) {
-            auto bound = BoundRawFixedComparison::bind(*_conjuncts[i], _data_type, _column_id);
+            auto bound = bind_raw_fixed_comparison(*_conjuncts[i], _data_type, _column_id);
             if (bound) {
                 if (_bound_comparisons.empty()) {
                     _bound_comparisons.resize(_conjuncts.size());
@@ -914,8 +917,8 @@ public:
         for (size_t i = 0; i < _conjuncts.size(); ++i) {
             auto* matches = _matches->data() + old_size;
             if (!_bound_comparisons.empty() && _bound_comparisons[i]) {
-                RETURN_IF_ERROR(
-                        _bound_comparisons[i]->execute(values, num_values, value_width, matches));
+                RETURN_IF_ERROR(execute_raw_fixed_comparison(*_bound_comparisons[i], values,
+                                                             num_values, value_width, matches));
             } else {
                 RETURN_IF_ERROR(_conjuncts[i]->execute_on_raw_fixed_values(
                         values, num_values, value_width, _data_type, _column_id, matches));
@@ -961,7 +964,7 @@ private:
     IColumn* _projected_column;
     IColumn::Filter* _conversion_nulls;
     // The slots remain live while the match and conversion-null buffers grow.
-    DorisVector<std::optional<BoundRawFixedComparison>> _bound_comparisons;
+    DorisVector<std::optional<RawFixedComparisonOperands>> _bound_comparisons;
 };
 
 class BinaryPredicateConsumer final : public ParquetFixedValueConsumer,
@@ -1043,6 +1046,28 @@ private:
 };
 
 } // namespace
+
+std::optional<RawFixedComparisonOperands> bind_raw_fixed_comparison(const VExpr& expr,
+                                                                    const DataTypePtr& data_type,
+                                                                    int column_id) {
+    const auto* comparison = &expr;
+    VExprSPtr impl;
+    if (const auto* filter = dynamic_cast<const RuntimeFilterExpr*>(&expr)) {
+        // Decoder spans contain no NULL payload; leave null-aware filters on their existing path.
+        if (filter->is_null_aware()) {
+            return std::nullopt;
+        }
+        impl = filter->get_impl();
+        comparison = impl.get();
+    }
+    // A subclass can override raw evaluation and must keep that behavior.
+    if (comparison == nullptr || typeid(*comparison) != typeid(VectorizedFnCall)) {
+        return std::nullopt;
+    }
+    const auto& function = static_cast<const VectorizedFnCall&>(*comparison);
+    return extract_raw_fixed_comparison(function.function_name(), function.children(), data_type,
+                                        column_id);
+}
 
 template <bool IN_COLLECTION, bool OFFSET_INDEX>
 ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::ColumnChunkReader(

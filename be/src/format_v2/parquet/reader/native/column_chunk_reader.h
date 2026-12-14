@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -46,6 +47,7 @@
 namespace doris {
 class BlockCompressionCodec;
 class DataTypeSerDe;
+struct RawFixedComparisonOperands;
 namespace io {
 class BufferedStreamReader;
 struct IOContext;
@@ -85,6 +87,11 @@ Status validate_dictionary_page_size(const tparquet::PageHeader& header, int32_t
 Status validate_compressed_page_size(tparquet::CompressionCodec::type codec,
                                      const Slice& compressed_data,
                                      size_t expected_uncompressed_size);
+
+// Bind once per reader consumer so each decoded span can reuse the same operands.
+std::optional<RawFixedComparisonOperands> bind_raw_fixed_comparison(const VExpr& expr,
+                                                                    const DataTypePtr& data_type,
+                                                                    int column_id);
 
 struct ColumnChunkReaderStatistics {
     int64_t decompress_time = 0;
