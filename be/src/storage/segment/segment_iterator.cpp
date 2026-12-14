@@ -3699,6 +3699,13 @@ Status SegmentIterator::_apply_expr_zonemap_to_row_ranges(const VExprContextSPtr
             continue;
         }
         const auto* tablet_column = _schema->column(cid);
+        auto data_type = _segment->get_data_type_of(*tablet_column, _schema->data_type(cid), _opts);
+        // As for segment zone maps, a page of NULL physical a values can still contain
+        // non-NULL reconstructed objects such as {"a":{"child":30}}.
+        if (tablet_column->is_extracted_column() &&
+            data_type->get_primitive_type() == TYPE_VARIANT) {
+            continue;
+        }
         std::shared_ptr<ColumnReader> reader;
         Status st = _segment->get_column_reader_for_pruning(*tablet_column, _opts, &reader);
         if (st.is<ErrorCode::NOT_FOUND>()) {
@@ -3716,8 +3723,6 @@ Status SegmentIterator::_apply_expr_zonemap_to_row_ranges(const VExprContextSPtr
         if (page_zone_maps == nullptr || page_zone_maps->empty()) {
             continue;
         }
-        auto data_type = _segment->get_data_type_of(*tablet_column, _schema->data_type(cid), _opts);
-
         RowRanges column_ranges;
         ZoneMapEvalStats page_stats;
         for (uint32_t page_index = 0; page_index < page_zone_maps->size(); ++page_index) {
