@@ -58,13 +58,6 @@ inline constexpr bool is_asof_join_op_v =
 template <TJoinOp::type JoinOpType>
 inline constexpr bool is_asof_outer_join_op_v = JoinOpType == TJoinOp::ASOF_LEFT_OUTER_JOIN;
 
-// One link per distinct equality key in a non-direct ASOF table. A link
-// with next == 0 ends the chain. Group 0 is encoded as 1 in heads and links.
-struct AsofKeyLink {
-    uint32_t build_row;
-    uint32_t next;
-};
-
 // ASOF JOIN index with inline values for cache-friendly branchless binary search.
 // IntType is the integer representation of the ASOF column value:
 //   uint32_t for DateV2, uint64_t for DateTimeV2 and TimestampTZ,
