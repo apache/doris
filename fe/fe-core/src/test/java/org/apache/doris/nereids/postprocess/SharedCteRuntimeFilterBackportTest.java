@@ -51,18 +51,14 @@ public class SharedCteRuntimeFilterBackportTest {
     public void testOnlyOptionalFiltersFromSiblingCteConsumersAreNonBlocking() {
         RuntimeFilter filter = filter(TRuntimeFilterType.MIN_MAX, TMinMaxRuntimeFilterType.MIN_MAX, false);
         RuntimeFilter bitmap = filter(TRuntimeFilterType.BITMAP, TMinMaxRuntimeFilterType.MIN_MAX, false);
-        PhysicalCTEConsumer build = Mockito.mock(PhysicalCTEConsumer.class);
-        Mockito.when(build.getCteId()).thenReturn(cteId);
-        Mockito.when(build.children()).thenReturn(ImmutableList.of());
-        Mockito.when(build.anyMatch(Mockito.any())).thenCallRealMethod();
-        Mockito.when(filter.getBuilderNode().child(1)).thenReturn(build);
-        Mockito.when(bitmap.getBuilderNode().child(1)).thenReturn(build);
+        RuntimeFilterContext context = new RuntimeFilterContext(new SessionVariable(),
+                RuntimeFilterId.createGenerator());
 
-        RuntimeFilterGenerator.avoidBlockingOnSharedCte(filter, new CTEId(2));
+        RuntimeFilterGenerator.splitSharedCteRuntimeFilter(filter, ImmutableSet.of(new CTEId(2)), context);
         Assertions.assertFalse(filter.isNonBlocking());
-        RuntimeFilterGenerator.avoidBlockingOnSharedCte(filter, cteId);
+        RuntimeFilterGenerator.splitSharedCteRuntimeFilter(filter, ImmutableSet.of(cteId), context);
         Assertions.assertTrue(filter.isNonBlocking());
-        RuntimeFilterGenerator.avoidBlockingOnSharedCte(bitmap, cteId);
+        RuntimeFilterGenerator.splitSharedCteRuntimeFilter(bitmap, ImmutableSet.of(cteId), context);
         Assertions.assertFalse(bitmap.isNonBlocking());
     }
 

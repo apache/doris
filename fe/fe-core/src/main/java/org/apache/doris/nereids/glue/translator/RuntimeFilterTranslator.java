@@ -162,7 +162,7 @@ public class RuntimeFilterTranslator {
                             scanNode, targetExpr, true, isLocalTarget));
                 }
                 origFilter.setBloomFilterSizeCalculatedByNdv(filter.isBloomFilterSizeCalculatedByNdv());
-                setWaitTimeMs(origFilter, filter.isNonBlocking(), isLocalTarget);
+                setWaitTimeMs(origFilter, filter.isNonBlocking(), isLocalTarget && filter.useLocalWaitTimeout());
                 org.apache.doris.planner.RuntimeFilter finalizedFilter = finalize(origFilter);
                 scanNodeList.stream().filter(e -> e.getStatisticalType() == StatisticalType.CTE_SCAN_NODE)
                         .forEach(f -> {
