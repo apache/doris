@@ -1547,6 +1547,10 @@ DEFINE_ON_UPDATE(cloud_unique_id, [](const std::string&, const std::string& valu
     published_snii_bkd_cloud_mode.store(deploy_mode == "cloud" || !value.empty());
 });
 
+bool get_snii_bkd_cloud_mode() {
+    return published_snii_bkd_cloud_mode.load();
+}
+
 int64_t get_snii_bkd_data_crc_check_max_bytes() {
     const int64_t value = published_snii_bkd_data_crc_check_max_bytes.load();
     if (value != -1) {
@@ -1554,7 +1558,7 @@ int64_t get_snii_bkd_data_crc_check_max_bytes() {
     }
     // The file cache downloads whole blocks, so an index file no larger than one block is fetched
     // whole by its first read anyway, and a bkd_data up to one block spans at most two blocks.
-    return published_snii_bkd_cloud_mode.load() ? file_cache_each_block_size : 64 * 1024 * 1024;
+    return get_snii_bkd_cloud_mode() ? file_cache_each_block_size : 64 * 1024 * 1024;
 }
 // dict path for chinese analyzer
 DEFINE_String(inverted_index_dict_path, "${DORIS_HOME}/dict");

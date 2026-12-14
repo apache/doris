@@ -27,7 +27,6 @@
 #include <utility>
 #include <vector>
 
-#include "cloud/config.h"
 #include "common/cast_set.h"
 #include "common/config.h"
 #include "cpp/sync_point.h"
@@ -216,7 +215,9 @@ bool DorisSniiFileReader::_fills_checked_bkd_data_block(uint64_t offset, size_t 
     // Only a cloud BE's file cache reads peers, and peer reads can be turned on at any time. A BE
     // without a file cache never checks the block size, so it can be 0 there.
     const int64_t block = config::file_cache_each_block_size;
-    if (!config::is_cloud_mode() || block <= 0) {
+    // A heartbeat can update cloud_unique_id during this read; use its published mode rather
+    // than the mutable string, including while validation or persistence holds the config lock.
+    if (!config::get_snii_bkd_cloud_mode() || block <= 0) {
         return false;
     }
     // The reads of the directory come before its extents are known.

@@ -23,6 +23,8 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <fstream>
+#include <functional>
 #include <future>
 #include <limits>
 #include <memory>
@@ -54,7 +56,9 @@
 #include "storage/index/inverted/snii/snii_query_test_util.h"
 #include "storage/olap_common.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
+#include "util/defer_op.h"
 #include "util/slice.h"
 #include "util/threadpool.h"
 
@@ -1070,6 +1074,92 @@ TEST(DorisSniiFileReaderTest, ReadsSkipPeerReadsOnlyWhereAReadCanGoToAPeer) {
         EXPECT_EQ(read_skips_peers(&reader, *file, 12000, 100), block > 0)
                 << "block size " << block;
     }
+}
+
+// set_config stages the string before validation and publishes only after acceptance. Read from
+// a separate thread while its validator holds the writer at that boundary: this deterministically
+// tests the publication contract, not whether ASAN detects an unsynchronized string access.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST(DorisSniiFileReaderTest, PeerReadGateUsesOnlyPublishedCloudMode) {
+    snii_doris_adapter_use_cloud_mode(false);
+    test::set_config(config::file_cache_each_block_size, kPeerTestCacheBlock);
+    test::expect_config_change(config::cloud_unique_id);
+    test::expect_config_change(config::deploy_mode);
+    auto file = std::make_shared<RecordingFileReader>(make_pattern(kPeerTestFileSize));
+    io::IOContext context;
+    context.reader_type = ReaderType::READER_QUERY;
+    context.inverted_index_snii_read_no_write_file_cache = true;
+    DorisSniiFileReader reader(file, &context);
+    auto& validators = *config::RegisterConfValidator::_s_field_validator;
+    for (const std::string field : {"cloud_unique_id", "deploy_mode"}) {
+        const auto existing = validators.find(field);
+        const std::optional<std::function<bool()>> previous =
+                existing == validators.end() ? std::nullopt : std::optional(existing->second);
+        DEFER({
+            if (previous.has_value()) {
+                validators[field] = *previous;
+            } else {
+                validators.erase(field);
+            }
+        });
+        bool published_cloud = false;
+        bool accept = true;
+        std::future<std::vector<bool>> observed;
+        validators[field] = [&] {
+            observed = std::async(std::launch::async, [&] {
+                std::vector<bool> skipped;
+                for (const ReadPath path :
+                     {ReadPath::kReadAt, ReadPath::kReadInto, ReadPath::kReadBatch}) {
+                    skipped.push_back(read_skips_peers(&reader, *file, 0, 100, path));
+                    EXPECT_EQ(file->reads().back().io_ctx.file_cache_miss_policy,
+                              io::FileCacheMissPolicy::REMOTE_ONLY_ON_MISS);
+                }
+                return skipped;
+            });
+            EXPECT_EQ(observed.wait_for(std::chrono::seconds(5)), std::future_status::ready)
+                    << "adapter read waited for the config writer lock";
+            return accept;
+        };
+        const std::string cloud_value = field == "deploy_mode" ? "cloud" : "1:publication-test";
+        for (const bool reject : {false, true, false}) {
+            accept = !reject;
+            const std::string value = published_cloud ? "" : cloud_value;
+            const Status status = config::set_config(field, value, false, true);
+            EXPECT_EQ(status.ok(), accept) << status.to_string();
+            for (const bool skipped : observed.get()) {
+                EXPECT_EQ(skipped, published_cloud) << field << " accepted=" << accept;
+            }
+            if (accept) {
+                published_cloud = !published_cloud;
+            }
+            EXPECT_EQ(read_skips_peers(&reader, *file, 0, 100), published_cloud);
+        }
+    }
+}
+
+TEST(DorisSniiFileReaderTest, PeerReadGateFollowsStartupAndPersistedUpdates) {
+    snii_doris_adapter_use_cloud_mode(false);
+    test::set_config(config::file_cache_each_block_size, kPeerTestCacheBlock);
+    test::ScopedTempDirectory directory("snii_mode_publication");
+    test::set_config(config::custom_config_dir, directory.path().string());
+    test::expect_config_change(config::cloud_unique_id);
+    test::expect_config_change(config::deploy_mode);
+    test::expect_config_change(config::enable_file_cache);
+    auto file = std::make_shared<RecordingFileReader>(make_pattern(kPeerTestFileSize));
+    DorisSniiFileReader reader(file);
+    EXPECT_FALSE(read_skips_peers(&reader, *file, 0, 100));
+    const auto conf = directory.path() / "be.conf";
+    std::ofstream(conf) << "cloud_unique_id = 1:startup-legacy\n";
+    ASSERT_TRUE(config::init(conf.c_str(), false, true, false));
+    EXPECT_TRUE(read_skips_peers(&reader, *file, 0, 100));
+    ASSERT_TRUE(config::set_config("cloud_unique_id", "2:heartbeat", true).ok());
+    EXPECT_TRUE(read_skips_peers(&reader, *file, 0, 100));
+    // A regular file cannot contain be_custom.conf: persistence rejects the attempted mode change.
+    test::set_config(config::custom_config_dir, conf.string());
+    EXPECT_FALSE(config::set_config("cloud_unique_id", "", true).ok());
+    EXPECT_TRUE(read_skips_peers(&reader, *file, 0, 100));
+    ASSERT_TRUE(config::set_config("cloud_unique_id", "").ok());
+    EXPECT_FALSE(read_skips_peers(&reader, *file, 0, 100));
 }
 
 // FB-08: with a real injected pool, eight disjoint segments are read in parallel.

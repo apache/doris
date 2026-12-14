@@ -1555,6 +1555,9 @@ DECLARE_mInt64(snii_bkd_data_crc_check_max_bytes);
 // Readers use this, because set_config() stores a new value before its validator runs. It takes
 // no lock, so config validators and update callbacks may call it too.
 int64_t get_snii_bkd_data_crc_check_max_bytes();
+// The deployment mode published after startup or an accepted config update. Readers take no
+// config lock and never inspect cloud_unique_id while a heartbeat is changing it.
+bool get_snii_bkd_cloud_mode();
 // dict path for chinese analyzer
 DECLARE_String(inverted_index_dict_path);
 // The kuromoji (Japanese) analyzer
