@@ -573,6 +573,9 @@ public class ConnectContext {
         userVars.putAll(parent.userVars);
         env = parent.env;
         currentUserIdentity = parent.currentUserIdentity;
+        // a session-narrowed (SU) parent's child runs under the same narrowing
+        authenticatedIdentity = parent.authenticatedIdentity;
+        sessionRoleOverride = parent.sessionRoleOverride;
         authenticatedPrincipal = parent.authenticatedPrincipal;
         authenticatedRoles = parent.authenticatedRoles;
         sessionContext = parent.sessionContext;
@@ -859,10 +862,14 @@ public class ConnectContext {
         return currentUserIdentity.toThrift(getAuthenticatedRolesFor(currentUserIdentity));
     }
 
-    /** Merge forwarded and local session roles only for the account they belong to. */
+    /**
+     * Merge forwarded and local session roles only for the account they belong to. A session-narrowed (SU)
+     * session's role subset replaces every role source, these session roles included, so none is merged
+     * while the session is narrowed.
+     */
     public Set<String> getAuthenticatedRolesFor(UserIdentity identity) {
         Set<String> roles = identity.getAuthenticatedRoles();
-        if (!identity.equals(currentUserIdentity) || authenticatedRoles.isEmpty()) {
+        if (isSessionRoleNarrowed() || !identity.equals(currentUserIdentity) || authenticatedRoles.isEmpty()) {
             return roles;
         }
         if (roles.isEmpty()) {

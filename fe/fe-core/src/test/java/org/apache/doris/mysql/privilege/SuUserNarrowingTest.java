@@ -20,11 +20,19 @@ package org.apache.doris.mysql.privilege;
 import org.apache.doris.analysis.CompoundPredicate.Operator;
 import org.apache.doris.analysis.PassVar;
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.authorization.AccessContext;
+import org.apache.doris.authorization.AccessRequirement;
+import org.apache.doris.authorization.AccessRequirements;
+import org.apache.doris.authorization.AuthorizedResource;
+import org.apache.doris.authorization.AuthorizedSubject;
+import org.apache.doris.authorization.spi.AuthorizationPlugin;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.proc.AuthProcDir;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.mysql.authenticate.ldap.LdapManager;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.plans.commands.Command;
@@ -32,6 +40,7 @@ import org.apache.doris.nereids.trees.plans.commands.CreateJobCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateWorkloadGroupCommand;
 import org.apache.doris.nereids.trees.plans.commands.ExportCommand;
 import org.apache.doris.nereids.trees.plans.commands.GrantResourcePrivilegeCommand;
+import org.apache.doris.nereids.trees.plans.commands.ShowCharsetCommand;
 import org.apache.doris.nereids.trees.plans.commands.SuUserCommand;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateRoutineLoadInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.SetPassVarOp;
@@ -41,13 +50,17 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.Mockito;
 
 import java.util.Collections;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * SU (session-narrowed identity switch) acceptance tests:
@@ -612,6 +625,133 @@ public class SuUserNarrowingTest extends TestWithFeService {
         }
         Assertions.assertEquals(Sets.newHashSet("spi_tenant_a", "spi_tenant_b"),
                 bridge.rolesOf(AccessTranslation.subjectOf(person)));
+    }
+
+    /**
+     * What an authorization plugin is told a session's roles are. For an ordinary session: the account's
+     * stored roles and the session roles its login was granted, never a role it holds only through LDAP.
+     * For a session-narrowed (SU) session: the narrowed roles the target holds through its stored grants,
+     * none of the switcher's session roles and no LDAP-only role, although the built-in checks count a
+     * narrowed LDAP role. Reverting the switch gives the switcher back its own answer.
+     */
+    @Test
+    public void testPluginIsToldOnlyTheNarrowedStoredRoles() throws Exception {
+        addUser("plug_person", true);
+        createRole("plug_a");
+        createRole("plug_b");
+        createRole("plug_ldap");
+        createRole("plug_mapped");
+        grantRole("GRANT 'plug_a','plug_b' TO 'plug_person'@'%'");
+        UserIdentity person = ident("plug_person");
+        Auth auth = Env.getCurrentEnv().getAuth();
+        AccessControllerManager manager = new AccessControllerManager(auth);
+        EngineAuthorizationContext engine = new EngineAuthorizationContext(manager, auth);
+        AtomicReference<Set<String>> told = new AtomicReference<>();
+        AuthorizationPlugin plugin = new AuthorizationPlugin() {
+            @Override
+            public String name() {
+                return "role_recorder";
+            }
+
+            @Override
+            public void checkPrivilege(AuthorizedSubject subject, AuthorizedResource resource,
+                    AccessRequirement requirement, AccessContext context) {
+                told.set(engine.rolesOf(subject));
+            }
+        };
+        engine.servedBy(plugin);
+        Deencapsulation.setField(manager, "defaultAccessController", plugin);
+        ConnectContext ctx = proxySession("plug_svc");
+
+        LdapManager originalLdap = auth.getLdapManager();
+        String originalType = Config.authentication_type;
+        LdapManager ldap = Mockito.mock(LdapManager.class);
+        Mockito.when(ldap.getUserRoles("plug_person"))
+                .thenReturn(Collections.singleton(auth.getRoleByName("plug_ldap")));
+        Config.authentication_type = "ldap";
+        Deencapsulation.setField(auth, "ldapManager", ldap);
+        try {
+            // the person's own session, whose login was granted a session role
+            ConnectContext own = new ConnectContext();
+            own.setCurrentUserIdentity(person);
+            own.setAuthenticatedRoles(Collections.singleton("plug_mapped"));
+            own.setThreadLocalInfo();
+            Assertions.assertTrue(manager.decide(person, AuthorizedResource.global(), AccessRequirements.SELECT));
+            Assertions.assertEquals(Sets.newHashSet("plug_a", "plug_b", "plug_mapped"), told.get());
+
+            // a switcher whose login was granted the same session role narrows the person's session
+            ctx.setThreadLocalInfo();
+            ctx.setAuthenticatedRoles(Collections.singleton("plug_mapped"));
+            new SuUserCommand(new UserIdentity("plug_person", "%"), Lists.newArrayList("plug_a", "plug_ldap"),
+                    null).run(ctx, null);
+            // the built-in checks count the narrowed LDAP role
+            Assertions.assertEquals(Sets.newHashSet("plug_a", "plug_ldap"),
+                    auth.getRoleNamesByUserWithLdap(person, false));
+            Assertions.assertTrue(manager.decide(person, AuthorizedResource.global(), AccessRequirements.SELECT));
+            Assertions.assertEquals(Collections.singleton("plug_a"), told.get());
+
+            ctx.revertSessionNarrowing();
+            Assertions.assertTrue(manager.decide(ident("plug_svc"), AuthorizedResource.global(),
+                    AccessRequirements.SELECT));
+            Assertions.assertEquals(Collections.singleton("plug_mapped"), told.get());
+        } finally {
+            Config.authentication_type = originalType;
+            Deencapsulation.setField(auth, "ldapManager", originalLdap);
+            connectContext.setThreadLocalInfo();
+        }
+    }
+
+    /**
+     * A context made for an internal query of a narrowed session runs under the same narrowing. SHOW CHARSET
+     * evaluates its WHERE clause through such a context: a subquery there is refused a table outside the
+     * narrowed set and is not refused one inside it.
+     */
+    @Test
+    public void testInternalQueryContextOfANarrowedSessionIsNarrowed() throws Exception {
+        createTable("create table test.su_charset_t (k int) distributed by hash(k) buckets 1 "
+                + "properties('replication_num' = '1')");
+        createTable("create table perso.su_charset_t (k int) distributed by hash(k) buckets 1 "
+                + "properties('replication_num' = '1')");
+        addUser("charset_person", true);
+        createRole("charset_role");
+        grantPriv("GRANT SELECT_PRIV ON internal.test.* TO ROLE 'charset_role';");
+        grantRole("GRANT 'charset_role' TO 'charset_person'@'%'");
+        // a personal (default-role) grant, which the narrowing drops
+        grantPriv("GRANT SELECT_PRIV ON internal.perso.* TO 'charset_person'@'%';");
+        addUser("charset_svc", true);
+        grantPriv("GRANT PROXY_PRIV ON *.*.* TO 'charset_svc'@'%';");
+
+        ConnectContext ctx = createCtx(ident("charset_svc"), "127.0.0.1");
+        try {
+            new SuUserCommand(new UserIdentity("charset_person", "%"),
+                    Collections.singletonList("charset_role"), null).run(ctx, null);
+
+            ConnectContext child = ctx.createInternalQueryContext();
+            Assertions.assertTrue(child.isSessionRoleNarrowed());
+            Assertions.assertEquals(Collections.singleton("charset_role"), child.getSessionRoleOverride());
+            Assertions.assertEquals("charset_svc", child.getAuthenticatedIdentity().getQualifiedUser());
+
+            // inside the narrowed set: not refused (the predicate is false either way)
+            try {
+                Assertions.assertTrue(showCharsetWhere(ctx,
+                        "EXISTS (SELECT k FROM test.su_charset_t WHERE FALSE)").isEmpty());
+            } catch (Exception e) {
+                Assertions.assertFalse(String.valueOf(e.getMessage()).contains("denied"), e.getMessage());
+            }
+            // outside it: refused
+            RuntimeException refused = Assertions.assertThrows(RuntimeException.class, () -> showCharsetWhere(ctx,
+                    "EXISTS (SELECT k FROM perso.su_charset_t WHERE FALSE)"));
+            Assertions.assertTrue(refused.getMessage().contains("denied"), refused.getMessage());
+            Assertions.assertSame(ctx, ConnectContext.get());
+        } finally {
+            connectContext.setThreadLocalInfo();
+        }
+    }
+
+    private static List<List<String>> showCharsetWhere(ConnectContext ctx, String predicate) throws Exception {
+        String sql = "SHOW CHARSET WHERE " + predicate;
+        ShowCharsetCommand command = (ShowCharsetCommand) new NereidsParser().parseSingle(sql);
+        return command.doRun(ctx, new StmtExecutor(ctx, sql)).getResultRows();
     }
 
     /**

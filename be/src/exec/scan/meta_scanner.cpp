@@ -65,9 +65,15 @@ MetaScanner::MetaScanner(RuntimeState* state, ScanLocalStateBase* local_state, T
           _scan_range(scan_range.scan_range) {}
 
 void MetaScanner::_set_session_identity(TMetadataTableRequestParams* params) const {
-    params->__set_current_user_ident(_user_identity);
-    if (!_current_roles.empty()) {
-        params->__set_current_roles(_current_roles);
+    _set_session_identity(_user_identity, _current_roles, params);
+}
+
+void MetaScanner::_set_session_identity(const TUserIdentity& user_identity,
+                                        const std::set<std::string>& current_roles,
+                                        TMetadataTableRequestParams* params) {
+    params->__set_current_user_ident(user_identity);
+    if (!current_roles.empty()) {
+        params->__set_current_roles(current_roles);
     }
 }
 
@@ -278,14 +284,14 @@ Status MetaScanner::_fetch_metadata(const TMetaScanRange& meta_scan_range) {
         RETURN_IF_ERROR(_build_partition_values_metadata_request(meta_scan_range, &request));
         break;
     case TMetadataType::CONNECTOR_TABLE_FUNCTION:
-        RETURN_IF_ERROR(_build_connector_table_function_metadata_request(meta_scan_range,
-                                                                         _user_identity, &request));
+        RETURN_IF_ERROR(_build_connector_table_function_metadata_request(
+                meta_scan_range, _user_identity, _current_roles, &request));
         break;
     case TMetadataType::LANCE_INDEX_ENTRIES:
         // Planned only by a branch-4.1 / branch-4.2 FE, while a rolling upgrade has upgraded the BEs first; this
         // FE plans lance_index_entries() as a CONNECTOR_TABLE_FUNCTION.
         RETURN_IF_ERROR(_build_lance_index_entries_metadata_request(meta_scan_range, _user_identity,
-                                                                    &request));
+                                                                    _current_roles, &request));
         break;
     default:
         _meta_eos = true;
@@ -519,7 +525,7 @@ Status MetaScanner::_build_partition_values_metadata_request(
 
 Status MetaScanner::_build_connector_table_function_metadata_request(
         const TMetaScanRange& meta_scan_range, const TUserIdentity& user_identity,
-        TFetchSchemaTableDataRequest* request) {
+        const std::set<std::string>& current_roles, TFetchSchemaTableDataRequest* request) {
     VLOG_CRITICAL << "MetaScanner::_build_connector_table_function_metadata_request";
     if (!meta_scan_range.__isset.connector_table_function_params) {
         return Status::InternalError(
@@ -534,7 +540,7 @@ Status MetaScanner::_build_connector_table_function_metadata_request(
     metadata_table_params.__set_metadata_type(TMetadataType::CONNECTOR_TABLE_FUNCTION);
     metadata_table_params.__set_connector_table_function_params(
             meta_scan_range.connector_table_function_params);
-    metadata_table_params.__set_current_user_ident(user_identity);
+    _set_session_identity(user_identity, current_roles, &metadata_table_params);
 
     request->__set_metada_table_params(metadata_table_params);
     return Status::OK();
@@ -542,7 +548,7 @@ Status MetaScanner::_build_connector_table_function_metadata_request(
 
 Status MetaScanner::_build_lance_index_entries_metadata_request(
         const TMetaScanRange& meta_scan_range, const TUserIdentity& user_identity,
-        TFetchSchemaTableDataRequest* request) {
+        const std::set<std::string>& current_roles, TFetchSchemaTableDataRequest* request) {
     VLOG_CRITICAL << "MetaScanner::_build_lance_index_entries_metadata_request";
     if (!meta_scan_range.__isset.lance_index_params) {
         return Status::InternalError(
@@ -557,7 +563,7 @@ Status MetaScanner::_build_lance_index_entries_metadata_request(
     TMetadataTableRequestParams metadata_table_params;
     metadata_table_params.__set_metadata_type(TMetadataType::LANCE_INDEX_ENTRIES);
     metadata_table_params.__set_lance_index_metadata_params(meta_scan_range.lance_index_params);
-    metadata_table_params.__set_current_user_ident(user_identity);
+    _set_session_identity(user_identity, current_roles, &metadata_table_params);
 
     request->__set_metada_table_params(metadata_table_params);
     return Status::OK();

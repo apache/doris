@@ -20,6 +20,7 @@ package org.apache.doris.service;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.planner.Planner;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectPoolMgr;
 import org.apache.doris.thrift.TDescribeTablesParams;
@@ -28,6 +29,7 @@ import org.apache.doris.thrift.TFetchSchemaTableDataResult;
 import org.apache.doris.thrift.TGetDbsParams;
 import org.apache.doris.thrift.TGetTablesParams;
 import org.apache.doris.thrift.TListPrivilegesResult;
+import org.apache.doris.thrift.TSchemaScanNode;
 import org.apache.doris.thrift.TSchemaTableName;
 import org.apache.doris.thrift.TSchemaTableRequestParams;
 import org.apache.doris.thrift.TShowProcessListRequest;
@@ -40,6 +42,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.util.Collections;
 import java.util.List;
 import java.util.Set;
 
@@ -191,6 +194,40 @@ public class NarrowedMetadataRpcTest extends TestWithFeService {
 
         // the narrowing did not stick to the handler thread
         Assertions.assertEquals(1, rows(impl.fetchSchemaTableData(databaseProperties("perso", null))));
+    }
+
+    /**
+     * The plan of an information_schema scan names who is asking for the metadata requests the BE sends: a
+     * switched session names the target with the narrowed role subset and none of the session roles the
+     * switcher's login was granted, and those roles are named again once the switch is reverted.
+     */
+    @Test
+    public void testSwitchersSessionRolesStayOffTheTargetsMetadataRequests() throws Exception {
+        Set<String> sessionRoles = Collections.singleton("switcher_session_role");
+        connectContext.setAuthenticatedRoles(sessionRoles);
+        connectContext.setThreadLocalInfo();
+        try {
+            Assertions.assertEquals(sessionRoles, schemaScanNode().getCurrentUserIdent().getAuthenticatedRoles());
+
+            connectContext.applySessionNarrowing(CAROL, NARROWED);
+            TSchemaScanNode narrowed = schemaScanNode();
+            Assertions.assertEquals("carol", narrowed.getCurrentUserIdent().getUsername());
+            Assertions.assertFalse(narrowed.getCurrentUserIdent().isSetAuthenticatedRoles());
+            Assertions.assertEquals(NARROWED, narrowed.getCurrentRoles());
+
+            connectContext.revertSessionNarrowing();
+            TSchemaScanNode reverted = schemaScanNode();
+            Assertions.assertEquals(sessionRoles, reverted.getCurrentUserIdent().getAuthenticatedRoles());
+            Assertions.assertFalse(reverted.isSetCurrentRoles());
+        } finally {
+            connectContext.revertSessionNarrowing();
+            connectContext.setAuthenticatedRoles(Collections.emptySet());
+        }
+    }
+
+    private TSchemaScanNode schemaScanNode() throws Exception {
+        Planner planner = getSQLPlanner("EXPLAIN SELECT * FROM information_schema.tables");
+        return planner.getScanNodes().get(0).treeToThrift().getNodes().get(0).getSchemaScanNode();
     }
 
     @Test

@@ -575,6 +575,25 @@ public class Auth implements Writable {
         return getRoleNamesByRoles(getRolesByUserWithLdap(user), showUserDefaultRole);
     }
 
+    /**
+     * The roles a listing of grants shows for an identity (the SHOW GRANTS roles column, the workload-group,
+     * compute-group, stage and storage-vault privilege tables): the narrowed set while an SU narrowing is in
+     * force for it, as every privilege check resolves it, and otherwise the account's stored role grants.
+     */
+    private Set<Role> listedRoles(UserIdentity userIdentity) {
+        if (narrowingOf(userIdentity) != null) {
+            return getRolesByUserWithLdap(userIdentity);
+        }
+        Set<Role> roles = Sets.newHashSet();
+        for (String roleName : userRoleManager.getRolesByUser(userIdentity)) {
+            Role role = roleManager.getRole(roleName);
+            if (role != null) {
+                roles.add(role);
+            }
+        }
+        return roles;
+    }
+
     private Set<String> getRoleNamesByRoles(Set<Role> roles, boolean showUserDefaultRole) {
         Set<String> res = Sets.newHashSetWithExpectedSize(roles.size());
         for (Role role : roles) {
@@ -1970,9 +1989,8 @@ public class Auth implements Writable {
                 userAuthInfo.add(requireSan);
                 userAuthInfo.add(Strings.nullToEmpty(user.getAuthIntegration()));
                 // ============== Roles ==============
-                // the same resolution as every privilege column below: an SU-narrowed session lists
-                // its narrowed set, not the identity's full role union
-                userAuthInfo.add(Joiner.on(",").join(getRoleNamesByUserWithLdap(userIdent,
+                // an SU-narrowed session lists its narrowed set, not the identity's full role union
+                userAuthInfo.add(Joiner.on(",").join(getRoleNamesByRoles(listedRoles(userIdent),
                         ConnectContext.get().getSessionVariable().showUserDefaultRole)));
             }
         }
@@ -2149,7 +2167,7 @@ public class Auth implements Writable {
             if (!isCurrentUserAdmin) {
                 // a listing of GRANTS: the narrowed set in an SU-narrowed session (the lanes the
                 // session may run in are answered by the USAGE check, not listed here)
-                currentUserRole = getRoleNamesByUserWithLdap(currentUserIdentity, false);
+                currentUserRole = getRoleNamesByRoles(listedRoles(currentUserIdentity), false);
             }
             roleManager.getRoleWorkloadGroupPrivs(result, currentUserRole);
         } finally {
@@ -2159,8 +2177,8 @@ public class Auth implements Writable {
 
     private ResourcePrivTable getUserCloudClusterPrivTable(UserIdentity userIdentity) {
         ResourcePrivTable table = new ResourcePrivTable();
-        // a listing of GRANTS: the narrowed set, like every other SHOW GRANTS column
-        for (Role role : getRolesByUserWithLdap(userIdentity)) {
+        // a listing of GRANTS: the narrowed set in an SU-narrowed session
+        for (Role role : listedRoles(userIdentity)) {
             table.merge(role.getCloudClusterPrivTable());
         }
         return table;
@@ -2168,8 +2186,8 @@ public class Auth implements Writable {
 
     private ResourcePrivTable getUserCloudStagePrivTable(UserIdentity userIdentity) {
         ResourcePrivTable table = new ResourcePrivTable();
-        // stage usage is data access: the narrowed set, like checkCloudPriv
-        for (Role role : getRolesByUserWithLdap(userIdentity)) {
+        // stage usage is data access: the narrowed set in an SU-narrowed session, like checkCloudPriv
+        for (Role role : listedRoles(userIdentity)) {
             table.merge(role.getCloudStagePrivTable());
         }
         return table;
@@ -2177,8 +2195,8 @@ public class Auth implements Writable {
 
     private ResourcePrivTable getUserStorageVaultPrivTable(UserIdentity userIdentity) {
         ResourcePrivTable table = new ResourcePrivTable();
-        // storage-vault usage is data access: the narrowed set, like checkCloudPriv
-        for (Role role : getRolesByUserWithLdap(userIdentity)) {
+        // storage-vault usage is data access: the narrowed set in an SU-narrowed session, like checkCloudPriv
+        for (Role role : listedRoles(userIdentity)) {
             table.merge(role.getStorageVaultPrivTable());
         }
         return table;

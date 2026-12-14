@@ -109,6 +109,75 @@ public class ForwardedSessionNarrowingTest extends TestWithFeService {
         Assertions.assertEquals(ident("svc").toThrift(), narrowed.getAuthenticatedUserIdent());
     }
 
+    /**
+     * Session roles an authentication integration granted belong to the account that authenticated, and a
+     * narrowing replaces every role source: a switched session forwards the target with none of the switcher's
+     * session roles while an ordinary session still forwards its own, the master's proxy session counts none
+     * even when a request carries some, and reverting the switch brings them back.
+     */
+    @Test
+    public void testSwitchersSessionRolesNeverReachTheTarget() throws Exception {
+        addUser("fwd_switcher", true);
+        addUser("fwd_target", true);
+        createRole("fwd_tenant");
+        createRole("fwd_mapped");
+        grantPriv("GRANT SELECT_PRIV ON internal.test.* TO ROLE 'fwd_tenant';");
+        grantPriv("GRANT SELECT_PRIV ON internal.perso.* TO ROLE 'fwd_mapped';");
+        grantRole("GRANT 'fwd_tenant' TO 'fwd_target'@'%'");
+        UserIdentity target = ident("fwd_target");
+
+        ConnectContext ctx = new ConnectContext();
+        ctx.setCurrentUserIdentity(ident("fwd_switcher"));
+        ctx.setRemoteIP("127.0.0.1");
+        ctx.setCapability(MysqlCapability.DEFAULT_CAPABILITY);
+        ctx.setAuthenticatedRoles(Collections.singleton("fwd_mapped"));
+        // an ordinary session forwards its session roles
+        Assertions.assertEquals(Collections.singleton("fwd_mapped"),
+                forwardRequestOf(ctx).getCurrentUserIdent().getAuthenticatedRoles());
+
+        ctx.applySessionNarrowing(target, Collections.singleton("fwd_tenant"));
+        TMasterOpRequest narrowed = forwardRequestOf(ctx);
+        Assertions.assertEquals("fwd_target", narrowed.getCurrentUserIdent().getUsername());
+        Assertions.assertFalse(narrowed.getCurrentUserIdent().isSetAuthenticatedRoles());
+        Assertions.assertEquals(Collections.singleton("fwd_tenant"), narrowed.getCurrentRoles());
+        // the identity every metadata request of the session is stamped with
+        Assertions.assertFalse(ctx.getCurrentUserIdentityForRpc().isSetAuthenticatedRoles());
+        ctx.setThreadLocalInfo();
+        try {
+            // the switcher's session role grants perso, the narrowed set does not
+            Assertions.assertFalse(canSelectDb(target, "perso"));
+            Assertions.assertTrue(canSelectDb(target, "test"));
+        } finally {
+            connectContext.setThreadLocalInfo();
+        }
+
+        // the master: a switched request whose identity carries session roles still counts none of them
+        narrowed.getCurrentUserIdent().setAuthenticatedRoles(Collections.singleton("fwd_mapped"));
+        ConnectContext proxy = new ConnectContext();
+        proxy.setCurrentUserIdentityFromRpc(narrowed.getCurrentUserIdent());
+        ConnectProcessor.applyForwardedSessionNarrowing(proxy, narrowed);
+        Assertions.assertTrue(proxy.getAuthenticatedRoles().isEmpty());
+        Assertions.assertFalse(proxy.getCurrentUserIdentityForRpc().isSetAuthenticatedRoles());
+        proxy.setThreadLocalInfo();
+        try {
+            Assertions.assertFalse(canSelectDb(target, "perso"));
+            Assertions.assertTrue(canSelectDb(target, "test"));
+        } finally {
+            connectContext.setThreadLocalInfo();
+        }
+
+        // reverting the switch: the switcher's session roles travel and count again
+        ctx.revertSessionNarrowing();
+        Assertions.assertEquals(Collections.singleton("fwd_mapped"),
+                forwardRequestOf(ctx).getCurrentUserIdent().getAuthenticatedRoles());
+        ctx.setThreadLocalInfo();
+        try {
+            Assertions.assertTrue(canSelectDb(ident("fwd_switcher"), "perso"));
+        } finally {
+            connectContext.setThreadLocalInfo();
+        }
+    }
+
     @Test
     public void testMasterInstallsCarriedNarrowingOnProxySession() throws Exception {
         addUser("bob", true);

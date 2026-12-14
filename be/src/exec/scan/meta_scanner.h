@@ -88,10 +88,10 @@ private:
     // constructing a full Scanner/RuntimeState graph.
     static Status _build_connector_table_function_metadata_request(
             const TMetaScanRange& meta_scan_range, const TUserIdentity& user_identity,
-            TFetchSchemaTableDataRequest* request);
+            const std::set<std::string>& current_roles, TFetchSchemaTableDataRequest* request);
     static Status _build_lance_index_entries_metadata_request(
             const TMetaScanRange& meta_scan_range, const TUserIdentity& user_identity,
-            TFetchSchemaTableDataRequest* request);
+            const std::set<std::string>& current_roles, TFetchSchemaTableDataRequest* request);
     bool _meta_eos;
     TupleId _tuple_id;
     TUserIdentity _user_identity;
@@ -100,6 +100,9 @@ private:
     std::set<std::string> _current_roles;
     // Stamps who is asking (and the narrowing, if any) on a metadata request.
     void _set_session_identity(TMetadataTableRequestParams* params) const;
+    static void _set_session_identity(const TUserIdentity& user_identity,
+                                      const std::set<std::string>& current_roles,
+                                      TMetadataTableRequestParams* params);
     const TupleDescriptor* _tuple_desc = nullptr;
     std::vector<TRow> _batch_data;
     const TScanRange& _scan_range;

@@ -608,6 +608,8 @@ public abstract class ConnectProcessor {
         }
         Set<String> roles = request.getCurrentRoles();
         ctx.setSessionRoleOverride(roles);
+        // the narrowing replaces every role source: no session role restored from the request counts
+        ctx.setAuthenticatedRoles(Collections.emptySet());
         if (request.isSetAuthenticatedUserIdent()) {
             // audit only: the master's row names the account that authenticated the connection
             ctx.setAuthenticatedIdentity(UserIdentity.fromThrift(request.getAuthenticatedUserIdent()));

@@ -64,6 +64,28 @@ public class ShowProcessListCommandTest {
         Assertions.assertEquals(Sets.newHashSet("tenant_a"), narrowed.getCurrentRoles());
     }
 
+    // The session roles a login was granted belong to that account: the request names them for an ordinary
+    // session, never for the target of a switched one, and names them again once the switch is reverted.
+    @Test
+    public void testRequestCarriesSessionRolesOnlyOfTheAccountThatAuthenticated() {
+        ConnectContext ctx = new ConnectContext();
+        ctx.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp("svc", "%"));
+        ctx.setAuthenticatedRoles(Sets.newHashSet("mapped_role"));
+        Assertions.assertEquals(Sets.newHashSet("mapped_role"),
+                ShowProcessListCommand.buildRequest(ctx, false).getCurrentUserIdent().getAuthenticatedRoles());
+
+        ctx.applySessionNarrowing(UserIdentity.createAnalyzedUserIdentWithIp("alice", "%"),
+                Sets.newHashSet("tenant_a"));
+        TShowProcessListRequest narrowed = ShowProcessListCommand.buildRequest(ctx, false);
+        Assertions.assertEquals("alice", narrowed.getCurrentUserIdent().getUsername());
+        Assertions.assertFalse(narrowed.getCurrentUserIdent().isSetAuthenticatedRoles());
+        Assertions.assertEquals(Sets.newHashSet("tenant_a"), narrowed.getCurrentRoles());
+
+        ctx.revertSessionNarrowing();
+        Assertions.assertEquals(Sets.newHashSet("mapped_role"),
+                ShowProcessListCommand.buildRequest(ctx, false).getCurrentUserIdent().getAuthenticatedRoles());
+    }
+
     // SHOW PROCESSLIST merges the rows the other frontends answer with; while the cluster runs two
     // versions those rows have another number of columns, and the result set must stay rectangular.
     @Test
