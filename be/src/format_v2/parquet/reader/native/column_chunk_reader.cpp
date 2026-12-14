@@ -25,6 +25,7 @@
 #include <string.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -45,7 +46,6 @@
 #include "core/data_type_serde/data_type_serde.h"
 #include "core/data_type_serde/parquet_timestamp.h"
 #include "exprs/bloom_filter_func.h"
-#include "exprs/bound_raw_fixed_comparison.h"
 #include "exprs/runtime_filter_expr.h"
 #include "exprs/vbloom_predicate.h"
 #include "exprs/vdirect_in_predicate.h"
@@ -54,6 +54,7 @@
 #include "format_v2/parquet/reader/native/decoder.h"
 #include "format_v2/parquet/reader/native/level_decoder.h"
 #include "format_v2/parquet/reader/native/page_reader.h"
+#include "format_v2/parquet/reader/native/raw_fixed_comparison.h"
 #include "io/fs/buffered_reader.h"
 #include "runtime/runtime_profile.h"
 #include "storage/cache/page_cache.h"
@@ -875,7 +876,7 @@ public:
         for (size_t i = 0; i < _conjuncts.size(); ++i) {
             const auto& expr = *_conjuncts[i];
             BoundPredicate bound;
-            if (auto comparison = BoundRawFixedComparison::bind(expr, _data_type, _column_id)) {
+            if (auto comparison = bind_raw_fixed_comparison(expr, _data_type, _column_id)) {
                 bound = std::move(*comparison);
             } else if (const auto* filter = dynamic_cast<const RuntimeFilterExpr*>(&expr);
                        filter != nullptr && !filter->is_null_aware()) {
@@ -1472,23 +1473,21 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::load_page_data() {
         if (_block_compress_codec != nullptr) {
             Slice compressed_data;
             RETURN_IF_ERROR(_page_reader->get_page_data(compressed_data));
-            std::vector<uint8_t> level_bytes;
+            Slice level_bytes;
             if (header->__isset.data_page_header_v2) {
                 const tparquet::DataPageHeaderV2& header_v2 = header->data_page_header_v2;
                 // uncompressed_size = rl + dl + uncompressed_data_size
                 // compressed_size = rl + dl + compressed_data_size
                 uncompressed_size -= header_v2.repetition_levels_byte_length +
                                      header_v2.definition_levels_byte_length;
-                // copy level bytes (rl + dl) so that we can cache header + levels + uncompressed payload
+                // Keep a view of the levels until the optional cache copy.
                 size_t rl = header_v2.repetition_levels_byte_length;
                 size_t dl = header_v2.definition_levels_byte_length;
                 size_t level_sz = rl + dl;
-                if (prepare_cache_payload && level_sz > 0) {
-                    level_bytes.resize(level_sz);
-                    memcpy(level_bytes.data(), compressed_data.data, level_sz);
-                }
+                const char* level_start = compressed_data.data;
                 // now remove levels from compressed_data for decompression
                 RETURN_IF_ERROR(_get_uncompressed_levels(header_v2, compressed_data));
+                level_bytes = Slice(level_start, level_sz);
             }
             bool is_v2_compressed = header->__isset.data_page_header_v2 &&
                                     (header->data_page_header_v2.is_compressed ||
@@ -1520,24 +1519,21 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::load_page_data() {
 
                 if (prepare_cache_payload) {
                     if (cache_payload_decompressed) {
-                        _insert_page_into_cache(level_bytes, _page_data);
-                        ++_chunk_statistics.page_cache_decompressed_write_counter;
+                        _try_cache_page(level_bytes, _page_data, true);
                     } else if (config::enable_parquet_cache_compressed_pages) {
-                        _insert_page_into_cache(level_bytes, compressed_data);
-                        ++_chunk_statistics.page_cache_compressed_write_counter;
+                        _try_cache_page(level_bytes, compressed_data, false);
                     }
                 }
             } else {
                 // no compression on this page, use the data directly
                 _page_data = Slice(compressed_data.data, compressed_data.size);
                 if (prepare_cache_payload) {
-                    _insert_page_into_cache(level_bytes, _page_data);
-                    _chunk_statistics.page_cache_decompressed_write_counter += 1;
+                    _try_cache_page(level_bytes, _page_data, true);
                 }
             }
         } else {
             // For uncompressed page, we may still need to extract v2 levels
-            std::vector<uint8_t> level_bytes;
+            Slice level_bytes;
             Slice uncompressed_data;
             RETURN_IF_ERROR(_page_reader->get_page_data(uncompressed_data));
             if (header->__isset.data_page_header_v2) {
@@ -1545,18 +1541,15 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::load_page_data() {
                 size_t rl = header_v2.repetition_levels_byte_length;
                 size_t dl = header_v2.definition_levels_byte_length;
                 size_t level_sz = rl + dl;
-                if (prepare_cache_payload && level_sz > 0) {
-                    level_bytes.resize(level_sz);
-                    memcpy(level_bytes.data(), uncompressed_data.data, level_sz);
-                }
+                const char* level_start = uncompressed_data.data;
                 RETURN_IF_ERROR(_get_uncompressed_levels(header_v2, uncompressed_data));
+                level_bytes = Slice(level_start, level_sz);
             }
             // copy page data out
             _page_data = Slice(uncompressed_data.data, uncompressed_data.size);
             // Optionally cache uncompressed data for uncompressed pages
             if (prepare_cache_payload) {
-                _insert_page_into_cache(level_bytes, _page_data);
-                _chunk_statistics.page_cache_decompressed_write_counter += 1;
+                _try_cache_page(level_bytes, _page_data, true);
             }
         }
     }
@@ -1759,24 +1752,21 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::_decode_dict_page() {
             if (_page_read_ctx.enable_parquet_file_page_cache &&
                 !config::disable_storage_page_cache && StoragePageCache::instance() != nullptr &&
                 !_page_reader->header_bytes().empty()) {
-                std::vector<uint8_t> empty_levels; // Dictionary pages don't have levels
                 if (cache_payload_decompressed) {
                     // Cache the decompressed dictionary page
                     // If dict_num == 0, `dict_slice` will be empty
-                    _insert_page_into_cache(empty_levels, dict_slice);
-                    _chunk_statistics.page_cache_decompressed_write_counter += 1;
+                    _try_cache_page({}, dict_slice, true);
                 } else {
                     if (config::enable_parquet_cache_compressed_pages) {
                         DCHECK(!compressed_data.empty());
                         // Cache the compressed dictionary page
-                        _insert_page_into_cache(empty_levels,
-                                                Slice(compressed_data.data, compressed_data.size));
-                        _chunk_statistics.page_cache_compressed_write_counter += 1;
+                        _try_cache_page({}, Slice(compressed_data.data, compressed_data.size),
+                                        false);
                     }
                 }
             }
             // `get_page_data` not called, we should skip the page data
-            // Because `_insert_page_into_cache` will use _page_reader, we should exec `skip_page_data` after `_insert_page_into_cache`
+            // The optional cache copy needs the current page header before it is skipped.
             if (dict_num == 0) {
                 _page_reader->skip_page_data();
             }
@@ -1795,10 +1785,8 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::_decode_dict_page() {
             if (_page_read_ctx.enable_parquet_file_page_cache &&
                 !config::disable_storage_page_cache && StoragePageCache::instance() != nullptr &&
                 !_page_reader->header_bytes().empty()) {
-                std::vector<uint8_t> empty_levels;
                 Slice payload(dict_data.get(), uncompressed_size);
-                _insert_page_into_cache(empty_levels, payload);
-                _chunk_statistics.page_cache_decompressed_write_counter += 1;
+                _try_cache_page({}, payload, true);
             }
         }
     }
@@ -1828,29 +1816,24 @@ void ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::_reserve_decompress_buf(siz
 }
 
 template <bool IN_COLLECTION, bool OFFSET_INDEX>
-void ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::_insert_page_into_cache(
-        const std::vector<uint8_t>& level_bytes, const Slice& payload) {
-    StoragePageCache::CacheKey key =
-            _page_reader->make_page_cache_key(_page_reader->header_start_offset());
-    const std::vector<uint8_t>& header_bytes = _page_reader->header_bytes();
-    size_t total = header_bytes.size() + level_bytes.size() + payload.size;
-    auto page = std::make_unique<DataPage>(total, true, segment_v2::DATA_PAGE);
-    size_t pos = 0;
-    memcpy(page->data() + pos, header_bytes.data(), header_bytes.size());
-    pos += header_bytes.size();
-    if (!level_bytes.empty()) {
-        memcpy(page->data() + pos, level_bytes.data(), level_bytes.size());
-        pos += level_bytes.size();
+void ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::_try_cache_page(const Slice& level_bytes,
+                                                                     const Slice& payload,
+                                                                     bool decompressed) {
+    const auto& header = _page_reader->header_bytes();
+    if (header.empty()) {
+        return;
     }
-    if (payload.size > 0) {
-        memcpy(page->data() + pos, payload.data, payload.size);
-        pos += payload.size;
+    const auto key = _page_reader->make_page_cache_key(_page_reader->header_start_offset());
+    const std::array parts {Slice(header.data(), header.size()), level_bytes, payload};
+    if (!StoragePageCache::instance()->try_insert_data_page_copy(key, parts)) {
+        return;
     }
-    page->reset_size(total);
-    PageCacheHandle handle;
-    StoragePageCache::instance()->insert(key, page.get(), &handle, segment_v2::DATA_PAGE);
-    page.release();
-    _chunk_statistics.page_cache_write_counter += 1;
+    ++_chunk_statistics.page_cache_write_counter;
+    if (decompressed) {
+        ++_chunk_statistics.page_cache_decompressed_write_counter;
+    } else {
+        ++_chunk_statistics.page_cache_compressed_write_counter;
+    }
 }
 
 template <bool IN_COLLECTION, bool OFFSET_INDEX>

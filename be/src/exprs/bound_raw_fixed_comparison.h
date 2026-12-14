@@ -29,25 +29,18 @@
 
 namespace doris {
 
-class VExpr;
 class VectorizedFnCall;
 
 // Owns the comparison after validating its file-local column and logical type.
 class BoundRawFixedComparison {
 public:
-    static std::optional<BoundRawFixedComparison> bind(const VExpr& expr,
+    static std::optional<BoundRawFixedComparison> bind(const VectorizedFnCall& expr,
                                                        const DataTypePtr& data_type, int column_id);
 
     Status execute(const uint8_t* values, size_t num_values, size_t value_width,
                    uint8_t* matches) const;
 
 private:
-    friend class VectorizedFnCall;
-
-    static std::optional<BoundRawFixedComparison> _bind_comparison(const VectorizedFnCall& expr,
-                                                                   const DataTypePtr& data_type,
-                                                                   int column_id);
-
     BoundRawFixedComparison(Field literal, PrimitiveType type, simd::RawComparisonOp op,
                             size_t width)
             : _literal(std::move(literal)), _type(type), _op(op), _width(width) {}
