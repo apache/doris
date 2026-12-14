@@ -26,43 +26,83 @@
 
 namespace doris {
 
-inline bool use_dense_asof_grouping(size_t rows, uint32_t bucket_size, bool has_null_key) {
-    // Limit the two 32-bit bucket arrays to 2 MiB and use the extra scan on large inputs.
+inline bool use_dense_asof_grouping(size_t rows, uint32_t bucket_size) {
+    // Amortize the counting pass and keep the bucket heads within 1 MiB.
     constexpr uint32_t MAX_BUCKETS = 1U << 18;
     constexpr size_t MIN_ROWS = 1U << 18;
-    return rows >= MIN_ROWS && bucket_size <= MAX_BUCKETS && !has_null_key;
+    return rows >= MIN_ROWS && bucket_size <= MAX_BUCKETS;
 }
 
-// The UInt32 direct hash table maps each real key to key - min_key + 1. Its
-// reserved NULL bucket is outside bucket_heads. The caller has ruled out NULL
-// equality keys, so every row other than the mock row has a bucket in this span.
-template <typename IntType, typename ReadValue>
-void group_dense_asof_rows(std::span<const uint32_t> keys, uint32_t min_key,
-                           std::span<const uint32_t> bucket_heads, const uint8_t* time_nulls,
-                           ReadValue read_value, std::vector<AsofIndexGroup<IntType>>& groups,
-                           std::vector<uint32_t>& row_to_group) {
-    std::vector<uint32_t> counts(bucket_heads.size());
-    for (size_t row = 1; row < keys.size(); ++row) {
-        const uint32_t bucket = keys[row] - min_key + 1;
-        counts[bucket] += !time_nulls || !time_nulls[row];
+template <typename Key>
+uint32_t find_asof_group(uint32_t head, const std::vector<AsofKeyLink>& links,
+                         const Key* build_keys, const Key& key) {
+    while (head != 0) {
+        const auto& link = links[head - 1];
+        if (build_keys[link.build_row] == key) {
+            break;
+        }
+        head = link.next;
     }
+    return head;
+}
 
-    std::vector<uint32_t> bucket_to_group(bucket_heads.size());
-    for (uint32_t bucket = 1; bucket < bucket_heads.size(); ++bucket) {
-        if (bucket_heads[bucket] != 0) {
-            bucket_to_group[bucket] = static_cast<uint32_t>(groups.size());
-            groups.emplace_back().entries.reserve(counts[bucket]);
+// The prepared bucket numbers include the mock row at 0. The last head is
+// reserved for NULL equality keys. The extra probe-only miss slot is excluded.
+template <bool DirectMapping, typename Key, typename IntType, typename ReadValue>
+void build_asof_groups(const Key* keys, std::span<const uint32_t> buckets,
+                       std::span<uint32_t> heads, bool keep_null_key, const uint8_t* time_nulls,
+                       ReadValue read_value, std::vector<AsofIndexGroup<IntType>>& groups,
+                       std::vector<AsofKeyLink>& links) {
+    const auto null_bucket = static_cast<uint32_t>(heads.size() - 1);
+    const auto last = static_cast<uint32_t>(buckets.size() - 1);
+    if constexpr (DirectMapping) {
+        if (use_dense_asof_grouping(buckets.size(), null_bucket)) {
+            // Reuse heads as counts before assigning one-based group IDs. Store
+            // count + 1 so a key with only NULL times still has an empty group.
+            for (uint32_t row = 1; row <= last; ++row) {
+                auto& count = heads[buckets[row]];
+                count += (count == 0) + (!time_nulls || !time_nulls[row]);
+            }
+            if (!keep_null_key) {
+                heads[null_bucket] = 0;
+            }
+            for (auto& head : heads) {
+                if (head != 0) {
+                    groups.emplace_back().entries.reserve(head - 1);
+                    head = static_cast<uint32_t>(groups.size());
+                }
+            }
+            for (uint32_t row = last; row != 0; --row) {
+                const auto id = heads[buckets[row]];
+                if (id != 0 && (!time_nulls || !time_nulls[row])) {
+                    groups[id - 1].add_row(read_value(row), row);
+                }
+            }
+            return;
         }
     }
 
-    // Hash build inserts at the head. For example, rows 1 and 5 in the same
-    // bucket are visited as 5 then 1 by both the hash chain and this scan.
-    for (auto row = static_cast<uint32_t>(keys.size() - 1); row != 0; --row) {
-        const uint32_t bucket = keys[row] - min_key + 1;
-        const uint32_t group_id = bucket_to_group[bucket];
-        row_to_group[row] = group_id;
+    // Match the old prepend-and-traverse order, including ties. For example,
+    // rows A1, B2, A3 in one bucket create two groups with A3 before A1.
+    for (uint32_t row = last; row != 0; --row) {
+        const uint32_t bucket = buckets[row];
+        if (!keep_null_key && bucket == null_bucket) {
+            continue;
+        }
+        auto& head = heads[bucket];
+        uint32_t id = head;
+        if constexpr (!DirectMapping) {
+            id = find_asof_group(head, links, keys, keys[row]);
+        }
+        if (id == 0) {
+            if constexpr (!DirectMapping) {
+                links.push_back({row, head});
+            }
+            groups.emplace_back();
+            head = id = static_cast<uint32_t>(groups.size());
+        }
         if (!time_nulls || !time_nulls[row]) {
-            groups[group_id].add_row(read_value(row), row);
+            groups[id - 1].add_row(read_value(row), row);
         }
     }
 }
