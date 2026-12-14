@@ -18,13 +18,28 @@
 #pragma once
 
 #include <span>
+#include <utility>
 
 #include "format/table/deletion_vector.h"
 
 namespace doris {
 
-// The caller validates its format's size limit and supplies the exact frame buffer.
-// The outer Puffin container and the Delta version byte are not part of this frame.
-void encode_portable_deletion_vector_frame(const DeletionVector& rows, std::span<char> frame);
+// Take ownership of the final bitmap. Merging or optimizing runs after measuring it could
+// invalidate the cached size and make Roaring write past the caller's buffer.
+class PortableDeletionVectorEncoder {
+public:
+    explicit PortableDeletionVectorEncoder(DeletionVector&& rows)
+            : _rows(std::move(rows)), _bitmap_size(_rows.getSizeInBytes(true)) {}
+
+    size_t bitmap_size() const { return _bitmap_size; }
+
+    // The caller checks its format's size limit before allocating the frame. Neither the
+    // outer Puffin container nor the Delta version byte is part of the frame.
+    void encode(std::span<char> frame) const;
+
+private:
+    const DeletionVector _rows;
+    const size_t _bitmap_size;
+};
 
 } // namespace doris

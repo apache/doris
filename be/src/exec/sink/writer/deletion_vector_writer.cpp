@@ -26,15 +26,15 @@
 
 namespace doris {
 
-void encode_portable_deletion_vector_frame(const DeletionVector& rows, std::span<char> frame) {
-    DORIS_CHECK_EQ(frame.size(),
-                   rows.getSizeInBytes(true) + ICEBERG_DELETION_VECTOR_BLOB_OVERHEAD_BYTES);
+void PortableDeletionVectorEncoder::encode(std::span<char> frame) const {
+    DORIS_CHECK_EQ(frame.size(), _bitmap_size + ICEBERG_DELETION_VECTOR_BLOB_OVERHEAD_BYTES);
     DORIS_CHECK_LE(frame.size(), static_cast<size_t>(MAX_ICEBERG_DELETION_VECTOR_BYTES));
     const auto length = static_cast<uint32_t>(frame.size() - 8);
     BigEndian::Store32(frame.data(), length);
     constexpr char magic[] = {'\xD1', '\xD3', '\x39', '\x64'};
     memcpy(frame.data() + 4, magic, sizeof(magic));
-    rows.write(frame.data() + 8, true);
+    const auto written = _rows.write(frame.data() + 8, true);
+    DORIS_CHECK_EQ(written, _bitmap_size);
     auto crc = ::crc32(0, reinterpret_cast<const Bytef*>(frame.data() + 4), length);
     BigEndian::Store32(frame.data() + 4 + length, static_cast<uint32_t>(crc));
 }

@@ -660,15 +660,15 @@ Status VIcebergDeleteSink::_write_deletion_vector_files(
             merged_rows |= previous_rows;
         }
 
-        size_t bitmap_size = merged_rows.getSizeInBytes();
         blob.referenced_data_file = data_file_path;
         blob.partition_spec_id = deletion.partition_spec_id;
         blob.partition_data_json = deletion.partition_data_json;
         blob.merged_count = static_cast<int64_t>(merged_rows.cardinality());
+        const PortableDeletionVectorEncoder encoder(std::move(merged_rows));
         RETURN_IF_ERROR(calculate_iceberg_deletion_vector_content_size(
-                bitmap_size, &blob.content_size_in_bytes));
+                encoder.bitmap_size(), &blob.content_size_in_bytes));
         blob.blob_data.resize(static_cast<size_t>(blob.content_size_in_bytes));
-        encode_portable_deletion_vector_frame(merged_rows, blob.blob_data);
+        encoder.encode(blob.blob_data);
         blobs.emplace_back(std::move(blob));
     }
 

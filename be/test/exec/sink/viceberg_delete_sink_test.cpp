@@ -36,7 +36,9 @@
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "exec/common/endian.h"
+#include "exec/sink/writer/deletion_vector_writer.h"
 #include "format/table/deletion_vector.h"
+#include "format/table/iceberg_delete_file_reader_helper.h"
 #include "gen_cpp/DataSinks_types.h"
 #include "gen_cpp/Types_types.h"
 #include "runtime/exec_env.h"
@@ -554,6 +556,28 @@ TEST_F(VIcebergDeleteSinkTest, TestUnsupportedDeleteType) {
     ObjectPool pool;
     Status status = sink->init_properties(&pool);
     ASSERT_FALSE(status.ok());
+}
+
+TEST_F(VIcebergDeleteSinkTest, PortableFrameKeepsMeasuredBitmapAfterSourceReuse) {
+    DeletionVector rows;
+    rows.addRange(12, 10000);
+    rows.add((uint64_t {1} << 32) + 7);
+    const DeletionVector expected = rows;
+    rows.runOptimize();
+    const size_t bitmap_size = rows.getSizeInBytes(true);
+    const PortableDeletionVectorEncoder encoder(std::move(rows));
+
+    // The next data file can reuse the source without changing the measured frame.
+    rows = DeletionVector {};
+    rows.add(uint32_t {42});
+    ASSERT_EQ(bitmap_size, encoder.bitmap_size());
+    std::vector<char> frame(encoder.bitmap_size() + ICEBERG_DELETION_VECTOR_BLOB_OVERHEAD_BYTES);
+    encoder.encode(frame);
+    EXPECT_EQ(frame.size() - 8, BigEndian::Load32(frame.data()));
+    DeletionVector decoded;
+    const auto status = decode_iceberg_deletion_vector_buffer(frame.data(), frame.size(), &decoded);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(expected, decoded);
 }
 
 TEST_F(VIcebergDeleteSinkTest, TestValidateDeletionVectorContentSize) {
