@@ -664,6 +664,26 @@ TEST(VariantPathBuilderTest, StableScalarFastPathPreservesInferenceBoundaries) {
     });
 }
 
+TEST(VariantPathBuilderTest, YearZeroGregorianLeapDayRequiresJsonb) {
+    VariantBatchBuilder source;
+    // Both neighbors fit DATEV2. Append the Gregorian-only leap day last to force promotion.
+    for (int32_t days : {-719470, -719468, -719469}) {
+        auto row = source.begin_row();
+        row.add_date(days);
+        row.finish();
+    }
+    auto values = source.finish_batch();
+    segment_v2::VariantPathBuilder builder(PathInData("d"));
+    ASSERT_TRUE(builder.append(values.value_at(0), 0).ok());
+    ASSERT_TRUE(builder.append(values.value_at(1), 1).ok());
+    ASSERT_EQ(remove_nullable(builder.type())->get_primitive_type(), TYPE_DATEV2);
+    EXPECT_EQ(builder.type()->to_string(*builder.column(), 0), "0000-02-28");
+    EXPECT_EQ(builder.type()->to_string(*builder.column(), 1), "0000-03-01");
+    ASSERT_TRUE(builder.append(values.value_at(2), 2).ok());
+    ASSERT_EQ(remove_nullable(builder.type())->get_primitive_type(), TYPE_JSONB);
+    EXPECT_EQ(builder.type()->to_string(*builder.column(), 2), R"("0000-02-29")");
+}
+
 TEST(VariantPathBuilderTest, StableScalarGuardRetainsDecimalAndAppendFailureFallbacks) {
     VariantBatchBuilder value_builder;
     auto valid_row = value_builder.begin_row();
