@@ -179,6 +179,11 @@ public:
                               ParquetDecodeContext& context, ParquetMaterializationState& state,
                               ColumnSelectVector& select_vector);
 
+    Status materialize_flat_numeric(IColumn& values, const DataTypeSerDe& serde,
+                                    ParquetDecodeContext& context,
+                                    ParquetMaterializationState& state, const uint8_t* nulls,
+                                    size_t num_values, size_t num_nulls);
+
     bool supports_fused_nullable_selection(IColumn& column) const;
 
     Status materialize_fused_nullable_values(MutableColumnPtr& doris_column,
@@ -261,6 +266,7 @@ public:
     Decoder* get_page_decoder() { return _page_decoder; }
 
     void release_decoder_scratch(size_t max_retained_bytes) {
+        _page_reader->release_scratch(max_retained_bytes);
         for (auto& [encoding, decoder] : _decoders) {
             decoder->release_scratch(max_retained_bytes);
         }
@@ -294,7 +300,8 @@ public:
 
     size_t retained_decoder_scratch_bytes() const {
         size_t bytes = _decompress_buf_size + _rep_level_decoder.retained_scratch_bytes() +
-                       _def_level_decoder.retained_scratch_bytes();
+                       _def_level_decoder.retained_scratch_bytes() +
+                       _page_reader->retained_scratch_bytes();
         for (const auto& [encoding, decoder] : _decoders) {
             bytes += decoder->retained_scratch_bytes();
         }
@@ -306,7 +313,7 @@ public:
     size_t active_decoder_scratch_bytes() const {
         // Only the current encoding is active. Old decoder instances retain reusable capacity but
         // must not make the high-water policy treat their last batch as current working memory.
-        return _active_decompress_bytes +
+        return _active_decompress_bytes + _page_reader->active_scratch_bytes() +
                (_page_decoder == nullptr ? 0 : _page_decoder->active_scratch_bytes()) +
                _rep_level_decoder.active_scratch_bytes() +
                _def_level_decoder.active_scratch_bytes() +
@@ -436,6 +443,8 @@ private:
 
     LevelDecoder _rep_level_decoder;
     LevelDecoder _def_level_decoder;
+    // Parsed headers contribute exactly once. This is a complete physical prefix only while
+    // no indexed page has been skipped unverified; otherwise sequential fallback is rejected.
     size_t _chunk_parsed_values = 0;
     // this page remaining rep/def nums
     // if max_rep_level = 0 / max_def_level = 0, this value retail hava value.
@@ -456,6 +465,7 @@ private:
     Slice _v2_def_levels;
     bool _dict_checked = false;
     bool _first_data_page_parsed = false;
+    bool _skipped_unverified_indexed_page = false;
     bool _has_dict = false;
     bool _nested_row_started = false;
     Decoder* _page_decoder = nullptr;

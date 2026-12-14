@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "common/cast_set.h"
+#include "common/logging.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/data_type/data_type.h"
@@ -303,7 +304,7 @@ RemoteDorisFileReader::RemoteDorisFileReader(
           _range(range),
           _file_slot_descs(file_slot_descs),
           _stream_factory(std::move(stream_factory)) {
-    TimezoneUtils::find_cctz_time_zone(TimezoneUtils::default_time_zone, _ctz);
+    DORIS_CHECK(TimezoneUtils::find_cctz_time_zone(TimezoneUtils::default_time_zone, _ctz));
 }
 
 RemoteDorisFileReader::~RemoteDorisFileReader() {
@@ -531,17 +532,17 @@ Status RemoteDorisReader::init(TableReadOptions&& options) {
     if (options.file_slot_descs == nullptr) {
         return Status::InvalidArgument("Remote Doris v2 reader requires file slot descriptors");
     }
-    return TableReader::init(std::move(options));
+    return NativeTableReader::init(std::move(options));
 }
 
 Status RemoteDorisReader::prepare_split(const SplitReadOptions& options) {
     {
-        // Keep protocol validation visible while avoiding overlap with TableReader's own scopes.
+        // Keep protocol validation visible while avoiding overlap with NativeTableReader's own scopes.
         SCOPED_TIMER(_profile.total_timer);
         SCOPED_TIMER(_profile.prepare_split_timer);
         RETURN_IF_ERROR(validate_remote_doris_range(options.current_range));
     }
-    return TableReader::prepare_split(options);
+    return NativeTableReader::prepare_split(options);
 }
 
 Status RemoteDorisReader::create_file_reader(std::unique_ptr<FileReader>* reader) {

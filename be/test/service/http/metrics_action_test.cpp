@@ -29,6 +29,7 @@
 #include "service/http/ev_http_server.h"
 #include "service/http/http_client.h"
 #include "service/http/http_method.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -36,11 +37,6 @@ class MetricsActionTest : public testing::Test {
 public:
     MetricsActionTest() {}
     virtual ~MetricsActionTest() {}
-    void SetUp() override {
-        _old_enable_all_http_auth = config::enable_all_http_auth;
-        config::enable_all_http_auth = false;
-    }
-    void TearDown() override { config::enable_all_http_auth = _old_enable_all_http_auth; }
 
 protected:
     // Serve the registry with MetricsAction and return the body a client gets.
@@ -97,8 +93,11 @@ protected:
     }
 
 private:
-    bool _old_enable_all_http_auth = false;
 };
+
+DORIS_TEST_SUITE_CONFIG(MetricsActionTest) {
+    config::enable_all_http_auth = false;
+}
 
 TEST_F(MetricsActionTest, prometheus_output) {
     MetricRegistry metric_registry("test");

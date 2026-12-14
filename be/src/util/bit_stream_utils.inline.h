@@ -21,6 +21,8 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
+#include <type_traits>
 
 #include "glog/logging.h"
 #include "util/alignment.h"
@@ -135,6 +137,52 @@ bool BitReader::GetValue(int num_bits, T* v) {
     }
     DCHECK_LE(bit_offset_, 64);
     return true;
+}
+
+template <typename T>
+size_t BitReader::GetValues(int num_bits, T* values, size_t num_values) {
+    if constexpr (std::is_same_v<T, uint8_t>) {
+        if (num_bits == 1 && num_values >= 32) {
+            return GetBitValues(num_values, values);
+        }
+    }
+    // Full-width literals are consecutive little-endian integers.
+    if (std::endian::native == std::endian::little && !std::is_same_v<T, bool> &&
+        num_bits == sizeof(T) * 8 && bit_offset_ % 8 == 0) {
+        const int offset = byte_offset_ + bit_offset_ / 8;
+        const size_t count = std::min(num_values, (max_bytes_ - offset) / sizeof(T));
+        memcpy(values, buffer_ + offset, count * sizeof(T));
+        const bool advanced = Advance(static_cast<int64_t>(count) * num_bits);
+        DCHECK(advanced);
+        return count;
+    }
+    size_t decoded = 0;
+    while (decoded < num_values && GetValue(num_bits, values + decoded)) {
+        ++decoded;
+    }
+    return decoded;
+}
+
+inline size_t BitReader::GetBitValues(size_t num_values, uint8_t* values) {
+    const size_t available = static_cast<size_t>(max_bytes_ - byte_offset_) * 8 - bit_offset_;
+    num_values = std::min(num_values, available);
+    const size_t prefix = std::min(num_values, static_cast<size_t>((8 - bit_offset_ % 8) % 8));
+    for (size_t i = 0; i < prefix; ++i) {
+        const bool result = GetValue(1, values + i);
+        DCHECK(result);
+    }
+    if (prefix == num_values) {
+        return prefix;
+    }
+
+    const int offset = byte_offset_ + bit_offset_ / 8;
+    const auto decoded = BitPacking::UnpackValues<uint8_t, 1>(buffer_ + offset, max_bytes_ - offset,
+                                                              num_values - prefix, values + prefix)
+                                 .second;
+    // Advance by the consumed bits, since the last output may end inside a byte.
+    const bool advanced = Advance(decoded);
+    DCHECK(advanced);
+    return prefix + decoded;
 }
 
 inline void BitReader::Rewind(int num_bits) {

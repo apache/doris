@@ -244,37 +244,48 @@ Status ColumnSelectVector::init(const std::vector<uint16_t>& run_length_null_map
 
     if (_has_filter) {
         _data_map.resize(num_values);
+        const auto* filter = filter_map->filter_map_data();
+        size_t num_read = 0;
+        if (skipped_indices == nullptr) {
+            DCHECK_LE(filter_map_index + num_values, filter_map->filter_map_size());
+        }
         for (const auto run_length : run_length_null_map) {
-            if (is_null) {
-                _num_nulls += run_length;
+            _num_nulls += is_null ? run_length : 0;
+            auto* run_data = _data_map.data() + map_index;
+            if (skipped_indices == nullptr) {
+                // A definition-level run has constant nullness, so its filter bytes can produce
+                // the final read types without initializing and rescanning the data map.
+                const auto null_bit = static_cast<uint8_t>(is_null);
                 for (size_t i = 0; i < run_length; ++i) {
-                    _data_map[map_index++] = FILTERED_NULL;
+                    const bool keep = filter[filter_map_index + map_index + i] != 0;
+                    run_data[i] = static_cast<DataReadType>(null_bit +
+                                                            (keep ? CONTENT : FILTERED_CONTENT));
+                    num_read += keep;
                 }
             } else {
-                for (size_t i = 0; i < run_length; ++i) {
-                    _data_map[map_index++] = FILTERED_CONTENT;
-                }
+                std::fill_n(run_data, run_length, is_null ? FILTERED_NULL : FILTERED_CONTENT);
             }
+            map_index += run_length;
             is_null = !is_null;
         }
 
-        size_t num_read = 0;
-        size_t source_index = 0;
-        size_t valid_count = 0;
-        while (valid_count < num_values) {
-            DCHECK_LT(filter_map_index + source_index, filter_map->filter_map_size());
-            if (skipped_indices != nullptr &&
-                skipped_indices->contains(filter_map_index + source_index)) {
+        if (skipped_indices != nullptr) {
+            size_t source_index = 0;
+            size_t valid_count = 0;
+            while (valid_count < num_values) {
+                DCHECK_LT(filter_map_index + source_index, filter_map->filter_map_size());
+                if (skipped_indices->contains(filter_map_index + source_index)) {
+                    ++source_index;
+                    continue;
+                }
+                if (filter[filter_map_index + source_index] != 0) {
+                    _data_map[valid_count] =
+                            _data_map[valid_count] == FILTERED_NULL ? NULL_DATA : CONTENT;
+                    ++num_read;
+                }
+                ++valid_count;
                 ++source_index;
-                continue;
             }
-            if (filter_map->filter_map_data()[filter_map_index + source_index] != 0) {
-                _data_map[valid_count] =
-                        _data_map[valid_count] == FILTERED_NULL ? NULL_DATA : CONTENT;
-                ++num_read;
-            }
-            ++valid_count;
-            ++source_index;
         }
         _num_filtered = num_values - num_read;
 

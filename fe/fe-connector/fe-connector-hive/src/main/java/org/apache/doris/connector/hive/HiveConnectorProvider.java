@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.hive;
 
+import org.apache.doris.connector.metastore.spi.MetaStoreProviders;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorProvider;
@@ -84,10 +85,14 @@ public class HiveConnectorProvider implements ConnectorProvider {
 
     @Override
     public ConnectorSecuritySurface securitySurface() {
-        // Every key the HMS client may take its thrift endpoint from: hive.metastore.uris, its documented alias
+        // Every key the HMS client may take its endpoint from: hive.metastore.uris, its documented alias
         // uri, and Hive 3's metastore.thrift.uris, which the client reads first. The engine's SSRF gate rejects
-        // an intranet target there at CREATE / ALTER CATALOG.
+        // an intranet target there at CREATE / ALTER CATALOG, including both DLF endpoint spellings.
+        // Credential aliases come from the metastore binder; keytab paths are not secret values.
         return ConnectorSecuritySurface.ofSsrfEndpoints(HiveCatalogProperties.HIVE_METASTORE_URIS,
-                HiveCatalogProperties.URI, HiveCatalogProperties.METASTORE_THRIFT_URIS);
+                HiveCatalogProperties.URI, HiveCatalogProperties.METASTORE_THRIFT_URIS)
+                // The DLF SDK accepts bare hosts and connects to them over HTTPS.
+                .withSsrfEndpoints(443, "dlf.endpoint", "dlf.catalog.endpoint")
+                .withSensitiveKeys(MetaStoreProviders.sensitivePropertyKeys());
     }
 }

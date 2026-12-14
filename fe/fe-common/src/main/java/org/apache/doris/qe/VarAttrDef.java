@@ -21,6 +21,7 @@ import org.apache.doris.common.VariableAnnotation;
 
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
+import java.util.Locale;
 
 /**
  * Variable attribute definitions for session and global variables.
@@ -38,6 +39,29 @@ public class VarAttrDef {
     // Variables with this flag can not be seen with `SHOW VARIABLES` statement.
     public static final int INVISIBLE = 16;
 
+    /**
+     * Case normalization applied when assigning a String variable.
+     */
+    public enum StringCase {
+        NONE,
+        LOWER,
+        UPPER
+    }
+
+    public static String normalizeString(StringCase stringCase, String value) {
+        if (value == null || stringCase == null) {
+            return value;
+        }
+        switch (stringCase) {
+            case LOWER:
+                return value.toLowerCase(Locale.ROOT);
+            case UPPER:
+                return value.toUpperCase(Locale.ROOT);
+            default:
+                return value;
+        }
+    }
+
     @Retention(RetentionPolicy.RUNTIME)
     public @interface VarAttr {
         // Name in show variables and set statement;
@@ -47,18 +71,24 @@ public class VarAttrDef {
 
         int flag() default 0;
 
-        // TODO(zhaochun): min and max is not used.
-        String minValue() default "0";
+        // Empty bounds preserve variables with documented negative sentinels.
+        String minValue() default "";
 
-        String maxValue() default "0";
+        String maxValue() default "";
 
         // the function name that check the VarAttr before setting it to sessionVariable
-        // only support check function: 0 argument and 0 return value, if an error occurs, throw an exception.
-        // the checker function should be: public void checker(String value), value is the input string.
+        // The checker takes a String and returns void; it throws an exception for invalid input.
+        // Statement-only checkers are resolved on the field's declaring class and can be static.
         String checker() default "";
+
+        // Check new SET inputs only. Replay and historical restoration apply the accepted value.
+        boolean checkerOnSetOnly() default false;
 
         // could specify the setter method for a variable, not depend on reflect mechanism
         String setter() default "";
+
+        // Case normalization applied when storing a String variable.
+        StringCase stringCase() default StringCase.NONE;
 
         // Set to true if the variables need to be forwarded along with forward statement.
         boolean needForward() default false;

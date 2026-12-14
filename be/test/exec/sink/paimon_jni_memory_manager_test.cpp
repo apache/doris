@@ -21,6 +21,7 @@
 #include "runtime/exec_env.h"
 #include "runtime/query_context.h"
 #include "runtime/runtime_state.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -30,10 +31,7 @@ TEST(PaimonJniMemoryManagerTest, DivideQueryBudgetBySinkPipelineTaskCount) {
     constexpr int64_t CONFIGURED_LIMIT = 512L * 1024 * 1024;
     constexpr int SINK_PIPELINE_TASKS = 4;
 
-    const int64_t old_configured_limit = config::paimon_jni_writer_memory_pool_limit_bytes;
-    Defer restore_config {
-            [&] { config::paimon_jni_writer_memory_pool_limit_bytes = old_configured_limit; }};
-    config::paimon_jni_writer_memory_pool_limit_bytes = CONFIGURED_LIMIT;
+    test::set_config(config::paimon_jni_writer_memory_pool_limit_bytes, CONFIGURED_LIMIT);
 
     TUniqueId query_id;
     query_id.hi = 1;

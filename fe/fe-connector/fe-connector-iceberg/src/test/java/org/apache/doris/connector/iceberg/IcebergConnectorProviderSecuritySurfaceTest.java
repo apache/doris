@@ -23,6 +23,8 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 
 /**
  * Pins the Iceberg connector's driver_url declaration: the engine's operator gate checks this key, but
@@ -37,6 +39,24 @@ public class IcebergConnectorProviderSecuritySurfaceTest {
         Assertions.assertEquals(Collections.singletonList("iceberg.jdbc.driver_url"),
                 surface.jdbcDriverUrlKeys());
         Assertions.assertEquals("iceberg.catalog.type", surface.jdbcDriverUrlFlavorKey());
-        Assertions.assertTrue(surface.ssrfEndpointKeys().isEmpty());
+        Assertions.assertEquals(List.of("kms.endpoint", "hive.metastore.uris", "uri", "metastore.thrift.uris",
+                "dlf.endpoint", "dlf.catalog.endpoint"), surface.ssrfEndpointKeys());
+        Assertions.assertEquals(Map.of("dlf.endpoint", 443, "dlf.catalog.endpoint", 443),
+                surface.ssrfEndpointDefaultPorts());
+    }
+
+    @Test
+    public void declaresTheSecretsOfEveryMetastoreFlavor() {
+        // iceberg.jdbc.password was printed in clear by SHOW CREATE CATALOG before it was declared here:
+        // fe-core's own list does not know it.
+        ConnectorSecuritySurface surface = new IcebergConnectorProvider().securitySurface();
+        for (String key : new String[] {"iceberg.jdbc.password", "iceberg.rest.oauth2.token",
+                "iceberg.rest.oauth2.credential", "aws.glue.session-token", "dlf.secret_key"}) {
+            Assertions.assertTrue(surface.sensitiveKeys().contains(key), key + " missing from "
+                    + surface.sensitiveKeys());
+        }
+        Assertions.assertFalse(surface.sensitiveKeys().contains("hadoop.kerberos.keytab"),
+                "a keytab is a path, not a secret");
+        Assertions.assertFalse(surface.sensitiveKeys().contains("iceberg.jdbc.user"));
     }
 }

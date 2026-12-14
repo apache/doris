@@ -29,6 +29,7 @@ import org.apache.doris.thrift.TExternalScanRange;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRange;
 import org.apache.doris.thrift.TFileScanRangeParams;
+import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TScanRange;
 import org.apache.doris.thrift.TScanRangeLocation;
 import org.apache.doris.thrift.TScanRangeLocations;
@@ -49,6 +50,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
@@ -92,6 +94,119 @@ class SplitProducerTest {
                 group.execute(task);
             }
         };
+    }
+
+    @Test
+    void producingThenWaitingDoesNotKeepResubmitting() throws Exception {
+        Fixture fixture = new Fixture(1, 3);
+        ManualExecutor executor = new ManualExecutor();
+        CompletableFuture<Void> dependency = new CompletableFuture<>();
+        RecordingSource source = new RecordingSource(1, 0, 2) {
+            private boolean first = true;
+            private boolean paused;
+
+            @Override
+            public CompletableFuture<Void> isBlocked() {
+                return paused ? dependency : null;
+            }
+
+            @Override
+            public List<Split> getNextBatch() throws IOException {
+                paused = first;
+                first = false;
+                return super.getNextBatch();
+            }
+        };
+        fixture.start(executor, source, () -> 0L);
+        executor.runUntilIdle();
+        Assertions.assertEquals(1, fixture.assignment.getAssignedSplits(fixture.backend).size());
+        Assertions.assertEquals(0, fixture.completions.get());
+        dependency.complete(null);
+        executor.runUntilIdle();
+        Assertions.assertEquals(Arrays.asList(0L, 2L), identities(fixture.source().getNextBatch(2)));
+        Assertions.assertEquals(1, fixture.completions.get());
+    }
+
+    @Test
+    void asynchronousMetadataWaitReleasesWorkerAndResumesOnCompletion() throws Exception {
+        Fixture fixture = new Fixture(1, 3);
+        ManualExecutor executor = new ManualExecutor();
+        CompletableFuture<Void> dependency = new CompletableFuture<>();
+        RecordingSource source = new RecordingSource(1, 0) {
+            private boolean awaiting = true;
+
+            @Override
+            public CompletableFuture<Void> isBlocked() {
+                return awaiting ? dependency : null;
+            }
+
+            @Override
+            public List<Split> getNextBatch() throws IOException {
+                awaiting = false;
+                return super.getNextBatch();
+            }
+        };
+        fixture.start(executor, source);
+        executor.runUntilIdle();
+        Assertions.assertEquals(0, fixture.completions.get());
+        Assertions.assertTrue(fixture.assignment.getAssignedSplits(fixture.backend).isEmpty());
+        dependency.complete(null);
+        executor.runUntilIdle();
+        Assertions.assertEquals(Collections.singletonList(0L), identities(fixture.source().getNextBatch(1)));
+        Assertions.assertEquals(1, fixture.completions.get());
+    }
+
+    @Test
+    void metadataCompletionRacingEmptyReadDoesNotBecomeEndOfInput() throws Exception {
+        Fixture fixture = new Fixture(1, 3);
+        ManualExecutor executor = new ManualExecutor();
+        RecordingSource source = new RecordingSource(1, 0) {
+            private final CompletableFuture<Void> dependency = new CompletableFuture<>();
+            private CompletableFuture<Void> blocked;
+            private boolean first = true;
+
+            @Override
+            public CompletableFuture<Void> isBlocked() {
+                return blocked;
+            }
+
+            @Override
+            public List<Split> getNextBatch() throws IOException {
+                if (first) {
+                    first = false;
+                    blocked = dependency;
+                    dependency.complete(null);
+                    return Collections.emptyList();
+                }
+                blocked = null;
+                return super.getNextBatch();
+            }
+        };
+        fixture.start(executor, source);
+        executor.runUntilIdle();
+        Assertions.assertEquals(Collections.singletonList(0L), identities(fixture.source().getNextBatch(1)));
+        Assertions.assertEquals(1, fixture.completions.get());
+    }
+
+    @Test
+    void metadataFailureWakesProducerAndReachesConsumer() throws Exception {
+        Fixture fixture = new Fixture(1, 3);
+        ManualExecutor executor = new ManualExecutor();
+        CompletableFuture<Void> dependency = new CompletableFuture<>();
+        RecordingSource source = new RecordingSource(1, 0) {
+            @Override
+            public CompletableFuture<Void> isBlocked() {
+                return dependency;
+            }
+        };
+        fixture.start(executor, source);
+        executor.runUntilIdle();
+        dependency.completeExceptionally(new IllegalStateException("metadata failed"));
+        executor.runUntilIdle();
+        Assertions.assertTrue(Assertions.assertThrows(UserException.class,
+                () -> fixture.source().getNextBatch(1)).getMessage().contains("metadata failed"));
+        Assertions.assertEquals(1, source.closeCalls.get());
+        Assertions.assertEquals(1, fixture.completions.get());
     }
 
     @Test
@@ -849,8 +964,17 @@ class SplitProducerTest {
 
     private static List<Long> drain(SplitSource source, int batchSize) throws Exception {
         List<Long> result = new ArrayList<>();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         while (true) {
-            List<TScanRangeLocations> batch = source.getNextBatch(batchSize);
+            Assertions.assertTrue(System.nanoTime() < deadline, "Split production must reach EOF");
+            List<TScanRangeLocations> batch;
+            try {
+                batch = source.getNextBatch(batchSize);
+            } catch (SplitSource.SplitPendingException pending) {
+                // A long-poll timeout is INCOMPLETE on the real RPC path, not EOF or producer failure.
+                // Keep the same bounded drain deadline so a stalled producer still fails the test.
+                continue;
+            }
             Assertions.assertTrue(batch.size() <= batchSize);
             if (batch.isEmpty()) {
                 return result;
@@ -945,12 +1069,14 @@ class SplitProducerTest {
             });
             assignment = new SplitAssignment(policy, generator, (be, properties, split, keys, admission) -> {
                 conversions.merge(split.getStart(), 1, Integer::sum);
+                // Wire-size validation requires the same complete location as a real backend assignment.
                 TFileScanRange range = new TFileScanRange().setParams(new TFileScanRangeParams())
                         .setRanges(Collections.singletonList(new TFileRangeDesc()));
                 return new TScanRangeLocations().setScanRange(new TScanRange().setExtScanRange(
                         new TExternalScanRange().setFileScanRange(range)))
                         .setLocations(Collections.singletonList(
-                                new TScanRangeLocation().setBackendId(split.getStart())));
+                                new TScanRangeLocation().setBackendId(split.getStart())
+                                        .setServer(new TNetworkAddress("127.0.0.1", 9050))));
             }, Collections.emptyMap(), Collections.emptyList(), true, batchSize, queueCapacity);
         }
 

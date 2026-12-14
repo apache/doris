@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.metastore.spi.MetaStoreProviders;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorProvider;
@@ -25,6 +26,7 @@ import org.apache.doris.connector.spi.DorisConnectorException;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -90,6 +92,14 @@ public class IcebergConnectorProvider implements ConnectorProvider {
     public ConnectorSecuritySurface securitySurface() {
         // iceberg.jdbc.driver_url is a jar the connector loads, but only live on a jdbc-flavored catalog
         // (iceberg.catalog.type = jdbc); on a REST/HMS/... catalog it is dead config the gate must not touch.
-        return ConnectorSecuritySurface.ofJdbcDriverUrls("iceberg.catalog.type", "iceberg.jdbc.driver_url");
+        // Keep secret masking and JDBC restrictions when REST decryption adds a KMS endpoint check.
+        return ConnectorSecuritySurface.ofJdbcDriverUrls("iceberg.catalog.type", "iceberg.jdbc.driver_url")
+                .withSensitiveKeys(MetaStoreProviders.sensitivePropertyKeys())
+                // Protect inline SDK credentials even when the additional name-pattern rule is disabled.
+                .withSensitiveKeys(List.of("gcp.auth.credentials-json", "gcs.oauth2.token",
+                        "gcs.encryption-key", "gcs.decryption-key"))
+                // Standalone DLF proxies open HMS clients too; Hive's surface only covers HMS catalogs.
+                .withSsrfEndpoints("kms.endpoint", "hive.metastore.uris", "uri", "metastore.thrift.uris")
+                .withSsrfEndpoints(443, "dlf.endpoint", "dlf.catalog.endpoint");
     }
 }

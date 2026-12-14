@@ -1156,4 +1156,20 @@ public class ExprToSqlTest {
         DateLiteral expr = new DateLiteral(2024, 1, 1, 0, 0, 0, 500000, ScalarType.createDatetimeV2Type(1));
         Assertions.assertEquals("'2024-01-01 00:00:00.5'", expr.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE));
     }
+
+    @Test
+    public void testFunctionCallExprForJsonPreservesUffff() {
+        FunctionCallExpr expr = new FunctionCallExpr("json_quote", Collections.emptyList(), true);
+        Assertions.assertEquals("a\uFFFF\\\"b\\/c\\n", expr.forJSON("a\uFFFF\"b/c\n"));
+        Assertions.assertEquals("\uFFFFabc", expr.forJSON("\uFFFFabc"));
+        Assertions.assertEquals("abc\uFFFF", expr.forJSON("abc\uFFFF"));
+    }
+
+    @Test
+    public void testJsonQuoteExprToSqlPreservesUffff() {
+        FunctionCallExpr expr = new FunctionCallExpr(
+                "json_quote", Collections.singletonList(new StringLiteral("a\uFFFFb/c")), true);
+        Assertions.assertEquals("json_quote('a\uFFFFb\\/c')",
+                expr.accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE));
+    }
 }

@@ -22,7 +22,9 @@
 
 #include "core/block/materialize_block.h"
 #include "core/column/column_map.h"
+#include "format/arrow/arrow_utils.h"
 #include "format/table/iceberg/schema.h"
+#include "format/table/iceberg/spatial_parquet_schema.h"
 #include "format/transformer/viceberg_parquet_writer.h"
 #include "format/transformer/vorc_transformer.h"
 #include "format/transformer/vparquet_writer.h"
@@ -58,7 +60,7 @@ bool contains_nanosecond_timestamp(const iceberg::Type& type) {
 } // namespace
 
 VIcebergPartitionWriter::VIcebergPartitionWriter(
-        const TDataSink& t_sink, std::vector<std::string> partition_values,
+        const TDataSink& t_sink, std::vector<std::optional<std::string>> partition_values,
         const VExprContextSPtrs& write_output_expr_ctxs, const iceberg::Schema& schema,
         const std::string* iceberg_schema_json, std::vector<std::string> write_column_names,
         WriteInfo write_info, std::string file_name, int file_name_index,
@@ -88,31 +90,31 @@ VIcebergPartitionWriter::VIcebergPartitionWriter(
 Status VIcebergPartitionWriter::open(RuntimeState* state, RuntimeProfile* profile,
                                      const RowDescriptor* row_desc) {
     _state = state;
+    // Reject projjson references before creating a file: closing an empty S3 writer uploads a
+    // zero-byte object, and the async sink can report the write error before outer close deletes it.
+    if (_file_format_type == TFileFormatType::FORMAT_PARQUET) {
+        RETURN_DORIS_STATUS_IF_ERROR(validate_iceberg_spatial_crs_for_write(_schema.root_struct()));
+    }
     io::FSPropertiesRef fs_properties(_write_info.file_type);
     fs_properties.properties = &_hadoop_conf;
     if (!_write_info.broker_addresses.empty()) {
         fs_properties.broker_addresses = &(_write_info.broker_addresses);
     }
-    _path = fmt::format("{}/{}", _write_info.write_path, _get_target_file_name());
+    _path = _write_info.location.write_path(_get_target_file_name());
     io::FileDescription file_description = {.path = _path, .fs_name {}};
     _fs = DORIS_TRY(FileFactory::create_fs(fs_properties, file_description));
     io::FileWriterOptions file_writer_options = {.used_by_s3_committer = false};
-    RETURN_IF_ERROR(_fs->create_file(file_description.path, &_file_writer, &file_writer_options));
 
     Status open_status;
     switch (_file_format_type) {
     case TFileFormatType::FORMAT_PARQUET: {
-        auto parquet_compression_type =
-                ParquetBuildHelper::to_parquet_compression_type(_compress_type);
-        if (!parquet_compression_type.has_value()) {
-            // The target file is already created, so let the shared cleanup below remove it
-            // instead of returning early.
-            open_status = parquet_compression_type.error();
-            break;
-        }
+        TParquetCompressionType::type parquet_compression_type =
+                DORIS_TRY(ParquetBuildHelper::to_parquet_compression_type(_compress_type));
+        RETURN_IF_ERROR(
+                _fs->create_file(file_description.path, &_file_writer, &file_writer_options));
         // Parquet 1.0 coerces Arrow nanoseconds to microseconds, including nested fields.
         ParquetFileOptions parquet_options = {
-                .compression_type = parquet_compression_type.value(),
+                .compression_type = parquet_compression_type,
                 .parquet_version = contains_nanosecond_timestamp(_schema.root_struct())
                                            ? TParquetVersion::PARQUET_2_LATEST
                                            : TParquetVersion::PARQUET_1_0,
@@ -125,6 +127,8 @@ Status VIcebergPartitionWriter::open(RuntimeState* state, RuntimeProfile* profil
         break;
     }
     case TFileFormatType::FORMAT_ORC: {
+        RETURN_IF_ERROR(
+                _fs->create_file(file_description.path, &_file_writer, &file_writer_options));
         _file_format_transformer = std::make_unique<VOrcTransformer>(
                 state, _file_writer.get(), _write_output_expr_ctxs, "", _write_column_names, false,
                 _compress_type, &_schema, _fs, _nan_count_field_ids);
@@ -154,6 +158,12 @@ void VIcebergPartitionWriter::_defer_file_cleanup() {
     // particular, a failed close may leave an asynchronous upload running, and the object must not
     // be visible after the rollback has completed.
     _file_format_transformer.reset();
+    // Stream destruction normally closes the writer. Unsupported compression has no stream;
+    // a failed close may leave pending work, and ASYNC_CLOSING requires a blocking wait.
+    // A failed close without a created writer still uses the outer cleanup callback.
+    if (_file_writer != nullptr && _file_writer->state() != io::FileWriter::State::CLOSED) {
+        WARN_IF_ERROR(_file_writer->close(), fmt::format("failed to close Iceberg file {}", _path));
+    }
     _file_writer.reset();
     if (_closed_file_callback) {
         _closed_file_callback(_fs, _path);
@@ -210,13 +220,22 @@ Status VIcebergPartitionWriter::_build_iceberg_commit_data(TIcebergCommitData* c
     DCHECK(commit_data != nullptr);
     DCHECK(_file_format_transformer != nullptr);
 
-    commit_data->__set_file_path(
-            fmt::format("{}/{}", _write_info.original_write_path, _get_target_file_name()));
+    commit_data->__set_file_path(_write_info.location.commit_path(_get_target_file_name()));
     commit_data->__set_row_count(_row_count);
     commit_data->__set_affected_rows(_row_count);
     commit_data->__set_file_size(_file_format_transformer->written_len());
     commit_data->__set_file_content(TFileContent::DATA);
-    commit_data->__set_partition_values(_partition_values);
+    std::vector<std::string> partition_values;
+    std::vector<bool> partition_values_is_null;
+    partition_values.reserve(_partition_values.size());
+    partition_values_is_null.reserve(_partition_values.size());
+    for (const auto& value : _partition_values) {
+        // Keep the legacy token for older FEs; the bitmap preserves literal "null" for new FEs.
+        partition_values.emplace_back(value.value_or("null"));
+        partition_values_is_null.emplace_back(!value.has_value());
+    }
+    commit_data->__set_partition_values(partition_values);
+    commit_data->__set_partition_values_is_null(partition_values_is_null);
     // Split offsets describe the physical file, even when the table disables all column metrics.
     if (_file_format_type == TFileFormatType::FORMAT_PARQUET) {
         std::vector<int64_t> offsets;

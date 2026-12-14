@@ -25,8 +25,10 @@ import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.UserException;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mtmv.BaseColInfo;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.mtmv.MTMVPlanUtil;
@@ -34,6 +36,7 @@ import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mtmv.ivm.IvmDryRunLimit;
 import org.apache.doris.mtmv.ivm.IvmIncrRefreshManager;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
+import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
@@ -49,6 +52,7 @@ import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.resource.computegroup.ComputeGroupBindingUtil;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Strings;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 
@@ -92,9 +96,21 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
         refreshMTMVInfo.analyze(ctx);
         if (dryRun) {
+            checkDryRunReadPrivilege(ctx);
             dryRunRefresh(ctx, executor);
         } else {
             Env.getCurrentEnv().getMtmvService().refreshMTMV(refreshMTMVInfo);
+        }
+    }
+
+    private void checkDryRunReadPrivilege(ConnectContext ctx) throws AnalysisException {
+        String db = refreshMTMVInfo.getMvName().getDb();
+        String tbl = refreshMTMVInfo.getMvName().getTbl();
+        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx,
+                InternalCatalog.INTERNAL_CATALOG_NAME, db, tbl, PrivPredicate.SELECT)) {
+            String message = ErrorCode.ERR_TABLEACCESS_DENIED_ERROR.formatErrorMsg("SELECT",
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(), db + ": " + tbl);
+            throw new AnalysisException(message);
         }
     }
 
@@ -147,23 +163,38 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
     }
 
     /**
-     * The internal context the dry run plans and executes its delta query on. Like the refresh
-     * contexts of MTMVTask, it is bound to the compute group the MV declares, which is re-checked
-     * because it can have been dropped since CREATE / ALTER, so the delta runs, and its workload
-     * group is looked up, in the group every refresh of that MV runs in. An MV that declares none
-     * keeps the existing resolution.
+     * The internal context the dry run plans and executes its delta query on. It is bound to the
+     * compute group a manual REFRESH of the MV from this session runs in, so the delta runs, and its
+     * workload group is looked up, in that group: the group the MV declares, which is re-checked
+     * because it can have been dropped since CREATE / ALTER, or else the group of this session.
      */
     @VisibleForTesting
     ConnectContext createDryRunConnectContext(MTMV mtmv) throws UserException {
-        ConnectContext internalCtx = MTMVPlanUtil.createMTMVContext(
-                mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK);
         // Read once, so the group that is checked is the group that is bound.
         Optional<String> declaredComputeGroup = mtmv.getComputeGroup();
-        // A no-op outside cloud mode.
-        declaredComputeGroup.ifPresent(internalCtx::setCloudCluster);
+        ConnectContext internalCtx = createRefreshContext(mtmv, declaredComputeGroup);
+        // Like MTMVTask, only a declared group is re-checked: the MV never chose the session's group.
         ComputeGroupBindingUtil.checkComputeGroupBeforeTask(internalCtx.getCurrentUserIdentity(),
                 declaredComputeGroup.orElse(null));
         return internalCtx;
+    }
+
+    /**
+     * An internal context (admin identity, MV session variables) bound the way MTMVTask binds the
+     * contexts of a manual refresh: to the group the MV declares, else to the session's group, which
+     * MTMVJobManager#refreshMTMV hands such a refresh. Left unbound when there is neither, so the
+     * implicit resolution applies. The session's group is read first, while this session is still
+     * the thread-local context that the internal context replaces.
+     */
+    private static ConnectContext createRefreshContext(MTMV mtmv, Optional<String> declaredComputeGroup) {
+        String sessionComputeGroup = MTMVPlanUtil.getSessionComputeGroup();
+        ConnectContext ctx = MTMVPlanUtil.createMTMVContext(mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK);
+        String computeGroup = declaredComputeGroup.orElse(sessionComputeGroup);
+        if (!Strings.isNullOrEmpty(computeGroup)) {
+            // A no-op outside cloud mode.
+            ctx.setCloudCluster(computeGroup);
+        }
+        return ctx;
     }
 
     @VisibleForTesting
@@ -199,12 +230,9 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
     }
 
     protected ConnectContext createExplainConnectContext(MTMV mtmv) {
-        ConnectContext explainCtx = MTMVPlanUtil.createMTMVContext(
-                mtmv, MTMVPlanUtil.DISABLE_RULES_WHEN_RUN_MTMV_TASK);
-        // Plan, and pick backends, in the group the MV declares, as MTMVTask does for its planning
-        // context. Nothing is executed here, so the group is not re-checked.
-        mtmv.getComputeGroup().ifPresent(explainCtx::setCloudCluster);
-        return explainCtx;
+        // Plan, and pick backends, in the group a manual REFRESH from this session runs in, as MTMVTask
+        // does for its planning context. Nothing is executed here, so the group is not re-checked.
+        return createRefreshContext(mtmv, mtmv.getComputeGroup());
     }
 
     protected LogicalPlan createRefreshCommand(MTMV mtmv, StatementContext statementContext) throws Exception {
@@ -221,7 +249,7 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
                 return createIvmIncrRefreshManager().buildInsertCommand(mtmv);
             case COMPLETE:
                 if (mtmv.isIvm()) {
-                    statementContext.setIvmRewriteContext(Optional.of(IvmRewriteContext.fullExplain(mtmv)));
+                    statementContext.setIvmRewriteContext(Optional.of(IvmRewriteContext.completeExplain(mtmv)));
                 }
                 statementContext.setExcludedTriggerTables(mtmv.getExcludedTriggerTables());
                 return UpdateMvByPartitionCommand.from(

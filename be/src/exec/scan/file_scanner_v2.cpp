@@ -59,6 +59,8 @@
 #include "format_v2/jni/jdbc_reader.h"
 #include "format_v2/jni/max_compute_jni_reader.h"
 #include "format_v2/jni/trino_connector_jni_reader.h"
+#include "format_v2/native_table_reader.h"
+#include "format_v2/predicate_snapshot.h"
 #include "format_v2/table/adbc_reader.h"
 #include "format_v2/table/es_reader.h"
 #include "format_v2/table/fluss_hybrid_reader.h"
@@ -66,10 +68,11 @@
 #include "format_v2/table/hudi_reader.h"
 #include "format_v2/table/iceberg_position_delete_sys_table_reader.h"
 #include "format_v2/table/iceberg_reader.h"
+#include "format_v2/table/lance_reader.h"
 #include "format_v2/table/load_reader.h"
+#include "format_v2/table/mongodb_reader.h"
 #include "format_v2/table/paimon_reader.h"
 #include "format_v2/table/remote_doris_reader.h"
-#include "format_v2/table_reader.h"
 #include "format_v2/wal/wal_table_reader.h"
 #include "io/cache/block_file_cache_profile.h"
 #include "io/fs/file_meta_cache.h"
@@ -88,9 +91,6 @@ const std::string FileScannerV2::FileReadBytesProfile = "FileReadBytes";
 const std::string FileScannerV2::FileReadTimeProfile = "FileReadTime";
 
 namespace {
-
-constexpr int kIcebergPositionDeleteContent = 1;
-constexpr int kIcebergDeletionVectorContent = 3;
 
 std::string table_format_name(const TFileRangeDesc& range);
 
@@ -138,7 +138,7 @@ bool is_partition_slot(const TFileScanSlotInfo& slot_info, const std::string& co
 
 bool is_data_file_slot(const TFileScanSlotInfo& slot_info, const std::string& column_name) {
     // CSV and other non-self-describing formats need FE slot descriptors for only the columns that
-    // are physically read from the file. Partition/default/virtual columns stay in TableReader's
+    // are physically read from the file. Partition/default/virtual columns stay in NativeTableReader's
     // mapping layer and are materialized after the file-local block is read. New FE provides an
     // explicit category; old FE falls back to `is_file_slot`.
     if (slot_info.__isset.category) {
@@ -191,9 +191,30 @@ Status rewrite_slot_refs_to_global_index(
 
 } // namespace
 
+int64_t FileScannerV2::_cumulative_profile_delta(int64_t current, int64_t* reported) {
+    DORIS_CHECK(reported != nullptr);
+    DORIS_CHECK(current >= *reported);
+    const int64_t delta = current - *reported;
+    *reported = current;
+    return delta;
+}
+
+FileScannerV2::FileReaderProfileDeltas FileScannerV2::_collect_file_reader_profile_deltas(
+        const io::FileReaderStats& stats, int64_t* reported_bytes, int64_t* reported_calls,
+        int64_t* reported_time) {
+    return {
+            .read_bytes =
+                    _cumulative_profile_delta(cast_set<int64_t>(stats.read_bytes), reported_bytes),
+            .read_calls =
+                    _cumulative_profile_delta(cast_set<int64_t>(stats.read_calls), reported_calls),
+            .read_time_ns =
+                    _cumulative_profile_delta(cast_set<int64_t>(stats.read_time_ns), reported_time),
+    };
+}
+
 #ifdef BE_TEST
 FileScannerV2::FileScannerV2(RuntimeState* state, RuntimeProfile* profile,
-                             std::unique_ptr<format::TableReader> table_reader)
+                             std::unique_ptr<format::ITableReader> table_reader)
         : Scanner(state, profile), _table_reader(std::move(table_reader)) {}
 
 Status FileScannerV2::TEST_to_file_format(TFileFormatType::type format_type,
@@ -250,7 +271,10 @@ FileScannerV2::FileScannerV2(RuntimeState* state, FileScanLocalState* local_stat
         : Scanner(state, local_state, limit, profile),
           _split_source(std::move(split_source)),
           _kv_cache(kv_cache),
-          _parquet_profile_cache(local_state->_parquet_profile_cache.get()) {
+          _file_reader_services(
+                  std::make_shared<format::FileReaderServices>(format::FileReaderServices {
+                          .parquet_profile_cache = local_state->_parquet_profile_cache.get()})),
+          _constructed_scanners(local_state->_max_scanners) {
     (void)colname_to_slot_id;
     if (state->get_query_ctx() != nullptr &&
         state->get_query_ctx()->file_scan_range_params_map.count(local_state->parent_id()) > 0) {
@@ -326,6 +350,17 @@ Status FileScannerV2::_open_impl(RuntimeState* state) {
 Status FileScannerV2::_open_wrapped(RuntimeState* state) {
     RETURN_IF_CANCELLED(state);
     RETURN_IF_ERROR(Scanner::_open_impl(state));
+    // The first split may open its physical reader eagerly while refining physical children.
+    // Synchronize ready filters first so COUNT(*) never treats a future RF carrier as a disposable
+    // placeholder.
+    const auto rf_status = try_append_late_arrival_runtime_filter();
+    if (!rf_status.ok()) {
+        // Late RF pushdown is optional and the scheduler already treats refresh failures as
+        // best-effort. Keep the original conjunct snapshot instead of failing scanner open after
+        // a consumer has transitioned the ready filter to APPLIED.
+        LOG(WARNING) << "Failed to append late arrival runtime filter before file scanner open: "
+                     << rf_status.to_string();
+    }
     RETURN_IF_ERROR(_get_next_scan_range(&_first_scan_range));
     if (_first_scan_range) {
         if (_is_load) {
@@ -338,6 +373,11 @@ Status FileScannerV2::_open_wrapped(RuntimeState* state) {
         DORIS_CHECK(_table_reader != nullptr);
         RETURN_IF_ERROR(_init_expr_ctxes());
         RETURN_IF_ERROR(_init_table_reader(_current_range));
+        // Refine the first source split before yielding the scanner worker. Other scanners may be
+        // waiting for its physical children, so deferring publication until a later get_block()
+        // turn could let those waiters occupy the scan thread pool ahead of the producer.
+        bool eos = false;
+        RETURN_IF_ERROR(_prepare_next_split(&eos));
     }
     return Status::OK();
 }
@@ -345,9 +385,39 @@ Status FileScannerV2::_open_wrapped(RuntimeState* state) {
 Status FileScannerV2::_get_next_scan_range(bool* has_next) {
     SCOPED_TIMER(_get_next_range_timer);
     DORIS_CHECK(has_next != nullptr);
-    RETURN_IF_ERROR(_split_source->get_next(has_next, &_current_range, &_should_stop));
+    RETURN_IF_ERROR(_split_source->get_next_split(has_next, &_current_split, &_should_stop));
     if (*has_next) {
+        _current_range = _current_split.materialize_range();
         RETURN_IF_ERROR(validate_file_scan_support(*_params, &_current_range));
+    } else {
+        _current_split = {};
+        // Final counter publication happens after EOS. Keep the last materialized range so its
+        // range-only file type still controls storage and load accounting during that publication.
+    }
+    return Status::OK();
+}
+
+Status FileScannerV2::_retire_current_source_split(std::vector<FileScanSplit> generated_splits) {
+    if (!_current_split.is_source_split) {
+        return Status::OK();
+    }
+    const bool transferred_progress = !generated_splits.empty();
+    RETURN_IF_ERROR(
+            _split_source->finish_source_split(_current_split, std::move(generated_splits)));
+    _current_split.is_source_split = false;
+    if (transferred_progress) {
+        _current_split.source_progress.reset();
+    }
+    return Status::OK();
+}
+
+Status FileScannerV2::_complete_current_split() {
+    RETURN_IF_ERROR(_retire_current_source_split());
+    if (_current_split.source_progress != nullptr) {
+        if (_current_split.source_progress->complete_one()) {
+            _state->update_num_finished_scan_range(1);
+        }
+        _current_split.source_progress.reset();
     }
     return Status::OK();
 }
@@ -374,7 +444,9 @@ Status FileScannerV2::_get_block_wrapped(RuntimeState* state, Block* block, bool
             if (_table_reader_rf_num != _applied_rf_num) {
                 VExprContextSPtrs refreshed_conjuncts;
                 RETURN_IF_ERROR(_build_table_conjuncts(&refreshed_conjuncts));
-                RETURN_IF_ERROR(_table_reader->refresh_conjuncts(std::move(refreshed_conjuncts)));
+                RETURN_IF_ERROR(_table_reader->refresh_conjuncts(
+                        std::move(refreshed_conjuncts), _current_condition_cache_digest(),
+                        _applied_rf_num == _total_rf_num, _predicate_snapshot));
                 _table_reader_rf_num = _applied_rf_num;
             }
             if (_should_run_adaptive_batch_size()) {
@@ -389,7 +461,7 @@ Status FileScannerV2::_get_block_wrapped(RuntimeState* state, Block* block, bool
                 COUNTER_UPDATE(_not_found_file_counter, 1);
                 LOG(INFO) << "Skip missing file: query_id=" << print_id(_state->query_id())
                           << ", path=" << _current_range.path << ", reason=NOT_FOUND";
-                _state->update_num_finished_scan_range(1);
+                RETURN_IF_ERROR(_complete_current_split());
                 _has_prepared_split = false;
                 block->clear_column_data(cast_set<int64_t>(_projected_columns.size()));
                 *eof = false;
@@ -402,7 +474,7 @@ Status FileScannerV2::_get_block_wrapped(RuntimeState* state, Block* block, bool
                 // this range, discard partial reader state, and let the loop fetch the next split.
                 RETURN_IF_ERROR(_table_reader->abort_split());
                 COUNTER_UPDATE(_empty_file_counter, 1);
-                _state->update_num_finished_scan_range(1);
+                RETURN_IF_ERROR(_complete_current_split());
                 _has_prepared_split = false;
                 block->clear_column_data(cast_set<int64_t>(_projected_columns.size()));
                 *eof = false;
@@ -411,7 +483,7 @@ Status FileScannerV2::_get_block_wrapped(RuntimeState* state, Block* block, bool
             RETURN_IF_ERROR(status);
         }
         if (*eof) {
-            _state->update_num_finished_scan_range(1);
+            RETURN_IF_ERROR(_complete_current_split());
             _has_prepared_split = false;
             *eof = false;
             continue;
@@ -435,7 +507,8 @@ bool FileScannerV2::_can_merge_padding_blocks(const Block& /*left*/, const Block
 
 Status FileScannerV2::_contextualize_output_filter_status(Status status,
                                                           TFileFormatType::type format_type) {
-    if (!status.ok() && format_type == TFileFormatType::FORMAT_ORC) {
+    if (!status.ok() && (format_type == TFileFormatType::FORMAT_ORC ||
+                         format_type == TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES)) {
         // Error-preserving expressions cannot be reordered into the ORC reader and therefore run
         // at the scanner boundary; keep their error context identical to ORC callback failures.
         status.prepend("Orc row reader nextBatch failed. reason = ");
@@ -452,6 +525,7 @@ Status FileScannerV2::_prepare_next_split(bool* eos) {
         }
         _first_scan_range = false;
         if (!has_next || _should_stop) {
+            RETURN_IF_ERROR(_complete_current_split());
             *eos = true;
             return Status::OK();
         }
@@ -462,7 +536,7 @@ Status FileScannerV2::_prepare_next_split(bool* eos) {
         if (_block_size_predictor != nullptr) {
             // JNI readers open eagerly in prepare_split(). Always seed the probe before preparing
             // the next split: its metadata-COUNT decision is not available yet, and the state
-            // exposed by TableReader can still describe the preceding split. Metadata shortcuts
+            // exposed by NativeTableReader can still describe the preceding split. Metadata shortcuts
             // ignore this batch size, while row-scan fallbacks need it for their first physical
             // read batch.
             _table_reader->set_batch_size(_predict_reader_batch_rows());
@@ -479,7 +553,7 @@ Status FileScannerV2::_prepare_next_split(bool* eos) {
             COUNTER_UPDATE(_not_found_file_counter, 1);
             LOG(INFO) << "Skip missing file: query_id=" << print_id(_state->query_id())
                       << ", path=" << _current_range.path << ", reason=NOT_FOUND";
-            _state->update_num_finished_scan_range(1);
+            RETURN_IF_ERROR(_complete_current_split());
             continue;
         }
         if (_should_skip_empty(status, _should_stop || _io_ctx->should_stop)) {
@@ -489,15 +563,55 @@ Status FileScannerV2::_prepare_next_split(bool* eos) {
             // advance exactly one scan range and preserve later files in the same scan.
             RETURN_IF_ERROR(_table_reader->abort_split());
             COUNTER_UPDATE(_empty_file_counter, 1);
-            _state->update_num_finished_scan_range(1);
+            RETURN_IF_ERROR(_complete_current_split());
             continue;
         }
         RETURN_IF_ERROR(status);
         if (_table_reader->current_split_pruned()) {
-            _state->update_num_finished_scan_range(1);
+            RETURN_IF_ERROR(_complete_current_split());
             continue;
         }
-        COUNTER_UPDATE(_file_counter, 1);
+        _update_file_counter(_file_counter, _current_split);
+        if (!_is_load && _current_split.is_source_split &&
+            _should_refine_source_split(_current_range, _constructed_scanners)) {
+            std::vector<FileScanSplit> generated_splits;
+            bool was_split = false;
+            const auto split_status = _table_reader->build_physical_splits(
+                    _current_split, &generated_splits, &was_split);
+            const auto ignored_split_status = _classify_ignored_split_status(
+                    split_status,
+                    can_ignore_not_found_file(_current_range,
+                                              config::ignore_not_found_file_in_external_table),
+                    _should_stop || _io_ctx->should_stop);
+            if (ignored_split_status == IgnoredSplitStatus::NOT_FOUND) {
+                RETURN_IF_ERROR(_table_reader->abort_split());
+                COUNTER_UPDATE(_not_found_file_counter, 1);
+                RETURN_IF_ERROR(_complete_current_split());
+                continue;
+            }
+            if (ignored_split_status == IgnoredSplitStatus::EMPTY) {
+                RETURN_IF_ERROR(_table_reader->abort_split());
+                COUNTER_UPDATE(_empty_file_counter, 1);
+                RETURN_IF_ERROR(_complete_current_split());
+                continue;
+            }
+            RETURN_IF_ERROR(split_status);
+            if (was_split) {
+                RETURN_IF_ERROR(_table_reader->abort_split());
+                const bool has_children = !generated_splits.empty();
+                RETURN_IF_ERROR(_retire_current_source_split(std::move(generated_splits)));
+                if (!has_children) {
+                    RETURN_IF_ERROR(_complete_current_split());
+                }
+                continue;
+            }
+        }
+        if (_current_split.is_source_split) {
+            // Non-refinable and metadata-only source splits are already fully prepared and cannot
+            // publish children. Release the source reservation before yielding the scanner worker
+            // so waiters never depend on a later get_block() turn to observe completion.
+            RETURN_IF_ERROR(_retire_current_source_split());
+        }
         _has_prepared_split = true;
         _table_reader_rf_num = _applied_rf_num;
         *eos = false;
@@ -531,6 +645,10 @@ Status FileScannerV2::_init_table_reader(const TFileRangeDesc& range) {
             }
         }
     }
+    // A mixed scan can start with a plaintext file. The shared PME marker keeps COUNT on the
+    // physical path for the whole reader, so later data/delete keys cannot be bypassed by metadata.
+    const bool native_encryption = is_file_encryption_format(_params->format_type) ||
+                                   is_file_encryption_format(format_type);
     RETURN_IF_ERROR(_table_reader->init({
             .projected_columns = _projected_columns,
             .conjuncts = std::move(table_conjuncts),
@@ -539,13 +657,15 @@ Status FileScannerV2::_init_table_reader(const TFileRangeDesc& range) {
             .io_ctx = _io_ctx,
             .runtime_state = _state,
             .scanner_profile = _local_state != nullptr ? _local_state->scanner_profile() : _profile,
-            .parquet_profile_cache = _parquet_profile_cache,
+            .file_reader_services = _file_reader_services,
             .file_slot_descs = &_file_slot_descs,
-            .push_down_agg_type = _local_state != nullptr ? _local_state->get_push_down_agg_type()
-                                                          : TPushAggOp::type::NONE,
+            .push_down_agg_type = _local_state != nullptr && !native_encryption
+                                          ? _local_state->get_push_down_agg_type()
+                                          : TPushAggOp::type::NONE,
             .push_down_count_columns = std::move(push_down_count_columns),
             .condition_cache_digest =
                     _local_state != nullptr ? _local_state->get_condition_cache_digest() : 0,
+            .predicate_snapshot = _predicate_snapshot,
     }));
     return Status::OK();
 }
@@ -569,9 +689,14 @@ Status FileScannerV2::_read_by_rows_wrapped(const TFileRangeDesc& range,
     RETURN_IF_ERROR(validate_file_scan_support(*_params, &range));
     const auto format_type = get_range_format_type(*_params, range);
     if (format_type != TFileFormatType::FORMAT_PARQUET &&
-        format_type != TFileFormatType::FORMAT_ORC) {
+        format_type != TFileFormatType::FORMAT_PARQUET_PME &&
+        format_type != TFileFormatType::FORMAT_ORC &&
+        format_type != TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES &&
+        format_type != TFileFormatType::FORMAT_AVRO &&
+        format_type != TFileFormatType::FORMAT_AVRO_ENCRYPTED) {
         return Status::NotSupported(
-                "FileScannerV2 row-id fetch supports only Parquet and ORC, file format={}",
+                "FileScannerV2 row-id fetch supports only Parquet, encrypted Parquet, ORC and "
+                "Avro, file format={}",
                 to_string(format_type));
     }
 
@@ -640,7 +765,7 @@ Status FileScannerV2::_read_by_rows_wrapped(const TFileRangeDesc& range,
 }
 
 Status FileScannerV2::_create_table_reader_for_format(
-        const TFileRangeDesc& range, std::unique_ptr<format::TableReader>* reader) const {
+        const TFileRangeDesc& range, std::unique_ptr<format::ITableReader>* reader) const {
     DORIS_CHECK(reader != nullptr);
     const auto file_format = get_range_format_type(*_params, range);
     if (file_format == TFileFormatType::FORMAT_WAL) {
@@ -649,7 +774,7 @@ Status FileScannerV2::_create_table_reader_for_format(
     }
     const auto table_format = table_format_name(range);
     if (table_format == "NotSet" || table_format == "tvf") {
-        *reader = std::make_unique<format::TableReader>();
+        *reader = std::make_unique<format::NativeTableReader>();
     } else if (table_format == "hive") {
         *reader = format::hive::HiveReader::create_unique();
     } else if (table_format == "iceberg") {
@@ -660,6 +785,8 @@ Status FileScannerV2::_create_table_reader_for_format(
         } else {
             *reader = std::make_unique<format::iceberg::IcebergTableReader>();
         }
+    } else if (table_format == "lance") {
+        *reader = std::make_unique<format::lance::LanceTableReader>();
     } else if (table_format == "paimon") {
         *reader = std::make_unique<format::paimon::PaimonHybridReader>();
     } else if (table_format == "hudi") {
@@ -675,6 +802,8 @@ Status FileScannerV2::_create_table_reader_for_format(
         *reader = std::make_unique<format::max_compute::MaxComputeJniReader>(mc_desc);
     } else if (table_format == "trino_connector") {
         *reader = std::make_unique<format::trino_connector::TrinoConnectorJniReader>();
+    } else if (table_format == "mongodb") {
+        *reader = std::make_unique<format::mongodb::MongoReader>();
     } else if (table_format == "es") {
         *reader = std::make_unique<format::es::EsReader>();
     } else if (table_format == "remote_doris") {
@@ -701,6 +830,10 @@ Status FileScannerV2::_prepare_table_reader_split(const TFileRangeDesc& range,
         // keeps safe partition pruning enabled independently of the legacy session gate.
         RETURN_IF_ERROR(_build_table_conjuncts(&partition_prune_conjuncts));
     }
+    const auto& source_identity = _current_split.source_identity_range();
+    const auto source_start =
+            source_identity.__isset.start_offset ? source_identity.start_offset : 0;
+    const auto source_size = source_identity.__isset.size ? source_identity.size : -1;
     RETURN_IF_ERROR(_table_reader->prepare_split({
             .partition_values = std::move(partition_values),
             .conjuncts = std::move(conjuncts),
@@ -712,8 +845,15 @@ Status FileScannerV2::_prepare_table_reader_split(const TFileRangeDesc& range,
             .cache = _kv_cache,
             .current_range = range,
             .current_split_format = current_split_format,
-            .global_rowid_context = _create_global_rowid_context(range),
+            .file_context = _current_split.file_context,
+            .condition_cache_source_range = std::pair(source_start, source_size),
+            .condition_cache_split_context = _current_split.condition_cache_split_context,
+            .format_split_id = _current_split.format_split_id,
+            .format_split_id_end = _current_split.format_split_id_end,
+            .global_rowid_context =
+                    _create_global_rowid_context(_current_split.source_identity_range()),
             .row_ids = std::nullopt,
+            .predicate_snapshot = _predicate_snapshot,
     }));
     return Status::OK();
 }
@@ -728,6 +868,42 @@ bool FileScannerV2::_should_skip_empty(const Status& status, bool stopped) {
     // the shared IOContext. That status must unwind the stopped scanner; counting it as an empty
     // file would incorrectly finish the scan range and increment EmptyFileNum.
     return !stopped && status.is<ErrorCode::END_OF_FILE>();
+}
+
+FileScannerV2::IgnoredSplitStatus FileScannerV2::_classify_ignored_split_status(
+        const Status& status, bool ignore_not_found, bool stopped) {
+    if (_should_skip_not_found(status, ignore_not_found)) {
+        return IgnoredSplitStatus::NOT_FOUND;
+    }
+    if (_should_skip_empty(status, stopped)) {
+        return IgnoredSplitStatus::EMPTY;
+    }
+    return IgnoredSplitStatus::NONE;
+}
+
+bool FileScannerV2::can_refine_source_split(const TFileRangeDesc& range) {
+    if (!range.__isset.table_format_params || !range.table_format_params.__isset.iceberg_params) {
+        return true;
+    }
+    const auto& iceberg = range.table_format_params.iceberg_params;
+    // Iceberg delete readers build split-local delete state. Refining the data file would rebuild
+    // that state for every physical child, so keep the already prepared source reader instead.
+    return !iceberg.__isset.delete_files || iceberg.delete_files.empty();
+}
+
+bool FileScannerV2::_should_refine_source_split(const TFileRangeDesc& range,
+                                                int constructed_scanners) {
+    // Row-group children only reduce wall time when another scanner can consume them. Keeping the
+    // source reader avoids repeated reader setup in serial and explicitly single-scanner scans.
+    return constructed_scanners >= 2 && can_refine_source_split(range);
+}
+
+void FileScannerV2::_update_file_counter(RuntimeProfile::Counter* counter,
+                                         const FileScanSplit& split) {
+    if (split.is_source_split) {
+        // FileNumber describes FE source ranges, so BE-local physical children must not change it.
+        COUNTER_UPDATE(counter, 1);
+    }
 }
 
 bool FileScannerV2::_should_enable_file_meta_cache() const {
@@ -826,7 +1002,7 @@ Status FileScannerV2::_init_expr_ctxes() {
     return Status::OK();
 }
 
-Status FileScannerV2::_build_projected_columns(const format::TableReader& table_reader) {
+Status FileScannerV2::_build_projected_columns(const format::ITableReader& table_reader) {
     _projected_columns.clear();
     _projected_columns.reserve(_params->required_slots.size());
     _need_global_rowid_column = false;
@@ -882,7 +1058,9 @@ Status FileScannerV2::_build_projected_columns(const format::TableReader& table_
         _slot_id_to_global_index.emplace(slot_info.slot_id, global_index);
         _projected_columns.push_back(std::move(column));
     }
-    RETURN_IF_ERROR(table_reader.validate_projected_columns(build_context));
+#ifndef NDEBUG
+    table_reader.validate_projected_columns(build_context);
+#endif
     return Status::OK();
 }
 
@@ -912,7 +1090,7 @@ format::ColumnDefinition FileScannerV2::_build_table_column(const SlotDescriptor
     return column;
 }
 
-Status FileScannerV2::_build_table_conjuncts(VExprContextSPtrs* conjuncts) const {
+Status FileScannerV2::_build_table_conjuncts(VExprContextSPtrs* conjuncts) {
     DORIS_CHECK(conjuncts != nullptr);
     conjuncts->clear();
     if (_is_load) {
@@ -924,6 +1102,12 @@ Status FileScannerV2::_build_table_conjuncts(VExprContextSPtrs* conjuncts) const
         RETURN_IF_ERROR(format::clone_table_expr_tree(conjunct->root(), &root));
         RETURN_IF_ERROR(rewrite_slot_refs_to_global_index(&root, _slot_id_to_global_index));
         conjuncts->push_back(VExprContext::create_shared(std::move(root)));
+    }
+    // Ready RF payloads are immutable; only a new arrival replaces Scanner's conjunct set.
+    // Keep one lazy key across source/physical splits, including transitions between formats.
+    if (_predicate_snapshot_rf_num != _applied_rf_num) {
+        _predicate_snapshot = std::make_shared<format::PredicateSnapshot>(*conjuncts);
+        _predicate_snapshot_rf_num = _applied_rf_num;
     }
     return Status::OK();
 }
@@ -937,10 +1121,16 @@ Status FileScannerV2::_to_file_format(TFileFormatType::type format_type,
     DORIS_CHECK(file_format != nullptr);
     switch (format_type) {
     case TFileFormatType::FORMAT_PARQUET:
+    case TFileFormatType::FORMAT_PARQUET_PME:
         *file_format = format::FileFormat::PARQUET;
         return Status::OK();
     case TFileFormatType::FORMAT_ORC:
+    case TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES:
         *file_format = format::FileFormat::ORC;
+        return Status::OK();
+    case TFileFormatType::FORMAT_AVRO:
+    case TFileFormatType::FORMAT_AVRO_ENCRYPTED:
+        *file_format = format::FileFormat::AVRO;
         return Status::OK();
     case TFileFormatType::FORMAT_JNI:
         *file_format = format::FileFormat::JNI;
@@ -965,11 +1155,17 @@ Status FileScannerV2::_to_file_format(TFileFormatType::type format_type,
     case TFileFormatType::FORMAT_ARROW:
         *file_format = format::FileFormat::ARROW;
         return Status::OK();
+    case TFileFormatType::FORMAT_MONGODB:
+        *file_format = format::FileFormat::MONGODB;
+        return Status::OK();
     case TFileFormatType::FORMAT_ES_HTTP:
         *file_format = format::FileFormat::ES_HTTP;
         return Status::OK();
     case TFileFormatType::FORMAT_WAL:
         *file_format = format::FileFormat::WAL;
+        return Status::OK();
+    case TFileFormatType::FORMAT_LANCE:
+        *file_format = format::FileFormat::LANCE;
         return Status::OK();
     default:
         return Status::NotSupported("FileScannerV2 does not support file format {}",
@@ -1000,6 +1196,14 @@ void FileScannerV2::_init_adaptive_batch_size_state(TFileFormatType::type format
     _block_size_predictor = std::make_unique<AdaptiveBlockSizePredictor>(
             _state->preferred_block_size_bytes(), 0.0, ADAPTIVE_BATCH_INITIAL_PROBE_ROWS,
             _state->batch_size());
+    if (_current_split.source_progress != nullptr) {
+        const auto source_history = _current_split.source_progress->adaptive_batch_bytes_per_row();
+        if (source_history.has_value()) {
+            // Generated children share one FE source budget. Seed the per-scanner predictor from
+            // that source so physical refinement does not restart the probe for every child.
+            _block_size_predictor->seed_history(*source_history);
+        }
+    }
 }
 
 bool FileScannerV2::_should_enable_adaptive_batch_size(TFileFormatType::type format_type) const {
@@ -1008,7 +1212,12 @@ bool FileScannerV2::_should_enable_adaptive_batch_size(TFileFormatType::type for
     }
     switch (format_type) {
     case TFileFormatType::FORMAT_PARQUET:
+    case TFileFormatType::FORMAT_PARQUET_PME:
     case TFileFormatType::FORMAT_ORC:
+    case TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES:
+    // Avro produces materialized blocks and needs the same probe/EWMA byte budget.
+    case TFileFormatType::FORMAT_AVRO:
+    case TFileFormatType::FORMAT_AVRO_ENCRYPTED:
     case TFileFormatType::FORMAT_CSV_PLAIN:
     case TFileFormatType::FORMAT_CSV_GZ:
     case TFileFormatType::FORMAT_CSV_BZ2:
@@ -1030,15 +1239,14 @@ bool FileScannerV2::_should_enable_adaptive_batch_size(TFileFormatType::type for
 bool FileScannerV2::_should_run_adaptive_batch_size() const {
     DORIS_CHECK(_table_reader != nullptr);
     return _should_run_adaptive_batch_size(_block_size_predictor != nullptr,
-                                           _table_reader->current_split_uses_metadata_count());
+                                           _table_reader->current_split_uses_aggregate_pushdown());
 }
 
 bool FileScannerV2::_should_run_adaptive_batch_size(bool predictor_initialized,
-                                                    bool current_split_uses_metadata_count) {
-    // Metadata COUNT emits synthetic rows and has no physical row width to learn from. A raw COUNT
-    // opcode is not sufficient here: unsupported argument counts, mappings, filters, or deletes
-    // make TableReader fall back to materializing normal rows, which still need adaptive batching.
-    return predictor_initialized && !current_split_uses_metadata_count;
+                                                    bool current_split_uses_aggregate_pushdown) {
+    // COUNT carriers and MIN/MAX candidates are not physical row-width samples. Use the selected
+    // execution path: unsupported aggregates still materialize normal rows and need adaptive batching.
+    return predictor_initialized && !current_split_uses_aggregate_pushdown;
 }
 
 size_t FileScannerV2::_predict_reader_batch_rows() {
@@ -1058,13 +1266,20 @@ void FileScannerV2::_update_adaptive_batch_size(const Block& block) {
     if (block.rows() == 0) {
         return;
     }
-    // The sample is taken after TableReader has finalized file-local columns to table columns.
+    // The sample is taken after NativeTableReader has finalized file-local columns to table columns.
     // This matches the memory shape seen by upstream operators and catches very wide nested
     // columns, such as map/string payloads, after the first probe batch.
-    if (!_block_size_predictor->has_history()) {
+    bool first_history_sample = !_block_size_predictor->has_history();
+    _block_size_predictor->update(block);
+    if (_current_split.source_progress != nullptr) {
+        first_history_sample = _current_split.source_progress->update_adaptive_batch_bytes_per_row(
+                static_cast<double>(block.bytes()) / static_cast<double>(block.rows()));
+    }
+    if (first_history_sample) {
+        // Concurrent children may all start before the first sample is visible. Count the source's
+        // synchronized first sample once instead of reporting one cold probe per racing child.
         COUNTER_UPDATE(_adaptive_batch_probe_count_counter, 1);
     }
-    _block_size_predictor->update(block);
 }
 
 Status FileScannerV2::close(RuntimeState* state) {
@@ -1076,19 +1291,25 @@ Status FileScannerV2::close(RuntimeState* state) {
     if (_table_reader != nullptr) {
         const auto close_status = _table_reader->close();
         if (!close_status.ok()) {
-            // Reserve the close attempt with _try_close(), but commit the scanner-level closed
-            // state only after the retained table reader has completed its retryable cleanup.
+            // A failed reader close remains retryable, but this scanner can no longer publish
+            // useful children. Retire its source reservation so peer scanners are not stranded.
+            const auto split_status = _complete_current_split();
             _is_closed.store(false);
+            if (!split_status.ok()) {
+                return split_status;
+            }
             return close_status;
         }
         _report_condition_cache_profile();
         _table_reader.reset();
     }
+    RETURN_IF_ERROR(_complete_current_split());
     return Scanner::close(state);
 }
 
 void FileScannerV2::try_stop() {
     Scanner::try_stop();
+    _split_source->stop();
     if (_io_ctx) {
         _io_ctx->should_stop = true;
     }
@@ -1099,7 +1320,6 @@ void FileScannerV2::update_realtime_counters() {
         return;
     }
     DORIS_CHECK(_file_cache_statistics != nullptr);
-    const int64_t bytes_read = cast_set<int64_t>(_file_reader_stats->read_bytes);
     auto* local_state = static_cast<FileScanLocalState*>(_local_state);
     const auto file_type =
             _current_range.__isset.file_type
@@ -1121,9 +1341,14 @@ void FileScannerV2::update_realtime_counters() {
     _state->get_query_ctx()->resource_ctx()->io_context()->update_scan_bytes_from_remote_storage(
             deltas.scan_bytes_from_remote_storage);
 
-    COUNTER_SET(_file_read_bytes_counter, bytes_read);
-    COUNTER_SET(_file_read_calls_counter, cast_set<int64_t>(_file_reader_stats->read_calls));
-    COUNTER_SET(_file_read_time_counter, cast_set<int64_t>(_file_reader_stats->read_time_ns));
+    // Scanner instances share these profile counters. Publish only scanner-private deltas so one
+    // scanner cannot erase or double count values already contributed by a sibling.
+    const auto profile_deltas = _collect_file_reader_profile_deltas(
+            *_file_reader_stats, &_reported_file_read_bytes, &_reported_file_read_calls,
+            &_reported_file_read_time);
+    COUNTER_UPDATE(_file_read_bytes_counter, profile_deltas.read_bytes);
+    COUNTER_UPDATE(_file_read_calls_counter, profile_deltas.read_calls);
+    COUNTER_UPDATE(_file_read_time_counter, profile_deltas.read_time_ns);
 
     DorisMetrics::instance()->query_scan_bytes->increment(deltas.scan_bytes);
     DorisMetrics::instance()->query_scan_rows->increment(deltas.scan_rows);
@@ -1224,9 +1449,12 @@ void FileScannerV2::_collect_profile_before_close() {
         _reported_file_cache_statistics = *_file_cache_statistics;
     }
     if (_file_reader_stats != nullptr) {
-        COUNTER_SET(_file_read_bytes_counter, cast_set<int64_t>(_file_reader_stats->read_bytes));
-        COUNTER_SET(_file_read_calls_counter, cast_set<int64_t>(_file_reader_stats->read_calls));
-        COUNTER_SET(_file_read_time_counter, cast_set<int64_t>(_file_reader_stats->read_time_ns));
+        const auto profile_deltas = _collect_file_reader_profile_deltas(
+                *_file_reader_stats, &_reported_file_read_bytes, &_reported_file_read_calls,
+                &_reported_file_read_time);
+        COUNTER_UPDATE(_file_read_bytes_counter, profile_deltas.read_bytes);
+        COUNTER_UPDATE(_file_read_calls_counter, profile_deltas.read_calls);
+        COUNTER_UPDATE(_file_read_time_counter, profile_deltas.read_time_ns);
         const auto read_time = cast_set<int64_t>(_file_reader_stats->read_time_ns);
         DORIS_CHECK(read_time >= _reported_io_read_time);
         // Some transports (for example Arrow Flight) record directly into IO, while filesystem

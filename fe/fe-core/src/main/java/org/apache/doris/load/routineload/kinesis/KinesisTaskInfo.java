@@ -36,7 +36,6 @@ import org.apache.doris.thrift.TKinesisLoadInfo;
 import org.apache.doris.thrift.TLoadSourceType;
 import org.apache.doris.thrift.TPipelineFragmentParams;
 import org.apache.doris.thrift.TPipelineWorkloadGroup;
-import org.apache.doris.thrift.TPlanFragment;
 import org.apache.doris.thrift.TRoutineLoadTask;
 import org.apache.doris.thrift.TUniqueId;
 
@@ -131,7 +130,8 @@ public class KinesisTaskInfo extends RoutineLoadTaskInfo {
         String label = Joiner.on("-").join(routineLoadJob.getName(),
                 routineLoadJob.getId(), DebugUtil.printId(id), txnId);
         tRoutineLoadTask.setLabel(label);
-        tRoutineLoadTask.setAuthCode(routineLoadJob.getAuthCode());
+        // Required by older BE task readers; new BEs use the heartbeat token.
+        tRoutineLoadTask.setAuthCode(0);
 
         // Set Kinesis-specific load info
         TKinesisLoadInfo tKinesisLoadInfo = new TKinesisLoadInfo();
@@ -196,7 +196,7 @@ public class KinesisTaskInfo extends RoutineLoadTaskInfo {
         TUniqueId loadId = new TUniqueId(id.getMostSignificantBits(), id.getLeastSignificantBits());
         // plan for each task, in case table has change(rollup or schema change)
         Database db = Env.getCurrentInternalCatalog().getDbOrMetaException(routineLoadJob.getDbId());
-        NereidsLoadTaskInfo taskInfo = routineLoadJob.toNereidsRoutineLoadTaskInfo();
+        NereidsLoadTaskInfo taskInfo = routineLoadJob.toNereidsRoutineLoadTaskInfo(txnId);
         taskInfo.setTimeout((int) (this.timeoutMs / 1000));
         NereidsStreamLoadPlanner planner = new NereidsStreamLoadPlanner(db,
                 (OlapTable) db.getTableOrMetaException(routineLoadJob.getTableId(),
@@ -204,8 +204,6 @@ public class KinesisTaskInfo extends RoutineLoadTaskInfo {
         TPipelineFragmentParams tExecPlanFragmentParams = routineLoadJob.plan(planner, loadId, txnId);
         StreamLoadHandler.assignAdaptiveRandomBucket(tExecPlanFragmentParams, beId,
                 routineLoadJob.getDbFullName(), routineLoadJob.getTableName());
-        TPlanFragment tPlanFragment = tExecPlanFragmentParams.getFragment();
-        tPlanFragment.getOutputSink().getOlapTableSink().setTxnId(txnId);
 
         if (Config.enable_workload_group) {
             try {

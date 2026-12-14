@@ -165,7 +165,7 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
     } else if (_fn.binary_type == TFunctionBinaryType::PYTHON_UDF) {
         if (config::enable_python_udf_support) {
             _function = AggregatePythonUDAF::create(_fn, argument_types, _data_type);
-            RETURN_IF_ERROR(static_cast<AggregatePythonUDAF*>(_function.get())->open());
+            RETURN_IF_ERROR(static_cast<AggregatePythonUDAF*>(_function.get())->open(state));
             LOG(INFO) << fmt::format(
                     "Created Python UDAF: {}, runtime_version: {}, function_code: {}",
                     _fn.name.function_name, _fn.runtime_version, _fn.function_code);
@@ -265,8 +265,6 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
                     state->be_exec_version(),
                     {.is_window_function = _is_window_function,
                      .is_foreach = is_foreach,
-                     .enable_aggregate_function_null_v2 =
-                             state->enable_aggregate_function_null_v2(),
                      .new_version_percentile =
                              state->query_options().__isset.new_version_percentile &&
                              state->query_options().new_version_percentile,
@@ -277,8 +275,6 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
                     state->be_exec_version(),
                     {.is_window_function = _is_window_function,
                      .is_foreach = is_foreach,
-                     .enable_aggregate_function_null_v2 =
-                             state->enable_aggregate_function_null_v2(),
                      .new_version_percentile =
                              state->query_options().__isset.new_version_percentile &&
                              state->query_options().new_version_percentile,
@@ -288,6 +284,15 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
     if (_function == nullptr) {
         return Status::InternalError("Agg Function {} is not implemented", _fn.signature);
     }
+
+    // Old coordinators can request String nullable states; old variadic producers always
+    // use String even when their unary-V2 option is enabled. Adapt only the wire codec,
+    // never the execution algorithm. Version 21 has a single native-column contract.
+    const auto& options = state->query_options();
+    _function = make_nullable_wire_compatible_function(
+            std::move(_function), state->be_exec_version(),
+            options.__isset.enable_aggregate_function_null_v2 &&
+                    options.enable_aggregate_function_null_v2);
 
     if (!_sort_description.empty()) {
         _function = transform_to_sort_agg_function(_function, _argument_types_with_sort,

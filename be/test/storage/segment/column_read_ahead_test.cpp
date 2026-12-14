@@ -19,13 +19,17 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <thread>
 #include <vector>
 
 #include "common/cast_set.h"
+#include "cpp/sync_point.h"
 #include "io/fs/read_ahead_metrics.h"
+#include "util/defer_op.h"
 
 namespace doris::segment_v2 {
 namespace {
@@ -73,11 +77,8 @@ TEST(ColumnReadAheadTest, ValidateWindowBytes) {
     EXPECT_TRUE((ColumnReadAheadOptions {.window_bytes = 100}.validate().ok()));
 }
 
-TEST(ColumnReadAheadTest, PlanResetPreservesCapacityAndChangesOwner) {
-    auto first = create_window({30, 40, 50}, {.window_bytes = 100});
-    auto second = create_window({60, 70}, {.window_bytes = 100});
+TEST(ColumnReadAheadTest, PlanResetPreservesCapacity) {
     ColumnReadAheadPlan plan;
-    plan.column = first.get();
     plan.new_pages = make_pages({30, 40, 50});
     plan.released_pages = make_pages({60, 70});
     plan.window_discard_ns = 11;
@@ -86,9 +87,8 @@ TEST(ColumnReadAheadTest, PlanResetPreservesCapacityAndChangesOwner) {
     const size_t new_capacity = plan.new_pages.capacity();
     const size_t released_capacity = plan.released_pages.capacity();
 
-    plan.reset(second.get());
+    plan.reset();
 
-    EXPECT_EQ(plan.column, second.get());
     EXPECT_TRUE(plan.empty());
     EXPECT_EQ(plan.new_pages.capacity(), new_capacity);
     EXPECT_EQ(plan.released_pages.capacity(), released_capacity);
@@ -111,8 +111,7 @@ TEST(ColumnReadAheadTest, PlanAccumulatesTimingsEvenWhenEmpty) {
     EXPECT_EQ(statistics.current_batch_plan_time.value(), 23);
     EXPECT_EQ(statistics.window_extend_time.value(), 7);
 
-    auto window = create_window({30}, {.window_bytes = 100});
-    plan.reset(window.get());
+    plan.reset();
     plan.update_statistics(&statistics);
     EXPECT_EQ(statistics.window_discard_time.value(), 11);
     EXPECT_EQ(statistics.current_batch_plan_time.value(), 23);
@@ -190,6 +189,25 @@ TEST(ColumnReadAheadTest, SparsePredictionUsesOnlySelectedRows) {
 }
 
 TEST(ColumnReadAheadTest, ConsumedPageIsNotPlannedAgainWithinSamePage) {
+    // The discard and the current batch planning of the second call take less than one tick of
+    // the clock on some platforms (1 us on macOS) and would count as 0: each pauses for 2 ms, and
+    // at least half of that must show (the pause and the timer use different clocks).
+    constexpr auto pause = std::chrono::milliseconds(2);
+    constexpr int64_t min_counted_ns = 1000 * 1000;
+    auto* sync_point = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard discard_guard;
+    SyncPoint::CallbackGuard current_batch_guard;
+    sync_point->set_call_back(
+            "ColumnReadAhead::_discard_passed_pages",
+            [&](auto&&) { std::this_thread::sleep_for(pause); }, &discard_guard);
+    sync_point->set_call_back(
+            "ColumnReadAhead::plan:current_batch",
+            [&](auto&&) { std::this_thread::sleep_for(pause); }, &current_batch_guard);
+    sync_point->enable_processing();
+    Defer clear_sync_point {[&]() {
+        sync_point->disable_processing();
+        sync_point->clear_all_call_backs();
+    }};
     auto window = create_window({30, 30, 30}, {.window_bytes = 30});
     const auto rows = all_rows(300);
     ColumnReadAheadPlan plan;
@@ -206,8 +224,8 @@ TEST(ColumnReadAheadTest, ConsumedPageIsNotPlannedAgainWithinSamePage) {
     EXPECT_TRUE(plan.new_pages.empty());
     EXPECT_EQ(window->pending_bytes(), 30);
     EXPECT_FALSE(window->pending(0));
-    EXPECT_GT(plan.current_batch_plan_ns, 0);
-    EXPECT_GT(plan.window_discard_ns, 0);
+    EXPECT_GE(plan.current_batch_plan_ns, min_counted_ns);
+    EXPECT_GE(plan.window_discard_ns, min_counted_ns);
     // The reused output records this call only, including calls that produce no new pages.
     EXPECT_EQ(plan.window_extend_ns, 0);
 }

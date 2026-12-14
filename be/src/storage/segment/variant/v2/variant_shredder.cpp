@@ -178,12 +178,17 @@ struct VariantShredder::Impl {
             return found->second;
         }
 
+        auto key = metadata_cache.metadata.key_at(field).to_string_view();
+        std::string encoded;
+        if (options.escape_dots_in_keys) {
+            encoded = encode_variant_path_component(key);
+            key = encoded;
+        }
         PathInDataBuilder builder;
-        builder.append(paths[parent].path.get_parts(), false)
-                .append(metadata_cache.metadata.key_at(field).to_string_view(), false);
+        builder.append(paths[parent].path.get_parts(), false).append(key, false);
         PathInData child = builder.build();
         // V2 object traversal keeps arrays as leaves. Canonicalizing into the dotted on-disk
-        // namespace also makes {"a.b": 1} and {"a": {"b": 1}} share one path.
+        // namespace merges dotted keys only in legacy mode; escaped components contain no dots.
         child = PathInData(child.get_path());
 
         PathIndex child_index = 0;
@@ -509,6 +514,11 @@ struct VariantShredder::Impl {
 
         DorisVector<SparsePlan> sparse_plan = build_sparse_plan(selection, candidate_builders);
         select_sparse_statistics(&sparse_plan);
+        // Readers search full path bytes: a-b must precede a.c, unlike component order.
+        // Select statistics first to retain the existing encounter-order budget tie-break.
+        std::ranges::sort(sparse_plan, [](const SparsePlan& left, const SparsePlan& right) {
+            return *left.path < *right.path;
+        });
         RETURN_IF_ERROR(append_binary_rows(sparse_plan, sparse_maps));
         DorisVector<VariantStatistics> bucket_statistics(options.sparse_bucket_count);
         publish_sparse_statistics(sparse_plan, &bucket_statistics, result);
@@ -585,15 +595,15 @@ struct VariantShredder::Impl {
         DorisVector<size_t> all(candidate_builders.size());
         std::iota(all.begin(), all.end(), 0);
         RETURN_IF_ERROR(convert_typed_candidates(all, candidate_builders, storage_types));
-        const VariantPathSelection selection = select_variant_paths(
-                candidates, options.max_subcolumns_count, options.typed_paths_to_sparse);
+        const VariantPathSelection selection = select_variant_paths(candidates, rows, options);
         publish_root(result);
         RETURN_IF_ERROR(publish_materialized(selection, candidate_builders, result));
         RETURN_IF_ERROR(publish_sparse(selection, candidate_builders, result));
         return Status::OK();
     }
 
-    Status finish_doc(const DorisVector<VariantPathBuilder*>& candidate_builders,
+    Status finish_doc(const DorisVector<VariantPathSelectionCandidate>& candidates,
+                      const DorisVector<VariantPathBuilder*>& candidate_builders,
                       const DorisVector<DataTypePtr>& storage_types,
                       VariantShreddedColumns* result) {
         DorisVector<DocPlan> doc_plan;
@@ -602,9 +612,20 @@ struct VariantShredder::Impl {
 
         VariantPathSelection selection;
         if (rows >= options.doc_materialization_min_rows) {
-            selection.materialized.reserve(doc_plan.size());
-            for (const DocPlan& entry : doc_plan) {
-                selection.materialized.push_back(entry.candidate_index);
+            // doc mode never moves typed paths to the sparse encoding
+            DORIS_CHECK(!options.typed_paths_to_sparse);
+            if (options.compaction_extracted_paths != nullptr) {
+                // this shredder holds one doc bucket: compaction chose the dynamic paths of all
+                for (const DocPlan& entry : doc_plan) {
+                    if (candidates[entry.candidate_index].is_typed_path ||
+                        options.compaction_extracted_paths->contains(*entry.path)) {
+                        selection.materialized.push_back(entry.candidate_index);
+                    }
+                }
+            } else {
+                // this shredder holds the whole document: typed paths and the top dynamic paths
+                selection.materialized =
+                        select_variant_paths(candidates, rows, options).materialized;
             }
             RETURN_IF_ERROR(convert_typed_candidates(selection.materialized, candidate_builders,
                                                      storage_types));
@@ -621,7 +642,7 @@ struct VariantShredder::Impl {
         RETURN_IF_ERROR(
                 prepare_logical_candidates(&candidates, &candidate_builders, &storage_types));
         if (options.physical_layout == VariantShredderPhysicalLayout::DOC) {
-            RETURN_IF_ERROR(finish_doc(candidate_builders, storage_types, result));
+            RETURN_IF_ERROR(finish_doc(candidates, candidate_builders, storage_types, result));
         } else {
             RETURN_IF_ERROR(finish_ordinary(candidates, candidate_builders, storage_types, result));
         }

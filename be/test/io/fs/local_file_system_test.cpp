@@ -27,10 +27,12 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <vector>
 
+#include "common/config.h"
 #include "common/status.h"
 #include "cpp/sync_point.h"
 #include "gtest/gtest_pred_impl.h"
@@ -287,14 +289,22 @@ TEST_F(LocalFileSystemTest, Exist) {
 TEST_F(LocalFileSystemTest, GetInodeInfo) {
     size_t total = 0;
     size_t available = 0;
-    auto st = io::global_local_filesystem()->get_inode_info(test_dir, &total, &available);
-    ASSERT_TRUE(st.ok()) << st;
+    Status st;
+    struct statvfs vfs {};
+    // The inode total is not a constant on every file system. APFS reports the free inodes as
+    // 40 x the free blocks of the container, so f_files changes whenever any process creates or
+    // deletes a file or allocates or frees space, e.g. by 40 when another process allocates one
+    // block between the two reads. Retry until a statvfs() taken right after get_inode_info()
+    // sees the same total.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    do {
+        st = io::global_local_filesystem()->get_inode_info(test_dir, &total, &available);
+        ASSERT_TRUE(st.ok()) << st;
+        ASSERT_EQ(::statvfs(std::string(test_dir).c_str(), &vfs), 0);
+    } while (total != vfs.f_files && std::chrono::steady_clock::now() < deadline);
     // Some file systems (e.g. btrfs) allocate inodes dynamically and report a total of 0, so only
     // the relation between the two values is portable.
     EXPECT_GE(total, available);
-
-    struct statvfs vfs {};
-    ASSERT_EQ(::statvfs(std::string(test_dir).c_str(), &vfs), 0);
     // The free inode count changes concurrently, so only cross-check the total.
     EXPECT_EQ(total, vfs.f_files);
 
@@ -568,23 +578,21 @@ TEST_F(LocalFileSystemTest, AbnormalWriteRead) {
 }
 
 TEST_F(LocalFileSystemTest, TestGlob) {
-    std::string path = "./be/ut_build_ASAN/test/file_path/";
+    // safe_glob() resolves patterns under config::user_files_secure_path (${DORIS_HOME} by
+    // default), so create the files there. The fixed "./be/ut_build_ASAN/test/" it used before
+    // matched that directory only when the test ran from the repository root of an ASAN build,
+    // with run-be-ut.sh's DORIS_HOME.
+    std::string path = config::user_files_secure_path + "/file_path/";
     EXPECT_TRUE(io::global_local_filesystem()->delete_directory(path).ok());
-    EXPECT_TRUE(io::global_local_filesystem()
-                        ->create_directory("./be/ut_build_ASAN/test/file_path/1")
-                        .ok());
-    EXPECT_TRUE(io::global_local_filesystem()
-                        ->create_directory("./be/ut_build_ASAN/test/file_path/2")
-                        .ok());
-    EXPECT_TRUE(io::global_local_filesystem()
-                        ->create_directory("./be/ut_build_ASAN/test/file_path/3")
-                        .ok());
+    EXPECT_TRUE(io::global_local_filesystem()->create_directory(path + "1").ok());
+    EXPECT_TRUE(io::global_local_filesystem()->create_directory(path + "2").ok());
+    EXPECT_TRUE(io::global_local_filesystem()->create_directory(path + "3").ok());
 
-    auto st = save_string_file("./be/ut_build_ASAN/test/file_path/1/f1.txt", "just test");
+    auto st = save_string_file(path + "1/f1.txt", "just test");
     ASSERT_TRUE(st.ok()) << st;
-    st = save_string_file("./be/ut_build_ASAN/test/file_path/1/f2.txt", "just test");
+    st = save_string_file(path + "1/f2.txt", "just test");
     ASSERT_TRUE(st.ok()) << st;
-    st = save_string_file("./be/ut_build_ASAN/test/file_path/f3.txt", "just test");
+    st = save_string_file(path + "f3.txt", "just test");
     ASSERT_TRUE(st.ok()) << st;
 
     std::vector<io::FileInfo> files;

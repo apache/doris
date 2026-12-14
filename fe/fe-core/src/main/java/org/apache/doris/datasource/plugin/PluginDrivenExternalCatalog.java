@@ -20,7 +20,6 @@ package org.apache.doris.datasource.plugin;
 import org.apache.doris.analysis.ColumnPath;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.JdbcResource;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.info.ColumnPosition;
 import org.apache.doris.catalog.info.CreateOrReplaceBranchInfo;
@@ -37,6 +36,7 @@ import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.FileFormatConstants;
 import org.apache.doris.common.util.FileFormatUtils;
+import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.connector.ConnectorFactory;
 import org.apache.doris.connector.ConnectorSessionBuilder;
@@ -74,7 +74,6 @@ import org.apache.doris.datasource.connector.converter.ConnectorPartitionFieldCo
 import org.apache.doris.datasource.log.ExternalObjectLog;
 import org.apache.doris.datasource.log.InitCatalogLog;
 import org.apache.doris.foundation.property.StoragePropertiesException;
-import org.apache.doris.foundation.security.JdbcDriverUrlSecurity;
 import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionFieldOp;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
@@ -89,13 +88,16 @@ import org.apache.doris.transaction.PluginDrivenTransactionManager;
 
 import com.google.common.base.Preconditions;
 import com.google.common.net.HostAndPort;
+import okhttp3.HttpUrl;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URISyntaxException;
+import java.net.URL;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
@@ -327,29 +329,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         if (!touched) {
             return;
         }
-        if (flavorKey != null
-                && !"jdbc".equalsIgnoreCase(candidate.getOrDefault(flavorKey, ""))) {
-            // A driver_url on a REST/HMS/filesystem catalog stays the dead config it always was.
-            return;
-        }
-        for (String key : urlKeys) {
-            String driverUrl = candidate.get(key);
-            if (driverUrl == null || driverUrl.trim().isEmpty()) {
-                continue;
-            }
-            try {
-                // The mandatory rule normally runs inside the connector's property holder; repeated
-                // here so the rule holds even under jdbc_driver_secure_path=* (which getFullDriverUrl
-                // accepts wholesale), and because the ALTER path never runs preCreateValidation.
-                JdbcDriverUrlSecurity.check(driverUrl);
-                JdbcResource.getFullDriverUrl(driverUrl);
-            } catch (Exception e) {
-                // getFullDriverUrl throws IllegalArgumentException for policy rejections but also bare
-                // RuntimeException for a missing/undownloadable bare-name jar; every failure must become
-                // the DdlException this validation hook promises.
-                throw new DdlException(e.getMessage(), e);
-            }
-        }
+        DefaultConnectorValidationContext.validateJdbcDriverUrls(surface, candidate);
     }
 
     /**
@@ -394,7 +374,8 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         if (!checker.isEnabled()) {
             return;
         }
-        List<String> endpointKeys = securitySurface(candidate).ssrfEndpointKeys();
+        ConnectorSecuritySurface surface = securitySurface(candidate);
+        List<String> endpointKeys = surface.ssrfEndpointKeys();
         if (endpointKeys.isEmpty()) {
             return;
         }
@@ -422,7 +403,9 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
             }
             // A value may list several comma-separated endpoints (e.g. HA hive.metastore.uris).
             for (String endpoint : rawValue.split(",")) {
-                HostAndPort hostAndPort = parseEndpoint(endpoint.trim());
+                // A bare host can still name a concrete destination when the client supplies its port.
+                HostAndPort hostAndPort = parseEndpoint(endpoint.trim(),
+                        surface.ssrfEndpointDefaultPorts().getOrDefault(key, -1));
                 if (hostAndPort == null) {
                     continue;
                 }
@@ -433,22 +416,45 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
 
     /**
      * Parse one endpoint — {@code scheme://host:port} (e.g. {@code thrift://host:9083}) or a bare
-     * {@code host:port} — into host and port for the SSRF probe. Returns null when no concrete host:port
-     * can be extracted (nothing to probe); {@link HostAndPort} handles IPv6 literals in brackets natively.
+     * {@code host:port} — into host and port for the SSRF probe. An http or https URL that names no port is
+     * probed at its scheme's default port. Returns null when no concrete host:port can be extracted (nothing to
+     * probe); {@link HostAndPort} handles IPv6 literals in brackets natively.
      */
     static HostAndPort parseEndpoint(String value) {
+        return parseEndpoint(value, -1);
+    }
+
+    private static HostAndPort parseEndpoint(String value, int defaultPort) {
         if (value == null || value.isEmpty()) {
             return null;
         }
         try {
-            if (value.contains("://")) {
+            if (value.regionMatches(true, 0, "http://", 0, 7)
+                    || value.regionMatches(true, 0, "https://", 0, 8)) {
+                // Web clients decode host escapes before connecting; URI.getHost() can miss that destination.
+                HttpUrl target = HttpUrl.parse(value);
+                return target == null ? null : HostAndPort.fromParts(target.host(), target.port());
+            }
+            if (value.matches("[A-Za-z][A-Za-z0-9+.-]*://.*")) {
                 // Match the HMS client's URI semantics: query, fragment and userinfo do not name
                 // the socket destination. HostAndPort.fromParts also strips IPv6 brackets.
                 URI uri = new URI(value);
-                if (uri.getHost() == null || uri.getPort() < 0) {
+                int port = uri.getPort();
+                if (uri.getHost() == null || port < 0) {
                     return null;
                 }
-                return HostAndPort.fromParts(uri.getHost(), uri.getPort());
+                return HostAndPort.fromParts(uri.getHost(), port);
+            }
+            if (defaultPort >= 0) {
+                // Web clients parse userinfo and suffixes as URL components, then normalize the host
+                // through OkHttp (including percent escapes). Probe the same socket destination.
+                URL url = new URL("https://" + value);
+                HttpUrl target = HttpUrl.get(url);
+                // URL accepts authorities that OkHttp rejects; its nullable result has no destination to probe.
+                if (target == null) {
+                    return null;
+                }
+                return HostAndPort.fromParts(target.host(), url.getPort() >= 0 ? url.getPort() : defaultPort);
             }
             String authority = value;
             int slashIdx = authority.indexOf('/');
@@ -460,7 +466,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
                 return null;
             }
             return hostAndPort;
-        } catch (URISyntaxException | IllegalArgumentException e) {
+        } catch (URISyntaxException | MalformedURLException | IllegalArgumentException e) {
             return null;
         }
     }
@@ -535,14 +541,19 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
      */
     @Override
     public void onRefreshCache(boolean invalidCache) {
-        if (!invalidCache) {
-            super.onRefreshCache(false);
-            return;
-        }
+        beginTableLookupRefresh();
         try {
-            invalidateAllConnectorCachesIfPresent();
+            if (!invalidCache) {
+                super.onRefreshCache(false);
+                return;
+            }
+            try {
+                invalidateAllConnectorCachesIfPresent();
+            } finally {
+                super.onRefreshCache(true);
+            }
         } finally {
-            super.onRefreshCache(true);
+            endTableLookupRefresh();
         }
     }
 
@@ -687,6 +698,11 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
      */
     @Override
     public void registerDatabaseFromEvent(String remoteDbName, String localDbName) {
+        // The database list leaves out what include_database_list and exclude_database_list keep out; an event must
+        // not add it to the list either.
+        if (!isDatabaseListed(remoteDbName)) {
+            return;
+        }
         long dbId = Util.genIdByName(getName(), localDbName);
         try {
             ExternalDatabase<? extends ExternalTable> db =
@@ -788,9 +804,11 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     @Override
     public void validateCreateTableProperties(CreateTableInfo createTableInfo) throws DdlException {
         try {
+            PropertyAnalyzer.rejectVariantEscapeDotsInKeysExternal(
+                    createTableInfo.getProperties());
             // Provider preflight is configuration-only and must run before catalog initialization or remote lookup.
             ConnectorFactory.validateCreateTable(getType(), getProperties());
-        } catch (DorisConnectorException e) {
+        } catch (DorisConnectorException | AnalysisException e) {
             throw new DdlException(e.getMessage(), e);
         }
     }
@@ -1044,20 +1062,25 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
                     .refreshTableInternal(db.get(), table.get(), info.getUpdateTime());
             return;
         }
-        ExternalMetaCacheMgr cacheMgr = Env.getCurrentEnv().getExtMetaCacheMgr();
+        beginTableLookupRefresh();
         try {
-            Connector replayConnector = connector;
-            if (isInitialized() && replayConnector != null) {
-                if (db.isPresent()) {
-                    replayConnector.invalidateDb(db.get().getRemoteName());
-                } else {
-                    replayConnector.invalidateAll();
+            ExternalMetaCacheMgr cacheMgr = Env.getCurrentEnv().getExtMetaCacheMgr();
+            try {
+                Connector replayConnector = connector;
+                if (isInitialized() && replayConnector != null) {
+                    if (db.isPresent()) {
+                        replayConnector.invalidateDb(db.get().getRemoteName());
+                    } else {
+                        replayConnector.invalidateAll();
+                    }
                 }
+            } finally {
+                long dbId = Util.genIdByName(getName(), info.getDb());
+                cacheMgr.invalidateTable(getId(), dbId, info.getDb(),
+                        Util.genIdByName(getName(), info.getDb(), info.getTable()), info.getTable());
             }
         } finally {
-            long dbId = Util.genIdByName(getName(), info.getDb());
-            cacheMgr.invalidateTable(getId(), dbId, info.getDb(),
-                    Util.genIdByName(getName(), info.getDb(), info.getTable()), info.getTable());
+            endTableLookupRefresh();
         }
     }
 
@@ -1645,7 +1668,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     /**
      * Builds a {@link ConnectorSession} for a CROSS-STATEMENT background loader — one that fills a cache
      * living longer than any single statement (database/table name caches, schema cache, column-statistic
-     * cache, row-count cache, the BE-driven metadata TVF). Identical to {@link #buildConnectorSession()}
+     * cache, row-count cache). Identical to {@link #buildConnectorSession()}
      * (same credential handling) except it owns a fresh operation-local scope instead of borrowing a live SQL
      * statement's scope. Every caller closes this scope in {@code finally}; this preserves cross-statement
      * isolation while giving connector metadata and table borrowers a deterministic release boundary.
@@ -1662,6 +1685,17 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
                     .build();
         }
         return ConnectorSessionBuilder.create()
+                .withCatalogId(getId())
+                .withCatalogName(getName())
+                .withCatalogProperties(catalogProperty.getProperties())
+                .withStatementScope(new ConnectorStatementScopeImpl())
+                .build();
+    }
+
+    /** Builds an operation-scoped session for a BE metadata call after the FE has checked the relayed user. */
+    public ConnectorSession buildRelayedMetadataSession(String user) {
+        return ConnectorSessionBuilder.create()
+                .withUser(user)
                 .withCatalogId(getId())
                 .withCatalogName(getName())
                 .withCatalogProperties(catalogProperty.getProperties())

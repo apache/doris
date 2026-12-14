@@ -127,6 +127,19 @@ be/output/lib/benchmark_test \
   --benchmark_out_format=json
 ```
 
+The projected fixed-width filter cases apply two predicates to different PLAIN columns of
+the same type (INT32, INT64, FLOAT, or DOUBLE). Both predicate columns are returned alongside a
+lazy payload column. The cases use deterministic fragmented matches, 10% or 50% per-predicate
+selectivity, and 0% or 10% input NULLs.
+The reader validates fixture encodings, selected row count, and projected values outside the timed scan.
+
+```shell
+be/output/lib/benchmark_test \
+  --benchmark_filter='^ParquetReader/projected_fixed_width_filters/' \
+  --benchmark_min_time=1s \
+  --benchmark_repetitions=10
+```
+
 The complex-residual case uses a production compound `AND` tree. Its first child,
 `c0 < selectivity_percent`, preserves the requested selectivity; its second child, `c2 = c3`,
 references two new columns and accepts every row that reaches it:
@@ -170,3 +183,10 @@ be/output/lib/benchmark_test \
 
 These cases do not execute `FileScannerV2`, schedule splits, or read Parquet files. They isolate the
 expression lifecycle visible in scanner profiles so it can be compared without I/O noise.
+
+Use `--benchmark_filter='^ParquetReaderNullLayout/'` for the 388 no-predicate local full scans.
+Each case reads 16,384 rows from 32 nullable columns at a batch size of 2,048. Names encode
+the physical encoding, exact NULL count per column and layout. The four encodings are PLAIN,
+dictionary, DELTA_BINARY_PACKED (INT32) and BYTE_STREAM_SPLIT (FLOAT). For each encoding and NULL count,
+the suite keeps one case per distinct NULL mask across evenly spaced, seeded shuffled,
+batch head/middle/tail, file-wide cluster and short-cluster layouts.

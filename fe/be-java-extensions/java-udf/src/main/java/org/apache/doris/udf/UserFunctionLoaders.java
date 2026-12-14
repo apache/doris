@@ -25,24 +25,26 @@ import java.io.FileNotFoundException;
 import java.net.MalformedURLException;
 import java.net.URL;
 import java.net.URLClassLoader;
+import java.security.AccessController;
+import java.security.PrivilegedAction;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
 /**
- * Builds the classloader a user function is loaded from. There are two kinds and they differ only
- * in where the jar comes from; both hang off {@link UdfContractClassLoader}, which is what keeps a
- * user function from reaching into Doris.
+ * Builds the classloader a function is loaded from. Both kinds use {@link UdfContractClassLoader}
+ * for shared APIs; only downloaded function archives use the configured UDF resource permissions.
  *
  * <ul>
  *   <li><b>Per function</b> - CREATE FUNCTION named a jar, BE downloaded it, and this function gets
- *       a loader of its own over that one file. It is closed when the function is dropped.</li>
+ *       a restricted loader of its own over that file. It is closed when the function is dropped.</li>
  *   <li><b>Pre-installed</b> - CREATE FUNCTION named no jar, so the class is expected in
  *       {@code plugins/java_extensions} or the deprecated {@code custom_lib}. Those directories are
- *       read once, as they were when they were part of BE's start-up classpath: adding a jar to
- *       them still requires restarting BE.</li>
+ *       operator-controlled and trusted, independently of the UDF permission configuration. They
+ *       are read once; adding a jar to them still requires restarting BE.</li>
  * </ul>
  */
+@SuppressWarnings("removal")
 final class UserFunctionLoaders {
 
     private static final Logger LOG = LoggerFactory.getLogger(UserFunctionLoaders.class);
@@ -56,13 +58,16 @@ final class UserFunctionLoaders {
     private UserFunctionLoaders() {
     }
 
-    /** A loader over one downloaded jar. The caller owns it and closes it with the function. */
+    /**
+     * A loader over one self-contained user jar, including its third-party dependencies.
+     * Framework libraries are not added to its search path. The caller owns and closes the loader.
+     */
     static URLClassLoader forJar(String jarPath) throws MalformedURLException, FileNotFoundException {
         File file = new File(jarPath);
         if (!file.exists()) {
             throw new FileNotFoundException("Can not find local file: " + jarPath);
         }
-        return new UserFunctionClassLoader(new URL[] {file.toURI().toURL()}, contract());
+        return UserFunctionClassLoader.create(new URL[] {file.toURI().toURL()}, contract());
     }
 
     /**
@@ -77,7 +82,11 @@ final class UserFunctionLoaders {
                     List<URL> jars = preinstalledJars();
                     LOG.info("Java functions with no jar of their own are loaded from {} jar(s) in {}",
                             jars.size(), Arrays.toString(PREINSTALLED_DIRS));
-                    preinstalled = new UserFunctionClassLoader(jars.toArray(new URL[0]), contract());
+                    // Operator-installed archives retain trusted permissions. Capture only the
+                    // executor's trusted creator context, also when the UDF policy already exists.
+                    // No configuration is read and no SecurityManager is installed on this path.
+                    preinstalled = AccessController.doPrivileged((PrivilegedAction<URLClassLoader>) () ->
+                            new URLClassLoader(jars.toArray(new URL[0]), contract()));
                 }
                 current = preinstalled;
             }
@@ -121,6 +130,11 @@ final class UserFunctionLoaders {
             // reason the plugin directories themselves are sorted.
             Arrays.sort(files);
             for (File file : files) {
+                // A stale symlink or *.jar directory must not disable every preinstalled function.
+                if (!file.isFile()) {
+                    LOG.warn("Skipping non-file Java UDF archive: {}", file);
+                    continue;
+                }
                 try {
                     jars.add(file.toURI().toURL());
                 } catch (MalformedURLException e) {
