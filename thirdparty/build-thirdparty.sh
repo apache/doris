@@ -2616,6 +2616,11 @@ build_paimon_rust() {
     check_if_source_exist "${PAIMON_RUST_SOURCE}"
     cd "${TP_SOURCE_DIR}/${PAIMON_RUST_SOURCE}"
 
+    local memory_pool_patch="${TP_DIR}/patches/paimon-rust-0.5.0-memory-pool.patch"
+    if ! patch --dry-run --batch --reverse --fuzz=0 -p1 <"${memory_pool_patch}" >/dev/null 2>&1; then
+        patch --batch --forward --fuzz=0 --no-backup-if-mismatch -p1 <"${memory_pool_patch}"
+    fi
+
     rm -rf "${BUILD_DIR}"
     mkdir -p "${BUILD_DIR}"
 
