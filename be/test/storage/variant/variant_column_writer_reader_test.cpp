@@ -727,6 +727,60 @@ TEST(VariantPathBuilderTest, DeclaredStringArrayKeepsNullElementsDuringCast) {
     }
 }
 
+namespace {
+class MissingDeclaredCastLogSink final : public google::LogSink {
+public:
+    MissingDeclaredCastLogSink() { google::AddLogSink(this); }
+    ~MissingDeclaredCastLogSink() override { google::RemoveLogSink(this); }
+
+    void send(google::LogSeverity /*severity*/, const char* /*full_filename*/,
+              const char* /*base_filename*/, int /*line*/, const google::LogMessageTime& /*time*/,
+              const char* message, size_t size) override {
+        if (std::this_thread::get_id() == _thread &&
+            std::string_view(message, size)
+                    .starts_with("meet error status: [RUNTIME_ERROR]not support  "
+                                 "NonStrictMode: ")) {
+            ++warnings;
+        }
+    }
+
+    size_t warnings = 0;
+
+private:
+    const std::thread::id _thread = std::this_thread::get_id();
+};
+} // namespace
+
+DORIS_TEST_CONFIG(VariantPathBuilderTest, DeclaredDateToTinyIntIsQuietlyNull) {
+    config::enable_stacktrace = true;
+}
+
+TEST(VariantPathBuilderTest, DeclaredDateToTinyIntIsQuietlyNull) {
+    VariantBatchBuilder batch;
+    auto row = batch.begin_row();
+    auto array = row.start_array();
+    row.add_date(0);
+    row.add_string(StringRef("2", 1));
+    array.finish();
+    row.finish();
+    const auto values = batch.finish_batch();
+    segment_v2::VariantPathBuilder builder(PathInData("n"));
+    const auto target = std::make_shared<DataTypeArray>(std::make_shared<DataTypeInt8>());
+    ASSERT_TRUE(builder.bind_declared_type(target).ok());
+    ASSERT_TRUE(builder.append(values.value_at(0), 0).ok());
+    MissingDeclaredCastLogSink log_sink;
+    ASSERT_TRUE(builder.flush_declared().ok());
+    EXPECT_EQ(log_sink.warnings, 0);
+    const auto& result = assert_cast<const ColumnNullable&>(*builder.column());
+    ASSERT_FALSE(result.is_null_at(0));
+    const auto& stored_array = assert_cast<const ColumnArray&>(result.get_nested_column());
+    const auto& elements = assert_cast<const ColumnNullable&>(stored_array.get_data());
+    ASSERT_EQ(elements.size(), 2);
+    EXPECT_TRUE(elements.is_null_at(0));
+    EXPECT_FALSE(elements.is_null_at(1));
+    EXPECT_EQ(assert_cast<const ColumnInt8&>(elements.get_nested_column()).get_element(1), 2);
+}
+
 DORIS_TEST_CONFIG(VariantPathBuilderTest, DeclaredNestedIpArrayKeepsOtherElements) {
     config::enable_stacktrace = true;
 }
@@ -750,29 +804,7 @@ TEST(VariantPathBuilderTest, DeclaredNestedIpArrayKeepsOtherElements) {
     for (size_t row = 0; row < source->size(); ++row) {
         ASSERT_TRUE(builder.append(input.value_at(row), row).ok());
     }
-    class MissingIpCastLogSink final : public google::LogSink {
-    public:
-        MissingIpCastLogSink() { google::AddLogSink(this); }
-        ~MissingIpCastLogSink() override { google::RemoveLogSink(this); }
-
-        void send(google::LogSeverity /*severity*/, const char* /*full_filename*/,
-                  const char* /*base_filename*/, int /*line*/,
-                  const google::LogMessageTime& /*time*/, const char* message,
-                  size_t size) override {
-            if (std::this_thread::get_id() == _thread &&
-                std::string_view(message, size)
-                        .starts_with("meet error status: [RUNTIME_ERROR]not support  "
-                                     "NonStrictMode: from BIGINT "
-                                     "cast to IPv4 ")) {
-                ++warnings;
-            }
-        }
-
-        size_t warnings = 0;
-
-    private:
-        const std::thread::id _thread = std::this_thread::get_id();
-    } log_sink;
+    MissingDeclaredCastLogSink log_sink;
     const auto status = builder.flush_declared();
     ASSERT_TRUE(status.ok()) << status;
     EXPECT_EQ(log_sink.warnings, 0);

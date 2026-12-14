@@ -111,6 +111,15 @@ suite("test_variant_declared_type_matrix", "p0,nonConcurrent") {
                         row.getAsJsonArray(array).collect(canonical), "ARRAY<${label}>".toString())
             }
         }
+        // Older writers accepted quoted dates inside text arrays in mixed batches.
+        sql """
+            INSERT INTO ${table} VALUES
+                (5, parse_to_variant(json_object('a_day', '["''2024-02-29''"]'))),
+                (6, parse_to_variant('{"a_day":[null]}'))
+        """
+        quickRunTest("text_date_array_${sparse}", """
+            SELECT id, v['a_day'] FROM ${table} WHERE id >= 5 ORDER BY id
+        """)
         sql "DROP TABLE ${table}"
     }
 }
