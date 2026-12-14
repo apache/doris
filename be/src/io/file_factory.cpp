@@ -22,8 +22,11 @@
 #include <gen_cpp/PlanNodes_types.h>
 #include <gen_cpp/Types_types.h>
 
+#include <algorithm>
 #include <mutex>
+#include <string_view>
 #include <utility>
+#include <variant>
 
 #include "common/cast_set.h"
 #include "common/config.h"
@@ -40,19 +43,20 @@
 #include "io/fs/http_file_system.h"
 #include "io/fs/local_file_system.h"
 #include "io/fs/multi_table_pipe.h"
-#include "io/fs/s3_file_reader.h"
-#include "io/fs/s3_file_system.h"
-#include "io/fs/s3_file_writer.h"
+#include "io/fs/obj_storage_file_reader.h"
+#include "io/fs/obj_storage_file_system.h"
+#include "io/fs/obj_storage_file_writer.h"
 #include "io/fs/stream_load_pipe.h"
 #include "io/hdfs_builder.h"
 #include "io/hdfs_util.h"
+#include "io/object_storage/be_obj_storage_config_parser.h"
+#include "io/object_storage/obj_storage_rate_limiter_manager.h"
 #include "load/stream_load/new_load_stream_mgr.h"
 #include "load/stream_load/stream_load_context.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
 #include "service/backend_options.h"
 #include "util/s3_uri.h"
-#include "util/s3_util.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -70,6 +74,65 @@ static io::FileReaderOptions with_storage_in_cache_key(const io::FileReaderOptio
         return fmt::format("{}:{}:{}", storage, path, mtime);
     };
     return keyed;
+}
+
+void FileFactory::resolve_file_location(std::string& path, TFileType::type& file_type,
+                                        std::string& fs_name) {
+    // A delete resource can use another backend or HDFS authority than its data file/output sink.
+    // Explicit Broker routing still delegates the complete URI to the broker.
+    const auto colon = path.find(':');
+    if (file_type == TFileType::FILE_BROKER || colon == std::string::npos) {
+        return;
+    }
+    const auto equals_ignore_case = [](std::string_view value, std::string_view expected) {
+        return std::ranges::equal(value, expected, [](char left, char right) {
+            return (left >= 'A' && left <= 'Z' ? left + ('a' - 'A') : left) == right;
+        });
+    };
+    std::string_view scheme(path.data(), colon);
+    if (equals_ignore_case(scheme, "file") && path.size() > colon + 1 && path[colon + 1] == '/') {
+        file_type = TFileType::FILE_LOCAL;
+        fs_name.clear();
+        return;
+    }
+    if (equals_ignore_case(scheme, "viewfs") && path.compare(colon, 2, ":/") == 0 &&
+        path.compare(colon, 3, "://") != 0) {
+        // Hadoop Path emits a single slash for the default mount. libhdfs requires ://, and
+        // convert_path must see the same namespace prefix when stripping the resource URI.
+        path.insert(colon + 2, "//");
+        scheme = std::string_view(path.data(), colon);
+    }
+    if (path.compare(colon, 3, "://") != 0) {
+        return;
+    }
+    const auto authority_end = path.find('/', colon + 3);
+    const auto authority = std::string_view(path).substr(colon + 3, authority_end - (colon + 3));
+    const auto ends_with_ignore_case = [&](std::string_view value, std::string_view suffix) {
+        return value.size() >= suffix.size() &&
+               equals_ignore_case(value.substr(value.size() - suffix.size()), suffix);
+    };
+    const auto at = authority.find('@');
+    constexpr std::string_view onelake_suffix = ".dfs.fabric.microsoft.com";
+    const bool onelake =
+            (equals_ignore_case(scheme, "abfs") || equals_ignore_case(scheme, "abfss")) &&
+            at != std::string_view::npos && at > 0 &&
+            authority.size() - at - 1 > onelake_suffix.size() &&
+            ends_with_ignore_case(authority, onelake_suffix);
+    const bool oss_hdfs = equals_ignore_case(scheme, "oss") &&
+                          ends_with_ignore_case(authority, ".oss-dls.aliyuncs.com");
+    // FE preserves these Hadoop-backed URI forms instead of normalizing them to s3://.
+    if (equals_ignore_case(scheme, "hdfs") || equals_ignore_case(scheme, "viewfs") ||
+        equals_ignore_case(scheme, "jfs") || onelake || oss_hdfs) {
+        file_type = TFileType::FILE_HDFS;
+        fs_name = path.substr(0, authority_end);
+        // The default ViewFS mount has no authority; its third slash is part of the namespace.
+        if (authority.empty() && equals_ignore_case(scheme, "viewfs")) {
+            fs_name.push_back('/');
+        }
+    } else if (equals_ignore_case(scheme, "s3")) {
+        file_type = TFileType::FILE_S3;
+        fs_name.clear();
+    }
 }
 
 io::FileReaderOptions FileFactory::get_reader_options(const TQueryOptions& option,
@@ -128,10 +191,14 @@ Result<io::FileSystemSPtr> FileFactory::create_fs(const io::FSPropertiesRef& fs_
     case TFileType::FILE_S3: {
         S3URI s3_uri(file_description.path);
         RETURN_IF_ERROR_RESULT(s3_uri.parse());
-        S3Conf s3_conf;
-        RETURN_IF_ERROR_RESULT(S3ClientFactory::convert_properties_to_s3_conf(
-                *fs_properties.properties, s3_uri, &s3_conf));
-        return io::S3FileSystem::create(std::move(s3_conf), io::FileSystem::TMP_FS_ID);
+        auto resource_res =
+                parse_be_obj_storage_config(*fs_properties.properties, s3_uri.get_bucket());
+        // Invalid storage properties must propagate as an error in this Result-returning API.
+        if (!resource_res.has_value()) {
+            return unexpected(std::move(resource_res).error());
+        }
+        auto resource = std::move(resource_res).value();
+        return io::ObjStorageFileSystem::create(std::move(resource), io::FileSystem::TMP_FS_ID);
     }
     case TFileType::FILE_HDFS: {
         std::string fs_name = _get_fs_name(file_description);
@@ -192,13 +259,20 @@ Result<io::FileWriterPtr> FileFactory::create_file_writer(
     case TFileType::FILE_S3: {
         S3URI s3_uri(path);
         RETURN_IF_ERROR_RESULT(s3_uri.parse());
-        S3Conf s3_conf;
-        RETURN_IF_ERROR_RESULT(
-                S3ClientFactory::convert_properties_to_s3_conf(properties, s3_uri, &s3_conf));
-        auto client = std::make_shared<io::ObjClientHolder>(std::move(s3_conf.client_conf));
+        auto resource_res = parse_be_obj_storage_config(properties, s3_uri.get_bucket());
+        // Invalid storage properties must propagate as an error in this Result-returning API.
+        if (!resource_res.has_value()) {
+            return unexpected(std::move(resource_res).error());
+        }
+        auto resource = std::move(resource_res).value();
+        auto client = std::make_shared<io::ObjStorageClientHolder>(
+                std::move(resource.client),
+                ObjStorageRateLimiterManager::policy_for(resource.is_internal_bucket),
+                resource.bucket);
         RETURN_IF_ERROR_RESULT(client->init());
-        return std::make_unique<io::S3FileWriter>(std::move(client), std::move(s3_conf.bucket),
-                                                  s3_uri.get_key(), &options);
+        return std::make_unique<io::ObjStorageFileWriter>(
+                std::move(client), std::move(resource.bucket), s3_uri.get_key(), &options,
+                resource.sse_enabled);
     }
     case TFileType::FILE_HDFS: {
         THdfsParams hdfs_params = parse_properties(properties);
@@ -240,14 +314,26 @@ Result<io::FileReaderSPtr> FileFactory::_create_file_reader_internal(
     case TFileType::FILE_S3: {
         S3URI s3_uri(file_description.path);
         RETURN_IF_ERROR_RESULT(s3_uri.parse());
-        S3Conf s3_conf;
-        RETURN_IF_ERROR_RESULT(S3ClientFactory::convert_properties_to_s3_conf(
-                system_properties.properties, s3_uri, &s3_conf));
-        auto client_holder = std::make_shared<io::ObjClientHolder>(s3_conf.client_conf);
+        auto resource_res =
+                parse_be_obj_storage_config(system_properties.properties, s3_uri.get_bucket());
+        // Invalid storage properties must propagate as an error in this Result-returning API.
+        if (!resource_res.has_value()) {
+            return unexpected(std::move(resource_res).error());
+        }
+        auto resource = std::move(resource_res).value();
+        const auto* aws = std::get_if<AwsObjStorageConfig>(&resource.client);
+        auto storage = aws && aws->use_sdk_endpoint
+                               ? fmt::format("aws:{}", aws->region)
+                               : obj_storage_connection(resource.client).endpoint;
+        auto options = with_storage_in_cache_key(reader_options, std::move(storage));
+        auto client_holder = std::make_shared<io::ObjStorageClientHolder>(
+                std::move(resource.client),
+                ObjStorageRateLimiterManager::policy_for(resource.is_internal_bucket),
+                resource.bucket);
         RETURN_IF_ERROR_RESULT(client_holder->init());
-        auto options = with_storage_in_cache_key(reader_options, s3_conf.client_conf.endpoint);
-        return io::S3FileReader::create(std::move(client_holder), s3_conf.bucket, s3_uri.get_key(),
-                                        file_description.file_size, profile)
+        return io::ObjStorageFileReader::create(std::move(client_holder),
+                                                std::move(resource.bucket), s3_uri.get_key(),
+                                                file_description.file_size, profile)
                 .and_then([&options](auto&& reader) {
                     return io::create_cached_file_reader(std::move(reader), options);
                 });

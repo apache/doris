@@ -122,12 +122,6 @@ Status SegmentFlusher::transform_block(Block* block, int32_t segment_id,
 Status SegmentFlusher::close() {
     RETURN_IF_ERROR(_seg_files.close());
     RETURN_IF_ERROR(_preload_segment_indexes_to_file_cache());
-    // Index compaction appends postings after data segments are flushed. Seal the compound
-    // files only now, when all of their raw-built and compacted indexes are present.
-    if (_context.has_index_compaction()) {
-        RETURN_IF_ERROR(_idx_files.begin_close());
-    }
-    RETURN_IF_ERROR(_idx_files.finish_close());
     return Status::OK();
 }
 
@@ -200,6 +194,7 @@ Status SegmentFlusher::_flush_segment_writer(
     uint64_t common_index_size;
     segment_v2::SegmentIndexFileCacheInfo index_file_cache_info;
     RETURN_IF_ERROR_OR_CATCH_EXCEPTION(writer->finalize_columns(&common_index_size));
+    auto desc_fingerprint = writer->variant_desc_fingerprint();
     RETURN_IF_ERROR(writer->finalize_footer(&segment_file_size, &index_file_cache_info));
     finalize_timer.stop();
 
@@ -238,6 +233,7 @@ Status SegmentFlusher::_flush_segment_writer(
     segstat.data_size = segment_file_size;
     segstat.index_size = inverted_index_file_size;
     segstat.key_bounds = key_bounds;
+    segstat.variant_desc_fingerprint = std::move(desc_fingerprint);
 
     writer.reset();
     _record_segment_index_file_cache_preload(segment_id, index_file_cache_info);

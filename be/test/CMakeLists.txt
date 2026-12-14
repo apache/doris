@@ -48,6 +48,9 @@ file(GLOB_RECURSE UT_FILES CONFIGURE_DEPENDS
 set(PHDR_CACHE_TEST_DSO_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/common/phdr_cache_test_dso.cpp)
 list(REMOVE_ITEM UT_FILES ${PHDR_CACHE_TEST_DSO_SOURCE})
 
+option(ENABLE_BE_UT_UNITY "Enable small directory-local unity batches for doris_be_test" ON)
+include(unity.cmake)
+
 if (NOT OS_MACOSX)
     add_library(phdr_cache_test_dso SHARED ${PHDR_CACHE_TEST_DSO_SOURCE})
     set_target_properties(phdr_cache_test_dso PROPERTIES
@@ -71,10 +74,8 @@ if (ENABLE_VARIANT_NESTED_GROUP)
     list(APPEND UT_FILES ${VARIANT_NESTED_GROUP_UT_FILES})
 endif()
 
-# Remove all cpp files from vector search (ANN index) subdirectory
-# Since cpp files in vector search subdirs use header files from faiss.
-# The compile check used by doris can not be applied to faiss headers.
-# So vector_search cpp files are compiled in a separate library using different compile options.
+# Remove ANN tests from the main target. They need different compiler flags
+# for the FAISS headers and are compiled by vector_search_test.
 file(GLOB_RECURSE VECTOR_FILES CONFIGURE_DEPENDS storage/index/ann/*.cpp)
 list(REMOVE_ITEM UT_FILES ${VECTOR_FILES})
 
@@ -84,6 +85,8 @@ endif()
 
 if (OS_MACOSX)
     list(REMOVE_ITEM UT_FILES ${CMAKE_CURRENT_SOURCE_DIR}/util/system_metrics_test.cpp)
+else ()
+    list(REMOVE_ITEM UT_FILES ${CMAKE_CURRENT_SOURCE_DIR}/util/perf_counters_mac_test.cpp)
 endif()
 
 list(REMOVE_ITEM UT_FILES ${CMAKE_CURRENT_SOURCE_DIR}/tools/benchmark_tool.cpp)
@@ -135,9 +138,17 @@ include_directories(
 add_subdirectory(storage/index/ann)
 
 add_executable(doris_be_test ${UT_FILES})
+set_target_properties(doris_be_test PROPERTIES
+    UNITY_BUILD "${ENABLE_BE_UT_UNITY}"
+    UNITY_BUILD_MODE GROUP
+)
 if (TARGET phdr_cache_test_dso)
     add_dependencies(doris_be_test phdr_cache_test_dso)
 endif()
+
+# The headers of clucene-contribs-lib, which TEST_LINK_LIBS links for the jieba live differential
+# alone: the main library's include path leaves them out, so no be/src source can use them.
+target_include_directories(doris_be_test PRIVATE ${CONTRIB_PATH}/clucene/src/contribs-lib)
 
 # run-be-ut.sh resets DORIS_HOME to the test binary dir before launching the
 # tests, so the real-IPADIC dictionary test can't find the repo dictionary via
@@ -162,12 +173,44 @@ if (APPLE)
     # dependency, so parallel ninja could link doris_be_test before the
     # archive exists.
     add_dependencies(doris_be_test vector_search_test)
+    # Nor does it make the archive an input of the link: when only a test in
+    # storage/index/ann/ changes, the archive is rebuilt and doris_be_test is
+    # not relinked, so the tests run the old code.
+    set_property(TARGET doris_be_test APPEND PROPERTY
+        LINK_DEPENDS $<TARGET_FILE:vector_search_test>)
 else()
     target_link_libraries(doris_be_test ${TEST_LINK_LIBS}
         -Wl,--whole-archive vector_search_test -Wl,--no-whole-archive)
 endif()
 set_target_properties(doris_be_test PROPERTIES COMPILE_FLAGS "-fno-access-control")
 target_compile_options(doris_be_test PRIVATE -include gtest/gtest.h -Wno-shadow -Wno-shadow-field)
+
+option(ENABLE_BE_UT_PCH "Enable a private precompiled header for doris_be_test" OFF)
+if (ENABLE_BE_UT_PCH)
+    if (NOT COMPILER_CLANG)
+        message(FATAL_ERROR "ENABLE_BE_UT_PCH requires Clang")
+    endif()
+
+    # The test target has its own compiler flags, including -fno-access-control.
+    # Keep the preamble to headers commonly parsed by tests so edits to storage
+    # and runtime internals do not invalidate every test object.
+    target_precompile_headers(doris_be_test PRIVATE
+        <gtest/gtest.h>
+        <core/block/block.h>
+        <core/data_type/data_type_number.h>
+        <core/data_type/data_type_string.h>
+    )
+
+    # Ccache requires relaxed macro checks for Clang PCH. Bypass it for this
+    # target and keep other launchers, such as the compile benchmark wrapper.
+    if (CMAKE_CXX_COMPILER_LAUNCHER)
+        list(GET CMAKE_CXX_COMPILER_LAUNCHER 0 be_ut_launcher)
+        get_filename_component(be_ut_launcher "${be_ut_launcher}" NAME)
+        if (be_ut_launcher STREQUAL "ccache")
+            set_property(TARGET doris_be_test PROPERTY CXX_COMPILER_LAUNCHER "")
+        endif()
+    endif()
+endif()
 
 if (OS_MACOSX AND ARCH_ARM)
     find_program(DSYMUTIL NAMES dsymutil)

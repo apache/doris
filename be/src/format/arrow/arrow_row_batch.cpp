@@ -50,6 +50,7 @@
 #include "format/arrow/arrow_block_convertor.h"
 #include "format/arrow/arrow_utils.h"
 #include "runtime/descriptors.h"
+#include "util/timezone_utils.h"
 
 namespace doris {
 
@@ -259,8 +260,34 @@ std::string DorisArrowSchemaConvertor::timestamp_timezone(PrimitiveType) const {
     return _timezone == "Z" ? "UTC" : _timezone;
 }
 
+std::string PythonArrowSchemaConvertor::timestamp_timezone(PrimitiveType type) const {
+    // A zone on DATETIME would shift naive Python return values, e.g. 10:00 becomes 18:00.
+    if (type == TYPE_DATETIMEV2 && _datetime_naive) {
+        return "";
+    }
+    const auto timezone = DorisArrowSchemaConvertor::timestamp_timezone(type);
+    std::string normalized;
+    // PyArrow recognizes +08:00 but cannot resolve Doris names such as UTC+08:00.
+    return TimezoneUtils::normalize_timezone_name(timezone, &normalized) ? normalized : timezone;
+}
+
 Status ArrowFlightSchemaConvertor::convert_to_arrow_type(
         const DataTypePtr& type, std::shared_ptr<arrow::DataType>* result) const {
+    // MAP(NULL, 100) cannot use Arrow MAP: its key field must be non-nullable.
+    // The explicit LIST policy preserves that entry with a nullable key.
+    if (_map_as_list && type->get_primitive_type() == TYPE_MAP) {
+        const auto& map = assert_cast<const DataTypeMap&>(*remove_nullable(type));
+        std::shared_ptr<arrow::DataType> key_type;
+        std::shared_ptr<arrow::DataType> value_type;
+        RETURN_IF_ERROR(convert_to_arrow_type(map.get_key_type(), &key_type));
+        RETURN_IF_ERROR(convert_to_arrow_type(map.get_value_type(), &value_type));
+        auto entries = arrow::struct_(
+                {make_child_field("key", key_type, true, map.get_key_type()->get_primitive_type()),
+                 make_child_field("value", value_type, true,
+                                  map.get_value_type()->get_primitive_type())});
+        *result = arrow::list(arrow::field("entries", entries, false));
+        return Status::OK();
+    }
     // Flight always uses native Variant, including recursively converted children.
     if (type->get_primitive_type() == TYPE_VARIANT) {
         // Reject by type before reading rows, including empty results and nested legacy leaves.

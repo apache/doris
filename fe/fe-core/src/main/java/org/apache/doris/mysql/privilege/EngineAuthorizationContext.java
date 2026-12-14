@@ -17,6 +17,7 @@
 
 package org.apache.doris.mysql.privilege;
 
+import org.apache.doris.authorization.AccessContext;
 import org.apache.doris.authorization.AccessRequirement;
 import org.apache.doris.authorization.AuthorizedResource;
 import org.apache.doris.authorization.AuthorizedSubject;
@@ -70,13 +71,14 @@ public class EngineAuthorizationContext implements AuthorizationContext {
      *
      * <p>Without the per-user default role: it is an artefact of how the built-in model stores a user's own
      * grants, not a role anybody names in a policy, and a source that saw it would be matching on a name the
-     * administrator never wrote. Resolved the way the built-in checks resolve roles, so a session-narrowed
-     * (SU) session's override and the narrowing a BE->FE RPC carries reach a source's role-bound policies
-     * exactly as they reach the engine's own; a source is never told roles the session cannot exercise.
+     * administrator never wrote. A session-narrowed (SU) session's role subset, and the one a BE->FE RPC
+     * carries, replaces every role source here as it does in the engine's own checks, so a source is never
+     * told roles the session cannot exercise.
      */
     @Override
     public Set<String> rolesOf(AuthorizedSubject subject) {
-        return auth.getEffectiveRoleNames(AccessTranslation.userIdentityOf(subject));
+        return auth.getRoleNamesForAuthorization(
+                AccessTranslation.userIdentityOf(subject, manager.contextOfCheckInFlight()));
     }
 
     @Override
@@ -92,7 +94,8 @@ public class EngineAuthorizationContext implements AuthorizationContext {
         // on the thread: the source that governs instance scope may decide from the client address, and this
         // question is about the same statement. A check can reach here before its connection is installed on
         // the thread - the HTTP cookie path does - where the thread holds another request's, or none.
-        return manager.decide(AccessTranslation.userIdentityOf(subject), AuthorizedResource.global(),
-                requirement, manager.contextOfCheckInFlight());
+        AccessContext context = manager.contextOfCheckInFlight();
+        return manager.decide(AccessTranslation.userIdentityOf(subject, context), AuthorizedResource.global(),
+                requirement, context);
     }
 }

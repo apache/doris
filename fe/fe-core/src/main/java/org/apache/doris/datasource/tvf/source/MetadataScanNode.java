@@ -64,7 +64,7 @@ public class MetadataScanNode extends ExternalScanNode {
         TMetaScanNode metaScanNode = new TMetaScanNode();
         metaScanNode.setTupleId(desc.getId().asInt());
         metaScanNode.setMetadataType(this.tvf.getMetadataType());
-        TUserIdentity tCurrentUser = ConnectContext.get().getCurrentUserIdentity().toThrift();
+        TUserIdentity tCurrentUser = ConnectContext.get().getCurrentUserIdentityForRpc();
         metaScanNode.setCurrentUserIdent(tCurrentUser);
         // SU narrowing: carry the session's active role subset so the BE->FE metadata requests
         // narrow their privilege checks to the same set the session sees; null = not narrowed.

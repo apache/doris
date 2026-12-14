@@ -73,7 +73,7 @@ final class ArrayFunctionUtils {
         if (dataType.isArrayType()) {
             return isSupportedByArrayComparisonFunctions(((ArrayType) dataType).getItemType());
         }
-        return !dataType.isOnlyMetricType();
+        return !dataType.isOnlyMetricType() && !dataType.toCatalogDataType().typeContainsSpatialType();
     }
 
     /** Whether the element type is supported by the lambda array_sort implementation. */
@@ -81,7 +81,7 @@ final class ArrayFunctionUtils {
         return dataType.isNumericType() || dataType.isBooleanType() || dataType.isStringLikeType()
                 || dataType.isVarBinaryType() || dataType.isArrayType() || dataType.isIPType()
                 || (dataType.isDateLikeType() && !dataType.isTimeStampTzType())
-                || dataType.isTimeType() || dataType.isNullType();
+                || dataType.isTimeType() || dataType.isUuidType() || dataType.isNullType();
     }
 
     /** Whether the element type supports the serialized-key path used by variadic array functions. */

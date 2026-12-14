@@ -194,7 +194,7 @@ public class FEOpExecutor {
         params.setDb(ctx.getDatabase());
         params.setUserIp(ctx.getRemoteIP());
         params.setStmtId(ctx.getStmtId());
-        params.setCurrentUserIdent(ctx.getCurrentUserIdentity().toThrift());
+        params.setCurrentUserIdent(ctx.getCurrentUserIdentityForRpc());
         if (ctx.isSessionRoleNarrowed()) {
             // A session-narrowed (SU) session carries its active role subset in the request
             // (is_su_user / current_roles) and the receiving FE installs it before executing. An

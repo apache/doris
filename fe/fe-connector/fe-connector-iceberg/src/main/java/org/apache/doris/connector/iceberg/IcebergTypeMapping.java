@@ -20,6 +20,7 @@ package org.apache.doris.connector.iceberg;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 
+import org.apache.iceberg.types.EdgeAlgorithm;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 
@@ -126,6 +127,13 @@ public final class IcebergTypeMapping {
             case UUID:
                 // Preserve logical UUID semantics independently of the binary mapping option.
                 return ConnectorType.of("UUID");
+            case GEOMETRY:
+                return ConnectorType.of("GEOMETRY").withSpatialMetadata(
+                        ((Types.GeometryType) primitive).crs(), null);
+            case GEOGRAPHY:
+                Types.GeographyType geography = (Types.GeographyType) primitive;
+                return ConnectorType.of("GEOGRAPHY").withSpatialMetadata(
+                        geography.crs(), geography.algorithm().toString().toLowerCase(Locale.ROOT));
             case BINARY:
                 // Iceberg BINARY is unbounded. Emit VARBINARY with NO explicit length so
                 // ConnectorColumnConverter applies ScalarType.MAX_VARBINARY_LENGTH — byte-identical to
@@ -154,13 +162,16 @@ public final class IcebergTypeMapping {
                 // TIMESTAMP_NS is a wall-clock type; zoned nanoseconds need a distinct carrier.
                 return ConnectorType.of(((Types.TimestampNanoType) primitive).shouldAdjustToUTC()
                         ? "UNSUPPORTED" : "TIMESTAMP_NS");
+            case UNKNOWN:
+                // V3 unknown has only NULL values; retain its logical identity for schema display and writes.
+                return ConnectorType.of("UNKNOWN");
             case TIME:
                 // iceberg TIME has no Doris analogue -> UNSUPPORTED (explicit, byte-parity with legacy
                 // IcebergUtils which also mapped TIME to Type.UNSUPPORTED).
                 return ConnectorType.of("UNSUPPORTED");
             default:
-                // Any primitive iceberg type Doris cannot represent — notably the v3 types
-                // GEOMETRY / GEOGRAPHY / UNKNOWN — degrades to UNSUPPORTED: the table still LOADS and only this
+                // Any other primitive iceberg type Doris cannot represent
+                // degrades to UNSUPPORTED: the table still LOADS and only this
                 // column is present-but-unqueryable. This DIVERGES from legacy (IcebergUtils.icebergPrimitiveType-
                 // ToDorisType threw IllegalArgumentException "Cannot transform unknown type", failing the whole
                 // table). Graceful degradation is INTENTIONAL (user decision 2026-07-13: map every unrepresentable
@@ -197,8 +208,19 @@ public final class IcebergTypeMapping {
     static Type toIcebergPrimitive(ConnectorType type) {
         String name = type.getTypeName().toUpperCase(Locale.ROOT);
         switch (name) {
+            case "UNKNOWN":
+            case "NULL_TYPE":
+                throw new DorisConnectorException("Creating Iceberg unknown columns is not supported");
             case "UUID":
                 return Types.UUIDType.get();
+            case "GEOMETRY":
+                return type.getSpatialCrs() == null
+                        ? Types.GeometryType.crs84() : Types.GeometryType.of(type.getSpatialCrs());
+            case "GEOGRAPHY":
+                String crs = type.getSpatialCrs() == null ? Types.GeographyType.DEFAULT_CRS : type.getSpatialCrs();
+                String algorithm = type.getSpatialAlgorithm() == null
+                        ? EdgeAlgorithm.SPHERICAL.toString() : type.getSpatialAlgorithm();
+                return Types.GeographyType.of(crs, EdgeAlgorithm.fromName(algorithm));
             case "BOOLEAN":
                 return Types.BooleanType.get();
             case "INT":

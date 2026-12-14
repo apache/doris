@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <numeric>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -154,6 +155,65 @@ inline void run_selection(benchmark::State& state, const SelectionScenario& scen
             static_cast<double>(SELECTION_ROWS),
             benchmark::Counter::kIsIterationInvariantRate | benchmark::Counter::kInvert);
 }
+
+// Isolate position-mask compaction without charging the first predicate in a cascade. Reset
+// the borrowed buffer in the timed loop so every iteration sees the same sparse row indices.
+inline void run_compact_position_mask(benchmark::State& state) {
+    using Selection = format::parquet::SelectionVector;
+    const size_t rows = state.range(0);
+    const auto selectivity = static_cast<unsigned>(state.range(1));
+    const bool sparse_input = state.range(2) != 0;
+    std::minstd_rand rng(17);
+    std::vector<uint8_t> filter(rows);
+    std::vector<Selection::Index> input(rows);
+    std::vector<Selection::Index> expected;
+    for (size_t i = 0; i < rows; ++i) {
+        input[i] = static_cast<Selection::Index>(i * (sparse_input ? 2 : 1));
+        filter[i] = rng() % 100 < selectivity;
+        if (filter[i]) {
+            expected.push_back(input[i]);
+        }
+    }
+
+    Selection selection;
+    std::vector<Selection::Index> scratch(rows);
+    size_t selected_rows = 0;
+    for (auto _ : state) {
+        if (sparse_input) {
+            std::copy(input.begin(), input.end(), scratch.begin());
+            selection.initialize(scratch.data(), rows);
+        } else {
+            selection.resize(rows);
+        }
+        selected_rows = compact_with_selection_filter(&selection, filter.data(), rows);
+        benchmark::DoNotOptimize(selected_rows);
+        benchmark::ClobberMemory();
+    }
+
+    if (selected_rows != expected.size()) {
+        state.SkipWithError("Unexpected compacted selection size");
+        return;
+    }
+    for (size_t i = 0; i < selected_rows; ++i) {
+        if (selection.get_index(i) != expected[i]) {
+            state.SkipWithError("Unexpected compacted row index");
+            return;
+        }
+    }
+    state.SetItemsProcessed(state.iterations() * rows);
+}
+
+BENCHMARK(run_compact_position_mask)
+        ->Name("ParquetSelection/compact_position_mask")
+        ->Args({31, 50, 0})
+        ->Args({33, 50, 0})
+        ->Args({4096, 5, 0})
+        ->Args({4096, 50, 0})
+        ->Args({4096, 95, 0})
+        ->Args({4096, 5, 1})
+        ->Args({4096, 50, 1})
+        ->Args({4096, 95, 1})
+        ->Unit(benchmark::kNanosecond);
 
 inline bool register_selection_benchmarks() {
     for (const auto& scenario : selection_scenarios()) {

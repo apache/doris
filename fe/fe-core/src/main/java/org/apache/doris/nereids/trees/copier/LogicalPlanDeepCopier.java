@@ -39,6 +39,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalExcept;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalGenerate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalHaving;
@@ -58,6 +59,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSchemaScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
+import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTopN;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.trees.plans.logical.LogicalWindow;
@@ -102,6 +104,27 @@ public class LogicalPlanDeepCopier extends DefaultPlanRewriter<DeepCopierContext
     }
 
     @Override
+    public Plan visitLogicalTVFRelation(LogicalTVFRelation relation, DeepCopierContext context) {
+        if (context.getRelationReplaceMap().containsKey(relation.getRelationId())) {
+            return context.getRelationReplaceMap().get(relation.getRelationId());
+        }
+        List<Slot> output = relation.getOutput().stream()
+                .map(slot -> (Slot) ExpressionDeepCopier.INSTANCE.deepCopy(slot, context))
+                .collect(ImmutableList.toImmutableList());
+        List<Slot> operative = relation.getOperativeSlots().stream()
+                .map(slot -> (Slot) ExpressionDeepCopier.INSTANCE.deepCopy(slot, context))
+                .collect(ImmutableList.toImmutableList());
+        List<Expression> prefilter = relation.getSearchPrefilter().stream()
+                .map(expression -> ExpressionDeepCopier.INSTANCE.deepCopy(expression, context))
+                .collect(ImmutableList.toImmutableList());
+        LogicalTVFRelation copied = new LogicalTVFRelation(StatementScopeIdGenerator.newRelationId(),
+                relation.getFunction(), ImmutableList.copyOf(operative), Optional.of(output),
+                Optional.empty(), Optional.empty(), prefilter);
+        context.putRelation(relation.getRelationId(), copied);
+        return copied;
+    }
+
+    @Override
     public Plan visitLogicalCatalogRelation(LogicalCatalogRelation catalogRelation, DeepCopierContext context) {
         if (context.getRelationReplaceMap().containsKey(catalogRelation.getRelationId())) {
             return context.getRelationReplaceMap().get(catalogRelation.getRelationId());
@@ -110,6 +133,8 @@ public class LogicalPlanDeepCopier extends DefaultPlanRewriter<DeepCopierContext
                 catalogRelation.withRelationId(StatementScopeIdGenerator.newRelationId());
         if (context.shouldInvalidatePartitionPruning() && newRelation instanceof LogicalOlapScan) {
             newRelation = ((LogicalOlapScan) newRelation).withPartitionPruned(false);
+        } else if (context.shouldInvalidatePartitionPruning() && newRelation instanceof LogicalFileScan) {
+            newRelation = ((LogicalFileScan) newRelation).withPartitionPruned(false);
         }
         updateReplaceMapWithOutput(catalogRelation, newRelation, context.exprIdReplaceMap);
         if (!catalogRelation.getVirtualColumns().isEmpty()) {

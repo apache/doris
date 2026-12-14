@@ -20,6 +20,7 @@ package org.apache.doris.common.util;
 import org.apache.doris.analysis.DataSortInfo;
 import org.apache.doris.analysis.DateLiteral;
 import org.apache.doris.analysis.DateLiteralUtils;
+import org.apache.doris.analysis.InvertedIndexUtil;
 import org.apache.doris.catalog.BinlogConfig;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DataProperty;
@@ -27,11 +28,14 @@ import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.EnvFactory;
+import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.ReplicaAllocation;
 import org.apache.doris.catalog.ScalarType;
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.common.AnalysisException;
@@ -68,6 +72,7 @@ import java.time.DateTimeException;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -267,11 +272,22 @@ public class PropertyAnalyzer {
      */
     public static final String PROPERTIES_IVM_PARTITION_WINDOW_LIMIT =
             "ivm_partition_window_limit";
+    /**
+     * How many distinct values a MIN/MAX aggregate keeps per group in its incremental state.
+     *
+     * <p>0 is the extreme-only mode: the state keeps just the current extreme, which is enough
+     * when the changelog is append-only and joins cannot retract rows. Values above 0 make
+     * deleting the current extreme derivable without a complete refresh; the range is
+     * {@code 0 <= K <= IvmUtil.MAX_IVM_MINMAX_TOP_K}. Changing the property requires a complete refresh, because
+     * the persisted state was built for the old capacity.
+     */
+    public static final String PROPERTIES_IVM_MINMAX_TOPK = "ivm_minmax_top_k";
 
     public static final String ASYNC_MV_QUERY_REWRITE_CONSISTENCY_RELAXED_TABLES =
             "async_mv.query_rewrite.consistency_relaxed_tables";
     public static final String PROPERTIES_REFRESH_PARTITION_NUM = "refresh_partition_num";
     public static final String PROPERTIES_WORKLOAD_GROUP = "workload_group";
+    public static final String PROPERTIES_COMPUTE_GROUP = "compute_group";
     public static final String PROPERTIES_PARTITION_SYNC_LIMIT = "partition_sync_limit";
     public static final String PROPERTIES_PARTITION_TIME_UNIT = "partition_sync_time_unit";
     public static final String PROPERTIES_PARTITION_DATE_FORMAT = "partition_date_format";
@@ -337,15 +353,17 @@ public class PropertyAnalyzer {
 
     public static final String PROPERTIES_VARIANT_MAX_SPARSE_COLUMN_STATISTICS_SIZE =
             "variant_max_sparse_column_statistics_size";
-    // number of buckets when using bucketized sparse serialization
+    // The shard count of the sparse encoding before variant_doc_hash_shard_count took both modes: accepted, so that
+    // the DDL older versions print still runs, and ignored.
     public static final String PROPERTIES_VARIANT_SPARSE_HASH_SHARD_COUNT = "variant_sparse_hash_shard_count";
 
     public static final String PROPERTIES_VARIANT_ENABLE_DOC_MODE = "variant_enable_doc_mode";
 
+    // Rows a data file needs before it extracts subcolumns, with or without doc mode.
     public static final String PROPERTIES_VARIANT_DOC_MATERIALIZATION_MIN_ROWS =
             "variant_doc_materialization_min_rows";
 
-    // number of buckets when using doc snapshot serialization
+    // Number of shards of the sparse encoding, or of the document with doc mode.
     public static final String PROPERTIES_VARIANT_DOC_HASH_SHARD_COUNT = "variant_doc_hash_shard_count";
 
     // stream properties
@@ -1142,7 +1160,8 @@ public class PropertyAnalyzer {
     }
 
     public static TCompressionType stringToCompressionType(String compressionType) throws AnalysisException {
-        if (compressionType.equalsIgnoreCase("no_compression")) {
+        if (compressionType.equalsIgnoreCase("no_compression")
+                || compressionType.equalsIgnoreCase("none")) {
             return TCompressionType.NO_COMPRESSION;
         } else if (compressionType.equalsIgnoreCase("lz4")) {
             return TCompressionType.LZ4;
@@ -1158,11 +1177,21 @@ public class PropertyAnalyzer {
             return TCompressionType.SNAPPY;
         } else if (compressionType.equalsIgnoreCase("default_compression")
                 && !Config.default_compression_type.equalsIgnoreCase("default_compression")) {
-            return TCompressionType.valueOf(Config.default_compression_type);
+            return stringToCompressionType(Config.default_compression_type);
         } else if (compressionType.equalsIgnoreCase("default_compression")) {
             return TCompressionType.LZ4F;
         } else {
             throw new AnalysisException("unknown compression type: " + compressionType);
+        }
+    }
+
+    public static TCompressionType getDefaultCompressionType() {
+        try {
+            return stringToCompressionType(Config.default_compression_type);
+        } catch (AnalysisException e) {
+            LOG.warn("Invalid Config.default_compression_type: {}, fallback to LZ4F",
+                    Config.default_compression_type, e);
+            return TCompressionType.LZ4F;
         }
     }
 
@@ -2375,19 +2404,19 @@ public class PropertyAnalyzer {
         return maxSubcoumnsCount;
     }
 
+    // variant_enable_typed_paths_to_sparse is internal now: accepted and ignored so that DDL printed by
+    // older versions (which emitted "variant_enable_typed_paths_to_sparse" = "false") and persisted SQL
+    // still parse, while new columns take the value from debug_variant_enable_typed_paths_to_sparse.
     public static boolean analyzeEnableTypedPathsToSparse(Map<String, String> properties,
                         boolean defaultValue) throws AnalysisException {
-        boolean enableTypedPathsToSparse = defaultValue;
         if (properties != null && properties.containsKey(PROPERTIES_VARIANT_ENABLE_TYPED_PATHS_TO_SPARSE)) {
-            String enableTypedPathsToSparseStr = properties.get(PROPERTIES_VARIANT_ENABLE_TYPED_PATHS_TO_SPARSE);
-            try {
-                enableTypedPathsToSparse = Boolean.parseBoolean(enableTypedPathsToSparseStr);
-            } catch (Exception e) {
+            String value = properties.get(PROPERTIES_VARIANT_ENABLE_TYPED_PATHS_TO_SPARSE);
+            if (!"true".equalsIgnoreCase(value) && !"false".equalsIgnoreCase(value)) {
                 throw new AnalysisException("variant_enable_typed_paths_to_sparse must be `true` or `false`");
             }
             properties.remove(PROPERTIES_VARIANT_ENABLE_TYPED_PATHS_TO_SPARSE);
         }
-        return enableTypedPathsToSparse;
+        return defaultValue;
     }
 
     public static boolean analyzeEnableNestedGroup(Map<String, String> properties,
@@ -2499,22 +2528,137 @@ public class PropertyAnalyzer {
         return shardCount;
     }
 
+    public static final String PROPERTIES_VARIANT_ESCAPE_DOTS_IN_KEYS = "variant_escape_dots_in_keys";
+
+    public static boolean analyzeVariantEscapeDotsInKeys(Map<String, String> properties)
+            throws AnalysisException {
+        String value = properties.remove(PROPERTIES_VARIANT_ESCAPE_DOTS_IN_KEYS);
+        if (value == null) {
+            return false;
+        }
+        if (!value.equalsIgnoreCase("true") && !value.equalsIgnoreCase("false")) {
+            throw new AnalysisException("variant_escape_dots_in_keys must be true or false");
+        }
+        return Boolean.parseBoolean(value);
+    }
+
+    /** CTAS inherits any escaped OLAP source; async MVs require matching Variant storage policies. */
+    public static Map<String, String> inheritVariantEscapeDotsInKeys(Map<String, String> properties,
+            Collection<TableIf> sourceTables, boolean requireConsistentSources) throws AnalysisException {
+        Map<String, String> result = properties == null ? Maps.newHashMap() : Maps.newHashMap(properties);
+        boolean explicit = result.containsKey(PROPERTIES_VARIANT_ESCAPE_DOTS_IN_KEYS);
+        boolean escaped = explicit && analyzeVariantEscapeDotsInKeys(result);
+        boolean escapedSource = false;
+        boolean legacySource = false;
+        for (TableIf table : sourceTables) {
+            if (!(table instanceof OlapTable)) {
+                continue;
+            }
+            OlapTable source = (OlapTable) table;
+            if (requireConsistentSources && source.getBaseSchema().stream()
+                    .noneMatch(column -> column.getType().isVariantType())) {
+                continue;
+            }
+            if (source.getVariantEscapeDotsInKeys()) {
+                escapedSource = true;
+            } else {
+                legacySource = true;
+            }
+        }
+        if (requireConsistentSources && ((escapedSource && legacySource)
+                || (explicit && (escaped ? legacySource : escapedSource)))) {
+            throw new AnalysisException("An async MV must use the same value of variant_escape_dots_in_keys "
+                    + "as its OLAP base tables with VARIANT columns");
+        }
+        if (!explicit) {
+            escaped = escapedSource;
+        }
+        if (escaped) {
+            result.put(PROPERTIES_VARIANT_ESCAPE_DOTS_IN_KEYS, "true");
+        }
+        return result;
+    }
+
+    public static void rejectVariantEscapeDotsInKeysAlter(Map<String, String> properties) {
+        try {
+            rejectVariantEscapeDotsInKeys(properties,
+                    "variant_escape_dots_in_keys can only be specified when creating a table");
+        } catch (AnalysisException e) {
+            throw new org.apache.doris.nereids.exceptions.AnalysisException(e.getMessage(), e);
+        }
+    }
+
+    public static void rejectVariantEscapeDotsInKeysExternal(Map<String, String> properties) throws AnalysisException {
+        rejectVariantEscapeDotsInKeys(properties, "variant_escape_dots_in_keys requires an OLAP table");
+    }
+
+    private static void rejectVariantEscapeDotsInKeys(Map<String, String> properties, String message)
+            throws AnalysisException {
+        if (properties != null && properties.keySet().stream().anyMatch(
+                PROPERTIES_VARIANT_ESCAPE_DOTS_IN_KEYS::equalsIgnoreCase)) {
+            throw new AnalysisException(message);
+        }
+    }
+
+    /** Validate the final catalog columns and indexes before publishing an escaped table schema. */
+    public static void validateVariantTable(boolean escaped, Collection<Column> columns, Collection<Index> indexes)
+            throws AnalysisException {
+        if (!escaped) {
+            return;
+        }
+        for (Column column : columns) {
+            if (!column.getType().isVariantType()) {
+                continue;
+            }
+            if (column.getVariantEnableNestedGroup()) {
+                throw new AnalysisException("Escaped tables do not support NestedGroup; set "
+                        + "variant_enable_nested_group=false");
+            }
+            if (column.getChildren() != null) {
+                for (Column child : column.getChildren()) {
+                    validateVariantStoragePath(child.getName());
+                }
+            }
+        }
+        for (Index index : indexes) {
+            validateVariantStoragePath(InvertedIndexUtil.getInvertedIndexFieldPattern(index.getProperties()));
+        }
+    }
+
+    public static String encodeVariantPathComponent(String key) {
+        return key.replace("%", "%25").replace(".", "%2E");
+    }
+
+    public static String decodeVariantPathComponent(String key) throws AnalysisException {
+        StringBuilder result = new StringBuilder();
+        for (int i = 0; i < key.length(); i++) {
+            char ch = key.charAt(i);
+            if (ch != '%') {
+                result.append(ch);
+            } else if (key.startsWith("%25", i)) {
+                result.append('%');
+                i += 2;
+            } else if (key.startsWith("%2E", i)) {
+                result.append('.');
+                i += 2;
+            } else {
+                throw new AnalysisException("Invalid escaped Variant path component: " + key);
+            }
+        }
+        return result.toString();
+    }
+
+    public static void validateVariantStoragePath(String path) throws AnalysisException {
+        for (String component : path.split("\\.", -1)) {
+            decodeVariantPathComponent(component);
+        }
+    }
+
     public static void validateVariantProperties(Map<String, String> properties) throws AnalysisException {
-        if (properties != null && properties.containsKey(PROPERTIES_VARIANT_ENABLE_DOC_MODE)) {
-            if (properties.containsKey(PROPERTIES_VARIANT_MAX_SUBCOLUMNS_COUNT)) {
-                throw new AnalysisException("variant_max_subcolumns_count and variant_enable_doc_mode "
-                        + "cannot be set together");
-            }
-            if (properties.containsKey(PROPERTIES_VARIANT_ENABLE_TYPED_PATHS_TO_SPARSE)) {
-                throw new AnalysisException("variant_enable_typed_paths_to_sparse and variant_enable_doc_mode "
-                        + "cannot be set together");
-            }
+        // doc mode keeps the subcolumn count, the row threshold and the shard count, but not this setting
+        if (properties != null && "true".equalsIgnoreCase(properties.get(PROPERTIES_VARIANT_ENABLE_DOC_MODE))) {
             if (properties.containsKey(PROPERTIES_VARIANT_MAX_SPARSE_COLUMN_STATISTICS_SIZE)) {
                 throw new AnalysisException("variant_max_sparse_column_statistics_size and variant_enable_doc_mode "
-                        + "cannot be set together");
-            }
-            if (properties.containsKey(PROPERTIES_VARIANT_SPARSE_HASH_SHARD_COUNT)) {
-                throw new AnalysisException("variant_sparse_hash_shard_count and variant_enable_doc_mode "
                         + "cannot be set together");
             }
         }

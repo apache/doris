@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <gen_cpp/BackendService_types.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
@@ -39,9 +40,11 @@
 #include "load/stream_load/new_load_stream_mgr.h"
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
+#include "runtime/workload_group/workload_group.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/mock/mock_thread_mem_tracker_mgr.h"
 #include "testutil/mock/mock_workload_group_mgr.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 
@@ -667,11 +670,9 @@ TEST_F(PipelineTaskTest, TEST_WAKE_UP_SUBMIT_PROTECTED_FROM_FINALIZE) {
     EXPECT_EQ(dep->is_blocked_by(task), dep.get());
     EXPECT_EQ(task->_exec_state, PipelineTask::State::BLOCKED);
 
-    auto origin_enable_debug_points = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     Defer debug_point_cleanup {[&]() {
         DebugPoints::instance()->remove("PipelineTask::unblock_all_dependencies.before_set_ready");
-        config::enable_debug_points = origin_enable_debug_points;
         _query_ctx->_task_scheduler = _task_scheduler.get();
     }};
 
@@ -745,11 +746,9 @@ TEST_F(PipelineTaskTest, TEST_STOP_IF_FINISHED_EXCLUDES_FINALIZE) {
     // A closed but not yet finalized task is what FragmentMgr's cancel thread usually scans.
     EXPECT_TRUE(task->close(Status::OK()).ok());
 
-    auto origin_enable_debug_points = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     Defer debug_point_cleanup {[&]() {
         DebugPoints::instance()->remove("PipelineTask::stop_if_finished.holding_lifecycle_lock");
-        config::enable_debug_points = origin_enable_debug_points;
     }};
 
     std::promise<void> lock_held_promise;
@@ -2075,7 +2074,7 @@ TEST_F(PipelineTaskTest, TEST_TERMINATE_RACE_FIX) {
     // terminate(). This precisely reproduces the race where Thread B's writes land between
     // Thread A's two reads of _wake_up_early.
     sink_finish_dep->set_ready();
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add("PipelineTask::execute.wake_up_early_in_else_if");
     {
         bool done = false;
@@ -2090,7 +2089,6 @@ TEST_F(PipelineTaskTest, TEST_TERMINATE_RACE_FIX) {
         EXPECT_TRUE(task->_sink->cast<DummySinkOperatorX>()._terminated);
     }
     DebugPoints::instance()->clear();
-    config::enable_debug_points = false;
 }
 
 TEST_F(PipelineTaskTest, TEST_SET_RUNNING_MUTUAL_EXCLUSION) {

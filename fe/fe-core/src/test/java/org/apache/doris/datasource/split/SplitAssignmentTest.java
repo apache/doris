@@ -85,6 +85,83 @@ public class SplitAssignmentTest {
     }
 
     @Test
+    void wireValidationFailureIsCheckedAndDoesNotPublishReadiness() throws Exception {
+        Mockito.doThrow(new IllegalArgumentException("File scan [SCAN_RANGE_TOO_LARGE]"))
+                .when(mockScanRangeLocations).write(Mockito.any());
+        Mockito.when(mockSplitToScanRange.getScanRange(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(),
+                Mockito.anyBoolean())).thenReturn(mockScanRangeLocations);
+        UserException failure = Assertions.assertThrows(UserException.class, () -> splitAssignment.createScanRanges(
+                mockBackend, List.of(mockSplit)));
+        Assertions.assertTrue(failure.getMessage().contains("SCAN_RANGE_TOO_LARGE"));
+        Assertions.assertNull(splitAssignment.getSampleSplit(),
+                "An invalid range must not make initialization look successful");
+        Assertions.assertTrue(splitAssignment.getAssignedSplits(mockBackend).isEmpty());
+    }
+
+    @Test
+    void lateFirstSplitDoesNotHideTheTimeout() throws Exception {
+        Multimap<Backend, Split> batch = ArrayListMultimap.create();
+        batch.put(mockBackend, mockSplit);
+        Mockito.when(mockBackendPolicy.computeScanRangeAssignment(Mockito.any())).thenReturn(batch);
+        Mockito.when(mockSplitToScanRange.getScanRange(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(),
+                Mockito.anyBoolean())).thenReturn(mockScanRangeLocations);
+        Mockito.doAnswer(call -> {
+            splitAssignment.startEnumeration();
+            Thread.sleep(40);
+            splitAssignment.addToQueue(Collections.singletonList(mockSplit));
+            splitAssignment.finishSchedule();
+            return null;
+        }).when(mockSplitGenerator).startSplit(Mockito.anyInt());
+        Assertions.assertTrue(Assertions.assertThrows(UserException.class, () -> splitAssignment.init(10))
+                .getMessage().contains("first split after 10 ms"));
+        Assertions.assertTrue(splitAssignment.isStop());
+    }
+
+    @Test
+    void firstSplitTimeoutReportsProgressAndStopsEnumeration() {
+        splitAssignment.getScanContext().setTotalPartitions(10000);
+        splitAssignment.getScanContext().partitionProcessed();
+        splitAssignment.getScanContext().filesEnumerated(100);
+        long start = System.nanoTime();
+        UserException failure = Assertions.assertThrows(UserException.class, () -> splitAssignment.init(50));
+        long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        Assertions.assertTrue(elapsedMillis >= 40, "elapsed: " + elapsedMillis);
+        Assertions.assertTrue(failure.getMessage().contains("50 ms"));
+        Assertions.assertTrue(failure.getMessage().contains("partitions_processed=1/10000"), failure.getMessage());
+        Assertions.assertTrue(failure.getMessage().contains("files_enumerated=100"), failure.getMessage());
+        Assertions.assertTrue(failure.getMessage().contains("splits_generated=0"), failure.getMessage());
+        Assertions.assertTrue(failure.getMessage().contains("active_producers=0"));
+        Assertions.assertTrue(splitAssignment.isStop());
+        Assertions.assertTrue(splitAssignment.getScanContext().isCancelled());
+        Assertions.assertTrue(splitAssignment.getTerminationFuture().isDone());
+    }
+
+    @Test
+    void stopClearsQueuesAndRejectsLatePublication() throws Exception {
+        SplitAssignment.AssignmentQueue queue = splitAssignment.getAssignedSplits(mockBackend);
+        queue.offer(Collections.singletonList(mockScanRangeLocations), 0);
+        splitAssignment.stop();
+        Assertions.assertTrue(queue.isEmpty());
+        Assertions.assertNull(splitAssignment.getAssignedSplits(mockBackend));
+        Assertions.assertEquals(0, splitAssignment.offerBatch(mockBackend,
+                Collections.singletonList(mockScanRangeLocations), 0, () -> Assertions.fail("stale waiter")));
+        SplitSource lateSource = new SplitSource(mockBackend, splitAssignment, 1000);
+        SplitSourceManager manager = Mockito.mock(SplitSourceManager.class);
+        splitAssignment.publishSource(lateSource, manager);
+        Mockito.verifyNoInteractions(manager);
+        Assertions.assertTrue(lateSource.getNextBatch(1).isEmpty());
+    }
+
+    @Test
+    void successfulStopWinsAConcurrentInitializationFailure() throws Exception {
+        Mockito.doAnswer(call -> {
+            splitAssignment.stop();
+            throw new IllegalStateException("late initialization failure");
+        }).when(mockSplitGenerator).startSplit(Mockito.anyInt());
+        Assertions.assertDoesNotThrow(() -> splitAssignment.init(50));
+    }
+
+    @Test
     void firstConvertedSplitDoesNotWaitForAnotherBackendAssignment() throws Exception {
         CountDownLatch assignmentEntered = new CountDownLatch(1);
         CountDownLatch releaseAssignment = new CountDownLatch(1);
@@ -159,10 +236,12 @@ public class SplitAssignmentTest {
 
     @Test
     void closingActiveProducerDoesNotTurnSuccessfulStopIntoFailure() throws Exception {
+        SplitSource source = new SplitSource(mockBackend, splitAssignment, 1000);
         splitAssignment.addCloseable(() -> splitAssignment.setException(new UserException("source closed")));
         Assertions.assertDoesNotThrow(() -> splitAssignment.stop());
         splitAssignment.setException(new UserException("producer interrupted after stop"));
         Assertions.assertNull(splitAssignment.getAssignedSplits(mockBackend));
+        Assertions.assertTrue(source.getNextBatch(1).isEmpty());
     }
 
     @Test
@@ -170,9 +249,9 @@ public class SplitAssignmentTest {
         UserException failure = new UserException("manifest read failed");
         splitAssignment.setException(failure);
         splitAssignment.addCloseable(() -> splitAssignment.setException(new UserException("source closed")));
-        RuntimeException actual = Assertions.assertThrows(RuntimeException.class, () -> splitAssignment.stop());
-        Assertions.assertSame(failure, actual.getCause());
-        Assertions.assertEquals(0, failure.getSuppressed().length);
+        Assertions.assertDoesNotThrow(() -> splitAssignment.stop());
+        Assertions.assertSame(failure, Assertions.assertThrows(UserException.class,
+                () -> splitAssignment.getAssignedSplits(mockBackend)));
     }
 
     // ==================== init() method tests ====================

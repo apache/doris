@@ -67,6 +67,7 @@
 #include "runtime/descriptors.h"
 #include "runtime/runtime_profile.h"
 #include "testutil/column_helper.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 
@@ -1027,14 +1028,10 @@ TEST(BlockTest, merge_ignore_overflow_keeps_owned_accumulation_convertible) {
             ColumnHelper::create_block<DataTypeString>(std::vector<std::string> {"abcde", "fghij"});
     auto output_block = ColumnHelper::create_block<DataTypeString>(std::vector<std::string> {});
 
-    const auto origin_enable_debug_points = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add_with_params(CONVERT_COLUMN_IF_OVERFLOW_DEBUG_POINT,
                                              {{"max_string_size", "9"}});
-    Defer defer([origin_enable_debug_points]() {
-        DebugPoints::instance()->remove(CONVERT_COLUMN_IF_OVERFLOW_DEBUG_POINT);
-        config::enable_debug_points = origin_enable_debug_points;
-    });
+    Defer defer([]() { DebugPoints::instance()->remove(CONVERT_COLUMN_IF_OVERFLOW_DEBUG_POINT); });
 
     ColumnPtr converted_column;
     {
@@ -1324,9 +1321,13 @@ TEST(BlockTest, filter) {
 
         block.insert(ColumnHelper::create_nullable_column_with_name<DataTypeUInt8>({1, 1, 1},
                                                                                    {0, 1, 0}));
+        const auto shared_filter = block.get_by_position(2).column;
         auto st = Block::filter_block(&block, {0, 1}, 2, 2);
         ASSERT_TRUE(st.ok()) << st.to_string();
         ASSERT_EQ(block.rows(), 2);
+        EXPECT_EQ(block.get_by_position(0).column->get_int(1), 3);
+        EXPECT_EQ(assert_cast<const ColumnNullable&>(*shared_filter).get_nested_column().get_int(1),
+                  1);
     }
 
     {

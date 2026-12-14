@@ -143,7 +143,7 @@ public class ShowProcessListCommand extends ShowCommand {
     static TShowProcessListRequest buildRequest(ConnectContext ctx, boolean isShowFullSql) {
         TShowProcessListRequest request = new TShowProcessListRequest();
         request.setShowFullSql(isShowFullSql);
-        request.setCurrentUserIdent(ctx.getCurrentUserIdentity().toThrift());
+        request.setCurrentUserIdent(ctx.getCurrentUserIdentityForRpc());
         if (ctx.isSessionRoleNarrowed()) {
             request.setCurrentRoles(new HashSet<>(ctx.getSessionRoleOverride()));
         }

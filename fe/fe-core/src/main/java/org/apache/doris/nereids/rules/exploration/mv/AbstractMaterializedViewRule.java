@@ -219,6 +219,12 @@ public abstract class AbstractMaterializedViewRule implements ExplorationRuleFac
     protected List<Plan> doRewrite(StructInfo queryStructInfo, CascadesContext cascadesContext,
             MaterializationContext materializationContext) throws AnalysisException {
         List<Plan> rewriteResults = new ArrayList<>();
+        if (PartitionCompensator.hasUnknownPartitionCoverage(materializationContext,
+                cascadesContext.getStatementContext(), queryStructInfo.getRelationBitSet())) {
+            materializationContext.recordFailReason(queryStructInfo,
+                    "Query partition coverage is unavailable", () -> "");
+            return rewriteResults;
+        }
         StructInfo viewStructInfo = materializationContext.getStructInfo();
         MatchMode matchMode = decideMatchMode(queryStructInfo.getRelations(), viewStructInfo.getRelations(),
                 cascadesContext);
@@ -320,9 +326,8 @@ public abstract class AbstractMaterializedViewRule implements ExplorationRuleFac
             if (rewrittenPlan == null) {
                 continue;
             }
-            Pair<Map<BaseTableInfo, Set<String>>, Map<BaseColInfo, Set<String>>> invalidPartitions;
-            if (PartitionCompensator.needUnionRewrite(materializationContext, cascadesContext.getStatementContext())
-                    && sessionVariable.isEnableMaterializedViewUnionRewrite()) {
+            // Validate partition coverage even when union compensation is disabled.
+            if (PartitionCompensator.needUnionRewrite(materializationContext, cascadesContext.getStatementContext())) {
                 MTMV mtmv = ((AsyncMaterializationContext) materializationContext).getMtmv();
                 Map<List<String>, Set<String>> queryUsedPartitions = PartitionCompensator.getQueryUsedPartitions(
                         cascadesContext.getStatementContext(), queryStructInfo.getRelationBitSet());
@@ -357,6 +362,7 @@ public abstract class AbstractMaterializedViewRule implements ExplorationRuleFac
                     }
                     return rewriteResults;
                 }
+                Pair<Map<BaseTableInfo, Set<String>>, Map<BaseColInfo, Set<String>>> invalidPartitions;
                 try {
                     invalidPartitions = calcInvalidPartitions(queryUsedPartitions, rewrittenPlan,
                             cascadesContext, (AsyncMaterializationContext) materializationContext);
@@ -377,6 +383,13 @@ public abstract class AbstractMaterializedViewRule implements ExplorationRuleFac
                 }
                 boolean needRemoveMvPartitions = !invalidPartitions.key().isEmpty();
                 boolean needBaseTableUnion = !invalidPartitions.value().isEmpty();
+                if (needBaseTableUnion && !sessionVariable.isEnableMaterializedViewUnionRewrite()) {
+                    materializationContext.recordFailReason(queryStructInfo,
+                            "Base table partition compensation is disabled",
+                            () -> String.format("base table partitions requiring compensation: %s",
+                                    invalidPartitions.value()));
+                    return rewriteResults;
+                }
                 if (needBaseTableUnion && !canUnionRewrite(queryPlan,
                         (AsyncMaterializationContext) materializationContext, cascadesContext)) {
                     materializationContext.recordFailReason(queryStructInfo,
@@ -595,7 +608,10 @@ public abstract class AbstractMaterializedViewRule implements ExplorationRuleFac
         List<Expression> rewrittenExpressions = new ArrayList<>();
         for (int exprIndex = 0; exprIndex < sourceShuttledExpressions.size(); exprIndex++) {
             Expression expressionShuttledToRewrite = sourceShuttledExpressions.get(exprIndex);
-            if (expressionShuttledToRewrite instanceof Literal) {
+            if (expressionShuttledToRewrite.isConstant()) {
+                // a constant expression needs no counterpart in the view: e.g. the query column is pinned to a
+                // literal by a predicate, or it is materialized as a constant above an aggregate, so the view does
+                // not have to output it
                 rewrittenExpressions.add(expressionShuttledToRewrite);
                 continue;
             }

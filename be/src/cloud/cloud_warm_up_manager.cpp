@@ -43,6 +43,7 @@
 #include "common/logging.h"
 #include "cpp/sync_point.h"
 #include "io/cache/block_file_cache_downloader.h"
+#include "io/cache/peer_file_cache_reader.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
 #include "service/backend_options.h"
@@ -1125,6 +1126,9 @@ void CloudWarmUpManager::run_cleanup_loop() {
                 }
             }
         }
+
+        // Reclaim sharded peer bRPC connection pools for retired or idle peer addresses.
+        io::PeerFileCacheReader::evict_idle_connections(expiry_ms);
     }
 }
 
@@ -1391,20 +1395,29 @@ void CloudWarmUpManager::rotate_peer_candidate_on_cache_miss(int64_t tablet_id,
     }
 }
 
-bool CloudWarmUpManager::is_peer_cooldown(int64_t tablet_id) const {
-    const auto& shard = get_shard(tablet_id);
-    std::unique_lock<bthread::Mutex> lock(shard.mtx);
-    auto it = shard.tablets.find(tablet_id);
-    if (it == shard.tablets.end()) {
-        return false;
-    }
-    if (it->second.cooldown_until_ms <= 0) {
+bool CloudWarmUpManager::is_cooling_down(const TabletPeerCandidates& tpc) {
+    if (tpc.cooldown_until_ms <= 0) {
         return false;
     }
     int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::system_clock::now().time_since_epoch())
                              .count();
-    return now_ms < it->second.cooldown_until_ms;
+    return now_ms < tpc.cooldown_until_ms;
+}
+
+bool CloudWarmUpManager::is_peer_cooldown(int64_t tablet_id) const {
+    const auto& shard = get_shard(tablet_id);
+    std::unique_lock<bthread::Mutex> lock(shard.mtx);
+    auto it = shard.tablets.find(tablet_id);
+    return it != shard.tablets.end() && is_cooling_down(it->second);
+}
+
+bool CloudWarmUpManager::has_peer_candidates(int64_t tablet_id) const {
+    const auto& shard = get_shard(tablet_id);
+    std::unique_lock<bthread::Mutex> lock(shard.mtx);
+    auto it = shard.tablets.find(tablet_id);
+    return it != shard.tablets.end() && !it->second.candidates.empty() &&
+           !is_cooling_down(it->second);
 }
 
 void CloudWarmUpManager::record_peer_all_miss(int64_t tablet_id) {

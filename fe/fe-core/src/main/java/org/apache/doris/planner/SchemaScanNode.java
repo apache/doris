@@ -182,7 +182,7 @@ public class SchemaScanNode extends ScanNode {
         msg.schema_scan_node.setIp(frontendIP);
         msg.schema_scan_node.setPort(frontendPort);
 
-        TUserIdentity tCurrentUser = ConnectContext.get().getCurrentUserIdentity().toThrift();
+        TUserIdentity tCurrentUser = ConnectContext.get().getCurrentUserIdentityForRpc();
         msg.schema_scan_node.setCurrentUserIdent(tCurrentUser);
         // SU narrowing: carry the session's active role subset (current_roles) in the plan so the
         // BE->FE metadata RPCs (getDbNames/getTableNames/listTableStatus/describeTables) narrow

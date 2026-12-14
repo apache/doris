@@ -67,7 +67,7 @@ suite("test_cloud_admin_compact_tablet", "p0") {
             "expected >= 8 data rowsets before tablet compaction, got ${rowsetsBefore}")
     assertEquals(epochTime, before["last cumulative success time"])
 
-    sql "ADMIN COMPACT TABLET ${tabletId} WHERE TYPE = 'CUMULATIVE'"
+    sql "ADMIN COMPACT TABLET ${tabletId} PROPERTIES ('type' = 'CUMULATIVE')"
     def after = null
     def deadline = System.currentTimeMillis() + 90 * 1000L
     while (System.currentTimeMillis() < deadline) {
@@ -85,13 +85,8 @@ suite("test_cloud_admin_compact_tablet", "p0") {
             "tablet cumulative did not reduce rowset count: ${after.rowsets}")
 
     test {
-        sql "ADMIN COMPACT TABLET ${tabletId} WHERE TYPE = 'UNKNOWN'"
+        sql "ADMIN COMPACT TABLET ${tabletId} PROPERTIES ('type' = 'UNKNOWN')"
         exception "BASE/CUMULATIVE/FULL"
-    }
-
-    test {
-        sql "ADMIN COMPACT TABLET ${tabletId}"
-        exception "WHERE"
     }
 
     def rowCount = sql "SELECT COUNT(*) FROM ${tableName}"

@@ -18,21 +18,38 @@
 package org.apache.doris.nereids.processor.post.materialize;
 
 import org.apache.doris.analysis.ColumnAccessPath;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Type;
+import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
+import org.apache.doris.connector.spi.search.ConnectorSearchLazyMaterialization;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.GreaterThan;
+import org.apache.doris.nereids.trees.expressions.Like;
+import org.apache.doris.nereids.trees.expressions.MatchAll;
+import org.apache.doris.nereids.trees.expressions.MatchAny;
+import org.apache.doris.nereids.trees.expressions.Not;
+import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.table.VectorSearch;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCatalogRelation;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFilter;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalProject;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalTVFRelation;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.tablefunction.VectorSearchTableValuedFunction;
+import org.apache.doris.thrift.TExternalSearchRequest;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -45,6 +62,16 @@ import java.util.Optional;
 import java.util.Set;
 
 public class MaterializeProbeVisitorTest {
+
+    @Test
+    public void testVectorFileScanCannotLoseItsRequestInALazyWrapper() {
+        SlotReference slot = new SlotReference("value", IntegerType.INSTANCE);
+        PhysicalFileScan scan = Mockito.mock(PhysicalFileScan.class);
+        Mockito.when(scan.getVectorSearch()).thenReturn(Optional.of(new ConnectorVectorSearch(
+                new TExternalSearchRequest(), "_distance", false, Optional.empty())));
+        Assertions.assertFalse(new MaterializeProbeVisitor().visitPhysicalCatalogRelation(scan,
+                new MaterializeProbeVisitor.ProbeContext(slot)).isPresent());
+    }
 
     @Test
     public void testOlapScanRejectsRequiredMaterializedSlots() {
@@ -171,6 +198,61 @@ public class MaterializeProbeVisitorTest {
         Assertions.assertEquals(ImmutableSet.of(baseSlot, pushedDownSlot), requiredMaterializedSlots);
     }
 
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testIndexLazySlotsAreTheSlotsOnlyIndexPredicatesRead() {
+        SlotReference body = new SlotReference("body", StringType.INSTANCE);
+        SlotReference ts = new SlotReference("ts", IntegerType.INSTANCE);
+        PhysicalOlapScan scan = mockBaseOlapScan(body);
+        PhysicalFilter<PhysicalOlapScan> filter = Mockito.mock(PhysicalFilter.class);
+        Mockito.when(filter.child()).thenReturn(scan);
+        Mockito.when(filter.getConjuncts()).thenReturn(ImmutableSet.of(
+                new MatchAny(body, new StringLiteral("error")), new GreaterThan(ts, new IntegerLiteral(1))));
+        Assertions.assertEquals(ImmutableSet.of(body), MaterializeProbeVisitor.indexLazySlots(filter));
+
+        // MATCH combined by OR and NOT is answered by the index as well.
+        Mockito.when(filter.getConjuncts()).thenReturn(ImmutableSet.of(new Or(
+                new MatchAll(body, new StringLiteral("disk node")),
+                new Not(new MatchAny(body, new StringLiteral("error"))))));
+        Assertions.assertEquals(ImmutableSet.of(body), MaterializeProbeVisitor.indexLazySlots(filter));
+
+        // A conjunct evaluated row by row reads body as well, also inside an OR.
+        Mockito.when(filter.getConjuncts()).thenReturn(ImmutableSet.of(
+                new MatchAny(body, new StringLiteral("error")), new Like(body, new StringLiteral("%x%"))));
+        Assertions.assertEquals(ImmutableSet.of(), MaterializeProbeVisitor.indexLazySlots(filter));
+        Mockito.when(filter.getConjuncts()).thenReturn(ImmutableSet.of(new Or(
+                new MatchAny(body, new StringLiteral("error")), new GreaterThan(ts, new IntegerLiteral(1)))));
+        Assertions.assertEquals(ImmutableSet.of(), MaterializeProbeVisitor.indexLazySlots(filter));
+    }
+
+    @Test
+    @SuppressWarnings("unchecked")
+    public void testFilterOverRollupKeepsPredicateSlotsMaterialized() {
+        ConnectContext oldContext = ConnectContext.get();
+        ConnectContext context = new ConnectContext();
+        context.getSessionVariable().topNLazyMaterializationUsingIndex = true;
+        context.setThreadLocalInfo();
+        try {
+            SlotReference slot = new SlotReference("a", IntegerType.INSTANCE);
+            PhysicalOlapScan scan = mockBaseOlapScan(slot);
+            // A rollup is selected: its rows are not the base index rows the row-id points to.
+            Mockito.when(scan.getSelectedIndexId()).thenReturn(2L);
+            PhysicalFilter<PhysicalOlapScan> filter = Mockito.mock(PhysicalFilter.class);
+            Mockito.when(filter.child()).thenReturn(scan);
+            Mockito.when(filter.getInputSlots()).thenReturn(ImmutableSet.of(slot));
+
+            Assertions.assertEquals(ImmutableSet.of(), MaterializeProbeVisitor.indexLazySlots(filter));
+            Assertions.assertFalse(new MaterializeProbeVisitor().visitPhysicalFilter(
+                    filter, new MaterializeProbeVisitor.ProbeContext(slot)).isPresent());
+        } finally {
+            if (oldContext == null) {
+                ConnectContext.remove();
+            } else {
+                oldContext.setThreadLocalInfo();
+            }
+        }
+    }
+
     private PhysicalOlapScan mockBaseOlapScan(SlotReference outputSlot) {
         OlapTable table = Mockito.mock(OlapTable.class);
         Mockito.when(table.getBaseIndexId()).thenReturn(1L);
@@ -208,5 +290,38 @@ public class MaterializeProbeVisitorTest {
         Mockito.when(relation.getTable()).thenReturn(table);
 
         Assertions.assertFalse(new MaterializeProbeVisitor().checkRelationTableSupportedType(relation));
+    }
+
+    @Test
+    public void testSearchTableFunctionFollowsItsConnectorsLazyMaterialization() {
+        // A search table function is admitted by what its connector decided, whatever the TVF's name or format.
+        Assertions.assertTrue(new MaterializeProbeVisitor().checkTVFRelationTableSupportedType(
+                mockSearchRelation(ConnectorSearchLazyMaterialization.TOP_LEVEL_COLUMNS)));
+        Assertions.assertFalse(new MaterializeProbeVisitor().checkTVFRelationTableSupportedType(
+                mockSearchRelation(ConnectorSearchLazyMaterialization.NONE)));
+    }
+
+    @Test
+    public void testSearchTableFunctionKeepsNestedSubColumnInSearchPhase() {
+        // TOP_LEVEL_COLUMNS fetches whole columns by row id: a projection of a nested field stays in the scan.
+        PhysicalTVFRelation relation = mockSearchRelation(ConnectorSearchLazyMaterialization.TOP_LEVEL_COLUMNS);
+        SlotReference nestedSlot = Mockito.mock(SlotReference.class);
+        Mockito.when(nestedSlot.hasSubColPath()).thenReturn(true);
+        // Backed by a base column and not operative, so only the nested access path keeps it in the scan.
+        Mockito.when(nestedSlot.getOriginalColumn()).thenReturn(Optional.of(new Column("embedding", Type.INT)));
+        Mockito.when(relation.getOutput()).thenReturn(ImmutableList.of(nestedSlot));
+
+        Assertions.assertFalse(new MaterializeProbeVisitor().visitPhysicalTVFRelation(
+                relation, new MaterializeProbeVisitor.ProbeContext(nestedSlot)).isPresent());
+    }
+
+    private PhysicalTVFRelation mockSearchRelation(ConnectorSearchLazyMaterialization lazyMaterialization) {
+        VectorSearchTableValuedFunction searchFunction = Mockito.mock(VectorSearchTableValuedFunction.class);
+        Mockito.when(searchFunction.getLazyMaterialization()).thenReturn(lazyMaterialization);
+        VectorSearch function = Mockito.mock(VectorSearch.class);
+        Mockito.when(function.getSearchFunction()).thenReturn(searchFunction);
+        PhysicalTVFRelation relation = Mockito.mock(PhysicalTVFRelation.class);
+        Mockito.when(relation.getFunction()).thenReturn(function);
+        return relation;
     }
 }

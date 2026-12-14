@@ -51,6 +51,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.StringJoiner;
+import java.util.UUID;
 
 /**
  * Converts {@link ConnectorExpression} trees into SQL WHERE clauses
@@ -591,6 +592,15 @@ public final class JdbcQueryBuilder {
         return null;
     }
 
+    private String operandToSql(ConnectorExpression expr, Map<String, String> colMapping) {
+        String sql = expressionToSql(expr, colMapping);
+        if (sql == null || expr instanceof ConnectorColumnRef || expr instanceof ConnectorLiteral) {
+            return sql;
+        }
+        // Preserve the expression tree when a predicate or SQL fragment is used as an operand.
+        return "(" + sql + ")";
+    }
+
     private static boolean isUuidValue(ConnectorExpression expr) {
         if (expr instanceof ConnectorColumnRef) {
             return "UUID".equals(((ConnectorColumnRef) expr).getType().getTypeName());
@@ -602,10 +612,14 @@ public final class JdbcQueryBuilder {
         return false;
     }
 
+    private boolean requiresLocalUuidOrdering() {
+        return dbType == JdbcDbType.CLICKHOUSE || dbType == JdbcDbType.SQLSERVER || dbType == JdbcDbType.MYSQL;
+    }
+
     private String comparisonToSql(ConnectorComparison comp, Map<String, String> colMapping) {
-        // ClickHouse and SQL Server UUID ordering differs from Doris unsigned 128-bit order.
-        // Equality remains pushable, but remote range filtering would discard valid rows.
-        if ((dbType == JdbcDbType.CLICKHOUSE || dbType == JdbcDbType.SQLSERVER)
+        // MariaDB UUIDv1, ClickHouse and SQL Server ordering differs from Doris unsigned UUID order.
+        // Representable equality remains pushable, but remote ranges would discard valid rows.
+        if (requiresLocalUuidOrdering()
                 && (isUuidValue(comp.getLeft()) || isUuidValue(comp.getRight()))) {
             switch (comp.getOperator()) {
                 case LT:
@@ -617,8 +631,8 @@ public final class JdbcQueryBuilder {
                     break;
             }
         }
-        String left = expressionToSql(comp.getLeft(), colMapping);
-        String right = expressionToSql(comp.getRight(), colMapping);
+        String left = operandToSql(comp.getLeft(), colMapping);
+        String right = operandToSql(comp.getRight(), colMapping);
         if (left == null || right == null) {
             return null;
         }
@@ -668,7 +682,11 @@ public final class JdbcQueryBuilder {
     }
 
     private String inToSql(ConnectorIn in, Map<String, String> colMapping) {
-        String valueSql = expressionToSql(in.getValue(), colMapping);
+        // Empty IN lists are not valid SQL in all dialects; keep their evaluation in Doris.
+        if (in.getInList().isEmpty()) {
+            return null;
+        }
+        String valueSql = operandToSql(in.getValue(), colMapping);
         if (valueSql == null) {
             return null;
         }
@@ -679,7 +697,7 @@ public final class JdbcQueryBuilder {
                 String dateSql = formatDateLiteral((ConnectorLiteral) item);
                 itemSql = dateSql != null ? dateSql : expressionToSql(item, colMapping);
             } else {
-                itemSql = expressionToSql(item, colMapping);
+                itemSql = operandToSql(item, colMapping);
             }
             if (itemSql == null) {
                 return null;
@@ -690,7 +708,7 @@ public final class JdbcQueryBuilder {
     }
 
     private String isNullToSql(ConnectorIsNull isNull, Map<String, String> colMapping) {
-        String operandSql = expressionToSql(isNull.getOperand(), colMapping);
+        String operandSql = operandToSql(isNull.getOperand(), colMapping);
         if (operandSql == null) {
             return null;
         }
@@ -698,8 +716,8 @@ public final class JdbcQueryBuilder {
     }
 
     private String likeToSql(ConnectorLike like, Map<String, String> colMapping) {
-        String valueSql = expressionToSql(like.getValue(), colMapping);
-        String patternSql = expressionToSql(like.getPattern(), colMapping);
+        String valueSql = operandToSql(like.getValue(), colMapping);
+        String patternSql = operandToSql(like.getPattern(), colMapping);
         if (valueSql == null || patternSql == null) {
             return null;
         }
@@ -708,14 +726,15 @@ public final class JdbcQueryBuilder {
     }
 
     private String betweenToSql(ConnectorBetween between, Map<String, String> colMapping) {
-        // BETWEEN also depends on UUID ordering (including its bounds).
-        if ((dbType == JdbcDbType.CLICKHOUSE || dbType == JdbcDbType.SQLSERVER) && (isUuidValue(between.getValue())
+        // BETWEEN also needs local UUID ordering on MariaDB, ClickHouse and SQL Server.
+        if (requiresLocalUuidOrdering()
+                && (isUuidValue(between.getValue())
                 || isUuidValue(between.getLower()) || isUuidValue(between.getUpper()))) {
             return null;
         }
-        String valueSql = expressionToSql(between.getValue(), colMapping);
-        String lowerSql = expressionToSql(between.getLower(), colMapping);
-        String upperSql = expressionToSql(between.getUpper(), colMapping);
+        String valueSql = operandToSql(between.getValue(), colMapping);
+        String lowerSql = operandToSql(between.getLower(), colMapping);
+        String upperSql = operandToSql(between.getUpper(), colMapping);
         if (valueSql == null || lowerSql == null || upperSql == null) {
             return null;
         }
@@ -751,19 +770,29 @@ public final class JdbcQueryBuilder {
     private static final Set<String> UNARY_OPERATORS = Collections.singleton("~");
 
     private String functionCallToSql(ConnectorFunctionCall func, Map<String, String> colMapping) {
+        // A UDF runs only in Doris: the remote database has no such function, or one of the same name that
+        // computes something else. This also keeps a pre-rendered fragment that calls one local.
+        if (!func.isBuiltin()) {
+            return null;
+        }
         String funcName = func.getFunctionName();
+        // An outer equality can still compare the wrong UUID if the remote function orders its arguments.
+        if (requiresLocalUuidOrdering() && ("least".equalsIgnoreCase(funcName) || "greatest".equalsIgnoreCase(funcName))
+                && func.getArguments().stream().anyMatch(JdbcQueryBuilder::isUuidValue)) {
+            return null;
+        }
 
         // 0. Handle arithmetic operators rendered as infix: (arg1 + arg2)
         if (ARITHMETIC_OPERATORS.contains(funcName) && func.getArguments().size() == 2) {
-            String left = expressionToSql(func.getArguments().get(0), colMapping);
-            String right = expressionToSql(func.getArguments().get(1), colMapping);
+            String left = operandToSql(func.getArguments().get(0), colMapping);
+            String right = operandToSql(func.getArguments().get(1), colMapping);
             if (left == null || right == null) {
                 return null;
             }
             return "(" + left + " " + funcName + " " + right + ")";
         }
         if (UNARY_OPERATORS.contains(funcName) && func.getArguments().size() == 1) {
-            String operand = expressionToSql(func.getArguments().get(0), colMapping);
+            String operand = operandToSql(func.getArguments().get(0), colMapping);
             if (operand == null) {
                 return null;
             }
@@ -818,11 +847,31 @@ public final class JdbcQueryBuilder {
         return JdbcIdentifierQuoter.quoteRemoteIdentifier(dbType, remoteName);
     }
 
+    private static boolean isMariaDbUuid(String value) {
+        try {
+            UUID uuid = UUID.fromString(value);
+            int variantByte = (int) (uuid.getLeastSignificantBits() >>> 56);
+            // MariaDB rejects version >= 8 with byte 8 in [1, 0x80]. Its comparator returns SQL NULL
+            // on conversion failure, so even inequality/NOT IN can discard valid Doris UUID rows.
+            return uuid.version() < 8 || variantByte == 0 || variantByte > 0x80;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
     private String literalToSql(ConnectorLiteral lit) {
         if (lit.isNull()) {
             return "NULL";
         }
         Object val = lit.getValue();
+        if (val instanceof List) {
+            // An ARRAY literal has no spelling the remote dialects share, and its elements' text is not SQL.
+            return null;
+        }
+        if (dbType == JdbcDbType.MYSQL && "UUID".equalsIgnoreCase(lit.getType().getTypeName())
+                && (!(val instanceof String) || !isMariaDbUuid((String) val))) {
+            return null;
+        }
         if ("UUID".equalsIgnoreCase(lit.getType().getTypeName())
                 && (dbType == JdbcDbType.TRINO || dbType == JdbcDbType.PRESTO)) {
             // These engines do not implicitly coerce VARCHAR literals when comparing UUID columns.
@@ -840,10 +889,22 @@ public final class JdbcQueryBuilder {
             return formatBooleanLiteral((Boolean) val);
         } else if (val instanceof Double) {
             double d = (Double) val;
-            if (d == Math.floor(d) && !Double.isInfinite(d)) {
-                return Long.toString((long) d);
+            // Non-finite literals have no portable SQL spelling; evaluate their predicates locally.
+            if (!Double.isFinite(d)) {
+                return null;
             }
-            return val.toString();
+            String value = Double.toString(d);
+            switch (dbType) {
+                case POSTGRESQL:
+                    // Bare exponent literals are NUMERIC, which can compare differently with BIGINT.
+                    return "CAST('" + value + "' AS DOUBLE PRECISION)";
+                case ORACLE:
+                case OCEANBASE_ORACLE:
+                    // Unsuffixed literals are NUMBER and cannot represent the full DOUBLE range.
+                    return value + "D";
+                default:
+                    return value;
+            }
         } else if (val instanceof BigDecimal || val instanceof Integer
                 || val instanceof Long) {
             return val.toString();

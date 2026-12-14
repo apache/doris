@@ -29,6 +29,7 @@
 #include "core/types.h"
 #include "core/value/bitmap_value.h"
 #include "exprs/function/function_test_util.h"
+#include "testutil/test_config.h"
 #include "util/url_coding.h"
 
 namespace doris {
@@ -107,21 +108,14 @@ std::string encode_bitmap_to_base64(const BitmapValue& bitmap) {
     return encoded;
 }
 
+DORIS_TEST_CONFIG(function_bitmap_test, function_bitmap_to_base64) {
+    config::enable_set_in_bitmap_value = false;
+    config::bitmap_serialize_version = 1;
+}
+
 TEST(function_bitmap_test, function_bitmap_to_base64) {
-    config::Register::Field field("bool", "enable_set_in_bitmap_value",
-                                  &config::enable_set_in_bitmap_value, "false", false);
-    config::Register::_s_field_map->insert(
-            std::make_pair(std::string("enable_set_in_bitmap_value"), field));
-
-    config::Register::Field field_ser_ver("int16_t", "bitmap_serialize_version",
-                                          &config::bitmap_serialize_version, "1", false);
-    config::Register::_s_field_map->insert(
-            std::make_pair(std::string("bitmap_serialize_version"), field_ser_ver));
-
     std::string func_name = "bitmap_to_base64";
     InputTypeSet input_types = {PrimitiveType::TYPE_BITMAP};
-
-    EXPECT_TRUE(config::set_config("enable_set_in_bitmap_value", "false", false, true).ok());
     std::vector<uint64_t> bits32 {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
                                   12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
                                   24, 25, 26, 27, 28, 29, 30, 31, 32}; // SET_TYPE_THRESHOLD + 1
@@ -164,7 +158,7 @@ TEST(function_bitmap_test, function_bitmap_to_base64) {
         static_cast<void>(check_function<DataTypeString, true>(func_name, input_types, data_set));
     }
 
-    EXPECT_TRUE(config::set_config("enable_set_in_bitmap_value", "true", false, true).ok());
+    test::set_config(config::enable_set_in_bitmap_value, true);
     bitmap32_1 = BitmapValue(1);            // single
     bitmap32_2 = BitmapValue({1, 9999999}); // set
     bitmap32_3 = BitmapValue(bits32);       // bitmap
@@ -213,7 +207,7 @@ TEST(function_bitmap_test, function_bitmap_to_base64) {
     }
 
     // test bitmap serialize version2
-    EXPECT_TRUE(config::set_config("bitmap_serialize_version", "2", false, true).ok());
+    test::set_config(config::bitmap_serialize_version, 2);
     bitmap32_3 = BitmapValue(bits32); // bitmap32
     bitmap64_3 = BitmapValue(bits64); // bitmap64
     EXPECT_EQ(bitmap32_3.get_type_code(), BitmapTypeCode::BITMAP32_V2);
@@ -228,21 +222,13 @@ TEST(function_bitmap_test, function_bitmap_to_base64) {
     }
 }
 
+DORIS_TEST_CONFIG(function_bitmap_test, function_bitmap_from_base64) {
+    config::enable_set_in_bitmap_value = false;
+}
+
 TEST(function_bitmap_test, function_bitmap_from_base64) {
-    config::Register::Field field("bool", "enable_set_in_bitmap_value",
-                                  &config::enable_set_in_bitmap_value, "false", false);
-    config::Register::_s_field_map->insert(
-            std::make_pair(std::string("enable_set_in_bitmap_value"), field));
-
-    config::Register::Field field_ser_ver("int16_t", "bitmap_serialize_version",
-                                          &config::bitmap_serialize_version, "1", false);
-    config::Register::_s_field_map->insert(
-            std::make_pair(std::string("bitmap_serialize_version"), field_ser_ver));
-
     std::string func_name = "bitmap_from_base64";
     InputTypeSet input_types = {PrimitiveType::TYPE_VARCHAR};
-
-    EXPECT_TRUE(config::set_config("enable_set_in_bitmap_value", "false", false, true).ok());
     std::string bitmap32_base64_1("AQEAAAA=");
     std::string bitmap32_base64_2("AjowAAACAAAAAAAAAJgAAAAYAAAAGgAAAAEAf5Y=");
     std::string bitmap32_base64_3("AjswAAABAAAgAAEAAAAgAA==");
@@ -279,7 +265,7 @@ TEST(function_bitmap_test, function_bitmap_from_base64) {
         static_cast<void>(check_function<DataTypeBitMap, true>(func_name, input_types, data_set));
     }
 
-    EXPECT_TRUE(config::set_config("enable_set_in_bitmap_value", "true", false, true).ok());
+    test::set_config(config::enable_set_in_bitmap_value, true);
     bitmap32_base64_1 = ("AQEAAAA=");
     bitmap32_base64_2 = ("BQIBAAAAAAAAAH+WmAAAAAAA");
     bitmap32_base64_3 = ("AjswAAABAAAgAAEAAAAgAA==");
@@ -315,7 +301,7 @@ TEST(function_bitmap_test, function_bitmap_from_base64) {
         static_cast<void>(check_function<DataTypeBitMap, true>(func_name, input_types, data_set));
     }
     {
-        EXPECT_TRUE(config::set_config("bitmap_serialize_version", "1", false, true).ok());
+        test::set_config(config::bitmap_serialize_version, 1);
 
         std::string base64_32_v1(
                 "AjowAAABAAAAAAAgABAAAAAAAAEAAgADAAQABQAGAAcACAAJAAoACwAMAA0ADgAPABAAEQASABMAFAAVAB"
@@ -327,7 +313,7 @@ TEST(function_bitmap_test, function_bitmap_from_base64) {
         static_cast<void>(check_function<DataTypeBitMap, true>(func_name, input_types, data_set));
     }
     {
-        EXPECT_TRUE(config::set_config("bitmap_serialize_version", "2", false, true).ok());
+        test::set_config(config::bitmap_serialize_version, 2);
 
         std::string base64_32_v2(
                 "DAI6MAAAAQAAAAAAIAAQAAAAAAABAAIAAwAEAAUABgAHAAgACQAKAAsADAANAA4ADwAQABEAEgATABQAFQ"
@@ -369,6 +355,11 @@ TEST(function_bitmap_test, function_bitmap_and_count) {
     }
 }
 
+// The SET case below needs bitmaps of two to four values kept as SET.
+DORIS_TEST_CONFIG(function_bitmap_test, function_bitmap_or_count) {
+    config::enable_set_in_bitmap_value = true;
+}
+
 TEST(function_bitmap_test, function_bitmap_or_count) {
     std::string func_name = "bitmap_or_count";
     InputTypeSet input_types = {PrimitiveType::TYPE_BITMAP, PrimitiveType::TYPE_BITMAP};
@@ -384,8 +375,6 @@ TEST(function_bitmap_test, function_bitmap_or_count) {
     static_cast<void>(check_function<DataTypeInt64, true>(func_name, input_types, data_set));
 
     {
-        const auto old_config = config::enable_set_in_bitmap_value;
-        config::enable_set_in_bitmap_value = true;
         BitmapValue short_bitmap1({1, 2});
         BitmapValue short_bitmap2({2, 3, 4, 5});
         EXPECT_EQ(short_bitmap1.get_type_code(), BitmapTypeCode::SET);
@@ -394,7 +383,6 @@ TEST(function_bitmap_test, function_bitmap_or_count) {
         DataSet set_data_set = {{{&short_bitmap1, &short_bitmap2}, (int64_t)5}};
         static_cast<void>(
                 check_function<DataTypeInt64, true>(func_name, input_types, set_data_set));
-        config::enable_set_in_bitmap_value = old_config;
     }
 
     {

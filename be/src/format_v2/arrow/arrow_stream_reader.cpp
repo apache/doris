@@ -22,9 +22,13 @@
 #include <arrow/builder.h>
 #include <arrow/compute/api.h>
 #include <arrow/io/interfaces.h>
+#include <arrow/ipc/message.h>
 #include <arrow/ipc/reader.h>
 #include <arrow/record_batch.h>
 #include <arrow/type.h>
+#include <flatbuffers/array.h>
+#include <flatbuffers/table.h>
+#include <flatbuffers/vector.h>
 
 #include <utility>
 
@@ -35,6 +39,7 @@
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type_serde/arrow_parent_nulls.h"
 #include "format/arrow/arrow_array_normalizer.h"
 #include "format/arrow/arrow_row_batch.h"
 #include "format/arrow/arrow_utils.h"
@@ -49,6 +54,66 @@
 namespace doris::format::arrow_stream {
 
 namespace {
+
+class ValidatingIpcMessageReader final : public arrow::ipc::MessageReader {
+public:
+    explicit ValidatingIpcMessageReader(const std::shared_ptr<arrow::io::InputStream>& input)
+            : _reader(arrow::ipc::MessageReader::Open(input)) {}
+
+    arrow::Result<std::unique_ptr<arrow::ipc::Message>> ReadNextMessage() override {
+        ARROW_ASSIGN_OR_RAISE(auto message, _reader->ReadNextMessage());
+        if (message && (message->type() == arrow::ipc::MessageType::RECORD_BATCH ||
+                        message->type() == arrow::ipc::MessageType::DICTIONARY_BATCH)) {
+            ARROW_RETURN_NOT_OK(validate_buffer_ranges(*message));
+        }
+        return message;
+    }
+
+private:
+    static arrow::Status validate_buffer_ranges(const arrow::ipc::Message& message) {
+        // MessageReader has verified the FlatBuffer. Arrow does not install its generated
+        // IPC headers. These are the vtable offsets of DictionaryBatch.data and
+        // RecordBatch.buffers in Arrow's IPC schema. A Buffer is two consecutive int64s.
+        constexpr flatbuffers::voffset_t dictionary_data = 6;
+        constexpr flatbuffers::voffset_t record_batch_buffers = 8;
+        using BufferRange = flatbuffers::Array<int64_t, 2>;
+        using Buffers = flatbuffers::Vector<const BufferRange*>;
+
+        const auto* batch = static_cast<const flatbuffers::Table*>(message.header());
+        // FlatBuffers permits a missing union payload or an empty dictionary table.
+        if (batch == nullptr) {
+            return arrow::Status::Invalid("Arrow IPC message is missing its batch header");
+        }
+        if (message.type() == arrow::ipc::MessageType::DICTIONARY_BATCH) {
+            batch = batch->GetPointer<const flatbuffers::Table*>(dictionary_data);
+            if (batch == nullptr) {
+                return arrow::Status::Invalid("Arrow IPC dictionary is missing its record batch");
+            }
+        }
+        const auto* buffers = batch->GetPointer<const Buffers*>(record_batch_buffers);
+        // A batch can omit the vector when its schema needs no buffers.
+        if (buffers == nullptr) {
+            return arrow::Status::OK();
+        }
+
+        // BufferReader can return a short slice. Reject invalid ranges before Arrow reads,
+        // decompresses or interprets the slices. Subtraction avoids signed overflow.
+        const int64_t body_size = message.body()->size();
+        for (flatbuffers::uoffset_t i = 0; i < buffers->size(); ++i) {
+            const auto* buffer = buffers->Get(i);
+            const int64_t offset = buffer->Get(0);
+            const int64_t length = buffer->Get(1);
+            if (offset < 0 || length < 0 || offset > body_size || length > body_size - offset) {
+                return arrow::Status::Invalid("Arrow IPC buffer ", i,
+                                              " exceeds the message body (offset=", offset,
+                                              ", length=", length, ", body size=", body_size, ")");
+            }
+        }
+        return arrow::Status::OK();
+    }
+
+    std::unique_ptr<arrow::ipc::MessageReader> _reader;
+};
 
 class ArrowLoadSchemaConvertor final : public DorisArrowSchemaConvertor {
 public:
@@ -407,8 +472,9 @@ Status ArrowStreamReader::_open_next_stream() {
     options.memory_pool = _arrow_pool.get();
     // Keep IPC decompression on the scanner thread, where the load memory tracker is attached.
     options.use_threads = false;
-    RETURN_DORIS_STATUS_IF_RESULT_ERROR(_ipc_reader,
-                                        arrow::ipc::RecordBatchStreamReader::Open(_input, options));
+    RETURN_DORIS_STATUS_IF_RESULT_ERROR(
+            _ipc_reader, arrow::ipc::RecordBatchStreamReader::Open(
+                                 std::make_unique<ValidatingIpcMessageReader>(_input), options));
     _arrow_positions.assign(_file_slots.size(), -1);
     for (const auto& [id, position] : _request->local_positions) {
         const auto& name = _file_slots.at(id.value())->col_name();
@@ -429,10 +495,16 @@ Status ArrowStreamReader::_prepare_arrays() {
         RETURN_IF_ERROR(normalize_arrow_array(_batch->column(_arrow_positions[id.value()]),
                                               _arrow_pool.get(), &array));
         arrow::compute::ExecContext context(_arrow_pool.get());
-        std::shared_ptr<arrow::DataType> binding;
-        RETURN_DORIS_STATUS_IF_RESULT_ERROR(
-                binding, input_binding_type(array->type(), _arrow_types[id.value()],
-                                            _file_slots[id.value()]->type()));
+        auto binding_result = input_binding_type(array->type(), _arrow_types[id.value()],
+                                                 _file_slots[id.value()]->type());
+        // A STRUCT field-count mismatch needs the same column context as a failed value cast.
+        if (!binding_result.ok()) {
+            return Status::InvalidArgument(
+                    "Cannot decode Arrow column '{}' ({} -> {}): {}",
+                    _file_slots[id.value()]->col_name(), array->type()->ToString(),
+                    _arrow_types[id.value()]->ToString(), binding_result.status().ToString());
+        }
+        auto binding = std::move(binding_result).ValueUnsafe();
         // Bind differing numeric widths before concrete SerDe array casts. Timestamp units
         // stay on the wire even inside containers, so Doris retains its own rounding semantics.
         if (!array->type()->Equals(binding)) {
@@ -443,13 +515,29 @@ Status ArrowStreamReader::_prepare_arrays() {
             options.allow_invalid_utf8 = true;
             auto converted = arrow::compute::Cast(array, binding, options, &context);
             if (!converted.ok()) {
-                return Status::InvalidArgument("Cannot decode Arrow column '{}': {}",
+                return Status::InvalidArgument("Cannot decode Arrow column '{}' ({} -> {}): {}",
                                                _file_slots[id.value()]->col_name(),
+                                               array->type()->ToString(), binding->ToString(),
                                                converted.status().ToString());
             }
             array = converted->make_array();
         }
-        _arrays[id.value()] = std::move(array);
+        // get_block() hands this batch to the SerDes a block at a time, and in each block the
+        // nested SerDes mark NULL the child values that a NULL list, map or struct row hides,
+        // with a validity bitmap that covers the whole child. A NULL struct row, or a NULL list
+        // row that its producer did not compact, holds such values, so every block of a large
+        // batch allocated and filled a bitmap as long as the child. Masking every level once
+        // per batch leaves the blocks nothing to hide, so they allocate nothing. Map keys
+        // cannot be NULL inside a MapArray and stay unmasked: a NULL map row that still owns
+        // entries costs each block a key bitmap, while Arrow's map builder gives NULL rows none.
+        std::shared_ptr<arrow::Array> masked;
+        auto status = mask_arrow_descendants_not_visible(array, _arrow_pool.get(), &masked);
+        if (!status.ok()) {
+            return status.prepend(fmt::format(
+                    "Arrow column '{}' ({} -> {}): ", _file_slots[id.value()]->col_name(),
+                    array->type()->ToString(), _file_slots[id.value()]->type()->get_name()));
+        }
+        _arrays[id.value()] = std::move(masked);
     }
     return Status::OK();
 }
@@ -466,12 +554,15 @@ Status ArrowStreamReader::_next_batch() {
                 return Status::OK();
             }
         }
-        RETURN_DORIS_STATUS_IF_ERROR(_ipc_reader->ReadNext(&_batch));
-        if (!_batch) {
+        std::shared_ptr<arrow::RecordBatch> batch;
+        RETURN_DORIS_STATUS_IF_ERROR(_ipc_reader->ReadNext(&batch));
+        if (!batch) {
             _ipc_reader.reset();
             continue;
         }
-        RETURN_DORIS_STATUS_IF_ERROR(_batch->Validate());
+        // Validate every array before normalization or materialization reads its buffers.
+        RETURN_DORIS_STATUS_IF_ERROR(batch->ValidateFull());
+        _batch = std::move(batch);
         if (_batch->num_rows() != 0) {
             RETURN_IF_ERROR(_prepare_arrays());
         }
@@ -501,12 +592,18 @@ Status ArrowStreamReader::get_block(Block* block, size_t* rows, bool* eof) {
         for (const auto& [id, position] : _request->local_positions) {
             // Preserve the original array and pass a row range: Arrow Slice creates nonzero
             // offsets, which nested Doris SerDes deliberately reject.
-            RETURN_IF_ERROR(guard.get_datatype_by_position(position.value())
-                                    ->get_serde()
-                                    ->read_column_from_arrow(*columns.at(position.value()),
-                                                             _arrays[id.value()].get(),
-                                                             _batch_offset, end,
-                                                             _state->timezone_obj()));
+            const auto& data_type = guard.get_datatype_by_position(position.value());
+            const auto& array = _arrays[id.value()];
+            auto status = data_type->get_serde()->read_column_from_arrow(
+                    *columns.at(position.value()), array.get(), _batch_offset, end,
+                    _state->timezone_obj());
+            // Keep load-validation error codes and identify the failing column, as the retired
+            // stream reader did; e.g. a Date64 outside Doris' range must remain INVALID_ARGUMENT.
+            if (!status.ok()) {
+                return status.prepend(fmt::format(
+                        "Arrow column '{}' ({} -> {}): ", _file_slots[id.value()]->col_name(),
+                        array->type()->ToString(), data_type->get_name()));
+            }
         }
     }
     *rows = cast_set<size_t>(end - _batch_offset);
