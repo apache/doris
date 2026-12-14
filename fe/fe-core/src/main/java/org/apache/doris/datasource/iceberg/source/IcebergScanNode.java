@@ -2217,8 +2217,25 @@ public class IcebergScanNode extends FileQueryScanNode {
         // Preserve per-task semantics: files with deletes or unsupported formats must retain the
         // legacy split size even when neighboring files can use coarse FE ranges.
         Iterable<FileScanTask> splitTasks = FluentIterable.from(tasks)
-                .transformAndConcat(task -> task.split(selectFeSplitSize(task, fallbackSize)));
+                .transformAndConcat(task -> splitFileTask(task, fallbackSize));
         return CloseableIterable.combine(splitTasks, tasks);
+    }
+
+    private Iterable<FileScanTask> splitFileTask(FileScanTask task, long fallbackSize) {
+        long coarseSize = selectFeSplitSize(task, 0);
+        if (coarseSize <= 0) {
+            return task.split(fallbackSize);
+        }
+        // The BE keeps one encrypted Parquet reader, so preserve SDK split offsets.
+        DataFile file = task.file();
+        if (task.start() == 0 && task.length() == file.fileSizeInBytes()
+                && task.length() <= coarseSize
+                && (file.format() != FileFormat.PARQUET || file.keyMetadata() == null)) {
+            // Iceberg ignores the target size when a file has recorded split offsets.
+            // Keep the full range so the BE can coalesce adjacent physical granules.
+            return Collections.singletonList(task);
+        }
+        return task.split(coarseSize);
     }
 
     @VisibleForTesting
