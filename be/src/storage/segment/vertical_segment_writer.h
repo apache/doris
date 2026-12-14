@@ -112,6 +112,8 @@ public:
                     SegmentIndexFileCacheInfo* index_file_cache_info = nullptr);
 
     Status finalize_columns_index(uint64_t* index_size);
+    const std::string& variant_desc_fingerprint() const { return _variant_desc_fingerprint; }
+
     Status finalize_footer(uint64_t* segment_file_size,
                            SegmentIndexFileCacheInfo* index_file_cache_info = nullptr);
 
@@ -225,6 +227,7 @@ private:
     IndexFileWriter* _index_file_writer = nullptr;
 
     SegmentFooterPB _footer;
+    std::string _variant_desc_fingerprint;
     SegmentIndexFileCacheInfo _index_file_cache_info;
     uint64_t _inline_index_bytes = 0;
     // for mow tables with cluster key, the sort key is the cluster keys not unique keys

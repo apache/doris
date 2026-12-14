@@ -18,7 +18,10 @@
 suite("sparse_ancestor_promotion", "p0") {
     // V2 execution keeps a JSON string as a string Variant value; V1 parsed it on insert.
     def variantV2Function = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant" : ""
+    // V1 shards the sparse column with variant_sparse_hash_shard_count, V2 with variant_doc_hash_shard_count
+    def shardCountProperty = variantV2Function ? "variant_doc_hash_shard_count" : "variant_sparse_hash_shard_count"
     sql "SET debug_variant_enable_doc_mode = false"
+    sql "SET debug_variant_doc_materialization_min_rows = 0"
     def backendIPs = [:]
     def backendHttpPorts = [:]
     getBackendIpHttpPort(backendIPs, backendHttpPorts)
@@ -50,7 +53,7 @@ suite("sparse_ancestor_promotion", "p0") {
                         v VARIANT<PROPERTIES(
                             "variant_max_subcolumns_count"="1",
                             "variant_enable_nested_group"="false",
-                            "variant_sparse_hash_shard_count"="${shardCount}"
+                            "${shardCountProperty}"="${shardCount}"
                         )>
                     ) ${keyModel} KEY(id)
                     DISTRIBUTED BY HASH(id) BUCKETS 1

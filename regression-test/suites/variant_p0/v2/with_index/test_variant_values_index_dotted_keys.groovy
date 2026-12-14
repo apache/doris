@@ -23,9 +23,12 @@ suite("test_variant_values_index_dotted_keys", "p0,nonConcurrent") {
     sql "SET enable_inverted_index_query_cache=false"
     sql "SET debug_variant_enable_nested_group=false"
     sql "SET debug_variant_enable_doc_mode=false"
+    sql "SET debug_variant_doc_materialization_min_rows=0"
+    sql "SET debug_variant_enable_typed_paths_to_sparse=false"
+    sql "SET debug_variant_max_subcolumns_count=64"
     for (boolean doc : [false, true]) {
         for (int layoutCase : [0, 1]) {
-            // ORDINARY uses unlimited/finite subcolumns; DOC uses doc-only/hybrid materialization.
+            // ORDINARY uses all-sparse (0) / finite (1) subcolumns; DOC uses doc-only/hybrid materialization.
             def storageProperties = doc
                     ? """
                         "variant_enable_doc_mode"="true", "variant_doc_hash_shard_count"="3",
@@ -33,7 +36,7 @@ suite("test_variant_values_index_dotted_keys", "p0,nonConcurrent") {
                       """
                     : """
                         "variant_max_subcolumns_count"="${layoutCase}",
-                        "variant_enable_typed_paths_to_sparse"="false", "variant_sparse_hash_shard_count"="3"
+                        "variant_doc_hash_shard_count"="3"
                       """
             for (boolean nativeMerge : [false, true]) {
                 setBeConfigTemporary([

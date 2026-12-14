@@ -551,6 +551,9 @@ private:
 
 namespace fdb {
 
+// https://apple.github.io/foundationdb/known-limitations.html#design-limitations
+inline constexpr size_t FDB_VALUE_BYTES_LIMIT = 100'000;
+
 class Network {
 public:
     Network() {}

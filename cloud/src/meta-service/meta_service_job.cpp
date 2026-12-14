@@ -996,7 +996,8 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
                             FinishTabletJobResponse* response, TabletJobInfoPB& recorded_job,
                             std::string& instance_id, std::string& job_key, bool& need_commit,
                             std::string& use_version, bool is_versioned_read,
-                            bool is_versioned_write, TxnKv* txn_kv, ResourceManager* resource_mgr) {
+                            bool is_versioned_write, TxnKv* txn_kv, ResourceManager* resource_mgr,
+                            int64_t& compaction_recycle_rowset_kv_put_count) {
     //==========================================================================
     //                                check
     //==========================================================================
@@ -1280,6 +1281,7 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
         RecycleRowsetPB recycle_rowset;
         recycle_rowset.set_creation_time(now);
         recycle_rowset.mutable_rowset_meta()->CopyFrom(rs);
+        recycle_rowset.mutable_rowset_meta()->clear_variant_desc_fingerprint();
         if (config::enable_recycle_rowset_strip_key_bounds) {
             // Strip key bounds to shrink operation log for ts compaction recycle entries
             recycle_rowset.mutable_rowset_meta()->clear_segments_key_bounds();
@@ -1292,6 +1294,7 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
         } else {
             auto recycle_val = recycle_rowset.SerializeAsString();
             txn->put(recycle_key, recycle_val);
+            ++compaction_recycle_rowset_kv_put_count;
             INSTANCE_LOG(INFO) << "put recycle rowset, tablet_id=" << tablet_id
                                << " key=" << hex(recycle_key);
         }
@@ -1408,7 +1411,7 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
             duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
     rs_meta.set_visible_ts_ms(rowset_visible_time);
     std::string rowset_val;
-    if (!rs_meta.SerializeToString(&rowset_val)) {
+    if (!serialize_rowset_meta_for_storage(rs_meta, &rowset_val)) {
         code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
         SS << "failed to serialize rowset meta, tablet_id=" << tablet_id
            << " rowset_id=" << rowset_id;
@@ -1841,6 +1844,7 @@ void process_schema_change_job(MetaServiceCode& code, std::string& msg, std::str
         RecycleRowsetPB recycle_rowset;
         recycle_rowset.set_creation_time(now);
         recycle_rowset.mutable_rowset_meta()->CopyFrom(rs);
+        recycle_rowset.mutable_rowset_meta()->clear_variant_desc_fingerprint();
         if (config::enable_recycle_rowset_strip_key_bounds) {
             // Strip key bounds to shrink schema change recycle operation log entries
             recycle_rowset.mutable_rowset_meta()->clear_segments_key_bounds();
@@ -1999,7 +2003,7 @@ void process_schema_change_job(MetaServiceCode& code, std::string& msg, std::str
                 duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count();
         tmp_rowset_meta.set_visible_ts_ms(rowset_visible_time);
         std::string rowset_val;
-        if (!tmp_rowset_meta.SerializeToString(&rowset_val)) {
+        if (!serialize_rowset_meta_for_storage(tmp_rowset_meta, &rowset_val)) {
             code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
             SS << "failed to serialize rowset meta, tablet_id=" << new_tablet_id
                << " rowset_id=" << tmp_rowset_meta.rowset_id_v2();
@@ -2162,11 +2166,13 @@ void _finish_tablet_job(const FinishTabletJobRequest* request, FinishTabletJobRe
                 delete_bitmap_lock_white_list->get_delete_bitmap_lock_version(instance_id);
         LOG(INFO) << "finish_tablet_job instance_id=" << instance_id
                   << " use_version=" << use_version;
+        int64_t compaction_recycle_rowset_kv_put_count = 0;
         if (!request->job().compaction().empty()) {
             // Process compaction commit
             process_compaction_job(code, msg, ss, txn, request, response, recorded_job, instance_id,
                                    job_key, need_commit, use_version, is_versioned_read,
-                                   is_versioned_write, txn_kv, resource_mgr);
+                                   is_versioned_write, txn_kv, resource_mgr,
+                                   compaction_recycle_rowset_kv_put_count);
         } else if (request->job().has_schema_change()) {
             // Process schema change commit
             process_schema_change_job(code, msg, ss, txn, request, response, recorded_job,
@@ -2203,6 +2209,10 @@ void _finish_tablet_job(const FinishTabletJobRequest* request, FinishTabletJobRe
             ss << "failed to commit job kv, err=" << err;
             msg = ss.str();
             return;
+        }
+        if (compaction_recycle_rowset_kv_put_count > 0) {
+            g_bvar_compaction_recycle_rowset_kv_put_total.put(
+                    {instance_id}, compaction_recycle_rowset_kv_put_count);
         }
         break;
     }

@@ -36,6 +36,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -288,6 +289,8 @@ DEFINE_mInt32(download_low_speed_time, "300");
 DEFINE_mBool(enable_batch_download, "true");
 // whether to enable stream load forward endpoint for cloud group commit
 DEFINE_mBool(enable_group_commit_streamload_be_forward, "false");
+// First-stage Group Commit planning: rotate over all FEs, rotate over non-master FEs, or use the master.
+DEFINE_mString(group_commit_stream_load_plan_mode, "round_robin");
 // whether to check md5sum when download
 DEFINE_mBool(enable_download_md5sum_check, "false");
 // download binlog meta timeout, default 30s
@@ -1809,7 +1812,7 @@ DEFINE_mInt64(s3_put_requests_per_second_max, "0");
 // Note: the derived per-BE bytes/s should not be set below the single IO upper bound
 // per second (s3_write_buffer_size, 5MB by default). A single IO larger than 1 second
 // of quota only reserves 1 second worth of tokens; the excess bytes are not accounted
-// (reservation clamp in S3RateLimitGuard).
+// (reservation clamp in ObjStorageRateLimitGuard).
 DEFINE_mInt64(s3_get_bytes_per_second_per_core, "-1");
 DEFINE_mInt64(s3_put_bytes_per_second_per_core, "-1");
 // Hard caps for the CPU-derived GET/PUT bytes/s. A non-positive value means no cap.
@@ -1862,6 +1865,7 @@ DEFINE_String(s3_client_http_scheme, "https");
 DEFINE_Validator(s3_client_http_scheme, [](const std::string& config) -> bool {
     return config == "http" || config == "https";
 });
+DEFINE_Bool(s3_client_follow_redirects, "false");
 
 DEFINE_mBool(ignore_schema_change_check, "false");
 
@@ -2033,17 +2037,14 @@ DEFINE_mInt32(max_segment_partial_column_cache_size, "100");
 DEFINE_mBool(enable_prefill_output_dbm_agg_cache_after_compaction, "true");
 DEFINE_mBool(enable_prefill_all_dbm_agg_cache_after_compaction, "true");
 
-// Cache for ANN index IVF on-disk list data.
-// "70%" means 70% of the process available memory, not 70% of total machine memory.
-// With default mem_limit="90%", this is effectively about 63% (90% * 70%) of physical memory
-// visible to the process (considering cgroup limits).
-DEFINE_String(ann_index_ivf_list_cache_limit, "70%");
-// Stale sweep time for ANN index IVF list cache in seconds. 3600s is 1 hour.
-DEFINE_mInt32(ann_index_ivf_list_cache_stale_sweep_time_sec, "3600");
 // Minimum segment rows required to persist an ANN index. 0 keeps the default behavior.
 DEFINE_mInt64(ann_index_build_min_segment_rows, "0");
 DEFINE_Validator(ann_index_build_min_segment_rows,
                  [](const int64_t config) -> bool { return config >= 0; });
+// Maximum number of inverted lists derived from ivf_cluster_rows for one ANN segment.
+DEFINE_mInt32(ann_index_ivf_max_nlist, "65536");
+DEFINE_Validator(ann_index_ivf_max_nlist,
+                 [](const int32_t value) -> bool { return value > 0 && value <= 65536; });
 // Opt in to empty arrays in ANN-indexed columns after upgrading all FEs and BEs. Empty rows have no
 // vector and retain their physical rowids. Once such data is written, keep this enabled for
 // subsequent index writes, including compaction, index rebuilds and Group Commit WAL replay.
@@ -2384,6 +2385,40 @@ std::ostream& operator<<(std::ostream& out, const std::vector<T>& v) {
         continue;                                                                              \
     }
 
+static std::atomic<GroupCommitPlanMode> published_group_commit_plan_mode {
+        GroupCommitPlanMode::ROUND_ROBIN};
+
+static std::optional<GroupCommitPlanMode> parse_group_commit_plan_mode(std::string_view mode) {
+    if (mode == "round_robin") {
+        return GroupCommitPlanMode::ROUND_ROBIN;
+    }
+    if (mode == "non_master_round_robin") {
+        return GroupCommitPlanMode::NON_MASTER_ROUND_ROBIN;
+    }
+    if (mode == "master") {
+        return GroupCommitPlanMode::MASTER;
+    }
+    return std::nullopt;
+}
+
+static void publish_group_commit_plan_mode(std::string_view value) {
+    if (auto mode = parse_group_commit_plan_mode(value)) {
+        published_group_commit_plan_mode.store(*mode, std::memory_order_relaxed);
+    }
+}
+
+DEFINE_Validator(group_commit_stream_load_plan_mode, [](const std::string& value) {
+    return parse_group_commit_plan_mode(value).has_value();
+});
+DEFINE_ON_UPDATE(group_commit_stream_load_plan_mode,
+                 [](const std::string&, const std::string& value) {
+                     publish_group_commit_plan_mode(value);
+                 });
+
+GroupCommitPlanMode get_group_commit_stream_load_plan_mode() {
+    return published_group_commit_plan_mode.load(std::memory_order_relaxed);
+}
+
 // init conf fields
 bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_to_default) {
     Properties props;
@@ -2411,6 +2446,7 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
         SET_FIELD(it.second, std::vector<double>, fill_conf_map, set_to_default);
         SET_FIELD(it.second, std::vector<std::string>, fill_conf_map, set_to_default);
     }
+    publish_group_commit_plan_mode(group_commit_stream_load_plan_mode);
     published_inverted_index_candidate_pushdown_ratio.store(
             inverted_index_candidate_pushdown_ratio);
     atomic_lookup_connection_cache_block_pool_size.store(

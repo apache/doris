@@ -1771,7 +1771,7 @@ void MetaServiceImpl::commit_txn_immediately(
         commit_txn_log.set_db_id(db_id);
 
         // <tablet_id, version> -> rowset meta
-        std::vector<std::pair<std::tuple<int64_t, int64_t>, const RowsetMetaCloudPB&>> rowsets;
+        std::vector<std::pair<std::tuple<int64_t, int64_t>, RowsetMetaCloudPB&>> rowsets;
         std::unordered_map<int64_t, TabletStats> tablet_stats; // tablet_id -> stats
         rowsets.reserve(tmp_rowsets_meta.size());
 
@@ -1833,7 +1833,7 @@ void MetaServiceImpl::commit_txn_immediately(
             auto [tablet_id, version] = i.first;
             std::string rowset_key = meta_rowset_key({instance_id, tablet_id, version});
             std::string val;
-            if (!i.second.SerializeToString(&val)) {
+            if (!serialize_rowset_meta_for_storage(i.second, &val)) {
                 code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
                 ss << "failed to serialize rowset_meta, txn_id=" << txn_id;
                 msg = ss.str();
@@ -3084,7 +3084,7 @@ void MetaServiceImpl::commit_txn_with_sub_txn(const CommitTxnRequest* request,
             auto [tablet_id, version] = i.first;
             std::string rowset_key = meta_rowset_key({instance_id, tablet_id, version});
             std::string val;
-            if (!i.second.SerializeToString(&val)) {
+            if (!serialize_rowset_meta_for_storage(i.second, &val)) {
                 code = MetaServiceCode::PROTOBUF_SERIALIZE_ERR;
                 ss << "failed to serialize rowset_meta, txn_id=" << txn_id;
                 msg = ss.str();

@@ -28,6 +28,10 @@
 #include <vector>
 
 #include "common/config.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_vector.h"
+#include "core/pod_array.h"
+#include "storage/index/ann/ann_search_params.h"
 #include "storage/index/ann/faiss_ann_index.h"
 #include "storage/index/ann/vector_search_utils.h"
 #include "storage/index/index_file_writer.h"
@@ -1139,6 +1143,228 @@ TEST_F(AnnIndexWriterTest, TestIVFOnDiskMinTrainRows) {
 
     index.build(params);
     EXPECT_EQ(index.get_min_train_rows(), 7);
+}
+
+// ---- ivf_cluster_rows: per-segment nlist ----
+
+TEST(AnnIndexAdaptiveNlistTest, RoundsRowsPerClusterAndClamps) {
+    // nlist = round(rows / ivf_cluster_rows), at least 1, at most the BE cap.
+    const int64_t max = config::ann_index_ivf_max_nlist;
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(384 * 3, 384, max), 3);
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(100000, 384, max), 260); // 260.4 -> 260
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(50000, 384, max), 130);  // 130.2 -> 130
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(576, 384, max), 2);      // 1.5 rounds up
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(100, 384, max), 1); // fewer rows than a list
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(1, 384, max), 1);
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(int64_t {1} << 40, 1, max), max);
+    EXPECT_EQ(AnnIndexColumnWriter::adaptive_ivf_nlist(100000, 384, 100), 100); // configured cap
+}
+
+namespace {
+std::unique_ptr<TabletIndex> make_ivf_index(const std::map<std::string, std::string>& extra) {
+    std::map<std::string, std::string> props = {{"index_type", "ivf"},
+                                                {"metric_type", "l2_distance"},
+                                                {"dim", "4"},
+                                                {"quantizer", "flat"}};
+    for (const auto& [k, v] : extra) {
+        props[k] = v;
+    }
+    auto tablet_index = std::make_unique<TabletIndex>();
+    tablet_index->_index_type = IndexType::ANN;
+    tablet_index->_properties = props;
+    tablet_index->_index_id = 1;
+    tablet_index->_index_name = "test_ann_index";
+    return tablet_index;
+}
+
+std::vector<float> make_vectors(size_t rows) {
+    std::vector<float> v(rows * 4);
+    for (size_t i = 0; i < v.size(); ++i) {
+        v[i] = static_cast<float>((i * 7919) % 101) / 10.0f;
+    }
+    return v;
+}
+
+std::vector<uint64_t> make_offsets(size_t rows) {
+    std::vector<uint64_t> offsets(rows + 1);
+    for (size_t i = 0; i <= rows; ++i) {
+        offsets[i] = i * 4;
+    }
+    return offsets;
+}
+} // namespace
+
+TEST_F(AnnIndexWriterTest, IvfWithoutNlistUsesDefaultClusterRows) {
+    auto tablet_index = make_ivf_index({});
+    auto writer =
+            std::make_unique<AnnIndexColumnWriter>(_index_file_writer.get(), tablet_index.get());
+    auto fs_dir = std::make_shared<DorisRAMFSDirectory>();
+    fs_dir->init(doris::io::global_local_filesystem(), "./ut_dir/tmp_vector_search", nullptr);
+    EXPECT_CALL(*_index_file_writer, open(testing::_)).WillOnce(testing::Return(fs_dir));
+    ASSERT_TRUE(writer->init().ok());
+    EXPECT_EQ(writer->_ivf_cluster_rows, AnnIndexColumnWriter::DEFAULT_IVF_CLUSTER_ROWS);
+}
+
+TEST_F(AnnIndexWriterTest, IvfWithNlistKeepsFixedNlist) {
+    auto tablet_index = make_ivf_index({{"nlist", "3"}});
+    auto writer =
+            std::make_unique<AnnIndexColumnWriter>(_index_file_writer.get(), tablet_index.get());
+    auto fs_dir = std::make_shared<DorisRAMFSDirectory>();
+    fs_dir->init(doris::io::global_local_filesystem(), "./ut_dir/tmp_vector_search", nullptr);
+    EXPECT_CALL(*_index_file_writer, open(testing::_)).WillOnce(testing::Return(fs_dir));
+    ASSERT_TRUE(writer->init().ok());
+    EXPECT_EQ(writer->_ivf_cluster_rows, 0);
+    auto* faiss_index = dynamic_cast<FaissVectorIndex*>(writer->_vector_index.get());
+    ASSERT_NE(faiss_index, nullptr);
+    EXPECT_EQ(faiss_index->ivf_nlist(), 3);
+}
+
+TEST_F(AnnIndexWriterTest, HnswIgnoresClusterRows) {
+    auto writer =
+            std::make_unique<AnnIndexColumnWriter>(_index_file_writer.get(), _tablet_index.get());
+    auto fs_dir = std::make_shared<DorisRAMFSDirectory>();
+    fs_dir->init(doris::io::global_local_filesystem(), "./ut_dir/tmp_vector_search", nullptr);
+    EXPECT_CALL(*_index_file_writer, open(testing::_)).WillOnce(testing::Return(fs_dir));
+    ASSERT_TRUE(writer->init().ok());
+    EXPECT_EQ(writer->_ivf_cluster_rows, 0);
+}
+
+TEST_F(AnnIndexWriterTest, IvfClusterRowsSizesNlistFromSegmentRowsAndBuilds) {
+    // 10 rows, 4 vectors per list -> nlist = round(2.5) = 3, then train/add/save must succeed.
+    auto tablet_index = make_ivf_index({{"ivf_cluster_rows", "4"}});
+    auto writer =
+            std::make_unique<AnnIndexColumnWriter>(_index_file_writer.get(), tablet_index.get());
+    auto fs_dir = std::make_shared<DorisRAMFSDirectory>();
+    fs_dir->init(doris::io::global_local_filesystem(), "./ut_dir/tmp_vector_search", nullptr);
+    EXPECT_CALL(*_index_file_writer, open(testing::_)).WillOnce(testing::Return(fs_dir));
+    ASSERT_TRUE(writer->init().ok());
+    ASSERT_EQ(writer->_ivf_cluster_rows, 4);
+
+    const size_t rows = 10;
+    auto vectors = make_vectors(rows);
+    auto offsets = make_offsets(rows);
+    ASSERT_TRUE(writer->add_array_values(sizeof(float),
+                                         reinterpret_cast<const uint8_t*>(vectors.data()), nullptr,
+                                         reinterpret_cast<const uint8_t*>(offsets.data()), rows)
+                        .ok());
+
+    ASSERT_TRUE(writer->_apply_adaptive_nlist().ok());
+    auto* faiss_index = dynamic_cast<FaissVectorIndex*>(writer->_vector_index.get());
+    ASSERT_NE(faiss_index, nullptr);
+    EXPECT_EQ(faiss_index->ivf_nlist(), 3);
+    EXPECT_EQ(faiss_index->get_min_train_rows(), 3);
+}
+
+TEST_F(AnnIndexWriterTest, IvfMaxNlistCapsDerivedNlist) {
+    // 10 rows, 1 vector per list would give nlist 10; the BE config caps it at 4.
+    const int32_t old_max_nlist = config::ann_index_ivf_max_nlist;
+    config::ann_index_ivf_max_nlist = 4;
+    Defer restore_config([&] { config::ann_index_ivf_max_nlist = old_max_nlist; });
+    auto tablet_index = make_ivf_index({{"ivf_cluster_rows", "1"}});
+    auto writer =
+            std::make_unique<AnnIndexColumnWriter>(_index_file_writer.get(), tablet_index.get());
+    auto fs_dir = std::make_shared<DorisRAMFSDirectory>();
+    fs_dir->init(doris::io::global_local_filesystem(), "./ut_dir/tmp_vector_search", nullptr);
+    EXPECT_CALL(*_index_file_writer, open(testing::_)).WillOnce(testing::Return(fs_dir));
+    ASSERT_TRUE(writer->init().ok());
+
+    const size_t rows = 10;
+    auto vectors = make_vectors(rows);
+    auto offsets = make_offsets(rows);
+    ASSERT_TRUE(writer->add_array_values(sizeof(float),
+                                         reinterpret_cast<const uint8_t*>(vectors.data()), nullptr,
+                                         reinterpret_cast<const uint8_t*>(offsets.data()), rows)
+                        .ok());
+    ASSERT_TRUE(writer->_apply_adaptive_nlist().ok());
+    auto* faiss_index = dynamic_cast<FaissVectorIndex*>(writer->_vector_index.get());
+    ASSERT_NE(faiss_index, nullptr);
+    EXPECT_EQ(faiss_index->ivf_nlist(), 4);
+}
+
+TEST_F(AnnIndexWriterTest, IvfClusterRowsFullWorkflow) {
+    auto tablet_index = make_ivf_index({{"ivf_cluster_rows", "4"}});
+    auto writer =
+            std::make_unique<AnnIndexColumnWriter>(_index_file_writer.get(), tablet_index.get());
+    auto fs_dir = std::make_shared<DorisRAMFSDirectory>();
+    fs_dir->init(doris::io::global_local_filesystem(), "./ut_dir/tmp_vector_search", nullptr);
+    EXPECT_CALL(*_index_file_writer, open(testing::_)).WillOnce(testing::Return(fs_dir));
+    ASSERT_TRUE(writer->init().ok());
+
+    const size_t rows = 10;
+    auto vectors = make_vectors(rows);
+    auto offsets = make_offsets(rows);
+    ASSERT_TRUE(writer->add_array_values(sizeof(float),
+                                         reinterpret_cast<const uint8_t*>(vectors.data()), nullptr,
+                                         reinterpret_cast<const uint8_t*>(offsets.data()), rows)
+                        .ok());
+    ASSERT_TRUE(writer->finish().ok());
+}
+
+TEST_F(AnnIndexWriterTest, IvfClusterRowsSkipsSmallSegment) {
+    const int64_t old_min_rows = config::ann_index_build_min_segment_rows;
+    config::ann_index_build_min_segment_rows = 20;
+    Defer restore_config([&] { config::ann_index_build_min_segment_rows = old_min_rows; });
+
+    auto tablet_index = make_ivf_index({{"ivf_cluster_rows", "1"}});
+    auto writer =
+            std::make_unique<AnnIndexColumnWriter>(_index_file_writer.get(), tablet_index.get());
+    auto fs_dir = std::make_shared<DorisRAMFSDirectory>();
+    fs_dir->init(doris::io::global_local_filesystem(), "./ut_dir/tmp_vector_search", nullptr);
+    EXPECT_CALL(*_index_file_writer, open(testing::_)).WillOnce(testing::Return(fs_dir));
+    ASSERT_TRUE(writer->init().ok());
+
+    const size_t rows = 10;
+    auto vectors = make_vectors(rows);
+    auto offsets = make_offsets(rows);
+    ASSERT_TRUE(writer->add_array_values(sizeof(float),
+                                         reinterpret_cast<const uint8_t*>(vectors.data()), nullptr,
+                                         reinterpret_cast<const uint8_t*>(offsets.data()), rows)
+                        .ok());
+    ASSERT_TRUE(writer->finish().ok());
+    EXPECT_EQ(writer->_vector_index, nullptr);
+}
+
+// ---- ivf_nprobe_ratio: per-segment nprobe ----
+
+namespace {
+std::unique_ptr<FaissVectorIndex> make_untrained_ivf(int nlist) {
+    FaissBuildParameter params;
+    params.index_type = FaissBuildParameter::IndexType::IVF;
+    params.metric_type = FaissBuildParameter::MetricType::L2;
+    params.quantizer = FaissBuildParameter::Quantizer::FLAT;
+    params.dim = 4;
+    params.ivf_nlist = nlist;
+    auto index = std::make_unique<FaissVectorIndex>();
+    index->build(params);
+    return index;
+}
+
+int nprobe_for(const FaissVectorIndex& index, int nprobe, double ratio) {
+    IVFSearchParameters p;
+    p.nprobe = nprobe;
+    p.nprobe_ratio = ratio;
+    return index.effective_ivf_nprobe(p);
+}
+} // namespace
+
+TEST(AnnIndexNprobeRatioTest, SentinelUsesRealNlistOfTheSegment) {
+    auto index = make_untrained_ivf(10);
+    ASSERT_EQ(index->ivf_nlist(), 10);
+    EXPECT_EQ(nprobe_for(*index, -1, 0.25), 3); // ceil(2.5)
+    EXPECT_EQ(nprobe_for(*index, -1, 0.1), 1);
+    EXPECT_EQ(nprobe_for(*index, -1, 0.11), 2); // ceil(1.1)
+    EXPECT_EQ(nprobe_for(*index, -1, 1.0), 10);
+    EXPECT_EQ(nprobe_for(*index, -1, 1e-6), 1); // at least one list
+
+    auto bigger = make_untrained_ivf(1000);
+    EXPECT_EQ(nprobe_for(*bigger, -1, 0.25), 250); // same ratio, different nlist
+}
+
+TEST(AnnIndexNprobeRatioTest, PositiveNprobeOverridesRatio) {
+    auto index = make_untrained_ivf(10);
+    EXPECT_EQ(nprobe_for(*index, 3, 0.5), 3);
+    EXPECT_EQ(nprobe_for(*index, 50, 0.5), 10); // clamped to nlist
+    EXPECT_EQ(nprobe_for(*index, -1, 0.0), 1);  // FAISS requires nprobe >= 1
 }
 
 } // namespace doris::segment_v2

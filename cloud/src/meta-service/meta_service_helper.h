@@ -46,6 +46,19 @@
 #include "resource-manager/resource_manager.h"
 
 namespace doris::cloud {
+
+// DESCRIBE can read the segment footers when the optional fingerprint does not fit in FDB.
+inline bool serialize_rowset_meta_for_storage(RowsetMetaCloudPB& rowset, std::string* value) {
+    if (!rowset.SerializeToString(value)) {
+        return false;
+    }
+    if (value->size() > fdb::FDB_VALUE_BYTES_LIMIT && rowset.has_variant_desc_fingerprint()) {
+        rowset.clear_variant_desc_fingerprint();
+        return rowset.SerializeToString(value);
+    }
+    return true;
+}
+
 // Converts a response code and message to values that older clients can read.
 // set_response_code() stores the original code in actual_code
 // Call this function only from set_response_code() or from unit tests; do not call it from other production code.

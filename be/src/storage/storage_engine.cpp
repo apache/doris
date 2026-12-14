@@ -145,9 +145,9 @@ void BaseStorageEngine::_start_adaptive_thread_controller() {
     }
 
     auto* system_metrics = DorisMetrics::instance()->system_metrics();
-    auto* s3_upload_pool = ExecEnv::GetInstance()->s3_file_upload_thread_pool();
+    auto* obj_storage_upload_pool = ExecEnv::GetInstance()->obj_storage_upload_thread_pool();
 
-    _adaptive_thread_controller.init(system_metrics, s3_upload_pool);
+    _adaptive_thread_controller.init(system_metrics, obj_storage_upload_pool);
 
     if (_memtable_flush_executor) {
         auto* flush_pool = _memtable_flush_executor->flush_pool();
@@ -1377,7 +1377,12 @@ Result<BaseTabletSPtr> StorageEngine::get_tablet(int64_t tablet_id, SyncRowsetSt
                                                  bool force_use_only_cached, bool cache_on_miss) {
     BaseTabletSPtr tablet;
     std::string err;
-    tablet = _tablet_manager->get_tablet(tablet_id, true, &err);
+    bool missing = false;
+    tablet = _tablet_manager->get_tablet(tablet_id, true, &err, &missing);
+    if (missing) {
+        return unexpected(Status::Error<ErrorCode::TABLE_NOT_FOUND>(
+                "failed to get tablet: {}, reason: {}", tablet_id, err));
+    }
     if (tablet == nullptr) {
         return unexpected(
                 Status::InternalError("failed to get tablet: {}, reason: {}", tablet_id, err));
