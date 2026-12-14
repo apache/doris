@@ -3395,6 +3395,9 @@ public class IcebergScanPlanProviderTest {
         Assertions.assertEquals(1L,
                 provider.streamingSplitEstimate(session, handle, Optional.empty(), false),
                 "schema-carrier planning must not retain tasks or disable streaming batch dispatch");
+        Assertions.assertEquals(1L,
+                provider.streamingSplitEstimate(session, handle, Optional.empty(), false, 64),
+                "a positive eager budget must not admit 20,000 physical splits");
         try (ConnectorSplitSource source = provider.streamSplits(session,
                 ConnectorScanRequest.builder(handle, Collections.emptyList())
                         .filter(Optional.empty()).limit(-1L).build())) {

@@ -279,10 +279,6 @@ public:
     // Accessors for cache handle
     bool has_page_cache_handle() const { return _page_cache_handle.cache() != nullptr; }
     const doris::PageCacheHandle& page_cache_handle() const { return _page_cache_handle; }
-    void retain_decompressed_page(doris::PageCacheHandle handle) {
-        _page_cache_handle = std::move(handle);
-        _is_cache_payload_decompressed = true;
-    }
     StoragePageCache::CacheKey make_page_cache_key(int64_t offset) const {
         return _page_cache_key_builder.make_key(_end_offset, offset);
     }
@@ -290,6 +286,9 @@ public:
 private:
     void _reset_page() {
         // Page advancement ends payload/level borrows; dictionary data has already been copied.
+        // Header lookup can be disabled for the next page, so it cannot clear the old handle.
+        _page_cache_handle = PageCacheHandle();
+        _is_cache_payload_decompressed = true;
         _state = INITIALIZED;
         // Keep initialized bytes for reuse: clearing size would make the next resize zero them.
         _decrypted_page_active = false;

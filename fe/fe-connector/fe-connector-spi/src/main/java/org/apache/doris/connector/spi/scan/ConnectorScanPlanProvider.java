@@ -458,9 +458,9 @@ public interface ConnectorScanPlanProvider {
         return -1;
     }
 
-    /** Estimate streaming splits with the engine's eager planning budget for a single backend. */
+    /** Estimate streaming splits with the engine's maximum eager split count for a single backend. */
     default long streamingSplitEstimate(ConnectorSession session, ConnectorTableHandle handle,
-            Optional<ConnectorExpression> filter, boolean countPushdown, int eagerFileLimit) {
+            Optional<ConnectorExpression> filter, boolean countPushdown, int eagerSplitBudget) {
         return streamingSplitEstimate(session, handle, filter, countPushdown);
     }
 

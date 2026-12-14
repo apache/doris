@@ -29,6 +29,7 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "cpp/sync_point.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/streaming_agg_memory_limit.h"
 #include "exec/operator/streaming_agg_min_reduction.h"
@@ -198,8 +199,6 @@ Status StreamingAggLocalState::do_pre_agg(RuntimeState* state, Block* input_bloc
     }
     RETURN_IF_ERROR(_pre_agg_with_serialized_key(input_block, output_block));
 
-    // pre stream agg need use _num_row_return to decide whether to do pre stream agg
-    _cur_num_rows_returned += output_block->rows();
     make_nullable_output_key(output_block);
     _update_memusage_with_serialized_key();
     return Status::OK();
@@ -241,7 +240,7 @@ bool StreamingAggLocalState::_should_expand_preagg_hash_tables() {
                         // were aggregated into it. Exclude passed through rows from this calculation since
                         // they were not in hash tables.
                         const int64_t input_rows = _input_num_rows;
-                        const int64_t aggregated_input_rows = input_rows - _cur_num_rows_returned;
+                        const int64_t aggregated_input_rows = input_rows - _bypassed_input_rows;
                         // TODO chenhao
                         //  const int64_t expected_input_rows = estimated_input_cardinality_ - num_rows_returned_;
                         double current_reduction = static_cast<double>(aggregated_input_rows) /
@@ -398,6 +397,8 @@ Status StreamingAggLocalState::_pre_agg_with_serialized_key(doris::Block* in_blo
     _places.resize(rows);
 
     if (_should_not_do_pre_agg(rows)) {
+        // Compact runs can emit fewer rows than they received. None reached the hash table.
+        _bypassed_input_rows += rows;
         if (key_size == 1 && p._is_first_phase && limit < 0 && _aggregate_evaluators.size() == 1 &&
             is_decimal(
                     remove_nullable(_aggregate_evaluators[0]->data_type())->get_primitive_type())) {
@@ -412,17 +413,16 @@ Status StreamingAggLocalState::_pre_agg_with_serialized_key(doris::Block* in_blo
                             ~(p._align_aggregate_states - 1);
                     auto* states =
                             arena.aligned_alloc(stride * starts.size(), p._align_aggregate_states);
-                    std::vector<AggregateDataPtr> groups;
-                    groups.reserve(starts.size());
+                    size_t constructed = 0;
                     Defer destroy([&] {
-                        for (auto* group : groups) {
-                            _destroy_agg_status(group);
+                        for (size_t group = 0; group < constructed; ++group) {
+                            _destroy_agg_status(states + stride * group);
                         }
                     });
                     for (size_t group = 0; group < starts.size(); ++group) {
                         auto* place = states + stride * group;
                         RETURN_IF_ERROR(_create_agg_status(place));
-                        groups.push_back(place);
+                        ++constructed;
                         const auto end = group + 1 == starts.size() ? rows : starts[group + 1];
                         std::fill(_places.data() + starts[group], _places.data() + end, place);
                     }
@@ -431,8 +431,14 @@ Status StreamingAggLocalState::_pre_agg_with_serialized_key(doris::Block* in_blo
                     auto key_column = key_columns[0]->clone_empty();
                     key_column->insert_indices_from(*key_columns[0], starts.begin(), starts.end());
                     auto values = evaluator->create_serialize_column();
-                    evaluator->serialize_to_column(groups, p._offsets_of_aggregate_states[0],
-                                                   values, groups.size());
+                    values->reserve(starts.size());
+                    // Each aggregate state already occupies a fixed arena slot. Serialize it
+                    // directly to avoid an additional untracked pointer array.
+                    const auto offset = p._offsets_of_aggregate_states[0];
+                    for (size_t group = 0; group < starts.size(); ++group) {
+                        evaluator->serialize_without_key_to_column(states + stride * group + offset,
+                                                                   *values);
+                    }
                     *out_block =
                             Block({{std::move(key_column), _probe_expr_ctxs[0]->root()->data_type(),
                                     _probe_expr_ctxs[0]->root()->expr_name()},
@@ -987,6 +993,7 @@ void StreamingAggLocalState::_emplace_into_hash_table(AggregateDataPtr* places,
     std::array<uint32_t, MAX_COMPACT_STRING_GROUPS> first_rows;
     const auto groups = compact_short_string_groups(key_columns, num_rows, group_ids, first_rows);
     if (groups != 0) {
+        TEST_SYNC_POINT_CALLBACK("StreamingAggLocalState::compact_string_keys");
         MutableColumns representatives;
         ColumnRawPtrs representative_keys;
         for (const auto* column : key_columns) {

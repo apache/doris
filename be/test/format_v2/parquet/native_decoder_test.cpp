@@ -3964,6 +3964,7 @@ TEST(ParquetV2NativeDecoderTest, CachedHeaderKeepsValidOffsetIndexRectangle) {
     EXPECT_EQ(reader._offset_index, &offset_index);
     reader.skip_page_data();
     ASSERT_TRUE(reader.next_page().ok());
+    EXPECT_FALSE(reader.has_page_cache_handle());
     ASSERT_TRUE(reader.parse_page_header().ok());
     EXPECT_EQ(reader._offset_index, &offset_index);
 }
@@ -6766,6 +6767,31 @@ TEST(ParquetV2NativeDecoderTest, NestedBatchScratchEnforcesAggregateRetentionLim
     reader.release_batch_scratch(max_retained_bytes);
     reader.release_batch_scratch(max_retained_bytes);
     EXPECT_LE(reader.retained_batch_scratch_bytes_for_test(), max_retained_bytes);
+}
+
+TEST(ParquetV2NativeDecoderTest, AggregateScratchKeepsLivePageAtRetentionLimit) {
+    segment_v2::RowRanges ranges;
+    tparquet::ColumnChunk chunk;
+    NativeFieldSchema field;
+    MemoryBufferedReader stream(std::vector<uint8_t> {});
+    ScalarColumnReader<false, false> reader(ranges, 1, chunk, nullptr, nullptr, nullptr);
+    reader._chunk_reader = std::make_unique<ColumnChunkReader<false, false>>(
+            &stream, &chunk, &field, nullptr, 1, nullptr, ParquetPageReadContext(false, ""));
+
+    constexpr size_t budget = 4UL << 20;
+    constexpr size_t payload_size = 4186116;
+    reader._chunk_reader->_reserve_decompress_buf(payload_size);
+    reader._chunk_reader->_page_uses_decompress_buf = true;
+    reader._chunk_reader->_active_decompress_bytes = payload_size;
+    reader._fixed_width_predicate_matches.reserve(4096);
+    ASSERT_EQ(reader._chunk_reader->_decompress_buf_size, budget);
+    ASSERT_GT(reader.retained_batch_scratch_bytes_for_test(), budget);
+
+    for (int batch = 0; batch < 3; ++batch) {
+        reader.release_batch_scratch(budget);
+    }
+    EXPECT_EQ(reader.retained_batch_scratch_bytes_for_test(), budget);
+    EXPECT_FALSE(reader._chunk_reader->_decompress_release_pending);
 }
 
 TEST(ParquetV2NativeDecoderTest, IndexedNestedPartialReadRejectsUnderstatedV1RowSpan) {

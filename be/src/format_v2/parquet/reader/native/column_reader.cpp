@@ -92,6 +92,11 @@ bool release_filter_if_oversized(IColumn::Filter* values, size_t max_retained_by
 }
 
 size_t retained_set_bytes(const std::unordered_set<size_t>& values) {
+    // libstdc++ reports one inline bucket for a never-allocated set. Counting it can make an
+    // otherwise in-budget live decompression buffer look oversized.
+    if (values.empty() && values.bucket_count() <= 1) {
+        return 0;
+    }
     return values.bucket_count() * sizeof(void*) + values.size() * sizeof(size_t);
 }
 

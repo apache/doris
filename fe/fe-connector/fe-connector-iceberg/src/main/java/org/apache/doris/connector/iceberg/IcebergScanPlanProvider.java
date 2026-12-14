@@ -522,7 +522,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
 
     @Override
     public long streamingSplitEstimate(ConnectorSession session, ConnectorTableHandle handle,
-            Optional<ConnectorExpression> filter, boolean countPushdown, int eagerFileLimit) {
+            Optional<ConnectorExpression> filter, boolean countPushdown, int eagerSplitBudget) {
         IcebergTableHandle iceHandle = (IcebergTableHandle) handle;
         if (iceHandle.isResolvedEmptySnapshot() && !iceHandle.isSystemTable()) {
             resolveTable(session, iceHandle);
@@ -539,7 +539,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         Table table = resolveTable(session, iceHandle);
         TableScan scan = buildScan(table, iceHandle, filter, session);
         Snapshot snapshot = scan.snapshot();
-        if (snapshot == null || preferEagerSplits(snapshot, eagerFileLimit)) {
+        if (snapshot == null) {
             return -1;
         }
         boolean encrypted = IcebergEncryptionRead.isEncrypted(table);
@@ -564,6 +564,10 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 }
             }
         }
+        boolean smallSnapshot = isSmallSnapshot(snapshot, eagerSplitBudget);
+        if (smallSnapshot && fitsEagerSplitBudget(scan, eagerSplitBudget)) {
+            return -1;
+        }
         long threshold = sessionLong(session, NUM_FILES_IN_BATCH_MODE, DEFAULT_NUM_FILES_IN_BATCH_MODE);
         long fileCount = 0;
         try (CloseableIterable<ManifestFile> matching = getMatchingManifest(
@@ -582,22 +586,47 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         } catch (RuntimeException e) {
             throw IcebergExceptionUtils.wrapMetadataReadFailure(iceHandle, e);
         }
-        return fileCount >= threshold ? fileCount : -1;
+        // A small file count cannot justify eager planning after its physical split bound failed.
+        return smallSnapshot || fileCount >= threshold ? fileCount : -1;
     }
 
-    private static boolean preferEagerSplits(Snapshot snapshot, int eagerFileLimit) {
+    private static boolean isSmallSnapshot(Snapshot snapshot, int eagerSplitBudget) {
         Map<String, String> summary = snapshot.summary();
-        if (eagerFileLimit <= 0 || summary == null) {
+        if (eagerSplitBudget <= 0 || summary == null) {
             return false;
         }
         String dataCount = summary.get("total-data-files");
         String deleteCount = summary.get("total-delete-files");
         Long dataFiles = dataCount == null ? null : Longs.tryParse(dataCount);
         Long deleteFiles = deleteCount == null ? null : Longs.tryParse(deleteCount);
-        // Eager planning exposes the file ranges to one backend up front, so downstream
-        // parallelism does not inherit a single placeholder range from streaming planning.
         return dataFiles != null && deleteFiles != null && dataFiles > 0 && deleteFiles >= 0
-                && dataFiles <= eagerFileLimit && deleteFiles <= eagerFileLimit - dataFiles;
+                && dataFiles <= eagerSplitBudget && deleteFiles <= eagerSplitBudget - dataFiles;
+    }
+
+    private static boolean fitsEagerSplitBudget(TableScan scan, int budget) {
+        try (CloseableIterable<FileScanTask> tasks = scan.planFiles()) {
+            for (FileScanTask task : tasks) {
+                // Iceberg honors stored offsets regardless of the target size. For files without
+                // offsets, the smallest possible positive size gives a conservative upper bound.
+                // Consume only enough of the lazy split iterator to decide the budget.
+                int splits = 0;
+                Iterator<FileScanTask> iterator = task.split(1L).iterator();
+                while (iterator.hasNext()) {
+                    if (++splits > budget) {
+                        return false;
+                    }
+                    iterator.next();
+                }
+                // Whole-file coalescing can retain a task even if the SDK produces no splits.
+                budget -= Math.max(1, splits);
+                if (budget < 0) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (IOException e) {
+            return false;
+        }
     }
 
     @Override

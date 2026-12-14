@@ -1440,24 +1440,12 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::load_page_data() {
                                                               payload_size));
                 const bool cache_payload_decompressed = should_cache_decompressed(
                         header, _metadata, _page_read_ctx.data_page_v2_always_compressed);
-                const auto& header_bytes = _page_reader->header_bytes();
-                const size_t payload_offset = header_bytes.size() + level_bytes.size();
-
-                std::unique_ptr<DataPage> cache_page;
-                Slice payload;
-                if (prepare_cache_payload && cache_payload_decompressed &&
-                    _metadata.codec == tparquet::CompressionCodec::SNAPPY) {
-                    // Decompress into the final cache allocation. Keep its cache handle while
-                    // the decoder borrows the payload so eviction cannot invalidate the slice.
-                    cache_page = std::make_unique<DataPage>(payload_offset + payload_size, true,
-                                                            segment_v2::DATA_PAGE);
-                    payload = Slice(cache_page->data() + payload_offset, payload_size);
-                } else {
-                    _reserve_decompress_buf(payload_size);
-                    payload = Slice(_decompress_buf.get(), payload_size);
-                    _page_uses_decompress_buf = true;
-                    _active_decompress_bytes = payload_size;
-                }
+                // Cache insertion may return a handle for a page that was never admitted.
+                // Keep the decoder's live buffer under the query limiter in either case.
+                _reserve_decompress_buf(payload_size);
+                Slice payload(_decompress_buf.get(), payload_size);
+                _page_uses_decompress_buf = true;
+                _active_decompress_bytes = payload_size;
                 {
                     SCOPED_RAW_TIMER(&_chunk_statistics.decompress_time);
                     ++_chunk_statistics.decompress_cnt;
@@ -1469,29 +1457,7 @@ Status ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::load_page_data() {
                 }
                 _page_data = payload;
 
-                if (cache_page != nullptr) {
-                    memcpy(cache_page->data(), header_bytes.data(), header_bytes.size());
-                    if (!level_bytes.empty()) {
-                        memcpy(cache_page->data() + header_bytes.size(), level_bytes.data(),
-                               level_bytes.size());
-                    }
-                    cache_page->reset_size(payload_offset + payload_size);
-                    auto key =
-                            _page_reader->make_page_cache_key(_page_reader->header_start_offset());
-                    PageCacheHandle handle;
-                    StoragePageCache::instance()->insert(key, cache_page.get(), &handle,
-                                                         segment_v2::DATA_PAGE);
-                    cache_page.release();
-                    auto cached_payload = handle.data();
-                    if (UNLIKELY(cached_payload.size != payload_offset + payload_size)) {
-                        return Status::Corruption(
-                                "Parquet cache payload size changed during insert");
-                    }
-                    _page_data = Slice(cached_payload.data + payload_offset, payload_size);
-                    _page_reader->retain_decompressed_page(std::move(handle));
-                    ++_chunk_statistics.page_cache_write_counter;
-                    ++_chunk_statistics.page_cache_decompressed_write_counter;
-                } else if (prepare_cache_payload) {
+                if (prepare_cache_payload) {
                     if (cache_payload_decompressed) {
                         _insert_page_into_cache(level_bytes, _page_data);
                         ++_chunk_statistics.page_cache_decompressed_write_counter;
