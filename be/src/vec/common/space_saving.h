@@ -261,6 +261,8 @@ public:
     void read_alpha_map(BufferReadable& rb) {
         uint64_t alpha_size = 0;
         read_var_uint(alpha_size, rb);
+        alpha_map.clear();
+        alpha_map.reserve(alpha_size);
         for (size_t i = 0; i < alpha_size; ++i) {
             uint64_t alpha = 0;
             read_var_uint(alpha, rb);
