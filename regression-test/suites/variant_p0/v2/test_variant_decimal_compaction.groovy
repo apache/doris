@@ -49,14 +49,17 @@ suite("test_variant_decimal_compaction", "p0,nonConcurrent") {
 
     // Materialized and sparse paths can render equal decimals with different trailing zeros.
     // Compare at the maximum input scale, with room for all 36 integer digits of the wide path.
+    // The regression framework compares DECIMAL cells as doubles. Render normalized
+    // scalars as strings so even the fractional digits of the wide value are checked.
     def query = '''
         WITH paths AS (
             SELECT id, v, CAST(v['n'] AS DECIMAL(16, 6)) AS n, VARIANT_TYPE(v['n']) AS n_type,
-                   CAST(v['a'] AS ARRAY<DECIMAL(16, 6)>) AS a,
-                   CAST(v['wide'] AS DECIMAL(42, 6)) AS wide
+                   CAST(v['a'] AS ARRAY<DECIMAL(16, 6)>) AS a, VARIANT_TYPE(v['a'][1]) AS a_type,
+                   CAST(v['wide'] AS DECIMAL(42, 6)) AS wide, VARIANT_TYPE(v['wide']) AS wide_type
             FROM test_variant_decimal_compaction
         )
-        SELECT id, JSON_KEYS(v), n, n_type, a, wide, v IS NULL,
+        SELECT id, JSON_KEYS(v), CAST(n AS STRING), n_type, a, a_type,
+               CAST(wide AS STRING), wide_type, v IS NULL,
                (CAST(JSON_EXTRACT(v, '$.n') AS DECIMAL(16, 6)) <=> n)
                AND (CAST(JSON_EXTRACT(v, '$.a') AS ARRAY<DECIMAL(16, 6)>) <=> a)
                AND (CAST(JSON_EXTRACT(v, '$.wide') AS DECIMAL(42, 6)) <=> wide) AS root_matches_paths
