@@ -248,9 +248,11 @@ void NestedLoopJoinProbeLocalState::_materialize_scalar_cross_join(
                     align_eval_column_nullable(target, column->convert_to_full_column_if_const()));
         } else {
             const auto& scalar = build.get_by_position(i - probe_columns).column;
-            auto repeated = target.type->create_column();
-            append_many_from_column(repeated, *scalar->convert_to_full_column_if_const(), 0, rows);
-            output.replace_by_position(i, std::move(repeated));
+            // The cleared destination can retain a batch-sized buffer. Reuse it to avoid
+            // reserving a fresh buffer while the old one is still live.
+            auto destination = output.mutate_column_scoped(i);
+            append_many_from_column(destination.mutable_column(),
+                                    *scalar->convert_to_full_column_if_const(), 0, rows);
         }
     }
 }
@@ -1204,9 +1206,14 @@ Status NestedLoopJoinProbeOperatorX::push(doris::RuntimeState* state, Block* blo
         // the probe columns without running the nested-loop copy or lazy filter pass.
         SCOPED_TIMER(local_state._loop_join_timer);
         DCHECK_EQ(local_state._join_block.rows(), 0);
-        local_state._materialize_scalar_cross_join(
-                local_state._join_block, *block, build_blocks.front(),
-                _enable_lazy_materialize ? &_materialize_column_ids : nullptr);
+        {
+            // Eager joins also charge scalar expansion to temporary block construction.
+            SCOPED_TIMER(_enable_lazy_materialize ? nullptr
+                                                  : local_state._output_temp_blocks_timer);
+            local_state._materialize_scalar_cross_join(
+                    local_state._join_block, *block, build_blocks.front(),
+                    _enable_lazy_materialize ? &_materialize_column_ids : nullptr);
+        }
         local_state._shared_state->probe_side_eos = eos;
         local_state._matched_rows_done = eos;
         local_state._need_more_input_data = !eos;
