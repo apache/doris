@@ -21,8 +21,11 @@ import com.google.cloud.ReadChannel;
 import com.google.cloud.WriteChannel;
 import com.google.cloud.storage.Storage;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.security.alias.CredentialProvider;
+import org.apache.hadoop.security.alias.CredentialProviderFactory;
 import org.apache.iceberg.gcp.GCPProperties;
 import org.apache.iceberg.gcp.gcs.GCSFileIO;
+import org.apache.iceberg.hadoop.HadoopFileIO;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.NativeGcsResolvingFileIO;
 import org.apache.iceberg.io.PositionOutputStream;
@@ -31,6 +34,7 @@ import org.apache.iceberg.io.StorageCredential;
 import org.apache.iceberg.util.SerializationUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -38,6 +42,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.nio.ByteBuffer;
+import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.Base64;
@@ -156,9 +161,61 @@ class NativeGcsOperatorAdcTest {
     @Test
     void explicitVendedTokenRetainsItsSdkEndpoint() {
         String host = "http://127.0.0.1:1";
-        try (NativeGcsResolvingFileIO io = resolver(configuration(),
+        Configuration conf = configuration();
+        conf.set("fs.gs.proxy.address", "proxy.example.invalid:8080");
+        conf.set("fs.gs.requester.pays.mode", "ENABLED");
+        try (NativeGcsResolvingFileIO io = resolver(conf,
                 Map.of("gcs.service.host", host, "gcs.oauth2.token", "fixture-token"), false)) {
             Assertions.assertEquals(host, delegate(io).properties().get("gcs.service.host"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ENABLED", "AUTO", "CUSTOM"})
+    void rejectsImplicitSdkSwitchWithRequesterPays(String mode) {
+        Configuration conf = configuration();
+        conf.set("fs.gs.requester.pays.mode", mode);
+        conf.set("fs.gs.requester.pays.project.id", "fixture-project");
+        conf.set("fs.gs.requester.pays.buckets", "fixture-bucket");
+        try (NativeGcsResolvingFileIO io = resolver(conf, Map.of("gcs.channel.read.chunk-size-bytes", "4096"), true)) {
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class, () -> delegate(io));
+            Assertions.assertTrue(error.getMessage().contains("fs.gs.requester.pays.mode"));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"fs.gs.proxy.address", "google.cloud.proxy.address"})
+    void rejectsImplicitSdkSwitchWithConfiguredProxy(String property) {
+        Configuration conf = configuration();
+        conf.set(property, "proxy.example.invalid:8080");
+        try (NativeGcsResolvingFileIO io = resolver(conf, Map.of(), false)) {
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class, () -> delegate(io));
+            Assertions.assertTrue(error.getMessage().contains(property));
+            Assertions.assertFalse(error.getMessage().contains("proxy.example.invalid"));
+        }
+    }
+
+    @Test
+    void disabledHadoopSettingsAllowSdk() {
+        Configuration conf = configuration();
+        conf.set("fs.gs.requester.pays.mode", "DISABLED");
+        conf.set("fs.gs.requester.pays.project.id", "fixture-project");
+        conf.set("google.cloud.proxy.address", "proxy.example.invalid:8080");
+        conf.set("fs.gs.proxy.address", "");
+        try (NativeGcsResolvingFileIO io = resolver(conf, Map.of(), false)) {
+            Assertions.assertInstanceOf(GCSFileIO.class, delegate(io));
+        }
+    }
+
+    @Test
+    void hadoopRouteStillSupportsBillingAndProxyWithoutSdkOptions() {
+        Configuration conf = configuration();
+        conf.set("fs.gs.requester.pays.mode", "ENABLED");
+        conf.set("fs.gs.proxy.address", "proxy.example.invalid:8080");
+        try (NativeGcsResolvingFileIO io = new NativeGcsResolvingFileIO()) {
+            io.setConf(conf);
+            io.initialize(Map.of());
+            Assertions.assertInstanceOf(HadoopFileIO.class, delegate(io));
         }
     }
 
@@ -175,6 +232,34 @@ class NativeGcsOperatorAdcTest {
     @ValueSource(booleans = {false, true})
     void preservesCustomerKeyForSdkReadsAndWrites(boolean serialized) throws Exception {
         try (NativeGcsResolvingFileIO io = resolver(encryptedConfiguration(), Map.of(), serialized)) {
+            GCPProperties properties = new GCPProperties(delegate(io).properties());
+            Assertions.assertEquals(KEY, properties.decryptionKey().orElseThrow());
+            Assertions.assertEquals(KEY, properties.encryptionKey().orElseThrow());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void usesEffectiveCustomerKeyFromCredentialProvider(boolean hasCleartextFallback, @TempDir Path tempDir)
+            throws Exception {
+        String keyAlias = "fs.gs.encryption.key";
+        String hashAlias = "fs.gs.encryption.key.hash";
+        Configuration conf = configuration();
+        conf.set("fs.gs.encryption.algorithm", "AES256");
+        conf.set(CredentialProviderFactory.CREDENTIAL_PROVIDER_PATH,
+                "jceks://file" + tempDir.resolve("credentials.jceks").toUri().getRawPath());
+        CredentialProvider provider = CredentialProviderFactory.getProviders(conf).get(0);
+        provider.createCredentialEntry(keyAlias, KEY.toCharArray());
+        String hash = Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(new byte[32]));
+        provider.createCredentialEntry(hashAlias, hash.toCharArray());
+        provider.flush();
+        if (hasCleartextFallback) {
+            byte[] staleKey = new byte[32];
+            Arrays.fill(staleKey, (byte) 1);
+            conf.set(keyAlias, Base64.getEncoder().encodeToString(staleKey));
+            conf.set(hashAlias, Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(staleKey)));
+        }
+        try (NativeGcsResolvingFileIO io = resolver(conf, Map.of(), true)) {
             GCPProperties properties = new GCPProperties(delegate(io).properties());
             Assertions.assertEquals(KEY, properties.decryptionKey().orElseThrow());
             Assertions.assertEquals(KEY, properties.encryptionKey().orElseThrow());

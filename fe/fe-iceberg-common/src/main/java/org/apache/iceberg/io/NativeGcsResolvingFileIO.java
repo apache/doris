@@ -25,6 +25,7 @@ import org.apache.doris.filesystem.gcs.auth.GcsEndpoint;
 import org.apache.doris.filesystem.gcs.auth.GcsOAuthTokenValidator;
 import org.apache.hadoop.conf.Configuration;
 
+import java.io.IOException;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
@@ -235,12 +236,23 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         if (hasSdkIdentity(effective) || !usesOperatorAdc()) {
             return;
         }
+        Configuration conf = getConf();
+        // The SDK's user project is a stream option, so it cannot preserve Hadoop billing for list and delete.
+        if (!"DISABLED".equals(conf.getTrimmed("fs.gs.requester.pays.mode", "DISABLED"))) {
+            throw new IllegalArgumentException("Cannot preserve Hadoop GCS Requester Pays setting in SDK ADC: "
+                    + "fs.gs.requester.pays.mode");
+        }
+        // The Hadoop proxy applies to both ADC token acquisition and storage requests.
+        if (!isEmpty(hadoopGcsProperty(conf, "proxy.address"))) {
+            throw new IllegalArgumentException("Cannot preserve Hadoop GCS proxy setting in SDK ADC: "
+                    + "fs.gs.proxy.address or google.cloud.proxy.address");
+        }
         // Equal ADC identities do not make client destinations equal. Validate after table/scope overrides.
         String host = effective.get(GCPProperties.GCS_SERVICE_HOST);
         boolean inheritedHost = host == null;
         String source = host == null ? "fs.gs.storage.root.url" : GCPProperties.GCS_SERVICE_HOST;
         if (host == null) {
-            host = getConf().get("fs.gs.storage.root.url", "https://storage.googleapis.com");
+            host = conf.get("fs.gs.storage.root.url", "https://storage.googleapis.com");
         }
         try {
             String validated = GcsEndpoint.validateEndpoint(host).toString();
@@ -253,9 +265,10 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         // Preserve explicit SDK values verbatim: the SDK can merge the original scoped map again.
         effective.put(GCPProperties.GCS_SERVICE_HOST, host);
 
-        String algorithm = getConf().get("fs.gs.encryption.algorithm");
-        String key = getConf().get("fs.gs.encryption.key");
-        String hash = getConf().get("fs.gs.encryption.key.hash");
+        String algorithm = conf.get("fs.gs.encryption.algorithm");
+        // A credential provider can override both cleartext fields. Match the Hadoop client's effective values.
+        String key = hadoopEncryptionPassword(conf, "key");
+        String hash = hadoopEncryptionPassword(conf, "key.hash");
         if (algorithm == null && key == null && hash == null) {
             return;
         }
@@ -287,6 +300,15 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         }
         effective.putIfAbsent(GCPProperties.GCS_DECRYPTION_KEY, key);
         effective.putIfAbsent(GCPProperties.GCS_ENCRYPTION_KEY, key);
+    }
+
+    private static String hadoopEncryptionPassword(Configuration conf, String suffix) {
+        try {
+            char[] value = conf.getPassword("fs.gs.encryption." + suffix);
+            return value == null ? null : new String(value);
+        } catch (IOException unreadable) {
+            throw invalidEncryption(suffix);
+        }
     }
 
     private static IllegalArgumentException invalidEncryption(String suffix) {
