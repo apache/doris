@@ -17,8 +17,6 @@
 
 #include "exec/operator/table_function_operator.h"
 
-#include <parallel_hashmap/phmap.h>
-
 #include <algorithm>
 #include <cstring>
 #include <limits>
@@ -33,6 +31,7 @@
 #include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
 #include "core/custom_allocator.h"
+#include "exec/common/hash_table/phmap_fwd_decl.h"
 #include "exec/operator/operator.h"
 #include "exprs/table_function/table_function_factory.h"
 #include "util/simd/bits.h"
@@ -910,7 +909,8 @@ Status TableFunctionOperatorX::prepare(doris::RuntimeState* state) {
     } else if (!_child_slot_ids->empty()) {
         // Index the child once. Repeated get_column_id() calls would rescan the entire
         // prefix for every retained slot. The FE list determines the destination order.
-        phmap::flat_hash_map<SlotId, int> input_positions;
+        // Use the Doris allocator so the query limit also covers this temporary index.
+        doris::flat_hash_map<SlotId, int> input_positions;
         input_positions.reserve(input_desc.num_slots());
         int input = 0;
         for (const auto* tuple : input_desc.tuple_descriptors()) {

@@ -26,6 +26,7 @@
 #include <string_view>
 #include <vector>
 
+#include "common/exception.h"
 #include "core/block/block.h"
 #include "core/column/column_array.h"
 #include "core/column/column_nullable.h"
@@ -34,6 +35,8 @@
 #include "core/data_type/data_type_nullable.h"
 #include "exec/operator/operator_helper.h"
 #include "exprs/function/array/function_array_utils.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
 #include "testutil/column_helper.h"
 #include "testutil/creators.h"
 #include "testutil/mock/mock_descriptors.h"
@@ -1513,6 +1516,45 @@ TEST_F(UnnestTest, compact_mapping_follows_source_list_order) {
     EXPECT_EQ(0, op->_child_columns[0].output);
     EXPECT_EQ(0, op->_child_columns[1].input);
     EXPECT_EQ(1, op->_child_columns[1].output);
+}
+
+TEST_F(UnnestTest, compact_index_respects_memory_limit) {
+    // Keep 1,000 scalar columns and drop only the array used by explode. The final
+    // 1,000 (input, output) pairs fit in 12 KiB, but the temporary hash index does not.
+    TPlanNode node;
+    setup_explode_plan_node(node, false);
+    node.projections.clear();
+    node.row_tuples = {tuple2.id, tuple1.id};
+    auto& fn = node.table_function_node;
+    fn.__set_child_slot_ids({});
+    fn.outputSlotIds.clear();
+    TDescriptorTable descriptors;
+    descriptors.tupleDescriptors = {tuple0, tuple1, tuple2};
+    descriptors.slotDescriptors = {slot_desc_tags, slot_desc_unnest_tag};
+    for (int i = 0; i < 1000; ++i) {
+        auto column = slot_desc_id;
+        column.id = slot_id++;
+        column.col_unique_id = col_unique_id++;
+        descriptors.slotDescriptors.push_back(column);
+        fn.child_slot_ids.push_back(column.id);
+        column.id = slot_id++;
+        column.parent = tuple2.id;
+        descriptors.slotDescriptors.push_back(column);
+        fn.outputSlotIds.push_back(column.id);
+    }
+    fn.outputSlotIds.push_back(slot_desc_unnest_tag.id);
+    setup_exec_env();
+    DescriptorTbl* desc;
+    ASSERT_TRUE(DescriptorTbl::create(obj_pool.get(), descriptors, &desc).ok());
+    auto op = init_test_operator(desc, node);
+
+    // Apply the limit only to prepare(), using the same exception boundary as FragmentMgr.
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "table-function-index", 12 * 1024);
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    Status status;
+    ASSIGN_STATUS_IF_CATCH_EXCEPTION(status = op->prepare(runtime_state.get()), status);
+    EXPECT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
 }
 
 TEST_F(UnnestTest, reject_invalid_compact_layout) {
