@@ -1796,6 +1796,7 @@ public class InternalCatalog implements CatalogIf<Database> {
 
             // check again
             olapTable = db.getOlapTableOrDdlException(tableName);
+            boolean formalPartitionAdded = false;
             olapTable.writeLockOrDdlException();
             try {
                 olapTable.checkNormalStateForAlter();
@@ -1926,13 +1927,13 @@ public class InternalCatalog implements CatalogIf<Database> {
                     } else if (Config.isCloudMode()) {
                         // Cloud partition commit retries can succeed without returning table_version, and a
                         // BE-direct Stream Load can commit into the new partition before its async version
-                        // report reaches the leader. Bump sqlCacheTopologyVersion and evict derived caches
-                        // as cloud replay already does.
+                        // report reaches the leader. Bump sqlCacheTopologyVersion under the lock so concurrent
+                        // lookups fence immediately, then evict derived caches after releasing the write lock.
                         olapTable.addPartition(partition);
-                        Env.getCurrentEnv().onTableChanged(olapTable, Env.ALL_DERIVED_CACHES);
+                        formalPartitionAdded = true;
                     } else {
                         olapTable.addEmptyPartition(partition);
-                        Env.getCurrentEnv().onTableChanged(olapTable, Env.PARTITION_TOPOLOGY_CACHES);
+                        formalPartitionAdded = true;
                     }
                     partitionPublished = true;
                     LOG.info("succeed in creating partition[{}], temp: {}", partitionId, isTempPartition);
@@ -1943,6 +1944,10 @@ public class InternalCatalog implements CatalogIf<Database> {
                 }
             } finally {
                 olapTable.writeUnlock();
+            }
+            if (formalPartitionAdded) {
+                Env.getCurrentEnv().onTableChanged(olapTable,
+                        Config.isCloudMode() ? Env.ALL_DERIVED_CACHES : Env.PARTITION_TOPOLOGY_CACHES);
             }
         } catch (DdlException e) {
             rollbackPartitionInfoOnCreatePartitionFailure(db, tableName, partitionId, partitionInfoUpdated,

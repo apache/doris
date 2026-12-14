@@ -39,6 +39,7 @@ import org.apache.doris.statistics.util.StatisticsUtil;
 import com.github.benmanes.caffeine.cache.AsyncCacheLoader;
 import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.google.common.annotations.VisibleForTesting;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -49,7 +50,9 @@ import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.function.LongSupplier;
@@ -204,6 +207,9 @@ public class SimpleAggCacheMgr {
 
     private final AsyncLoadingCache<ColumnMinMaxKey, Optional<CacheValue>> cache;
     private final AsyncLoadingCache<Long, Optional<RowCountValue>> rowCountCache;
+    // Per-table secondary index so invalidateTable() evicts only this table's cached columns
+    // instead of scanning up to Config.stats_cache_size (default 500,000) entries.
+    private final ConcurrentHashMap<Long, Set<ColumnMinMaxKey>> tableMinMaxKeys = new ConcurrentHashMap<>();
 
     /**
      * Protected no-arg constructor for test subclassing.
@@ -218,6 +224,11 @@ public class SimpleAggCacheMgr {
         this.cache = Caffeine.newBuilder()
                 .maximumSize(Config.stats_cache_size)
                 .executor(executor)
+                .removalListener((ColumnMinMaxKey key, Optional<CacheValue> value, RemovalCause cause) -> {
+                    if (key != null && cause != RemovalCause.REPLACED) {
+                        onMinMaxKeyRemoved(key);
+                    }
+                })
                 .buildAsync(new CacheLoader());
         this.rowCountCache = Caffeine.newBuilder()
                 .maximumSize(Config.stats_cache_size)
@@ -287,7 +298,7 @@ public class SimpleAggCacheMgr {
      */
     public Optional<ColumnMinMax> getStats(ColumnMinMaxKey key, long callerVersionTime,
             LongSupplier versionSupplier) {
-        CompletableFuture<Optional<CacheValue>> future = cache.get(key);
+        CompletableFuture<Optional<CacheValue>> future = getOrTrackMinMax(key);
         if (future.isDone()) {
             try {
                 Optional<CacheValue> cacheValue = future.get();
@@ -334,8 +345,70 @@ public class SimpleAggCacheMgr {
             rowCountCache.synchronous().invalidate(tableId);
         }
         if (cache != null) {
-            cache.synchronous().asMap().keySet().removeIf(key -> key.getTableId() == tableId);
+            tableMinMaxKeys.computeIfPresent(tableId, (id, keys) -> {
+                cache.synchronous().invalidateAll(keys);
+                return null;
+            });
         }
+    }
+
+    private CompletableFuture<Optional<CacheValue>> getOrTrackMinMax(ColumnMinMaxKey key) {
+        long tableId = key.getTableId();
+        Set<ColumnMinMaxKey> keys = tableMinMaxKeys.get(tableId);
+        if (keys != null && keys.contains(key)) {
+            CompletableFuture<Optional<CacheValue>> future = cache.get(key);
+            if (tableMinMaxKeys.get(tableId) == keys && keys.contains(key)) {
+                return future;
+            }
+        }
+        @SuppressWarnings("unchecked")
+        CompletableFuture<Optional<CacheValue>>[] holder = new CompletableFuture[1];
+        tableMinMaxKeys.compute(tableId, (id, set) -> {
+            Set<ColumnMinMaxKey> target = set != null ? set : ConcurrentHashMap.newKeySet();
+            target.add(key);
+            holder[0] = cache.get(key);
+            return target;
+        });
+        return holder[0];
+    }
+
+    private void onMinMaxKeyRemoved(ColumnMinMaxKey key) {
+        tableMinMaxKeys.computeIfPresent(key.getTableId(), (id, keys) -> {
+            if (cache.asMap().containsKey(key)) {
+                return keys;
+            }
+            keys.remove(key);
+            return keys.isEmpty() ? null : keys;
+        });
+    }
+
+    /** Create an isolated cache manager instance for unit tests. */
+    @VisibleForTesting
+    public static SimpleAggCacheMgr createForTest(ExecutorService executor) {
+        return new SimpleAggCacheMgr(executor);
+    }
+
+    /** Populate a min/max cache entry and track it in the per-table index for unit tests. */
+    @VisibleForTesting
+    public void putMinMaxForTest(ColumnMinMaxKey key, ColumnMinMax value, long version, long versionTime) {
+        tableMinMaxKeys.compute(key.getTableId(), (id, set) -> {
+            Set<ColumnMinMaxKey> target = set != null ? set : ConcurrentHashMap.newKeySet();
+            target.add(key);
+            cache.put(key, CompletableFuture.completedFuture(Optional.of(new CacheValue(value, version, versionTime))));
+            return target;
+        });
+    }
+
+    /** Return whether a min/max entry is currently resident in the cache for unit tests. */
+    @VisibleForTesting
+    public boolean hasMinMaxForTest(ColumnMinMaxKey key) {
+        return cache.asMap().containsKey(key);
+    }
+
+    /** Return how many tables currently have entries tracked in the min/max index for unit tests. */
+    @VisibleForTesting
+    public int trackedTableCountForTest() {
+        return tableMinMaxKeys.size();
     }
 
     /**

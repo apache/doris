@@ -121,6 +121,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -282,8 +284,7 @@ class TableCacheInvalidationTest extends TestWithFeService {
         executeNereidsSql("DROP VIEW IF EXISTS cache_replay.cached_view");
         createView("CREATE VIEW cache_replay.cached_view AS SELECT id FROM cache_replay.target");
         View view = (View) database.getTableOrMetaException("cached_view");
-        SqlCacheContext context = warmSql("view", target);
-        context.addUsedView(view, view.getInlineViewDef());
+        warmSqlWithView("view", target, view);
         warmSql("control", control);
         replay(OperationType.OP_MODIFY_VIEW_DEF, new AlterViewInfo(database.getId(), view.getId(),
                 "SELECT v FROM cache_replay.target", view.getFullSchema(), ImmutableMap.of(), ""));
@@ -594,8 +595,7 @@ class TableCacheInvalidationTest extends TestWithFeService {
         MTMVState initialState = dependentMv.getStatus().getState();
         Assertions.assertNotEquals(MTMVState.SCHEMA_CHANGE, initialState);
         warmBothTables();
-        SqlCacheContext viewContext = warmSql("master_view_query", target);
-        viewContext.addUsedView(view, view.getInlineViewDef());
+        SqlCacheContext viewContext = warmSqlWithView("master_view_query", target, view);
 
         executeNereidsSql("ALTER VIEW cache_replay.master_view MODIFY COMMENT 'doc only'");
         Assertions.assertNotNull(Env.getCurrentEnv().getSqlCacheManager().getSqlCaches()
@@ -718,8 +718,7 @@ class TableCacheInvalidationTest extends TestWithFeService {
         createView("CREATE VIEW cache_replay.replay_comment_view AS SELECT id FROM cache_replay.target");
         View view = (View) database.getTableOrMetaException("replay_comment_view");
         warmBothTables();
-        SqlCacheContext viewContext = warmSql("view_comment_only", target);
-        viewContext.addUsedView(view, view.getInlineViewDef());
+        warmSqlWithView("view_comment_only", target, view);
 
         // Pure operational metadata and comment-only view replays must preserve all caches.
         replay(OperationType.OP_MODIFY_TABLE_COLOCATE, new TablePropertyInfo(database.getId(), target.getId(),
@@ -912,6 +911,8 @@ class TableCacheInvalidationTest extends TestWithFeService {
         long p1Id = target.getPartition("p1").getId();
         cachedVersion.addScan(target, ImmutableMap.of(p1Id, target.getPartition(p1Id).getVisibleVersion()));
         Assertions.assertTrue(cachedVersion.isUsable());
+        AtomicBoolean writeLockHeldDuringInvalidation = new AtomicBoolean(true);
+        aggregates.onInvalidate = () -> writeLockHeldDuringInvalidation.set(target.isWriteLockHeldByCurrentThread());
 
         String originalCloudId = Config.cloud_unique_id;
         Config.cloud_unique_id = "test_cloud_unique_id";
@@ -921,8 +922,116 @@ class TableCacheInvalidationTest extends TestWithFeService {
             Config.cloud_unique_id = originalCloudId;
         }
         assertTargetInvalidated();
+        Assertions.assertFalse(writeLockHeldDuringInvalidation.get(),
+                "ADD PARTITION must release table write lock before evicting derived caches");
         Assertions.assertFalse(cachedVersion.matches(target, target.getVisibleVersion()),
                 "cloud leader live ADD PARTITION must reject cached SQL versions even at unchanged table version");
+    }
+
+    @Test
+    void wholeTableSqlCacheFencedImmediatelyByTopologyVersionWithoutEviction() throws Exception {
+        String query = "SELECT count(*) FROM target";
+        SqlCacheContext context = prepareCachedQuery(query, target, "p1");
+        context.useOlapTableVersion(target);
+        publishCachedQuery(false, query);
+        assertCacheHit(query, true);
+
+        // Native empty add keeps sqlCacheTopologyVersion unchanged, preserving whole-table SQL cache.
+        Partition nativeEmpty = new Partition(999101L, "p_native_empty",
+                new MaterializedIndex(target.getBaseIndexId(), IndexState.NORMAL),
+                target.getDefaultDistributionInfo());
+        target.addEmptyPartition(nativeEmpty);
+        assertCacheHit(query, true);
+
+        // Cloud/destructive addPartition bumps sqlCacheTopologyVersion under the lock, fencing
+        // whole-table SQL cache immediately even before onTableChanged runs.
+        Partition cloudAdded = new Partition(999102L, "p_cloud_added",
+                new MaterializedIndex(target.getBaseIndexId(), IndexState.NORMAL),
+                target.getDefaultDistributionInfo());
+        target.addPartition(cloudAdded);
+        assertCacheHit(query, false);
+    }
+
+    @Test
+    void perTableSecondaryIndexesTargetInvalidationsAndCleanUp() throws Exception {
+        // 1. SimpleAggCacheMgr: per-table index evicts only target table columns and leaves unrelated tables intact.
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            SimpleAggCacheMgr aggMgr = SimpleAggCacheMgr.createForTest(executor);
+            SimpleAggCacheMgr.ColumnMinMaxKey t1c1 = new SimpleAggCacheMgr.ColumnMinMaxKey(101L, "c1");
+            SimpleAggCacheMgr.ColumnMinMaxKey t1c2 = new SimpleAggCacheMgr.ColumnMinMaxKey(101L, "c2");
+            SimpleAggCacheMgr.ColumnMinMaxKey t2c1 = new SimpleAggCacheMgr.ColumnMinMaxKey(202L, "c1");
+            SimpleAggCacheMgr.ColumnMinMax dummy = new SimpleAggCacheMgr.ColumnMinMax("1", "10");
+            aggMgr.putMinMaxForTest(t1c1, dummy, 1L, 100L);
+            aggMgr.putMinMaxForTest(t1c2, dummy, 1L, 100L);
+            aggMgr.putMinMaxForTest(t2c1, dummy, 1L, 100L);
+            Assertions.assertEquals(2, aggMgr.trackedTableCountForTest());
+
+            aggMgr.invalidateTable(999L);
+            Assertions.assertTrue(aggMgr.hasMinMaxForTest(t1c1));
+            Assertions.assertTrue(aggMgr.hasMinMaxForTest(t2c1));
+            Assertions.assertEquals(2, aggMgr.trackedTableCountForTest());
+
+            aggMgr.invalidateTable(101L);
+            Assertions.assertFalse(aggMgr.hasMinMaxForTest(t1c1));
+            Assertions.assertFalse(aggMgr.hasMinMaxForTest(t1c2));
+            Assertions.assertTrue(aggMgr.hasMinMaxForTest(t2c1));
+            Assertions.assertEquals(1, aggMgr.trackedTableCountForTest());
+
+            aggMgr.invalidateTable(202L);
+            Assertions.assertFalse(aggMgr.hasMinMaxForTest(t2c1));
+            Assertions.assertEquals(0, aggMgr.trackedTableCountForTest());
+        } finally {
+            executor.shutdownNow();
+        }
+
+        // 2. NereidsSqlCacheManager: inverted index evicts single-table and multi-table JOIN queries accurately.
+        NereidsSqlCacheManager sql = Env.getCurrentEnv().getSqlCacheManager();
+        warmSql("only_target", target);
+        warmSql("only_control", control);
+        SqlCacheContext joinCtx = new SqlCacheContext(UserIdentity.ROOT, sql.newMetadataSnapshot());
+        joinCtx.addUsedTable(target);
+        joinCtx.addUsedTable(control);
+        sql.getSqlCaches().put("join_tc", joinCtx);
+
+        sql.invalidateAboutTable(999999L, new FullTableName(
+                InternalCatalog.INTERNAL_CATALOG_NAME, "cache_replay", "nonexistent"));
+        Assertions.assertNotNull(sql.getSqlCaches().getIfPresent("only_target"));
+        Assertions.assertNotNull(sql.getSqlCaches().getIfPresent("only_control"));
+        Assertions.assertNotNull(sql.getSqlCaches().getIfPresent("join_tc"));
+
+        sql.invalidateAboutTable(target);
+        Assertions.assertNull(sql.getSqlCaches().getIfPresent("only_target"));
+        Assertions.assertNull(sql.getSqlCaches().getIfPresent("join_tc"));
+        Assertions.assertNotNull(sql.getSqlCaches().getIfPresent("only_control"));
+
+        sql.invalidateAboutTable(control);
+        Assertions.assertNull(sql.getSqlCaches().getIfPresent("only_control"));
+
+        // 3. NereidsSortedPartitionsCacheManager: per-table ID index evicts only target even after rename.
+        NereidsSortedPartitionsCacheManager sorted = Env.getCurrentEnv().getSortedPartitionsCacheManager();
+        sorted.invalidateAll();
+        getSQLPlanOrErrorMsg("SELECT id FROM cache_replay.target WHERE id=1");
+        getSQLPlanOrErrorMsg("SELECT id FROM cache_replay.control WHERE id=1");
+        Assertions.assertEquals(2, sorted.getPartitionCaches().estimatedSize());
+        sorted.invalidateTable(999999L);
+        Assertions.assertEquals(2, sorted.getPartitionCaches().estimatedSize());
+        sorted.invalidateTable(target.getId());
+        Assertions.assertEquals(1, sorted.getPartitionCaches().estimatedSize());
+        // Recreating a table with the same name and a new ID must detach the old ID so a delayed
+        // invalidation of the old ID never evicts the recreated table's sorted partitions cache.
+        long oldTargetId = target.getId();
+        getSQLPlanOrErrorMsg("SELECT id FROM cache_replay.target WHERE id=1");
+        OlapTable recreated = Mockito.spy(target);
+        Mockito.doReturn(oldTargetId + 10000L).when(recreated).getId();
+        Assertions.assertTrue(sorted.get(recreated, null).isPresent());
+        sorted.invalidateTable(oldTargetId);
+        Assertions.assertEquals(2, sorted.getPartitionCaches().estimatedSize(),
+                "invalidating retired tableId must not evict a recreated table sharing the same name");
+        sorted.invalidateTable(recreated.getId());
+        Assertions.assertEquals(1, sorted.getPartitionCaches().estimatedSize());
+        sorted.invalidateTable(control.getId());
+        Assertions.assertEquals(0, sorted.getPartitionCaches().estimatedSize());
     }
 
     @Test
@@ -1450,6 +1559,15 @@ class TableCacheInvalidationTest extends TestWithFeService {
         SqlCacheContext context = new SqlCacheContext(UserIdentity.ROOT,
                 Env.getCurrentEnv().getSqlCacheManager().newMetadataSnapshot());
         context.addUsedTable(table);
+        Env.getCurrentEnv().getSqlCacheManager().getSqlCaches().put(key, context);
+        return context;
+    }
+
+    private SqlCacheContext warmSqlWithView(String key, OlapTable table, View view) {
+        SqlCacheContext context = new SqlCacheContext(UserIdentity.ROOT,
+                Env.getCurrentEnv().getSqlCacheManager().newMetadataSnapshot());
+        context.addUsedTable(table);
+        context.addUsedView(view, view.getInlineViewDef());
         Env.getCurrentEnv().getSqlCacheManager().getSqlCaches().put(key, context);
         return context;
     }

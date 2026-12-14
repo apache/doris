@@ -34,6 +34,7 @@ import org.apache.doris.rpc.RpcException;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.RemovalCause;
 import com.google.common.annotations.VisibleForTesting;
 import lombok.AllArgsConstructor;
 import lombok.Data;
@@ -45,6 +46,8 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * This cache is used to sort the table partitions by range, so we can do binary search to skip
@@ -56,6 +59,9 @@ import java.util.Optional;
 public class NereidsSortedPartitionsCacheManager {
     private static final Logger LOG = LogManager.getLogger(NereidsSortedPartitionsCacheManager.class);
     private volatile Cache<TableIdentifier, PartitionCacheContext> partitionCaches;
+    // Per-table secondary index so invalidateTable(tableId) is O(1) without scanning all cached tables.
+    private final ConcurrentHashMap<Long, Set<TableIdentifier>> tableIdToKeys = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<TableIdentifier, Long> keyToTableId = new ConcurrentHashMap<>();
 
     public NereidsSortedPartitionsCacheManager() {
         partitionCaches = buildCaches(
@@ -65,6 +71,7 @@ public class NereidsSortedPartitionsCacheManager {
     }
 
     public void invalidateAll() {
+        tableIdToKeys.forEach((id, ignored) -> invalidateTable(id));
         this.partitionCaches.invalidateAll();
     }
 
@@ -75,7 +82,13 @@ public class NereidsSortedPartitionsCacheManager {
 
     /** Match the stable ID as well, including entries under a table's previous name. */
     public void invalidateTable(long tableId) {
-        partitionCaches.asMap().entrySet().removeIf(entry -> entry.getValue().tableId == tableId);
+        tableIdToKeys.computeIfPresent(tableId, (id, keys) -> {
+            for (TableIdentifier key : keys) {
+                keyToTableId.remove(key, tableId);
+                partitionCaches.asMap().computeIfPresent(key, (k, ctx) -> ctx.tableId == tableId ? null : ctx);
+            }
+            return null;
+        });
     }
 
     public void invalidateDatabase(String catalog, String db) {
@@ -167,15 +180,55 @@ public class NereidsSortedPartitionsCacheManager {
         }
         PartitionCacheContext context = new PartitionCacheContext(
                 table.getId(), version, sortedPartitionRanges);
-        partitionCaches.put(key, context);
+        putCacheEntry(key, context);
         return sortedPartitionRanges;
     }
 
-    private static Cache<TableIdentifier, PartitionCacheContext> buildCaches(
+    private void putCacheEntry(TableIdentifier key, PartitionCacheContext context) {
+        Long previousTableId = keyToTableId.put(key, context.tableId);
+        tableIdToKeys.compute(context.tableId, (id, keys) -> {
+            Set<TableIdentifier> target = keys != null ? keys : ConcurrentHashMap.newKeySet();
+            target.add(key);
+            partitionCaches.put(key, context);
+            return target;
+        });
+        // Clean up the previous tableId's index after partitionCaches points to context.tableId
+        // so removeKeyFromTableIndex sees the updated tableId and detaches the old mapping.
+        if (previousTableId != null && previousTableId != context.tableId) {
+            removeKeyFromTableIndex(key, previousTableId);
+        }
+    }
+
+    private void onEntryRemoved(TableIdentifier key, PartitionCacheContext removedValue) {
+        Long tableId = removedValue != null ? removedValue.tableId : keyToTableId.get(key);
+        if (tableId == null) {
+            return;
+        }
+        removeKeyFromTableIndex(key, tableId);
+    }
+
+    private void removeKeyFromTableIndex(TableIdentifier key, long tableId) {
+        tableIdToKeys.computeIfPresent(tableId, (id, keys) -> {
+            PartitionCacheContext current = partitionCaches.getIfPresent(key);
+            if (current != null && current.tableId == tableId) {
+                return keys;
+            }
+            keyToTableId.remove(key, tableId);
+            keys.remove(key);
+            return keys.isEmpty() ? null : keys;
+        });
+    }
+
+    private Cache<TableIdentifier, PartitionCacheContext> buildCaches(
             int sortedPartitionTableManageNum, int expireSortedPartitionTableInFeSecond) {
-        Caffeine<Object, Object> cacheBuilder = Caffeine.newBuilder()
+        Caffeine<TableIdentifier, PartitionCacheContext> cacheBuilder = Caffeine.newBuilder()
                 // auto evict cache when jvm memory too low
-                .softValues();
+                .softValues()
+                .removalListener((TableIdentifier key, PartitionCacheContext value, RemovalCause cause) -> {
+                    if (key != null && cause != RemovalCause.REPLACED) {
+                        onEntryRemoved(key, value);
+                    }
+                });
         if (sortedPartitionTableManageNum > 0) {
             cacheBuilder = cacheBuilder.maximumSize(sortedPartitionTableManageNum);
         }
@@ -196,13 +249,13 @@ public class NereidsSortedPartitionsCacheManager {
             return;
         }
 
-        Cache<TableIdentifier, PartitionCacheContext> caches = buildCaches(
+        Cache<TableIdentifier, PartitionCacheContext> caches = cacheManager.buildCaches(
                 Config.cache_partition_meta_table_manage_num,
                 Config.expire_cache_partition_meta_table_in_fe_second
         );
         caches.putAll(cacheManager.partitionCaches.asMap());
-        caches.cleanUp();
         cacheManager.partitionCaches = caches;
+        caches.cleanUp();
     }
 
     @Data
