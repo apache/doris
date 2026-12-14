@@ -25,11 +25,12 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/primitive_type.h"
+#include "exprs/raw_fixed_comparison.h"
 #include "exprs/runtime_filter_expr.h"
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
-#include "format_v2/parquet/reader/native/raw_fixed_comparison.h"
+#include "format_v2/parquet/reader/native/column_chunk_reader.h"
 
 namespace doris {
 namespace {
@@ -69,7 +70,7 @@ VExprSPtr create_int32_raw_comparison(int column_id, const std::string& function
 TEST(BoundRawComparisonTest, ReusesReversedComparisonOverShortSpans) {
     const auto type = std::make_shared<DataTypeInt32>();
     auto expr = create_int32_raw_comparison(2, "lt", TExprOpcode::LT, 7, true);
-    const auto bound = format::parquet::native::BoundRawFixedComparison::bind(*expr, type, 2);
+    const auto bound = format::parquet::native::bind_raw_fixed_comparison(*expr, type, 2);
     ASSERT_TRUE(bound.has_value());
 
     const std::array<int32_t, 5> values {6, 7, 8, 9, 10};
@@ -81,13 +82,15 @@ TEST(BoundRawComparisonTest, ReusesReversedComparisonOverShortSpans) {
                                                   expected.data())
                         .ok());
     expr.reset();
-    ASSERT_TRUE(bound->execute(raw, 2, sizeof(int32_t), matches.data()).ok());
-    ASSERT_TRUE(
-            bound->execute(raw + 2 * sizeof(int32_t), 3, sizeof(int32_t), matches.data() + 2).ok());
+    ASSERT_TRUE(execute_raw_fixed_comparison(*bound, raw, 2, sizeof(int32_t), matches.data()).ok());
+    ASSERT_TRUE(execute_raw_fixed_comparison(*bound, raw + 2 * sizeof(int32_t), 3, sizeof(int32_t),
+                                             matches.data() + 2)
+                        .ok());
     EXPECT_EQ(matches, expected);
     EXPECT_EQ(matches, (std::array<uint8_t, 5> {0, 0, 1, 0, 1}));
-    EXPECT_FALSE(bound->execute(raw, 1, sizeof(int64_t), matches.data()).ok());
-    EXPECT_TRUE(bound->execute(nullptr, 0, sizeof(int32_t), nullptr).ok());
+    EXPECT_FALSE(
+            execute_raw_fixed_comparison(*bound, raw, 1, sizeof(int64_t), matches.data()).ok());
+    EXPECT_TRUE(execute_raw_fixed_comparison(*bound, nullptr, 0, sizeof(int32_t), nullptr).ok());
 }
 
 TEST(BoundRawComparisonTest, RuntimeFilterBindingChecksLocalColumnAndNullSemantics) {
@@ -100,13 +103,13 @@ TEST(BoundRawComparisonTest, RuntimeFilterBindingChecksLocalColumnAndNullSemanti
     auto rf = RuntimeFilterExpr::create_shared(node, expr, 0.0, false, 1);
     auto null_aware = RuntimeFilterExpr::create_shared(node, expr, 0.0, true, 1);
 
-    EXPECT_FALSE(format::parquet::native::BoundRawFixedComparison::bind(*rf, type, 0));
-    EXPECT_FALSE(format::parquet::native::BoundRawFixedComparison::bind(
+    EXPECT_FALSE(format::parquet::native::bind_raw_fixed_comparison(*rf, type, 0));
+    EXPECT_FALSE(format::parquet::native::bind_raw_fixed_comparison(
             *rf, std::make_shared<DataTypeInt64>(), 2));
-    EXPECT_FALSE(format::parquet::native::BoundRawFixedComparison::bind(*null_aware, type, 2));
+    EXPECT_FALSE(format::parquet::native::bind_raw_fixed_comparison(*null_aware, type, 2));
 
     const auto bound =
-            format::parquet::native::BoundRawFixedComparison::bind(*rf, make_nullable(type), 2);
+            format::parquet::native::bind_raw_fixed_comparison(*rf, make_nullable(type), 2);
     ASSERT_TRUE(bound.has_value());
     const std::array<int32_t, 4> values {-4, -3, -2, std::numeric_limits<int32_t>::max()};
     const auto* raw = reinterpret_cast<const uint8_t*>(values.data());
@@ -115,7 +118,9 @@ TEST(BoundRawComparisonTest, RuntimeFilterBindingChecksLocalColumnAndNullSemanti
     ASSERT_TRUE(rf->execute_on_raw_fixed_values(raw, values.size(), sizeof(int32_t), type, 2,
                                                 expected.data())
                         .ok());
-    ASSERT_TRUE(bound->execute(raw, values.size(), sizeof(int32_t), matches.data()).ok());
+    ASSERT_TRUE(execute_raw_fixed_comparison(*bound, raw, values.size(), sizeof(int32_t),
+                                             matches.data())
+                        .ok());
     EXPECT_EQ(matches, expected);
     EXPECT_EQ(matches, (std::array<uint8_t, 4> {0, 1, 0, 1}));
 }

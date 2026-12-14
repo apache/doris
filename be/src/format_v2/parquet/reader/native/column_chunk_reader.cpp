@@ -32,6 +32,7 @@
 #include <optional>
 #include <span>
 #include <type_traits>
+#include <typeinfo>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -46,15 +47,16 @@
 #include "core/data_type_serde/data_type_serde.h"
 #include "core/data_type_serde/parquet_timestamp.h"
 #include "exprs/bloom_filter_func.h"
+#include "exprs/raw_fixed_comparison.h"
 #include "exprs/runtime_filter_expr.h"
 #include "exprs/vbloom_predicate.h"
 #include "exprs/vdirect_in_predicate.h"
+#include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr.h"
 #include "format_v2/parquet/native_schema_desc.h"
 #include "format_v2/parquet/reader/native/decoder.h"
 #include "format_v2/parquet/reader/native/level_decoder.h"
 #include "format_v2/parquet/reader/native/page_reader.h"
-#include "format_v2/parquet/reader/native/raw_fixed_comparison.h"
 #include "io/fs/buffered_reader.h"
 #include "runtime/runtime_profile.h"
 #include "storage/cache/page_cache.h"
@@ -876,7 +878,7 @@ public:
         for (size_t i = 0; i < _conjuncts.size(); ++i) {
             const auto& expr = *_conjuncts[i];
             BoundPredicate bound;
-            if (auto comparison = BoundRawFixedComparison::bind(expr, _data_type, _column_id)) {
+            if (auto comparison = bind_raw_fixed_comparison(expr, _data_type, _column_id)) {
                 bound = std::move(*comparison);
             } else if (const auto* filter = dynamic_cast<const RuntimeFilterExpr*>(&expr);
                        filter != nullptr && !filter->is_null_aware()) {
@@ -932,8 +934,9 @@ public:
             auto* matches = _matches->data() + old_size;
             if (!_bound_predicates.empty()) {
                 const auto& bound = _bound_predicates[i];
-                if (const auto* comparison = std::get_if<BoundRawFixedComparison>(&bound)) {
-                    RETURN_IF_ERROR(comparison->execute(values, num_values, value_width, matches));
+                if (const auto* comparison = std::get_if<RawFixedComparisonOperands>(&bound)) {
+                    RETURN_IF_ERROR(execute_raw_fixed_comparison(*comparison, values, num_values,
+                                                                 value_width, matches));
                     continue;
                 }
                 if (const auto* bloom = std::get_if<std::shared_ptr<BloomFilterFuncBase>>(&bound)) {
@@ -997,7 +1000,7 @@ private:
         std::shared_ptr<HybridSetBase> filter;
         size_t width;
     };
-    using BoundPredicate = std::variant<std::monostate, BoundRawFixedComparison,
+    using BoundPredicate = std::variant<std::monostate, RawFixedComparisonOperands,
                                         std::shared_ptr<BloomFilterFuncBase>, BoundIntegerIn>;
 
     // The bound predicates remain live while the column output and conversion buffers grow.
@@ -1083,6 +1086,28 @@ private:
 };
 
 } // namespace
+
+std::optional<RawFixedComparisonOperands> bind_raw_fixed_comparison(const VExpr& expr,
+                                                                    const DataTypePtr& data_type,
+                                                                    int column_id) {
+    const auto* comparison = &expr;
+    VExprSPtr impl;
+    if (const auto* filter = dynamic_cast<const RuntimeFilterExpr*>(&expr)) {
+        // Decoder spans contain no NULL payload; leave null-aware filters on their existing path.
+        if (filter->is_null_aware()) {
+            return std::nullopt;
+        }
+        impl = filter->get_impl();
+        comparison = impl.get();
+    }
+    // A subclass can override raw evaluation and must keep that behavior.
+    if (comparison == nullptr || typeid(*comparison) != typeid(VectorizedFnCall)) {
+        return std::nullopt;
+    }
+    const auto& function = static_cast<const VectorizedFnCall&>(*comparison);
+    return extract_raw_fixed_comparison(function.function_name(), function.children(), data_type,
+                                        column_id);
+}
 
 template <bool IN_COLLECTION, bool OFFSET_INDEX>
 ColumnChunkReader<IN_COLLECTION, OFFSET_INDEX>::ColumnChunkReader(

@@ -28,11 +28,12 @@
 
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/primitive_type.h"
+#include "exprs/raw_fixed_comparison.h"
 #include "exprs/runtime_filter_expr.h"
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
-#include "format_v2/parquet/reader/native/raw_fixed_comparison.h"
+#include "format_v2/parquet/reader/native/column_chunk_reader.h"
 
 namespace doris::parquet_benchmark {
 
@@ -67,7 +68,7 @@ static void raw_min_max_short_spans(benchmark::State& state, bool bind_once) {
     for (auto _ : state) {
         matches.fill(1);
         const auto bound =
-                bind_once ? format::parquet::native::BoundRawFixedComparison::bind(*filter, type, 0)
+                bind_once ? format::parquet::native::bind_raw_fixed_comparison(*filter, type, 0)
                           : std::nullopt;
         if (bind_once && !bound) {
             state.SkipWithError("Could not bind MIN runtime filter");
@@ -76,7 +77,8 @@ static void raw_min_max_short_spans(benchmark::State& state, bool bind_once) {
         for (size_t row = 0; row < rows; row += span_size) {
             const auto* raw = reinterpret_cast<const uint8_t*>(values.data() + row);
             const auto status =
-                    bound ? bound->execute(raw, span_size, sizeof(int32_t), matches.data() + row)
+                    bound ? execute_raw_fixed_comparison(*bound, raw, span_size, sizeof(int32_t),
+                                                         matches.data() + row)
                           : filter->execute_on_raw_fixed_values(raw, span_size, sizeof(int32_t),
                                                                 type, 0, matches.data() + row);
             if (!status.ok()) {
