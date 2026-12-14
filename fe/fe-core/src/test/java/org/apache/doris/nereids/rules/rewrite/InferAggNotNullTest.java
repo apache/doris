@@ -79,7 +79,7 @@ class InferAggNotNullTest implements MemoPatternMatchSupported {
     private final LogicalOlapScan scan1 = PlanConstructor.newLogicalOlapScan(0, "t1", 0);
 
     @Test
-    void testMergeInferredNotNullWithExistingFilter() {
+    void testInferredNotNullGoesIntoItsOwnFilterAboveExistingFilter() {
         LogicalOlapScan scan = newWideNullableScan(2);
         Expression a = scan.getOutput().get(0);
         Expression b = scan.getOutput().get(1);
@@ -94,9 +94,8 @@ class InferAggNotNullTest implements MemoPatternMatchSupported {
 
             LogicalAggregate<?> rewritten = (LogicalAggregate<?>) rule.transform(aggregate, context).get(0);
             LogicalFilter<?> filter = (LogicalFilter<?>) rewritten.child();
-            Assertions.assertSame(scan, filter.child());
-            Assertions.assertEquals(ImmutableSet.of(bNotNull, existingPredicate,
-                    new Not(new IsNull(a), true)), filter.getConjuncts());
+            Assertions.assertSame(aggregate.child(), filter.child());
+            Assertions.assertEquals(ImmutableSet.of(new Not(new IsNull(a), true)), filter.getConjuncts());
             Assertions.assertSame(rewritten, rule.transform(rewritten, context).get(0));
         }
     }
@@ -133,7 +132,7 @@ class InferAggNotNullTest implements MemoPatternMatchSupported {
     }
 
     @Test
-    void testInferAfterEliminateAggCaseWhen() {
+    void testInferAfterEliminateAggCaseWhenIntoItsOwnFilter() {
         LogicalOlapScan scan = newWideNullableScan(2);
         Expression a = scan.getOutput().get(0);
         Expression b = scan.getOutput().get(1);
@@ -149,8 +148,11 @@ class InferAggNotNullTest implements MemoPatternMatchSupported {
         LogicalAggregate<?> withoutCase = (LogicalAggregate<?>) eliminateCase.transform(aggregate, context).get(0);
         LogicalAggregate<?> rewritten = (LogicalAggregate<?>) inferNotNull.transform(withoutCase, context).get(0);
         LogicalFilter<?> filter = (LogicalFilter<?>) rewritten.child();
-        Assertions.assertSame(scan, filter.child());
-        Assertions.assertEquals(ImmutableSet.of(bNotNull, new Not(new IsNull(a), true)), filter.getConjuncts());
+        Assertions.assertSame(withoutCase.child(), filter.child());
+        Assertions.assertEquals(ImmutableSet.of(new Not(new IsNull(a), true)), filter.getConjuncts());
+        LogicalFilter<?> caseFilter = (LogicalFilter<?>) filter.child();
+        Assertions.assertSame(scan, caseFilter.child());
+        Assertions.assertEquals(ImmutableSet.of(bNotNull), caseFilter.getConjuncts());
         Assertions.assertSame(rewritten, inferNotNull.transform(rewritten, context).get(0));
 
         new TopDownVisitorRewriteJob(new FilteredRules(ImmutableList.of(eliminateCase, inferNotNull)), plan -> true)

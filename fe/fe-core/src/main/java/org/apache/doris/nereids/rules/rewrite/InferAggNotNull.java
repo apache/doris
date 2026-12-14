@@ -27,8 +27,8 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.NullIgnoringAggr
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.Filter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.util.ExpressionUtils;
-import org.apache.doris.nereids.util.PlanUtils;
 
 import com.google.common.collect.ImmutableSet;
 
@@ -70,7 +70,10 @@ public class InferAggNotNull extends OneRewriteRuleFactory {
                     if (needGenerateNotNulls.isEmpty()) {
                         return null;
                     }
-                    return agg.withChildren(PlanUtils.filter(needGenerateNotNulls, agg.child()).get());
+                    // A new filter, not PlanUtils.filter: that helper merges the predicates into a filter directly
+                    // below, and InferFilterNotNull, which runs next in the same batch, skips a filter that holds a
+                    // generated not-null, so the conjuncts of that filter would no longer be inferred from.
+                    return agg.withChildren(new LogicalFilter<>(needGenerateNotNulls, agg.child()));
                 }).toRule(RuleType.INFER_AGG_NOT_NULL);
     }
 
