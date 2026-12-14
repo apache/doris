@@ -818,6 +818,8 @@ Status LogicalIndexReader::open_null_bitmap(const NullDocidsDecodeReservation& r
         RETURN_IF_ERROR(reserve_decode(decoded_memory_bytes));
     }
     RETURN_IF_ERROR(format::NullBitmapReader::open(Slice(bytes), out));
+    // Readers walk the NULL rows in order and take the last one as the largest.
+    RETURN_IF_ERROR(out->check_structure());
     if (out->doc_count() != stats().doc_count) {
         return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
                 "logical_index: null bitmap doc count mismatch");

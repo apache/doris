@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <fmt/format.h>
 #include <gtest/gtest.h>
 
 #include <cstddef>
@@ -103,6 +104,44 @@ std::vector<uint8_t> reframe(Slice frame, uint8_t type, bool append_payload_byte
     ByteSink sink;
     SectionFramer::write(sink, type, Slice(payload));
     return sink.buffer();
+}
+
+// One array container of a portable Roaring bitmap: its key and its values, in stored order.
+struct ArrayContainer {
+    uint16_t key = 0;
+    std::vector<uint16_t> values;
+};
+
+// Frames a NULL bitmap whose portable Roaring bytes list `containers` in the order given, as
+// array containers. CRoaring reads such bytes back without checking that keys and values ascend.
+std::vector<uint8_t> build_unordered_null_frame(const std::vector<ArrayContainer>& containers,
+                                                uint32_t recorded_doc_count) {
+    constexpr uint32_t kPortableCookieNoRun = 12346;
+    ByteSink roaring;
+    roaring.put_fixed32(kPortableCookieNoRun);
+    roaring.put_fixed32(static_cast<uint32_t>(containers.size()));
+    for (const ArrayContainer& container : containers) {
+        roaring.put_fixed16(container.key);
+        roaring.put_fixed16(static_cast<uint16_t>(container.values.size() - 1));
+    }
+    // Each container's offset from the start of the bitmap follows the key/cardinality pairs.
+    auto offset = static_cast<uint32_t>(roaring.size() + 4 * containers.size());
+    for (const ArrayContainer& container : containers) {
+        roaring.put_fixed32(offset);
+        offset += static_cast<uint32_t>(2 * container.values.size());
+    }
+    for (const ArrayContainer& container : containers) {
+        for (uint16_t value : container.values) {
+            roaring.put_fixed16(value);
+        }
+    }
+    ByteSink payload;
+    payload.put_varint64(recorded_doc_count);
+    payload.put_varint64(roaring.size());
+    payload.put_bytes(roaring.view());
+    ByteSink frame;
+    SectionFramer::write(frame, format::kNullBitmapSectionType, payload.view());
+    return frame.buffer();
 }
 
 LogicalImage build_logical_image(uint64_t stats_doc_count, uint64_t stats_null_count,
@@ -300,6 +339,51 @@ TEST(SniiLogicalNullReaderTest, RejectsStatsAndDocumentDomainMismatches) {
         std::vector<uint32_t> null_docids;
         EXPECT_TRUE(index.read_null_docids(&null_docids)
                             .is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>());
+    }
+}
+
+// The readers bound the NULL rows by the last one, which holds only if the Roaring keys and values
+// ascend. In each bitmap the last row lies inside the document domain and an earlier one does not.
+TEST(SniiLogicalNullReaderTest, RejectsRoaringContainersOutOfOrder) {
+    struct Case {
+        const char* name;
+        uint32_t doc_count;
+        std::vector<ArrayContainer> containers;
+    };
+    const std::vector<Case> cases {
+            // Row 100 of 50 comes before row 3 in one array.
+            {.name = "array values",
+             .doc_count = 50,
+             .containers = {{.key = 0, .values = {5, 100, 3}}}},
+            // Row 65543 of 60000 sits in the container of key 1, stored before key 0's.
+            {.name = "container keys",
+             .doc_count = 60000,
+             .containers = {{.key = 1, .values = {7}}, {.key = 0, .values = {3}}}}};
+
+    for (const Case& test_case : cases) {
+        uint64_t null_count = 0;
+        for (const ArrayContainer& container : test_case.containers) {
+            null_count += container.values.size();
+        }
+        LogicalImage image = build_logical_image(
+                test_case.doc_count, null_count,
+                build_unordered_null_frame(test_case.containers, test_case.doc_count));
+        BufferFileReader file(std::move(image.file));
+        reader::LogicalIndexReader index;
+        ASSERT_TRUE(open_logical(&file, image, &index).ok()) << test_case.name;
+
+        std::vector<uint32_t> null_docids;
+        const Status docids_status = index.read_null_docids(&null_docids);
+        EXPECT_TRUE(docids_status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>())
+                << test_case.name << ": " << docids_status << "; rows "
+                << fmt::format("{}", fmt::join(null_docids, ","));
+        EXPECT_TRUE(null_docids.empty()) << test_case.name;
+
+        roaring::Roaring null_bitmap;
+        const Status bitmap_status = index.read_null_bitmap(&null_bitmap);
+        EXPECT_TRUE(bitmap_status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>())
+                << test_case.name << ": " << bitmap_status << "; rows " << null_bitmap.toString();
+        EXPECT_TRUE(null_bitmap.isEmpty()) << test_case.name;
     }
 }
 

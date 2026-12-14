@@ -482,16 +482,21 @@ TEST(SniiTextReadSafety, OpenRejectsSectionsReachingIntoTheMetadataArea) {
     }
 }
 
+// The section starts inside the physical area, and its end, offset + length, wraps past 2^64 back
+// into the area, so only the length check can reject it.
 TEST(SniiTextReadSafety, OpenRejectsASectionWhoseEndWraps) {
     std::vector<uint8_t> image;
     ASSERT_TRUE(write_container({body_index()}, &image).ok());
+    uint64_t area_end = 0;
+    ASSERT_TRUE(snii_test::metadata_area_begin(image, &area_end).ok());
     for (const auto& [name, field] : kSections) {
         std::vector<uint8_t> bad;
         const Status rewritten = snii_test::rewrite_metadata(
                 image,
-                [field](std::vector<TextIndexMetadata>* groups) {
+                [&](std::vector<TextIndexMetadata>* groups) {
                     set_section(groups, field,
-                                {.offset = std::numeric_limits<uint64_t>::max() - 7, .length = 16});
+                                {.offset = area_end - 1,
+                                 .length = std::numeric_limits<uint64_t>::max()});
                 },
                 &bad);
         ASSERT_TRUE(rewritten.ok()) << name << ": " << rewritten;
@@ -664,19 +669,18 @@ Status open_and_lookup(const std::vector<uint8_t>& image, std::string_view term,
 }
 
 // A block directory ref past the index's dictionary region reaches another index's block, and the
-// lookup answers from the wrong dictionary.
+// lookup would answer from the wrong dictionary. With no block kept in memory, the open reads no
+// block, so only the region check can fail it.
 TEST(SniiTextReadSafety, BlockRefPastTheDictionaryRegionIsCorrupted) {
     const ScopedEnv on_demand("SNII_DICT_RESIDENT_MAX", "0");
     std::vector<uint8_t> image;
     ASSERT_TRUE(two_index_image(&image).ok());
-    std::string term;
-    ASSERT_TRUE(first_term_of_block(image, 1, &term).ok());
     std::vector<uint8_t> bad;
     ASSERT_TRUE(snii_test::rewrite_metadata(image, shift_body_blocks, &bad).ok());
 
-    bool found = false;
-    const Status status = open_and_lookup(bad, term, &found);
-    EXPECT_TRUE(is_corrupted(status)) << status << "; found " << found;
+    OpenedIndex opened;
+    const Status status = open_text_index(bad, &opened);
+    EXPECT_TRUE(is_corrupted(status)) << status;
 }
 
 // Inside the region, a shifted ref still leads to a valid block; only its first term and its

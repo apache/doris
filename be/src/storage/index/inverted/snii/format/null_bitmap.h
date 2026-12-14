@@ -104,6 +104,10 @@ public:
     // CRC mismatch, truncation, doc_count overflow, or an oversized roaring_size.
     static Status open(Slice framed, NullBitmapReader* out);
 
+    // Returns Corruption unless the decoded containers are well formed. readSafe bounds the bytes
+    // it reads but keeps their order, which ascending iteration and maximum() rely on.
+    Status check_structure() const;
+
     // Exact pre-allocation charge for CRoaring::readSafe, excluding the caller's
     // framed input bytes and decoded docid output vector.
     static Status decoded_memory_bytes(Slice framed, uint64_t* out);
