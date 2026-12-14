@@ -33,6 +33,7 @@
 #include "exec/pipeline/thrift_builder.h"
 #include "exprs/vslot_ref.h"
 #include "runtime/descriptor_helper.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -83,8 +84,8 @@ TEST_F(LocalExchangerTest, ShuffleExchanger) {
 
     const auto expect_block_bytes = 128;
     const auto num_blocks = 2;
-    config::local_exchange_buffer_mem_limit =
-            (num_partitions - 1) * num_blocks * expect_block_bytes;
+    test::set_config(config::local_exchange_buffer_mem_limit,
+                     (num_partitions - 1) * num_blocks * expect_block_bytes);
 
     std::vector<std::pair<std::vector<uint32_t>, int>> hash_vals_and_value;
     std::vector<std::unique_ptr<LocalExchangeSinkLocalState>> _sink_local_states;
@@ -337,7 +338,8 @@ TEST_F(LocalExchangerTest, PassthroughExchanger) {
 
     const auto expect_block_bytes = 128;
     const auto num_blocks = num_sources + 1;
-    config::local_exchange_buffer_mem_limit = (num_sources - 1) * num_blocks * expect_block_bytes;
+    test::set_config(config::local_exchange_buffer_mem_limit,
+                     (num_sources - 1) * num_blocks * expect_block_bytes);
 
     std::vector<std::unique_ptr<LocalExchangeSinkLocalState>> _sink_local_states;
     std::vector<std::unique_ptr<LocalExchangeSourceLocalState>> _local_states;
@@ -592,7 +594,8 @@ TEST_P(LocalExchangerTest, PassToOneExchanger) {
 
     const auto expect_block_bytes = 128;
     const auto num_blocks = 2;
-    config::local_exchange_buffer_mem_limit = (num_sources - 1) * num_blocks * expect_block_bytes;
+    test::set_config(config::local_exchange_buffer_mem_limit,
+                     (num_sources - 1) * num_blocks * expect_block_bytes);
 
     std::vector<std::unique_ptr<LocalExchangeSinkLocalState>> _sink_local_states;
     std::vector<std::unique_ptr<LocalExchangeSourceLocalState>> _local_states;
@@ -807,7 +810,8 @@ TEST_F(LocalExchangerTest, BroadcastExchanger) {
 
     const auto expect_block_bytes = 128;
     const auto num_blocks = 2;
-    config::local_exchange_buffer_mem_limit = (num_sources - 1) * num_blocks * expect_block_bytes;
+    test::set_config(config::local_exchange_buffer_mem_limit,
+                     (num_sources - 1) * num_blocks * expect_block_bytes);
 
     std::vector<std::unique_ptr<LocalExchangeSinkLocalState>> _sink_local_states;
     std::vector<std::unique_ptr<LocalExchangeSourceLocalState>> _local_states;
@@ -1018,7 +1022,8 @@ TEST_F(LocalExchangerTest, AdaptivePassthroughExchanger) {
     // We want the sink dependency to remain ready while i < num_sources - 1 (mem reaches
     // 1536 after i=2) and to block once any sink call from i=num_sources-1 starts (mem
     // would jump past the limit to 1664).
-    config::local_exchange_buffer_mem_limit = (num_sources - 1) * num_blocks * expect_block_bytes;
+    test::set_config(config::local_exchange_buffer_mem_limit,
+                     (num_sources - 1) * num_blocks * expect_block_bytes);
 
     std::vector<std::unique_ptr<LocalExchangeSinkLocalState>> _sink_local_states;
     std::vector<std::unique_ptr<LocalExchangeSourceLocalState>> _local_states;

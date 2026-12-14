@@ -179,6 +179,11 @@ public:
                               ParquetDecodeContext& context, ParquetMaterializationState& state,
                               ColumnSelectVector& select_vector);
 
+    Status materialize_flat_numeric(IColumn& values, const DataTypeSerDe& serde,
+                                    ParquetDecodeContext& context,
+                                    ParquetMaterializationState& state, const uint8_t* nulls,
+                                    size_t num_values, size_t num_nulls);
+
     bool supports_fused_nullable_selection(IColumn& column) const;
 
     Status materialize_fused_nullable_values(MutableColumnPtr& doris_column,
@@ -438,6 +443,8 @@ private:
 
     LevelDecoder _rep_level_decoder;
     LevelDecoder _def_level_decoder;
+    // Parsed headers contribute exactly once. This is a complete physical prefix only while
+    // no indexed page has been skipped unverified; otherwise sequential fallback is rejected.
     size_t _chunk_parsed_values = 0;
     // this page remaining rep/def nums
     // if max_rep_level = 0 / max_def_level = 0, this value retail hava value.
@@ -458,6 +465,7 @@ private:
     Slice _v2_def_levels;
     bool _dict_checked = false;
     bool _first_data_page_parsed = false;
+    bool _skipped_unverified_indexed_page = false;
     bool _has_dict = false;
     bool _nested_row_started = false;
     Decoder* _page_decoder = nullptr;

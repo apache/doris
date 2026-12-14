@@ -28,18 +28,15 @@
 #include "format/table/iceberg/schema.h"
 #include "format/table/iceberg/types.h"
 #include "runtime/runtime_state.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
 class ExternalTableWriterPartitionLimitTest : public testing::TestWithParam<int32_t> {
 protected:
     void SetUp() override {
-        _original_limit = config::table_sink_partition_write_max_partition_nums_per_writer;
-        config::table_sink_partition_write_max_partition_nums_per_writer = GetParam();
-    }
-
-    void TearDown() override {
-        config::table_sink_partition_write_max_partition_nums_per_writer = _original_limit;
+        test::set_config(config::table_sink_partition_write_max_partition_nums_per_writer,
+                         GetParam());
     }
 
     Block new_partition_block() {
@@ -64,7 +61,6 @@ protected:
     }
 
 private:
-    int32_t _original_limit = 0;
 };
 
 TEST_P(ExternalTableWriterPartitionLimitTest, HiveRejectsNextPartitionBeforeOpeningAFile) {

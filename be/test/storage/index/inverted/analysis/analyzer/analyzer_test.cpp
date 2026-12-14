@@ -30,10 +30,9 @@
 #include "runtime/exec_env.h"
 #include "runtime/index_policy/index_policy_mgr.h"
 #include "storage/index/inverted/analysis/inverted_index_parser.h"
-#include "storage/index/inverted/analysis/reader.h"
 #include "storage/index/inverted/analysis/scratch.h"
 #include "storage/index/inverted/analysis/token_batch.h"
-#include "storage/index/inverted/clucene/lucene_backed_text_analyzer.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris::segment_v2::inverted_index {
@@ -406,11 +405,11 @@ TEST_F(AnalyzerTest, TestIndexCharFilterReleasesTheCopyOfALongValue) {
 // A missing dictionary is an analyzer error for a query value too.
 TEST_F(AnalyzerTest, TestMissingChineseDictionaryIsAnAnalyzerError) {
     const std::string saved = config::inverted_index_dict_path;
-    config::inverted_index_dict_path = "./ut_dir/no_such_dictionary";
+    test::set_config(config::inverted_index_dict_path, "./ut_dir/no_such_dictionary");
     std::vector<TermInfo> out;
     const Status status =
             InvertedIndexAnalyzer::analyze("中文分词", nullptr, {{"parser", "chinese"}}, &out);
-    config::inverted_index_dict_path = saved;
+    test::set_config(config::inverted_index_dict_path, saved);
     EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_ANALYZER_ERROR) << status;
 }
 
@@ -445,10 +444,8 @@ TEST_F(AnalyzerTest, TestAnalyzeQueryValue) {
     // A context's analyzer comes before the index's.
     InvertedIndexAnalyzerCtx standard;
     standard.parser_type = InvertedIndexParserType::PARSER_STANDARD;
-    standard.analyzer = std::make_shared<LuceneBackedTextAnalyzer>(
-            InvertedIndexAnalyzer::create_builtin_analyzer(InvertedIndexParserType::PARSER_STANDARD,
-                                                           "", INVERTED_INDEX_PARSER_FALSE,
-                                                           "none"));
+    standard.analyzer = InvertedIndexAnalyzer::create_builtin_analyzer(
+            InvertedIndexParserType::PARSER_STANDARD, "", INVERTED_INDEX_PARSER_FALSE, "none");
     ASSERT_TRUE(InvertedIndexAnalyzer::analyze("Hello World", &standard, english, &out).ok());
     EXPECT_EQ(terms(out), (std::vector<std::string> {"Hello", "World"}));
 
@@ -468,10 +465,8 @@ TEST_F(AnalyzerTest, TestAnalyzeQueryValue) {
 // through the character filter, the width folding of IK and kuromoji, and the parser's own
 // lowercasing.
 TEST_F(AnalyzerTest, TestNormalizeMatchesTheTermsOfBuiltinParsers) {
-    const std::string saved_dict_path = config::inverted_index_dict_path;
-    Defer restore_dict_path {[&] { config::inverted_index_dict_path = saved_dict_path; }};
     // Unit tests run from the source root, as in the ICU tokenizer tests.
-    config::inverted_index_dict_path = "./be/dict";
+    test::set_config(config::inverted_index_dict_path, "./be/dict");
 
     const std::string eclair =
             "\xC3\x89"

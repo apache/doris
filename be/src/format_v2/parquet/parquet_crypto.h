@@ -41,6 +41,23 @@ Status deserialize_crypto_metadata(std::span<const uint8_t> bytes, uint32_t* con
                                    tparquet::FileMetaData* metadata);
 Status deserialize_crypto_metadata(std::span<const uint8_t> bytes, uint32_t* consumed,
                                    tparquet::PageHeader* metadata);
+Status deserialize_crypto_metadata(std::span<const uint8_t> bytes, uint32_t* consumed,
+                                   tparquet::ColumnMetaData* metadata);
+
+Status deserialize_crypto_metadata(std::span<const uint8_t> bytes, uint32_t* consumed,
+                                   tparquet::ColumnIndex* metadata);
+Status deserialize_crypto_metadata(std::span<const uint8_t> bytes, uint32_t* consumed,
+                                   tparquet::OffsetIndex* metadata);
+Status deserialize_crypto_metadata(std::span<const uint8_t> bytes, uint32_t* consumed,
+                                   tparquet::BloomFilterHeader* metadata);
+
+enum class ParquetMetadataModule : int8_t {
+    COLUMN_METADATA = 1,
+    COLUMN_INDEX = 6,
+    OFFSET_INDEX = 7,
+    BLOOM_FILTER_HEADER = 8,
+    BLOOM_FILTER_BITSET = 9,
+};
 
 class ParquetColumnCrypto;
 
@@ -53,6 +70,11 @@ public:
     ~ParquetFileCrypto();
 
     Status decrypt_footer(std::span<const uint8_t> bytes, DorisVector<uint8_t>* plaintext) const;
+    Status verify_plaintext_footer(std::span<const uint8_t> bytes,
+                                   std::span<const uint8_t> signature) const;
+    Status decrypt_column_metadata(tparquet::ColumnChunk* column, int row_group,
+                                   int column_ordinal) const;
+    Status validate_column_key_count(size_t expected) const;
     static Status validate_column(const tparquet::ColumnChunk& column, int row_group,
                                   int column_ordinal);
     Status column_crypto(const tparquet::ColumnChunk& column, int row_group, int column_ordinal,
@@ -68,6 +90,8 @@ private:
 // References extend one column's reader stack only; never reuse an instance between readers.
 class ParquetColumnCrypto {
 public:
+    Status decrypt_metadata(ParquetMetadataModule module, std::span<const uint8_t> bytes,
+                            DorisVector<uint8_t>* plaintext);
     ~ParquetColumnCrypto();
     Status plaintext_size(int32_t ciphertext_size, int32_t* size) const;
     Status decrypt_header(std::span<const uint8_t> bytes, bool dictionary, int32_t page,

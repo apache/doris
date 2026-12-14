@@ -20,7 +20,6 @@
 
 #pragma once
 
-#include <gen_cpp/PlanNodes_types.h>
 #include <glog/logging.h>
 #include <sys/types.h>
 
@@ -54,13 +53,9 @@
 class SipHash;
 
 namespace doris {
-template <TJoinOp::type JoinOpType>
-struct ProcessHashTableProbe;
-}
-
-namespace doris {
 class Arena;
 class ColumnSorter;
+struct ProcessHashTableProbeIndexes;
 } // namespace doris
 
 namespace doris {
@@ -76,9 +71,8 @@ class ColumnVector final : public COWHelper<IColumn, ColumnVector<T>> {
 private:
     using Self = ColumnVector;
     friend class COWHelper<IColumn, Self>;
-
-    template <TJoinOp::type JoinOpType>
-    friend struct doris::ProcessHashTableProbe;
+    // The hash join probe holds its index columns by value.
+    friend struct ProcessHashTableProbeIndexes;
 
     struct less;
     struct greater;
@@ -225,6 +219,8 @@ public:
     void update_hashes_with_value(uint64_t* __restrict hashes,
                                   const uint8_t* __restrict null_data) const override;
 
+    void update_equal_flags(EqualFlags& flags, const uint8_t* __restrict null_map) const override;
+
     size_t byte_size() const override { return data.size() * sizeof(data[0]); }
 
     size_t allocated_bytes() const override { return data.allocated_bytes(); }
@@ -358,16 +354,6 @@ public:
                           int direction, std::vector<uint8_t>& cmp_res,
                           uint8_t* __restrict filter) const override;
 
-    void erase(size_t start, size_t length) override {
-        if (start >= data.size() || length == 0) {
-            return;
-        }
-        length = std::min(length, data.size() - start);
-        size_t elements_to_move = data.size() - start - length;
-        memmove(data.data() + start, data.data() + start + length,
-                elements_to_move * sizeof(value_type));
-        data.resize(data.size() - length);
-    }
     size_t serialize_impl(char* pos, const size_t row) const override;
     size_t deserialize_impl(const char* pos) override;
     size_t serialize_size_at(size_t row) const override { return sizeof(value_type); }

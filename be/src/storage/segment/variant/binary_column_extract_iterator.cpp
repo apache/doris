@@ -21,8 +21,8 @@
 #include "core/column/column_string.h"
 #include "core/column/variant_column_utils.h"
 #include "core/custom_allocator.h"
+#include "core/value/variant/variant_storage_cell.h"
 #include "storage/segment/variant/v2/variant_column_reader.h"
-#include "storage/segment/variant/v2/variant_storage_cell.h"
 
 namespace doris::segment_v2 {
 
@@ -105,6 +105,8 @@ Status BinaryColumnExtractIterator::_fill_variant_v2_path(MutableColumnPtr& dst,
             return Status::Corruption("Invalid Variant sparse offsets [{}, {}) for {} cells", start,
                                       end, paths->size());
         }
+        // Readers binary-search by raw path bytes; a producer that violates the order is a bug.
+        DCHECK(is_variant_sparse_row_sorted(*paths, start, end));
         const size_t pos = find_variant_sparse_path_lower_bound(requested, *paths, start, end);
         // Prefix matches such as a.b belong to another physical path.
         if (pos < end && paths->get_data_at(pos) == requested) {

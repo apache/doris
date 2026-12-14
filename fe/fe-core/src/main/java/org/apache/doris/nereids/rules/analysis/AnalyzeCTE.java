@@ -31,6 +31,7 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
@@ -91,7 +92,17 @@ public class AnalyzeCTE extends OneAnalysisRuleFactory {
             ctx.cascadesContext.addPlanProcesses(outerCascadesCtx.getPlanProcesses());
             // should construct anchor from back to front, because the cte behind depends on the front
             for (int i = result.second.size() - 1; i >= 0; i--) {
-                root = new LogicalCTEAnchor<>(result.second.get(i).getCteId(), result.second.get(i), root);
+                LogicalCTEProducer<Plan> producer = result.second.get(i);
+                LogicalSubQueryAlias<?> alias = (LogicalSubQueryAlias<?>) producer.child();
+                // Sink binding may add a typed output while retaining every original CTE slot.
+                // Anchor the final producer so the new consumer mapping has a matching output.
+                // A later name can hide this binding after case folding; producer identity must retain its CTEId.
+                LogicalPlan finalPlan = result.first.getAnalyzedCTEPlan(producer.getCteId()).get();
+                if (finalPlan != alias) {
+                    producer = new LogicalCTEProducer<>(producer.getCteId(), finalPlan);
+                    ctx.cascadesContext.getStatementContext().setCteProducer(producer.getCteId(), producer);
+                }
+                root = new LogicalCTEAnchor<>(producer.getCteId(), producer, root);
             }
             return root;
         }).toRule(RuleType.ANALYZE_CTE);
@@ -216,8 +227,13 @@ public class AnalyzeCTE extends OneAnalysisRuleFactory {
         analyzedRecursiveChild = new LogicalRecursiveUnionProducer<>(aliasQuery.getAlias(),
                 forceOutputNullable(analyzedRecursiveChild, ImmutableList.of()));
 
-        // create LogicalRecursiveUnion
         LogicalUnion logicalUnion = (LogicalUnion) parsedCtePlan;
+        // The recursive UNION is replaced after its terms are analyzed separately, so
+        // the regular set-operation check never sees these deduplication keys.
+        if (logicalUnion.getQualifier() != Qualifier.ALL) {
+            anchorChildOutputs.forEach(CheckAnalysis::checkSpatialGroupingType);
+        }
+
         ImmutableList.Builder<NamedExpression> newOutputs = ImmutableList
                 .builderWithExpectedSize(anchorChildOutputs.size());
         for (Slot slot : anchorChildOutputs) {

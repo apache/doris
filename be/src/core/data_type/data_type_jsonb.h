@@ -17,8 +17,6 @@
 
 #pragma once
 
-#include <gen_cpp/Types_types.h>
-
 #include <cstddef>
 #include <cstdint>
 #include <memory>

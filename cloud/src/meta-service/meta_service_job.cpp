@@ -561,9 +561,8 @@ void MetaServiceImpl::start_tablet_job(::google::protobuf::RpcController* contro
     instance_id = get_instance_id(resource_mgr_, cloud_unique_id);
     if (instance_id.empty()) {
         code = MetaServiceCode::INVALID_ARGUMENT;
-        SS << "cannot find instance_id with cloud_unique_id="
-           << (cloud_unique_id.empty() ? "(empty)" : cloud_unique_id);
-        msg = ss.str();
+        msg = cloud_unique_id.empty() ? "cloud_unique_id is empty"
+                                      : "cannot find instance_id from cloud_unique_id";
         return;
     }
     RPC_RATE_LIMIT(start_tablet_job)
@@ -1023,7 +1022,8 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
                             FinishTabletJobResponse* response, TabletJobInfoPB& recorded_job,
                             std::string& instance_id, std::string& job_key, bool& need_commit,
                             std::string& use_version, bool is_versioned_read,
-                            bool is_versioned_write, TxnKv* txn_kv, ResourceManager* resource_mgr) {
+                            bool is_versioned_write, TxnKv* txn_kv, ResourceManager* resource_mgr,
+                            int64_t& compaction_recycle_rowset_kv_put_count) {
     //==========================================================================
     //                                check
     //==========================================================================
@@ -1349,6 +1349,7 @@ void process_compaction_job(MetaServiceCode& code, std::string& msg, std::string
         } else {
             auto recycle_val = recycle_rowset.SerializeAsString();
             txn->put(recycle_key, recycle_val);
+            ++compaction_recycle_rowset_kv_put_count;
             INSTANCE_LOG(INFO) << "put recycle rowset, tablet_id=" << tablet_id
                                << " key=" << hex(recycle_key);
         }
@@ -2219,11 +2220,13 @@ void _finish_tablet_job(const FinishTabletJobRequest* request, FinishTabletJobRe
                 delete_bitmap_lock_white_list->get_delete_bitmap_lock_version(instance_id);
         LOG(INFO) << "finish_tablet_job instance_id=" << instance_id
                   << " use_version=" << use_version;
+        int64_t compaction_recycle_rowset_kv_put_count = 0;
         if (!request->job().compaction().empty()) {
             // Process compaction commit
             process_compaction_job(code, msg, ss, txn, request, response, recorded_job, instance_id,
                                    job_key, need_commit, use_version, is_versioned_read,
-                                   is_versioned_write, txn_kv, resource_mgr);
+                                   is_versioned_write, txn_kv, resource_mgr,
+                                   compaction_recycle_rowset_kv_put_count);
         } else if (request->job().has_schema_change()) {
             // Process schema change commit
             process_schema_change_job(code, msg, ss, txn, request, response, recorded_job,
@@ -2261,6 +2264,10 @@ void _finish_tablet_job(const FinishTabletJobRequest* request, FinishTabletJobRe
             msg = ss.str();
             return;
         }
+        if (compaction_recycle_rowset_kv_put_count > 0) {
+            g_bvar_compaction_recycle_rowset_kv_put_total.put(
+                    {instance_id}, compaction_recycle_rowset_kv_put_count);
+        }
         break;
     }
 }
@@ -2274,9 +2281,8 @@ void MetaServiceImpl::finish_tablet_job(::google::protobuf::RpcController* contr
     instance_id = get_instance_id(resource_mgr_, cloud_unique_id);
     if (instance_id.empty()) {
         code = MetaServiceCode::INVALID_ARGUMENT;
-        SS << "cannot find instance_id with cloud_unique_id="
-           << (cloud_unique_id.empty() ? "(empty)" : cloud_unique_id);
-        msg = ss.str();
+        msg = cloud_unique_id.empty() ? "cloud_unique_id is empty"
+                                      : "cannot find instance_id from cloud_unique_id";
         LOG(INFO) << msg;
         return;
     }

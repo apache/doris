@@ -17,8 +17,14 @@
 
 #include "format/table/deletion_vector_reader.h"
 
+#include <algorithm>
 #include <limits>
+#include <utility>
 
+#include "format/encryption/aes_gcm_file_reader.h"
+#include "format/format_common.h"
+#include "gen_cpp/PlanNodes_types.h"
+#include "io/file_factory.h"
 #include "rapidjson/document.h"
 #include "rapidjson/stringbuffer.h"
 #include "runtime/runtime_state.h"
@@ -30,8 +36,6 @@ namespace {
 constexpr int64_t ICEBERG_DELETION_VECTOR_MIN_BYTES =
         static_cast<int64_t>(ICEBERG_DELETION_VECTOR_BLOB_OVERHEAD_BYTES);
 constexpr int64_t PAIMON_DELETION_VECTOR_MIN_BYTES = 8;
-constexpr int64_t PAIMON_LENGTH_PREFIX_BYTES = 4;
-
 enum class DeletionVectorSizeLimitStatus {
     DATA_QUALITY,
     NOT_SUPPORTED,
@@ -39,8 +43,7 @@ enum class DeletionVectorSizeLimitStatus {
 
 Status validate_deletion_vector_read_range(const char* description, int64_t offset, int64_t size,
                                            int64_t min_size, int64_t max_size,
-                                           DeletionVectorSizeLimitStatus size_limit_status,
-                                           size_t& bytes_read) {
+                                           DeletionVectorSizeLimitStatus size_limit_status) {
     if (offset < 0) {
         return Status::DataQualityError("{} offset must be non-negative: {}", description, offset);
     }
@@ -60,7 +63,6 @@ Status validate_deletion_vector_read_range(const char* description, int64_t offs
         return Status::DataQualityError("{} offset plus size overflows: offset {}, size {}",
                                         description, offset, size);
     }
-    bytes_read = static_cast<size_t>(size);
     return Status::OK();
 }
 
@@ -82,25 +84,17 @@ Status missing_file_as_error(Status status, const std::string& path) {
 
 Status validate_iceberg_deletion_vector_read_range(int64_t offset, int64_t size,
                                                    size_t& bytes_read) {
-    return validate_deletion_vector_read_range(
+    RETURN_IF_ERROR(validate_deletion_vector_read_range(
             "Iceberg deletion vector", offset, size, ICEBERG_DELETION_VECTOR_MIN_BYTES,
-            MAX_ICEBERG_DELETION_VECTOR_BYTES, DeletionVectorSizeLimitStatus::NOT_SUPPORTED,
-            bytes_read);
+            MAX_ICEBERG_DELETION_VECTOR_BYTES, DeletionVectorSizeLimitStatus::NOT_SUPPORTED));
+    bytes_read = static_cast<size_t>(size);
+    return Status::OK();
 }
 
-Status validate_paimon_deletion_vector_read_range(int64_t offset, int64_t length,
-                                                  size_t& bytes_read) {
-    if (length < 0) {
-        return Status::DataQualityError("Paimon deletion vector length must be non-negative: {}",
-                                        length);
-    }
-    if (length > std::numeric_limits<int64_t>::max() - PAIMON_LENGTH_PREFIX_BYTES) {
-        return Status::DataQualityError("Paimon deletion vector length overflows: {}", length);
-    }
+Status validate_paimon_deletion_vector_read_range(int64_t offset, int64_t size) {
     return validate_deletion_vector_read_range(
-            "Paimon deletion vector", offset, length + PAIMON_LENGTH_PREFIX_BYTES,
-            PAIMON_DELETION_VECTOR_MIN_BYTES, MAX_PAIMON_DELETION_VECTOR_BYTES,
-            DeletionVectorSizeLimitStatus::DATA_QUALITY, bytes_read);
+            "Paimon deletion vector", offset, size, PAIMON_DELETION_VECTOR_MIN_BYTES,
+            MAX_PAIMON_DELETION_VECTOR_BYTES, DeletionVectorSizeLimitStatus::DATA_QUALITY);
 }
 
 DeletionVectorReader::~DeletionVectorReader() {
@@ -149,22 +143,53 @@ Status DeletionVectorReader::open() {
 
     _init_system_properties();
     _init_file_description();
+    // A DV blob is an independent input, including when rewriting deletes to another backend.
+    FileFactory::resolve_file_location(_file_description.path, _system_properties.system_type,
+                                       _file_description.fs_name);
     RETURN_IF_ERROR(missing_file_as_error(_create_file_reader(), _desc.path));
 
-    const size_t file_size = _file_reader->size();
-    const size_t start_offset = static_cast<size_t>(_desc.start_offset);
-    const size_t range_size = static_cast<size_t>(_desc.size);
-    if (start_offset > file_size || range_size > file_size - start_offset) {
-        return Status::DataQualityError(
-                "Deletion vector range exceeds file size: path {}, offset {}, size {}, file size "
-                "{}",
-                _desc.path, _desc.start_offset, _desc.size, file_size);
+    if (_desc.encryption_info != nullptr) {
+        RETURN_IF_ERROR(_open_encryption());
     }
+    RETURN_IF_ERROR(validate_file_range(_desc.start_offset, _desc.size));
     _is_opened = true;
     return Status::OK();
 }
 
+Status DeletionVectorReader::validate_file_range(size_t offset, size_t size) const {
+    const size_t length = file_size();
+    if (offset > length || size > length - offset) {
+        return Status::DataQualityError(
+                "Deletion vector range exceeds file size: path {}, offset {}, size {}, file size "
+                "{}",
+                _desc.path, offset, size, length);
+    }
+    return Status::OK();
+}
+
+size_t DeletionVectorReader::file_size() const {
+    return _file_reader->size();
+}
+
 Status DeletionVectorReader::read_at(size_t offset, Slice result) {
+    RETURN_IF_ERROR(validate_file_range(offset, result.size));
+    return _read_fully(offset, result);
+}
+
+Status DeletionVectorReader::_open_encryption() {
+    // Avro and Puffin use the same AGS1 framing; keep authentication and bounded caching shared.
+    return AesGcmFileReader::create(_file_reader,
+                                    {.properties = _system_properties,
+                                     .file = _file_description,
+                                     .encryption = *_desc.encryption_info,
+                                     .state = _state,
+                                     .profile = _profile,
+                                     .cache = _cache,
+                                     .blocks_read_counter = "EncryptedDeletionVectorBlocksRead"},
+                                    _io_ctx, &_file_reader);
+}
+
+Status DeletionVectorReader::_read_fully(size_t offset, Slice result) {
     if (UNLIKELY(_parent_io_ctx && _parent_io_ctx->should_stop)) {
         return Status::EndOfFile("stop read.");
     }

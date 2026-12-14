@@ -25,8 +25,10 @@ import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.UserException;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mtmv.BaseColInfo;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.mtmv.MTMVPlanUtil;
@@ -34,6 +36,7 @@ import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mtmv.ivm.IvmDryRunLimit;
 import org.apache.doris.mtmv.ivm.IvmIncrRefreshManager;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
+import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
@@ -93,9 +96,21 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
         refreshMTMVInfo.analyze(ctx);
         if (dryRun) {
+            checkDryRunReadPrivilege(ctx);
             dryRunRefresh(ctx, executor);
         } else {
             Env.getCurrentEnv().getMtmvService().refreshMTMV(refreshMTMVInfo);
+        }
+    }
+
+    private void checkDryRunReadPrivilege(ConnectContext ctx) throws AnalysisException {
+        String db = refreshMTMVInfo.getMvName().getDb();
+        String tbl = refreshMTMVInfo.getMvName().getTbl();
+        if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx,
+                InternalCatalog.INTERNAL_CATALOG_NAME, db, tbl, PrivPredicate.SELECT)) {
+            String message = ErrorCode.ERR_TABLEACCESS_DENIED_ERROR.formatErrorMsg("SELECT",
+                    ctx.getQualifiedUser(), ctx.getRemoteIP(), db + ": " + tbl);
+            throw new AnalysisException(message);
         }
     }
 
@@ -234,7 +249,7 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
                 return createIvmIncrRefreshManager().buildInsertCommand(mtmv);
             case COMPLETE:
                 if (mtmv.isIvm()) {
-                    statementContext.setIvmRewriteContext(Optional.of(IvmRewriteContext.fullExplain(mtmv)));
+                    statementContext.setIvmRewriteContext(Optional.of(IvmRewriteContext.completeExplain(mtmv)));
                 }
                 statementContext.setExcludedTriggerTables(mtmv.getExcludedTriggerTables());
                 return UpdateMvByPartitionCommand.from(

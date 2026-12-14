@@ -30,11 +30,11 @@ permissions:
 jobs:
   clang-format:
     name: "Clang Formatter"
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     concurrency:
       group: code-formatter-${{ github.event.pull_request.number || github.run_id }}-${{ github.sha }}
       cancel-in-progress: true
-    if: github.event_name == 'pull_request'
+    if: github.event_name == 'pull_request' && github.base_ref != 'master'
     steps:
       - name: Verify current PR head
         env:

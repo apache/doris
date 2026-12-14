@@ -49,6 +49,7 @@
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_meta_manager.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/uid_util.h"
@@ -63,7 +64,7 @@ namespace doris {
 class TabletMgrTest : public testing::Test {
 public:
     virtual void SetUp() {
-        _engine_data_path = "./be/test/storage/test_data/converter_test_data/tmp";
+        _engine_data_path = "./ut_dir/tablet_mgr_test";
         auto st = io::global_local_filesystem()->delete_directory(_engine_data_path);
         ASSERT_TRUE(st.ok()) << st;
         st = io::global_local_filesystem()->create_directory(_engine_data_path);
@@ -71,9 +72,6 @@ public:
         EXPECT_TRUE(
                 io::global_local_filesystem()->create_directory(_engine_data_path + "/meta").ok());
 
-        config::tablet_map_shard_size = 1;
-        config::txn_map_shard_size = 1;
-        config::txn_shard_size = 1;
         EngineOptions options;
         // won't open engine, options.path is needless
         options.backend_uid = UniqueId::gen_uid();
@@ -90,7 +88,6 @@ public:
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_engine_data_path).ok());
         ExecEnv::GetInstance()->set_storage_engine(nullptr);
         _tablet_mgr = nullptr;
-        config::compaction_num_per_round = 1;
     }
 
     TabletSharedPtr create_compaction_tablet(
@@ -183,6 +180,13 @@ private:
     std::string _engine_data_path;
     TabletManager* _tablet_mgr = nullptr;
 };
+
+// The engine SetUp() builds reads the shard sizes.
+DORIS_TEST_SUITE_CONFIG(TabletMgrTest) {
+    config::tablet_map_shard_size = 1;
+    config::txn_map_shard_size = 1;
+    config::txn_shard_size = 1;
+}
 
 TEST_F(TabletMgrTest, CreateTablet) {
     TColumnType col_type;
@@ -647,9 +651,7 @@ TEST_F(TabletMgrTest, FindBestTabletsIgnoresUnsuitablePolicyScore) {
     ASSERT_TRUE(tablet != nullptr);
     ASSERT_GT(tablet->calc_compaction_score(CompactionType::CUMULATIVE_COMPACTION), 5);
 
-    bool old_enable_debug_points = config::enable_debug_points;
-    config::enable_debug_points = true;
-    Defer restore_debug_points([&] { config::enable_debug_points = old_enable_debug_points; });
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add("Tablet._calc_cumulative_compaction_score.return");
     Defer clear_debug_point([] { DebugPoints::instance()->clear(); });
 
@@ -729,10 +731,13 @@ TEST_F(TabletMgrTest, GenerateCompactionTasksDoesNotUpdateMetricWhenNoDirScanned
 }
 
 TEST_F(TabletMgrTest, GenerateCompactionTasksAggregatesScoreWhenNoSlot) {
+    // Two executing compactions fill the disk's slots: two is the fewest slots a disk can have.
     auto dummy = create_compaction_tablet(53000, 5, CUMULATIVE_SIZE_BASED_POLICY);
+    auto dummy2 = create_compaction_tablet(53003, 5, CUMULATIVE_SIZE_BASED_POLICY);
     auto size_based = create_compaction_tablet(53001, 8, CUMULATIVE_SIZE_BASED_POLICY);
     auto time_series = create_compaction_tablet(53002, 12, CUMULATIVE_TIME_SERIES_POLICY);
     ASSERT_TRUE(dummy != nullptr);
+    ASSERT_TRUE(dummy2 != nullptr);
     ASSERT_TRUE(size_based != nullptr);
     ASSERT_TRUE(time_series != nullptr);
 
@@ -740,18 +745,13 @@ TEST_F(TabletMgrTest, GenerateCompactionTasksAggregatesScoreWhenNoSlot) {
     auto& registry = k_engine->compaction_submit_registry_for_test();
     registry.reset(data_dirs);
     Defer reset_registry([&] { registry.reset(data_dirs); });
-    dummy->compaction_stage = CompactionStage::EXECUTING;
-    ASSERT_FALSE(registry.insert(dummy, CompactionType::CUMULATIVE_COMPACTION));
+    for (const auto& executing : {dummy, dummy2}) {
+        executing->compaction_stage = CompactionStage::EXECUTING;
+        ASSERT_FALSE(registry.insert(executing, CompactionType::CUMULATIVE_COMPACTION));
+    }
 
-    int32_t old_compaction_task_num_per_disk = config::compaction_task_num_per_disk;
-    config::compaction_task_num_per_disk = 1;
-    Defer restore_config(
-            [&] { config::compaction_task_num_per_disk = old_compaction_task_num_per_disk; });
-    bool old_enable_compaction_priority_scheduling = config::enable_compaction_priority_scheduling;
-    config::enable_compaction_priority_scheduling = false;
-    Defer restore_priority_scheduling([&] {
-        config::enable_compaction_priority_scheduling = old_enable_compaction_priority_scheduling;
-    });
+    test::set_config(config::compaction_task_num_per_disk, 2);
+    test::set_config(config::enable_compaction_priority_scheduling, false);
 
     auto* metrics = DorisMetrics::instance();
     metrics->tablet_cumulative_max_compaction_score->set_value(0);
@@ -768,7 +768,7 @@ TEST_F(TabletMgrTest, GenerateCompactionTasksAggregatesScoreWhenNoSlot) {
 }
 
 TEST_F(TabletMgrTest, GenerateCompactionTasksDoesNotLowerPolicyScoreWhenDirFull) {
-    std::string full_dir_path = "./be/test/storage/test_data/converter_test_data/tmp_full";
+    std::string full_dir_path = "./ut_dir/tablet_mgr_test_full";
     ASSERT_TRUE(io::global_local_filesystem()->delete_directory(full_dir_path).ok());
     ASSERT_TRUE(io::global_local_filesystem()->create_directory(full_dir_path).ok());
     ASSERT_TRUE(io::global_local_filesystem()->create_directory(full_dir_path + "/meta").ok());

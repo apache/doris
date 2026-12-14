@@ -21,7 +21,13 @@
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 
+#include <atomic>
+#include <thread>
+#include <vector>
+
 #include "gtest/gtest_pred_impl.h"
+#include "testutil/test_config.h"
+#include "util/countdown_latch.h"
 #include "util/debug_points.h"
 
 namespace doris {
@@ -33,15 +39,15 @@ public:
     ScopedEmptyStackTraceFault()
             : _enable_debug_points(config::enable_debug_points),
               _enable_stacktrace(config::enable_stacktrace) {
-        config::enable_debug_points = true;
-        config::enable_stacktrace = true;
+        test::set_config(config::enable_debug_points, true);
+        test::set_config(config::enable_stacktrace, true);
         DebugPoints::instance()->add("StackTrace::tryCapture.empty_trace");
     }
 
     ~ScopedEmptyStackTraceFault() {
         DebugPoints::instance()->remove("StackTrace::tryCapture.empty_trace");
-        config::enable_stacktrace = _enable_stacktrace;
-        config::enable_debug_points = _enable_debug_points;
+        test::set_config(config::enable_stacktrace, _enable_stacktrace);
+        test::set_config(config::enable_debug_points, _enable_debug_points);
     }
 
 private:
@@ -155,6 +161,80 @@ TEST_F(StatusTest /*unused*/, Format /*unused*/) {
     // status == error
     Status st_error = Status::InternalError("123");
     EXPECT_TRUE(fmt::format("{}", st_error).compare(fmt::format("{}", st_error.to_string())) == 0);
+}
+
+TEST_F(StatusTest, AtomicStatusConditionalReplacement) {
+    AtomicStatus status;
+    const auto lock_error = Status::Error<ErrorCode::DELETE_BITMAP_LOCK_ERROR, false>("lock error");
+    const auto io_error = Status::IOError<false>("read failed");
+    ASSERT_TRUE(status.update(lock_error));
+    // Existing update() must still keep the first error.
+    EXPECT_FALSE(status.update(io_error));
+    EXPECT_FALSE(status.update(Status::OK()));
+
+    int calls = 0;
+    auto replace_lock_error = [&](const Status& current, const Status& incoming) {
+        ++calls;
+        EXPECT_EQ(current.code(), lock_error.code());
+        EXPECT_EQ(current.msg(), lock_error.msg());
+        // Use both arguments: only an IO error may replace this lock error.
+        return current.is<ErrorCode::DELETE_BITMAP_LOCK_ERROR>() &&
+               incoming.is<ErrorCode::IO_ERROR>() && incoming.msg() == io_error.msg();
+    };
+    EXPECT_FALSE(status.update_if(Status::InternalError<false>("rejected"), replace_lock_error));
+    EXPECT_EQ(status.status().msg(), lock_error.msg());
+    EXPECT_FALSE(status.ok());
+    EXPECT_TRUE(status.update_if(io_error, replace_lock_error));
+    EXPECT_EQ(calls, 2);
+    EXPECT_EQ(status.status().code(), io_error.code());
+    EXPECT_EQ(status.status().msg(), io_error.msg());
+}
+
+TEST_F(StatusTest, AtomicStatusLatestResultCanRecover) {
+    AtomicStatus status;
+    auto replace = [](const Status&, const Status&) { return true; };
+    const auto memory_error = Status::MemoryLimitExceeded("compaction memory limit");
+    ASSERT_TRUE(status.update_if(memory_error, replace));
+    EXPECT_FALSE(status.ok());
+    EXPECT_EQ(status.status().msg(), memory_error.msg());
+
+    // Compaction success must clear both the error code and its diagnostic message.
+    ASSERT_TRUE(status.update_if(Status::OK(), replace));
+    EXPECT_TRUE(status.ok());
+    EXPECT_TRUE(status.status().ok());
+    EXPECT_TRUE(status.status().msg().empty());
+    EXPECT_TRUE(status.update(Status::IOError<false>("next failure")));
+    EXPECT_FALSE(status.ok());
+    EXPECT_EQ(status.status().msg(), "next failure");
+}
+
+TEST_F(StatusTest, AtomicStatusConcurrentConditionalReplacement) {
+    AtomicStatus status;
+    CountDownLatch start(1);
+    std::atomic<int> winners {0};
+    std::atomic<int> checks {0};
+    std::vector<std::thread> threads;
+    for (int i = 0; i < 8; ++i) {
+        threads.emplace_back([&, i] {
+            const auto error = Status::IOError<false>("failure {}", i);
+            start.wait();
+            if (status.update_if(error, [&](const Status& current, const Status& incoming) {
+                    ++checks;
+                    return current.ok() && !incoming.ok();
+                })) {
+                ++winners;
+            }
+        });
+    }
+    start.count_down();
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    // Each condition runs, but only one can observe OK and replace it.
+    EXPECT_EQ(checks.load(), 8);
+    EXPECT_EQ(winners.load(), 1);
+    EXPECT_FALSE(status.ok());
+    EXPECT_TRUE(status.status().is<ErrorCode::IO_ERROR>());
 }
 
 } // namespace doris

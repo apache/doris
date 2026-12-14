@@ -41,9 +41,9 @@ public class TopNArray extends NullableAggregateFunction
 
     public static final List<FunctionSignature> SIGNATURES = ImmutableList.of(
             FunctionSignature.ret(ArrayType.of(new FollowToAnyDataType(0)))
-                    .args(new AnyDataType(0), IntegerType.INSTANCE),
+                    .args(AnyDataType.ordering(0), IntegerType.INSTANCE),
             FunctionSignature.ret(ArrayType.of(new FollowToAnyDataType(0)))
-                    .args(new AnyDataType(0), IntegerType.INSTANCE, IntegerType.INSTANCE)
+                    .args(AnyDataType.ordering(0), IntegerType.INSTANCE, IntegerType.INSTANCE)
     );
 
     /**
@@ -89,6 +89,9 @@ public class TopNArray extends NullableAggregateFunction
 
     @Override
     public void checkLegalityBeforeTypeCoercion() {
+        if (getArgumentType(0).toCatalogDataType().typeContainsSpatialType()) {
+            throw new AnalysisException("topn_array does not support spatial arguments");
+        }
         if (!getArgument(1).isConstant()) {
             throw new AnalysisException(
                     "topn_array requires second parameter must be a constant: "

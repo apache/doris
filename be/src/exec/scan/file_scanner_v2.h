@@ -34,7 +34,7 @@
 #include "exec/scan/split_source_connector.h"
 #include "exprs/vexpr_fwd.h"
 #include "format_v2/column_mapper.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/itable_reader.h"
 #include "gen_cpp/Descriptors_types.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "io/io_common.h"
@@ -64,11 +64,20 @@ public:
         int64_t scan_bytes_from_remote_storage = 0;
     };
 
+    struct FileReaderProfileDeltas {
+        int64_t read_bytes = 0;
+        int64_t read_calls = 0;
+        int64_t read_time_ns = 0;
+    };
+
+    enum class IgnoredSplitStatus { NONE, NOT_FOUND, EMPTY };
+
     enum class UncachedReaderBytesStorage { LOCAL, REMOTE, NONE };
 
+    static bool can_refine_source_split(const TFileRangeDesc& range);
 #ifdef BE_TEST
     FileScannerV2(RuntimeState* state, RuntimeProfile* profile,
-                  std::unique_ptr<format::TableReader> table_reader);
+                  std::unique_ptr<format::ITableReader> table_reader);
     static Status TEST_to_file_format(TFileFormatType::type format_type,
                                       format::FileFormat* file_format);
     static bool TEST_is_partition_slot(const TFileScanSlotInfo& slot_info,
@@ -86,6 +95,27 @@ public:
             int64_t* last_bytes_read_from_remote);
     static void TEST_report_file_cache_profile(
             RuntimeProfile* profile, const io::FileCacheStatistics& file_cache_statistics);
+    static int64_t TEST_cumulative_profile_delta(int64_t current, int64_t* reported) {
+        return _cumulative_profile_delta(current, reported);
+    }
+    static FileReaderProfileDeltas TEST_collect_file_reader_profile_deltas(
+            const io::FileReaderStats& stats, int64_t* reported_bytes, int64_t* reported_calls,
+            int64_t* reported_time) {
+        return _collect_file_reader_profile_deltas(stats, reported_bytes, reported_calls,
+                                                   reported_time);
+    }
+    static IgnoredSplitStatus TEST_classify_ignored_split_status(const Status& status,
+                                                                 bool ignore_not_found,
+                                                                 bool stopped) {
+        return _classify_ignored_split_status(status, ignore_not_found, stopped);
+    }
+    static bool TEST_can_refine_source_split(const TFileRangeDesc& range) {
+        return can_refine_source_split(range);
+    }
+    static bool TEST_should_refine_source_split(const TFileRangeDesc& range,
+                                                int constructed_scanners) {
+        return _should_refine_source_split(range, constructed_scanners);
+    }
     static bool TEST_should_skip_not_found(const Status& status, bool ignore_not_found);
     static bool TEST_should_skip_empty(const Status& status, bool stopped);
 
@@ -94,9 +124,13 @@ public:
         return _contextualize_output_filter_status(std::move(status), format_type);
     }
     static bool TEST_should_run_adaptive_batch_size(bool predictor_initialized,
-                                                    bool current_split_uses_metadata_count) {
+                                                    bool current_split_uses_aggregate_pushdown) {
         return _should_run_adaptive_batch_size(predictor_initialized,
-                                               current_split_uses_metadata_count);
+                                               current_split_uses_aggregate_pushdown);
+    }
+    static void TEST_update_file_counter(RuntimeProfile::Counter* counter,
+                                         const FileScanSplit& split) {
+        _update_file_counter(counter, split);
     }
 #endif
 
@@ -141,19 +175,29 @@ private:
                                  Block* result_block, int64_t* init_reader_ms,
                                  int64_t* get_block_ms);
     Status _get_next_scan_range(bool* has_next);
+    Status _retire_current_source_split(std::vector<FileScanSplit> generated_splits = {});
+    Status _complete_current_split();
     TFileFormatType::type _get_current_format_type() const;
     Status _init_io_ctx();
     Status _init_expr_ctxes();
     Status _prepare_next_split(bool* eos);
     Status _init_table_reader(const TFileRangeDesc& range);
     Status _create_table_reader_for_format(const TFileRangeDesc& range,
-                                           std::unique_ptr<format::TableReader>* reader) const;
+                                           std::unique_ptr<format::ITableReader>* reader) const;
     Status _prepare_table_reader_split(const TFileRangeDesc& range,
                                        std::map<std::string, Field> partition_values);
     static bool _should_skip_not_found(const Status& status, bool ignore_not_found);
     static bool _should_skip_empty(const Status& status, bool stopped);
+    static IgnoredSplitStatus _classify_ignored_split_status(const Status& status,
+                                                             bool ignore_not_found, bool stopped);
     static Status _contextualize_output_filter_status(Status status,
                                                       TFileFormatType::type format_type);
+    static bool _should_refine_source_split(const TFileRangeDesc& range, int constructed_scanners);
+    static int64_t _cumulative_profile_delta(int64_t current, int64_t* reported);
+    static void _update_file_counter(RuntimeProfile::Counter* counter, const FileScanSplit& split);
+    static FileReaderProfileDeltas _collect_file_reader_profile_deltas(
+            const io::FileReaderStats& stats, int64_t* reported_bytes, int64_t* reported_calls,
+            int64_t* reported_time);
     bool _should_enable_file_meta_cache() const;
     std::optional<format::GlobalRowIdContext> _create_global_rowid_context(
             const TFileRangeDesc& range) const;
@@ -161,10 +205,10 @@ private:
                                       std::map<std::string, Field>* partition_values) const;
     Status _parse_partition_value(const SlotDescriptor* slot_desc, const std::string& value,
                                   bool is_null, Field* field) const;
-    Status _build_projected_columns(const format::TableReader& table_reader);
+    Status _build_projected_columns(const format::ITableReader& table_reader);
     Status _build_default_expr(const TFileScanSlotInfo& slot_info, VExprContextSPtr* ctx) const;
     static format::ColumnDefinition _build_table_column(const SlotDescriptor* slot_desc);
-    Status _build_table_conjuncts(VExprContextSPtrs* conjuncts) const;
+    Status _build_table_conjuncts(VExprContextSPtrs* conjuncts);
     static Status _to_file_format(TFileFormatType::type format_type,
                                   format::FileFormat* file_format);
     void _reset_adaptive_batch_size_state();
@@ -172,7 +216,7 @@ private:
     bool _should_enable_adaptive_batch_size(TFileFormatType::type format_type) const;
     bool _should_run_adaptive_batch_size() const;
     static bool _should_run_adaptive_batch_size(bool predictor_initialized,
-                                                bool current_split_uses_metadata_count);
+                                                bool current_split_uses_aggregate_pushdown);
     size_t _predict_reader_batch_rows();
     void _update_adaptive_batch_size(const Block& block);
     static RealtimeCounterDeltas _collect_realtime_counter_deltas(
@@ -197,9 +241,12 @@ private:
     bool _first_scan_range = false;
     bool _has_prepared_split = false;
     int _table_reader_rf_num = 0;
+    int _predicate_snapshot_rf_num = -1;
+    std::shared_ptr<const format::PredicateSnapshot> _predicate_snapshot;
     TFileRangeDesc _current_range;
+    FileScanSplit _current_split;
 
-    std::unique_ptr<format::TableReader> _table_reader;
+    std::unique_ptr<format::ITableReader> _table_reader;
     std::vector<format::ColumnDefinition> _projected_columns;
     bool _has_variant_projection = false;
     // File formats without embedded schema, such as CSV, still need the FE slot descriptors in
@@ -216,7 +263,8 @@ private:
     std::unique_ptr<io::FileReaderStats> _file_reader_stats;
     std::shared_ptr<io::IOContext> _io_ctx;
     ShardedKVCache* _kv_cache = nullptr;
-    format::parquet::ParquetProfileCache* _parquet_profile_cache = nullptr;
+    std::shared_ptr<const format::FileReaderServices> _file_reader_services;
+    int _constructed_scanners = 1;
 
     RuntimeProfile::Counter* _scanner_total_timer = nullptr;
     RuntimeProfile::Counter* _init_timer = nullptr;
@@ -246,6 +294,9 @@ private:
     int64_t _last_bytes_read_from_local = 0;
     int64_t _last_bytes_read_from_remote = 0;
     int64_t _reported_io_read_time = 0;
+    int64_t _reported_file_read_bytes = 0;
+    int64_t _reported_file_read_calls = 0;
+    int64_t _reported_file_read_time = 0;
 };
 
 } // namespace doris

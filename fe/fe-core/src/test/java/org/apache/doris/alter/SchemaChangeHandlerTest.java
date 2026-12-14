@@ -33,6 +33,7 @@ import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.info.ColumnPosition;
 import org.apache.doris.catalog.info.IndexType;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.Pair;
@@ -59,6 +60,7 @@ import org.apache.logging.log4j.Logger;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedConstruction;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.lang.reflect.Method;
@@ -183,6 +185,110 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
             Assertions.assertTrue(e.getMessage().contains(expectedErrorMsg),
                     "Actual error: " + e.getMessage() + "\nExpected: " + expectedErrorMsg);
         }
+    }
+
+    @Test
+    public void testAddPathIndexBesideValuesIndex() throws Exception {
+        createTable("CREATE TABLE test.values_add_path (id INT, v VARIANT, "
+                + "INDEX root_idx(v) USING INVERTED PROPERTIES("
+                + "'variant_index_scope'='values','parser'='english')) "
+                + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                + "PROPERTIES('replication_num'='1','inverted_index_storage_format'='SNII')");
+        alterTable("ALTER TABLE test.values_add_path ADD INDEX path_idx(v) USING INVERTED "
+                + "PROPERTIES('parser'='english')", connectContext);
+        waitAlterJobDone(Env.getCurrentEnv().getSchemaChangeHandler().getAlterJobsV2());
+        jobSize++;
+        expectException("ALTER TABLE test.values_add_path ADD INDEX duplicate_path(v) USING INVERTED "
+                + "PROPERTIES('parser'='english')", "same analyzer selector");
+    }
+
+    @Test
+    public void testValuesIndexDdlRestrictions() throws Exception {
+        boolean enableAddIndexForNewData = connectContext.getSessionVariable().isEnableAddIndexForNewData();
+        connectContext.getSessionVariable().setEnableAddIndexForNewData(true);
+        try {
+            String ddl = "CREATE TABLE test.values_ddl (id INT, v VARIANT, "
+                    + "INDEX values_idx(v) USING INVERTED PROPERTIES "
+                    + "('variant_index_scope'='values','parser'='unicode')%s) "
+                    + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                    + "PROPERTIES('replication_num'='1','inverted_index_storage_format'='SNII')";
+            createTable(String.format(ddl, ""));
+            for (Map.Entry<String, String> rejected : Map.of(
+                    "ALTER TABLE test.values_ddl ADD INDEX another_values(v) USING INVERTED "
+                            + "PROPERTIES('variant_index_scope'='values','parser'='english')", "only one values index",
+                    "CREATE INDEX added_values ON test.values_ddl(v) USING INVERTED "
+                            + "PROPERTIES('variant_index_scope'='values','parser'='english')", "only one values index",
+                    "BUILD INDEX values_idx ON test.values_ddl", "BUILD INDEX is not supported on a table with"
+                            + " a VARIANT values index").entrySet()) {
+                Exception error = Assertions.assertThrows(Exception.class, () -> executeNereidsSql(rejected.getKey()));
+                Assertions.assertTrue(error.getMessage().contains(rejected.getValue()), error.getMessage());
+            }
+            try (MockedStatic<Config> config = Mockito.mockStatic(Config.class, Mockito.CALLS_REAL_METHODS)) {
+                config.when(Config::isCloudMode).thenReturn(true);
+                Exception error = Assertions.assertThrows(Exception.class,
+                        () -> executeNereidsSql("BUILD INDEX ON test.values_ddl"));
+                Assertions.assertTrue(error.getMessage().contains("BUILD INDEX is not supported on a table with"
+                                + " a VARIANT values index"),
+                        error.getMessage());
+            }
+            Exception duplicate = Assertions.assertThrows(Exception.class,
+                    () -> createTable(String.format(ddl.replace("values_ddl", "duplicate_values_ddl"),
+                            ", INDEX duplicate_idx(v) USING INVERTED PROPERTIES "
+                                    + "('variant_index_scope'='values','parser'='english')")));
+            Assertions.assertTrue(duplicate.getMessage().contains("VARIANT column supports only one values index"),
+                    duplicate.getMessage());
+        } finally {
+            connectContext.getSessionVariable().setEnableAddIndexForNewData(enableAddIndexForNewData);
+        }
+    }
+
+    @Test
+    public void testValuesIndexRejectsBuildOfAnotherIndex() throws Exception {
+        createTable("CREATE TABLE test.values_build (id INT,v VARIANT,s STRING,n INT, "
+                + "INDEX values_idx(v) USING INVERTED PROPERTIES('variant_index_scope'='values','parser'='english'),"
+                + "INDEX n_idx(n) USING INVERTED) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                + "PROPERTIES('replication_num'='1','inverted_index_storage_format'='SNII')");
+        alterTable("ALTER TABLE test.values_build ADD INDEX s_idx(s) USING INVERTED "
+                + "PROPERTIES('parser'='english')", connectContext);
+        waitAlterJobDone(Env.getCurrentEnv().getSchemaChangeHandler().getAlterJobsV2());
+        jobSize++;
+        Exception local = Assertions.assertThrows(Exception.class,
+                () -> executeNereidsSql("BUILD INDEX s_idx ON test.values_build"));
+        Assertions.assertTrue(local.getMessage().contains(
+                "BUILD INDEX is not supported on a table with a VARIANT values index"), local.getMessage());
+        try (MockedStatic<Config> config = Mockito.mockStatic(Config.class, Mockito.CALLS_REAL_METHODS)) {
+            config.when(Config::isCloudMode).thenReturn(true);
+            Exception cloud = Assertions.assertThrows(Exception.class,
+                    () -> executeNereidsSql("BUILD INDEX ON test.values_build"));
+            Assertions.assertTrue(cloud.getMessage().contains(
+                    "BUILD INDEX is not supported on a table with a VARIANT values index"), cloud.getMessage());
+        }
+    }
+
+    @Test
+    public void testDropIndexOnPartitionRejectsVariantColumnIndexes() throws Exception {
+        createTable("CREATE TABLE test.variant_partition_drop (id INT, v VARIANT<MATCH_NAME 'a':STRING>, s STRING, "
+                + "INDEX v_idx(v) USING INVERTED, "
+                + "INDEX a_idx(v) USING INVERTED PROPERTIES('field_pattern'='a', 'parser'='english'), "
+                + "INDEX s_idx(s) USING INVERTED) "
+                + "DUPLICATE KEY(id) PARTITION BY RANGE(id) "
+                + "(PARTITION p1 VALUES LESS THAN (10), PARTITION p2 VALUES LESS THAN (MAXVALUE)) "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrMetaException("test")
+                .getTableOrMetaException("variant_partition_drop", Table.TableType.OLAP);
+        for (String indexName : List.of("v_idx", "a_idx")) {
+            Exception error = Assertions.assertThrows(Exception.class, () -> executeNereidsSql(
+                    "DROP INDEX " + indexName + " ON test.variant_partition_drop PARTITION (p1)"));
+            Assertions.assertTrue(error.getMessage().contains("DROP INDEX ON PARTITION is not supported for index "
+                    + indexName + " on VARIANT column v"), error.getMessage());
+        }
+        Assertions.assertTrue(Env.getCurrentEnv().getSchemaChangeHandler().getIndexChangeJobs().values().stream()
+                .noneMatch(job -> job.getTableId() == table.getId()));
+        // An index on a non-VARIANT column of the same table can still be dropped from a partition.
+        executeNereidsSql("DROP INDEX s_idx ON test.variant_partition_drop PARTITION (p1)");
+        Assertions.assertTrue(Env.getCurrentEnv().getSchemaChangeHandler().getIndexChangeJobs().values().stream()
+                .anyMatch(job -> job.getTableId() == table.getId()));
+        Assertions.assertEquals(3, table.getIndexes().size());
     }
 
     @Test
@@ -1323,7 +1429,9 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         IndexChangeJob job = new IndexChangeJob(jobId, db.getId(), tbl.getId(), tbl.getName(), 1000L, 0,
                 Lists.newArrayList(), Lists.newArrayList());
         job.setOriginIndexId(tbl.getBaseIndexId());
-        job.setPartitionName(tbl.getPartitionNames().iterator().next());
+        String partitionName = tbl.getPartitionNames().iterator().next();
+        job.setPartitionId(tbl.getPartition(partitionName).getId());
+        job.setPartitionName(partitionName);
         job.setAlterInvertedIndexInfo(true, Lists.newArrayList(index));
         handler.getIndexChangeJobs().put(jobId, job);
         try {
@@ -1413,6 +1521,7 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         IndexChangeJob job = new IndexChangeJob(jobId, db.getId(), tbl.getId(), tbl.getName(), 1000L, 0,
                 Lists.newArrayList(), Lists.newArrayList());
         job.setOriginIndexId(tbl.getBaseIndexId());
+        job.setPartitionId(tbl.getPartition("p1").getId());
         job.setPartitionName("p1");
         job.setAlterInvertedIndexInfo(false, Lists.newArrayList(index));
         handler.getIndexChangeJobs().put(jobId, job);
@@ -1431,6 +1540,54 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
             alterTable("ALTER TABLE test." + tableName + " DROP INDEX idx_v1", connectContext);
             jobSize++;
             Assertions.assertTrue(tbl.getIndexes().stream().noneMatch(idx -> idx.getIndexName().equals("idx_v1")));
+        } finally {
+            handler.getIndexChangeJobs().remove(jobId);
+        }
+    }
+
+    @Test
+    public void testIndexChangeConflictFollowsRenamedPartition() throws Exception {
+        String tableName = "sc_index_change_renamed_partition";
+        dropTable("test." + tableName, false);
+        createTable("CREATE TABLE test." + tableName + " (\n"
+                + "k1 INT,\n"
+                + "v1 STRING,\n"
+                + "INDEX idx_v1 (v1) USING INVERTED\n"
+                + ") ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1)\n"
+                + "PARTITION BY RANGE(k1) (PARTITION p1 VALUES LESS THAN (\"10\"),"
+                + " PARTITION p2 VALUES LESS THAN (\"20\"))\n"
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable tbl = (OlapTable) db.getTableOrMetaException(tableName, Table.TableType.OLAP);
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        Index index = tbl.getIndexes().stream()
+                .filter(idx -> idx.getIndexName().equals("idx_v1"))
+                .findFirst().get();
+
+        // An unfinished BUILD INDEX idx_v1 on p1 keeps the partition name it was created with.
+        long jobId = Env.getCurrentEnv().getNextId();
+        IndexChangeJob job = new IndexChangeJob(jobId, db.getId(), tbl.getId(), tbl.getName(), 1000L, 0,
+                Lists.newArrayList(), Lists.newArrayList());
+        job.setOriginIndexId(tbl.getBaseIndexId());
+        job.setPartitionId(tbl.getPartition("p1").getId());
+        job.setPartitionName("p1");
+        job.setAlterInvertedIndexInfo(false, Lists.newArrayList(index));
+        handler.getIndexChangeJobs().put(jobId, job);
+        try {
+            alterTable("ALTER TABLE test." + tableName + " RENAME PARTITION p1 p1_renamed", connectContext);
+            String[][] clauseAndError = {
+                    {"DROP INDEX idx_v1 PARTITION (p1_renamed)", "has been built specified index"},
+                    {"DROP INDEX idx_v1", "has an unfinished index change job"}};
+            for (String[] ce : clauseAndError) {
+                String sql = "ALTER TABLE test." + tableName + " " + ce[0];
+                Exception e = Assertions.assertThrows(Exception.class, () -> alterTable(sql, connectContext));
+                Assertions.assertTrue(e.getMessage().contains(ce[1]), e.getMessage());
+                Assertions.assertTrue(e.getMessage().contains("p1_renamed"), e.getMessage());
+            }
+            Assertions.assertTrue(tbl.getIndexes().stream().anyMatch(idx -> idx.getIndexName().equals("idx_v1")));
         } finally {
             handler.getIndexChangeJobs().remove(jobId);
         }
@@ -1484,6 +1641,41 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
         Assertions.assertEquals(indexChangeJobCount + 1, handler.getIndexChangeJobs().size());
         Assertions.assertEquals(Lists.newArrayList("idx_v1", "idx_v2"),
                 tbl.getIndexes().stream().map(Index::getIndexName).collect(Collectors.toList()));
+    }
+
+    @Test
+    public void testIndexJobStatementsRejectedWhenLightIndexChangeDisabled() throws Exception {
+        String tableName = "sc_index_job_light_change_off";
+        dropTable("test." + tableName, false);
+        createTable("CREATE TABLE test." + tableName + " (\n"
+                + "k1 INT,\n"
+                + "v1 STRING,\n"
+                + "INDEX idx_v1 (v1) USING INVERTED\n"
+                + ") ENGINE=OLAP\n"
+                + "DUPLICATE KEY(k1)\n"
+                + "PARTITION BY RANGE(k1) (PARTITION p1 VALUES LESS THAN (\"10\"),"
+                + " PARTITION p2 VALUES LESS THAN (\"20\"))\n"
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1', 'light_schema_change' = 'true');");
+
+        SchemaChangeHandler handler = Env.getCurrentEnv().getSchemaChangeHandler();
+        int indexChangeJobCount = handler.getIndexChangeJobs().size();
+        boolean enableLightIndexChange = Config.enable_light_index_change;
+        Config.enable_light_index_change = false;
+        try {
+            // These statements only run as index change jobs, so they must fail instead of returning OK.
+            for (String sql : Lists.newArrayList(
+                    "BUILD INDEX idx_v1 ON test." + tableName,
+                    "BUILD INDEX idx_v1 ON test." + tableName + " PARTITION (p1)",
+                    "ALTER TABLE test." + tableName + " DROP INDEX idx_v1 PARTITION (p1)")) {
+                Exception e = Assertions.assertThrows(Exception.class, () -> executeNereidsSql(sql), sql);
+                Assertions.assertTrue(e.getMessage().contains("require enable_light_index_change=true"),
+                        e.getMessage());
+            }
+        } finally {
+            Config.enable_light_index_change = enableLightIndexChange;
+        }
+        Assertions.assertEquals(indexChangeJobCount, handler.getIndexChangeJobs().size());
     }
 
     @Test

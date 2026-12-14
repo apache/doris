@@ -166,6 +166,9 @@ struct PartialBlockWritebackManager::Task {
 
         TEST_SYNC_POINT("PartialBlockWritebackManager::try_submit:before_merge_copy");
         const auto copy_start = trace.now();
+        // A small copy can take less than one tick of the clock (1 us on macOS); tests pause here
+        // to check that its time is counted.
+        TEST_SYNC_POINT("PartialBlockWritebackManager::try_submit:merge_copy");
         std::memcpy(buffer->data() + fragment_offset, data.data, data.size);
         trace.copy_ns += trace.now() - copy_start;
         trace.copied_bytes += data.size;

@@ -54,6 +54,7 @@
 #include "storage/schema.h"
 #include "storage/segment/column_reader.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/slice.h"
 
@@ -73,7 +74,7 @@ struct InheritedPatternResult {
     bool has_exact_result = false;
 };
 
-class SniiGramInheritTest : public testing::Test {
+class SniiGramInheritTest : public ::testing::Test {
 protected:
     void SetUp() override {
         auto* exec_env = ExecEnv::GetInstance();
@@ -329,9 +330,7 @@ TEST_F(SniiGramInheritTest, ReopenedContainerKeepsDistinctSchemesAndPatternCandi
     // This is about a container carrying two schemes apart, not about how either was arrived
     // at, so it pins the density rather than letting the write path solve one -- a solved rate
     // would differ from the scheme the test wrote and constructed its expectation from.
-    const bool saved_adaptive = doris::config::enable_gram_index_adaptive_density;
-    doris::config::enable_gram_index_adaptive_density = false;
-    Defer restore([&] { doris::config::enable_gram_index_adaptive_density = saved_adaptive; });
+    doris::test::set_config(doris::config::enable_gram_index_adaptive_density, false);
     auto status = write_source();
     ASSERT_TRUE(status.ok()) << status;
     ASSERT_NO_FATAL_FAILURE(

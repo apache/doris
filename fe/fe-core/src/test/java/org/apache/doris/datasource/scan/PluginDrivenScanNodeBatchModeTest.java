@@ -30,7 +30,6 @@ import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.connector.hive.HiveCatalogProperties;
 import org.apache.doris.connector.hive.HiveConnectorMetadata;
 import org.apache.doris.connector.hive.HiveFileListingCache;
-import org.apache.doris.connector.hive.HiveFileStatus;
 import org.apache.doris.connector.hive.HiveScanPlanProvider;
 import org.apache.doris.connector.hive.HiveTableHandle;
 import org.apache.doris.connector.hive.HiveTableType;
@@ -60,7 +59,10 @@ import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenSchemaCacheValue;
 import org.apache.doris.datasource.split.SplitAssignment;
+import org.apache.doris.filesystem.FileEntry;
+import org.apache.doris.filesystem.FileIterator;
 import org.apache.doris.filesystem.FileSystem;
+import org.apache.doris.filesystem.Location;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
@@ -80,6 +82,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TPushAggOp;
 import org.apache.doris.thrift.TUniqueId;
 
@@ -125,6 +128,63 @@ public class PluginDrivenScanNodeBatchModeTest {
 
     private static final int THRESHOLD = 1024; // Explicit threshold, independent of session defaults.
     private static final AtomicInteger NEXT_REFRESH_GENERATION_QUERY = new AtomicInteger();
+
+    @Test
+    void batchRequestCarriesEligibleBackendCapabilities() throws Exception {
+        ConnectContext previous = ConnectContext.get();
+        ConnectContext.remove();
+        try {
+            for (int mode = 0; mode < 3; mode++) {
+                ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
+                PluginDrivenScanNode node = streamingNode(provider);
+                ConnectorSession session = Mockito.mock(ConnectorSession.class);
+                Mockito.when(session.getQueryId()).thenReturn(DebugUtil.printId(new TUniqueId(70808, mode)));
+                Mockito.when(session.getStatementScope()).thenReturn(ConnectorStatementScope.NONE);
+                Connector connector = Deencapsulation.getField(node, "connector");
+                ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
+                Mockito.when(connector.getMetadata(session)).thenReturn(metadata);
+                ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
+                Mockito.when(metadata.getColumnHandles(session, handle)).thenReturn(Collections.emptyMap());
+                Deencapsulation.setField(node, "connectorSession", session);
+                Deencapsulation.setField(node, "currentHandle", handle);
+                Deencapsulation.setField(node, "conjuncts", new ArrayList<Expr>());
+                TupleDescriptor descriptor = Deencapsulation.getField(node, "desc");
+                Mockito.when(descriptor.getSlots()).thenReturn(new ArrayList<>());
+                Mockito.doReturn(Mockito.mock(PluginDrivenExternalTable.class)).when(node).getTargetTable();
+                SplitAssignment assignment = Mockito.mock(SplitAssignment.class);
+                ConnectorScanContext context = new ConnectorScanContext();
+                Mockito.when(assignment.getScanContext()).thenReturn(context);
+                Deencapsulation.setField(node, "splitAssignment", assignment);
+                FederationBackendPolicy policy = Mockito.mock(FederationBackendPolicy.class);
+                Backend capable = Mockito.mock(Backend.class);
+                Backend second = Mockito.mock(Backend.class);
+                Set<String> capabilities = Set.of("native-avro-reader", "paimon-rust-reader");
+                Mockito.when(capable.getConnectorCapabilities()).thenReturn(capabilities);
+                Mockito.when(second.getConnectorCapabilities()).thenReturn(mode == 0
+                        ? capabilities : Collections.emptySet());
+                Mockito.when(policy.getBackends()).thenReturn(mode == 2
+                        ? Collections.emptyList() : List.of(capable, second));
+                Deencapsulation.setField(node, "backendPolicy", policy);
+                PluginDrivenScanNode.QueryFinishCleanup cleanup = Deencapsulation.newInstance(
+                        PluginDrivenScanNode.QueryFinishCleanup.class, session);
+                try {
+                    // Exercise the engine builder: connector tests that inject the set miss this boundary.
+                    ConnectorScanRequest request = Deencapsulation.invoke(node, "prepareBatchScan", cleanup);
+                    Assertions.assertEquals(mode == 0 ? capabilities : Collections.emptySet(),
+                            request.getBackendCapabilities(), "Eligible backend intersection, mode=" + mode);
+                    Assertions.assertEquals(request.getBackendCapabilities(),
+                            request.withRequiredPartitions(List.of("p=1")).getBackendCapabilities());
+                    Assertions.assertSame(context, request.getScanContext());
+                } finally {
+                    cleanup.run();
+                }
+            }
+        } finally {
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
 
     private static SelectedPartitions pruned(int count) {
         Map<String, PartitionItem> items = new LinkedHashMap<>();
@@ -408,11 +468,18 @@ public class PluginDrivenScanNodeBatchModeTest {
             LogicalFileScan scan = new LogicalFileScan(relationId, table, List.of("hive", "db"),
                     Collections.emptyList(), Optional.empty(), Optional.empty(), Optional.empty(),
                     Optional.of(List.of(firstPartitionSlot, secondPartitionSlot)));
-            HiveFileListingCache files = Mockito.mock(HiveFileListingCache.class);
-            Mockito.when(files.listDataFiles(Mockito.eq("db"), Mockito.eq("hive_table"), Mockito.anyString(),
-                    Mockito.anyList(), Mockito.nullable(FileSystem.class), Mockito.any()))
-                    .thenAnswer(invocation -> List.of(
-                            new HiveFileStatus(invocation.getArgument(2) + "/data.parquet", 10L, 1L)));
+            FileSystem fs = Mockito.mock(FileSystem.class);
+            Mockito.when(storage.getFileSystem(Mockito.any())).thenReturn(fs);
+            Mockito.when(fs.forLocation(Mockito.any())).thenReturn(fs);
+            Mockito.when(fs.list(Mockito.any())).thenAnswer(invocation -> {
+                Location location = invocation.getArgument(0);
+                FileIterator iterator = Mockito.mock(FileIterator.class, Mockito.CALLS_REAL_METHODS);
+                Mockito.when(iterator.hasNext()).thenReturn(true, false);
+                Mockito.when(iterator.next()).thenReturn(new FileEntry(
+                        Location.of(location.uri() + "/data.parquet"), 10L, false, 1L, Collections.emptyList()));
+                return iterator;
+            });
+            HiveFileListingCache files = new HiveFileListingCache(properties);
             HiveScanPlanProvider provider = new HiveScanPlanProvider(client, properties, connectorContext, files);
             PluginDrivenScanNode node = streamingNode(provider);
             TupleDescriptor descriptor = Deencapsulation.getField(node, "desc");
@@ -470,9 +537,7 @@ public class PluginDrivenScanNodeBatchModeTest {
                 }
                 Mockito.verify(client, Mockito.never()).getExistingPartitionsWithStats(
                         Mockito.eq("db"), Mockito.eq("hive_table"), Mockito.anyList(), Mockito.any());
-                Mockito.verify(files, Mockito.never()).listDataFiles(
-                        Mockito.eq("db"), Mockito.eq("hive_table"), Mockito.anyString(),
-                        Mockito.anyList(), Mockito.nullable(FileSystem.class), Mockito.any());
+                Mockito.verify(fs, Mockito.never()).list(Mockito.any());
             } else {
                 ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList())
                         .requiredPartitions(requiredPartitions).build();
@@ -755,6 +820,10 @@ public class PluginDrivenScanNodeBatchModeTest {
     /** A node whose connector exposes the given provider, with a single-slot desc + non-count agg. */
     private static PluginDrivenScanNode streamingNode(ConnectorScanPlanProvider provider) {
         PluginDrivenScanNode node = Mockito.mock(PluginDrivenScanNode.class, Mockito.CALLS_REAL_METHODS);
+        // Partial nodes bypass the constructor; batch requests still inspect eligible backends.
+        FederationBackendPolicy policy = Mockito.mock(FederationBackendPolicy.class);
+        Mockito.when(policy.getBackends()).thenReturn(Collections.emptyList());
+        Deencapsulation.setField(node, "backendPolicy", policy);
         Connector connector = Mockito.mock(Connector.class);
         // The node resolves the provider PER TABLE via getScanPlanProvider(currentHandle); a real connector
         // delegates that overload to the no-arg getter, so the mock answers the arg form (currentHandle is

@@ -42,6 +42,7 @@
 #include "cpp/sync_point.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/scan/scanner_scheduler.h"
+#include "exec/spill/local_spill_data_dir.h"
 #include "exec/spill/spill_file_manager.h"
 #include "load/memtable/memtable_memory_limiter.h"
 #include "runtime/exec_env.h"
@@ -55,6 +56,7 @@
 #include "storage/options.h"
 #include "storage/storage_engine.h"
 #include "testutil/mock/mock_query_task_controller.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/mem_info.h"
 #include "util/threadpool.h"
@@ -69,6 +71,12 @@ static constexpr int64_t kProcessMemLimitForWg = 1024L * 1024 * 1000;
 // System available memory far above the warning water mark, so that only the process memory
 // limits decide the process memory predicates unless a case lowers it on purpose.
 static constexpr int64_t kLargeSysMemAvailable = std::numeric_limits<int64_t>::max() / 2;
+// System available memory water marks. MemInfo::init() derives them from the runner, and only
+// when /proc/meminfo has MemAvailable: on macOS, or on a Linux without it, both stay INT64_MIN and
+// no system available memory is ever below them. The warning water mark is twice the low one, as
+// MemInfo::init() sets them.
+static constexpr int64_t kSysMemAvailableLowWaterMark = 1024L * 1024 * 512;
+static constexpr int64_t kSysMemAvailableWarningWaterMark = kSysMemAvailableLowWaterMark * 2;
 static constexpr int64_t kProcessPausedReserveSize = 1024L;
 
 class WorkloadGroupManagerTest : public testing::Test {
@@ -77,11 +85,18 @@ protected:
     void SetUp() override {
         _original_mem_limit = MemInfo::mem_limit();
         _original_soft_mem_limit = MemInfo::soft_mem_limit();
-        // The process memory predicates also depend on the system available memory, which is
-        // read from the runner otherwise: a runner below the water marks reports pressure before
-        // a case sets any process memory limit.
+        // The process memory predicates also depend on the system available memory and its
+        // water marks, which are read from the runner otherwise: a runner below the water marks
+        // reports pressure before a case sets any process memory limit, and a runner without
+        // water marks never reports it. The water marks have no test setter; doris_be_test is
+        // built with -fno-access-control, so they are written directly.
         _original_sys_mem_available =
                 MemInfo::set_sys_mem_available_for_test(kLargeSysMemAvailable);
+        _original_sys_mem_available_low_water_mark = MemInfo::sys_mem_available_low_water_mark();
+        _original_sys_mem_available_warning_water_mark =
+                MemInfo::sys_mem_available_warning_water_mark();
+        MemInfo::_s_sys_mem_available_low_water_mark = kSysMemAvailableLowWaterMark;
+        MemInfo::_s_sys_mem_available_warning_water_mark = kSysMemAvailableWarningWaterMark;
         _wg_manager = std::make_unique<WorkloadGroupMgr>();
         // generate a unique test directory to avoid conflicts between parallel runs
         std::ostringstream _oss;
@@ -117,7 +132,7 @@ protected:
         ExecEnv::GetInstance()->_spill_file_mgr = new SpillFileManager(std::move(spill_store_map));
         auto st = ExecEnv::GetInstance()->_spill_file_mgr->init();
         EXPECT_TRUE(st.ok()) << "init spill stream manager failed: " << st.to_string();
-        config::spill_in_paused_queue_timeout_ms = 2000;
+        test::set_config(config::spill_in_paused_queue_timeout_ms, 2000);
         doris::ExecEnv::GetInstance()->set_memtable_memory_limiter(new MemTableMemoryLimiter());
     }
     void TearDown() override {
@@ -128,6 +143,9 @@ protected:
         MemInfo::set_mem_limit_for_test(_original_mem_limit);
         MemInfo::set_soft_mem_limit_for_test(_original_soft_mem_limit);
         MemInfo::set_sys_mem_available_for_test(_original_sys_mem_available);
+        MemInfo::_s_sys_mem_available_low_water_mark = _original_sys_mem_available_low_water_mark;
+        MemInfo::_s_sys_mem_available_warning_water_mark =
+                _original_sys_mem_available_warning_water_mark;
         GlobalMemoryArbitrator::reset_refresh_interval_memory_growth();
         _wg_manager.reset();
         ExecEnv::GetInstance()->spill_file_mgr()->stop();
@@ -138,7 +156,6 @@ protected:
         std::error_code ec;
         std::filesystem::remove_all(_test_dir, ec);
         EXPECT_FALSE(ec) << "Failed to remove " << _test_dir << ": " << ec.message();
-        config::spill_in_paused_queue_timeout_ms = _spill_in_paused_queue_timeout_ms;
         doris::ExecEnv::GetInstance()->set_memtable_memory_limiter(nullptr);
     }
 
@@ -224,8 +241,9 @@ private:
     // The process memory predicates are controlled from both sides in the following helpers:
     // the process memory usage is the vm_rss of PerfCounters (never refreshed in a unit test)
     // plus the memory growth since the last refresh, which the helpers set; the system available
-    // memory is set in SetUp far above the water marks. The process memory limit is kept at
-    // kProcessMemLimitForWg, which refresh_memory_usage() derives the workload group limits from.
+    // memory is set in SetUp far above the water marks, which SetUp fixes as well. The process
+    // memory limit is kept at kProcessMemLimitForWg, which refresh_memory_usage() derives the
+    // workload group limits from.
 
     // Process soft memory limit is exceeded, hard memory limit is not.
     static void _exceed_process_soft_mem_limit() {
@@ -327,10 +345,11 @@ private:
 
     std::unique_ptr<WorkloadGroupMgr> _wg_manager;
     std::string _test_dir;
-    const int64_t _spill_in_paused_queue_timeout_ms = config::spill_in_paused_queue_timeout_ms;
     int64_t _original_mem_limit {0};
     int64_t _original_soft_mem_limit {0};
     int64_t _original_sys_mem_available {0};
+    int64_t _original_sys_mem_available_low_water_mark {0};
+    int64_t _original_sys_mem_available_warning_water_mark {0};
     std::vector<std::pair<std::shared_ptr<QueryContext>, int64_t>> _consumed_memory;
 };
 
@@ -1422,38 +1441,20 @@ TEST_F(WorkloadGroupManagerTest, phase4_skips_cancelled_query_memory_exceeded) {
 TEST_F(WorkloadGroupManagerTest, FailedInternalGroupSetupCancelsAdaptiveFlush) {
     auto* env = ExecEnv::GetInstance();
     auto saved_engine = std::move(env->_storage_engine);
-    const auto saved_config = std::make_tuple(
-            config::enable_adaptive_flush_threads, config::enable_task_executor_in_internal_table,
-            config::enable_task_executor_in_external_table, config::pipeline_executor_size,
-            config::blocking_pipeline_executor_size, config::doris_scanner_thread_pool_thread_num,
-            config::doris_max_remote_scanner_thread_pool_thread_num,
-            config::doris_scanner_min_thread_pool_thread_num, config::min_active_scan_threads,
-            config::min_active_file_scan_threads, config::flush_thread_num_per_store);
-    Defer restore {[&] {
-        env->set_storage_engine(std::move(saved_engine));
-        std::tie(config::enable_adaptive_flush_threads,
-                 config::enable_task_executor_in_internal_table,
-                 config::enable_task_executor_in_external_table, config::pipeline_executor_size,
-                 config::blocking_pipeline_executor_size,
-                 config::doris_scanner_thread_pool_thread_num,
-                 config::doris_max_remote_scanner_thread_pool_thread_num,
-                 config::doris_scanner_min_thread_pool_thread_num, config::min_active_scan_threads,
-                 config::min_active_file_scan_threads, config::flush_thread_num_per_store) =
-                saved_config;
-    }};
+    Defer restore {[&] { env->set_storage_engine(std::move(saved_engine)); }};
     env->set_storage_engine(std::make_unique<StorageEngine>(EngineOptions {}));
     auto* controller = env->storage_engine().adaptive_thread_controller();
-    config::enable_adaptive_flush_threads = true;
-    config::enable_task_executor_in_internal_table = false;
-    config::enable_task_executor_in_external_table = false;
-    config::pipeline_executor_size = 1;
-    config::blocking_pipeline_executor_size = 1;
-    config::doris_scanner_thread_pool_thread_num = 1;
-    config::doris_max_remote_scanner_thread_pool_thread_num = 1;
-    config::doris_scanner_min_thread_pool_thread_num = 1;
-    config::min_active_scan_threads = 1;
-    config::min_active_file_scan_threads = 1;
-    config::flush_thread_num_per_store = 1;
+    test::set_config(config::enable_adaptive_flush_threads, true);
+    test::set_config(config::enable_task_executor_in_internal_table, false);
+    test::set_config(config::enable_task_executor_in_external_table, false);
+    test::set_config(config::pipeline_executor_size, 1);
+    test::set_config(config::blocking_pipeline_executor_size, 1);
+    test::set_config(config::doris_scanner_thread_pool_thread_num, 1);
+    test::set_config(config::doris_max_remote_scanner_thread_pool_thread_num, 1);
+    test::set_config(config::doris_scanner_min_thread_pool_thread_num, 1);
+    test::set_config(config::min_active_scan_threads, 1);
+    test::set_config(config::min_active_file_scan_threads, 1);
+    test::set_config(config::flush_thread_num_per_store, 1);
 
     auto* sp = SyncPoint::get_instance();
     sp->enable_processing();
@@ -1497,35 +1498,17 @@ TEST_F(WorkloadGroupManagerTest, DefaultScanSchedulersUseThreadPool) {
     EXPECT_STREQ("false", fields.at("enable_task_executor_in_internal_table").defval);
     EXPECT_STREQ("false", fields.at("enable_task_executor_in_external_table").defval);
 
-    const auto saved_config = std::make_tuple(
-            config::enable_adaptive_flush_threads, config::enable_task_executor_in_internal_table,
-            config::enable_task_executor_in_external_table, config::pipeline_executor_size,
-            config::blocking_pipeline_executor_size, config::doris_scanner_thread_pool_thread_num,
-            config::doris_max_remote_scanner_thread_pool_thread_num,
-            config::doris_scanner_min_thread_pool_thread_num, config::min_active_scan_threads,
-            config::min_active_file_scan_threads, config::flush_thread_num_per_store);
-    Defer restore {[&] {
-        std::tie(config::enable_adaptive_flush_threads,
-                 config::enable_task_executor_in_internal_table,
-                 config::enable_task_executor_in_external_table, config::pipeline_executor_size,
-                 config::blocking_pipeline_executor_size,
-                 config::doris_scanner_thread_pool_thread_num,
-                 config::doris_max_remote_scanner_thread_pool_thread_num,
-                 config::doris_scanner_min_thread_pool_thread_num, config::min_active_scan_threads,
-                 config::min_active_file_scan_threads, config::flush_thread_num_per_store) =
-                saved_config;
-    }};
-    config::enable_adaptive_flush_threads = false;
-    config::enable_task_executor_in_internal_table = false;
-    config::enable_task_executor_in_external_table = false;
-    config::pipeline_executor_size = 1;
-    config::blocking_pipeline_executor_size = 1;
-    config::doris_scanner_thread_pool_thread_num = 1;
-    config::doris_max_remote_scanner_thread_pool_thread_num = 1;
-    config::doris_scanner_min_thread_pool_thread_num = 1;
-    config::min_active_scan_threads = 1;
-    config::min_active_file_scan_threads = 1;
-    config::flush_thread_num_per_store = 1;
+    test::set_config(config::enable_adaptive_flush_threads, false);
+    test::set_config(config::enable_task_executor_in_internal_table, false);
+    test::set_config(config::enable_task_executor_in_external_table, false);
+    test::set_config(config::pipeline_executor_size, 1);
+    test::set_config(config::blocking_pipeline_executor_size, 1);
+    test::set_config(config::doris_scanner_thread_pool_thread_num, 1);
+    test::set_config(config::doris_max_remote_scanner_thread_pool_thread_num, 1);
+    test::set_config(config::doris_scanner_min_thread_pool_thread_num, 1);
+    test::set_config(config::min_active_scan_threads, 1);
+    test::set_config(config::min_active_file_scan_threads, 1);
+    test::set_config(config::flush_thread_num_per_store, 1);
 
     ASSERT_TRUE(_wg_manager->create_internal_wg().ok());
     Defer stop_schedulers {[&] {
@@ -1551,14 +1534,10 @@ TEST_F(WorkloadGroupManagerTest, DefaultScanSchedulersUseThreadPool) {
 TEST_F(WorkloadGroupManagerTest, AdaptiveFlushRegistrationSurvivesIdChangeAndReuse) {
     auto* env = ExecEnv::GetInstance();
     auto saved_engine = std::move(env->_storage_engine);
-    const bool saved_adaptive = config::enable_adaptive_flush_threads;
-    Defer restore {[&] {
-        env->set_storage_engine(std::move(saved_engine));
-        config::enable_adaptive_flush_threads = saved_adaptive;
-    }};
+    Defer restore {[&] { env->set_storage_engine(std::move(saved_engine)); }};
     env->set_storage_engine(std::make_unique<StorageEngine>(EngineOptions {}));
     auto* controller = env->storage_engine().adaptive_thread_controller();
-    config::enable_adaptive_flush_threads = true;
+    test::set_config(config::enable_adaptive_flush_threads, true);
 
     auto wg = _wg_manager->get_or_create_workload_group({.id = 1, .name = "normal"});
     ASSERT_TRUE(ThreadPoolBuilder("wg_flush_test")
@@ -1585,7 +1564,7 @@ TEST_F(WorkloadGroupManagerTest, AdaptiveFlushRegistrationSurvivesIdChangeAndReu
     EXPECT_NE(key, reused_key);
 
     // Disabling adjustment must not disable cleanup of already registered pools.
-    config::enable_adaptive_flush_threads = false;
+    test::set_config(config::enable_adaptive_flush_threads, false);
     wg->try_stop_schedulers();
     wg->destroy_schedulers();
     EXPECT_EQ(controller->get_current_threads(key), 0);
@@ -1593,7 +1572,7 @@ TEST_F(WorkloadGroupManagerTest, AdaptiveFlushRegistrationSurvivesIdChangeAndReu
     // Direct scheduler destruction must also drain the registration.
     reused->destroy_schedulers();
     EXPECT_EQ(controller->get_current_threads(reused_key), 0);
-    config::enable_adaptive_flush_threads = true;
+    test::set_config(config::enable_adaptive_flush_threads, true);
     controller->adjust_once();
 }
 
@@ -1610,7 +1589,7 @@ TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_keeps_paused_and_resumes) 
     _exceed_process_soft_mem_limit();
     _pause_for_process_memory(query);
 
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     for (int i = 0; i < 3; ++i) {
         _wg_manager->handle_paused_queries();
         _assert_still_paused(query);
@@ -1634,7 +1613,7 @@ TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_cancels_after_timeout) {
     _exceed_process_soft_mem_limit();
     _pause_for_process_memory(query);
 
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     _wg_manager->handle_paused_queries();
     _assert_still_paused(query);
     _backdate_paused_query(wg, config::spill_in_paused_queue_timeout_ms + 1);
@@ -1654,7 +1633,7 @@ TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_resumes_when_reservation_f
     _exceed_process_soft_mem_limit();
     _pause_for_process_memory(query);
 
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     _wg_manager->handle_paused_queries();
     _assert_still_paused(query);
 
@@ -1682,16 +1661,14 @@ TEST_F(WorkloadGroupManagerTest,
     _exceed_process_soft_mem_limit();
     _pause_for_process_memory(query);
 
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     _wg_manager->handle_paused_queries();
     _assert_still_paused(query);
 
     // The process limits have their whole headroom, only the system available memory is close
     // to the warning water mark: 16 MiB above it.
     _relieve_process_mem_limit();
-    ASSERT_GT(MemInfo::sys_mem_available_warning_water_mark(), 0);
-    MemInfo::set_sys_mem_available_for_test(MemInfo::sys_mem_available_warning_water_mark() +
-                                            1024L * 1024 * 16);
+    MemInfo::set_sys_mem_available_for_test(kSysMemAvailableWarningWaterMark + 1024L * 1024 * 16);
     ASSERT_FALSE(GlobalMemoryArbitrator::is_exceed_soft_mem_limit(kProcessPausedReserveSize));
     ASSERT_TRUE(GlobalMemoryArbitrator::is_exceed_soft_mem_limit(1024L * 1024 * 32));
     _backdate_paused_query(wg, config::spill_in_paused_queue_timeout_ms + 1);
@@ -1712,7 +1689,7 @@ TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_below_min_memory_resumes) 
     _exceed_process_soft_mem_limit();
     _pause_for_process_memory(query);
 
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     _wg_manager->handle_paused_queries();
     _assert_still_paused(query);
     ASSERT_EQ(_paused_query_count(wg), 1);
@@ -1734,7 +1711,7 @@ TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_below_min_memory_cancels_a
     _exceed_process_soft_mem_limit();
     _pause_for_process_memory(query);
 
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     _wg_manager->handle_paused_queries();
     _assert_still_paused(query);
     _backdate_paused_query(wg, config::spill_in_paused_queue_timeout_ms + 1);
@@ -1754,7 +1731,7 @@ TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_below_min_memory_cancels_a
     _exceed_process_hard_mem_limit();
     _pause_for_process_memory(query);
 
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     _wg_manager->handle_paused_queries();
     _assert_cancelled_by_process_memory(query, true);
 }
@@ -1779,7 +1756,7 @@ TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_below_min_memory_with_non_
     _exceed_process_soft_mem_limit();
     _pause_for_process_memory(query);
 
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     for (int i = 0; i < 3; ++i) {
         _wg_manager->handle_paused_queries();
         _assert_still_paused(query);
@@ -1821,7 +1798,7 @@ TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_below_min_memory_tries_nex
     _exceed_process_hard_mem_limit();
     _pause_for_process_memory(query);
 
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     _wg_manager->handle_paused_queries();
     ASSERT_TRUE(large_peer_query->is_cancelled());
     for (const auto& small_peer_query : small_peer_queries) {
@@ -1851,7 +1828,7 @@ TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_below_min_memory_waits_for
     _exceed_process_hard_mem_limit();
     _pause_for_process_memory(query);
 
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     // The peer query is cancelled, the paused query waits for its memory to be released.
     _wg_manager->handle_paused_queries();
     ASSERT_TRUE(peer_query->is_cancelled());
@@ -1893,7 +1870,7 @@ TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_cancels_at_hard_limit) {
     _exceed_process_hard_mem_limit();
     _pause_for_process_memory(query);
 
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     _wg_manager->handle_paused_queries();
     _assert_cancelled_by_process_memory(query, true);
 }
@@ -1913,7 +1890,7 @@ TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_running_task_cancels_after
     _exceed_process_soft_mem_limit();
     _pause_for_process_memory(query);
 
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     for (int i = 0; i < 3; ++i) {
         _wg_manager->handle_paused_queries();
         _assert_still_paused(query);
@@ -1941,7 +1918,7 @@ TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_running_task_cancels_at_ha
     _exceed_process_hard_mem_limit();
     _pause_for_process_memory(query);
 
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     _wg_manager->handle_paused_queries();
     _assert_cancelled_by_process_memory(query, true);
     const auto status = query->exec_status().to_string();
@@ -1962,7 +1939,7 @@ TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_spills_revocable_tasks_at_
     _pause_for_process_memory(query);
     ASSERT_FALSE(query->get_memory_sufficient_dependency()->ready());
 
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     _wg_manager->handle_paused_queries();
     ASSERT_EQ(mock_controller->revoke_memory_calls_, 1);
     // The spill completed and resumed the query: its memory dependency is ready again, the
@@ -1994,7 +1971,7 @@ TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_recovery_before_timeout_de
     _exceed_process_soft_mem_limit();
     _pause_for_process_memory(query);
 
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     _wg_manager->handle_paused_queries();
     _assert_still_paused(query);
     _backdate_paused_query(wg, config::spill_in_paused_queue_timeout_ms + 1);
@@ -2030,7 +2007,7 @@ TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_keeps_largest_pending_rese
                                   Status::Error(ErrorCode::PROCESS_MEMORY_EXCEEDED, "test"));
     ASSERT_EQ(_recorded_reserve_size(wg), 1024L * 1024 * 64);
 
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     _wg_manager->handle_paused_queries();
     _assert_still_paused(query);
 
@@ -2071,7 +2048,7 @@ TEST_F(WorkloadGroupManagerTest,
                                   Status::Error(ErrorCode::PROCESS_MEMORY_EXCEEDED, "test"));
     ASSERT_EQ(_recorded_reserve_size(wg), 1024L * 1024 * 64);
 
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     _wg_manager->handle_paused_queries();
     _assert_still_paused(query);
 
@@ -2096,7 +2073,7 @@ TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_failed_retry_continues_the
 
     _exceed_process_soft_mem_limit();
     _pause_for_process_memory(query);
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     _wg_manager->handle_paused_queries();
     _assert_still_paused(query);
     _backdate_paused_query(wg, config::spill_in_paused_queue_timeout_ms + 1);
@@ -2125,7 +2102,7 @@ TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_successful_reservation_sta
 
     _exceed_process_soft_mem_limit();
     _pause_for_process_memory(query);
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     _wg_manager->handle_paused_queries();
     _assert_still_paused(query);
     _backdate_paused_query(wg, config::spill_in_paused_queue_timeout_ms + 1);
@@ -2188,7 +2165,7 @@ TEST_F(WorkloadGroupManagerTest, process_mem_exceeded_below_min_memory_skips_pee
     _exceed_process_hard_mem_limit();
     _pause_for_process_memory(query);
 
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     _wg_manager->handle_paused_queries();
     ASSERT_TRUE(released);
     ASSERT_FALSE(second_peer_query->is_cancelled());
@@ -2237,7 +2214,7 @@ TEST_F(WorkloadGroupManagerTest,
     _exceed_process_hard_mem_limit();
     _pause_for_process_memory(query);
 
-    config::spill_in_paused_queue_timeout_ms = 60 * 1000;
+    test::set_config(config::spill_in_paused_queue_timeout_ms, 60 * 1000);
     _wg_manager->handle_paused_queries();
     ASSERT_TRUE(relieved);
     ASSERT_FALSE(second_peer_query->is_cancelled());
