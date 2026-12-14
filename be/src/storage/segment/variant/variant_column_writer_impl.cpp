@@ -690,11 +690,18 @@ uint64_t VariantSubcolumnWriter::estimate_buffer_size() {
     return bytes;
 }
 
-bool VariantSubcolumnWriter::has_non_null_values() const {
+bool VariantSubcolumnWriter::can_prune_empty_path() const {
     DCHECK(!is_finalized());
-    return (_v2_builder && _v2_builder->non_null_rows() != 0) ||
-           std::ranges::any_of(
-                   _chunks, [](const auto& chunk) { return chunk.builder->non_null_rows() != 0; });
+    if ((_v2_builder && _v2_builder->non_null_rows() != 0) ||
+        std::ranges::any_of(
+                _chunks, [](const auto& chunk) { return chunk.builder->non_null_rows() != 0; })) {
+        return false;
+    }
+    // An unresolved VARIANT can inherit an index only after finalize() chooses its
+    // physical type. Keep it whenever the parent could supply that index.
+    return !_opts.need_inverted_index &&
+           _opts.rowset_ctx->tablet_schema->inverted_indexs(get_column()->parent_unique_id())
+                   .empty();
 }
 
 bool VariantSubcolumnWriter::is_finalized() const {

@@ -52,18 +52,15 @@ bool can_defer_subcolumn(const TabletSchema& schema, const TabletColumn& column)
     return !parent.variant_enable_doc_mode() && !parent.variant_enable_nested_group();
 }
 
-Status append_missing_rows(ColumnWriter* writer, const IColumn& sample, size_t rows) {
+Status append_missing_rows(ColumnWriter* writer, size_t rows) {
     if (writer->get_column()->type() != FieldType::OLAP_FIELD_TYPE_ARRAY) {
         return writer->append_nulls(rows);
     }
-    // ARRAY indexes need the normal append path. Bound the temporary offsets and NULL map
-    // even if the first value appears near the end of a large segment.
-    auto nulls = sample.clone_empty();
-    const size_t batch = std::min(rows, size_t {4096});
-    nulls->insert_many_defaults(batch);
+    // Only unindexed arrays are deferred. Bound the offsets and NULL map allocated
+    // by append_nulls when the first value appears late in a large segment.
     while (rows != 0) {
-        const size_t count = std::min(rows, batch);
-        RETURN_IF_ERROR(writer->append(*nulls, 0, count));
+        const size_t count = std::min(rows, size_t {4096});
+        RETURN_IF_ERROR(writer->append_nulls(count));
         rows -= count;
     }
     return Status::OK();
@@ -82,7 +79,7 @@ void prune_empty_subcolumns(SegmentFooterPB* footer,
             continue;
         }
         if (auto* variant = dynamic_cast<VariantSubcolumnWriter*>(writer.get());
-            variant != nullptr && !variant->has_non_null_values()) {
+            variant != nullptr && variant->can_prune_empty_path()) {
             writer.reset();
             continue;
         }

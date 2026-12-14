@@ -651,7 +651,7 @@ public:
     }
 
     size_t get_non_null_size() const { return none_null_size; }
-    bool has_non_null_values() const;
+    bool can_prune_empty_path() const;
 
 #ifdef BE_TEST
     // Force small chunk budgets so tests can exercise multi-chunk flushes cheaply.

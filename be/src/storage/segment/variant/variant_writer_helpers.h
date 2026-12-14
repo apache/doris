@@ -41,7 +41,7 @@ namespace variant_writer_helpers {
 
 // Compaction plans a superset of the paths that survive in each output segment.
 bool can_defer_subcolumn(const TabletSchema& schema, const TabletColumn& column);
-Status append_missing_rows(ColumnWriter* writer, const IColumn& sample, size_t rows);
+Status append_missing_rows(ColumnWriter* writer, size_t rows);
 void prune_empty_subcolumns(SegmentFooterPB* footer,
                             std::vector<std::unique_ptr<ColumnWriter>>& writers);
 
