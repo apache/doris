@@ -21,6 +21,7 @@ import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.FileSystemType;
 import org.apache.doris.filesystem.properties.BackendStorageKind;
 import org.apache.doris.filesystem.properties.BackendStorageProperties;
+import org.apache.doris.filesystem.properties.FsCacheKeys;
 import org.apache.doris.filesystem.properties.StorageKind;
 import org.apache.doris.filesystem.spi.S3CompatibleFileSystem;
 
@@ -30,6 +31,7 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.lang.reflect.Method;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -74,18 +76,20 @@ class OssFileSystemPropertiesTest {
         Assertions.assertFalse(rendered.contains("oss-token-plain"), rendered);
         Assertions.assertTrue(rendered.contains("secretKey=***"), rendered);
         Assertions.assertTrue(rendered.contains("sessionToken=***"), rendered);
-        Assertions.assertTrue(rendered.contains("accessKey=oss-ak-plain"), rendered);
+        Assertions.assertFalse(rendered.contains("oss-ak-plain"), rendered);
+        Assertions.assertTrue(rendered.contains("accessKey=***"), rendered);
+        Assertions.assertEquals("oss-ak-plain", properties.getAccessKey());
         Assertions.assertTrue(rendered.contains("https://oss-cn-hangzhou.aliyuncs.com"), rendered);
     }
 
     @Test
-    void provider_sensitivePropertyKeysCoverSecretsButNotAccessKey() {
+    void provider_sensitivePropertyKeysCoverAllCredentials() {
         Set<String> keys = new OssFileSystemProvider().sensitivePropertyKeys();
 
         Assertions.assertTrue(keys.contains("oss.secret_key"), keys.toString());
         Assertions.assertTrue(keys.contains("OSS_SECRET_KEY"), keys.toString());
-        Assertions.assertFalse(keys.contains("OSS_ACCESS_KEY"), keys.toString());
-        Assertions.assertFalse(keys.contains("oss.access_key"), keys.toString());
+        Assertions.assertTrue(keys.contains("OSS_ACCESS_KEY"), keys.toString());
+        Assertions.assertTrue(keys.contains("oss.access_key"), keys.toString());
     }
 
     @Test
@@ -101,6 +105,35 @@ class OssFileSystemPropertiesTest {
         Assertions.assertEquals("aws-ak", properties.getAccessKey());
         Assertions.assertEquals("aws-sk", properties.getSecretKey());
         Assertions.assertEquals("legacy-bucket", properties.getBucket());
+    }
+
+    @Test
+    void bind_preservesExplicitStorageGateway() {
+        String gateway = "https://oss-gateway.example.com:8443";
+        OssFileSystemProperties props = OssFileSystemProperties.of(Map.of(
+                "s3.endpoint", gateway, "s3.region", "cn-beijing"));
+        Assertions.assertEquals(gateway, props.getEndpoint());
+        Assertions.assertEquals(gateway, props.toHadoopConfigurationMap().get("fs.s3a.endpoint"));
+        Assertions.assertEquals(gateway, props.toMap().get("AWS_ENDPOINT"));
+    }
+
+    @Test
+    void bind_usesDlfRegionForExplicitGateway() {
+        String gateway = "https://oss-gateway.example.com:8443";
+        OssFileSystemProperties props = OssFileSystemProperties.of(Map.of(
+                "fs.oss.endpoint", gateway, "dlf.endpoint", "dlf.cn-beijing.aliyuncs.com"));
+        Assertions.assertEquals(gateway, props.getEndpoint());
+        Assertions.assertEquals("cn-beijing", props.getRegion());
+    }
+
+    @Test
+    void bind_preservesExplicitAliyunS3Endpoint() {
+        String endpoint = "s3.cn-beijing.aliyuncs.com";
+        OssFileSystemProperties props = OssFileSystemProperties.of(Map.of(
+                "s3.endpoint", endpoint, "s3.region", "cn-beijing"));
+        Assertions.assertEquals(endpoint, props.getEndpoint());
+        Assertions.assertEquals(endpoint, props.toHadoopConfigurationMap().get("fs.s3a.endpoint"));
+        Assertions.assertEquals(endpoint, props.toMap().get("AWS_ENDPOINT"));
     }
 
     @Test
@@ -203,6 +236,32 @@ class OssFileSystemPropertiesTest {
     }
 
     @Test
+    void toHadoopConfigurationMap_keysFileSystemCacheByCredentialFingerprint() {
+        OssFileSystemProperties properties = OssFileSystemProperties.of(Map.of(
+                "oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com",
+                "oss.access_key", "ak",
+                "oss.secret_key", "sk"));
+        OssFileSystemProperties otherCredentials = OssFileSystemProperties.of(Map.of(
+                "oss.endpoint", "https://oss-cn-hangzhou.aliyuncs.com",
+                "oss.access_key", "other-ak",
+                "oss.secret_key", "other-sk"));
+
+        Map<String, String> hadoopKv = properties.toHadoopConfigurationMap();
+
+        // The Hadoop FileSystem cache stays on. Instead of the retired blanket
+        // fs.<scheme>.impl.disable.cache=true, every scheme this storage can be opened with carries
+        // its credential fingerprint, which the Doris-patched FileSystem folds into its cache key.
+        for (String scheme : List.of("oss", "s3", "s3a")) {
+            Assertions.assertNull(hadoopKv.get("fs." + scheme + ".impl.disable.cache"), scheme);
+            Assertions.assertEquals(properties.fsCacheFingerprint(),
+                    hadoopKv.get(FsCacheKeys.fsCacheKeyProperty(scheme)), scheme);
+        }
+        // Never the shared, scheme-less name: per-scheme names are what keep a merge lossless.
+        Assertions.assertNull(hadoopKv.get(FsCacheKeys.FS_CACHE_KEY_PROPERTY));
+        Assertions.assertNotEquals(properties.fsCacheFingerprint(), otherCredentials.fsCacheFingerprint());
+    }
+
+    @Test
     void bind_rejectsPartialStaticCredentialsLikeFeCore() {
         IllegalArgumentException exception = Assertions.assertThrows(IllegalArgumentException.class,
                 () -> OssFileSystemProperties.of(Map.of(
@@ -264,6 +323,16 @@ class OssFileSystemPropertiesTest {
         raw.put("oss.secret_key", "sk");
 
         OssFileSystemProperties properties = OssFileSystemProperties.of(raw);
+
+        Assertions.assertEquals("oss-cn-hangzhou.aliyuncs.com", properties.getEndpoint());
+        Assertions.assertEquals("cn-hangzhou", properties.getRegion());
+    }
+
+    @Test
+    void uriPlusDlfEndpoint_usesStorageHostAndRegionFromUri() {
+        OssFileSystemProperties properties = OssFileSystemProperties.of(Map.of(
+                "uri", "https://mybucket.oss-cn-hangzhou.aliyuncs.com/data/file.csv",
+                "dlf.endpoint", "dlf.cn-beijing.aliyuncs.com"));
 
         Assertions.assertEquals("oss-cn-hangzhou.aliyuncs.com", properties.getEndpoint());
         Assertions.assertEquals("cn-hangzhou", properties.getRegion());

@@ -18,15 +18,103 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 
+#include "core/arena.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type.h"
+#include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_string.h"
 #include "core/string_buffer.hpp"
+#include "exprs/aggregate/aggregate_function.h"
+#include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "exprs/aggregate/aggregate_function_topn.h"
 
 namespace doris {
-namespace {
+
+void register_aggregate_function_topn(AggregateFunctionSimpleFactory& factory);
+
+class AggTopNTest : public testing::Test {
+public:
+    void SetUp() override {
+        AggregateFunctionSimpleFactory factory = AggregateFunctionSimpleFactory::instance();
+        register_aggregate_function_topn(factory);
+    }
+
+protected:
+    Arena _agg_arena_pool;
+};
+
+TEST_F(AggTopNTest, NegativeWeightIsRejectedBeforeUnsignedConversion) {
+    // One row is sufficient to exercise the invalid increment. Both value types use this path.
+    auto number = ColumnInt32::create();
+    number->insert_value(1);
+    auto text = ColumnString::create();
+    text->insert_data("a", 1);
+    auto weight = ColumnInt64::create();
+    weight->insert_value(-1);
+    auto count = ColumnInt32::create();
+    count->insert_value(1);
+    auto expansion = ColumnInt32::create();
+    expansion->insert_value(1);
+    const IColumn* columns[] = {number.get(), weight.get(), count.get(), expansion.get()};
+    AggregateFunctionTopNData<TYPE_INT> numeric_state;
+    using Numeric = AggregateFunctionTopNImplWeight<TYPE_INT, false>;
+    using NumericWithExpansion = AggregateFunctionTopNImplWeight<TYPE_INT, true>;
+    EXPECT_THROW(Numeric::add(numeric_state, columns, 0), Exception);
+    EXPECT_THROW(NumericWithExpansion::add(numeric_state, columns, 0), Exception);
+    EXPECT_TRUE(numeric_state.counter_map.empty());
+    columns[0] = text.get();
+    AggregateFunctionTopNData<TYPE_STRING> text_state;
+    using Text = AggregateFunctionTopNImplWeight<TYPE_STRING, false>;
+    using TextWithExpansion = AggregateFunctionTopNImplWeight<TYPE_STRING, true>;
+    EXPECT_THROW(Text::add(text_state, columns, 0), Exception);
+    EXPECT_THROW(TextWithExpansion::add(text_state, columns, 0), Exception);
+    EXPECT_TRUE(text_state.counter_map.empty());
+    // Zero is still a valid increment and does not add a positive frequency.
+    weight->get_data()[0] = 0;
+    EXPECT_NO_THROW(Text::add(text_state, columns, 0));
+    EXPECT_EQ(text_state.counter_map.at("a"), 0);
+}
+
+// String keys are binary, so an embedded NUL must not terminate the JSON key.
+TEST_F(AggTopNTest, test_string_key_with_embedded_nul) {
+    DataTypes data_types = {std::make_shared<DataTypeString>(), std::make_shared<DataTypeInt32>()};
+    auto agg_function =
+            AggregateFunctionSimpleFactory::instance().get("topn", data_types, nullptr, false, -1);
+    ASSERT_NE(agg_function, nullptr);
+
+    const std::string frequent("a\0b", 3);
+    const std::string rare("a\0c", 3);
+
+    auto value_column = ColumnString::create();
+    value_column->insert_data(frequent.data(), frequent.size());
+    value_column->insert_data(frequent.data(), frequent.size());
+    value_column->insert_data(rare.data(), rare.size());
+
+    auto top_num_column = ColumnInt32::create();
+    for (size_t i = 0; i < value_column->size(); ++i) {
+        top_num_column->insert_value(2);
+    }
+
+    const IColumn* columns[2] = {value_column.get(), top_num_column.get()};
+
+    std::unique_ptr<char[]> memory(new char[agg_function->size_of_data()]);
+    AggregateDataPtr place = memory.get();
+    agg_function->create(place);
+    for (size_t i = 0; i < value_column->size(); ++i) {
+        agg_function->add(place, columns, i, _agg_arena_pool);
+    }
+
+    auto result_column = ColumnString::create();
+    agg_function->insert_result_into(place, *result_column);
+    agg_function->destroy(place);
+
+    ASSERT_EQ(result_column->size(), 1);
+    EXPECT_EQ(result_column->get_data_at(0).to_string(), R"({"a\u0000b":2,"a\u0000c":1})");
+}
 
 template <PrimitiveType T>
 AggregateFunctionTopNData<T> round_trip(const AggregateFunctionTopNData<T>& state) {
@@ -121,5 +209,13 @@ TEST(AggregateFunctionTopNTest, PositiveRateStillLimitsSerializedCandidates) {
     EXPECT_EQ(round_trip(state).counter_map, state.counter_map);
 }
 
-} // namespace
+TEST(AggregateFunctionTopNTest, NonPositiveCountIsRejected) {
+    // FE validates a literal count, and BE validates a constant count only it can evaluate
+    for (int count : {0, -1}) {
+        AggregateFunctionTopNData<TYPE_STRING> state;
+        EXPECT_THROW(state.set_paramenters(count), Exception);
+        EXPECT_THROW(state.set_paramenters(count, 10), Exception);
+    }
+}
+
 } // namespace doris

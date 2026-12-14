@@ -41,14 +41,17 @@ import org.apache.doris.nereids.load.NereidsCloudStreamLoadPlanner;
 import org.apache.doris.nereids.load.NereidsStreamLoadPlanner;
 import org.apache.doris.nereids.load.NereidsStreamLoadTask;
 import org.apache.doris.planner.GroupCommitPlanner;
+import org.apache.doris.planner.OlapTableSink;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.thrift.TDataSinkType;
+import org.apache.doris.thrift.TOlapTablePartitionParam;
+import org.apache.doris.thrift.TOlapTableSink;
 import org.apache.doris.thrift.TPipelineFragmentParams;
 import org.apache.doris.thrift.TStreamLoadPutRequest;
 import org.apache.doris.thrift.TStreamLoadPutResult;
-import org.apache.doris.thrift.TUniqueKeyUpdateMode;
 import org.apache.doris.transaction.TransactionState;
 
 import com.google.common.base.Preconditions;
@@ -60,6 +63,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.security.SecureRandom;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
@@ -73,20 +77,18 @@ public class StreamLoadHandler {
     private Boolean isMultiTableRequest;
     private AtomicInteger multiTableFragmentInstanceIdIndex;
     private TStreamLoadPutResult result;
-    private String clientAddr;
     private Database db;
     private List<OlapTable> tables = Lists.newArrayList();
     private long timeoutMs;
     private List fragmentParams = Lists.newArrayList();
 
     public StreamLoadHandler(TStreamLoadPutRequest request, AtomicInteger indexId,
-            TStreamLoadPutResult result, String clientAddr) {
+            TStreamLoadPutResult result) {
         this.request = request;
         this.timeoutMs = request.isSetThriftRpcTimeoutMs() ? request.getThriftRpcTimeoutMs() : 5000;
         this.isMultiTableRequest = indexId != null;
         this.multiTableFragmentInstanceIdIndex = indexId;
         this.result = result;
-        this.clientAddr = clientAddr;
     }
 
     /**
@@ -133,19 +135,21 @@ public class StreamLoadHandler {
             return;
         }
 
-        ctx.setRemoteIP(request.isSetAuthCode() ? clientAddr : request.getUserIp());
+        ctx.setRemoteIP(request.getUserIp());
         String userName = request.getUser();
-        if (!request.isSetToken() && !request.isSetAuthCode() && !Strings.isNullOrEmpty(userName)) {
+        if (!request.isSetToken() && !Strings.isNullOrEmpty(userName)) {
             ctx.setCurrentUserIdentity(resolveCloudLoadUserIdentity(userName));
         }
         if (request.isSetBackendId()) {
             long backendId = request.getBackendId();
             Backend backend = Env.getCurrentSystemInfo().getBackend(backendId);
-            Preconditions.checkNotNull(backend);
+            if (backend == null) {
+                throw new UserException("Backend " + backendId + " does not exist");
+            }
             String computeGroup = backend.getCloudClusterName();
-            // Token/auth-code and user-less internal loads keep their existing trusted path. Regular
+            // Token and user-less internal loads keep their existing trusted path. Regular
             // stream loads must still validate compute group privilege, existence, and status.
-            if (request.isSetToken() || request.isSetAuthCode() || Strings.isNullOrEmpty(userName)) {
+            if (request.isSetToken() || Strings.isNullOrEmpty(userName)) {
                 ctx.setCloudCluster(computeGroup);
             } else {
                 ((CloudEnv) Env.getCurrentEnv()).changeCloudCluster(computeGroup, ctx);
@@ -165,6 +169,10 @@ public class StreamLoadHandler {
     }
 
     private UserIdentity resolveCloudLoadUserIdentity(String userName) throws UserException {
+        if (Env.getCurrentEnv().getAuth().getAuthenticationBinding(userName, request.getUserIp()) != null) {
+            throw new UserException("Authentication-bound users must authenticate through their integration");
+        }
+
         CertificateAuthDecision certDecision = StreamLoadCertificateAuthHelper.authenticateForwarded(
                 CERT_RUNTIME_AUTH_SERVICE,
                 userName,
@@ -178,7 +186,8 @@ public class StreamLoadHandler {
 
         List<UserIdentity> currentUser = Lists.newArrayList();
         try {
-            if (certDecision.shouldSkipPasswordVerification()) {
+            if (certDecision.shouldSkipPasswordVerification()
+                    && !Env.getCurrentEnv().getAuth().isAuthenticationBound(certDecision.getUserIdentity())) {
                 return certDecision.getUserIdentity();
             }
             if (certDecision.isVerified()) {
@@ -238,13 +247,6 @@ public class StreamLoadHandler {
         if (tables.isEmpty()) {
             throw new MetaNotFoundException("table not found");
         }
-
-        if (result != null) {
-            OlapTable olapTable = tables.get(0);
-            result.setDbId(db.getId());
-            result.setTableId(olapTable.getId());
-            result.setBaseSchemaVersion(olapTable.getBaseSchemaVersion());
-        }
     }
 
     /**
@@ -285,10 +287,16 @@ public class StreamLoadHandler {
                     ? multiTableFragmentInstanceIdIndex.getAndIncrement() : 0;
             TPipelineFragmentParams result = null;
             result = planner.plan(streamLoadTask.getId(), index);
+            assignAdaptiveRandomBucket(result);
             result.setTableName(table.getName());
             result.query_options.setFeProcessUuid(ExecuteEnv.getInstance().getProcessUUID());
             result.setIsMowTable(table.getEnableUniqueKeyMergeOnWrite());
             result.setEnableTso(table.enableTso());
+            if (this.result != null && fragmentParams.isEmpty()) {
+                this.result.setDbId(db.getId());
+                this.result.setTableId(table.getId());
+                this.result.setBaseSchemaVersion(table.getBaseSchemaVersion());
+            }
             fragmentParams.add(result);
 
             if (StringUtils.isEmpty(streamLoadTask.getGroupCommit())) {
@@ -298,12 +306,7 @@ public class StreamLoadHandler {
                 if (txnState == null) {
                     throw new UserException("txn does not exist: " + request.getTxnId());
                 }
-                txnState.addTableIndexes(table);
-                TUniqueKeyUpdateMode uniqueKeyUpdateMode = request.getUniqueKeyUpdateMode();
-                if (uniqueKeyUpdateMode == TUniqueKeyUpdateMode.UPDATE_FIXED_COLUMNS
-                        || uniqueKeyUpdateMode == TUniqueKeyUpdateMode.UPDATE_FLEXIBLE_COLUMNS) {
-                    txnState.setSchemaForPartialUpdate(table);
-                }
+                txnState.registerWriteSchema(request.getTxnId(), planner.getWriteSchemaSnapshot());
             }
         } finally {
             table.readUnlock();
@@ -320,5 +323,73 @@ public class StreamLoadHandler {
 
     public List getFragmentParams() {
         return fragmentParams;
+    }
+
+    /**
+     * Stream load sends the whole plan to the BE that issued this request, so the sink routing
+     * has to be resolved for exactly that BE. Without it the BE only knows the sink is in
+     * adaptive random bucket mode, assumes it owns every bucket and fails with
+     * "unknown partition channel" as soon as a partition has no tablet on it.
+     */
+    void assignAdaptiveRandomBucket(TPipelineFragmentParams params) {
+        TOlapTableSink sink = getOlapTableSink(params);
+        if (!OlapTableSink.shouldAssignAdaptiveRandomBucket(sink)) {
+            return;
+        }
+        long sinkBackendId = request.isSetBackendId() ? request.getBackendId() : -1L;
+        assignAdaptiveRandomBucket(params, sinkBackendId, request.getDb(), request.getTbl());
+    }
+
+    public static void assignAdaptiveRandomBucket(TPipelineFragmentParams params, long sinkBackendId,
+            String dbName, String tableName) {
+        TOlapTableSink sink = getOlapTableSink(params);
+        if (!OlapTableSink.shouldAssignAdaptiveRandomBucket(sink)) {
+            return;
+        }
+        if (sinkBackendId <= 0 || !sink.isSetLocation() || sink.getLocation() == null) {
+            // Old clients do not report the executing BE, and without the sink backend id or the
+            // tablet locations no assignment consistent with the receiver side can be computed
+            // here. Fall back to the non-adaptive per-batch routing, which never depends on the
+            // bucket owner. This is a normal compatibility fallback, not an error.
+            LOG.info("disable adaptive random bucket, stream load sink backend id is {}, db={}, table={}",
+                    sinkBackendId, dbName, tableName);
+            sink.unsetEnableAdaptiveRandomBucket();
+            return;
+        }
+        int sinkInstanceNum = Math.max(params.getLocalParamsSize(), 1);
+        Map<Long, Map<Long, OlapTableSink.AdaptiveBucketAssignment>> assignments =
+                OlapTableSink.computeAdaptiveRandomBucketAssignments(
+                        Lists.newArrayList(sinkBackendId), sink.getPartition().getPartitions(),
+                        sink.getLocation().getTablets(), sinkInstanceNum);
+        Map<Long, OlapTableSink.AdaptiveBucketAssignment> partitionAssignments = assignments.get(sinkBackendId);
+        if ((partitionAssignments == null || partitionAssignments.isEmpty())
+                && !isFakePartitionParam(sink.getPartition())) {
+            // Nothing could be assigned, so the sink would stay in adaptive mode without any
+            // routing and the BE would guess the bucket owner again.
+            LOG.warn("disable adaptive random bucket, no partition could be assigned for backend {}, "
+                            + "db={}, table={}", sinkBackendId, dbName, tableName);
+            sink.unsetEnableAdaptiveRandomBucket();
+            return;
+        }
+        OlapTableSink.applyAdaptiveRandomBucketAssignments(
+                sink.getPartition().getPartitions(), partitionAssignments);
+    }
+
+    /**
+     * Auto partition tables with no partition yet start with a fake partition list that is only
+     * used for tablet locations; their real partitions are created and assigned while the load
+     * runs, so an empty plan time assignment is expected and must keep adaptive mode enabled.
+     */
+    private static boolean isFakePartitionParam(TOlapTablePartitionParam partitionParam) {
+        return partitionParam.isSetPartitionsIsFake() && partitionParam.isPartitionsIsFake();
+    }
+
+    private static TOlapTableSink getOlapTableSink(TPipelineFragmentParams params) {
+        if (params == null || !params.isSetFragment() || params.getFragment() == null
+                || !params.getFragment().isSetOutputSink() || params.getFragment().getOutputSink() == null
+                || params.getFragment().getOutputSink().getType() != TDataSinkType.OLAP_TABLE_SINK) {
+            return null;
+        }
+        return params.getFragment().getOutputSink().getOlapTableSink();
     }
 }

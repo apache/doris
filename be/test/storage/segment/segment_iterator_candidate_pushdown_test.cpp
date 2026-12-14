@@ -48,9 +48,11 @@
 #include "storage/olap_common.h"
 #include "storage/predicate/block_column_predicate.h"
 #include "storage/predicate/column_predicate.h"
+#include "storage/schema.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/condition_cache.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
 
 #if defined(__clang__)
 #pragma clang diagnostic push
@@ -269,8 +271,9 @@ VExprContextSPtr make_capturing_ctx(const VExprSPtr& expr) {
     std::vector<IndexFieldNameAndTypePair> storage_types;
     std::unordered_map<ColumnId, std::unordered_map<const VExpr*, bool>> status_map;
     ColumnIteratorOptions column_iter_opts;
-    auto index_ctx = std::make_shared<IndexExecContext>(index_iters, storage_types, status_map,
-                                                        nullptr, nullptr, column_iter_opts);
+    auto index_ctx = std::make_shared<IndexExecContext>(
+            index_iters, storage_types, status_map, nullptr, nullptr, column_iter_opts,
+            std::make_shared<ReadSchema>(std::vector<TabletColumnPtr> {}));
     ctx->set_index_context(index_ctx);
     return ctx;
 }
@@ -309,7 +312,8 @@ VExprContextSPtr make_virtual_slot_ctx(const VExprSPtr& virtual_expr) {
     std::unordered_map<ColumnId, std::unordered_map<const VExpr*, bool>> status_map;
     ColumnIteratorOptions column_iter_opts;
     ctx->set_index_context(std::make_shared<IndexExecContext>(
-            index_iters, storage_types, status_map, nullptr, nullptr, column_iter_opts));
+            index_iters, storage_types, status_map, nullptr, nullptr, column_iter_opts,
+            std::make_shared<ReadSchema>(std::vector<TabletColumnPtr> {})));
     return ctx;
 }
 
@@ -318,11 +322,11 @@ VExprContextSPtr make_virtual_slot_ctx(const VExprSPtr& virtual_expr) {
 class SegmentIteratorCandidatePushdownTest : public testing::Test {
 protected:
     void SetUp() override {
-        _saved_ratio = config::get_inverted_index_candidate_pushdown_ratio();
         _tablet_schema = make_tablet_schema();
         _segment = make_stub_segment(100, _tablet_schema);
         _read_schema = std::make_shared<ReadSchema>(_tablet_schema->columns());
-        _iter = std::make_unique<SegmentIterator>(_segment, _read_schema);
+        StorageReadOptions opts(_stats);
+        _iter = std::make_unique<SegmentIterator>(_segment, _read_schema, opts);
 
         TQueryOptions query_options;
         query_options.__set_enable_inverted_index_query(true);
@@ -330,7 +334,6 @@ protected:
         _runtime_state.set_query_options(query_options);
 
         _iter->_opts.runtime_state = &_runtime_state;
-        _iter->_opts.stats = &_stats;
         _iter->_index_query_context = std::make_shared<IndexQueryContext>();
         _iter->_index_query_context->stats = &_stats;
         _iter->_column_states.resize(_read_schema->num_read_columns());
@@ -340,11 +343,8 @@ protected:
         _iter->_common_expr_ctxs_push_down = {make_capturing_ctx(_expr)};
     }
 
-    void TearDown() override { set_ratio(std::to_string(_saved_ratio)); }
-
-    void set_ratio(const std::string& ratio) {
-        auto st = config::set_config("inverted_index_candidate_pushdown_ratio", ratio);
-        ASSERT_TRUE(st.ok()) << st;
+    static void set_ratio(const std::string& ratio) {
+        test::set_config_by_name("inverted_index_candidate_pushdown_ratio", ratio);
     }
 
     void add_shrinking_predicate(std::initializer_list<uint32_t> rows) {
@@ -368,7 +368,6 @@ protected:
         _iter->_opts.col_id_to_predicates.emplace(0, std::move(block_predicate));
     }
 
-    double _saved_ratio = 0;
     std::shared_ptr<Segment> _segment;
     std::shared_ptr<TabletSchema> _tablet_schema;
     ReadSchemaSPtr _read_schema;
@@ -442,9 +441,9 @@ TEST_F(SegmentIteratorCandidatePushdownTest, delete_bitmap_engages_candidate_bef
 TEST_F(SegmentIteratorCandidatePushdownTest, versioned_deletes_do_not_publish_condition_cache) {
     ScopedConditionCache cache;
     constexpr uint64_t digest = 12345;
-    auto older_reader = std::make_unique<SegmentIterator>(_segment, _read_schema);
     OlapReaderStatistics older_stats;
-    older_reader->_opts.stats = &older_stats;
+    StorageReadOptions older_opts(older_stats);
+    auto older_reader = std::make_unique<SegmentIterator>(_segment, _read_schema, older_opts);
     older_reader->_opts.condition_cache_digest = digest;
     older_reader->_common_expr_ctxs_push_down = {
             make_capturing_ctx(std::make_shared<CapturingExpr>(older_reader.get()))};
@@ -467,6 +466,50 @@ TEST_F(SegmentIteratorCandidatePushdownTest, versioned_deletes_do_not_publish_co
     older_reader->_init_row_bitmap_by_condition_cache();
     EXPECT_FALSE(older_reader->_find_condition_cache);
     EXPECT_EQ(older_reader->_row_bitmap.cardinality(), 100);
+    EXPECT_EQ(_iter->_opts.condition_cache_digest, 0);
+    EXPECT_EQ(_stats.condition_cache_lookup_count, 0);
+    EXPECT_EQ(older_stats.condition_cache_lookup_count, 1);
+}
+
+TEST_F(SegmentIteratorCandidatePushdownTest,
+       condition_cache_lookups_count_misses_and_hits_per_reader) {
+    ScopedConditionCache cache;
+    constexpr uint64_t digest = 12345;
+    _iter->_opts.condition_cache_digest = digest;
+    _iter->_row_bitmap.addRange(0, 100);
+    _iter->_init_row_bitmap_by_condition_cache();
+    EXPECT_FALSE(_iter->_find_condition_cache);
+    EXPECT_EQ(_stats.condition_cache_lookup_count, 1);
+    EXPECT_EQ(_stats.condition_cache_hit_seg_nums, 0);
+
+    ConditionCache::CacheKey key(_iter->_opts.rowset_id, _iter->segment_id(), digest);
+    cache.get()->insert(key, std::move(_iter->_condition_cache));
+
+    OlapReaderStatistics second_stats;
+    StorageReadOptions second_opts(second_stats);
+    auto second_reader = std::make_unique<SegmentIterator>(_segment, _read_schema, second_opts);
+    second_reader->_opts.condition_cache_digest = digest;
+    second_reader->_common_expr_ctxs_push_down = _iter->_common_expr_ctxs_push_down;
+    second_reader->_row_bitmap.addRange(0, 100);
+    second_reader->_init_row_bitmap_by_condition_cache();
+    EXPECT_TRUE(second_reader->_find_condition_cache);
+    EXPECT_EQ(second_stats.condition_cache_lookup_count, 1);
+    EXPECT_EQ(second_stats.condition_cache_hit_seg_nums, 1);
+    EXPECT_TRUE(second_reader->_row_bitmap.isEmpty());
+    EXPECT_EQ(_stats.condition_cache_lookup_count, 1);
+    EXPECT_EQ(_stats.condition_cache_hit_seg_nums, 0);
+}
+
+TEST_F(SegmentIteratorCandidatePushdownTest, condition_cache_bypass_does_not_count_lookups) {
+    ScopedConditionCache cache;
+    _iter->_opts.condition_cache_digest = 0;
+    _iter->_init_row_bitmap_by_condition_cache();
+    EXPECT_EQ(_stats.condition_cache_lookup_count, 0);
+
+    _iter->_opts.condition_cache_digest = 12345;
+    _iter->_common_expr_ctxs_push_down.clear();
+    _iter->_init_row_bitmap_by_condition_cache();
+    EXPECT_EQ(_stats.condition_cache_lookup_count, 0);
     EXPECT_EQ(_iter->_opts.condition_cache_digest, 0);
 }
 
@@ -678,14 +721,18 @@ TEST_F(SegmentIteratorCandidatePushdownTest, non_finite_runtime_ratio_is_not_pub
     EXPECT_EQ(_iter->_index_query_context->candidate_rows, nullptr);
 }
 
+// Persisting fails: be_custom.conf cannot be created under /dev/null.
+DORIS_TEST_CONFIG(SegmentIteratorCandidatePushdownTest,
+                  failed_persistent_ratio_update_is_not_published) {
+    config::custom_config_dir = "/dev/null";
+}
+
 TEST_F(SegmentIteratorCandidatePushdownTest, failed_persistent_ratio_update_is_not_published) {
     set_ratio("0.2");
     const std::string field = "inverted_index_candidate_pushdown_ratio";
     std::map<std::string, std::string> conf_map {{field, "0.2"}};
     auto* saved_conf_map = std::exchange(config::full_conf_map, &conf_map);
-    std::string saved_conf_dir = std::exchange(config::custom_config_dir, "/dev/null");
     const Status status = config::set_config(field, "0.4", true);
-    config::custom_config_dir = std::move(saved_conf_dir);
     config::full_conf_map = saved_conf_map;
 
     EXPECT_FALSE(status.ok());
@@ -696,6 +743,7 @@ TEST_F(SegmentIteratorCandidatePushdownTest, failed_persistent_ratio_update_is_n
 
 TEST_F(SegmentIteratorCandidatePushdownTest, concurrent_updates_reject_non_finite_ratio) {
     set_ratio("0.2");
+    test::expect_config_change(config::inverted_index_candidate_pushdown_ratio);
     std::atomic<bool> start {false};
     std::atomic<bool> invalid_accepted {false};
     std::atomic<bool> valid_rejected {false};

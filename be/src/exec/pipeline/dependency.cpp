@@ -19,6 +19,7 @@
 
 #include <memory>
 #include <mutex>
+#include <type_traits>
 
 #include "common/logging.h"
 #include "exec/common/agg_utils.h"
@@ -33,6 +34,7 @@
 #include "exprs/vectorized_agg_fn.h"
 #include "exprs/vslot_ref.h"
 #include "runtime/exec_env.h"
+#include "util/debug_points.h"
 
 namespace doris {
 
@@ -249,8 +251,9 @@ void AggSharedState::_close_without_key() {
     }
 }
 
-BucketedAggSharedState::PerInstanceData::PerInstanceData() : arena(std::make_unique<Arena>()) {
-    bucket_agg_data.resize(BUCKETED_AGG_NUM_BUCKETS);
+BucketedAggSharedState::PerInstanceData::PerInstanceData(int num_buckets)
+        : arena(std::make_unique<Arena>()) {
+    bucket_agg_data.resize(num_buckets);
     for (auto& p : bucket_agg_data) {
         p = std::make_unique<BucketedAggDataVariants>();
     }
@@ -261,16 +264,36 @@ BucketedAggSharedState::~BucketedAggSharedState() {
 }
 
 Status BucketedAggSharedState::init_instances(int num_instances,
-                                              const std::function<Status()>& metadata_init) {
+                                              const std::function<Status()>& metadata_init,
+                                              int requested_num_buckets) {
     std::call_once(_init_once, [&]() {
+        // Mask-based routing requires a power of two, and the merge state has 256 slots.
+        if (requested_num_buckets < 0 || requested_num_buckets > BUCKETED_AGG_NUM_BUCKETS ||
+            (requested_num_buckets & (requested_num_buckets - 1)) != 0) {
+            _init_status = Status::InvalidArgument(
+                    "Bucketed aggregation bucket count must be 0 or a power of two in [1, {}], got "
+                    "{}",
+                    BUCKETED_AGG_NUM_BUCKETS, requested_num_buckets);
+            return;
+        }
+        // One sink can feed several sources. Keep multiple buckets in that case,
+        // otherwise one source holds the only bucket lock across every output batch.
+        num_buckets = requested_num_buckets;
+        if (num_buckets == 0) {
+            num_buckets =
+                    num_instances == 1 && source_deps.size() == 1 ? 1 : BUCKETED_AGG_NUM_BUCKETS;
+        }
         num_sink_instances = num_instances;
-        per_instance_data.resize(num_instances);
-        sink_finished = std::make_unique<std::atomic<bool>[]>(num_instances);
+        per_instance_data.reserve(num_instances);
+        for (int i = 0; i < num_instances; ++i) {
+            per_instance_data.emplace_back(num_buckets);
+        }
+        sink_finished = std::make_unique<std::atomic<bool>[]>(per_instance_data.size());
         for (int i = 0; i < num_instances; ++i) {
             sink_finished[i].store(false, std::memory_order_relaxed);
         }
-        for (auto& bs : bucket_states) {
-            bs.merged_instances.resize(num_instances, false);
+        for (int b = 0; b < num_buckets; ++b) {
+            bucket_states[b].merged_instances.resize(num_instances, false);
         }
         source_merge_arenas.resize(source_deps.size());
         for (auto& arena : source_merge_arenas) {
@@ -431,10 +454,22 @@ Status AggSharedState::reset_hash_table() {
                                 }
                             });
 
-                            if (hash_table.has_null_key_data()) {
-                                _destroy_agg_status(
-                                        hash_table.template get_null_key_data<AggregateDataPtr>());
+                            // Only nullable tables publish a mutable NULL state. Revoke it
+                            // before allocation below can fail and close this table again.
+                            if constexpr (std::is_lvalue_reference_v<
+                                                  decltype(hash_table.has_null_key_data())>) {
+                                if (hash_table.has_null_key_data()) {
+                                    auto& null_state =
+                                            hash_table
+                                                    .template get_null_key_data<AggregateDataPtr>();
+                                    _destroy_agg_status(null_state);
+                                    null_state = nullptr;
+                                    hash_table.has_null_key_data() = false;
+                                }
                             }
+
+                            DBUG_EXECUTE_IF("AggSharedState.reset_hash_table.after_destroy",
+                                            DBUG_RUN_CALLBACK());
 
                             aggregate_data_container.reset(new AggregateDataContainer(
                                     sizeof(typename HashTableType::key_type),
@@ -498,7 +533,10 @@ void BucketedAggSharedState::_destroy_agg_status(AggregateDataPtr data) {
     }
 }
 
-LocalExchangeSharedState::~LocalExchangeSharedState() = default;
+LocalExchangeSharedState::~LocalExchangeSharedState() {
+    // Queued blocks can still update the shared state's memory counters during exchanger teardown.
+    exchanger.reset();
+}
 
 Status SetSharedState::update_build_not_ignore_null(const VExprContextSPtrs& ctxs) {
     if (ctxs.size() > build_not_ignore_null.size()) {

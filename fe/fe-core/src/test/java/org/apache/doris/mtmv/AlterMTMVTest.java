@@ -26,6 +26,10 @@ import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.util.DebugPointUtil;
+import org.apache.doris.job.common.TaskStatus;
+import org.apache.doris.job.extensions.mtmv.MTMVTask;
+import org.apache.doris.job.extensions.mtmv.MTMVTask.MTMVTaskTriggerMode;
+import org.apache.doris.job.extensions.mtmv.MTMVTaskContext;
 import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshMethod;
 import org.apache.doris.mtmv.ivm.IvmInfo;
 import org.apache.doris.mtmv.ivm.IvmUtil;
@@ -54,7 +58,6 @@ import java.util.Set;
 
 
 public class AlterMTMVTest extends TestWithFeService {
-
     @Override
     protected void runBeforeAll() throws Exception {
         Config.enable_table_stream = true;
@@ -152,10 +155,10 @@ public class AlterMTMVTest extends TestWithFeService {
     @Test
     public void testAlterFromIncrementalToCompleteRejected() throws Exception {
         createDatabaseAndUse("alter_test2");
-        createTableWithRowBinlog("CREATE TABLE alter_test2.alt_base2 (k1 int, v1 int)\n"
+        createTableWithChangelog("CREATE TABLE alter_test2.alt_base2 (k1 int, v1 int)\n"
                 + "DUPLICATE KEY(k1)\n"
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
-                + "PROPERTIES ('replication_num' = '1', 'binlog.enable' = 'true', 'binlog.format' = 'ROW')");
+                + "PROPERTIES ('replication_num' = '1', 'changelog.enable' = 'true')");
         createMvByNereids("CREATE MATERIALIZED VIEW alt_incr_mv\n"
                 + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
                 + " DISTRIBUTED BY RANDOM BUCKETS 2\n"
@@ -171,10 +174,10 @@ public class AlterMTMVTest extends TestWithFeService {
     @Test
     public void testAlterFromIncrementalToAutoRejected() throws Exception {
         createDatabaseAndUse("alter_test3");
-        createTableWithRowBinlog("CREATE TABLE alter_test3.alt_base3 (k1 int, v1 int)\n"
+        createTableWithChangelog("CREATE TABLE alter_test3.alt_base3 (k1 int, v1 int)\n"
                 + "DUPLICATE KEY(k1)\n"
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
-                + "PROPERTIES ('replication_num' = '1', 'binlog.enable' = 'true', 'binlog.format' = 'ROW')");
+                + "PROPERTIES ('replication_num' = '1', 'changelog.enable' = 'true')");
         createMvByNereids("CREATE MATERIALIZED VIEW alt_incr_mv3\n"
                 + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
                 + " DISTRIBUTED BY RANDOM BUCKETS 2\n"
@@ -264,11 +267,10 @@ public class AlterMTMVTest extends TestWithFeService {
     public void testAlterIvmWindowLimitUnknownTableRejected() throws Exception {
         // ALTER on an IVM MV with a table that is not a base table is rejected.
         createDatabaseAndUse("alter_ivm_window_unknown_ivm");
-        createTableWithRowBinlog("CREATE TABLE alter_ivm_window_unknown_ivm.alt_base (k1 int, v1 int)\n"
+        createTableWithChangelog("CREATE TABLE alter_ivm_window_unknown_ivm.alt_base (k1 int, v1 int)\n"
                 + "DUPLICATE KEY(k1)\n"
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
-                + "PROPERTIES ('replication_num' = '1', 'binlog.enable' = 'true',"
-                + " 'binlog.format' = 'ROW')");
+                + "PROPERTIES ('replication_num' = '1', 'changelog.enable' = 'true')");
         createMvByNereids("CREATE MATERIALIZED VIEW alter_ivm_window_unknown_ivm.alt_ivm_mv\n"
                 + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
                 + " DISTRIBUTED BY RANDOM BUCKETS 2\n"
@@ -296,6 +298,27 @@ public class AlterMTMVTest extends TestWithFeService {
         AnalysisException exception = Assertions.assertThrows(AnalysisException.class, () -> alterMv(
                 "ALTER MATERIALIZED VIEW alt_ivm_full_keys_mv"
                         + " SET ('ivm_use_full_keys' = 'true')"));
+        Assertions.assertTrue(exception.getMessage().contains("cannot be altered"),
+                exception.getMessage());
+    }
+
+    @Test
+    public void testAlterIvmForceMowRejected() throws Exception {
+        createDatabaseAndUse("alter_ivm_force_mow");
+        createTable("CREATE TABLE alter_ivm_force_mow.alt_base (k1 int, v1 int)\n"
+                + "DUPLICATE KEY(k1)\n"
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
+                + "PROPERTIES ('replication_num' = '1')");
+        createMvByNereids("CREATE MATERIALIZED VIEW alt_ivm_force_mow_mv\n"
+                + " BUILD DEFERRED REFRESH COMPLETE ON MANUAL\n"
+                + " DISTRIBUTED BY RANDOM BUCKETS 2\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT k1, v1 FROM alt_base");
+        // Which model the MV is built on is fixed at creation, the way ivm_use_full_keys is: an ALTER must
+        // report it rather than move the MV to a model its refresh would contradict.
+        AnalysisException exception = Assertions.assertThrows(AnalysisException.class, () -> alterMv(
+                "ALTER MATERIALIZED VIEW alt_ivm_force_mow_mv"
+                        + " SET ('ivm_force_mow' = 'true')"));
         Assertions.assertTrue(exception.getMessage().contains("cannot be altered"),
                 exception.getMessage());
     }
@@ -381,23 +404,22 @@ public class AlterMTMVTest extends TestWithFeService {
     public void testAlterIvmInfoPersistence() throws Exception {
         Config.enable_table_stream = true;
         createDatabaseAndUse("alter_ivm_test");
-        createTableWithRowBinlog("CREATE TABLE alter_ivm_test.ivm_base (k1 int, v1 int)\n"
+        createTableWithChangelog("CREATE TABLE alter_ivm_test.ivm_base (k1 int, v1 int)\n"
                 + "DUPLICATE KEY(k1)\n"
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
-                + "PROPERTIES ('replication_num' = '1', 'binlog.enable' = 'true', 'binlog.format' = 'ROW')");
+                + "PROPERTIES ('replication_num' = '1', 'changelog.enable' = 'true')");
         createMvByNereids("CREATE MATERIALIZED VIEW ivm_alter_mv\n"
                 + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
                 + " DISTRIBUTED BY RANDOM BUCKETS 2\n"
-                + " PROPERTIES ('replication_num' = '1')\n"
+                + " PROPERTIES ('ivm_force_mow' = 'true', 'replication_num' = '1')\n"
                 + " AS SELECT k1, v1 FROM ivm_base");
 
         MTMV mtmv = (MTMV) Env.getCurrentInternalCatalog()
                 .getDb("alter_ivm_test").get()
                 .getTableOrMetaException("ivm_alter_mv");
 
-        // Incremental MTMV persists plan signature at create time.
         IvmInfo initialInfo = mtmv.getIvmInfo();
-        Assertions.assertNotNull(initialInfo.getPlanSignature());
+        Assertions.assertNull(initialInfo.getPlanSignature());
 
         IvmInfo newInfo = new IvmInfo(initialInfo);
         newInfo.setPlanSignature("sig-1");
@@ -417,10 +439,10 @@ public class AlterMTMVTest extends TestWithFeService {
     public void testReplayAlterPartitionStates() throws Exception {
         Config.enable_table_stream = true;
         createDatabaseAndUse("alter_partition_states_test");
-        createTableWithRowBinlog("CREATE TABLE alter_partition_states_test.states_base (k1 int, v1 int)\n"
+        createTableWithChangelog("CREATE TABLE alter_partition_states_test.states_base (k1 int, v1 int)\n"
                 + "DUPLICATE KEY(k1)\n"
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
-                + "PROPERTIES ('replication_num' = '1', 'binlog.enable' = 'true', 'binlog.format' = 'ROW')");
+                + "PROPERTIES ('replication_num' = '1', 'changelog.enable' = 'true')");
         createMvByNereids("CREATE MATERIALIZED VIEW states_mv\n"
                 + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
                 + " DISTRIBUTED BY RANDOM BUCKETS 2\n"
@@ -487,10 +509,10 @@ public class AlterMTMVTest extends TestWithFeService {
     public void testReplayAlterPartitionStatesRemovesSnapshots() throws Exception {
         Config.enable_table_stream = true;
         createDatabaseAndUse("alter_partition_states_snapshot_test");
-        createTableWithRowBinlog("CREATE TABLE alter_partition_states_snapshot_test.states_base (k1 int, v1 int)\n"
+        createTableWithChangelog("CREATE TABLE alter_partition_states_snapshot_test.states_base (k1 int, v1 int)\n"
                 + "DUPLICATE KEY(k1)\n"
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
-                + "PROPERTIES ('replication_num' = '1', 'binlog.enable' = 'true', 'binlog.format' = 'ROW')");
+                + "PROPERTIES ('replication_num' = '1', 'changelog.enable' = 'true')");
         createMvByNereids("CREATE MATERIALIZED VIEW states_snapshot_mv\n"
                 + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
                 + " DISTRIBUTED BY RANDOM BUCKETS 2\n"
@@ -522,6 +544,61 @@ public class AlterMTMVTest extends TestWithFeService {
         Assertions.assertTrue(mtmv.getRefreshSnapshot().getPartitionSnapshots().isEmpty());
     }
 
+    @Test
+    public void testReplayIvmTaskResultAfterRename() throws Exception {
+        createDatabaseAndUse("ivm_rename_replay_test");
+        createTableWithChangelog("CREATE TABLE rename_base (k1 int, v1 int) "
+                + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
+                + "PROPERTIES ('replication_num' = '1', 'changelog.enable' = 'true')");
+        String createMv = "CREATE MATERIALIZED VIEW ivm_old_name "
+                + "BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL DISTRIBUTED BY RANDOM BUCKETS 1 "
+                + "PROPERTIES ('replication_num' = '1') AS SELECT k1, v1 FROM rename_base";
+        createMvByNereids(createMv);
+        Database db = Env.getCurrentInternalCatalog().getDbOrDdlException("ivm_rename_replay_test");
+        MTMV mv = (MTMV) db.getTableOrMetaException("ivm_old_name");
+        AlterMTMV oldNameResult = failedIvmTaskResult(db.getId(), mv, 1);
+        alterMv("ALTER MATERIALIZED VIEW ivm_old_name RENAME ivm_new_name");
+
+        // The old name no longer resolves. A later result must still advance the summary.
+        replayFromJournal(oldNameResult);
+        Assertions.assertEquals(0L, mv.getIvmRefreshMetricValues().failedTaskCount());
+
+        replayFromJournal(failedIvmTaskResult(db.getId(), mv, 2));
+        Assertions.assertEquals("ivm_new_name", mv.getName());
+        Assertions.assertEquals(1L, mv.getIvmRefreshMetricValues().failedTaskCount());
+        Assertions.assertEquals(1, mv.getIvmRefreshMetricValues().consecutiveFailures());
+
+        createMvByNereids(createMv);
+        MTMV replacement = (MTMV) db.getTableOrMetaException("ivm_old_name");
+        Assertions.assertNotEquals(mv.getId(), replacement.getId());
+        replayFromJournal(oldNameResult);
+        Assertions.assertEquals(0L, replacement.getIvmRefreshMetricValues().failedTaskCount());
+
+        // A late live result addressed by the reused name must not get a sequence from this MV.
+        oldNameResult.getTask().setIvmSummarySeq(0);
+        Env.getCurrentEnv().getAlterInstance().processAlterMTMV(oldNameResult, false);
+        Assertions.assertEquals(0L, oldNameResult.getTask().getIvmSummarySeq());
+        replayFromJournal(oldNameResult);
+        Assertions.assertEquals(0, replacement.getIvmRefreshMetricValues().consecutiveFailures());
+
+        replayFromJournal(failedIvmTaskResult(db.getId(), replacement, 1));
+        Assertions.assertEquals(1L, replacement.getIvmRefreshMetricValues().failedTaskCount());
+    }
+
+    private static AlterMTMV failedIvmTaskResult(long dbId, MTMV mv, long seq) {
+        AlterMTMV result = new AlterMTMV(new TableNameInfo(mv.getQualifiedDbName(), mv.getName()),
+                MTMVAlterOpType.ADD_TASK);
+        MTMVTask task = new MTMVTask(dbId, mv.getId(), MTMVTaskContext.forMvDefault(MTMVTaskTriggerMode.SYSTEM));
+        task.setStatus(TaskStatus.FAILED);
+        task.setStartTimeMs(1_000L);
+        task.setFinishTimeMs(2_000L);
+        task.setIvmSummarySeq(seq);
+        result.setTask(task);
+        result.setRelation(mv.getRelation());
+        result.setPartitionSnapshots(Map.of());
+        return result;
+    }
+
     private static void replayFromJournal(AlterMTMV alter) throws Exception {
         AlterMTMV replayed;
         try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(journalBytes(alter)))) {
@@ -533,12 +610,11 @@ public class AlterMTMVTest extends TestWithFeService {
     @Test
     public void testCreateIncrementalMtmvAutoCreatesStream() throws Exception {
         createDatabaseAndUse("stream_test");
-        createTableWithRowBinlog("CREATE TABLE stream_test.stream_base (k1 int, v1 int)\n"
+        createTableWithChangelog("CREATE TABLE stream_test.stream_base (k1 int, v1 int)\n"
                 + "UNIQUE KEY(k1)\n"
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
                 + "PROPERTIES ('replication_num' = '1', 'enable_unique_key_merge_on_write' = 'true',"
-                + " 'binlog.enable' = 'true', 'binlog.need_historical_value' = 'true',"
-                + " 'binlog.format' = 'ROW')");
+                + " 'changelog.enable' = 'true', 'changelog.need_historical_value' = 'true')");
         createMvByNereids("CREATE MATERIALIZED VIEW stream_mv\n"
                 + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
                 + " DISTRIBUTED BY RANDOM BUCKETS 2\n"
@@ -636,10 +712,10 @@ public class AlterMTMVTest extends TestWithFeService {
     }
 
     private void createIvmBaseAndMv(String dbName, String baseTableName, String mvName) throws Exception {
-        createTableWithRowBinlog("CREATE TABLE " + dbName + "." + baseTableName + " (k1 int, v1 int)\n"
+        createTableWithChangelog("CREATE TABLE " + dbName + "." + baseTableName + " (k1 int, v1 int)\n"
                 + "DUPLICATE KEY(k1)\n"
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
-                + "PROPERTIES ('replication_num' = '1', 'binlog.enable' = 'true', 'binlog.format' = 'ROW')");
+                + "PROPERTIES ('replication_num' = '1', 'changelog.enable' = 'true')");
         createMvByNereids("CREATE MATERIALIZED VIEW " + dbName + "." + mvName + "\n"
                 + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
                 + " DISTRIBUTED BY RANDOM BUCKETS 2\n"
@@ -654,18 +730,16 @@ public class AlterMTMVTest extends TestWithFeService {
     @Test
     public void testCreateIncrementalMtmvExcludeTriggerTableSkipsStream() throws Exception {
         createDatabaseAndUse("stream_excl_test");
-        createTableWithRowBinlog("CREATE TABLE stream_excl_test.excl_base1 (k1 int, v1 int)\n"
+        createTableWithChangelog("CREATE TABLE stream_excl_test.excl_base1 (k1 int, v1 int)\n"
                 + "UNIQUE KEY(k1)\n"
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
                 + "PROPERTIES ('replication_num' = '1', 'enable_unique_key_merge_on_write' = 'true',"
-                + " 'binlog.enable' = 'true', 'binlog.need_historical_value' = 'true',"
-                + " 'binlog.format' = 'ROW')");
-        createTableWithRowBinlog("CREATE TABLE stream_excl_test.excl_base2 (k1 int, v1 int)\n"
+                + " 'changelog.enable' = 'true', 'changelog.need_historical_value' = 'true')");
+        createTableWithChangelog("CREATE TABLE stream_excl_test.excl_base2 (k1 int, v1 int)\n"
                 + "UNIQUE KEY(k1)\n"
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
                 + "PROPERTIES ('replication_num' = '1', 'enable_unique_key_merge_on_write' = 'true',"
-                + " 'binlog.enable' = 'true', 'binlog.need_historical_value' = 'true',"
-                + " 'binlog.format' = 'ROW')");
+                + " 'changelog.enable' = 'true', 'changelog.need_historical_value' = 'true')");
         createMvByNereids("CREATE MATERIALIZED VIEW excl_stream_mv\n"
                 + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
                 + " DISTRIBUTED BY RANDOM BUCKETS 2\n"
@@ -697,10 +771,10 @@ public class AlterMTMVTest extends TestWithFeService {
     @Test
     public void testAlterIvmExcludedTriggerTablesAllowsEquivalentScopeChanges() throws Exception {
         createDatabaseAndUse("alter_ivm_excluded_trigger_test");
-        createTableWithRowBinlog("CREATE TABLE alter_ivm_excluded_trigger_test.ivm_base (k1 int, v1 int)\n"
+        createTableWithChangelog("CREATE TABLE alter_ivm_excluded_trigger_test.ivm_base (k1 int, v1 int)\n"
                 + "DUPLICATE KEY(k1)\n"
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
-                + "PROPERTIES ('replication_num' = '1', 'binlog.enable' = 'true', 'binlog.format' = 'ROW')");
+                + "PROPERTIES ('replication_num' = '1', 'changelog.enable' = 'true')");
         createMvByNereids("CREATE MATERIALIZED VIEW ivm_excluded_mv\n"
                 + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
                 + " DISTRIBUTED BY RANDOM BUCKETS 2\n"
@@ -726,16 +800,16 @@ public class AlterMTMVTest extends TestWithFeService {
     @Test
     public void testAlterIvmExcludedTriggerKeepsStreamOwnedByAnotherBaseTable() throws Exception {
         createDatabaseAndUse("alter_ivm_stream_owner_test");
-        createTableWithRowBinlog("CREATE TABLE owner_base1 (k1 int, v1 int) UNIQUE KEY(k1) "
+        createTableWithChangelog("CREATE TABLE owner_base1 (k1 int, v1 int) UNIQUE KEY(k1) "
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1 "
                 + "PROPERTIES ('replication_num' = '1', 'enable_unique_key_merge_on_write' = 'true', "
-                + "'binlog.enable' = 'true', 'binlog.format' = 'ROW', "
-                + "'binlog.need_historical_value' = 'true')");
-        createTableWithRowBinlog("CREATE TABLE owner_base2 (k1 int, v1 int) UNIQUE KEY(k1) "
+                + "'changelog.enable' = 'true', "
+                + "'changelog.need_historical_value' = 'true')");
+        createTableWithChangelog("CREATE TABLE owner_base2 (k1 int, v1 int) UNIQUE KEY(k1) "
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1 "
                 + "PROPERTIES ('replication_num' = '1', 'enable_unique_key_merge_on_write' = 'true', "
-                + "'binlog.enable' = 'true', 'binlog.format' = 'ROW', "
-                + "'binlog.need_historical_value' = 'true')");
+                + "'changelog.enable' = 'true', "
+                + "'changelog.need_historical_value' = 'true')");
         createMvByNereids("CREATE MATERIALIZED VIEW owner_mv "
                 + "BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL "
                 + "DISTRIBUTED BY RANDOM BUCKETS 2 PROPERTIES ('replication_num' = '1') "
@@ -757,16 +831,16 @@ public class AlterMTMVTest extends TestWithFeService {
     @Test
     public void testAlterIvmExcludedTriggerTablesCreateStreamFailureCompensatesAndFails() throws Exception {
         createDatabaseAndUse("alter_ivm_excl_create_fail_test");
-        createTableWithRowBinlog("CREATE TABLE excl_fail_base1 (k1 int, v1 int) UNIQUE KEY(k1) "
+        createTableWithChangelog("CREATE TABLE excl_fail_base1 (k1 int, v1 int) UNIQUE KEY(k1) "
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1 "
                 + "PROPERTIES ('replication_num' = '1', 'enable_unique_key_merge_on_write' = 'true', "
-                + "'binlog.enable' = 'true', 'binlog.format' = 'ROW', "
-                + "'binlog.need_historical_value' = 'true')");
-        createTableWithRowBinlog("CREATE TABLE excl_fail_base2 (k1 int, v1 int) UNIQUE KEY(k1) "
+                + "'changelog.enable' = 'true', "
+                + "'changelog.need_historical_value' = 'true')");
+        createTableWithChangelog("CREATE TABLE excl_fail_base2 (k1 int, v1 int) UNIQUE KEY(k1) "
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1 "
                 + "PROPERTIES ('replication_num' = '1', 'enable_unique_key_merge_on_write' = 'true', "
-                + "'binlog.enable' = 'true', 'binlog.format' = 'ROW', "
-                + "'binlog.need_historical_value' = 'true')");
+                + "'changelog.enable' = 'true', "
+                + "'changelog.need_historical_value' = 'true')");
         createMvByNereids("CREATE MATERIALIZED VIEW excl_create_fail_mv\n"
                 + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
                 + " DISTRIBUTED BY RANDOM BUCKETS 2\n"
@@ -810,16 +884,16 @@ public class AlterMTMVTest extends TestWithFeService {
     @Test
     public void testAlterIvmExcludedTriggerTablesDropStreamFailureIsBestEffort() throws Exception {
         createDatabaseAndUse("alter_ivm_excl_drop_fail_test");
-        createTableWithRowBinlog("CREATE TABLE excl_drop_base1 (k1 int, v1 int) UNIQUE KEY(k1) "
+        createTableWithChangelog("CREATE TABLE excl_drop_base1 (k1 int, v1 int) UNIQUE KEY(k1) "
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1 "
                 + "PROPERTIES ('replication_num' = '1', 'enable_unique_key_merge_on_write' = 'true', "
-                + "'binlog.enable' = 'true', 'binlog.format' = 'ROW', "
-                + "'binlog.need_historical_value' = 'true')");
-        createTableWithRowBinlog("CREATE TABLE excl_drop_base2 (k1 int, v1 int) UNIQUE KEY(k1) "
+                + "'changelog.enable' = 'true', "
+                + "'changelog.need_historical_value' = 'true')");
+        createTableWithChangelog("CREATE TABLE excl_drop_base2 (k1 int, v1 int) UNIQUE KEY(k1) "
                 + "DISTRIBUTED BY HASH(k1) BUCKETS 1 "
                 + "PROPERTIES ('replication_num' = '1', 'enable_unique_key_merge_on_write' = 'true', "
-                + "'binlog.enable' = 'true', 'binlog.format' = 'ROW', "
-                + "'binlog.need_historical_value' = 'true')");
+                + "'changelog.enable' = 'true', "
+                + "'changelog.need_historical_value' = 'true')");
         createMvByNereids("CREATE MATERIALIZED VIEW excl_drop_fail_mv\n"
                 + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
                 + " DISTRIBUTED BY RANDOM BUCKETS 2\n"

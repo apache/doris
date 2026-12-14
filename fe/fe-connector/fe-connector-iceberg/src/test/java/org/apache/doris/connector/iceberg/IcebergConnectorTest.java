@@ -155,6 +155,13 @@ public class IcebergConnectorTest {
     }
 
     @Test
+    public void declaresNestedSpatialTypesCapability() {
+        // Without this opt-in, generic column validation rejects ARRAY<GEOMETRY> before connector DDL runs.
+        IcebergConnector connector = new IcebergConnector(Collections.emptyMap(), new RecordingConnectorContext());
+        Assertions.assertTrue(connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_NESTED_SPATIAL_TYPES));
+    }
+
+    @Test
     public void ownsHandleOnlyForIcebergTableHandle() {
         // WHY (hms 3-way sibling routing): a flipped hms gateway embeds this connector as a sibling and asks it
         // "is this foreign handle yours?" to route a scan/metadata call, because the concrete handle type is
@@ -198,6 +205,18 @@ public class IcebergConnectorTest {
         Assertions.assertTrue(caps.contains(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE),
                 "iceberg must declare SUPPORTS_TOPN_LAZY_MATERIALIZE so post-flip Top-N queries keep lazy "
                         + "materialization");
+    }
+
+    @Test
+    public void declaresWriteOnlyDefaultsCapability() {
+        // WHY: an iceberg write-default is carried by the writer schema only, so the read schema's columns have no
+        // default. fe-core resolves DEFAULT(column) against the pinned writer schema (and rejects it in a plain
+        // SELECT) ONLY under this capability. MUTATION: dropping the capability -> INSERT ... SELECT DEFAULT(c)
+        // writes NULL and UPDATE ... WHERE c = DEFAULT(c) silently matches nothing -> red.
+        IcebergConnector connector = new IcebergConnector(Collections.emptyMap(), new RecordingConnectorContext());
+        Assertions.assertTrue(connector.getCapabilities()
+                        .contains(ConnectorCapability.SUPPORTS_WRITE_ONLY_DEFAULTS),
+                "iceberg must declare SUPPORTS_WRITE_ONLY_DEFAULTS so DEFAULT(column) resolves to the write default");
     }
 
     @Test

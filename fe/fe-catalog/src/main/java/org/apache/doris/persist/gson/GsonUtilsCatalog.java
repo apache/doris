@@ -51,7 +51,6 @@ import org.apache.doris.analysis.NullLiteral;
 import org.apache.doris.analysis.NumericLiteralExpr;
 import org.apache.doris.analysis.PlaceHolderExpr;
 import org.apache.doris.analysis.SearchPredicate;
-import org.apache.doris.analysis.ShortCircuitFunctionCallExpr;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.analysis.StructLiteral;
@@ -70,6 +69,7 @@ import org.apache.doris.catalog.AnyElementType;
 import org.apache.doris.catalog.AnyStructType;
 import org.apache.doris.catalog.AnyType;
 import org.apache.doris.catalog.ArrayType;
+import org.apache.doris.catalog.FileType;
 import org.apache.doris.catalog.Function;
 import org.apache.doris.catalog.MapType;
 import org.apache.doris.catalog.ScalarFunction;
@@ -109,6 +109,7 @@ public class GsonUtilsCatalog {
             .registerSubtype(ArrayType.class, ArrayType.class.getSimpleName())
             .registerSubtype(MapType.class, MapType.class.getSimpleName())
             .registerSubtype(StructType.class, StructType.class.getSimpleName())
+            .registerSubtype(FileType.class, FileType.class.getSimpleName())
             .registerSubtype(AggStateType.class, AggStateType.class.getSimpleName())
             .registerSubtype(AnyElementType.class, AnyElementType.class.getSimpleName())
             .registerSubtype(AnyStructType.class, AnyStructType.class.getSimpleName())
@@ -128,7 +129,6 @@ public class GsonUtilsCatalog {
             .registerSubtype(EncryptKeyRef.class, EncryptKeyRef.class.getSimpleName())
             .registerSubtype(FunctionCallExpr.class, FunctionCallExpr.class.getSimpleName())
             .registerSubtype(LambdaFunctionCallExpr.class, LambdaFunctionCallExpr.class.getSimpleName())
-            .registerSubtype(ShortCircuitFunctionCallExpr.class, ShortCircuitFunctionCallExpr.class.getSimpleName())
             .registerSubtype(InformationFunction.class, InformationFunction.class.getSimpleName())
             .registerSubtype(LambdaFunctionExpr.class, LambdaFunctionExpr.class.getSimpleName())
             .registerSubtype(LiteralExpr.class, LiteralExpr.class.getSimpleName())

@@ -22,10 +22,13 @@ suite("test_mc_write_static_partitions", "p2,external") {
         return
     }
 
+    String endpoint = context.config.otherConfigs.get("mcEndpoint")
+    assertTrue(endpoint != null && !endpoint.trim().isEmpty(),
+            "Configure mcEndpoint before enabling MaxCompute suites")
     String ak = context.config.otherConfigs.get("ak")
     String sk = context.config.otherConfigs.get("sk")
     String mc_catalog_name = "test_mc_write_static_partitions"
-    String defaultProject = "mc_doris_test_write"
+    String defaultProject = context.config.otherConfigs.get("mcWriteProject") ?: "mc_doris_test_write"
 
     sql """drop catalog if exists ${mc_catalog_name}"""
     sql """
@@ -34,7 +37,7 @@ suite("test_mc_write_static_partitions", "p2,external") {
         "mc.default.project" = "${defaultProject}",
         "mc.access_key" = "${ak}",
         "mc.secret_key" = "${sk}",
-        "mc.endpoint" = "http://service.cn-beijing-vpc.maxcompute.aliyun-inc.com/api",
+        "mc.endpoint" = "${endpoint}",
         "mc.quota" = "pay-as-you-go",
         "mc.enable.namespace.schema" = "true"
     );
@@ -47,7 +50,7 @@ suite("test_mc_write_static_partitions", "p2,external") {
 
     sql """drop database if exists ${db}"""
     sql """create database ${db}"""
-    sql """use ${db}"""
+    retry(10, 1000) { sql """use ${db}""" }
 
     try {
         // Test 1: Single partition column static partition INSERT INTO
@@ -151,6 +154,18 @@ suite("test_mc_write_static_partitions", "p2,external") {
         order_qt_overwrite_p1 """ SELECT * FROM ${tb4} WHERE ds = '20250101' """
         order_qt_overwrite_p2 """ SELECT * FROM ${tb4} WHERE ds = '20250102' """
 
+        // Explain prints a parent before its child, so a VSORT index that precedes the VEXCHANGE index
+        // means the exchange feeds the sort: rows are shuffled by the partition columns and then sorted
+        // inside each final writer stream. A VMERGING-EXCHANGE would be the extra global sort that
+        // MaxCompute dynamic-partition writes must not have -- its merging receiver can deadlock against
+        // local-channel backpressure and hang the INSERT until the client-side socket times out.
+        def checkPartitionShuffleThenSort = { String explainString ->
+            int sortIndex = explainString.indexOf(":VSORT")
+            int exchangeIndex = explainString.indexOf(":VEXCHANGE")
+            sortIndex >= 0 && exchangeIndex > sortIndex
+                    && !explainString.contains("VMERGING-EXCHANGE")
+        }
+
         // Test 5: Dynamic partition regression (ensure not broken)
         // Dynamic partition: partition column 'ds' is in the data, SORT node IS expected
         String tb5 = "dynamic_reg_${uuid}"
@@ -165,15 +180,16 @@ suite("test_mc_write_static_partitions", "p2,external") {
         sql """INSERT INTO ${tb5} VALUES (1, 'a', '20250101'), (2, 'b', '20250102')"""
         order_qt_dynamic_regression """ SELECT * FROM ${tb5} """
 
-        // Explain: dynamic partition INSERT should HAVE SORT node (partition col in data)
+        // Dynamic partition writes need a partition shuffle followed by a local sort, and no merging
+        // exchange (its merging receiver can deadlock against local-channel backpressure).
         explain {
             sql("INSERT INTO ${tb5} VALUES (3, 'c', '20250103')")
-            contains "SORT"
+            check { explainString -> checkPartitionShuffleThenSort(explainString) }
         }
-        // Explain: dynamic partition INSERT INTO SELECT should HAVE SORT node
+        // Explain: dynamic partition INSERT INTO SELECT must use the same non-merging plan shape.
         explain {
             sql("INSERT INTO ${tb5} SELECT * FROM ${tb3_src}")
-            contains "SORT"
+            check { explainString -> checkPartitionShuffleThenSort(explainString) }
         }
 
         // Test 6: INSERT OVERWRITE non-partitioned table
@@ -213,10 +229,10 @@ suite("test_mc_write_static_partitions", "p2,external") {
             region STRING
         ) PARTITION BY (ds, region)()
         """
-        // Explain: partial static partition (ds static, region dynamic) should HAVE SORT node
+        // A remaining dynamic partition column also requires shuffle followed by local sort.
         explain {
             sql("INSERT INTO ${tb7} PARTITION(ds='20250101') VALUES (1, 'v1', 'bj')")
-            contains "SORT"
+            check { explainString -> checkPartitionShuffleThenSort(explainString) }
         }
         // Explain: all static partition should NOT have SORT node
         explain {

@@ -19,8 +19,15 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <iterator>
+#include <limits>
 #include <memory>
+#include <vector>
 
+#include "core/assert_cast.h"
+#include "core/column/column_vector.h"
+#include "core/data_type/data_type_factory.hpp"
 #include "storage/segment/options.h"
 #include "storage/segment/page_builder.h"
 #include "storage/segment/page_decoder.h"
@@ -36,16 +43,13 @@ public:
 
     template <FieldType type, class PageDecoderType>
     void copy_one(PageDecoderType* decoder, typename TypeTraits<type>::CppType* ret) {
-        Arena pool;
-        std::unique_ptr<ColumnVectorBatch> cvb;
-        ColumnVectorBatch::create(1, true, get_scalar_type_info(type), nullptr, &cvb);
-        ColumnBlock block(cvb.get(), &pool);
-        ColumnBlockView column_block_view(&block);
+        auto column = DataTypeFactory::instance().create_data_type(type, 0, 0)->create_column();
 
         size_t n = 1;
-        decoder->next_batch(&n, &column_block_view);
+        EXPECT_TRUE(decoder->next_batch(&n, column).ok());
         EXPECT_EQ(1, n);
-        *ret = *reinterpret_cast<const typename TypeTraits<type>::CppType*>(block.cell_ptr(0));
+        *ret = *reinterpret_cast<const typename TypeTraits<type>::CppType*>(
+                column->get_raw_data().data);
     }
 
     template <FieldType Type, class PageBuilderType, class PageDecoderType>
@@ -53,12 +57,13 @@ public:
         typedef typename TypeTraits<Type>::CppType CppType;
         PageBuilderOptions builder_options;
         builder_options.data_page_size = 256 * 1024;
-        PageBuilderType rle_page_builder(builder_options);
-        Status ret0 = rle_page_builder.init();
-        EXPECT_TRUE(ret0.ok());
-        rle_page_builder.add(reinterpret_cast<const uint8_t*>(src), &size);
-        OwnedSlice s = rle_page_builder.finish();
-        EXPECT_EQ(size, rle_page_builder.count());
+        segment_v2::PageBuilder* builder = nullptr;
+        ASSERT_TRUE(PageBuilderType::create(&builder, builder_options).ok());
+        std::unique_ptr<segment_v2::PageBuilder> rle_page_builder(builder);
+        EXPECT_TRUE(rle_page_builder->add(reinterpret_cast<const uint8_t*>(src), &size).ok());
+        OwnedSlice s;
+        EXPECT_TRUE(rle_page_builder->finish(&s).ok());
+        EXPECT_EQ(size, rle_page_builder->count());
 
         PageDecoderOptions decodeder_options;
         PageDecoderType rle_page_decoder(s.slice(), decodeder_options);
@@ -67,17 +72,15 @@ public:
         EXPECT_EQ(0, rle_page_decoder.current_index());
         EXPECT_EQ(size, rle_page_decoder.count());
 
-        Arena pool;
-        std::unique_ptr<ColumnVectorBatch> cvb;
-        ColumnVectorBatch::create(size, true, get_scalar_type_info(Type), nullptr, &cvb);
-        ColumnBlock block(cvb.get(), &pool);
-        ColumnBlockView column_block_view(&block);
+        auto column = DataTypeFactory::instance().create_data_type(Type, 0, 0)->create_column();
         size_t size_to_fetch = size;
-        status = rle_page_decoder.next_batch(&size_to_fetch, &column_block_view);
+        // The analyzer wrongly thinks the decoder is still being constructed.
+        // NOLINTNEXTLINE(clang-analyzer-optin.cplusplus.VirtualCall)
+        status = rle_page_decoder.next_batch(&size_to_fetch, column);
         EXPECT_TRUE(status.ok());
         EXPECT_EQ(size, size_to_fetch);
 
-        CppType* values = reinterpret_cast<CppType*>(block.data());
+        const auto* values = reinterpret_cast<const CppType*>(column->get_raw_data().data);
         for (uint i = 0; i < size; i++) {
             if (src[i] != values[i]) {
                 FAIL() << "Fail at index " << i << " inserted=" << src[i] << " got=" << values[i];
@@ -87,7 +90,7 @@ public:
         // Test Seek within block by ordinal
         for (int i = 0; i < 100; i++) {
             int seek_off = random() % size;
-            rle_page_decoder.seek_to_position_in_page(seek_off);
+            EXPECT_TRUE(rle_page_decoder.seek_to_position_in_page(seek_off).ok());
             EXPECT_EQ((int32_t)(seek_off), rle_page_decoder.current_index());
             CppType ret;
             copy_one<Type, PageDecoderType>(&rle_page_decoder, &ret);
@@ -148,11 +151,14 @@ TEST_F(RlePageTest, TestRleInt32BlockEncoderSize) {
     }
     PageBuilderOptions builder_options;
     builder_options.data_page_size = 256 * 1024;
-    segment_v2::RlePageBuilder<FieldType::OLAP_FIELD_TYPE_INT> rle_page_builder(builder_options);
-    Status ret0 = rle_page_builder.init();
-    EXPECT_TRUE(ret0.ok());
-    rle_page_builder.add(reinterpret_cast<const uint8_t*>(ints.get()), &size);
-    OwnedSlice s = rle_page_builder.finish();
+    segment_v2::PageBuilder* builder = nullptr;
+    ASSERT_TRUE(segment_v2::RlePageBuilder<FieldType::OLAP_FIELD_TYPE_INT>::create(&builder,
+                                                                                   builder_options)
+                        .ok());
+    std::unique_ptr<segment_v2::PageBuilder> rle_page_builder(builder);
+    EXPECT_TRUE(rle_page_builder->add(reinterpret_cast<const uint8_t*>(ints.get()), &size).ok());
+    OwnedSlice s;
+    EXPECT_TRUE(rle_page_builder->finish(&s).ok());
     // 4 bytes header
     // 2 bytes indicate_value(): 0x64 << 1 | 1 = 201
     // 4 bytes values
@@ -162,7 +168,7 @@ TEST_F(RlePageTest, TestRleInt32BlockEncoderSize) {
 TEST_F(RlePageTest, TestRleBoolBlockEncoderRandom) {
     const uint32_t size = 10000;
 
-    std::unique_ptr<bool[]> bools(new bool[size]);
+    std::unique_ptr<uint8_t[]> bools(new uint8_t[size]);
     for (int i = 0; i < size; i++) {
         if (random() % 2 == 0) {
             bools.get()[i] = true;
@@ -177,20 +183,113 @@ TEST_F(RlePageTest, TestRleBoolBlockEncoderRandom) {
             bools.get(), size);
 }
 
+TEST_F(RlePageTest, BooleanBatchReadAcrossRuns) {
+    constexpr auto type = FieldType::OLAP_FIELD_TYPE_BOOL;
+    std::vector<uint8_t> values(1536);
+    for (size_t i = 128; i < 1392; ++i) {
+        values[i] = (i + 1) % 2;
+    }
+    std::fill(values.begin() + 1392, values.end(), 1);
+
+    segment_v2::PageBuilder* builder = nullptr;
+    ASSERT_TRUE(segment_v2::RlePageBuilder<type>::create(&builder, PageBuilderOptions {}).ok());
+    std::unique_ptr<segment_v2::PageBuilder> page_builder(builder);
+    size_t count = values.size();
+    ASSERT_TRUE(page_builder->add(values.data(), &count).ok());
+    ASSERT_EQ(values.size(), count);
+    OwnedSlice page;
+    ASSERT_TRUE(page_builder->finish(&page).ok());
+
+    PageDecoderOptions options;
+    segment_v2::RlePageDecoder<type> decoder(page.slice(), options);
+    ASSERT_TRUE(decoder.init().ok());
+    MutableColumnPtr column = ColumnUInt8::create();
+    auto& data = assert_cast<ColumnUInt8&>(*column).get_data();
+    data.push_back(1);
+    size_t offset = 0;
+    for (size_t batch_size : {131, 397, 65, 1000}) {
+        size_t n = batch_size;
+        ASSERT_TRUE(decoder.next_batch(&n, column).ok());
+        ASSERT_EQ(std::min(batch_size, values.size() - offset), n);
+        offset += n;
+        ASSERT_EQ(offset, decoder.current_index());
+        ASSERT_EQ(offset + 1, data.size());
+    }
+    ASSERT_EQ(values.size(), offset);
+    ASSERT_EQ(1, data[0]);
+    EXPECT_TRUE(std::equal(values.begin(), values.end(), data.begin() + 1));
+
+    ASSERT_TRUE(decoder.seek_to_position_in_page(135).ok());
+    const segment_v2::rowid_t rowids[] = {135, 137, 167};
+    size_t n = std::size(rowids);
+    ASSERT_TRUE(decoder.read_by_rowids(rowids, 0, &n, column).ok());
+    ASSERT_EQ(std::size(rowids), n);
+    for (size_t i = 0; i < n; ++i) {
+        EXPECT_EQ(values[rowids[i]], data[values.size() + 1 + i]);
+    }
+    n = 133;
+    ASSERT_TRUE(decoder.next_batch(&n, column).ok());
+    ASSERT_EQ(133, n);
+    EXPECT_TRUE(std::equal(values.begin() + 168, values.begin() + 168 + n, data.end() - n));
+}
+
+TEST_F(RlePageTest, SignedIntegerBatchReadAcrossRuns) {
+    auto check = [this]<FieldType type>() {
+        using T = typename TypeTraits<type>::CppType;
+        // A full-width literal run followed by a repeated negative value.
+        std::vector<T> values(128, -17);
+        for (int i = 0; i < 64; ++i) {
+            values[i] = std::numeric_limits<T>::min() + i;
+        }
+        test_encode_decode_page_template<type, segment_v2::RlePageBuilder<type>,
+                                         segment_v2::RlePageDecoder<type>>(values.data(),
+                                                                           values.size());
+    };
+    check.template operator()<FieldType::OLAP_FIELD_TYPE_TINYINT>();
+    check.template operator()<FieldType::OLAP_FIELD_TYPE_SMALLINT>();
+    check.template operator()<FieldType::OLAP_FIELD_TYPE_INT>();
+    check.template operator()<FieldType::OLAP_FIELD_TYPE_BIGINT>();
+}
+
+TEST_F(RlePageTest, TruncatedInt32BatchPreservesColumnAndPosition) {
+    constexpr auto type = FieldType::OLAP_FIELD_TYPE_INT;
+    for (const uint8_t indicator : {3, 16}) {
+        // One complete repeated value, then a run with only three bytes of its first INT32.
+        const uint8_t bytes[] = {9, 0, 0, 0, 2, 42, 0, 0, 0, indicator, 1, 2, 3};
+        segment_v2::RlePageDecoder<type> decoder(Slice(bytes, sizeof(bytes)), {});
+        ASSERT_TRUE(decoder.init().ok());
+        MutableColumnPtr column = ColumnInt32::create();
+        auto& data = assert_cast<ColumnInt32&>(*column).get_data();
+        data.push_back(-1);
+        size_t n = 9;
+        EXPECT_FALSE(decoder.next_batch(&n, column).ok());
+        ASSERT_EQ(1, data.size());
+        EXPECT_EQ(-1, data[0]);
+        EXPECT_EQ(0, decoder.current_index());
+        n = 1;
+        ASSERT_TRUE(decoder.next_batch(&n, column).ok());
+        ASSERT_EQ(2, data.size());
+        EXPECT_EQ(42, data[1]);
+    }
+}
+
 TEST_F(RlePageTest, TestRleBoolBlockEncoderSize) {
     size_t size = 100;
 
-    std::unique_ptr<bool[]> bools(new bool[size]);
+    std::unique_ptr<uint8_t[]> bools(new uint8_t[size]);
     for (int i = 0; i < size; i++) {
         bools.get()[i] = true;
     }
     PageBuilderOptions builder_options;
     builder_options.data_page_size = 256 * 1024;
-    segment_v2::RlePageBuilder<FieldType::OLAP_FIELD_TYPE_BOOL> rle_page_builder(builder_options);
-    Status ret0 = rle_page_builder.init();
-    EXPECT_TRUE(ret0.ok());
-    rle_page_builder.add(reinterpret_cast<const uint8_t*>(bools.get()), &size);
-    OwnedSlice s = rle_page_builder.finish();
+    segment_v2::PageBuilder* builder = nullptr;
+    ASSERT_TRUE(segment_v2::RlePageBuilder<FieldType::OLAP_FIELD_TYPE_BOOL>::create(&builder,
+                                                                                    builder_options)
+                        .ok());
+    std::unique_ptr<segment_v2::PageBuilder> rle_page_builder(builder);
+    EXPECT_TRUE(rle_page_builder->add(reinterpret_cast<const uint8_t*>(bools.get()), &size).ok());
+    OwnedSlice s;
+    EXPECT_TRUE(rle_page_builder->finish(&s).ok());
     // 4 bytes header
     // 2 bytes indicate_value(): 0x64 << 1 | 1 = 201
     // 1 bytes values

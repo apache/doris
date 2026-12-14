@@ -18,6 +18,7 @@
 package org.apache.doris.job.util;
 
 import org.apache.doris.analysis.UserIdentity;
+import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
@@ -25,22 +26,28 @@ import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Table;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.util.SmallFileMgr;
 import org.apache.doris.common.util.SmallFileMgr.SmallFile;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.jdbc.client.JdbcClient;
 import org.apache.doris.datasource.jdbc.client.JdbcClientConfig;
+import org.apache.doris.datasource.jdbc.client.JdbcMySQLClient;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.cdc.split.SnapshotSplit;
 import org.apache.doris.job.common.DataSourceType;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.extensions.insert.streaming.PostgresResourceValidator;
 import org.apache.doris.job.extensions.insert.streaming.StreamingInsertJob;
+import org.apache.doris.job.extensions.insert.streaming.StreamingJdbcUrlNormalizer;
+import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
@@ -256,11 +263,19 @@ public class StreamingJobUtils {
         ctx.getState().reset();
         ctx.getState().setInternal(true);
         ctx.getState().setNereids(true);
-        ctx.setThreadLocalInfo();
         UUID uuid = UUID.randomUUID();
         TUniqueId queryId = new TUniqueId(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits());
         ctx.setQueryId(queryId);
         return ctx;
+    }
+
+    public static void checkCdcDriverPrivilege(ConnectContext ctx, String driverUrl) {
+        if ((StringUtils.startsWithIgnoreCase(driverUrl, "http://")
+                || StringUtils.startsWithIgnoreCase(driverUrl, "https://"))
+                && !Env.getCurrentEnv().getAccessManager().checkGlobalPriv(ctx, PrivPredicate.ADMIN)) {
+            throw new AnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR.formatErrorMsg("ADMIN")
+                    + " HTTP/HTTPS CDC driver URLs require ADMIN privilege. Use a preinstalled JDBC driver instead.");
+        }
     }
 
     public static JdbcClient getJdbcClient(DataSourceType sourceType, Map<String, String> properties) {
@@ -270,8 +285,17 @@ public class StreamingJobUtils {
         config.setPassword(properties.get(DataSourceConfigKeys.PASSWORD));
         config.setDriverClass(properties.get(DataSourceConfigKeys.DRIVER_CLASS));
         config.setDriverUrl(properties.get(DataSourceConfigKeys.DRIVER_URL));
-        config.setJdbcUrl(properties.get(DataSourceConfigKeys.JDBC_URL));
-        return JdbcClient.createJdbcClient(config);
+        String jdbcUrl = properties.get(DataSourceConfigKeys.JDBC_URL);
+        if (sourceType == DataSourceType.MYSQL) {
+            // Discover native types such as VECTOR without changing the CDC reader's JDBC URL.
+            jdbcUrl = StreamingJdbcUrlNormalizer.appendDefaultParam(jdbcUrl, "useInformationSchema", "true");
+        }
+        config.setJdbcUrl(jdbcUrl);
+        JdbcClient jdbcClient = JdbcClient.createJdbcClient(config);
+        if (sourceType == DataSourceType.MYSQL) {
+            ((JdbcMySQLClient) jdbcClient).enableVectorMapping();
+        }
+        return jdbcClient;
     }
 
     public static Backend selectBackend(String cloudCluster) throws JobException {
@@ -494,12 +518,47 @@ public class StreamingJobUtils {
         }
     }
 
+    public static void validateAndCreateTables(String targetDb, DataSourceType sourceType,
+            Map<String, String> properties, Map<String, String> targetProperties,
+            List<String> updatedTables, List<String> addedTables) throws Exception {
+        Map<String, Optional<CreateTableCommand>> commands = generateCreateTableCmds(
+                targetDb, sourceType, properties, targetProperties);
+        for (String table : updatedTables) {
+            if (!commands.containsKey(table)) {
+                throw new JobException("Source table does not exist: " + table);
+            }
+        }
+        for (String table : addedTables) {
+            Optional<CreateTableCommand> command = commands.get(table);
+            if (command.isPresent()) {
+                command.get().run(ConnectContext.get(), null);
+            }
+        }
+    }
+
+    public static Type getCdcTransportType(Type sourceType) {
+        // CDC JSON carries Base64 text, which the VARBINARY JSON reader would treat as raw bytes.
+        if (sourceType.isVarbinaryType()) {
+            return ScalarType.createStringType();
+        }
+        // CDC emits unzoned JSON text, unlike JDBC's instant-aware Arrow/JNI carrier.
+        // Keep both the JSON reader and OLAP target on the existing wall-clock contract.
+        if (sourceType.isTimeStampTz()) {
+            return ScalarType.createDatetimeV2Type(((ScalarType) sourceType).getScalarScale());
+        }
+        if (sourceType.isArrayType()) {
+            return new ArrayType(getCdcTransportType(((ArrayType) sourceType).getItemType()));
+        }
+        return sourceType;
+    }
+
     public static List<Column> getColumns(JdbcClient jdbcClient,
             String database,
             String table,
             List<String> primaryKeys) {
         List<Column> columns = jdbcClient.getColumnsFromJdbc(database, table);
         columns.forEach(col -> {
+            col.setType(getCdcTransportType(col.getType()));
             Preconditions.checkArgument(!col.getType().isUnsupported(),
                     "Unsupported column type for source column '%s.%s.%s'",
                     database, table, col.getName());

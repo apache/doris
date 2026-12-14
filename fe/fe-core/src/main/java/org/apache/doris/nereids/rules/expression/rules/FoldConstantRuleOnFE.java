@@ -22,7 +22,9 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.mtmv.ivm.IvmPlanSignEvaluator;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundVariable;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.exceptions.CastException;
@@ -62,7 +64,6 @@ import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullLiteral;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
-import org.apache.doris.nereids.trees.expressions.functions.RequiresShortCircuitEvaluation;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ConnectionId;
@@ -72,11 +73,13 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Database;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Date;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.EncryptKeyRef;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.IvmPlanSignatureFunc;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.LastQueryId;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Password;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.SessionUser;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ShortCircuitIf;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.User;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Version;
 import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
@@ -87,12 +90,17 @@ import org.apache.doris.nereids.trees.expressions.literal.DateLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeV2Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DateV2Literal;
+import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.FloatLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.expressions.literal.MapLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StructLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.ConnectContext;
@@ -177,6 +185,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
                 matches(NullSafeEqual.class, this::visitNullSafeEqual),
                 matches(Not.class, this::visitNot),
                 matches(Database.class, this::visitDatabase),
+                matches(IvmPlanSignatureFunc.class, this::visitIvmPlanSignatureFunc),
                 matches(CurrentUser.class, this::visitCurrentUser),
                 matches(CurrentCatalog.class, this::visitCurrentCatalog),
                 matches(User.class, this::visitUser),
@@ -188,6 +197,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
                 matches(BoundFunction.class, this::visitBoundFunction),
                 matches(BinaryArithmetic.class, this::visitBinaryArithmetic),
                 matches(CaseWhen.class, this::visitCaseWhen),
+                matches(ShortCircuitIf.class, this::visitShortCircuitIf),
                 matches(If.class, this::visitIf),
                 matches(InPredicate.class, this::visitInPredicate),
                 matches(IsNull.class, this::visitIsNull),
@@ -386,6 +396,33 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
     }
 
     @Override
+    public Expression visitIvmPlanSignatureFunc(IvmPlanSignatureFunc func, ExpressionRewriteContext context) {
+        IvmPlanSignatureFunc rewritten = rewriteChildren(func, context);
+        if (!foldContextDependentExpressions) {
+            return rewritten;
+        }
+        StatementContext callerStmtCtx = context.cascadesContext.getStatementContext();
+        if (callerStmtCtx != null) {
+            if (callerStmtCtx.isPrepareStage()) {
+                return rewritten;
+            }
+            callerStmtCtx.getSqlCacheContext().ifPresent(cache -> cache.setCannotProcessExpression(true));
+        }
+        Expression arg = rewritten.child();
+        if (arg instanceof NullLiteral) {
+            return new NullLiteral(StringType.INSTANCE);
+        }
+        if (!(arg instanceof StringLikeLiteral)) {
+            throw new AnalysisException("ivm_plan_signature requires a constant string argument");
+        }
+        String qualifiedMvName = ((StringLikeLiteral) arg).getStringValue();
+        ConnectContext ctx = context.cascadesContext.getConnectContext();
+        return IvmPlanSignEvaluator.evaluate(ctx, callerStmtCtx, qualifiedMvName)
+                .<Expression>map(StringLiteral::new)
+                .orElseGet(() -> new NullLiteral(StringType.INSTANCE));
+    }
+
+    @Override
     public Expression visitCurrentUser(CurrentUser currentUser, ExpressionRewriteContext context) {
         if (!foldContextDependentExpressions) {
             return currentUser;
@@ -566,12 +603,13 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         //     }
         // }
         try {
-            // TODO: support no throw exception in `checkedCastTo` and return Optional<Expression>
-            if ((dataType.isVariantType() && cast.child().getDataType().isTimeStampNsType())
+            // The NS representation in VARIANT is implemented only by the BE evaluator.
+            if ((child.getDataType().isTimeStampNsType() && dataType.isVariantType())
                     || (cast.child().getDataType().isStringLikeType() && dataType.isComplexType())) {
                 return cast;
             }
-            Expression castResult = child.checkedCastTo(dataType);
+            // TODO: support no throw exception in `checkedCastTo` and return Optional<Expression>
+            Expression castResult = ((Literal) child).checkedCastTo(dataType, strictCast);
             if (!Objects.equals(castResult, cast) && !Objects.equals(castResult, child)) {
                 castResult = rewrite(castResult, context);
             }
@@ -638,7 +676,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         Expression realTypeCoercionDefault = newDefault != null ? newDefault : new NullLiteral(caseWhen.getDataType());
         boolean allThenEqualsDefault = true;
         for (WhenClause whenClause : newWhenClauses) {
-            if (!whenClause.getResult().equals(realTypeCoercionDefault)) {
+            if (!isSameBranch(whenClause.getResult(), realTypeCoercionDefault)) {
                 allThenEqualsDefault = false;
                 break;
             }
@@ -666,9 +704,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
     @Override
     public Expression visitIf(If ifExpr, ExpressionRewriteContext context) {
         If originIf = ifExpr;
-        if (!(ifExpr instanceof RequiresShortCircuitEvaluation)) {
-            ifExpr = rewriteChildren(ifExpr, context);
-        }
+        ifExpr = rewriteChildren(ifExpr, context);
         Expression condition = ifExpr.getCondition();
         Expression typeCoercionTrueValue
                 = TypeCoercionUtils.ensureSameResultType(originIf, ifExpr.getTrueValue(), context);
@@ -678,10 +714,53 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
             return typeCoercionTrueValue;
         } else if (condition.equals(BooleanLiteral.FALSE) || condition.isNullLiteral()) {
             return typeCoercionFalseValue;
-        } else if (typeCoercionTrueValue.equals(typeCoercionFalseValue)) {
+        } else if (isSameBranch(typeCoercionTrueValue, typeCoercionFalseValue)) {
             return typeCoercionTrueValue;
         }
         return TypeCoercionUtils.ensureSameResultType(originIf, ifExpr, context);
+    }
+
+    // Literal.equals takes NaNs of both signs as equal, but signbit() tells them apart, so branches
+    // holding a NaN literal, also as an element of a complex literal, are not merged into one
+    private static boolean isSameBranch(Expression branch, Expression other) {
+        return branch.equals(other) && !branch.anyMatch(expression -> holdsNaN((Expression) expression));
+    }
+
+    private static boolean holdsNaN(Expression expression) {
+        if (expression instanceof DoubleLiteral) {
+            return ((DoubleLiteral) expression).getValue().isNaN();
+        } else if (expression instanceof FloatLiteral) {
+            return ((FloatLiteral) expression).getValue().isNaN();
+        } else if (expression instanceof ArrayLiteral) {
+            return ((ArrayLiteral) expression).getValue().stream().anyMatch(FoldConstantRuleOnFE::holdsNaN);
+        } else if (expression instanceof StructLiteral) {
+            return ((StructLiteral) expression).getValue().stream().anyMatch(FoldConstantRuleOnFE::holdsNaN);
+        } else if (expression instanceof MapLiteral) {
+            return ((MapLiteral) expression).getValue().entrySet().stream()
+                    .anyMatch(entry -> holdsNaN(entry.getKey()) || holdsNaN(entry.getValue()));
+        }
+        return false;
+    }
+
+    @Override
+    public Expression visitShortCircuitIf(ShortCircuitIf ifExpr, ExpressionRewriteContext context) {
+        Expression condition = ifExpr.getCondition();
+        if (deepRewrite) {
+            condition = condition.accept(this, context);
+        }
+        if (condition.equals(BooleanLiteral.TRUE)) {
+            Expression selected = deepRewrite
+                    ? ifExpr.getTrueValue().accept(this, context) : ifExpr.getTrueValue();
+            return TypeCoercionUtils.ensureSameResultType(ifExpr, selected, context);
+        } else if (condition.equals(BooleanLiteral.FALSE) || condition.isNullLiteral()) {
+            Expression selected = deepRewrite
+                    ? ifExpr.getFalseValue().accept(this, context) : ifExpr.getFalseValue();
+            return TypeCoercionUtils.ensureSameResultType(ifExpr, selected, context);
+        }
+        return condition == ifExpr.getCondition()
+                ? ifExpr
+                : ifExpr.withChildren(ImmutableList.of(
+                        condition, ifExpr.getTrueValue(), ifExpr.getFalseValue()));
     }
 
     @Override

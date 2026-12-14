@@ -51,6 +51,7 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_timestamp_ns.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/data_type/primitive_type.h"
 #include "core/pod_array.h"
@@ -458,7 +459,7 @@ struct DateTrunc {
                                                     const cctz::time_zone&, bool)>;
         CallbackFunction callback_function;
         cctz::time_zone timezone;
-        bool clamp_to_timestamp_ns_min = false;
+        bool is_auto_partition_boundary = false;
     };
 
     static bool is_variadic() { return true; }
@@ -478,44 +479,52 @@ struct DateTrunc {
     }
 
     static Status open(FunctionContext* context, FunctionContext::FunctionStateScope scope) {
-        if (scope != FunctionContext::THREAD_LOCAL) {
+        if (scope != FunctionContext::FunctionStateScope::THREAD_LOCAL) {
             return Status::OK();
         }
+        // The time unit is a constant, but a constant expression such as an arithmetic one is not
+        // evaluated in open. Then the state is created from the first row in execute.
         if (!context->is_col_constant(DateArgIsFirst ? 1 : 0)) {
-            return Status::InvalidArgument(
-                    "date_trunc function of time unit argument must be constant.");
+            return Status::OK();
         }
-        const auto& data_str =
-                context->get_constant_col(DateArgIsFirst ? 1 : 0)->column_ptr->get_data_at(0);
+        const auto& unit_column = context->get_constant_col(DateArgIsFirst ? 1 : 0)->column_ptr();
+        // The nullable wrapper returns NULL without calling execute when the constant unit is NULL.
+        if (unit_column->is_null_at(0)) {
+            return Status::OK();
+        }
+        return create_state(context, unit_column->get_data_at(0));
+    }
+
+    static Status create_state(FunctionContext* context, const StringRef& data_str) {
         std::string lower_str(data_str.data, data_str.size);
         std::transform(lower_str.begin(), lower_str.end(), lower_str.begin(),
                        [](unsigned char c) { return std::tolower(c); });
 
         std::shared_ptr<State> state = std::make_shared<State>();
         state->timezone = context->state()->timezone_obj();
-        state->clamp_to_timestamp_ns_min = context->is_auto_partition_boundary_context();
-        if (std::strncmp("year", lower_str.data(), 4) == 0) {
+        state->is_auto_partition_boundary = context->is_auto_partition_boundary_context();
+        if (lower_str == "year") {
             state->callback_function = &execute_impl_right_const<TimeUnit::YEAR>;
-        } else if (std::strncmp("quarter", lower_str.data(), 7) == 0) {
+        } else if (lower_str == "quarter") {
             state->callback_function = &execute_impl_right_const<TimeUnit::QUARTER>;
-        } else if (std::strncmp("month", lower_str.data(), 5) == 0) {
+        } else if (lower_str == "month") {
             state->callback_function = &execute_impl_right_const<TimeUnit::MONTH>;
-        } else if (std::strncmp("week", lower_str.data(), 4) == 0) {
+        } else if (lower_str == "week") {
             state->callback_function = &execute_impl_right_const<TimeUnit::WEEK>;
-        } else if (std::strncmp("day", lower_str.data(), 3) == 0) {
+        } else if (lower_str == "day") {
             state->callback_function = &execute_impl_right_const<TimeUnit::DAY>;
-        } else if (std::strncmp("hour", lower_str.data(), 4) == 0) {
+        } else if (lower_str == "hour") {
             state->callback_function = &execute_impl_right_const<TimeUnit::HOUR>;
-        } else if (std::strncmp("minute", lower_str.data(), 6) == 0) {
+        } else if (lower_str == "minute") {
             state->callback_function = &execute_impl_right_const<TimeUnit::MINUTE>;
-        } else if (std::strncmp("second", lower_str.data(), 6) == 0) {
+        } else if (lower_str == "second") {
             state->callback_function = &execute_impl_right_const<TimeUnit::SECOND>;
         } else {
             return Status::RuntimeError(
                     "Illegal second argument column of function date_trunc. now only support "
                     "[second,minute,hour,day,week,month,quarter,year]");
         }
-        context->set_function_state(scope, state);
+        context->set_function_state(FunctionContext::FunctionStateScope::THREAD_LOCAL, state);
         return Status::OK();
     }
 
@@ -526,11 +535,20 @@ struct DateTrunc {
         const auto& datetime_column = block.get_by_position(arguments[DateArgIsFirst ? 0 : 1])
                                               .column->convert_to_full_column_if_const();
         auto res = ColumnType::create(input_rows_count);
+        if (input_rows_count == 0) {
+            block.replace_by_position(result, std::move(res));
+            return Status::OK();
+        }
+        if (context->get_function_state(FunctionContext::FunctionStateScope::THREAD_LOCAL) ==
+            nullptr) {
+            RETURN_IF_ERROR(
+                    create_state(context, block.get_by_position(arguments[DateArgIsFirst ? 1 : 0])
+                                                  .column->get_data_at(0)));
+        }
         auto* state = reinterpret_cast<State*>(
-                context->get_function_state(FunctionContext::THREAD_LOCAL));
-        DCHECK(state != nullptr);
+                context->get_function_state(FunctionContext::FunctionStateScope::THREAD_LOCAL));
         state->callback_function(datetime_column, *res, input_rows_count, state->timezone,
-                                 state->clamp_to_timestamp_ns_min);
+                                 state->is_auto_partition_boundary);
         block.replace_by_position(result, std::move(res));
         return Status::OK();
     }
@@ -540,29 +558,31 @@ private:
     static void execute_impl_right_const(const ColumnPtr& datetime_column,
                                          ColumnType& result_column, size_t input_rows_count,
                                          const cctz::time_zone& timezone,
-                                         bool clamp_to_timestamp_ns_min) {
+                                         bool is_auto_partition_boundary) {
         auto& data = static_cast<const ColumnType*>(datetime_column.get())->get_data();
         auto& res = result_column.get_data();
         for (size_t i = 0; i < input_rows_count; ++i) {
             auto dt = data[i];
-            // TimestampTz truncation is evaluated in the session time zone. Other date values use
-            // their civil representation directly; nano values may additionally fail when the
-            // truncated result is outside the signed epoch-nanosecond range.
             if constexpr (PType == TYPE_TIMESTAMPTZ) {
-                DateV2Value<DateTimeV2ValueType> local_dt;
-                dt.convert_utc_to_local(timezone, local_dt);
-                local_dt.template datetime_trunc<Unit>();
-                if constexpr (Unit == TimeUnit::SECOND || Unit == TimeUnit::MINUTE ||
-                              Unit == TimeUnit::HOUR) {
-                    const int preferred_offset = dt.utc_offset(timezone);
-                    dt.convert_local_to_utc(timezone, local_dt, preferred_offset);
+                // Automatic partitions use UTC buckets. For example, 01:00Z belongs to
+                // [00:00Z, next 00:00Z) even when the writer uses Asia/Shanghai.
+                if (is_auto_partition_boundary) {
+                    dt.template datetime_trunc<Unit>();
                 } else {
-                    dt.convert_local_to_utc(timezone, local_dt);
+                    DateV2Value<DateTimeV2ValueType> local_dt;
+                    const int preferred_offset = dt.convert_utc_to_local(timezone, local_dt);
+                    local_dt.template datetime_trunc<Unit>();
+                    if constexpr (Unit == TimeUnit::SECOND || Unit == TimeUnit::MINUTE ||
+                                  Unit == TimeUnit::HOUR) {
+                        dt.convert_local_to_utc(timezone, local_dt, preferred_offset);
+                    } else {
+                        dt.convert_local_to_utc(timezone, local_dt);
+                    }
                 }
             } else {
                 if constexpr (PType == TYPE_TIMESTAMP_NS) {
                     if (!dt.template datetime_trunc<Unit>()) {
-                        if (clamp_to_timestamp_ns_min) {
+                        if (is_auto_partition_boundary) {
                             dt = DateValueType(std::numeric_limits<int64_t>::min());
                         } else {
                             throw_out_of_bound_one_date<DateValueType>("date_trunc", data[i]);
@@ -1451,9 +1471,18 @@ struct FromIso8601DateV2 {
                 }
             }
 
+            // sscanf takes a NUL-terminated string, but column data is not terminated: rows are
+            // packed back to back, and macOS's sscanf runs strlen over its input first. A matched
+            // ISO form is at most 10 characters (checked above), so parse a terminated copy.
+            char src_cstr[11];
+            if (iso_string_format_value > 0) {
+                DCHECK_LT(src_string.size(), sizeof(src_cstr));
+                memcpy(src_cstr, src_string.data(), src_string.size());
+                src_cstr[src_string.size()] = '\0';
+            }
             auto& ts_value = *reinterpret_cast<DateV2Value<DateV2ValueType>*>(&result_data[i]);
             if (iso_string_format_value == 1) {
-                if (sscanf(src_string.data(), iso_format_string.data(), &year, &month, &day) != 3)
+                if (sscanf(src_cstr, iso_format_string.data(), &year, &month, &day) != 3)
                         [[unlikely]] {
                     result_null_map[i] = 1;
                 }
@@ -1464,8 +1493,7 @@ struct FromIso8601DateV2 {
                     result_null_map[i] = 1;
                 }
             } else if (iso_string_format_value == 2) {
-                if (sscanf(src_string.data(), iso_format_string.data(), &year, &month) != 2)
-                        [[unlikely]] {
+                if (sscanf(src_cstr, iso_format_string.data(), &year, &month) != 2) [[unlikely]] {
                     result_null_map[i] = 1;
                 }
 
@@ -1475,7 +1503,7 @@ struct FromIso8601DateV2 {
                 }
                 ts_value.template unchecked_set_time_unit<DAY>(1);
             } else if (iso_string_format_value == 3) {
-                if (sscanf(src_string.data(), iso_format_string.data(), &year) != 1) [[unlikely]] {
+                if (sscanf(src_cstr, iso_format_string.data(), &year) != 1) [[unlikely]] {
                     result_null_map[i] = 1;
                 }
 
@@ -1487,13 +1515,13 @@ struct FromIso8601DateV2 {
 
             } else if (iso_string_format_value == 5 || iso_string_format_value == 6) {
                 if (iso_string_format_value == 5) {
-                    if (sscanf(src_string.data(), iso_format_string.data(), &year, &week) != 2)
+                    if (sscanf(src_cstr, iso_format_string.data(), &year, &week) != 2)
                             [[unlikely]] {
                         result_null_map[i] = 1;
                     }
                 } else {
-                    if (sscanf(src_string.data(), iso_format_string.data(), &year, &week,
-                               &weekday) != 3) [[unlikely]] {
+                    if (sscanf(src_cstr, iso_format_string.data(), &year, &week, &weekday) != 3)
+                            [[unlikely]] {
                         result_null_map[i] = 1;
                     }
                 }
@@ -1514,7 +1542,7 @@ struct FromIso8601DateV2 {
                 TimeInterval interval(DAY, day_diff, false);
                 ts_value.date_add_interval<DAY>(interval);
             } else if (iso_string_format_value == 4) {
-                if (sscanf(src_string.data(), iso_format_string.data(), &year, &day_of_year) != 2)
+                if (sscanf(src_cstr, iso_format_string.data(), &year, &day_of_year) != 2)
                         [[unlikely]] {
                     result_null_map[i] = 1;
                 }

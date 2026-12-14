@@ -25,12 +25,15 @@ import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.data.variant.Variant;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.TimestampType;
+import org.apache.paimon.types.VectorType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -65,6 +68,8 @@ public class PaimonColumnValue implements ColumnValue {
     private ColumnType dorisType;
     private DataType dataType;
     private ZoneId timeZone;
+    private PaimonVariantProjection variantProjection;
+    private Variant materializedVariant;
     // Keep these caches lazy so scalar columns do not pay for complex-type reuse bookkeeping.
     private List<PaimonColumnValue> arrayValues;
     private List<PaimonColumnValue> mapKeys;
@@ -88,13 +93,21 @@ public class PaimonColumnValue implements ColumnValue {
     }
 
     public void setIdx(int idx, ColumnType dorisType, DataType dataType) {
+        setIdx(idx, dorisType, dataType, null);
+    }
+
+    public void setIdx(int idx, ColumnType dorisType, DataType dataType,
+            PaimonVariantProjection variantProjection) {
         this.idx = idx;
         this.dorisType = dorisType;
         this.dataType = dataType;
+        this.variantProjection = variantProjection;
+        this.materializedVariant = null;
     }
 
     public void setOffsetRow(InternalRow record) {
         this.record = record;
+        this.materializedVariant = null;
     }
 
     public void setTimeZone(String timeZone) {
@@ -173,7 +186,8 @@ public class PaimonColumnValue implements ColumnValue {
 
     @Override
     public LocalDateTime getDateTime() {
-        Timestamp ts = record.getTimestamp(idx, dorisType.getPrecision());
+        Timestamp ts = truncateTimestampPrecision(
+                record.getTimestamp(idx, getPaimonTimestampPrecision()));
         if (dataType instanceof LocalZonedTimestampType) {
             // Paimon stores TIMESTAMP_LTZ as an epoch instant, so convert it directly in the cached session zone.
             return LocalDateTime.ofInstant(ts.toInstant(), timeZone);
@@ -184,9 +198,43 @@ public class PaimonColumnValue implements ColumnValue {
 
     @Override
     public LocalDateTime getTimeStampTz() {
-        Timestamp ts = record.getTimestamp(idx, dorisType.getPrecision());
+        Timestamp ts = truncateTimestampPrecision(
+                record.getTimestamp(idx, getPaimonTimestampPrecision()));
         // Timestamp's local representation is identical to converting its epoch instant in UTC.
         return ts.toLocalDateTime();
+    }
+
+    Timestamp truncateTimestampPrecision(Timestamp timestamp) {
+        if (!(dataType instanceof TimestampType) && !(dataType instanceof LocalZonedTimestampType)) {
+            return timestamp;
+        }
+        int precision = dorisType.getPrecision();
+        return truncateTimestampPrecision(timestamp, precision);
+    }
+
+    static Timestamp truncateTimestampPrecision(Timestamp timestamp, int precision) {
+        long divisor = 1;
+        for (int i = precision; i < 9; ++i) {
+            divisor *= 10;
+        }
+        long nano = Math.floorMod(timestamp.getMillisecond(), 1000L) * 1_000_000L
+                + timestamp.getNanoOfMillisecond();
+        if (nano % divisor == 0) {
+            return timestamp;
+        }
+        LocalDateTime value = timestamp.toLocalDateTime();
+        int truncatedNano = (int) (nano / divisor * divisor);
+        return Timestamp.fromLocalDateTime(value.withNano(truncatedNano));
+    }
+
+    private int getPaimonTimestampPrecision() {
+        if (dataType instanceof TimestampType) {
+            return ((TimestampType) dataType).getPrecision();
+        }
+        if (dataType instanceof LocalZonedTimestampType) {
+            return ((LocalZonedTimestampType) dataType).getPrecision();
+        }
+        return dorisType.getPrecision();
     }
 
     @Override
@@ -205,13 +253,35 @@ public class PaimonColumnValue implements ColumnValue {
     }
 
     @Override
+    public byte[] getVariantMetadata() {
+        return getVariant().metadata();
+    }
+
+    @Override
+    public byte[] getVariantValue() {
+        return getVariant().value();
+    }
+
+    private Variant getVariant() {
+        if (variantProjection == null) {
+            return record.getVariant(idx);
+        }
+        if (materializedVariant == null) {
+            materializedVariant = variantProjection.materialize(record, idx);
+        }
+        return materializedVariant;
+    }
+
+    @Override
     public void unpackArray(List<ColumnValue> values) {
-        InternalArray recordArray = record.getArray(idx);
+        boolean vector = dataType instanceof VectorType;
+        InternalArray recordArray = vector ? record.getVector(idx) : record.getArray(idx);
         if (arrayValues == null) {
             arrayValues = new ArrayList<>();
         }
         ColumnType elementDorisType = dorisType.getChildTypes().get(0);
-        DataType elementPaimonType = ((ArrayType) dataType).getElementType();
+        DataType elementPaimonType = vector ? ((VectorType) dataType).getElementType()
+                : ((ArrayType) dataType).getElementType();
         for (int i = 0; i < recordArray.size(); i++) {
             values.add(reuseColumnValue(arrayValues, i, (DataGetters) recordArray, i,
                     elementDorisType, elementPaimonType));
@@ -283,6 +353,8 @@ public class PaimonColumnValue implements ColumnValue {
         this.dorisType = dorisType;
         this.dataType = dataType;
         this.timeZone = timeZone;
+        this.variantProjection = null;
+        this.materializedVariant = null;
     }
 
     private static ZoneId resolveTimeZone(String timeZone) {

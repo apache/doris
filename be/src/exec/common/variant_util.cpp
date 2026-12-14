@@ -18,6 +18,7 @@
 #include "exec/common/variant_util.h"
 
 #include <fmt/format.h>
+#include <fnmatch.h>
 #include <gen_cpp/FrontendService.h>
 #include <gen_cpp/FrontendService_types.h>
 #include <gen_cpp/HeartbeatService_types.h>
@@ -25,6 +26,7 @@
 #include <gen_cpp/Status_types.h>
 #include <gen_cpp/Types_types.h>
 #include <glog/logging.h>
+#include <parallel_hashmap/phmap.h>
 #include <rapidjson/document.h>
 #include <rapidjson/stringbuffer.h>
 #include <rapidjson/writer.h>
@@ -35,9 +37,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <list>
 #include <memory>
-#include <mutex>
 #include <ostream>
 #include <ranges>
 #include <set>
@@ -48,6 +48,7 @@
 #include <vector>
 
 #include "common/config.h"
+#include "common/exception.h"
 #include "common/status.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
@@ -63,9 +64,7 @@
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_jsonb.h"
-#include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
-#include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_variant.h"
 #include "core/data_type/data_type_variant_v2.h"
 #include "core/data_type/define_primitive_type.h"
@@ -81,9 +80,9 @@
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/function_context.h"
 #include "exprs/json_functions.h"
-#include "re2/re2.h"
 #include "runtime/exec_env.h"
 #include "runtime/runtime_state.h"
+#include "storage/iterators.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset.h"
@@ -95,6 +94,7 @@
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_fwd.h"
 #include "storage/tablet/tablet_schema.h"
+#include "storage/tablet/tablet_schema_thrift.h"
 #include "util/client_cache.h"
 #include "util/defer_op.h"
 #include "util/json/path_in_data.h"
@@ -141,162 +141,6 @@ void append_empty_key_subcolumn_from_stats(VariantCompactionPaths& paths_set_inf
 
 } // namespace
 
-inline void append_escaped_regex_char(std::string* regex_output, char ch) {
-    switch (ch) {
-    case '.':
-    case '^':
-    case '$':
-    case '+':
-    case '*':
-    case '?':
-    case '(':
-    case ')':
-    case '|':
-    case '{':
-    case '}':
-    case '[':
-    case ']':
-    case '\\':
-        regex_output->push_back('\\');
-        regex_output->push_back(ch);
-        break;
-    default:
-        regex_output->push_back(ch);
-        break;
-    }
-}
-
-// Small LRU to cap compiled glob patterns
-constexpr size_t kGlobRegexCacheCapacity = 256;
-
-struct GlobRegexCacheEntry {
-    std::shared_ptr<RE2> re2;
-    std::list<std::string>::iterator lru_it;
-};
-
-static std::mutex g_glob_regex_cache_mutex;
-static std::list<std::string> g_glob_regex_cache_lru;
-static std::unordered_map<std::string, GlobRegexCacheEntry> g_glob_regex_cache;
-
-std::shared_ptr<RE2> get_or_build_re2(const std::string& glob_pattern) {
-    {
-        std::lock_guard<std::mutex> lock(g_glob_regex_cache_mutex);
-        auto it = g_glob_regex_cache.find(glob_pattern);
-        if (it != g_glob_regex_cache.end()) {
-            g_glob_regex_cache_lru.splice(g_glob_regex_cache_lru.begin(), g_glob_regex_cache_lru,
-                                          it->second.lru_it);
-            return it->second.re2;
-        }
-    }
-    std::string regex_pattern;
-    Status st = glob_to_regex(glob_pattern, &regex_pattern);
-    if (!st.ok()) {
-        return nullptr;
-    }
-    auto compiled = std::make_shared<RE2>(regex_pattern);
-    if (!compiled->ok()) {
-        return nullptr;
-    }
-    {
-        std::lock_guard<std::mutex> lock(g_glob_regex_cache_mutex);
-        auto it = g_glob_regex_cache.find(glob_pattern);
-        if (it != g_glob_regex_cache.end()) {
-            g_glob_regex_cache_lru.splice(g_glob_regex_cache_lru.begin(), g_glob_regex_cache_lru,
-                                          it->second.lru_it);
-            return it->second.re2;
-        }
-        g_glob_regex_cache_lru.push_front(glob_pattern);
-        g_glob_regex_cache.emplace(glob_pattern,
-                                   GlobRegexCacheEntry {compiled, g_glob_regex_cache_lru.begin()});
-        if (g_glob_regex_cache.size() > kGlobRegexCacheCapacity) {
-            const std::string& evict_key = g_glob_regex_cache_lru.back();
-            g_glob_regex_cache.erase(evict_key);
-            g_glob_regex_cache_lru.pop_back();
-        }
-    }
-    return compiled;
-}
-
-// Convert a restricted glob pattern into a regex.
-// Supported: '*', '?', '[...]', '\\' escape. Others are treated as literals.
-Status glob_to_regex(const std::string& glob_pattern, std::string* regex_pattern) {
-    regex_pattern->clear();
-    regex_pattern->append("^");
-    bool is_escaped = false;
-    size_t pattern_length = glob_pattern.size();
-    for (size_t index = 0; index < pattern_length; ++index) {
-        char current_char = glob_pattern[index];
-        if (is_escaped) {
-            append_escaped_regex_char(regex_pattern, current_char);
-            is_escaped = false;
-            continue;
-        }
-        if (current_char == '\\') {
-            is_escaped = true;
-            continue;
-        }
-        if (current_char == '*') {
-            regex_pattern->append(".*");
-            continue;
-        }
-        if (current_char == '?') {
-            regex_pattern->append(".");
-            continue;
-        }
-        if (current_char == '[') {
-            size_t class_index = index + 1;
-            bool class_closed = false;
-            bool is_class_escaped = false;
-            std::string class_buffer;
-            if (class_index < pattern_length &&
-                (glob_pattern[class_index] == '!' || glob_pattern[class_index] == '^')) {
-                class_buffer.push_back('^');
-                ++class_index;
-            }
-            for (; class_index < pattern_length; ++class_index) {
-                char class_char = glob_pattern[class_index];
-                if (is_class_escaped) {
-                    class_buffer.push_back(class_char);
-                    is_class_escaped = false;
-                    continue;
-                }
-                if (class_char == '\\') {
-                    is_class_escaped = true;
-                    continue;
-                }
-                if (class_char == ']') {
-                    class_closed = true;
-                    break;
-                }
-                class_buffer.push_back(class_char);
-            }
-            if (!class_closed) {
-                return Status::InvalidArgument("Unclosed character class in glob pattern: {}",
-                                               glob_pattern);
-            }
-            regex_pattern->append("[");
-            regex_pattern->append(class_buffer);
-            regex_pattern->append("]");
-            index = class_index;
-            continue;
-        }
-        append_escaped_regex_char(regex_pattern, current_char);
-    }
-    if (is_escaped) {
-        append_escaped_regex_char(regex_pattern, '\\');
-    }
-    regex_pattern->append("$");
-    return Status::OK();
-}
-
-bool glob_match_re2(const std::string& glob_pattern, const std::string& candidate_path) {
-    auto compiled = get_or_build_re2(glob_pattern);
-    if (compiled == nullptr) {
-        return false;
-    }
-    return RE2::FullMatch(candidate_path, *compiled);
-}
-
 // NestedGroup's physical children and offsets are produced by NestedGroupWriteProvider, not by
 // appending TabletSchema extracted columns here. This predicate keeps only ordinary Variant paths
 // that are outside the NG tree, for example `v.owner` beside `v.items[*]`.
@@ -341,6 +185,43 @@ PathToDataTypes collect_regular_types_outside_nested_group(
     }
     return regular_path_to_data_types;
 }
+
+namespace {
+
+// The dynamic paths of a doc column, chosen once for all doc buckets: each bucket writer sees only
+// its own paths. Typed paths do not count.
+void choose_doc_compaction_subpaths(const TabletSchema& target, const TabletColumn& column,
+                                    const PathToNoneNullValues& path_stats,
+                                    VariantCompactionPaths& paths_set_info) {
+    PathToNoneNullValues dynamic_path_stats;
+    for (const auto& [path, size] : path_stats) {
+        TabletSchema::SubColumnInfo typed_info;
+        if (!generate_sub_column_info(target, column.unique_id(), path, &typed_info)) {
+            dynamic_path_stats.emplace(path, size);
+        }
+    }
+    VariantCompactionUtil::get_subpaths(column.variant_max_subcolumns_count(),
+                                        column.variant_serialize_type(), dynamic_path_stats,
+                                        paths_set_info);
+}
+
+// The subpaths of a column without doc mode. Below the row threshold (a V1 column with a count of 0
+// has none) every path goes to the sparse column, also subcolumns that inputs already extracted.
+void choose_sparse_compaction_subpaths(const TabletColumn& column, int64_t input_rows,
+                                       const PathToNoneNullValues& path_stats,
+                                       VariantCompactionPaths& paths_set_info) {
+    if (input_rows < column.variant_doc_materialization_min_rows()) {
+        for (const auto& [path, _] : path_stats) {
+            paths_set_info.sparse_path_set.emplace(path);
+        }
+        return;
+    }
+    VariantCompactionUtil::get_subpaths(column.variant_max_subcolumns_count(),
+                                        column.variant_serialize_type(), path_stats,
+                                        paths_set_info);
+}
+
+} // namespace
 
 size_t get_number_of_dimensions(const IDataType& type) {
     if (const auto* type_array = typeid_cast<const DataTypeArray*>(&type)) {
@@ -463,7 +344,7 @@ void get_column_by_type(const DataTypePtr& data_type, const std::string& name, T
         TabletColumn child;
         get_column_by_type(assert_cast<const DataTypeArray*>(data_type.get())->get_nested_type(),
                            "", child, {});
-        column.set_length(TabletColumn::get_field_length_by_type(TPrimitiveType::ARRAY, 0));
+        column.set_length(get_field_length_by_type(TPrimitiveType::ARRAY, 0));
         column.add_sub_column(child);
         return;
     }
@@ -512,55 +393,22 @@ TabletColumn get_column_by_type(const DataTypePtr& data_type, const std::string&
     return result;
 }
 
-// check if two paths which same prefix have different structure
-static bool has_different_structure_in_same_path(const PathInData::Parts& lhs,
-                                                 const PathInData::Parts& rhs) {
-    if (lhs.size() != rhs.size()) {
-        return false; // different size means different structure
-    }
-    // Since we group by path string, lhs and rhs must have the same size and keys
-    // We only need to check if they have different nested structure
-    for (size_t i = 0; i < lhs.size(); ++i) {
-        if (lhs[i] != rhs[i]) {
-            VLOG_DEBUG << fmt::format(
-                    "Check different structure: {} vs {}, lhs[i].is_nested: {}, rhs[i].is_nested: "
-                    "{}",
-                    lhs[i].key, rhs[i].key, lhs[i].is_nested, rhs[i].is_nested);
-            return true;
-        }
-    }
-    return false;
-}
-
 Status check_variant_has_no_ambiguous_paths(const PathsInData& tuple_paths) {
-    // Group paths by their string representation to reduce comparisons
-    std::unordered_map<std::string, std::vector<size_t>> path_groups;
-
-    for (size_t i = 0; i < tuple_paths.size(); ++i) {
-        // same path should have same structure, so we group them by path
-        path_groups[tuple_paths[i].get_path()].push_back(i);
-        // print part of tuple_paths[i]
-        VLOG_DEBUG << "tuple_paths[i]: " << tuple_paths[i].get_path();
+    if (tuple_paths.size() < 2) {
+        return Status::OK();
     }
-
-    // Only compare paths within the same group
-    for (const auto& [path_str, indices] : path_groups) {
-        if (indices.size() <= 1) {
-            continue; // No conflicts possible
-        }
-
-        // Compare all pairs within this group
-        for (size_t i = 0; i < indices.size(); ++i) {
-            for (size_t j = 0; j < i; ++j) {
-                if (has_different_structure_in_same_path(tuple_paths[indices[i]].get_parts(),
-                                                         tuple_paths[indices[j]].get_parts())) {
-                    return Status::DataQualityError(
-                            "Ambiguous paths: {} vs {} with different nested part {} vs {}",
-                            tuple_paths[indices[i]].get_path(), tuple_paths[indices[j]].get_path(),
-                            tuple_paths[indices[i]].has_nested_part(),
-                            tuple_paths[indices[j]].has_nested_part());
-                }
-            }
+    // A dotted key and a nested key can share the same text with different part counts.
+    // For the same text and part count, comparing with the first path is sufficient.
+    phmap::flat_hash_map<std::pair<std::string_view, size_t>, const PathInData*> first_paths;
+    for (const auto& path : tuple_paths) {
+        const auto& parts = path.get_parts();
+        auto [first, inserted] = first_paths.try_emplace(
+                std::pair<std::string_view, size_t> {path.get_path(), parts.size()}, &path);
+        if (!inserted && first->second->get_parts() != parts) {
+            return Status::DataQualityError(
+                    "Ambiguous paths: {} vs {} with different nested part {} vs {}",
+                    path.get_path(), first->second->get_path(), path.has_nested_part(),
+                    first->second->has_nested_part());
         }
     }
     return Status::OK();
@@ -715,12 +563,19 @@ void inherit_column_attributes(const TabletColumn& source, TabletColumn& target,
     // because this schema is a read schema from fe
     if (target.is_variant_type()) {
         for (auto& index : source_indexes) {
+            // Values indexes belong only to the root.
+            if (index->is_variant_values_index()) {
+                continue;
+            }
             auto index_info = std::make_shared<TabletIndex>(*index);
-            index_info->set_escaped_escaped_index_suffix_path(target.path_info_ptr()->get_path());
+            index_info->set_escaped_escaped_index_suffix_path(
+                    target.path_info_ptr()->get_path(),
+                    (*target_schema)->variant_escape_dots_in_keys());
             indexes_to_add.emplace_back(std::move(index_info));
         }
     } else {
-        inherit_index(source_indexes, indexes_to_add, target);
+        inherit_index(source_indexes, indexes_to_add, target,
+                      (*target_schema)->variant_escape_dots_in_keys());
     }
     auto target_indexes = (*target_schema)
                                   ->inverted_indexs(target.parent_unique_id(),
@@ -821,18 +676,18 @@ bool has_schema_index_diff(const TabletSchema* new_schema, const TabletSchema* o
         }
     }
 
-    return false;
+    // A linked schema change keeps the old segments, which have no file for a newly added ANN index.
+    const TabletIndex* new_ann_index = new_schema->ann_index(column_new);
+    const TabletIndex* old_ann_index = old_schema->ann_index(column_old);
+    if ((new_ann_index == nullptr) != (old_ann_index == nullptr)) {
+        return true;
+    }
+    return new_ann_index != nullptr && !new_ann_index->is_same_except_id(old_ann_index);
 }
 
 MutableColumnPtr create_variant_binary_column() {
     return ColumnMap::create(ColumnString::create(), ColumnString::create(),
                              ColumnArray::ColumnOffsets::create());
-}
-
-DataTypePtr get_variant_binary_column_type() {
-    static auto type = std::make_shared<DataTypeMap>(std::make_shared<DataTypeString>(),
-                                                     std::make_shared<DataTypeString>());
-    return type;
 }
 
 TabletColumn create_sparse_column(const TabletColumn& variant) {
@@ -842,8 +697,7 @@ TabletColumn create_sparse_column(const TabletColumn& variant) {
     res.set_aggregation_method(variant.aggregation());
     res.set_path_info(PathInData {variant.name_lower_case() + "." + SPARSE_COLUMN_PATH});
     res.set_parent_unique_id(variant.unique_id());
-    // set default value to "NULL" DefaultColumnIterator will call insert_many_defaults
-    res.set_default_value("NULL");
+    res.set_default_value("{}");
     TabletColumn child_tcolumn;
     child_tcolumn.set_type(FieldType::OLAP_FIELD_TYPE_STRING);
     res.add_sub_column(child_tcolumn);
@@ -859,7 +713,7 @@ TabletColumn create_sparse_shard_column(const TabletColumn& variant, int bucket_
     res.set_type(FieldType::OLAP_FIELD_TYPE_MAP);
     res.set_aggregation_method(variant.aggregation());
     res.set_parent_unique_id(variant.unique_id());
-    res.set_default_value("NULL");
+    res.set_default_value("{}");
     PathInData path(name);
     res.set_path_info(path);
     TabletColumn child_tcolumn;
@@ -877,13 +731,30 @@ TabletColumn create_doc_value_column(const TabletColumn& variant, int bucket_ind
     res.set_type(FieldType::OLAP_FIELD_TYPE_MAP);
     res.set_aggregation_method(variant.aggregation());
     res.set_parent_unique_id(variant.unique_id());
-    res.set_default_value("NULL");
+    res.set_default_value("{}");
     res.set_path_info(PathInData {name});
 
     TabletColumn child_tcolumn;
     child_tcolumn.set_type(FieldType::OLAP_FIELD_TYPE_STRING);
     res.add_sub_column(child_tcolumn);
     res.add_sub_column(child_tcolumn);
+    return res;
+}
+
+TabletColumn create_doc_value_compaction_column(const TabletColumn& variant, int bucket_index) {
+    TabletColumn res;
+    const std::string name = variant.name_lower_case() + "." + DOC_VALUE_COLUMN_PATH + ".b" +
+                             std::to_string(bucket_index);
+    res.set_name(name);
+    res.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    res.set_aggregation_method(variant.aggregation());
+    res.set_parent_unique_id(variant.unique_id());
+    res.set_path_info(PathInData {name});
+    res.set_is_nullable(true);
+    res.set_variant_enable_doc_mode(true);
+    // A segment predating the root column supplies SQL NULL. The doc compact writer accepts
+    // the null map and emits no doc fields for these rows, preserving their row positions.
+    res.set_default_value("NULL");
     return res;
 }
 
@@ -897,7 +768,8 @@ uint32_t variant_binary_shard_of(const StringRef& path, uint32_t bucket_num) {
 
 Status VariantCompactionUtil::aggregate_path_to_stats(
         const RowsetSharedPtr& rs,
-        std::unordered_map<int32_t, PathToNoneNullValues>* uid_to_path_stats) {
+        std::unordered_map<int32_t, PathToNoneNullValues>* uid_to_path_stats,
+        std::unordered_set<int32_t>* capped_uids) {
     SegmentCacheHandle segment_cache;
     RETURN_IF_ERROR(SegmentLoader::instance()->load_segments(
             std::static_pointer_cast<BetaRowset>(rs), &segment_cache));
@@ -910,21 +782,27 @@ Status VariantCompactionUtil::aggregate_path_to_stats(
             continue;
         }
         for (const auto& segment : segment_cache.get_segments()) {
-            std::shared_ptr<ColumnReader> column_reader;
+            std::shared_ptr<segment_v2::VariantColumnReader> variant_column_reader;
             OlapReaderStatistics stats;
-            RETURN_IF_ERROR(
-                    segment->get_column_reader(column->unique_id(), &column_reader, &stats));
-            if (!column_reader) {
+            StorageReadOptions read_options(stats);
+            Status st =
+                    segment->get_variant_root_reader(*column, read_options, &variant_column_reader);
+            if (st.is<ErrorCode::NOT_FOUND>()) {
+                // An ALTER-added nullable/defaulted VARIANT has no physical path statistics in old
+                // segments; its logical default is handled only by the value-read path.
                 continue;
             }
-
-            CHECK(column_reader->get_meta_type() == FieldType::OLAP_FIELD_TYPE_VARIANT);
-            auto* variant_column_reader =
-                    assert_cast<segment_v2::VariantColumnReader*>(column_reader.get());
+            RETURN_IF_ERROR(st);
+            DORIS_CHECK(variant_column_reader != nullptr);
             // load external meta before getting stats
             RETURN_IF_ERROR(variant_column_reader->load_external_meta_once());
             const auto* source_stats = variant_column_reader->get_stats();
             CHECK(source_stats);
+            if (capped_uids != nullptr &&
+                source_stats->has_capped_sparse_statistics(
+                        column->variant_max_sparse_column_statistics_size())) {
+                capped_uids->insert(column->unique_id());
+            }
 
             // agg path -> stats
             for (const auto& [path, size] : source_stats->sparse_column_non_null_size) {
@@ -939,6 +817,7 @@ Status VariantCompactionUtil::aggregate_path_to_stats(
     return Status::OK();
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): one loop per kind of path statistics.
 Status VariantCompactionUtil::aggregate_variant_extended_info(
         const RowsetSharedPtr& rs,
         std::unordered_map<int32_t, VariantExtendedInfo>* uid_to_variant_extended_info) {
@@ -955,23 +834,29 @@ Status VariantCompactionUtil::aggregate_variant_extended_info(
             extended_info.has_nested_group = true;
         }
         for (const auto& segment : segment_cache.get_segments()) {
-            std::shared_ptr<ColumnReader> column_reader;
+            std::shared_ptr<segment_v2::VariantColumnReader> variant_column_reader;
             OlapReaderStatistics stats;
-            RETURN_IF_ERROR(
-                    segment->get_column_reader(column->unique_id(), &column_reader, &stats));
-            if (!column_reader) {
+            StorageReadOptions read_options(stats);
+            Status st =
+                    segment->get_variant_root_reader(*column, read_options, &variant_column_reader);
+            if (st.is<ErrorCode::NOT_FOUND>()) {
+                // A schema default contributes logical rows but no sparse paths, typed leaves, or
+                // nested-group metadata to this physical-metadata aggregation.
                 continue;
             }
-
-            CHECK(column_reader->get_meta_type() == FieldType::OLAP_FIELD_TYPE_VARIANT);
-            auto* variant_column_reader =
-                    assert_cast<segment_v2::VariantColumnReader*>(column_reader.get());
+            RETURN_IF_ERROR(st);
+            DORIS_CHECK(variant_column_reader != nullptr);
             // load external meta before getting stats
             RETURN_IF_ERROR(variant_column_reader->load_external_meta_once());
             const auto* source_stats = variant_column_reader->get_stats();
             CHECK(source_stats);
 
-            if (!column->variant_enable_nested_group()) {
+            if (column->variant_enable_doc_mode()) {
+                // the document holds every path of a doc column, so its statistics rank them
+                for (const auto& [path, size] : source_stats->doc_value_column_non_null_size) {
+                    extended_info.path_to_none_null_values[path] += size;
+                }
+            } else if (!column->variant_enable_nested_group()) {
                 // NG roots still need type metadata for regular subpaths such as `v.owner`,
                 // but their compaction schema should not be driven by flat path stats.
                 for (const auto& [path, size] : source_stats->sparse_column_non_null_size) {
@@ -981,6 +866,7 @@ Status VariantCompactionUtil::aggregate_variant_extended_info(
 
                 for (const auto& [path, size] : source_stats->subcolumns_non_null_size) {
                     extended_info.path_to_none_null_values[path] += size;
+                    extended_info.extracted_paths.emplace(path);
                 }
             }
 
@@ -1001,8 +887,14 @@ Status VariantCompactionUtil::aggregate_variant_extended_info(
 
 // get the subpaths and sparse paths for the variant column
 void VariantCompactionUtil::get_subpaths(int32_t max_subcolumns_count,
+                                         VariantSerializeTypePB serialize_type,
                                          const PathToNoneNullValues& stats,
                                          VariantCompactionPaths& paths_set_info) {
+    // Count 0 means no limit under V1, and no dynamic subcolumn under V2 (every path stays sparse).
+    if (max_subcolumns_count == 0 &&
+        serialize_type == VariantSerializeTypePB::VARIANT_SERIALIZE_V2) {
+        return;
+    }
     // max_subcolumns_count is 0 means no limit
     if (max_subcolumns_count > 0 && stats.size() > max_subcolumns_count) {
         std::vector<std::pair<size_t, std::string_view>> paths_with_sizes;
@@ -1031,117 +923,122 @@ void VariantCompactionUtil::get_subpaths(int32_t max_subcolumns_count,
     }
 }
 
+namespace {
+
+Status verify_column_path_stats(
+        int32_t uid, const PathToNoneNullValues& stats,
+        const std::unordered_map<int32_t, PathToNoneNullValues>& original_uid_to_path_stats,
+        bool input_capped, bool output_tracked_paths_exact, int64_t tablet_id) {
+    const auto orig_uid_it = original_uid_to_path_stats.find(uid);
+    if (orig_uid_it == original_uid_to_path_stats.end()) {
+        if (!input_capped) {
+            return Status::InternalError("Path stats not found for uid {}, tablet_id {}", uid,
+                                         tablet_id);
+        }
+        return Status::OK();
+    }
+    const auto& orig_stats = orig_uid_it->second;
+    if (!input_capped && output_tracked_paths_exact) {
+        for (const auto& [path, size] : stats) {
+            auto it = orig_stats.find(path);
+            if (it == orig_stats.end()) {
+                return Status::InternalError(
+                        "Path stats not found for uid {}, path {}, tablet_id {}", uid, path,
+                        tablet_id);
+            }
+            if (it->second != size) {
+                return Status::InternalError(
+                        "Path stats not match for uid {} with path `{}`, input size {}, output "
+                        "size {}, tablet_id {}",
+                        uid, path, it->second, size, tablet_id);
+            }
+        }
+    } else if (!input_capped) {
+        for (const auto& [path, size] : stats) {
+            auto it = orig_stats.find(path);
+            if (it == orig_stats.end()) {
+                return Status::InternalError(
+                        "Path stats not found for uid {}, path {}, tablet_id {}", uid, path,
+                        tablet_id);
+            }
+            if (it->second < size) {
+                return Status::InternalError(
+                        "Path stats exceed input for uid {} with path `{}`, input size {}, output "
+                        "size {}, tablet_id {}",
+                        uid, path, it->second, size, tablet_id);
+            }
+        }
+    } else if (output_tracked_paths_exact) {
+        for (const auto& [path, size] : stats) {
+            auto it = orig_stats.find(path);
+            if (it != orig_stats.end() && it->second > size) {
+                return Status::InternalError(
+                        "Path stats not smaller for uid {} with path `{}`, input size {}, output "
+                        "size {}, tablet_id {}",
+                        uid, path, it->second, size, tablet_id);
+            }
+        }
+    }
+    return Status::OK();
+}
+
+} // namespace
+
 Status VariantCompactionUtil::check_path_stats(const std::vector<RowsetSharedPtr>& intputs,
                                                RowsetSharedPtr output, BaseTabletSPtr tablet) {
-    if (output->tablet_schema()->num_variant_columns() == 0) {
+    if (output->tablet_schema()->num_variant_columns() == 0 ||
+        tablet->keys_type() != KeysType::DUP_KEYS) {
         return Status::OK();
     }
     for (const auto& rowset : intputs) {
-        for (const auto& column : rowset->tablet_schema()->columns()) {
-            if (column->is_variant_type() && !should_check_variant_path_stats(*column)) {
-                return Status::OK();
-            }
-        }
-    }
-    // check no extended schema in input rowsets
-    for (const auto& rowset : intputs) {
-        for (const auto& column : rowset->tablet_schema()->columns()) {
-            if (column->is_extracted_column()) {
-                return Status::OK();
-            }
-        }
-    }
-#ifndef BE_TEST
-    // check no extended schema in output rowset
-    for (const auto& column : output->tablet_schema()->columns()) {
-        if (column->is_extracted_column()) {
-            const auto& name = column->name();
-            if (name.find("." + DOC_VALUE_COLUMN_PATH + ".") != std::string::npos ||
-                name.find("." + SPARSE_COLUMN_PATH + ".") != std::string::npos ||
-                name.ends_with("." + SPARSE_COLUMN_PATH)) {
-                continue;
-            }
-            return Status::InternalError("Unexpected extracted column {} in output rowset",
-                                         column->name());
-        }
-    }
-#endif
-    // only check path stats for dup_keys since the rows may be merged in other models
-    if (tablet->keys_type() != KeysType::DUP_KEYS) {
-        return Status::OK();
-    }
-    // if there is a delete predicate in the input rowsets, we skip the path stats check
-    for (auto& rowset : intputs) {
         if (rowset->rowset_meta()->has_delete_predicate()) {
             return Status::OK();
+        }
+        for (const auto& column : rowset->tablet_schema()->columns()) {
+            if (column->is_extracted_column() ||
+                (column->is_variant_type() && !should_check_variant_path_stats(*column))) {
+                return Status::OK();
+            }
         }
     }
     for (const auto& column : output->tablet_schema()->columns()) {
         if (column->is_variant_type() && !should_check_variant_path_stats(*column)) {
             return Status::OK();
         }
+#ifndef BE_TEST
+        if (column->is_extracted_column()) {
+            const auto& name = column->name();
+            if (name.find("." + DOC_VALUE_COLUMN_PATH + ".") == std::string::npos &&
+                name.find("." + SPARSE_COLUMN_PATH + ".") == std::string::npos &&
+                !name.ends_with("." + SPARSE_COLUMN_PATH)) {
+                return Status::InternalError("Unexpected extracted column {} in output rowset",
+                                             column->name());
+            }
+        }
+#endif
     }
     std::unordered_map<int32_t, PathToNoneNullValues> original_uid_to_path_stats;
+    std::unordered_set<int32_t> capped_input_uids;
     for (const auto& rs : intputs) {
-        RETURN_IF_ERROR(aggregate_path_to_stats(rs, &original_uid_to_path_stats));
+        RETURN_IF_ERROR(
+                aggregate_path_to_stats(rs, &original_uid_to_path_stats, &capped_input_uids));
     }
     std::unordered_map<int32_t, PathToNoneNullValues> output_uid_to_path_stats;
-    RETURN_IF_ERROR(aggregate_path_to_stats(output, &output_uid_to_path_stats));
+    std::unordered_set<int32_t> capped_output_uids;
+    RETURN_IF_ERROR(
+            aggregate_path_to_stats(output, &output_uid_to_path_stats, &capped_output_uids));
     for (const auto& [uid, stats] : output_uid_to_path_stats) {
         if (output->tablet_schema()->column_by_uid(uid).is_variant_type() &&
             output->tablet_schema()->column_by_uid(uid).variant_enable_doc_mode()) {
             continue;
         }
-        if (original_uid_to_path_stats.find(uid) == original_uid_to_path_stats.end()) {
-            return Status::InternalError("Path stats not found for uid {}, tablet_id {}", uid,
-                                         tablet->tablet_id());
-        }
-
-        // In input rowsets, some rowsets may have statistics values exceeding the maximum limit,
-        // which leads to inaccurate statistics
-        if (stats.size() > output->tablet_schema()
-                                   ->column_by_uid(uid)
-                                   .variant_max_sparse_column_statistics_size()) {
-            // When there is only one segment, we can ensure that the size of each path in output stats is accurate
-            if (output->num_segments() == 1) {
-                for (const auto& [path, size] : stats) {
-                    if (original_uid_to_path_stats.at(uid).find(path) ==
-                        original_uid_to_path_stats.at(uid).end()) {
-                        continue;
-                    }
-                    if (original_uid_to_path_stats.at(uid).at(path) > size) {
-                        return Status::InternalError(
-                                "Path stats not smaller for uid {} with path `{}`, input size {}, "
-                                "output "
-                                "size {}, "
-                                "tablet_id {}",
-                                uid, path, original_uid_to_path_stats.at(uid).at(path), size,
-                                tablet->tablet_id());
-                    }
-                }
-            }
-        }
-        // in this case, input stats is accurate, so we check the stats size and stats value
-        else {
-            for (const auto& [path, size] : stats) {
-                if (original_uid_to_path_stats.at(uid).find(path) ==
-                    original_uid_to_path_stats.at(uid).end()) {
-                    return Status::InternalError(
-                            "Path stats not found for uid {}, path {}, tablet_id {}", uid, path,
-                            tablet->tablet_id());
-                }
-                if (original_uid_to_path_stats.at(uid).at(path) != size) {
-                    return Status::InternalError(
-                            "Path stats not match for uid {} with path `{}`, input size {}, output "
-                            "size {}, "
-                            "tablet_id {}",
-                            uid, path, original_uid_to_path_stats.at(uid).at(path), size,
-                            tablet->tablet_id());
-                }
-            }
-        }
+        const bool input_capped = capped_input_uids.contains(uid);
+        const bool output_tracked_paths_exact =
+                !capped_output_uids.contains(uid) || output->num_segments() == 1;
+        RETURN_IF_ERROR(verify_column_path_stats(uid, stats, original_uid_to_path_stats,
+                                                 input_capped, output_tracked_paths_exact,
+                                                 tablet->tablet_id()));
     }
-
     return Status::OK();
 }
 
@@ -1191,7 +1088,8 @@ Status VariantCompactionUtil::get_compaction_nested_columns(
                                               .path_info = full_path});
         inherit_column_attributes(*parent_column, nested_column);
         TabletIndexes sub_column_indexes;
-        inherit_index(parent_indexes, sub_column_indexes, nested_column);
+        inherit_index(parent_indexes, sub_column_indexes, nested_column,
+                      output_schema->variant_escape_dots_in_keys());
         paths_set_info.subcolumn_indexes.emplace(path.get_path(), std::move(sub_column_indexes));
         output_schema->append_column(nested_column);
         VLOG_DEBUG << "append nested column " << path.get_path();
@@ -1256,7 +1154,8 @@ void VariantCompactionUtil::get_compaction_subcolumns_from_subpaths(
                                                   .path_info = column_path});
             inherit_column_attributes(*parent_column, sub_column);
             TabletIndexes sub_column_indexes;
-            inherit_index(parent_indexes, sub_column_indexes, sub_column);
+            inherit_index(parent_indexes, sub_column_indexes, sub_column,
+                          target->variant_escape_dots_in_keys());
             paths_set_info.subcolumn_indexes.emplace(subpath, std::move(sub_column_indexes));
             output_schema->append_column(sub_column);
             VLOG_DEBUG << "append sub column " << subpath << " data type " << data_type->get_name();
@@ -1286,7 +1185,8 @@ void VariantCompactionUtil::get_compaction_subcolumns_from_data_types(
                                               .path_info = column_path});
         inherit_column_attributes(*parent_column, sub_column);
         TabletIndexes sub_column_indexes;
-        inherit_index(parent_indexes, sub_column_indexes, sub_column);
+        inherit_index(parent_indexes, sub_column_indexes, sub_column,
+                      target->variant_escape_dots_in_keys());
         paths_set_info.sub_path_set.emplace(path.get_path());
         paths_set_info.subcolumn_indexes.emplace(path.get_path(), std::move(sub_column_indexes));
         output_schema->append_column(sub_column);
@@ -1299,25 +1199,71 @@ void VariantCompactionUtil::get_compaction_subcolumns_from_data_types(
     append_empty_key_subcolumn_from_stats(paths_set_info, parent_column, output_schema);
 }
 
+bool VariantCompactionUtil::has_writable_values_index(const TabletSchema& schema) {
+    if (!supports_values_index_format(schema.get_inverted_index_storage_format())) {
+        return false;
+    }
+    return std::ranges::any_of(schema.inverted_indexes(), [](const TabletIndex* index) {
+        return index->is_variant_values_index() && !index->col_unique_ids().empty();
+    });
+}
+
+Status VariantCompactionUtil::plan_values_index_compaction(
+        const std::vector<RowsetSharedPtr>& rowsets, bool expand_subcolumns,
+        const std::set<std::pair<int32_t, int64_t>>& native_indexes, TabletSchemaSPtr& schema,
+        VariantCompactionPathsSPtr* paths) {
+    std::set<int32_t> rebuild_roots;
+    for (const auto* index : schema->inverted_indexes()) {
+        // Replayed indexes without column IDs are skipped by index compaction as well.
+        if (index->col_unique_ids().empty()) {
+            continue;
+        }
+        if (index->is_variant_values_index() &&
+            !native_indexes.contains({index->col_unique_ids().front(), index->index_id()})) {
+            rebuild_roots.insert(index->col_unique_ids().front());
+        }
+    }
+    if (expand_subcolumns) {
+        auto planned_paths = std::make_shared<VariantCompactionPathsMap>();
+        RETURN_IF_ERROR(
+                get_extended_compaction_schema(rowsets, schema, *planned_paths, rebuild_roots));
+        *paths = std::move(planned_paths);
+    } else {
+        // Historical schemas may contain extracted children even when expansion is disabled.
+        schema = schema->copy_without_variant_extracted_columns();
+        paths->reset();
+    }
+    return Status::OK();
+}
+
 // Build the temporary schema for compaction.
 // NestedGroup roots are special: the root VARIANT column owns the NG tree and the streaming NG
 // writer handles NG children, while regular non-NG paths beside the arrays are materialized as
 // ordinary extracted subcolumns. NG typed paths still use get_compaction_typed_columns(), keeping
 // typed-column rules out of the NG-specific regular-path filtering.
+// NOLINTNEXTLINE(readability-function-size,readability-function-cognitive-complexity)
 Status VariantCompactionUtil::get_extended_compaction_schema(
         const std::vector<RowsetSharedPtr>& rowsets, TabletSchemaSPtr& target,
-        VariantCompactionPathsMap& paths) {
+        VariantCompactionPathsMap& paths, const std::set<int32_t>& skip_roots) {
     std::unordered_map<int32_t, VariantExtendedInfo> uid_to_variant_extended_info;
     const bool needs_variant_extended_info =
-            std::ranges::any_of(target->columns(), [](const TabletColumnPtr& column) {
-                return column->is_variant_type() && (should_check_variant_path_stats(*column) ||
-                                                     column->variant_enable_nested_group());
+            std::ranges::any_of(target->columns(), [&](const TabletColumnPtr& column) {
+                return column->is_variant_type() && !skip_roots.contains(column->unique_id()) &&
+                       (should_check_variant_path_stats(*column) ||
+                        column->variant_enable_nested_group());
             });
     if (needs_variant_extended_info) {
         // collect path stats from all rowsets and segments
         for (const auto& rs : rowsets) {
             RETURN_IF_ERROR(aggregate_variant_extended_info(rs, &uid_to_variant_extended_info));
         }
+    }
+
+    // The rows this compaction writes, compared with variant_doc_materialization_min_rows below.
+    // A load decides per segment; here the whole output stands for its segments.
+    int64_t input_rows = 0;
+    for (const auto& rs : rowsets) {
+        input_rows += rs->num_rows();
     }
 
     // build the output schema
@@ -1334,6 +1280,11 @@ Status VariantCompactionUtil::get_extended_compaction_schema(
             continue;
         }
         VLOG_DEBUG << "column " << column->name() << " unique id " << column->unique_id();
+
+        if (skip_roots.contains(column->unique_id())) {
+            // Rebuild this root from the normal visible value; its writer chooses the layout.
+            continue;
+        }
 
         const auto info_it = uid_to_variant_extended_info.find(column->unique_id());
         const VariantExtendedInfo empty_extended_info;
@@ -1365,13 +1316,27 @@ Status VariantCompactionUtil::get_extended_compaction_schema(
         if (column->variant_enable_doc_mode()) {
             const int bucket_num = std::max(1, column->variant_doc_hash_shard_count());
             for (int b = 0; b < bucket_num; ++b) {
-                TabletColumn doc_value_bucket_column = create_doc_value_column(*column, b);
-                doc_value_bucket_column.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
-                doc_value_bucket_column.set_is_nullable(false);
-                doc_value_bucket_column.set_variant_enable_doc_mode(true);
-                output_schema->append_column(doc_value_bucket_column);
+                output_schema->append_column(create_doc_value_compaction_column(*column, b));
             }
+            choose_doc_compaction_subpaths(*target, *column, extended_info.path_to_none_null_values,
+                                           paths_set_info);
             continue;
+        }
+
+        // A count of 0 under V2 keeps every dynamic path in the sparse column. An input that extracted
+        // dynamic paths was written by an older BE under a newer FE, which the upgrade order rules out:
+        // this compaction would drop those paths, so fail it and keep the input rowsets.
+        if (column->variant_serialize_type() == VariantSerializeTypePB::VARIANT_SERIALIZE_V2 &&
+            column->variant_max_subcolumns_count() == 0 &&
+            (!extended_info.extracted_paths.empty() || !extended_info.nested_paths.empty())) {
+            const std::string& path = extended_info.extracted_paths.empty()
+                                              ? extended_info.nested_paths.begin()->get_path()
+                                              : *extended_info.extracted_paths.begin();
+            return Status::InternalError(
+                    "variant column {} uses serialize type V2 with max subcolumns count 0, but the "
+                    "input rowsets of tablet {} extract {} dynamic paths, such as {}",
+                    column->name(), rowsets.front()->rowset_meta()->tablet_id(),
+                    extended_info.extracted_paths.size() + extended_info.nested_paths.size(), path);
         }
 
         // 1. append typed columns
@@ -1384,8 +1349,8 @@ Status VariantCompactionUtil::get_extended_compaction_schema(
                                                       output_schema, paths_set_info));
 
         // 3. get the subpaths
-        get_subpaths(column->variant_max_subcolumns_count(), extended_info.path_to_none_null_values,
-                     paths_set_info);
+        choose_sparse_compaction_subpaths(*column, input_rows,
+                                          extended_info.path_to_none_null_values, paths_set_info);
 
         // 4. append subcolumns
         if (column->variant_max_subcolumns_count() > 0 || !column->get_sub_columns().empty()) {
@@ -1394,11 +1359,15 @@ Status VariantCompactionUtil::get_extended_compaction_schema(
                                                     extended_info.sparse_paths, output_schema);
         }
         // variant_max_subcolumns_count == 0 and no typed paths materialized
-        // it means that all subcolumns are materialized, may be from old data
-        else {
+        // under V1 it means that all subcolumns are materialized, may be from old data
+        else if (column->variant_serialize_type() == VariantSerializeTypePB::VARIANT_SERIALIZE_V1) {
             get_compaction_subcolumns_from_data_types(paths_set_info, column, target,
                                                       extended_info.path_to_data_types,
                                                       output_schema);
+        } else {
+            // under V2 it means no subcolumn: every dynamic path stays sparse, and a path chosen to
+            // be extracted would be dropped from the sparse column with no subcolumn to hold it
+            DORIS_CHECK(paths_set_info.sub_path_set.empty());
         }
 
         // append sparse column(s)
@@ -1607,14 +1576,16 @@ bool generate_sub_column_info(const TabletSchema& schema, int32_t col_unique_id,
             for (const auto& index : indexes) {
                 auto index_ptr = std::make_shared<TabletIndex>(*index);
                 index_ptr->set_escaped_escaped_index_suffix_path(
-                        sub_column_info->column.path_info_ptr()->get_path());
+                        sub_column_info->column.path_info_ptr()->get_path(),
+                        schema.variant_escape_dots_in_keys());
                 sub_column_info->indexes.emplace_back(std::move(index_ptr));
             }
         }
         // 2. find parent column's index
         else if (const auto parent_index = schema.inverted_indexs(col_unique_id);
                  !parent_index.empty()) {
-            inherit_index(parent_index, sub_column_info->indexes, sub_column_info->column);
+            inherit_index(parent_index, sub_column_info->indexes, sub_column_info->column,
+                          schema.variant_escape_dots_in_keys());
         } else {
             sub_column_info->indexes.clear();
         }
@@ -1633,7 +1604,8 @@ bool generate_sub_column_info(const TabletSchema& schema, int32_t col_unique_id,
             break;
         }
         case PatternTypePB::MATCH_NAME_GLOB: {
-            if (glob_match_re2(pattern, path)) {
+            int result = fnmatch(pattern, path.c_str(), FNM_PATHNAME);
+            if (result == 0) {
                 generate_result_column(*sub_column, &sub_column_info->column);
                 generate_index(sub_column->name());
                 return true;
@@ -1647,86 +1619,9 @@ bool generate_sub_column_info(const TabletSchema& schema, int32_t col_unique_id,
     return false;
 }
 
-TabletSchemaSPtr VariantCompactionUtil::calculate_variant_extended_schema(
-        const std::vector<RowsetSharedPtr>& rowsets, const TabletSchemaSPtr& base_schema) {
-    if (rowsets.empty()) {
-        return nullptr;
-    }
-
-    std::vector<TabletSchemaSPtr> schemas;
-    for (const auto& rs : rowsets) {
-        if (rs->num_segments() == 0) {
-            continue;
-        }
-        const auto& tablet_schema = rs->tablet_schema();
-        SegmentCacheHandle segment_cache;
-        auto st = SegmentLoader::instance()->load_segments(std::static_pointer_cast<BetaRowset>(rs),
-                                                           &segment_cache);
-        if (!st.ok()) {
-            return base_schema;
-        }
-        for (const auto& segment : segment_cache.get_segments()) {
-            TabletSchemaSPtr schema = tablet_schema->copy_without_variant_extracted_columns();
-            for (const auto& column : tablet_schema->columns()) {
-                if (!column->is_variant_type()) {
-                    continue;
-                }
-                std::shared_ptr<ColumnReader> column_reader;
-                OlapReaderStatistics stats;
-                st = segment->get_column_reader(column->unique_id(), &column_reader, &stats);
-                if (!st.ok()) {
-                    LOG(WARNING) << "Failed to get column reader for column: " << column->name()
-                                 << " error: " << st.to_string();
-                    continue;
-                }
-                if (!column_reader) {
-                    continue;
-                }
-
-                CHECK(column_reader->get_meta_type() == FieldType::OLAP_FIELD_TYPE_VARIANT);
-                auto* variant_column_reader =
-                        assert_cast<segment_v2::VariantColumnReader*>(column_reader.get());
-                // load external meta before getting subcolumn meta info
-                st = variant_column_reader->load_external_meta_once();
-                if (!st.ok()) {
-                    LOG(WARNING) << "Failed to load external meta for column: " << column->name()
-                                 << " error: " << st.to_string();
-                    continue;
-                }
-                const auto* subcolumn_meta_info = variant_column_reader->get_subcolumns_meta_info();
-                for (const auto& entry : *subcolumn_meta_info) {
-                    if (entry->path.empty()) {
-                        continue;
-                    }
-                    const std::string& column_name =
-                            column->name_lower_case() + "." + entry->path.get_path();
-                    const DataTypePtr& data_type = entry->data.file_column_type;
-                    PathInDataBuilder full_path_builder;
-                    auto full_path = full_path_builder.append(column->name_lower_case(), false)
-                                             .append(entry->path.get_parts(), false)
-                                             .build();
-                    TabletColumn subcolumn =
-                            get_column_by_type(data_type, column_name,
-                                               ExtraInfo {.unique_id = -1,
-                                                          .parent_unique_id = column->unique_id(),
-                                                          .path_info = full_path});
-                    schema->append_column(subcolumn);
-                }
-            }
-            schemas.emplace_back(schema);
-        }
-    }
-    TabletSchemaSPtr least_common_schema;
-    auto st = get_least_common_schema(schemas, base_schema, least_common_schema, false);
-    if (!st.ok()) {
-        return base_schema;
-    }
-    return least_common_schema;
-}
-
 bool inherit_index(const std::vector<const TabletIndex*>& parent_indexes,
                    TabletIndexes& subcolumns_indexes, FieldType column_type,
-                   const std::string& suffix_path, bool is_array_nested_type) {
+                   const std::string& suffix_path, bool is_array_nested_type, bool escape_dots) {
     if (parent_indexes.empty()) {
         return false;
     }
@@ -1735,8 +1630,14 @@ bool inherit_index(const std::vector<const TabletIndex*>& parent_indexes,
     if (field_is_numeric_type(column_type) ||
         (is_array_nested_type &&
          (field_is_numeric_type(column_type) || field_is_slice_type(column_type)))) {
-        auto index_ptr = std::make_shared<TabletIndex>(*parent_indexes[0]);
-        index_ptr->set_escaped_escaped_index_suffix_path(suffix_path);
+        const auto parent_index = std::ranges::find_if(
+                parent_indexes,
+                [](const TabletIndex* index) { return !index->is_variant_values_index(); });
+        if (parent_index == parent_indexes.end()) {
+            return false;
+        }
+        auto index_ptr = std::make_shared<TabletIndex>(**parent_index);
+        index_ptr->set_escaped_escaped_index_suffix_path(suffix_path, escape_dots);
         // no need parse for bkd index or array index
         index_ptr->remove_parser_and_analyzer();
         subcolumns_indexes.emplace_back(std::move(index_ptr));
@@ -1745,17 +1646,21 @@ bool inherit_index(const std::vector<const TabletIndex*>& parent_indexes,
     // string type need to inherit all indexes
     else if (field_is_slice_type(column_type) && !is_array_nested_type) {
         for (const auto& index : parent_indexes) {
+            if (index->is_variant_values_index()) {
+                continue;
+            }
             auto index_ptr = std::make_shared<TabletIndex>(*index);
-            index_ptr->set_escaped_escaped_index_suffix_path(suffix_path);
+            index_ptr->set_escaped_escaped_index_suffix_path(suffix_path, escape_dots);
             subcolumns_indexes.emplace_back(std::move(index_ptr));
         }
-        return true;
+        return !subcolumns_indexes.empty();
     }
     return false;
 }
 
 bool inherit_index(const std::vector<const TabletIndex*>& parent_indexes,
-                   TabletIndexes& subcolumns_indexes, const TabletColumn& column) {
+                   TabletIndexes& subcolumns_indexes, const TabletColumn& column,
+                   bool escape_dots) {
     if (!column.is_extracted_column()) {
         return false;
     }
@@ -1774,14 +1679,15 @@ bool inherit_index(const std::vector<const TabletIndex*>& parent_indexes,
             return false;
         }
         return inherit_index(parent_indexes, subcolumns_indexes, nested->type(),
-                             column.path_info_ptr()->get_path(), true);
+                             column.path_info_ptr()->get_path(), true, escape_dots);
     }
     return inherit_index(parent_indexes, subcolumns_indexes, column.type(),
-                         column.path_info_ptr()->get_path());
+                         column.path_info_ptr()->get_path(), false, escape_dots);
 }
 
 bool inherit_index(const std::vector<const TabletIndex*>& parent_indexes,
-                   TabletIndexes& subcolumns_indexes, const ColumnMetaPB& column_pb) {
+                   TabletIndexes& subcolumns_indexes, const ColumnMetaPB& column_pb,
+                   bool escape_dots) {
     if (!column_pb.has_column_path_info()) {
         return false;
     }
@@ -1800,10 +1706,10 @@ bool inherit_index(const std::vector<const TabletIndex*>& parent_indexes,
             return false;
         }
         return inherit_index(parent_indexes, subcolumns_indexes, (FieldType)nested->type(),
-                             column_pb.column_path_info().path(), true);
+                             column_pb.column_path_info().path(), true, escape_dots);
     }
     return inherit_index(parent_indexes, subcolumns_indexes, (FieldType)column_pb.type(),
-                         column_pb.column_path_info().path());
+                         column_pb.column_path_info().path(), false, escape_dots);
 }
 
 } // namespace doris::variant_util

@@ -52,6 +52,21 @@ class DataTypeNumber;
 template <PrimitiveType T>
 class ColumnVector;
 
+// avg() adds up the values in this type and divides only at the end, so integers keep all digits.
+constexpr PrimitiveType avg_sum_type(PrimitiveType T) {
+    if (T == TYPE_LARGEINT || T == TYPE_BIGINT) {
+        return TYPE_LARGEINT;
+    } else if (is_int_or_bool(T)) {
+        return TYPE_BIGINT;
+    } else if (is_float_or_double(T) || is_time_type(T)) {
+        return TYPE_DOUBLE;
+    } else if (is_decimalv3(T) && T != TYPE_DECIMAL256) {
+        return TYPE_DECIMAL128I;
+    } else {
+        return T;
+    }
+}
+
 template <PrimitiveType T>
 struct AggregateFunctionAvgData {
     using ResultType = typename PrimitiveTypeTraits<T>::CppType;
@@ -165,6 +180,10 @@ public:
 
     bool is_trivial() const override { return true; }
 
+    WindowSpillStrategy window_spill_strategy() const override {
+        return WindowSpillStrategy::PARTITION_REDUCE;
+    }
+
     template <bool is_add>
     NO_SANITIZE_UNDEFINED void update_value(AggregateDataPtr __restrict place,
                                             const IColumn** columns, ssize_t row_num) const {
@@ -245,7 +264,28 @@ public:
     }
 
     void streaming_agg_serialize_to_column(const IColumn** columns, MutableColumnPtr& dst,
-                                           const size_t num_rows, Arena&) const override {
+                                           size_t num_rows, Arena&) const override {
+        streaming_agg_serialize_to_column_with_null_map<false>(columns, dst, num_rows, nullptr);
+    }
+
+    // Nullable streaming writes the native fixed-width state directly. NULL rows get the
+    // empty state without constructing one temporary aggregate object per input row.
+    void streaming_agg_serialize_to_column_with_null_map(const IColumn** columns,
+                                                         MutableColumnPtr& dst, size_t num_rows,
+                                                         const UInt8* null_map) const {
+        // Select the loop once per batch. A map can contain only zeros, so its
+        // presence does not mean that the batch contains a NULL row.
+        if (null_map) {
+            streaming_agg_serialize_to_column_with_null_map<true>(columns, dst, num_rows, null_map);
+        } else {
+            streaming_agg_serialize_to_column_with_null_map<false>(columns, dst, num_rows, nullptr);
+        }
+    }
+
+    template <bool has_null_map>
+    void streaming_agg_serialize_to_column_with_null_map(const IColumn** columns,
+                                                         MutableColumnPtr& dst, size_t num_rows,
+                                                         const UInt8* null_map) const {
         auto* src_data = assert_cast<const ColVecType&>(*columns[0]).get_data().data();
         auto& dst_col = assert_cast<ColumnFixedLengthObject&>(*dst);
         dst_col.set_item_size(sizeof(Data));
@@ -253,9 +293,27 @@ public:
         auto* data = dst_col.get_data().data();
         for (size_t i = 0; i != num_rows; ++i) {
             auto& state = *reinterpret_cast<Data*>(&data[sizeof(Data) * i]);
+            if constexpr (has_null_map) {
+                if (null_map[i]) {
+                    // Clear both fields when reusing output. NULL with a hidden value
+                    // of 7 contributes (sum=0, count=0), not a sample with value zero.
+                    state.sum = {};
+                    state.count = 0;
+                    continue;
+                }
+            }
+            // Without a map, every row contributes one value and needs no NULL check.
             state.sum = typename Data::ResultType(src_data[i]);
             state.count = 1;
         }
+    }
+
+    void deserialize_from_column_row(AggregateDataPtr __restrict place, const IColumn& column,
+                                     size_t row, Arena&) const override {
+        DCHECK_LT(row, column.size());
+        const auto& col = assert_cast<const ColumnFixedLengthObject&>(column);
+        const auto* data = reinterpret_cast<const Data*>(col.get_data().data());
+        this->data(place) = data[row];
     }
 
     NO_SANITIZE_UNDEFINED void deserialize_and_merge_from_column_range(
@@ -272,12 +330,25 @@ public:
         }
     }
 
+    bool needs_deserialize_and_merge_scratch() const override { return false; }
+
     void deserialize_and_merge_vec(const AggregateDataPtr* places, size_t offset,
                                    AggregateDataPtr rhs, const IColumn* column, Arena& arena,
                                    const size_t num_rows) const override {
         const auto& col = assert_cast<const ColumnFixedLengthObject&>(*column);
         const auto* data = col.get_data().data();
         this->merge_vec(places, offset, AggregateDataPtr(data), arena, num_rows);
+    }
+
+    template <bool selected, typename MarkValid>
+    void deserialize_and_merge_vec_with_null_map(const AggregateDataPtr* places, size_t offset,
+                                                 const IColumn& column, const UInt8* null_map,
+                                                 Arena& arena, size_t rows,
+                                                 const MarkValid& mark_valid) const {
+        const auto& col = assert_cast<const ColumnFixedLengthObject&>(column);
+        this->template merge_vec_with_null_map<selected>(
+                places, offset, reinterpret_cast<ConstAggregateDataPtr>(col.get_data().data()),
+                null_map, arena, rows, mark_valid);
     }
 
     void deserialize_and_merge_vec_selected(const AggregateDataPtr* places, size_t offset,

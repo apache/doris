@@ -29,12 +29,19 @@
 #include <thread>
 #include <vector>
 
+#include "core/column/column_nullable.h"
+#include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_map.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_timestamp_ns.h"
+#include "core/data_type/data_type_uuid.h"
+#include "core/data_type/data_type_variant_v2.h"
+#include "core/value/uuid_value.h"
+#include "core/value/variant/variant_parquet_encoding.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vslot_ref.h"
 #include "format/jni/jni_data_bridge.h"
@@ -154,6 +161,102 @@ TEST(JniTableReaderTest, TimestampNsTypeDescriptorPreservesNestedTypes) {
               "struct<ts:timestamp_ns,items:array<timestamp_ns>,by_name:map<string,timestamp_ns>>");
 }
 
+namespace {
+Status finalize_hudi_uuid_transport_for_test(bool nullable, bool physical_null, Block* result) {
+    hudi::HudiJniReader reader;
+    DataTypePtr uuid = std::make_shared<DataTypeUUID>();
+    DataTypePtr output = nullable ? make_nullable(uuid) : uuid;
+    ColumnDefinition field;
+    field.name = "u";
+    field.type = output;
+    reader._projected_columns = {field};
+    RETURN_IF_ERROR(reader.build_jni_columns(&reader._jni_columns));
+    const auto& transfer = reader._jni_columns[0].transfer_type;
+    const std::array<bool, 2> nulls = {physical_null, false};
+    const std::array<UUIDValueType, 2> values = {0, 1};
+    const std::array<long, 2> meta = {reinterpret_cast<long>(nulls.data()),
+                                      reinterpret_cast<long>(values.data())};
+    JniDataBridge::TableMetaAddress address(reinterpret_cast<long>(meta.data()));
+    ColumnPtr column = transfer->create_column();
+    RETURN_IF_ERROR(JniDataBridge::fill_column(address, column, transfer, values.size()));
+    Block input {{column, transfer, "u"}};
+    *result = Block {{output->create_column(), output, "u"}};
+    size_t rows = values.size();
+    return reader.finalize_jni_block(&input, result, &rows);
+}
+} // namespace
+
+TEST(JniTableReaderTest, HudiRequiresUuidProtocolOnlyForUuidVectors) {
+    hudi::HudiJniReader reader;
+    for (const auto& type :
+         DataTypes {std::make_shared<DataTypeInt32>(),
+                    std::make_shared<DataTypeArray>(std::make_shared<DataTypeUUID>())}) {
+        ColumnDefinition field;
+        field.name = "value";
+        field.type = type;
+        reader._projected_columns = {field};
+        ASSERT_TRUE(reader.build_jni_columns(&reader._jni_columns).ok());
+        EXPECT_EQ(type->get_primitive_type() == TYPE_INT ? "reader" : "reader-uuid-v1",
+                  reader.plugin_ref().factory);
+    }
+}
+
+TEST(JniTableReaderTest, HudiRequiredUuidRejectsPhysicalNullBeforePublishing) {
+    Block result;
+    const auto status = finalize_hudi_uuid_transport_for_test(false, true, &result);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("non-nullable"), std::string::npos);
+}
+
+TEST(JniTableReaderTest, HudiRequiredUuidPreservesTheValidNilValue) {
+    Block result;
+    ASSERT_TRUE(finalize_hudi_uuid_transport_for_test(false, false, &result).ok());
+    ASSERT_EQ(result.rows(), 2);
+    EXPECT_FALSE(result.get_by_position(0).column->is_nullable());
+    EXPECT_EQ("00000000-0000-0000-0000-000000000000",
+              result.get_by_position(0).type->to_string(*result.get_by_position(0).column, 0));
+}
+
+TEST(JniTableReaderTest, HudiNullableUuidRetainsThePhysicalNullBit) {
+    Block result;
+    ASSERT_TRUE(finalize_hudi_uuid_transport_for_test(true, true, &result).ok());
+    ASSERT_EQ(result.rows(), 2);
+    EXPECT_TRUE(
+            assert_cast<const ColumnNullable&>(*result.get_by_position(0).column).is_null_at(0));
+}
+
+TEST(JniTableReaderTest, HudiRequiredUuidChildHonorsTheNullableStructMask) {
+    for (bool parent_null : {false, true}) {
+        hudi::HudiJniReader reader;
+        auto output = make_nullable(std::make_shared<DataTypeStruct>(
+                DataTypes {std::make_shared<DataTypeUUID>()}, Strings {"u"}));
+        ColumnDefinition field;
+        field.name = "s";
+        field.type = output;
+        reader._projected_columns = {field};
+        ASSERT_TRUE(reader.build_jni_columns(&reader._jni_columns).ok());
+        const auto& transfer = reader._jni_columns[0].transfer_type;
+        const std::array<bool, 1> parent_nulls = {parent_null};
+        const std::array<bool, 1> child_nulls = {true};
+        const std::array<UUIDValueType, 1> values = {0};
+        const std::array<long, 3> meta = {reinterpret_cast<long>(parent_nulls.data()),
+                                          reinterpret_cast<long>(child_nulls.data()),
+                                          reinterpret_cast<long>(values.data())};
+        JniDataBridge::TableMetaAddress address(reinterpret_cast<long>(meta.data()));
+        ColumnPtr column = transfer->create_column();
+        ASSERT_TRUE(JniDataBridge::fill_column(address, column, transfer, 1).ok());
+        Block input {{column, transfer, "s"}};
+        Block result {{output->create_column(), output, "s"}};
+        size_t rows = 1;
+        auto status = reader.finalize_jni_block(&input, &result, &rows);
+        EXPECT_EQ(status.ok(), parent_null) << status;
+        if (parent_null) {
+            EXPECT_TRUE(assert_cast<const ColumnNullable&>(*result.get_by_position(0).column)
+                                .is_null_at(0));
+        }
+    }
+}
+
 TEST(JniTableReaderTest, FillTimestampNsColumnFromEpochNanoseconds) {
     const std::array<Int64, 5> epoch_nanos = {std::numeric_limits<Int64>::min(), -1, 0,
                                               1'708'000'496'123'456'789,
@@ -172,6 +275,36 @@ TEST(JniTableReaderTest, FillTimestampNsColumnFromEpochNanoseconds) {
     for (size_t i = 0; i < epoch_nanos.size(); ++i) {
         EXPECT_EQ(column_data[i].epoch_nanos(), epoch_nanos[i]);
     }
+}
+
+TEST(JniTableReaderTest, FillVariantColumnFromEncodedRows) {
+    constexpr size_t num_rows = 1;
+    const std::array<bool, num_rows> null_map = {};
+    const std::array<uint32_t, 2> metadata_offsets = {0, VARIANT_EMPTY_METADATA.size()};
+    const std::array<uint32_t, num_rows> metadata_ids = {0};
+    const std::array<uint32_t, 2> value_offsets = {0, 1};
+    const std::array<char, 1> values = {static_cast<char>(
+            static_cast<uint8_t>(VariantPrimitiveId::NULL_VALUE) << VARIANT_VALUE_HEADER_SHIFT)};
+    const std::array<long, 7> meta = {
+            reinterpret_cast<long>(null_map.data()),
+            1,
+            reinterpret_cast<long>(metadata_offsets.data()),
+            reinterpret_cast<long>(VARIANT_EMPTY_METADATA.data()),
+            reinterpret_cast<long>(metadata_ids.data()),
+            reinterpret_cast<long>(value_offsets.data()),
+            reinterpret_cast<long>(values.data()),
+    };
+    JniDataBridge::TableMetaAddress address(reinterpret_cast<long>(meta.data()));
+    const DataTypePtr data_type = std::make_shared<DataTypeVariantV2>();
+    ColumnPtr column = data_type->create_column();
+
+    ASSERT_TRUE(JniDataBridge::fill_column(address, column, data_type, num_rows).ok());
+
+    const auto& variant = assert_cast<const ColumnVariantV2&>(*column);
+    ASSERT_EQ(variant.size(), num_rows);
+    EXPECT_TRUE(variant.read_view().value_at(0).is_null());
+    EXPECT_EQ(JniDataBridge::get_jni_type(data_type), "variant");
+    EXPECT_EQ(JniDataBridge::get_jni_type_with_different_string(data_type), "variant");
 }
 
 TEST(JniTableReaderTest, GenericConnectorDoesNotPublishPaimonEncodedSchema) {
@@ -299,6 +432,42 @@ TEST(JniTableReaderTest, CancellationStopsBeforeFetchingAnotherJavaBatch) {
     EXPECT_EQ(reader.close_calls, 1);
 }
 
+TEST(JniTableReaderTest, MetadataCountEofRemainsTerminalUntilNextSplit) {
+    FakeJniTableReader reader;
+    ColumnDefinition column;
+    column.name = "id";
+    column.type = make_nullable(std::make_shared<DataTypeInt32>());
+    ASSERT_TRUE(reader.init({.projected_columns = {column},
+                             .conjuncts = {},
+                             .format = FileFormat::JNI,
+                             .scan_params = nullptr,
+                             .io_ctx = nullptr,
+                             .runtime_state = nullptr,
+                             .scanner_profile = nullptr,
+                             .push_down_agg_type = TPushAggOp::type::COUNT,
+                             .push_down_count_columns = std::vector<GlobalIndex> {}})
+                        .ok());
+    SplitReadOptions split;
+    TTableFormatFileDesc descriptor;
+    descriptor.__set_table_level_row_count(3);
+    split.current_range.__set_table_format_params(descriptor);
+    split.current_split_format = FileFormat::JNI;
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    Block block;
+    block.insert({column.type->create_column(), column.type, column.name});
+    bool eof = false;
+    ASSERT_TRUE(reader.get_block(&block, &eof).ok());
+    EXPECT_FALSE(eof);
+    EXPECT_EQ(block.rows(), 3);
+    ASSERT_TRUE(reader.get_block(&block, &eof).ok());
+    EXPECT_TRUE(eof);
+    eof = false;
+    ASSERT_TRUE(reader.get_block(&block, &eof).ok());
+    EXPECT_TRUE(eof);
+    EXPECT_EQ(reader.get_next_calls, 0);
+    ASSERT_TRUE(reader.close().ok());
+}
+
 TEST(JniTableReaderTest, EndOfSplitRemainsIdempotentAfterScannerClose) {
     FakeJniTableReader reader;
     ASSERT_TRUE(init_reader(&reader, nullptr).ok());
@@ -359,6 +528,8 @@ TEST(JniTableReaderTest, AdaptiveProbeSetBeforePrepareControlsFirstJniOpen) {
     ASSERT_TRUE(init_reader(&reader, nullptr).ok());
 
     reader.set_batch_size(32);
+    // Keep this aggregate initializer exhaustive because BE UT promotes omitted split-contract
+    // fields to compile errors, catching JNI callers that drift from scanner-created options.
     ASSERT_TRUE(reader.prepare_split({
                                              .partition_values = {},
                                              .conjuncts = std::nullopt,
@@ -368,6 +539,10 @@ TEST(JniTableReaderTest, AdaptiveProbeSetBeforePrepareControlsFirstJniOpen) {
                                              .cache = nullptr,
                                              .current_range = {},
                                              .current_split_format = FileFormat::JNI,
+                                             .file_context = nullptr,
+                                             .condition_cache_source_range = std::nullopt,
+                                             .condition_cache_split_context = nullptr,
+                                             .format_split_id = -1,
                                              .global_rowid_context = std::nullopt,
                                      })
                         .ok());
@@ -388,6 +563,10 @@ TEST(JniTableReaderTest, RefreshedConjunctIsReadyBeforeFilteringOpenScanner) {
                                              .cache = nullptr,
                                              .current_range = {},
                                              .current_split_format = FileFormat::JNI,
+                                             .file_context = nullptr,
+                                             .condition_cache_source_range = std::nullopt,
+                                             .condition_cache_split_context = nullptr,
+                                             .format_split_id = -1,
                                              .global_rowid_context = std::nullopt,
                                      })
                         .ok());
@@ -418,6 +597,10 @@ TEST(JniTableReaderTest, CommonLifecycleTimersContainJniLifecycleWork) {
                                              .cache = nullptr,
                                              .current_range = {},
                                              .current_split_format = FileFormat::JNI,
+                                             .file_context = nullptr,
+                                             .condition_cache_source_range = std::nullopt,
+                                             .condition_cache_split_context = nullptr,
+                                             .format_split_id = -1,
                                              .global_rowid_context = std::nullopt,
                                      })
                         .ok());

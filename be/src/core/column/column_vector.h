@@ -46,7 +46,6 @@
 #include "core/pod_array_fwd.h"
 #include "core/string_ref.h"
 #include "core/types.h"
-#include "core/uint24.h"
 #include "core/value/timestamp_ns_value.h"
 #include "core/value/vdatetime_value.h"
 #include "util/unaligned.h"
@@ -54,13 +53,9 @@
 class SipHash;
 
 namespace doris {
-template <int JoinOpType>
-struct ProcessHashTableProbe;
-}
-
-namespace doris {
 class Arena;
 class ColumnSorter;
+struct ProcessHashTableProbeIndexes;
 } // namespace doris
 
 namespace doris {
@@ -76,9 +71,8 @@ class ColumnVector final : public COWHelper<IColumn, ColumnVector<T>> {
 private:
     using Self = ColumnVector;
     friend class COWHelper<IColumn, Self>;
-
-    template <int JoinOpType>
-    friend struct doris::ProcessHashTableProbe;
+    // The hash join probe holds its index columns by value.
+    friend struct ProcessHashTableProbeIndexes;
 
     struct less;
     struct greater;
@@ -129,45 +123,6 @@ public:
         } else {
             throw doris::Exception(ErrorCode::INTERNAL_ERROR,
                                    "double column not support insert_range_of_integer");
-        }
-    }
-
-    void insert_date_column(const char* data_ptr, size_t num) {
-        data.reserve(data.size() + num);
-        constexpr size_t input_value_size = sizeof(uint24_t);
-
-        for (int i = 0; i < num; i++) {
-            uint24_t val = 0;
-            memcpy((char*)(&val), data_ptr, input_value_size);
-            data_ptr += input_value_size;
-
-            VecDateTimeValue date;
-            date.set_olap_date(val);
-            data.push_back_without_reserve(date);
-        }
-    }
-
-    void insert_datetime_column(const char* data_ptr, size_t num) {
-        data.reserve(data.size() + num);
-        size_t value_size = sizeof(uint64_t);
-        for (int i = 0; i < num; i++) {
-            const char* cur_ptr = data_ptr + value_size * i;
-            auto value = unaligned_load<uint64_t>(cur_ptr);
-            VecDateTimeValue datetime = VecDateTimeValue::create_from_olap_datetime(value);
-            this->insert_data(reinterpret_cast<char*>(&datetime), 0);
-        }
-    }
-
-    /*
-        use by date, datetime, basic type
-    */
-    void insert_many_fix_len_data(const char* data_ptr, size_t num) override {
-        if (T == TYPE_DATE) {
-            insert_date_column(data_ptr, num);
-        } else if (T == TYPE_DATETIME) {
-            insert_datetime_column(data_ptr, num);
-        } else {
-            insert_many_raw_data(data_ptr, num);
         }
     }
 
@@ -263,6 +218,8 @@ public:
 
     void update_hashes_with_value(uint64_t* __restrict hashes,
                                   const uint8_t* __restrict null_data) const override;
+
+    void update_equal_flags(EqualFlags& flags, const uint8_t* __restrict null_map) const override;
 
     size_t byte_size() const override { return data.size() * sizeof(data[0]); }
 
@@ -397,23 +354,19 @@ public:
                           int direction, std::vector<uint8_t>& cmp_res,
                           uint8_t* __restrict filter) const override;
 
-    void erase(size_t start, size_t length) override {
-        if (start >= data.size() || length == 0) {
-            return;
-        }
-        length = std::min(length, data.size() - start);
-        size_t elements_to_move = data.size() - start - length;
-        memmove(data.data() + start, data.data() + start + length,
-                elements_to_move * sizeof(value_type));
-        data.resize(data.size() - length);
-    }
     size_t serialize_impl(char* pos, const size_t row) const override;
     size_t deserialize_impl(const char* pos) override;
     size_t serialize_size_at(size_t row) const override { return sizeof(value_type); }
     // when run function which need_replace_null_data_to_default, use the value far from 0 to avoid
     // raise errors for null cell.
     static value_type default_value() {
-        if constexpr (is_date_type(T) || T == PrimitiveType::TYPE_TIMESTAMPTZ) {
+        if constexpr (T == PrimitiveType::TYPE_DATE) {
+            return PrimitiveTypeTraits<T>::CppType::DATE_DEFAULT_VALUE;
+        } else if constexpr (T == PrimitiveType::TYPE_DATETIME) {
+            return PrimitiveTypeTraits<T>::CppType::DATETIME_DEFAULT_VALUE;
+        } else if constexpr (T == PrimitiveType::TYPE_DATEV2 ||
+                             T == PrimitiveType::TYPE_DATETIMEV2 ||
+                             T == PrimitiveType::TYPE_TIMESTAMPTZ) {
             return PrimitiveTypeTraits<T>::CppType::DEFAULT_VALUE;
         } else {
             return value_type();

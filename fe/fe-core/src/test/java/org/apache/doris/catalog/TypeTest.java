@@ -18,13 +18,48 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.thrift.TVariantSerializeType;
 
+import com.google.gson.JsonObject;
+import com.google.gson.JsonParser;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.List;
 
 public class TypeTest {
+
+    @Test
+    public void testAggStateExactMatch() {
+        List<Type> inputs = List.of(ScalarType.createDecimalV3Type(18, 2));
+        List<Boolean> nullables = List.of(false);
+        Type result = ScalarType.createDecimalV3Type(38, 2);
+        AggStateType sum = new AggStateType("sum", true, inputs, nullables, result);
+        AggStateType same = new AggStateType("sum", true, inputs, nullables, result);
+        Assertions.assertEquals(sum, same);
+        Assertions.assertEquals(sum.hashCode(), same.hashCode());
+        Assertions.assertTrue(Type.matchExactType(sum, same, true));
+        for (AggStateType different : List.of(
+                new AggStateType("avg", true, inputs, nullables, result),
+                new AggStateType("sum", false, inputs, nullables, result),
+                new AggStateType("sum", true, inputs, nullables),
+                new AggStateType("sum", true, inputs, nullables, ScalarType.createDecimalV3Type(76, 2)))) {
+            Assertions.assertNotEquals(sum, different);
+            Assertions.assertFalse(Type.matchExactType(sum, different, true));
+        }
+    }
+
+    @Test
+    public void testVarbinaryColumnSizeIsItsLengthInBytes() {
+        // information_schema.columns takes the length in COLUMN_TYPE and CHARACTER_MAXIMUM_LENGTH of a VARBINARY
+        // column from here, as it does for a VARCHAR column; without it they were unknown and NULL.
+        Assertions.assertEquals(16, ScalarType.createVarbinaryType(16).getColumnSize());
+        Assertions.assertEquals(ScalarType.MAX_VARBINARY_LENGTH,
+                ScalarType.createVarbinaryType(ScalarType.MAX_VARBINARY_LENGTH).getColumnSize());
+    }
 
     @Test
     public void testTimestampNsJavaUdfType() {
@@ -41,6 +76,23 @@ public class TypeTest {
     @Test
     public void testTimestampNsVariantSubtype() {
         Assertions.assertTrue(Type.getVariantSubTypes().contains(Type.TIMESTAMP_NS));
+    }
+
+    @Test
+    public void testTimestampTzIsNotVariantSubtype() {
+        Assertions.assertFalse(Type.VARIANT.supportSubType(ScalarType.createTimeStampTzType(6)));
+        Assertions.assertFalse(Type.VARIANT.supportSubType(
+                new ArrayType(ScalarType.createTimeStampTzType(3), true)));
+        Assertions.assertTrue(Type.VARIANT.supportSubType(ScalarType.createDatetimeV2Type(6)));
+    }
+
+    @Test
+    public void testTimestampTzThriftKeepsScale() {
+        // A type descriptor must retain its scale without a literal value to infer it from.
+        for (int scale : new int[] {0, 3, 6}) {
+            ScalarType type = ScalarType.createTimeStampTzType(scale);
+            Assertions.assertEquals(type, Type.fromThrift(type.toThrift()));
+        }
     }
 
     // ===================== ArrayType =====================
@@ -99,8 +151,22 @@ public class TypeTest {
                 new StructField("x", Type.INT, null, true),
                 new StructField("y", new ArrayType(Type.INT, true), null, true)
         );
-        // names are ignored by matchExactType recursion; matchesType requires containsNull equal
-        Assertions.assertTrue(Type.matchExactType(s1, s2, false));
+        // field names take part in the match: a rename-only struct cast is not a no-op because
+        // name based field access resolves against the cast result's field names at runtime
+        Assertions.assertFalse(Type.matchExactType(s1, s2, false));
+
+        // identical names and positional types match
+        StructType s1SameNames = new StructType(
+                new StructField("f1", Type.INT, null, true),
+                new StructField("f2", new ArrayType(Type.INT, true), null, true)
+        );
+        Assertions.assertTrue(Type.matchExactType(s1, s1SameNames, false));
+
+        // a renamed field nested inside an array is not a no-op either
+        Assertions.assertFalse(Type.matchExactType(
+                new ArrayType(s1, true), new ArrayType(s2, true), false));
+        Assertions.assertTrue(Type.matchExactType(
+                new ArrayType(s1, true), new ArrayType(s1SameNames, true), false));
 
         // inner element type differs
         StructType s3 = new StructType(
@@ -147,11 +213,11 @@ public class TypeTest {
         Assertions.assertFalse(Type.matchExactType(v1, v4, false));
 
         VariantType differentMaxSubcolumns = new VariantType(fields1, 2048, false, 10000, 1,
-                false, 0L, 64, false);
+                false, 0L, 64, false, TVariantSerializeType.V1);
         Assertions.assertFalse(Type.matchExactType(v1, differentMaxSubcolumns, false));
 
         VariantType docMode = new VariantType(fields1, 0, false, 10000, 1,
-                true, 0L, 64, false);
+                true, 0L, 64, false, TVariantSerializeType.V1);
         Assertions.assertFalse(Type.matchExactType(v1, docMode, false));
 
     }
@@ -159,9 +225,12 @@ public class TypeTest {
     @Test
     public void testVariantToSqlSerializesNestedGroupProperty() {
         VariantType variantType = new VariantType(new ArrayList<>(), 0, false, 10000, 0,
-                false, 0L, 64, true);
+                false, 0L, 64, true, TVariantSerializeType.V1);
 
-        Assertions.assertTrue(variantType.toSql().contains("\"variant_enable_nested_group\" = \"true\""));
+        // Only the nested group property: the others are cleared for nested group and some, such as a statistics
+        // size of 0, would not parse.
+        Assertions.assertEquals("variant<PROPERTIES (\"variant_enable_nested_group\" = \"true\")>",
+                variantType.toSql());
     }
 
     @Test
@@ -169,7 +238,8 @@ public class TypeTest {
         String comment = "O'Reilly \"quoted\" a\\b";
         ArrayList<VariantField> fields = new ArrayList<>();
         fields.add(new VariantField("price", Type.INT, comment));
-        String sql = new VariantType(fields, 0, false, 10000, 1, false, 0L, 64, false).toSql();
+        String sql = new VariantType(fields, 0, false, 10000, 1, false, 0L, 64, false,
+                TVariantSerializeType.V1).toSql();
 
         org.apache.doris.nereids.types.VariantType parsed = (org.apache.doris.nereids.types.VariantType)
                 new NereidsParser().parseDataType(sql);
@@ -180,8 +250,71 @@ public class TypeTest {
     }
 
     @Test
+    public void testVariantTakesBuiltInDefaults() {
+        // Without debug points, and without a session, the properties a DDL leaves out take the built-in values
+        // of the debug_variant_* session variables.
+        org.apache.doris.nereids.types.VariantType parsed = (org.apache.doris.nereids.types.VariantType)
+                new NereidsParser().parseDataType("variant");
+        SessionVariable builtIn = new SessionVariable();
+        Assertions.assertEquals(builtIn.defaultVariantMaxSubcolumnsCount, parsed.getVariantMaxSubcolumnsCount());
+        Assertions.assertEquals(builtIn.defaultVariantMaxSparseColumnStatisticsSize,
+                parsed.getVariantMaxSparseColumnStatisticsSize());
+        Assertions.assertEquals(builtIn.defaultVariantEnableDocMode, parsed.getEnableVariantDocMode());
+        Assertions.assertEquals(builtIn.defaultVariantEnableNestedGroup, parsed.getEnableNestedGroup());
+    }
+
+    @Test
     public void testVariantToThriftUsesV2() {
         Assertions.assertTrue(new VariantType().toThrift().types.get(0).scalar_type.variant_is_v2);
+    }
+
+    @Test
+    public void testVariantSerializeTypeIsNotPrintedAndComparedForCountZero() {
+        VariantType v1Zero = new VariantType(new ArrayList<>(), 0, false, 10000, 1, false, 0L, 64, false,
+                TVariantSerializeType.V1);
+        VariantType v2Zero = new VariantType(new ArrayList<>(), 0, false, 10000, 1, false, 0L, 64, false,
+                TVariantSerializeType.V2);
+        VariantType v1Counted = new VariantType(new ArrayList<>(), 2048, false, 10000, 1, false, 0L, 64, false,
+                TVariantSerializeType.V1);
+        VariantType v2Counted = new VariantType(new ArrayList<>(), 2048, false, 10000, 1, false, 0L, 64, false,
+                TVariantSerializeType.V2);
+        // it is internal: neither the catalog nor the nereids type prints it
+        Assertions.assertEquals(v1Zero.toSql(), v2Zero.toSql());
+        Assertions.assertFalse(v2Zero.toSql().contains("serialize_type"), v2Zero.toSql());
+        Assertions.assertEquals(v2Zero.toSql(), new org.apache.doris.nereids.types.VariantType(new ArrayList<>(), 0,
+                false, 10000, 1, false, 0L, 64, false, TVariantSerializeType.V2).toSql());
+        // the serialize type is compared only when the count is 0
+        Assertions.assertNotEquals(v1Zero, v2Zero);
+        Assertions.assertEquals(v1Counted, v2Counted);
+
+        // with doc mode a count of 0 also means every path under V1 and none under V2, so the types differ although
+        // they print the same; the shard count comes from the field the mode reads
+        VariantType v1Doc = new VariantType(new ArrayList<>(), 0, false, 0, 0, true, 0L, 8, false,
+                TVariantSerializeType.V1);
+        VariantType v2Doc = new VariantType(new ArrayList<>(), 0, false, 0, 8, true, 0L, 8, false,
+                TVariantSerializeType.V2);
+        Assertions.assertTrue(v2Doc.toSql().contains("\"variant_max_subcolumns_count\" = \"0\""), v2Doc.toSql());
+        Assertions.assertTrue(v1Doc.toSql().contains("\"variant_doc_hash_shard_count\" = \"8\""), v1Doc.toSql());
+        Assertions.assertEquals(v1Doc.toSql(), v2Doc.toSql());
+        Assertions.assertNotEquals(v1Doc, v2Doc);
+        Assertions.assertEquals(v2Doc.toSql(), new org.apache.doris.nereids.types.VariantType(new ArrayList<>(), 0,
+                false, 0, 8, true, 0L, 8, false, TVariantSerializeType.V2).toSql());
+    }
+
+    @Test
+    public void testVariantGsonWithoutSerializeTypeReadsAsV1() {
+        VariantType v2 = new VariantType(new ArrayList<>(), 0, false, 10000, 1, false, 0L, 64, false,
+                TVariantSerializeType.V2);
+        JsonObject json = JsonParser.parseString(GsonUtils.GSON.toJson(new Column("v", v2, true)))
+                .getAsJsonObject();
+        // deserialize from text: the Type adapter strips the "clazz" discriminator from the tree it is handed
+        Assertions.assertEquals(TVariantSerializeType.V2,
+                GsonUtils.GSON.fromJson(json.toString(), Column.class).getVariantSerializeType());
+
+        // an image written before the field existed carries no key
+        json.getAsJsonObject("type").remove("variantSerializeType");
+        Assertions.assertEquals(TVariantSerializeType.V1,
+                GsonUtils.GSON.fromJson(json.toString(), Column.class).getVariantSerializeType());
     }
 
     // ===================== Mixed Nesting & Precision =====================
@@ -298,5 +431,43 @@ public class TypeTest {
         Assertions.assertFalse(timestampNs.matchesType(dtv2s6));
         Assertions.assertFalse(dtv2s6.matchesType(timestampNs));
         Assertions.assertFalse(Type.matchExactType(timestampNs, wildcardDatetimeV2, false));
+    }
+
+    // ===================== STRUCT nested comment in DDL =====================
+
+    /** SHOW CREATE TABLE has to print the comment of every nested field. */
+    @Test
+    public void testStructDdlKeepsNestedFieldComment() {
+        StructType structType = new StructType(
+                new StructField("a", Type.INT, null, true),
+                new StructField("b", Type.STRING, "field doc", true));
+        Column column = new Column("s", structType, false, null, true, null, "top-level");
+
+        Assertions.assertEquals(
+                "`s` struct<a:int,b:text comment \"field doc\"> NULL COMMENT \"top-level\"",
+                column.toSql(false, true));
+    }
+
+    /** A nested comment has to stay a readable literal, quotes and back slashes included. */
+    @Test
+    public void testStructDdlEscapesNestedFieldComment() {
+        StructType structType = new StructType(
+                new StructField("b", Type.STRING, "owner''s \\path and \"quotes\"", true));
+        Column column = new Column("s", structType, false, null, true, null, null);
+
+        Assertions.assertEquals(
+                "`s` struct<b:text comment \"owner''s \\\\path and \"\"quotes\"\"\"> NULL",
+                column.toSql(false, true));
+    }
+
+    /** Nested comments belong to DDL, but DESCRIBE only prints them when asked for. */
+    @Test
+    public void testStructDescribeHidesNestedCommentUnlessRequested() {
+        StructType structType = new StructType(
+                new StructField("b", Type.STRING, "field doc", true));
+        Assertions.assertEquals("struct<b:text>",
+                structType.hideVersionForVersionColumn(true, false));
+        Assertions.assertEquals("struct<b:text comment \"field doc\">",
+                structType.hideVersionForVersionColumn(true, true));
     }
 }

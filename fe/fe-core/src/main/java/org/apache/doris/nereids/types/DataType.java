@@ -23,6 +23,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.nereids.annotation.Developing;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -44,9 +45,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.function.Supplier;
-import java.util.stream.Collectors;
 
 /**
  * Abstract class for all data type in Nereids.
@@ -400,9 +401,21 @@ public abstract class DataType {
             case "variant":
                 dataType = VariantType.INSTANCE;
                 break;
+            case "file":
+                if (types.size() != 1) {
+                    throw new AnalysisException("FILE does not accept type parameters");
+                }
+                dataType = FileType.INSTANCE;
+                break;
             case "varbinary":
-                // NOTICE, Maybe. not supported create table, and varbinary do not have len now
-                dataType = VarBinaryType.INSTANCE;
+                // Keep declared byte limits in table schemas and nested binary leaves.
+                if (types.size() == 1 || (types.size() == 2 && types.get(1).equals("*"))) {
+                    dataType = VarBinaryType.INSTANCE;
+                } else if (types.size() == 2) {
+                    dataType = VarBinaryType.createVarBinaryType(Integer.parseInt(types.get(1)));
+                } else {
+                    throw new AnalysisException("Nereids do not support type: " + type);
+                }
                 break;
             default:
                 throw new AnalysisException("Nereids do not support type: " + type);
@@ -429,6 +442,12 @@ public abstract class DataType {
     @Developing // should support map, struct
     public static DataType fromCatalogType(Type type) {
         switch (type.getPrimitiveType()) {
+            case FILE: return FileType.INSTANCE;
+            case GEOMETRY:
+                return new GeometryType(((ScalarType) type).getSpatialCrs());
+            case GEOGRAPHY:
+                return new GeographyType(((ScalarType) type).getSpatialCrs(),
+                        ((ScalarType) type).getSpatialAlgorithm());
             case BOOLEAN: return BooleanType.INSTANCE;
             case TINYINT: return TinyIntType.INSTANCE;
             case SMALLINT: return SmallIntType.INSTANCE;
@@ -456,13 +475,8 @@ public abstract class DataType {
             case IPV6: return IPv6Type.INSTANCE;
             case UUID: return UuidType.INSTANCE;
             case VARBINARY: return VarBinaryType.createVarBinaryType(type.getLength());
-            case AGG_STATE: {
-                org.apache.doris.catalog.AggStateType catalogType = ((org.apache.doris.catalog.AggStateType) type);
-                List<DataType> types = catalogType.getSubTypes().stream().map(DataType::fromCatalogType)
-                        .collect(Collectors.toList());
-                return new AggStateType(catalogType.getFunctionName(), types,
-                        catalogType.getSubTypeNullables(), catalogType.getResultIsNullable());
-            }
+            case AGG_STATE:
+                return AggStateType.fromCatalogAggState((org.apache.doris.catalog.AggStateType) type);
             case DECIMALV2: {
                 ScalarType scalarType = (ScalarType) type;
                 int precision = scalarType.getScalarPrecision();
@@ -517,7 +531,8 @@ public abstract class DataType {
                         ((org.apache.doris.catalog.VariantType) type).getEnableVariantDocMode(),
                         ((org.apache.doris.catalog.VariantType) type).getvariantDocMaterializationMinRows(),
                         ((org.apache.doris.catalog.VariantType) type).getVariantDocShardCount(),
-                        ((org.apache.doris.catalog.VariantType) type).getEnableNestedGroup());
+                        ((org.apache.doris.catalog.VariantType) type).getEnableNestedGroup(),
+                        ((org.apache.doris.catalog.VariantType) type).getVariantSerializeType());
             }
             return VariantType.INSTANCE;
         } else {
@@ -548,6 +563,15 @@ public abstract class DataType {
     public DataType defaultConcreteType() {
         return this;
     }
+
+    /**
+     * The non-null zero value of this type: the value a NOT NULL column of the type is
+     * initialized with when no value is supplied, and what a slot of this type holds when the
+     * plan has no producer for it (e.g. an IVM hidden slot a source scan does not carry).
+     * The expression must be deterministic, have no slot references, and produce this type.
+     * Empty for types that have no such value (state types, lambda, unsupported).
+     */
+    public abstract Optional<Expression> zeroValue();
 
     public boolean acceptsType(DataType other) {
         return sameType(other);
@@ -685,6 +709,10 @@ public abstract class DataType {
         return this instanceof StringType;
     }
 
+    public boolean isSpatialType() {
+        return this instanceof GeometryType || this instanceof GeographyType;
+    }
+
     public boolean isVarBinaryType() {
         return this instanceof VarBinaryType;
     }
@@ -755,6 +783,59 @@ public abstract class DataType {
 
     public boolean isVariantType() {
         return this instanceof VariantType;
+    }
+
+    /** Inspect logical types without allocating an equivalent catalog type tree. */
+    public boolean typeContainsUnsupported() {
+        if (this instanceof ArrayType) {
+            return ((ArrayType) this).getItemType().typeContainsUnsupported();
+        } else if (this instanceof MapType) {
+            return ((MapType) this).getKeyType().typeContainsUnsupported()
+                    || ((MapType) this).getValueType().typeContainsUnsupported();
+        } else if (this instanceof StructType) {
+            return ((StructType) this).getFields().stream()
+                    .anyMatch(field -> field.getDataType().typeContainsUnsupported());
+        } else if (this instanceof AggStateType) {
+            return ((AggStateType) this).getSubTypes().stream().anyMatch(DataType::typeContainsUnsupported);
+        }
+        return this instanceof UnsupportedType;
+    }
+
+    /** Inspect logical types, including unresolved signature placeholders, for a FILE leaf. */
+    public boolean typeContainsFile() {
+        if (this instanceof ArrayType) {
+            return ((ArrayType) this).getItemType().typeContainsFile();
+        } else if (this instanceof MapType) {
+            return ((MapType) this).getKeyType().typeContainsFile()
+                    || ((MapType) this).getValueType().typeContainsFile();
+        } else if (this instanceof StructType) {
+            return ((StructType) this).getFields().stream().anyMatch(field -> field.getDataType().typeContainsFile());
+        } else if (this instanceof AggStateType) {
+            return ((AggStateType) this).getSubTypes().stream().anyMatch(DataType::typeContainsFile);
+        }
+        return isFileType();
+    }
+
+    public boolean isFileType() {
+        return this instanceof FileType;
+    }
+
+    /** Key capabilities required by ordering, grouping, or deduplication operations. */
+    public enum KeyUse {
+        ORDERING,
+        GROUP_EQUALITY
+    }
+
+    /** Whether expressions of this bound type can participate in keys requiring {@code keyUse}. */
+    public boolean allowsKeyUse(KeyUse keyUse) {
+        return true;
+    }
+
+    /** Reject this bound type when {@code operation} requires an unsupported key capability. */
+    public void checkKeyUse(KeyUse keyUse, String operation) {
+        if (!allowsKeyUse(keyUse)) {
+            throw new AnalysisException(operation + " does not support type " + toSql());
+        }
     }
 
     public boolean isStructType() {
@@ -856,6 +937,17 @@ public abstract class DataType {
         return this.equals(target);
     }
 
+    /**
+     * Whether grouping and null-safe equality can be used to replace a value by its group
+     * representative in deterministic expressions. Both operations must identify the same
+     * values, and expressions must observe the same value for all members of a group.
+     * For example, {@code signbit(CAST('+0.0' AS DOUBLE))} is false and
+     * {@code signbit(CAST('-0.0' AS DOUBLE))} is true, even though both zeros belong to the same group.
+     */
+    public boolean supportsValuePreservingGrouping() {
+        return false;
+    }
+
     public static List<DataType> trivialTypes() {
         return Type.getTrivialTypes()
                 .stream()
@@ -925,10 +1017,15 @@ public abstract class DataType {
     }
 
     public void validateDataType() {
-        validateCatalogDataType(toCatalogDataType());
+        validateCatalogDataType(toCatalogDataType(), false);
     }
 
-    private static void validateCatalogDataType(Type catalogType) {
+    /** Validate spatial leaves after an explicit opt-in without widening generic or Variant declarations. */
+    public void validateDataTypeWithSpatialLeaves() {
+        validateCatalogDataType(toCatalogDataType(), true);
+    }
+
+    private static void validateCatalogDataType(Type catalogType, boolean allowNestedSpatialTypes) {
         if (catalogType.exceedsMaxNestingDepth()) {
             throw new AnalysisException(
                     String.format("Type exceeds the maximum nesting depth of %s:\n%s",
@@ -943,7 +1040,7 @@ public abstract class DataType {
         } else if (catalogType.isComplexType()) {
             if (catalogType.isArrayType()) {
                 Type itemType = ((org.apache.doris.catalog.ArrayType) catalogType).getItemType();
-                validateNestedType(catalogType, itemType);
+                validateNestedType(catalogType, itemType, allowNestedSpatialTypes);
             }
             if (catalogType.isMapType()) {
                 org.apache.doris.catalog.MapType mt =
@@ -954,7 +1051,7 @@ public abstract class DataType {
                             "MAP key type must be a primitive type but get " + mapKeyType.toSql());
                 }
                 validateNestedType(catalogType, mapKeyType);
-                validateNestedType(catalogType, mt.getValueType());
+                validateNestedType(catalogType, mt.getValueType(), allowNestedSpatialTypes);
             }
             if (catalogType.isStructType()) {
                 ArrayList<org.apache.doris.catalog.StructField> fields =
@@ -962,7 +1059,7 @@ public abstract class DataType {
                 Set<String> fieldNames = new HashSet<>();
                 for (org.apache.doris.catalog.StructField field : fields) {
                     Type fieldType = field.getType();
-                    validateNestedType(catalogType, fieldType);
+                    validateNestedType(catalogType, fieldType, allowNestedSpatialTypes);
                     if (!fieldNames.add(field.getName())) {
                         throw new AnalysisException("Duplicate field name " + field.getName()
                                 + " in struct " + catalogType.toSql());
@@ -973,15 +1070,22 @@ public abstract class DataType {
     }
 
     private static void validateNestedType(Type parent, Type child) throws AnalysisException {
+        validateNestedType(parent, child, false);
+    }
+
+    private static void validateNestedType(Type parent, Type child, boolean allowNestedSpatialTypes) {
         if (child.isNull()) {
             throw new AnalysisException("Unsupported data type: " + child.toSql());
         }
-        // check whether the sub-type is supported
-        if (!parent.supportSubType(child)) {
+        // Iceberg ARRAY/STRUCT/MAP values can carry spatial leaves. Keep ordinary subtype
+        // checks and the unopted-in MAP key / Variant predefined-field rules unchanged.
+        boolean spatialLeaf = allowNestedSpatialTypes && child instanceof ScalarType
+                && ((ScalarType) child).isSpatialType();
+        if (!spatialLeaf && !parent.supportSubType(child)) {
             throw new AnalysisException(
                     parent.getPrimitiveType() + " unsupported sub-type: " + child.toSql());
         }
-        validateCatalogDataType(child);
+        validateCatalogDataType(child, allowNestedSpatialTypes);
     }
 
     private static void validateScalarType(ScalarType scalarType) {

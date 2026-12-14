@@ -20,11 +20,7 @@
 
 #pragma once
 
-#include <gen_cpp/Descriptors_types.h>
-#include <gen_cpp/Exprs_types.h>
-#include <gen_cpp/Types_types.h>
 #include <glog/logging.h>
-#include <google/protobuf/stubs/port.h>
 
 #include <cstdint>
 #include <ostream>
@@ -42,21 +38,26 @@
 #include "core/data_type/define_primitive_type.h"
 #include "storage/utils.h"
 
-namespace google::protobuf {
-template <typename Element>
-class RepeatedField;
-} // namespace google::protobuf
-
 namespace doris {
 class ObjectPool;
 class PTupleDescriptor;
 class PSlotDescriptor;
+class TColumnAccessPath;
+class TDescriptorTable;
+class TExpr;
+class TSlotDescriptor;
+class TTableDescriptor;
+class TTupleDescriptor;
+// Same as the typedef generated from Types.thrift, repeated so this header needs no
+// generated code.
+typedef int32_t TTupleId;
 
 using TColumnAccessPaths = std::vector<TColumnAccessPath>;
 
 class SlotDescriptor {
 public:
-    MOCK_DEFINE(virtual ~SlotDescriptor() = default;)
+    // Out of line: the TColumnAccessPaths members need the complete thrift type to be destroyed.
+    MOCK_FUNCTION ~SlotDescriptor();
     SlotId id() const { return _id; }
     DataTypePtr type() const { return _type; }
     TupleId parent() const { return _parent; }
@@ -66,7 +67,6 @@ public:
     // Returns the field index in the generated llvm struct for this slot's tuple
     int field_idx() const { return _field_idx; }
     bool is_nullable() const;
-    DataTypePtr get_data_type_ptr() const;
 
     const std::string& col_name() const { return _col_name; }
     const std::string& col_name_lower_case() const { return _col_name_lower_case; }
@@ -163,13 +163,11 @@ public:
         return slot_desc->col_pos() < _num_clustering_cols;
     }
 
-    ::doris::TTableType::type table_type() const { return _table_type; }
     const std::string& name() const { return _name; }
     const std::string& database() const { return _database; }
     int64_t table_id() const { return _table_id; }
 
 private:
-    ::doris::TTableType::type _table_type;
     std::string _name;
     std::string _database;
     int64_t _table_id;
@@ -187,17 +185,6 @@ class DictionaryTableDescriptor : public TableDescriptor {
 public:
     DictionaryTableDescriptor(const TTableDescriptor& tdesc);
     std::string debug_string() const override;
-};
-
-class SchemaTableDescriptor : public TableDescriptor {
-public:
-    SchemaTableDescriptor(const TTableDescriptor& tdesc);
-    ~SchemaTableDescriptor() override;
-    std::string debug_string() const override;
-    TSchemaTableType::type schema_table_type() const { return _schema_table_type; }
-
-private:
-    TSchemaTableType::type _schema_table_type;
 };
 
 class BrokerTableDescriptor : public TableDescriptor {
@@ -232,28 +219,16 @@ public:
     MaxComputeTableDescriptor(const TTableDescriptor& tdesc);
     ~MaxComputeTableDescriptor() override;
     std::string debug_string() const override;
-    std::string region() const { return _region; }
     std::string project() const { return _project; }
     std::string table() const { return _table; }
-    std::string odps_url() const { return _odps_url; }
-    std::string tunnel_url() const { return _tunnel_url; }
-    std::string access_key() const { return _access_key; }
-    std::string secret_key() const { return _secret_key; }
-    std::string public_access() const { return _public_access; }
     std::string endpoint() const { return _endpoint; }
     std::string quota() const { return _quota; }
     Status init_status() const { return _init_status; }
     std::map<std::string, std::string> properties() const { return _props; }
 
 private:
-    std::string _region; //deprecated
     std::string _project;
     std::string _table;
-    std::string _odps_url;      //deprecated
-    std::string _tunnel_url;    //deprecated
-    std::string _access_key;    //deprecated
-    std::string _secret_key;    //deprecated
-    std::string _public_access; //deprecated
     std::string _endpoint;
     std::string _quota;
     std::map<std::string, std::string> _props;
@@ -441,96 +416,31 @@ private:
 #endif
 };
 
-#define RETURN_IF_INVALID_TUPLE_IDX(tuple_id, tuple_idx)                                         \
-    do {                                                                                         \
-        if (UNLIKELY(RowDescriptor::INVALID_IDX == tuple_idx)) {                                 \
-            return Status::InternalError("failed to get tuple idx with tuple id: {}", tuple_id); \
-        }                                                                                        \
-    } while (false)
-
-// Records positions of tuples within row produced by ExecNode.
-// TODO: this needs to differentiate between tuples contained in row
-// and tuples produced by ExecNode (parallel to PlanNode.rowTupleIds and
-// PlanNode.tupleIds); right now, we conflate the two (and distinguish based on
-// context; for instance, HdfsScanNode uses these tids to create row batches, ie, the
-// first case, whereas TopNNode uses these tids to copy output rows, ie, the second
-// case)
+// Describes the ordered tuples whose slots form an operator's block layout.
 class RowDescriptor {
 public:
     RowDescriptor(const DescriptorTbl& desc_tbl, const std::vector<TTupleId>& row_tuples);
 
-    // standard copy c'tor, made explicit here
-    RowDescriptor(const RowDescriptor& desc)
-            : _tuple_desc_map(desc._tuple_desc_map),
-              _tuple_idx_map(desc._tuple_idx_map),
-              _has_varlen_slots(desc._has_varlen_slots) {
-        auto it = desc._tuple_desc_map.begin();
-        for (; it != desc._tuple_desc_map.end(); ++it) {
-            _num_materialized_slots += (*it)->num_materialized_slots();
-            _num_slots += (*it)->slots().size();
-        }
-    }
-
-    RowDescriptor& operator=(const RowDescriptor&) = default;
-
     RowDescriptor(TupleDescriptor* tuple_desc);
 
-    RowDescriptor(const RowDescriptor& lhs_row_desc, const RowDescriptor& rhs_row_desc);
-
-    // dummy descriptor, needed for the JNI EvalPredicate() function
+    // Empty layout for expressions that do not reference slots.
     RowDescriptor() = default;
 
     MOCK_DEFINE(virtual ~RowDescriptor() = default;)
 
-    int num_materialized_slots() const { return _num_materialized_slots; }
-
-    int num_slots() const { return _num_slots; }
-
-    static const int INVALID_IDX;
-
-    // Returns INVALID_IDX if id not part of this row.
-    int get_tuple_idx(TupleId id) const;
-
-    // Return true if any Tuple has variable length slots.
-    bool has_varlen_slots() const { return _has_varlen_slots; }
+    int num_slots() const;
 
     // Return descriptors for all tuples in this row, in order of appearance.
     MOCK_FUNCTION const std::vector<TupleDescriptor*>& tuple_descriptors() const {
         return _tuple_desc_map;
     }
 
-    // Populate row_tuple_ids with our ids.
-    void to_thrift(std::vector<TTupleId>* row_tuple_ids);
-    void to_protobuf(google::protobuf::RepeatedField<google::protobuf::int32>* row_tuple_ids) const;
-
-    // Return true if the tuple ids of this descriptor are a prefix
-    // of the tuple ids of other_desc.
-    bool is_prefix_of(const RowDescriptor& other_desc) const;
-
-    // Return true if the tuple ids of this descriptor match tuple ids of other desc.
-    bool equals(const RowDescriptor& other_desc) const;
-
     std::string debug_string() const;
 
     int get_column_id(int slot_id) const;
 
 private:
-    // Initializes tupleIdxMap during c'tor using the _tuple_desc_map.
-    void init_tuple_idx_map();
-
-    // Initializes _has_varlen_slots during c'tor using the _tuple_desc_map.
-    void init_has_varlen_slots();
-
-    // map from position of tuple w/in row to its descriptor
+    // Tuples in block column order; descriptors are owned elsewhere.
     std::vector<TupleDescriptor*> _tuple_desc_map;
-
-    // map from TupleId to position of tuple w/in row
-    std::vector<int> _tuple_idx_map;
-
-    // Provide quick way to check if there are variable length slots.
-    bool _has_varlen_slots = false;
-
-    int _num_materialized_slots = 0;
-    int _num_slots = 0;
 };
 } // namespace doris

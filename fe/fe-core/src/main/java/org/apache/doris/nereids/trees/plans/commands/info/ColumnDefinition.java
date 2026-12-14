@@ -28,6 +28,8 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.FeNameFormat;
 import org.apache.doris.common.util.SqlUtils;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral;
+import org.apache.doris.nereids.types.AggStateType;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BitmapType;
@@ -178,6 +180,10 @@ public class ColumnDefinition {
 
     public DataType getType() {
         return type;
+    }
+
+    public boolean containsNestedSpatialType() {
+        return type.isComplexType() && containsSpatialType(type);
     }
 
     public AggregateType getAggType() {
@@ -357,7 +363,8 @@ public class ColumnDefinition {
                 && !type.isJsonType()
                 && !type.isVariantType()
                 && !type.isMapType()
-                && !type.isStructType();
+                && !type.isStructType()
+                && !type.isFileType();
     }
 
     private void checkKeyColumnType(boolean isOlap) {
@@ -388,6 +395,24 @@ public class ColumnDefinition {
         }
     }
 
+    private static boolean containsSpatialType(DataType dataType) {
+        return dataType.toCatalogDataType().typeContainsSpatialType();
+    }
+
+    /** Persist the source column's effective signature in the new table, including for a legacy source. */
+    public void copyAggStateType(org.apache.doris.catalog.AggStateType source) {
+        AggStateType effective = (AggStateType) DataType.fromCatalogType(source);
+        type = new AggStateType(effective.getFunctionName(), effective.getSubTypes(), effective.getSubTypeNullables(),
+                source.getResultIsNullable(), effective.getResultType());
+    }
+
+    /** Bind newly declared aggregate state signatures before validating or persisting the column. */
+    public void analyzeType() {
+        if (type instanceof AggStateType) {
+            type = ((AggStateType) type).resolveDeclaration();
+        }
+    }
+
     /**
      * validate column definition and analyze
      */
@@ -398,8 +423,13 @@ public class ColumnDefinition {
 
     public void validate(boolean isOlap, Set<String> keysSet, Set<String> clusterKeySet, boolean isEnableMergeOnWrite,
             KeysType keysType, boolean isSystemGeneratedTable) {
+        validate(isOlap, keysSet, clusterKeySet, isEnableMergeOnWrite, keysType, isSystemGeneratedTable, false);
+    }
+
+    public void validate(boolean isOlap, Set<String> keysSet, Set<String> clusterKeySet, boolean isEnableMergeOnWrite,
+            KeysType keysType, boolean isSystemGeneratedTable, boolean allowNestedSpatialTypes) {
         validateInternal(isOlap, keysSet, clusterKeySet, isEnableMergeOnWrite, keysType, false,
-                isSystemGeneratedTable);
+                isSystemGeneratedTable, allowNestedSpatialTypes);
     }
 
     /**
@@ -407,11 +437,18 @@ public class ColumnDefinition {
      */
     public void validateNestedColumn(boolean isOlap, Set<String> keysSet, Set<String> clusterKeySet,
             boolean isEnableMergeOnWrite, KeysType keysType) {
-        validateInternal(isOlap, keysSet, clusterKeySet, isEnableMergeOnWrite, keysType, true, false);
+        validateNestedColumn(isOlap, keysSet, clusterKeySet, isEnableMergeOnWrite, keysType, false);
+    }
+
+    public void validateNestedColumn(boolean isOlap, Set<String> keysSet, Set<String> clusterKeySet,
+            boolean isEnableMergeOnWrite, KeysType keysType, boolean allowNestedSpatialTypes) {
+        validateInternal(isOlap, keysSet, clusterKeySet, isEnableMergeOnWrite, keysType, true, false,
+                allowNestedSpatialTypes);
     }
 
     private void validateInternal(boolean isOlap, Set<String> keysSet, Set<String> clusterKeySet,
-            boolean isEnableMergeOnWrite, KeysType keysType, boolean nestedColumn, boolean isSystemGeneratedTable) {
+            boolean isEnableMergeOnWrite, KeysType keysType, boolean nestedColumn, boolean isSystemGeneratedTable,
+            boolean allowNestedSpatialTypes) {
         try {
             // if enableAddHiddenColumn is true, can add hidden column.
             // So does not check if the column name starts with __DORIS_
@@ -427,7 +464,23 @@ public class ColumnDefinition {
         } catch (Exception e) {
             throw new AnalysisException(e.getMessage(), e);
         }
-        type.validateDataType();
+        if (isOlap && containsSpatialType(type)) {
+            throw new AnalysisException("GEOMETRY and GEOGRAPHY are not supported for Doris internal tables");
+        }
+        if (!nestedColumn && type.isVariantType() && name.indexOf('.') != -1) {
+            throw new AnalysisException(
+                    "Cannot use `VARIANT` type column named with a `.` character: " + name);
+        }
+        analyzeType();
+        if (allowNestedSpatialTypes) {
+            type.validateDataTypeWithSpatialLeaves();
+        } else {
+            type.validateDataType();
+        }
+        if (type.typeContainsFile()) {
+            throw new AnalysisException("Invalid type " + type.toCatalogDataType().toSql() + " for column '" + name
+                    + "': FILE and types containing FILE cannot be used as table columns");
+        }
         type = updateCharacterTypeLength(type);
         if (!isSystemGeneratedTable && isOlap && keysType != KeysType.AGG_KEYS && isAggregateTableOnlyType()
                 && !Config.enable_non_aggregate_table_state_types) {
@@ -559,6 +612,13 @@ public class ColumnDefinition {
             try {
                 ColumnDef.validateDefaultValue(type.toCatalogDataType(),
                         defaultValue.get().getValue(), defaultValue.get().getDefaultValueExprDef());
+                if (!isOlap && type.isTimeStampNsType()
+                        && defaultValue.get().getDefaultValueExprDef() == null) {
+                    // Connectors receive civil SQL defaults, not numeric epoch carriers. Normalize
+                    // with the same parser as validation so compact dates cannot become epoch nanos.
+                    defaultValue = Optional.of(new DefaultValue(
+                            new TimeStampNsLiteral(defaultValue.get().getValue()).getStringValue()));
+                }
             } catch (Exception e) {
                 throw new AnalysisException(e.getMessage(), e);
             }
@@ -765,8 +825,17 @@ public class ColumnDefinition {
         return columnDefinition;
     }
 
+    /** Add the nullable row TTL hidden column. */
+    public static ColumnDefinition newTtlColumnDefinition(DataType dataType, AggregateType aggregateType) {
+        ColumnDefinition columnDefinition = new ColumnDefinition(Column.TTL_COL, dataType, false,
+                aggregateType, true, Optional.of(DefaultValue.NULL_DEFAULT_VALUE),
+                "row ttl hidden column", false);
+        columnDefinition.setEnableAddHiddenColumn(true);
+        return columnDefinition;
+    }
+
     /**
-     * add hidden column __DORIS_ROW_LSN_COL__ for stable row identity on row-binlog tables.
+     * add hidden column __DORIS_ROW_LSN_COL__ for stable row identity on changelog tables.
      */
     public static ColumnDefinition newRowLsnColumnDefinition(AggregateType aggregateType) {
         ColumnDefinition columnDefinition = new ColumnDefinition(Column.ROW_LSN_COL, BigIntType.INSTANCE, false,

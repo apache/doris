@@ -163,14 +163,15 @@ Status AggSinkLocalState::open(RuntimeState* state) {
     // instead of storing the full aggregate state, saving memory and computation overhead.
     // Requirements:
     // 0. The aggregation has a GROUP BY clause.
-    // 1. There is exactly one count aggregate function.
+    // 1. There is exactly one count aggregate function, and its arguments need no evaluation
+    //    (slots or literals only).
     // 2. No limit optimization is applied.
     // 3. Spill is not enabled (the spill path accesses aggregate_data_container, which is empty in inline count mode).
     // Supports update / merge / finalize / serialize phases, since count's serialization format is UInt64 itself.
 
     if (!Base::_shared_state->probe_expr_ctxs.empty() /* has GROUP BY */
         && (p._aggregate_evaluators.size() == 1 &&
-            p._aggregate_evaluators[0]->is_simple_count()) /* only one count(*) */
+            p._aggregate_evaluators[0]->is_simple_count()) /* only one count(*) / count(slot) */
         && !_should_limit_output /* no limit optimization */ &&
         !Base::_shared_state->enable_spill /* spill not enabled */) {
         _shared_state->use_simple_count = true;
@@ -329,10 +330,11 @@ Status AggSinkLocalState::_merge_with_serialized_key_helper(Block* block) {
                         Base::_shared_state->aggregate_evaluators[i]);
                 auto column = block->get_by_position(col_id).column;
 
-                size_t buffer_size =
-                        Base::_shared_state->aggregate_evaluators[i]->size_of_data() * rows;
-                if (_deserialize_buffer.size() < buffer_size) {
-                    _deserialize_buffer.resize(buffer_size);
+                const auto* evaluator = Base::_shared_state->aggregate_evaluators[i];
+                AggregateDataPtr scratch = nullptr;
+                if (const auto bytes = evaluator->deserialize_and_merge_scratch_size(rows)) {
+                    _deserialize_arena.clear();
+                    scratch = _deserialize_arena.aligned_alloc(bytes, evaluator->align_of_data());
                 }
 
                 {
@@ -342,8 +344,8 @@ Status AggSinkLocalState::_merge_with_serialized_key_helper(Block* block) {
                                     _places.data(),
                                     Base::_parent->template cast<AggSinkOperatorX>()
                                             ._offsets_of_aggregate_states[i],
-                                    _deserialize_buffer.data(), column.get(),
-                                    Base::_shared_state->agg_arena_pool, rows);
+                                    scratch, column.get(), Base::_shared_state->agg_arena_pool,
+                                    rows);
                 }
             } else {
                 RETURN_IF_ERROR(
@@ -387,10 +389,12 @@ Status AggSinkLocalState::_merge_with_serialized_key_helper(Block* block) {
                     }
                     auto column = block->get_by_position(col_id).column;
 
-                    size_t buffer_size =
-                            Base::_shared_state->aggregate_evaluators[i]->size_of_data() * rows;
-                    if (_deserialize_buffer.size() < buffer_size) {
-                        _deserialize_buffer.resize(buffer_size);
+                    const auto* evaluator = Base::_shared_state->aggregate_evaluators[i];
+                    AggregateDataPtr scratch = nullptr;
+                    if (const auto bytes = evaluator->deserialize_and_merge_scratch_size(rows)) {
+                        _deserialize_arena.clear();
+                        scratch =
+                                _deserialize_arena.aligned_alloc(bytes, evaluator->align_of_data());
                     }
 
                     {
@@ -399,8 +403,7 @@ Status AggSinkLocalState::_merge_with_serialized_key_helper(Block* block) {
                                 _places.data(),
                                 Base::_parent->template cast<AggSinkOperatorX>()
                                         ._offsets_of_aggregate_states[i],
-                                _deserialize_buffer.data(), column.get(),
-                                Base::_shared_state->agg_arena_pool, rows);
+                                scratch, column.get(), Base::_shared_state->agg_arena_pool, rows);
                     }
                 } else {
                     RETURN_IF_ERROR(Base::_shared_state->aggregate_evaluators[i]->execute_batch_add(
@@ -1036,9 +1039,8 @@ Status AggSinkLocalState::close(RuntimeState* state, Status exec_status) {
     _preagg_block.clear();
     PODArray<AggregateDataPtr> tmp_places;
     _places.swap(tmp_places);
+    _deserialize_arena.clear(true);
 
-    std::vector<char> tmp_deserialize_buffer;
-    _deserialize_buffer.swap(tmp_deserialize_buffer);
     return Base::close(state, exec_status);
 }
 

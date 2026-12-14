@@ -28,13 +28,18 @@
 #include "storage/index/ann/faiss_ann_index.h"
 #include "storage/index/ann/vector_search_utils.h"
 #include "storage/index/index_file_writer.h"
+#include "storage/index/index_fs_directory.h"
 #include "storage/olap_common.h"
+#include "testutil/tmp_file_dirs_util.h"
 
 using namespace doris::vector_search_utils;
 
 namespace doris {
 
 class AnnIndexTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
         // Create a tmp_file_dirs, this will be used by
@@ -45,7 +50,7 @@ protected:
         paths.emplace_back(testDir, 1024);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         ASSERT_TRUE(tmp_file_dirs->init());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         _ram_dir = std::make_shared<segment_v2::DorisRAMFSDirectory>();
         auto fs = io::global_local_filesystem();
@@ -107,7 +112,8 @@ TEST_F(AnnIndexTest, SmokeTest) {
     offsets[10] = 10 * 10; // terminal offset
 
     auto st = ann_index_writer->add_array_values(
-            0, data.get(), nullptr, reinterpret_cast<uint8_t*>(offsets_data.get()), 10);
+            0, reinterpret_cast<const uint8_t*>(data.get()), nullptr,
+            reinterpret_cast<const uint64_t*>(reinterpret_cast<uint8_t*>(offsets_data.get())), 10);
     EXPECT_TRUE(st.ok()) << st.to_string();
 
     ASSERT_TRUE(ann_index_writer->finish().ok());
@@ -115,7 +121,7 @@ TEST_F(AnnIndexTest, SmokeTest) {
     // Read the index file
     auto index2 = std::make_unique<segment_v2::FaissVectorIndex>();
     // Step 6: Load the index
-    auto load_status = index2->load(_ram_dir.get());
+    auto load_status = load_from_directory(index2.get(), _ram_dir);
     ASSERT_TRUE(load_status.ok()) << load_status.to_string();
     // [0,1,2,3,4,5,6,7,8,9]
     std::unique_ptr<float[]> query_vec(new float[10]);

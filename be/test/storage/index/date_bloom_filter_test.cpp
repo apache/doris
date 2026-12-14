@@ -23,12 +23,14 @@
 #include "core/value/vdatetime_value.h"
 #include "exprs/hybrid_set.h"
 #include "storage/index/bloom_filter/bloom_filter_index_reader.h"
+#include "storage/iterators.h"
 #include "storage/predicate/comparison_predicate.h"
 #include "storage/predicate/in_list_predicate.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/beta_rowset_writer.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/segment/column_reader.h"
+#include "storage/segment/segment.h"
 #include "storage/storage_engine.h"
 #include "util/date_func.h"
 
@@ -94,9 +96,7 @@ protected:
 
     RowsetWriterContext rowset_writer_context() {
         RowsetWriterContext context;
-        RowsetId rowset_id;
-        rowset_id.init(inc_id);
-        context.rowset_id = rowset_id;
+        context.rowset_id = _engine_ref->next_rowset_id();
         context.rowset_type = BETA_ROWSET;
         context.data_dir = _data_dir.get();
         context.rowset_state = VISIBLE;
@@ -106,6 +106,14 @@ protected:
         context.max_rows_per_segment = 200;
         inc_id++;
         return context;
+    }
+
+    Status get_column_reader_for_pruning(const segment_v2::SegmentSharedPtr& segment,
+                                         const TabletColumn& column,
+                                         std::shared_ptr<ColumnReader>* reader,
+                                         OlapReaderStatistics& stats) const {
+        StorageReadOptions read_options(stats);
+        return segment->get_column_reader_for_pruning(column, read_options, reader);
     }
 
     DateBloomFilterTest() = default;
@@ -135,17 +143,13 @@ TEST_F(DateBloomFilterTest, query_index_test) {
 
     auto date = timestamp_from_date("2024-11-08");
     auto datetime = timestamp_from_datetime("2024-11-08 09:00:00");
-    uint24_t olap_date_value(date.to_olap_date());
-    uint64_t olap_datetime_value(datetime.to_olap_datetime());
-    columns[0]->insert_many_fix_len_data(reinterpret_cast<const char*>(&olap_date_value), 1);
-    columns[1]->insert_many_fix_len_data(reinterpret_cast<const char*>(&olap_datetime_value), 1);
+    columns[0]->insert_data(reinterpret_cast<const char*>(&date), sizeof(date));
+    columns[1]->insert_data(reinterpret_cast<const char*>(&datetime), sizeof(datetime));
 
     date = timestamp_from_date("2024-11-09");
     datetime = timestamp_from_datetime("2024-11-09 09:00:00");
-    olap_date_value = date.to_olap_date();
-    olap_datetime_value = datetime.to_olap_datetime();
-    columns[0]->insert_many_fix_len_data(reinterpret_cast<const char*>(&olap_date_value), 1);
-    columns[1]->insert_many_fix_len_data(reinterpret_cast<const char*>(&olap_datetime_value), 1);
+    columns[0]->insert_data(reinterpret_cast<const char*>(&date), sizeof(date));
+    columns[1]->insert_data(reinterpret_cast<const char*>(&datetime), sizeof(datetime));
     block.set_columns(std::move(columns));
 
     Status st;
@@ -171,7 +175,8 @@ TEST_F(DateBloomFilterTest, query_index_test) {
     {
         std::shared_ptr<ColumnReader> reader;
         OlapReaderStatistics stats;
-        st = segment->get_column_reader(_tablet_schema->column_by_uid(0), &reader, &stats);
+        st = get_column_reader_for_pruning(segment, _tablet_schema->column_by_uid(0), &reader,
+                                           stats);
         EXPECT_TRUE(st.ok());
         std::unique_ptr<BloomFilterIndexIterator> bf_iter;
         EXPECT_TRUE(reader->_bloom_filter_index->load(true, true, nullptr).ok());
@@ -194,7 +199,8 @@ TEST_F(DateBloomFilterTest, query_index_test) {
     {
         std::shared_ptr<ColumnReader> reader;
         OlapReaderStatistics stats;
-        st = segment->get_column_reader(_tablet_schema->column_by_uid(1), &reader, &stats);
+        st = get_column_reader_for_pruning(segment, _tablet_schema->column_by_uid(1), &reader,
+                                           stats);
         EXPECT_TRUE(st.ok());
         std::unique_ptr<BloomFilterIndexIterator> bf_iter;
         EXPECT_TRUE(reader->_bloom_filter_index->load(true, true, nullptr).ok());
@@ -230,17 +236,13 @@ TEST_F(DateBloomFilterTest, in_list_predicate_test) {
     // Insert test data
     auto date = timestamp_from_date("2024-11-08");
     auto datetime = timestamp_from_datetime("2024-11-08 09:00:00");
-    uint24_t olap_date_value(date.to_olap_date());
-    uint64_t olap_datetime_value(datetime.to_olap_datetime());
-    columns[0]->insert_many_fix_len_data(reinterpret_cast<const char*>(&olap_date_value), 1);
-    columns[1]->insert_many_fix_len_data(reinterpret_cast<const char*>(&olap_datetime_value), 1);
+    columns[0]->insert_data(reinterpret_cast<const char*>(&date), sizeof(date));
+    columns[1]->insert_data(reinterpret_cast<const char*>(&datetime), sizeof(datetime));
 
     date = timestamp_from_date("2024-11-09");
     datetime = timestamp_from_datetime("2024-11-09 09:00:00");
-    olap_date_value = date.to_olap_date();
-    olap_datetime_value = datetime.to_olap_datetime();
-    columns[0]->insert_many_fix_len_data(reinterpret_cast<const char*>(&olap_date_value), 1);
-    columns[1]->insert_many_fix_len_data(reinterpret_cast<const char*>(&olap_datetime_value), 1);
+    columns[0]->insert_data(reinterpret_cast<const char*>(&date), sizeof(date));
+    columns[1]->insert_data(reinterpret_cast<const char*>(&datetime), sizeof(datetime));
     block.set_columns(std::move(columns));
 
     EXPECT_TRUE(rowset_writer->add_block(&block).ok());
@@ -260,7 +262,8 @@ TEST_F(DateBloomFilterTest, in_list_predicate_test) {
     {
         std::shared_ptr<ColumnReader> reader;
         OlapReaderStatistics stats;
-        st = segment->get_column_reader(_tablet_schema->column_by_uid(0), &reader, &stats);
+        st = get_column_reader_for_pruning(segment, _tablet_schema->column_by_uid(0), &reader,
+                                           stats);
         EXPECT_TRUE(st.ok());
         std::unique_ptr<BloomFilterIndexIterator> bf_iter;
         EXPECT_TRUE(reader->_bloom_filter_index->load(true, true, nullptr).ok());
@@ -327,7 +330,8 @@ TEST_F(DateBloomFilterTest, in_list_predicate_test) {
     {
         std::shared_ptr<ColumnReader> reader;
         OlapReaderStatistics stats;
-        st = segment->get_column_reader(_tablet_schema->column_by_uid(1), &reader, &stats);
+        st = get_column_reader_for_pruning(segment, _tablet_schema->column_by_uid(1), &reader,
+                                           stats);
         EXPECT_TRUE(st.ok());
         std::unique_ptr<BloomFilterIndexIterator> bf_iter;
         EXPECT_TRUE(reader->_bloom_filter_index->load(true, true, nullptr).ok());

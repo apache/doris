@@ -107,7 +107,6 @@ public class OutFileClause {
         ORC_DATA_TYPE.add("tinyint");
     }
 
-    public static final String LOCAL_FILE_PREFIX = "file:///";
     private static final String HDFS_FILE_PREFIX = "hdfs://";
     private static final String BROKER_PROP_PREFIX = "broker.";
     public static final String PROP_BROKER_NAME = "broker.name";
@@ -118,11 +117,15 @@ public class OutFileClause {
     public static final String PROP_DELETE_EXISTING_FILES = "delete_existing_files";
     public static final String PROP_FILE_SUFFIX = "file_suffix";
     public static final String PROP_WITH_BOM = "with_bom";
+    public static final String PROP_FILE_NAME_PADDING = "file_name_padding";
 
     private static final String SCHEMA = "schema";
 
     private static final long DEFAULT_MAX_FILE_SIZE_BYTES = 1 * 1024 * 1024 * 1024; // 1GB
     private static final long MIN_FILE_SIZE_BYTES = 5 * 1024 * 1024L; // 5MB
+    // Upper bound on the zero-padding width for the per-file index in output file
+    // names. _file_idx on the BE is a 32-bit int, so 10 digits covers its full range.
+    private static final int MAX_FILE_NAME_PADDING = 10;
 
     private String filePath;
     private Map<String, String> properties;
@@ -131,10 +134,8 @@ public class OutFileClause {
     private boolean deleteExistingFiles = false;
     private String fileSuffix = "";
     private boolean withBom = false;
+    private int fileNamePadding = 0;
     private BrokerDesc brokerDesc = null;
-    // True if result is written to local disk.
-    // If set to true, the brokerDesc must be null.
-    private boolean isLocalOutput = false;
     private String successFileName = "";
 
     private List<TParquetSchema> parquetSchemas = new ArrayList<>();
@@ -194,20 +195,17 @@ public class OutFileClause {
     public void analyze(List<Expr> resultExprs, List<String> colLabels, boolean needFormat) throws UserException {
         if (isAnalyzed) {
             // If the query stmt is rewritten, the whole stmt will be analyzed again.
-            // But some of fields in this OutfileClause has been changed,
-            // such as `filePath`'s schema header has been removed.
+            // Some fields in this OutFileClause have already been normalized.
             // So OutfileClause does not support to be analyzed again.
             return;
+        }
+        if (needFormat && resultExprs.stream().anyMatch(expr -> expr.getType().typeContainsFile())) {
+            throw new AnalysisException("OUTFILE does not support FILE");
         }
         analyzeFilePath();
 
         analyzeProperties();
 
-        if (brokerDesc != null && isLocalOutput) {
-            throw new AnalysisException("No need to specify BROKER properties in OUTFILE clause for local file output");
-        } else if (brokerDesc == null && !isLocalOutput) {
-            throw new AnalysisException("Please specify BROKER properties or check your local file path.");
-        }
         isAnalyzed = true;
 
         // This analyze() method will be called twice:
@@ -474,18 +472,8 @@ public class OutFileClause {
         if (Strings.isNullOrEmpty(filePath)) {
             throw new AnalysisException("Must specify file in OUTFILE clause");
         }
+        BrokerDesc.checkExportDestinationPath(filePath);
 
-        if (filePath.startsWith(LOCAL_FILE_PREFIX)) {
-            if (!Config.enable_outfile_to_local) {
-                throw new AnalysisException("Exporting results to local disk is not allowed."
-                        + " To enable this feature, you need to add `enable_outfile_to_local=true`"
-                        + " in fe.conf and restart FE");
-            }
-            isLocalOutput = true;
-            filePath = filePath.substring(LOCAL_FILE_PREFIX.length() - 1); // leave last '/'
-        } else {
-            isLocalOutput = false;
-        }
         if (properties != null) {
             String namePrefix = properties.containsKey(PROP_BROKER_NAME)
                     ? BROKER_PROP_PREFIX + HdfsResource.DSF_NAMESERVICES : HdfsResource.DSF_NAMESERVICES;
@@ -507,7 +495,7 @@ public class OutFileClause {
 
     private void analyzeProperties() throws UserException {
         if (properties == null || properties.isEmpty()) {
-            return;
+            throw new AnalysisException("OUTFILE requires remote storage properties");
         }
         // Copy the properties, because we will remove the key from properties.
         Map<String, String> copiedProps = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
@@ -537,9 +525,6 @@ public class OutFileClause {
                         + " To enable this feature, you need to add `enable_delete_existing_files=true`"
                         + " in fe.conf");
             }
-            if (deleteExistingFiles && isLocalOutput) {
-                throw new AnalysisException("Local file system does not support delete existing files");
-            }
             copiedProps.remove(PROP_DELETE_EXISTING_FILES);
         }
 
@@ -551,6 +536,20 @@ public class OutFileClause {
         if (copiedProps.containsKey(PROP_WITH_BOM)) {
             withBom = Boolean.valueOf(copiedProps.get(PROP_WITH_BOM)).booleanValue();
             copiedProps.remove(PROP_WITH_BOM);
+        }
+
+        if (copiedProps.containsKey(PROP_FILE_NAME_PADDING)) {
+            try {
+                fileNamePadding = Integer.parseInt(copiedProps.get(PROP_FILE_NAME_PADDING));
+            } catch (NumberFormatException e) {
+                throw new AnalysisException(PROP_FILE_NAME_PADDING + " must be an integer. Given: "
+                        + copiedProps.get(PROP_FILE_NAME_PADDING));
+            }
+            if (fileNamePadding < 0 || fileNamePadding > MAX_FILE_NAME_PADDING) {
+                throw new AnalysisException(PROP_FILE_NAME_PADDING + " must be between 0 and "
+                        + MAX_FILE_NAME_PADDING + ". Given: " + fileNamePadding);
+            }
+            copiedProps.remove(PROP_FILE_NAME_PADDING);
         }
 
         if (copiedProps.containsKey(PROP_SUCCESS_FILE_NAME)) {
@@ -574,16 +573,13 @@ public class OutFileClause {
      * 2. s3: with s3 pattern path, without broker name
      */
     private void analyzeBrokerDesc(Map<String, String> copiedProps) throws UserException {
-        /**
-         * If the output is intended to be written to the local file system, skip BrokerDesc analysis.
-         * This is because Broker properties are not required when writing files locally,
-         * and the upper layer logic ensures that brokerDesc must be null in this case.
-         */
-        if (isLocalOutput) {
-            return;
-        }
         String brokerName = copiedProps.get(PROP_BROKER_NAME);
         brokerDesc = new BrokerDesc(brokerName, copiedProps);
+        try {
+            filePath = brokerDesc.getFileLocationForExport(filePath);
+        } catch (RuntimeException e) {
+            throw new AnalysisException("Invalid outfile path: " + filePath + ", " + e.getMessage(), e);
+        }
         /*
          * Note on HDFS export behavior and URI handling:
          *
@@ -627,8 +623,9 @@ public class OutFileClause {
 
     /**
      * example:
-     * SELECT citycode FROM table1 INTO OUTFILE "file:///root/doris/"
-     * FORMAT AS PARQUET PROPERTIES ("schema"="required,int32,siteid;", "parquet.compression"="snappy");
+     * SELECT citycode FROM table1 INTO OUTFILE "hdfs://namenode/results/"
+     * FORMAT AS PARQUET PROPERTIES ("hadoop.username"="doris",
+     * "schema"="required,int32,siteid;", "parquet.compression"="snappy");
      * <p>
      * schema: it defined the schema of parquet file, it consists of 3 field: competition type, data type, column name
      * multiple columns is split by `;`
@@ -758,12 +755,10 @@ public class OutFileClause {
         sinkOptions.setDeleteExistingFiles(deleteExistingFiles);
         sinkOptions.setFileSuffix(fileSuffix);
         sinkOptions.setWithBom(withBom);
+        sinkOptions.setFileNamePadding(fileNamePadding);
 
-        if (brokerDesc != null) {
-            sinkOptions.setBrokerProperties(brokerDesc.getBackendConfigProperties());
-            // broker_addresses of sinkOptions will be set in Coordinator.
-            // Because we need to choose the nearest broker with the result sink node.
-        }
+        // Coordinator chooses a broker near the result sink node.
+        sinkOptions.setBrokerProperties(brokerDesc.getBackendConfigProperties());
         if (!Strings.isNullOrEmpty(successFileName)) {
             sinkOptions.setSuccessFileName(successFileName);
         }

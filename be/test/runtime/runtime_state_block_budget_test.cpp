@@ -21,6 +21,7 @@
 #include "exec/pipeline/report_exec_status_size.h"
 #include "runtime/runtime_state.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/test_config.h"
 #include "util/block_budget.h"
 
 namespace doris {
@@ -28,13 +29,13 @@ namespace doris {
 TEST(RuntimeStateIcebergCommitDataTest, RejectsMetadataBeforeItCanExceedTheThriftLimit) {
     RuntimeState state;
     const int32_t saved_limit = config::thrift_max_message_size;
-    config::thrift_max_message_size = 128;
+    test::set_config(config::thrift_max_message_size, 128);
     TIcebergCommitData commit_data;
     commit_data.__set_file_path(std::string(256, 'x'));
 
     Status status = state.add_iceberg_commit_datas(commit_data);
 
-    config::thrift_max_message_size = saved_limit;
+    test::set_config(config::thrift_max_message_size, saved_limit);
     EXPECT_FALSE(status.ok());
     std::vector<TIcebergCommitData> collected;
     state.append_iceberg_commit_datas(&collected);
@@ -48,51 +49,80 @@ TEST(RuntimeStateIcebergCommitDataTest, SharesTheReportBudgetAcrossParallelTasks
     first.set_external_file_report_state(budget);
     second.set_external_file_report_state(budget);
     const int32_t saved_limit = config::thrift_max_message_size;
-    config::thrift_max_message_size = 1024 * 1024 + 512;
+    test::set_config(config::thrift_max_message_size, 1024 * 1024 + 512);
     TIcebergCommitData commit_data;
     commit_data.__set_file_path(std::string(300, 'x'));
 
     Status first_status = first.add_iceberg_commit_datas(commit_data);
     Status second_status = second.add_iceberg_commit_datas(commit_data);
 
-    config::thrift_max_message_size = saved_limit;
+    test::set_config(config::thrift_max_message_size, saved_limit);
     EXPECT_TRUE(first_status.ok()) << first_status;
     EXPECT_FALSE(second_status.ok());
 }
 
-TEST(RuntimeStateIcebergCommitDataTest, SharesTheReportBudgetWithOpaqueConnectorData) {
+TEST(RuntimeStateIcebergCommitDataTest, SharesTheReportBudgetWithPaimonCommitData) {
     RuntimeState iceberg_state;
-    RuntimeState connector_state;
+    RuntimeState paimon_state;
     auto budget = std::make_shared<ExternalFileReportState>();
     iceberg_state.set_external_file_report_state(budget);
-    connector_state.set_external_file_report_state(budget);
+    paimon_state.set_external_file_report_state(budget);
     const int32_t saved_limit = config::thrift_max_message_size;
-    config::thrift_max_message_size = 1024 * 1024 + 512;
+    test::set_config(config::thrift_max_message_size, 1024 * 1024 + 512);
     TIcebergCommitData iceberg_data;
     iceberg_data.__set_file_path(std::string(300, 'x'));
+    TPaimonCommitMessage paimon_message;
+    paimon_message.__set_payload(std::string(300, 'y'));
 
     Status first_status = iceberg_state.add_iceberg_commit_datas(iceberg_data);
-    Status second_status = connector_state.add_connector_commit_data(std::string(300, 'y'));
+    ExternalFileReportReservation paimon_reservation;
+    Status second_status =
+            paimon_state.reserve_paimon_commit_messages({paimon_message}, &paimon_reservation);
 
-    config::thrift_max_message_size = saved_limit;
+    test::set_config(config::thrift_max_message_size, saved_limit);
     EXPECT_TRUE(first_status.ok()) << first_status;
     EXPECT_FALSE(second_status.ok());
-    std::vector<std::string> collected;
-    connector_state.append_connector_commit_data(&collected);
+    std::vector<TPaimonCommitMessage> collected;
+    paimon_state.append_paimon_commit_messages(&collected);
     EXPECT_TRUE(collected.empty());
+}
+
+TEST(RuntimeStateIcebergCommitDataTest, ReleasesUnpublishedPaimonReservationOnScopeExit) {
+    RuntimeState state;
+    const int32_t saved_limit = config::thrift_max_message_size;
+    test::set_config(config::thrift_max_message_size, 1024 * 1024 + 512);
+    TPaimonCommitMessage first_message;
+    first_message.__set_payload(std::string(300, 'x'));
+    {
+        ExternalFileReportReservation first_reservation;
+        ASSERT_TRUE(state.reserve_paimon_commit_messages({first_message}, &first_reservation).ok());
+    }
+
+    TPaimonCommitMessage second_message;
+    second_message.__set_payload(std::string(300, 'y'));
+    ExternalFileReportReservation second_reservation;
+    Status second_status =
+            state.reserve_paimon_commit_messages({second_message}, &second_reservation);
+    test::set_config(config::thrift_max_message_size, saved_limit);
+    ASSERT_TRUE(second_status.ok()) << second_status;
+    state.publish_reserved_paimon_commit_messages({std::move(second_message)}, &second_reservation);
+    std::vector<TPaimonCommitMessage> collected;
+    state.append_paimon_commit_messages(&collected);
+    ASSERT_EQ(1, collected.size());
+    EXPECT_EQ(std::string(300, 'y'), collected[0].payload);
 }
 
 TEST(RuntimeStateIcebergCommitDataTest, UsesTheSmallerCoordinatorThriftLimit) {
     RuntimeState state;
     const int32_t saved_limit = config::thrift_max_message_size;
-    config::thrift_max_message_size = 4 * 1024 * 1024;
+    test::set_config(config::thrift_max_message_size, 4 * 1024 * 1024);
     state._query_options.__set_coordinator_thrift_max_message_size(1024 * 1024 + 128);
     TIcebergCommitData commit_data;
     commit_data.__set_file_path(std::string(256, 'x'));
 
     Status status = state.add_iceberg_commit_datas(commit_data);
 
-    config::thrift_max_message_size = saved_limit;
+    test::set_config(config::thrift_max_message_size, saved_limit);
     EXPECT_FALSE(status.ok());
 }
 
@@ -113,7 +143,11 @@ TEST(RuntimeStateIcebergCommitDataTest, PeriodicReportOmitsExternalCommitData) {
     ASSERT_TRUE(state.add_iceberg_commit_datas(iceberg_data).ok());
     TMCCommitData mc_data;
     state.add_mc_commit_datas(mc_data);
-    ASSERT_TRUE(state.add_connector_commit_data("opaque-fragment").ok());
+    TPaimonCommitMessage paimon_message;
+    paimon_message.__set_payload("paimon-fragment");
+    ExternalFileReportReservation paimon_reservation;
+    ASSERT_TRUE(state.reserve_paimon_commit_messages({paimon_message}, &paimon_reservation).ok());
+    state.publish_reserved_paimon_commit_messages({std::move(paimon_message)}, &paimon_reservation);
     TReportExecStatusParams periodic_params;
 
     state.append_external_file_commit_data(&periodic_params, false);
@@ -121,16 +155,16 @@ TEST(RuntimeStateIcebergCommitDataTest, PeriodicReportOmitsExternalCommitData) {
     EXPECT_FALSE(periodic_params.__isset.hive_partition_updates);
     EXPECT_FALSE(periodic_params.__isset.iceberg_commit_datas);
     EXPECT_FALSE(periodic_params.__isset.mc_commit_datas);
-    EXPECT_FALSE(periodic_params.__isset.connector_commit_data);
+    EXPECT_FALSE(periodic_params.__isset.paimon_commit_messages);
 
     TReportExecStatusParams final_params;
     state.append_external_file_commit_data(&final_params, true);
     EXPECT_TRUE(final_params.__isset.hive_partition_updates);
     EXPECT_TRUE(final_params.__isset.iceberg_commit_datas);
     EXPECT_TRUE(final_params.__isset.mc_commit_datas);
-    ASSERT_TRUE(final_params.__isset.connector_commit_data);
-    ASSERT_EQ(1, final_params.connector_commit_data.size());
-    EXPECT_EQ("opaque-fragment", final_params.connector_commit_data[0]);
+    ASSERT_TRUE(final_params.__isset.paimon_commit_messages);
+    ASSERT_EQ(1, final_params.paimon_commit_messages.size());
+    EXPECT_EQ("paimon-fragment", final_params.paimon_commit_messages[0].payload);
 }
 
 TEST(RuntimeStateIcebergCommitDataTest, RetainsFileCleanupUntilReportAcknowledgement) {
@@ -220,20 +254,20 @@ TEST_F(RuntimeStateBatchSizeTest, ConstructedBlockBudgetUsesBatchSizeRows) {
 
 class RuntimeStateAdaptiveBatchSizeTest : public ::testing::Test {
 protected:
-    void SetUp() override {
-        _saved_enable_adaptive = config::enable_adaptive_batch_size;
-        config::enable_adaptive_batch_size = true;
-    }
-
-    void TearDown() override { config::enable_adaptive_batch_size = _saved_enable_adaptive; }
-
-    bool _saved_enable_adaptive = false;
 };
+
+static void declare_runtime_state_adaptive_batch_size_test_config() {
+    config::enable_adaptive_batch_size = true;
+}
 
 class RuntimeStateBlockSizeBytesTest : public RuntimeStateAdaptiveBatchSizeTest {
 protected:
     RuntimeState state;
 };
+
+DORIS_TEST_SUITE_CONFIG(RuntimeStateBlockSizeBytesTest) {
+    declare_runtime_state_adaptive_batch_size_test_config();
+}
 
 TEST_F(RuntimeStateBlockSizeBytesTest, DefaultWhenUnset) {
     // Field not set → default 8MB.
@@ -271,8 +305,11 @@ TEST_F(RuntimeStateBlockSizeBytesTest, ExactBoundaries) {
     EXPECT_EQ(state.preferred_block_size_bytes(), 536870912UL);
 }
 
-TEST_F(RuntimeStateBlockSizeBytesTest, DisabledWhenConfigOff) {
+DORIS_TEST_CONFIG(RuntimeStateBlockSizeBytesTest, DisabledWhenConfigOff) {
     config::enable_adaptive_batch_size = false;
+}
+
+TEST_F(RuntimeStateBlockSizeBytesTest, DisabledWhenConfigOff) {
     state._query_options.__set_preferred_block_size_bytes(8388608L);
     EXPECT_EQ(state.preferred_block_size_bytes(), 536870912UL);
     EXPECT_EQ(BlockBudget(state.batch_size(), state.preferred_block_size_bytes()).max_bytes,
@@ -287,6 +324,10 @@ class MockRuntimeStateBlockBudgetTest : public RuntimeStateAdaptiveBatchSizeTest
 protected:
     MockRuntimeState state;
 };
+
+DORIS_TEST_SUITE_CONFIG(MockRuntimeStateBlockBudgetTest) {
+    declare_runtime_state_adaptive_batch_size_test_config();
+}
 
 TEST_F(MockRuntimeStateBlockBudgetTest, PreferredBlockSizeBypassesClamping) {
     state._query_options.__set_preferred_block_size_bytes(50);
@@ -304,8 +345,11 @@ TEST_F(MockRuntimeStateBlockBudgetTest, BatchSizeOverride) {
     EXPECT_EQ(state.batch_size(), 256);
 }
 
-TEST_F(MockRuntimeStateBlockBudgetTest, ConfigOffStillDisablesAdaptiveBytes) {
+DORIS_TEST_CONFIG(MockRuntimeStateBlockBudgetTest, ConfigOffStillDisablesAdaptiveBytes) {
     config::enable_adaptive_batch_size = false;
+}
+
+TEST_F(MockRuntimeStateBlockBudgetTest, ConfigOffStillDisablesAdaptiveBytes) {
     state._query_options.__set_preferred_block_size_bytes(50);
     EXPECT_EQ(state.preferred_block_size_bytes(), 536870912UL);
 }

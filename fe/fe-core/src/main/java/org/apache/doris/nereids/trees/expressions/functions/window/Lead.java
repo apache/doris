@@ -28,6 +28,7 @@ import org.apache.doris.nereids.trees.expressions.shape.TernaryExpression;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.VariantType;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -43,7 +44,9 @@ public class Lead extends WindowFunction implements TernaryExpression, Explicitl
 
     static {
         List<FunctionSignature> signatures = Lists.newArrayList();
-        trivialTypes.forEach(t -> {
+        List<DataType> supportedTypes = Lists.newArrayList(trivialTypes);
+        supportedTypes.add(VariantType.INSTANCE);
+        supportedTypes.forEach(t -> {
             signatures.add(FunctionSignature.ret(t).args(t, BigIntType.INSTANCE, t));
             signatures.add(FunctionSignature.ret(t).args(t, BigIntType.INSTANCE));
             signatures.add(FunctionSignature.ret(t).args(t));
@@ -95,7 +98,7 @@ public class Lead extends WindowFunction implements TernaryExpression, Explicitl
 
     @Override
     public void checkLegalityBeforeTypeCoercion() {
-        checkOffsetBeforeTypeCoercion(getArgument(1), "LEAD");
+        checkLeadLagOffset(getArgument(1), "LEAD");
     }
 
     @Override
@@ -106,10 +109,7 @@ public class Lead extends WindowFunction implements TernaryExpression, Explicitl
         if (children().size() >= 2) {
             checkValidParams(getOffset());
             if (getOffset() instanceof Literal) {
-                if (((Literal) getOffset()).getDouble() < 0) {
-                    throw new AnalysisException(
-                            "The offset parameter of LEAD must be a constant positive integer: " + this.toSql());
-                }
+                checkLeadLagOffset(getOffset(), "LEAD");
             } else {
                 throw new AnalysisException(
                     "The offset parameter of LEAD must be a constant positive integer: " + this.toSql());

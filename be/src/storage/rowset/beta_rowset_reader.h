@@ -38,7 +38,6 @@
 namespace doris {
 class RuntimeProfile;
 class ReadSchema;
-struct RowLocation;
 struct RowsetReaderContext;
 
 class BetaRowsetReader : public RowsetReader {
@@ -52,6 +51,8 @@ public:
     Status get_segment_iterators(RowsetReaderContext* read_context,
                                  std::vector<RowwiseIteratorUPtr>* out_iters,
                                  bool use_cache = false) override;
+    Status get_key_ordered_iterators(RowsetReaderContext* read_context,
+                                     std::vector<RowwiseIteratorUPtr>* iterators) override;
     void reset_read_options() override;
     Status next_batch(Block* block) override { return _next_batch(block); }
     Status next_batch(BlockView* block_view) override { return _next_batch(block_view); }
@@ -84,10 +85,6 @@ public:
     uint64_t merged_rows() override { return *(_read_context->merged_rows); }
 
     RowsetTypePB type() const override { return RowsetTypePB::BETA_ROWSET; }
-
-    Status current_block_row_locations(std::vector<RowLocation>* locations) override {
-        return _iterator->current_block_row_locations(locations);
-    }
 
     void update_profile(RuntimeProfile* profile) override;
 

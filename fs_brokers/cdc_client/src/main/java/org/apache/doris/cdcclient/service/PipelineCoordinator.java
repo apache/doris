@@ -30,7 +30,9 @@ import org.apache.doris.cdcclient.utils.ConfigUtil;
 import org.apache.doris.cdcclient.utils.SchemaChangeManager;
 import org.apache.doris.job.cdc.DataSourceConfigKeys;
 import org.apache.doris.job.cdc.StreamingTaskStatus;
+import org.apache.doris.job.cdc.request.CompareOffsetRequest;
 import org.apache.doris.job.cdc.request.FetchRecordRequest;
+import org.apache.doris.job.cdc.request.TaskFailureRequest;
 import org.apache.doris.job.cdc.request.WriteRecordRequest;
 import org.apache.doris.job.cdc.split.BinlogSplit;
 
@@ -43,9 +45,11 @@ import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
 
 import java.io.BufferedOutputStream;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
@@ -77,6 +81,9 @@ import org.springframework.web.servlet.mvc.method.annotation.StreamingResponseBo
 public class PipelineCoordinator {
     private static final Logger LOG = LoggerFactory.getLogger(PipelineCoordinator.class);
     private static final String SPLIT_ID = "splitId";
+    private static final String SCHEMA_CHANGE_RECOVERY_HINT =
+            "Review and adjust the target schema as needed. "
+                    + "RESUME confirms acceptance of unsupported changes for this recovery round.";
     // jobId
     private final Map<String, DorisBatchStreamLoad> batchStreamLoadMap = new ConcurrentHashMap<>();
     // taskId -> list of split offsets (accumulates all splits processed in one task)
@@ -264,6 +271,20 @@ public class PipelineCoordinator {
         }
 
         List<Map<String, String>> offsetMeta = extractOffsetMeta(sourceReader, readResult);
+        if (isSnapshotSplit
+                && "1"
+                        .equals(
+                                fetchRecord
+                                        .getMeta()
+                                        .get(DataSourceConfigKeys.COMPACT_SNAPSHOT_OFFSET))) {
+            Preconditions.checkState(
+                    Boolean.parseBoolean(
+                            fetchRecord
+                                    .getConfig()
+                                    .get(DataSourceConfigKeys.SKIP_SNAPSHOT_BACKFILL)),
+                    "Compact progress requires skipped snapshot backfill");
+            putMinimumWatermarkFirst(sourceReader, offsetMeta);
+        }
         checkTvfReaderOwner(fetchRecord);
         if (StringUtils.isNotEmpty(fetchRecord.getTaskId())) {
             taskOffsetCache.put(fetchRecord.getTaskId(), offsetMeta);
@@ -511,7 +532,7 @@ public class PipelineCoordinator {
         int heartbeatCount = 0;
         int ddlCount = 0;
         SplitReadResult readResult = null;
-        boolean hasExecuteDDL = false;
+        boolean hasSchemaChanges = false;
         boolean isSnapshotSplit = false;
         boolean stillOwner = false;
         try {
@@ -642,6 +663,7 @@ public class PipelineCoordinator {
                     if (result.getType() == DeserializeResult.Type.SCHEMA_CHANGE) {
                         // Flush pending data before DDL
                         batchStreamLoad.forceFlush();
+                        validateUnsupportedSchemaChange(writeRecordRequest, result);
                         if (!CollectionUtils.isEmpty(result.getSchemaChanges())) {
                             ddlCount += result.getSchemaChanges().size();
                         }
@@ -651,7 +673,7 @@ public class PipelineCoordinator {
                                 token,
                                 writeRecordRequest.getJobId(),
                                 result.getSchemaChanges());
-                        hasExecuteDDL = true;
+                        hasSchemaChanges = true;
                         sourceReader.applySchemaChange(result.getUpdatedSchemas());
                         lastMessageIsHeartbeat = false;
                     }
@@ -714,12 +736,12 @@ public class PipelineCoordinator {
         batchStreamLoad.resetTaskId();
 
         // Serialize tableSchemas back to FE when:
-        // 1. A DDL was executed (in-memory schema was updated), OR
-        // 2. It's a binlog split AND FE had no schema (FE tableSchemas was null) — this covers
-        //    incremental-only startup and the first binlog round after snapshot completes.
+        // 1. The source schema was updated, including ignored target DDL, OR
+        // 2. It's an incremental split AND FE had no schema or was missing a configured table's
+        //    schema. This covers incremental-only startup, the first incremental round after
+        //    snapshot completes, and added tables whose schemas have not been committed to FE.
         String tableSchemas = null;
-        boolean feHadNoSchema = writeRecordRequest.getTableSchemas() == null;
-        if (hasExecuteDDL || (!isSnapshotSplit && feHadNoSchema)) {
+        if (hasSchemaChanges || (!isSnapshotSplit && sourceReader.isSchemaReportRequired())) {
             tableSchemas = sourceReader.serializeTableSchemas();
         }
         // own taskId, never the shared currentTaskId: FE rejects it if another task took over
@@ -730,6 +752,48 @@ public class PipelineCoordinator {
                 batchStreamLoad.getLoadStatistic(),
                 tableSchemas);
         taskProgressMap.remove(writeRecordRequest.getTaskId());
+    }
+
+    private void validateUnsupportedSchemaChange(
+            WriteRecordRequest request, DeserializeResult result) throws IOException {
+        if (result.getUnsupportedReason() == null) {
+            return;
+        }
+        if (!request.isTolerateSchemaChange()) {
+            throw new IOException(
+                    TaskFailureRequest.SCHEMA_CHANGE_UNSUPPORTED
+                            + " "
+                            + result.getUnsupportedReason()
+                            + ". "
+                            + SCHEMA_CHANGE_RECOVERY_HINT);
+        }
+        try {
+            SchemaChangeManager.validateTargetSchemas(
+                    request.getFrontendAddress(),
+                    request.getTargetDb(),
+                    request.getToken(),
+                    request.getJobId(),
+                    result.getUpdatedSchemas(),
+                    request.getConfig());
+        } catch (IOException e) {
+            IOException failure =
+                    new IOException(
+                            TaskFailureRequest.SCHEMA_CHANGE_UNSUPPORTED
+                                    + " "
+                                    + result.getUnsupportedReason()
+                                    + ". Doris target: "
+                                    + e.getMessage()
+                                    + ". "
+                                    + SCHEMA_CHANGE_RECOVERY_HINT);
+            // The root message drives FE's pause classification.
+            failure.addSuppressed(e);
+            throw failure;
+        }
+        LOG.warn(
+                "[SCHEMA-CHANGE-TOLERATED] Job {}: target column names verified;"
+                        + " target types and keys are not checked. {}",
+                request.getJobId(),
+                result.getUnsupportedReason());
     }
 
     public static boolean isHeartbeatEvent(SourceRecord record) {
@@ -939,6 +1003,23 @@ public class PipelineCoordinator {
             throw new RuntimeException("Unknown split type: " + split.getClass().getName());
         }
         return commitOffsets;
+    }
+
+    static void putMinimumWatermarkFirst(SourceReader reader, List<Map<String, String>> offsets) {
+        int minimumIndex = 0;
+        for (int i = 1; i < offsets.size(); i++) {
+            if (reader.compareOffset(
+                            new CompareOffsetRequest(
+                                    new HashMap<>(offsets.get(i)),
+                                    new HashMap<>(offsets.get(minimumIndex))))
+                    < 0) {
+                minimumIndex = i;
+            }
+        }
+        Collections.swap(offsets, 0, minimumIndex);
+        Map<String, String> minimum = new HashMap<>(offsets.get(0));
+        minimum.put(DataSourceConfigKeys.COMPACT_SNAPSHOT_OFFSET, "1");
+        offsets.set(0, minimum);
     }
 
     public List<Map<String, String>> getOffsetWithTaskId(String taskId) {

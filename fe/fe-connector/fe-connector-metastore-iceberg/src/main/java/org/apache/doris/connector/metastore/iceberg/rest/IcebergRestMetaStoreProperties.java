@@ -32,7 +32,7 @@ import java.util.Map;
  * {@code IcebergCatalogFactory}). Ports the legacy {@code IcebergRestProperties.initNormalizeAndCheckProps}
  * validation verbatim (§4 of the P6-T10 design), in observable fire order:
  * <ol>
- *   <li>security-type enum (none/oauth2)</li>
+ *   <li>security-type enum (none/oauth2/google)</li>
  *   <li>AWS credentials-provider mode enum</li>
  *   <li>OAuth2 scope-only-with-credential (eager)</li>
  *   <li>OAuth2 requires credential-or-token (eager)</li>
@@ -50,6 +50,8 @@ import java.util.Map;
  */
 public final class IcebergRestMetaStoreProperties extends AbstractMetaStoreProperties {
 
+    public static final String DROP_WITH_PURGE_ENABLED = "iceberg.rest.drop-with-purge-enabled";
+
     private static final String ICEBERG_REST_ROLE_ARN = "iceberg.rest.role_arn";
     private static final String ICEBERG_REST_EXTERNAL_ID = "iceberg.rest.external-id";
 
@@ -61,7 +63,9 @@ public final class IcebergRestMetaStoreProperties extends AbstractMetaStorePrope
     private static final String TOKEN_MODE_ACCESS_TOKEN = "access_token";
     private static final String TOKEN_MODE_TOKEN_EXCHANGE = "token_exchange";
 
-    @ConnectorProperty(names = {"iceberg.rest.uri", "uri"}, required = false,
+    // URI values may contain credentials; the shared alias still needs value-aware catalog rendering.
+    @ConnectorProperty(names = {"iceberg.rest.uri", "uri"}, required = false, sensitive = true,
+            sensitiveInDiagnosticsOnly = true,
             description = "The endpoint of the iceberg rest catalog service.")
     private String uri = "";
 
@@ -72,6 +76,11 @@ public final class IcebergRestMetaStoreProperties extends AbstractMetaStorePrope
     @ConnectorProperty(names = {"iceberg.rest.vended-credentials-enabled"}, required = false,
             description = "Ask the rest catalog service to vend per-table storage credentials.")
     private boolean vendedCredentialsEnabled;
+
+    @ConnectorProperty(names = {DROP_WITH_PURGE_ENABLED}, required = false,
+            description = "Whether REST table drops request file deletion, including DROP DATABASE FORCE. "
+                    + "Default: true.")
+    private boolean dropWithPurgeEnabled = true;
 
     // Kept as Strings, not ints: the values are handed to the iceberg SDK verbatim, and a catalog that was
     // created with an unparseable one is live today -- binding them as numbers would make it unbuildable.
@@ -84,8 +93,16 @@ public final class IcebergRestMetaStoreProperties extends AbstractMetaStorePrope
     private String socketTimeoutMs = "60000";
 
     @ConnectorProperty(names = {"iceberg.rest.security.type"}, required = false,
-            description = "The security type of the iceberg rest catalog service, optional: (none, oauth2).")
+            description = "The security type of the iceberg rest catalog service, optional: (none, oauth2, google).")
     private String securityType = "none";
+
+    @ConnectorProperty(names = {"iceberg.rest.io-impl"}, required = false,
+            description = "The FileIO implementation for the iceberg rest catalog service.")
+    private String ioImpl;
+
+    @ConnectorProperty(names = {"iceberg.rest.google.user-project"}, required = false,
+            description = "The Google project to be billed for using the iceberg rest catalog service.")
+    private String googleUserProject;
 
     @ConnectorProperty(names = {"iceberg.rest.credentials_provider_type"}, required = false,
             description = "The credentials provider type for AWS authentication.")
@@ -126,7 +143,8 @@ public final class IcebergRestMetaStoreProperties extends AbstractMetaStorePrope
             description = "True for Glue/S3Tables/OSS Tables Rest Catalog.")
     private String sigV4Enabled = "";
 
-    @ConnectorProperty(names = {"iceberg.rest.access-key-id"}, required = false,
+    // Access-key identifiers follow the same diagnostic masking rule as their secret key.
+    @ConnectorProperty(names = {"iceberg.rest.access-key-id"}, required = false, sensitive = true,
             description = "The access key ID for the iceberg rest catalog service.")
     private String accessKeyId = "";
 
@@ -147,6 +165,11 @@ public final class IcebergRestMetaStoreProperties extends AbstractMetaStorePrope
     @ConnectorProperty(names = {"iceberg.rest.view-enabled"}, required = false,
             description = "Expose the rest catalog's views alongside its tables.")
     private boolean viewEnabled = true;
+
+    @ConnectorProperty(names = {"iceberg.rest.enable-format-version-fence"}, required = false,
+            description = "Fence concurrent format changes with a same-version metadata upgrade. May require DDL "
+                    + "privileges. Disabled by default; concurrent REST format upgrades are then unsupported.")
+    private boolean formatVersionFenceEnabled;
 
     @ConnectorProperty(names = {"iceberg.rest.session-timeout"}, required = false,
             description = "Lifetime of an oauth2 AuthSession, in milliseconds.")
@@ -195,6 +218,10 @@ public final class IcebergRestMetaStoreProperties extends AbstractMetaStorePrope
         return vendedCredentialsEnabled;
     }
 
+    public boolean isDropWithPurgeEnabled() {
+        return dropWithPurgeEnabled;
+    }
+
     public String getConnectionTimeoutMs() {
         return connectionTimeoutMs;
     }
@@ -205,6 +232,14 @@ public final class IcebergRestMetaStoreProperties extends AbstractMetaStorePrope
 
     public String getSecurityType() {
         return securityType;
+    }
+
+    public String getIoImpl() {
+        return ioImpl;
+    }
+
+    public String getGoogleUserProject() {
+        return googleUserProject;
     }
 
     public String getCredentialsProviderType() {
@@ -275,6 +310,10 @@ public final class IcebergRestMetaStoreProperties extends AbstractMetaStorePrope
         return sessionTimeout;
     }
 
+    public boolean isFormatVersionFenceEnabled() {
+        return formatVersionFenceEnabled;
+    }
+
     /** Whether this catalog projects the querying user's delegated credential ({@code session=user}). */
     public boolean isUserSession() {
         return SESSION_USER.equalsIgnoreCase(session);
@@ -287,9 +326,10 @@ public final class IcebergRestMetaStoreProperties extends AbstractMetaStorePrope
     @Override
     public void validate() {
         // 1. security type (legacy validateSecurityType: Security.valueOf(securityType.toUpperCase())).
-        if (!"none".equalsIgnoreCase(securityType) && !"oauth2".equalsIgnoreCase(securityType)) {
+        if (!"none".equalsIgnoreCase(securityType) && !"oauth2".equalsIgnoreCase(securityType)
+                && !"google".equalsIgnoreCase(securityType)) {
             throw new IllegalArgumentException("Invalid security type: " + securityType
-                    + ". Supported values are: none, oauth2");
+                    + ". Supported values are: none, oauth2, google");
         }
         // 2. AWS credentials-provider mode (legacy AwsCredentialsProviderMode.fromString).
         validateCredentialsProviderMode();
@@ -332,6 +372,11 @@ public final class IcebergRestMetaStoreProperties extends AbstractMetaStorePrope
         rules.requireTogether(new String[] {accessKeyId, secretAccessKey},
                 "iceberg.rest.access-key-id and iceberg.rest.secret-access-key must be set together");
         rules.validate();
+        String dropWithPurge = raw.get(DROP_WITH_PURGE_ENABLED);
+        if (dropWithPurge != null && !"true".equalsIgnoreCase(dropWithPurge)
+                && !"false".equalsIgnoreCase(dropWithPurge)) {
+            throw new IllegalArgumentException(DROP_WITH_PURGE_ENABLED + " must be true or false");
+        }
     }
 
     /**

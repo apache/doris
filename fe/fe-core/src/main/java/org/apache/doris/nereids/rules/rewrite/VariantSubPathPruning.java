@@ -336,7 +336,7 @@ public class VariantSubPathPruning implements CustomRewriter {
 
                     }
                     SlotReference outputSlot = new SlotReference(StatementScopeIdGenerator.newExprId(),
-                            entry.getValue().get(0).getName(), entry.getValue().get(0).getDataType(),
+                            entry.getValue().get(0).getName(), VariantType.INSTANCE,
                             true, ImmutableList.of());
                     outputs.add(outputSlot);
                     // update element to slot map
@@ -422,7 +422,7 @@ public class VariantSubPathPruning implements CustomRewriter {
                     .map(ExpressionTrait::getDataType).noneMatch(VariantType.class::isInstance)) {
                 return cteConsumer;
             }
-            Map<Slot, Slot> consumerToProducerOutputMap = Maps.newHashMap();
+            Map<Slot, Slot> consumerToProducerOutputMap = Maps.newLinkedHashMap();
             Multimap<Slot, Slot> producerToConsumerOutputMap = LinkedHashMultimap.create();
             Map<Slot, Map<List<String>, SlotReference>> oriSlotToSubPathToSlot = Maps.newHashMap();
             for (Map.Entry<Slot, Slot> consumerToProducer : cteConsumer.getConsumerToProducerOutputMap().entrySet()) {

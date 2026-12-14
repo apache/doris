@@ -18,10 +18,7 @@
 suite("alter_ttl_4", "nonConcurrent") {
     def customBeConfig = [
         enable_evict_file_cache_in_advance: false,
-        file_cache_enter_disk_resource_limit_mode_percent: 99,
-        file_cache_background_ttl_gc_interval_ms: 1000,
-        file_cache_background_ttl_info_update_interval_ms: 1000,
-        file_cache_background_tablet_id_flush_interval_ms: 1000
+        file_cache_enter_disk_resource_limit_mode_percent: 99
     ]
     setBeConfigTemporary(customBeConfig) {
         String targetTable = "alter_ttl_4_target"
@@ -42,7 +39,7 @@ suite("alter_ttl_4", "nonConcurrent") {
         def pendingLoads = [] as Set
         def lastState = [:]
         def cacheDifference = [:]
-        def originalQueryCache = sql("select @@enable_sql_cache, @@enable_query_cache")[0].collect { value ->
+        def originalQueryCache = sql("select @@enable_sql_cache, @@enable_query_cache, @@enable_page_cache")[0].collect { value ->
             String setting = value.toString().toLowerCase(Locale.ROOT)
             assertTrue(setting in ["true", "false", "0", "1"], "Unexpected cache setting: ${value}")
             setting
@@ -126,8 +123,10 @@ suite("alter_ttl_4", "nonConcurrent") {
                 result = getCache()
                 def missingTablets = tabletIds.findAll { id -> !result.keySet().any { it[2] == id } }
                 boolean matching = matches(result)
+                // Without TTL a block shows its class: NORMAL, or INDEX when a query cached it first.
                 boolean complete = missingTablets.isEmpty() &&
-                        result.values().every { it.type == type } && matching
+                        result.values().every { type == "normal" ? it.type != "ttl" : it.type == type } &&
+                        matching
                 lastState = [stage: stage, cache_by_be_tablet_type: cacheSummary(result),
                              missing_tablets: missingTablets, differences: cacheDifference]
                 if (result != previous) {
@@ -206,6 +205,8 @@ suite("alter_ttl_4", "nonConcurrent") {
             sql "use @${clusterName}"
             sql "set enable_sql_cache = false"
             sql "set enable_query_cache = false"
+            // Scans of the evicted target must read its files again instead of pages kept in memory.
+            sql "set enable_page_cache = false"
             [(targetTable): initialTtl, (pressureTable): 0L].each { table, ttl ->
                 sql "drop table if exists ${table} force"
                 String ddl = new File("${context.file.parent}/../ddl/customer_ttl.sql").text
@@ -278,7 +279,7 @@ suite("alter_ttl_4", "nonConcurrent") {
                 long checkDeadline = Math.min(pressureDeadline, System.currentTimeMillis() + 5000L)
                 while (evictedFiles.isEmpty() && System.currentTimeMillis() < checkDeadline) {
                     def current = getCache()
-                    assertTrue(current.values().every { it.type == "normal" },
+                    assertTrue(current.values().every { it.type != "ttl" },
                             "Expired target cache changed type during pressure: ${cacheSummary(current)}")
                     evictedFiles = missingCoverage(baselineCoverage, coverage(current))
                     if (evictedFiles.isEmpty()) {
@@ -291,14 +292,22 @@ suite("alter_ttl_4", "nonConcurrent") {
             logMetricDelta("Pressure", metricsBeforePressure, metricsAfterPressure)
             assertTrue(!evictedFiles.isEmpty(), "No target cache eviction before pressure limit: " +
                     "imported_rows=${pressureRows}/${maxPressureRows}, metrics=${metricsAfterPressure}")
+            def coverageAfterPressure = coverage(getCache())
 
             assertEquals(dataBaseline, scanTarget())
-            // Re-reading an evicted file may split blocks differently. Compare merged byte ranges.
-            def reloaded = waitForCache("reloaded NORMAL cache coverage", "normal") { blocks ->
-                def current = coverage(blocks)
-                cacheDifference = [missing: missingCoverage(baselineCoverage, current).take(10),
-                                   extra: missingCoverage(current, baselineCoverage).take(10)]
-                current == baselineCoverage
+            // The scan reads the data pages of the evicted files again, but not their footers and
+            // indexes, which stay in memory with the open segments. So the reloaded ranges need not
+            // match what the load cached: require the evicted files to have more cached than right
+            // after the eviction.
+            def cachedBytes = { Map fileRanges ->
+                evictedFiles.keySet().sum(0L) { file -> (fileRanges[file] ?: []).sum(0L) { it[1] - it[0] } }
+            }
+            long bytesAfterPressure = cachedBytes(coverageAfterPressure)
+            def reloaded = waitForCache("reloaded NORMAL cache of evicted files", "normal") { blocks ->
+                long bytesNow = cachedBytes(coverage(blocks))
+                cacheDifference = [evicted_files: evictedFiles.size(),
+                                   cached_bytes_after_pressure: bytesAfterPressure, cached_bytes_now: bytesNow]
+                bytesNow > bytesAfterPressure
             }
             def metricsBeforeExtension = getMetrics()
             long now = sql("select unix_timestamp()")[0][0] as Long
@@ -322,7 +331,8 @@ suite("alter_ttl_4", "nonConcurrent") {
             [targetTable, pressureTable].each { table ->
                 try { sql "drop table if exists ${table} force" } catch (Throwable t) { cleanupErrors.add(t) }
             }
-            [enable_sql_cache: originalQueryCache[0], enable_query_cache: originalQueryCache[1]].each { name, value ->
+            [enable_sql_cache: originalQueryCache[0], enable_query_cache: originalQueryCache[1],
+             enable_page_cache: originalQueryCache[2]].each { name, value ->
                 try { sql "set ${name} = ${value}" } catch (Throwable t) { cleanupErrors.add(t) }
             }
             if (!cleanupErrors.isEmpty()) {

@@ -25,6 +25,7 @@ import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.DuplicatedRequestException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.UserException;
@@ -53,6 +54,7 @@ import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TPartitionType;
+import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.BeginTransactionException;
 import org.apache.doris.transaction.TabletCommitInfo;
 import org.apache.doris.transaction.TransactionState;
@@ -125,12 +127,15 @@ public class OlapInsertExecutor extends AbstractInsertExecutor {
             if (streamingInsertTask != null) {
                 loadJobSourceType = LoadJobSourceType.STREAMING_JOB;
             }
+            TUniqueId requestId = Config.isCloudMode() ? ctx.queryId() : null;
             this.txnId = Env.getCurrentGlobalTransactionMgr().beginTransaction(
-                    database.getId(), ImmutableList.of(table.getId()), labelName,
+                    database.getId(), ImmutableList.of(table.getId()), labelName, requestId,
                     new TxnCoordinator(TxnSourceType.FE, 0,
                             FrontendOptions.getLocalHostAddress(),
                             ExecuteEnv.getInstance().getStartupTime()),
-                    loadJobSourceType, ctx.getExecTimeoutS());
+                    loadJobSourceType, -1, ctx.getExecTimeoutS());
+        } catch (DuplicatedRequestException e) {
+            this.txnId = e.getTxnId();
         } catch (Exception e) {
             throw new AnalysisException("begin transaction failed. " + e.getMessage(), e);
         }
@@ -199,15 +204,8 @@ public class OlapInsertExecutor extends AbstractInsertExecutor {
             if (state == null) {
                 throw new AnalysisException("txn does not exist: " + txnId);
             }
-            addTableIndexes(state);
-            if (physicalOlapTableSink.isPartialUpdate()) {
-                state.setSchemaForPartialUpdate((OlapTable) table);
-            }
+            state.registerWriteSchema(txnId, olapTableSink.getWriteSchemaSnapshot());
         }
-    }
-
-    protected void addTableIndexes(TransactionState state) {
-        state.addTableIndexes((OlapTable) table);
     }
 
     protected void abortTransactionOnFail() throws Exception {
@@ -240,10 +238,14 @@ public class OlapInsertExecutor extends AbstractInsertExecutor {
                 ctx.getSessionVariable().getInsertVisibleTimeoutMs(), txnCommitAttachment,
                 streamUpdateInfos)) {
             txnStatus = TransactionStatus.VISIBLE;
+            markCommitted();
         } else {
             // Keep the committed status so load accounting and insert result bookkeeping stay aligned.
             txnStatus = TransactionStatus.COMMITTED;
             publishTimedOutAfterCommit = true;
+            // Committed, visible later: the rows are durable even though the session's visibility-timeout
+            // mode may report the timeout as an error. See InsertCommandContext#setCommitted.
+            markCommitted();
         }
         if (Config.isCloudMode()) {
             String clusterName = ctx.getCloudCluster();
@@ -358,6 +360,13 @@ public class OlapInsertExecutor extends AbstractInsertExecutor {
         }
         recordLoadJob(userIdentity);
         setReturnInfo();
+    }
+
+    @Override
+    public void onSkipExecution() {
+        if (loadJobRegistered) {
+            recordLoadJob(ctx.getCurrentUserIdentity());
+        }
     }
 
     protected void setReturnInfo() {

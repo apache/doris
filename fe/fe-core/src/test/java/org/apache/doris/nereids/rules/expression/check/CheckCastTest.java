@@ -33,6 +33,8 @@ import org.apache.doris.nereids.types.DecimalV2Type;
 import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.DoubleType;
 import org.apache.doris.nereids.types.FloatType;
+import org.apache.doris.nereids.types.GeographyType;
+import org.apache.doris.nereids.types.GeometryType;
 import org.apache.doris.nereids.types.HllType;
 import org.apache.doris.nereids.types.IPv4Type;
 import org.apache.doris.nereids.types.IPv6Type;
@@ -50,6 +52,7 @@ import org.apache.doris.nereids.types.TimeStampNsType;
 import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.types.TimeV2Type;
 import org.apache.doris.nereids.types.TinyIntType;
+import org.apache.doris.nereids.types.UuidType;
 import org.apache.doris.nereids.types.VarBinaryType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.types.VariantType;
@@ -62,6 +65,48 @@ import java.util.Collections;
 import java.util.List;
 
 public class CheckCastTest {
+    @Test
+    public void testVariantRejectsSpatialLeavesWithoutChangingOrdinaryValues() {
+        for (DataType spatial : List.of(new GeometryType("OGC:CRS84"),
+                new GeographyType("OGC:CRS84", "spherical"))) {
+            StructType structure = new StructType(List.of(new StructField("shape", spatial, true, "")));
+            for (DataType type : List.of(spatial, ArrayType.of(spatial),
+                    MapType.of(StringType.INSTANCE, spatial), structure,
+                    ArrayType.of(MapType.of(StringType.INSTANCE, structure)))) {
+                for (boolean strict : List.of(false, true)) {
+                    Assertions.assertFalse(CheckCast.check(type, VariantType.INSTANCE, strict), type.toSql());
+                    Assertions.assertFalse(CheckCast.check(VariantType.INSTANCE, type, strict), type.toSql());
+                    Assertions.assertFalse(CheckCast.check(type, ConnectorComputeVariantType.INSTANCE, strict));
+                    Assertions.assertTrue(CheckCast.check(type, type, strict));
+                }
+            }
+        }
+        for (boolean strict : List.of(false, true)) {
+            Assertions.assertTrue(CheckCast.check(IntegerType.INSTANCE, VariantType.INSTANCE, strict));
+            Assertions.assertTrue(CheckCast.check(ArrayType.of(IntegerType.INSTANCE), VariantType.INSTANCE, strict));
+            Assertions.assertTrue(CheckCast.check(VariantType.INSTANCE, VariantType.INSTANCE, strict));
+        }
+    }
+
+    @Test
+    public void testTextAndJsonCastsRejectNestedSpatialLeaves() {
+        for (boolean strict : List.of(false, true)) {
+            for (DataType spatial : List.of(new GeometryType("OGC:CRS84"),
+                    new GeographyType("OGC:CRS84", "spherical"))) {
+                StructType structure = new StructType(List.of(new StructField("shape", spatial, true, "")));
+                for (DataType target : List.of(ArrayType.of(spatial), MapType.of(StringType.INSTANCE, spatial),
+                        structure, ArrayType.of(MapType.of(StringType.INSTANCE, structure)))) {
+                    Assertions.assertFalse(CheckCast.check(StringType.INSTANCE, target, strict), target.toSql());
+                    Assertions.assertFalse(CheckCast.check(JsonType.INSTANCE, target, strict), target.toSql());
+                    Assertions.assertTrue(CheckCast.check(NullType.INSTANCE, target, strict), target.toSql());
+                    Assertions.assertTrue(CheckCast.check(target, target, strict), target.toSql());
+                }
+            }
+            Assertions.assertTrue(CheckCast.check(StringType.INSTANCE, ArrayType.of(IntegerType.INSTANCE), strict));
+            Assertions.assertTrue(CheckCast.check(JsonType.INSTANCE, ArrayType.of(IntegerType.INSTANCE), strict));
+        }
+    }
+
     @Test
     public void testTimeStampNsCastMatrix() {
         AggStateType aggStateType = new AggStateType("max",
@@ -143,6 +188,58 @@ public class CheckCastTest {
                 new StructType(Lists.newArrayList(
                         new StructField("v", ConnectorComputeVariantType.INSTANCE, true, ""))),
                 true));
+    }
+
+    @Test
+    public void testCastToConnectorComputeVariantMatrix() {
+        // A connector Variant column (e.g. a Paimon VARIANT) is written through the V2 compute
+        // carrier, which encodes scalar, JSON and Variant values and arrays of them. CheckCast is the
+        // analysis-time gate of that contract in both cast modes, so an unsupported source is
+        // rejected at analysis instead of being handed to the BE.
+        List<DataType> supportedSources = Lists.newArrayList(
+                NullType.INSTANCE, BooleanType.INSTANCE, TinyIntType.INSTANCE, SmallIntType.INSTANCE,
+                IntegerType.INSTANCE, BigIntType.INSTANCE, LargeIntType.INSTANCE,
+                FloatType.INSTANCE, DoubleType.INSTANCE, DecimalV2Type.SYSTEM_DEFAULT,
+                // Precision 38 is the widest decimal the carrier accepts.
+                DecimalV3Type.SYSTEM_DEFAULT,
+                DateType.INSTANCE, DateV2Type.INSTANCE, DateTimeType.INSTANCE, DateTimeV2Type.MAX,
+                TimeStampNsType.INSTANCE, TimeStampTzType.MAX,
+                CharType.SYSTEM_DEFAULT, VarcharType.SYSTEM_DEFAULT, StringType.INSTANCE,
+                IPv4Type.INSTANCE, IPv6Type.INSTANCE, JsonType.INSTANCE, VariantType.INSTANCE,
+                // Shape change: an array source becomes a Variant array in a scalar Variant column.
+                ArrayType.of(IntegerType.INSTANCE), ArrayType.of(VariantType.INSTANCE));
+        for (DataType source : supportedSources) {
+            Assertions.assertTrue(CheckCast.check(source, ConnectorComputeVariantType.INSTANCE, true),
+                    source.toSql());
+            Assertions.assertTrue(CheckCast.check(source, ConnectorComputeVariantType.INSTANCE, false),
+                    source.toSql());
+        }
+
+        List<DataType> unsupportedSources = Lists.newArrayList(
+                MapType.of(StringType.INSTANCE, IntegerType.INSTANCE),
+                new StructType(Lists.newArrayList(new StructField("v", IntegerType.INSTANCE, true, ""))),
+                TimeV2Type.MAX,
+                DecimalV3Type.createDecimalV3TypeNotCheck256(DecimalV3Type.MAX_DECIMAL128_PRECISION + 1, 0),
+                VarBinaryType.INSTANCE, HllType.INSTANCE, BitmapType.INSTANCE, QuantileStateType.INSTANCE,
+                // The array leaf is checked as well, so a shape change cannot carry in an unsupported leaf.
+                ArrayType.of(MapType.of(StringType.INSTANCE, IntegerType.INSTANCE)),
+                ArrayType.of(TimeV2Type.MAX));
+        for (DataType source : unsupportedSources) {
+            Assertions.assertFalse(CheckCast.check(source, ConnectorComputeVariantType.INSTANCE, true),
+                    source.toSql());
+            Assertions.assertFalse(CheckCast.check(source, ConnectorComputeVariantType.INSTANCE, false),
+                    source.toSql());
+        }
+
+        // Shape change the other way: a Variant source can fill an ARRAY<VARIANT> column.
+        Assertions.assertTrue(CheckCast.check(
+                VariantType.INSTANCE, ArrayType.of(ConnectorComputeVariantType.INSTANCE), true));
+        // A Variant nested in a container column applies the same leaf contract.
+        Assertions.assertFalse(CheckCast.check(
+                ArrayType.of(TimeV2Type.MAX), ArrayType.of(ConnectorComputeVariantType.INSTANCE), true));
+        Assertions.assertFalse(CheckCast.check(
+                MapType.of(StringType.INSTANCE, TimeV2Type.MAX),
+                MapType.of(StringType.INSTANCE, ConnectorComputeVariantType.INSTANCE), true));
     }
 
     @Test
@@ -1193,6 +1290,21 @@ public class CheckCastTest {
         Assertions.assertFalse(CheckCast.check(IPv6Type.INSTANCE, HllType.INSTANCE, false));
         Assertions.assertFalse(CheckCast.check(IPv6Type.INSTANCE, BitmapType.INSTANCE, false));
         Assertions.assertFalse(CheckCast.check(IPv6Type.INSTANCE, QuantileStateType.INSTANCE, false));
+    }
+
+    @Test
+    public void testCastFromUuidToVariant() {
+        // A connector Variant column (e.g. a Paimon VARIANT) takes a UUID the way an internal VARIANT
+        // column does: the V2 compute carrier holds UUID values, also as array elements.
+        for (boolean strictMode : new boolean[] {true, false}) {
+            Assertions.assertTrue(CheckCast.check(UuidType.INSTANCE, VariantType.INSTANCE, strictMode));
+            Assertions.assertTrue(CheckCast.check(
+                    UuidType.INSTANCE, ConnectorComputeVariantType.INSTANCE, strictMode));
+            Assertions.assertTrue(CheckCast.check(
+                    ArrayType.of(UuidType.INSTANCE), ConnectorComputeVariantType.INSTANCE, strictMode));
+            Assertions.assertTrue(CheckCast.check(ArrayType.of(UuidType.INSTANCE),
+                    ArrayType.of(ConnectorComputeVariantType.INSTANCE), strictMode));
+        }
     }
 
     @Test

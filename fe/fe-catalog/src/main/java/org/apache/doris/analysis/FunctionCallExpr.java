@@ -30,7 +30,6 @@ import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.gson.annotations.SerializedName;
 
-import java.text.StringCharacterIterator;
 import java.util.List;
 
 // TODO: for aggregations, we need to unify the code paths for builtins and UDAs.
@@ -51,6 +50,8 @@ public class FunctionCallExpr extends Expr {
     // check table function
     @SerializedName("itfc")
     private boolean isTableFnCall = false;
+    @SerializedName("sce")
+    private boolean shortCircuitEvaluation = false;
 
     // Indicates whether this is a merge aggregation function that should use the
     // merge
@@ -91,6 +92,14 @@ public class FunctionCallExpr extends Expr {
 
     public boolean isMergeAggFn() {
         return isMergeAggFn;
+    }
+
+    public boolean isShortCircuitEvaluation() {
+        return shortCircuitEvaluation;
+    }
+
+    public void setShortCircuitEvaluation(boolean shortCircuitEvaluation) {
+        this.shortCircuitEvaluation = shortCircuitEvaluation;
     }
 
     // only used restore from readFields.
@@ -145,6 +154,7 @@ public class FunctionCallExpr extends Expr {
         this.isMergeAggFn = other.isMergeAggFn;
         fn = other.fn;
         this.isTableFnCall = other.isTableFnCall;
+        this.shortCircuitEvaluation = other.shortCircuitEvaluation;
     }
 
     @Override
@@ -173,7 +183,8 @@ public class FunctionCallExpr extends Expr {
         }
         return /*opcode == o.opcode && aggOp == o.aggOp &&*/ fnName.equals(o.fnName)
                 && fnParams.isDistinct() == o.fnParams.isDistinct()
-                && fnParams.isStar() == o.fnParams.isStar();
+                && fnParams.isStar() == o.fnParams.isStar()
+                && shortCircuitEvaluation == o.shortCircuitEvaluation;
     }
 
     public <R, C> R accept(ExprVisitor<R, C> visitor, C context) {
@@ -302,14 +313,15 @@ public class FunctionCallExpr extends Expr {
     public int hashCode() {
         int result = super.hashCode();
         result = 31 * result + Objects.hashCode(fnName);
+        result = 31 * result + Boolean.hashCode(shortCircuitEvaluation);
         return result;
     }
 
     public String forJSON(String str) {
         final StringBuilder result = new StringBuilder();
-        StringCharacterIterator iterator = new StringCharacterIterator(str);
-        char character = iterator.current();
-        while (character != StringCharacterIterator.DONE) {
+        // Iterate by index; StringCharacterIterator.DONE is '\uFFFF' and truncates inputs containing U+FFFF.
+        for (int i = 0; i < str.length(); i++) {
+            char character = str.charAt(i);
             if (character == '\"') {
                 result.append("\\\"");
             } else if (character == '\\') {
@@ -329,7 +341,6 @@ public class FunctionCallExpr extends Expr {
             } else {
                 result.append(character);
             }
-            character = iterator.next();
         }
         return result.toString();
     }

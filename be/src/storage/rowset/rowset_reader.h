@@ -57,6 +57,14 @@ public:
     virtual Status get_segment_iterators(RowsetReaderContext* read_context,
                                          std::vector<RowwiseIteratorUPtr>* out_iters,
                                          bool use_cache = false) = 0;
+    // Iterators over all rows of this rowset that each return rows in key order, backward for a
+    // descending read: one per segment when the segments overlap on keys, so their key ranges may
+    // overlap and need merging, otherwise one that reads the segments one after another.
+    virtual Status get_key_ordered_iterators(RowsetReaderContext* read_context,
+                                             std::vector<RowwiseIteratorUPtr>* iterators) {
+        return Status::NotSupported(
+                "get_key_ordered_iterators is not supported by this rowset reader");
+    }
     virtual void reset_read_options() = 0;
 
     virtual Status next_batch(Block* block) = 0;
@@ -80,9 +88,6 @@ public:
     virtual RowsetTypePB type() const = 0;
 
     virtual int64_t newest_write_timestamp() = 0;
-    virtual Status current_block_row_locations(std::vector<RowLocation>* locations) {
-        return Status::NotSupported("to be implemented");
-    }
 
     virtual void update_profile(RuntimeProfile* profile) = 0;
 

@@ -31,6 +31,7 @@
 #include "common/config.h"
 #include "common/status.h"
 #include "core/custom_allocator.h"
+#include "cpp/sync_point.h"
 #include "runtime/exec_env.h"
 #include "runtime/file_scan_profile.h"
 #include "runtime/runtime_profile.h"
@@ -406,12 +407,19 @@ void PrefetchBuffer::reset_offset(size_t offset) {
         if (!_prefetched.wait_for(
                     lck, std::chrono::milliseconds(config::buffered_reader_read_timeout_ms),
                     [this]() { return _buffer_status != BufferStatus::PENDING; })) {
-            _prefetch_status = Status::TimedOut("time out when reset prefetch buffer");
+            _prefetch_status.update(Status::TimedOut("time out when reset prefetch buffer"));
             return;
         }
         if (UNLIKELY(_buffer_status == BufferStatus::CLOSED)) {
             _prefetched.notify_all();
             return;
+        }
+        _merge_file_cache_stats();
+        // Snapshot on the consumer thread, not concurrently with scanner counter updates.
+        // Cached readers get per-buffer counters; uncached readers keep a null stats pointer.
+        _prefetch_io_ctx = *_io_ctx;
+        if (_io_ctx->file_cache_stats != nullptr) {
+            _prefetch_io_ctx.file_cache_stats = &_file_cache_stats;
         }
         _buffer_status = BufferStatus::RESET;
         _offset = offset;
@@ -430,8 +438,17 @@ void PrefetchBuffer::reset_offset(size_t offset) {
     if (_buf.empty()) {
         _buf.resize(_size);
     }
-    _prefetch_status = ExecEnv::GetInstance()->buffered_reader_prefetch_thread_pool()->submit_func(
-            [buffer_ptr = shared_from_this()]() { buffer_ptr->prefetch_buffer(); });
+    auto submit_status =
+            ExecEnv::GetInstance()->buffered_reader_prefetch_thread_pool()->submit_func(
+                    [buffer_ptr = shared_from_this()]() { buffer_ptr->prefetch_buffer(); });
+    TEST_SYNC_POINT_CALLBACK("PrefetchBuffer::after_submit", nullptr);
+    // A worker may fail before submit_func returns OK. Publish only failures, and wake a
+    // reader if submission failed: no worker will mark the buffer PREFETCHED in that case.
+    if (!submit_status.ok()) {
+        std::lock_guard lck {_lock};
+        _prefetch_status.update(submit_status);
+        _prefetched.notify_all();
+    }
 }
 
 // only this function would run concurrently in another thread
@@ -444,7 +461,7 @@ void PrefetchBuffer::prefetch_buffer() {
                         return _buffer_status == BufferStatus::RESET ||
                                _buffer_status == BufferStatus::CLOSED;
                     })) {
-            _prefetch_status = Status::TimedOut("time out when invoking prefetch buffer");
+            _prefetch_status.update(Status::TimedOut("time out when invoking prefetch buffer"));
             return;
         }
         // in case buffer is already closed
@@ -470,7 +487,7 @@ void PrefetchBuffer::prefetch_buffer() {
 
     {
         SCOPED_RAW_TIMER(&_statis.read_time);
-        s = _reader->read_at(_offset, Slice {_buf.data(), buf_size}, &_len, _io_ctx);
+        s = _reader->read_at(_offset, Slice {_buf.data(), buf_size}, &_len, &_prefetch_io_ctx);
     }
     if (UNLIKELY(s.ok() && buf_size != _len)) {
         // This indicates that the data size returned by S3 object storage is smaller than what we requested,
@@ -487,7 +504,7 @@ void PrefetchBuffer::prefetch_buffer() {
     if (!_prefetched.wait_for(lck,
                               std::chrono::milliseconds(config::buffered_reader_read_timeout_ms),
                               [this]() { return _buffer_status == BufferStatus::PENDING; })) {
-        _prefetch_status = Status::TimedOut("time out when invoking prefetch buffer");
+        _prefetch_status.update(Status::TimedOut("time out when invoking prefetch buffer"));
         return;
     }
     if (!s.ok() && _offset < _reader->size()) {
@@ -495,8 +512,9 @@ void PrefetchBuffer::prefetch_buffer() {
         // which would result in the status being missed
         LOG_WARNING("prefetch path {} failed, offset {}, error {}", _reader->path().native(),
                     _offset, s.to_string());
-        _prefetch_status = std::move(s);
+        _prefetch_status.update(s);
     }
+    _has_unmerged_cache_stats = _prefetch_io_ctx.file_cache_stats != nullptr;
     _buffer_status = BufferStatus::PREFETCHED;
     _prefetched.notify_all();
     // eof would come up with len == 0, it would be handled by read_buffer
@@ -574,16 +592,20 @@ Status PrefetchBuffer::read_buffer(size_t off, const char* out, size_t buf_len,
                     lck, std::chrono::milliseconds(config::buffered_reader_read_timeout_ms),
                     [this]() {
                         return _buffer_status == BufferStatus::PREFETCHED ||
-                               _buffer_status == BufferStatus::CLOSED;
+                               _buffer_status == BufferStatus::CLOSED || !_prefetch_status.ok();
                     })) {
-            _prefetch_status = Status::TimedOut("time out when read prefetch buffer");
-            return _prefetch_status;
+            _prefetch_status.update(Status::TimedOut("time out when read prefetch buffer"));
+            return _prefetch_status.status();
         }
         if (UNLIKELY(BufferStatus::CLOSED == _buffer_status)) {
             return Status::OK();
         }
+        // Submission can fail without a worker ever reaching PREFETCHED.
+        if (!_prefetch_status.ok()) {
+            return _prefetch_status.status();
+        }
+        _merge_file_cache_stats();
     }
-    RETURN_IF_ERROR(_prefetch_status);
     // there is only parquet would do not sequence read
     // it would read the end of the file first
     if (UNLIKELY(!contains(off))) {
@@ -600,6 +622,9 @@ Status PrefetchBuffer::read_buffer(size_t off, const char* out, size_t buf_len,
         size_t read_len = std::min({buf_len, _offset + _size - off, _offset + _len - off});
         {
             SCOPED_RAW_TIMER(&_statis.copy_time);
+            // A copy can take less than one tick of the clock (1 us on macOS); tests pause here to
+            // check that its time is counted.
+            TEST_SYNC_POINT("PrefetchBuffer::read_buffer:copy");
             memcpy((void*)out, _buf.data() + (off - _offset), read_len);
         }
         *bytes_read = read_len;
@@ -612,15 +637,23 @@ Status PrefetchBuffer::read_buffer(size_t off, const char* out, size_t buf_len,
     return Status::OK();
 }
 
+void PrefetchBuffer::_merge_file_cache_stats() {
+    // Called only by the consumer with _lock held and no pending read. A buffer may be
+    // consumed in several slices; publish each completed request exactly once.
+    if (_has_unmerged_cache_stats) {
+        _io_ctx->file_cache_stats->merge_from(_file_cache_stats);
+        _file_cache_stats = {};
+        _has_unmerged_cache_stats = false;
+    }
+}
+
 void PrefetchBuffer::close() {
     std::unique_lock lck {_lock};
-    // in case _reader still tries to write to the buf after we close the buffer
-    if (!_prefetched.wait_for(lck,
-                              std::chrono::milliseconds(config::buffered_reader_read_timeout_ms),
-                              [this]() { return _buffer_status != BufferStatus::PENDING; })) {
-        _prefetch_status = Status::TimedOut("time out when close prefetch buffer");
-        return;
-    }
+    // A foreground read timeout does not cancel the underlying I/O. Wait for it to finish
+    // before releasing scanner-owned IOContext pointees, including cache statistics and
+    // the cache-write limiter. Queued tasks observe CLOSED and do not start another read.
+    _prefetched.wait(lck, [this]() { return _buffer_status != BufferStatus::PENDING; });
+    _merge_file_cache_stats();
     _buffer_status = BufferStatus::CLOSED;
     _prefetched.notify_all();
     // Explicitly release the backing buffer here, in the calling (query) thread which has a
@@ -647,14 +680,14 @@ PrefetchBufferedReader::PrefetchBufferedReader(RuntimeProfile* profile, io::File
     }
     _io_ctx = _io_ctx_holder.get();
     if (buffer_size == -1L) {
-        buffer_size = config::remote_storage_read_buffer_mb * 1024 * 1024;
+        buffer_size = int64_t {config::remote_storage_read_buffer_mb} * 1024 * 1024;
     }
     _size = _reader->size();
-    _whole_pre_buffer_size = buffer_size;
+    // Use the allocated capacity as the ring modulus. For example, 6 MiB allocates
+    // one 4 MiB buffer, so offset 4 MiB must wrap to slot 0, not index a missing slot 1.
+    const int64_t buffer_num = std::max<int64_t>(1, buffer_size / s_max_pre_buffer_size);
+    _whole_pre_buffer_size = buffer_num * s_max_pre_buffer_size;
     _file_range.end_offset = std::min(_file_range.end_offset, _size);
-    int buffer_num = buffer_size > s_max_pre_buffer_size
-                             ? cast_set<int>(buffer_size) / cast_set<int>(s_max_pre_buffer_size)
-                             : 1;
     std::function<void(PrefetchBuffer&)> sync_buffer = nullptr;
     if (profile != nullptr) {
         const char* prefetch_buffered_reader = "PrefetchBufferedReader";
@@ -877,18 +910,18 @@ Result<io::FileReaderSPtr> DelegateReader::create_file_reader(
                                            profile)
             .transform([&](auto&& reader) -> io::FileReaderSPtr {
                 if (reader->size() < config::in_memory_file_size &&
-                    typeid_cast<io::S3FileReader*>(reader.get())) {
+                    typeid_cast<io::ObjStorageFileReader*>(reader.get())) {
                     return std::make_shared<InMemoryFileReader>(std::move(reader));
                 }
 
                 if (access_mode == AccessMode::SEQUENTIAL) {
                     bool is_thread_safe = false;
-                    if (typeid_cast<io::S3FileReader*>(reader.get())) {
+                    if (typeid_cast<io::ObjStorageFileReader*>(reader.get())) {
                         is_thread_safe = true;
                     } else if (auto* cached_reader =
                                        typeid_cast<io::CachedRemoteFileReader*>(reader.get());
-                               cached_reader &&
-                               typeid_cast<io::S3FileReader*>(cached_reader->get_remote_reader())) {
+                               cached_reader && typeid_cast<io::ObjStorageFileReader*>(
+                                                        cached_reader->get_remote_reader())) {
                         is_thread_safe = true;
                     }
                     if (is_thread_safe) {

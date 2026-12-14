@@ -43,6 +43,7 @@ import org.apache.doris.catalog.IndexToThriftConvertor;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.ListPartitionItem;
 import org.apache.doris.catalog.MaterializedIndex;
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.Partition;
@@ -53,7 +54,6 @@ import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.Replica;
-import org.apache.doris.catalog.RowBinlogTableWrapper;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.cloud.catalog.CloudReplica;
 import org.apache.doris.cloud.qe.ComputeGroupException;
@@ -81,7 +81,9 @@ import org.apache.doris.resource.BackendSelectionManager;
 import org.apache.doris.resource.Tag;
 import org.apache.doris.resource.computegroup.ComputeGroup;
 import org.apache.doris.system.Backend;
-import org.apache.doris.thrift.TBinlogScanType;
+import org.apache.doris.thrift.TChangelogReadColumnMappings;
+import org.apache.doris.thrift.TChangelogReadColumnPair;
+import org.apache.doris.thrift.TChangelogScanType;
 import org.apache.doris.thrift.TColumn;
 import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TExpr;
@@ -188,7 +190,11 @@ public class OlapScanNode extends ScanNode {
     private String tableNameInPlan = null;
     private long totalTabletsNum = 0;
     private long selectedIndexId = -1;
+    // Fragment serialization may follow a DDL. Capture physical columns and final slot mappings together.
+    private ScanSchema plannedChangelogSchema;
     private Collection<Long> selectedPartitionIds = Lists.newArrayList();
+
+    private final Map<Long, Long> sqlCachePartitionVersions = Maps.newHashMap();
     private Map<Long, String> selectedPartitionNames = Collections.emptyMap();
     // Partition boundaries must come from the same planning snapshot as runtime-filter
     // partition monotonicity. Thrift serialization can happen after query queueing, when
@@ -479,6 +485,7 @@ public class OlapScanNode extends ScanNode {
             final List<Tablet> tablets = selectedTable.getTablets();
             Long visibleVersion = visibleVersionMap.get(partitionId);
             assert visibleVersion != null : "the acquried version is not exists in the visible version map";
+            sqlCachePartitionVersions.put(partitionId, visibleVersion);
             String visibleVersionStr = String.valueOf(visibleVersion);
             for (Tablet tablet : tablets) {
                 TScanRangeLocations locations = locationsMap.get(tablet.getId());
@@ -494,6 +501,10 @@ public class OlapScanNode extends ScanNode {
 
     public Long getTabletSingleReplicaSize(Long tabletId) {
         return tabletBytes.get(tabletId);
+    }
+
+    public Map<Long, Long> getSqlCachePartitionVersions() {
+        return sqlCachePartitionVersions;
     }
 
     public long getMaxVersion() {
@@ -515,6 +526,7 @@ public class OlapScanNode extends ScanNode {
         }
         // for non-cloud mode. for cloud mode see `updateScanRangeVersions`
         maxVersion = Math.max(maxVersion, visibleVersion);
+        sqlCachePartitionVersions.put(partition.getId(), visibleVersion);
 
         int useFixReplica = -1;
         boolean skipMissingVersion = false;
@@ -578,8 +590,8 @@ public class OlapScanNode extends ScanNode {
             paloRange.setVersionHash("");
             paloRange.setTabletId(tabletId);
             if (olapTable instanceof OlapTableWrapper) {
-                TBinlogScanType binlogScanType =
-                        parseBinlogScanType(scanParams, ((OlapTableWrapper) olapTable).getOriginTable());
+                TChangelogScanType changelogScanType =
+                        parseChangelogScanType(scanParams, ((OlapTableWrapper) olapTable).getOriginTable());
                 Pair<Long, Long> update = getPartitionOffset(partition.getId());
                 if (update != null) {
                     // push down tso range as half-open [startTso, endTso) bounds
@@ -595,8 +607,8 @@ public class OlapScanNode extends ScanNode {
                         paloRange.setEndTso(endTso);
                     }
                 }
-                if (binlogScanType != TBinlogScanType.NONE) {
-                    paloRange.setBinlogScanType(binlogScanType);
+                if (changelogScanType != TChangelogScanType.NONE) {
+                    paloRange.setChangelogScanType(changelogScanType);
                 }
             }
 
@@ -1154,9 +1166,8 @@ public class OlapScanNode extends ScanNode {
         return scanRangeLocations;
     }
 
-    @VisibleForTesting
-    static boolean shouldFilterReplicaByResourceTag(boolean isInvalidComputeGroup, boolean isNotCloudComputeGroup,
-            ComputeGroup computeGroup, String beTagName) {
+    public static boolean shouldFilterReplicaByResourceTag(boolean isInvalidComputeGroup,
+            boolean isNotCloudComputeGroup, ComputeGroup computeGroup, String beTagName) {
         return isInvalidComputeGroup
                 || (Config.enable_resource_tag_location_check
                         && isNotCloudComputeGroup && !computeGroup.containsBackend(beTagName));
@@ -1287,6 +1298,10 @@ public class OlapScanNode extends ScanNode {
         if (scoreSortLimit != -1) {
             output.append(prefix).append("SCORE SORT LIMIT: ").append(scoreSortLimit).append("\n");
         }
+        if (scoreRangeInfo != null) {
+            // The pushed score predicate is no longer among the scan conjuncts.
+            output.append(prefix).append("SCORE RANGE: ").append(scoreRangeInfo.toSql()).append("\n");
+        }
 
         if (annSortInfo != null) {
             output.append(prefix).append("ANN SORT INFO:\n");
@@ -1393,20 +1408,25 @@ public class OlapScanNode extends ScanNode {
         }
     }
 
-    @Override
-    protected void toThrift(TPlanNode msg) {
-        List<String> keyColumnNames = new ArrayList<String>();
-        List<TPrimitiveType> keyColumnTypes = new ArrayList<TPrimitiveType>();
-        List<TColumn> columnsDesc = new ArrayList<TColumn>();
-        List<TOlapTableIndex> indexDesc = Lists.newArrayList();
+    private static final class ScanSchema {
+        private final List<String> keyColumnNames = new ArrayList<>();
+        private final List<TPrimitiveType> keyColumnTypes = new ArrayList<>();
+        private final List<TColumn> columnsDesc = new ArrayList<>();
+        private final List<TOlapTableIndex> indexDesc = new ArrayList<>();
+        private TChangelogReadColumnMappings changelogMappings;
+        private int schemaVersion;
+    }
+
+    private ScanSchema buildScanSchema() {
+        ScanSchema schema = new ScanSchema();
         if (isTopnLazyMaterialize) {
             Set<String> materializedColumnNames = topnLazyMaterializeOutputColumns.stream()
                     .map(Column::getName).collect(Collectors.toSet());
-            olapTable.getColumnDesc(selectedIndexId, columnsDesc, keyColumnNames, keyColumnTypes,
+            olapTable.getColumnDesc(selectedIndexId, schema.columnsDesc, schema.keyColumnNames, schema.keyColumnTypes,
                     materializedColumnNames);
-            columnsDesc.add(ColumnToThrift.toThrift(globalRowIdColumn));
+            schema.columnsDesc.add(ColumnToThrift.toThrift(globalRowIdColumn));
         } else {
-            olapTable.getColumnDesc(selectedIndexId, columnsDesc, keyColumnNames, keyColumnTypes);
+            olapTable.getColumnDesc(selectedIndexId, schema.columnsDesc, schema.keyColumnNames, schema.keyColumnTypes);
         }
 
         // Add virtual column to ColumnsDesc so that backend could
@@ -1414,28 +1434,43 @@ public class OlapScanNode extends ScanNode {
         for (SlotDescriptor slot : desc.getSlots()) {
             if (slot.getVirtualColumn() != null) {
                 TColumn tColumn = ColumnToThrift.toThrift(slot.getColumn());
-                columnsDesc.add(tColumn);
+                schema.columnsDesc.add(tColumn);
             }
         }
 
         for (Index index : olapTable.getIndexes()) {
             TOlapTableIndex tIndex = IndexToThriftConvertor.toThrift(index, olapTable.getBaseSchema());
-            indexDesc.add(tIndex);
+            schema.indexDesc.add(tIndex);
         }
 
-        msg.node_type = TPlanNodeType.OLAP_SCAN_NODE;
         if (olapTable.getBaseSchema().stream().anyMatch(Column::isClusterKey)) {
-            keyColumnNames.clear();
-            keyColumnTypes.clear();
+            schema.keyColumnNames.clear();
+            schema.keyColumnTypes.clear();
         }
-        msg.olap_scan_node = new TOlapScanNode(desc.getId().asInt(), keyColumnNames, keyColumnTypes, isPreAggregation);
-        msg.olap_scan_node.setColumnsDesc(columnsDesc);
-        msg.olap_scan_node.setIndexesDesc(indexDesc);
-        if (olapTable instanceof RowBinlogTableWrapper) {
-            msg.olap_scan_node.setReadRowBinlog(true);
+        if (olapTable instanceof OlapChangelogTableWrapper) {
+            schema.changelogMappings = buildChangelogReadColumnMappings();
         }
         if (selectedIndexId != -1) {
-            msg.olap_scan_node.setSchemaVersion(olapTable.getIndexSchemaVersion(selectedIndexId));
+            schema.schemaVersion = olapTable.getIndexSchemaVersion(selectedIndexId);
+        }
+        return schema;
+    }
+
+    @Override
+    protected void toThrift(TPlanNode msg) {
+        ScanSchema schema = olapTable instanceof OlapChangelogTableWrapper
+                ? plannedChangelogSchema : buildScanSchema();
+        msg.node_type = TPlanNodeType.OLAP_SCAN_NODE;
+        msg.olap_scan_node = new TOlapScanNode(desc.getId().asInt(), schema.keyColumnNames,
+                schema.keyColumnTypes, isPreAggregation);
+        msg.olap_scan_node.setColumnsDesc(schema.columnsDesc);
+        msg.olap_scan_node.setIndexesDesc(schema.indexDesc);
+        if (schema.changelogMappings != null) {
+            msg.olap_scan_node.setReadChangelog(true);
+            msg.olap_scan_node.setChangelogColumnMappings(schema.changelogMappings);
+        }
+        if (selectedIndexId != -1) {
+            msg.olap_scan_node.setSchemaVersion(schema.schemaVersion);
         }
         if (null != sortColumn) {
             msg.olap_scan_node.setSortColumn(sortColumn);
@@ -1512,9 +1547,9 @@ public class OlapScanNode extends ScanNode {
 
         msg.olap_scan_node.setDistributeColumnIds(new ArrayList<>(distributionColumnIds));
 
-        if (parseBinlogScanType(scanParams, olapTable) != TBinlogScanType.NONE
-                || (selectedIndexId != -1 && olapTable.getIndexMetaByIndexId(selectedIndexId).isRowBinlogIndex())) {
-            msg.olap_scan_node.setReadRowBinlog(true);
+        if (parseChangelogScanType(scanParams, olapTable) != TChangelogScanType.NONE
+                || (selectedIndexId != -1 && olapTable.getIndexMetaByIndexId(selectedIndexId).isChangelogIndex())) {
+            msg.olap_scan_node.setReadChangelog(true);
         }
 
         // Populate partition boundaries for BE-side runtime filter partition pruning.
@@ -1528,6 +1563,7 @@ public class OlapScanNode extends ScanNode {
         if (hasRfDrivingBucketPruning()) {
             setRuntimeFilterBucketPruneParameters();
         }
+        setScanKeyBucketPruneParameters(msg.olap_scan_node);
         super.toThrift(msg);
     }
 
@@ -1585,6 +1621,35 @@ public class OlapScanNode extends ScanNode {
             }
         }
         return false;
+    }
+
+    @VisibleForTesting
+    synchronized void setScanKeyBucketPruneParameters(TOlapScanNode node) {
+        ConnectContext context = ConnectContext.get();
+        if (context == null || !context.getSessionVariable().enableScanKeyBucketPrune
+                || isPointQuery() || tableSample != null || scanParams != null
+                || olapTable instanceof OlapTableWrapper
+                || selectedIndexId != olapTable.getBaseIndexId()
+                || olapTable.getPartitionInfo().getType() != PartitionType.UNPARTITIONED
+                || !(olapTable.getDefaultDistributionInfo() instanceof HashDistributionInfo)
+                || olapTable.getBaseSchema().stream().anyMatch(Column::isClusterKey)) {
+            return;
+        }
+        List<Column> keys = olapTable.getKeyColumnsByIndexId(selectedIndexId);
+        List<Column> distributionColumns =
+                ((HashDistributionInfo) olapTable.getDefaultDistributionInfo()).getDistributionColumns();
+        if (keys.size() != 1 || distributionColumns.size() != 1
+                || !keys.get(0).equals(distributionColumns.get(0))
+                || !keys.get(0).getType().isVarchar() || keys.get(0).isAllowNull()) {
+            return;
+        }
+        setRuntimeFilterBucketPruneParameters();
+        // Missing metadata can deliberately disable attachment (e.g. the debug point).
+        // Do not attest eligibility unless every range has its full bucket ordinal/count.
+        if (scanRangeLocations.stream().allMatch(locations ->
+                locations.getScanRange().getPaloScanRange().isSetBucketNum())) {
+            node.setEnableScanKeyBucketPrune(true);
+        }
     }
 
     @VisibleForTesting
@@ -1892,6 +1957,9 @@ public class OlapScanNode extends ScanNode {
                 slot.setColumn(column);
             }
         }
+        if (olapTable instanceof OlapChangelogTableWrapper) {
+            plannedChangelogSchema = buildScanSchema();
+        }
     }
 
     private void computeStatsForNereids() {
@@ -1988,23 +2056,49 @@ public class OlapScanNode extends ScanNode {
         throw new ParseException("Invalid timestamp:" + ts);
     }
 
-    public static TBinlogScanType parseBinlogScanType(TableScanParams scanParams, OlapTable olapTable)
+    private TChangelogReadColumnMappings buildChangelogReadColumnMappings() {
+        OlapChangelogTableWrapper wrapper = (OlapChangelogTableWrapper) olapTable;
+        TChangelogScanType scanType = parseChangelogScanType(scanParams, wrapper.getOriginTable());
+        List<TChangelogReadColumnPair> pairs = new ArrayList<>();
+        if (scanType == TChangelogScanType.DETAIL || scanType == TChangelogScanType.MIN_DELTA) {
+            Map<Integer, SlotDescriptor> slotsByUid = desc.getSlots().stream()
+                    .filter(slot -> slot.getColumn() != null)
+                    .collect(Collectors.toMap(slot -> slot.getColumn().getUniqueId(), slot -> slot));
+            for (Pair<Column, Column> columns : wrapper.getChangelogReadColumnPairs()) {
+                SlotDescriptor current = slotsByUid.get(columns.first.getUniqueId());
+                SlotDescriptor before = slotsByUid.get(columns.second.getUniqueId());
+                if (scanType == TChangelogScanType.MIN_DELTA || current != null || before != null) {
+                    Preconditions.checkState(current != null && before != null,
+                            "Incomplete changelog pair in final scan tuple: %s", columns.first.getName());
+                    TChangelogReadColumnPair pair = new TChangelogReadColumnPair();
+                    pair.setCurrentSlotId(current.getId().asInt());
+                    pair.setBeforeSlotId(before.getId().asInt());
+                    pairs.add(pair);
+                }
+            }
+        }
+        TChangelogReadColumnMappings mappings = new TChangelogReadColumnMappings();
+        mappings.setPairs(pairs);
+        return mappings;
+    }
+
+    public static TChangelogScanType parseChangelogScanType(TableScanParams scanParams, OlapTable olapTable)
             throws ParseException {
         if (scanParams == null) {
-            return TBinlogScanType.NONE;
+            return TChangelogScanType.NONE;
         }
-        TBinlogScanType scanType = TBinlogScanType.MIN_DELTA;
+        TChangelogScanType scanType = TChangelogScanType.MIN_DELTA;
         if (olapTable.getKeysType() == KeysType.DUP_KEYS) {
-            scanType = TBinlogScanType.APPEND_ONLY;
+            scanType = TChangelogScanType.APPEND_ONLY;
         }
         if (scanParams.getMapParams().containsKey(OlapScanNode.OLAP_INCREMENT_TYPE)) {
             String info = scanParams.getMapParams().get(OlapScanNode.OLAP_INCREMENT_TYPE).toUpperCase();
             if ("APPEND_ONLY".equals(info) || olapTable.getKeysType() == KeysType.DUP_KEYS) {
-                scanType = TBinlogScanType.APPEND_ONLY;
+                scanType = TChangelogScanType.APPEND_ONLY;
             } else if ("MIN_DELTA".equals(info)) {
-                scanType = TBinlogScanType.MIN_DELTA;
+                scanType = TChangelogScanType.MIN_DELTA;
             } else if ("DETAIL".equals(info)) {
-                scanType = TBinlogScanType.DETAIL;
+                scanType = TChangelogScanType.DETAIL;
             } else {
                 throw new ParseException("Unsupported increment type in incr query: " + info);
             }

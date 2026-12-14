@@ -31,12 +31,16 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
+import java.sql.Statement;
+import java.sql.Timestamp;
 import java.sql.Types;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.temporal.ChronoField;
 import java.util.List;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 /**
@@ -109,6 +113,10 @@ public class MySQLTypeHandler extends DefaultTypeHandler {
             case VARCHAR:
             case ARRAY:
                 return rs.getObject(columnIndex, String.class);
+            case UUID:
+                // Both MariaDB and remote Doris expose canonical text through the MySQL protocol.
+                String uuid = rs.getString(columnIndex);
+                return uuid == null ? null : UUID.fromString(uuid);
             case STRING: {
                 int jdbcType = metadata.getColumnType(columnIndex);
                 // MySQL TIME type needs getString() to handle >24h values.
@@ -124,8 +132,23 @@ public class MySQLTypeHandler extends DefaultTypeHandler {
                 byte[] data = rs.getBytes(columnIndex);
                 return rs.wasNull() ? null : data;
             }
-            case TIMESTAMPTZ:
-                return rs.getObject(columnIndex, LocalDateTime.class);
+            case TIMESTAMPTZ: {
+                if (usesMySqlTimestampProtocol()) {
+                    // The SQL session is UTC, but older drivers retain a cached server zone and
+                    // can shift or truncate getTimestamp()/getObject(LocalDateTime.class) results.
+                    String value = rs.getString(columnIndex);
+                    if (value != null && value.startsWith("0000-00-00 ")) {
+                        // The text projection bypasses zeroDateTimeBehavior. The date decoder honors
+                        // it even with Connector/J 5.1 binary-protocol VARCHAR timestamps, where the
+                        // timestamp decoder incorrectly normalizes zero fields into a nonzero year.
+                        java.sql.Date date = rs.getDate(columnIndex);
+                        return date == null ? null : date.toLocalDate().atStartOfDay();
+                    }
+                    return value == null ? null : LocalDateTime.parse(value.replace(' ', 'T'));
+                }
+                Timestamp value = rs.getTimestamp(columnIndex);
+                return value == null ? null : LocalDateTime.ofInstant(value.toInstant(), ZoneOffset.UTC);
+            }
             default:
                 throw new IllegalArgumentException("Unsupported column type: " + type.getType());
         }
@@ -190,22 +213,38 @@ public class MySQLTypeHandler extends DefaultTypeHandler {
     }
 
     @Override
-    public PreparedStatement initializeStatement(Connection conn, String sql,
-                                                 int fetchSize) throws SQLException {
-        conn.setAutoCommit(false);
-        PreparedStatement stmt = conn.prepareStatement(sql,
-                ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
-        // MySQL: Integer.MIN_VALUE signals streaming results to avoid OOM
-        stmt.setFetchSize(Integer.MIN_VALUE);
-        return stmt;
+    public void setUuid(PreparedStatement statement, int index, UUID value) throws SQLException {
+        // MySQL drivers do not share a native UUID bind type; canonical text works for both sources.
+        statement.setString(index, value.toString());
     }
 
     @Override
-    public void abortReadConnection(Connection conn, ResultSet rs) throws SQLException {
+    public void setUuidNull(PreparedStatement statement, int index) throws SQLException {
+        statement.setNull(index, Types.VARCHAR);
+    }
+
+    @Override
+    public PreparedStatement initializeStatement(Connection conn, String sql,
+                                                 int fetchSize) throws SQLException {
+        initializeWriteConnection(conn);
+        conn.setAutoCommit(false);
+        // MariaDB rejects MySQL's negative streaming sentinel; a positive batch size streams its rows.
+        // Resolve the driver before allocating a statement so metadata failure cannot leak it.
+        int streamingFetchSize = "MariaDB Connector/J".equals(conn.getMetaData().getDriverName())
+                ? fetchSize : Integer.MIN_VALUE;
+        PreparedStatement stmt = conn.prepareStatement(sql,
+                ResultSet.TYPE_FORWARD_ONLY, ResultSet.CONCUR_READ_ONLY);
+        return JdbcCleanup.setFetchSizeOrClose(stmt, streamingFetchSize);
+    }
+
+    @Override
+    public boolean abortReadConnection(Connection conn, ResultSet rs) throws SQLException {
         if (rs != null && !rs.isAfterLast()) {
             // Abort connection to avoid draining all remaining results
             conn.abort(MoreExecutors.directExecutor());
+            return true;
         }
+        return false;
     }
 
     @Override
@@ -278,6 +317,10 @@ public class MySQLTypeHandler extends DefaultTypeHandler {
         } else if (childTypeEnum == ColumnType.Type.ARRAY) {
             ColumnType nestedChildType = columnType.getChildTypes().get(0);
             List<?> rawList = gson.fromJson(jsonStr, List.class);
+            // A nested SQL NULL is JSON null, not a list to enumerate during recursive decoding.
+            if (rawList == null) {
+                return null;
+            }
             return rawList.stream()
                     .map(element -> {
                         String elementJson = gson.toJson(element);
@@ -322,6 +365,8 @@ public class MySQLTypeHandler extends DefaultTypeHandler {
             case DATETIME:
             case DATETIMEV2:
                 return new TypeToken<List<LocalDateTime>>() { }.getType();
+            case UUID:
+                return new TypeToken<List<UUID>>() { }.getType();
             case CHAR:
             case VARCHAR:
             case STRING:
@@ -334,4 +379,31 @@ public class MySQLTypeHandler extends DefaultTypeHandler {
                 throw new IllegalArgumentException("Unsupported array child type: " + type.getType());
         }
     }
+
+    @Override
+    public void setTimestampTz(java.sql.PreparedStatement statement, int parameterIndex, LocalDateTime value)
+            throws SQLException {
+        if (usesMySqlTimestampProtocol()) {
+            // Connector/J 5.x can ignore Calendar during timestamp conversion. Bind the UTC
+            // session's civil fields directly so neither driver nor JVM applies another offset.
+            statement.setString(parameterIndex, value.toString().replace('T', ' '));
+        } else {
+            statement.setObject(parameterIndex, java.sql.Timestamp.from(value.toInstant(ZoneOffset.UTC)));
+        }
+    }
+
+    private boolean usesMySqlTimestampProtocol() {
+        return "MYSQL".equals(tableType) || "OCEANBASE".equals(tableType);
+    }
+
+    @Override
+    public void initializeWriteConnection(Connection connection) throws SQLException {
+        if (usesMySqlTimestampProtocol()) {
+            // Reset every pool checkout: TIMESTAMP travels as session-local fields on the wire.
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("SET SESSION time_zone = '+00:00'");
+            }
+        }
+    }
+
 }

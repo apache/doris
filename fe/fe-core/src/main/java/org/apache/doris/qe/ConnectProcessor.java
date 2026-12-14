@@ -35,6 +35,7 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.analysis.UuidLiteral;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.NameSpaceContext;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.qe.ComputeGroupException;
@@ -42,7 +43,9 @@ import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ConnectionException;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.NotImplementedException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
@@ -54,6 +57,7 @@ import org.apache.doris.datasource.SessionContext;
 import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.MysqlServerStatusFlag;
+import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.SqlCacheContext;
 import org.apache.doris.nereids.SqlCacheContext.CacheKeyType;
@@ -64,6 +68,7 @@ import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.parser.SqlDialectHelper;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
+import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSqlCache;
@@ -92,11 +97,13 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.UUID;
+import java.util.function.UnaryOperator;
 
 /**
  * Process one connection, the life cycle is the same as connection
@@ -156,11 +163,14 @@ public abstract class ConnectProcessor {
     }
 
     protected void handleStmtResetById(int stmtId) {
-        if (ctx.getPreparedStementContext(String.valueOf(stmtId)) == null) {
+        PreparedStatementContext prepared = ctx.getPreparedStementContext(String.valueOf(stmtId));
+        if (prepared == null) {
             ctx.getState().setError(ErrorCode.ERR_UNKNOWN_STMT_HANDLER,
                     String.format("Unknown prepared statement handler (%s) given to mysqld_stmt_reset", stmtId));
             return;
         }
+        prepared.clearLongData();
+        prepared.setEmptyCursorOpen(false);
         ctx.getState().setOk();
     }
 
@@ -180,10 +190,20 @@ public abstract class ConnectProcessor {
 
     protected void auditAfterExec(String origStmt, StatementBase parsedStmt,
             Data.PQueryStatistics statistics, boolean printFuzzyVariables) {
+        auditAfterExec(origStmt, parsedStmt, statistics, printFuzzyVariables, null, null);
+    }
+
+    protected void auditAfterExec(String origStmt, StatementBase parsedStmt, Data.PQueryStatistics statistics,
+            boolean printFuzzyVariables, String sqlHash, UnaryOperator<String> auditSqlRedactor) {
         if (Config.enable_bdbje_debug_mode) {
             return;
         }
-        AuditLogHelper.logAuditLog(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables);
+        if (sqlHash == null && auditSqlRedactor == null) {
+            AuditLogHelper.logAuditLog(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables);
+        } else {
+            AuditLogHelper.logAuditLog(ctx, origStmt, parsedStmt, statistics, printFuzzyVariables,
+                    auditSqlRedactor, sqlHash);
+        }
     }
 
     /**
@@ -457,26 +477,44 @@ public abstract class ConnectProcessor {
             SessionVariable sessionVariable) throws ConnectionException {
         try {
             return new NereidsParser().parseSQL(convertedStmt, sessionVariable);
-        } catch (NotSupportedException | SyntaxParseException e) {
-            List<StatementBase> stmts = tryRetryOriginalSql(originStmt, convertedStmt, sessionVariable);
-            if (stmts == null) {
-                handleQueryException(e, convertedStmt, null, null);
-                return null;
-            }
-            return stmts;
         } catch (Exception e) {
-            if (LOG.isDebugEnabled()) {
-                LOG.debug("Nereids parse sql failed. Reason: {}. Statement: \"{}\".",
-                        e.getMessage(), convertedStmt, e);
-            }
-            Throwable exception = new AnalysisException(e.getMessage(), e);
-            List<StatementBase> stmts = tryRetryOriginalSql(originStmt, convertedStmt, sessionVariable);
-            if (stmts == null) {
-                handleQueryException(exception, originStmt, null, null);
+            if (VariableMgr.isAuditPolicyRejection(e)) {
+                handleAuditPolicyParseRejection(e, convertedStmt, sessionVariable);
                 return null;
             }
-            return stmts;
+            List<StatementBase> stmts;
+            try {
+                stmts = tryRetryOriginalSql(originStmt, convertedStmt, sessionVariable);
+            } catch (RuntimeException auditRejection) {
+                handleAuditPolicyParseRejection(auditRejection, originStmt, sessionVariable);
+                return null;
+            }
+            if (stmts != null) {
+                return stmts;
+            }
+            if (e instanceof NotSupportedException || e instanceof SyntaxParseException) {
+                handleQueryException(e, convertedStmt, null, null);
+            } else {
+                if (LOG.isDebugEnabled()) {
+                    LOG.debug("Nereids parse sql failed. Reason: {}. Statement: \"{}\".",
+                            e.getMessage(), convertedStmt, e);
+                }
+                handleQueryException(new AnalysisException(e.getMessage(), e), originStmt, null, null);
+            }
+            return null;
         }
+    }
+
+    private void handleAuditPolicyParseRejection(Throwable error, String sql, SessionVariable session)
+            throws ConnectionException {
+        // The parser may already have applied SET_VAR values. No executor will run to restore them.
+        VariableMgr.restoreTemporaryAuditHintValues(session);
+        executor = null;
+        ctx.setExecutor(null);
+        ctx.setEffectiveCloudCluster("");
+        ctx.setStmtId(0);
+        ctx.setSqlHash(DigestUtils.md5Hex(sql));
+        handleQueryException(new AnalysisException(error.getMessage(), error), sql, null, null);
     }
 
     /**
@@ -494,6 +532,9 @@ public abstract class ConnectProcessor {
                 ctx.setSqlHash(originalSqlHash);
                 return stmts;
             } catch (Exception e) {
+                if (VariableMgr.isAuditPolicyRejection(e)) {
+                    throw new org.apache.doris.nereids.exceptions.AnalysisException(e.getMessage(), e);
+                }
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("Retry with original SQL failed. "
                                     + "Reason: {}. Original Statement: \"{}\". Converted Statement: \"{}\".",
@@ -537,7 +578,11 @@ public abstract class ConnectProcessor {
         if (LOG.isDebugEnabled()) {
             LOG.debug("Process one query failed because: {}", throwable.getMessage());
         }
-        auditAfterExec(origStmt, parsedStmt, statistics, true);
+        if (parsedStmt == null && VariableMgr.isAuditPolicyRejection(throwable)) {
+            auditAfterExec(origStmt, null, statistics, true, null, NeedAuditEncryption::maskSqlForAudit);
+        } else {
+            auditAfterExec(origStmt, parsedStmt, statistics, true);
+        }
     }
 
     public TMasterOpResult proxyExecute(TMasterOpRequest request) throws TException {
@@ -551,21 +596,13 @@ public abstract class ConnectProcessor {
             ctx.setForwardedStmtId(request.getStmtId());
         }
         if (request.isSetCurrentUserIdent()) {
-            UserIdentity currentUserIdentity = UserIdentity.fromThrift(request.getCurrentUserIdent());
-            ctx.setCurrentUserIdentity(currentUserIdentity);
+            ctx.setCurrentUserIdentityFromRpc(request.getCurrentUserIdent());
         } else {
             ctx.setCurrentUserIdentity(UserIdentity.createAnalyzedUserIdentWithIp(request.user, "%"));
+            ctx.setAuthenticatedRoles(Collections.emptySet());
         }
         if (request.isFoldConstantByBe()) {
             ctx.getSessionVariable().setEnableFoldConstantByBe(request.foldConstantByBe);
-        }
-
-        if (request.isSetSessionVariables()) {
-            ctx.getSessionVariable().setForwardedSessionVariables(request.getSessionVariables());
-        }
-
-        if (request.isSetUserVariables()) {
-            ctx.setUserVars(userVariableFromThrift(request.getUserVariables()));
         }
 
         if (request.isSetConnectAttributes()) {
@@ -579,7 +616,25 @@ public abstract class ConnectProcessor {
         ctx.setThreadLocalInfo();
         StmtExecutor executor = null;
         try {
+            // Restore the transaction before validation so an early error still returns its state to the follower.
+            if (request.isSetTxnLoadInfo()) {
+                TransactionEntry transactionEntry = new TransactionEntry();
+                transactionEntry.setTxnInfoInMaster(request.getTxnLoadInfo());
+                ctx.setTxnEntry(transactionEntry);
+            }
             MysqlProtocolAdapter.of(ctx).restoreFromForwardRequest(ctx, request);
+            // Validate forwarded values inside the error boundary, before creating the executor.
+            if (request.isSetSessionVariables()) {
+                try {
+                    ctx.getSessionVariable().setForwardedSessionVariables(request.getSessionVariables());
+                } catch (IllegalArgumentException e) {
+                    throw new DdlException(e.getMessage(), ErrorCode.ERR_WRONG_VALUE_FOR_VAR);
+                }
+            }
+            // Decode user values after restoring session types such as DECIMAL256.
+            if (request.isSetUserVariables()) {
+                ctx.setUserVars(userVariableFromThrift(request.getUserVariables()));
+            }
             // 0 for compatibility.
             int idx = request.isSetStmtIdx() ? request.getStmtIdx() : 0;
             executor = new StmtExecutor(ctx, new OriginStatement(request.getSql(), idx), true);
@@ -588,21 +643,31 @@ public abstract class ConnectProcessor {
                 CatalogIf catalog = ctx.getEnv().getCatalogMgr().getCatalog(request.getDefaultCatalog());
                 if (catalog != null) {
                     ctx.getEnv().changeCatalog(ctx, request.getDefaultCatalog());
-                    // Set default db only when the default catalog is set and the dbname exists in default catalog.
+                    // Restore the selected database after its catalog, checking existence when metadata is available.
                     if (request.isSetDefaultDatabase()) {
-                        DatabaseIf db = ctx.getCurrentCatalog().getDbNullable(request.getDefaultDatabase());
+                        DatabaseIf db = null;
+                        try {
+                            db = ctx.getCurrentCatalog().getDbNullable(request.getDefaultDatabase());
+                        } catch (RuntimeException e) {
+                            // Optional context restoration must not block catalog repair commands. Retain the name
+                            // so statements that actually use the database still resolve it and report failures.
+                            ctx.restoreDatabaseName(request.getDefaultDatabase());
+                            LOG.debug("Deferring lookup of forwarded default database {}.{}",
+                                    request.getDefaultCatalog(), request.getDefaultDatabase(), e);
+                        }
                         if (db != null) {
-                            ctx.getEnv().changeDb(ctx, request.getDefaultDatabase());
+                            if (!ctx.getEnv().getAccessManager().checkDbPriv(ctx, ctx.getDefaultCatalog(),
+                                    request.getDefaultDatabase(), PrivPredicate.SHOW)) {
+                                ErrorReport.reportDdlException(ErrorCode.ERR_DBACCESS_DENIED_ERROR,
+                                        ctx.getQualifiedUser(), request.getDefaultDatabase());
+                            }
+                            // Reuse the resolved database: a concurrent refresh can make a second lookup fail
+                            // before a catalog repair statement gets a chance to execute.
+                            ctx.restoreNameSpaceContext(new NameSpaceContext(ctx.getDefaultCatalog(),
+                                    request.getDefaultDatabase(), db.getId()));
                         }
                     }
                 }
-            }
-
-            // set transaction entry for transaction load
-            if (request.isSetTxnLoadInfo()) {
-                TransactionEntry transactionEntry = new TransactionEntry();
-                transactionEntry.setTxnInfoInMaster(request.getTxnLoadInfo());
-                ctx.setTxnEntry(transactionEntry);
             }
 
             TUniqueId queryId; // This query id will be set in ctx
@@ -630,6 +695,8 @@ public abstract class ConnectProcessor {
             } else {
                 executor.queryRetry(queryId);
             }
+        } catch (DdlException e) {
+            ctx.getState().setError(e.getMysqlErrorCode(), e.getMessage());
         } catch (IOException e) {
             // Client failed.
             LOG.warn("Process one query failed because IOException: ", e);
@@ -689,7 +756,7 @@ public abstract class ConnectProcessor {
         }
         if (executor != null) {
             List<Long> auditStatisticsBackendIds = Lists.newArrayList(
-                    AuditLogHelper.getExternalDmlAuditBackendIds(executor));
+                    AuditLogHelper.getAuditStatisticsBackendIds(executor));
             if (!auditStatisticsBackendIds.isEmpty()) {
                 result.setAuditStatisticsBackendIds(auditStatisticsBackendIds);
             }
@@ -751,9 +818,10 @@ public abstract class ConnectProcessor {
             case STRING_LITERAL: return new StringLiteral(node.string_literal.value);
             case JSON_LITERAL: return new JsonLiteral(node.json_literal.value);
             case DATE_LITERAL:
-                Type literalType = Type.fromThrift(node.type);
-                return DateLiteralUtils.createLiteral(node.date_literal.value,
-                        literalType.isTimeStampNs() ? literalType : null);
+                // Keep the sender's type and scale for all date literals.
+                // A DATETIME(6) value at midnight must not become DATE.
+                // The value .120000 must retain its declared scale of 6.
+                return DateLiteralUtils.createLiteral(node.date_literal.value, Type.fromThrift(node.type));
             case IPV4_LITERAL: return new IPv4Literal(node.ipv4_literal.value);
             case IPV6_LITERAL: return new IPv6Literal(node.ipv6_literal.value);
             case UUID_LITERAL: return new UuidLiteral(new UUID(node.uuid_literal.hi, node.uuid_literal.lo).toString());

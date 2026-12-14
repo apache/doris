@@ -17,10 +17,8 @@
 
 package org.apache.doris.nereids.trees.expressions.functions.combinator;
 
-import org.apache.doris.catalog.BuiltinAggregateFunctions;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FunctionRegistry;
-import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -28,19 +26,15 @@ import org.apache.doris.nereids.trees.expressions.OrderExpression;
 import org.apache.doris.nereids.trees.expressions.functions.AggCombinerFunctionBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.AlwaysNotNullable;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
-import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
-import org.apache.doris.nereids.trees.expressions.functions.ExpressionTrait;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
 import org.apache.doris.nereids.trees.expressions.functions.FunctionBuilder;
+import org.apache.doris.nereids.trees.expressions.functions.RewriteWhenAnalyze;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunctionParams;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregatePhase;
 import org.apache.doris.nereids.trees.expressions.functions.agg.RollUpTrait;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
-import org.apache.doris.nereids.types.AggStateType;
 import org.apache.doris.nereids.types.DataType;
-
-import com.google.common.collect.ImmutableList;
 
 import java.util.List;
 import java.util.Objects;
@@ -49,24 +43,21 @@ import java.util.Objects;
  * Aggregate inputs into the nested function's serialized state.
  */
 public class CombineCombinator extends AggregateFunction
-        implements ExplicitlyCastableSignature, AlwaysNotNullable, Combinator, RollUpTrait {
+        implements AlwaysNotNullable, Combinator.StateProducer, RollUpTrait, RewriteWhenAnalyze {
 
     private final AggregateFunction nested;
-    private final AggStateType returnType;
 
     /** Constructor of CombineCombinator. */
     public CombineCombinator(List<Expression> arguments, AggregateFunction nested) {
         super(nested.getName() + AggCombinerFunctionBuilder.COMBINE_SUFFIX, arguments);
         checkArguments(arguments, nested);
         this.nested = Objects.requireNonNull(nested, "nested can not be null");
-        this.returnType = createReturnType(arguments, nested);
     }
 
     private CombineCombinator(AggregateFunctionParams functionParams, AggregateFunction nested) {
         super(functionParams);
         checkArguments(functionParams.arguments, nested);
         this.nested = Objects.requireNonNull(nested, "nested can not be null");
-        this.returnType = createReturnType(functionParams.arguments, nested);
     }
 
     private static void checkArguments(List<Expression> arguments, AggregateFunction nested) {
@@ -82,18 +73,6 @@ public class CombineCombinator extends AggregateFunction
         }
     }
 
-    private static AggStateType createReturnType(List<Expression> arguments, AggregateFunction nested) {
-        // The raw arguments determine the nested signature. Retargeting this state through a loose
-        // AggState cast would make FE metadata disagree with the state produced by the aggregate.
-        return new AggStateType(nested.getName(),
-                arguments.stream().map(ExpressionTrait::getDataType)
-                        .collect(ImmutableList.toImmutableList()),
-                arguments.stream().map(ExpressionTrait::nullable)
-                        .collect(ImmutableList.toImmutableList()),
-                BuiltinAggregateFunctions.INSTANCE.aggFuncNameNullableMap.get(nested.getName()),
-                false);
-    }
-
     @Override
     public CombineCombinator withChildren(List<Expression> children) {
         return new CombineCombinator(getFunctionParams(children), nested.withChildren(children));
@@ -105,13 +84,6 @@ public class CombineCombinator extends AggregateFunction
             throw new AnalysisException(getName() + " doesn't support DISTINCT");
         }
         return new CombineCombinator(getFunctionParams(false, children), nested.withChildren(children));
-    }
-
-    @Override
-    public List<FunctionSignature> getSignatures() {
-        return nested.getSignatures().stream()
-                .map(signature -> signature.withReturnType(returnType))
-                .collect(ImmutableList.toImmutableList());
     }
 
     @Override
@@ -173,5 +145,13 @@ public class CombineCombinator extends AggregateFunction
     @Override
     public void checkLegalityAfterRewrite() {
         nested.withChildren(children()).checkLegalityAfterRewrite();
+    }
+
+    @Override
+    public Expression rewriteWhenAnalyze() {
+        AggregateFunction coercedNested = nested.withChildren(children());
+        return coercedNested instanceof RewriteWhenAnalyze
+                ? withChildren(((RewriteWhenAnalyze) coercedNested).rewriteWhenAnalyze().children())
+                : this;
     }
 }

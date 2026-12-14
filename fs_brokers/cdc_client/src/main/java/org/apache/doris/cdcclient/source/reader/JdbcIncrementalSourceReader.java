@@ -77,6 +77,7 @@ import java.util.concurrent.Executors;
 import static org.apache.flink.cdc.connectors.base.source.meta.split.StreamSplit.STREAM_SPLIT_ID;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.debezium.jdbc.JdbcConnection;
 import io.debezium.relational.Column;
 import io.debezium.relational.TableId;
 import io.debezium.relational.history.TableChanges;
@@ -116,23 +117,6 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
     @Override
     public void initialize(String jobId, DataSource dataSource, Map<String, String> config) {
         this.serializer.init(config);
-
-        // Initialize thread pool for parallel polling
-        int parallelism =
-                Integer.parseInt(
-                        config.getOrDefault(
-                                DataSourceConfigKeys.SNAPSHOT_PARALLELISM,
-                                DataSourceConfigKeys.SNAPSHOT_PARALLELISM_DEFAULT));
-        this.snapshotPollExecutor =
-                Executors.newFixedThreadPool(
-                        parallelism,
-                        r -> {
-                            Thread t = new Thread(r);
-                            t.setName("snapshot-reader-" + jobId + "-" + t.getId());
-                            t.setDaemon(true);
-                            return t;
-                        });
-        LOG.info("Initialized poll executor with parallelism: {}", parallelism);
     }
 
     /**
@@ -141,7 +125,7 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
      * <p>Stateless: each RPC builds a fresh splitter from the (table, nextChunkStart, nextChunkId)
      * triple supplied by FE, fetches up to {@code batchSize} chunks, then closes the splitter.
      *
-     * <p>Only INITIAL/SNAPSHOT startup modes call this RPC; binlog/latest modes never reach here.
+     * <p>FE decides when snapshots are needed, including for tables added to an incremental job.
      */
     @Override
     public List<AbstractSourceSplit> getSourceSplits(FetchTableSplitsRequest ftsReq) {
@@ -202,7 +186,7 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
         if (pkValues == null || pkValues.length == 0) {
             return ChunkSplitterState.NO_SPLITTING_TABLE_STATE;
         }
-        TableChanges.TableChange tableChange = getTableSchemas(ftsReq).get(tableId);
+        TableChanges.TableChange tableChange = getTableSchema(tableId, ftsReq);
         Column splitColumn =
                 JdbcChunkUtils.getSplitColumn(
                         tableChange.getTable(), sourceConfig.getChunkKeyColumn());
@@ -228,6 +212,8 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
 
     @Override
     public SplitReadResult prepareAndSubmitSplit(JobBaseRecordRequest baseReq) throws Exception {
+        // Load tableSchemas from FE if available (avoids re-discover on restart).
+        tryLoadTableSchemasFromRequest(baseReq);
         Map<String, Object> offsetMeta = baseReq.getMeta();
         if (offsetMeta == null || offsetMeta.isEmpty()) {
             throw new RuntimeException("miss meta offset");
@@ -322,6 +308,17 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
         this.snapshotReaderContexts.clear();
         this.completedSplitIds.clear();
 
+        shutdownSnapshotPollExecutor();
+        this.snapshotPollExecutor =
+                Executors.newFixedThreadPool(
+                        splits.size(),
+                        r -> {
+                            Thread t = new Thread(r);
+                            t.setName("snapshot-reader-" + baseReq.getJobId() + "-" + t.getId());
+                            t.setDaemon(true);
+                            return t;
+                        });
+
         List<CompletableFuture<Void>> futures = new ArrayList<>();
         // Create reader for each split and submit
         for (int i = 0; i < splits.size(); i++) {
@@ -390,8 +387,6 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
     /** Prepare stream split */
     private synchronized SplitReadResult prepareStreamSplit(
             Map<String, Object> offsetMeta, JobBaseRecordRequest baseReq) throws Exception {
-        // Load tableSchemas from FE if available (avoids re-discover on restart)
-        tryLoadTableSchemasFromRequest(baseReq);
         // If still null (incremental-only startup, or snapshot→binlog transition where FE never
         // persisted schema), do a JDBC discover so the deserializer has a baseline to diff against.
         if (this.tableSchemas == null) {
@@ -450,7 +445,7 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
 
         // Rebuild path: fail loudly if the source position is gone (e.g. slot dropped) instead of
         // silently re-locating from a lost offset.
-        validateStreamSource(offsetMeta, baseReq);
+        validateStreamSource(newStreamSplit.getStartingOffset(), baseReq);
 
         this.streamReader = getBinlogSplitReader(baseReq);
 
@@ -476,8 +471,8 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
     }
 
     // Source-specific check before (re)building the stream reader; default no-op.
-    protected void validateStreamSource(
-            Map<String, Object> offsetMeta, JobBaseRecordRequest baseReq) throws Exception {}
+    protected void validateStreamSource(Offset startingOffset, JobBaseRecordRequest baseReq)
+            throws Exception {}
 
     @Override
     public Iterator<SourceRecord> pollRecords() throws Exception {
@@ -706,8 +701,7 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
         SnapshotSplit snapshotSplit = objectMapper.convertValue(offset, SnapshotSplit.class);
         TableId tableId = TableId.parse(snapshotSplit.getTableId(), false);
         List<String> splitKeys = snapshotSplit.getSplitKey();
-        Map<TableId, TableChanges.TableChange> tableSchemas = getTableSchemas(jobConfig);
-        TableChanges.TableChange tableChange = tableSchemas.get(tableId);
+        TableChanges.TableChange tableChange = getTableSchema(tableId, jobConfig);
         Preconditions.checkNotNull(
                 tableChange, "Can not find table " + tableId + " in job " + jobConfig.getJobId());
         // only support one split key
@@ -749,6 +743,10 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
 
     private Tuple2<SourceSplitBase, Boolean> createStreamSplit(
             Map<String, Object> meta, JobBaseConfig config) {
+        // Added-table snapshots may finish before their schemas have been committed to FE.
+        for (String table : getSourceConfig(config).getTableList()) {
+            getTableSchema(TableId.parse(table, false), config);
+        }
         BinlogSplit streamSplit = objectMapper.convertValue(meta, BinlogSplit.class);
         List<FinishedSnapshotSplitInfo> finishedSnapshotSplitInfos = new ArrayList<>();
         Offset minOffsetFinishSplits = null;
@@ -946,6 +944,7 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
 
     @Override
     public synchronized void finishSplitRecords() {
+        shutdownSnapshotPollExecutor();
         // Cancel any active poll operations
         if (activePollFutures != null) {
             activePollFutures.forEach(f -> f.cancel(true));
@@ -985,6 +984,24 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
         }
     }
 
+    private TableChanges.TableChange getTableSchema(TableId tableId, JobBaseConfig config) {
+        Map<TableId, TableChanges.TableChange> schemas = getTableSchemas(config);
+        TableChanges.TableChange tableChange = schemas.get(tableId);
+        if (tableChange == null) {
+            // Preserve the retained tables' offset-aligned schemas when adding a missing table.
+            JdbcSourceConfig sourceConfig = getSourceConfig(config);
+            JdbcDataSourceDialect dialect = getDialect(sourceConfig);
+            try (JdbcConnection jdbc = dialect.openJdbcConnection(sourceConfig)) {
+                tableChange = dialect.queryTableSchema(jdbc, tableId);
+                schemas.put(tableId, tableChange);
+                schemaReportRequired = true;
+            } catch (Exception e) {
+                throw new RuntimeException("Failed to resolve table schema for " + tableId, e);
+            }
+        }
+        return tableChange;
+    }
+
     protected Map<TableId, TableChanges.TableChange> getTableSchemas(JobBaseConfig config) {
         Map<TableId, TableChanges.TableChange> schemas = this.getTableSchemas();
         if (schemas == null) {
@@ -1012,6 +1029,7 @@ public abstract class JdbcIncrementalSourceReader extends AbstractCdcSourceReade
     protected void shutdownSnapshotPollExecutor() {
         if (snapshotPollExecutor != null) {
             snapshotPollExecutor.shutdownNow();
+            snapshotPollExecutor = null;
         }
     }
 

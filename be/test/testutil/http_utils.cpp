@@ -17,8 +17,23 @@
 
 #include "testutil/http_utils.h"
 
+#include <memory>
+
+#include "common/exception.h"
+#include "common/status.h"
+#include "runtime/exec_env.h"
+#include "service/http_service.h"
+
 namespace doris {
 
-std::string global_test_http_host = "Not init http server.";
-
+const std::string& test_http_server_url() {
+    static const auto service = [] {
+        auto server = std::make_unique<HttpService>(ExecEnv::GetInstance(), 0, 1);
+        THROW_IF_ERROR(server->start());
+        return server;
+    }();
+    static const auto url = "http://127.0.0.1:" + std::to_string(service->get_real_port());
+    return url;
 }
+
+} // namespace doris

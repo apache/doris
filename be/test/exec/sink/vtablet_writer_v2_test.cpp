@@ -38,6 +38,7 @@
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/column_helper.h"
 #include "testutil/creators.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 
@@ -154,23 +155,16 @@ static TDataSink create_vtablet_writer_sink(const TOlapTableSchemaParam& schema,
 }
 
 TEST_F(TestVTabletWriterV2, shared_delta_writer_should_not_access_destroyed_creator_runtime_state) {
-    const bool old_share_delta_writers = config::share_delta_writers;
     const int32_t old_flush_running_count_limit = config::memtable_flush_running_count_limit;
-    const bool old_enable_debug_points = config::enable_debug_points;
-    config::share_delta_writers = true;
-    Defer restore_configs([&] {
-        config::share_delta_writers = old_share_delta_writers;
-        config::memtable_flush_running_count_limit = old_flush_running_count_limit;
-        config::enable_debug_points = old_enable_debug_points;
-        DebugPoints::instance()->remove("DeltaWriterV2.write.flush_limit_wait");
-    });
+    test::set_config(config::share_delta_writers, true);
+    Defer remove_debug_point(
+            [&] { DebugPoints::instance()->remove("DeltaWriterV2.write.flush_limit_wait"); });
 
     ExecEnv* exec_env = ExecEnv::GetInstance();
     auto old_load_stream_map_pool = std::move(exec_env->_load_stream_map_pool);
     auto old_delta_writer_v2_pool = std::move(exec_env->_delta_writer_v2_pool);
     auto old_memtable_memory_limiter = std::move(exec_env->_memtable_memory_limiter);
     auto old_storage_engine = std::move(exec_env->_storage_engine);
-    const std::string old_storage_root_path = config::storage_root_path;
     char cwd_buffer[1024];
     ASSERT_NE(nullptr, getcwd(cwd_buffer, sizeof(cwd_buffer)));
     const std::string test_data_dir =
@@ -184,11 +178,10 @@ TEST_F(TestVTabletWriterV2, shared_delta_writer_should_not_access_destroyed_crea
         exec_env->_memtable_memory_limiter = std::move(old_memtable_memory_limiter);
         exec_env->_delta_writer_v2_pool = std::move(old_delta_writer_v2_pool);
         exec_env->_load_stream_map_pool = std::move(old_load_stream_map_pool);
-        config::storage_root_path = old_storage_root_path;
         static_cast<void>(io::global_local_filesystem()->delete_directory(test_data_dir));
     });
 
-    config::storage_root_path = test_data_dir;
+    test::set_config(config::storage_root_path, test_data_dir);
     ASSERT_TRUE(io::global_local_filesystem()->delete_directory(test_data_dir).ok());
     ASSERT_TRUE(io::global_local_filesystem()->create_directory(test_data_dir).ok());
     EngineOptions options;
@@ -259,9 +252,9 @@ TEST_F(TestVTabletWriterV2, shared_delta_writer_should_not_access_destroyed_crea
     debug_point->execute_limit = 1;
     debug_point->callback = std::function<void()>(
             [&] { current_ctx.state.cancel(Status::Cancelled("current state cancelled")); });
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->add("DeltaWriterV2.write.flush_limit_wait", debug_point);
-    config::memtable_flush_running_count_limit = 0;
+    test::set_config(config::memtable_flush_running_count_limit, 0);
 
     EXPECT_EXIT(
             {
@@ -275,7 +268,7 @@ TEST_F(TestVTabletWriterV2, shared_delta_writer_should_not_access_destroyed_crea
             },
             ::testing::ExitedWithCode(0), "");
 
-    config::memtable_flush_running_count_limit = old_flush_running_count_limit;
+    test::set_config(config::memtable_flush_running_count_limit, old_flush_running_count_limit);
     DebugPoints::instance()->remove("DeltaWriterV2.write.flush_limit_wait");
 
     current_writer->_cancel(Status::Cancelled("test cleanup"));
@@ -412,6 +405,80 @@ TEST_F(TestVTabletWriterV2, fail_one) {
     auto st = writer->_create_commit_info(tablet_commit_infos, load_stream_map);
     ASSERT_TRUE(st.ok());
     ASSERT_EQ(tablet_commit_infos.size(), 5);
+}
+
+TEST_F(TestVTabletWriterV2, commit_info_with_results_split_across_sources) {
+    UniqueId load_id;
+    auto first_source = std::make_shared<LoadStreamMap>(load_id, src_id, 1, 1, nullptr);
+    auto second_source = std::make_shared<LoadStreamMap>(load_id, src_id + 1, 1, 1, nullptr);
+    add_stream(first_source, 1001, {1}, {});
+    add_stream(first_source, 1002, {1}, {});
+    add_stream(first_source, 1003, {}, {{1, Status::InternalError("write failed")}});
+    add_stream(second_source, 1001, {}, {});
+    add_stream(second_source, 1002, {}, {});
+    add_stream(second_source, 1003, {}, {{1, Status::InternalError("write failed")}});
+
+    auto first_writer = create_vtablet_writer();
+    auto second_writer = create_vtablet_writer();
+    std::vector<TTabletCommitInfo> first_commit_infos;
+    std::vector<TTabletCommitInfo> second_commit_infos;
+    ASSERT_TRUE(first_writer->_create_commit_info(first_commit_infos, first_source).ok());
+    // The second source received the failed replica's final result, but the two
+    // successful replicas reported to the first source. It must not reject the load.
+    ASSERT_TRUE(second_writer->_create_commit_info(second_commit_infos, second_source).ok());
+    ASSERT_EQ(first_commit_infos.size(), 2);
+    ASSERT_TRUE(second_commit_infos.empty());
+    for (const auto& info : first_commit_infos) {
+        EXPECT_EQ(info.tabletId, 1);
+        EXPECT_TRUE(info.backendId == 1001 || info.backendId == 1002);
+    }
+}
+
+TEST_F(TestVTabletWriterV2, write_failure_and_version_gap_exceed_failure_quorum) {
+    for (bool gap_replica_reported_success : {false, true}) {
+        SCOPED_TRACE(gap_replica_reported_success);
+        UniqueId load_id;
+        auto load_stream_map = std::make_shared<LoadStreamMap>(load_id, src_id, 1, 1, nullptr);
+        add_stream(load_stream_map, 1001, {1}, {});
+        add_stream(load_stream_map, 1002, {}, {{1, Status::InternalError("write failed")}});
+        add_stream(
+                load_stream_map, 1003,
+                gap_replica_reported_success ? std::vector<int64_t> {1} : std::vector<int64_t> {},
+                {});
+
+        auto writer = create_vtablet_writer();
+        writer->_tablet_version_gap_backends[1].insert(1003);
+        std::vector<TTabletCommitInfo> commit_infos;
+        auto st = writer->_create_commit_info(commit_infos, load_stream_map);
+        // A version-gap replica is unavailable regardless of where its result is
+        // reported. Together with the write failure, only one valid replica remains.
+        ASSERT_FALSE(st.ok());
+        EXPECT_NE(st.to_string().find("failed on majority backends"), std::string::npos);
+        EXPECT_NE(st.to_string().find("write failed"), std::string::npos);
+        EXPECT_EQ(commit_infos.size(), gap_replica_reported_success ? 2 : 1);
+    }
+}
+
+TEST_F(TestVTabletWriterV2, version_gap_and_duplicate_write_failure_count_once) {
+    UniqueId load_id;
+    auto load_stream_map = std::make_shared<LoadStreamMap>(load_id, src_id, 2, 1, nullptr);
+    add_stream(load_stream_map, 1001, {1}, {});
+    auto failed_streams = load_stream_map->get_or_create(1002);
+    failed_streams->mark_open();
+    for (const auto& stream : failed_streams->streams()) {
+        stream->add_failed_tablet(1, Status::InternalError("write failed"));
+    }
+    add_stream(load_stream_map, 1003, {}, {});
+
+    auto writer = create_vtablet_writer();
+    writer->_tablet_version_gap_backends[1].insert(1002);
+    std::vector<TTabletCommitInfo> commit_infos;
+    // Only backend 1002 is unavailable. Backend 1003 may have reported success to
+    // another source, so a missing local success must not cause a quorum failure.
+    ASSERT_TRUE(writer->_create_commit_info(commit_infos, load_stream_map).ok());
+    ASSERT_EQ(commit_infos.size(), 1);
+    EXPECT_EQ(commit_infos[0].tabletId, 1);
+    EXPECT_EQ(commit_infos[0].backendId, 1001);
 }
 
 TEST_F(TestVTabletWriterV2, fail_one_duplicate) {

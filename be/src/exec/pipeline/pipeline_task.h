@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -131,12 +132,12 @@ public:
         _wake_by = wake_by;
     }
 
-    // Unblock all dependencies so this task can never be blocked again.
-    // This is called when the task is woken up early or the fragment is canceled.
+    // Unblock all dependencies for early completion or cancellation. A downstream close may
+    // leave the task running if it has finish work that is needed by another pipeline.
     //
     // NOTE: This does NOT call operator-level terminate() — operator terminate must run
     // inside execute() on the worker thread because operator state is not thread-safe.
-    void unblock_all_dependencies();
+    void unblock_all_dependencies(std::optional<PipelineId> downstream_pipeline = std::nullopt);
 
     // 1 used for update priority queue
     // note(wb) an ugly implementation, need refactor later
@@ -157,9 +158,15 @@ public:
 
     bool is_running() { return _running.load(); }
     virtual bool set_running(bool running) {
-        bool old_value = !running;
-        _running.compare_exchange_weak(old_value, running);
-        return old_value;
+        // This is a mutual-exclusion gate: TaskScheduler::_do_work skips a task when
+        // set_running(true) returns true, and RevokableTask delegates here so an
+        // in-flight revocation excludes its underlying task. It must be an
+        // unconditional exchange: compare_exchange_weak may fail spuriously on LL/SC
+        // architectures (aarch64), and a spurious failure with _running == false
+        // returns "was not running" WITHOUT setting the flag — two workers then
+        // execute the same task concurrently and race on its local state
+        // (shared hash table / _places).
+        return _running.exchange(running);
     }
 
     virtual RuntimeState* runtime_state() const { return _state; }

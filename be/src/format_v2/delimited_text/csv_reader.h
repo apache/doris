@@ -42,7 +42,7 @@ class HiveCsvParser;
 class CsvReader final : public ::doris::format::DelimitedTextReader {
 public:
     // `file_slot_descs` must contain only columns physically readable from the CSV payload.
-    // Partition/default/virtual columns are materialized by TableReader after this reader returns
+    // Partition/default/virtual columns are materialized by NativeTableReader after this reader returns
     // a file-local block. Keeping that boundary is important because CSV has no embedded schema
     // from which those non-file columns could be derived.
     CsvReader(std::shared_ptr<io::FileSystemProperties>& system_properties,
@@ -60,6 +60,7 @@ private:
     Status _create_line_reader() override;
     Status _validate_line(const Slice& line) override;
     void _split_line(const Slice& line) override;
+    void _prepare_columns(std::vector<MutableColumnPtr>& columns, size_t batch_size) override;
     Status _deserialize_one_cell(const RequestedColumn& column, IColumn* output,
                                  Slice value) override;
     Slice _normalize_value(Slice value) const override;

@@ -22,6 +22,7 @@
 
 #include <fmt/format.h>
 #include <gen_cpp/Descriptors_types.h>
+#include <gen_cpp/Exprs_types.h>
 #include <gen_cpp/Types_types.h>
 #include <gen_cpp/descriptors.pb.h>
 #include <stddef.h>
@@ -34,7 +35,6 @@
 #include "common/object_pool.h"
 #include "core/column/column_nothing.h"
 #include "core/data_type/data_type_array.h"
-#include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_struct.h"
@@ -43,10 +43,12 @@
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/function/function_helpers.h"
 #include "exprs/vexpr.h"
+#include "runtime/schema_table_descriptor.h"
 #include "util/string_util.h"
 
 namespace doris {
-const int RowDescriptor::INVALID_IDX = -1;
+
+SlotDescriptor::~SlotDescriptor() = default;
 
 SlotDescriptor::SlotDescriptor(const TSlotDescriptor& tdesc)
         : _id(tdesc.id),
@@ -191,10 +193,6 @@ void SlotDescriptor::to_protobuf(PSlotDescriptor* pslot) const {
     }
 }
 
-DataTypePtr SlotDescriptor::get_data_type_ptr() const {
-    return get_data_type_with_default_argument(type());
-}
-
 MutableColumnPtr SlotDescriptor::get_empty_mutable_column() const {
     if (this->get_virtual_column_expr() != nullptr) {
         return ColumnNothing::create(0);
@@ -220,8 +218,7 @@ std::string SlotDescriptor::debug_string() const {
 }
 
 TableDescriptor::TableDescriptor(const TTableDescriptor& tdesc)
-        : _table_type(tdesc.tableType),
-          _name(tdesc.tableName),
+        : _name(tdesc.tableName),
           _database(tdesc.dbName),
           _table_id(tdesc.id),
           _num_cols(tdesc.numCols),
@@ -293,15 +290,7 @@ std::string IcebergTableDescriptor::debug_string() const {
 }
 
 MaxComputeTableDescriptor::MaxComputeTableDescriptor(const TTableDescriptor& tdesc)
-        : TableDescriptor(tdesc),
-          _region(tdesc.mcTable.region),
-          _project(tdesc.mcTable.project),
-          _table(tdesc.mcTable.table),
-          _odps_url(tdesc.mcTable.odps_url),
-          _tunnel_url(tdesc.mcTable.tunnel_url),
-          _access_key(tdesc.mcTable.access_key),
-          _secret_key(tdesc.mcTable.secret_key),
-          _public_access(tdesc.mcTable.public_access) {
+        : TableDescriptor(tdesc), _project(tdesc.mcTable.project), _table(tdesc.mcTable.table) {
     if (tdesc.mcTable.__isset.endpoint) {
         _endpoint = tdesc.mcTable.endpoint;
     } else {
@@ -321,8 +310,8 @@ MaxComputeTableDescriptor::MaxComputeTableDescriptor(const TTableDescriptor& tde
     } else {
         static const std::string MC_ACCESS_KEY = "mc.access_key";
         static const std::string MC_SECRET_KEY = "mc.secret_key";
-        _props.insert({MC_ACCESS_KEY, _access_key});
-        _props.insert({MC_SECRET_KEY, _secret_key});
+        _props.insert({MC_ACCESS_KEY, tdesc.mcTable.access_key});
+        _props.insert({MC_SECRET_KEY, tdesc.mcTable.secret_key});
     }
 }
 
@@ -453,9 +442,6 @@ void TupleDescriptor::to_protobuf(PTupleDescriptor* ptuple) const {
 std::string TupleDescriptor::debug_string() const {
     std::stringstream out;
     out << "Tuple(id=" << _id;
-    if (_table_desc != nullptr) {
-        //out << " " << _table_desc->debug_string();
-    }
 
     out << " slots=[";
     for (size_t i = 0; i < _slots.size(); ++i) {
@@ -484,114 +470,22 @@ int TupleDescriptor::get_column_id(SlotId slot_id) const {
 RowDescriptor::RowDescriptor(const DescriptorTbl& desc_tbl,
                              const std::vector<TTupleId>& row_tuples) {
     DCHECK_GT(row_tuples.size(), 0);
-    _num_materialized_slots = 0;
-    _num_slots = 0;
 
     for (int row_tuple : row_tuples) {
         TupleDescriptor* tupleDesc = desc_tbl.get_tuple_descriptor(row_tuple);
-        _num_materialized_slots += tupleDesc->num_materialized_slots();
-        _num_slots += tupleDesc->slots().size();
         _tuple_desc_map.push_back(tupleDesc);
         DCHECK(_tuple_desc_map.back() != nullptr);
     }
-
-    init_tuple_idx_map();
-    init_has_varlen_slots();
 }
 
-RowDescriptor::RowDescriptor(TupleDescriptor* tuple_desc) : _tuple_desc_map(1, tuple_desc) {
-    init_tuple_idx_map();
-    init_has_varlen_slots();
-    _num_slots = static_cast<int32_t>(tuple_desc->slots().size());
-}
+RowDescriptor::RowDescriptor(TupleDescriptor* tuple_desc) : _tuple_desc_map(1, tuple_desc) {}
 
-RowDescriptor::RowDescriptor(const RowDescriptor& lhs_row_desc, const RowDescriptor& rhs_row_desc) {
-    _tuple_desc_map.insert(_tuple_desc_map.end(), lhs_row_desc._tuple_desc_map.begin(),
-                           lhs_row_desc._tuple_desc_map.end());
-    _tuple_desc_map.insert(_tuple_desc_map.end(), rhs_row_desc._tuple_desc_map.begin(),
-                           rhs_row_desc._tuple_desc_map.end());
-    init_tuple_idx_map();
-    init_has_varlen_slots();
-
-    _num_slots = lhs_row_desc.num_slots() + rhs_row_desc.num_slots();
-}
-
-void RowDescriptor::init_tuple_idx_map() {
-    // find max id
-    TupleId max_id = 0;
-    for (auto& i : _tuple_desc_map) {
-        max_id = std::max(i->id(), max_id);
+int RowDescriptor::num_slots() const {
+    int count = 0;
+    for (const auto* tuple_desc : _tuple_desc_map) {
+        count += tuple_desc->slots().size();
     }
-
-    _tuple_idx_map.resize(max_id + 1, INVALID_IDX);
-    for (int i = 0; i < _tuple_desc_map.size(); ++i) {
-        _tuple_idx_map[_tuple_desc_map[i]->id()] = i;
-    }
-}
-
-void RowDescriptor::init_has_varlen_slots() {
-    _has_varlen_slots = false;
-    for (auto& i : _tuple_desc_map) {
-        if (i->has_varlen_slots()) {
-            _has_varlen_slots = true;
-            break;
-        }
-    }
-}
-
-int RowDescriptor::get_tuple_idx(TupleId id) const {
-    // comment CHECK temporarily to make fuzzy test run smoothly
-    // DCHECK_LT(id, _tuple_idx_map.size()) << "RowDescriptor: " << debug_string();
-    if (_tuple_idx_map.size() <= id) {
-        return RowDescriptor::INVALID_IDX;
-    }
-    return _tuple_idx_map[id];
-}
-
-void RowDescriptor::to_thrift(std::vector<TTupleId>* row_tuple_ids) {
-    row_tuple_ids->clear();
-
-    for (auto& i : _tuple_desc_map) {
-        row_tuple_ids->push_back(i->id());
-    }
-}
-
-void RowDescriptor::to_protobuf(
-        google::protobuf::RepeatedField<google::protobuf::int32>* row_tuple_ids) const {
-    row_tuple_ids->Clear();
-    for (auto* desc : _tuple_desc_map) {
-        row_tuple_ids->Add(desc->id());
-    }
-}
-
-bool RowDescriptor::is_prefix_of(const RowDescriptor& other_desc) const {
-    if (_tuple_desc_map.size() > other_desc._tuple_desc_map.size()) {
-        return false;
-    }
-
-    for (int i = 0; i < _tuple_desc_map.size(); ++i) {
-        // pointer comparison okay, descriptors are unique
-        if (_tuple_desc_map[i] != other_desc._tuple_desc_map[i]) {
-            return false;
-        }
-    }
-
-    return true;
-}
-
-bool RowDescriptor::equals(const RowDescriptor& other_desc) const {
-    if (_tuple_desc_map.size() != other_desc._tuple_desc_map.size()) {
-        return false;
-    }
-
-    for (int i = 0; i < _tuple_desc_map.size(); ++i) {
-        // pointer comparison okay, descriptors are unique
-        if (_tuple_desc_map[i] != other_desc._tuple_desc_map[i]) {
-            return false;
-        }
-    }
-
-    return true;
+    return count;
 }
 
 std::string RowDescriptor::debug_string() const {
@@ -606,29 +500,32 @@ std::string RowDescriptor::debug_string() const {
     }
     ss << "] ";
 
-    ss << "tuple_id_map: [";
-    for (int i = 0; i < _tuple_idx_map.size(); ++i) {
-        ss << _tuple_idx_map[i];
-        if (i != _tuple_idx_map.size() - 1) {
-            ss << ", ";
-        }
-    }
-    ss << "] ";
-
     return ss.str();
 }
 
 int RowDescriptor::get_column_id(int slot_id) const {
     int column_id_counter = 0;
     for (auto* const tuple_desc : _tuple_desc_map) {
-        for (auto* const slot : tuple_desc->slots()) {
-            if (slot->id() == slot_id) {
-                return column_id_counter;
-            }
-            column_id_counter++;
+        int tuple_column_id = tuple_desc->get_column_id(slot_id);
+        if (tuple_column_id != -1) {
+            return column_id_counter + tuple_column_id;
         }
+        column_id_counter += tuple_desc->slots().size();
     }
     return -1;
+}
+
+static bool slot_type_contains_unsupported(const TTypeDesc& type) {
+    // Array, map and struct children share the flattened type-node list.
+    for (const auto& node : type.types) {
+        if (node.type == TTypeNodeType::SCALAR &&
+            node.scalar_type.type == TPrimitiveType::UNSUPPORTED) {
+            return true;
+        }
+    }
+    // Aggregate-state inputs are stored as separate type descriptors.
+    return std::any_of(type.sub_types.begin(), type.sub_types.end(),
+                       slot_type_contains_unsupported);
 }
 
 Status DescriptorTbl::create(ObjectPool* pool, const TDescriptorTable& thrift_tbl,
@@ -699,6 +596,11 @@ Status DescriptorTbl::create(ObjectPool* pool, const TDescriptorTable& thrift_tb
     }
 
     for (const auto& tdesc : thrift_tbl.slotDescriptors) {
+        // Older FEs can retain an unsupported fallback column for COUNT(*).
+        if (slot_type_contains_unsupported(tdesc.slotType)) {
+            return Status::NotSupported("Unsupported type UNSUPPORTED for slot {} (column '{}')",
+                                        tdesc.id, tdesc.colName);
+        }
         SlotDescriptor* slot_d = pool->add(new SlotDescriptor(tdesc));
         (*tbl)->_slot_desc_map[tdesc.id] = slot_d;
 

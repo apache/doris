@@ -25,6 +25,7 @@
 
 #include "cloud/config.h"
 #include "storage/rowset/rowset_meta.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -123,9 +124,8 @@ TEST_F(CloudCommittedRSMgrTest, TestRemoveCommittedRowset) {
 
 TEST_F(CloudCommittedRSMgrTest, TestRemoveExpiredCommittedRowsets) {
     // Save original config value
-    int32_t original_min_expired_seconds = config::tablet_txn_info_min_expired_seconds;
     // Set min expiration to 0 to allow testing of past expiration times
-    config::tablet_txn_info_min_expired_seconds = -100;
+    test::set_config(config::tablet_txn_info_min_expired_seconds, -100);
 
     int64_t current_time = current_time_seconds();
 
@@ -156,7 +156,6 @@ TEST_F(CloudCommittedRSMgrTest, TestRemoveExpiredCommittedRowsets) {
     EXPECT_TRUE(_mgr->get_committed_rowset(txn_id_2, tablet_id_2).has_value());
 
     // Restore config
-    config::tablet_txn_info_min_expired_seconds = original_min_expired_seconds;
 }
 
 TEST_F(CloudCommittedRSMgrTest, TestMarkAndCheckEmptyRowset) {
@@ -179,11 +178,55 @@ TEST_F(CloudCommittedRSMgrTest, TestMarkAndCheckEmptyRowset) {
     EXPECT_EQ(retrieved_expiration, txn_expiration);
 }
 
+TEST_F(CloudCommittedRSMgrTest, TestRemoveEmptyRowset) {
+    const int64_t expiration_time = current_time_seconds() + 3600;
+    _mgr->mark_empty_rowset(1000, 2000, expiration_time);
+    _mgr->mark_empty_rowset(1000, 2001, expiration_time);
+    _mgr->mark_empty_rowset(1001, 2000, expiration_time);
+
+    _mgr->remove_committed_rowset(1000, 2000);
+    auto result = _mgr->get_committed_rowset(1000, 2000);
+    ASSERT_FALSE(result.has_value());
+    EXPECT_TRUE(result.error().is<ErrorCode::NOT_FOUND>());
+    EXPECT_TRUE(_mgr->get_committed_rowset(1000, 2001).has_value());
+    EXPECT_TRUE(_mgr->get_committed_rowset(1001, 2000).has_value());
+
+    // Repeated removal is harmless, and a consumed empty marker cannot mask a new entry.
+    _mgr->remove_committed_rowset(1000, 2000);
+    auto rowset_meta = create_rowset_meta(2000, 1000);
+    _mgr->add_committed_rowset(1000, 2000, rowset_meta, expiration_time);
+    _mgr->remove_expired_committed_rowsets();
+    result = _mgr->get_committed_rowset(1000, 2000);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->first, rowset_meta);
+}
+
+TEST_F(CloudCommittedRSMgrTest, TestRefreshExpiration) {
+    test::set_config(config::tablet_txn_info_min_expired_seconds, -100);
+    const int64_t now = current_time_seconds();
+
+    // An old expiration index entry must not remove either kind of refreshed cache entry.
+    auto rowset_meta = create_rowset_meta(2000, 1000);
+    _mgr->add_committed_rowset(1000, 2000, rowset_meta, now - 10);
+    _mgr->mark_empty_rowset(1000, 2001, now - 10);
+    _mgr->add_committed_rowset(1000, 2000, rowset_meta, now + 3600);
+    _mgr->mark_empty_rowset(1000, 2001, now + 3600);
+    _mgr->remove_expired_committed_rowsets();
+
+    auto result = _mgr->get_committed_rowset(1000, 2000);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->first, rowset_meta);
+    EXPECT_EQ(result->second, now + 3600);
+    result = _mgr->get_committed_rowset(1000, 2001);
+    ASSERT_TRUE(result.has_value());
+    EXPECT_EQ(result->first, nullptr);
+    EXPECT_EQ(result->second, now + 3600);
+}
+
 TEST_F(CloudCommittedRSMgrTest, TestEmptyRowsetExpiration) {
     // Save original config value
-    int32_t original_min_expired_seconds = config::tablet_txn_info_min_expired_seconds;
     // Set min expiration to 0 to allow testing of past expiration times
-    config::tablet_txn_info_min_expired_seconds = -100;
+    test::set_config(config::tablet_txn_info_min_expired_seconds, -100);
 
     int64_t current_time = current_time_seconds();
 
@@ -206,7 +249,6 @@ TEST_F(CloudCommittedRSMgrTest, TestEmptyRowsetExpiration) {
     EXPECT_FALSE(result.has_value());
 
     // Restore config
-    config::tablet_txn_info_min_expired_seconds = original_min_expired_seconds;
 }
 
 TEST_F(CloudCommittedRSMgrTest, TestMultipleRowsets) {
@@ -256,10 +298,9 @@ TEST_F(CloudCommittedRSMgrTest, TestSameTransactionDifferentTablets) {
 
 TEST_F(CloudCommittedRSMgrTest, TestMinExpirationTime) {
     // Save original config value
-    int64_t original_min_expired_seconds = config::tablet_txn_info_min_expired_seconds;
 
     // Set min expiration to 100 seconds
-    config::tablet_txn_info_min_expired_seconds = 100;
+    test::set_config(config::tablet_txn_info_min_expired_seconds, 100);
 
     int64_t txn_id = 1000;
     int64_t tablet_id = 2000;
@@ -278,7 +319,6 @@ TEST_F(CloudCommittedRSMgrTest, TestMinExpirationTime) {
     EXPECT_GE(retrieved_expiration, current_time + config::tablet_txn_info_min_expired_seconds);
 
     // Restore config
-    config::tablet_txn_info_min_expired_seconds = original_min_expired_seconds;
 }
 
 TEST_F(CloudCommittedRSMgrTest, TestMixedRowsetsAndEmptyMarkers) {
@@ -322,9 +362,8 @@ TEST_F(CloudCommittedRSMgrTest, TestMixedRowsetsAndEmptyMarkers) {
 
 TEST_F(CloudCommittedRSMgrTest, TestExpiredRowsetsCleanupWithMixedTypes) {
     // Save original config value
-    int64_t original_min_expired_seconds = config::tablet_txn_info_min_expired_seconds;
     // Set min expiration to 0 to allow testing of past expiration times
-    config::tablet_txn_info_min_expired_seconds = 0;
+    test::set_config(config::tablet_txn_info_min_expired_seconds, 0);
 
     int64_t current_time = current_time_seconds();
 
@@ -374,7 +413,6 @@ TEST_F(CloudCommittedRSMgrTest, TestExpiredRowsetsCleanupWithMixedTypes) {
     EXPECT_EQ(result_4.value().first, nullptr);
 
     // Restore config
-    config::tablet_txn_info_min_expired_seconds = original_min_expired_seconds;
 }
 
 TEST_F(CloudCommittedRSMgrTest, TestUpdateSameRowset) {

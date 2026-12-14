@@ -128,6 +128,7 @@ public:
     void set_shared_state(BasicSharedState* shared_state) { _shared_state = shared_state; }
     virtual std::string debug_string(int indentation_level = 0);
     bool ready() const { return _ready; }
+    virtual bool must_finish_after_downstream_closes() const { return false; }
 
     // Start the watcher. We use it to count how long this dependency block the current pipeline task.
     void start_watcher() { _watcher.start(); }
@@ -199,6 +200,12 @@ public:
     CountedFinishDependency(int id, int node_id, std::string name)
             : Dependency(id, node_id, std::move(name), true) {}
 
+    void require_finish_after_downstream_closes() { _must_finish_after_downstream_closes = true; }
+
+    bool must_finish_after_downstream_closes() const override {
+        return _must_finish_after_downstream_closes.load();
+    }
+
     void add(uint32_t count = 1) {
         std::unique_lock<std::mutex> l(_mtx);
         if (!_counter) {
@@ -227,6 +234,7 @@ public:
 private:
     std::mutex _mtx;
     uint32_t _counter = 0;
+    std::atomic<bool> _must_finish_after_downstream_closes = false;
 };
 
 struct RuntimeFilterTimerQueue;
@@ -416,9 +424,8 @@ static constexpr int BUCKETED_AGG_NUM_BUCKETS = 256;
 
 /// Shared state for BucketedAggSinkOperatorX / BucketedAggSourceOperatorX.
 ///
-/// Each sink pipeline instance owns 256 per-bucket hash tables (two-level hash table
-/// approach, inspired by ClickHouse). During sink, each row is routed to bucket
-/// (hash >> 24) & 0xFF.
+/// Each sink pipeline instance owns num_buckets hash tables. Bucket selection uses
+/// the high bits of the mixed hash, independently of the low bits used by phmap.
 ///
 /// Source-side merge is pipelined with sink completion: as each sink instance finishes,
 /// it unblocks all source dependencies. Source instances scan buckets and merge data
@@ -440,14 +447,14 @@ public:
     ~BucketedAggSharedState() override; // defined in dependency.cpp (variant machinery)
 
     /// Per-instance data. One per sink pipeline instance.
-    /// Each instance has 256 bucket hash tables + 1 shared arena.
+    /// Each instance has num_buckets hash tables + 1 shared arena.
     struct PerInstanceData {
-        /// 256 per-bucket hash tables. Each bucket has its own BucketedAggDataVariants.
+        /// Each bucket has its own BucketedAggDataVariants.
         /// Uses PHHashMap<StringRef> for string keys instead of StringHashMap.
         std::vector<std::unique_ptr<BucketedAggDataVariants>> bucket_agg_data;
         std::unique_ptr<Arena> arena;
 
-        PerInstanceData(); // defined in dependency.cpp (variant machinery)
+        explicit PerInstanceData(int num_buckets); // defined in dependency.cpp
     };
 
     /// Per-bucket merge state for pipelined source-side processing.
@@ -465,6 +472,15 @@ public:
 
     std::vector<PerInstanceData> per_instance_data;
     int num_sink_instances = 0;
+    int num_buckets = BUCKETED_AGG_NUM_BUCKETS;
+
+    /// phmap uses hash bits [7, ...] for the initial probe and [0, 6] for its
+    /// fingerprint. Using bits [24, 31] for routing fixes an index bit once a
+    /// bucket reaches capacity 2^18, clustering probes in half the table.
+    /// The hash has already been mixed by phmap, including for CRC32 hashers.
+    static size_t bucket_index(size_t hash, int num_buckets) {
+        return (hash >> (sizeof(size_t) * 8 - 8)) & (num_buckets - 1);
+    }
 
     /// Tracks how many sinks have finished. Incremented by each sink on EOS.
     std::atomic<int> num_sinks_finished = 0;
@@ -526,7 +542,8 @@ public:
     /// Once-per-query cold path; defined in dependency.cpp so the body (which
     /// materializes the per-bucket BucketedAggDataVariants storage) stays out
     /// of every includer's parse.
-    Status init_instances(int num_instances, const std::function<Status()>& metadata_init);
+    Status init_instances(int num_instances, const std::function<Status()>& metadata_init,
+                          int requested_num_buckets = BUCKETED_AGG_NUM_BUCKETS);
 
 private:
     std::once_flag _init_once;
@@ -613,6 +630,7 @@ public:
 };
 
 class MultiCastDataStreamer;
+struct AnalyticSpillBatch;
 
 struct MultiCastSharedState : public BasicSharedState,
                               public std::enable_shared_from_this<MultiCastSharedState> {
@@ -627,7 +645,9 @@ struct AnalyticSharedState : public BasicSharedState {
 public:
     AnalyticSharedState() = default;
     std::queue<Block> blocks_buffer GUARDED_BY(buffer_mutex);
+    std::queue<std::shared_ptr<AnalyticSpillBatch>> spill_batches GUARDED_BY(buffer_mutex);
     AnnotatedMutex buffer_mutex;
+    std::atomic_bool spill_enabled = false;
     bool sink_eos GUARDED_BY(sink_eos_lock) = false;
     AnnotatedMutex sink_eos_lock;
     Arena agg_arena_pool;

@@ -492,10 +492,13 @@ public class FlussConnectorMetadata implements ConnectorMetadata {
         // name makes every partition of this table unreadable, whether it has any yet or not.
         rejectUnreadablePartitionColumns(flussHandle, partitionKeys);
 
-        List<PartitionInfo> flussPartitions = adminOps.listPartitionInfos(flussHandle.toTablePath());
+        // Only reuse within this metadata scope; an earlier statement's list could omit a new partition
+        // and make pruning return no rows before the scan planner gets a chance to list live metadata.
+        List<PartitionInfo> flussPartitions = adminOps.listPartitionInfosForPruning(flussHandle.toTablePath());
         List<ConnectorPartitionInfo> result = new ArrayList<>(flussPartitions.size());
         for (PartitionInfo partition : flussPartitions) {
-            FlussScanRange.Partition resolved = FlussPartitions.toScanPartition(partition, partitionKeys);
+            FlussScanRange.Partition resolved = FlussPartitions.toScanPartition(
+                    partition, partitionKeys, flussHandle.getKeyColumnTypes());
             // The values already follow partition-COLUMN order (fe-core zips them positionally against
             // the partition columns); the null-flag list stays empty because fluss allows no null value.
             result.add(new ConnectorPartitionInfo(

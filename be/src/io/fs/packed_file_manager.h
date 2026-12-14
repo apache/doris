@@ -18,7 +18,6 @@
 #pragma once
 
 #include <butil/macros.h>
-#include <gen_cpp/cloud.pb.h>
 #include <glog/logging.h>
 
 #include <atomic>
@@ -36,22 +35,15 @@
 #include "common/status.h"
 #include "io/fs/file_system.h"
 #include "io/fs/file_writer.h"
+#include "io/fs/packed_slice_location.h"
 #include "io/fs/path.h"
 #include "util/slice.h"
 
-namespace doris::io {
+namespace doris::cloud {
+class PackedFileInfoPB;
+}
 
-struct PackedSliceLocation {
-    std::string packed_file_path;
-    int64_t offset;
-    int64_t size;
-    int64_t create_time = 0;
-    int64_t tablet_id = 0;
-    std::string rowset_id;
-    std::string resource_id;
-    int64_t txn_id = 0;
-    int64_t packed_file_size = -1; // Total size of the packed file, -1 means not set
-};
+namespace doris::io {
 
 // Upload state of the packed file a slice belongs to
 enum class PackedSliceUploadState : uint8_t {
@@ -251,8 +243,13 @@ public:
     int64_t packed_file_total_count_for_test() const;
     int64_t packed_file_total_small_file_num_for_test() const;
     int64_t packed_file_total_size_bytes_for_test() const;
-    double packed_file_avg_small_file_num_for_test() const;
-    double packed_file_avg_file_size_for_test() const;
+    struct PackedFileMetricSamples {
+        int64_t small_file_sum;
+        int64_t small_file_sample_count;
+        int64_t size_sum;
+        int64_t size_sample_count;
+    };
+    PackedFileMetricSamples packed_file_metric_samples_for_test() const;
     void record_packed_file_metrics_for_test(const PackedFileContext* packed_file);
 
     // Test-only helpers to introspect/clear internal state

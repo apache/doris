@@ -42,7 +42,7 @@ import java.util.Set;
 public class IndexInfoProcDir implements ProcDirInterface {
     public static final ImmutableList<String> TITLE_NAMES =
             new ImmutableList.Builder<String>().add("IndexId").add("IndexName").add("SchemaVersion").add("SchemaHash")
-                    .add("ShortKeyColumnCount").add("StorageType").add("Keys").add("IsRowBinlog").build();
+                    .add("ShortKeyColumnCount").add("StorageType").add("Keys").add("IsChangelog").build();
 
     private DatabaseIf db;
     private TableIf table;
@@ -91,7 +91,7 @@ public class IndexInfoProcDir implements ProcDirInterface {
                             String.valueOf(indexMeta.getShortKeyColumnCount()),
                             indexMeta.getStorageType().name(),
                             builder.toString(),
-                            String.valueOf(indexMeta.isRowBinlogIndex())));
+                            String.valueOf(indexMeta.isChangelogIndex())));
                 }
             } else {
                 result.addRow(Lists.newArrayList(String.valueOf(table.getId()), table.getName(), "", "", "", "", "",
@@ -127,28 +127,30 @@ public class IndexInfoProcDir implements ProcDirInterface {
             Set<String> bfColumns = null;
             if (table.isManagedTable()) {
                 OlapTable olapTable = (OlapTable) table;
-                schema = olapTable.getSchemaByIndexId(idxId);
-                if (schema == null) {
+                if (olapTable.getIndexMetaByIndexId(idxId) == null) {
                     throw new AnalysisException("Index " + idxId + " does not exist");
                 }
-                bfColumns = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
-                if (olapTable.getCopiedBfColumns() != null) {
-                    bfColumns.addAll(olapTable.getCopiedBfColumns());
+                if (olapTable.hasVariantColumns() && SessionVariable.enableDescribeExtendVariantColumn()) {
+                    return new RemoteIndexSchemaProcDir(olapTable, idxId);
                 }
-                bfColumns.addAll(Index.getBfIndexColumns(olapTable.getIndexes()));
-                if (bfColumns.isEmpty()) {
-                    bfColumns = null;
-                }
-                if (olapTable.hasVariantColumns()
-                                    && SessionVariable.enableDescribeExtendVariantColumn()) {
-                    return new RemoteIndexSchemaProcDir(table, schema, bfColumns);
-                }
+                schema = olapTable.getSchemaByIndexId(idxId);
+                bfColumns = getBloomFilterColumns(olapTable);
             } else {
-                schema = table.getBaseSchema();
+                schema = table.getBaseSchemaForDisplay();
             }
             return new IndexSchemaProcNode(schema, bfColumns);
         } finally {
             table.readUnlock();
         }
+    }
+
+    static Set<String> getBloomFilterColumns(OlapTable table) {
+        Set<String> bfColumns = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
+        Set<String> copiedBfColumns = table.getCopiedBfColumns();
+        if (copiedBfColumns != null) {
+            bfColumns.addAll(copiedBfColumns);
+        }
+        bfColumns.addAll(Index.getBfIndexColumns(table.getIndexes()));
+        return bfColumns.isEmpty() ? null : bfColumns;
     }
 }

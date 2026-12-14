@@ -18,6 +18,8 @@
 package org.apache.doris.mysql;
 
 import org.apache.doris.common.ConnectionException;
+import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.Status;
 import org.apache.doris.common.util.NetUtils;
 import org.apache.doris.metric.MetricRepo;
 import org.apache.doris.qe.ConnectContext;
@@ -29,6 +31,7 @@ import org.apache.logging.log4j.Logger;
 import org.jetbrains.annotations.NotNull;
 import org.xnio.StreamConnection;
 import org.xnio.channels.Channels;
+import org.xnio.channels.StreamSinkChannel;
 
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -36,6 +39,7 @@ import java.nio.ByteBuffer;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 import java.util.zip.DataFormatException;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
@@ -52,6 +56,7 @@ import javax.net.ssl.SSLPeerUnverifiedException;
 public class MysqlChannel implements BytesChannel {
     // logger for this class
     private static final Logger LOG = LogManager.getLogger(MysqlChannel.class);
+    private static final long WRITE_CANCEL_CHECK_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
     // max length which one MySQL physical can hold, if one logical packet is bigger than this,
     // one packet will split to many packets
     public static final int MAX_PHYSICAL_PACKET_LENGTH = 0xffffff;
@@ -137,10 +142,22 @@ public class MysqlChannel implements BytesChannel {
     // or over inboundCompressed for a frame that travelled raw
     private ByteBuffer inflated;
     private ByteBuffer compressedHeaderBuffer;
-    // one TLS record (header + body, then its plaintext) while compressed frames are read over TLS
-    private ByteBuffer tlsRecordBuffer;
 
     private ConnectContext context;
+
+    // Installed and cleared by the MySQL command thread; the supplier reads the executor's atomic state.
+    private Supplier<Status> queryCancelReason = () -> null;
+    // Command handlers can consume or wrap transport exceptions. An aborted stream must
+    // remain terminal even if the peer becomes writable before the error response is sent.
+    private ConnectionException writeFailure;
+
+    public void setQueryCancelReason(Supplier<Status> queryCancelReason) {
+        this.queryCancelReason = queryCancelReason;
+    }
+
+    public void clearQueryCancelReason() {
+        queryCancelReason = () -> null;
+    }
 
     protected MysqlChannel() {
         // For DummyMysqlChannel
@@ -293,6 +310,10 @@ public class MysqlChannel implements BytesChannel {
         encryptNetData = ByteBuffer.allocate(sslEngine.getSession().getPacketBufferSize() * 2);
     }
 
+    public boolean isSslMode() {
+        return isSslMode;
+    }
+
     public void setSslMode(boolean sslMode) {
         isSslMode = sslMode;
         if (isSslMode) {
@@ -360,22 +381,24 @@ public class MysqlChannel implements BytesChannel {
         if (!dstBuf.hasRemaining()) {
             return 0;
         }
-        if (compressionActive) {
-            // frames come first: over TLS the leftover plaintext of a record belongs to the frame stream
-            return readAllInflated(dstBuf);
-        }
-        if (remainingBuffer != null && remainingBuffer.hasRemaining()) {
-            int oldLen = dstBuf.position();
-            while (dstBuf.hasRemaining()) {
-                dstBuf.put(remainingBuffer.get());
+        try {
+            while (dstBuf.remaining() != 0) {
+                int ret = Channels.readBlocking(conn.getSourceChannel(), dstBuf, context.getNetReadTimeout(),
+                        TimeUnit.SECONDS);
+                // return -1 when remote peer close the channel
+                if (ret == -1) {
+                    decryptData(dstBuf, isHeader);
+                    return readLen;
+                }
+                readLen += ret;
             }
-            return dstBuf.position() - oldLen;
-        }
-        readLen = readRaw(dstBuf);
-        if (readLen < 0) {
+            decryptData(dstBuf, isHeader);
+        } catch (IOException e) {
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("Read channel exception, ignore.", e);
+            }
             return 0;
         }
-        decryptData(dstBuf, isHeader);
         return readLen;
     }
 
@@ -475,73 +498,6 @@ public class MysqlChannel implements BytesChannel {
         }
     }
 
-    // Fills dstBuf with the connection's plain application bytes: straight from the socket on a plain
-    // channel, out of TLS records on an SSL one, where a record may hold less than asked for or more (the
-    // surplus waits in remainingBuffer for the next call). Compression sits above TLS, so compressed
-    // frames are read through this. Returns the bytes copied, short when the peer closed the connection,
-    // or -1 when the read failed.
-    private int readPlaintext(ByteBuffer dstBuf) throws IOException {
-        if (!isSslMode) {
-            return readRaw(dstBuf);
-        }
-        int copied = 0;
-        while (dstBuf.hasRemaining()) {
-            if (remainingBuffer.hasRemaining()) {
-                int n = Math.min(dstBuf.remaining(), remainingBuffer.remaining());
-                int oldLimit = remainingBuffer.limit();
-                remainingBuffer.limit(remainingBuffer.position() + n);
-                dstBuf.put(remainingBuffer);
-                remainingBuffer.limit(oldLimit);
-                copied += n;
-                continue;
-            }
-            // one TLS record: the 5-byte header, then the body; decryptData turns the whole into plaintext
-            sslHeaderByteBuffer.clear();
-            int got = readRaw(sslHeaderByteBuffer);
-            if (got != SSL_PACKET_HEADER_LEN) {
-                return got < 0 ? -1 : copied;
-            }
-            int recordLen = packetLen(true);
-            tlsRecordBuffer = scratchBuffer(tlsRecordBuffer, SSL_PACKET_HEADER_LEN + recordLen);
-            tlsRecordBuffer.put(sslHeaderByteBuffer.array());
-            tlsRecordBuffer.limit(SSL_PACKET_HEADER_LEN + recordLen);
-            got = readRaw(tlsRecordBuffer);
-            if (got != recordLen) {
-                return got < 0 ? -1 : copied;
-            }
-            decryptData(tlsRecordBuffer, false);
-            // a record carries at most 2^14 bytes of plaintext (RFC 8446 section 5.1), which the 16 KiB
-            // remainingBuffer holds; an empty record simply leaves it empty and the loop reads the next
-            remainingBuffer.clear();
-            remainingBuffer.put(tlsRecordBuffer);
-            remainingBuffer.flip();
-        }
-        return copied;
-    }
-
-    // The plain socket read loop shared by the packet reader and the compressed-frame reader. Returns the
-    // bytes read, short when the peer closed the connection, or -1 when the read failed.
-    private int readRaw(ByteBuffer dstBuf) {
-        int readLen = 0;
-        try {
-            while (dstBuf.remaining() != 0) {
-                int ret = Channels.readBlocking(conn.getSourceChannel(), dstBuf, context.getNetReadTimeout(),
-                        TimeUnit.SECONDS);
-                // return -1 when remote peer close the channel
-                if (ret == -1) {
-                    return readLen;
-                }
-                readLen += ret;
-            }
-        } catch (IOException e) {
-            if (LOG.isDebugEnabled()) {
-                LOG.debug("Read channel exception, ignore.", e);
-            }
-            return -1;
-        }
-        return readLen;
-    }
-
     @Override
     public int read(ByteBuffer dstBuf) {
         int readLen = 0;
@@ -609,153 +565,135 @@ public class MysqlChannel implements BytesChannel {
     // NOTE: all of the following code is assumed that the channel is in block mode.
     // if in handshaking mode we return a packet with header otherwise without header.
     public ByteBuffer fetchOnePacket() throws IOException {
-        int readLen;
+        if (context.isKilled()) {
+            return null;
+        }
+        if (isSslHandshaking) {
+            return readSslPacket();
+        }
         ByteBuffer result = defaultBuffer;
         result.clear();
 
         while (true) {
-            int packetLen;
-            // one SSL packet may include multiple Mysql packets, we use remainingBuffer to store them.
-            // a compressed session reads its packets out of frames (readAll), whether or not the frames
-            // travel inside TLS records; the record parsing below is the plain-TLS path only
-            if ((isSslMode || isSslHandshaking) && !compressionActive && !remainingBuffer.hasRemaining()) {
-                if (remainingBuffer.position() != 0) {
-                    remainingBuffer.clear();
-                    remainingBuffer.flip();
-                }
-                sslHeaderByteBuffer.clear();
-                readLen = readAll(sslHeaderByteBuffer, true);
-                if (readLen != SSL_PACKET_HEADER_LEN) {
-                    // remote has close this channel
-                    if (LOG.isDebugEnabled()) {
-                        LOG.debug("Receive ssl packet header failed, remote may close the channel.");
-                    }
-                    return null;
-                }
-                // when handshaking and ssl mode, sslengine unwrap need a packet with header.
-                result.put(sslHeaderByteBuffer.array());
-                packetLen = packetLen(true);
-            } else {
-                headerByteBuffer.clear();
-                readLen = readAll(headerByteBuffer, true);
-                if (readLen != PACKET_HEADER_LEN) {
-                    // remote has close this channel
-                    if (LOG.isDebugEnabled()) {
-                        LOG.debug("Receive packet header failed, remote may close the channel.");
-                    }
-                    return null;
-                }
-                // in compressed mode the counters follow the frames and the inner id is not verified
-                // (see readCompressedFrame), as mysqld does
-                if (!compressionActive && packetId() != sequenceId) {
-                    LOG.warn("receive packet sequence id[" + packetId() + "] want to get[" + sequenceId + "]");
-                    throw new IOException("Bad packet sequence.");
-                }
-                packetLen = packetLen(false);
-            }
-            result = expandPacket(result, packetLen);
-
-            // read one physical packet
-            // before read, set limit to make read only one packet
-            result.limit(result.position() + packetLen);
-            readLen = readAll(result, false);
-            if (isSslMode && !compressionActive && remainingBuffer.position() == 0 && result.hasRemaining()) {
-                int available = result.limit();
-                if (available < PACKET_HEADER_LEN) {
-                    LOG.warn("SSL mode: invalid mysql packet header, available bytes: " + available);
-                    throw new IOException("Invalid mysql packet header.");
-                }
-                byte[] header = result.array();
-                int mysqlPacketLength = (header[0] & 0xFF) | ((header[1] & 0xFF) << 8) | ((header[2] & 0xFF) << 16);
-                if (mysqlPacketLength > MAX_PHYSICAL_PACKET_LENGTH) {
-                    LOG.warn("SSL mode: mysql packet length(" + mysqlPacketLength + ") is larger than max physical "
-                            + "packet length(" + MAX_PHYSICAL_PACKET_LENGTH + ")");
-                    throw new IOException("Mysql packet too large.");
-                }
-                int packetId = header[3] & 0xFF;
-                if (packetId != sequenceId) {
-                    LOG.warn("receive packet sequence id[" + packetId + "] want to get[" + sequenceId + "]");
-                    throw new IOException("Bad packet sequence.");
-                }
-                // remove mysql packet header
-                result.position(4);
-                result.compact();
-                // when encounter large sql query, one mysql packet will be packed as multiple ssl packets.
-                // we need to read all ssl packets to combine the complete mysql packet.
-                while (mysqlPacketLength > result.limit()) {
-                    sslHeaderByteBuffer.clear();
-                    readLen = readAll(sslHeaderByteBuffer, true);
-                    if (readLen != SSL_PACKET_HEADER_LEN) {
-                        // remote has close this channel
-                        if (LOG.isDebugEnabled()) {
-                            LOG.debug("Receive ssl packet header failed, remote may close the channel.");
-                        }
-                        return null;
-                    }
-                    tempBuffer.clear();
-                    tempBuffer.put(sslHeaderByteBuffer.array());
-                    packetLen = packetLen(true);
-                    LOG.info("one ssl packet length is: " + packetLen);
-                    tempBuffer = expandPacket(tempBuffer, packetLen);
-                    result = expandPacket(result, tempBuffer.capacity());
-                    // read one physical packet
-                    // before read, set limit to make read only one packet
-                    tempBuffer.limit(tempBuffer.position() + packetLen);
-                    readLen = readAll(tempBuffer, false);
-                    result.put(tempBuffer);
-                    result.limit(result.position());
-                    LOG.info("result is pos: " + result.position() + ", limit: "
-                            + result.limit() + "capacity: " + result.capacity());
-                }
-                if (mysqlPacketLength < result.position()) {
-                    LOG.info("one SSL packet has multiple mysql packets.");
-                    LOG.info("mysql packet length is " + mysqlPacketLength + ", result is pos: "
-                            + result.position() + ", limit: " + result.limit() + "capacity: " + result.capacity());
-                    result.flip();
-                    result.position(mysqlPacketLength);
-                    remainingBuffer.clear();
-                    remainingBuffer.put(result);
-                    remainingBuffer.flip();
-                }
-                result.position(mysqlPacketLength);
-            }
-            if (readLen != packetLen) {
-                LOG.warn("Length of received packet content(" + readLen
-                        + ") is not equal with length in head.(" + packetLen + ")");
+            headerByteBuffer.clear();
+            if (readMysqlData(headerByteBuffer) != PACKET_HEADER_LEN) {
                 return null;
             }
-            if (!isSslHandshaking && !compressionActive) {
+            // in compressed mode the counters follow the frames and the inner id is not verified
+            // (see readCompressedFrame), as mysqld does
+            if (!compressionActive && packetId() != sequenceId) {
+                LOG.warn("receive packet sequence id[" + packetId() + "] want to get[" + sequenceId + "]");
+                throw new IOException("Bad packet sequence.");
+            }
+            int packetLen = packetLen(false);
+            result = expandPacket(result, packetLen);
+            if (readMysqlData(result) != packetLen) {
+                return null;
+            }
+            if (!compressionActive) {
                 accSequenceId();
                 wireSequenceId = sequenceId;
             }
             if (packetLen != MAX_PHYSICAL_PACKET_LENGTH) {
                 result.flip();
-                break;
+                return result;
             }
         }
-        return result;
+    }
+
+    // The bytes of the packet stream: out of the compressed frames once the compressed protocol is on (frames
+    // come first: over TLS the leftover plaintext of a record belongs to the frame stream), the connection's
+    // plain application bytes otherwise.
+    private int readMysqlData(ByteBuffer dst) throws IOException {
+        if (compressionActive) {
+            return readAllInflated(dst);
+        }
+        return readPlaintext(dst);
+    }
+
+    // TLS records may split a MySQL header or body, or contain several MySQL packets.
+    // Compression sits above TLS, so compressed frames are read through this too.
+    private int readPlaintext(ByteBuffer dst) throws IOException {
+        if (!isSslMode) {
+            return readAll(dst, false);
+        }
+        int start = dst.position();
+        while (dst.hasRemaining()) {
+            if (!remainingBuffer.hasRemaining()) {
+                ByteBuffer record = readSslPacket();
+                if (record == null) {
+                    return dst.position() - start;
+                }
+                remainingBuffer = record;
+            }
+            int limit = remainingBuffer.limit();
+            remainingBuffer.limit(remainingBuffer.position() + Math.min(dst.remaining(), remainingBuffer.remaining()));
+            dst.put(remainingBuffer);
+            remainingBuffer.limit(limit);
+        }
+        return dst.position() - start;
+    }
+
+    // Handshake callers need the raw record, including its header; established TLS returns plaintext.
+    private ByteBuffer readSslPacket() throws IOException {
+        if (isSslMode && sslEngine.isInboundDone()) {
+            return null;
+        }
+        sslHeaderByteBuffer.clear();
+        if (readAll(sslHeaderByteBuffer, true) != SSL_PACKET_HEADER_LEN) {
+            return null;
+        }
+        int packetLen = packetLen(true);
+        int recordLength = SSL_PACKET_HEADER_LEN + packetLen;
+        if (tempBuffer.capacity() < recordLength) {
+            tempBuffer = ByteBuffer.allocate(recordLength);
+        }
+        tempBuffer.clear();
+        tempBuffer.put(sslHeaderByteBuffer.array());
+        tempBuffer.limit(recordLength);
+        if (readAll(tempBuffer, false) != packetLen) {
+            return null;
+        }
+        if (!isSslMode) {
+            tempBuffer.flip();
+        }
+        return tempBuffer;
     }
 
     @NotNull
-    private ByteBuffer expandPacket(ByteBuffer result, int packetLen) {
-        if ((result.capacity() - result.position()) < packetLen) {
-            // byte buffer is not enough, new one packet
-            ByteBuffer tmp;
-            if (packetLen < MAX_PHYSICAL_PACKET_LENGTH) {
-                // last packet, enough to this packet is OK.
-                tmp = ByteBuffer.allocate(packetLen + result.position());
-            } else {
-                // already have packet, to allocate two packet.
-                tmp = ByteBuffer.allocate(2 * packetLen + result.position());
+    private ByteBuffer expandPacket(ByteBuffer result, int packetLen) throws IOException {
+        long required = (long) result.position() + packetLen;
+        int maxPacketSize = context.getSessionVariable().getMaxAllowedPacket();
+        if (required > maxPacketSize) {
+            String message = ErrorCode.ERR_NET_PACKET_TOO_LARGE.formatErrorMsg();
+            // while compressed, sequenceId already follows the frames read (readCompressedFrame): the reply
+            // starts at it, as every other reply of a compressed session does
+            int errorSequenceId = compressionActive ? sequenceId : (sequenceId + 1) & 0xff;
+            reset();
+            setSequenceId(errorSequenceId);
+            context.getState().setError(ErrorCode.ERR_NET_PACKET_TOO_LARGE, message);
+            try {
+                MysqlProto.sendResponsePacket(context);
+            } finally {
+                context.setKilled();
+                close();
             }
+            throw new IOException(message);
+        }
+        if ((result.capacity() - result.position()) < packetLen) {
+            long capacity = packetLen < MAX_PHYSICAL_PACKET_LENGTH ? required : required + packetLen;
+            ByteBuffer tmp = ByteBuffer.allocate((int) Math.min(capacity, maxPacketSize));
             tmp.put(result.array(), 0, result.position());
             result = tmp;
         }
-        result.limit(result.position() + packetLen);
+        result.limit((int) required);
         return result;
     }
 
     protected void realNetSend(ByteBuffer buffer) throws IOException {
+        if (writeFailure != null) {
+            throw writeFailure;
+        }
         if (compressionActive) {
             sendCompressed(buffer);
         } else {
@@ -766,15 +704,45 @@ public class MysqlChannel implements BytesChannel {
     private void writeRaw(ByteBuffer buffer) throws IOException {
         long bufLen = buffer.remaining();
         long start = System.currentTimeMillis();
-        long writeLen = Channels.writeBlocking(conn.getSinkChannel(), buffer, context.getNetWriteTimeout(),
-                TimeUnit.SECONDS);
-        if (bufLen != writeLen) {
-            long duration = System.currentTimeMillis() - start;
-            throw new ConnectionException("Write mysql packet failed.[write=" + writeLen
-                    + ", needToWrite=" + bufLen + "], duration: " + duration + " ms");
+        StreamSinkChannel sink = conn.getSinkChannel();
+        long timeoutNanos = TimeUnit.SECONDS.toNanos(context.getNetWriteTimeout());
+        long deadline = System.nanoTime() + timeoutNanos;
+        while (buffer.hasRemaining()) {
+            if (sink.write(buffer) == 0 && !awaitWritable(sink, deadline)) {
+                long duration = System.currentTimeMillis() - start;
+                throw abortWrite("Write mysql packet failed.[write=" + (bufLen - buffer.remaining())
+                        + ", needToWrite=" + bufLen + "], duration: " + duration + " ms");
+            }
         }
-        Channels.flushBlocking(conn.getSinkChannel(), context.getNetWriteTimeout(), TimeUnit.SECONDS);
+        deadline = System.nanoTime() + timeoutNanos;
+        while (!sink.flush()) {
+            if (!awaitWritable(sink, deadline)) {
+                throw abortWrite("Flush mysql packet timed out");
+            }
+        }
         isSend = true;
+    }
+
+    private boolean awaitWritable(StreamSinkChannel sink, long deadline) throws IOException {
+        Status cancelReason = queryCancelReason.get();
+        if (cancelReason != null) {
+            // A packet may already be partially written. An ERR cannot repair the stream,
+            // including when a prepared/Command handler consumes this exception.
+            throw abortWrite("Mysql result write cancelled: " + cancelReason.getErrorMsg());
+        }
+        long remaining = deadline - System.nanoTime();
+        if (remaining <= 0) {
+            return false;
+        }
+        sink.awaitWritable(Math.min(remaining, WRITE_CANCEL_CHECK_NANOS), TimeUnit.NANOSECONDS);
+        return true;
+    }
+
+    private ConnectionException abortWrite(String message) {
+        writeFailure = new ConnectionException(message);
+        context.setKilled();
+        close();
+        return writeFailure;
     }
 
     // Wraps the outgoing bytes in compressed frames: a flush hands the send buffer (many small packets),

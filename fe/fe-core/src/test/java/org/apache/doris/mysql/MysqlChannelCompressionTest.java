@@ -37,6 +37,8 @@ import java.util.List;
 import java.util.Random;
 import java.util.zip.Deflater;
 import java.util.zip.Inflater;
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLSession;
 
 /**
  * The MySQL compressed protocol on the FE channel: frames written to the wire carry exactly the plain packet
@@ -152,6 +154,13 @@ public class MysqlChannelCompressionTest {
         FakeTlsChannel(StreamConnection connection, ConnectContext ctx) {
             super(connection, ctx);
             initSslBuffer();
+            // the reader asks the engine whether the peer has closed TLS; this one never has
+            SSLEngine engine = Mockito.mock(SSLEngine.class);
+            SSLSession session = Mockito.mock(SSLSession.class);
+            Mockito.when(engine.getSession()).thenReturn(session);
+            Mockito.when(session.getApplicationBufferSize()).thenReturn(MAX_RECORD_PLAINTEXT);
+            Mockito.when(session.getPacketBufferSize()).thenReturn(MAX_RECORD_PLAINTEXT);
+            setSslEngine(engine);
             setSslMode(true);
         }
 

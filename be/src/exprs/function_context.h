@@ -17,8 +17,6 @@
 
 #pragma once
 
-#include <gen_cpp/Types_types.h>
-
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -30,7 +28,8 @@
 
 namespace doris {
 
-struct ColumnPtrWrapper;
+class ConstantExprResult;
+class TDictFunction;
 struct StringRef;
 class RuntimeState;
 
@@ -42,7 +41,7 @@ using DataTypePtr = std::shared_ptr<const IDataType>;
 // and manage memory.
 class FunctionContext {
 public:
-    enum FunctionStateScope {
+    enum class FunctionStateScope {
         /// Indicates that function state for this FunctionContext's UDF is shared across
         /// plan fragment (a query is divided into multiple plan fragments, each of which
         /// is responsible for a part of query execution). Within plan fragment, there
@@ -73,13 +72,13 @@ public:
     /// it.
     std::unique_ptr<doris::FunctionContext> clone();
 
-    void set_constant_cols(const std::vector<std::shared_ptr<doris::ColumnPtrWrapper>>& cols);
+    void set_constant_cols(const std::vector<std::shared_ptr<doris::ConstantExprResult>>& cols);
 
     RuntimeState* state() { return _state; }
 
-    void set_dict_function(const TDictFunction& dict_function) { _dict_function = dict_function; }
+    void set_dict_function(const TDictFunction& dict_function);
 
-    std::optional<TDictFunction>& dict_function() { return _dict_function; };
+    const std::shared_ptr<const TDictFunction>& dict_function() const { return _dict_function; }
     bool check_overflow_for_decimal() const { return _check_overflow_for_decimal; }
 
     bool enable_strict_mode() const { return _enable_strict_mode; }
@@ -159,7 +158,7 @@ public:
     // including the FunctionContext* argument). Returns nullptr if the argument is not
     // constant. This function can be used to obtain user-specified constants in a UDF's
     // Init() or Close() functions.
-    doris::ColumnPtrWrapper* get_constant_col(int arg_idx) const;
+    doris::ConstantExprResult* get_constant_col(int arg_idx) const;
 
     // Creates a StringRef, which memory is available when this function context is used next time
     StringRef create_temp_string_val(int64_t len);
@@ -196,7 +195,7 @@ private:
     // Type descriptors for each argument of the function.
     std::vector<DataTypePtr> _arg_types;
 
-    std::vector<std::shared_ptr<doris::ColumnPtrWrapper>> _constant_cols;
+    std::vector<std::shared_ptr<doris::ConstantExprResult>> _constant_cols;
 
     // UDF execute timer
     RuntimeProfile::Counter* _udf_execute_timer = nullptr;
@@ -211,7 +210,7 @@ private:
 
     Arena arena;
 
-    std::optional<TDictFunction> _dict_function;
+    std::shared_ptr<const TDictFunction> _dict_function;
 };
 
 using doris::FunctionContext;

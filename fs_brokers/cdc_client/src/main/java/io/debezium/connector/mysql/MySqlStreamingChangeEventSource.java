@@ -24,6 +24,7 @@ import com.github.shyiko.mysql.binlog.event.WriteRowsEventData;
 import com.github.shyiko.mysql.binlog.event.deserialization.EventDataDeserializationException;
 import com.github.shyiko.mysql.binlog.event.deserialization.EventDeserializer;
 import com.github.shyiko.mysql.binlog.event.deserialization.GtidEventDataDeserializer;
+import com.github.shyiko.mysql.binlog.event.deserialization.TableMapEventDataDeserializer;
 import com.github.shyiko.mysql.binlog.io.ByteArrayInputStream;
 import com.github.shyiko.mysql.binlog.network.AuthenticationException;
 import com.github.shyiko.mysql.binlog.network.DefaultSSLSocketFactory;
@@ -86,18 +87,25 @@ import static io.debezium.util.Strings.isNullOrEmpty;
 /**
  * Copied from FlinkCDC project(3.6.0).
  *
- * <p>Line 940 : change Log Level info to debug.
+ * <p>Line 1207: log binlog reader connection attempts at DEBUG level.
  *
- * <p>Line 420 : exclude OceanBase heartbeat events from restart event counting.
+ * <p>Lines 246 and 435: read the OceanBase heartbeat flag and exclude heartbeat events
+ * from restart event counting.
  *
- * <p>Line 245 : use the Debezium progress heartbeat for the MySQL protocol heartbeat, capped by
- * the keepalive-safe interval.
+ * <p>Lines 254-258: use the Debezium progress heartbeat for the MySQL protocol
+ * heartbeat, capped by the keepalive-safe interval.
+ *
+ * <p>Lines 327-330: read the reader's internal PolarDB flag and register a
+ * connection-scoped TABLE_MAP decoder for tag-12 VECTOR metadata; the default retains MySQL's
+ * metadata format.
  */
 public class MySqlStreamingChangeEventSource
         implements StreamingChangeEventSource<MySqlPartition, MySqlOffsetContext> {
 
     public static final String EXCLUDE_HEARTBEAT_FROM_EVENT_COUNT =
             "doris.cdc.exclude.heartbeat.from.event.count";
+    public static final String VECTOR_METADATA_USES_TAG_12 =
+            "doris.cdc.vector.metadata.uses.tag12";
 
     private static final Logger LOGGER =
             LoggerFactory.getLogger(MySqlStreamingChangeEventSource.class);
@@ -316,6 +324,10 @@ public class MySqlStreamingChangeEventSource
                 };
 
         // Add our custom deserializers ...
+        eventDeserializer.setEventDataDeserializer(
+                EventType.TABLE_MAP,
+                new TableMapEventDataDeserializer(
+                        configuration.getBoolean(VECTOR_METADATA_USES_TAG_12, false)));
         eventDeserializer.setEventDataDeserializer(EventType.STOP, new StopEventDataDeserializer());
         eventDeserializer.setEventDataDeserializer(EventType.GTID, new GtidEventDataDeserializer());
         eventDeserializer.setEventDataDeserializer(

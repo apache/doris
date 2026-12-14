@@ -24,6 +24,7 @@ import org.apache.doris.common.CaseSensibility;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.util.SqlUtils;
 import org.apache.doris.persist.gson.GsonPostProcessable;
+import org.apache.doris.thrift.TVariantSerializeType;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
@@ -75,9 +76,11 @@ public class Column implements GsonPostProcessable {
     public static final String VERSION_COL = "__DORIS_VERSION_COL__";
     public static final String SKIP_BITMAP_COL = "__DORIS_SKIP_BITMAP_COL__";
     public static final String ICEBERG_ROWID_COL = "__DORIS_ICEBERG_ROWID_COL__";
-    // For time-travel (FOR VERSION/TIME AS OF) on duplicate / mow tables with row binlog enabled.
+    // For time-travel (FOR VERSION/TIME AS OF) on duplicate / mow tables with changelog enabled.
     public static final String COMMIT_TSO_COL = "__DORIS_COMMIT_TSO_COL__";
     public static final String ROW_LSN_COL = "__DORIS_ROW_LSN_COL__";
+    // Stores the final row expiration time as Unix epoch microseconds. NULL never expires.
+    public static final String TTL_COL = "__DORIS_TTL_COL__";
     // table stream columns
     public static final String STREAM_CHANGE_TYPE_COL = "__DORIS_STREAM_CHANGE_TYPE_COL__";
     public static final String STREAM_SEQ_COL = "__DORIS_STREAM_SEQUENCE_COL__";
@@ -87,7 +90,7 @@ public class Column implements GsonPostProcessable {
     private static final String COLUMN_ARRAY_CHILDREN = "item";
     private static final String COLUMN_AGG_ARGUMENT_CHILDREN = "argument";
     public static final int COLUMN_UNIQUE_ID_INIT_VALUE = -1;
-    public static final int BINLOG_LSN_AUTO_INC_ID = -1;
+    public static final int CHANGELOG_LSN_AUTO_INC_ID = -1;
     private static final String COLUMN_MAP_KEY = "key";
     private static final String COLUMN_MAP_VALUE = "value";
     public static final Column STREAM_SEQ_VIRTUAL_COLUMN =
@@ -97,19 +100,29 @@ public class Column implements GsonPostProcessable {
     public static final Column STREAM_CHANGE_TYPE_VIRTUAL_COLUMN =
             new Column(STREAM_CHANGE_TYPE_COL, Type.STRING, false, null, true, null, false);
 
-    // columns for binlog schema
+    // columns for changelog schema
     // explicit columns
-    public static final String BINLOG_TSO_COL = "__DORIS_BINLOG_TSO__";
-    public static final String BINLOG_LSN_COL = "__DORIS_BINLOG_LSN__";
+    // ATTN(changelog-rename): formerly "__DORIS_BINLOG_TSO__"
+    public static final String CHANGELOG_TSO_COL = "__DORIS_CHANGELOG_TSO__";
+    // ATTN(changelog-rename): formerly "__DORIS_BINLOG_LSN__"
+    public static final String CHANGELOG_LSN_COL = "__DORIS_CHANGELOG_LSN__";
     // implicit columns
-    public static final String BINLOG_OPERATION_COL = "__DORIS_BINLOG_OP__";
-    public static final String BINLOG_BEFORE_PREFIX = "__BEFORE__";
+    // ATTN(changelog-rename): formerly "__DORIS_BINLOG_OP__"
+    public static final String CHANGELOG_OP_COL = "__DORIS_CHANGELOG_OP__";
+    // Before-image column of <col> is named CHANGELOG_BEFORE_PREFIX + <col> + "__". The prefix starts with
+    // HIDDEN_COLUMN_PREFIX, which a user column can not take, so no user column looks like a before column.
+    // ATTN(changelog-rename): formerly "__BEFORE__" (before column "__BEFORE__<col>__")
+    public static final String CHANGELOG_BEFORE_PREFIX = "__DORIS_CHANGELOG_BEFORE_";
 
     public static String generateBeforeColName(String colName) {
-        return BINLOG_BEFORE_PREFIX + colName + "__";
+        return CHANGELOG_BEFORE_PREFIX + colName + "__";
     }
 
-    public static Column generateRowBinlogKeyColumn(Column column) {
+    public static boolean isChangelogBeforeColumn(String colName) {
+        return colName.startsWith(CHANGELOG_BEFORE_PREFIX);
+    }
+
+    public static Column generateChangelogKeyColumn(Column column) {
         Column keyColumn = new Column(column);
         keyColumn.setComment("key (" + column.getName() + ")");
         return keyColumn;
@@ -174,6 +187,7 @@ public class Column implements GsonPostProcessable {
     // Request-scoped connector write-default expression. It is intentionally not persisted or rendered by
     // DESCRIBE/SHOW CREATE; ConnectorColumnConverter sets it only on the pinned columns used by write analysis.
     private transient String connectorDefaultValueSql;
+    private transient Type connectorStringWriteType;
     @SerializedName(value = "comment")
     private String comment;
     @SerializedName(value = "children")
@@ -407,6 +421,7 @@ public class Column implements GsonPostProcessable {
         this.isAutoInc = column.isAutoInc();
         this.defaultValue = column.getDefaultValue();
         this.connectorDefaultValueSql = column.connectorDefaultValueSql;
+        this.connectorStringWriteType = column.connectorStringWriteType;
         this.realDefaultValue = column.realDefaultValue;
         this.defaultValueExprDef = column.defaultValueExprDef;
         this.comment = column.getComment();
@@ -441,6 +456,11 @@ public class Column implements GsonPostProcessable {
                 Column c = new Column(field.getName(), field.getType());
                 c.setIsAllowNull(field.getContainsNull());
                 column.addChildrenColumn(c);
+            }
+        } else if (type.isFileType()) {
+            for (StructField field : ((FileType) type).getFields()) {
+                Column child = new Column(field.getName(), field.getType(), true);
+                column.addChildrenColumn(child);
             }
         } else if (type.isVariantType() && type instanceof VariantType) {
             // variant may contain predefined structured fields
@@ -552,6 +572,12 @@ public class Column implements GsonPostProcessable {
 
     public boolean isRowLsnColumn() {
         return !visible && aggregationType == AggregateType.NONE && nameEquals(ROW_LSN_COL, true);
+    }
+
+    public boolean isTtlColumn() {
+        return !visible && (aggregationType == AggregateType.REPLACE
+                || aggregationType == AggregateType.NONE || aggregationType == null)
+                && nameEquals(TTL_COL, true);
     }
 
     // now we only support BloomFilter on (same behavior with BE):
@@ -679,6 +705,14 @@ public class Column implements GsonPostProcessable {
         }
     }
 
+    public Type getConnectorStringWriteType() {
+        return connectorStringWriteType;
+    }
+
+    public void setConnectorStringWriteType(Type connectorStringWriteType) {
+        this.connectorStringWriteType = connectorStringWriteType;
+    }
+
     public String getConnectorDefaultValueSql() {
         return connectorDefaultValueSql;
     }
@@ -791,17 +825,36 @@ public class Column implements GsonPostProcessable {
             if (this.getVariantEnableTypedPathsToSparse() != other.getVariantEnableTypedPathsToSparse()) {
                 throw new DdlException("Can not change variant enable typed paths to sparse");
             }
-            if (this.getVariantMaxSparseColumnStatisticsSize() != other.getVariantMaxSparseColumnStatisticsSize()) {
-                throw new DdlException("Can not change variant max sparse column statistics size");
-            }
-            if (this.getVariantSparseHashShardCount() != other.getVariantSparseHashShardCount()) {
-                throw new DdlException("Can not change variant sparse bucket num");
+            if (this.getVariantMaxSubcolumnsCount() == 0 && !this.getVariantEnableNestedGroup()
+                    && this.getVariantSerializeType() != other.getVariantSerializeType()) {
+                throw new DdlException("Can not change variant serialize type");
             }
             if (this.getVariantEnableDocMode() != other.getVariantEnableDocMode()) {
                 throw new DdlException("Can not change variant enable doc snapshot mode");
             }
-            if (this.getVariantDocShardCount() != other.getVariantDocShardCount()) {
-                throw new DdlException("Can not change variant doc snapshot shard count");
+            if (!this.getVariantEnableNestedGroup()) {
+                if (this.getVariantEnableDocMode()) {
+                    if (Math.max(1, this.getVariantDocShardCount())
+                            != Math.max(1, other.getVariantDocShardCount())) {
+                        throw new DdlException("Can not change variant doc snapshot shard count");
+                    }
+                } else {
+                    if (this.getVariantMaxSparseColumnStatisticsSize()
+                            != other.getVariantMaxSparseColumnStatisticsSize()) {
+                        throw new DdlException("Can not change variant max sparse column statistics size");
+                    }
+                    if (Math.max(1, this.getVariantSparseHashShardCount())
+                            != Math.max(1, other.getVariantSparseHashShardCount())) {
+                        throw new DdlException("Can not change variant sparse bucket num");
+                    }
+                }
+            }
+            // Without doc mode a column of an older version with a count of 0 extracts every path, which a row
+            // threshold would break in compaction, so it takes none.
+            if (!this.getVariantEnableDocMode() && this.getVariantSerializeType() == TVariantSerializeType.V1
+                    && this.getVariantMaxSubcolumnsCount() == 0 && other.getvariantDocMaterializationMinRows() != 0) {
+                throw new DdlException("Can not set variant_doc_materialization_min_rows on a column of an older "
+                        + "version whose variant_max_subcolumns_count is 0");
             }
             if (this.getVariantEnableNestedGroup() != other.getVariantEnableNestedGroup()) {
                 throw new DdlException("Can not change variant enable nested group");
@@ -890,15 +943,26 @@ public class Column implements GsonPostProcessable {
 
     /** Use a placeholder only for internal CREATE TABLE LIKE parsing; restore the expression before analysis. */
     public String toSql(boolean isUniqueTable, boolean isCompatible, boolean useGeneratedColumnPlaceholder) {
+        return toSql(isUniqueTable, isCompatible, useGeneratedColumnPlaceholder, false);
+    }
+
+    public String toSql(boolean isUniqueTable, boolean isCompatible,
+            boolean useGeneratedColumnPlaceholder, boolean noBackslashEscapes) {
         StringBuilder sb = new StringBuilder();
         sb.append("`").append(name).append("` ");
-        String typeStr = type.toSql();
+        String typeStr = type.toSql(noBackslashEscapes);
 
         // show change datetimeV2/dateV2 to datetime/date
         if (isCompatible) {
-            sb.append(type.hideVersionForVersionColumn(true));
+            sb.append(type.hideVersionForVersionColumn(true, true, noBackslashEscapes));
         } else {
             sb.append(typeStr);
+        }
+        if (isCompatible && type.isVariantType()) {
+            // The DDL of an internal table shows the serialize type in a comment, which the parser skips: a column
+            // the DDL creates is new (V2) whatever it says.
+            sb.append(" /* variant_serialize_type = ")
+                    .append(getVariantSerializeType() == TVariantSerializeType.V2 ? "v2" : "v1").append(" */");
         }
         if (aggregationType != null && aggregationType != AggregateType.NONE && !isUniqueTable
                 && !isAggregationTypeImplicit) {
@@ -1036,6 +1100,7 @@ public class Column implements GsonPostProcessable {
                 break;
             case ARRAY:
             case MAP:
+            case FILE:
             case STRUCT:
                 sb.append(type.toString());
                 break;
@@ -1177,6 +1242,22 @@ public class Column implements GsonPostProcessable {
 
     public boolean getVariantEnableNestedGroup() {
         return type.isVariantType() ? ((ScalarType) type).getVariantEnableNestedGroup() : false;
+    }
+
+    public TVariantSerializeType getVariantSerializeType() {
+        return type.isVariantType() ? ((ScalarType) type).getVariantSerializeType() : TVariantSerializeType.V1;
+    }
+
+    /**
+     * Preserves immutable internal VARIANT layout flags from the existing column on MODIFY COLUMN,
+     * since restated DDL always parses as V2 and cannot set variant_enable_typed_paths_to_sparse.
+     */
+    public void inheritImmutableVariantProperties(Column originalColumn) {
+        if (originalColumn != null && originalColumn.getType().isVariantType() && this.type.isVariantType()) {
+            this.type = ((VariantType) this.type)
+                    .withSerializeType(originalColumn.getVariantSerializeType())
+                    .withEnableTypedPathsToSparse(originalColumn.getVariantEnableTypedPathsToSparse());
+        }
     }
 
     public void setFieldPatternType(PatternType type) {

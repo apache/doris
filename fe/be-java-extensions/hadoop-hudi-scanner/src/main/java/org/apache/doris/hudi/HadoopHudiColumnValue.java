@@ -30,10 +30,14 @@ import org.apache.hadoop.hive.serde2.objectinspector.StructField;
 import org.apache.hadoop.hive.serde2.objectinspector.StructObjectInspector;
 import org.apache.hadoop.hive.serde2.objectinspector.primitive.DateObjectInspector;
 import org.apache.hadoop.hive.serde2.objectinspector.primitive.TimestampObjectInspector;
+import org.apache.hadoop.io.BytesWritable;
 import org.apache.hadoop.io.LongWritable;
+import org.apache.hadoop.io.Text;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDate;
@@ -41,6 +45,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
 public class HadoopHudiColumnValue implements ColumnValue {
     private ColumnType dorisType;
@@ -48,12 +53,21 @@ public class HadoopHudiColumnValue implements ColumnValue {
     private Object fieldData;
     private final ZoneId zoneId;
 
+    private final boolean strictCast;
+    private UUID parsedUuid;
+
     public HadoopHudiColumnValue(ZoneId zoneId) {
+        this(zoneId, true);
+    }
+
+    HadoopHudiColumnValue(ZoneId zoneId, boolean strictCast) {
+        this.strictCast = strictCast;
         this.zoneId = zoneId;
     }
 
     public void setRow(Object record) {
         this.fieldData = record;
+        parsedUuid = null;
     }
 
     public void setField(ColumnType dorisType, ObjectInspector fieldInspector) {
@@ -105,6 +119,79 @@ public class HadoopHudiColumnValue implements ColumnValue {
         return (byte[]) inspectObject();
     }
 
+    @Override
+    public UUID getUuid() {
+        if (parsedUuid == null) {
+            parsedUuid = readUuid();
+        }
+        return parsedUuid;
+    }
+
+    private UUID readUuid() {
+        // Older log records can still carry Text even when the normalized Hive schema is binary.
+        if (fieldData instanceof Text) {
+            return parseUuidText(fieldData.toString());
+        }
+        // A Hive string inspector decodes UUID-annotated FIXED bytes as UTF-8 and loses their identity.
+        // The writable's capacity may exceed its logical length, so inspect only the valid bytes.
+        if (fieldData instanceof BytesWritable) {
+            BytesWritable writable = (BytesWritable) fieldData;
+            return uuidFromBytes(writable.getBytes(), writable.getLength());
+        }
+        Object value = inspectObject();
+        if (value instanceof byte[]) {
+            byte[] bytes = (byte[]) value;
+            return uuidFromBytes(bytes, bytes.length);
+        }
+        return parseUuidText(value.toString());
+    }
+
+    private UUID uuidFromBytes(byte[] bytes, int length) {
+        if (length == 16) {
+            // Avro FIXED uses network byte order, independently of the JNI vector's native layout.
+            ByteBuffer buffer = ByteBuffer.wrap(bytes, 0, length);
+            return new UUID(buffer.getLong(), buffer.getLong());
+        }
+        // A binary Hive inspector may expose an original Parquet STRING as UTF-8 bytes.
+        return parseUuidText(new String(bytes, 0, length, StandardCharsets.UTF_8));
+    }
+
+
+    private UUID parseUuidText(String text) {
+        // Native UUID casts accept exactly 32 ASCII hex digits, optionally in canonical groups.
+        // UUID.fromString also accepts short groups, and rejects the compact spelling.
+        boolean dashed = text.length() == 36;
+        if (dashed || text.length() == 32) {
+            long high = 0;
+            long low = 0;
+            int digits = 0;
+            for (int i = 0; i < text.length(); i++) {
+                char c = text.charAt(i);
+                if (dashed && (i == 8 || i == 13 || i == 18 || i == 23)) {
+                    if (c != '-') {
+                        break;
+                    }
+                    continue;
+                }
+                int nibble = c < 128 ? Character.digit(c, 16) : -1;
+                if (nibble < 0) {
+                    break;
+                }
+                if (digits++ < 16) {
+                    high = (high << 4) | nibble;
+                } else {
+                    low = (low << 4) | nibble;
+                }
+            }
+            if (digits == 32) {
+                return new UUID(high, low);
+            }
+        }
+        if (strictCast) {
+            throw new IllegalArgumentException("Invalid UUID string");
+        }
+        return null;
+    }
 
     @Override
     public byte getByte() {
@@ -113,7 +200,21 @@ public class HadoopHudiColumnValue implements ColumnValue {
 
     @Override
     public LocalDateTime getTimeStampTz() {
-        return ((Timestamp) fieldData).toLocalDateTime();
+        // Different Hudi readers expose the same instant through different physical carriers.
+        Instant instant;
+        if (fieldData instanceof Timestamp) {
+            instant = ((Timestamp) fieldData).toInstant();
+        } else if (fieldData instanceof TimestampWritableV2) {
+            org.apache.hadoop.hive.common.type.Timestamp timestamp =
+                    ((TimestampObjectInspector) fieldInspector).getPrimitiveJavaObject(fieldData);
+            instant = Instant.ofEpochSecond(timestamp.toEpochSecond(), timestamp.getNanos());
+        } else {
+            long value = ((LongWritable) fieldData).get();
+            long units = dorisType.getPrecision() == 3 ? 1000L : 1_000_000L;
+            instant = Instant.ofEpochSecond(Math.floorDiv(value, units),
+                    Math.floorMod(value, units) * (1_000_000_000L / units));
+        }
+        return LocalDateTime.ofInstant(instant, java.time.ZoneOffset.UTC);
     }
 
     @Override
@@ -131,25 +232,9 @@ public class HadoopHudiColumnValue implements ColumnValue {
     public LocalDateTime getDateTime() {
         if (fieldData instanceof Timestamp) {
             return ((Timestamp) fieldData).toLocalDateTime();
-        } else if (fieldData instanceof TimestampWritableV2) {
-            return LocalDateTime.ofInstant(Instant.ofEpochSecond((((TimestampObjectInspector) fieldInspector)
-                    .getPrimitiveJavaObject(fieldData)).toEpochSecond()), zoneId);
-        } else {
-            long datetime = ((LongWritable) fieldData).get();
-            long seconds;
-            long nanoseconds;
-            if (dorisType.getPrecision() == 3) {
-                seconds = datetime / 1000;
-                nanoseconds = (datetime % 1000) * 1000000;
-            } else if (dorisType.getPrecision() == 6) {
-                seconds = datetime / 1000000;
-                nanoseconds = (datetime % 1000000) * 1000;
-            } else {
-                throw new RuntimeException("Hoodie timestamp only support milliseconds and microseconds, "
-                        + "wrong precision = " + dorisType.getPrecision());
-            }
-            return LocalDateTime.ofInstant(Instant.ofEpochSecond(seconds, nanoseconds), zoneId);
         }
+        // DATETIMEV2 now denotes local-timestamp annotations: decode their fields without a zone shift.
+        return getTimeStampTz();
     }
 
     @Override
@@ -159,7 +244,7 @@ public class HadoopHudiColumnValue implements ColumnValue {
 
     @Override
     public boolean isNull() {
-        return fieldData == null;
+        return fieldData == null || (dorisType.getType() == ColumnType.Type.UUID && getUuid() == null);
     }
 
     @Override
@@ -179,7 +264,7 @@ public class HadoopHudiColumnValue implements ColumnValue {
         ObjectInspector itemInspector = inspector.getListElementObjectInspector();
         for (int i = 0; i < items.size(); i++) {
             Object item = items.get(i);
-            HadoopHudiColumnValue childValue = new HadoopHudiColumnValue(zoneId);
+            HadoopHudiColumnValue childValue = new HadoopHudiColumnValue(zoneId, strictCast);
             childValue.setRow(item);
             childValue.setField(dorisType.getChildTypes().get(0), itemInspector);
             values.add(childValue);
@@ -192,12 +277,12 @@ public class HadoopHudiColumnValue implements ColumnValue {
         ObjectInspector keyObjectInspector = inspector.getMapKeyObjectInspector();
         ObjectInspector valueObjectInspector = inspector.getMapValueObjectInspector();
         for (Map.Entry kv : inspector.getMap(fieldData).entrySet()) {
-            HadoopHudiColumnValue key = new HadoopHudiColumnValue(zoneId);
+            HadoopHudiColumnValue key = new HadoopHudiColumnValue(zoneId, strictCast);
             key.setRow(kv.getKey());
             key.setField(dorisType.getChildTypes().get(0), keyObjectInspector);
             keys.add(key);
 
-            HadoopHudiColumnValue value = new HadoopHudiColumnValue(zoneId);
+            HadoopHudiColumnValue value = new HadoopHudiColumnValue(zoneId, strictCast);
             value.setRow(kv.getValue());
             value.setField(dorisType.getChildTypes().get(1), valueObjectInspector);
             values.add(value);
@@ -210,7 +295,7 @@ public class HadoopHudiColumnValue implements ColumnValue {
         List<? extends StructField> fields = inspector.getAllStructFieldRefs();
         for (int i = 0; i < structFieldIndex.size(); i++) {
             Integer idx = structFieldIndex.get(i);
-            HadoopHudiColumnValue value = new HadoopHudiColumnValue(zoneId);
+            HadoopHudiColumnValue value = new HadoopHudiColumnValue(zoneId, strictCast);
             Object obj = null;
             if (idx != null) {
                 StructField sf = fields.get(idx);

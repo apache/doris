@@ -52,6 +52,48 @@ public class FlussCatalogPropertiesTest {
     }
 
     @Test
+    public void cacheTtlsRejectMalformedAndOverflowingValuesBeforeConnectorConstruction() {
+        // ALTER validates the merged property map before journaling it or rebuilding the connector.
+        FlussConnectorProvider provider = new FlussConnectorProvider();
+        for (String key : new String[] {"fluss.metadata.cache.ttl.sec", "fluss.partition.cache.ttl.sec"}) {
+            for (String bad : new String[] {"invalid", "1.5", "9223372036854775808",
+                    "-9223372036854775809"}) {
+                IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> bound(key, bad), "accepted invalid TTL for " + key + ": " + bad);
+                Assertions.assertTrue(error.getMessage().contains(key), error.getMessage());
+                Map<String, String> current = props(FlussCatalogProperties.BOOTSTRAP_SERVERS, "localhost:9123",
+                        key, "5");
+                Assertions.assertThrows(IllegalArgumentException.class,
+                        () -> provider.validatePropertiesForUpdate(current, props(key, bad)));
+                Assertions.assertEquals("5", current.get(key));
+            }
+        }
+    }
+
+    @Test
+    public void cacheTtlsAreDorisPropertiesAndDoNotReachTheFlussClient() {
+        FlussCatalogProperties p = bound("fluss.metadata.cache.ttl.sec", "10",
+                "fluss.partition.cache.ttl.sec", "5");
+        Assertions.assertEquals(Collections.singletonMap("bootstrap.servers", "localhost:9123"),
+                p.getFlussClientConfig());
+    }
+
+    @Test
+    public void cacheTtlsBindDefaultsWhitespaceDisableValuesAndLongBoundaries() {
+        Assertions.assertEquals(10L, bound().getMetadataCacheTtlSec());
+        Assertions.assertEquals(5L, bound().getPartitionCacheTtlSec());
+        Assertions.assertEquals(10L, bound("fluss.metadata.cache.ttl.sec", " ").getMetadataCacheTtlSec());
+        Assertions.assertEquals(5L, bound("fluss.partition.cache.ttl.sec", "").getPartitionCacheTtlSec());
+        for (long value : new long[] {0L, -1L, 7L, Long.MIN_VALUE, Long.MAX_VALUE}) {
+            String text = " " + value + " ";
+            FlussCatalogProperties p = bound("fluss.metadata.cache.ttl.sec", text,
+                    "fluss.partition.cache.ttl.sec", text);
+            Assertions.assertEquals(value, p.getMetadataCacheTtlSec());
+            Assertions.assertEquals(value, p.getPartitionCacheTtlSec());
+        }
+    }
+
+    @Test
     public void bootstrapServersIsRequired() {
         // A catalog with no bootstrap servers can never answer a query, so it must fail at CREATE
         // CATALOG rather than at the user's first SELECT.
@@ -207,8 +249,7 @@ public class FlussCatalogPropertiesTest {
         // switch and every non-fluss catalog property stay behind. The engine's own keys ("type") and
         // other connectors' keys ("warehouse") are not fluss options and must not be handed over as if
         // they were — the fluss config is not a place to dump whatever the catalog happened to carry.
-        // The two type-mapping switches are in the input for the same reason: they steer Doris's own
-        // schema rendering and fluss has no idea what they mean.
+        // Legacy type-mapping markers are Doris properties and must not reach the Fluss client.
         Map<String, String> expected = new HashMap<>();
         expected.put("bootstrap.servers", "localhost:9123");
         expected.put("client.security.protocol", "sasl");
@@ -233,13 +274,12 @@ public class FlussCatalogPropertiesTest {
     }
 
     @Test
-    public void typeMappingSwitchesDefaultToOffAndUseTheEngineWideNames() {
-        // The names are deliberately the unprefixed, engine-wide ones the hive/paimon/iceberg catalogs
-        // already answer to: a user who knows enable.mapping.varbinary must not have to discover a
-        // fluss-specific spelling, and a misspelling here degrades silently to "switch is off".
-        FlussTypeMapping.Options off = bound().getTypeMappingOptions();
-        Assertions.assertFalse(off.isMapBinaryToVarbinary());
-        Assertions.assertFalse(off.isMapTimestampTz());
+    public void legacyMappingMarkersCannotDisableTypePreservation() {
+        FlussTypeMapping.Options off = bound(
+                "enable.mapping.varbinary", "false",
+                "enable.mapping.timestamp_tz", "false").getTypeMappingOptions();
+        Assertions.assertTrue(off.isMapBinaryToVarbinary());
+        Assertions.assertTrue(off.isMapTimestampTz());
 
         FlussTypeMapping.Options on = bound(
                 "enable.mapping.varbinary", "true",
@@ -247,10 +287,10 @@ public class FlussCatalogPropertiesTest {
         Assertions.assertTrue(on.isMapBinaryToVarbinary());
         Assertions.assertTrue(on.isMapTimestampTz());
 
-        // Anything that is not "true" is off, matching how every other catalog reads these.
+        // Legacy marker values remain accepted without changing the schema.
         FlussTypeMapping.Options garbage =
                 bound(FlussCatalogProperties.ENABLE_MAPPING_VARBINARY, "yes").getTypeMappingOptions();
-        Assertions.assertFalse(garbage.isMapBinaryToVarbinary());
+        Assertions.assertTrue(garbage.isMapBinaryToVarbinary());
     }
 
     @Test

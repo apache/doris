@@ -41,14 +41,20 @@ enum TypeID {
     DATE,
     TIME,
     TIMESTAMP,
+    TIMESTAMPTZ,
+    TIMESTAMP_NS,
+    TIMESTAMPTZ_NS,
     STRING,
     UUID,
     FIXED,
     BINARY,
+    VARIANT,
     DECIMAL,
     STRUCT,
     LIST,
-    MAP
+    MAP,
+    GEOMETRY,
+    GEOGRAPHY
 };
 
 class Type {
@@ -276,6 +282,52 @@ public:
     std::string to_string() const override { return "binary"; }
 };
 
+class GeometryType : public PrimitiveType {
+public:
+    static constexpr const char* DEFAULT_CRS = "OGC:CRS84";
+
+    explicit GeometryType(std::string crs = DEFAULT_CRS) : _crs(std::move(crs)) {}
+
+    TypeID type_id() const override { return TypeID::GEOMETRY; }
+
+    const std::string& crs() const { return _crs; }
+
+    std::string to_string() const override { return "geometry(" + _crs + ")"; }
+
+private:
+    std::string _crs;
+};
+
+class GeographyType : public PrimitiveType {
+public:
+    static constexpr const char* DEFAULT_CRS = "OGC:CRS84";
+    static constexpr const char* DEFAULT_ALGORITHM = "spherical";
+
+    GeographyType(std::string crs = DEFAULT_CRS, std::string algorithm = DEFAULT_ALGORITHM)
+            : _crs(std::move(crs)), _algorithm(std::move(algorithm)) {}
+
+    TypeID type_id() const override { return TypeID::GEOGRAPHY; }
+
+    const std::string& crs() const { return _crs; }
+
+    const std::string& algorithm() const { return _algorithm; }
+
+    std::string to_string() const override { return "geography(" + _crs + ", " + _algorithm + ")"; }
+
+private:
+    std::string _crs;
+    std::string _algorithm;
+};
+
+class VariantType : public PrimitiveType {
+public:
+    ~VariantType() override = default;
+
+    TypeID type_id() const override { return TypeID::VARIANT; }
+
+    std::string to_string() const override { return "variant"; }
+};
+
 class FixedType : public PrimitiveType {
 public:
     ~FixedType() override = default;
@@ -313,26 +365,29 @@ public:
     std::string to_string() const override { return "string"; }
 };
 
+// Keep unit and timezone semantics in the type identity so dispatch cannot silently lose them.
 class TimestampType : public PrimitiveType {
 public:
-    ~TimestampType() override = default;
-
-    TimestampType(bool adjust_to_utc) : _adjust_to_utc(adjust_to_utc) {}
-
     TypeID type_id() const override { return TypeID::TIMESTAMP; }
+    std::string to_string() const override { return "timestamp"; }
+};
 
-    bool should_adjust_to_utc() const { return _adjust_to_utc; }
+class TimestampTzType : public PrimitiveType {
+public:
+    TypeID type_id() const override { return TypeID::TIMESTAMPTZ; }
+    std::string to_string() const override { return "timestamptz"; }
+};
 
-    std::string to_string() const override {
-        if (should_adjust_to_utc()) {
-            return "timestamptz";
-        } else {
-            return "timestamp";
-        }
-    }
+class TimestampNsType : public PrimitiveType {
+public:
+    TypeID type_id() const override { return TypeID::TIMESTAMP_NS; }
+    std::string to_string() const override { return "timestamp_ns"; }
+};
 
-private:
-    bool _adjust_to_utc;
+class TimestampTzNsType : public PrimitiveType {
+public:
+    TypeID type_id() const override { return TypeID::TIMESTAMPTZ_NS; }
+    std::string to_string() const override { return "timestamptz_ns"; }
 };
 
 class TimeType : public PrimitiveType {

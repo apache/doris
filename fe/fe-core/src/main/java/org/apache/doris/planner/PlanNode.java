@@ -53,13 +53,16 @@ import com.google.common.base.Preconditions;
 import com.google.common.base.Suppliers;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import org.apache.commons.collections4.CollectionUtils;
 import org.apache.commons.lang3.StringUtils;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -95,6 +98,8 @@ public abstract class PlanNode extends TreeNode<PlanNode> {
     protected ArrayList<TupleId> tupleIds;
 
     protected List<Expr> conjuncts = Lists.newArrayList();
+    // Enabled only after Nereids has checked the scan's expression dependencies.
+    private boolean enableConditionCache = false;
 
     // Conjuncts used to filter the original load file.
     // In the load execution plan, the difference between "preFilterConjuncts" and "conjuncts" is that
@@ -182,6 +187,7 @@ public abstract class PlanNode extends TreeNode<PlanNode> {
         this.offset = node.offset;
         this.tupleIds = Lists.newArrayList(node.tupleIds);
         this.conjuncts = Expr.cloneList(node.conjuncts, null);
+        this.enableConditionCache = node.enableConditionCache;
 
         this.cardinality = -1;
         this.planNodeName = "V" + planNodeName;
@@ -311,6 +317,10 @@ public abstract class PlanNode extends TreeNode<PlanNode> {
 
         Preconditions.checkArgument(targetConjuncts.size() == 1);
         return targetConjuncts.get(0);
+    }
+
+    public void setEnableConditionCache(boolean enableConditionCache) {
+        this.enableConditionCache = enableConditionCache;
     }
 
     public void addConjuncts(List<Expr> conjuncts) {
@@ -476,6 +486,9 @@ public abstract class PlanNode extends TreeNode<PlanNode> {
         TPlanNode msg = new TPlanNode();
         msg.node_id = id.asInt();
         msg.setNereidsId(nereidsId);
+        if (this instanceof ScanNode) {
+            msg.setEnableConditionCache(enableConditionCache);
+        }
         msg.setIsSerialOperator(isSerialOperatorOnBe(ConnectContext.get()));
         msg.num_children = children.size();
         msg.limit = limit;
@@ -817,6 +830,27 @@ public abstract class PlanNode extends TreeNode<PlanNode> {
         return substitutionMap;
     }
 
+    @Override
+    protected PlanNode findFirstMatching(Predicate<? super TreeNode<PlanNode>> predicate) {
+        // Exchanges for different CTE consumers can share the same producer root.
+        Set<PlanNode> visited = Sets.newIdentityHashSet();
+        Deque<PlanNode> pending = new ArrayDeque<>();
+        pending.push(this);
+        while (!pending.isEmpty()) {
+            PlanNode node = pending.pop();
+            if (!visited.add(node)) {
+                continue;
+            }
+            if (predicate.test(node)) {
+                return node;
+            }
+            for (int i = node.children.size() - 1; i >= 0; i--) {
+                pending.push(node.children.get(i));
+            }
+        }
+        return null;
+    }
+
     public <T extends PlanNode> List<T> collectInCurrentFragment(Predicate<PlanNode> predicate) {
         List<PlanNode> result = Lists.newArrayList();
         foreachDownInCurrentFragment(child -> {
@@ -885,7 +919,9 @@ public abstract class PlanNode extends TreeNode<PlanNode> {
      * Default is false; only operators that truly need hash for correctness override
      * (finalize AggSink with group keys, HashJoin PARTITIONED/BUCKET_SHUFFLE, Intersect,
      * Except, analytic SortNode, partition-by AnalyticEvalNode).  Operators that request
-     * hash for performance only (StreamingAgg pre-agg with enable_local_exchange_before_agg)
+     * hash for performance only (the pre-aggregations: StreamingAgg with
+     * enable_local_exchange_before_streaming_agg, the LOCAL phase of AggSink with
+     * enable_local_exchange_before_agg)
      * MUST NOT override — that would cause SetOperationNode to over-insert HASH LE on
      * every union branch even when nothing downstream actually needs correctness shuffling.
      *

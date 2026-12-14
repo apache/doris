@@ -21,6 +21,13 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.common.Pair;
+import org.apache.doris.connector.ConnectorFactory;
+import org.apache.doris.connector.PluginMetadataTableFunction;
+import org.apache.doris.connector.spi.search.ConnectorSearchFilter;
+import org.apache.doris.datasource.VariantWritePlanValidator;
+import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteNormalizer;
+import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteValidator;
+import org.apache.doris.nereids.CTEContext;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.SqlCacheContext;
 import org.apache.doris.nereids.StatementContext;
@@ -35,6 +42,7 @@ import org.apache.doris.nereids.analyzer.UnboundStar;
 import org.apache.doris.nereids.analyzer.UnboundTVFRelation;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.LogicalPlanBuilder;
+import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.pattern.MatchingContext;
 import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.rules.AppliedAwareRule.AppliedAwareRuleCondition;
@@ -49,10 +57,12 @@ import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Placeholder;
 import org.apache.doris.nereids.trees.expressions.Properties;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
@@ -64,8 +74,12 @@ import org.apache.doris.nereids.trees.expressions.functions.generator.TableGener
 import org.apache.doris.nereids.trees.expressions.functions.generator.Unnest;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
+import org.apache.doris.nereids.trees.expressions.functions.table.ExternalSearch;
+import org.apache.doris.nereids.trees.expressions.functions.table.PluginMetadataTable;
 import org.apache.doris.nereids.trees.expressions.functions.table.TableValuedFunction;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
+import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionRewriter;
 import org.apache.doris.nereids.trees.plans.JoinType;
@@ -77,6 +91,7 @@ import org.apache.doris.nereids.trees.plans.algebra.SetOperation;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeOperation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalExcept;
 import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelDeleteSink;
@@ -99,6 +114,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalTopN;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUsingJoin;
 import org.apache.doris.nereids.trees.plans.visitor.InferPlanOutputAlias;
 import org.apache.doris.nereids.types.BooleanType;
@@ -111,6 +127,7 @@ import org.apache.doris.nereids.util.PlanUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.qe.SqlModeHelper;
+import org.apache.doris.tablefunction.ExternalSearchTableValuedFunction;
 
 import com.google.common.base.Joiner;
 import com.google.common.base.Preconditions;
@@ -128,6 +145,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.jetbrains.annotations.NotNull;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -294,59 +312,24 @@ public class BindExpression implements AnalysisRuleFactory {
         if (hasUnboundPlan(sink.child())) {
             return sink;
         }
+        if (sink.isWritesDataFiles()) {
+            // UPDATE projects CAST(NULL AS INT) before folding; restore a target-typed
+            // NULL before coercing the output slot, without retagging routing columns.
+            LogicalPlan source = validateAndNormalizeMergeOutput(sink.getCols(), (LogicalPlan) sink.child(),
+                    ctx.cascadesContext.getCteContext());
+            if (source != sink.child()) {
+                sink = (LogicalExternalRowLevelMergeSink<Plan>) sink.withChildAndUpdateOutput(source);
+            }
+        }
         List<NamedExpression> outputExprs = sink.child().getOutput().stream()
                 .map(NamedExpression.class::cast)
                 .collect(ImmutableList.toImmutableList());
-        List<Column> visibleColumns = sink.getCols().stream()
-                .filter(Column::isVisible)
-                .collect(ImmutableList.toImmutableList());
-        // The connector-reserved passthrough columns (iceberg v3 row-lineage) are the hidden target columns
-        // marked reservedPassthrough. Derive their names from the sink's target schema so the meta-column
-        // check below stays name-based here (this site sees output-expression names, not Column objects) while
-        // fe-core no longer string-matches the iceberg column names.
-        List<String> reservedPassthroughNames = sink.getCols().stream()
-                .filter(Column::isReservedPassthrough)
-                .map(Column::getName)
-                .collect(ImmutableList.toImmutableList());
-        int dataExprCount = 0;
-        for (NamedExpression expr : outputExprs) {
-            if (!isIcebergMergeMetaColumn(expr.getName(), reservedPassthroughNames)) {
-                dataExprCount++;
-            }
+        List<NamedExpression> castExprs = coerceMergeOutput(sink.getCols(), outputExprs);
+        if (sink.isWritesDataFiles()) {
+            // Delete-only MERGE forwards target values but writes only position-delete row ids.
+            validateMergeSpatialTypes(sink.getCols(), sink.child(), outputExprs);
         }
-        if (dataExprCount != visibleColumns.size()) {
-            if (sink.getOutputExprs().equals(outputExprs)) {
-                return sink;
-            }
-            return sink.withOutputExprs(outputExprs);
-        }
-
-        boolean changed = false;
-        int columnIndex = 0;
-        List<NamedExpression> castExprs = Lists.newArrayListWithCapacity(outputExprs.size());
-        for (NamedExpression expr : outputExprs) {
-            if (isIcebergMergeMetaColumn(expr.getName(), reservedPassthroughNames)) {
-                castExprs.add(expr);
-                continue;
-            }
-            Column column = visibleColumns.get(columnIndex++);
-            DataType targetType = DataType.fromCatalogType(column.getType());
-            Expression castExpr = TypeCoercionUtils.castIfNotSameType(expr, targetType);
-            NamedExpression namedExpr;
-            if (castExpr instanceof NamedExpression) {
-                namedExpr = (NamedExpression) castExpr;
-                if (!column.getName().equalsIgnoreCase(namedExpr.getName())) {
-                    namedExpr = new Alias(namedExpr, column.getName());
-                }
-            } else {
-                namedExpr = new Alias(castExpr, column.getName());
-            }
-            if (!namedExpr.equals(expr)) {
-                changed = true;
-            }
-            castExprs.add(namedExpr);
-        }
-        if (!changed) {
+        if (castExprs.equals(outputExprs)) {
             if (sink.getOutputExprs().equals(outputExprs)) {
                 return sink;
             }
@@ -356,17 +339,88 @@ public class BindExpression implements AnalysisRuleFactory {
         return (LogicalExternalRowLevelMergeSink<Plan>) sink.withChildAndUpdateOutput(project);
     }
 
-    private boolean isIcebergMergeMetaColumn(String name, List<String> reservedPassthroughNames) {
-        if (MergeOperation.OPERATION_COLUMN.equalsIgnoreCase(name)) {
-            return true;
+    static void validateMergeSpatialTypes(List<Column> sinkColumns, Plan sourcePlan,
+            List<NamedExpression> outputExprs) {
+        // MERGE projections already contain target casts. Check the original spatial
+        // expressions by the same positions as coerceMergeOutput; data columns can also
+        // be named "operation", so their names cannot identify routing columns.
+        while (sourcePlan instanceof LogicalCTEAnchor) {
+            sourcePlan = ((LogicalCTEAnchor<?, ?>) sourcePlan).right();
         }
-        if (Column.ICEBERG_ROWID_COL.equalsIgnoreCase(name)) {
-            return true;
+        List<? extends NamedExpression> sourceExpressions = sourcePlan instanceof LogicalProject
+                ? ((LogicalProject<?>) sourcePlan).getProjects() : outputExprs;
+        int sourceOrdinal = 2;
+        for (Column column : sinkColumns) {
+            if (column.isVisible()) {
+                ConnectorSpatialWriteValidator.validate(column, sourceExpressions.get(sourceOrdinal));
+            }
+            if (column.isVisible() || column.isReservedPassthrough()) {
+                sourceOrdinal++;
+            }
         }
-        // Connector-reserved passthrough columns (iceberg v3 row-lineage), matched case-insensitively by name
-        // — the names come from the sink's target Columns marked reservedPassthrough, so fe-core no longer
-        // knows the iceberg column names. The reserved set is tiny (0-2), so a linear scan is fine.
-        return reservedPassthroughNames.stream().anyMatch(n -> n.equalsIgnoreCase(name));
+    }
+
+    /**
+     * Validates Variant write lineage and restores proven spatial NULLs before merge sink coercion.
+     * See {@link #coerceMergeOutput} for the layout of the sink output.
+     */
+    static LogicalPlan validateAndNormalizeMergeOutput(
+            List<Column> sinkColumns, LogicalPlan sourcePlan, CTEContext cteContext) {
+        List<Column> targetColumns = Lists.newArrayList();
+        List<Integer> sourceOrdinals = Lists.newArrayList();
+        int sourceOrdinal = 2;
+        for (Column column : sinkColumns) {
+            if (!column.isVisible() && !column.isReservedPassthrough()) {
+                continue;
+            }
+            if (column.isVisible()) {
+                targetColumns.add(column);
+                sourceOrdinals.add(sourceOrdinal);
+            }
+            sourceOrdinal++;
+        }
+        VariantWritePlanValidator.validateNoLossyCoercion(targetColumns, sourcePlan, sourceOrdinals, cteContext);
+        return ConnectorSpatialWriteNormalizer.normalize(targetColumns, sourcePlan, sourceOrdinals, cteContext);
+    }
+
+    /**
+     * Casts the visible data columns of a merge sink output to their target types. The output is the
+     * operation and row-id routing columns followed by one column per visible or connector-reserved
+     * passthrough target column, in target order. Columns are matched by position rather than by name,
+     * since a data column may be named like a routing column, such as `operation`.
+     */
+    static List<NamedExpression> coerceMergeOutput(List<Column> sinkColumns, List<NamedExpression> outputExprs) {
+        List<Column> outputColumns = sinkColumns.stream()
+                .filter(column -> column.isVisible() || column.isReservedPassthrough())
+                .collect(ImmutableList.toImmutableList());
+        if (outputExprs.size() != 2 + outputColumns.size()
+                || !MergeOperation.OPERATION_COLUMN.equalsIgnoreCase(outputExprs.get(0).getName())
+                || !Column.ICEBERG_ROWID_COL.equalsIgnoreCase(outputExprs.get(1).getName())) {
+            throw new AnalysisException("Row-level merge sink output is not aligned with its routing columns "
+                    + "and target columns");
+        }
+        List<NamedExpression> castExprs = Lists.newArrayListWithCapacity(outputExprs.size());
+        castExprs.add(outputExprs.get(0));
+        castExprs.add(outputExprs.get(1));
+        for (int i = 0; i < outputColumns.size(); ++i) {
+            Column column = outputColumns.get(i);
+            NamedExpression expr = outputExprs.get(i + 2);
+            castExprs.add(column.isVisible() ? coerceToColumn(expr, column) : expr);
+        }
+        return castExprs;
+    }
+
+    private static NamedExpression coerceToColumn(NamedExpression expr, Column column) {
+        DataType targetType = DataType.fromCatalogType(column.getType());
+        Expression castExpr = TypeCoercionUtils.castIfNotSameType(expr, targetType);
+        if (castExpr instanceof NamedExpression) {
+            NamedExpression namedExpr = (NamedExpression) castExpr;
+            if (column.getName().equalsIgnoreCase(namedExpr.getName())) {
+                return namedExpr;
+            }
+            return new Alias(namedExpr, column.getName());
+        }
+        return new Alias(castExpr, column.getName());
     }
 
     private static boolean hasUnboundPlan(Plan plan) {
@@ -1046,7 +1100,9 @@ public class BindExpression implements AnalysisRuleFactory {
         ImmutableList.Builder<NamedExpression> projectExprs = ImmutableList.builder();
         ImmutableList.Builder<NamedExpression> asteriskOutputs = ImmutableList.builder();
 
-        // 1. Add merged key columns (without qualifier)
+        // 1. Add merged key columns (without qualifier). A forwarded key keeps the preserved side's
+        // ExprId so qualified and unqualified references denote the same column in GROUP BY/HAVING/ORDER BY.
+        // Only FULL OUTER JOIN computes a new key and therefore needs a new Alias.
         for (int i = 0; i < leftConjunctsSlots.size(); i++) {
             Slot leftSlot = leftConjunctsSlots.get(i);
             Slot rightSlot = rightConjunctsSlots.get(i);
@@ -1057,10 +1113,10 @@ public class BindExpression implements AnalysisRuleFactory {
                 mergeExpr = new Alias(new Coalesce(leftSlot, rightSlot), colName);
             } else if (joinType.isRightJoin() || joinType.isRightSemiOrAntiJoin()) {
                 // RIGHT OUTER / RIGHT SEMI / RIGHT ANTI: use right side (preserved side)
-                mergeExpr = new Alias(rightSlot, colName);
+                mergeExpr = rightSlot.withQualifier(ImmutableList.of());
             } else {
                 // LEFT OUTER / INNER / LEFT SEMI / LEFT ANTI / CROSS: use left side
-                mergeExpr = new Alias(leftSlot, colName);
+                mergeExpr = leftSlot.withQualifier(ImmutableList.of());
             }
             projectExprs.add(mergeExpr);
             asteriskOutputs.add(mergeExpr);
@@ -1886,7 +1942,7 @@ public class BindExpression implements AnalysisRuleFactory {
         return rewriteProjectForDisabledFullGroupBy(boundSort).orElse(boundSort);
     }
 
-    private LogicalTVFRelation bindTableValuedFunction(MatchingContext<UnboundTVFRelation> ctx) {
+    private Plan bindTableValuedFunction(MatchingContext<UnboundTVFRelation> ctx) {
         UnboundTVFRelation unboundTVFRelation = ctx.root;
         StatementContext statementContext = ctx.statementContext;
         Env env = statementContext.getConnectContext().getEnv();
@@ -1894,18 +1950,99 @@ public class BindExpression implements AnalysisRuleFactory {
 
         String functionName = unboundTVFRelation.getFunctionName();
         Properties arguments = unboundTVFRelation.getProperties();
-        FunctionBuilder functionBuilder = functionRegistry.findFunctionBuilder(functionName, arguments);
-        Pair<? extends Expression, ? extends BoundFunction> bindResult
-                = functionBuilder.build(functionName, arguments);
-        if (!(bindResult.first instanceof TableValuedFunction)) {
-            throw new AnalysisException(bindResult.first.toSql() + " is not a TableValuedFunction");
+        Set<String> deferredArguments = ImmutableSet.of();
+        if (!unboundTVFRelation.getPropertyParameters().isEmpty()) {
+            if (statementContext.isPrepareStage()) {
+                // PREPARE only learns the columns: the function is built without these values.
+                deferredArguments = unboundTVFRelation.getPropertyParameters().keySet();
+            } else {
+                // The unbound plan is kept across EXECUTEs: bind each execution's values into a copy, so that
+                // no execution sees another's arguments or what the function pinned for them.
+                Map<String, String> boundProperties = new HashMap<>(arguments.getMap());
+                for (Map.Entry<String, Placeholder> parameter
+                        : unboundTVFRelation.getPropertyParameters().entrySet()) {
+                    Expression value = statementContext.getIdToPlaceholderRealExpr()
+                            .get(parameter.getValue().getPlaceholderId());
+                    if (!(value instanceof Literal) || value instanceof NullLiteral) {
+                        throw new AnalysisException(functionName + " parameter '" + parameter.getKey()
+                                + "' must be a non-null literal");
+                    }
+                    boundProperties.put(parameter.getKey(), ((Literal) value).getStringValue());
+                }
+                arguments = new Properties(boundProperties);
+            }
+        }
+        // A plugin cannot declare the name of a table function the engine implements itself, so the engine's own
+        // table functions keep their names whichever plugins are loaded.
+        Optional<PluginMetadataTableFunction> pluginFunction = ConnectorFactory.getMetadataTableFunction(functionName);
+        Expression bound;
+        if (pluginFunction.isPresent()) {
+            bound = new PluginMetadataTable(pluginFunction.get(), arguments);
+        } else {
+            FunctionBuilder functionBuilder = functionRegistry.findFunctionBuilder(functionName, arguments);
+            Pair<? extends Expression, ? extends BoundFunction> bindResult
+                    = functionBuilder.build(functionName, arguments);
+            bound = bindResult.first;
+        }
+        if (!(bound instanceof TableValuedFunction)) {
+            throw new AnalysisException(bound.toSql() + " is not a TableValuedFunction");
         }
         Optional<SqlCacheContext> sqlCacheContext = statementContext.getSqlCacheContext();
         if (sqlCacheContext.isPresent()) {
             sqlCacheContext.get().setCannotProcessExpression(true);
         }
-        return new LogicalTVFRelation(unboundTVFRelation.getRelationId(),
-                (TableValuedFunction) bindResult.first, ImmutableList.of());
+        TableValuedFunction tableValuedFunction = (TableValuedFunction) bound;
+        if (!(tableValuedFunction instanceof ExternalSearch)) {
+            return new LogicalTVFRelation(unboundTVFRelation.getRelationId(), tableValuedFunction, ImmutableList.of());
+        }
+        ExternalSearch search = (ExternalSearch) tableValuedFunction;
+        if (!deferredArguments.isEmpty()) {
+            search = search.withDeferredArguments(deferredArguments);
+        }
+        LogicalTVFRelation relation = new LogicalTVFRelation(
+                unboundTVFRelation.getRelationId(), search, ImmutableList.of());
+        // Each range of the scan returns its own best top_k + offset candidates. This TopN keeps the best of all
+        // of them. The connector's WHERE policy determines whether PushDownWhereThroughSearchTopN moves the
+        // function's outer WHERE below this merge to filter candidates or keeps it above the merged results.
+        ExternalSearchTableValuedFunction function = search.getSearchFunction();
+        Plan input = relation;
+        LogicalFilter<Plan> postfilter = null;
+        if (function.getEngineFilter().isPresent()) {
+            ConnectorSearchFilter filter = function.getEngineFilter().get();
+            Expression parsedFilter = new NereidsParser().parseExpression(filter.getExpression());
+            if (parsedFilter.anyMatch(expression -> expression instanceof SubqueryExpr
+                    || expression instanceof WindowExpression)) {
+                throw new AnalysisException(functionName + " filter requires scalar predicates over search columns");
+            }
+            Expression predicate = buildSimpleExprAnalyzer(relation, ctx.cascadesContext,
+                    ImmutableList.of(relation)).analyze(parsedFilter);
+            if (predicate.anyMatch(expression -> expression instanceof SubqueryExpr
+                    || expression instanceof AggregateFunction || expression instanceof WindowExpression)) {
+                throw new AnalysisException(functionName + " filter requires scalar predicates over search columns");
+            }
+            LogicalFilter<Plan> filtered = new LogicalFilter<>(
+                    ImmutableSet.copyOf(ExpressionUtils.extractConjunction(predicate)), relation);
+            if (filter.getPlacement() == ConnectorSearchFilter.Placement.BEFORE_SEARCH) {
+                ExternalSearchTableValuedFunction.BoundFilter boundFilter =
+                        function.bindFilter(filtered, ctx.cascadesContext);
+                search = search.withSearchFunction(boundFilter.function());
+                relation = relation.withBoundSearch(search, boundFilter.predicates());
+                filtered = filtered.withConjunctsAndChild(filtered.getConjuncts(), relation);
+                input = filtered;
+            } else {
+                postfilter = filtered;
+            }
+        }
+        Slot result = relation.getOutput().stream()
+                .filter(slot -> slot.getName().equalsIgnoreCase(function.getResultColumn()))
+                .findFirst()
+                .orElseThrow(() -> new IllegalStateException(functionName + "() output is missing '"
+                        + function.getResultColumn() + "'"));
+        Plan merge = new LogicalTopN<>(
+                ImmutableList.of(new OrderKey(result, function.getFunction().isResultAscending(), false)),
+                function.getTopK(), function.getOffset(), input);
+        // The scan-provider vector path applies its postfilter after the global candidate merge.
+        return postfilter == null ? merge : postfilter.withChildren(merge);
     }
 
     private void checkIfOutputAliasNameDuplicatedForGroupBy(Collection<Expression> expressions,
@@ -1941,9 +2078,17 @@ public class BindExpression implements AnalysisRuleFactory {
     private Expression bindWithOrdinal(
             Expression unbound, SimpleExprAnalyzer analyzer, List<? extends Expression> boundSelectOutput) {
         if (unbound instanceof IntegerLikeLiteral) {
-            int ordinal = ((IntegerLikeLiteral) unbound).getIntValue();
-            if (ordinal >= 1 && ordinal <= boundSelectOutput.size()) {
-                Expression boundSelectItem = boundSelectOutput.get(ordinal - 1);
+            // Decide positional-vs-constant on the value the user actually wrote.
+            // getIntValue() is getNumber().intValue(), which truncates a BIGINT or a
+            // LARGEINT to its low 32 bits, so an ordinal congruent to a valid one
+            // modulo 2^32 passed this test and bound to a real select item:
+            // `GROUP BY 4294967297` silently became `GROUP BY <select item 1>`.
+            // LargeIntLiteral overrides getBigDecimalValue but not getLongValue, so
+            // the BigDecimal form is the only one that is width independent.
+            BigDecimal ordinal = ((IntegerLikeLiteral) unbound).getBigDecimalValue();
+            if (ordinal.compareTo(BigDecimal.ONE) >= 0
+                    && ordinal.compareTo(BigDecimal.valueOf(boundSelectOutput.size())) <= 0) {
+                Expression boundSelectItem = boundSelectOutput.get(ordinal.intValue() - 1);
                 return boundSelectItem instanceof Alias ? boundSelectItem.child(0) : boundSelectItem;
             } else {
                 return unbound; // bound literal

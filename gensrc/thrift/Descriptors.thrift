@@ -110,6 +110,9 @@ struct TColumn {
   // Dynamic default expression retained separately when default_value is a schema-change
   // backfill literal. New writes must evaluate this expression at write time.
   30: optional string default_value_expr
+  31: optional Types.TTypeDesc agg_state_result_type
+  // What TColumnType.variant_max_subcolumns_count == 0 means for this VARIANT column.
+  32: optional Types.TVariantSerializeType variant_serialize_type = Types.TVariantSerializeType.V1
 }
 
 struct TSlotDescriptor {
@@ -152,7 +155,7 @@ enum THdfsFileFormat {
   LZO_TEXT = 1,
   RC_FILE = 2,
   SEQUENCE_FILE =3,
-  AVRO = 4,
+  AVRO = 4, // Deprecated: reading this format is no longer supported.
   PARQUET = 5
 }
 
@@ -219,17 +222,17 @@ enum TSchemaTableType {
     SCH_SQL_BLOCK_RULE_STATUS = 59;
     SCH_CLUSTER_SNAPSHOTS = 60;
     SCH_CLUSTER_SNAPSHOT_PROPERTIES = 61;
-    SCH_BLACKHOLE = 62;
-    SCH_COLUMN_DATA_SIZES = 63;
-    SCH_LOAD_JOBS = 64;
-    SCH_FILE_CACHE_INFO = 65;
-    SCH_DATABASE_PROPERTIES = 66;
-    SCH_AUTHENTICATION_INTEGRATIONS = 67;
-    SCH_TABLE_STREAMS = 68;
-    SCH_TABLE_STREAM_CONSUMPTION = 69;
-    SCH_BE_COMPACTION_TASKS = 70;
-    SCH_ROLE_MAPPINGS = 71;
-    SCH_BACKEND_MS_RPC_TABLE_THROTTLERS = 72;
+    SCH_FILE_CACHE_INFO = 62;
+    SCH_BLACKHOLE = 63;
+    SCH_COLUMN_DATA_SIZES = 64;
+    SCH_LOAD_JOBS = 65;
+    SCH_AUTHENTICATION_INTEGRATIONS = 66;
+    SCH_BE_COMPACTION_TASKS = 67;
+    SCH_ROLE_MAPPINGS = 68;
+    SCH_BACKEND_MS_RPC_TABLE_THROTTLERS = 69;
+    SCH_DATABASE_PROPERTIES = 70;
+    SCH_TABLE_STREAMS = 71;
+    SCH_TABLE_STREAM_CONSUMPTION = 72;
     SCH_EXTENSIONS = 73;
     SCH_TSO_STATUS = 74;
 }
@@ -348,6 +351,32 @@ struct TOlapTableIndex {
   7: optional list<i32> column_unique_ids
 }
 
+// Stable write-time identities; positions are resolved against the transaction schemas in BE.
+struct TChangelogWriteColumnMapping {
+    1: optional i32 source_column_unique_id
+    2: optional i32 current_column_unique_id
+    3: optional i32 before_column_unique_id
+}
+
+struct TChangelogWriteColumnMappings {
+    1: optional list<TChangelogWriteColumnMapping> entries
+    2: optional bool need_historical_value
+}
+
+struct TChangelogIndexWriteSnapshot {
+    1: optional i64 source_index_id
+    2: optional TChangelogWriteColumnMappings mappings
+}
+
+struct TChangelogReadColumnPair {
+    1: optional Types.TSlotId current_slot_id
+    2: optional Types.TSlotId before_slot_id
+}
+
+struct TChangelogReadColumnMappings {
+    1: optional list<TChangelogReadColumnPair> pairs
+}
+
 struct TOlapTableIndexSchema {
     1: required i64 id
     2: required list<string> columns
@@ -355,7 +384,9 @@ struct TOlapTableIndexSchema {
     4: optional list<TColumn> columns_desc
     5: optional list<TOlapTableIndex> indexes_desc
     6: optional Exprs.TExpr where_clause
-    7: optional i64 row_binlog_id
+    // ATTN(changelog-rename): formerly "row_binlog_id"
+    7: optional i64 changelog_index_id
+    8: optional TChangelogWriteColumnMappings changelog_column_mappings
 }
 
 struct TOlapTableSchemaParam {
@@ -377,13 +408,17 @@ struct TOlapTableSchemaParam {
     14: optional Types.TUniqueKeyUpdateMode unique_key_update_mode
     15: optional i32 sequence_map_col_unique_id = -1
     16: optional TPartialUpdateNewRowPolicy partial_update_new_key_policy
-    17: optional list<TOlapTableIndexSchema> row_binlog_index_schemas
+    // ATTN(changelog-rename): formerly "row_binlog_index_schemas"
+    17: optional list<TOlapTableIndexSchema> changelog_index_schemas
+    // Unused: row TTL tables reject partial updates. Keep these field IDs for compatibility.
+    18: optional i32 row_ttl_source_column_unique_id = -1
+    19: optional TColumn row_ttl_source_column
 }
 
 struct TTabletLocation {
     1: required i64 tablet_id
     2: required list<i64> node_ids
-    // used to write binlog tablet by base tablet with the same bucket idx
+    // used to write changelog tablet by base tablet with the same bucket idx
     3: optional i64 base_tablet_id
 }
 
@@ -497,6 +532,7 @@ struct TTrinoConnectorTable {
   3: optional map<string, string> properties
 }
 
+// Deprecated: the associated external table read support has been removed.
 struct TLakeSoulTable {
   1: optional string db_name
   2: optional string table_name
@@ -536,7 +572,7 @@ struct TTableDescriptor {
   20: optional TJdbcTable jdbcTable
   21: optional TMCTable mcTable
   22: optional TTrinoConnectorTable trinoConnectorTable
-  23: optional TLakeSoulTable lakesoulTable
+  23: optional TLakeSoulTable lakesoulTable // Deprecated: reading this format is no longer supported.
   24: optional TDictionaryTable dictionaryTable
   25: optional TRemoteDorisTable remoteDorisTable
 }
@@ -547,4 +583,26 @@ struct TDescriptorTable {
 
   // all table descriptors referenced by tupleDescriptors
   3: optional list<TTableDescriptor> tableDescriptors;
+}
+
+// Portable catalog services used when rebuilding a Java Paimon table. No serialized SDK objects.
+struct TPaimonCatalogContext {
+    1: optional map<string, string> options
+    2: optional map<string, string> hadoop_config
+    3: optional string table_uuid
+    4: optional bool catalog_loader_enabled
+    5: optional bool supports_version_management
+    6: optional bool supports_partition_modification
+}
+
+// Resolved, statement-pinned metadata shared by Paimon SDK backends.
+struct TPaimonTableDesc {
+    1: optional string table_path
+    2: optional string schema_json
+    3: optional string database_name
+    4: optional string table_name
+    5: optional string branch
+    6: optional map<string, string> storage_options
+    // Field 7 was commit_message_version; commit protocol belongs to the sink.
+    8: optional TPaimonCatalogContext catalog_context
 }

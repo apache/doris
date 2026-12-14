@@ -59,12 +59,18 @@ public class IcebergScanRange implements ConnectorScanRange {
     private final long length;
     private final long fileSize;
     private final String fileFormat;
+    private final IcebergFileEncryption encryption;
     private final int formatVersion;
     private final Integer partitionSpecId;
     private final String partitionDataJson;
+    // FE-only, set when the file's partition tuple has a value that cannot be serialized (a historical partition
+    // field whose source column was dropped), so partitionDataJson is absent: the raw values identify the
+    // partition for getScannedPartitionKey, and a scan that produces row IDs is rejected
+    // (IcebergScanPlanProvider#rejectRowIdScanWithoutPartitionData). Ordinary reads need neither.
+    private final String rawPartitionKey;
     private final Long firstRowId;
     private final Long lastUpdatedSequenceNumber;
-    // Identity partition column (lowercased) -> serialized value, already ordered as the path_partition_keys
+    // Identity partition column (case-preserved) -> serialized value, already ordered as the path_partition_keys
     // list, filtered to keys this file carries. Drives columns-from-path. Never null (empty when unpartitioned).
     private final Map<String, String> partitionValues;
     // Whether this range counts toward the EXPLAIN `partition=N/M` / sql_block_rule partition_num display
@@ -96,18 +102,18 @@ public class IcebergScanRange implements ConnectorScanRange {
     private final long selfSplitWeight;
     private final long targetSplitSize;
     // ===== $position_deletes native sys-table range (the THIRD range shape) =====
-    // When true this range is a native (parquet/orc) $position_deletes metadata-table split and
+    // When true this range is a native (parquet/orc/avro) $position_deletes metadata-table split and
     // populateRangeParams emits the position-delete shape instead of the data-file or JNI ones. Unlike every
     // other system table (which rides the JNI serializedSplit path), BE reads this one with its native
     // iceberg_position_delete_sys_table_reader. Mirrors legacy IcebergSplit.positionDeleteSystemTableSplit /
     // IcebergScanNode.setIcebergPositionDeleteSysTableParams (upstream #65135).
     private final boolean positionDeleteSystemTableSplit;
-    // FORMAT_PARQUET or FORMAT_ORC. NOTE: a PUFFIN deletion vector also travels as FORMAT_PARQUET (legacy
-    // getNativePositionDeleteFileFormat) — BE distinguishes DV purely by content==3, never by file format.
+    // FORMAT_PARQUET, FORMAT_ORC, or FORMAT_AVRO. NOTE: a PUFFIN deletion vector also travels as
+    // FORMAT_PARQUET (getNativePositionDeleteFileFormat) — BE distinguishes DV by content==3, not file format.
     // This must be set: populateRangeParams' data-path default would leave FORMAT_JNI and misroute the range
     // to IcebergSysTableJniReader.
     private final TFileFormatType positionDeleteFileFormat;
-    // 1 = POSITION_DELETES (parquet/orc delete file), 3 = DELETION_VECTOR (puffin blob). Emitted BOTH as the
+    // 1 = POSITION_DELETES (parquet/orc/avro delete file), 3 = DELETION_VECTOR (puffin blob). Emitted BOTH as the
     // TOP-LEVEL TIcebergFileDesc.content (BE's sole routing key into the native reader) and on the single
     // delete-file descriptor (which reader kind to run). Both must be set and agree.
     private final int positionDeleteContent;
@@ -122,6 +128,24 @@ public class IcebergScanRange implements ConnectorScanRange {
     private final Long positionDeleteContentOffset;
     private final Long positionDeleteContentSizeInBytes;
 
+    @Override
+    public long estimatedRetainedSizeInBytes() {
+        // Charge shared carriers conservatively per range: producer staging precedes queue backpressure.
+        long bytes = 512L + (serializedSplit == null ? 0 : 2L * serializedSplit.length());
+        bytes += encryption == null ? 0 : encryption.cacheWeight();
+        for (DeleteFile delete : deleteFiles) {
+            bytes += 256L + 2L * delete.path.length();
+            bytes += delete.fieldIds == null ? 0 : 16L * delete.fieldIds.size();
+            bytes += delete.encryption == null ? 0 : delete.encryption.cacheWeight();
+        }
+        return bytes;
+    }
+
+    @Override
+    public boolean supportsBeSplitRefinement() {
+        return serializedSplit == null && !positionDeleteSystemTableSplit && deleteFiles.isEmpty();
+    }
+
     private IcebergScanRange(Builder builder) {
         this.path = builder.path;
         // Default the raw original path to the (possibly already-raw) path when a caller does not split them
@@ -131,9 +155,11 @@ public class IcebergScanRange implements ConnectorScanRange {
         this.length = builder.length;
         this.fileSize = builder.fileSize;
         this.fileFormat = builder.fileFormat;
+        this.encryption = builder.encryption;
         this.formatVersion = builder.formatVersion;
         this.partitionSpecId = builder.partitionSpecId;
         this.partitionDataJson = builder.partitionDataJson;
+        this.rawPartitionKey = builder.rawPartitionKey;
         this.firstRowId = builder.firstRowId;
         this.lastUpdatedSequenceNumber = builder.lastUpdatedSequenceNumber;
         this.partitionValues = builder.partitionValues != null
@@ -154,6 +180,12 @@ public class IcebergScanRange implements ConnectorScanRange {
         this.positionDeleteReferencedDataFilePath = builder.positionDeleteReferencedDataFilePath;
         this.positionDeleteContentOffset = builder.positionDeleteContentOffset;
         this.positionDeleteContentSizeInBytes = builder.positionDeleteContentSizeInBytes;
+    }
+
+    @Override
+    public String getSplitIdentity() {
+        // JNI metadata tasks share a dummy path; native ranges retain their actual file identity.
+        return serializedSplit != null ? serializedSplit : ConnectorScanRange.super.getSplitIdentity();
     }
 
     @Override
@@ -203,6 +235,12 @@ public class IcebergScanRange implements ConnectorScanRange {
         return fileFormat;
     }
 
+    boolean requiresAvroReader() {
+        // An otherwise Parquet/ORC range can still open an Avro position/equality delete file.
+        return "avro".equalsIgnoreCase(fileFormat) || positionDeleteFileFormat == TFileFormatType.FORMAT_AVRO
+                || deleteFiles.stream().anyMatch(file -> file.fileFormat == TFileFormatType.FORMAT_AVRO);
+    }
+
     /**
      * The table-format-type string BE uses to select its Iceberg reader, mirroring paimon's
      * {@code "paimon"}. The connector owns this string: fe-core forwards whatever it returns to BE, and
@@ -227,17 +265,30 @@ public class IcebergScanRange implements ConnectorScanRange {
      * A distinct-faithful key for the native iceberg partition this file belongs to (FIX-L12), or
      * {@code null} when the file carries no {@code PartitionData} (unpartitioned / current spec
      * unpartitioned). Combines the partition-spec id with the serialized {@code PartitionData}
-     * ({@code partitionDataJson}) so that two files are keyed equal iff they share the same spec and
+     * ({@code partitionDataJson}), or with its raw values when they cannot be serialized
+     * ({@code rawPartitionKey}), so that two files are keyed equal iff they share the same spec and
      * partition tuple — mirroring legacy {@code IcebergScanNode}'s de-dup by
      * {@code (PartitionData) file().partition()}, and disambiguating cross-spec value collisions
      * (e.g. {@code identity(id)=2} vs {@code bucket(id)=2}) that the value-only json would merge.
      * {@code IcebergScanPlanProvider} counts distinct non-null keys for {@code selectedPartitionNum}.
      */
     String getScannedPartitionKey() {
-        if (partitionDataJson == null || !countsAsScannedPartition) {
+        if (!countsAsScannedPartition) {
             return null;
         }
-        return partitionSpecId + "|" + partitionDataJson;
+        if (partitionDataJson != null) {
+            return partitionSpecId + "|" + partitionDataJson;
+        }
+        // The marker keeps a raw tuple apart from a serialized one of the same spec.
+        return rawPartitionKey == null ? null : partitionSpecId + "|raw" + rawPartitionKey;
+    }
+
+    Integer getPartitionSpecId() {
+        return partitionSpecId;
+    }
+
+    boolean isPartitionDataUnavailable() {
+        return rawPartitionKey != null;
     }
 
     /**
@@ -330,16 +381,21 @@ public class IcebergScanRange implements ConnectorScanRange {
     @Override
     public void populateRangeParams(TTableFormatFileDesc formatDesc, TFileRangeDesc rangeDesc) {
         TIcebergFileDesc fileDesc = new TIcebergFileDesc();
+        boolean nativeEncryption = encryption != null;
         if (positionDeleteSystemTableSplit) {
             // Native $position_deletes sys-table range. Mirrors legacy
             // IcebergScanNode.setIcebergPositionDeleteSysTableParams (upstream #65135) field for field.
             //
             // BE routes into iceberg_position_delete_sys_table_reader iff table_format_type=="iceberg" AND the
-            // TOP-LEVEL iceberg_params.content is set to 1 or 3 AND the range format_type is PARQUET/ORC
+            // TOP-LEVEL iceberg_params.content is set to 1 or 3; the range retains its physical file format
             // (file_scanner.cpp:103-113, file_scanner_v2.cpp:75-125). The top-level content field is otherwise
             // deprecated and unset on ordinary data ranges — which is exactly what keeps them out of this
             // reader. Consequently the data path MUST NEVER set content to 1 or 3.
-            rangeDesc.setFormatType(positionDeleteFileFormat);
+            // System scans retain the delete file's physical reader and its protected wire marker.
+            rangeDesc.setFormatType(nativeEncryption
+                    ? (positionDeleteFileFormat == TFileFormatType.FORMAT_AVRO
+                            ? TFileFormatType.FORMAT_AVRO_ENCRYPTED : TFileFormatType.FORMAT_PARQUET_PME)
+                    : positionDeleteFileFormat);
             formatDesc.setTableLevelRowCount(-1);
             fileDesc.setContent(positionDeleteContent);
             if (partitionSpecId != null) {
@@ -368,6 +424,9 @@ public class IcebergScanRange implements ConnectorScanRange {
             if (positionDeleteReferencedDataFilePath != null) {
                 deleteFileDesc.setReferencedDataFilePath(positionDeleteReferencedDataFilePath);
             }
+            if (encryption != null) {
+                deleteFileDesc.setEncryptionInfo(encryption.toThrift());
+            }
             fileDesc.setDeleteFiles(Collections.singletonList(deleteFileDesc));
             formatDesc.setIcebergParams(fileDesc);
             // A path-parsed "partition" key would collide with the metadata table's own `partition` slot.
@@ -390,6 +449,9 @@ public class IcebergScanRange implements ConnectorScanRange {
             return;
         }
         fileDesc.setFormatVersion(formatVersion);
+        if (encryption != null) {
+            fileDesc.setEncryptionInfo(encryption.toThrift());
+        }
         // original_file_path = the RAW (un-normalized) data-file path; BE matches position-delete entries
         // against it (legacy setOriginalFilePath:304 uses the raw originalPath, not the normalized location).
         // This stays raw even though the range path (getPath) is scheme-normalized for BE to open.
@@ -416,16 +478,25 @@ public class IcebergScanRange implements ConnectorScanRange {
             // field-ids/DV-offset exactly as legacy built them.
             List<TIcebergDeleteFileDesc> deleteDescs = new ArrayList<>(deleteFiles.size());
             for (DeleteFile delete : deleteFiles) {
+                nativeEncryption |= delete.encryption != null;
                 deleteDescs.add(delete.toThrift());
             }
             fileDesc.setDeleteFiles(deleteDescs);
         }
 
         // native reader format (JNI = system tables, P6.5). Leaves the parent's default (FORMAT_JNI) otherwise.
-        if ("orc".equals(fileFormat)) {
+        if (nativeEncryption) {
+            // Older readers may ignore optional key fields; a distinct physical wire value must stop them.
+            // Independent delete encryption protects this range without changing its physical data format.
+            rangeDesc.setFormatType("avro".equals(fileFormat) ? TFileFormatType.FORMAT_AVRO_ENCRYPTED
+                    : "orc".equals(fileFormat) ? TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES
+                    : TFileFormatType.FORMAT_PARQUET_PME);
+        } else if ("orc".equals(fileFormat)) {
             rangeDesc.setFormatType(TFileFormatType.FORMAT_ORC);
         } else if ("parquet".equals(fileFormat)) {
             rangeDesc.setFormatType(TFileFormatType.FORMAT_PARQUET);
+        } else if ("avro".equals(fileFormat)) {
+            rangeDesc.setFormatType(TFileFormatType.FORMAT_AVRO);
         }
 
         // table_level_row_count: the single collapsed COUNT(*)-pushdown range carries the snapshot-summary
@@ -466,12 +537,14 @@ public class IcebergScanRange implements ConnectorScanRange {
         private long length = -1;
         private long fileSize = -1;
         // Default empty (NOT "jni", which is not a real iceberg file format). Production callers set the real
-        // orc/parquet from the data file's format; mirrors PaimonScanRange.Builder.
+        // orc/parquet/avro from the data file's format; mirrors PaimonScanRange.Builder.
         private String fileFormat = "";
+        private IcebergFileEncryption encryption;
         // Default 2 (the iceberg metadata default); production callers set the real table format version.
         private int formatVersion = 2;
         private Integer partitionSpecId;
         private String partitionDataJson;
+        private String rawPartitionKey;
         private Long firstRowId;
         private Long lastUpdatedSequenceNumber;
         private Map<String, String> partitionValues;
@@ -500,8 +573,9 @@ public class IcebergScanRange implements ConnectorScanRange {
 
         /**
          * Marks this range as a native {@code $position_deletes} sys-table split and sets the two fields BE
-         * routes on. {@code content} is 1 (parquet/orc position-delete file) or 3 (puffin deletion vector);
-         * {@code fileFormat} is FORMAT_PARQUET or FORMAT_ORC (a DV also travels as FORMAT_PARQUET).
+         * routes on. {@code content} is 1 (parquet/orc/avro position-delete file) or 3 (puffin deletion vector);
+         * {@code fileFormat} is FORMAT_PARQUET, FORMAT_ORC, or FORMAT_AVRO
+         * (a DV also travels as FORMAT_PARQUET).
          * {@code originalPath} is the raw delete-file path, surfaced as the delete_file_path output column.
          */
         public Builder positionDeleteSysTableSplit(int content, TFileFormatType fileFormat,
@@ -548,6 +622,11 @@ public class IcebergScanRange implements ConnectorScanRange {
             return this;
         }
 
+        Builder encryption(IcebergFileEncryption encryption) {
+            this.encryption = encryption;
+            return this;
+        }
+
         public Builder formatVersion(int formatVersion) {
             this.formatVersion = formatVersion;
             return this;
@@ -560,6 +639,11 @@ public class IcebergScanRange implements ConnectorScanRange {
 
         public Builder partitionDataJson(String partitionDataJson) {
             this.partitionDataJson = partitionDataJson;
+            return this;
+        }
+
+        public Builder rawPartitionKey(String rawPartitionKey) {
+            this.rawPartitionKey = rawPartitionKey;
             return this;
         }
 
@@ -628,7 +712,7 @@ public class IcebergScanRange implements ConnectorScanRange {
      * enclosing range is serialized into the split). The {@code content} ids are the legacy literals
      * (1 = position delete, 2 = equality delete, 3 = deletion vector); only the fields relevant to a
      * given kind are non-null, and {@link #toThrift()} sets only the non-null ones (legacy sets bounds
-     * only when present and {@code file_format} only for parquet/orc).
+     * only when present and {@code file_format} only for parquet/orc/avro).
      */
     public static final class DeleteFile implements Serializable {
 
@@ -644,7 +728,7 @@ public class IcebergScanRange implements ConnectorScanRange {
 
         private final String path;
         private final int content;
-        // null for a deletion vector (PUFFIN); legacy setDeleteFileFormat only emits parquet/orc.
+        // null for a deletion vector (PUFFIN); setDeleteFileFormat only emits parquet/orc/avro.
         private final TFileFormatType fileFormat;
         // null = unset (legacy: bound absent, or the -1 sentinel which is treated as absent).
         private final Long positionLowerBound;
@@ -655,10 +739,11 @@ public class IcebergScanRange implements ConnectorScanRange {
         private final Long contentOffset;
         private final Long contentSizeInBytes;
         private final long fileSize;
+        private final IcebergFileEncryption encryption;
 
         private DeleteFile(String path, int content, TFileFormatType fileFormat, Long positionLowerBound,
                 Long positionUpperBound, List<Integer> fieldIds, Long contentOffset, Long contentSizeInBytes,
-                long fileSize) {
+                long fileSize, IcebergFileEncryption encryption) {
             this.path = path;
             this.content = content;
             this.fileFormat = fileFormat;
@@ -668,13 +753,14 @@ public class IcebergScanRange implements ConnectorScanRange {
             this.contentOffset = contentOffset;
             this.contentSizeInBytes = contentSizeInBytes;
             this.fileSize = fileSize;
+            this.encryption = encryption;
         }
 
         /** A position delete file (content 1): row positions to drop, with optional [lower,upper] bounds. */
         public static DeleteFile positionDelete(String path, TFileFormatType fileFormat,
                 Long positionLowerBound, Long positionUpperBound, long fileSize) {
             return new DeleteFile(path, CONTENT_POSITION_DELETE, fileFormat,
-                    positionLowerBound, positionUpperBound, null, null, null, fileSize);
+                    positionLowerBound, positionUpperBound, null, null, null, fileSize, null);
         }
 
         /**
@@ -685,14 +771,22 @@ public class IcebergScanRange implements ConnectorScanRange {
         public static DeleteFile deletionVector(String path, Long positionLowerBound, Long positionUpperBound,
                 long contentOffset, long contentSizeInBytes, long fileSize) {
             return new DeleteFile(path, CONTENT_DELETION_VECTOR, null,
-                    positionLowerBound, positionUpperBound, null, contentOffset, contentSizeInBytes, fileSize);
+                    positionLowerBound, positionUpperBound, null, contentOffset, contentSizeInBytes, fileSize, null);
         }
 
         /** An equality delete file (content 2): rows equal on {@code fieldIds} are dropped (BE re-projects). */
         public static DeleteFile equalityDelete(String path, TFileFormatType fileFormat, List<Integer> fieldIds,
                 long fileSize) {
             return new DeleteFile(path, CONTENT_EQUALITY_DELETE, fileFormat, null, null,
-                    fieldIds, null, null, fileSize);
+                    fieldIds, null, null, fileSize, null);
+        }
+
+        DeleteFile withEncryption(IcebergFileEncryption encryption) {
+            if (this.encryption == encryption) {
+                return this;
+            }
+            return new DeleteFile(path, content, fileFormat, positionLowerBound, positionUpperBound,
+                    fieldIds, contentOffset, contentSizeInBytes, fileSize, encryption);
         }
 
         int getContent() {
@@ -719,6 +813,9 @@ public class IcebergScanRange implements ConnectorScanRange {
             }
             if (contentSizeInBytes != null) {
                 desc.setContentSizeInBytes(contentSizeInBytes);
+            }
+            if (encryption != null) {
+                desc.setEncryptionInfo(encryption.toThrift());
             }
             desc.setContent(content);
             desc.setFileSize(fileSize);

@@ -19,6 +19,7 @@ package org.apache.doris.filesystem.s3;
 
 import org.apache.doris.filesystem.properties.BackendStorageKind;
 import org.apache.doris.filesystem.properties.BackendStorageProperties;
+import org.apache.doris.filesystem.properties.FsCacheKeys;
 import org.apache.doris.filesystem.properties.HadoopStorageProperties;
 
 import org.junit.jupiter.api.Assertions;
@@ -26,12 +27,13 @@ import org.junit.jupiter.api.Test;
 import software.amazon.awssdk.auth.credentials.EnvironmentVariableCredentialsProvider;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 class S3FileSystemPropertiesTest {
 
     @Test
-    void toString_masksSecretsButShowsAccessKey() {
+    void toString_masksAllCredentialsWithoutChangingConnectionValues() {
         Map<String, String> raw = new HashMap<>();
         raw.put("s3.endpoint", "https://minio.local");
         raw.put("region", "us-west-2");
@@ -39,13 +41,16 @@ class S3FileSystemPropertiesTest {
         raw.put("s3.secret_key", "s3-sk-plain");
         raw.put("s3.session_token", "s3-token-plain");
 
-        String rendered = S3FileSystemProperties.of(raw).toString();
+        S3FileSystemProperties properties = S3FileSystemProperties.of(raw);
+        String rendered = properties.toString();
 
         Assertions.assertFalse(rendered.contains("s3-sk-plain"), rendered);
         Assertions.assertFalse(rendered.contains("s3-token-plain"), rendered);
         Assertions.assertTrue(rendered.contains("secretKey=***"), rendered);
         Assertions.assertTrue(rendered.contains("sessionToken=***"), rendered);
-        Assertions.assertTrue(rendered.contains("accessKey=s3-ak-plain"), rendered);
+        Assertions.assertFalse(rendered.contains("s3-ak-plain"), rendered);
+        Assertions.assertTrue(rendered.contains("accessKey=***"), rendered);
+        Assertions.assertEquals("s3-ak-plain", properties.getAccessKey());
         Assertions.assertTrue(rendered.contains("https://minio.local"), rendered);
     }
 
@@ -257,6 +262,32 @@ class S3FileSystemPropertiesTest {
     }
 
     @Test
+    void toHadoopConfigurationMap_keysFileSystemCacheByCredentialFingerprint() {
+        S3FileSystemProperties properties = S3FileSystemProperties.of(Map.of(
+                "s3.endpoint", "https://s3.us-west-2.amazonaws.com",
+                "s3.access_key", "ak",
+                "s3.secret_key", "sk"));
+        S3FileSystemProperties otherCredentials = S3FileSystemProperties.of(Map.of(
+                "s3.endpoint", "https://s3.us-west-2.amazonaws.com",
+                "s3.access_key", "other-ak",
+                "s3.secret_key", "other-sk"));
+
+        Map<String, String> hadoopKv = properties.toHadoopConfigurationMap();
+
+        // The Hadoop FileSystem cache stays on. Instead of the retired blanket
+        // fs.<scheme>.impl.disable.cache=true, every scheme this storage can be opened with carries
+        // its credential fingerprint, which the Doris-patched FileSystem folds into its cache key.
+        for (String scheme : List.of("s3", "s3a", "s3n")) {
+            Assertions.assertNull(hadoopKv.get("fs." + scheme + ".impl.disable.cache"), scheme);
+            Assertions.assertEquals(properties.fsCacheFingerprint(),
+                    hadoopKv.get(FsCacheKeys.fsCacheKeyProperty(scheme)), scheme);
+        }
+        // Never the shared, scheme-less name: per-scheme names are what keep a merge lossless.
+        Assertions.assertNull(hadoopKv.get(FsCacheKeys.FS_CACHE_KEY_PROPERTY));
+        Assertions.assertNotEquals(properties.fsCacheFingerprint(), otherCredentials.fsCacheFingerprint());
+    }
+
+    @Test
     void of_bindsAndNormalizesCredentialsProviderType() {
         Map<String, String> raw = new HashMap<>();
         raw.put("s3.endpoint", "https://s3.us-west-2.amazonaws.com");
@@ -401,4 +432,19 @@ class S3FileSystemPropertiesTest {
         Assertions.assertEquals("s3.us-west-2.amazonaws.com", properties.getEndpoint());
         Assertions.assertEquals("us-west-2", properties.getRegion());
     }
+
+    @Test
+    void dottedPathStyleAliasReachesBackendAndHadoopProperties() {
+        for (String value : new String[] {"true", "false"}) {
+            S3FileSystemProperties properties = S3FileSystemProperties.of(Map.of(
+                    "s3.endpoint", "http://127.0.0.1:9000", "s3.region", "us-east-1",
+                    "s3.access_key", "ak", "s3.secret_key", "sk", "s3.path.style.access", value));
+            Assertions.assertEquals(value, properties.getUsePathStyle());
+            Assertions.assertEquals(value, properties.toBackendProperties().orElseThrow().toMap()
+                    .get("use_path_style"));
+            Assertions.assertEquals(value, properties.toHadoopProperties().orElseThrow()
+                    .toHadoopConfigurationMap().get("fs.s3a.path.style.access"));
+        }
+    }
+
 }
