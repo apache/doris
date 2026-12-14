@@ -901,6 +901,28 @@ Status check_rows_read(const CaseInput& input, const WrittenColumn& written,
             }
         }
     }
+    // Compare bitmap values directly without re-serializing both columns.
+    if (const auto* expected_bitmaps =
+                check_and_get_column<ColumnBitmap>(*remove_nullable(input.data.column));
+        expected_bitmaps != nullptr) {
+        const auto* expected_nullable = check_and_get_column<ColumnNullable>(*input.data.column);
+        const auto& actual_bitmaps = assert_cast<const ColumnBitmap&>(*remove_nullable(read));
+        for (size_t i = 0; i < rowids.size(); ++i) {
+            if (expected_nullable != nullptr && expected_nullable->is_null_at(rowids[i])) {
+                continue;
+            }
+            const auto& actual_val = actual_bitmaps.get_element(i);
+            const auto& expected_val = expected_bitmaps->get_element(rowids[i]);
+            if (actual_val.cardinality() != expected_val.cardinality() ||
+                actual_val.to_string() != expected_val.to_string()) {
+                return Status::InternalError(
+                        "row {} reads back as {} (card={}) instead of {} (card={})", rowids[i],
+                        actual_val.to_string(), actual_val.cardinality(), expected_val.to_string(),
+                        expected_val.cardinality());
+            }
+        }
+        return Status::OK();
+    }
     const auto written_cells = storage_cells(input.column.type(), *input.data.column);
     std::vector<std::string> expected;
     expected.reserve(rowids.size());
@@ -908,17 +930,6 @@ Status check_rows_read(const CaseInput& input, const WrittenColumn& written,
         expected.push_back(written_cells[row]);
     }
     auto actual = storage_cells(input.column.type(), read);
-    // Reading turns a single-value bitmap into a one-value set, which is written differently, so
-    // bitmaps are compared by value.
-    if (check_and_get_column<ColumnBitmap>(*remove_nullable(input.data.column)) != nullptr) {
-        for (auto* cells : {&expected, &actual}) {
-            for (auto& cell : *cells) {
-                if (!cell.empty()) {
-                    cell = BitmapValue(cell.data()).to_string();
-                }
-            }
-        }
-    }
     // CHAR is written padded to its length and read back without the padding, which loading a page
     // strips, except from a PREFIX page, which no writer writes for CHAR: its rows read back
     // padded.

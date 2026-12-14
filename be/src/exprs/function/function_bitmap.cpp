@@ -972,6 +972,9 @@ struct BitmapToBase64 {
             DCHECK_EQ(outlen, encoded_size);
             encoded_offset += encoded_size;
             offsets[i] = cast_set<UInt32>(encoded_offset);
+            if (ser_buff.capacity() > (1U << 20)) {
+                std::string().swap(ser_buff);
+            }
         }
         return Status::OK();
     }

@@ -860,14 +860,18 @@ public:
             }
             return max_serialized_size(it->second, is_v1) + 1;
         }
-        // start with type code, map size and size of keys for each map entry
-        size_t init = 1 + varint_length(roarings.size()) + roarings.size() * sizeof(uint32_t);
-        return std::accumulate(
-                roarings.cbegin(), roarings.cend(), init,
-                [=](size_t previous, const std::pair<const uint32_t, roaring::Roaring>& map_entry) {
-                    // add in bytes used by each Roaring
-                    return previous + max_serialized_size(map_entry.second, is_v1);
-                });
+        // Start with type code, then count only non-empty high groups (matching write()).
+        size_t non_empty_count = 0;
+        size_t payload_bytes = 0;
+        for (const auto& map_entry : roarings) {
+            if (map_entry.second.isEmpty()) {
+                continue;
+            }
+            ++non_empty_count;
+            payload_bytes += max_serialized_size(map_entry.second, is_v1);
+        }
+        return 1 + varint_length(non_empty_count) + non_empty_count * sizeof(uint32_t) +
+               payload_bytes;
     }
 
     /**

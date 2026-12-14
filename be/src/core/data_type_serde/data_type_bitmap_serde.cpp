@@ -87,7 +87,10 @@ Status DataTypeBitMapSerDe::write_column_to_pb(const IColumn& column, PValues& r
     std::string memory_buffer;
     for (auto row = start; row < end; ++row) {
         data_column.get_element(row).write(memory_buffer);
-        result.add_bytes_value(memory_buffer);
+        result.add_bytes_value(memory_buffer.data(), memory_buffer.size());
+        if (memory_buffer.capacity() > (1U << 20)) {
+            std::string().swap(memory_buffer);
+        }
     }
     return Status::OK();
 }
@@ -128,6 +131,9 @@ Status DataTypeBitMapSerDe::write_column_to_arrow(const IColumn& column, const N
             RETURN_IF_ERROR(checkArrowStatus(
                     builder.Append(memory_buffer.data(), static_cast<int>(memory_buffer.size())),
                     column, *array_builder));
+            if (memory_buffer.capacity() > (1U << 20)) {
+                std::string().swap(memory_buffer);
+            }
         }
     }
     return Status::OK();
