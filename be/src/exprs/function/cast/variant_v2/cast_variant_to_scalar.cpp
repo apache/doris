@@ -35,6 +35,7 @@
 #include "core/column/column_vector.h"
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/custom_allocator.h"
+#include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_jsonb.h"
@@ -271,7 +272,11 @@ void classify_value(RuntimeState* state, ScalarGroups& groups, size_t row, Varia
         return;
     }
     if constexpr (Declared) {
-        if (target_primitive == TYPE_IPV4 || target_primitive == TYPE_IPV6) {
+        // DATEV2 has integer kernels starting at INT. A narrower declaration stores NULL.
+        const bool unsupported_date =
+                id == VariantPrimitiveId::DATE &&
+                (target_primitive == TYPE_TINYINT || target_primitive == TYPE_SMALLINT);
+        if (target_primitive == TYPE_IPV4 || target_primitive == TYPE_IPV6 || unsupported_date) {
             static_cast<void>(value.value_size());
             append_invalid(groups, row);
             return;
@@ -551,9 +556,16 @@ Status cast_declared_scalar(RuntimeState* state, std::span<const VariantRef> val
                             const DataTypePtr& target, AppendVariantJsonb append_jsonb,
                             ColumnPtr* output) {
     ScalarGroups groups;
-    const auto primitive = target->get_primitive_type();
+    // Native arrays are already split into elements. For textual date arrays, use the
+    // legacy JSONB reader which handles both JSON quotes and quoted date literals.
+    auto grouping_type = target->get_primitive_type();
+    if (grouping_type == TYPE_ARRAY &&
+        remove_nullable(assert_cast<const DataTypeArray&>(*target).get_nested_type())
+                        ->get_primitive_type() == TYPE_DATEV2) {
+        grouping_type = TYPE_JSONB;
+    }
     for (size_t row = 0; row < values.size(); ++row) {
-        classify_value<true>(state, groups, row, values[row], primitive, false, append_jsonb);
+        classify_value<true>(state, groups, row, values[row], grouping_type, false, append_jsonb);
     }
     return assemble_groups(state, groups, target, values.size(), output, true);
 }
