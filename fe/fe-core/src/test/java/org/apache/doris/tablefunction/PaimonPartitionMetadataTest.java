@@ -19,14 +19,16 @@ package org.apache.doris.tablefunction;
 
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Type;
-import org.apache.doris.common.AnalysisException;
 import org.apache.doris.datasource.TablePartitionValues;
 import org.apache.doris.datasource.paimon.PaimonExternalTable;
 import org.apache.doris.datasource.paimon.PaimonMvccSnapshot;
 import org.apache.doris.datasource.paimon.PaimonPartitionInfo;
 import org.apache.doris.datasource.paimon.PaimonSnapshot;
 import org.apache.doris.datasource.paimon.PaimonSnapshotCacheValue;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.thrift.TCell;
+import org.apache.doris.thrift.TMetadataTableRequestParams;
+import org.apache.doris.thrift.TPartitionValuesMetadataParams;
 import org.apache.doris.thrift.TRow;
 
 import org.apache.paimon.partition.Partition;
@@ -61,8 +63,11 @@ class PaimonPartitionMetadataTest {
                 new Column("region", Type.STRING), new Column("bucket_id", Type.INT),
                 new Column("note", Type.STRING), new Column("marker", Type.STRING)));
 
-        List<TRow> rows = MetadataGenerator.partitionValuesForPaimon(table,
-                Arrays.asList("NOTE", "marker", "bucket_id", "region"));
+        TMetadataTableRequestParams request = new TMetadataTableRequestParams()
+                .setPartitionValuesMetadataParams(new TPartitionValuesMetadataParams()
+                        .setCatalog("paimon").setDatabase("db").setTable("t"))
+                .setColumnsName(Arrays.asList("NOTE", "marker", "bucket_id", "region"));
+        List<TRow> rows = MetadataGenerator.partitionValuesForPaimon(table, request);
         Assertions.assertEquals(1, rows.size());
         TRow row = rows.get(0);
         Assertions.assertEquals(new TCell().setIsNull(true), row.getColumnValue().get(0));
@@ -71,6 +76,7 @@ class PaimonPartitionMetadataTest {
         Assertions.assertEquals(7, row.getColumnValue().get(2).getIntVal());
         Assertions.assertEquals("east/west=1", row.getColumnValue().get(3).getStringVal());
         Assertions.assertThrows(AnalysisException.class, () ->
-                MetadataGenerator.partitionValuesForPaimon(table, Collections.singletonList("dropped_col")));
+                MetadataGenerator.partitionValuesForPaimon(table,
+                        request.setColumnsName(Collections.singletonList("dropped_col"))));
     }
 }

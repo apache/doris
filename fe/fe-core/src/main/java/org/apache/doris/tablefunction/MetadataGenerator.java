@@ -36,12 +36,10 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.PartitionType;
-import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.SchemaTable;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableProperty;
-import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.View;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.ClientPool;
@@ -2173,10 +2171,9 @@ public class MetadataGenerator {
         try {
             TableIf table = PartitionValuesTableValuedFunction.analyzeAndGetTable(ctlName, dbName, tblName, false);
             if (table instanceof PaimonExternalTable) {
-                dataBatch = partitionValuesForPaimon((PaimonExternalTable) table, params.getColumnsName());
+                dataBatch = partitionValuesForPaimon((PaimonExternalTable) table, params);
             } else {
-                dataBatch = partitionValuesMetadataResultForHmsTable((HMSExternalTable) table,
-                        params.getColumnsName());
+                dataBatch = partitionValuesMetadataResultForHmsTable((HMSExternalTable) table, params);
             }
             TFetchSchemaTableDataResult result = new TFetchSchemaTableDataResult();
             result.setDataBatch(dataBatch);
@@ -2188,101 +2185,43 @@ public class MetadataGenerator {
         }
     }
 
-    static List<TRow> partitionValuesForPaimon(PaimonExternalTable table, List<String> colNames)
+    static List<TRow> partitionValuesForPaimon(PaimonExternalTable table, TMetadataTableRequestParams params)
             throws AnalysisException {
         PaimonMvccSnapshot snapshot = table.getPartitionMetadataSnapshot();
-        List<Column> columns = table.getPartitionColumns(Optional.of(snapshot));
-        List<Column> projected = Lists.newArrayListWithCapacity(colNames.size());
-        for (String name : colNames) {
-            projected.add(columns.stream().filter(c -> c.getName().equalsIgnoreCase(name)).findFirst()
-                    .orElseThrow(() -> new AnalysisException("Unknown Paimon partition column " + name)));
-        }
-
+        List<PartitionValueProjection> projected = PartitionValueProjection.bind(
+                params, table.getPartitionColumns(Optional.of(snapshot)));
         List<TRow> rows = Lists.newArrayList();
         // The display path can contain escapes and a custom null marker. The typed spec preserves
         // actual nulls as well as strings that happen to equal Hive's default partition marker.
         for (org.apache.paimon.partition.Partition partition : snapshot.getPartitions().values()) {
             TRow row = new TRow();
-            for (Column column : projected) {
-                row.addToColumnValue(partitionValueCell(column.getType(), partition.spec().get(column.getName())));
+            for (PartitionValueProjection column : projected) {
+                row.addToColumnValue(column.encode(partition.spec().get(column.name)));
             }
             rows.add(row);
         }
         return rows;
     }
 
-    private static List<TRow> partitionValuesMetadataResultForHmsTable(HMSExternalTable tbl, List<String> colNames)
-            throws AnalysisException {
+    private static List<TRow> partitionValuesMetadataResultForHmsTable(HMSExternalTable tbl,
+            TMetadataTableRequestParams params) throws AnalysisException {
         List<Column> partitionCols = tbl.getPartitionColumns();
-        List<Integer> colIdxs = Lists.newArrayList();
-        List<Type> types = Lists.newArrayList();
-        for (String colName : colNames) {
-            for (int i = 0; i < partitionCols.size(); ++i) {
-                if (partitionCols.get(i).getName().equalsIgnoreCase(colName)) {
-                    colIdxs.add(i);
-                    types.add(partitionCols.get(i).getType());
-                }
-            }
-        }
-        if (colIdxs.size() != colNames.size()) {
-            throw new AnalysisException(
-                    "column " + colNames + " does not match partition columns of table " + tbl.getName());
-        }
-
+        List<PartitionValueProjection> projected = PartitionValueProjection.bind(params, partitionCols);
         HiveExternalMetaCache.HivePartitionValues hivePartitionValues = tbl.getHivePartitionValues(
                 MvccUtil.getSnapshotFromContext(tbl));
-        Map<Long, List<String>> valuesMap = hivePartitionValues.getPartitionValuesMap();
         List<TRow> dataBatch = Lists.newArrayList();
-        for (Map.Entry<Long, List<String>> entry : valuesMap.entrySet()) {
-            TRow trow = new TRow();
-            List<String> values = entry.getValue();
+        for (List<String> values : hivePartitionValues.getPartitionValuesMap().values()) {
             if (values.size() != partitionCols.size()) {
                 continue;
             }
-
-            for (int i = 0; i < colIdxs.size(); ++i) {
-                int idx = colIdxs.get(i);
-                String partitionValue = values.get(idx);
-                if (TablePartitionValues.HIVE_DEFAULT_PARTITION.equals(partitionValue)) {
-                    partitionValue = null;
-                }
-                trow.addToColumnValue(partitionValueCell(types.get(i), partitionValue));
+            TRow row = new TRow();
+            for (PartitionValueProjection column : projected) {
+                String value = values.get(column.index);
+                row.addToColumnValue(column.encode(TablePartitionValues.HIVE_DEFAULT_PARTITION.equals(value)
+                        ? null : value));
             }
-            dataBatch.add(trow);
+            dataBatch.add(row);
         }
         return dataBatch;
-    }
-
-    private static TCell partitionValueCell(Type type, String value) throws AnalysisException {
-        if (value == null) {
-            return new TCell().setIsNull(true);
-        }
-        switch (type.getPrimitiveType()) {
-            case BOOLEAN:
-                return new TCell().setBoolVal(Boolean.valueOf(value));
-            case TINYINT:
-            case SMALLINT:
-            case INT:
-                return new TCell().setIntVal(Integer.valueOf(value));
-            case BIGINT:
-                return new TCell().setLongVal(Long.valueOf(value));
-            case FLOAT:
-                return new TCell().setDoubleVal(Float.valueOf(value));
-            case DOUBLE:
-                return new TCell().setDoubleVal(Double.valueOf(value));
-            case VARCHAR:
-            case CHAR:
-            case STRING:
-                return new TCell().setStringVal(value);
-            case DATE:
-            case DATEV2:
-                return new TCell().setLongVal(TimeUtils.convertStringToDateV2(value));
-            case DATETIME:
-            case DATETIMEV2:
-                return new TCell().setLongVal(TimeUtils.convertStringToDateTimeV2(value,
-                        ((ScalarType) type).getScalarScale()));
-            default:
-                throw new AnalysisException("Unsupported partition column type for $partitions sys table " + type);
-        }
     }
 }

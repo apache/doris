@@ -17,6 +17,7 @@
 
 package org.apache.doris.tablefunction;
 
+import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
@@ -39,6 +40,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TMetaScanRange;
 import org.apache.doris.thrift.TMetadataType;
 import org.apache.doris.thrift.TPartitionValuesMetadataParams;
+import org.apache.doris.thrift.TTypeDesc;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableSet;
@@ -148,6 +150,10 @@ public class PartitionValuesTableValuedFunction extends MetadataTableValuedFunct
     @Override
     public TMetadataType getMetadataType() {
         return TMetadataType.PARTITION_VALUES;
+    }
+
+    public List<TTypeDesc> projectedTypes(List<SlotDescriptor> slots) {
+        return PartitionValueProjection.plan(slots, catalogName + "." + databaseName + "." + tableName);
     }
 
     @Override
