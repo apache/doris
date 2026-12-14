@@ -27,11 +27,13 @@ suite("test_cloud_variant_desc_rowset_schema", "cloud_p0,multi_cluster,docker") 
         sql "SET describe_extend_variant_column = true"
         sql "SET debug_variant_enable_doc_mode = false"
         def variantV2Function = getFeConfig("enable_variant_v2").toBoolean() ? "parse_to_variant" : ""
+        // V1 refuses a doc mode property on a column without doc mode
+        def docMinRows = getFeConfig("enable_variant_v2").toBoolean() ? '"variant_doc_materialization_min_rows" = "0",' : ""
         sql "DROP TABLE IF EXISTS cloud_variant_desc_rowset_schema"
 
         def variantType = """VARIANT<PROPERTIES(
             "variant_enable_nested_group" = "false",
-            "variant_doc_materialization_min_rows" = "0",
+            ${docMinRows}
             "variant_max_subcolumns_count" = "8")>"""
         sql """
             CREATE TABLE cloud_variant_desc_rowset_schema (id INT, v ${variantType})

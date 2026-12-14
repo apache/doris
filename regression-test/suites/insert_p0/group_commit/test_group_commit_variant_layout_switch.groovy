@@ -31,12 +31,16 @@ suite("test_group_commit_variant_layout_switch", "nonConcurrent") {
         for (boolean initiallyV2 : [false, true]) {
             setFeConfigTemporary([enable_variant_v2: initiallyV2]) {
                 sql "DROP TABLE IF EXISTS test_group_commit_variant_layout_switch"
-                // One bucket keeps both batches on the same tablet and exposes mixed appends.
-                sql """CREATE TABLE test_group_commit_variant_layout_switch (
-                    id INT, v VARIANT, tail BIGINT
-                ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
-                PROPERTIES ("replication_num"="1", "group_commit_interval_ms"="10000",
-                            "group_commit_data_bytes"="67108864")"""
+                // A table with a column of serialize type V2 needs enable_variant_v2 to stay true. Create a V1
+                // column, whose execution follows the config, so the switch changes the execution of its loads.
+                setFeConfigTemporary([enable_variant_v2: false]) {
+                    // One bucket keeps both batches on the same tablet and exposes mixed appends.
+                    sql """CREATE TABLE test_group_commit_variant_layout_switch (
+                        id INT, v VARIANT, tail BIGINT
+                    ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+                    PROPERTIES ("replication_num"="1", "group_commit_interval_ms"="10000",
+                                "group_commit_data_bytes"="67108864")"""
+                }
                 def load = { String data ->
                     long txnId = 0
                     streamLoad {

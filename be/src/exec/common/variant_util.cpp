@@ -26,6 +26,7 @@
 #include <gen_cpp/MasterService_types.h>
 #include <gen_cpp/Status_types.h>
 #include <gen_cpp/Types_types.h>
+#include <gen_cpp/segment_v2.pb.h>
 #include <glog/logging.h>
 #include <parallel_hashmap/phmap.h>
 #include <rapidjson/document.h>
@@ -112,12 +113,27 @@ namespace doris::variant_util {
 
 #include "common/compile_check_begin.h"
 
-Status check_variant_execution(bool escape_dots_in_keys, const DataTypePtr& type) {
-    if (escape_dots_in_keys && type->get_primitive_type() == TYPE_VARIANT &&
-        typeid_cast<const DataTypeVariantV2*>(remove_nullable(type).get()) == nullptr) {
+Status check_variant_execution(const TabletSchema& tablet_schema, int32_t col_unique_id,
+                               const DataTypePtr& type) {
+    if (type->get_primitive_type() != TYPE_VARIANT ||
+        typeid_cast<const DataTypeVariantV2*>(remove_nullable(type).get()) != nullptr) {
+        return Status::OK();
+    }
+    if (tablet_schema.variant_escape_dots_in_keys()) {
         return Status::NotSupported(
                 "Escaped Variant storage requires V2 execution; "
                 "enable enable_variant_v2");
+    }
+    const int32_t column_index = tablet_schema.field_index(col_unique_id);
+    if (column_index < 0) {
+        return Status::OK();
+    }
+    const TabletColumn& column = tablet_schema.column(static_cast<size_t>(column_index));
+    if (column.variant_is_v2()) {
+        return Status::NotSupported(
+                "VARIANT column {} requires V2 execution; enable_variant_v2 must stay "
+                "true in every FE once set",
+                column.name());
     }
     return Status::OK();
 }
@@ -204,6 +220,43 @@ PathToDataTypes collect_regular_types_outside_nested_group(
     }
     return regular_path_to_data_types;
 }
+
+namespace {
+
+// The dynamic paths of a doc column, chosen once for all doc buckets: each bucket writer sees only
+// its own paths. Typed paths do not count.
+void choose_doc_compaction_subpaths(const TabletSchema& target, const TabletColumn& column,
+                                    const PathToNoneNullValues& path_stats,
+                                    TabletSchema::PathsSetInfo& paths_set_info) {
+    PathToNoneNullValues dynamic_path_stats;
+    for (const auto& [path, size] : path_stats) {
+        TabletSchema::SubColumnInfo typed_info;
+        if (!generate_sub_column_info(target, column.unique_id(), path, &typed_info)) {
+            dynamic_path_stats.emplace(path, size);
+        }
+    }
+    VariantCompactionUtil::get_subpaths(column.variant_max_subcolumns_count(),
+                                        column.variant_serialize_type(), dynamic_path_stats,
+                                        paths_set_info);
+}
+
+// The subpaths of a column without doc mode. Below the row threshold (a V1 column with a count of 0
+// has none) every path goes to the sparse column, also subcolumns that inputs already extracted.
+void choose_sparse_compaction_subpaths(const TabletColumn& column, int64_t input_rows,
+                                       const PathToNoneNullValues& path_stats,
+                                       TabletSchema::PathsSetInfo& paths_set_info) {
+    if (input_rows < column.variant_doc_materialization_min_rows()) {
+        for (const auto& [path, _] : path_stats) {
+            paths_set_info.sparse_path_set.emplace(path);
+        }
+        return;
+    }
+    VariantCompactionUtil::get_subpaths(column.variant_max_subcolumns_count(),
+                                        column.variant_serialize_type(), path_stats,
+                                        paths_set_info);
+}
+
+} // namespace
 
 size_t get_number_of_dimensions(const IDataType& type) {
     if (const auto* type_array = typeid_cast<const DataTypeArray*>(&type)) {
@@ -774,9 +827,41 @@ uint32_t variant_binary_shard_of(const StringRef& path, uint32_t bucket_num) {
     return static_cast<uint32_t>(h % bucket_num);
 }
 
+namespace {
+
+std::string canonicalize_segment_stat_path(const std::string& path, bool reencode_legacy_path) {
+    if (!reencode_legacy_path) {
+        return path;
+    }
+    const PathInData legacy_path(path);
+    std::string encoded;
+    bool first = true;
+    for (const auto& part : legacy_path.get_parts()) {
+        if (!first) {
+            encoded += '.';
+        }
+        first = false;
+        encoded += encode_variant_path_component(part.key);
+    }
+    return encoded;
+}
+
+void merge_segment_variant_stats(const segment_v2::VariantStatistics& source_stats,
+                                 bool reencode_legacy_path, PathToNoneNullValues* target_stats) {
+    for (const auto& [path, size] : source_stats.sparse_column_non_null_size) {
+        (*target_stats)[canonicalize_segment_stat_path(path, reencode_legacy_path)] += size;
+    }
+    for (const auto& [path, size] : source_stats.subcolumns_non_null_size) {
+        (*target_stats)[canonicalize_segment_stat_path(path, reencode_legacy_path)] += size;
+    }
+}
+
+} // namespace
+
 Status VariantCompactionUtil::aggregate_path_to_stats(
         const RowsetSharedPtr& rs,
-        std::unordered_map<int32_t, PathToNoneNullValues>* uid_to_path_stats, bool escaped_paths) {
+        std::unordered_map<int32_t, PathToNoneNullValues>* uid_to_path_stats, bool escaped_paths,
+        std::unordered_set<int32_t>* capped_uids) {
     SegmentCacheHandle segment_cache;
     RETURN_IF_ERROR(SegmentLoader::instance()->load_segments(
             std::static_pointer_cast<BetaRowset>(rs), &segment_cache));
@@ -804,38 +889,27 @@ Status VariantCompactionUtil::aggregate_path_to_stats(
             RETURN_IF_ERROR(variant_column_reader->load_external_meta_once());
             const auto* source_stats = variant_column_reader->get_stats();
             CHECK(source_stats);
-
-            // Compare logical paths in the output encoding. A legacy literal percent key
-            // and a new escaped dotted key can otherwise have the same physical spelling.
-            auto canonical_path = [&](const std::string& path) {
-                if (!escaped_paths || variant_column_reader->path_encoding() != 0) {
-                    return path;
-                }
-                const PathInData legacy_path(path);
-                std::string encoded;
-                bool first = true;
-                for (const auto& part : legacy_path.get_parts()) {
-                    if (!first) {
-                        encoded += '.';
-                    }
-                    first = false;
-                    encoded += encode_variant_path_component(part.key);
-                }
-                return encoded;
-            };
-            // agg path -> stats
-            for (const auto& [path, size] : source_stats->sparse_column_non_null_size) {
-                (*uid_to_path_stats)[column->unique_id()][canonical_path(path)] += size;
+            if (capped_uids != nullptr &&
+                source_stats->has_capped_sparse_statistics(
+                        column->variant_max_sparse_column_statistics_size())) {
+                capped_uids->insert(column->unique_id());
             }
 
-            for (const auto& [path, size] : source_stats->subcolumns_non_null_size) {
-                (*uid_to_path_stats)[column->unique_id()][canonical_path(path)] += size;
+            if (source_stats->sparse_column_non_null_size.empty() &&
+                source_stats->subcolumns_non_null_size.empty()) {
+                // a segment without path statistics, such as an ADD COLUMN default, adds no entry
+                continue;
             }
+            const bool reencode_legacy_path =
+                    escaped_paths && variant_column_reader->path_encoding() == 0;
+            merge_segment_variant_stats(*source_stats, reencode_legacy_path,
+                                        &(*uid_to_path_stats)[column->unique_id()]);
         }
     }
     return Status::OK();
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): one loop per kind of path statistics.
 Status VariantCompactionUtil::aggregate_variant_extended_info(
         const RowsetSharedPtr& rs,
         std::unordered_map<int32_t, VariantExtendedInfo>* uid_to_variant_extended_info) {
@@ -869,7 +943,12 @@ Status VariantCompactionUtil::aggregate_variant_extended_info(
             const auto* source_stats = variant_column_reader->get_stats();
             CHECK(source_stats);
 
-            if (!column->variant_enable_nested_group()) {
+            if (column->variant_enable_doc_mode()) {
+                // the document holds every path of a doc column, so its statistics rank them
+                for (const auto& [path, size] : source_stats->doc_value_column_non_null_size) {
+                    extended_info.path_to_none_null_values[path] += size;
+                }
+            } else if (!column->variant_enable_nested_group()) {
                 // NG roots still need type metadata for regular subpaths such as `v.owner`,
                 // but their compaction schema should not be driven by flat path stats.
                 for (const auto& [path, size] : source_stats->sparse_column_non_null_size) {
@@ -879,6 +958,7 @@ Status VariantCompactionUtil::aggregate_variant_extended_info(
 
                 for (const auto& [path, size] : source_stats->subcolumns_non_null_size) {
                     extended_info.path_to_none_null_values[path] += size;
+                    extended_info.extracted_paths.emplace(path);
                 }
             }
 
@@ -899,8 +979,14 @@ Status VariantCompactionUtil::aggregate_variant_extended_info(
 
 // get the subpaths and sparse paths for the variant column
 void VariantCompactionUtil::get_subpaths(int32_t max_subcolumns_count,
+                                         VariantSerializeTypePB serialize_type,
                                          const PathToNoneNullValues& stats,
                                          TabletSchema::PathsSetInfo& paths_set_info) {
+    // Count 0 means no limit under V1, and no dynamic subcolumn under V2 (every path stays sparse).
+    if (max_subcolumns_count == 0 &&
+        serialize_type == VariantSerializeTypePB::VARIANT_SERIALIZE_V2) {
+        return;
+    }
     // max_subcolumns_count is 0 means no limit
     if (max_subcolumns_count > 0 && stats.size() > max_subcolumns_count) {
         std::vector<std::pair<size_t, std::string_view>> paths_with_sizes;
@@ -929,121 +1015,179 @@ void VariantCompactionUtil::get_subpaths(int32_t max_subcolumns_count,
     }
 }
 
+namespace {
+
+Status verify_column_path_stats(
+        int32_t uid, const PathToNoneNullValues& stats,
+        const std::unordered_map<int32_t, PathToNoneNullValues>& original_uid_to_path_stats,
+        bool input_capped, bool output_tracked_paths_exact, int64_t tablet_id) {
+    const auto orig_uid_it = original_uid_to_path_stats.find(uid);
+    if (orig_uid_it == original_uid_to_path_stats.end()) {
+        if (!input_capped) {
+            return Status::InternalError("Path stats not found for uid {}, tablet_id {}", uid,
+                                         tablet_id);
+        }
+        return Status::OK();
+    }
+    const auto& orig_stats = orig_uid_it->second;
+    if (!input_capped && output_tracked_paths_exact) {
+        for (const auto& [path, size] : stats) {
+            auto it = orig_stats.find(path);
+            if (it == orig_stats.end()) {
+                return Status::InternalError(
+                        "Path stats not found for uid {}, path {}, tablet_id {}", uid, path,
+                        tablet_id);
+            }
+            if (it->second != size) {
+                return Status::InternalError(
+                        "Path stats not match for uid {} with path `{}`, input size {}, output "
+                        "size {}, tablet_id {}",
+                        uid, path, it->second, size, tablet_id);
+            }
+        }
+    } else if (!input_capped) {
+        for (const auto& [path, size] : stats) {
+            auto it = orig_stats.find(path);
+            if (it == orig_stats.end()) {
+                return Status::InternalError(
+                        "Path stats not found for uid {}, path {}, tablet_id {}", uid, path,
+                        tablet_id);
+            }
+            if (it->second < size) {
+                return Status::InternalError(
+                        "Path stats exceed input for uid {} with path `{}`, input size {}, output "
+                        "size {}, tablet_id {}",
+                        uid, path, it->second, size, tablet_id);
+            }
+        }
+    } else if (output_tracked_paths_exact) {
+        for (const auto& [path, size] : stats) {
+            auto it = orig_stats.find(path);
+            if (it != orig_stats.end() && it->second > size) {
+                return Status::InternalError(
+                        "Path stats not smaller for uid {} with path `{}`, input size {}, output "
+                        "size {}, tablet_id {}",
+                        uid, path, it->second, size, tablet_id);
+            }
+        }
+    }
+    return Status::OK();
+}
+
+// A column of serialize type V1 keeps the check of the versions before the serialize type: the
+// statistics are taken as inaccurate when the output holds more paths than the statistics size.
+Status verify_v1_column_path_stats(
+        int32_t uid, const PathToNoneNullValues& stats,
+        const std::unordered_map<int32_t, PathToNoneNullValues>& original_uid_to_path_stats,
+        size_t max_sparse_column_statistics_size, bool single_output_segment, int64_t tablet_id) {
+    const auto orig_uid_it = original_uid_to_path_stats.find(uid);
+    if (orig_uid_it == original_uid_to_path_stats.end()) {
+        return Status::InternalError("Path stats not found for uid {}, tablet_id {}", uid,
+                                     tablet_id);
+    }
+    const auto& orig_stats = orig_uid_it->second;
+    // In input rowsets, some rowsets may have statistics values exceeding the maximum limit,
+    // which leads to inaccurate statistics
+    if (stats.size() > max_sparse_column_statistics_size) {
+        // When there is only one segment, we can ensure that the size of each path in output
+        // stats is accurate
+        if (single_output_segment) {
+            for (const auto& [path, size] : stats) {
+                auto it = orig_stats.find(path);
+                if (it != orig_stats.end() && it->second > size) {
+                    return Status::InternalError(
+                            "Path stats not smaller for uid {} with path `{}`, input size {}, "
+                            "output size {}, tablet_id {}",
+                            uid, path, it->second, size, tablet_id);
+                }
+            }
+        }
+        return Status::OK();
+    }
+    // in this case, input stats is accurate, so we check the stats size and stats value
+    for (const auto& [path, size] : stats) {
+        auto it = orig_stats.find(path);
+        if (it == orig_stats.end()) {
+            return Status::InternalError("Path stats not found for uid {}, path {}, tablet_id {}",
+                                         uid, path, tablet_id);
+        }
+        if (it->second != size) {
+            return Status::InternalError(
+                    "Path stats not match for uid {} with path `{}`, input size {}, output size "
+                    "{}, tablet_id {}",
+                    uid, path, it->second, size, tablet_id);
+        }
+    }
+    return Status::OK();
+}
+
+} // namespace
+
 Status VariantCompactionUtil::check_path_stats(const std::vector<RowsetSharedPtr>& intputs,
                                                RowsetSharedPtr output, BaseTabletSPtr tablet) {
-    if (output->tablet_schema()->num_variant_columns() == 0) {
+    if (output->tablet_schema()->num_variant_columns() == 0 ||
+        tablet->keys_type() != KeysType::DUP_KEYS) {
         return Status::OK();
     }
     for (const auto& rowset : intputs) {
-        for (const auto& column : rowset->tablet_schema()->columns()) {
-            if (column->is_variant_type() && !should_check_variant_path_stats(*column)) {
-                return Status::OK();
-            }
-        }
-    }
-    // check no extended schema in input rowsets
-    for (const auto& rowset : intputs) {
-        for (const auto& column : rowset->tablet_schema()->columns()) {
-            if (column->is_extracted_column()) {
-                return Status::OK();
-            }
-        }
-    }
-#ifndef BE_TEST
-    // check no extended schema in output rowset
-    for (const auto& column : output->tablet_schema()->columns()) {
-        if (column->is_extracted_column()) {
-            const auto& name = column->name();
-            if (name.find("." + DOC_VALUE_COLUMN_PATH + ".") != std::string::npos ||
-                name.find("." + SPARSE_COLUMN_PATH + ".") != std::string::npos ||
-                name.ends_with("." + SPARSE_COLUMN_PATH)) {
-                continue;
-            }
-            return Status::InternalError("Unexpected extracted column {} in output rowset",
-                                         column->name());
-        }
-    }
-#endif
-    // only check path stats for dup_keys since the rows may be merged in other models
-    if (tablet->keys_type() != KeysType::DUP_KEYS) {
-        return Status::OK();
-    }
-    // if there is a delete predicate in the input rowsets, we skip the path stats check
-    for (auto& rowset : intputs) {
         if (rowset->rowset_meta()->has_delete_predicate()) {
             return Status::OK();
+        }
+        for (const auto& column : rowset->tablet_schema()->columns()) {
+            if (column->is_extracted_column() ||
+                (column->is_variant_type() && !should_check_variant_path_stats(*column))) {
+                return Status::OK();
+            }
         }
     }
     for (const auto& column : output->tablet_schema()->columns()) {
         if (column->is_variant_type() && !should_check_variant_path_stats(*column)) {
             return Status::OK();
         }
+#ifndef BE_TEST
+        if (column->is_extracted_column()) {
+            const auto& name = column->name();
+            if (name.find("." + DOC_VALUE_COLUMN_PATH + ".") == std::string::npos &&
+                name.find("." + SPARSE_COLUMN_PATH + ".") == std::string::npos &&
+                !name.ends_with("." + SPARSE_COLUMN_PATH)) {
+                return Status::InternalError("Unexpected extracted column {} in output rowset",
+                                             column->name());
+            }
+        }
+#endif
     }
     std::unordered_map<int32_t, PathToNoneNullValues> original_uid_to_path_stats;
+    std::unordered_set<int32_t> capped_input_uids;
     for (const auto& rs : intputs) {
-        RETURN_IF_ERROR(
-                aggregate_path_to_stats(rs, &original_uid_to_path_stats,
-                                        output->tablet_schema()->variant_escape_dots_in_keys()));
+        RETURN_IF_ERROR(aggregate_path_to_stats(
+                rs, &original_uid_to_path_stats,
+                output->tablet_schema()->variant_escape_dots_in_keys(), &capped_input_uids));
     }
     std::unordered_map<int32_t, PathToNoneNullValues> output_uid_to_path_stats;
-    RETURN_IF_ERROR(
-            aggregate_path_to_stats(output, &output_uid_to_path_stats,
-                                    output->tablet_schema()->variant_escape_dots_in_keys()));
+    std::unordered_set<int32_t> capped_output_uids;
+    RETURN_IF_ERROR(aggregate_path_to_stats(output, &output_uid_to_path_stats,
+                                            output->tablet_schema()->variant_escape_dots_in_keys(),
+                                            &capped_output_uids));
     for (const auto& [uid, stats] : output_uid_to_path_stats) {
-        if (output->tablet_schema()->column_by_uid(uid).is_variant_type() &&
-            output->tablet_schema()->column_by_uid(uid).variant_enable_doc_mode()) {
+        const auto& column = output->tablet_schema()->column_by_uid(uid);
+        if (column.is_variant_type() && column.variant_enable_doc_mode()) {
             continue;
         }
-        if (original_uid_to_path_stats.find(uid) == original_uid_to_path_stats.end()) {
-            return Status::InternalError("Path stats not found for uid {}, tablet_id {}", uid,
-                                         tablet->tablet_id());
+        if (column.variant_serialize_type() != VariantSerializeTypePB::VARIANT_SERIALIZE_V2) {
+            RETURN_IF_ERROR(verify_v1_column_path_stats(
+                    uid, stats, original_uid_to_path_stats,
+                    static_cast<size_t>(column.variant_max_sparse_column_statistics_size()),
+                    output->num_segments() == 1, tablet->tablet_id()));
+            continue;
         }
-
-        // In input rowsets, some rowsets may have statistics values exceeding the maximum limit,
-        // which leads to inaccurate statistics
-        if (stats.size() > output->tablet_schema()
-                                   ->column_by_uid(uid)
-                                   .variant_max_sparse_column_statistics_size()) {
-            // When there is only one segment, we can ensure that the size of each path in output stats is accurate
-            if (output->num_segments() == 1) {
-                for (const auto& [path, size] : stats) {
-                    if (original_uid_to_path_stats.at(uid).find(path) ==
-                        original_uid_to_path_stats.at(uid).end()) {
-                        continue;
-                    }
-                    if (original_uid_to_path_stats.at(uid).at(path) > size) {
-                        return Status::InternalError(
-                                "Path stats not smaller for uid {} with path `{}`, input size {}, "
-                                "output "
-                                "size {}, "
-                                "tablet_id {}",
-                                uid, path, original_uid_to_path_stats.at(uid).at(path), size,
-                                tablet->tablet_id());
-                    }
-                }
-            }
-        }
-        // in this case, input stats is accurate, so we check the stats size and stats value
-        else {
-            for (const auto& [path, size] : stats) {
-                if (original_uid_to_path_stats.at(uid).find(path) ==
-                    original_uid_to_path_stats.at(uid).end()) {
-                    return Status::InternalError(
-                            "Path stats not found for uid {}, path {}, tablet_id {}", uid, path,
-                            tablet->tablet_id());
-                }
-                if (original_uid_to_path_stats.at(uid).at(path) != size) {
-                    return Status::InternalError(
-                            "Path stats not match for uid {} with path `{}`, input size {}, output "
-                            "size {}, "
-                            "tablet_id {}",
-                            uid, path, original_uid_to_path_stats.at(uid).at(path), size,
-                            tablet->tablet_id());
-                }
-            }
-        }
+        // V2 compares by whether a sparse column or bucket filled its statistics
+        const bool input_capped = capped_input_uids.contains(uid);
+        const bool output_tracked_paths_exact =
+                !capped_output_uids.contains(uid) || output->num_segments() == 1;
+        RETURN_IF_ERROR(verify_column_path_stats(uid, stats, original_uid_to_path_stats,
+                                                 input_capped, output_tracked_paths_exact,
+                                                 tablet->tablet_id()));
     }
-
     return Status::OK();
 }
 
@@ -1273,6 +1417,13 @@ Status VariantCompactionUtil::get_extended_compaction_schema(
         return Status::OK();
     }
 
+    // The rows this compaction writes, compared with variant_doc_materialization_min_rows below.
+    // A load decides per segment; here the whole output stands for its segments.
+    int64_t input_rows = 0;
+    for (const auto& rs : rowsets) {
+        input_rows += rs->num_rows();
+    }
+
     // build the output schema
     TabletSchemaSPtr output_schema = std::make_shared<TabletSchema>();
     output_schema->shawdow_copy_without_columns(*target);
@@ -1329,7 +1480,27 @@ Status VariantCompactionUtil::get_extended_compaction_schema(
                 doc_value_bucket_column.set_variant_enable_doc_mode(true);
                 output_schema->append_column(doc_value_bucket_column);
             }
+            choose_doc_compaction_subpaths(*target, *column, extended_info.path_to_none_null_values,
+                                           paths_set_info);
             continue;
+        }
+
+        // A count of 0 under V2 keeps every dynamic path in the sparse column. An input that extracted
+        // dynamic paths was written by an older BE under a newer FE, which the upgrade order rules out:
+        // this compaction would drop those paths, so fail it and keep the input rowsets.
+        if (column->variant_serialize_type() == VariantSerializeTypePB::VARIANT_SERIALIZE_V2 &&
+            column->variant_max_subcolumns_count() == 0 &&
+            (!extended_info.extracted_paths.empty() ||
+             (!target->deprecated_variant_flatten_nested() &&
+              !extended_info.nested_paths.empty()))) {
+            const std::string& path = extended_info.extracted_paths.empty()
+                                              ? extended_info.nested_paths.begin()->get_path()
+                                              : *extended_info.extracted_paths.begin();
+            return Status::InternalError(
+                    "variant column {} uses serialize type V2 with max subcolumns count 0, but the "
+                    "input rowsets of tablet {} extract {} dynamic paths, such as {}",
+                    column->name(), rowsets.front()->rowset_meta()->tablet_id(),
+                    extended_info.extracted_paths.size() + extended_info.nested_paths.size(), path);
         }
 
         // 1. append typed columns
@@ -1342,8 +1513,8 @@ Status VariantCompactionUtil::get_extended_compaction_schema(
                                                       output_schema, paths_set_info));
 
         // 3. get the subpaths
-        get_subpaths(column->variant_max_subcolumns_count(), extended_info.path_to_none_null_values,
-                     paths_set_info);
+        choose_sparse_compaction_subpaths(*column, input_rows,
+                                          extended_info.path_to_none_null_values, paths_set_info);
 
         // 4. append subcolumns
         if (column->variant_max_subcolumns_count() > 0 || !column->get_sub_columns().empty()) {
@@ -1352,11 +1523,19 @@ Status VariantCompactionUtil::get_extended_compaction_schema(
                                                     extended_info.sparse_paths, output_schema);
         }
         // variant_max_subcolumns_count == 0 and no typed paths materialized
-        // it means that all subcolumns are materialized, may be from old data
-        else {
+        // under V1 it means that all subcolumns are materialized, may be from old data
+        else if (column->variant_serialize_type() == VariantSerializeTypePB::VARIANT_SERIALIZE_V1) {
             get_compaction_subcolumns_from_data_types(paths_set_info, column, target,
                                                       extended_info.path_to_data_types,
                                                       output_schema);
+        } else if (!paths_set_info.sub_path_set.empty()) {
+            // under V2 it means no subcolumn: every dynamic path stays sparse, and a path chosen to
+            // be extracted would be dropped from the sparse column with no subcolumn to hold it
+            return Status::InternalError(
+                    "variant column {} uses serialize type V2 with max subcolumns count 0, but "
+                    "compaction of tablet {} extracts {} paths, such as {}",
+                    column->name(), rowsets.front()->rowset_meta()->tablet_id(),
+                    paths_set_info.sub_path_set.size(), *paths_set_info.sub_path_set.begin());
         }
 
         // append sparse column(s)
