@@ -39,7 +39,8 @@ import java.util.stream.Collectors;
 
 /**
  * Moves the WHERE written on a search table function ({@link ExternalSearch}) below the TopN that merges the
- * candidates of the scan's ranges, so that it filters every range's candidates before the merge:
+ * candidates of the scan's ranges, when the connector declares candidate filtering, so that it filters every
+ * range's candidates before the merge:
  *
  * <pre>
  * Filter                         [Filter: the conjuncts that stay]
@@ -79,6 +80,7 @@ public class PushDownWhereThroughSearchTopN implements AnalysisRuleFactory {
     private static boolean filtersCandidates(LogicalFilter<?> filter, LogicalTopN<LogicalTVFRelation> topN) {
         LogicalTVFRelation relation = topN.child();
         return relation.getFunction() instanceof ExternalSearch
+                && ((ExternalSearch) relation.getFunction()).getSearchFunction().isWhereFiltersCandidates()
                 && filter.getConjuncts().stream().anyMatch(conjunct -> filtersCandidates(conjunct, relation));
     }
 

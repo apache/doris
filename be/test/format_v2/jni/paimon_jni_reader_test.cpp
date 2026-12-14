@@ -25,7 +25,7 @@
 
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_variant_v2.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/runtime_state.h"
 

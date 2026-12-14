@@ -95,6 +95,7 @@ import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.doris.RemoteOlapTable;
 import org.apache.doris.datasource.split.SplitSource;
 import org.apache.doris.encryption.EncryptionKey;
 import org.apache.doris.info.TableRefInfo;
@@ -1153,6 +1154,14 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     @Override
     public TFetchSplitBatchResult fetchSplitBatch(TFetchSplitBatchRequest request) throws TException {
         TFetchSplitBatchResult result = new TFetchSplitBatchResult();
+        // Source ids restart from zero with the FE. An old query must not drain a new query's
+        // same-numbered source after reconnecting; absent/zero UUIDs preserve legacy callers.
+        if (request.isSetFeProcessUuid() && request.getFeProcessUuid() != 0
+                && request.getFeProcessUuid() != exeEnv.getProcessUUID()) {
+            result.status = new TStatus(TStatusCode.NOT_FOUND);
+            result.status.addToErrorMsgs("Split source belongs to a different frontend process");
+            return result;
+        }
         SplitSource splitSource =
                 Env.getCurrentEnv().getSplitSourceManager().getSplitSource(request.getSplitSourceId());
         if (splitSource == null) {
@@ -1618,10 +1627,20 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (request.isSetToken()) {
             txnCoord.isFromInternal = true;
         }
-        long txnId = Env.getCurrentGlobalTransactionMgr().beginTransaction(
-                db.getId(), Lists.newArrayList(table.getId()), request.getLabel(), request.getRequestId(),
-                txnCoord,
-                TransactionState.LoadJobSourceType.BACKEND_STREAMING, -1, timeoutSecond);
+        long txnId;
+        if (request.isSetTxnInsertSchemaVersions()) {
+            if (!request.isSetTableId() || request.getTableId() != table.getId()) {
+                throw new AnalysisException("Target table changed before transaction begin");
+            }
+            txnId = Env.getCurrentGlobalTransactionMgr().beginTransactionForValues(
+                    db.getId(), table.getId(), request.getLabel(), request.getRequestId(), txnCoord,
+                    TransactionState.LoadJobSourceType.BACKEND_STREAMING, timeoutSecond,
+                    request.getTxnInsertSchemaVersions());
+        } else {
+            txnId = Env.getCurrentGlobalTransactionMgr().beginTransaction(
+                    db.getId(), Lists.newArrayList(table.getId()), request.getLabel(), request.getRequestId(),
+                    txnCoord, TransactionState.LoadJobSourceType.BACKEND_STREAMING, -1, timeoutSecond);
+        }
         TLoadTxnBeginResult result = new TLoadTxnBeginResult();
         result.setTxnId(txnId).setDbId(db.getId());
         return result;
@@ -2444,20 +2463,26 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         return result;
     }
 
+    private OlapTable getRemoteWriteTarget(Database db, String name) throws UserException {
+        if (StringUtils.isEmpty(name)) {
+            throw new AnalysisException("table name is empty");
+        }
+        OlapTable target = (OlapTable) db.getTableOrMetaException(name, TableType.OLAP);
+        if (target.hasChangelog()) {
+            throw new AnalysisException(RemoteOlapTable.CHANGELOG_WRITE_ERROR);
+        }
+        return target;
+    }
+
     private long beginRemoteTxnImpl(TBeginRemoteTxnRequest request)
-            throws AnalysisException, LabelAlreadyUsedException, BeginTransactionException, DuplicatedRequestException,
-            QuotaExceedException, MetaNotFoundException {
+            throws UserException {
 
         String fullDbName = request.getDb();
         Database db = Env.getCurrentInternalCatalog().getDbNullable(fullDbName);
         if (db == null) {
             throw new MetaNotFoundException("unknown database, database=" + fullDbName);
         }
-        if (StringUtils.isEmpty(request.getTbl())) {
-            throw new AnalysisException("table name is empty");
-        }
-        TableIf tableIf = db.getTableOrMetaException(request.getTbl(), TableType.OLAP);
-        OlapTable table = (OlapTable) tableIf;
+        OlapTable table = getRemoteWriteTarget(db, request.getTbl());
 
         long timeoutMs = request.getTimeoutMs();
         long timeoutSecond = timeoutMs > 0 ? TimeUnit.MILLISECONDS.toSeconds(timeoutMs)
@@ -2514,11 +2539,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (db == null) {
             throw new MetaNotFoundException("unknown database, database=" + dbName);
         }
-        if (StringUtils.isEmpty(request.getTbl())) {
-            throw new AnalysisException("table name is empty");
-        }
-        TableIf tableIf = db.getTableOrMetaException(request.getTbl(), TableType.OLAP);
-        OlapTable table = (OlapTable) tableIf;
+        OlapTable table = getRemoteWriteTarget(db, request.getTbl());
+        // The destination checks every local index. A sender's cached metadata can predate a completed rollup.
         return Env.getCurrentGlobalTransactionMgr().commitAndPublishTransaction(
                 db, Lists.newArrayList(table),
                 request.getTxnId(),
@@ -3280,7 +3302,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         } else {
             ctx.getSessionVariable().enableMemtableOnSinkNode = Config.stream_load_default_memtable_on_sink_node;
         }
-        ctx.getSessionVariable().groupCommit = request.getGroupCommitMode();
+        ctx.getSessionVariable().setGroupCommit(request.getGroupCommitMode());
         ctx.getSessionVariable().setEnableInsertStrict(false);
         if (request.isSetPartialUpdate() && !request.isPartialUpdate()) {
             ctx.getSessionVariable().setEnableUniqueKeyPartialUpdate(false);

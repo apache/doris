@@ -18,6 +18,7 @@
 suite("variant_decimal256_storage_error", "p0,nonConcurrent") {
     sql "SET enable_decimal256 = true"
     sql "SET debug_variant_enable_doc_mode = false"
+    sql "SET debug_variant_enable_typed_paths_to_sparse = false"
 
     for (def template : ["DECIMAL(76, 2)", "ARRAY<DECIMAL(76, 2)>"]) {
         test {

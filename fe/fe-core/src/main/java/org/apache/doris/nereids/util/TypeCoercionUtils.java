@@ -45,7 +45,6 @@ import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.Subtract;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateMap;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GreatestLeast;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
@@ -75,6 +74,7 @@ import org.apache.doris.nereids.trees.expressions.literal.format.DateTimeChecker
 import org.apache.doris.nereids.trees.expressions.literal.format.FloatChecker;
 import org.apache.doris.nereids.trees.expressions.literal.format.IntegerChecker;
 import org.apache.doris.nereids.trees.expressions.literal.format.TimeChecker;
+import org.apache.doris.nereids.types.AggStateType;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.BooleanType;
@@ -384,6 +384,15 @@ public class TypeCoercionUtils {
      */
     public static DataType replaceCharacterToString(DataType dataType) {
         return replaceSpecifiedType(dataType, CharacterType.class, StringType.INSTANCE);
+    }
+
+    /** Bind aggregate-state declarations before comparing a cast target with its source. */
+    public static DataType resolveAggStateDeclarations(DataType dataType) {
+        if (!hasSpecifiedType(dataType, DataType::isAggStateType)) {
+            return dataType;
+        }
+        return replaceSpecifiedType(dataType, DataType::isAggStateType,
+                type -> ((AggStateType) type).resolveDeclaration());
     }
 
     public static DataType replaceDecimalV2WithDefault(DataType dataType) {
@@ -1510,8 +1519,7 @@ public class TypeCoercionUtils {
 
         boolean leftIsVariant = left.getDataType().isVariantType();
         boolean rightIsVariant = right.getDataType().isVariantType();
-        // V2 equality is shared by scalar predicates and canonical hash join keys. Keep
-        // ordering and mixed Variant/scalar comparisons on their existing coercion paths.
+        // V2 equality is shared by scalar predicates and canonical hash join keys.
         if (leftIsVariant && rightIsVariant && comparisonPredicate instanceof EqualPredicate) {
             return comparisonPredicate;
         }
@@ -1523,11 +1531,9 @@ public class TypeCoercionUtils {
             return comparisonPredicate.withChildren(castIfNotSameType(left, variantDataType),
                     castIfNotSameType(right, variantDataType));
         }
-        boolean isDirectVariantSubpathScalarComparison = leftIsVariant != rightIsVariant
-                && ((leftIsVariant && left instanceof ElementAt)
-                        || (rightIsVariant && right instanceof ElementAt));
-        if ((leftIsVariant || rightIsVariant)
-                && !isDirectVariantSubpathScalarComparison) {
+        boolean isMixedVariantComparison = leftIsVariant != rightIsVariant
+                && !(leftIsVariant ? right : left).getDataType().isNullType();
+        if ((leftIsVariant || rightIsVariant) && !isMixedVariantComparison) {
             DataType variantDataType = leftIsVariant
                     ? left.getDataType() : right.getDataType();
             throw new AnalysisException("data type " + variantDataType
@@ -1864,12 +1870,15 @@ public class TypeCoercionUtils {
             boolean stringIsHighPriority, boolean comparison) {
         List<DataType> dataTypes = expressions.stream()
                 .map(Expression::getDataType).collect(Collectors.toList());
-        if (GlobalVariable.enableNewTypeCoercionBehavior) {
-            return findWiderCommonType(dataTypes, overflowToDouble, stringIsHighPriority);
+        Optional<DataType> result = GlobalVariable.enableNewTypeCoercionBehavior
+                ? findWiderCommonType(dataTypes, overflowToDouble, stringIsHighPriority)
+                : (comparison
+                        ? findWiderCommonTypeForComparison(dataTypes, true)
+                        : findWiderCommonTypeForCaseWhen(dataTypes));
+        if (!comparison && result.isPresent() && result.get() instanceof VariantType) {
+            return findCommonVariantType();
         }
-        return comparison
-                ? findWiderCommonTypeForComparison(dataTypes, true)
-                : findWiderCommonTypeForCaseWhen(dataTypes);
+        return result;
     }
 
     @Deprecated

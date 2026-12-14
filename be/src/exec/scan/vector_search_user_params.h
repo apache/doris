@@ -28,6 +28,8 @@ struct VectorSearchUserParams {
     bool hnsw_check_relative_distance = true;
     bool hnsw_bounded_queue = true;
     int ivf_nprobe = 32;
+    // Used when ivf_nprobe is -1: probe ceil(ratio * nlist) lists in each segment.
+    double ivf_nprobe_ratio = 0.0;
     int64_t ann_index_candidate_rows_threshold = 0;
     double ann_index_candidate_rows_percent_threshold = 0.3;
 

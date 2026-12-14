@@ -18,6 +18,7 @@
 package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.cache.CacheSpec;
+import org.apache.doris.connector.hms.IcebergViewProperties;
 import org.apache.doris.connector.metastore.spi.MetaStoreProviders;
 import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
 import org.apache.doris.foundation.property.ConnectorProperty;
@@ -26,6 +27,7 @@ import org.apache.iceberg.aws.HttpClientProperties;
 
 import java.util.Collections;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
@@ -101,6 +103,31 @@ public final class IcebergCatalogProperties {
             description = "The catalog level of a 3-level REST namespace.")
     private String externalCatalogName;
 
+    /**
+     * Whether this catalog reads Iceberg views by dialect ({@code iceberg.view.dialect-mode=true}). Only REST and
+     * HMS catalogs can; CREATE and ALTER reject the switch elsewhere, so other flavors always read views as before.
+     */
+    boolean viewDialectModeEnabled() {
+        return supportsViewDialectMode() && IcebergViewProperties.dialectModeEnabled(raw);
+    }
+
+    /** Whether this Iceberg HMS catalog also lists and reads traditional Hive views. */
+    boolean hiveViewsEnabled() {
+        return TYPE_HMS.equals(flavor) && IcebergViewProperties.hiveViewsEnabled(raw);
+    }
+
+    List<String> compatibleViewDialects() {
+        return IcebergViewProperties.compatibleDialects(raw);
+    }
+
+    Map<String, String> viewCatalogMapping() {
+        return IcebergViewProperties.catalogMapping(raw);
+    }
+
+    private boolean supportsViewDialectMode() {
+        return TYPE_REST.equals(flavor) || TYPE_HMS.equals(flavor);
+    }
+
     private final Map<String, String> raw;
     private String flavor;
 
@@ -142,6 +169,7 @@ public final class IcebergCatalogProperties {
 
     public IcebergCatalogProperties checkCreateTimeOnlyRules(Map<String, String> submittedProperties) {
         checkMetaCacheProperties(raw, submittedProperties);
+        IcebergViewProperties.validate(raw, supportsViewDialectMode(), TYPE_HMS.equals(flavor));
         // DLF only exposes two-level namespaces; applying a synthetic root would make every lookup miss.
         if (TYPE_DLF.equals(flavor) && externalCatalogName != null) {
             throw new IllegalArgumentException("external_catalog.name is not supported for Iceberg DLF catalogs");
@@ -162,6 +190,7 @@ public final class IcebergCatalogProperties {
         // passed, and the bound instance is deliberately not kept -- it was built without storage and must
         // not be mistaken for the one the HMS catalog build needs.
         MetaStoreProviders.bindForType(flavor, raw, Collections.emptyMap()).validate();
+        IcebergGoogleCredentialValidator.validate(raw);
         return this;
     }
 

@@ -358,6 +358,9 @@ public abstract class FileQueryScanNode extends FileScanNode {
     protected void setScanParams(TFileRangeDesc rangeDesc, Split split) {
     }
 
+    protected void prepareScanRangeParams(Map<String, String> locationProperties) throws UserException {
+    }
+
     @Override
     public void createScanRangeLocations() throws UserException {
         long start = System.currentTimeMillis();
@@ -405,6 +408,12 @@ public abstract class FileQueryScanNode extends FileScanNode {
         // for JNI, only need to set properties
         if (fileFormatType == TFileFormatType.FORMAT_JNI) {
             params.setProperties(locationProperties);
+        }
+
+        // Connector metadata must be final before batch producers or eager split planning see it.
+        prepareScanRangeParams(locationProperties);
+        if (params.isSetProperties()) {
+            setStoragePropertiesIfNecessary(locationProperties);
         }
 
         int numBackends = backendPolicy.numBackends();
@@ -636,9 +645,33 @@ public abstract class FileQueryScanNode extends FileScanNode {
     }
 
     private static boolean isColumnarFormat(TFileFormatType format) {
-        // PME still has Parquet row groups; a coarse encrypted range needs the same BE coalescing target.
+        // Protected markers retain the physical row groups/stripes needed by BE coalescing.
         return format == TFileFormatType.FORMAT_PARQUET || format == TFileFormatType.FORMAT_PARQUET_PME
-                || format == TFileFormatType.FORMAT_ORC;
+                || format == TFileFormatType.FORMAT_ORC || format == TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES;
+    }
+
+    protected void prepareNativeFileSystemParams(Map<String, String> locationProperties) {
+        // Native connector tables can mix HDFS and object-store partitions. The scan params are
+        // serialized once, before a later batch can reveal the other transport.
+        params.setHdfsParams(HdfsResource.generateHdfsParam(locationProperties));
+        setStoragePropertiesIfNecessary(locationProperties);
+    }
+
+    private boolean storagePropertiesInitialized;
+
+    private void setStoragePropertiesIfNecessary(Map<String, String> locationProperties) {
+        synchronized (params) {
+            if (!storagePropertiesInitialized) {
+                // Producers may discover object-store ranges after HDFS ranges. Merge storage
+                // settings once without replacing the connector metadata published before them.
+                Map<String, String> properties = new HashMap<>(locationProperties);
+                if (params.isSetProperties()) {
+                    properties.putAll(params.getProperties());
+                }
+                params.setProperties(properties);
+                storagePropertiesInitialized = true;
+            }
+        }
     }
 
     private void setLocationPropertiesIfNecessary(Backend selectedBackend, TFileType locationType,
@@ -651,7 +684,7 @@ public abstract class FileQueryScanNode extends FileScanNode {
             }
 
             if (locationType == TFileType.FILE_BROKER) {
-                params.setProperties(locationProperties);
+                setStoragePropertiesIfNecessary(locationProperties);
 
                 if (!params.isSetBrokerAddresses()) {
                     List<FsBroker> brokers;
@@ -674,10 +707,9 @@ public abstract class FileQueryScanNode extends FileScanNode {
                     }
                 }
             }
-        } else if ((locationType == TFileType.FILE_S3 || locationType == TFileType.FILE_LOCAL
-                || locationType == TFileType.FILE_HTTP)
-                && !params.isSetProperties()) {
-            params.setProperties(locationProperties);
+        } else if (locationType == TFileType.FILE_S3 || locationType == TFileType.FILE_LOCAL
+                || locationType == TFileType.FILE_HTTP) {
+            setStoragePropertiesIfNecessary(locationProperties);
         }
 
         if (!params.isSetFileType()) {

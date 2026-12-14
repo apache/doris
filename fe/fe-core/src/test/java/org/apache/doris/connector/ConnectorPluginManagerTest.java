@@ -19,13 +19,17 @@ package org.apache.doris.connector;
 
 import org.apache.doris.common.util.DatasourcePrintableMap;
 import org.apache.doris.connector.spi.Connector;
+import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorType;
+import org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableFunction;
 import org.apache.doris.connectorconf.testplugins.BackendDiscoveringConnectorProvider;
 import org.apache.doris.connectorconf.testplugins.FileFormatsFailingConnectorProvider;
+import org.apache.doris.connectorconf.testplugins.NullMetadataFunctionsConnectorProvider;
 import org.apache.doris.datasource.CatalogFactory;
 import org.apache.doris.datasource.property.fileformat.FileFormatProperties;
 import org.apache.doris.extension.loader.PluginRegistry;
@@ -44,10 +48,12 @@ import java.net.URLClassLoader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
@@ -437,6 +443,24 @@ public class ConnectorPluginManagerTest {
     }
 
     @Test
+    void pluginReturningNullMetadataFunctionsIsSkippedNotFatal(@TempDir Path tempDir) throws Exception {
+        String apiVersion = kernelApiMajor() + ".0";
+        PluginJarWriter.writePluginRoot(tempDir, "null-metadata-functions", NullMetadataFunctionsConnectorProvider.class,
+                ConnectorProvider.class, "Doris-Connector-Plugin-Api-Version", apiVersion, Collections.emptyList());
+        PluginJarWriter.writePluginRoot(tempDir, "version-probe", VersionProbeConnectorProvider.class,
+                ConnectorProvider.class, "Doris-Connector-Plugin-Api-Version", apiVersion, Collections.emptyList());
+        ConnectorPluginManager loading = new ConnectorPluginManager();
+        try {
+            loading.loadPlugins(Collections.singletonList(tempDir));
+            Assertions.assertFalse(loading.getRegisteredTypes().contains(NullMetadataFunctionsConnectorProvider.TYPE));
+            Assertions.assertTrue(loading.getRegisteredTypes().contains("version_probe"),
+                    loading.getRegisteredTypes().toString());
+        } finally {
+            PluginRegistry.getInstance().clearForTest();
+        }
+    }
+
+    @Test
     void incompatibleClasspathProviderIsRejectedBeforeConstruction(@TempDir Path tempDir) throws Exception {
         System.clearProperty(CLASSPATH_PROVIDER_CONSTRUCTED);
         try {
@@ -544,6 +568,65 @@ public class ConnectorPluginManagerTest {
         Assertions.assertNotEquals(manager.getFileFormat("format_a").get().getCatalogId(),
                 manager.getFileFormat("format_b").get().getCatalogId());
         Assertions.assertEquals(2, builds.get());
+    }
+
+    @Test
+    void metadataTableFunctionIsClaimedOnceAndFoundCaseInsensitively() {
+        // A function name routes a table function call the way a type name routes CREATE CATALOG.
+        Assertions.assertTrue(admit(createProviderWithMetadataTableFunctions("first_type", "shared_entries"),
+                false));
+        Assertions.assertFalse(admit(createProviderWithMetadataTableFunctions("second_type", "shared_entries"),
+                false), "a second claimant of the same function must be refused");
+        Assertions.assertEquals(Collections.singletonList("first_type"), manager.getRegisteredTypes());
+        IllegalStateException e = Assertions.assertThrows(IllegalStateException.class,
+                () -> admit(createProviderWithMetadataTableFunctions("third_type", "shared_entries"), true),
+                "on the classpath the same conflict must fail loud");
+        Assertions.assertTrue(e.getMessage().contains("already claimed"), e.getMessage());
+
+        PluginMetadataTableFunction function = manager.getMetadataTableFunction("SHARED_ENTRIES").get();
+        Assertions.assertEquals("shared_entries", function.getName());
+        Assertions.assertEquals("shared_entries", function.getDeclaration().getName());
+        Assertions.assertFalse(manager.getMetadataTableFunction("other_entries").isPresent());
+    }
+
+    @Test
+    void providerDeclaringAnEngineTableFunctionOrOneNameTwiceIsRefused() {
+        // The engine's own table functions keep their names whichever plugins are loaded.
+        for (String engineFunction : Arrays.asList("partitions", "numbers", "vector_search", "parquet_meta")) {
+            Assertions.assertFalse(admit(createProviderWithMetadataTableFunctions("t_" + engineFunction,
+                    engineFunction), false), "a plugin must not declare '" + engineFunction + "'");
+            Assertions.assertFalse(manager.getMetadataTableFunction(engineFunction).isPresent());
+        }
+        Assertions.assertFalse(admit(createProviderWithMetadataTableFunctions("t_twice", "my_entries",
+                "my_entries"), false), "one provider declaring a name twice must be refused");
+        Assertions.assertTrue(manager.getRegisteredTypes().isEmpty(), "no refused provider may be registered");
+        Assertions.assertFalse(manager.getMetadataTableFunction("my_entries").isPresent(),
+                "a refused provider must not leave a name claimed");
+    }
+
+    private static ConnectorProvider createProviderWithMetadataTableFunctions(String type, String... names) {
+        List<ConnectorMetadataTableFunction> functions = new ArrayList<>();
+        for (String name : names) {
+            functions.add(new ConnectorMetadataTableFunction(name, Collections.singletonList(
+                    new ConnectorColumn("Name", ConnectorType.of("STRING"), null, true, null)),
+                    Collections.emptySet()));
+        }
+        return new ConnectorProvider() {
+            @Override
+            public String getType() {
+                return type;
+            }
+
+            @Override
+            public Connector create(Map<String, String> properties, ConnectorContext context) {
+                return new TaggedConnector("");
+            }
+
+            @Override
+            public List<ConnectorMetadataTableFunction> getMetadataTableFunctions() {
+                return functions;
+            }
+        };
     }
 
     private static ConnectorProvider createProviderWithFileFormats(String type, AtomicInteger builds,
@@ -702,7 +785,8 @@ public class ConnectorPluginManagerTest {
 
     /** Admits {@code provider} as both loading paths do: with its security surface and file formats read up front. */
     private boolean admit(ConnectorProvider provider, boolean failFast) {
-        return manager.registerDiscovered(provider, provider.securitySurface(), provider.getFileFormats(), failFast);
+        return manager.registerDiscovered(provider, provider.securitySurface(), provider.getFileFormats(),
+                provider.getMetadataTableFunctions(), failFast);
     }
 
     private static ConnectorProvider createProvider(String type) {

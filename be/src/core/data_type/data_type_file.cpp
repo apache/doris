@@ -17,6 +17,8 @@
 
 #include "core/data_type/data_type_file.h"
 
+#include <gen_cpp/Exprs_types.h>
+#include <gen_cpp/Types_types.h>
 #include <gen_cpp/data.pb.h>
 #include <gen_cpp/types.pb.h>
 

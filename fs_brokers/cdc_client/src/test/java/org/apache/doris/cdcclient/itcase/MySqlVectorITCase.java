@@ -80,10 +80,12 @@ class MySqlVectorITCase {
                 Statement statement = connection.createStatement()) {
             statement.execute("CREATE DATABASE " + database);
             statement.execute("USE " + database);
+            // Nine columns require two bytes for the TABLE_MAP visibility bitmap.
             statement.execute(
                     "CREATE TABLE t_vector (id INT PRIMARY KEY, info JSON, "
                             + vectorColumn
-                            + ", marker INT, v2 VECTOR(2), tail VARCHAR(20))");
+                            + ", marker INT, pad_a INT DEFAULT 10, pad_b INT DEFAULT 20,"
+                            + " v2 VECTOR(2), pad_c INT DEFAULT 30, tail VARCHAR(20))");
             insertVector(statement, 1, plain);
             statement.execute("INSERT INTO t_vector(id, marker, tail) VALUES (2, 42, 'tail')");
 
@@ -256,6 +258,7 @@ class MySqlVectorITCase {
 
     private void assertRow(JsonNode row, String v1, String v2, int deleted) throws Exception {
         assertThat(row.get("marker").asInt()).isEqualTo(42);
+        assertThat(row.get("pad_c").asInt()).isEqualTo(30);
         assertThat(row.get("tail").asText()).isEqualTo("tail");
         assertThat(row.get(Constants.DORIS_DELETE_SIGN).asInt()).isEqualTo(deleted);
         assertVector(row.get("v1"), v1);

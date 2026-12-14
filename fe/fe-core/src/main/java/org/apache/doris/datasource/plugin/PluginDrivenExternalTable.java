@@ -38,7 +38,7 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTableNotFoundException;
 import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
-import org.apache.doris.connector.spi.ConnectorViewDefinition;
+import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
@@ -61,6 +61,7 @@ import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.systable.PartitionsSysTable;
 import org.apache.doris.datasource.systable.PluginDrivenSysTable;
 import org.apache.doris.datasource.systable.SysTable;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.GlobalVariable;
@@ -91,6 +92,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BooleanSupplier;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -314,7 +316,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
                 .map(handle -> writePlanProvider(connector, handle));
     }
 
-    private static <T> T withPluginContextClassLoader(Object plugin, Supplier<T> callback) {
+    static <T> T withPluginContextClassLoader(Object plugin, Supplier<T> callback) {
         ClassLoader previous = Thread.currentThread().getContextClassLoader();
         try {
             Thread.currentThread().setContextClassLoader(plugin.getClass().getClassLoader());
@@ -777,10 +779,17 @@ public class PluginDrivenExternalTable extends ExternalTable {
                 // from the view definition's columns instead. Mirrors legacy IcebergUtils.loadViewSchemaCacheValue
                 // (icebergView.schema()). Gated on isView() => only view-supporting connectors (SUPPORTS_VIEW) reach
                 // here; view-less connectors (jdbc/paimon/maxcompute) keep isView()==false and skip this.
-                ConnectorViewDefinition viewDefinition =
-                        read.execute(() -> metadata.getViewDefinition(session, dbName, tableName));
+                // With SUPPORTS_VIEW_METADATA the columns are the view's declared columns, read with this load's own
+                // session: the cache is shared by every statement, so it must not take the version a running
+                // statement pinned (getViewMetadata()), which a REFRESH may already have replaced. BindRelation
+                // carries the pinned columns in its ExternalView. Otherwise they come from the single stored
+                // definition, as before.
+                List<ConnectorColumn> viewColumns = usesViewMetadata()
+                        ? withPluginContextClassLoader(metadata, () -> read.execute(
+                                () -> metadata.getViewMetadata(session, dbName, tableName))).columns()
+                        : read.execute(() -> metadata.getViewDefinition(session, dbName, tableName)).getColumns();
                 ConnectorTableSchema viewSchema = new ConnectorTableSchema(
-                        tableName, viewDefinition.getColumns(), null, Collections.emptyMap());
+                        tableName, viewColumns, null, Collections.emptyMap());
                 return Optional.of(toSchemaCacheValue(metadata, session, dbName, tableName, viewSchema));
             }
             Optional<ConnectorTableHandle> handleOpt = resolveConnectorTableHandle(session, metadata);
@@ -946,24 +955,85 @@ public class PluginDrivenExternalTable extends ExternalTable {
     }
 
     /**
-     * Returns the stored SQL text of this view, mirroring legacy {@code IcebergExternalTable.getViewText}.
-     * Issues one connector round-trip ({@code getViewDefinition}) — the same single remote load the legacy
-     * query path made — so {@code BindRelation} (and SHOW CREATE) can parse and analyze the view body.
-     * Callers gate on {@link #supportsView()} + {@link #isView()}; on a view-less connector the SPI default
-     * fails loud. (Legacy {@code getSqlDialect} is intentionally not ported — it has no caller; the view
-     * body is converted by the session dialect in {@code BindRelation.parseAndAnalyzeExternalView}, and the
-     * connector already uses the view's own dialect internally to pick the SQL representation.)
+     * Whether the connector serves this catalog's views through {@link ConnectorMetadata#getViewMetadata}
+     * ({@link ConnectorCapability#SUPPORTS_VIEW_METADATA}). Without it a view is its single stored definition
+     * ({@code getViewDefinition}), analyzed in the catalog and database holding the view; outside an external view
+     * expansion every read asks the connector, the original contract (see {@link #getViewMetadata()}).
+     * Within a statement the first answer for the catalog holds, so that every phase of planning takes the same path.
      */
-    public String getViewText() {
+    public boolean usesViewMetadata() {
+        PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
+        BooleanSupplier current = () -> pluginCatalog.hasConnectorCapability(
+                ConnectorCapability.SUPPORTS_VIEW_METADATA);
+        ConnectContext context = ConnectContext.get();
+        return context == null || context.getStatementContext() == null ? current.getAsBoolean()
+                : context.getStatementContext().viewMetadataMode(pluginCatalog.getId(), current);
+    }
+
+    /**
+     * Reads this view. With {@link #usesViewMetadata()} the connector's snapshot is shared by the whole statement;
+     * otherwise the single stored definition is wrapped as a {@code LEGACY} snapshot, from which
+     * {@link #getViewText()} takes the SQL every such view runs. A stored definition read inside an external view
+     * expansion is shared by the statement too: the table collection reads it before the read locks, and binding
+     * expands that body instead of reading the view again under the locks. Elsewhere every read goes to the
+     * connector, as before.
+     */
+    public ConnectorViewMetadata getViewMetadata() {
         PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
         Connector connector = pluginCatalog.getConnector();
         ConnectorSession session = pluginCatalog.buildConnectorSession();
         ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
         String dbName = db != null ? db.getRemoteName() : "";
-        ConnectorViewDefinition definition = readConnectorMetadata(
-                observeConnectorTableLookup(connector), session, metadata,
-                () -> metadata.getViewDefinition(session, dbName, getRemoteName()));
-        return definition.getSql();
+        ConnectContext context = ConnectContext.get();
+        StatementContext statement = context == null ? null : context.getStatementContext();
+        if (!usesViewMetadata()) {
+            Supplier<ConnectorViewMetadata> storedDefinition = () -> ConnectorViewMetadata.unversioned(
+                    ConnectorViewMetadata.Kind.LEGACY, dbName, getRemoteName(),
+                    readConnectorMetadata(observeConnectorTableLookup(connector), session, metadata,
+                            () -> metadata.getViewDefinition(session, dbName, getRemoteName())));
+            return statement == null || !statement.inExternalViewExpansion() ? storedDefinition.get()
+                    : statement.getOrLoadExternalView(session, dbName, getRemoteName(), storedDefinition);
+        }
+        Supplier<ConnectorViewMetadata> snapshot = () -> withPluginContextClassLoader(metadata,
+                () -> readConnectorMetadata(observeConnectorTableLookup(connector), session, metadata,
+                        () -> metadata.getViewMetadata(session, dbName, getRemoteName())));
+        return statement == null ? snapshot.get()
+                : statement.getOrLoadExternalView(session, dbName, getRemoteName(), snapshot);
+    }
+
+    /**
+     * Returns the SQL Doris runs for this view. Without {@link #usesViewMetadata()} this is the original contract,
+     * mirroring legacy {@code IcebergExternalTable.getViewText}: the connector's single stored definition.
+     */
+    public String getViewText() {
+        if (!usesViewMetadata()) {
+            return getViewMetadata().legacyDefinition().getSql();
+        }
+        ExternalViewDialect.Selection selection = ExternalViewDialect.select(getViewMetadata(), Set.of());
+        if (selection.diagnostic() != null) {
+            throw new DorisConnectorException(selection.diagnostic());
+        }
+        return selection.sql();
+    }
+
+    /**
+     * The statement SHOW CREATE TABLE and SHOW CREATE VIEW print for this view. Without {@link #usesViewMetadata()}
+     * it is {@code CREATE VIEW `name` AS <stored SQL>}, as before. With it the declared columns name the output, not
+     * the aliases in the SQL, and the SQL is the one Doris runs; a view without one fails with the reason.
+     */
+    public String getCreateViewStatement() {
+        if (!usesViewMetadata()) {
+            return String.format("CREATE VIEW `%s` AS ", getName()) + getViewText();
+        }
+        ConnectorViewMetadata view = getViewMetadata();
+        ExternalViewDialect.Selection selection = ExternalViewDialect.select(view, Set.of());
+        if (selection.diagnostic() != null) {
+            throw new DorisConnectorException(selection.diagnostic());
+        }
+        String columns = view.columns().stream()
+                .map(column -> "`" + column.getName().replace("`", "``") + "`")
+                .collect(Collectors.joining(", "));
+        return "CREATE VIEW `" + getName().replace("`", "``") + "` (" + columns + ") AS " + selection.sql();
     }
 
     /**

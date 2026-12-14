@@ -220,6 +220,16 @@ echo "${OUT}" | grep -q -- "--reach util/threadpool.h" \
     || fail "threadpool reach failure lacks the --reach fix pointer"
 cp "${BACKUP}/be/src/common/logging.h" "${ROOT}/be/src/common/logging.h"
 
+# ---- RED: a widely included header spreads the generated Thrift types ----
+printf '#include <gen_cpp/Types_types.h>\n' >> "${ROOT}/be/src/common/logging.h"
+OUT="$(run_gate)"; EC=$?
+[ "${EC}" -eq 1 ] || fail "Thrift types reach injection expected exit 1, got ${EC}"
+echo "${OUT}" | grep -Fq "gen_cpp/Types_types.h now reaches" \
+    || fail "Thrift types reverse budget breach not reported"
+echo "${OUT}" | grep -Fq -- "--reach gen_cpp/Types_types.h" \
+    || fail "Thrift types reach failure lacks the --reach fix pointer"
+cp "${BACKUP}/be/src/common/logging.h" "${ROOT}/be/src/common/logging.h"
+
 # ---- RED: pch whitelist (quoted include added to pch.h) ----
 printf '#include "common/logging.h"\n' >> "${ROOT}/be/src/pch/pch.h"
 OUT="$(run_gate)"; EC=$?

@@ -24,11 +24,13 @@ import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.rules.expression.check.CheckCast;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.AggCombinerFunctionBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionVisitor;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.visitor.CustomRewriter;
 import org.apache.doris.nereids.types.AggStateType;
@@ -60,6 +62,15 @@ public class CheckDataTypes implements CustomRewriter {
     }
 
     private void checkPlan(Plan plan) {
+        if (plan instanceof LogicalCatalogRelation) {
+            List<Slot> output = plan.getOutput();
+            // COUNT(*) leaves no scan expressions, but a surviving scan still needs a readable column.
+            if (!output.isEmpty() && output.stream()
+                    .allMatch(slot -> slot.getDataType().typeContainsUnsupported())) {
+                throw new AnalysisException("No supported columns available to scan table '"
+                        + ((LogicalCatalogRelation) plan).getTable().getName() + "'");
+            }
+        }
         if (plan instanceof LogicalJoin) {
             checkLogicalJoin((LogicalJoin<? extends Plan, ? extends Plan>) plan);
         }

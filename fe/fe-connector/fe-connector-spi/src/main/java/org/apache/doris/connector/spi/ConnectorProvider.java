@@ -17,11 +17,13 @@
 
 package org.apache.doris.connector.spi;
 
+import org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableFunction;
 import org.apache.doris.extension.spi.Plugin;
 import org.apache.doris.extension.spi.PluginFactory;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -222,6 +224,19 @@ public interface ConnectorProvider extends PluginFactory {
      */
     default Connector createFileFormatConnector(String format, ConnectorContext context) {
         throw new UnsupportedOperationException("Connector " + getType() + " reads no file format");
+    }
+
+    /**
+     * The metadata table functions this plugin serves, such as {@code my_index_entries("table" = "ctl.db.tbl")};
+     * empty (the default) when it serves none. The metadata of this plugin's catalogs implements
+     * {@link org.apache.doris.connector.spi.metadatatable.ConnectorMetadataTableOps} to serve them.
+     *
+     * <p>When it loads the plugin, the engine claims each name for this plugin, and refuses a name of a table
+     * function the engine implements itself or one another plugin claims. Answered from the provider because the
+     * question is asked while analyzing a statement, before the catalog the statement names is initialized.</p>
+     */
+    default List<ConnectorMetadataTableFunction> getMetadataTableFunctions() {
+        return Collections.emptyList();
     }
 
     /**

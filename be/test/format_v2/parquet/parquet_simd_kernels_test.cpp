@@ -135,15 +135,24 @@ TEST(ParquetSimdKernelsTest, DictionaryGatherHandlesTailsAndRepeatedIds) {
 
 TEST(ParquetSimdKernelsTest, NullableExpansionIsSafeForOverlappingStorage) {
     for (const size_t width : {4, 8}) {
-        const std::vector<std::vector<uint8_t>> null_masks {
+        std::vector<std::vector<uint8_t>> null_masks {
                 {1, 0, 1, 0, 0, 1, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 0},
                 std::vector<uint8_t>(17, 0),
                 std::vector<uint8_t>(17, 1),
         };
+        for (size_t size : {63, 64, 65, 128, 129}) {
+            for (size_t stride : {1, 2, 7, 64}) {
+                std::vector<uint8_t> mask(size);
+                for (size_t i = 0; i < size; i += stride) {
+                    mask[i] = 1;
+                }
+                null_masks.push_back(std::move(mask));
+            }
+        }
         for (const auto& nulls : null_masks) {
             const size_t compact_count =
                     static_cast<size_t>(std::count(nulls.begin(), nulls.end(), uint8_t {0}));
-            std::vector<uint8_t> values(nulls.size() * width, 0xcd);
+            std::vector<uint8_t> values(nulls.size() * width + 1, 0xcd);
             for (size_t row = 0; row < compact_count; ++row) {
                 for (size_t byte = 0; byte < width; ++byte) {
                     values[row * width + byte] =
@@ -153,6 +162,7 @@ TEST(ParquetSimdKernelsTest, NullableExpansionIsSafeForOverlappingStorage) {
             const auto compact = values;
 
             expand_nullable_values(values.data(), compact_count, nulls.data(), nulls.size(), width);
+            EXPECT_EQ(values.back(), 0xcd);
             size_t source = 0;
             for (size_t row = 0; row < nulls.size(); ++row) {
                 if (nulls[row] != 0) {

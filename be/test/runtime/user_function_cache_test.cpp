@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -39,8 +40,11 @@ protected:
     std::string test_dir_;
 
     void SetUp() override {
-        // Save original DORIS_HOME
-        original_doris_home_ = getenv("DORIS_HOME");
+        // Save a copy of the original DORIS_HOME: setenv() may free the string getenv() returns
+        // (macOS reuses the storage of a variable it set before), so the pointer cannot be kept.
+        if (const char* doris_home = getenv("DORIS_HOME"); doris_home != nullptr) {
+            original_doris_home_ = doris_home;
+        }
 
         // Create a unique test directory
         test_dir_ = (scoped_temp_dir_.path() / "cache").string();
@@ -50,7 +54,7 @@ protected:
     void TearDown() override {
         // Restore original DORIS_HOME
         if (original_doris_home_) {
-            setenv("DORIS_HOME", original_doris_home_, 1);
+            setenv("DORIS_HOME", original_doris_home_->c_str(), 1);
         } else {
             unsetenv("DORIS_HOME");
         }
@@ -102,7 +106,7 @@ protected:
     }
 
 private:
-    const char* original_doris_home_ = nullptr;
+    std::optional<std::string> original_doris_home_;
 };
 
 TEST_F(UserFunctionCacheTest, SplitStringByChecksumTest) {

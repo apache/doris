@@ -41,11 +41,16 @@
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 
 namespace doris::segment_v2 {
 
 class IndexDiskUsageRowsetTest : public ::testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     const std::string kTestDir = "./ut_dir/index_disk_usage_rowset_test";
 
@@ -56,7 +61,7 @@ protected:
         paths.emplace_back(kTestDir, 1024000000);
         auto tmp_file_dirs = std::make_unique<TmpFileDirs>(paths);
         ASSERT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
         EngineOptions options;
         options.store_paths = paths;
         auto engine = std::make_unique<StorageEngine>(options);
@@ -184,9 +189,7 @@ TEST_F(IndexDiskUsageRowsetTest, RowCountFallsBackToSegmentFooters) {
 // would keep getting it.
 TEST_F(IndexDiskUsageRowsetTest, RowCountFailureIsNotCachedInRowset) {
     // The corruption test uses local files without a file cache.
-    const bool saved_enable_file_cache = config::enable_file_cache;
-    config::enable_file_cache = false;
-    Defer restore_file_cache {[&] { config::enable_file_cache = saved_enable_file_cache; }};
+    test::set_config(config::enable_file_cache, false);
 
     RowsetSharedPtr rowset;
     const Status write_status = write_rowset(create_schema(), 20002, 8, &rowset);

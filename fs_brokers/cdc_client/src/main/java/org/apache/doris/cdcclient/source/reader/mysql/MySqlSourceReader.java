@@ -94,6 +94,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 import static io.debezium.connector.mysql.MySqlStreamingChangeEventSource.EXCLUDE_HEARTBEAT_FROM_EVENT_COUNT;
+import static io.debezium.connector.mysql.MySqlStreamingChangeEventSource.VECTOR_METADATA_USES_TAG_12;
 import static org.apache.doris.cdcclient.common.Constants.DEBEZIUM_HEARTBEAT_INTERVAL_MS;
 import static org.apache.doris.cdcclient.utils.ConfigUtil.is13Timestamp;
 import static org.apache.doris.cdcclient.utils.ConfigUtil.isJson;
@@ -137,6 +138,8 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
     private BinlogSplitReader binlogReader;
     private MySqlBinlogSplit binlogSplit;
     private MySqlBinlogSplitState binlogSplitState;
+    // Null until detected; snapshot and binlog preparation serialize the first query.
+    private volatile Boolean vectorMetadataUsesTag12;
 
     public MySqlSourceReader() {
         this.serializer = new MySqlDebeziumJsonDeserializer();
@@ -893,7 +896,7 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
     }
 
     private MySqlSourceConfig getSourceConfig(JobBaseConfig config, int subtaskId) {
-        return generateMySqlConfig(config.getConfig(), config.getJobId(), subtaskId);
+        return generateMySqlConfig(config.getConfig(), config.getJobId(), subtaskId, true);
     }
 
     private MySqlSourceConfig generateMySqlConfig(JobBaseConfig config) {
@@ -903,6 +906,11 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
     // Per-subtask config so each reader binds a distinct server_id from the resolved range.
     private MySqlSourceConfig generateMySqlConfig(
             Map<String, String> cdcConfig, String jobId, int subtaskId) {
+        return generateMySqlConfig(cdcConfig, jobId, subtaskId, false);
+    }
+
+    private MySqlSourceConfig generateMySqlConfig(
+            Map<String, String> cdcConfig, String jobId, int subtaskId, boolean detectPolarDb) {
         MySqlSourceConfigFactory configFactory = new MySqlSourceConfigFactory();
         // Stream snapshot rows instead of buffering the entire split in Connector/J.
         configFactory.fetchSize(Integer.MIN_VALUE);
@@ -999,6 +1007,9 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
         dbzProps.setProperty(
                 EXCLUDE_HEARTBEAT_FROM_EVENT_COUNT,
                 Boolean.toString(excludeHeartbeatFromEventCount()));
+        dbzProps.setProperty(
+                VECTOR_METADATA_USES_TAG_12,
+                Boolean.toString(Boolean.TRUE.equals(vectorMetadataUsesTag12)));
 
         if (cdcConfig.containsKey(DataSourceConfigKeys.SSL_MODE)) {
             String normalized =
@@ -1060,7 +1071,33 @@ public class MySqlSourceReader extends AbstractCdcSourceReader {
         configFactory.skipSnapshotBackfill(
                 Boolean.parseBoolean(cdcConfig.get(DataSourceConfigKeys.SKIP_SNAPSHOT_BACKFILL)));
 
-        return configFactory.createConfig(subtaskId);
+        MySqlSourceConfig sourceConfig = configFactory.createConfig(subtaskId);
+        if (detectPolarDb && vectorMetadataUsesTag12 == null) {
+            vectorMetadataUsesTag12 = isPolarDb(sourceConfig, jobId);
+            if (vectorMetadataUsesTag12) {
+                // Debezium copied the properties before detection; refresh only this first config.
+                dbzProps.setProperty(VECTOR_METADATA_USES_TAG_12, "true");
+                return configFactory.debeziumProperties(dbzProps).createConfig(subtaskId);
+            }
+        }
+        return sourceConfig;
+    }
+
+    boolean isPolarDb(MySqlSourceConfig sourceConfig, String jobId) {
+        try (MySqlConnection connection = DebeziumUtils.createMySqlConnection(sourceConfig)) {
+            // shortcut: PolarDB uses tag 12 for VECTOR; revisit if its format changes.
+            boolean polarDb =
+                    connection.queryAndMap(
+                            "SHOW VARIABLES LIKE 'polardb_version'", ResultSet::next);
+            LOG.info(
+                    "Using {} TABLE_MAP metadata format for job {}",
+                    polarDb ? "PolarDB VECTOR tag 12" : "MySQL",
+                    jobId);
+            return polarDb;
+        } catch (SQLException e) {
+            throw new RuntimeException(
+                    "Failed to detect TABLE_MAP metadata format for job " + jobId, e);
+        }
     }
 
     private BinlogOffset initializeEffectiveOffset(
