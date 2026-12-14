@@ -340,14 +340,10 @@ TEST(function_bitmap_test, function_bitmap_from_base64) {
         // The decode buffer is reused across rows of one block. An empty string
         // must be NULL at the start of the block and after valid rows, and must
         // not affect the rows that follow it.
-        DataSet data_set = {{{std::string("")}, Null()},
-                            {{bitmap32_base64_1}, &bitmap32_1},
-                            {{std::string("")}, Null()},
-                            {{std::string("")}, Null()},
-                            {{base64_empty}, &empty_bitmap},
-                            {{Null()}, Null()},
-                            {{std::string("")}, Null()},
-                            {{bitmap64_base64_1}, &bitmap64_1}};
+        DataSet data_set = {{{std::string("")}, Null()},     {{bitmap32_base64_1}, &bitmap32_1},
+                            {{std::string("")}, Null()},     {{std::string("")}, Null()},
+                            {{base64_empty}, &empty_bitmap}, {{Null()}, Null()},
+                            {{std::string("")}, Null()},     {{bitmap64_base64_1}, &bitmap64_1}};
         static_cast<void>(check_function<DataTypeBitMap, true>(func_name, input_types, data_set));
     }
     {
