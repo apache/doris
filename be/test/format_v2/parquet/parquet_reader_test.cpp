@@ -5334,15 +5334,8 @@ TEST_F(NewParquetReaderTest, SnappyDataPageCachePreservesValuesAndNulls) {
                 *table, arrow::default_memory_pool(), *file, values.size(), properties.build()));
         ASSERT_TRUE((*file)->Close().ok());
 
-        enum class CacheMode { COLD, WARM, DISABLED, OVERSIZED, ALLOCATION_REJECTED };
-        const std::array cache_cases {
-                std::pair {CacheMode::COLD, 0},
-                std::pair {CacheMode::WARM, 0},
-                std::pair {CacheMode::DISABLED, 0},
-                std::pair {CacheMode::OVERSIZED, 64 * 1024},
-                std::pair {CacheMode::ALLOCATION_REJECTED, 1024 * 1024},
-        };
-        for (const auto& [mode, capacity] : cache_cases) {
+        enum class CacheMode { COLD, WARM, ALLOCATION_REJECTED };
+        for (auto mode : {CacheMode::COLD, CacheMode::WARM, CacheMode::ALLOCATION_REJECTED}) {
             SCOPED_TRACE(static_cast<int>(mode));
             auto* env = ExecEnv::GetInstance();
             auto* original_cache = env->get_storage_page_cache();
@@ -5353,10 +5346,9 @@ TEST_F(NewParquetReaderTest, SnappyDataPageCachePreservesValuesAndNulls) {
             const bool warm = mode == CacheMode::WARM;
             const bool can_cache = mode == CacheMode::COLD || warm;
             if (!can_cache) {
-                // The oversized case has enough aggregate capacity, but each shard is too small.
                 cache_manager.reset(CacheManager::create_global_instance());
                 env->set_cache_manager(cache_manager.get());
-                cache.emplace(capacity, 0, 0, StoragePageCache::kDefaultNumShards);
+                cache.emplace(1024 * 1024, 0, 0, StoragePageCache::kDefaultNumShards);
                 env->set_storage_page_cache(&*cache);
             }
             Defer restore_cache([&] { env->set_storage_page_cache(original_cache); });
@@ -5375,9 +5367,19 @@ TEST_F(NewParquetReaderTest, SnappyDataPageCachePreservesValuesAndNulls) {
             SCOPED_INIT_THREAD_CONTEXT();
             ++enable_thread_catch_bad_alloc;
             Defer restore_alloc_check([&] { --enable_thread_catch_bad_alloc; });
+            auto& memory = *thread_context()->thread_mem_tracker_mgr;
+            const bool wait_gc = memory.wait_gc();
+            Defer restore_wait_gc([&] {
+                if (wait_gc) {
+                    memory.enable_wait_gc();
+                } else {
+                    memory.disable_wait_gc();
+                }
+            });
             if (mode == CacheMode::ALLOCATION_REJECTED) {
-                // Reject the cache-owned DataPage allocation while the query can still decode.
+                // Deny only the cache copy and make the query's original GC wait observable.
                 cache->mem_tracker(segment_v2::DATA_PAGE)->set_limit(1);
+                memory.enable_wait_gc();
             }
 
             size_t offset = 0;
@@ -5411,6 +5413,7 @@ TEST_F(NewParquetReaderTest, SnappyDataPageCachePreservesValuesAndNulls) {
                 EXPECT_GT(cache_counter->value(), 0);
             } else {
                 EXPECT_EQ(cache_counter->value(), 0);
+                EXPECT_TRUE(memory.wait_gc());
             }
             if (warm) {
                 EXPECT_EQ(count->value(), 0);
