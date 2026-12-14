@@ -72,6 +72,7 @@ import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.io.DataInputViewStreamWrapper;
+import org.apache.paimon.operation.DataEvolutionSplitRead;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
@@ -120,6 +121,7 @@ import java.util.Base64;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -380,6 +382,85 @@ public class PaimonScanPlanProviderTest {
                 }
             }
         }
+    }
+
+    @Test
+    public void appendBlobPacksRequireExactAnchorCoverage(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "append_blob_coverage");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
+                    .column("payload", DataTypes.BLOB()).column("thumbnail", DataTypes.BLOB())
+                    .option("blob-field", "payload,thumbnail").option("file.format", "parquet")
+                    .option("bucket", "-1").option("row-tracking.enabled", "true")
+                    .option("data-evolution.enabled", "true").build(), false);
+            FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (IOManager ioManager = new IOManagerImpl(warehouse.toString());
+                    BatchTableWrite write = builder.newWrite().withIOManager(ioManager);
+                    BatchTableCommit commit = builder.newCommit()) {
+                for (int row = 0; row < 6; row++) {
+                    write.write(GenericRow.of(row, Blob.fromData(new byte[] {(byte) row}),
+                            Blob.fromData(new byte[] {(byte) (row + 10)})));
+                }
+                commit.commit(write.prepareCommit());
+            }
+            DataSplit original = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+            // Keep real SDK schemas and pack metadata, and vary only the manifest row intervals.
+            DataFileMeta anchor = original.dataFiles().stream().filter(file -> file.fileName().endsWith(".parquet"))
+                    .findFirst().orElseThrow().assignFirstRowId(100);
+            DataFileMeta payload = original.dataFiles().stream()
+                    .filter(file -> file.fileName().endsWith(".blob")
+                            && file.writeCols().equals(Collections.singletonList("payload")))
+                    .findFirst().orElseThrow();
+            DataFileMeta thumbnail = original.dataFiles().stream()
+                    .filter(file -> file.fileName().endsWith(".blob")
+                            && file.writeCols().equals(Collections.singletonList("thumbnail")))
+                    .findFirst().orElseThrow().assignFirstRowId(100);
+            Assertions.assertEquals(6, anchor.rowCount());
+            List<String> names = Arrays.asList("complete", "contiguous_reversed", "overlap", "duplicate",
+                    "missing_tail", "missing_middle", "missing_prefix");
+            List<long[][]> layouts = Arrays.asList(new long[][] {{100, 6}}, new long[][] {{103, 3}, {100, 3}},
+                    new long[][] {{100, 6}, {102, 2}}, new long[][] {{100, 6}, {100, 6}},
+                    new long[][] {{100, 3}}, new long[][] {{100, 2}, {104, 2}}, new long[][] {{102, 4}});
+            for (int layout = 0; layout < layouts.size(); layout++) {
+                List<DataFileMeta> files = new ArrayList<>(Arrays.asList(anchor, thumbnail));
+                for (int pack = 0; pack < layouts.get(layout).length; pack++) {
+                    long[] interval = layouts.get(layout)[pack];
+                    files.add(copyBlobPackRange(payload, "coverage-" + pack + ".blob", interval[0], interval[1]));
+                }
+                DataSplit split = DataSplit.builder().withSnapshot(original.snapshotId())
+                        .withPartition(original.partition()).withBucket(original.bucket())
+                        .withBucketPath(original.bucketPath()).withDataFiles(files).build();
+                // SDK logical counts also equal the anchor for sparse and overlapping packs.
+                for (DataEvolutionSplitRead.FieldBunch bunch : DataEvolutionSplitRead.splitFieldBunches(
+                        DataEvolutionSplitRead.mergeRangesAndSort(files).get(0),
+                        file -> table.schemaManager().schema(file.schemaId()).logicalRowType())) {
+                    Assertions.assertEquals(anchor.rowCount(), bunch.rowCount(), names.get(layout));
+                }
+                for (boolean descriptor : Arrays.asList(false, true)) {
+                    FileStoreTable readingTable = table.copy(
+                            Collections.singletonMap("blob-as-descriptor", String.valueOf(descriptor)));
+                    PaimonBlobScanPlanner planner = new PaimonBlobScanPlanner(readingTable, uri -> uri, file -> true);
+                    Optional<List<PaimonScanRange>> ranges = planner.planAppend(split,
+                            new HashSet<>(Arrays.asList("id", "payload", "thumbnail")),
+                            Collections.emptyMap(), 1024 * 1024, 1024 * 1024);
+                    Assertions.assertEquals(layout < 2, ranges.isPresent(), names.get(layout));
+                    Assertions.assertTrue(planner.planAppend(split, Collections.singleton("thumbnail"),
+                            Collections.emptyMap(), 1024 * 1024, 1024 * 1024).isPresent(),
+                            "An unprojected BLOB layout must not disable the supported projection");
+                }
+            }
+        }
+    }
+
+    private static DataFileMeta copyBlobPackRange(DataFileMeta file, String name, long firstRowId, long rowCount) {
+        return DataFileMeta.create(name, file.fileSize(), rowCount, file.minKey(), file.maxKey(),
+                file.keyStats(), file.valueStats(), file.minSequenceNumber(), file.maxSequenceNumber(),
+                file.schemaId(), file.level(), file.extraFiles(), file.deleteRowCount().orElse(null),
+                file.embeddedIndex(), file.fileSource().orElse(null), file.valueStatsCols(),
+                file.externalPath().orElse(null), firstRowId, file.writeCols());
     }
 
     private static void assertAppendBlobUrisMatchSdk(FileStoreTable table) throws Exception {
