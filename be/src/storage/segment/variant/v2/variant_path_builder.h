@@ -55,8 +55,7 @@ bool variant_path_type_contains_nothing(const DataTypePtr& type);
 
 // An incrementally promotable builder for one flattened Variant path. Present leaves are stored
 // compactly beside their ordered logical row ids; a storage writer fills row-id gaps with SQL NULL
-// only when it consumes a selected physical subcolumn. The builder owns every byte after append
-// returns.
+// only when it consumes a selected physical subcolumn.
 class VariantPathBuilder final {
 public:
     // Resolve inferred widening against values held outside this builder, before either side
@@ -71,7 +70,8 @@ public:
     VariantPathBuilder(const VariantPathBuilder&) = delete;
     VariantPathBuilder& operator=(const VariantPathBuilder&) = delete;
 
-    // Declared paths may borrow a value until flush_declared() in the same input batch.
+    // Inferred paths own their values on return. Declared paths may borrow input bytes,
+    // so call flush_declared() or discard_declared() before releasing the input batch.
     // queued is set when a path first needs flushing.
     Status append(VariantRef value, size_t row, const InferredPromotion& on_promotion = {},
                   bool* queued = nullptr);
