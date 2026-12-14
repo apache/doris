@@ -20,9 +20,14 @@
 #include <gen_cpp/segment_v2.pb.h>
 #include <glog/logging.h>
 
+#include <cstring>
+#include <limits>
+#include <new>
 #include <ostream>
 
 #include "runtime/exec_env.h"
+#include "runtime/thread_context.h"
+#include "util/defer_op.h"
 
 namespace doris {
 
@@ -38,9 +43,24 @@ MemoryTrackedPageBase<T>::MemoryTrackedPageBase(size_t size, bool use_cache,
     }
 }
 
+template <typename T>
+MemoryTrackedPageBase<T>::MemoryTrackedPageBase(size_t size,
+                                                std::shared_ptr<MemTrackerLimiter> mem_tracker)
+        : _size(size), _mem_tracker_by_allocator(std::move(mem_tracker)) {}
+
 MemoryTrackedPageWithPageEntity::MemoryTrackedPageWithPageEntity(size_t size, bool use_cache,
                                                                  segment_v2::PageTypePB page_type)
         : MemoryTrackedPageBase<char*>(size, use_cache, page_type), _capacity(size) {
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(this->_mem_tracker_by_allocator);
+        this->_data = reinterpret_cast<char*>(
+                Allocator<false>::alloc(this->_capacity, ALLOCATOR_ALIGNMENT_16));
+    }
+}
+
+MemoryTrackedPageWithPageEntity::MemoryTrackedPageWithPageEntity(
+        size_t size, std::shared_ptr<MemTrackerLimiter> mem_tracker)
+        : MemoryTrackedPageBase<char*>(size, std::move(mem_tracker)), _capacity(size) {
     {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(this->_mem_tracker_by_allocator);
         this->_data = reinterpret_cast<char*>(
@@ -122,6 +142,61 @@ void StoragePageCache::insert(const CacheKey& key, DataPage* data, PageCacheHand
     auto* lru_handle = cache->insert(key.encode(), data, data->capacity(), 0, priority);
     DCHECK(lru_handle != nullptr);
     *handle = PageCacheHandle(cache, lru_handle);
+}
+
+bool StoragePageCache::try_insert_data_page_copy(const CacheKey& key,
+                                                 std::span<const Slice> parts) {
+    size_t bytes = 0;
+    for (const auto& part : parts) {
+        if (part.size > std::numeric_limits<size_t>::max() - bytes) {
+            return false;
+        }
+        bytes += part.size;
+    }
+
+    auto* cache = _data_page_cache.get();
+    std::string encoded_key;
+    std::unique_ptr<DataPage> page;
+    try {
+        encoded_key = key.encode();
+        if (bytes == 0 || !cache->can_fit_size(encoded_key, bytes)) {
+            return false;
+        }
+
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        const bool wait_gc = memory.wait_gc();
+        // The scan already owns its read buffer. An optional cache copy must neither wait for GC
+        // nor consume the wait reserved for the scan's next required allocation.
+        memory.disable_wait_gc();
+        ++enable_thread_catch_bad_alloc;
+        Defer restore_alloc_check([&] {
+            --enable_thread_catch_bad_alloc;
+            if (wait_gc) {
+                memory.enable_wait_gc();
+            }
+        });
+        page = std::make_unique<DataPage>(bytes, cache->mem_tracker());
+    } catch (const Exception& e) {
+        if (e.code() != ErrorCode::MEM_ALLOC_FAILED) {
+            throw;
+        }
+        return false;
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+
+    auto* output = page->data();
+    for (const auto& part : parts) {
+        if (!part.empty()) {
+            std::memcpy(output, part.data, part.size);
+            output += part.size;
+        }
+    }
+
+    auto* entry = cache->insert(encoded_key, page.get(), bytes, 0);
+    PageCacheHandle handle(cache, entry);
+    page.release();
+    return true;
 }
 
 template <typename T>

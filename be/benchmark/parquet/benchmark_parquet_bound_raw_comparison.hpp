@@ -28,11 +28,11 @@
 
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/primitive_type.h"
-#include "exprs/bound_raw_fixed_comparison.h"
 #include "exprs/runtime_filter_expr.h"
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
+#include "format_v2/parquet/reader/native/raw_fixed_comparison.h"
 
 namespace doris::parquet_benchmark {
 
@@ -67,7 +67,8 @@ static void raw_min_max_short_spans(benchmark::State& state, bool bind_once) {
     for (auto _ : state) {
         matches.fill(1);
         const auto bound =
-                bind_once ? BoundRawFixedComparison::bind(*filter, type, 0) : std::nullopt;
+                bind_once ? format::parquet::native::bind_raw_fixed_comparison(*filter, type, 0)
+                          : std::nullopt;
         if (bind_once && !bound) {
             state.SkipWithError("Could not bind MIN runtime filter");
             return;

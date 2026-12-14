@@ -25,11 +25,11 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/primitive_type.h"
-#include "exprs/bound_raw_fixed_comparison.h"
 #include "exprs/runtime_filter_expr.h"
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
+#include "format_v2/parquet/reader/native/raw_fixed_comparison.h"
 
 namespace doris {
 namespace {
@@ -69,7 +69,7 @@ VExprSPtr create_int32_raw_comparison(int column_id, const std::string& function
 TEST(BoundRawComparisonTest, ReusesReversedComparisonOverShortSpans) {
     const auto type = std::make_shared<DataTypeInt32>();
     auto expr = create_int32_raw_comparison(2, "lt", TExprOpcode::LT, 7, true);
-    const auto bound = BoundRawFixedComparison::bind(*expr, type, 2);
+    const auto bound = format::parquet::native::bind_raw_fixed_comparison(*expr, type, 2);
     ASSERT_TRUE(bound.has_value());
     expr.reset();
 
@@ -94,11 +94,13 @@ TEST(BoundRawComparisonTest, RuntimeFilterBindingChecksLocalColumnAndNullSemanti
     auto rf = RuntimeFilterExpr::create_shared(node, expr, 0.0, false, 1);
     auto null_aware = RuntimeFilterExpr::create_shared(node, expr, 0.0, true, 1);
 
-    EXPECT_FALSE(BoundRawFixedComparison::bind(*rf, type, 0));
-    EXPECT_FALSE(BoundRawFixedComparison::bind(*rf, std::make_shared<DataTypeInt64>(), 2));
-    EXPECT_FALSE(BoundRawFixedComparison::bind(*null_aware, type, 2));
+    EXPECT_FALSE(format::parquet::native::bind_raw_fixed_comparison(*rf, type, 0));
+    EXPECT_FALSE(format::parquet::native::bind_raw_fixed_comparison(
+            *rf, std::make_shared<DataTypeInt64>(), 2));
+    EXPECT_FALSE(format::parquet::native::bind_raw_fixed_comparison(*null_aware, type, 2));
 
-    const auto bound = BoundRawFixedComparison::bind(*rf, make_nullable(type), 2);
+    const auto bound =
+            format::parquet::native::bind_raw_fixed_comparison(*rf, make_nullable(type), 2);
     ASSERT_TRUE(bound.has_value());
     const std::array<int32_t, 4> values {-4, -3, -2, std::numeric_limits<int32_t>::max()};
     const auto* raw = reinterpret_cast<const uint8_t*>(values.data());

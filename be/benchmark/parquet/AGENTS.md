@@ -6,13 +6,15 @@ benchmark system described in the design document.
 
 ## What exists today
 
-The benchmark binary registers five groups:
+The benchmark binary registers the following Parquet benchmark families:
 
 - `ParquetDecoder`: native page decoder benchmarks using in-memory encoded pages.
 - `ParquetKernel`: isolated SIMD-sensitive decode and predicate kernels.
 - `ParquetSelection`: isolated selection initialization and predicate compaction paths.
 - `ParquetReader`: local-file benchmarks that call the format V2 Parquet reader directly.
 - `FileScannerExpr`: expression lifecycle benchmarks for split-local clone, prepare, and open.
+- `benchmark_compaction/DictionaryIds*`: dictionary ID compaction with synthetic ranges or in-place selection.
+- `raw_min_max_short_spans`: fixed-width comparison binding once per batch or once per span.
 
 The relevant files are:
 
@@ -20,6 +22,8 @@ The relevant files are:
 - `benchmark_parquet_selection.hpp`: selection initialization and compaction registration.
 - `benchmark_parquet_reader.hpp`: deterministic local Parquet fixtures and reader registration.
 - `benchmark_file_scanner_expr.hpp`: runtime-filter expression lifecycle registration.
+- `benchmark_dictionary_id_compaction.hpp`: dictionary ID compaction registration.
+- `benchmark_parquet_bound_raw_comparison.hpp`: fixed-width comparison binding registration.
 - `parquet_benchmark_scenarios.h`: scenario definitions and the selected matrix.
 - `README.md`: short human-oriented build and invocation examples.
 - `be/test/format_v2/parquet/parquet_benchmark_scenarios_test.cpp`: matrix invariants.
@@ -64,6 +68,12 @@ be/output/lib/benchmark_test --benchmark_list_tests \
 
 be/output/lib/benchmark_test --benchmark_list_tests \
   | grep -c '^FileScannerExpr/' # currently 8
+
+be/output/lib/benchmark_test --benchmark_list_tests \
+  | grep -Ec '^benchmark_compaction/DictionaryIds(SyntheticRangeCopy|InPlace)/' # 16
+
+be/output/lib/benchmark_test --benchmark_list_tests \
+  | grep -Ec '^raw_min_max_short_spans/(BindPerSpan|BindOnce)/' # 10
 ```
 
 When running the binary directly from `be/build_RELEASE/bin`, make sure the JVM and third-party
@@ -120,10 +130,24 @@ be/output/lib/benchmark_test \
   --benchmark_min_time=0.001s \
   --benchmark_out=file-scanner-expr-smoke.json \
   --benchmark_out_format=json
+
+be/output/lib/benchmark_test \
+  --benchmark_filter='^benchmark_compaction/DictionaryIds(SyntheticRangeCopy|InPlace)/' \
+  --benchmark_min_time=0.001s \
+  --benchmark_out=parquet-dictionary-ids-smoke.json \
+  --benchmark_out_format=json
+
+be/output/lib/benchmark_test \
+  --benchmark_filter='^raw_min_max_short_spans/(BindPerSpan|BindOnce)/' \
+  --benchmark_min_time=0.001s \
+  --benchmark_out=parquet-bound-comparison-smoke.json \
+  --benchmark_out_format=json
 ```
 
 Reject a smoke run if the process is non-zero, the expected number of JSON results is absent, or
-any result contains `error_occurred`. Also run the scenario matrix unit test after changing the
+any result contains `error_occurred`. The dictionary ID smoke run must produce 16 cases
+(two implementations, four selectivities, and two selection shapes). The bound comparison smoke
+run must produce 10 cases (two binding strategies and five span lengths). Also run the scenario matrix unit test after changing the
 matrix. Never use the 1 ms smoke measurements to claim a speedup or regression.
 
 ## Run a performance comparison

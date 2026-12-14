@@ -23,6 +23,7 @@
 #include <stdint.h>
 
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -42,6 +43,7 @@ class MemoryTrackedPageBase : public LRUCacheValueBase {
 public:
     MemoryTrackedPageBase() = default;
     MemoryTrackedPageBase(size_t b, bool use_cache, segment_v2::PageTypePB page_type);
+    MemoryTrackedPageBase(size_t b, std::shared_ptr<MemTrackerLimiter> mem_tracker);
 
     MemoryTrackedPageBase(const MemoryTrackedPageBase&) = delete;
     MemoryTrackedPageBase& operator=(const MemoryTrackedPageBase&) = delete;
@@ -59,6 +61,7 @@ protected:
 class MemoryTrackedPageWithPageEntity : Allocator<false>, public MemoryTrackedPageBase<char*> {
 public:
     MemoryTrackedPageWithPageEntity(size_t b, bool use_cache, segment_v2::PageTypePB page_type);
+    MemoryTrackedPageWithPageEntity(size_t b, std::shared_ptr<MemTrackerLimiter> mem_tracker);
 
     size_t capacity() { return this->_capacity; }
 
@@ -173,6 +176,9 @@ public:
     // The in_memory page will have higher priority.
     void insert(const CacheKey& key, DataPage* data, PageCacheHandle* handle,
                 segment_v2::PageTypePB page_type, bool in_memory = false);
+
+    // Best-effort copy for decoded file pages whose read buffers are already available.
+    bool try_insert_data_page_copy(const CacheKey& key, std::span<const Slice> parts);
 
     // Insert a std::share_ptr which points to a page into this cache.
     // size should be the size of the page instead of shared_ptr.

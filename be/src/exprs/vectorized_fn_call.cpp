@@ -28,7 +28,6 @@
 #include <ostream>
 #include <set>
 #include <string_view>
-#include <typeinfo>
 
 #include "common/config.h"
 #include "common/exception.h"
@@ -59,7 +58,6 @@
 #include "exprs/function/function_rpc.h"
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/function_context.h"
-#include "exprs/runtime_filter_expr.h"
 #include "exprs/varray_literal.h"
 #include "exprs/vcast_expr.h"
 #include "exprs/vexpr_context.h"
@@ -514,28 +512,9 @@ Status VectorizedFnCall::execute_column_impl(VExprContext* context, const Block*
     return _do_execute(context, block, selector, count, result_column, nullptr);
 }
 
-std::optional<BoundRawFixedComparison> BoundRawFixedComparison::bind(const VExpr& expr,
+std::optional<BoundRawFixedComparison> BoundRawFixedComparison::bind(const VectorizedFnCall& expr,
                                                                      const DataTypePtr& data_type,
                                                                      int column_id) {
-    const auto* comparison = &expr;
-    VExprSPtr impl;
-    if (const auto* filter = dynamic_cast<const RuntimeFilterExpr*>(&expr)) {
-        // Raw spans have no NULL payload. Keep null-aware runtime filters on their original path.
-        if (filter->is_null_aware()) {
-            return std::nullopt;
-        }
-        impl = filter->get_impl();
-        comparison = impl.get();
-    }
-    if (comparison == nullptr || typeid(*comparison) != typeid(VectorizedFnCall)) {
-        return std::nullopt;
-    }
-    return _bind_comparison(static_cast<const VectorizedFnCall&>(*comparison), data_type,
-                            column_id);
-}
-
-std::optional<BoundRawFixedComparison> BoundRawFixedComparison::_bind_comparison(
-        const VectorizedFnCall& expr, const DataTypePtr& data_type, int column_id) {
     // Rejected predicates such as IS NOT NULL should reach the null-map path without a name copy.
     const std::string_view name = expr._function_name;
     if (data_type == nullptr || !raw_comparison_op(name, false).has_value()) {
@@ -562,14 +541,14 @@ std::optional<BoundRawFixedComparison> BoundRawFixedComparison::_bind_comparison
 
 bool VectorizedFnCall::can_execute_on_raw_fixed_values(const DataTypePtr& data_type,
                                                        int column_id) const {
-    return BoundRawFixedComparison::_bind_comparison(*this, data_type, column_id).has_value();
+    return BoundRawFixedComparison::bind(*this, data_type, column_id).has_value();
 }
 
 Status VectorizedFnCall::execute_on_raw_fixed_values(const uint8_t* values, size_t num_values,
                                                      size_t value_width,
                                                      const DataTypePtr& data_type, int column_id,
                                                      uint8_t* matches) const {
-    const auto bound = BoundRawFixedComparison::_bind_comparison(*this, data_type, column_id);
+    const auto bound = BoundRawFixedComparison::bind(*this, data_type, column_id);
     if (!bound.has_value()) {
         return Status::NotSupported("Expression {} cannot evaluate raw fixed-width values",
                                     expr_name());

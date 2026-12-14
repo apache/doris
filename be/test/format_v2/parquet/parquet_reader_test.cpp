@@ -85,8 +85,10 @@
 #include "io/fs/local_file_system.h"
 #include "io/io_common.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/cache_manager.h"
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
+#include "storage/cache/page_cache.h"
 #include "storage/index/zone_map/zonemap_eval_context.h"
 #include "storage/index/zone_map/zonemap_filter_result.h"
 #include "storage/segment/condition_cache.h"
@@ -5332,7 +5334,32 @@ TEST_F(NewParquetReaderTest, SnappyDataPageCachePreservesValuesAndNulls) {
                 *table, arrow::default_memory_pool(), *file, values.size(), properties.build()));
         ASSERT_TRUE((*file)->Close().ok());
 
-        for (bool warm : {false, true}) {
+        enum class CacheMode { COLD, WARM, DISABLED, OVERSIZED, ALLOCATION_REJECTED };
+        const std::array cache_cases {
+                std::pair {CacheMode::COLD, 0},
+                std::pair {CacheMode::WARM, 0},
+                std::pair {CacheMode::DISABLED, 0},
+                std::pair {CacheMode::OVERSIZED, 64 * 1024},
+                std::pair {CacheMode::ALLOCATION_REJECTED, 1024 * 1024},
+        };
+        for (const auto& [mode, capacity] : cache_cases) {
+            SCOPED_TRACE(static_cast<int>(mode));
+            auto* env = ExecEnv::GetInstance();
+            auto* original_cache = env->get_storage_page_cache();
+            auto* original_cache_manager = env->get_cache_manager();
+            std::unique_ptr<CacheManager> cache_manager;
+            Defer restore_cache_manager([&] { env->set_cache_manager(original_cache_manager); });
+            std::optional<StoragePageCache> cache;
+            const bool warm = mode == CacheMode::WARM;
+            const bool can_cache = mode == CacheMode::COLD || warm;
+            if (!can_cache) {
+                // The oversized case has enough aggregate capacity, but each shard is too small.
+                cache_manager.reset(CacheManager::create_global_instance());
+                env->set_cache_manager(cache_manager.get());
+                cache.emplace(capacity, 0, 0, StoragePageCache::kDefaultNumShards);
+                env->set_storage_page_cache(&*cache);
+            }
+            Defer restore_cache([&] { env->set_storage_page_cache(original_cache); });
             RuntimeProfile profile("snappy_data_page_cache");
             auto reader = create_reader(0, -1, &profile, false, nullptr, std::nullopt, true);
             TQueryOptions options;
@@ -5344,6 +5371,14 @@ TEST_F(NewParquetReaderTest, SnappyDataPageCachePreservesValuesAndNulls) {
             auto request = std::make_shared<format::FileScanRequest>();
             request->non_predicate_columns = {field_projection(0)};
             ASSERT_TRUE(reader->open(request).ok());
+
+            SCOPED_INIT_THREAD_CONTEXT();
+            ++enable_thread_catch_bad_alloc;
+            Defer restore_alloc_check([&] { --enable_thread_catch_bad_alloc; });
+            if (mode == CacheMode::ALLOCATION_REJECTED) {
+                // Reject the cache-owned DataPage allocation while the query can still decode.
+                cache->mem_tracker(segment_v2::DATA_PAGE)->set_limit(1);
+            }
 
             size_t offset = 0;
             bool eof = false;
@@ -5369,10 +5404,14 @@ TEST_F(NewParquetReaderTest, SnappyDataPageCachePreservesValuesAndNulls) {
             EXPECT_EQ(offset, values.size());
             const auto* count = profile.get_counter("DecompressCount");
             ASSERT_NE(count, nullptr);
-            const auto* cache =
+            const auto* cache_counter =
                     profile.get_counter(warm ? "PageCacheHitCount" : "PageCacheWriteCount");
-            ASSERT_NE(cache, nullptr);
-            EXPECT_GT(cache->value(), 0);
+            ASSERT_NE(cache_counter, nullptr);
+            if (can_cache) {
+                EXPECT_GT(cache_counter->value(), 0);
+            } else {
+                EXPECT_EQ(cache_counter->value(), 0);
+            }
             if (warm) {
                 EXPECT_EQ(count->value(), 0);
             } else {

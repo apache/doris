@@ -436,6 +436,7 @@ public:
     size_t get_element_count() override;
     PrunedInfo set_capacity(size_t capacity) override;
     size_t get_capacity() override;
+    bool can_fit_size(const CacheKey& key, size_t charge) const;
 
 private:
     // LRUCache can only be created and managed with LRUCachePolicy.
