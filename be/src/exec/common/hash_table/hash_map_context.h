@@ -31,6 +31,7 @@
 #include "core/string_ref.h"
 #include "core/types.h"
 #include "exec/common/columns_hashing.h"
+#include "exec/common/hash_table/bucketed_string_key.h"
 #include "exec/common/hash_table/string_hash_map.h"
 #include "exec/common/template_helpers.hpp"
 #include "util/simd/bits.h"
@@ -53,10 +54,9 @@ struct MethodBaseInner {
     Arena arena;
     DorisVector<size_t> hash_values;
 
-    /// Reusable buffer for source-side output iteration to avoid per-batch
-    /// heap allocation of std::vector<Key>. Callers use resize() + direct
-    /// element assignment, so the capacity is retained across batches.
-    std::vector<Key> output_keys;
+    // Reuse the output batch across calls. Cached hashes are only needed in the table.
+    using OutputKey = std::conditional_t<std::is_same_v<Key, BucketedStringKey>, StringRef, Key>;
+    std::vector<OutputKey> output_keys;
 
     // use in join case
     DorisVector<uint32_t> bucket_nums;
@@ -150,7 +150,8 @@ struct MethodBaseInner {
 
     template <typename Key, typename Origin>
     static void try_presis_key_and_origin(Key& key, Origin& origin, Arena& arena) {
-        if constexpr (std::is_same_v<Origin, StringRef>) {
+        if constexpr (std::is_same_v<Origin, StringRef> ||
+                      std::is_same_v<Origin, BucketedStringKey>) {
             origin.data = arena.insert(origin.data, origin.size);
             if constexpr (!is_string_hash_map()) {
                 key = origin;
@@ -158,7 +159,7 @@ struct MethodBaseInner {
         }
     }
 
-    virtual void insert_keys_into_columns(std::vector<Key>& keys, MutableColumns& key_columns,
+    virtual void insert_keys_into_columns(std::vector<OutputKey>& keys, MutableColumns& key_columns,
                                           uint32_t num_rows) = 0;
 
     virtual uint32_t direct_mapping_range() { return 0; }
@@ -432,6 +433,60 @@ struct MethodStringNoCache : public MethodBase<TData> {
     }
 
     const StringKeySubTableGroups& get_sub_table_groups() const { return _sub_table_groups; }
+};
+
+// Single-string BucketedAgg needs neither join build keys nor StringHashMap sub-tables.
+template <typename TData>
+    requires std::is_same_v<typename TData::key_type, BucketedStringKey>
+struct MethodStringNoCache<TData> : public MethodBase<TData> {
+    using Base = MethodBase<TData>;
+    using State =
+            ColumnsHashing::HashMethodString<typename Base::Value, typename Base::Mapped, true>;
+
+    void init_serialized_keys(const ColumnRawPtrs& key_columns, uint32_t num_rows,
+                              const uint8_t* null_map = nullptr, bool is_join = false,
+                              bool is_build = false, uint32_t bucket_size = 0) override {
+        DCHECK(!is_join);
+        // Nullable rows are handled separately by HashMethodSingleLowNullableColumn.
+        const auto& column = *key_columns[0];
+        const auto& nested =
+                is_column_nullable(column)
+                        ? assert_cast<const ColumnNullable&>(column).get_nested_column()
+                        : column;
+        // ColumnString64 cannot cross an operator boundary.
+        const auto& strings = assert_cast<const ColumnString&>(nested);
+        const auto& offsets = strings.get_offsets();
+        const auto* chars = strings.get_chars().data();
+
+        _stored_keys.resize(num_rows);
+        Base::keys = _stored_keys.data();
+        Base::hash_values.resize(num_rows);
+        for (size_t row = 0; row < num_rows; ++row) {
+            const auto start = offsets[row - 1];
+            auto& key = _stored_keys[row];
+            key = BucketedStringKey(chars + start, offsets[row] - start);
+            // The key retains the raw hash. Routing, prefetch and insertion use PHMap's mix.
+            Base::hash_values[row] = Base::hash_table->hash(key);
+        }
+    }
+
+    size_t serialized_keys_size(bool is_build) const override {
+        return _stored_keys.size() * sizeof(BucketedStringKey);
+    }
+
+    size_t estimated_size(const ColumnRawPtrs& key_columns, uint32_t num_rows, bool is_join,
+                          bool is_build, uint32_t bucket_size) override {
+        return num_rows * (sizeof(BucketedStringKey) + sizeof(size_t));
+    }
+
+    void insert_keys_into_columns(std::vector<StringRef>& input_keys, MutableColumns& key_columns,
+                                  uint32_t num_rows) override {
+        key_columns[0]->reserve(num_rows);
+        key_columns[0]->insert_many_strings(input_keys.data(), num_rows);
+    }
+
+private:
+    DorisVector<BucketedStringKey> _stored_keys;
 };
 
 /// Helper: detect whether HashMap is a nullable-wrapped StringHashMap.
@@ -1175,7 +1230,7 @@ struct MethodSingleNullableColumn : public SingleColumnMethod {
     using Base = SingleColumnMethod;
     using State = ColumnsHashing::HashMethodSingleLowNullableColumn<typename Base::State,
                                                                     typename Base::Mapped>;
-    void insert_keys_into_columns(std::vector<typename Base::Key>& input_keys,
+    void insert_keys_into_columns(std::vector<typename Base::OutputKey>& input_keys,
                                   MutableColumns& key_columns, const uint32_t num_rows) override {
         auto* col = key_columns[0].get();
         col->reserve(num_rows);
@@ -1183,7 +1238,7 @@ struct MethodSingleNullableColumn : public SingleColumnMethod {
             // If size() is ​0​, data() may or may not return a null pointer.
             return;
         }
-        if constexpr (std::is_same_v<typename Base::Key, StringRef>) {
+        if constexpr (std::is_same_v<typename Base::OutputKey, StringRef>) {
             col->insert_many_strings(input_keys.data(), num_rows);
         } else {
             col->insert_many_raw_data(reinterpret_cast<char*>(input_keys.data()), num_rows);
