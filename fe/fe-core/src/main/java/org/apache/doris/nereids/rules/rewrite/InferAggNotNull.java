@@ -49,9 +49,10 @@ public class InferAggNotNull extends OneRewriteRuleFactory {
                     // Read every filter in the chain right under the aggregate, not only the first one. This
                     // rule puts what it generates into a filter of its own on top, and that filter hides the
                     // ones below it: reading only the first, the rule would generate again, on every pass, a
-                    // not-null that a lower filter holds. The filters below stay as they were written, so
-                    // InferFilterNotNull, which skips a filter that holds a generated not-null, still infers
-                    // from their conjuncts.
+                    // not-null that a lower filter holds. This rule leaves the filters below unchanged, so none
+                    // of them holds a not-null generated here, and InferFilterNotNull, which skips a filter that
+                    // holds a generated not-null, still infers from the written filter under this rule's one
+                    // (EliminateAggCaseWhen puts the conditions of all levels of a nested CASE into one filter).
                     ImmutableSet.Builder<Expression> predicatesBuilder = ImmutableSet.builder();
                     for (Plan child = agg.child(); child instanceof Filter; child = child.child(0)) {
                         predicatesBuilder.addAll(((Filter) child).getConjuncts());

@@ -26,8 +26,8 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.Filter;
-import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.util.ExpressionUtils;
+import org.apache.doris.nereids.util.PlanUtils;
 
 import java.util.HashMap;
 import java.util.Map;
@@ -72,7 +72,10 @@ public final class EliminateAggCaseWhen extends OneRewriteRuleFactory {
                         return null;
                     }
                     Expression operand = anIf.getArgument(0);
-                    Filter filter = new LogicalFilter<>(ExpressionUtils.extractConjunctionToSet(operand), agg.child());
+                    // One filter for all levels of a nested CASE: InferFilterNotNull would merge an upper filter, with
+                    // its generated not-nulls, into the lower one and then never infer from the lower one's condition.
+                    Filter filter = PlanUtils.filter(
+                            ExpressionUtils.extractConjunctionToSet(operand), agg.child()).get();
                     Expression result = anIf.getArgument(1);
                     Map<Expression, Expression> constantExprsReplaceMap = new HashMap<>(aggFunctions.size());
                     constantExprsReplaceMap.put(aggFun, ((AggregateFunction) aggFun).withChildren(result));
