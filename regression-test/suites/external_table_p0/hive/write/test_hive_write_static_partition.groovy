@@ -123,6 +123,19 @@ suite("test_hive_write_static_partition", "p0,external,hive,external_docker,exte
         assertEquals("tagG", p28ow[0][0]); assertEquals(700, p28ow[0][1])
         assertEquals("2026-07-28", p28ow[0][2])
 
+        // NULL registers the default partition. An empty string misses that descriptor in the BE
+        // but produces the same directory name, even with freshly loaded metadata.
+        sql """
+            INSERT INTO ${tableName} SELECT 'original', 'u9', 900, CAST(NULL AS STRING);
+        """
+        sql """ refresh catalog ${catalog_name}; """
+        test {
+            sql """
+                INSERT OVERWRITE TABLE ${tableName} SELECT 'conflict', 'u10', 901, '';
+            """
+            exception "partition ts_date=__HIVE_DEFAULT_PARTITION__ was reported as NEW but already exists in HMS"
+        }
+
         hive_docker """ DROP TABLE IF EXISTS ${tableName}; """
     }
 
