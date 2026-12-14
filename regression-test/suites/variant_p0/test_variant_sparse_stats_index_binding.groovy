@@ -16,34 +16,71 @@
 // under the License.
 
 suite("test_variant_sparse_stats_index_binding") {
-    sql "DROP TABLE IF EXISTS test_variant_sparse_stats_index_binding"
-    sql """
-        CREATE TABLE test_variant_sparse_stats_index_binding (
-            id INT,
-            v VARIANT<PROPERTIES(
-                "variant_max_subcolumns_count" = "1",
-                "variant_max_sparse_column_statistics_size" = "1",
-                "variant_doc_hash_shard_count" = "1",
-                "variant_doc_materialization_min_rows" = "0",
-                "variant_enable_doc_mode" = "false"
-            )>,
-            INDEX idx_v (v) USING INVERTED PROPERTIES ("parser" = "unicode")
-        )
-        DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
-        PROPERTIES (
-            "replication_num" = "1",
-            "disable_auto_compaction" = "true",
-            "inverted_index_storage_format" = "V2"
-        )
-    """
-    // Both rows have a, so it is materialized and inherits idx_v. Only b and c go to sparse.
-    sql """
-        INSERT INTO test_variant_sparse_stats_index_binding VALUES
-            (1, parse_to_variant('{"a":"apple","b":10}')),
-            (2, parse_to_variant('{"a":"banana","c":20}'))
-    """
-    qt_search """
-        SELECT id FROM test_variant_sparse_stats_index_binding
-        WHERE SEARCH('v.a:apple') ORDER BY id
-    """
+    sql "SET enable_sql_cache = false"
+    // Inherited and field_pattern indexes both cover just the physical leaf.
+    [
+        ["inherited", "", 1, '"parser" = "unicode"'],
+        ["template", "'a':INT,", 0, '"field_pattern" = "a"']
+    ].each { tag, declaration, maxSubcolumns, indexProperties ->
+        sql "DROP TABLE IF EXISTS test_variant_sparse_stats_index_binding"
+        sql """
+            CREATE TABLE test_variant_sparse_stats_index_binding (
+                id INT,
+                v VARIANT<${declaration} PROPERTIES(
+                    "variant_max_subcolumns_count" = "${maxSubcolumns}",
+                    "variant_max_sparse_column_statistics_size" = "1",
+                    "variant_doc_hash_shard_count" = "1",
+                    "variant_doc_materialization_min_rows" = "0",
+                    "variant_enable_doc_mode" = "false",
+                    "variant_enable_typed_paths_to_sparse" = "false"
+                )>,
+                INDEX idx_v (v) USING INVERTED PROPERTIES (${indexProperties})
+            )
+            DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+            PROPERTIES (
+                "replication_num" = "1",
+                "disable_auto_compaction" = "true",
+                "inverted_index_storage_format" = "V2"
+            )
+        """
+        sql "SET enable_inverted_index_query = true"
+        if (tag == "inherited") {
+            // Both rows have a, so it is materialized and inherits idx_v. Only b and c go to sparse.
+            sql """
+                INSERT INTO test_variant_sparse_stats_index_binding VALUES
+                    (1, parse_to_variant('{"a":"apple","b":10}')),
+                    (2, parse_to_variant('{"a":"banana","c":20}'))
+            """
+            qt_search """
+                SELECT id FROM test_variant_sparse_stats_index_binding
+                WHERE SEARCH('v.a:apple') ORDER BY id
+            """
+            sql "TRUNCATE TABLE test_variant_sparse_stats_index_binding"
+        }
+
+        // b fills the statistics. The physical a leaf is NULL in rows 3 and 4, but row 3
+        // reconstructs a from a.child. SEARCH still needs the numeric type of the leaf.
+        sql """
+            INSERT INTO test_variant_sparse_stats_index_binding VALUES
+                (1, parse_to_variant('{"a":5,"b":10}')),
+                (2, parse_to_variant('{"a":6}')),
+                (3, parse_to_variant('{"a":{"child":30}}')),
+                (4, parse_to_variant('{"c":40}'))
+        """
+        quickRunTest("${tag}_search_numeric", """
+            SELECT id FROM test_variant_sparse_stats_index_binding
+            WHERE SEARCH('v.a:5') ORDER BY id
+        """)
+        for (def enabled : [true, false]) {
+            sql "SET enable_inverted_index_query = ${enabled}"
+            quickRunTest("${tag}_index_${enabled}_is_null", """
+                SELECT id FROM test_variant_sparse_stats_index_binding
+                WHERE v['a'] IS NULL ORDER BY id
+            """)
+            quickRunTest("${tag}_index_${enabled}_is_not_null", """
+                SELECT id FROM test_variant_sparse_stats_index_binding
+                WHERE v['a'] IS NOT NULL ORDER BY id
+            """)
+        }
+    }
 }

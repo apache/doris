@@ -2,3 +2,41 @@
 -- !search --
 1
 
+-- !inherited_search_numeric --
+1
+
+-- !inherited_index_true_is_null --
+4
+
+-- !inherited_index_true_is_not_null --
+1
+2
+3
+
+-- !inherited_index_false_is_null --
+4
+
+-- !inherited_index_false_is_not_null --
+1
+2
+3
+
+-- !template_search_numeric --
+1
+
+-- !template_index_true_is_null --
+4
+
+-- !template_index_true_is_not_null --
+1
+2
+3
+
+-- !template_index_false_is_null --
+4
+
+-- !template_index_false_is_not_null --
+1
+2
+3
+
