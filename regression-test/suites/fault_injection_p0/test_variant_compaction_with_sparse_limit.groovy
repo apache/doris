@@ -46,6 +46,9 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
         if (max_subcolumns_count == 1) {
             max_subcolumns_count = 20
         }
+        // Compaction changes physical statistics without changing the query result.
+        sql "set enable_sql_cache = false"
+        sql "set debug_variant_doc_hash_shard_count = 1"
         sql """ set debug_variant_enable_doc_mode = false """
         sql """ set debug_variant_doc_materialization_min_rows = 0 """
         sql """ set debug_variant_enable_nested_group = false """
@@ -66,7 +69,8 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
             """
         }
         // V2 count=0 keeps all dynamic paths in sparse; a budget >= all paths keeps sparse empty;
-        // budgets 2..4 exceed max_sparse_column_statistics_size=2 once segments hold >= budget+2 paths.
+        // With budgets 2..4 each insert has at most two sparse keys, both counted.
+        // Compaction combines enough paths to exceed the single shard's two-key limit.
         def check_sparse_column_must_not_be_read = { tableName, boolean compacted ->
             if (max_subcolumns_count == 0) {
                 try {
@@ -85,12 +89,12 @@ suite("test_compaction_variant_with_sparse_limit", "nonConcurrent") {
                 } finally {
                     GetDebugPoint().disableDebugPointForAllBEs("exist_in_sparse_column_must_be_false")
                 }
-            } else if (compacted || max_subcolumns_count == 2) {
+            } else {
                 try {
                     GetDebugPoint().enableDebugPointForAllBEs("exceeded_sparse_column_limit_must_be_false")
                     test {
                         sql """ select v['mmm'] from ${tableName}"""
-                        exception "exceeded_sparse_column_limit_must_be_false"
+                        exception(compacted ? "exceeded_sparse_column_limit_must_be_false" : null)
                     }
                 } finally {
                     GetDebugPoint().disableDebugPointForAllBEs("exceeded_sparse_column_limit_must_be_false")
