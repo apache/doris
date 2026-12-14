@@ -2586,20 +2586,23 @@ public class Env {
         return newChecksum;
     }
 
-    public long loadIndexChangeJob(DataInputStream dis, long checksum) throws IOException, MetaNotFoundException {
+    public long loadIndexChangeJob(DataInputStream dis, long checksum) throws IOException {
         int size = dis.readInt();
-        long newChecksum = checksum ^ size;
+        int expiredJobs = 0;
         for (int i = 0; i < size; i++) {
             IndexChangeJob indexChangeJob = IndexChangeJob.read(dis);
             if (indexChangeJob.isExpire()) {
-                LOG.info("index change job {} is expired, ignore it", indexChangeJob.getJobId());
+                expiredJobs++;
+                LOG.debug("index change job {} is expired, ignore it", indexChangeJob.getJobId());
                 continue;
             }
-            // The image holds each job in its last journaled state, so load it the way journal replay does.
-            this.getSchemaChangeHandler().replayIndexChangeJob(indexChangeJob);
+            this.getSchemaChangeHandler().addIndexChangeJobFromImage(indexChangeJob);
         }
-        LOG.info("finished replay indexChangeJob from image");
-        return newChecksum;
+        LOG.info("finished loading index change jobs from image, loaded {} and ignored {} expired ones",
+                size - expiredJobs, expiredJobs);
+        // An FE that does not know this module skips it but still checks the image checksum,
+        // so the module leaves the checksum unchanged.
+        return checksum;
     }
 
     public long loadBackupHandler(DataInputStream dis, long checksum) throws IOException {
@@ -2986,12 +2989,11 @@ public class Env {
         // Copy the jobs first, because the master may remove expired jobs while an image is being dumped.
         List<IndexChangeJob> indexChangeJobs =
                 Lists.newArrayList(this.getSchemaChangeHandler().getIndexChangeJobs().values());
-        int size = indexChangeJobs.size();
-        checksum ^= size;
-        dos.writeInt(size);
+        dos.writeInt(indexChangeJobs.size());
         for (IndexChangeJob indexChangeJob : indexChangeJobs) {
             indexChangeJob.write(dos);
         }
+        // Leave the checksum unchanged, as loadIndexChangeJob explains.
         return checksum;
     }
 

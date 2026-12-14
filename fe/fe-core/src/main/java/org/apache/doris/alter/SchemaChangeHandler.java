@@ -3573,6 +3573,17 @@ public class SchemaChangeHandler extends AlterHandler {
         LOG.info("add inverted/ann index change job {}", indexChangeJob.getJobId());
     }
 
+    // A job read from an image is already in its saved state, so unlike journal replay it needs no
+    // state change. Only an unfinished job is scheduled to run again.
+    public void addIndexChangeJobFromImage(IndexChangeJob indexChangeJob) {
+        indexChangeJobs.put(indexChangeJob.getJobId(), indexChangeJob);
+        if (!indexChangeJob.isDone()) {
+            runnableIndexChangeJob.put(indexChangeJob.getJobId(), indexChangeJob);
+        }
+        LOG.debug("load index change job {} in state {} from image", indexChangeJob.getJobId(),
+                indexChangeJob.getJobState());
+    }
+
     private void clearFinishedOrCancelledSchemaChangeJobV2() {
         Iterator<Map.Entry<Long, AlterJobV2>> iterator = runnableSchemaChangeJobV2.entrySet().iterator();
         while (iterator.hasNext()) {

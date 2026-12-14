@@ -88,6 +88,13 @@ suite("test_build_index_job_checkpoint_restart_fe", "docker") {
         sleep(30000)
         context.reconnectFe()
 
+        // The restarted FE must load an image that holds the job, not one older than the job's journal entry.
+        def startupImageLoads = new File(cluster.getMasterFe().getLogFilePath()).readLines()
+                .findAll { it.contains("start load image from") && it.contains("is ckpt: false") }
+        long startupImage = (startupImageLoads.last() =~ /image\.(\d+)/)[0][1] as long
+        assertTrue(startupImage >= journalId,
+                "the restarted FE loaded image.${startupImage}, which misses journal id ${journalId}")
+
         jobs = showBuildIndex()
         assertEquals(1, jobs.size())
         assertEquals(jobId, jobs[0].JobId)

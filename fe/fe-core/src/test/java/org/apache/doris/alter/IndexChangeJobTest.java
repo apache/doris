@@ -1213,17 +1213,20 @@ public class IndexChangeJobTest {
     }
 
     // Writes the master's index change jobs with the image module and reads them into the slave,
-    // as an FE that starts from a checkpoint image does.
+    // as an FE that starts from a checkpoint image does. An FE that does not know the module skips it
+    // but still checks the image checksum, so the module must leave the checksum unchanged.
     private void saveAndLoadIndexChangeJobImage() throws Exception {
         MetaPersistMethod module = PersistMetaModules.MODULES_MAP.get("indexChangeJob");
         Assertions.assertNotNull(module, "no image module saves index change jobs");
+        Assertions.assertTrue(PersistMetaModules.MODULES_IN_ORDER.contains(module),
+                "the image writer skips the module");
+        long checksum = 0x5a5a5a5aL;
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         CountingDataOutputStream out = new CountingDataOutputStream(bytes);
-        long savedChecksum = (long) module.writeMethod.invoke(masterEnv, out, 0L);
+        Assertions.assertEquals(checksum, (long) module.writeMethod.invoke(masterEnv, out, checksum));
         out.flush();
         DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()));
-        long loadedChecksum = (long) module.readMethod.invoke(slaveEnv, in, 0L);
-        Assertions.assertEquals(savedChecksum, loadedChecksum);
+        Assertions.assertEquals(checksum, (long) module.readMethod.invoke(slaveEnv, in, checksum));
         Assertions.assertEquals(0, in.available());
     }
 
@@ -1301,6 +1304,7 @@ public class IndexChangeJobTest {
         Assertions.assertEquals(1, slaveHandler.getIndexChangeJobs().size());
         IndexChangeJob loadedJob = slaveHandler.getIndexChangeJobs().get(finishedJob.getJobId());
         Assertions.assertEquals(IndexChangeJob.JobState.FINISHED, loadedJob.getJobState());
+        Assertions.assertFalse(slaveHandler.runnableIndexChangeJob.containsKey(finishedJob.getJobId()));
         Assertions.assertEquals(finishedJob.getFinishedTimeMs(), loadedJob.getFinishedTimeMs());
         Assertions.assertEquals(1, slaveHandler.getAllIndexChangeJobInfos().size());
     }
