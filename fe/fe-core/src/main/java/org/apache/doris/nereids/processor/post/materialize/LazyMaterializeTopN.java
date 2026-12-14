@@ -69,21 +69,29 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
 
     @Override
     public Plan visitPhysicalTopN(PhysicalTopN<? extends Plan> topN, CascadesContext ctx) {
+        if (hasMaterialized) {
+            return topN;
+        }
         try {
             Plan result = computeTopN(topN, ctx);
-            if (SessionVariable.isFeDebug()) {
-                Validator validator = new Validator();
-                validator.processRoot(result, ctx);
+            if (result != topN) {
+                if (SessionVariable.isFeDebug()) {
+                    new Validator().processRoot(result, ctx);
+                }
+                hasMaterialized = true;
+                return result;
             }
-            return result;
         } catch (Exception e) {
             LOG.warn("lazy materialize topn failed", e);
             return topN;
         }
+        // An inner TopN can still defer columns needed by this TopN, including its order keys.
+        return super.visitPhysicalTopN(topN, ctx);
     }
 
     private Plan computeTopN(PhysicalTopN<? extends Plan> topN, CascadesContext ctx) {
-        if (hasMaterialized) {
+        // Keep the local sort directly below its merge or exchange. Only the final stage can fetch rows.
+        if (topN.getSortPhase().isLocal()) {
             return topN;
         }
         // The threshold decides for the columns of tables, and a threshold of 0 or less turns it off. The columns of
@@ -228,7 +236,6 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
             result = new PhysicalLazyMaterialize(result, result.getOutput(),
                     reOrderedMaterializedSlots, relationToLazySlotMap, relationToRowId, materializeMap,
                     null, ((AbstractPlan) result).getStats());
-            hasMaterialized = true;
         } else {
             List<Slot> reOrderedMaterializedSlots = new ArrayList<>();
             for (Slot slot : materializeInput) {
@@ -241,7 +248,6 @@ public class LazyMaterializeTopN extends PlanPostProcessor {
             result = new PhysicalLazyMaterialize(result, materializeInput,
                     reOrderedMaterializedSlots, relationToLazySlotMap, relationToRowId, materializeMap,
                     null, ((AbstractPlan) result).getStats());
-            hasMaterialized = true;
         }
         return result;
     }

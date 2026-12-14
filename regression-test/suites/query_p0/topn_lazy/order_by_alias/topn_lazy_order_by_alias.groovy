@@ -80,9 +80,8 @@ suite("topn_lazy_order_by_alias") {
 
     sql """ set topn_lazy_materialization_using_index = false; """
 
-    // Only the outer TopN is rewritten. Probing its output `y` resolves to lazy_col, which the inner TopN
-    // still reads through `lazy_col AS x`, so lazy_col has to stay materialized. Plain execution hides the
-    // invalid plan behind StmtExecutor.queryRetry, so the plan shape is asserted as well.
+    // The inner TopN sorts on x, so lazy_col must stay materialized for both x and y.
+    // The outer sort key z can be fetched after the inner TopN.
     sql """ set detail_shape_nodes = 'PhysicalProject'; """
 
     qt_nested_topn_plan """
