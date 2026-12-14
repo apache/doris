@@ -25,7 +25,6 @@
 #include "core/column/column_filter_helper.h"
 #include "core/column/column_nullable.h"
 #include "core/data_type/data_type_number.h" // IWYU pragma: keep
-#include "exec/common/asof_grouping.h"
 #include "exec/common/join_utils.h"
 #include "exec/operator/hashjoin_probe_operator.h"
 #include "exec/operator/join/process_hash_table_probe.h"
@@ -318,8 +317,7 @@ Status ProcessHashTableProbe<JoinOpType>::
         const auto& probe_data = typed_probe_col->get_data();
 
         using Table = std::remove_reference_t<decltype(*hash_table_ctx.hash_table)>;
-        const auto& links = shared_state->asof_key_links;
-        const auto* build_keys = hash_table_ctx.hash_table->get_build_keys();
+        const auto& table = *hash_table_ctx.hash_table;
 
         // Determine the batch range: [probe_index, batch_end)
         uint32_t batch_end = std::min(probe_rows, probe_index + static_cast<uint32_t>(_batch_size));
@@ -359,10 +357,7 @@ Status ProcessHashTableProbe<JoinOpType>::
 
                 if constexpr (!Table::is_direct_mapping) {
                     if (i + PREFETCH_AHEAD < batch_count) {
-                        const auto head = hash_table_ctx.bucket_nums[pi + PREFETCH_AHEAD];
-                        if (head != 0) {
-                            __builtin_prefetch(&links[head - 1], 0, 1);
-                        }
+                        table.prefetch_asof_group(hash_table_ctx.bucket_nums[pi + PREFETCH_AHEAD]);
                     }
                 }
 
@@ -377,7 +372,7 @@ Status ProcessHashTableProbe<JoinOpType>::
                 // group IDs. Only hashed keys can collide and require an equality check.
                 uint32_t id = hash_table_ctx.bucket_nums[pi];
                 if constexpr (!Table::is_direct_mapping) {
-                    id = find_asof_group(id, links, build_keys, hash_table_ctx.keys[pi]);
+                    id = table.find_asof_group(id, hash_table_ctx.keys[pi]);
                 }
                 DCHECK_LE(id, asof_groups.size());
                 resolved_group_ids[i] = id;

@@ -20,6 +20,7 @@
 #include <gen_cpp/PlanNodes_types.h>
 
 #include <limits>
+#include <span>
 
 #include "common/exception.h"
 #include "common/status.h"
@@ -27,6 +28,9 @@
 #include "core/custom_allocator.h"
 
 namespace doris {
+
+template <typename IntType>
+struct AsofIndexGroup;
 
 inline uint32_t hash_join_table_calc_bucket_size(size_t num_elem) {
     size_t expect_bucket_size = num_elem + (num_elem - 1) / 7;
@@ -45,7 +49,8 @@ public:
 
     size_t get_byte_size() const {
         auto cal_vector_mem = [](const auto& vec) { return vec.capacity() * sizeof(vec[0]); };
-        return cal_vector_mem(visited) + cal_vector_mem(first) + cal_vector_mem(next);
+        return cal_vector_mem(visited) + cal_vector_mem(first) + cal_vector_mem(next) +
+               cal_vector_mem(asof_key_links);
     }
 
     template <TJoinOp::type JoinOpType>
@@ -63,7 +68,7 @@ public:
         }
         first.resize(no_match_bucket(bucket_size) + 1);
         _num_elem = num_elem;
-        // ASOF heads are one-based group IDs. Only distinct colliding keys need links.
+        // ASOF heads are one-based group IDs. Hashed keys have one link per group.
         if constexpr (JoinOpType != TJoinOp::ASOF_LEFT_INNER_JOIN &&
                       JoinOpType != TJoinOp::ASOF_LEFT_OUTER_JOIN) {
             next.resize(num_elem);
@@ -91,8 +96,6 @@ public:
 
     const DorisVector<uint32_t>& get_next() const { return next; }
 
-    const Key* get_build_keys() const { return build_keys; }
-
     bool empty_build_side() const { return _empty_build_side; }
 
     void init_asof_build(const Key* keys, bool keep_null_key) {
@@ -100,7 +103,29 @@ public:
         _keep_null_key = keep_null_key;
     }
 
-    DorisVector<uint32_t>& asof_bucket_heads() { return first; }
+    // Defined in asof_grouping.h so ordinary joins need no time-index definitions.
+    template <typename IntType, typename ReadValue>
+    void build_asof_groups(std::span<const uint32_t> buckets, const uint8_t* time_nulls,
+                           ReadValue read_value, DorisVector<AsofIndexGroup<IntType>>& groups);
+
+    uint32_t find_asof_group(uint32_t head, const Key& key) const {
+        static_assert(!DirectMapping);
+        while (head != 0) {
+            const auto& link = asof_key_links[head - 1];
+            if (build_keys[link.build_row] == key) {
+                break;
+            }
+            head = link.next;
+        }
+        return head;
+    }
+
+    void prefetch_asof_group(uint32_t head) const {
+        static_assert(!DirectMapping);
+        if (head != 0) {
+            __builtin_prefetch(&asof_key_links[head - 1], 0, 1);
+        }
+    }
 
     void build(const Key* __restrict keys, const uint32_t* __restrict bucket_nums,
                uint32_t num_elem, bool keep_null_key) {
@@ -518,6 +543,14 @@ private:
 
     DorisVector<uint32_t> first = {0};
     DorisVector<uint32_t> next = {0};
+
+    // Hashed ASOF joins link distinct keys, not rows. For example, if A and B
+    // share a bucket, A1, B2, A3 need just two links. Zero terminates the chain.
+    struct AsofKeyLink {
+        uint32_t build_row;
+        uint32_t next;
+    };
+    DorisVector<AsofKeyLink> asof_key_links;
 
     // use in iter hash map
     mutable uint32_t iter_idx = 1;

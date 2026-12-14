@@ -45,7 +45,6 @@
 #include "common/thread_safety_annotations.h"
 #include "core/arena.h"
 #include "core/block/block.h"
-#include "core/custom_allocator.h"
 #include "core/types.h"
 #include "exec/common/join_op_utils.h"
 #include "exec/operator/data_queue.h"
@@ -702,8 +701,6 @@ struct HashJoinSharedState : public JoinSharedState {
     // Typed AsofIndexGroups stored in a variant (uint32_t for DateV2, uint64_t for
     // DateTimeV2/TimestampTZ, int64_t for TimestampNs)
     AsofIndexVariant asof_index_groups;
-    // Indexed by group ID. Direct mapping has no collisions and needs no links.
-    DorisVector<AsofKeyLink> asof_key_links;
 };
 
 struct PartitionedHashJoinSharedState

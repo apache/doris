@@ -18,7 +18,6 @@
 #include "exec/operator/hashjoin_build_sink.h"
 
 #include <cstdlib>
-#include <span>
 #include <string>
 #include <type_traits>
 #include <variant>
@@ -382,16 +381,17 @@ Status HashJoinBuildSinkLocalState::build_asof_index(Block& block) {
             const auto& data = typed_col->get_data();
             using IntType = typename AsofColumnIntType<ColType>::type;
             auto& groups = _shared_state->asof_index_groups.emplace<AsofIndexGroups<IntType>>();
+            size_t table_growth = 0;
             auto build_groups = [&](auto& ctx) {
                 auto& table = *ctx.hash_table;
-                using Table = std::remove_reference_t<decltype(table)>;
                 SCOPED_TIMER(_asof_index_group_timer);
-                build_asof_groups<Table::is_direct_mapping>(
-                        table.get_build_keys(), ctx.bucket_nums,
-                        std::span {table.asof_bucket_heads().data(), table.get_bucket_size() + 1},
-                        table.keep_null_key(), time_nulls,
-                        [&](uint32_t row) { return data[row].to_date_int_val(); }, groups,
-                        _shared_state->asof_key_links);
+                // The build counters already include the bucket heads. Only hashed
+                // groups allocate additional collision links during insertion.
+                const size_t before = table.get_byte_size();
+                table.build_asof_groups(
+                        ctx.bucket_nums, time_nulls,
+                        [&](uint32_t row) { return data[row].to_date_int_val(); }, groups);
+                table_growth = table.get_byte_size() - before;
                 // Release the per-row scratch space before sorting the groups.
                 ctx.bucket_nums.resize(_state->batch_size());
                 ctx.bucket_nums.shrink_to_fit();
@@ -400,7 +400,7 @@ Status HashJoinBuildSinkLocalState::build_asof_index(Block& block) {
                     Overload {[](std::monostate&) { DORIS_CHECK(false); }, std::move(build_groups)},
                     _shared_state->hash_table_variant_vector.front()->method_variant);
             SCOPED_TIMER(_asof_index_sort_timer);
-            const size_t index_bytes = finalize_asof_groups(groups, _shared_state->asof_key_links);
+            const size_t index_bytes = table_growth + finalize_asof_groups(groups);
             COUNTER_UPDATE(_hash_table_memory_usage, index_bytes);
             COUNTER_UPDATE(_memory_used_counter, index_bytes);
         }
