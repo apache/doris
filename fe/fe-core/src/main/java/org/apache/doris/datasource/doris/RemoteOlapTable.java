@@ -40,18 +40,31 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class RemoteOlapTable extends OlapTable {
     private static final Logger LOG = LogManager.getLogger(RemoteOlapTable.class);
 
     public static final String CHANGELOG_WRITE_ERROR = "Writing to a changelog-enabled table through a Doris catalog"
             + " is not supported";
+    private static final AtomicLong PARTITION_TOPOLOGY_VERSION_GENERATOR = new AtomicLong(0L);
 
     private RemoteDorisExternalCatalog catalog;
     private RemoteDorisExternalDatabase database;
     // Preserve the remote cluster's table ID before RemoteDorisExternalTable overwrites `id`
     // with the local external table ID, so remote table recreations invalidate cached partition ranges.
     private long remoteTableId = -1L;
+    // Monotonic O(1) topology generation stamped by RemoteDorisExternalTable when refreshing metadata.
+    private long remoteTopologyVersion = -1L;
+
+    /** Allocate a globally unique formal-partition topology generation for remote snapshots. */
+    public static long nextPartitionTopologyVersion() {
+        return PARTITION_TOPOLOGY_VERSION_GENERATOR.incrementAndGet();
+    }
+
+    public void setRemoteTopologyVersion(long remoteTopologyVersion) {
+        this.remoteTopologyVersion = remoteTopologyVersion;
+    }
 
     public RemoteDorisExternalCatalog getCatalog() {
         return catalog;
@@ -169,6 +182,9 @@ public class RemoteOlapTable extends OlapTable {
 
     @Override
     public Object getPartitionMetaVersion(CatalogRelation scan) {
+        if (remoteTopologyVersion >= 0L) {
+            return remoteTopologyVersion;
+        }
         return Pair.of(effectiveRemoteTableId(), new HashSet<>(getOriginPartitions(scan).keySet()));
     }
 
@@ -182,7 +198,9 @@ public class RemoteOlapTable extends OlapTable {
     @Override
     public Pair<Object, Map<Long, PartitionItem>> getOriginPartitionsWithVersion(CatalogRelation scan) {
         Map<Long, PartitionItem> partitions = new HashMap<>(getOriginPartitions(scan));
-        Object version = Pair.of(effectiveRemoteTableId(), new HashSet<>(partitions.keySet()));
+        Object version = remoteTopologyVersion >= 0L
+                ? remoteTopologyVersion
+                : Pair.of(effectiveRemoteTableId(), new HashSet<>(partitions.keySet()));
         return Pair.of(version, partitions);
     }
 

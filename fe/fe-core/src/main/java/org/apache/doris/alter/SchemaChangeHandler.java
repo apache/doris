@@ -3669,7 +3669,8 @@ public class SchemaChangeHandler extends AlterHandler {
 
         //update base index schema
         Map<Long, List<Column>> oldIndexSchemaMap = olapTable.getCopiedIndexIdToSchema(true, true);
-        boolean hasColumnChange = hasColumnSchemaChange(oldIndexSchemaMap, indexSchemaMap);
+        boolean hasColumnChange = alterIndexes != null
+                && hasColumnSchemaChange(oldIndexSchemaMap, indexSchemaMap);
         try {
             updateBaseIndexSchema(olapTable, indexSchemaMap, indexes);
         } catch (Exception e) {
@@ -3767,9 +3768,11 @@ public class SchemaChangeHandler extends AlterHandler {
             if (oldCols == null || oldCols.size() != newCols.size()) {
                 return true;
             }
-            for (int i = 0; i < oldCols.size(); i++) {
-                Column oldCol = oldCols.get(i);
-                Column newCol = newCols.get(i);
+            Iterator<Column> oldIter = oldCols.iterator();
+            Iterator<Column> newIter = newCols.iterator();
+            while (oldIter.hasNext()) {
+                Column oldCol = oldIter.next();
+                Column newCol = newIter.next();
                 if (!oldCol.equals(newCol) || oldCol.getUniqueId() != newCol.getUniqueId()) {
                     return true;
                 }

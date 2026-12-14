@@ -46,8 +46,10 @@ import org.apache.doris.common.cache.NereidsSortedPartitionsCacheManager;
 import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.doris.FeServiceClient;
 import org.apache.doris.datasource.doris.RemoteDorisExternalCatalog;
 import org.apache.doris.datasource.doris.RemoteDorisExternalDatabase;
+import org.apache.doris.datasource.doris.RemoteDorisExternalTable;
 import org.apache.doris.datasource.doris.RemoteOlapTable;
 import org.apache.doris.job.common.TaskStatus;
 import org.apache.doris.job.extensions.mtmv.MTMVTask;
@@ -117,6 +119,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 class TableCacheInvalidationTest extends TestWithFeService {
     private final RecordingSimpleAggCache aggregates = new RecordingSimpleAggCache();
@@ -1032,6 +1035,103 @@ class TableCacheInvalidationTest extends TestWithFeService {
             Assertions.assertTrue(fourth.isPresent());
             Assertions.assertNotSame(third.get(), fourth.get(),
                     "RemoteOlapTable remote table recreation must invalidate stale sorted partitions");
+        } finally {
+            connectContext.getSessionVariable().cacheSortedPartitionIntervalSecond = originalInterval;
+        }
+    }
+
+    @Test
+    void tableSampleQueriesAreExcludedFromSqlCache() throws Exception {
+        boolean originalEnableSqlCache = connectContext.getSessionVariable().enableSqlCache;
+        connectContext.getSessionVariable().enableSqlCache = true;
+        connectContext.setThreadLocalInfo();
+        try {
+            NereidsPlanner normalPlanner = (NereidsPlanner) getSQLPlanner(
+                    "SELECT SUM(v) FROM cache_replay.target");
+            Assertions.assertTrue(normalPlanner.getStatementContext().getSqlCacheContext()
+                    .map(SqlCacheContext::supportSqlCache).orElse(false),
+                    "ordinary OLAP query should remain eligible for SQL cache");
+
+            NereidsPlanner sampledPlanner = (NereidsPlanner) getSQLPlanner(
+                    "SELECT SUM(v) FROM cache_replay.target TABLESAMPLE(1 ROWS) REPEATABLE 3");
+            Assertions.assertFalse(sampledPlanner.getStatementContext().getSqlCacheContext()
+                    .map(SqlCacheContext::supportSqlCache).orElse(false),
+                    "TABLESAMPLE queries must be excluded from SQL cache");
+        } finally {
+            connectContext.getSessionVariable().enableSqlCache = originalEnableSqlCache;
+        }
+    }
+
+    @Test
+    void remoteDorisExternalTableReusesTopologyGenerationForSortedPartitionsCache() throws Exception {
+        RemoteDorisExternalCatalog remoteCatalog = Mockito.mock(RemoteDorisExternalCatalog.class);
+        RemoteDorisExternalDatabase remoteDb = Mockito.mock(RemoteDorisExternalDatabase.class);
+        FeServiceClient client = Mockito.mock(FeServiceClient.class);
+        Mockito.when(remoteCatalog.getId()).thenReturn(88002L);
+        Mockito.when(remoteCatalog.getName()).thenReturn("remote_doris_gen_ctl");
+        Mockito.when(remoteCatalog.getFeServiceClient()).thenReturn(client);
+        Mockito.doReturn(remoteDb).when(remoteCatalog).getDbOrAnalysisException("cache_replay");
+        Mockito.when(remoteDb.getId()).thenReturn(88003L);
+        Mockito.when(remoteDb.getFullName()).thenReturn("cache_replay");
+        Mockito.when(remoteDb.getRemoteName()).thenReturn("cache_replay");
+        Mockito.when(remoteDb.getCatalog()).thenReturn(remoteCatalog);
+
+        AtomicReference<OlapTable> remoteSource = new AtomicReference<>(target);
+        Mockito.when(client.getOlapTable(Mockito.eq("cache_replay"), Mockito.eq("target"),
+                Mockito.anyLong(), Mockito.anyList(), Mockito.anyList())).thenAnswer(invocation -> {
+                    RemoteOlapTable snapshot = Mockito.spy(RemoteOlapTable.fromOlapTable(remoteSource.get()));
+                    Mockito.doReturn("target").when(snapshot).getName();
+                    Mockito.doNothing().when(snapshot).invalidateBackendsIfNeed();
+                    return snapshot;
+                });
+
+        long localExternalId = 990002L;
+        RemoteDorisExternalTable externalTable = new RemoteDorisExternalTable(
+                localExternalId, "target", "target", remoteCatalog, remoteDb);
+
+        NereidsSortedPartitionsCacheManager sorted = Env.getCurrentEnv().getSortedPartitionsCacheManager();
+        sorted.invalidateAll();
+        int originalInterval = connectContext.getSessionVariable().cacheSortedPartitionIntervalSecond;
+        connectContext.getSessionVariable().cacheSortedPartitionIntervalSecond = 60;
+        connectContext.setThreadLocalInfo();
+        try {
+            OlapTable snap1 = externalTable.getOlapTable();
+            Object gen1 = snap1.getPartitionMetaVersion(null);
+            Assertions.assertInstanceOf(Long.class, gen1,
+                    "RemoteDorisExternalTable refresh must stamp an O(1) Long topology generation");
+            Optional<SortedPartitionRanges<?>> first = sorted.get(snap1, null);
+            Assertions.assertTrue(first.isPresent());
+
+            // Unchanged remote partitions reuse the same O(1) generation and hit the sorted cache.
+            OlapTable snap2 = externalTable.getOlapTable();
+            Assertions.assertEquals(gen1, snap2.getPartitionMetaVersion(null));
+            Optional<SortedPartitionRanges<?>> second = sorted.get(snap2, null);
+            Assertions.assertTrue(second.isPresent());
+            Assertions.assertSame(first.get(), second.get());
+
+            // Remote partition addition allocates a new generation and rebuilds cached ranges.
+            executeNereidsSql("ALTER TABLE cache_replay.target ADD PARTITION p3 VALUES LESS THAN (30)");
+            OlapTable snap3 = externalTable.getOlapTable();
+            Object gen3 = snap3.getPartitionMetaVersion(null);
+            Assertions.assertNotEquals(gen1, gen3);
+            Optional<SortedPartitionRanges<?>> third = sorted.get(snap3, null);
+            Assertions.assertTrue(third.isPresent());
+            Assertions.assertNotSame(first.get(), third.get());
+
+            // Remote table drop+recreate (different remote table ID) allocates a new generation.
+            remoteSource.set(control);
+            OlapTable snap4 = externalTable.getOlapTable();
+            Object gen4 = snap4.getPartitionMetaVersion(null);
+            Assertions.assertNotEquals(gen3, gen4);
+            Optional<SortedPartitionRanges<?>> fourth = sorted.get(snap4, null);
+            Assertions.assertTrue(fourth.isPresent());
+            Assertions.assertNotSame(third.get(), fourth.get());
+
+            // Recreating RemoteDorisExternalTable allocates a globally unique generation that never collides.
+            RemoteDorisExternalTable recreatedExternal = new RemoteDorisExternalTable(
+                    localExternalId, "target", "target", remoteCatalog, remoteDb);
+            OlapTable snap5 = recreatedExternal.getOlapTable();
+            Assertions.assertNotEquals(gen4, snap5.getPartitionMetaVersion(null));
         } finally {
             connectContext.getSessionVariable().cacheSortedPartitionIntervalSecond = originalInterval;
         }
