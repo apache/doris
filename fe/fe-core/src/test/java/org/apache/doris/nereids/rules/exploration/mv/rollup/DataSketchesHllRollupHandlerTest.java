@@ -27,11 +27,14 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.DataSketchesHllU
 import org.apache.doris.nereids.trees.expressions.functions.agg.DataSketchesHllUnionAgg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.HllUnion;
 import org.apache.doris.nereids.trees.expressions.functions.agg.HllUnionAgg;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Crc32;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.HllType;
 import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.VarBinaryType;
 import org.apache.doris.nereids.types.VarcharType;
 
 import com.google.common.collect.ImmutableList;
@@ -144,5 +147,50 @@ class DataSketchesHllRollupHandlerTest {
         DataSketchesHllUnion rolledVarcharUnion = (DataSketchesHllUnion) doRollup(varcharUnion, mvVarcharBase);
         Assertions.assertEquals(StringType.INSTANCE, rolledVarcharUnion.getSignature().argumentsTypes.get(0));
         Assertions.assertEquals(StringType.INSTANCE, rolledVarcharUnion.getDataType());
+    }
+
+    @Test
+    void testRejectsNarrowedVarcharMvSlot() {
+        DataSketchesHllUnion mvNoArg = new DataSketchesHllUnion(SKETCH);
+        DataSketchesHllUnion mvK16Hll8 = new DataSketchesHllUnion(
+                SKETCH, new IntegerLiteral(16), new VarcharLiteral("HLL_8"));
+        SlotReference varcharMvSlot = SlotReference.of("mv_sk", VarcharType.MAX_VARCHAR_TYPE);
+        SlotReference varbinaryMvSlot = SlotReference.of("mv_sk_bin", VarBinaryType.INSTANCE);
+
+        DataSketchesHllUnionAgg aggQuery = new DataSketchesHllUnionAgg(SKETCH, new IntegerLiteral(12));
+        DataSketchesHllUnion unionQuery = new DataSketchesHllUnion(SKETCH, new IntegerLiteral(12));
+        DataSketchesHllUnion sameCallQuery = new DataSketchesHllUnion(
+                SKETCH, new IntegerLiteral(16), new VarcharLiteral("HLL_8"));
+
+        Assertions.assertFalse(DataSketchesHllRollupHandler.INSTANCE.canRollup(
+                aggQuery, aggQuery, Pair.of(mvK16Hll8, varcharMvSlot), ImmutableMap.of(mvK16Hll8, varcharMvSlot)));
+        Assertions.assertFalse(DataSketchesHllRollupHandler.INSTANCE.canRollup(
+                aggQuery, aggQuery, Pair.of(mvNoArg, varcharMvSlot), ImmutableMap.of(mvNoArg, varcharMvSlot)));
+        Assertions.assertFalse(DataSketchesHllRollupHandler.INSTANCE.canRollup(
+                unionQuery, unionQuery, Pair.of(mvK16Hll8, varcharMvSlot),
+                ImmutableMap.of(mvK16Hll8, varcharMvSlot)));
+        Assertions.assertFalse(DirectRollupHandler.INSTANCE.canRollup(
+                sameCallQuery, sameCallQuery, Pair.of(mvK16Hll8, varcharMvSlot),
+                ImmutableMap.of(mvK16Hll8, varcharMvSlot)));
+
+        Assertions.assertTrue(DataSketchesHllRollupHandler.INSTANCE.canRollup(
+                aggQuery, aggQuery, Pair.of(mvK16Hll8, MV_SLOT), ImmutableMap.of(mvK16Hll8, MV_SLOT)));
+        Assertions.assertTrue(DirectRollupHandler.INSTANCE.canRollup(
+                sameCallQuery, sameCallQuery, Pair.of(mvK16Hll8, MV_SLOT),
+                ImmutableMap.of(mvK16Hll8, MV_SLOT)));
+        Assertions.assertTrue(DataSketchesHllRollupHandler.INSTANCE.canRollup(
+                aggQuery, aggQuery, Pair.of(mvK16Hll8, varbinaryMvSlot),
+                ImmutableMap.of(mvK16Hll8, varbinaryMvSlot)));
+        Assertions.assertTrue(DirectRollupHandler.INSTANCE.canRollup(
+                sameCallQuery, sameCallQuery, Pair.of(mvK16Hll8, varbinaryMvSlot),
+                ImmutableMap.of(mvK16Hll8, varbinaryMvSlot)));
+
+        Max wrappedMax = new Max(mvK16Hll8);
+        Assertions.assertFalse(DirectRollupHandler.INSTANCE.canRollup(
+                wrappedMax, wrappedMax, Pair.of(wrappedMax, varcharMvSlot),
+                ImmutableMap.of(wrappedMax, varcharMvSlot)));
+        Assertions.assertTrue(DirectRollupHandler.INSTANCE.canRollup(
+                wrappedMax, wrappedMax, Pair.of(wrappedMax, MV_SLOT),
+                ImmutableMap.of(wrappedMax, MV_SLOT)));
     }
 }

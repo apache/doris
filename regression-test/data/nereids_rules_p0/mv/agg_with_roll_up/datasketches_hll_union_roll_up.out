@@ -73,3 +73,46 @@ sk_union	text	Yes	false	\N	NONE
 2026-11-26T10:00	1	2088	true	11658
 2026-11-26T10:00	2	2088	true	4812
 
+-- !desc_mv_dense_col0 --
+hour_ts	datetime	No	false	\N	NONE
+k	int	No	false	\N	NONE
+min_ts	datetime	No	false	\N	NONE
+sk_union	varchar(65533)	Yes	true	\N	
+
+-- !dense_col0_mv_octet_len --
+1	65533
+2	65533
+
+-- !dense_col0_agg_after --
+2026-11-26T10:00	1	1512362
+2026-11-26T10:00	2	756181
+
+-- !dense_col0_same_call_after --
+2026-11-26T10:00	1	65576
+2026-11-26T10:00	2	65576
+
+-- !dense_col0_direct_after --
+2026-11-26T10:00	2026-11-26T10:01	1	65576
+2026-11-26T10:00	2026-11-26T10:02	1	65576
+2026-11-26T10:00	2026-11-26T10:03	2	65576
+
+-- !dense_col0_wrapped_mv_octet_len --
+1	65533
+2	65533
+
+-- !dense_col0_wrapped_after --
+1	65576
+2	65576
+
+-- !dense_col0_len_after --
+1	65576
+2	65576
+
+-- !dense_col0_max_mv_octet_len --
+11	65533
+22	65533
+
+-- !dense_col0_max_after --
+11	65576
+22	65576
+

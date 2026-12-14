@@ -43,7 +43,8 @@ import javax.annotation.Nullable;
  *
  * <p>MTMV schema note: async MTMVs reject {@code VARBINARY} columns and narrow a column-0
  * {@code STRING} to {@code VARCHAR(65533)}, so MTMVs should use {@code STRING} sketch columns
- * ordered after {@code GROUP BY} key columns (required for dense {@code lg_max_k >= 16} sketches).
+ * ordered after {@code GROUP BY} key columns; narrowed {@code VARCHAR} MV scan slots are
+ * rejected by {@link RollUpTrait#supportsMaterializedSlotType} during MV rewrite.
  */
 public class DataSketchesHllRollupHandler extends AggFunctionRollUpHandler {
 

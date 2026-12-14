@@ -45,6 +45,7 @@ import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.CharType;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
@@ -297,5 +298,15 @@ class DataSketchesHllUnionTest {
         Assertions.assertEquals(new IntegerLiteral(8), rewrittenThreeArgs.child(1));
         Assertions.assertEquals(new VarcharLiteral("HLL_8"), rewrittenThreeArgs.child(2));
         Assertions.assertSame(rewrittenThreeArgs, ((DataSketchesHllUnion) rewrittenThreeArgs).rewriteWhenAnalyze());
+    }
+
+    @Test
+    void testSupportsMaterializedSlotType() {
+        DataSketchesHllUnion fn = new DataSketchesHllUnion(SKETCH, new IntegerLiteral(16), new VarcharLiteral("HLL_8"));
+        Assertions.assertTrue(fn.supportsMaterializedSlotType(StringType.INSTANCE));
+        Assertions.assertTrue(fn.supportsMaterializedSlotType(VarBinaryType.INSTANCE));
+        Assertions.assertFalse(fn.supportsMaterializedSlotType(VarcharType.MAX_VARCHAR_TYPE));
+        Assertions.assertFalse(fn.supportsMaterializedSlotType(VarcharType.createVarcharType(100)));
+        Assertions.assertFalse(fn.supportsMaterializedSlotType(CharType.createCharType(10)));
     }
 }

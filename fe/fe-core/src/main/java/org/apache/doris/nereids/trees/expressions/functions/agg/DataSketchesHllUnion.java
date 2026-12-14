@@ -60,8 +60,9 @@ import java.util.stream.Collectors;
  *
  * <p>MTMV schema note: async MTMVs reject {@code VARBINARY} columns and narrow a column-0
  * {@code STRING} to {@code VARCHAR(65533)}, so MTMV definitions should use {@code STRING} inputs
- * and place {@code GROUP BY} key columns before {@code datasketches_hll_union(...)} when dense
- * {@code lg_max_k >= 16} sketches may exceed 65,533 bytes.
+ * and place {@code GROUP BY} key columns before {@code datasketches_hll_union(...)}. Narrowed
+ * {@code VARCHAR} MV scan slots are rejected during MV rewrite because default refresh sinks can
+ * silently truncate dense sketches.
  */
 public class DataSketchesHllUnion extends NullableAggregateFunction
         implements ExplicitlyCastableSignature, RollUpTrait, NullIgnoringAggregateFunction,
@@ -271,5 +272,12 @@ public class DataSketchesHllUnion extends NullableAggregateFunction
     @Override
     public boolean canRollUp() {
         return true;
+    }
+
+    @Override
+    public boolean supportsMaterializedSlotType(DataType slotDataType) {
+        // Serialized dense sketches can exceed VARCHAR(65533), and BindSink truncates
+        // STRING -> VARCHAR with Substring on insert by default. Require an unbounded slot.
+        return slotDataType.isStringType() || slotDataType.isVarBinaryType();
     }
 }

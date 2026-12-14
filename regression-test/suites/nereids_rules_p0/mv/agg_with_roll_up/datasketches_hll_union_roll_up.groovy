@@ -322,4 +322,183 @@ suite("datasketches_hll_union_roll_up") {
     order_qt_dense_cascade_after "${denseCascadeQuery}"
     mv_rewrite_fail(denseTooHighKQuery, "mv_ds_hll_dense_k16")
     sql "DROP MATERIALIZED VIEW IF EXISTS mv_ds_hll_dense_k16"
+
+    // 7) Column-0 datasketches_hll_union is narrowed to VARCHAR(65533) by MTMV schema derivation.
+    // ASCII-safe (< 0x80) dense lgK=16 HLL_8 sketches (65576 bytes) refresh without strict-mode
+    // errors because BindSink wraps column 0 in Substring(..., 1, 65533), silently truncating the
+    // stored sketch to 65533 bytes. All MV rewrite paths (DataSketchesHllRollupHandler,
+    // DirectRollupHandler, and direct substitution) must reject that lossy scan slot so valid
+    // base-table queries do not read a truncated sketch.
+    // Header (40B little-endian): kxq0=256.0 (all registers=8) or kxq0=128.0 (all registers=9).
+    def denseK16Reg8 = "concat(from_base64('CgEHEAAYAAoAAAAAAAAAAAAAAAAAAHBAAAAAAAAAAAAAAAAAAAAAAA=='), repeat(unhex('08'), 65536))"
+    def denseK16Reg9 = "concat(from_base64('CgEHEAAYAAoAAAAAAAAAAAAAAAAAAGBAAAAAAAAAAAAAAAAAAAAAAA=='), repeat(unhex('09'), 65536))"
+
+    sql "DROP TABLE IF EXISTS ds_hll_mv_dense_col0_events"
+    sql """
+        CREATE TABLE ds_hll_mv_dense_col0_events (
+            event_ts DATETIME NOT NULL,
+            k INT NOT NULL,
+            sk STRING
+        )
+        DUPLICATE KEY(event_ts, k)
+        DISTRIBUTED BY HASH(k) BUCKETS 2
+        PROPERTIES ("replication_num" = "1")
+    """
+    sql """
+        INSERT INTO ds_hll_mv_dense_col0_events VALUES
+            ('2026-11-26 10:01:00', 1, ${denseK16Reg8}),
+            ('2026-11-26 10:02:00', 1, ${denseK16Reg9}),
+            ('2026-11-26 10:03:00', 2, ${denseK16Reg8})
+    """
+    sql """
+        INSERT INTO ds_hll_mv_dense_col0_events
+        SELECT event_ts, k, sk FROM ds_hll_mv_dense_col0_events CROSS JOIN numbers("number" = "20")
+    """
+    sql "analyze table ds_hll_mv_dense_col0_events with sync"
+
+    def mvDenseCol0Sql = """
+        SELECT
+            datasketches_hll_union(sk, 16, 'HLL_8') AS sk_union,
+            date_trunc(event_ts, 'hour') AS hour_ts,
+            date_trunc(event_ts, 'minute') AS min_ts,
+            k
+        FROM ds_hll_mv_dense_col0_events
+        GROUP BY date_trunc(event_ts, 'hour'), date_trunc(event_ts, 'minute'), k
+    """
+    def denseCol0AggQuery = """
+        SELECT
+            date_trunc(event_ts, 'hour') AS hour_ts,
+            k,
+            CAST(ROUND(datasketches_hll_union_agg(sk, 12)) AS BIGINT) AS uv
+        FROM ds_hll_mv_dense_col0_events
+        GROUP BY date_trunc(event_ts, 'hour'), k
+        ORDER BY hour_ts, k
+    """
+    def denseCol0SameCallRollupQuery = """
+        SELECT
+            date_trunc(event_ts, 'hour') AS hour_ts,
+            k,
+            OCTET_LENGTH(datasketches_hll_union(sk, 16, 'HLL_8')) AS u_bytes
+        FROM ds_hll_mv_dense_col0_events
+        GROUP BY date_trunc(event_ts, 'hour'), k
+        ORDER BY hour_ts, k
+    """
+    def denseCol0DirectQuery = """
+        SELECT
+            date_trunc(event_ts, 'hour') AS hour_ts,
+            date_trunc(event_ts, 'minute') AS min_ts,
+            k,
+            OCTET_LENGTH(datasketches_hll_union(sk, 16, 'HLL_8')) AS u_bytes
+        FROM ds_hll_mv_dense_col0_events
+        GROUP BY date_trunc(event_ts, 'hour'), date_trunc(event_ts, 'minute'), k
+        ORDER BY hour_ts, min_ts, k
+    """
+    createMvAndAnalyze("mv_ds_hll_dense_col0_k16", mvDenseCol0Sql)
+    order_qt_desc_mv_dense_col0 "DESC mv_ds_hll_dense_col0_k16"
+    order_qt_dense_col0_mv_octet_len "SELECT k, MAX(OCTET_LENGTH(sk_union)) AS mv_bytes FROM mv_ds_hll_dense_col0_k16 GROUP BY k ORDER BY k"
+    mv_rewrite_fail(denseCol0AggQuery, "mv_ds_hll_dense_col0_k16")
+    order_qt_dense_col0_agg_after "${denseCol0AggQuery}"
+    mv_rewrite_fail(denseCol0SameCallRollupQuery, "mv_ds_hll_dense_col0_k16")
+    order_qt_dense_col0_same_call_after "${denseCol0SameCallRollupQuery}"
+    mv_rewrite_fail(denseCol0DirectQuery, "mv_ds_hll_dense_col0_k16")
+    order_qt_dense_col0_direct_after "${denseCol0DirectQuery}"
+    sql "DROP MATERIALIZED VIEW IF EXISTS mv_ds_hll_dense_col0_k16"
+
+    // 7b) Wrapped expression COALESCE(datasketches_hll_union(...), '') in column 0 is also
+    // narrowed to VARCHAR(65533) and truncated on refresh; same-granularity direct substitution
+    // must reject it, while a non-narrowed INT MV storing OCTET_LENGTH(datasketches_hll_union(...))
+    // can still rewrite safely.
+    def mvDenseCol0WrappedSql = """
+        SELECT
+            COALESCE(datasketches_hll_union(sk, 16, 'HLL_8'), '') AS sk_wrapped,
+            k
+        FROM ds_hll_mv_dense_col0_events
+        GROUP BY k
+    """
+    def denseCol0WrappedQuery = """
+        SELECT
+            k,
+            OCTET_LENGTH(COALESCE(datasketches_hll_union(sk, 16, 'HLL_8'), '')) AS u_bytes
+        FROM ds_hll_mv_dense_col0_events
+        GROUP BY k
+        ORDER BY k
+    """
+    createMvAndAnalyze("mv_ds_hll_dense_col0_wrapped", mvDenseCol0WrappedSql)
+    order_qt_dense_col0_wrapped_mv_octet_len "SELECT k, MAX(OCTET_LENGTH(sk_wrapped)) AS mv_bytes FROM mv_ds_hll_dense_col0_wrapped GROUP BY k ORDER BY k"
+    mv_rewrite_fail(denseCol0WrappedQuery, "mv_ds_hll_dense_col0_wrapped")
+    order_qt_dense_col0_wrapped_after "${denseCol0WrappedQuery}"
+    sql "DROP MATERIALIZED VIEW IF EXISTS mv_ds_hll_dense_col0_wrapped"
+
+    def mvDenseCol0LenSql = """
+        SELECT
+            OCTET_LENGTH(datasketches_hll_union(sk, 16, 'HLL_8')) AS u_bytes,
+            k
+        FROM ds_hll_mv_dense_col0_events
+        GROUP BY k
+    """
+    def denseCol0LenQuery = """
+        SELECT
+            k,
+            OCTET_LENGTH(datasketches_hll_union(sk, 16, 'HLL_8')) AS u_bytes
+        FROM ds_hll_mv_dense_col0_events
+        GROUP BY k
+        ORDER BY k
+    """
+    createMvAndAnalyze("mv_ds_hll_dense_col0_len", mvDenseCol0LenSql)
+    mv_rewrite_success(denseCol0LenQuery, "mv_ds_hll_dense_col0_len")
+    order_qt_dense_col0_len_after "${denseCol0LenQuery}"
+    sql "DROP MATERIALIZED VIEW IF EXISTS mv_ds_hll_dense_col0_len"
+
+    // 7c) Outer RollUpTrait aggregate MAX(datasketches_hll_union(...)) in column 0 is also
+    // narrowed to VARCHAR(65533) and truncated on refresh; descendant check must still run
+    // even though MAX itself implements RollUpTrait.
+    sql "DROP TABLE IF EXISTS ds_hll_mv_dense_col0_dim"
+    sql """
+        CREATE TABLE ds_hll_mv_dense_col0_dim (
+            k INT NOT NULL,
+            grp INT NOT NULL
+        )
+        DUPLICATE KEY(k)
+        DISTRIBUTED BY HASH(k) BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+    """
+    sql "INSERT INTO ds_hll_mv_dense_col0_dim VALUES (1, 11), (2, 22)"
+    sql "analyze table ds_hll_mv_dense_col0_dim with sync"
+
+    def mvDenseCol0MaxSql = """
+        SELECT
+            MAX(s.u) AS sk_max,
+            d.grp AS grp
+        FROM (
+            SELECT
+                k,
+                date_trunc(event_ts, 'minute') AS min_ts,
+                datasketches_hll_union(sk, 16, 'HLL_8') AS u
+            FROM ds_hll_mv_dense_col0_events
+            GROUP BY k, date_trunc(event_ts, 'minute')
+        ) s
+        INNER JOIN ds_hll_mv_dense_col0_dim d ON s.k = d.k
+        GROUP BY d.grp
+    """
+    def denseCol0MaxQuery = """
+        SELECT
+            d.grp,
+            OCTET_LENGTH(MAX(s.u)) AS u_bytes
+        FROM (
+            SELECT
+                k,
+                date_trunc(event_ts, 'minute') AS min_ts,
+                datasketches_hll_union(sk, 16, 'HLL_8') AS u
+            FROM ds_hll_mv_dense_col0_events
+            GROUP BY k, date_trunc(event_ts, 'minute')
+        ) s
+        INNER JOIN ds_hll_mv_dense_col0_dim d ON s.k = d.k
+        GROUP BY d.grp
+        ORDER BY d.grp
+    """
+    createMvAndAnalyze("mv_ds_hll_dense_col0_max", mvDenseCol0MaxSql)
+    order_qt_dense_col0_max_mv_octet_len "SELECT grp, MAX(OCTET_LENGTH(sk_max)) AS mv_bytes FROM mv_ds_hll_dense_col0_max GROUP BY grp ORDER BY grp"
+    mv_rewrite_fail(denseCol0MaxQuery, "mv_ds_hll_dense_col0_max")
+    order_qt_dense_col0_max_after "${denseCol0MaxQuery}"
+    sql "DROP MATERIALIZED VIEW IF EXISTS mv_ds_hll_dense_col0_max"
 }

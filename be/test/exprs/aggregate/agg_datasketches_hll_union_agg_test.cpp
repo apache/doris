@@ -1541,6 +1541,57 @@ TEST_F(AggregateFunctionDataSketchesHllUnionAggTest, testUnionAllEmptySketchesOu
     }
 }
 
+TEST_F(AggregateFunctionDataSketchesHllUnionAggTest,
+       testUnionAllEmptySketchesPartialMergePreservesOptions) {
+    AggregateFunctionSimpleFactory factory;
+    register_aggregate_function_datasketches_HLL_union_agg(factory);
+    int be_version = BeExecVersionManager::get_newest_version();
+
+    DataTypes arg_types = {std::make_shared<DataTypeString>(), std::make_shared<DataTypeInt32>(),
+                           std::make_shared<DataTypeString>()};
+    auto fn = factory.get("datasketches_hll_union", arg_types, nullptr, false, be_version);
+    ASSERT_NE(fn, nullptr);
+
+    Sketch empty_sketch(16, datasketches::HLL_8, true, Data::Alloc());
+    const auto empty_ser = empty_sketch.serialize_compact();
+    auto sk_col = ColumnString::create();
+    sk_col->insert_data(reinterpret_cast<const char*>(empty_ser.data()), empty_ser.size());
+    auto k_col = ColumnInt32::create();
+    k_col->insert_value(9);
+    auto type_col = ColumnString::create();
+    type_col->insert_data("HLL_6", 5);
+    const IColumn* columns[3] = {sk_col.get(), k_col.get(), type_col.get()};
+
+    AggregateDataPtr src_place = arena->aligned_alloc(fn->size_of_data(), fn->align_of_data());
+    fn->create(src_place);
+    fn->add(src_place, columns, 0, *arena);
+
+    auto buf = ColumnString::create();
+    BufferWritable w(*buf);
+    fn->serialize(src_place, w);
+    w.commit();
+
+    AggregateDataPtr restored_place = arena->aligned_alloc(fn->size_of_data(), fn->align_of_data());
+    fn->create(restored_place);
+    BufferReadable r(buf->get_data_at(0));
+    fn->deserialize(restored_place, r, *arena);
+
+    AggregateDataPtr dst_place = arena->aligned_alloc(fn->size_of_data(), fn->align_of_data());
+    fn->create(dst_place);
+    fn->merge(dst_place, restored_place, *arena);
+
+    auto res = ColumnString::create();
+    fn->insert_result_into(dst_place, *res);
+    auto out_sketch = datasketches_hll::deserialize(res->get_data_at(0), "verify");
+    EXPECT_TRUE(out_sketch.is_empty());
+    EXPECT_EQ(out_sketch.get_lg_config_k(), 9);
+    EXPECT_EQ(out_sketch.get_target_type(), datasketches::HLL_6);
+
+    fn->destroy(src_place);
+    fn->destroy(restored_place);
+    fn->destroy(dst_place);
+}
+
 TEST_F(AggregateFunctionDataSketchesHllUnionAggTest, testUnionInvalidTgtTypeThrows) {
     AggregateFunctionSimpleFactory factory;
     register_aggregate_function_datasketches_HLL_union_agg(factory);

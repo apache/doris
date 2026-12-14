@@ -26,11 +26,22 @@ import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.agg.DataSketchesHllUnion;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Length;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.FloatType;
+import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.VarBinaryType;
+import org.apache.doris.nereids.types.VarcharType;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -126,6 +137,122 @@ public class AsyncMaterializationContextTest {
 
         Assertions.assertFalse(context.getShuttledExprToScanExprMapping().getExpressionMapping().containsKey(source));
         Assertions.assertFalse(context.getShuttledExprToScanExprMapping().getExpressionMapping().containsKey(nested));
+    }
+
+    @Test
+    public void testUnsupportedMaterializedSlotTypeExcludedFromMapping() {
+        SlotReference sourceSketch = new SlotReference("sk", StringType.INSTANCE, true);
+        SlotReference sourceKey = new SlotReference("k", IntegerType.INSTANCE, false);
+        DataSketchesHllUnion unionExpr = new DataSketchesHllUnion(
+                sourceSketch, new IntegerLiteral(16), new VarcharLiteral("HLL_8"));
+
+        // Column-0 narrowed VARCHAR(65533) slot is excluded while sibling key slot remains mapped.
+        SlotReference narrowedMvSketch = new SlotReference("mv_sk", VarcharType.MAX_VARCHAR_TYPE, true);
+        SlotReference mvKey = new SlotReference("mv_k", IntegerType.INSTANCE, false);
+        Plan narrowedScan = Mockito.mock(Plan.class);
+        Mockito.doReturn(ImmutableList.of(narrowedMvSketch, mvKey)).when(narrowedScan).getOutput();
+        AsyncMaterializationContext narrowedContext = createMappingContext(
+                ImmutableList.of(unionExpr, sourceKey), narrowedScan);
+        narrowedContext.tryGenerateScanPlan(null);
+        Assertions.assertFalse(
+                narrowedContext.getShuttledExprToScanExprMapping().getExpressionMapping().containsKey(unionExpr));
+        Assertions.assertEquals(ImmutableList.of(mvKey), ImmutableList.copyOf(
+                narrowedContext.getShuttledExprToScanExprMapping().getExpressionMapping().get(sourceKey)));
+
+        // Single-column scalar MV narrowed to VARCHAR(65533) produces an empty map cleanly.
+        Plan scalarNarrowedScan = Mockito.mock(Plan.class);
+        Mockito.doReturn(ImmutableList.of(narrowedMvSketch)).when(scalarNarrowedScan).getOutput();
+        AsyncMaterializationContext scalarContext = createMappingContext(
+                ImmutableList.of(unionExpr), scalarNarrowedScan);
+        scalarContext.tryGenerateScanPlan(null);
+        Assertions.assertTrue(scalarContext.getShuttledExprToScanExprMapping().getExpressionMapping().isEmpty());
+        Assertions.assertEquals(Collections.emptyMap(),
+                scalarContext.getShuttledExprToScanExprMapping().flattenMap().get(0));
+
+        // Non-first STRING and VARBINARY slots stay mapped.
+        SlotReference stringMvSketch = new SlotReference("mv_sk_str", StringType.INSTANCE, true);
+        Plan stringScan = Mockito.mock(Plan.class);
+        Mockito.doReturn(ImmutableList.of(mvKey, stringMvSketch)).when(stringScan).getOutput();
+        AsyncMaterializationContext stringContext = createMappingContext(
+                ImmutableList.of(sourceKey, unionExpr), stringScan);
+        stringContext.tryGenerateScanPlan(null);
+        Assertions.assertEquals(ImmutableList.of(stringMvSketch), ImmutableList.copyOf(
+                stringContext.getShuttledExprToScanExprMapping().getExpressionMapping().get(unionExpr)));
+
+        SlotReference varbinaryMvSketch = new SlotReference("mv_sk_bin", VarBinaryType.INSTANCE, true);
+        Plan varbinaryScan = Mockito.mock(Plan.class);
+        Mockito.doReturn(ImmutableList.of(mvKey, varbinaryMvSketch)).when(varbinaryScan).getOutput();
+        AsyncMaterializationContext varbinaryContext = createMappingContext(
+                ImmutableList.of(sourceKey, unionExpr), varbinaryScan);
+        varbinaryContext.tryGenerateScanPlan(null);
+        Assertions.assertEquals(ImmutableList.of(varbinaryMvSketch), ImmutableList.copyOf(
+                varbinaryContext.getShuttledExprToScanExprMapping().getExpressionMapping().get(unionExpr)));
+    }
+
+    @Test
+    public void testWrappedUnsupportedMaterializedSlotTypeExcludedWhenNarrowed() {
+        SlotReference sourceSketch = new SlotReference("sk", StringType.INSTANCE, true);
+        SlotReference sourceKey = new SlotReference("k", IntegerType.INSTANCE, false);
+        DataSketchesHllUnion unionExpr = new DataSketchesHllUnion(
+                sourceSketch, new IntegerLiteral(16), new VarcharLiteral("HLL_8"));
+        Coalesce wrappedExpr = new Coalesce(unionExpr, new StringLiteral(""));
+        Length lengthExpr = new Length(unionExpr);
+
+        // Wrapped STRING -> narrowed column-0 VARCHAR(65533) is excluded while sibling key stays mapped.
+        SlotReference narrowedMvWrapped = new SlotReference("mv_wrapped", VarcharType.MAX_VARCHAR_TYPE, false);
+        SlotReference mvKey = new SlotReference("mv_k", IntegerType.INSTANCE, false);
+        Plan narrowedScan = Mockito.mock(Plan.class);
+        Mockito.doReturn(ImmutableList.of(narrowedMvWrapped, mvKey)).when(narrowedScan).getOutput();
+        AsyncMaterializationContext narrowedContext = createMappingContext(
+                ImmutableList.of(wrappedExpr, sourceKey), narrowedScan);
+        narrowedContext.tryGenerateScanPlan(null);
+        Assertions.assertFalse(
+                narrowedContext.getShuttledExprToScanExprMapping().getExpressionMapping().containsKey(wrappedExpr));
+        Assertions.assertEquals(ImmutableList.of(mvKey), ImmutableList.copyOf(
+                narrowedContext.getShuttledExprToScanExprMapping().getExpressionMapping().get(sourceKey)));
+
+        // Non-first STRING slot preserves wrapped mapping.
+        SlotReference stringMvWrapped = new SlotReference("mv_wrapped_str", StringType.INSTANCE, false);
+        Plan stringScan = Mockito.mock(Plan.class);
+        Mockito.doReturn(ImmutableList.of(mvKey, stringMvWrapped)).when(stringScan).getOutput();
+        AsyncMaterializationContext stringContext = createMappingContext(
+                ImmutableList.of(sourceKey, wrappedExpr), stringScan);
+        stringContext.tryGenerateScanPlan(null);
+        Assertions.assertEquals(ImmutableList.of(stringMvWrapped), ImmutableList.copyOf(
+                stringContext.getShuttledExprToScanExprMapping().getExpressionMapping().get(wrappedExpr)));
+
+        // Safe scalar reduction (e.g. OCTET_LENGTH(unionExpr) -> INT at column 0) stays mapped.
+        SlotReference intMvLength = new SlotReference("mv_len", IntegerType.INSTANCE, true);
+        Plan lengthScan = Mockito.mock(Plan.class);
+        Mockito.doReturn(ImmutableList.of(intMvLength, mvKey)).when(lengthScan).getOutput();
+        AsyncMaterializationContext lengthContext = createMappingContext(
+                ImmutableList.of(lengthExpr, sourceKey), lengthScan);
+        lengthContext.tryGenerateScanPlan(null);
+        Assertions.assertEquals(ImmutableList.of(intMvLength), ImmutableList.copyOf(
+                lengthContext.getShuttledExprToScanExprMapping().getExpressionMapping().get(lengthExpr)));
+
+        // Outer RollUpTrait aggregate (e.g. MAX(unionExpr)) narrowed at column 0 is still excluded,
+        // while non-first STRING slot stays mapped.
+        Max maxExpr = new Max(unionExpr);
+        SlotReference narrowedMvMax = new SlotReference("mv_max", VarcharType.MAX_VARCHAR_TYPE, true);
+        Plan narrowedMaxScan = Mockito.mock(Plan.class);
+        Mockito.doReturn(ImmutableList.of(narrowedMvMax, mvKey)).when(narrowedMaxScan).getOutput();
+        AsyncMaterializationContext narrowedMaxContext = createMappingContext(
+                ImmutableList.of(maxExpr, sourceKey), narrowedMaxScan);
+        narrowedMaxContext.tryGenerateScanPlan(null);
+        Assertions.assertFalse(
+                narrowedMaxContext.getShuttledExprToScanExprMapping().getExpressionMapping().containsKey(maxExpr));
+        Assertions.assertEquals(ImmutableList.of(mvKey), ImmutableList.copyOf(
+                narrowedMaxContext.getShuttledExprToScanExprMapping().getExpressionMapping().get(sourceKey)));
+
+        SlotReference stringMvMax = new SlotReference("mv_max_str", StringType.INSTANCE, true);
+        Plan stringMaxScan = Mockito.mock(Plan.class);
+        Mockito.doReturn(ImmutableList.of(mvKey, stringMvMax)).when(stringMaxScan).getOutput();
+        AsyncMaterializationContext stringMaxContext = createMappingContext(
+                ImmutableList.of(sourceKey, maxExpr), stringMaxScan);
+        stringMaxContext.tryGenerateScanPlan(null);
+        Assertions.assertEquals(ImmutableList.of(stringMvMax), ImmutableList.copyOf(
+                stringMaxContext.getShuttledExprToScanExprMapping().getExpressionMapping().get(maxExpr)));
     }
 
     private static AsyncMaterializationContext createMappingContext(List<Expression> expressions, Plan scan) {

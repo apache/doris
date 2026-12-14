@@ -19,6 +19,7 @@ package org.apache.doris.nereids.trees.expressions.functions.agg;
 
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.Function;
+import org.apache.doris.nereids.types.DataType;
 
 /**
  * Roll up trait, which identify an function could be rolled up if a function appear in query
@@ -37,4 +38,31 @@ public interface RollUpTrait {
      * Such as Sum can be rolled up directly, but BitmapUnionCount can not
      */
     boolean canRollUp();
+
+    /**
+     * Whether an MV scan slot of {@code slotDataType} preserves the output of this expression
+     * without lossy narrowing (e.g. STRING narrowed to VARCHAR(65533) for MTMV column 0).
+     */
+    default boolean supportsMaterializedSlotType(DataType slotDataType) {
+        return true;
+    }
+
+    /**
+     * Whether an MV scan slot of {@code slotDataType} can losslessly represent
+     * {@code viewExpression}, checking both the root expression and (when the MV slot type
+     * differs from the expression's output type, e.g. STRING narrowed to VARCHAR(65533)) any
+     * {@link RollUpTrait} descendants.
+     */
+    static boolean isMaterializedSlotTypeSupported(Expression viewExpression, DataType slotDataType) {
+        if (viewExpression instanceof RollUpTrait
+                && !((RollUpTrait) viewExpression).supportsMaterializedSlotType(slotDataType)) {
+            return false;
+        }
+        if (!viewExpression.getDataType().equals(slotDataType)
+                && viewExpression.anyMatch(expr -> expr instanceof RollUpTrait
+                        && !((RollUpTrait) expr).supportsMaterializedSlotType(slotDataType))) {
+            return false;
+        }
+        return true;
+    }
 }

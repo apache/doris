@@ -34,6 +34,7 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.agg.RollUpTrait;
 import org.apache.doris.nereids.trees.plans.ObjectId;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
@@ -54,6 +55,7 @@ import com.google.common.collect.Multimap;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -180,8 +182,18 @@ public abstract class MaterializationContext {
                 "materialization output size %s does not match visible scan output size %s",
                 this.planOutputShuttledExpressions.size(), scanPlanOutput.size());
         // generate expression depend on the order of output
-        this.shuttledExprToScanExprMapping = ExpressionMapping.generate(this.planOutputShuttledExpressions,
-                scanPlanOutput);
+        List<Expression> validViewExpressions = new ArrayList<>(this.planOutputShuttledExpressions.size());
+        List<Slot> validScanSlots = new ArrayList<>(scanPlanOutput.size());
+        for (int i = 0; i < this.planOutputShuttledExpressions.size(); i++) {
+            Expression viewExpression = this.planOutputShuttledExpressions.get(i);
+            Slot scanSlot = scanPlanOutput.get(i);
+            if (!RollUpTrait.isMaterializedSlotTypeSupported(viewExpression, scanSlot.getDataType())) {
+                continue;
+            }
+            validViewExpressions.add(viewExpression);
+            validScanSlots.add(scanSlot);
+        }
+        this.shuttledExprToScanExprMapping = ExpressionMapping.generate(validViewExpressions, validScanSlots);
         // This is used by normalize statistics column expression
         Map<Expression, Expression> regeneratedMapping = new HashMap<>();
         List<Slot> originalPlanOutput = originalPlan.getOutput();
