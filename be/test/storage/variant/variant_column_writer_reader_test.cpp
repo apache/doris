@@ -681,6 +681,9 @@ TEST(VariantPathBuilderTest, YearZeroGregorianLeapDayRequiresJsonb) {
     EXPECT_EQ(builder.type()->to_string(*builder.column(), 1), "0000-03-01");
     ASSERT_TRUE(builder.append(values.value_at(2), 2).ok());
     ASSERT_EQ(remove_nullable(builder.type())->get_primitive_type(), TYPE_JSONB);
+    ASSERT_EQ(builder.column()->size(), 3);
+    EXPECT_EQ(builder.type()->to_string(*builder.column(), 0), R"("0000-02-28")");
+    EXPECT_EQ(builder.type()->to_string(*builder.column(), 1), R"("0000-03-01")");
     EXPECT_EQ(builder.type()->to_string(*builder.column(), 2), R"("0000-02-29")");
 }
 
