@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <initializer_list>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -55,6 +56,43 @@ class SchemaUtilTest : public testing::Test {
 public:
     SchemaUtilTest() = default;
     ~SchemaUtilTest() override = default;
+
+protected:
+    // One VARCHAR column and, when index_type is set, its BLOOMFILTER or NGRAM_BF index.
+    struct BloomFilterColumnSpec {
+        int32_t unique_id = 1;
+        std::optional<IndexType> index_type = std::nullopt;
+        std::string index_name = "v1_idx";
+        std::string gram_size = "3";
+        std::string bf_size = "256";
+    };
+
+    static TabletSchemaSPtr make_bloom_filter_schema(const BloomFilterColumnSpec& spec) {
+        auto schema = std::make_shared<TabletSchema>();
+        TabletColumn column;
+        column.set_unique_id(spec.unique_id);
+        column.set_name("v" + std::to_string(spec.unique_id));
+        column.set_type(FieldType::OLAP_FIELD_TYPE_VARCHAR);
+        // Tablet creation marks a column with a BLOOMFILTER or NGRAM_BF index as a BF column.
+        column.set_is_bf_column(spec.index_type.has_value());
+        schema->append_column(column);
+        if (!spec.index_type.has_value()) {
+            return schema;
+        }
+        TabletIndexPB index_pb;
+        index_pb.set_index_id(10000);
+        index_pb.set_index_name(spec.index_name);
+        index_pb.set_index_type(*spec.index_type);
+        index_pb.add_col_unique_id(spec.unique_id);
+        if (*spec.index_type == IndexType::NGRAM_BF) {
+            (*index_pb.mutable_properties())["gram_size"] = spec.gram_size;
+            (*index_pb.mutable_properties())["bf_size"] = spec.bf_size;
+        }
+        TabletIndex index;
+        index.init_from_pb(index_pb);
+        schema->append_index(std::move(index));
+        return schema;
+    }
 };
 
 ColumnString::MutablePtr make_jsonb_column(std::initializer_list<std::string_view> jsons) {
@@ -954,43 +992,62 @@ TEST_F(SchemaUtilTest, TestHasSchemaIndexDiffAnnIndex) {
             variant_util::has_schema_index_diff(without_ann.get(), make_schema("").get(), 0, 0));
 }
 
-// Swapping a BLOOMFILTER index and an NGRAM_BF index on one column keeps its BF flag set, so the NGRAM_BF
-// index itself decides whether the segments must be rewritten.
+// Swapping a BLOOMFILTER index and an NGRAM_BF index on one column keeps its BF flag set, so the stored
+// filter decides whether the segments must be rewritten.
 TEST_F(SchemaUtilTest, TestHasSchemaIndexDiffNgramBfIndex) {
-    auto make_schema = [](IndexType index_type, const std::string& gram_size) {
-        auto schema = std::make_shared<TabletSchema>();
-        TabletColumn column;
-        column.set_unique_id(1);
-        column.set_name("v1");
-        column.set_type(FieldType::OLAP_FIELD_TYPE_VARCHAR);
-        // Tablet creation marks a column with a BLOOMFILTER or NGRAM_BF index as a BF column.
-        column.set_is_bf_column(true);
-        schema->append_column(column);
-        TabletIndexPB index_pb;
-        index_pb.set_index_id(10000);
-        index_pb.set_index_name("v1_idx");
-        index_pb.set_index_type(index_type);
-        index_pb.add_col_unique_id(1);
-        if (index_type == IndexType::NGRAM_BF) {
-            (*index_pb.mutable_properties())["gram_size"] = gram_size;
-            (*index_pb.mutable_properties())["bf_size"] = "256";
-        }
-        TabletIndex index;
-        index.init_from_pb(index_pb);
-        schema->append_index(std::move(index));
-        return schema;
-    };
-    TabletSchemaSPtr bloom_filter = make_schema(IndexType::BLOOMFILTER, "");
-    TabletSchemaSPtr ngram3 = make_schema(IndexType::NGRAM_BF, "3");
-    TabletSchemaSPtr ngram4 = make_schema(IndexType::NGRAM_BF, "4");
+    TabletSchemaSPtr bloom_filter =
+            make_bloom_filter_schema({.index_type = IndexType::BLOOMFILTER});
+    TabletSchemaSPtr ngram3 = make_bloom_filter_schema({.index_type = IndexType::NGRAM_BF});
+    TabletSchemaSPtr ngram4 =
+            make_bloom_filter_schema({.index_type = IndexType::NGRAM_BF, .gram_size = "4"});
 
     EXPECT_TRUE(variant_util::has_schema_index_diff(ngram3.get(), bloom_filter.get(), 0, 0));
     EXPECT_TRUE(variant_util::has_schema_index_diff(bloom_filter.get(), ngram3.get(), 0, 0));
     EXPECT_TRUE(variant_util::has_schema_index_diff(ngram4.get(), ngram3.get(), 0, 0));
+    EXPECT_TRUE(variant_util::has_schema_index_diff(
+            make_bloom_filter_schema({.index_type = IndexType::NGRAM_BF, .bf_size = "512"}).get(),
+            ngram3.get(), 0, 0));
     EXPECT_FALSE(variant_util::has_schema_index_diff(
-            ngram3.get(), make_schema(IndexType::NGRAM_BF, "3").get(), 0, 0));
+            ngram3.get(), make_bloom_filter_schema({.index_type = IndexType::NGRAM_BF}).get(), 0,
+            0));
     EXPECT_FALSE(variant_util::has_schema_index_diff(
-            bloom_filter.get(), make_schema(IndexType::BLOOMFILTER, "").get(), 0, 0));
+            bloom_filter.get(),
+            make_bloom_filter_schema({.index_type = IndexType::BLOOMFILTER}).get(), 0, 0));
+    // An NGRAM_BF index renamed by a light swap and back stores the same filter, so the old segments
+    // can still be linked.
+    EXPECT_FALSE(variant_util::has_schema_index_diff(
+            make_bloom_filter_schema({.index_type = IndexType::NGRAM_BF, .index_name = "v1_ngram1"})
+                    .get(),
+            ngram3.get(), 0, 0));
+}
+
+// A rowset loaded before light index swaps can store another bloom filter than the last loaded rowset,
+// so each rowset is compared with the new schema on its own.
+TEST_F(SchemaUtilTest, TestHasBloomFilterDiff) {
+    TabletSchemaSPtr bloom_filter =
+            make_bloom_filter_schema({.index_type = IndexType::BLOOMFILTER});
+    TabletSchemaSPtr ngram3 = make_bloom_filter_schema({.index_type = IndexType::NGRAM_BF});
+
+    EXPECT_TRUE(variant_util::has_bloom_filter_diff(*bloom_filter, *ngram3));
+    EXPECT_TRUE(variant_util::has_bloom_filter_diff(*ngram3, *bloom_filter));
+    EXPECT_TRUE(variant_util::has_bloom_filter_diff(
+            *make_bloom_filter_schema({.index_type = IndexType::NGRAM_BF, .gram_size = "4"}),
+            *ngram3));
+    EXPECT_FALSE(variant_util::has_bloom_filter_diff(
+            *make_bloom_filter_schema(
+                    {.index_type = IndexType::NGRAM_BF, .index_name = "v1_ngram1"}),
+            *ngram3));
+    EXPECT_FALSE(variant_util::has_bloom_filter_diff(
+            *make_bloom_filter_schema({.index_type = IndexType::BLOOMFILTER}), *bloom_filter));
+    // A rowset loaded before a light ADD INDEX has no bloom filter, which is not a difference.
+    EXPECT_FALSE(variant_util::has_bloom_filter_diff(*bloom_filter, *make_bloom_filter_schema({})));
+    // A column that the new schema dropped is not compared.
+    EXPECT_FALSE(variant_util::has_bloom_filter_diff(*make_bloom_filter_schema({.unique_id = 2}),
+                                                     *ngram3));
+    // Extracted variant subcolumns share unique id -1, so they are not matched by id.
+    EXPECT_FALSE(variant_util::has_bloom_filter_diff(
+            *make_bloom_filter_schema({.unique_id = -1}),
+            *make_bloom_filter_schema({.unique_id = -1, .index_type = IndexType::BLOOMFILTER})));
 }
 
 TEST_F(SchemaUtilTest, TestGetLeastCommonSchema) {

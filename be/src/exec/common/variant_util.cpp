@@ -654,6 +654,33 @@ Status get_least_common_schema(const std::vector<TabletSchemaSPtr>& schemas,
     return Status::OK();
 }
 
+namespace {
+
+// The bloom filter that the segment writer stores for a column. An NGRAM_BF index replaces the plain
+// bloom filter, and only its sizes shape the stored data, so two NGRAM_BF indexes with different names
+// but the same sizes store the same filter.
+struct StoredBloomFilter {
+    bool exists = false;
+    bool is_ngram = false;
+    int32_t gram_size = 0;
+    int32_t gram_bf_size = 0;
+
+    bool operator==(const StoredBloomFilter&) const = default;
+};
+
+StoredBloomFilter stored_bloom_filter(const TabletSchema& schema, const TabletColumn& column) {
+    if (const TabletIndex* ngram = schema.get_ngram_bf_index(column.unique_id());
+        ngram != nullptr) {
+        return {.exists = true,
+                .is_ngram = true,
+                .gram_size = ngram->get_gram_size(),
+                .gram_bf_size = ngram->get_gram_bf_size()};
+    }
+    return {.exists = column.is_bf_column()};
+}
+
+} // namespace
+
 bool has_schema_index_diff(const TabletSchema* new_schema, const TabletSchema* old_schema,
                            int32_t new_col_idx, int32_t old_col_idx) {
     const auto& column_new = new_schema->column(new_col_idx);
@@ -676,18 +703,41 @@ bool has_schema_index_diff(const TabletSchema* new_schema, const TabletSchema* o
         }
     }
 
-    // Linked old segments keep their index data, so a changed ANN or NGRAM_BF index needs a rewrite.
-    // NGRAM_BF is compared on its own because replacing a column's BLOOMFILTER index with an NGRAM_BF
-    // index in one ALTER, or the reverse, keeps is_bf_column set.
-    auto index_changed = [](const TabletIndex* new_index, const TabletIndex* old_index) {
-        if (new_index == nullptr || old_index == nullptr) {
-            return new_index != old_index;
+    // A linked schema change keeps the old segments, which have no file for a newly added ANN index.
+    const TabletIndex* new_ann_index = new_schema->ann_index(column_new);
+    const TabletIndex* old_ann_index = old_schema->ann_index(column_old);
+    if ((new_ann_index == nullptr) != (old_ann_index == nullptr)) {
+        return true;
+    }
+    if (new_ann_index != nullptr && !new_ann_index->is_same_except_id(old_ann_index)) {
+        return true;
+    }
+
+    // Linked old segments also keep their bloom filters. A BLOOMFILTER and an NGRAM_BF index both set
+    // is_bf_column, so replacing one with the other in one ALTER shows up only here.
+    return stored_bloom_filter(*new_schema, column_new) !=
+           stored_bloom_filter(*old_schema, column_old);
+}
+
+bool has_bloom_filter_diff(const TabletSchema& new_schema, const TabletSchema& rowset_schema) {
+    return std::ranges::any_of(rowset_schema.columns(), [&](const TabletColumnPtr& column) {
+        // Extracted variant subcolumns all use unique id -1, so they cannot be matched by id.
+        if (column->unique_id() < 0) {
+            return false;
         }
-        return !new_index->is_same_except_id(old_index);
-    };
-    return index_changed(new_schema->ann_index(column_new), old_schema->ann_index(column_old)) ||
-           index_changed(new_schema->get_ngram_bf_index(column_new.unique_id()),
-                         old_schema->get_ngram_bf_index(column_old.unique_id()));
+        const StoredBloomFilter stored = stored_bloom_filter(rowset_schema, *column);
+        // Data loaded before a light ADD INDEX keeps no bloom filter by design, and a linked
+        // rowset without one reads correctly.
+        if (!stored.exists) {
+            return false;
+        }
+        const int32_t new_col_idx = new_schema.field_index(column->unique_id());
+        // A dropped column is not read after the schema change.
+        if (new_col_idx < 0) {
+            return false;
+        }
+        return stored_bloom_filter(new_schema, new_schema.column(new_col_idx)) != stored;
+    });
 }
 
 MutableColumnPtr create_variant_binary_column() {
