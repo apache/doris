@@ -28,6 +28,9 @@
 #include "exprs/vliteral.h"
 #include "exprs/vmatch_predicate.h"
 #include "exprs/vslot_ref.h"
+#include "runtime/exec_env.h"
+#include "runtime/index_policy/index_policy_mgr.h"
+#include "util/defer_op.h"
 
 namespace doris {
 namespace {
@@ -50,28 +53,59 @@ TExprNode match_digest_node() {
     return node;
 }
 
-TEST(VMatchDigestTest, IncludesAnalyzerSettingsAndChildren) {
+auto make_digest_predicate(const TExprNode& node, const std::string& term = "apple") {
     auto type = std::make_shared<DataTypeString>();
-    auto digest = [&](const TExprNode& node, const std::string& term = "apple") {
-        auto expr = VMatchPredicate::create_shared(node);
-        expr->add_child(VSlotRef::create_shared(0, 0, 1, type, "name"));
-        expr->add_child(VLiteral::create_shared(type, Field::create_field<TYPE_STRING>(term)));
-        return expr->get_digest(42);
-    };
+    auto expr = VMatchPredicate::create_shared(node);
+    expr->add_child(VSlotRef::create_shared(0, 0, 1, type, "name"));
+    expr->add_child(VLiteral::create_shared(type, Field::create_field<TYPE_STRING>(term)));
+    return expr;
+}
 
+TEST(VMatchDigestTest, IncludesAnalyzerSettingsAndChildren) {
     auto node = match_digest_node();
-    const auto original = digest(node);
+    const auto original = make_digest_predicate(node)->get_digest(42);
     EXPECT_NE(0, original);
-    EXPECT_EQ(original, digest(match_digest_node()));
-    EXPECT_NE(original, digest(node, "pear"));
+    EXPECT_EQ(original, make_digest_predicate(match_digest_node())->get_digest(42));
+    EXPECT_NE(original, make_digest_predicate(node, "pear")->get_digest(42));
 
     node.match_predicate.__set_analyzer_name("english");
-    EXPECT_NE(original, digest(node));
+    EXPECT_NE(original, make_digest_predicate(node)->get_digest(42));
 
     // The name alone does not capture case-sensitive matching.
     node = match_digest_node();
     node.match_predicate.__set_parser_lowercase(false);
-    EXPECT_NE(original, digest(node));
+    EXPECT_NE(original, make_digest_predicate(node)->get_digest(42));
+}
+
+TEST(VMatchDigestTest, BindsPolicyAtProviderCreation) {
+    IndexPolicyMgr manager;
+    auto* env = ExecEnv::GetInstance();
+    auto* previous = env->index_policy_mgr();
+    env->_index_policy_mgr = &manager;
+    DEFER(env->_index_policy_mgr = previous);
+
+    TIndexPolicy policy;
+    policy.id = 1;
+    policy.name = "match_digest_policy";
+    policy.type = TIndexPolicyType::ANALYZER;
+    policy.properties["tokenizer"] = "keyword";
+    manager.apply_policy_changes({policy}, {});
+
+    auto node = match_digest_node();
+    node.match_predicate.__set_analyzer_name(policy.name);
+    auto first = make_digest_predicate(node);
+    const auto original = first->get_digest(42);
+    ASSERT_NE(0, original);
+    EXPECT_EQ(original, make_digest_predicate(node)->get_digest(42));
+
+    // Recreating the policy changes the provider while the wire predicate stays identical.
+    policy.id = 2;
+    policy.properties["token_filter"] = "lowercase";
+    manager.apply_policy_changes({policy}, {1});
+    const auto recreated = make_digest_predicate(node)->get_digest(42);
+    EXPECT_NE(0, recreated);
+    EXPECT_NE(original, recreated);
+    EXPECT_EQ(original, first->get_digest(42));
 }
 
 TEST(VMatchDigestTest, PreservesDisabledCacheForVirtualColumn) {
