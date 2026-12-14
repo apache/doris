@@ -26,6 +26,8 @@ import org.apache.doris.thrift.TNodeInfo;
 import org.apache.doris.thrift.TPaloNodesInfo;
 import org.apache.doris.thrift.TPlanNode;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
@@ -38,21 +40,21 @@ import java.util.stream.Collectors;
 public class MaterializationNodeTest {
     @Test
     public void testComputeOnlyGroup() {
-        assertNodes(List.of(backend(101, true, true, true), backend(102, true, true, true)),
-                Set.of(101L, 102L));
+        assertNodes(ImmutableList.of(backend(101, true, true, true), backend(102, true, true, true)),
+                ImmutableSet.of(101L, 102L));
     }
 
     @Test
     public void testMixedGroup() {
-        assertNodes(List.of(backend(101, true, true, true), backend(102, false, true, true),
+        assertNodes(ImmutableList.of(backend(101, true, true, true), backend(102, false, true, true),
                 backend(103, false, true, true), backend(104, true, false, false),
-                backend(105, false, true, false)), Set.of(101L, 102L, 103L));
+                backend(105, false, true, false)), ImmutableSet.of(101L, 102L, 103L));
     }
 
     @Test
     public void testMixOnlyGroup() {
-        assertNodes(List.of(backend(101, false, true, true), backend(102, false, true, true)),
-                Set.of(101L, 102L));
+        assertNodes(ImmutableList.of(backend(101, false, true, true), backend(102, false, true, true)),
+                ImmutableSet.of(101L, 102L));
     }
 
     private static Backend backend(long id, boolean computeNode, boolean alive, boolean queryAvailable) {
@@ -76,11 +78,11 @@ public class MaterializationNodeTest {
             mockedContext.when(ConnectContext::get).thenReturn(context);
             MaterializationNode node = new MaterializationNode(new PlanNodeId(0),
                     new TupleDescriptor(new TupleId(0)), Mockito.mock(PlanNode.class));
-            node.setRowIds(List.of());
-            node.setLazyColumns(List.of());
-            node.setLocations(List.of());
-            node.setColumnIdxsLists(List.of());
-            node.setRowStoreFlags(List.of());
+            node.setRowIds(ImmutableList.of());
+            node.setLazyColumns(ImmutableList.of());
+            node.setLocations(ImmutableList.of());
+            node.setColumnIdxsLists(ImmutableList.of());
+            node.setRowStoreFlags(ImmutableList.of());
 
             TPlanNode thrift = new TPlanNode();
             node.toThrift(thrift);
