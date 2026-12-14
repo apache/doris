@@ -289,9 +289,8 @@ Result<bool> VariantColumnReader::sparse_stats_may_hide_path(const PathInData& p
     const auto may_contain_path = [&](std::string_view key) {
         return key.empty() || key == name || key.starts_with(prefix);
     };
-    // The inline footer filter can also skip an ordinary key such as label_left__D0_ng__right.
-    // Sparse keys cannot establish absence for a materialized path omitted by that filter.
-    if (std::ranges::any_of(_paths_skipped_by_inline_filter, may_contain_path)) {
+    // A materialized leaf omitted from the path metadata is invisible to the sparse key scan.
+    if (std::ranges::any_of(_omitted_materialized_paths, may_contain_path)) {
         return true;
     }
     auto key_options = options;
@@ -1419,6 +1418,11 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
 
         // case 3: doc snapshot column
         if (rel_str.find(DOC_VALUE_COLUMN_PATH) != std::string::npos) {
+            // Only a MAP is a physical snapshot. A TEXT leaf such as
+            // label_Key.__DORIS_VARIANT_DOC_VALUE__b0 still counts for SEARCH on label_Key.
+            if (col.type() != static_cast<int>(FieldType::OLAP_FIELD_TYPE_MAP)) {
+                _omitted_materialized_paths.push_back(rel_str);
+            }
             size_t bucket = rel_str.rfind('b');
             uint32_t bucket_value = static_cast<uint32_t>(std::stoi(rel_str.substr(bucket + 1)));
             std::shared_ptr<ColumnReader> column_reader;
@@ -1440,6 +1444,13 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
             const ColumnMetaPB& child_pb = self_column_pb.children_columns(i);
             bool handled = false;
             RETURN_IF_ERROR(handle_sparse_meta(child_pb, &handled));
+            // V3 embeds paths containing the sparse marker, even ordinary leaves such as
+            // label_Key.__DORIS_VARIANT_SPARSE__. They have no external path index entry.
+            if (!handled && child_pb.has_column_path_info()) {
+                PathInData path;
+                path.from_protobuf(child_pb.column_path_info());
+                _omitted_materialized_paths.push_back(path.copy_pop_front().get_path());
+            }
         }
     }
 
@@ -1489,7 +1500,7 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
         const auto& leaf_path = relative_path.get_path();
         if (contains_nested_group_marker(leaf_path)) {
             if (!_statistics->has_nested_group) {
-                _paths_skipped_by_inline_filter.push_back(leaf_path);
+                _omitted_materialized_paths.push_back(leaf_path);
             }
             VLOG_DEBUG << "Skipping NestedGroup subcolumn: " << leaf_path;
             continue;
