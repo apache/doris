@@ -115,6 +115,20 @@ class NativeGcsOperatorAdcTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void existingSdkAdcIgnoresGlobalHadoopProxy(boolean serialized) {
+        Configuration conf = new Configuration(false);
+        conf.set("google.cloud.auth.type", "APPLICATION_DEFAULT");
+        conf.set("google.cloud.proxy.address", "proxy.example.invalid:8080");
+        try (NativeGcsResolvingFileIO io = resolver(conf, Map.of(), serialized)) {
+            GCSFileIO sdk = Assertions.assertInstanceOf(GCSFileIO.class, delegate(io));
+            GCPProperties properties = new GCPProperties(sdk.properties());
+            Assertions.assertTrue(properties.serviceHost().isEmpty());
+            Assertions.assertEquals("fixture-billing", properties.userProject().orElseThrow());
+        }
+    }
+
     @Test
     void rejectsAnInvalidInheritedDestination() {
         Configuration conf = configuration();
@@ -155,6 +169,28 @@ class NativeGcsOperatorAdcTest {
     void preservesValidatedSdkOverride(String host) {
         try (NativeGcsResolvingFileIO io = resolver(configuration(), Map.of("gcs.service.host", host), false)) {
             Assertions.assertEquals(host, new GCPProperties(delegate(io).properties()).serviceHost().orElseThrow());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void sdkClientReceivesAnAbsoluteHost(boolean scoped) throws ReflectiveOperationException {
+        String bareHost = "storage.europe-west1.rep.googleapis.com";
+        try (NativeGcsResolvingFileIO io = resolver(configuration(),
+                Map.of("gcs.service.host", scoped ? REGIONAL : bareHost), false)) {
+            if (scoped) {
+                io.setCredentials(List.of(StorageCredential.create("gs://fixture-bucket/private/",
+                        Map.of("gcs.service.host", bareHost))));
+            }
+            GCSFileIO sdk = Assertions.assertInstanceOf(GCSFileIO.class, delegate(io));
+            // Inspect the SDK's final per-path options without fetching ambient credentials.
+            Method clientForPath = GCSFileIO.class.getDeclaredMethod("clientForStoragePath", String.class);
+            clientForPath.setAccessible(true);
+            Object storage = clientForPath.invoke(sdk, LOCATION);
+            Method clientProperties = storage.getClass().getDeclaredMethod("gcpProperties");
+            clientProperties.setAccessible(true);
+            GCPProperties properties = (GCPProperties) clientProperties.invoke(storage);
+            Assertions.assertEquals("https://" + bareHost, properties.serviceHost().orElseThrow());
         }
     }
 

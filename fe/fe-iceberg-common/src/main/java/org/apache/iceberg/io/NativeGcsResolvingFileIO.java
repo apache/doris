@@ -233,9 +233,6 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
     }
 
     private void preserveOperatorAdcStorage(Map<String, String> effective) {
-        if (hasSdkIdentity(effective) || !usesOperatorAdc()) {
-            return;
-        }
         Configuration conf = getConf();
         // The SDK's user project is a stream option, so it cannot preserve Hadoop billing for list and delete.
         if (!"DISABLED".equals(conf.getTrimmed("fs.gs.requester.pays.mode", "DISABLED"))) {
@@ -250,19 +247,18 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         // Equal ADC identities do not make client destinations equal. Validate after table/scope overrides.
         String host = effective.get(GCPProperties.GCS_SERVICE_HOST);
         boolean inheritedHost = host == null;
-        String source = host == null ? "fs.gs.storage.root.url" : GCPProperties.GCS_SERVICE_HOST;
-        if (host == null) {
+        String source = inheritedHost ? "fs.gs.storage.root.url" : GCPProperties.GCS_SERVICE_HOST;
+        if (inheritedHost) {
             host = conf.get("fs.gs.storage.root.url", "https://storage.googleapis.com");
         }
         try {
-            String validated = GcsEndpoint.validateEndpoint(host).toString();
-            if (inheritedHost) {
-                host = validated.endsWith("/") ? validated.substring(0, validated.length() - 1) : validated;
+            host = GcsEndpoint.validateEndpoint(host).toString();
+            if (inheritedHost && host.endsWith("/")) {
+                host = host.substring(0, host.length() - 1);
             }
         } catch (IllegalArgumentException invalidEndpoint) {
             throw new IllegalArgumentException("Invalid native GCS endpoint for SDK ADC: " + source);
         }
-        // Preserve explicit SDK values verbatim: the SDK can merge the original scoped map again.
         effective.put(GCPProperties.GCS_SERVICE_HOST, host);
 
         String algorithm = conf.get("fs.gs.encryption.algorithm");
@@ -332,9 +328,19 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
         return scopedIos.computeIfAbsent(prefix, ignored -> {
             // GCSFileIO eagerly parses globals and every credential, including unrelated/overridden expiries.
             // Give its root client the validated effective map, and retain only this scope for SDK refresh.
-            Map<String, String> effective = effectiveProperties(
-                    matching == null ? Collections.emptyMap() : matching.config());
-            preserveOperatorAdcStorage(effective);
+            Map<String, String> scope = matching == null ? Collections.emptyMap() : matching.config();
+            Map<String, String> effective = effectiveProperties(scope);
+            StorageCredential sdkCredential = matching;
+            // Once the SDK route is selected, this identifies only a switch from configured Hadoop ADC.
+            if (hasHadoopGcsConfiguration() && !hasSdkIdentity(effective)) {
+                preserveOperatorAdcStorage(effective);
+                if (scope.containsKey(GCPProperties.GCS_SERVICE_HOST)) {
+                    // Iceberg reapplies these scoped settings, so give it the same validated absolute URL.
+                    Map<String, String> sdkScope = new HashMap<>(scope);
+                    sdkScope.put(GCPProperties.GCS_SERVICE_HOST, effective.get(GCPProperties.GCS_SERVICE_HOST));
+                    sdkCredential = StorageCredential.create(prefix, sdkScope);
+                }
+            }
             // Match SDK authentication selection: only a non-null endpoint enables refresh.
             if (matching != null && effective.containsKey(GCPProperties.GCS_OAUTH2_TOKEN)
                     && effective.get(GCPProperties.GCS_OAUTH2_REFRESH_CREDENTIALS_ENDPOINT) != null
@@ -344,7 +350,7 @@ public class NativeGcsResolvingFileIO extends ResolvingFileIO {
                 return new PrefixAwareGcsFileIO(effective, prefix);
             }
             return (DelegateFileIO) CatalogUtil.loadFileIO(GCS_FILE_IO_IMPL, effective, getConf(),
-                    matching == null ? Collections.emptyList() : Collections.singletonList(matching));
+                    sdkCredential == null ? Collections.emptyList() : Collections.singletonList(sdkCredential));
         });
     }
 
