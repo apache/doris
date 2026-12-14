@@ -118,6 +118,20 @@ public class RuntimeFilterGenerator extends PlanPostProcessor {
         return result;
     }
 
+    /** Prevent an optional filter from making consumers of one CTE wait on each other. */
+    @VisibleForTesting
+    public static void avoidBlockingOnSharedCte(RuntimeFilter filter, CTEId targetCteId) {
+        if (filter.isNonBlocking() || filter.getType() == TRuntimeFilterType.BITMAP
+                || !(filter.getBuilderNode() instanceof AbstractPhysicalJoin)) {
+            return;
+        }
+        // The build side can need data from the same producer before it can publish the filter.
+        if (filter.getBuilderNode().child(1).anyMatch(node -> node instanceof PhysicalCTEConsumer
+                && targetCteId.equals(((PhysicalCTEConsumer) node).getCteId()))) {
+            filter.setNonBlocking(true);
+        }
+    }
+
     /**
      * Push the runtime filters of the consumers of a CTE into its producer, where one filter takes the
      * place of the identical filters of all the consumers. See {@link #selectPushableRuntimeFilters}.
@@ -134,6 +148,7 @@ public class RuntimeFilterGenerator extends PlanPostProcessor {
             for (PhysicalRelation target : rf.getTargetScans()) {
                 if (target instanceof PhysicalCTEConsumer) {
                     PhysicalCTEConsumer consumer = (PhysicalCTEConsumer) target;
+                    avoidBlockingOnSharedCte(rf, consumer.getCteId());
                     cteIdToConsumersWithRF.computeIfAbsent(consumer.getCteId(), key -> Sets.newHashSet()).add(consumer);
                     consumerToRFs.computeIfAbsent(consumer, key -> Sets.newHashSet()).add(rf);
                 }

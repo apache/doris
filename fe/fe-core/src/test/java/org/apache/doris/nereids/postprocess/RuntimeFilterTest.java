@@ -896,6 +896,26 @@ public class RuntimeFilterTest extends SSBTestBase {
         }
     }
 
+    @Test
+    public void testRuntimeFilterDoesNotWaitForSiblingCteConsumer() {
+        int oldType = connectContext.getSessionVariable().getRuntimeFilterType();
+        boolean oldMaterialize = connectContext.getSessionVariable().enableCTEMaterialize;
+        connectContext.getSessionVariable().setRuntimeFilterType(TRuntimeFilterType.IN_OR_BLOOM.getValue());
+        connectContext.getSessionVariable().enableCTEMaterialize = true;
+        try {
+            PhysicalPlan plan = planAfterPostProcess(
+                    "with t as (select lo_partkey as k, lo_quantity as q from lineorder)"
+                            + " select p.k from t p join t b on p.k = b.k where b.q < 5");
+            List<RuntimeFilter> filters = runtimeFiltersOnCteConsumers(plan);
+            Assertions.assertFalse(filters.isEmpty(), plan::treeString);
+            Assertions.assertTrue(filters.stream().allMatch(RuntimeFilter::isNonBlocking),
+                    () -> "Sibling CTE consumers must not wait for these filters: " + filters);
+        } finally {
+            connectContext.getSessionVariable().setRuntimeFilterType(oldType);
+            connectContext.getSessionVariable().enableCTEMaterialize = oldMaterialize;
+        }
+    }
+
     private PhysicalPlan planAfterPostProcess(String sql) {
         PlanChecker checker = PlanChecker.from(connectContext).analyze(sql).rewrite().optimize();
         return new PlanPostProcessors(checker.getCascadesContext()).process(checker.getBestPlanTree());

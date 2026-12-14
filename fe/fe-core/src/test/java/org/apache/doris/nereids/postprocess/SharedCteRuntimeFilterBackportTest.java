@@ -48,6 +48,25 @@ public class SharedCteRuntimeFilterBackportTest {
     private final SlotReference producer = new SlotReference("producer", IntegerType.INSTANCE);
 
     @Test
+    public void testOnlyOptionalFiltersFromSiblingCteConsumersAreNonBlocking() {
+        RuntimeFilter filter = filter(TRuntimeFilterType.MIN_MAX, TMinMaxRuntimeFilterType.MIN_MAX, false);
+        RuntimeFilter bitmap = filter(TRuntimeFilterType.BITMAP, TMinMaxRuntimeFilterType.MIN_MAX, false);
+        PhysicalCTEConsumer build = Mockito.mock(PhysicalCTEConsumer.class);
+        Mockito.when(build.getCteId()).thenReturn(cteId);
+        Mockito.when(build.children()).thenReturn(ImmutableList.of());
+        Mockito.when(build.anyMatch(Mockito.any())).thenCallRealMethod();
+        Mockito.when(filter.getBuilderNode().child(1)).thenReturn(build);
+        Mockito.when(bitmap.getBuilderNode().child(1)).thenReturn(build);
+
+        RuntimeFilterGenerator.avoidBlockingOnSharedCte(filter, new CTEId(2));
+        Assertions.assertFalse(filter.isNonBlocking());
+        RuntimeFilterGenerator.avoidBlockingOnSharedCte(filter, cteId);
+        Assertions.assertTrue(filter.isNonBlocking());
+        RuntimeFilterGenerator.avoidBlockingOnSharedCte(bitmap, cteId);
+        Assertions.assertFalse(bitmap.isNonBlocking());
+    }
+
+    @Test
     public void testMinAndMaxCannotReplaceEachOther() {
         RuntimeFilter min = filter(TRuntimeFilterType.MIN_MAX, TMinMaxRuntimeFilterType.MIN, false);
         RuntimeFilter max = filter(TRuntimeFilterType.MIN_MAX, TMinMaxRuntimeFilterType.MAX, false);
