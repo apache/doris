@@ -33,6 +33,7 @@ import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.SmallIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.PlaceholderId;
@@ -49,6 +50,7 @@ import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.NullType;
 import org.apache.doris.nereids.types.SmallIntType;
 import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.TimeStampNsType;
 import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.types.TinyIntType;
 
@@ -60,6 +62,7 @@ import org.apache.arrow.vector.FieldVector;
 import org.apache.arrow.vector.TimeStampVector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
+import org.apache.arrow.vector.types.TimeUnit;
 import org.apache.arrow.vector.types.Types;
 import org.apache.arrow.vector.types.pojo.ArrowType;
 
@@ -232,16 +235,23 @@ final class FlightSqlParameters {
             case TIMESTAMPSEC:
             case TIMESTAMPMILLI:
             case TIMESTAMPMICRO:
-            case TIMESTAMPNANO:
                 type = DateTimeV2Type.of(6);
+                break;
+            case TIMESTAMPNANO:
+                type = TimeStampNsType.INSTANCE;
                 break;
             case TIMESTAMPSECTZ:
             case TIMESTAMPMILLITZ:
             case TIMESTAMPMICROTZ:
             case TIMESTAMPNANOTZ:
                 // Arrow Java uses TZ vectors even for an empty annotation, which still means wall-clock time.
-                type = ((ArrowType.Timestamp) vector.getField().getType()).getTimezone().isEmpty()
-                        ? DateTimeV2Type.of(6) : TimeStampTzType.of(6);
+                ArrowType.Timestamp fieldType = (ArrowType.Timestamp) vector.getField().getType();
+                if (!fieldType.getTimezone().isEmpty()) {
+                    type = TimeStampTzType.of(6);
+                } else {
+                    type = fieldType.getUnit() == TimeUnit.NANOSECOND
+                            ? TimeStampNsType.INSTANCE : DateTimeV2Type.of(6);
+                }
                 break;
             case DECIMAL:
                 ArrowType.Decimal decimal = (ArrowType.Decimal) vector.getField().getType();
@@ -305,12 +315,16 @@ final class FlightSqlParameters {
                         throw invalid("Unsupported timestamp unit");
                 }
                 long nanos = Math.floorMod(timestamp, units) * (1000000000 / units);
-                if (nanos % 1000 != 0) {
+                // Unzoned nanosecond inputs have a native Doris type. TIMESTAMPTZ remains microsecond precision.
+                if (type != TimeStampNsType.INSTANCE && nanos % 1000 != 0) {
                     throw invalid("Timestamp parameter exceeds microsecond precision");
                 }
                 LocalDateTime time = LocalDateTime.ofEpochSecond(
                         Math.floorDiv(timestamp, units), (int) nanos, ZoneOffset.UTC);
                 checkYear(time.getYear());
+                if (type == TimeStampNsType.INSTANCE) {
+                    return TimeStampNsLiteral.fromJavaDateType(time);
+                }
                 if (type instanceof TimeStampTzType) {
                     // Zoned Arrow timestamps already encode a UTC instant. A DATETIMEV2 literal would
                     // reinterpret these fields in the session timezone when cast to TIMESTAMPTZ.

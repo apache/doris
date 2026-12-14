@@ -1536,12 +1536,6 @@ public class StmtExecutor {
     }
 
     private void forwardToMaster() throws Exception {
-        // COM_QUERY forwarding carries the SQL text but has no field for Flight's typed bindings.
-        if (context.getConnectType() == ConnectContext.ConnectType.ARROW_FLIGHT_SQL
-                && !statementContext.getIdToPlaceholderRealExpr().isEmpty()) {
-            throw new UserException("Flight SQL queries with bound parameters cannot be forwarded; "
-                    + "connect to master FE");
-        }
         masterOpExecutor = new MasterOpExecutor(originStmt, context, redirectStatus, isQuery());
         if (LOG.isDebugEnabled()) {
             LOG.debug("need to transfer to Master. stmt: {}", context.getStmtId());

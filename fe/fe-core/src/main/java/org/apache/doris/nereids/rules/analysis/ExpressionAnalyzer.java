@@ -56,6 +56,7 @@ import org.apache.doris.nereids.trees.expressions.EqualPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.FlightSqlPlaceholder;
 import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.InSubquery;
@@ -218,7 +219,10 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         expr = super.visit(expr, context);
 
         expr = expr.prepareBeforeTypeCoercion();
-        expr.checkLegalityBeforeTypeCoercion();
+        // An unbound Flight parameter carries a type but has no value to validate during Prepare.
+        if (!FlightSqlPlaceholder.hasUnboundValue(expr)) {
+            expr.checkLegalityBeforeTypeCoercion();
+        }
         // this cannot be removed, because some function already construct in parser.
         if (expr instanceof ImplicitCastInputTypes) {
             List<DataType> expectedInputTypes = ((ImplicitCastInputTypes) expr).expectedInputTypes();
@@ -855,9 +859,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                     ExpressionRewriteContext context, Expression left, Expression right) {
         if (ConnectContext.get() != null
                 && (ConnectContext.get().getCommand() == MysqlCommand.COM_STMT_EXECUTE
-                // Flight Prepare needs the comparison column type before Nereids coerces the operands.
-                || (ConnectContext.get().getConnectType() == ConnectContext.ConnectType.ARROW_FLIGHT_SQL
-                && context.cascadesContext.getStatementContext().isPrepareStage()))) {
+                || isFlightPrepare(context))) {
             // Used to replace expression in ShortCircuit plan
             if (cp.right() instanceof Placeholder && left instanceof SlotReference) {
                 PlaceholderId id = ((Placeholder) cp.right()).getPlaceholderId();
@@ -866,6 +868,21 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                 PlaceholderId id = ((Placeholder) cp.left()).getPlaceholderId();
                 context.cascadesContext.getStatementContext().getIdToComparisonSlot().put(id, (SlotReference) right);
             }
+        }
+    }
+
+    private boolean isFlightPrepare(ExpressionRewriteContext context) {
+        return context != null && ConnectContext.get() != null
+                && ConnectContext.get().getConnectType() == ConnectContext.ConnectType.ARROW_FLIGHT_SQL
+                && context.cascadesContext.getStatementContext().isPrepareStage();
+    }
+
+    private void registerFlightPredicateOperand(Expression operand, Expression compared,
+            ExpressionRewriteContext context) {
+        if (operand instanceof Placeholder && compared instanceof SlotReference) {
+            // Record the native comparison type while the placeholder is still distinguishable.
+            context.cascadesContext.getStatementContext().getIdToComparisonSlot().put(
+                    ((Placeholder) operand).getPlaceholderId(), (SlotReference) compared);
         }
     }
 
@@ -945,6 +962,11 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
     public Expression visitInPredicate(InPredicate inPredicate, ExpressionRewriteContext context) {
         List<Expression> rewrittenChildren = inPredicate.children().stream()
                 .map(e -> e.accept(this, context)).collect(Collectors.toList());
+        if (isFlightPrepare(context)) {
+            for (int i = 1; i < rewrittenChildren.size(); i++) {
+                registerFlightPredicateOperand(inPredicate.child(i), rewrittenChildren.get(0), context);
+            }
+        }
         InPredicate newInPredicate = inPredicate.withChildren(rewrittenChildren);
         return TypeCoercionUtils.processInPredicate(newInPredicate);
     }
@@ -954,6 +976,10 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         Expression compareExpr = between.getCompareExpr().accept(this, context);
         Expression lowerBound = between.getLowerBound().accept(this, context);
         Expression upperBound = between.getUpperBound().accept(this, context);
+        if (isFlightPrepare(context)) {
+            registerFlightPredicateOperand(between.getLowerBound(), compareExpr, context);
+            registerFlightPredicateOperand(between.getUpperBound(), compareExpr, context);
+        }
         if (lowerBound.equals(upperBound)) {
             // rewrite `x between a and a` to `x = a`
             return TypeCoercionUtils.processComparisonPredicate(new EqualTo(compareExpr, lowerBound));

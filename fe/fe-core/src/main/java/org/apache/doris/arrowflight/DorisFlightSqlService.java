@@ -56,6 +56,9 @@ public class DorisFlightSqlService {
     @VisibleForTesting
     static final int DEFAULT_TOKEN_ALIVE_TIME_SECOND = 86400;
 
+    // Leave room for IPC framing and schemas above the 1 MiB parameter value limit.
+    private static final int MAX_FLIGHT_INBOUND_MESSAGE_BYTES = 16 * 1024 * 1024;
+
     private final FlightServer flightServer;
     private final FlightSessionsManager flightSessionsManager;
     private volatile boolean running;
@@ -112,6 +115,7 @@ public class DorisFlightSqlService {
         DorisFlightSqlProducer producer = new DorisFlightSqlProducer(
                 Location.forGrpcInsecure(FrontendOptions.getLocalHostAddress(), port), flightSessionsManager);
         flightServer = FlightServer.builder(allocator, Location.forGrpcInsecure("0.0.0.0", port), producer)
+                .maxInboundMessageSize(MAX_FLIGHT_INBOUND_MESSAGE_BYTES)
                 .transportHint(GRPC_BUILDER_CONSUMER, (Consumer<ServerBuilder<?>>) builder ->
                         builder.addStreamTracerFactory(new FlightRemoteIpServerStreamTracer.Factory()))
                 .headerAuthenticator(new FlightBearerTokenAuthenticator(flightSessionsManager,

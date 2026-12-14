@@ -45,10 +45,10 @@ import org.apache.doris.nereids.parser.SqlDialectHelper;
 import org.apache.doris.nereids.rules.rewrite.CTEInline;
 import org.apache.doris.nereids.rules.rewrite.CheckPrivileges;
 import org.apache.doris.nereids.rules.rewrite.PullUpCteAnchor;
+import org.apache.doris.nereids.trees.expressions.FlightSqlPlaceholder;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
-import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.plans.PlaceholderId;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.PrepareCommandPlanner;
@@ -216,11 +216,11 @@ final class FlightSqlQuerySchema {
                 if (preparing) {
                     statementContext.setPrepareStage(true);
                     parameterTypes.putAll(FlightSqlParameters.inferCastTypes(plan));
-                    parameters = new ArrayList<>(parameterCount);
-                    // A typed NULL preserves explicit cast constraints without supplying execution values.
                     for (Placeholder placeholder : placeholders) {
-                        parameters.add(new NullLiteral(parameterTypes.getOrDefault(
-                                placeholder.getPlaceholderId(), NullType.INSTANCE)));
+                        PlaceholderId id = placeholder.getPlaceholderId();
+                        // Prepare knows some types before it knows any values, including whether they are NULL.
+                        statementContext.getIdToPlaceholderRealExpr().put(id,
+                                new FlightSqlPlaceholder(id, parameterTypes.getOrDefault(id, NullType.INSTANCE)));
                     }
                 }
             }

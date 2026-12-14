@@ -100,6 +100,7 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
     // Commands use their session lock; the map monitor also lets teardown drop bindings without waiting.
     private final Map<String, PreparedQuery> preparedQueries = new HashMap<>();
     private long preparedParameterBytes;
+    private PreparedUpload activePreparedUpload;
     private String runningQuery;
     private final List<FlightSqlEndpointsLocation> endpointsLocations = Lists.newArrayList();
     // How many of endpointsLocations were registered before the statement being executed
@@ -401,10 +402,28 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
             PreparedQuery removed = preparedQueries.remove(preparedStatementId);
             if (removed != null) {
                 preparedParameterBytes -= removed.parameterBytes;
+                if (activePreparedUpload != null && activePreparedUpload.prepared == removed) {
+                    activePreparedUpload.cancel(CallStatus.CANCELLED.withDescription("Prepared statement was closed"));
+                }
             }
         }
     }
 
+    public PreparedUpload openPreparedUpload(String id, PreparedQuery prepared) {
+        synchronized (preparedQueries) {
+            requireCurrentBinding(id, prepared, prepared.bindingVersion);
+            // Limit in-flight buffers before reading any batch. The retained-value budget applies after upload.
+            if (activePreparedUpload != null) {
+                throw CallStatus.RESOURCE_EXHAUSTED.withDescription("A parameter upload is already in progress")
+                        .toRuntimeException();
+            }
+            PreparedUpload upload = new PreparedUpload(prepared, beginPreparedBinding(id, prepared));
+            activePreparedUpload = upload;
+            return upload;
+        }
+    }
+
+    @VisibleForTesting
     public long beginPreparedBinding(String id, PreparedQuery prepared) {
         synchronized (preparedQueries) {
             requireCurrentBinding(id, prepared, prepared.bindingVersion);
@@ -558,6 +577,9 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
         synchronized (preparedQueries) {
             preparedQueries.clear();
             preparedParameterBytes = 0;
+            if (activePreparedUpload != null) {
+                activePreparedUpload.cancel(CallStatus.CANCELLED.withDescription("The Flight SQL session was closed"));
+            }
         }
         finalizeDeferredExecutors(taken);
     }
@@ -629,7 +651,73 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
         }
     }
 
-    /** The body of a command run by {@link #runCommand}. */
+    /** A session upload owns its admission until the DoPut acknowledgement closes the stream. */
+    public final class PreparedUpload implements AutoCloseable {
+        private final PreparedQuery prepared;
+        private final long version;
+        private Thread reader;
+        private CallStatus failure;
+
+        private PreparedUpload(PreparedQuery prepared, long version) {
+            this.prepared = prepared;
+            this.version = version;
+        }
+
+        public int parameterCount() {
+            return prepared.getParameterSchema().getFields().size();
+        }
+
+        public PreparedQuery prepared() {
+            return prepared;
+        }
+
+        public long version() {
+            return version;
+        }
+
+        public synchronized void startReading() {
+            if (failure != null) {
+                throw failure.toRuntimeException();
+            }
+            reader = Thread.currentThread();
+        }
+
+        public synchronized void finishReading() {
+            reader = null;
+            if (failure != null) {
+                // Consume our wakeup before returning this worker to Arrow's executor.
+                Thread.interrupted();
+                throw failure.toRuntimeException();
+            }
+        }
+
+        public synchronized void timeOut() {
+            if (reader != null) {
+                cancel(CallStatus.TIMED_OUT.withDescription("Prepared parameter upload timed out"));
+            }
+        }
+
+        private synchronized void cancel(CallStatus reason) {
+            if (failure == null) {
+                failure = reason;
+                if (reader != null) {
+                    // Arrow's server-side next() waits on an interruptible queue. The RPC worker
+                    // closes the stream with its acknowledgement after that read unwinds.
+                    reader.interrupt();
+                }
+            }
+        }
+
+        @Override
+        public void close() {
+            synchronized (preparedQueries) {
+                if (activePreparedUpload == this) {
+                    activePreparedUpload = null;
+                }
+            }
+        }
+    }
+
     /**
      * A prepared statement of the session: its SQL, the namespace it was prepared in, and the result
      * schema advertised by Prepare. Parameterized queries also track the schema analyzed with
@@ -687,6 +775,7 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
         }
     }
 
+    /** The body of a command run by {@link #runCommand}. */
     @FunctionalInterface
     public interface SessionAction<E extends Exception> {
         void run() throws E;

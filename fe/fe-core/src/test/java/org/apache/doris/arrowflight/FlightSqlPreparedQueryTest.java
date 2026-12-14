@@ -20,21 +20,22 @@ package org.apache.doris.arrowflight;
 import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.PreparedQuery;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.PreparedUpload;
 import org.apache.doris.arrowflight.sessions.FlightSessionsManager;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
-import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateTimeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.TimeStampNsLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.TimeStampNsType;
 import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.qe.ConnectContext;
-import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.VariableMgr;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -65,6 +66,7 @@ import org.apache.arrow.vector.DecimalVector;
 import org.apache.arrow.vector.Float8Vector;
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.TimeStampMicroVector;
+import org.apache.arrow.vector.TimeStampNanoVector;
 import org.apache.arrow.vector.TimeStampVector;
 import org.apache.arrow.vector.VarBinaryVector;
 import org.apache.arrow.vector.VarCharVector;
@@ -76,8 +78,6 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
-import java.lang.reflect.InvocationTargetException;
-import java.lang.reflect.Method;
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.sql.Connection;
@@ -86,8 +86,10 @@ import java.sql.PreparedStatement;
 import java.sql.Types;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 public class FlightSqlPreparedQueryTest extends TestWithFeService {
@@ -187,6 +189,95 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
             Assertions.assertEquals(Types.BIGINT, statement.getParameterMetaData().getParameterType(1));
             Assertions.assertEquals(Types.BIGINT, statement.getParameterMetaData().getParameterType(2));
             Assertions.assertEquals(Types.BIGINT, statement.getMetaData().getColumnType(1));
+        }
+    }
+
+    @Test
+    public void jdbcPrepareInfersInAndBetweenParameterTypes() throws Exception {
+        Class.forName("org.apache.arrow.driver.jdbc.ArrowFlightJdbcDriver");
+        try (Connection connection = DriverManager.getConnection("jdbc:arrow-flight-sql://127.0.0.1:"
+                + server.getPort() + "?useEncryption=false", "fixture", "fixture")) {
+            for (String predicate : List.of("number IN (?, ?)", "number BETWEEN ? AND ?")) {
+                try (PreparedStatement statement = connection.prepareStatement(
+                        "SELECT number FROM numbers(\"number\"=\"10\") WHERE " + predicate)) {
+                    Assertions.assertEquals(Types.BIGINT, statement.getParameterMetaData().getParameterType(1));
+                    Assertions.assertEquals(Types.BIGINT, statement.getParameterMetaData().getParameterType(2));
+                }
+            }
+        }
+    }
+
+    @Test
+    public void valueDependentFunctionValidatesTheUploadedValue() throws Exception {
+        for (String argument : List.of("?", "CAST(? AS INT)")) {
+            CommandPreparedStatementQuery command = prepare("SELECT SHA2('abc', " + argument + ") AS digest");
+            try (VectorSchemaRoot root = VectorSchemaRoot.of(new IntVector("bits", allocator))) {
+                IntVector bits = (IntVector) root.getVector(0);
+                bits.setSafe(0, 255);
+                root.setRowCount(1);
+                FlightRuntimeException invalid = Assertions.assertThrows(
+                        FlightRuntimeException.class, () -> bind(command, root));
+                Assertions.assertEquals(FlightStatusCode.INVALID_ARGUMENT, invalid.status().code());
+                bits.setSafe(0, 256);
+                bind(command, root);
+                Assertions.assertEquals(new ArrowType.Utf8(), schema(command).getFields().get(0).getType());
+            }
+        }
+    }
+
+    @Test
+    public void canBindWhenTheResultSchemaRequiresExecution() throws Exception {
+        CommandPreparedStatementQuery command = prepare("SELECT CAST(? AS BIGINT) AS n, NULL AS marker");
+        try (VectorSchemaRoot root = VectorSchemaRoot.of(new BigIntVector("n", allocator))) {
+            ((BigIntVector) root.getVector(0)).setSafe(0, 39);
+            root.setRowCount(1);
+            bind(command, root);
+            FlightRuntimeException unavailable = Assertions.assertThrows(
+                    FlightRuntimeException.class, () -> schema(command));
+            Assertions.assertEquals(FlightStatusCode.UNIMPLEMENTED, unavailable.status().code());
+            Assertions.assertEquals(39L, flightContext.getPreparedQuery(id(command)).getParameters().get(0).getValue());
+        }
+    }
+
+    @Test
+    public void boundHandlesExpireWhenOnlyTheParameterTypeChanges() throws Exception {
+        createDatabase("flight_parameter_metadata");
+        String view = "flight_parameter_metadata.binding_input";
+        createView("CREATE VIEW " + view + " AS SELECT CAST(1 AS BIGINT) AS x");
+        String query = "SELECT 1 AS v FROM " + view + " WHERE x = ?";
+        CommandPreparedStatementQuery forSchema = prepare(query);
+        CommandPreparedStatementQuery forExecution = prepare(query);
+        try (VectorSchemaRoot root = VectorSchemaRoot.of(new BigIntVector("x", allocator))) {
+            ((BigIntVector) root.getVector(0)).setSafe(0, 1);
+            root.setRowCount(1);
+            bind(forSchema, root);
+            bind(forExecution, root);
+        }
+        dropView("DROP VIEW " + view);
+        createView("CREATE VIEW " + view + " AS SELECT CAST(1 AS DOUBLE) AS x");
+        FlightRuntimeException schemaFailure = Assertions.assertThrows(
+                FlightRuntimeException.class, () -> schema(forSchema));
+        Assertions.assertEquals(FlightStatusCode.NOT_FOUND, schemaFailure.status().code());
+        FlightRuntimeException executionFailure = Assertions.assertThrows(FlightRuntimeException.class,
+                () -> client.getInfo(FlightDescriptor.command(Any.pack(forExecution).toByteArray())));
+        Assertions.assertEquals(FlightStatusCode.NOT_FOUND, executionFailure.status().code());
+    }
+
+    @Test
+    public void bindsUnzonedNanosecondTimestampsAtAdvertisedPrecision() throws Exception {
+        CommandPreparedStatementQuery command = prepare("SELECT CAST(? AS TIMESTAMP_NS) AS n");
+        try (VectorSchemaRoot root = VectorSchemaRoot.of(new TimeStampNanoVector("n", allocator))) {
+            TimeStampNanoVector nanos = (TimeStampNanoVector) root.getVector(0);
+            for (long value : new long[] {-1, 1}) {
+                nanos.setSafe(0, value);
+                root.setRowCount(1);
+                bind(command, root);
+                Assertions.assertEquals(new ArrowType.Timestamp(org.apache.arrow.vector.types.TimeUnit.NANOSECOND,
+                        null), schema(command).getFields().get(0).getType());
+                String expected = value < 0 ? "1969-12-31 23:59:59.999999999" : "1970-01-01 00:00:00.000000001";
+                Assertions.assertEquals(expected, flightContext.getPreparedQuery(id(command))
+                        .getParameters().get(0).getStringValue());
+            }
         }
     }
 
@@ -425,28 +516,6 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
     }
 
     @Test
-    public void rejectsForwardingInsteadOfLosingTypedBindings() throws Exception {
-        flightContext.setThreadLocalInfo();
-        LogicalPlanAdapter statement = (LogicalPlanAdapter) new NereidsParser()
-                .parseSQL("SELECT ?", flightContext.getSessionVariable()).get(0);
-        try {
-            FlightSqlParameters.bind(statement.getStatementContext(), Arrays.asList(
-                    new BigIntLiteral(7)));
-            StmtExecutor executor = new StmtExecutor(flightContext, statement);
-            Method forward = StmtExecutor.class
-                    .getDeclaredMethod("forwardToMaster");
-            forward.setAccessible(true);
-            InvocationTargetException failure = Assertions.assertThrows(
-                    InvocationTargetException.class, () -> forward.invoke(executor));
-            Assertions.assertTrue(failure.getCause().getMessage().contains("connect to master FE"));
-        } finally {
-            statement.getStatementContext().close();
-            statement.getStatementContext().closeConnectorStatementScope();
-            connectContext.setThreadLocalInfo();
-        }
-    }
-
-    @Test
     public void preservesDecimalAndTemporalPrecision() {
         try (DecimalVector decimal =
                 new DecimalVector("decimal", allocator, 20, 6);
@@ -484,13 +553,17 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
                         Literal literal = FlightSqlParameters.convert(root).get(0);
                         Assertions.assertEquals(zone != null && !zone.isEmpty(), literal instanceof TimestampTzLiteral);
                         Assertions.assertEquals(java.time.LocalDateTime.of(1970, 1, 1, 0, 0)
-                                .plusNanos(value * nanosPerUnit), ((DateTimeLiteral) literal).toJavaDateType());
+                                .plusNanos(value * nanosPerUnit), literal instanceof TimeStampNsLiteral
+                                ? ((TimeStampNsLiteral) literal).toJavaDateType()
+                                : ((DateTimeLiteral) literal).toJavaDateType());
                     }
                     vector.setNull(0);
                     Literal literal = FlightSqlParameters.convert(root).get(0);
                     Assertions.assertTrue(literal instanceof NullLiteral);
-                    Assertions.assertEquals(zone != null && !zone.isEmpty()
-                            ? TimeStampTzType.of(6) : DateTimeV2Type.of(6), literal.getDataType());
+                    boolean zoned = zone != null && !zone.isEmpty();
+                    Assertions.assertEquals(zoned ? TimeStampTzType.of(6)
+                            : (unit == org.apache.arrow.vector.types.TimeUnit.NANOSECOND
+                                    ? TimeStampNsType.INSTANCE : DateTimeV2Type.of(6)), literal.getDataType());
                 }
             }
         }
@@ -622,6 +695,62 @@ public class FlightSqlPreparedQueryTest extends TestWithFeService {
         } finally {
             executor.shutdownNow();
             protocol.getChannel().close();
+        }
+    }
+
+    @Test
+    public void uploadAdmissionIsPerSessionAndIsReleasedOnClose() throws Exception {
+        FlightProtocolAdapter protocol = FlightProtocolAdapter.of(ConnectContext.forFlight("admission-peer"));
+        try {
+            PreparedQuery first = registerBinding(protocol, "first");
+            PreparedQuery second = registerBinding(protocol, "second");
+            try (PreparedUpload upload = protocol.openPreparedUpload("first", first)) {
+                Assertions.assertEquals(1, upload.parameterCount());
+                FlightRuntimeException rejected = Assertions.assertThrows(FlightRuntimeException.class,
+                        () -> protocol.openPreparedUpload("second", second));
+                Assertions.assertEquals(FlightStatusCode.RESOURCE_EXHAUSTED, rejected.status().code());
+            }
+            try (PreparedUpload upload = protocol.openPreparedUpload("second", second)) {
+                Assertions.assertSame(second, upload.prepared());
+            }
+        } finally {
+            protocol.tearDown();
+            protocol.getChannel().close();
+        }
+    }
+
+    @Test
+    public void sessionCloseAndDeadlineSignalTheRegisteredReader() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            for (FlightStatusCode expected : List.of(FlightStatusCode.CANCELLED, FlightStatusCode.TIMED_OUT)) {
+                FlightProtocolAdapter protocol = FlightProtocolAdapter.of(ConnectContext.forFlight("reader-peer"));
+                try (PreparedUpload upload = protocol.openPreparedUpload("p", registerBinding(protocol, "p"))) {
+                    CountDownLatch ready = new CountDownLatch(1);
+                    CountDownLatch pending = new CountDownLatch(1);
+                    Future<FlightStatusCode> status = executor.submit(() -> {
+                        upload.startReading();
+                        ready.countDown();
+                        Assertions.assertThrows(InterruptedException.class, () -> pending.await(5, TimeUnit.SECONDS));
+                        FlightRuntimeException cancellation = Assertions.assertThrows(
+                                FlightRuntimeException.class, upload::finishReading);
+                        Assertions.assertFalse(Thread.currentThread().isInterrupted());
+                        return cancellation.status().code();
+                    });
+                    Assertions.assertTrue(ready.await(5, TimeUnit.SECONDS));
+                    if (expected == FlightStatusCode.CANCELLED) {
+                        protocol.tearDown();
+                    } else {
+                        upload.timeOut();
+                    }
+                    Assertions.assertEquals(expected, status.get(5, TimeUnit.SECONDS));
+                } finally {
+                    protocol.tearDown();
+                    protocol.getChannel().close();
+                }
+            }
+        } finally {
+            executor.shutdownNow();
         }
     }
 

@@ -26,7 +26,9 @@ import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.flight.sql.FlightSql
 import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.memory.RootAllocator
 import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.vector.BigIntVector
 import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.vector.Float8Vector
+import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.vector.IntVector
 import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.vector.TimeStampMicroTZVector
+import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.vector.TimeStampNanoVector
 import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.vector.VarCharVector
 import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.vector.VectorSchemaRoot
 
@@ -40,79 +42,91 @@ suite("test_prepared_query_parameters", "arrow_flight_sql") {
     Class.forName("org.apache.arrow.driver.jdbc.ArrowFlightJdbcDriver")
     def jdbcUrl = "jdbc:arrow-flight-sql://${config.get('extArrowFlightSqlHost')}:" +
             "${config.get('extArrowFlightSqlPort')}?useEncryption=false"
-    def tableName = "${context.dbName}.flight_prepared_parameter_rows"
-    sql "DROP TABLE IF EXISTS ${tableName}"
-    sql """CREATE TABLE ${tableName} (id BIGINT NOT NULL, label VARCHAR(32) NULL)
+    sql "DROP TABLE IF EXISTS ${context.dbName}.flight_prepared_parameter_rows"
+    sql """CREATE TABLE ${context.dbName}.flight_prepared_parameter_rows (id BIGINT NOT NULL, label VARCHAR(32) NULL)
             DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')"""
-    try {
-        sql "INSERT INTO ${tableName} VALUES (1, 'one'), (2, 'two'), (3, NULL), (4, 'four')"
-        DriverManager.getConnection(jdbcUrl, config.get("extArrowFlightSqlUser"),
-                config.get("extArrowFlightSqlPassword")).withCloseable { connection ->
-            // Exercise JDBC's schema-driven binder and query classifier, not only direct vector uploads.
-            connection.prepareStatement("SELECT CAST(? AS BIGINT) AS value").withCloseable { statement ->
-                assertEquals(1, statement.getMetaData().getColumnCount())
-                assertEquals(Types.BIGINT, statement.getParameterMetaData().getParameterType(1))
-                [42L, -7L, Long.MAX_VALUE].each { value ->
-                    statement.setLong(1, value)
-                    assertTrue(statement.execute())
-                    statement.getResultSet().withCloseable { result ->
-                        assertTrue(result.next())
-                        assertEquals(value, result.getLong(1))
-                        assertTrue(!result.next())
-                    }
-                }
-                statement.setNull(1, Types.BIGINT)
-                statement.executeQuery().withCloseable { result ->
+    sql """INSERT INTO ${context.dbName}.flight_prepared_parameter_rows
+            VALUES (1, 'one'), (2, 'two'), (3, NULL), (4, 'four')"""
+    DriverManager.getConnection(jdbcUrl, config.get("extArrowFlightSqlUser"),
+            config.get("extArrowFlightSqlPassword")).withCloseable { connection ->
+        // Exercise JDBC's schema-driven binder and query classifier, not only direct vector uploads.
+        connection.prepareStatement("SELECT CAST(? AS BIGINT) AS value").withCloseable { statement ->
+            assertEquals(1, statement.getMetaData().getColumnCount())
+            assertEquals(Types.BIGINT, statement.getParameterMetaData().getParameterType(1))
+            [42L, -7L, Long.MAX_VALUE].each { value ->
+                statement.setLong(1, value)
+                assertTrue(statement.execute())
+                statement.getResultSet().withCloseable { result ->
                     assertTrue(result.next())
-                    assertEquals(null, result.getObject(1))
+                    assertEquals(value, result.getLong(1))
                     assertTrue(!result.next())
                 }
             }
-            connection.prepareStatement("SELECT CAST(? AS BIGINT), CAST(? AS STRING), CAST(? AS DOUBLE)")
-                    .withCloseable { statement ->
-                statement.setLong(1, 17L)
-                statement.setString(2, "quoted ' ? 中文")
-                statement.setDouble(3, 2.5d)
+            statement.setNull(1, Types.BIGINT)
+            statement.executeQuery().withCloseable { result ->
+                assertTrue(result.next())
+                assertEquals(null, result.getObject(1))
+                assertTrue(!result.next())
+            }
+        }
+        connection.prepareStatement("SELECT CAST(? AS BIGINT), CAST(? AS STRING), CAST(? AS DOUBLE)")
+                .withCloseable { statement ->
+            statement.setLong(1, 17L)
+            statement.setString(2, "quoted ' ? 中文")
+            statement.setDouble(3, 2.5d)
+            statement.executeQuery().withCloseable { result ->
+                assertTrue(result.next())
+                assertEquals(17L, result.getLong(1))
+                assertEquals("quoted ' ? 中文", result.getString(2))
+                assertEquals(2.5d, result.getDouble(3))
+                assertTrue(!result.next())
+            }
+        }
+        connection.prepareStatement('SELECT number FROM numbers("number"="10") '
+                + 'WHERE number >= ? AND ? > number ORDER BY number').withCloseable { statement ->
+            [[2L, 5L], [6L, 9L]].each { bounds ->
+                statement.setLong(1, bounds[0])
+                statement.setLong(2, bounds[1])
                 statement.executeQuery().withCloseable { result ->
-                    assertTrue(result.next())
-                    assertEquals(17L, result.getLong(1))
-                    assertEquals("quoted ' ? 中文", result.getString(2))
-                    assertEquals(2.5d, result.getDouble(3))
-                    assertTrue(!result.next())
-                }
-            }
-            connection.prepareStatement('SELECT number FROM numbers("number"="10") '
-                    + 'WHERE number >= ? AND ? > number ORDER BY number').withCloseable { statement ->
-                [[2L, 5L], [6L, 9L]].each { bounds ->
-                    statement.setLong(1, bounds[0])
-                    statement.setLong(2, bounds[1])
-                    statement.executeQuery().withCloseable { result ->
-                        def rows = []
-                        while (result.next()) {
-                            rows.add(result.getLong(1))
-                        }
-                        assertEquals((bounds[0]..<bounds[1]).toList(), rows)
+                    def rows = []
+                    while (result.next()) {
+                        rows.add(result.getLong(1))
                     }
-                }
-            }
-            connection.prepareStatement("SELECT label FROM ${tableName} WHERE id >= ? AND id < ? ORDER BY id")
-                    .withCloseable { statement ->
-                assertEquals(Types.BIGINT, statement.getParameterMetaData().getParameterType(1))
-                [[1L, 3L, ["one", "two"]], [3L, 5L, [null, "four"]]].each { bounds ->
-                    statement.setLong(1, bounds[0])
-                    statement.setLong(2, bounds[1])
-                    statement.executeQuery().withCloseable { result ->
-                        def labels = []
-                        while (result.next()) {
-                            labels.add(result.getString(1))
-                        }
-                        assertEquals(bounds[2], labels)
-                    }
+                    assertEquals((bounds[0]..<bounds[1]).toList(), rows)
                 }
             }
         }
-    } finally {
-        sql "DROP TABLE IF EXISTS ${tableName}"
+        ["number IN (?, ?)": [2L, 5L], "number BETWEEN ? AND ?": [2L, 3L, 4L, 5L]].each {
+                predicate, expected ->
+            connection.prepareStatement('SELECT number FROM numbers("number"="10") WHERE '
+                    + predicate + ' ORDER BY number').withCloseable { statement ->
+                statement.setLong(1, 2L)
+                statement.setLong(2, 5L)
+                statement.executeQuery().withCloseable { result ->
+                    def rows = []
+                    while (result.next()) {
+                        rows.add(result.getLong(1))
+                    }
+                    assertEquals(expected, rows)
+                }
+            }
+        }
+        connection.prepareStatement("SELECT label FROM ${context.dbName}.flight_prepared_parameter_rows "
+                + "WHERE id >= ? AND id < ? ORDER BY id")
+                .withCloseable { statement ->
+            assertEquals(Types.BIGINT, statement.getParameterMetaData().getParameterType(1))
+            [[1L, 3L, ["one", "two"]], [3L, 5L, [null, "four"]]].each { bounds ->
+                statement.setLong(1, bounds[0])
+                statement.setLong(2, bounds[1])
+                statement.executeQuery().withCloseable { result ->
+                    def labels = []
+                    while (result.next()) {
+                        labels.add(result.getString(1))
+                    }
+                    assertEquals(bounds[2], labels)
+                }
+            }
+        }
     }
     new RootAllocator().withCloseable { allocator ->
         FlightClient.builder(allocator, location).build().withCloseable { flight ->
@@ -178,6 +192,43 @@ suite("test_prepared_query_parameters", "arrow_flight_sql") {
                         root.setRowCount(1)
                         prepared.setParameters(root)
                         assertEquals([["21"]], fetch(prepared.execute(options)))
+                    }
+                } finally {
+                    prepared.close(options)
+                }
+                prepared = client.prepare("SELECT CAST(? AS BIGINT) AS n, NULL AS marker", options)
+                try {
+                    VectorSchemaRoot.of(new BigIntVector("n", allocator)).withCloseable { root ->
+                        root.getVector(0).setSafe(0, 39L)
+                        root.setRowCount(1)
+                        prepared.setParameters(root)
+                        assertEquals([["39", null]], fetch(prepared.execute(options)))
+                    }
+                } finally {
+                    prepared.close(options)
+                }
+                prepared = client.prepare("SELECT CAST(CAST(? AS TIMESTAMP_NS) AS STRING)", options)
+                try {
+                    VectorSchemaRoot.of(new TimeStampNanoVector("n", allocator)).withCloseable { root ->
+                        prepared.setParameters(root)
+                        [[-1L, "1969-12-31 23:59:59.999999999"],
+                                [1L, "1970-01-01 00:00:00.000000001"]].each { value ->
+                            root.getVector(0).setSafe(0, value[0])
+                            root.setRowCount(1)
+                            assertEquals([[value[1]]], fetch(prepared.execute(options)))
+                        }
+                    }
+                } finally {
+                    prepared.close(options)
+                }
+                prepared = client.prepare("SELECT SHA2('abc', CAST(? AS INT))", options)
+                try {
+                    VectorSchemaRoot.of(new IntVector("bits", allocator)).withCloseable { root ->
+                        root.getVector(0).setSafe(0, 256)
+                        root.setRowCount(1)
+                        prepared.setParameters(root)
+                        assertEquals([["ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"]],
+                                fetch(prepared.execute(options)))
                     }
                 } finally {
                     prepared.close(options)

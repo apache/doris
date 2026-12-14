@@ -37,6 +37,7 @@ import org.apache.doris.nereids.trees.expressions.ComparisonPredicate;
 import org.apache.doris.nereids.trees.expressions.Divide;
 import org.apache.doris.nereids.trees.expressions.EqualPredicate;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.FlightSqlPlaceholder;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.IntegralDivide;
 import org.apache.doris.nereids.trees.expressions.Mod;
@@ -924,8 +925,10 @@ public class TypeCoercionUtils {
                 }
             }
         }
-        // check
-        boundFunction.checkLegalityBeforeTypeCoercion();
+        // Constant-value checks run when DoPut binds real literals. Function lookup still runs at Prepare.
+        if (!FlightSqlPlaceholder.hasUnboundValue(boundFunction)) {
+            boundFunction.checkLegalityBeforeTypeCoercion();
+        }
         if (boundFunction instanceof CreateMap && boundFunction.arity() == 0) {
             return new MapLiteral();
         }
