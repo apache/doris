@@ -86,11 +86,12 @@ VMatchPredicate::VMatchPredicate(const TExprNode& node) : VExpr(node) {
     _analyzer_ctx->analyzer_name = resolved.provider_name;
     _analyzer_ctx->parser_type = resolved.parser_type;
 
+    int64_t policy_id = 0;
     if (_analyzer_ctx->requires_analysis()) {
         std::string bound_name;
         std::string legacy_name;
         _analyzer_provider = inverted_index::InvertedIndexAnalyzer::create_analyzer_provider(
-                &config, &bound_name, &legacy_name);
+                &config, &bound_name, &legacy_name, &policy_id);
         _analyzer = _analyzer_provider->get_analyzer();
         if (!legacy_name.empty() && legacy_name != bound_name) {
             _analyzer_ctx->legacy_analyzer_key =
@@ -124,6 +125,10 @@ VMatchPredicate::VMatchPredicate(const TExprNode& node) : VExpr(node) {
         // An incomplete key could let one analyzer prune another's matches.
         LOG(WARNING) << "Cannot serialize MATCH predicate, condition cache disabled: " << st;
         _match_predicate_key.clear();
+    } else if (policy_id != 0) {
+        // A light index change can leave old segments in place across a same-name policy
+        // recreation. Use the ID captured with the provider, not a second lookup by name.
+        _match_predicate_key.append(reinterpret_cast<const char*>(&policy_id), sizeof(policy_id));
     }
 }
 
