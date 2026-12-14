@@ -79,6 +79,10 @@ message(STATUS "Build target arch is ${CMAKE_BUILD_TARGET_ARCH}")
 # Set dirs
 set(BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
 set(BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}")
+# Keep debug paths valid when ccache reuses an object from another checkout.
+get_filename_component(DORIS_SOURCE_ROOT "${BASE_DIR}" DIRECTORY)
+add_compile_options("-ffile-prefix-map=${DORIS_SOURCE_ROOT}=.")
+
 if (NOT DEFINED ENV{DORIS_BRANCH})
     set(THIRDPARTY_DIR "$ENV{DORIS_THIRDPARTY}/installed")
 else()
