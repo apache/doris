@@ -38,14 +38,12 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.PartitionType;
-import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.SchemaTable;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.TableKeyMeta;
 import org.apache.doris.catalog.TableProperty;
-import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.View;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.BaseTableStream;
@@ -76,8 +74,6 @@ import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.metacache.MetaCacheEntryStats;
-import org.apache.doris.datasource.mvcc.MvccSnapshot;
-import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenMetadata;
@@ -2262,8 +2258,7 @@ public class MetadataGenerator {
             TableType tableType = table.getType();
             switch (tableType) {
                 case PLUGIN_EXTERNAL_TABLE:
-                    dataBatch = partitionValuesMetadataResultForPluginTable((PluginDrivenExternalTable) table,
-                            params.getColumnsName());
+                    dataBatch = partitionValuesMetadataResultForPluginTable((PluginDrivenExternalTable) table, params);
                     break;
                 default:
                     return errorResult("not support table type " + tableType.name());
@@ -2278,89 +2273,19 @@ public class MetadataGenerator {
         }
     }
 
-    // A flipped hms table (and paimon/iceberg) is a PluginDrivenExternalTable, not an HMSExternalTable; the
-    // partition values come from the connector's listPartitions via the generic SPI, then feed the same row
-    // builder as the HMS path (identical typed-TCell rendering, including the canonical NULL partition name -> NULL).
-    private static List<TRow> partitionValuesMetadataResultForPluginTable(PluginDrivenExternalTable tbl,
-            List<String> colNames) throws AnalysisException {
-        Optional<MvccSnapshot> snapshot = MvccUtil.getSnapshotFromContext(tbl);
-        Map<String, List<String>> valuesMap = tbl.getNameToPartitionValues(snapshot);
-        return partitionValuesRows(tbl.getPartitionColumns(snapshot), colNames, valuesMap, tbl.getName());
-    }
-
-    private static List<TRow> partitionValuesRows(List<Column> partitionCols, List<String> colNames,
-            Map<String, List<String>> valuesMap, String tableName) throws AnalysisException {
-        List<Integer> colIdxs = Lists.newArrayList();
-        List<Type> types = Lists.newArrayList();
-        for (String colName : colNames) {
-            for (int i = 0; i < partitionCols.size(); ++i) {
-                if (partitionCols.get(i).getName().equalsIgnoreCase(colName)) {
-                    colIdxs.add(i);
-                    types.add(partitionCols.get(i).getType());
-                }
-            }
-        }
-        if (colIdxs.size() != colNames.size()) {
-            throw new AnalysisException(
-                    "column " + colNames + " does not match partition columns of table " + tableName);
-        }
-
+    private static List<TRow> partitionValuesMetadataResultForPluginTable(PluginDrivenExternalTable table,
+            TMetadataTableRequestParams params) {
+        Pair<List<Column>, Map<String, List<String>>> partitions = table.getPartitionValues();
+        List<PartitionValueProjection> projected = PartitionValueProjection.bind(params, partitions.first);
         List<TRow> dataBatch = Lists.newArrayList();
-        for (Map.Entry<String, List<String>> entry : valuesMap.entrySet()) {
-            TRow trow = new TRow();
-            List<String> values = entry.getValue();
-            if (values.size() != partitionCols.size()) {
-                continue;
+        for (List<String> values : partitions.second.values()) {
+            TRow row = new TRow();
+            for (PartitionValueProjection column : projected) {
+                String value = values.get(column.index);
+                row.addToColumnValue(column.encode(ConnectorPartitionValues.NULL_PARTITION_NAME.equals(value)
+                        ? null : value));
             }
-
-            for (int i = 0; i < colIdxs.size(); ++i) {
-                int idx = colIdxs.get(i);
-                String partitionValue = values.get(idx);
-                if (partitionValue == null || partitionValue.equals(ConnectorPartitionValues.NULL_PARTITION_NAME)) {
-                    trow.addToColumnValue(new TCell().setIsNull(true));
-                } else {
-                    Type type = types.get(i);
-                    switch (type.getPrimitiveType()) {
-                        case BOOLEAN:
-                            trow.addToColumnValue(new TCell().setBoolVal(Boolean.valueOf(partitionValue)));
-                            break;
-                        case TINYINT:
-                        case SMALLINT:
-                        case INT:
-                            trow.addToColumnValue(new TCell().setIntVal(Integer.valueOf(partitionValue)));
-                            break;
-                        case BIGINT:
-                            trow.addToColumnValue(new TCell().setLongVal(Long.valueOf(partitionValue)));
-                            break;
-                        case FLOAT:
-                            trow.addToColumnValue(new TCell().setDoubleVal(Float.valueOf(partitionValue)));
-                            break;
-                        case DOUBLE:
-                            trow.addToColumnValue(new TCell().setDoubleVal(Double.valueOf(partitionValue)));
-                            break;
-                        case VARCHAR:
-                        case CHAR:
-                        case STRING:
-                            trow.addToColumnValue(new TCell().setStringVal(partitionValue));
-                            break;
-                        case DATE:
-                        case DATEV2:
-                            trow.addToColumnValue(
-                                    new TCell().setLongVal(TimeUtils.convertStringToDateV2(partitionValue)));
-                            break;
-                        case DATETIME:
-                        case DATETIMEV2:
-                            trow.addToColumnValue(
-                                    new TCell().setLongVal(TimeUtils.convertStringToDateTimeV2(partitionValue,
-                                            ((ScalarType) type).getScalarScale())));
-                            break;
-                        default:
-                            throw new AnalysisException(
-                                    "Unsupported partition column type for $partitions sys table " + type);
-                    }
-                }
-            }
-            dataBatch.add(trow);
+            dataBatch.add(row);
         }
         return dataBatch;
     }

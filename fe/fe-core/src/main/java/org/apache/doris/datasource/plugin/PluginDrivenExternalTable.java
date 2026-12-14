@@ -26,6 +26,7 @@ import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.connector.spi.Connector;
@@ -1653,36 +1654,24 @@ public class PluginDrivenExternalTable extends ExternalTable {
     }
 
     /**
-     * Partition display-name -> per-column partition values (in partition-column order), sourced from the
-     * connector's {@code listPartitions} in one round-trip (no FE-side partition-value cache, per the
-     * cutover's connector-owned caching). Values are extracted by the cached remote names; a value absent
-     * from the connector's raw map is left {@code null} (the partition_values() TVF renders it as SQL NULL,
-     * mirroring the legacy HMS {@code HivePartitionValues.getNameToPartitionValues()}). Empty for a
-     * non-partitioned table or an unresolved handle. Partition order preserved via a {@link LinkedHashMap}.
-     *
-     * <p>Deliberately separate from {@link #getNameToPartitionItems} (not a shared helper) so that live
-     * path stays byte- and cost-identical for paimon/iceberg — a shared name-keyed map would collapse the
-     * pathological duplicate-partition-name case that the parallel-list build there tolerates.
+     * Read the partition_values() schema and values from one connector handle. A second schema
+     * lookup by name could return a replacement table after the partitions have been listed.
      */
-    public Map<String, List<String>> getNameToPartitionValues(Optional<MvccSnapshot> snapshot) {
-        if (getPartitionColumns(snapshot).isEmpty()) {
-            return Collections.emptyMap();
-        }
-        List<String> remoteNames = getSchemaCacheValue(snapshot)
-                .map(value -> ((PluginDrivenSchemaCacheValue) value).getPartitionColumnRemoteNames())
-                .orElse(Collections.emptyList());
-
+    public Pair<List<Column>, Map<String, List<String>>> getPartitionValues() {
+        makeSureInitialized();
         PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
         Connector connector = pluginCatalog.getConnector();
         ConnectorSession session = pluginCatalog.buildConnectorSession();
         ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
         MetadataRead read = observeConnectorMetadata(session, metadata);
-        Optional<ConnectorTableHandle> handleOpt = resolveConnectorTableHandle(session, metadata);
-        if (!handleOpt.isPresent()) {
-            return Collections.emptyMap();
-        }
+        ConnectorTableHandle handle = resolveConnectorTableHandle(session, metadata)
+                .orElseThrow(() -> new IllegalStateException("Table not found: " + getName()));
+        ConnectorTableSchema schema = read.execute(() -> metadata.getTableSchema(session, handle));
+        PluginDrivenSchemaCacheValue view = toSchemaCacheValue(
+                metadata, session, getRemoteDbName(), getRemoteName(), schema);
+        List<String> remoteNames = view.getPartitionColumnRemoteNames();
         List<ConnectorPartitionInfo> partitions =
-                read.execute(() -> metadata.listPartitions(session, handleOpt.get(), Optional.empty()));
+                read.execute(() -> metadata.listPartitions(session, handle, Optional.empty()));
         Map<String, List<String>> nameToValues = Maps.newLinkedHashMap();
         for (ConnectorPartitionInfo partition : partitions) {
             List<String> values = new ArrayList<>(remoteNames.size());
@@ -1691,7 +1680,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
             }
             nameToValues.put(partition.getPartitionName(), values);
         }
-        return nameToValues;
+        return Pair.of(view.getPartitionColumns(), nameToValues);
     }
 
     @Override
