@@ -205,8 +205,9 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     protected ConcurrentHashMap<Long, Partition> idToPartition = new ConcurrentHashMap<>();
     // partitionTopologyVersion increments on every formal partition id set change (used by prepared short-circuit
     // point query cache, sorted partition range cache, and partition-level SQL cache once data advances).
-    // sqlCacheTopologyVersion increments on every formal partition change except adding a brand-new empty partition,
-    // so drop/recover/replace/truncate invalidate partition-level SQL cache immediately even before onTableChanged.
+    // sqlCacheTopologyVersion increments on every formal partition change except adding a brand-new empty partition
+    // in native mode, so drop/recover/replace/truncate (and cloud formal adds) invalidate partition-level SQL cache
+    // immediately even before onTableChanged.
     private transient AtomicLong partitionTopologyVersion = new AtomicLong(0L);
     private transient AtomicLong sqlCacheTopologyVersion = new AtomicLong(0L);
     private transient volatile long partitionTopologyUpdateTimeMs = System.currentTimeMillis();
@@ -1438,12 +1439,21 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         }
     }
 
-    /** Add a brand-new empty formal partition without immediately invalidating partition-level SQL cache. */
+    /**
+     * Add a brand-new empty formal partition.
+     * In native mode, preserve partition-level SQL cache by advancing only partitionTopologyVersion;
+     * in cloud mode, also advance sqlCacheTopologyVersion because partition commit retries and
+     * BE-direct loads can leave the cached table version stale.
+     */
     public void addEmptyPartition(Partition partition) {
         Partition previousPartition = idToPartition.put(partition.getId(), partition);
         nameToPartition.put(partition.getName(), partition);
         if (previousPartition == null) {
-            bumpPartitionTopologyVersionOnly();
+            if (Config.isCloudMode()) {
+                bumpPartitionTopologyVersion();
+            } else {
+                bumpPartitionTopologyVersionOnly();
+            }
         }
     }
 

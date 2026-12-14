@@ -1923,6 +1923,13 @@ public class InternalCatalog implements CatalogIf<Database> {
                     editLogWritten = true;
                     if (isTempPartition) {
                         olapTable.addTempPartition(partition);
+                    } else if (Config.isCloudMode()) {
+                        // Cloud partition commit retries can succeed without returning table_version, and a
+                        // BE-direct Stream Load can commit into the new partition before its async version
+                        // report reaches the leader. Bump sqlCacheTopologyVersion and evict derived caches
+                        // as cloud replay already does.
+                        olapTable.addPartition(partition);
+                        Env.getCurrentEnv().onTableChanged(olapTable, Env.ALL_DERIVED_CACHES);
                     } else {
                         olapTable.addEmptyPartition(partition);
                         Env.getCurrentEnv().onTableChanged(olapTable, Env.PARTITION_TOPOLOGY_CACHES);

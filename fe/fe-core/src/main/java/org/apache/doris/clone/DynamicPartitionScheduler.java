@@ -943,7 +943,9 @@ public class DynamicPartitionScheduler extends MasterDaemon {
                         if (isTempPartition) {
                             olapTable.addTempPartition(toAddPartition);
                         } else {
-                            olapTable.addEmptyPartition(toAddPartition);
+                            // Cloud-only batch path: advance sqlCacheTopologyVersion immediately
+                            // like cloud live/replay single-partition adds.
+                            olapTable.addPartition(toAddPartition);
                             formalPartitionAdded = true;
                         }
 
@@ -962,7 +964,7 @@ public class DynamicPartitionScheduler extends MasterDaemon {
                 }
             } finally {
                 if (formalPartitionAdded) {
-                    Env.getCurrentEnv().onTableChanged(olapTable, Env.PARTITION_TOPOLOGY_CACHES);
+                    Env.getCurrentEnv().onTableChanged(olapTable, Env.ALL_DERIVED_CACHES);
                 }
             }
             LOG.info("finish write edit log to add partitions in batch, "

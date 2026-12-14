@@ -55,7 +55,10 @@ import org.apache.doris.job.common.TaskStatus;
 import org.apache.doris.job.extensions.mtmv.MTMVTask;
 import org.apache.doris.journal.JournalEntity;
 import org.apache.doris.mtmv.MTMVAlterOpType;
+import org.apache.doris.mtmv.MTMVCache;
 import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
+import org.apache.doris.mtmv.MTMVRefreshPartitionSnapshot;
+import org.apache.doris.mtmv.MTMVRefreshSnapshot;
 import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mtmv.MTMVRelationManager;
 import org.apache.doris.mtmv.MTMVService;
@@ -903,6 +906,26 @@ class TableCacheInvalidationTest extends TestWithFeService {
     }
 
     @Test
+    void cloudLiveAddPartitionInvalidatesSqlAndAggregateCaches() throws Exception {
+        warmBothTables();
+        OlapTableSqlCacheVersion cachedVersion = new OlapTableSqlCacheVersion(target, target.getVisibleVersion());
+        long p1Id = target.getPartition("p1").getId();
+        cachedVersion.addScan(target, ImmutableMap.of(p1Id, target.getPartition(p1Id).getVisibleVersion()));
+        Assertions.assertTrue(cachedVersion.isUsable());
+
+        String originalCloudId = Config.cloud_unique_id;
+        Config.cloud_unique_id = "test_cloud_unique_id";
+        try {
+            executeNereidsSql("ALTER TABLE cache_replay.target ADD PARTITION p3_cloud_live VALUES LESS THAN (30)");
+        } finally {
+            Config.cloud_unique_id = originalCloudId;
+        }
+        assertTargetInvalidated();
+        Assertions.assertFalse(cachedVersion.matches(target, target.getVisibleVersion()),
+                "cloud leader live ADD PARTITION must reject cached SQL versions even at unchanged table version");
+    }
+
+    @Test
     void sortedPartitionsLoadRejectsStaleSnapshotAfterConcurrentPartitionAdd() throws Exception {
         OlapTable spyTable = Mockito.spy(target);
         AtomicBoolean injected = new AtomicBoolean(false);
@@ -1240,6 +1263,74 @@ class TableCacheInvalidationTest extends TestWithFeService {
         replay(OperationType.OP_ALTER_MTMV, ivmIncr);
         Assertions.assertNull(sql.getSqlCaches().getIfPresent("mv"),
                 "replay IVM INCREMENTAL ADD_TASK must invalidate SQL cache");
+    }
+
+    @Test
+    void failedMtmvTaskChangingSnapshotCoverageInvalidatesOwnRewriteCache() throws Exception {
+        // Ensure target is non-empty so PRUNE_EMPTY_PARTITION does not collapse the MV filter into EmptyRelation.
+        target.getPartition("p1").updateVisibleVersionAndTime(2L, System.currentTimeMillis());
+        createMvByNereids("CREATE MATERIALIZED VIEW cache_replay.coverage_mv "
+                + "BUILD DEFERRED REFRESH COMPLETE ON MANUAL "
+                + "DISTRIBUTED BY RANDOM BUCKETS 1 "
+                + "PROPERTIES ('replication_num' = '1') "
+                + "AS SELECT id, v FROM cache_replay.target WHERE v = 1");
+        MTMV mv = (MTMV) database.getTableOrMetaException("coverage_mv");
+        String partitionName = mv.getPartitionNames().iterator().next();
+        NereidsSqlCacheManager sql = Env.getCurrentEnv().getSqlCacheManager();
+
+        // Transition INIT -> NORMAL without populating refreshSnapshot so full coverage is false.
+        AlterMTMV initToNormal = buildMtmvTaskAlter(mv, TaskStatus.SUCCESS, MTMVTask.MTMVTaskRefreshMode.NOT_REFRESH);
+        Env.getCurrentEnv().getAlterInstance().processAlterMTMV(initToNormal, false);
+        Assertions.assertEquals(MTMVState.NORMAL, mv.getStatus().getState());
+
+        // Caching while coverage is incomplete strips output predicates.
+        MTMVCache stripped = mv.getOrGenerateCache(connectContext);
+        Assertions.assertTrue(stripped.getOutputPredicates().isEmpty(),
+                "cache built without full snapshot coverage must strip output predicates");
+
+        // Failed task that leaves coverage incomplete preserves both SQL cache and own rewrite cache.
+        warmSql("coverage_mv", mv);
+        AlterMTMV failedNoChange = buildMtmvTaskAlter(mv, TaskStatus.FAILED, null, IvmRefreshMethod.INCREMENTAL);
+        Env.getCurrentEnv().getAlterInstance().processAlterMTMV(failedNoChange, false);
+        Assertions.assertNotNull(sql.getSqlCaches().getIfPresent("coverage_mv"),
+                "failed ADD_TASK without state change must preserve SQL cache");
+        Assertions.assertSame(stripped, mv.getOrGenerateCache(connectContext),
+                "failed ADD_TASK without coverage change must preserve own rewrite cache on master");
+        replay(OperationType.OP_ALTER_MTMV, failedNoChange);
+        Assertions.assertNotNull(sql.getSqlCaches().getIfPresent("coverage_mv"));
+        Assertions.assertSame(stripped, mv.getOrGenerateCache(connectContext),
+                "failed ADD_TASK without coverage change must preserve own rewrite cache on replay");
+
+        // Failed task on master that completes snapshot coverage must invalidate own rewrite cache
+        // so output predicates are restored, while still preserving SQL cache.
+        AlterMTMV failedCompletesCoverage = buildMtmvTaskAlter(
+                mv, TaskStatus.FAILED, null, IvmRefreshMethod.INCREMENTAL);
+        failedCompletesCoverage.setPartitionSnapshots(
+                ImmutableMap.of(partitionName, new MTMVRefreshPartitionSnapshot()));
+        Env.getCurrentEnv().getAlterInstance().processAlterMTMV(failedCompletesCoverage, false);
+        Assertions.assertNotNull(sql.getSqlCaches().getIfPresent("coverage_mv"),
+                "failed ADD_TASK completing coverage must still preserve SQL cache");
+        MTMVCache restoredMaster = mv.getOrGenerateCache(connectContext);
+        Assertions.assertNotSame(stripped, restoredMaster,
+                "failed ADD_TASK completing coverage must invalidate own rewrite cache on master");
+        Assertions.assertFalse(restoredMaster.getOutputPredicates().isEmpty(),
+                "rebuilt rewrite cache after coverage completion must restore output predicates on master");
+
+        // Same scenario on follower replay: cache stripped plan while coverage is incomplete,
+        // then replay the failed task that merges the missing partition snapshot.
+        mv.setRefreshSnapshot(new MTMVRefreshSnapshot());
+        mv.invalidateRewriteCache();
+        MTMVCache strippedForReplay = mv.getOrGenerateCache(connectContext);
+        Assertions.assertTrue(strippedForReplay.getOutputPredicates().isEmpty());
+        warmSql("coverage_mv", mv);
+        replay(OperationType.OP_ALTER_MTMV, failedCompletesCoverage);
+        Assertions.assertNotNull(sql.getSqlCaches().getIfPresent("coverage_mv"),
+                "replayed failed ADD_TASK completing coverage must still preserve SQL cache");
+        MTMVCache restoredReplay = mv.getOrGenerateCache(connectContext);
+        Assertions.assertNotSame(strippedForReplay, restoredReplay,
+                "replayed failed ADD_TASK completing coverage must invalidate own rewrite cache");
+        Assertions.assertFalse(restoredReplay.getOutputPredicates().isEmpty(),
+                "rebuilt rewrite cache after replayed coverage completion must restore output predicates");
     }
 
     @Test

@@ -117,6 +117,20 @@ class OlapTableSqlCacheVersionTest {
     }
 
     @Test
+    void testCloudAddEmptyPartitionInvalidatesImmediately() throws Exception {
+        try (MockedStatic<Config> config = Mockito.mockStatic(Config.class)) {
+            config.when(Config::isCloudMode).thenReturn(true);
+            OlapTable table = Mockito.spy(table());
+            Mockito.doReturn(2L).when(table).getVisibleVersion();
+            OlapTableSqlCacheVersion cached = snapshot(table);
+            // In cloud mode, adding a formal partition must fence SQL cache immediately even when
+            // table_version stays unchanged (e.g., commit retry omitted table_version).
+            table.addEmptyPartition(partition(table, 30, 1));
+            Assertions.assertFalse(cached.matches(table, 2));
+        }
+    }
+
+    @Test
     void testConcurrentCommitDuringPlanningKeepsTableVersionFallback() throws Exception {
         OlapTable table = table();
         OlapTableSqlCacheVersion cached = new OlapTableSqlCacheVersion(table, 2);
