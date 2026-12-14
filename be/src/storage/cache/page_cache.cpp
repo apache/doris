@@ -46,7 +46,7 @@ MemoryTrackedPageBase<T>::MemoryTrackedPageBase(size_t size, bool use_cache,
 template <typename T>
 MemoryTrackedPageBase<T>::MemoryTrackedPageBase(size_t size,
                                                 std::shared_ptr<MemTrackerLimiter> mem_tracker)
-        : _size(size), _mem_tracker_by_allocator(std::move(mem_tracker)) {}
+        : _data {}, _size(size), _mem_tracker_by_allocator(std::move(mem_tracker)) {}
 
 MemoryTrackedPageWithPageEntity::MemoryTrackedPageWithPageEntity(size_t size, bool use_cache,
                                                                  segment_v2::PageTypePB page_type)
