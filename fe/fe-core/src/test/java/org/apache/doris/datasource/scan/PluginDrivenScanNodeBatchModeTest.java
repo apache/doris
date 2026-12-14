@@ -683,7 +683,7 @@ public class PluginDrivenScanNodeBatchModeTest {
 
             ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
             Mockito.when(provider.streamingSplitEstimate(Mockito.any(), Mockito.any(), Mockito.any(),
-                    Mockito.anyBoolean(), Mockito.anyInt())).thenReturn(-1L);
+                    Mockito.anyBoolean())).thenReturn(-1L);
             Mockito.when(provider.supportsBatchScan(session, handle)).thenReturn(true);
             PluginDrivenScanNode node = streamingNode(provider);
             Deencapsulation.setField(node, "connectorSession", session);
@@ -873,7 +873,7 @@ public class PluginDrivenScanNodeBatchModeTest {
         Deencapsulation.setField(node, "selectedPartitions", pruned(1));
         Assertions.assertTrue(node.isBatchMode());
         Mockito.verify(provider, Mockito.never()).streamingSplitEstimate(
-                Mockito.any(), Mockito.any(), Mockito.any(), Mockito.anyBoolean(), Mockito.anyInt());
+                Mockito.any(), Mockito.any(), Mockito.any(), Mockito.anyBoolean());
     }
 
     @Test
@@ -883,20 +883,14 @@ public class PluginDrivenScanNodeBatchModeTest {
         // to the partition path (false here) -> red.
         ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
         Mockito.when(provider.streamingSplitEstimate(Mockito.any(), Mockito.any(), Mockito.any(),
-                Mockito.anyBoolean(), Mockito.eq(64))).thenReturn(50L);
+                Mockito.anyBoolean())).thenReturn(50L);
         PluginDrivenScanNode node = streamingNode(provider);
-        FederationBackendPolicy policy = Deencapsulation.getField(node, "backendPolicy");
-        SessionVariable session = Deencapsulation.getField(node, "sessionVariable");
-        Mockito.when(policy.numBackends()).thenReturn(1);
-        Mockito.when(session.getSplitInitialBatchSize()).thenReturn(100);
 
         Assertions.assertTrue(node.isBatchMode());
         Assertions.assertTrue((Boolean) Deencapsulation.getField(node, "streamingBatch"));
         Assertions.assertEquals(50L, (long) (Long) Deencapsulation.getField(node, "streamingSplitEstimate"));
         // numApproximateSplits then reports the streamed estimate (not the partition count).
         Assertions.assertEquals(50, node.numApproximateSplits());
-        Mockito.verify(provider).streamingSplitEstimate(
-                Mockito.any(), Mockito.any(), Mockito.any(), Mockito.anyBoolean(), Mockito.eq(64));
     }
 
     @Test
@@ -906,15 +900,11 @@ public class PluginDrivenScanNodeBatchModeTest {
         // setting streamingBatch unconditionally -> the flag would be true -> red.
         ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
         Mockito.when(provider.streamingSplitEstimate(Mockito.any(), Mockito.any(), Mockito.any(),
-                Mockito.anyBoolean(), Mockito.eq(0))).thenReturn(-1L);
+                Mockito.anyBoolean())).thenReturn(-1L);
         PluginDrivenScanNode node = streamingNode(provider);
-        FederationBackendPolicy policy = Deencapsulation.getField(node, "backendPolicy");
-        Mockito.when(policy.numBackends()).thenReturn(2);
 
         Assertions.assertFalse(node.isBatchMode());
         Assertions.assertFalse((Boolean) Deencapsulation.getField(node, "streamingBatch"));
-        Mockito.verify(provider).streamingSplitEstimate(
-                Mockito.any(), Mockito.any(), Mockito.any(), Mockito.anyBoolean(), Mockito.eq(0));
     }
 
     @Test
