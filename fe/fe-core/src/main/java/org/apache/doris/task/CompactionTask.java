@@ -17,9 +17,6 @@
 
 package org.apache.doris.task;
 
-import org.apache.doris.catalog.Env;
-import org.apache.doris.common.DdlException;
-import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TCompactionReq;
 import org.apache.doris.thrift.TTaskType;
 
@@ -30,18 +27,11 @@ public class CompactionTask extends AgentTask {
     private final Integer maxSegmentsPerRowset;
 
     public CompactionTask(long backendId, long dbId, long tableId, long partitionId, long indexId,
-                          long tabletId, int schemaHash, String type, Integer maxSegmentsPerRowset)
-            throws DdlException {
+                          long tabletId, int schemaHash, String type, Integer maxSegmentsPerRowset) {
         super(null, backendId, TTaskType.COMPACTION, dbId, tableId, partitionId, indexId, tabletId);
         this.schemaHash = schemaHash;
         this.type = type;
         this.maxSegmentsPerRowset = maxSegmentsPerRowset;
-        if (maxSegmentsPerRowset != null) {
-            Backend backend = Env.getCurrentSystemInfo().getBackend(backendId);
-            if (backend == null || !backend.isCompactionSegmentLimitSupported()) {
-                throw new DdlException("Backend " + backendId + " does not support max_segments_per_rowset");
-            }
-        }
     }
 
     public int getSchemaHash() {

@@ -59,8 +59,6 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
     private boolean supportsLanceApproxMode;
     @SerializedName("nativeFileEncryptionVersion")
     private int nativeFileEncryptionVersion;
-    @SerializedName("supportsCompactionSegmentLimit")
-    private boolean supportsCompactionSegmentLimit;
     @SerializedName("supportsNativeAvroReader")
     private boolean supportsNativeAvroReader;
 
@@ -190,14 +188,6 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
 
     public void setNativeFileEncryptionVersion(int version) {
         nativeFileEncryptionVersion = version;
-    }
-
-    public boolean isCompactionSegmentLimitSupported() {
-        return supportsCompactionSegmentLimit;
-    }
-
-    public void setCompactionSegmentLimitSupported(boolean supported) {
-        supportsCompactionSegmentLimit = supported;
     }
 
     public boolean isNativeAvroReaderSupported() {
