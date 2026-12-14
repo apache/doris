@@ -21,6 +21,12 @@
 2
 3
 
+-- !zone_map_true --
+8200	8199
+
+-- !zone_map_false --
+8200	8199
+
 -- !template_search_numeric --
 1
 

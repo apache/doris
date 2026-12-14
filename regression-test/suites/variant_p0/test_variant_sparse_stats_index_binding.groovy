@@ -17,6 +17,7 @@
 
 suite("test_variant_sparse_stats_index_binding") {
     sql "SET enable_sql_cache = false"
+    sql "SET enable_condition_cache = false"
     // Inherited and field_pattern indexes both cover just the physical leaf.
     [
         ["inherited", "", 1, '"parser" = "unicode"'],
@@ -81,6 +82,30 @@ suite("test_variant_sparse_stats_index_binding") {
                 SELECT id FROM test_variant_sparse_stats_index_binding
                 WHERE v['a'] IS NOT NULL ORDER BY id
             """)
+        }
+
+        if (tag == "inherited") {
+            // 8192 BIGINT values fill one 64 KiB page. The next eight rows have only
+            // a.child, so the second page of a is all NULL even though the subtree is present.
+            sql "TRUNCATE TABLE test_variant_sparse_stats_index_binding"
+            sql """
+                INSERT INTO test_variant_sparse_stats_index_binding
+                SELECT number, parse_to_variant(CASE
+                    WHEN number = 0 THEN '{"a":10000000000,"b":10}'
+                    WHEN number < 8192 THEN '{"a":10000000000}'
+                    ELSE '{"a":{"child":30}}'
+                END)
+                FROM numbers("number" = "8200")
+            """
+            sql "SET enable_inverted_index_query = false"
+            for (def enabled : [true, false]) {
+                sql "SET enable_expr_zonemap_filter = ${enabled}"
+                quickRunTest("zone_map_${enabled}", """
+                    SELECT COUNT(*), MAX(id) FROM test_variant_sparse_stats_index_binding
+                    WHERE v['a'] IS NOT NULL
+                """)
+            }
+            sql "SET enable_expr_zonemap_filter = true"
         }
     }
 }
