@@ -39,6 +39,7 @@ namespace doris {
 namespace io {
 class FileWriter;
 } // namespace io
+class MemTrackerLimiter;
 class VExprContext;
 } // namespace doris
 namespace orc {
@@ -90,7 +91,7 @@ public:
                     std::shared_ptr<io::FileSystem> fs = nullptr,
                     const std::vector<int32_t>& nan_count_field_ids = {});
 
-    ~VOrcTransformer() = default;
+    ~VOrcTransformer() override;
 
     Status open() override;
 
@@ -125,6 +126,7 @@ private:
     std::unique_ptr<orc::WriterOptions> _write_options;
     std::string _schema_str;
     std::unique_ptr<orc::Type> _schema;
+    std::shared_ptr<MemTrackerLimiter> _writer_mem_tracker;
     std::unique_ptr<orc::Writer> _writer;
 
     const iceberg::Schema* _iceberg_schema;
