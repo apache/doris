@@ -178,7 +178,7 @@ suite("test_clickhouse_jdbc_catalog", "p0,external,clickhouse,external_docker,ex
         sql """DROP RESOURCE IF EXISTS clickhouse_timestamp_text_resource"""
         sql """CREATE EXTERNAL RESOURCE clickhouse_timestamp_text_resource PROPERTIES (
             "type"="jdbc", "user"="default", "password"="123456",
-            "jdbc_url"="jdbc:clickhouse://${externalEnvIp}:${clickhouse_port}/doris_test",
+            "jdbc_url"="jdbc:clickhouse://${externalEnvIp}:${clickhouse_port}/doris_test?custom_http_params=session_timezone%3DUTC",
             "driver_url"="${driver_url}", "driver_class"="com.clickhouse.jdbc.ClickHouseDriver")"""
         sql """CREATE EXTERNAL TABLE internal.${internal_db_name}.jdbc_timestamp_text (
             ts TIMESTAMPTZ(6)) ENGINE=JDBC PROPERTIES (

@@ -42,6 +42,7 @@ import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
 import org.apache.doris.datasource.jdbc.JdbcExternalDatabase;
 import org.apache.doris.datasource.jdbc.JdbcExternalTable;
 import org.apache.doris.datasource.jdbc.JdbcSchemaCacheValue;
+import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.thrift.TDescriptorTable;
@@ -274,7 +275,9 @@ class JdbcTimestampProjectionTest {
         Mockito.when(db.getCatalog()).thenReturn(catalog);
         Mockito.doReturn(db).when(catalog).getDbOrAnalysisException("doris_test");
         // Simulate the two connection targets without loading a driver or connecting to a database.
+        Runnable beforeConfigure = Mockito.mock(Runnable.class);
         Mockito.doAnswer(call -> {
+            beforeConfigure.run();
             JdbcTable table = call.getArgument(0);
             table.setJdbcTypeName("clickhouse");
             table.setExternalTableName(call.getArgument(1));
@@ -290,7 +293,7 @@ class JdbcTimestampProjectionTest {
         List<Column> schema = Collections.singletonList(instant);
         JdbcExternalTable external = Mockito.spy(new JdbcExternalTable(101, "event_stream", "event_stream",
                 catalog, db));
-        Mockito.doReturn(Optional.of(new JdbcSchemaCacheValue(schema, ImmutableMap.of("event_time", "time_a"))))
+        Mockito.doReturn(Optional.of(new JdbcSchemaCacheValue(schema, ImmutableMap.of("event_time", "time_a"), 0)))
                 .when(external).getSchemaCacheValue();
 
         Env env = Mockito.mock(Env.class);
@@ -309,7 +312,7 @@ class JdbcTimestampProjectionTest {
             Assertions.assertFalse(external.isObjectCreated());
             // Publish the replacement settings and mapping as ALTER would after validation.
             properties.modifyCatalogProps(ImmutableMap.of(JdbcResource.JDBC_URL, secondUrl, optIn, ""));
-            Mockito.doReturn(Optional.of(new JdbcSchemaCacheValue(schema, ImmutableMap.of("event_time", "time_b"))))
+            Mockito.doReturn(Optional.of(new JdbcSchemaCacheValue(schema, ImmutableMap.of("event_time", "time_b"), 0)))
                     .when(external).getSchemaCacheValue();
             // The unbound serialization path would now send the replacement connection.
             Assertions.assertEquals(secondUrl, external.toThrift().getJdbcTable().getJdbcUrl());
@@ -330,6 +333,26 @@ class JdbcTimestampProjectionTest {
             Assertions.assertFalse(next.getQueryString().contains(" WHERE "), next.getQueryString());
             Assertions.assertEquals(secondUrl,
                     nextQuery.toThrift().getTableDescriptors().get(0).getJdbcTable().getJdbcUrl());
+
+            // ALTER switches the connection after the schema is read but before the scan binds it.
+            new RefreshManager().refreshTableInternal(db, external, 0);
+            Mockito.when(env.getAccessManager()).thenReturn(Mockito.mock(AccessControllerManager.class));
+            Mockito.doAnswer(call -> {
+                properties.modifyCatalogProps(ImmutableMap.of(JdbcResource.JDBC_URL, firstUrl,
+                        optIn, "doris_test.event_stream"));
+                catalog.onClose();
+                return null;
+            }).when(beforeConfigure).run();
+            TJdbcScanNode mixed = createTimestampScan(new DescriptorTable(), external, instant, 0);
+            Assertions.assertTrue(mixed.getQueryString().contains("toDateTime64(\"time_b\", 6)"), mixed.getQueryString());
+            Assertions.assertFalse(mixed.getQueryString().contains(" WHERE "), mixed.getQueryString());
+
+            Mockito.doNothing().when(beforeConfigure).run();
+            new RefreshManager().refreshTableInternal(db, external, 0);
+            Mockito.doReturn(Optional.of(new JdbcSchemaCacheValue(schema, ImmutableMap.of("event_time", "time_a"), 1)))
+                    .when(external).getSchemaCacheValue();
+            TJdbcScanNode fresh = createTimestampScan(new DescriptorTable(), external, instant, 0);
+            Assertions.assertTrue(fresh.getQueryString().contains(" WHERE "), fresh.getQueryString());
         }
     }
 

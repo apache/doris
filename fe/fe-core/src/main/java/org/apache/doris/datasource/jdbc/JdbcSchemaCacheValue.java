@@ -25,10 +25,16 @@ import java.util.Map;
 
 public class JdbcSchemaCacheValue extends SchemaCacheValue {
     private Map<String, String> remoteColumnNamesMap;
+    private final long generation;
 
-    public JdbcSchemaCacheValue(List<Column> schema, Map<String, String> remoteColumnNamesMap) {
+    public JdbcSchemaCacheValue(List<Column> schema, Map<String, String> remoteColumnNamesMap, long generation) {
         super(schema);
+        this.generation = generation;
         this.remoteColumnNamesMap = remoteColumnNamesMap;
+    }
+
+    long getGeneration() {
+        return generation;
     }
 
     public String getremoteColumnName(String columnName) {

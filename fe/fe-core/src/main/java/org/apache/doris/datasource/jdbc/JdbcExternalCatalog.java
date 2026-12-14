@@ -85,6 +85,7 @@ public class JdbcExternalCatalog extends ExternalCatalog {
     // Must add "transient" for Gson to ignore this field,
     // or Gson will throw exception with HikariCP
     private transient JdbcClient jdbcClient;
+    private transient volatile long schemaGeneration;
     private volatile IdentifierMapping identifierMapping;
     private ExternalFunctionRules functionRules;
 
@@ -97,6 +98,10 @@ public class JdbcExternalCatalog extends ExternalCatalog {
                 (Env.isTableNamesCaseInsensitive() || Env.isStoredTableNamesLowerCase()),
                 Boolean.parseBoolean(getLowerCaseMetaNames()),
                 getMetaNamesMapping());
+    }
+
+    long getSchemaGeneration() {
+        return schemaGeneration;
     }
 
     public JdbcClient getJdbcClient() {
@@ -117,6 +122,10 @@ public class JdbcExternalCatalog extends ExternalCatalog {
         String qualifiedName = databaseName + "." + tableName;
         // ALTER validates tentative properties under this lock. A scan may still hold the previous connection.
         return Env.getCurrentEnv().getExtMetaCacheMgr().withCatalogLifecycleLock(getId(), () -> {
+            // ALTER can replace the connection between schema loading and scan binding.
+            if (table.getJdbcSchemaGeneration() != schemaGeneration) {
+                return false;
+            }
             CatalogProperty properties = getCatalogProperty();
             String tables = properties.getOrDefault(CLICKHOUSE_TIMESTAMP_RANGE_PUSHDOWN_TABLES, "");
             if (!Splitter.on(',').trimResults().splitToList(tables).contains(qualifiedName)) {
@@ -214,6 +223,7 @@ public class JdbcExternalCatalog extends ExternalCatalog {
 
     @Override
     public void onClose() {
+        schemaGeneration++;
         super.onClose();
         if (jdbcClient != null) {
             jdbcClient.closeClient();
