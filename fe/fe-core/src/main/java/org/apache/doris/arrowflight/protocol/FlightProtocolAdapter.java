@@ -25,6 +25,7 @@ import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.TokenMasker;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectContext.ConnectType;
 import org.apache.doris.qe.QueryState;
@@ -92,10 +93,13 @@ import java.util.concurrent.locks.ReentrantLock;
 public class FlightProtocolAdapter implements ProtocolAdapter {
     private static final Logger LOG = LogManager.getLogger(FlightProtocolAdapter.class);
 
+    private static final long MAX_PREPARED_PARAMETER_BYTES = 16L * 1024 * 1024;
+
     private final String peerIdentity;
     private final FlightSqlChannel channel = new FlightSqlChannel();
-    // Only used by the commands of the session, under the command lock; teardown does not touch it.
-    private final Map<String, PreparedQuery> preparedQuerys = new HashMap<>();
+    // Commands use their session lock; the map monitor also lets teardown drop bindings without waiting.
+    private final Map<String, PreparedQuery> preparedQueries = new HashMap<>();
+    private long preparedParameterBytes;
     private String runningQuery;
     private final List<FlightSqlEndpointsLocation> endpointsLocations = Lists.newArrayList();
     // How many of endpointsLocations were registered before the statement being executed
@@ -377,15 +381,72 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
     }
 
     public void addPreparedQuery(String preparedStatementId, PreparedQuery preparedQuery) {
-        preparedQuerys.put(preparedStatementId, preparedQuery);
+        synchronized (preparedQueries) {
+            if (closed) {
+                throw CallStatus.UNAUTHENTICATED.withDescription("The Flight SQL session was closed")
+                        .toRuntimeException();
+            }
+            preparedQueries.put(preparedStatementId, preparedQuery);
+        }
     }
 
     public PreparedQuery getPreparedQuery(String preparedStatementId) {
-        return preparedQuerys.get(preparedStatementId);
+        synchronized (preparedQueries) {
+            return preparedQueries.get(preparedStatementId);
+        }
     }
 
     public void removePreparedQuery(String preparedStatementId) {
-        preparedQuerys.remove(preparedStatementId);
+        synchronized (preparedQueries) {
+            PreparedQuery removed = preparedQueries.remove(preparedStatementId);
+            if (removed != null) {
+                preparedParameterBytes -= removed.parameterBytes;
+            }
+        }
+    }
+
+    public long beginPreparedBinding(String id, PreparedQuery prepared) {
+        synchronized (preparedQueries) {
+            requireCurrentBinding(id, prepared, prepared.bindingVersion);
+            // A failed rebind must leave the handle unbound, even if the client disconnects mid-upload.
+            preparedParameterBytes -= prepared.parameterBytes;
+            prepared.parameterBytes = 0;
+            prepared.parameters = null;
+            prepared.boundSchema = null;
+            return ++prepared.bindingVersion;
+        }
+    }
+
+    public void requireCurrentBinding(String id, PreparedQuery prepared, long version) {
+        synchronized (preparedQueries) {
+            if (closed || preparedQueries.get(id) != prepared || prepared.bindingVersion != version) {
+                throw CallStatus.CANCELLED.withDescription("Prepared statement binding was superseded or closed")
+                        .toRuntimeException();
+            }
+        }
+    }
+
+    public void completePreparedBinding(String id, PreparedQuery prepared, long version,
+            List<Literal> parameters, Schema schema) {
+        long bytes = parameters.size() * 128L;
+        for (Literal parameter : parameters) {
+            if (parameter.getValue() instanceof String) {
+                bytes += 2L * ((String) parameter.getValue()).length();
+            }
+        }
+        synchronized (preparedQueries) {
+            requireCurrentBinding(id, prepared, version);
+            // A per-upload limit alone does not bound the values retained across handles in a session.
+            long retainedBytes = preparedParameterBytes - prepared.parameterBytes + bytes;
+            if (retainedBytes > MAX_PREPARED_PARAMETER_BYTES) {
+                throw CallStatus.RESOURCE_EXHAUSTED.withDescription(
+                        "Prepared query parameters exceed the 16 MiB session limit").toRuntimeException();
+            }
+            prepared.parameters = ImmutableList.copyOf(parameters);
+            prepared.parameterBytes = bytes;
+            preparedParameterBytes = retainedBytes;
+            prepared.boundSchema = schema;
+        }
     }
 
     public void setRunningQuery(String runningQuery) {
@@ -494,6 +555,10 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
             taken = new ArrayList<>(deferredExecutors);
             deferredExecutors.clear();
         }
+        synchronized (preparedQueries) {
+            preparedQueries.clear();
+            preparedParameterBytes = 0;
+        }
         finalizeDeferredExecutors(taken);
     }
 
@@ -567,18 +632,24 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
     /** The body of a command run by {@link #runCommand}. */
     /**
      * A prepared statement of the session: its SQL, the namespace it was prepared in, and the result
-     * schema Prepare advertised for it -- null when that schema could not be told without running the
-     * statement, whose executions are then not checked against one.
+     * schema advertised by Prepare. Parameterized queries also track the schema analyzed with
+     * the latest binding, since the type of a result such as SELECT ? is determined by its input.
      */
     public static final class PreparedQuery {
         private final String sql;
         private final Schema schema;
+        private final Schema parameterSchema;
         private String catalog;
         private String database;
+        private List<Literal> parameters;
+        private Schema boundSchema;
+        private long bindingVersion;
+        private long parameterBytes;
 
-        public PreparedQuery(String sql, Schema schema, String catalog, String database) {
+        public PreparedQuery(String sql, Schema schema, Schema parameterSchema, String catalog, String database) {
             this.sql = sql;
             this.schema = schema;
+            this.parameterSchema = parameterSchema;
             this.catalog = catalog;
             this.database = database;
         }
@@ -589,6 +660,18 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
 
         public Schema getSchema() {
             return schema;
+        }
+
+        public Schema getParameterSchema() {
+            return parameterSchema;
+        }
+
+        public List<Literal> getParameters() {
+            return parameters;
+        }
+
+        public Schema getBoundSchema() {
+            return boundSchema;
         }
 
         // Unqualified names in the SQL resolve against the session's namespace, so the schema holds
