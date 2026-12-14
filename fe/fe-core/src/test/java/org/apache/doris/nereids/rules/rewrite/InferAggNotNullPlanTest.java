@@ -82,6 +82,23 @@ class InferAggNotNullPlanTest extends TestWithFeService {
         Assertions.assertFalse(plan.anyMatch(node -> node instanceof LogicalOlapScan), plan.treeString());
     }
 
+    @Test
+    void testOuterConditionOfNestedCaseTurnsOuterJoinIntoInnerJoin() {
+        // Only the outer condition reads t3: t1.x + t3.y > 0 rejects the rows of t2 with no match in t3.
+        Plan plan = rewrite("select sum(case when t1.x + t3.y > 0 then case when t1.x > 0 then t1.z end end)"
+                + OUTER_THEN_INNER_JOIN);
+        Assertions.assertEquals(0, countOuterJoins(plan), plan.treeString());
+    }
+
+    @Test
+    void testOuterConditionOfNestedCaseContradictingWhereClauseFoldsToEmptyRelation() {
+        // The outer condition x + y > 0 needs x to be not null; the inner one reads only z.
+        Plan plan = rewrite("select sum(case when x + y > 0 then case when z > 0 then z end end)"
+                + " from t1 where x is null");
+        Assertions.assertTrue(plan.anyMatch(node -> node instanceof LogicalEmptyRelation), plan.treeString());
+        Assertions.assertFalse(plan.anyMatch(node -> node instanceof LogicalOlapScan), plan.treeString());
+    }
+
     private Plan rewrite(String sql) {
         return PlanChecker.from(connectContext).analyze(sql).rewrite().getCascadesContext().getRewritePlan();
     }

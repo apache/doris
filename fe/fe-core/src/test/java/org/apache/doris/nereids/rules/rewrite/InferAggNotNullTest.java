@@ -280,6 +280,52 @@ class InferAggNotNullTest implements MemoPatternMatchSupported {
     }
 
     @Test
+    void testNestedCaseConditionsUnderTheAggregateStillInferTheirNotNulls() {
+        // sum(case when c0 + c1 > 0 then case when c2 > 0 then c3 end end). EliminateAggCaseWhen takes one level of
+        // the CASE per application. The not-nulls of the outer condition must be inferred too: nothing else reads
+        // c0 and c1, and their not-nulls are what lets an outer join below become an inner one.
+        LogicalOlapScan scan = newWideNullableScan(4);
+        Expression c0 = scan.getOutput().get(0);
+        Expression c1 = scan.getOutput().get(1);
+        Expression c2 = scan.getOutput().get(2);
+        Expression c3 = scan.getOutput().get(3);
+        Expression outerCondition = new GreaterThan(new Add(c0, c1), new IntegerLiteral(0));
+        Expression innerCondition = new GreaterThan(c2, new IntegerLiteral(0));
+        If innerCase = new If(innerCondition, c3, new NullLiteral(IntegerType.INSTANCE));
+        If outerCase = new If(outerCondition, innerCase, new NullLiteral(IntegerType.INSTANCE));
+        LogicalAggregate<?> aggregate = new LogicalAggregate<>(ImmutableList.of(),
+                ImmutableList.of(new Alias(new Sum(outerCase), "total")), scan);
+        CascadesContext context = MemoTestUtils.createCascadesContext(aggregate);
+        Rule eliminateCase = new EliminateAggCaseWhen().build();
+
+        // One application at a time, two levels and then nothing, so a rule that does not converge fails this test
+        // instead of hanging it.
+        Plan withoutCase = aggregate;
+        for (int level = 0; level < 2; level++) {
+            Plan next = eliminateCase.transform(withoutCase, context).get(0);
+            Assertions.assertNotSame(withoutCase, next, withoutCase.treeString());
+            withoutCase = next;
+        }
+        Assertions.assertSame(withoutCase, eliminateCase.transform(withoutCase, context).get(0),
+                withoutCase.treeString());
+
+        // InferAggNotNull and InferFilterNotNull in the order of their batch.
+        CascadesContext inferContext = MemoTestUtils.createCascadesContext(withoutCase);
+        new TopDownVisitorRewriteJob(new FilteredRules(ImmutableList.of(
+                new InferAggNotNull().build(), new InferFilterNotNull().build())), node -> true)
+                .execute(inferContext.getCurrentJobContext());
+        Plan inferred = inferContext.getRewritePlan();
+
+        Set<Expression> notNulls = ImmutableSet.of(new Not(new IsNull(c0), true), new Not(new IsNull(c1), true),
+                new Not(new IsNull(c2), true));
+        boolean found = false;
+        for (Plan child = inferred.child(0); child instanceof LogicalFilter; child = child.child(0)) {
+            found |= ((LogicalFilter<?>) child).getConjuncts().containsAll(notNulls);
+        }
+        Assertions.assertTrue(found, inferred.treeString());
+    }
+
+    @Test
     void testInferMultipleAggregateSameInput() {
         LogicalPlan plan = new LogicalPlanBuilder(scan1)
                 .aggGroupUsingIndex(ImmutableList.of(),
