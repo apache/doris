@@ -183,10 +183,11 @@ public:
 
     // How many page zone maps this column has, loading the indexes they need. Reports 0 when the
     // column has no zone map. Call this before get_page_zone_map().
-    Status get_page_zone_map_count(const ColumnIteratorOptions& iter_opts, size_t* count);
+    virtual Status get_page_zone_map_count(const ColumnIteratorOptions& iter_opts, size_t* count);
 
     // One page: the rows it covers and its decoded zone map.
-    Status get_page_zone_map(size_t page_index, RowRange* rows, segment_v2::ZoneMap* zone_map);
+    virtual Status get_page_zone_map(size_t page_index, RowRange* rows,
+                                     segment_v2::ZoneMap* zone_map);
 
     // get row ranges with bloom filter index
     Status get_row_ranges_by_bloom_filter(const AndBlockColumnPredicate* col_predicates,

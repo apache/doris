@@ -46,6 +46,7 @@
 #include "storage/predicate/comparison_predicate.h"
 #include "storage/row_cursor.h"
 #include "storage/rowset/rowset_meta.h"
+#include "storage/segment/cast_column_iterator.h"
 #include "storage/segment/column_reader.h"
 #include "storage/segment/row_ranges.h"
 #include "storage/segment/segment.h"
@@ -154,10 +155,57 @@ private:
     std::string _expr_name = "int_min_at_least_expr";
 };
 
-TabletSchemaSPtr make_tablet_schema() {
+class BigIntMaxAtLeastExpr final : public VExpr {
+public:
+    BigIntMaxAtLeastExpr(int column_id, int64_t threshold)
+            : _column_id(column_id), _threshold(threshold) {
+        _data_type = std::make_shared<DataTypeUInt8>();
+    }
+
+    const std::string& expr_name() const override { return _expr_name; }
+
+    Status execute_column_impl(VExprContext*, const Block*, const Selector*, size_t,
+                               ColumnPtr&) const override {
+        return Status::InternalError("BigIntMaxAtLeastExpr is only used by zonemap tests");
+    }
+
+    bool can_evaluate_zonemap_filter() const override { return true; }
+
+    bool is_constant() const override { return false; }
+
+    void collect_slot_column_ids(std::set<int>& column_ids) const override {
+        column_ids.insert(_column_id);
+    }
+
+    ZoneMapFilterResult evaluate_zonemap_filter(const ZoneMapEvalContext& ctx) const override {
+        auto zone_map = ctx.zone_map(_column_id);
+        if (zone_map == nullptr) {
+            return unsupported_zonemap_filter(ctx);
+        }
+        if (!zone_map->has_not_null) {
+            return ZoneMapFilterResult::kNoMatch;
+        }
+        return zone_map->max_value.get<TYPE_BIGINT>() >= _threshold ? ZoneMapFilterResult::kMayMatch
+                                                                    : ZoneMapFilterResult::kNoMatch;
+    }
+
+private:
+    int _column_id;
+    int64_t _threshold;
+    std::string _expr_name = "bigint_max_at_least_expr";
+};
+
+TabletSchemaSPtr make_expr_zonemap_tablet_schema() {
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(KeysType::DUP_KEYS);
+    schema_pb.set_num_short_key_columns(1);
+    schema_pb.set_num_rows_per_row_block(1024);
+    schema_pb.set_compress_kind(COMPRESS_NONE);
+    schema_pb.set_next_column_unique_id(2);
+    create_int_key(0, false)->to_schema_pb(schema_pb.add_column());
+    create_int_key(1, false)->to_schema_pb(schema_pb.add_column());
     auto tablet_schema = std::make_shared<TabletSchema>();
-    tablet_schema->append_column(*create_int_key(0, false));
-    tablet_schema->append_column(*create_int_key(1, false));
+    tablet_schema->init_from_pb(schema_pb);
     tablet_schema->set_storage_page_size(4096);
     return tablet_schema;
 }
@@ -254,7 +302,7 @@ std::shared_ptr<AndBlockColumnPredicate> make_commit_tso_gt_predicate(int32_t co
 }
 
 // Read schema covers all tablet columns in order, so ordinal == tablet cid.
-ReadSchemaSPtr make_read_schema(const TabletSchemaSPtr& tablet_schema) {
+ReadSchemaSPtr make_expr_zonemap_read_schema(const TabletSchemaSPtr& tablet_schema) {
     return std::make_shared<ReadSchema>(tablet_schema->columns());
 }
 
@@ -267,7 +315,7 @@ protected:
         ASSERT_TRUE(st.ok()) << st;
         st = io::global_local_filesystem()->create_directory(kTestDir);
         ASSERT_TRUE(st.ok()) << st;
-        _tablet_schema = make_tablet_schema();
+        _tablet_schema = make_expr_zonemap_tablet_schema();
     }
 
     void TearDown() override {
@@ -442,7 +490,7 @@ protected:
 TEST_F(SegmentIteratorExprZonemapTest, NewIteratorPrunesWholeSegmentByExprZonemap) {
     std::shared_ptr<Segment> segment;
     ASSERT_NO_FATAL_FAILURE(build_segment(&segment));
-    auto read_schema = make_read_schema(_tablet_schema);
+    auto read_schema = make_expr_zonemap_read_schema(_tablet_schema);
 
     auto expr_ctx = std::make_shared<VExprContext>(std::make_shared<IntMaxAtLeastExpr>(1, 2000));
     ASSERT_NO_FATAL_FAILURE(prepare_expr_context(expr_ctx));
@@ -463,7 +511,7 @@ TEST_F(SegmentIteratorExprZonemapTest, NewIteratorPrunesWholeSegmentByExprZonema
 TEST_F(SegmentIteratorExprZonemapTest, NewIteratorKeepsSegmentWhenExprZonemapMayMatch) {
     std::shared_ptr<Segment> segment;
     ASSERT_NO_FATAL_FAILURE(build_segment(&segment));
-    auto read_schema = make_read_schema(_tablet_schema);
+    auto read_schema = make_expr_zonemap_read_schema(_tablet_schema);
 
     auto expr_ctx = std::make_shared<VExprContext>(std::make_shared<IntMaxAtLeastExpr>(1, 500));
     ASSERT_NO_FATAL_FAILURE(prepare_expr_context(expr_ctx));
@@ -488,7 +536,7 @@ TEST_F(SegmentIteratorExprZonemapTest, StatisticsIteratorFallsBackWithoutZoneMap
 
     std::shared_ptr<Segment> segment;
     ASSERT_NO_FATAL_FAILURE(build_segment(&segment));
-    auto read_schema = make_read_schema(_tablet_schema);
+    auto read_schema = make_expr_zonemap_read_schema(_tablet_schema);
 
     StorageReadOptions read_options(_stats);
     read_options.runtime_state = &_runtime_state;
@@ -518,7 +566,7 @@ TEST_F(SegmentIteratorExprZonemapTest, CountStillUsesStatisticsIteratorWithoutZo
 
     std::shared_ptr<Segment> segment;
     ASSERT_NO_FATAL_FAILURE(build_segment(&segment));
-    auto read_schema = make_read_schema(_tablet_schema);
+    auto read_schema = make_expr_zonemap_read_schema(_tablet_schema);
 
     StorageReadOptions read_options(_stats);
     read_options.push_down_agg_type_opt = TPushAggOp::COUNT;
@@ -535,7 +583,7 @@ TEST_F(SegmentIteratorExprZonemapTest, CountStillUsesStatisticsIteratorWithoutZo
 TEST_F(SegmentIteratorExprZonemapTest, NewIteratorDropsConjunctsProvedTrueForEveryRow) {
     std::shared_ptr<Segment> segment;
     ASSERT_NO_FATAL_FAILURE(build_segment(&segment));
-    auto read_schema = make_read_schema(_tablet_schema);
+    auto read_schema = make_expr_zonemap_read_schema(_tablet_schema);
 
     // Column 1 holds 0 in the first half of the rows and 1000 in the second, so its segment zone
     // map is [0, 1000] with no NULL row.
@@ -569,7 +617,7 @@ TEST_F(SegmentIteratorExprZonemapTest, NewIteratorDropsConjunctsProvedTrueForEve
 TEST_F(SegmentIteratorExprZonemapTest, NewIteratorKeepsConjunctsItCannotProve) {
     std::shared_ptr<Segment> segment;
     ASSERT_NO_FATAL_FAILURE(build_segment(&segment));
-    auto read_schema = make_read_schema(_tablet_schema);
+    auto read_schema = make_expr_zonemap_read_schema(_tablet_schema);
 
     auto may_match = std::make_shared<VExprContext>(std::make_shared<IntMinAtLeastExpr>(1, 500));
     ASSERT_NO_FATAL_FAILURE(prepare_expr_context(may_match));
@@ -591,7 +639,7 @@ TEST_F(SegmentIteratorExprZonemapTest, NewIteratorKeepsConjunctsItCannotProve) {
 TEST_F(SegmentIteratorExprZonemapTest, ApplyExprZonemapPrunesPageRowRanges) {
     std::shared_ptr<Segment> segment;
     ASSERT_NO_FATAL_FAILURE(build_segment(&segment));
-    auto read_schema = make_read_schema(_tablet_schema);
+    auto read_schema = make_expr_zonemap_read_schema(_tablet_schema);
     StorageReadOptions read_options(_stats);
     SegmentIterator iter(segment, read_schema, read_options);
     iter._file_reader = segment->_file_reader;
@@ -618,6 +666,80 @@ TEST_F(SegmentIteratorExprZonemapTest, ApplyExprZonemapPrunesPageRowRanges) {
     EXPECT_GT(row_ranges.from(), 0);
     EXPECT_LT(row_ranges.count(), kNumRows);
     EXPECT_EQ(kNumRows, row_ranges.to());
+}
+
+TEST_F(SegmentIteratorExprZonemapTest, GetDataTypeOfUsesOrdinaryPhysicalColumnMeta) {
+    std::shared_ptr<Segment> segment;
+    ASSERT_NO_FATAL_FAILURE(build_segment(&segment));
+
+    StorageReadOptions read_options(_stats);
+
+    // get_data_type_of reports what the segment actually stores, not what the schema asks for.
+    TabletColumn widened_column = _tablet_schema->column(0);
+    widened_column.set_type(FieldType::OLAP_FIELD_TYPE_BIGINT);
+    const DataTypePtr physical_type = segment->get_data_type_of(widened_column, read_options);
+    ASSERT_NE(physical_type, nullptr);
+    EXPECT_EQ(physical_type->get_primitive_type(), PrimitiveType::TYPE_INT);
+    EXPECT_EQ(widened_column.get_vec_type()->get_primitive_type(), PrimitiveType::TYPE_BIGINT);
+
+    // A value-level type difference on an ordinary column means corrupted metadata today, so
+    // the read is refused rather than casted. Revisit when a linked schema change can widen a
+    // numeric column in place.
+    ColumnIteratorUPtr rejected_iterator;
+    EXPECT_FALSE(
+            segment->new_column_iterator(widened_column, &rejected_iterator, &read_options).ok());
+
+    // The nullable wrapper is not part of FieldType, so a not-null segment read through a
+    // nullable schema is legal and goes through CastColumnIterator.
+    TabletColumn requested_column = _tablet_schema->column(0);
+    requested_column.set_is_nullable(true);
+    const DataTypePtr storage_type = segment->get_data_type_of(requested_column, read_options);
+    ASSERT_NE(storage_type, nullptr);
+    EXPECT_FALSE(storage_type->is_nullable());
+    EXPECT_TRUE(requested_column.get_vec_type()->is_nullable());
+
+    ColumnIteratorUPtr iterator;
+    ASSERT_TRUE(segment->new_column_iterator(requested_column, &iterator, &read_options).ok());
+    ASSERT_NE(dynamic_cast<CastColumnIterator*>(iterator.get()), nullptr);
+    auto file_reader = segment->file_reader();
+    ColumnIteratorOptions iterator_options;
+    iterator_options.stats = &_stats;
+    iterator_options.file_reader = file_reader.get();
+    ASSERT_TRUE(iterator->init(iterator_options).ok());
+    ASSERT_TRUE(iterator->seek_to_ordinal(0).ok());
+    MutableColumnPtr nullable_values =
+            ColumnNullable::create(ColumnVector<TYPE_INT>::create(), ColumnUInt8::create());
+    size_t rows = 3;
+    bool has_null = true;
+    ASSERT_TRUE(iterator->next_batch(&rows, nullable_values, &has_null).ok());
+    ASSERT_EQ(rows, 3);
+    EXPECT_FALSE(has_null);
+    const auto* nullable_int_values = assert_cast<const ColumnNullable*>(nullable_values.get());
+    EXPECT_FALSE(nullable_int_values->has_null());
+    const auto* nested_int_values =
+            assert_cast<const ColumnInt32*>(nullable_int_values->get_nested_column_ptr().get());
+    EXPECT_EQ(nested_int_values->get_element(0), 0);
+    EXPECT_EQ(nested_int_values->get_element(1), 1);
+    EXPECT_EQ(nested_int_values->get_element(2), 2);
+
+    // A caller may also supply a non-nullable destination. The segment stores no NULL, so the
+    // added wrapper is stripped again instead of losing rows.
+    ASSERT_TRUE(iterator->seek_to_ordinal(0).ok());
+    MutableColumnPtr values = ColumnVector<TYPE_INT>::create();
+    rows = 3;
+    ASSERT_TRUE(iterator->next_batch(&rows, values).ok());
+    ASSERT_EQ(rows, 3);
+    const auto* int_values = assert_cast<const ColumnInt32*>(values.get());
+    EXPECT_EQ(int_values->get_element(0), 0);
+    EXPECT_EQ(int_values->get_element(1), 1);
+    EXPECT_EQ(int_values->get_element(2), 2);
+
+    TabletColumn missing_column = widened_column;
+    missing_column.set_unique_id(9999);
+    missing_column.set_default_value("7");
+    const DataTypePtr default_type = segment->get_data_type_of(missing_column, read_options);
+    ASSERT_NE(default_type, nullptr);
+    EXPECT_EQ(default_type->get_primitive_type(), PrimitiveType::TYPE_BIGINT);
 }
 
 TEST_F(SegmentIteratorExprZonemapTest, RuntimeColumnsUseCurrentReadOptions) {
@@ -897,7 +1019,7 @@ TEST_F(SegmentIteratorExprZonemapTest, MissingIndexedColumnUsesDefaultWithoutPhy
     block_predicate->add_column_predicate(SingleColumnBlockPredicate::create_unique(predicate));
     read_options.col_id_to_predicates.emplace(1, std::move(block_predicate));
 
-    auto read_schema = make_read_schema(_tablet_schema);
+    auto read_schema = make_expr_zonemap_read_schema(_tablet_schema);
     std::unique_ptr<RowwiseIterator> iterator;
     st = segment->new_iterator(read_schema, read_options, &iterator);
     ASSERT_TRUE(st.ok()) << st;
@@ -916,6 +1038,55 @@ TEST_F(SegmentIteratorExprZonemapTest, MissingIndexedColumnUsesDefaultWithoutPhy
     for (size_t row = 0; row < added_values->size(); ++row) {
         EXPECT_EQ(42, added_values->get_element(row));
     }
+}
+
+TEST_F(SegmentIteratorExprZonemapTest, CommitTsoExprZonemapUsesReadTimeConstant) {
+    constexpr int64_t kCommitTso = 466872251335573505L;
+    _tablet_schema = make_runtime_column_tablet_schema();
+
+    std::shared_ptr<Segment> segment;
+    ASSERT_NO_FATAL_FAILURE(build_runtime_column_segment(&segment));
+    auto read_schema = make_expr_zonemap_read_schema(_tablet_schema);
+    auto expr_ctx = std::make_shared<VExprContext>(
+            std::make_shared<BigIntMaxAtLeastExpr>(kCommitTsoCid, 1));
+    ASSERT_NO_FATAL_FAILURE(prepare_expr_context(expr_ctx));
+
+    StorageReadOptions read_options(_stats);
+    read_options.runtime_state = &_runtime_state;
+    read_options.version = Version(7, 7);
+    read_options.commit_tso = TsoRange(kCommitTso, kCommitTso);
+    read_options.io_ctx.reader_type = ReaderType::READER_QUERY;
+    read_options.common_expr_ctxs_push_down = {expr_ctx};
+
+    // The real commit tso is greater than 1. Evaluating the physical placeholder zonemap [0, 0]
+    // here would incorrectly prune the whole Segment.
+    std::unique_ptr<RowwiseIterator> iterator;
+    auto st = segment->new_iterator(read_schema, read_options, &iterator);
+    ASSERT_TRUE(st.ok()) << st;
+    ASSERT_NE(iterator, nullptr);
+    EXPECT_FALSE(iterator->empty());
+    EXPECT_EQ(_stats.expr_zonemap_filtered_segments, 0);
+
+    // A read-time constant has no truthful per-page zonemaps. Page filtering must therefore be
+    // conservative instead of consulting the physical placeholder pages.
+    SegmentIterator page_iterator(segment, read_schema, read_options);
+    page_iterator._file_reader = segment->_file_reader;
+    page_iterator._column_iterators.resize(read_schema->num_read_columns());
+    ColumnIteratorOptions iter_opts;
+    iter_opts.file_reader = segment->_file_reader.get();
+    iter_opts.stats = &_stats;
+    iter_opts.io_ctx = read_options.io_ctx;
+    for (size_t ordinal = 0; ordinal < read_schema->num_read_columns(); ++ordinal) {
+        ASSERT_TRUE(segment->new_column_iterator(*read_schema->column(ordinal),
+                                                 &page_iterator._column_iterators[ordinal],
+                                                 &page_iterator._opts)
+                            .ok());
+        ASSERT_TRUE(page_iterator._column_iterators[ordinal]->init(iter_opts).ok());
+    }
+    auto row_ranges = RowRanges::create_single(kRuntimeColumnRows);
+    st = page_iterator._apply_expr_zonemap_to_row_ranges({expr_ctx}, 0, &row_ranges);
+    ASSERT_TRUE(st.ok()) << st;
+    EXPECT_EQ(row_ranges.count(), kRuntimeColumnRows);
 }
 
 TEST_F(SegmentIteratorExprZonemapTest, SchemaDefaultFeedsMinMaxStatisticsIterator) {
@@ -955,7 +1126,7 @@ TEST_F(SegmentIteratorExprZonemapTest, DeletePredicateFiltersSchemaDefault) {
 
     std::shared_ptr<Segment> segment;
     ASSERT_NO_FATAL_FAILURE(build_runtime_column_segment(&segment, false));
-    auto read_schema = make_read_schema(_tablet_schema);
+    auto read_schema = make_expr_zonemap_read_schema(_tablet_schema);
 
     DeletePredicatePB delete_predicate;
     auto* predicate = delete_predicate.add_sub_predicates_v2();
@@ -1092,7 +1263,7 @@ TEST_F(SegmentIteratorExprZonemapTest, NewIteratorPrunesCommitTsoByReadOptionVal
 
     std::shared_ptr<Segment> segment;
     ASSERT_NO_FATAL_FAILURE(build_runtime_column_segment(&segment));
-    auto read_schema = make_read_schema(_tablet_schema);
+    auto read_schema = make_expr_zonemap_read_schema(_tablet_schema);
 
     StorageReadOptions read_options(_stats);
     read_options.version = Version(7, 7);

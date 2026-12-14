@@ -562,6 +562,9 @@ public class SlotTypeReplacer extends DefaultPlanRewriter<Void> {
         } else if (e instanceof SlotReference) {
             AccessPathInfo accessPathInfo = replacedDataTypes.get(((SlotReference) e).getExprId().asInt());
             if (accessPathInfo != null) {
+                if (!fillAccessPath && accessPathInfo.getPrunedType().equals(e.getDataType())) {
+                    return e;
+                }
                 SlotReference newSlot = (SlotReference) ((SlotReference) e).withNullableAndDataType(
                         e.nullable(), accessPathInfo.getPrunedType());
                 if (fillAccessPath) {
@@ -660,7 +663,11 @@ public class SlotTypeReplacer extends DefaultPlanRewriter<Void> {
             replaceAccessPathToFieldId(originPath, index + 1, type, column);
         } else {
             String fieldName = originPath.get(index);
-            if (type instanceof ArrayType) {
+            if (type instanceof VariantType || column.getType().isVariantType()) {
+                // Variant object keys are data, not external schema field IDs. Keep the shredded
+                // path intact even when the sub-column slot has been narrowed to a scalar or array.
+                return;
+            } else if (type instanceof ArrayType) {
                 // skip replace *
                 replaceAccessPathToFieldId(
                         originPath, index + 1, ((ArrayType) type).getItemType(), column.getChildren().get(0)
@@ -699,6 +706,7 @@ public class SlotTypeReplacer extends DefaultPlanRewriter<Void> {
                 int slotId = slot.getExprId().asInt();
                 if ((slot.getDataType() instanceof NestedColumnPrunable
                         || slot.getDataType().isVariantType()
+                        || (slot instanceof SlotReference && ((SlotReference) slot).hasSubColPath())
                         || slot.getDataType().isStringLikeType()
                         || slot.nullable())
                         && replacedDataTypes.containsKey(slotId)) {

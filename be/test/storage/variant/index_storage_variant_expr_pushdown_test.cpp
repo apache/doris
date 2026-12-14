@@ -113,8 +113,9 @@ VExprContextSPtr make_is_null_context(int32_t block_column_id, bool is_null) {
     node.__set_is_nullable(false);
 
     auto root = VectorizedFnCall::create_shared(node);
-    root->add_child(std::make_shared<MockSlotRef>(
-            block_column_id, make_nullable(std::make_shared<DataTypeInt32>())));
+    auto slot = std::make_shared<MockSlotRef>(block_column_id,
+                                              make_nullable(std::make_shared<DataTypeInt32>()));
+    root->add_child(std::move(slot));
     return VExprContext::create_shared(root);
 }
 
@@ -139,30 +140,22 @@ VExprContextSPtr make_array_contains_context(int32_t block_column_id, std::strin
     node.__set_is_nullable(true);
 
     auto root = VectorizedFnCall::create_shared(node);
-    root->add_child(std::make_shared<MockSlotRef>(block_column_id, nullable_array_text_type()));
+    auto slot = std::make_shared<MockSlotRef>(block_column_id, nullable_array_text_type());
+    root->add_child(std::move(slot));
     root->add_child(make_string_literal(std::move(value)));
     return VExprContext::create_shared(root);
 }
 
-IndexReadOptions make_is_null_read_options(const TabletSchema& schema, int32_t path_column_id,
-                                           bool is_null) {
-    const auto& path_column = schema.column(path_column_id);
-
+IndexReadOptions make_is_null_read_options(int32_t path_column_id, bool is_null) {
     IndexReadOptions options;
     options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
-    options.target_cast_type_for_variants[path_column.name()] =
-            make_nullable(std::make_shared<DataTypeInt32>());
     options.common_expr_ctxs_push_down.push_back(make_is_null_context(1, is_null));
     return options;
 }
 
-IndexReadOptions make_array_contains_read_options(const TabletSchema& schema,
-                                                  int32_t path_column_id, std::string value) {
-    const auto& path_column = schema.column(path_column_id);
-
+IndexReadOptions make_array_contains_read_options(int32_t path_column_id, std::string value) {
     IndexReadOptions options;
     options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
-    options.target_cast_type_for_variants[path_column.name()] = nullable_array_text_type();
     options.common_expr_ctxs_push_down.push_back(make_array_contains_context(1, std::move(value)));
     return options;
 }
@@ -192,16 +185,14 @@ TEST_F(IndexStorageVariantExprPushdownTest, IsNullExprUsesVariantFieldPatternInd
     const int32_t path_column_id = column_id_by_path("v.int_1");
     ASSERT_GE(path_column_id, 0) << dump_schema_paths(*tablet_schema());
 
-    auto not_null_read =
-            read_rowsets(readable_rowsets.value(),
-                         make_is_null_read_options(*tablet_schema(), path_column_id, false));
+    auto not_null_read = read_rowsets(readable_rowsets.value(),
+                                      make_is_null_read_options(path_column_id, false));
     ASSERT_TRUE(not_null_read.has_value()) << not_null_read.error();
     EXPECT_EQ(not_null_read->rows_read, 2);
     expect_index_filter_stats(not_null_read.value(), 2);
 
     auto null_read =
-            read_rowsets(readable_rowsets.value(),
-                         make_is_null_read_options(*tablet_schema(), path_column_id, true));
+            read_rowsets(readable_rowsets.value(), make_is_null_read_options(path_column_id, true));
     ASSERT_TRUE(null_read.has_value()) << null_read.error();
     EXPECT_EQ(null_read->rows_read, 2);
     expect_index_filter_stats(null_read.value(), 2);
@@ -219,15 +210,13 @@ TEST_F(IndexStorageVariantExprPushdownTest, IsNullExprUsesVariantFieldPatternInd
     ASSERT_EQ(compacted_path_column_id, path_column_id);
 
     auto compacted_not_null = read_rowsets(
-            readable_compacted.value(),
-            make_is_null_read_options(*tablet_schema(), compacted_path_column_id, false));
+            readable_compacted.value(), make_is_null_read_options(compacted_path_column_id, false));
     ASSERT_TRUE(compacted_not_null.has_value()) << compacted_not_null.error();
     EXPECT_EQ(compacted_not_null->rows_read, 2);
     expect_index_filter_stats(compacted_not_null.value(), 2);
 
-    auto compacted_null = read_rowsets(
-            readable_compacted.value(),
-            make_is_null_read_options(*tablet_schema(), compacted_path_column_id, true));
+    auto compacted_null = read_rowsets(readable_compacted.value(),
+                                       make_is_null_read_options(compacted_path_column_id, true));
     ASSERT_TRUE(compacted_null.has_value()) << compacted_null.error();
     EXPECT_EQ(compacted_null->rows_read, 2);
     expect_index_filter_stats(compacted_null.value(), 2);
@@ -269,16 +258,14 @@ TEST_F(IndexStorageVariantExprPushdownTest, IsNullExprSkipsSparseVariantFieldPat
     const int32_t path_column_id = column_id_by_path("v.rare");
     ASSERT_GE(path_column_id, 0) << dump_schema_paths(*tablet_schema());
 
-    auto not_null_read =
-            read_rowsets(readable_rowsets.value(),
-                         make_is_null_read_options(*tablet_schema(), path_column_id, false));
+    auto not_null_read = read_rowsets(readable_rowsets.value(),
+                                      make_is_null_read_options(path_column_id, false));
     ASSERT_TRUE(not_null_read.has_value()) << not_null_read.error();
     EXPECT_EQ(not_null_read->rows_read, 2);
     expect_index_filter_stats(not_null_read.value(), 0);
 
     auto null_read =
-            read_rowsets(readable_rowsets.value(),
-                         make_is_null_read_options(*tablet_schema(), path_column_id, true));
+            read_rowsets(readable_rowsets.value(), make_is_null_read_options(path_column_id, true));
     ASSERT_TRUE(null_read.has_value()) << null_read.error();
     EXPECT_EQ(null_read->rows_read, 3);
     expect_index_filter_stats(null_read.value(), 0);
@@ -312,9 +299,8 @@ TEST_F(IndexStorageVariantExprPushdownTest, ArrayContainsUsesVariantArrayFieldPa
     ASSERT_GE(path_column_id, 0) << dump_schema_paths(*tablet_schema());
 
     ScopedDebugPoint debug_point("array_func.array_contains", {{"result_bitmap", "1"}});
-    auto read =
-            read_rowsets(readable_rowsets.value(),
-                         make_array_contains_read_options(*tablet_schema(), path_column_id, "w"));
+    auto read = read_rowsets(readable_rowsets.value(),
+                             make_array_contains_read_options(path_column_id, "w"));
     ASSERT_TRUE(read.has_value()) << read.error();
     EXPECT_GT(debug_point.execute_num(), 0);
     EXPECT_EQ(read->rows_read, 1);
@@ -350,9 +336,8 @@ TEST_F(IndexStorageVariantExprPushdownTest,
 
     {
         ScopedDebugPoint debug_point("array_func.array_contains", {{"result_bitmap", "1"}});
-        auto hit_read = read_rowsets(
-                readable_rowsets.value(),
-                make_array_contains_read_options(*tablet_schema(), path_column_id, "w"));
+        auto hit_read = read_rowsets(readable_rowsets.value(),
+                                     make_array_contains_read_options(path_column_id, "w"));
         ASSERT_TRUE(hit_read.has_value()) << hit_read.error();
         EXPECT_GT(debug_point.execute_num(), 0);
         EXPECT_EQ(hit_read->rows_read, 2);
@@ -361,16 +346,15 @@ TEST_F(IndexStorageVariantExprPushdownTest,
 
     {
         ScopedDebugPoint debug_point("array_func.array_contains", {{"result_bitmap", "0"}});
-        auto miss_read = read_rowsets(
-                readable_rowsets.value(),
-                make_array_contains_read_options(*tablet_schema(), path_column_id, "missing"));
+        auto miss_read = read_rowsets(readable_rowsets.value(),
+                                      make_array_contains_read_options(path_column_id, "missing"));
         ASSERT_TRUE(miss_read.has_value()) << miss_read.error();
         EXPECT_GT(debug_point.execute_num(), 0);
         EXPECT_EQ(miss_read->rows_read, 0);
         expect_index_filter_stats(miss_read.value(), 7);
     }
 
-    auto disabled_options = make_array_contains_read_options(*tablet_schema(), path_column_id, "w");
+    auto disabled_options = make_array_contains_read_options(path_column_id, "w");
     disabled_options.enable_inverted_index_query = false;
     auto disabled_read = read_rowsets(readable_rowsets.value(), std::move(disabled_options));
     ASSERT_TRUE(disabled_read.has_value()) << disabled_read.error();
@@ -390,9 +374,9 @@ TEST_F(IndexStorageVariantExprPushdownTest,
     ASSERT_EQ(compacted_path_column_id, path_column_id);
 
     ScopedDebugPoint debug_point("array_func.array_contains", {{"result_bitmap", "2"}});
-    auto compacted_read = read_rowsets(
-            readable_compacted.value(),
-            make_array_contains_read_options(*tablet_schema(), compacted_path_column_id, "w"));
+    auto compacted_read =
+            read_rowsets(readable_compacted.value(),
+                         make_array_contains_read_options(compacted_path_column_id, "w"));
     ASSERT_TRUE(compacted_read.has_value()) << compacted_read.error();
     EXPECT_GT(debug_point.execute_num(), 0);
     EXPECT_EQ(compacted_read->rows_read, 2);
@@ -423,9 +407,8 @@ TEST_F(IndexStorageVariantExprPushdownTest, ArrayContainsAllHitKeepsFilterStatsA
     ASSERT_GE(path_column_id, 0) << dump_schema_paths(*tablet_schema());
 
     ScopedDebugPoint debug_point("array_func.array_contains", {{"result_bitmap", "4"}});
-    auto read =
-            read_rowsets(readable_rowsets.value(),
-                         make_array_contains_read_options(*tablet_schema(), path_column_id, "w"));
+    auto read = read_rowsets(readable_rowsets.value(),
+                             make_array_contains_read_options(path_column_id, "w"));
     ASSERT_TRUE(read.has_value()) << read.error();
     EXPECT_GT(debug_point.execute_num(), 0);
     EXPECT_EQ(read->rows_read, 4);
@@ -460,9 +443,8 @@ TEST_F(IndexStorageVariantExprPushdownTest,
     const int32_t path_column_id = column_id_by_path("v.inventors");
     ASSERT_GE(path_column_id, 0) << dump_schema_paths(*tablet_schema());
 
-    auto read =
-            read_rowsets(readable_rowsets.value(),
-                         make_array_contains_read_options(*tablet_schema(), path_column_id, "w"));
+    auto read = read_rowsets(readable_rowsets.value(),
+                             make_array_contains_read_options(path_column_id, "w"));
     ASSERT_TRUE(read.has_value()) << read.error();
     EXPECT_EQ(read->rows_read, 1);
     expect_index_filter_stats(read.value(), 5);

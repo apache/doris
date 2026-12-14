@@ -432,8 +432,11 @@ DataTypePtr DataTypeFactory::create_data_type(const segment_v2::ColumnMetaPB& pc
         nested = std::make_shared<DataTypeMap>(create_data_type(pcolumn.children_columns(0)),
                                                create_data_type(pcolumn.children_columns(1)));
     } else if (pcolumn.type() == static_cast<int>(FieldType::OLAP_FIELD_TYPE_STRUCT)) {
-        DCHECK_GE(pcolumn.children_columns().size(), 1);
-        Int32 col_size = pcolumn.children_columns().size();
+        // A nullable STRUCT stores its null bitmap as the last helper child (see
+        // get_null_writer / ColumnReader::new_struct_iterator). It is not a logical field.
+        Int32 col_size =
+                pcolumn.children_columns().size() - static_cast<Int32>(pcolumn.is_nullable());
+        DCHECK_GE(col_size, 1);
         DataTypes dataTypes(col_size);
         Strings names(col_size);
         for (Int32 i = 0; i < col_size; i++) {

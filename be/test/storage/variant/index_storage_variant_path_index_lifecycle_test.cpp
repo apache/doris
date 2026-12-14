@@ -60,7 +60,6 @@ void IndexStorageVariantPathIndexLifecycleTest::run_variant_path_count_on_index_
 
     IndexReadOptions read_options;
     read_options.push_down_agg_type_opt = TPushAggOp::COUNT_ON_INDEX;
-    read_options.target_cast_type_for_variants[path_column.name()] = nullable_string_target_type();
     read_options.predicates.push_back(string_equals(path_column_id, path_column.name(), "one"));
     if (verify_key_column_not_read) {
         read_options.return_columns = {static_cast<uint32_t>(path_column_id)};
@@ -138,7 +137,6 @@ TEST_F(IndexStorageVariantPathIndexLifecycleTest,
 
     IndexReadOptions read_options;
     read_options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
-    read_options.target_cast_type_for_variants[path_column.name()] = nullable_string_target_type();
     read_options.predicates.push_back(string_equals(path_column_id, path_column.name(), "one"));
 
     auto before_build = read_rowsets(readable_rowsets.value(), read_options);
@@ -266,12 +264,10 @@ TEST_F(IndexStorageVariantPathIndexLifecycleTest,
 
     IndexReadOptions b_read_options;
     b_read_options.return_columns = {0, static_cast<uint32_t>(b_column_id)};
-    b_read_options.target_cast_type_for_variants[b_column.name()] = nullable_string_target_type();
     b_read_options.predicates.push_back(string_equals(b_column_id, b_column.name(), "drop"));
 
     IndexReadOptions c_read_options;
     c_read_options.return_columns = {0, static_cast<uint32_t>(c_column_id)};
-    c_read_options.target_cast_type_for_variants[c_column.name()] = nullable_string_target_type();
     c_read_options.predicates.push_back(string_equals(c_column_id, c_column.name(), "keep"));
 
     const auto b_index = IndexSpec::field_pattern_index(20006, "idx_v_b_drop", 2, "b");
@@ -356,7 +352,6 @@ TEST_F(IndexStorageVariantPathIndexLifecycleTest, VariantPathIndexHitAfterCumula
 
     IndexReadOptions read_options;
     read_options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
-    read_options.target_cast_type_for_variants[path_column.name()] = nullable_string_target_type();
     read_options.predicates.push_back(string_equals(path_column_id, path_column.name(), "one"));
     auto read_result = read_rowsets(readable_rowsets.value(), read_options);
     ASSERT_TRUE(read_result.has_value()) << read_result.error();
@@ -479,13 +474,10 @@ TEST_F(IndexStorageVariantPathIndexLifecycleTest,
 
     IndexReadOptions read_options;
     read_options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
-    read_options.target_cast_type_for_variants[path_column.name()] = nullable_string_target_type();
     read_options.predicates.push_back(string_equals(path_column_id, path_column.name(), "hello"));
 
     IndexReadOptions sibling_read_options;
     sibling_read_options.return_columns = {0, static_cast<uint32_t>(sibling_path_column_id)};
-    sibling_read_options.target_cast_type_for_variants[sibling_path_column.name()] =
-            nullable_string_target_type();
     sibling_read_options.predicates.push_back(
             string_equals(sibling_path_column_id, sibling_path_column.name(), "world"));
 

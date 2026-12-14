@@ -25,7 +25,6 @@
 #include <vector>
 
 #include "common/config.h"
-#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "runtime/runtime_state.h"
 #include "storage/predicate/predicate_creator.h"
@@ -72,10 +71,6 @@ void expect_optional_page_zone_map_filter_stats(const IndexReadResult& result,
     if (result.stats.raw_rows_read < total_rows) {
         EXPECT_GT(result.stats.rows_stats_filtered, 0);
     }
-}
-
-DataTypePtr nullable_int64_target_type() {
-    return make_nullable(std::make_shared<DataTypeInt64>());
 }
 
 VariantColumnSpec dynamic_variant_column(bool is_bf_column = false) {
@@ -140,8 +135,6 @@ protected:
         IndexReadOptions read_options;
         read_options.enable_inverted_index_query = false;
         read_options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
-        read_options.target_cast_type_for_variants[path_column.name()] =
-                nullable_int64_target_type();
         read_options.predicates.push_back(
                 bigint_greater(path_column_id, path_column.name(), greater_than));
 
@@ -245,7 +238,6 @@ TEST_F(IndexStorageVariantDynamicPathPruningTest, StatisticsAggregatesFallBackFo
     RuntimeState runtime_state;
     read_options.runtime_state = &runtime_state;
     read_options.io_ctx.reader_type = ReaderType::READER_QUERY;
-    read_options.target_cast_type_for_variants[path_column.name()] = nullable_int64_target_type();
 
     std::shared_ptr<segment_v2::ColumnReader> physical_reader;
     st = segments.front()->get_column_reader_for_pruning(path_column, read_options,
@@ -388,8 +380,6 @@ TEST_F(IndexStorageVariantDynamicPathPruningTest,
         IndexReadOptions read_options;
         read_options.enable_inverted_index_query = false;
         read_options.return_columns = {0, static_cast<uint32_t>(path_column_id)};
-        read_options.target_cast_type_for_variants[path_column.name()] =
-                nullable_int64_target_type();
         read_options.predicates.push_back(bigint_equals(path_column_id, path_column.name(),
                                                         kMissingValueInsideSegmentZoneMap));
 

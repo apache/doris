@@ -94,8 +94,6 @@ struct RowsetReaderContext {
     const std::set<int32_t>* output_columns = nullptr;
     std::set<ColumnId> extra_columns;
     RowsetId rowset_id;
-    // slots that cast may be eliminated in storage layer
-    std::map<std::string, DataTypePtr> target_cast_type_for_variants;
     // Absolute timestamp (seconds since epoch) after which cache blocks filled by this
     // read stop being TTL protected; 0 means no TTL.
     // See TabletMeta::file_cache_ttl_expiration_time().

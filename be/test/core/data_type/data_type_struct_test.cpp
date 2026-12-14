@@ -18,22 +18,26 @@
 #include "core/data_type/data_type_struct.h"
 
 #include <execinfo.h> // for backtrace on Linux
+#include <gen_cpp/segment_v2.pb.h>
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
 
 #include <iostream>
 
+#include "core/assert_cast.h"
 #include "core/column/column.h"
 #include "core/data_type/common_data_type_serder_test.h"
 #include "core/data_type/common_data_type_test.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/define_primitive_type.h"
 #include "core/data_type/primitive_type.h"
 #include "core/types.h"
 #include "exprs/function/function_test_util.h"
 #include "format/orc/orc_memory_stream_test.h"
+#include "storage/olap_common.h"
 
 /* similar to DataTypeArrayTest
  *
@@ -518,6 +522,39 @@ TEST_F(DataTypeStructTest, insertColumnLastValueMultipleTimes) {
     Block block;
     block.insert(type_and_name1);
     std::cout << "block: " << block.dump_data() << std::endl;
+}
+
+TEST_F(DataTypeStructTest, CreateFromColumnMetaPBExcludesNullableHelperChild) {
+    // A nullable STRUCT's ColumnMetaPB stores its null bitmap as the last helper child (see
+    // get_null_writer / ColumnReader::new_struct_iterator). The factory must not surface it as
+    // a logical struct field.
+    segment_v2::ColumnMetaPB meta;
+    meta.set_type(int(FieldType::OLAP_FIELD_TYPE_STRUCT));
+    meta.set_is_nullable(true);
+    auto* int_field = meta.add_children_columns();
+    int_field->set_type(int(FieldType::OLAP_FIELD_TYPE_INT));
+    int_field->set_is_nullable(true);
+    auto* string_field = meta.add_children_columns();
+    string_field->set_type(int(FieldType::OLAP_FIELD_TYPE_STRING));
+    string_field->set_is_nullable(true);
+    auto* null_helper = meta.add_children_columns();
+    null_helper->set_type(int(FieldType::OLAP_FIELD_TYPE_TINYINT));
+    null_helper->set_is_nullable(false);
+
+    DataTypePtr nullable_type = DataTypeFactory::instance().create_data_type(meta);
+    ASSERT_TRUE(nullable_type->is_nullable());
+    const auto& nullable_struct =
+            assert_cast<const DataTypeStruct&>(*remove_nullable(nullable_type));
+    ASSERT_EQ(nullable_struct.get_elements().size(), 2);
+    EXPECT_EQ(remove_nullable(nullable_struct.get_element(0))->get_primitive_type(), TYPE_INT);
+    EXPECT_EQ(remove_nullable(nullable_struct.get_element(1))->get_primitive_type(), TYPE_STRING);
+
+    // A non-nullable STRUCT has no helper child; every child is a logical field.
+    meta.set_is_nullable(false);
+    meta.mutable_children_columns()->RemoveLast();
+    DataTypePtr plain_type = DataTypeFactory::instance().create_data_type(meta);
+    ASSERT_FALSE(plain_type->is_nullable());
+    ASSERT_EQ(assert_cast<const DataTypeStruct&>(*plain_type).get_elements().size(), 2);
 }
 
 } // namespace doris

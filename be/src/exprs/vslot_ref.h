@@ -59,6 +59,7 @@ public:
     bool is_constant() const override { return false; }
 
     int column_id() const { return _column_id; }
+    bool has_subpath() const { return _has_subpath; }
 
     MOCK_FUNCTION int slot_id() const { return _slot_id; }
     int column_uniq_id() const { return _column_uniq_id; }
@@ -88,6 +89,7 @@ private:
     int _slot_id;
     int _column_id;
     int _column_uniq_id = -1;
+    bool _has_subpath = false;
     std::string _owned_column_name;
     const std::string* _column_name = nullptr;
     const std::string _column_label;

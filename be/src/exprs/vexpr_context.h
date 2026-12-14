@@ -21,6 +21,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -198,7 +199,8 @@ private:
     // A reference to a vector of unique pointers to index iterators.
     const std::vector<std::unique_ptr<segment_v2::IndexIterator>>& _index_iterators;
 
-    // A reference to a vector of storage name and type pairs related to schema.
+    // A reference to the current Segment's physical field names and types. The types describe the
+    // inner storage iterators, before any CastColumnIterator materializes the requested Slot type.
     const std::vector<IndexFieldNameAndTypePair>& _storage_name_and_type;
 
     // A map of expressions to their corresponding inverted index result bitmaps.

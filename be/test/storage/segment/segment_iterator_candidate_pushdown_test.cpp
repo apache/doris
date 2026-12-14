@@ -342,6 +342,10 @@ protected:
         _iter->_index_query_context->stats = &_stats;
         _iter->_column_states.resize(_read_schema->num_read_columns());
         _iter->_storage_name_and_type.resize(_read_schema->num_read_columns());
+        for (size_t i = 0; i < _read_schema->num_read_columns(); ++i) {
+            _iter->_storage_name_and_type[i] =
+                    std::make_pair(_read_schema->column(i)->name(), _read_schema->data_type(i));
+        }
 
         _expr = std::make_shared<CapturingExpr>(_iter.get());
         _iter->_common_expr_ctxs_push_down = {make_capturing_ctx(_expr)};

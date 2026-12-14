@@ -39,7 +39,6 @@
 #include "exec/scan/scanner_context.h"
 #include "exprs/function/in.h"
 #include "exprs/runtime_filter_expr.h"
-#include "exprs/vcast_expr.h"
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
@@ -343,14 +342,6 @@ Status ScanLocalState<Derived>::_normalize_conjuncts(RuntimeState* state) {
                 {slot->id(), std::vector<std::shared_ptr<ColumnPredicate>>()});
     }
 
-    get_cast_types_for_variants();
-    for (const auto& [colname, type] : _cast_types_for_variants) {
-        auto* slot = p._slot_id_to_slot_desc[p._colname_to_slot_id[colname]];
-        _init_slot_value_range(_slot_id_to_value_range, slot, type);
-        _slot_id_to_predicates.insert(
-                {slot->id(), std::vector<std::shared_ptr<ColumnPredicate>>()});
-    }
-
     RETURN_IF_ERROR(_get_topn_filters(state));
 
     for (auto it = _conjuncts.begin(); it != _conjuncts.end();) {
@@ -537,10 +528,7 @@ Status ScanLocalStateBase::_normalize_bloom_filter(
     if (*pdt != PushDownType::UNACCEPTABLE) {
         pred = create_bloom_filter_predicate(
                 _parent->operator_row_desc_before_projection().get_column_id(slot->id()),
-                slot->col_name(),
-                slot->type()->get_primitive_type() == TYPE_VARIANT ? expr->get_child(0)->data_type()
-                                                                   : slot->type(),
-                expr->get_bloom_filter_func());
+                slot->col_name(), slot->type(), expr->get_bloom_filter_func());
     }
     return Status::OK();
 }
@@ -599,27 +587,15 @@ Status ScanLocalStateBase::_normalize_function_filters(
     return Status::OK();
 }
 
-// only one level cast expr could push down for variant type
-// check if expr is cast and it's children is slot
-static bool is_valid_push_down_cast(const VExprSPtrs& children) {
-    auto slot_expr = VExpr::expr_without_cast(children[0]);
-    return slot_expr->data_type()->get_primitive_type() == PrimitiveType::TYPE_VARIANT &&
-           children[0]->node_type() == TExprNodeType::CAST_EXPR &&
-           children[0]->children().at(0)->is_slot_ref();
-}
-
 template <typename Derived>
 bool ScanLocalState<Derived>::_is_predicate_acting_on_slot(const VExprSPtrs& children,
                                                            SlotDescriptor** slot_desc,
                                                            ColumnValueRangeType** range) {
-    // children[0] must be slot ref or cast(slot(variant) as type)
-    if (children.empty() || (children[0]->node_type() != TExprNodeType::SLOT_REF &&
-                             !is_valid_push_down_cast(children))) {
+    if (children.empty() || children[0]->node_type() != TExprNodeType::SLOT_REF) {
         // not a slot ref(column)
         return false;
     }
-    std::shared_ptr<VSlotRef> slot_ref =
-            std::dynamic_pointer_cast<VSlotRef>(VExpr::expr_without_cast(children[0]));
+    std::shared_ptr<VSlotRef> slot_ref = std::dynamic_pointer_cast<VSlotRef>(children[0]);
     *slot_desc =
             _parent->cast<typename Derived::Parent>()._slot_id_to_slot_desc[slot_ref->slot_id()];
     auto entry = _slot_id_to_predicates.find(slot_ref->slot_id());
@@ -769,18 +745,10 @@ Status ScanLocalStateBase::_normalize_in_predicate(
     }
     pred = is_in ? create_in_list_predicate<PredicateType::IN_LIST>(
                            _parent->operator_row_desc_before_projection().get_column_id(slot->id()),
-                           slot->col_name(),
-                           slot->type()->get_primitive_type() == TYPE_VARIANT
-                                   ? root->get_child(0)->data_type()
-                                   : slot->type(),
-                           hybrid_set, false)
+                           slot->col_name(), slot->type(), hybrid_set, false)
                  : create_in_list_predicate<PredicateType::NOT_IN_LIST>(
                            _parent->operator_row_desc_before_projection().get_column_id(slot->id()),
-                           slot->col_name(),
-                           slot->type()->get_primitive_type() == TYPE_VARIANT
-                                   ? root->get_child(0)->data_type()
-                                   : slot->type(),
-                           hybrid_set, false);
+                           slot->col_name(), slot->type(), hybrid_set, false);
     return Status::OK();
 }
 
@@ -826,56 +794,32 @@ Status ScanLocalStateBase::_normalize_binary_predicate(
         case SQLFilterOp::FILTER_EQ:
             pred = create_comparison_predicate<PredicateType::EQ>(
                     _parent->operator_row_desc_before_projection().get_column_id(slot->id()),
-                    slot->col_name(),
-                    slot->type()->get_primitive_type() == TYPE_VARIANT
-                            ? root->get_child(0)->data_type()
-                            : slot->type(),
-                    value, false);
+                    slot->col_name(), slot->type(), value, false);
             break;
         case SQLFilterOp::FILTER_NE:
             pred = create_comparison_predicate<PredicateType::NE>(
                     _parent->operator_row_desc_before_projection().get_column_id(slot->id()),
-                    slot->col_name(),
-                    slot->type()->get_primitive_type() == TYPE_VARIANT
-                            ? root->get_child(0)->data_type()
-                            : slot->type(),
-                    value, false);
+                    slot->col_name(), slot->type(), value, false);
             break;
         case SQLFilterOp::FILTER_LESS:
             pred = create_comparison_predicate<PredicateType::LT>(
                     _parent->operator_row_desc_before_projection().get_column_id(slot->id()),
-                    slot->col_name(),
-                    slot->type()->get_primitive_type() == TYPE_VARIANT
-                            ? root->get_child(0)->data_type()
-                            : slot->type(),
-                    value, false);
+                    slot->col_name(), slot->type(), value, false);
             break;
         case SQLFilterOp::FILTER_LARGER:
             pred = create_comparison_predicate<PredicateType::GT>(
                     _parent->operator_row_desc_before_projection().get_column_id(slot->id()),
-                    slot->col_name(),
-                    slot->type()->get_primitive_type() == TYPE_VARIANT
-                            ? root->get_child(0)->data_type()
-                            : slot->type(),
-                    value, false);
+                    slot->col_name(), slot->type(), value, false);
             break;
         case SQLFilterOp::FILTER_LESS_OR_EQUAL:
             pred = create_comparison_predicate<PredicateType::LE>(
                     _parent->operator_row_desc_before_projection().get_column_id(slot->id()),
-                    slot->col_name(),
-                    slot->type()->get_primitive_type() == TYPE_VARIANT
-                            ? root->get_child(0)->data_type()
-                            : slot->type(),
-                    value, false);
+                    slot->col_name(), slot->type(), value, false);
             break;
         case SQLFilterOp::FILTER_LARGER_OR_EQUAL:
             pred = create_comparison_predicate<PredicateType::GE>(
                     _parent->operator_row_desc_before_projection().get_column_id(slot->id()),
-                    slot->col_name(),
-                    slot->type()->get_primitive_type() == TYPE_VARIANT
-                            ? root->get_child(0)->data_type()
-                            : slot->type(),
-                    value, false);
+                    slot->col_name(), slot->type(), value, false);
             break;
         default:
             throw Exception(Status::InternalError("Unsupported function name: {}", function_name));
@@ -1146,52 +1090,6 @@ Status ScanLocalState<Derived>::_get_topn_filters(RuntimeState* state) {
         _conjuncts.emplace_back(conjunct);
     }
     return Status::OK();
-}
-
-template <typename Derived>
-void ScanLocalState<Derived>::_filter_and_collect_cast_type_for_variant(
-        const VExpr* expr,
-        std::unordered_map<std::string, std::vector<DataTypePtr>>& colname_to_cast_types) {
-    auto& p = _parent->cast<typename Derived::Parent>();
-    const auto* cast_expr = dynamic_cast<const VCastExpr*>(expr);
-    if (cast_expr != nullptr) {
-        const auto* src_slot =
-                cast_expr->get_child(0)->node_type() == TExprNodeType::SLOT_REF
-                        ? dynamic_cast<const VSlotRef*>(cast_expr->get_child(0).get())
-                        : nullptr;
-        if (src_slot == nullptr) {
-            return;
-        }
-        std::vector<SlotDescriptor*> slots = output_tuple_desc()->slots();
-        SlotDescriptor* src_slot_desc = p._slot_id_to_slot_desc[src_slot->slot_id()];
-        auto type_desc = cast_expr->get_target_type();
-        if (src_slot_desc->type()->get_primitive_type() == PrimitiveType::TYPE_VARIANT) {
-            colname_to_cast_types[src_slot_desc->col_name()].push_back(type_desc);
-        }
-    }
-    for (const auto& child : expr->children()) {
-        _filter_and_collect_cast_type_for_variant(child.get(), colname_to_cast_types);
-    }
-}
-
-template <typename Derived>
-void ScanLocalState<Derived>::get_cast_types_for_variants() {
-    std::unordered_map<std::string, std::vector<DataTypePtr>> colname_to_cast_types;
-    for (auto it = _conjuncts.begin(); it != _conjuncts.end();) {
-        auto& conjunct = *it;
-        if (conjunct->root()) {
-            _filter_and_collect_cast_type_for_variant(conjunct->root().get(),
-                                                      colname_to_cast_types);
-        }
-        ++it;
-    }
-    // cast to one certain type for variant could utilize fully predicates performance
-    // when storage layer type equals to cast type
-    for (const auto& [slotid, types] : colname_to_cast_types) {
-        if (types.size() == 1) {
-            _cast_types_for_variants[slotid] = types[0];
-        }
-    }
 }
 
 template <typename LocalStateType>

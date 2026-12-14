@@ -1181,11 +1181,14 @@ Status VariantColumnReader::new_iterator(ColumnIteratorUPtr* iterator,
                                          const TabletColumn* target_col,
                                          const StorageReadOptions* opt,
                                          ColumnReaderCache* column_reader_cache,
-                                         PathToBinaryColumnCache* binary_column_cache_ptr) {
+                                         PathToBinaryColumnCache* binary_column_cache_ptr,
+                                         std::shared_ptr<ColumnReader>* leaf_column_reader) {
     ReadPlan plan;
     RETURN_IF_ERROR(_build_read_plan(&plan, *target_col, opt, column_reader_cache,
                                      binary_column_cache_ptr));
-    // Caller of this overload does not need the storage type; only iterator is used.
+    if (leaf_column_reader != nullptr) {
+        *leaf_column_reader = plan.kind == ReadKind::LEAF ? plan.leaf_column_reader : nullptr;
+    }
     RETURN_IF_ERROR(_create_iterator_from_plan(iterator, plan, *target_col, opt,
                                                column_reader_cache, binary_column_cache_ptr));
     const bool needs_reader_owner = plan.needs_root_merge ||

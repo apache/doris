@@ -68,8 +68,11 @@ public:
     // appended later without changing num_block_columns().
     explicit ReadSchema(std::vector<TabletColumnPtr> columns, std::vector<DataTypePtr> read_types);
 
+    // Pass allow_low_cardinality = false when the column is not read straight from storage, so
+    // that it materializes as a plain column instead of a dictionary-encoded one.
     static IColumn::MutablePtr get_predicate_column_ptr(const DataTypePtr& data_type,
-                                                        const ReaderType reader_type);
+                                                        const ReaderType reader_type,
+                                                        bool allow_low_cardinality = true);
 
     // Builds the column `slot` reads from the slot's name, unique id, type and default value.
     // For a column the tablet schema does not have yet, e.g. one a light schema change just added.

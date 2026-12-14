@@ -52,6 +52,7 @@ import org.apache.doris.nereids.trees.plans.ScoreRangeInfo;
 import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
 import org.apache.doris.nereids.trees.plans.algebra.OlapScan;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.planner.OlapScanNode;
 import org.apache.doris.qe.ConnectContext;
@@ -162,7 +163,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation
 
     protected final boolean directMvScan;
 
-    protected final Map<String, Set<List<String>>> colToSubPathsMap;
+    protected final Map<String, Map<List<String>, DataType>> colToSubPathsMap;
     protected final Map<Slot, Map<List<String>, SlotReference>> subPathToSlotMap;
 
     protected final List<OrderKey> scoreOrderKeys;
@@ -300,7 +301,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation
             PreAggStatus preAggStatus, List<Long> specifiedPartitions,
             List<String> hints, Map<Pair<Long, String>, Slot> cacheSlotWithSlotName,
             Optional<List<Slot>> cachedOutput, Optional<TableSample> tableSample, boolean directMvScan,
-            Map<String, Set<List<String>>> colToSubPathsMap, List<Long> specifiedTabletIds,
+            Map<String, Map<List<String>, DataType>> colToSubPathsMap, List<Long> specifiedTabletIds,
             Collection<Slot> operativeSlots, List<NamedExpression> virtualColumns,
             List<OrderKey> scoreOrderKeys, Optional<Long> scoreLimit, Optional<ScoreRangeInfo> scoreRangeInfo,
             List<OrderKey> annOrderKeys, Optional<Long> annLimit, String tableAlias) {
@@ -321,7 +322,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation
             PreAggStatus preAggStatus, List<Long> specifiedPartitions,
             List<String> hints, Map<Pair<Long, String>, Slot> cacheSlotWithSlotName,
             Optional<List<Slot>> cachedOutput, Optional<TableSample> tableSample, boolean directMvScan,
-            Map<String, Set<List<String>>> colToSubPathsMap, List<Long> specifiedTabletIds,
+            Map<String, Map<List<String>, DataType>> colToSubPathsMap, List<Long> specifiedTabletIds,
             Collection<Slot> operativeSlots, List<NamedExpression> virtualColumns,
             List<OrderKey> scoreOrderKeys, Optional<Long> scoreLimit, Optional<ScoreRangeInfo> scoreRangeInfo,
             List<OrderKey> annOrderKeys, Optional<Long> annLimit, String tableAlias) {
@@ -343,7 +344,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation
             PreAggStatus preAggStatus, List<Long> specifiedPartitions,
             List<String> hints, Map<Pair<Long, String>, Slot> cacheSlotWithSlotName,
             Optional<List<Slot>> cachedOutput, Optional<TableSample> tableSample, boolean directMvScan,
-            Map<String, Set<List<String>>> colToSubPathsMap, List<Long> specifiedTabletIds,
+            Map<String, Map<List<String>, DataType>> colToSubPathsMap, List<Long> specifiedTabletIds,
             Collection<Slot> operativeSlots, List<NamedExpression> virtualColumns,
             List<OrderKey> scoreOrderKeys, Optional<Long> scoreLimit, Optional<ScoreRangeInfo> scoreRangeInfo,
             List<OrderKey> annOrderKeys, Optional<Long> annLimit, String tableAlias,
@@ -403,7 +404,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation
             List<Long> specifiedPartitions, List<String> hints,
             Map<Pair<Long, String>, Slot> cacheSlotWithSlotName,
             Optional<TableSample> tableSample, boolean directMvScan,
-            Map<String, Set<List<String>>> colToSubPathsMap, List<Long> specifiedTabletIds,
+            Map<String, Map<List<String>, DataType>> colToSubPathsMap, List<Long> specifiedTabletIds,
             Optional<TableScanParams> scanParams) {
         this(id, table, qualifier, groupExpression, logicalProperties, selectedPartitionIds, partitionPruned, false,
                 selectedTabletIds, selectedIndexId, indexSelected, preAggStatus, specifiedPartitions, hints,
@@ -423,7 +424,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation
             List<Long> specifiedPartitions, List<String> hints,
             Map<Pair<Long, String>, Slot> cacheSlotWithSlotName,
             Optional<TableSample> tableSample, boolean directMvScan,
-            Map<String, Set<List<String>>> colToSubPathsMap, List<Long> specifiedTabletIds,
+            Map<String, Map<List<String>, DataType>> colToSubPathsMap, List<Long> specifiedTabletIds,
             Optional<TableScanParams> scanParams) {
         return new LogicalOlapScan(id, table, qualifier, groupExpression, logicalProperties,
                 selectedPartitionIds, partitionPruned, selectedTabletIds, selectedIndexId, indexSelected,
@@ -615,7 +616,7 @@ public class LogicalOlapScan extends LogicalCatalogRelation
     /**
      * constructor
      */
-    public LogicalOlapScan withColToSubPathsMap(Map<String, Set<List<String>>> colToSubPathsMap) {
+    public LogicalOlapScan withColToSubPathsMap(Map<String, Map<List<String>, DataType>> colToSubPathsMap) {
         return AbstractPlan.copyWithSameId(this, () ->
                 new LogicalOlapScan(relationId, (Table) table, qualifier,
                 Optional.empty(), Optional.empty(),
@@ -830,16 +831,21 @@ public class LogicalOlapScan extends LogicalCatalogRelation
             Slot slot = cacheSlotWithSlotName.computeIfAbsent(key, k -> slotFromColumn.get(index));
             slots.add(slot);
             if (colToSubPathsMap.containsKey(key.getValue())) {
-                for (List<String> subPath : colToSubPathsMap.get(key.getValue())) {
+                for (Map.Entry<List<String>, DataType> subPathEntry
+                        : colToSubPathsMap.get(key.getValue()).entrySet()) {
+                    List<String> subPath = subPathEntry.getKey();
                     if (!subPath.isEmpty()) {
-                        SlotReference slotReference = SlotReference.fromColumn(
-                                exprIdGenerator.getNextId(), table, baseSchema.get(i), qualified()
-                        ).withSubPath(subPath);
+                        SlotReference base = SlotReference.fromColumn(
+                                exprIdGenerator.getNextId(), table, baseSchema.get(i), qualified());
+                        // A non-null narrowed type means every use of this sub-path agreed on one
+                        // concrete type, so read the sub-column as that type instead of VARIANT.
+                        SlotReference slotReference = subPathEntry.getValue() != null
+                                ? base.withSubPath(subPath, subPathEntry.getValue())
+                                : base.withSubPath(subPath);
                         slots.add(slotReference);
                         subPathToSlotMap.computeIfAbsent(slot, k -> Maps.newHashMap())
                                 .put(subPath, slotReference);
                     }
-
                 }
             }
         }
@@ -882,16 +888,19 @@ public class LogicalOlapScan extends LogicalCatalogRelation
                 SlotReference.fromColumn(exprIdIdGenerator.getNextId(), table, column, name, qualified()));
         List<Slot> slots = Lists.newArrayList(slot);
         if (colToSubPathsMap.containsKey(key.getValue())) {
-            for (List<String> subPath : colToSubPathsMap.get(key.getValue())) {
+            for (Map.Entry<List<String>, DataType> subPathEntry
+                    : colToSubPathsMap.get(key.getValue()).entrySet()) {
+                List<String> subPath = subPathEntry.getKey();
                 if (!subPath.isEmpty()) {
-                    SlotReference slotReference = SlotReference.fromColumn(
-                            exprIdIdGenerator.getNextId(), table, column, name, qualified()
-                    ).withSubPath(subPath);
+                    SlotReference base = SlotReference.fromColumn(
+                            exprIdIdGenerator.getNextId(), table, column, name, qualified());
+                    SlotReference slotReference = subPathEntry.getValue() != null
+                            ? base.withSubPath(subPath, subPathEntry.getValue())
+                            : base.withSubPath(subPath);
                     slots.add(slotReference);
                     subPathToSlotMap.computeIfAbsent(slot, k -> Maps.newHashMap())
                             .put(subPath, slotReference);
                 }
-
             }
         }
         return slots;

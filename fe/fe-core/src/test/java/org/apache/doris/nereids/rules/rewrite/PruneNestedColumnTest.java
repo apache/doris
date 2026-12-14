@@ -2228,13 +2228,19 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
                 List<SlotDescriptor> slots = olapScanNode.getTupleDesc().getSlots();
                 for (SlotDescriptor slot : slots) {
                     Type type = slot.getType();
-                    if (type.isComplexType() || type.isVariantType()) {
+                    if (type.isComplexType() || isVariantSlot(slot)) {
                         complexSlots.add(slot);
                     }
                 }
             }
         }
         return Pair.of(physicalPlan, complexSlots);
+    }
+
+    private static boolean isVariantSlot(SlotDescriptor slot) {
+        return slot.getType().isVariantType()
+                || (slot.getColumn() != null && slot.getColumn().getType().isVariantType())
+                || (slot.getSubColLables() != null && !slot.getSubColLables().isEmpty());
     }
 
     private ColumnAccessPath path(String... path) {
@@ -2270,7 +2276,7 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
 
         TreeSet<String> actualSubColPaths = new TreeSet<>();
         for (SlotDescriptor slotDescriptor : slotDescriptors) {
-            if (!slotDescriptor.getType().isVariantType()) {
+            if (!isVariantSlot(slotDescriptor)) {
                 continue;
             }
             List<String> subColPath = slotDescriptor.getSubColLables();
@@ -2296,7 +2302,7 @@ public class PruneNestedColumnTest extends TestWithFeService implements MemoPatt
         String expected = String.join(".", expectedSubColPath);
         int actualCount = 0;
         for (SlotDescriptor slotDescriptor : slotDescriptors) {
-            if (!slotDescriptor.getType().isVariantType()) {
+            if (!isVariantSlot(slotDescriptor)) {
                 continue;
             }
             List<String> subColPath = slotDescriptor.getSubColLables();

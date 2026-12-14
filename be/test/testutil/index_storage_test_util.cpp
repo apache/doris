@@ -1325,7 +1325,6 @@ Result<IndexReadResult> IndexStorageTestFixture::read_rowsets(
                             .ok());
         context.predicates = &predicates;
         context.stats = &result.stats;
-        context.target_cast_type_for_variants = options.target_cast_type_for_variants;
         context.all_access_paths = options.all_access_paths;
         context.predicate_access_paths = options.predicate_access_paths;
         context.common_expr_ctxs_push_down = options.common_expr_ctxs_push_down;

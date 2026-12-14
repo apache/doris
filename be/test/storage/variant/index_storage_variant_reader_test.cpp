@@ -128,7 +128,7 @@ TEST_F(IndexStorageVariantReaderTest,
     ASSERT_TRUE(rowsets.has_value()) << rowsets.error();
 
     auto v2_read_schema = build_schema_with_variant_path_column(
-            *tablet_schema(), kVariantUid, "v.b", FieldType::OLAP_FIELD_TYPE_VARIANT);
+            *tablet_schema(), kVariantUid, "v.b", FieldType::OLAP_FIELD_TYPE_STRING);
     ASSERT_NE(v2_read_schema, nullptr);
     auto readable = inject_reader_schema_for_rowsets(rowsets.value(), std::move(v2_read_schema));
     ASSERT_TRUE(readable.has_value()) << readable.error();
@@ -137,24 +137,26 @@ TEST_F(IndexStorageVariantReaderTest,
     ASSERT_GE(root_column_id, 0) << dump_schema_paths(*tablet_schema());
     ASSERT_GE(path_column_id, 0) << dump_schema_paths(*tablet_schema());
     const auto& path_column = tablet_schema()->column(path_column_id);
-    ASSERT_TRUE(path_column.is_variant_type());
+    ASSERT_EQ(path_column.type(), FieldType::OLAP_FIELD_TYPE_STRING);
 
     IndexReadOptions read_options;
     read_options.need_ordered_result = true;
     read_options.return_columns = {0, static_cast<uint32_t>(root_column_id),
                                    static_cast<uint32_t>(path_column_id)};
-    read_options.target_cast_type_for_variants[path_column.name()] = nullable_string_target_type();
     read_options.predicates.push_back(string_equals(path_column_id, path_column.name(), "one"));
+    read_options.collect_string_values = true;
     read_options.collect_variant_values = true;
     auto verify_read = [&](const std::vector<RowsetSharedPtr>& source, std::string_view phase) {
         auto result = read_rowsets(source, read_options);
         ASSERT_TRUE(result.has_value()) << phase << ": " << result.error();
         expect_index_read(result.value(), 2, 2, "v.b");
         EXPECT_TRUE(has_parent_inherited_binding(result.value(), "v.b")) << phase;
-        EXPECT_TRUE(result->variant_v2_output_uids.contains(-1)) << phase;
         expect_variant_values(result.value(), kVariantUid,
                               {R"({"b":"one","residual":0})", R"({"b":"one","residual":2})"});
-        expect_variant_values(result.value(), -1, {R"("one")", R"("one")"});
+        ASSERT_TRUE(result->string_values_by_uid.contains(-1)) << phase;
+        EXPECT_EQ(result->string_values_by_uid.at(-1),
+                  (std::vector<std::optional<std::string>> {"one", "one"}))
+                << phase;
     };
     verify_read(readable.value(), "before compaction");
 
@@ -164,7 +166,7 @@ TEST_F(IndexStorageVariantReaderTest,
     auto reloaded = reload_rowsets({compacted.value()});
     ASSERT_TRUE(reloaded.has_value()) << reloaded.error();
     auto compacted_v2_schema = build_schema_with_variant_path_column(
-            *tablet_schema(), kVariantUid, "v.b", FieldType::OLAP_FIELD_TYPE_VARIANT);
+            *tablet_schema(), kVariantUid, "v.b", FieldType::OLAP_FIELD_TYPE_STRING);
     ASSERT_NE(compacted_v2_schema, nullptr);
     auto readable_compacted =
             inject_reader_schema_for_rowsets(reloaded.value(), std::move(compacted_v2_schema));
@@ -208,7 +210,7 @@ TEST_F(IndexStorageVariantReaderTest, DocResidualRootStaysCorrectAfterIndexedPat
     ASSERT_TRUE(rowsets.has_value()) << rowsets.error();
 
     auto v2_read_schema = build_schema_with_variant_path_column(
-            *tablet_schema(), kVariantUid, "v.indexed", FieldType::OLAP_FIELD_TYPE_VARIANT);
+            *tablet_schema(), kVariantUid, "v.indexed", FieldType::OLAP_FIELD_TYPE_STRING);
     ASSERT_NE(v2_read_schema, nullptr);
     auto readable = inject_reader_schema_for_rowsets(rowsets.value(), std::move(v2_read_schema));
     ASSERT_TRUE(readable.has_value()) << readable.error();
@@ -217,13 +219,12 @@ TEST_F(IndexStorageVariantReaderTest, DocResidualRootStaysCorrectAfterIndexedPat
     ASSERT_GE(root_column_id, 0) << dump_schema_paths(*tablet_schema());
     ASSERT_GE(path_column_id, 0) << dump_schema_paths(*tablet_schema());
     const auto& path_column = tablet_schema()->column(path_column_id);
-    ASSERT_TRUE(path_column.is_variant_type());
+    ASSERT_EQ(path_column.type(), FieldType::OLAP_FIELD_TYPE_STRING);
 
     IndexReadOptions read_options;
     read_options.need_ordered_result = true;
     read_options.return_columns = {0, static_cast<uint32_t>(root_column_id),
                                    static_cast<uint32_t>(path_column_id)};
-    read_options.target_cast_type_for_variants[path_column.name()] = nullable_string_target_type();
     read_options.predicates.push_back(string_equals(path_column_id, path_column.name(), "hit"));
     read_options.collect_variant_values = true;
     auto read_result = read_rowsets(readable.value(), std::move(read_options));

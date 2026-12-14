@@ -39,7 +39,10 @@ VSlotRef::VSlotRef(const doris::TExprNode& node)
           _column_label(node.label) {}
 
 VSlotRef::VSlotRef(const SlotDescriptor* desc)
-        : VExpr(desc->type(), true), _slot_id(desc->id()), _column_id(-1), _column_name(nullptr) {}
+        : VExpr(desc->type(), true),
+          _slot_id(desc->id()),
+          _column_id(-1),
+          _has_subpath(!desc->column_paths().empty()) {}
 
 VSlotRef::VSlotRef(int slot_id, int column_id, int column_uniq_id, const DataTypePtr& type,
                    std::string column_name)
@@ -75,6 +78,7 @@ Status VSlotRef::prepare(doris::RuntimeState* state, const doris::RowDescriptor&
     }
     _column_name = &slot_desc->col_name();
     _column_uniq_id = slot_desc->col_unique_id();
+    _has_subpath = !slot_desc->column_paths().empty();
     _column_id = desc.get_column_id(_slot_id);
     if (_column_id < 0) {
         return Status::Error<ErrorCode::INTERNAL_ERROR>(
@@ -130,8 +134,10 @@ DataTypePtr VSlotRef::execute_type(const Block* block) const {
 Status VSlotRef::clone_node(VExprSPtr* cloned_expr) const {
     DORIS_CHECK(cloned_expr != nullptr);
     if (_column_id >= 0 && _column_name != nullptr) {
-        *cloned_expr = VSlotRef::create_shared(_slot_id, _column_id, _column_uniq_id, _data_type,
-                                               *_column_name);
+        auto cloned = VSlotRef::create_shared(_slot_id, _column_id, _column_uniq_id, _data_type,
+                                              *_column_name);
+        static_cast<VSlotRef*>(cloned.get())->_has_subpath = _has_subpath;
+        *cloned_expr = std::move(cloned);
         return Status::OK();
     }
     auto node = clone_texpr_node();
@@ -143,6 +149,7 @@ Status VSlotRef::clone_node(VExprSPtr* cloned_expr) const {
     auto* cloned_slot_ref = static_cast<VSlotRef*>(cloned.get());
     cloned_slot_ref->_column_id = _column_id;
     cloned_slot_ref->_column_uniq_id = _column_uniq_id;
+    cloned_slot_ref->_has_subpath = _has_subpath;
     cloned_slot_ref->_column_name = _column_name;
     *cloned_expr = std::move(cloned);
     return Status::OK();
@@ -170,6 +177,7 @@ bool VSlotRef::equals(const VExpr& other) {
         return false;
     }
     if (this->_slot_id != other_ptr->_slot_id || this->_column_id != other_ptr->_column_id ||
+        this->_has_subpath != other_ptr->_has_subpath ||
         this->_column_name != other_ptr->_column_name ||
         this->_column_label != other_ptr->_column_label) {
         return false;
@@ -179,6 +187,7 @@ bool VSlotRef::equals(const VExpr& other) {
 
 uint64_t VSlotRef::get_digest(uint64_t seed) const {
     seed = HashUtil::hash64(&_column_uniq_id, sizeof(int), seed);
+    seed = HashUtil::hash64(&_has_subpath, sizeof(_has_subpath), seed);
     return HashUtil::hash64(_column_name->c_str(), _column_name->size(), seed);
 }
 

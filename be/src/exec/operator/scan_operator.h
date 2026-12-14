@@ -324,14 +324,6 @@ protected:
     // Submit the scanner to the thread pool and start execution
     Status _start_scanners(const std::list<std::shared_ptr<ScannerDelegate>>& scanners);
 
-    // For some conjunct there is chance to elimate cast operator
-    // Eg. Variant's sub column could eliminate cast in storage layer if
-    // cast dst column type equals storage column type
-    void get_cast_types_for_variants();
-    void _filter_and_collect_cast_type_for_variant(
-            const VExpr* expr,
-            std::unordered_map<std::string, std::vector<DataTypePtr>>& colname_to_cast_types);
-
     Status _get_topn_filters(RuntimeState* state);
 
     // Stores conjuncts that have been fully pushed down to the storage layer as predicate columns.
@@ -341,9 +333,6 @@ protected:
     VExprContextSPtrs _common_expr_ctxs_push_down;
 
     atomic_shared_ptr<ScannerContext> _scanner_ctx;
-
-    // colname -> cast dst type
-    std::map<std::string, DataTypePtr> _cast_types_for_variants;
 
     // slot id -> ColumnValueRange
     // Parsed from conjuncts

@@ -97,6 +97,7 @@ set(BE_UT_UNITY_SKIP
     storage/index/inverted/snii/writer/spimi_spill_writer_test.cpp
     storage/iterator/block_reader_changelog_vcollect_merge_test.cpp
     storage/rowset/rowset_meta_test.cpp
+    storage/segment/index_reader_helper_test.cpp
     storage/segment/segment_iterator_virtual_column_test.cpp
     storage/segment/segment_writer_mow_check_test.cpp
     storage/variant/index_storage_variant_dynamic_path_pruning_test.cpp

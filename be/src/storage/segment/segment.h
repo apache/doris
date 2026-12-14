@@ -231,34 +231,21 @@ public:
         _cache_charge_callback = std::move(callback);
     }
 
-    // Variant paths infer their storage type from the physical root reader. If an ALTER-added root
-    // is absent from an old segment, use the path's declared schema type. Other columns use
-    // read_type directly.
+    // Get the type produced by this Segment's inner column iterator, before CastColumnIterator
+    // materializes the ReadSchema-requested type. Variant path planning depends on read_options.
+    // Virtual/default/read-time constant columns have no physical decoder and use `read_type`.
     std::shared_ptr<const IDataType> get_data_type_of(const TabletColumn& read_column,
                                                       const DataTypePtr& read_type,
                                                       const StorageReadOptions& read_options);
+    std::shared_ptr<const IDataType> get_data_type_of(const TabletColumn& column,
+                                                      const StorageReadOptions& read_options);
 
-    // If column in segment is the same type in schema, then it is safe to apply predicate.
+    // Whether an on-disk index/encoding can serve a predicate directly. A physical encoding cannot
+    // bypass CastColumnIterator unless it is compatible with the type requested by ReadSchema.
     // `ordinal` is a read-schema ordinal (the coordinate ColumnPredicate::column_id() carries).
-    bool can_apply_predicate_safely(
-            int ordinal, const ReadSchema& schema,
-            const std::map<std::string, DataTypePtr>& target_cast_type_for_variants,
-            const StorageReadOptions& read_options) {
-        const TabletColumn* col = schema.column(ordinal);
-        DCHECK(col != nullptr) << "Column not found in schema for ordinal=" << ordinal;
-        DataTypePtr storage_column_type =
-                get_data_type_of(*col, schema.data_type(ordinal), read_options);
-        if (storage_column_type == nullptr || col->type() != FieldType::OLAP_FIELD_TYPE_VARIANT ||
-            !target_cast_type_for_variants.contains(col->name())) {
-            // Default column iterator or not variant column
-            return true;
-        }
-        if (storage_column_type->equals(*target_cast_type_for_variants.at(col->name()))) {
-            return true;
-        } else {
-            return false;
-        }
-    }
+    bool can_apply_predicate_safely(int ordinal, const ReadSchema& schema,
+                                    const StorageReadOptions& read_options,
+                                    DataTypePtr storage_column_type = nullptr);
 
     const TabletSchemaSPtr& tablet_schema() const { return _tablet_schema; }
 
@@ -345,10 +332,6 @@ private:
 
     // Centralized accessor for column metadata layout and uid->column_ordinal mapping.
     std::unique_ptr<ColumnMetaAccessor> _column_meta_accessor;
-
-    // Init from ColumnMetaPB in SegmentFooterPB
-    // map column unique id ---> it's inner data type
-    std::map<int32_t, std::shared_ptr<const IDataType>> _file_column_types;
 
     // used to guarantee that short key index will be loaded at most once in a thread-safe way
     DorisCallOnce<Status> _load_index_once;
