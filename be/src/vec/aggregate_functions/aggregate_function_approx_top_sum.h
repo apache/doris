@@ -44,129 +44,44 @@
 
 namespace doris::vectorized {
 
-struct AggregateFunctionTopKGenericData {
-    using Set = SpaceSaving<StringRef, StringRefHash>;
-
-    Set value;
-};
-
 template <typename T, typename TResult, typename Data>
 class AggregateFunctionApproxTopSum final
         : public IAggregateFunctionDataHelper<Data,
                                               AggregateFunctionApproxTopSum<T, TResult, Data>>,
           AggregateFunctionApproxTop {
 private:
-    using State = AggregateFunctionTopKGenericData;
-
-    using ResultDataType = DataTypeNumber<TResult>;
     using ColVecType = ColumnVector<T>;
-    using ColVecResult = ColumnVector<TResult>;
 
 public:
     AggregateFunctionApproxTopSum(const std::vector<std::string>& column_names,
                                   const DataTypes& argument_types_)
             : IAggregateFunctionDataHelper<Data, AggregateFunctionApproxTopSum<T, TResult, Data>>(
                       argument_types_),
-              AggregateFunctionApproxTop(column_names) {}
+              AggregateFunctionApproxTop(column_names, argument_types_.size()) {}
 
     String get_name() const override { return "approx_top_sum"; }
 
     DataTypePtr get_return_type() const override { return std::make_shared<DataTypeString>(); }
 
-    // Serializes the aggregate function's state (including the SpaceSaving structure and threshold) into a buffer.
     void serialize(ConstAggregateDataPtr __restrict place, BufferWritable& buf) const override {
-        this->data(place).value.write(buf);
-
-        write_var_uint(_column_names.size(), buf);
-        for (const auto& column_name : _column_names) {
-            write_string_binary(column_name, buf);
-        }
-        write_var_uint(_threshold, buf);
-        write_var_uint(_reserved, buf);
+        this->data(place).write(buf);
     }
 
-    // Deserializes the aggregate function's state from a buffer (including the SpaceSaving structure and threshold).
     void deserialize(AggregateDataPtr __restrict place, BufferReadable& buf,
-                     Arena* arena) const override {
-        auto readStringBinaryInto = [](Arena& arena, BufferReadable& buf) {
-            uint64_t size = 0;
-            read_var_uint(size, buf);
-
-            if (UNLIKELY(size > DEFAULT_MAX_STRING_SIZE)) {
-                throw Exception(ErrorCode::INTERNAL_ERROR, "Too large string size.");
-            }
-
-            char* data = arena.alloc(size);
-            buf.read(data, size);
-
-            return StringRef(data, size);
-        };
-
-        auto& set = this->data(place).value;
-        set.clear();
-
-        uint64_t size = 0;
-        read_var_uint(size, buf);
-        if (UNLIKELY(size > TOP_K_MAX_SIZE)) {
-            throw Exception(ErrorCode::INTERNAL_ERROR,
-                            "Too large size ({}) for aggregate function '{}' state (maximum is {})",
-                            size, get_name(), TOP_K_MAX_SIZE);
-        }
-
-        set.resize(size);
-        for (size_t i = 0; i < size; ++i) {
-            auto ref = readStringBinaryInto(*arena, buf);
-            uint64_t count = 0;
-            uint64_t error = 0;
-            read_var_uint(count, buf);
-            read_var_uint(error, buf);
-            set.insert(ref, count, error);
-            arena->rollback(ref.size);
-        }
-
-        set.read_alpha_map(buf);
-
-        uint64_t column_size = 0;
-        read_var_uint(column_size, buf);
-        _column_names.clear();
-        for (uint64_t i = 0; i < column_size; i++) {
-            std::string column_name;
-            read_string_binary(column_name, buf);
-            _column_names.emplace_back(std::move(column_name));
-        }
-        read_var_uint(_threshold, buf);
-        read_var_uint(_reserved, buf);
+                     Arena*) const override {
+        this->data(place).read(buf);
     }
 
-    // Adds a new row of data to the aggregate function (inserts a new value into the SpaceSaving structure).
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
              Arena* arena) const override {
-        if (!_init_flag) {
-            lazy_init(columns, row_num, this->get_argument_types());
-        }
+        auto& state = this->data(place);
+        init_state_if_needed(state, columns, row_num, this->get_argument_types());
 
-        auto& set = this->data(place).value;
-        if (set.capacity() != _reserved) {
-            set.resize(_reserved);
-        }
-
-        auto all_serialize_value_into_arena =
-                [](size_t i, size_t keys_size, const IColumn** columns, Arena* arena) -> StringRef {
-            const char* begin = nullptr;
-
-            size_t sum_size = 0;
-            for (size_t j = 0; j < keys_size; ++j) {
-                sum_size += columns[j]->serialize_value_into_arena(i, *arena, begin).size;
-            }
-
-            return {begin, sum_size};
-        };
-
-        StringRef str_serialized =
-                all_serialize_value_into_arena(row_num, _column_names.size(), columns, arena);
+        StringRef str_serialized = serialize_keys(columns, row_num, arena);
+        // The last key is the value to sum.
         const auto& column = assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(
-                *columns[_column_names.size() - 1]);
-        set.insert(str_serialized, TResult(column.get_data()[row_num]));
+                *columns[_keys_size - 1]);
+        state.value.insert(str_serialized, TResult(column.get_data()[row_num]));
         arena->rollback(str_serialized.size);
     }
 
@@ -177,58 +92,15 @@ public:
         }
     }
 
-    void reset(AggregateDataPtr __restrict place) const override {
-        this->data(place).value.clear();
-    }
+    void reset(AggregateDataPtr __restrict place) const override { this->data(place).reset(); }
 
-    // Merges the state of another aggregate function into the current one (merges two SpaceSaving sets).
     void merge(AggregateDataPtr __restrict place, ConstAggregateDataPtr rhs,
                Arena*) const override {
-        auto& rhs_set = this->data(rhs).value;
-        if (!rhs_set.size()) {
-            return;
-        }
-
-        auto& set = this->data(place).value;
-        if (set.capacity() != _reserved) {
-            set.resize(_reserved);
-        }
-        set.merge(rhs_set);
+        this->data(place).merge(this->data(rhs));
     }
 
     void insert_result_into(ConstAggregateDataPtr __restrict place, IColumn& to) const override {
-        auto& data_to = assert_cast<ColumnString&, TypeCheckOnRelease::DISABLE>(to);
-
-        const typename State::Set& set = this->data(place).value;
-        auto result_vec = set.top_k(_threshold);
-
-        rapidjson::StringBuffer buffer;
-        rapidjson::PrettyWriter<rapidjson::StringBuffer> writer(buffer);
-        writer.StartArray();
-        for (auto& result : result_vec) {
-            auto argument_types = this->get_argument_types();
-            MutableColumns argument_columns(_column_names.size());
-            for (size_t i = 0; i < _column_names.size(); ++i) {
-                argument_columns[i] = argument_types[i]->create_column();
-            }
-            rapidjson::StringBuffer sub_buffer;
-            rapidjson::Writer<rapidjson::StringBuffer> sub_writer(sub_buffer);
-            sub_writer.StartObject();
-            const char* begin = result.key.data;
-            for (size_t i = 0; i < _column_names.size(); i++) {
-                begin = argument_columns[i]->deserialize_and_insert_from_arena(begin);
-                std::string row_str = argument_types[i]->to_string(*argument_columns[i], 0);
-                sub_writer.Key(_column_names[i].data(), _column_names[i].size());
-                sub_writer.String(row_str.data(), row_str.size());
-            }
-            sub_writer.Key("sum");
-            sub_writer.String(std::to_string(result.count).c_str());
-            sub_writer.EndObject();
-            writer.RawValue(sub_buffer.GetString(), sub_buffer.GetSize(), rapidjson::kObjectType);
-        }
-        writer.EndArray();
-        std::string res = buffer.GetString();
-        data_to.insert_data(res.data(), res.size());
+        this->data(place).insert_result_into(to, this->get_argument_types(), "sum");
     }
 };
 
