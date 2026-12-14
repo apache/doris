@@ -81,7 +81,6 @@ import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.implementation.LogicalWindowToPhysicalWindow.WindowFrameGroup;
 import org.apache.doris.nereids.rules.rewrite.MergeLimits;
-import org.apache.doris.nereids.stats.ExpressionEstimation;
 import org.apache.doris.nereids.stats.StatsErrorEstimator;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -119,6 +118,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalBlackholeSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEAnchor;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalCTEProducer;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalConnectorTableSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalDictionarySink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalDistribute;
@@ -1325,55 +1325,48 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             aggregationNode.setSortByGroupKey(null);
         }
         setPlanRoot(inputPlanFragment, aggregationNode, aggregate);
+        SessionVariable sv = ConnectContext.get().getSessionVariable();
         if (aggregate.getStats() != null) {
             aggregationNode.setCardinality((long) aggregate.getStats().getRowCount());
-            setEstimatedKnownGroupCount(aggregate, aggregationNode);
+            if (aggregate.getAggPhase() == AggPhase.LOCAL
+                    && aggregate.getAggMode() == AggMode.INPUT_TO_BUFFER
+                    && aggregate.isMaybeUsingStream()
+                    && sv.isEnableLocalShufflePlanner()
+                    && !sv.enableLocalExchangeBeforeStreamingAgg
+                    && sv.streamingAggPassthroughNdvThreshold > 0) {
+                setEstimatedKnownGroupCount(aggregate, aggregationNode);
+            }
         }
         updateLegacyPlanIdToPhysicalPlan(inputPlanFragment.getPlanRoot(), aggregate);
 
-        if (ConnectContext.get().getSessionVariable().getEnableQueryCache()) {
+        if (sv.getEnableQueryCache()) {
             setQueryCacheCandidate(aggregate, aggregationNode);
         }
 
         return inputPlanFragment;
     }
 
+    /**
+     * Record the estimated group count only when every grouping key is a direct column reference
+     * (possibly through Project column/alias passthrough and Filter) backed by a catalog scan
+     * with known column statistics. Derived expressions and non-scan boundaries conservatively
+     * keep the HASH fallback.
+     */
     private void setEstimatedKnownGroupCount(
             PhysicalHashAggregate<? extends Plan> aggregate, AggregationNode aggregationNode) {
         List<Expression> groupByExpressions = aggregate.getGroupByExpressions();
         if (groupByExpressions.isEmpty() || !(aggregate.child(0) instanceof AbstractPhysicalPlan)) {
             return;
         }
-        AbstractPhysicalPlan child = (AbstractPhysicalPlan) aggregate.child(0);
-        Statistics childStats = child.getStats();
-        if (childStats == null) {
-            return;
-        }
+        Set<Slot> slots = new HashSet<>();
         for (Expression groupByExpr : groupByExpressions) {
-            ColumnStatistic colStats = childStats.findColumnStatistics(groupByExpr);
-            if (colStats == null) {
-                colStats = ExpressionEstimation.estimate(groupByExpr, childStats);
-            }
-            if (colStats == null || colStats.isUnKnown()) {
+            if (!(groupByExpr instanceof Slot)) {
                 return;
             }
+            slots.add((Slot) groupByExpr);
         }
-        // Trace grouping keys through Project/Filter layers so derived expressions (e.g. k + 1)
-        // whose ExpressionEstimation dropped the unknown flag still preserve the HASH fallback
-        // when any underlying input slot has unknown statistics.
-        if (!allInputSlotsHaveKnownStats(groupByExpressions, child)) {
-            return;
-        }
-        aggregationNode.setEstimatedKnownGroupCount(aggregate.getStats().getRowCount());
-    }
-
-    private boolean allInputSlotsHaveKnownStats(List<Expression> expressions, AbstractPhysicalPlan plan) {
-        Set<Slot> slots = new HashSet<>();
-        for (Expression expr : expressions) {
-            slots.addAll(expr.getInputSlots());
-        }
-        AbstractPhysicalPlan current = plan;
-        while (!slots.isEmpty()) {
+        AbstractPhysicalPlan current = (AbstractPhysicalPlan) aggregate.child(0);
+        while (true) {
             if (current instanceof PhysicalProject) {
                 PhysicalProject<?> project = (PhysicalProject<?>) current;
                 Map<Slot, Expression> projectMap = new HashMap<>();
@@ -1384,36 +1377,42 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 for (Slot slot : slots) {
                     Expression mapped = projectMap.get(slot);
                     if (mapped != null) {
-                        nextSlots.addAll(mapped.getInputSlots());
+                        if (!(mapped instanceof Slot)) {
+                            return;
+                        }
+                        nextSlots.add((Slot) mapped);
                     } else {
                         nextSlots.add(slot);
                     }
                 }
                 slots = nextSlots;
                 if (!(project.child(0) instanceof AbstractPhysicalPlan)) {
-                    return false;
+                    return;
                 }
                 current = (AbstractPhysicalPlan) project.child(0);
             } else if (current instanceof PhysicalFilter) {
                 if (!(current.child(0) instanceof AbstractPhysicalPlan)) {
-                    return false;
+                    return;
                 }
                 current = (AbstractPhysicalPlan) current.child(0);
             } else {
                 break;
             }
         }
-        Statistics baseStats = current.getStats();
-        if (baseStats == null) {
-            return false;
+        if (!(current instanceof PhysicalCatalogRelation)) {
+            return;
+        }
+        Statistics scanStats = current.getStats();
+        if (scanStats == null) {
+            return;
         }
         for (Slot slot : slots) {
-            ColumnStatistic colStats = baseStats.findColumnStatistics(slot);
+            ColumnStatistic colStats = scanStats.findColumnStatistics(slot);
             if (colStats == null || colStats.isUnKnown()) {
-                return false;
+                return;
             }
         }
-        return true;
+        aggregationNode.setEstimatedKnownGroupCount(aggregate.getStats().getRowCount());
     }
 
     /** Match only row-count aggregates over an unfiltered external file TVF. */

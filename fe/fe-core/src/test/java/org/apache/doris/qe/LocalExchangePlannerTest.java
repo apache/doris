@@ -19,6 +19,10 @@ package org.apache.doris.qe;
 
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.UserException;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.planner.AddLocalExchange;
@@ -33,6 +37,11 @@ import org.apache.doris.planner.PlanShapeDsl;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.planner.ScanNode;
 import org.apache.doris.planner.TableFunctionNode;
+import org.apache.doris.statistics.analysis.AnalysisInfo;
+import org.apache.doris.statistics.analysis.AnalysisInfoBuilder;
+import org.apache.doris.statistics.cache.StatisticsCacheKey;
+import org.apache.doris.statistics.model.ColumnStatistic;
+import org.apache.doris.statistics.model.ColumnStatisticBuilder;
 import org.apache.doris.thrift.TExplainLevel;
 import org.apache.doris.thrift.TPlanNode;
 import org.apache.doris.thrift.TScanRangeLocations;
@@ -42,6 +51,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
 
@@ -86,6 +96,7 @@ public class LocalExchangePlannerTest extends TestWithFeService implements PlanS
         sv.enableBroadcastJoinForcePassthrough = false;
         sv.enableShareHashTableForBroadcastJoin = true;
         sv.enableLocalExchangeBeforeStreamingAgg = false;
+        sv.streamingAggPassthroughNdvThreshold = 1024L;
         sv.enableLocalExchangeBeforeAgg = true;
         sv.disableStreamPreaggregations = false;
         if (tweaks != null) {
@@ -627,10 +638,8 @@ public class LocalExchangePlannerTest extends TestWithFeService implements PlanS
 
     @Test
     public void testStreamingAggDerivedGroupKeyWithUnknownStatsKeepsHash() throws Exception {
-        // With unknown table statistics, a derived grouping expression (k2 + 1) gets a
-        // projected statistic from ExpressionEstimation whose unknown flag is not preserved.
-        // The low-NDV PASSTHROUGH rule must trace input slots through Project/Filter and
-        // still retain LOCAL_EXECUTION_HASH_SHUFFLE over a serial pooling scan.
+        // Derived grouping keys (k2 + 1) conservatively keep LOCAL_EXECUTION_HASH_SHUFFLE
+        // over a serial pooling scan rather than relying on ExpressionEstimation heuristics.
         setupLocalShuffleSession(sv -> {
             sv.aggPhase = 2;
             sv.streamingAggPassthroughNdvThreshold = 1024L;
@@ -641,6 +650,77 @@ public class LocalExchangePlannerTest extends TestWithFeService implements PlanS
                         agg(
                                 localExchange(LOCAL_HASH,
                                         localExchange(PT, olapScan("t1"))))));
+    }
+
+    @Test
+    public void testStreamingAggLowNdvKnownStatsUsesSinglePassthrough() throws Exception {
+        // Positive SQL planner test: a table with known low-NDV column statistics uses a single
+        // PASSTHROUGH over a serial pooling scan at the default threshold, and falls back to
+        // LOCAL_EXECUTION_HASH_SHUFFLE when the threshold is 0 or when grouping by a derived expr.
+        createTable("CREATE TABLE IF NOT EXISTS test.t_low_ndv (k1 INT, k2 INT, v1 INT) "
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 6 "
+                + "PROPERTIES ('replication_num'='1')");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable table = (OlapTable) db.getTableOrMetaException("t_low_ndv");
+        AnalysisInfo injected = new AnalysisInfoBuilder()
+                .setTblUpdateTime(table.getUpdateTime())
+                .setColName("")
+                .setRowCount(10000000L)
+                .setJobColumns(Collections.emptySet())
+                .setUserInject(true)
+                .setJobType(AnalysisInfo.JobType.MANUAL)
+                .build();
+        injected.addIndexRowCount(table.getBaseIndexId(), 10000000L);
+        Env.getCurrentEnv().getAnalysisManager().updateTableStatsForAlterStats(injected, table);
+        ColumnStatistic lowNdvStats = new ColumnStatisticBuilder(10000000.0)
+                .setNdv(4.0)
+                .setNumNulls(0.0)
+                .setMinValue(1.0)
+                .setMaxValue(4.0)
+                .setDataSize(40000000.0)
+                .setAvgSizeByte(4.0)
+                .build();
+        Env.getCurrentEnv().getStatisticsCache().putCache(
+                new StatisticsCacheKey(table.getDatabase().getCatalog().getId(),
+                        table.getDatabase().getId(), table.getId(), -1, "k2"),
+                lowNdvStats);
+
+        boolean prevEnableInternalSchemaDb = FeConstants.enableInternalSchemaDb;
+        FeConstants.enableInternalSchemaDb = true;
+        try {
+            // Default threshold (1024): direct low-NDV column -> single PASSTHROUGH (no LOCAL_HASH).
+            setupLocalShuffleSession(sv -> {
+                sv.aggPhase = 2;
+                sv.streamingAggPassthroughNdvThreshold = 1024L;
+            });
+            assertPlanShape(
+                    "select k2, count(*) from test.t_low_ndv group by k2",
+                    anyTree(
+                            agg(
+                                    localExchange(PT, olapScan("t_low_ndv")))));
+
+            // Derived grouping key even on an analyzed table -> conservatively keep LOCAL_HASH.
+            assertPlanShape(
+                    "select k2 + 1, count(*) from test.t_low_ndv group by k2 + 1",
+                    anyTree(
+                            agg(
+                                    localExchange(LOCAL_HASH,
+                                            localExchange(PT, olapScan("t_low_ndv"))))));
+
+            // Threshold = 0 disables the optimization -> keep LOCAL_HASH.
+            setupLocalShuffleSession(sv -> {
+                sv.aggPhase = 2;
+                sv.streamingAggPassthroughNdvThreshold = 0L;
+            });
+            assertPlanShape(
+                    "select k2, count(*) from test.t_low_ndv group by k2",
+                    anyTree(
+                            agg(
+                                    localExchange(LOCAL_HASH,
+                                            localExchange(PT, olapScan("t_low_ndv"))))));
+        } finally {
+            FeConstants.enableInternalSchemaDb = prevEnableInternalSchemaDb;
+        }
     }
 
     @Test
