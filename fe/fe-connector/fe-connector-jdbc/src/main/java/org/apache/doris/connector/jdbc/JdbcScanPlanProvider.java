@@ -102,7 +102,9 @@ public class JdbcScanPlanProvider implements ConnectorScanPlanProvider {
             // Build the SQL query with database-specific formatting
             JdbcQueryBuilder queryBuilder = new JdbcQueryBuilder(dbType, functionConfig, sessionProps);
             querySql = queryBuilder.buildQuery(
-                    remoteDbName, remoteTableName, columns, filter, limit);
+                    remoteDbName, remoteTableName, columns, filter, limit,
+                    dbType == JdbcDbType.CLICKHOUSE
+                            && JdbcConnectorMetadata.columnsBelongTo(session, jdbcHandle, props));
 
             LOG.debug("JDBC scan query for {}.{}: {}", remoteDbName, remoteTableName, querySql);
         }
@@ -164,7 +166,9 @@ public class JdbcScanPlanProvider implements ConnectorScanPlanProvider {
             JdbcQueryBuilder queryBuilder = new JdbcQueryBuilder(dbType, functionConfig, sessionProps);
             querySql = queryBuilder.buildQuery(
                     jdbcHandle.getRemoteDbName(), jdbcHandle.getRemoteTableName(),
-                    columns, filter, -1);
+                    columns, filter, -1,
+                    dbType == JdbcDbType.CLICKHOUSE
+                            && JdbcConnectorMetadata.columnsBelongTo(session, jdbcHandle, props));
         }
         Map<String, String> props = new HashMap<>();
         props.put(ScanNodePropertyKeys.REMOTE_QUERY, querySql);

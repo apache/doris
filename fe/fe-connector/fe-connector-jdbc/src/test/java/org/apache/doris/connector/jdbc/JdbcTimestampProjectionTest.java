@@ -287,6 +287,24 @@ class JdbcTimestampProjectionTest {
     }
 
     @Test
+    void clickHouseBoundsRequireMatchingTimestampHandle() {
+        JdbcQueryBuilder builder = new JdbcQueryBuilder(JdbcDbType.CLICKHOUSE);
+        ConnectorLiteral bound = new ConnectorLiteral(INSTANT, LocalDateTime.of(2020, 1, 2, 4, 1));
+        ConnectorColumnRef ts = new ConnectorColumnRef("ts", INSTANT);
+        for (ConnectorComparison filter : Arrays.asList(
+                new ConnectorComparison(ConnectorComparison.Operator.GE, ts, bound),
+                new ConnectorComparison(ConnectorComparison.Operator.GT, bound, ts))) {
+            for (JdbcColumnHandle column : Arrays.asList(
+                    new JdbcColumnHandle("ts", "remote_ts", ConnectorType.of("STRING")),
+                    new JdbcColumnHandle("other_ts", "ts", INSTANT))) {
+                String sql = builder.buildQuery("db", "tbl", Collections.singletonList(column), Optional.of(filter), 1);
+                Assertions.assertFalse(sql.contains("WHERE"), sql);
+                Assertions.assertFalse(sql.contains("LIMIT"), sql);
+            }
+        }
+    }
+
+    @Test
     void unsafeClickHouseTimestampBoundsKeepFilteringAndLimitLocal() {
         JdbcQueryBuilder builder = new JdbcQueryBuilder(JdbcDbType.CLICKHOUSE);
         ConnectorColumnRef column = new ConnectorColumnRef("ts", INSTANT);

@@ -27,6 +27,9 @@ import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.PassthroughQueryTableHandle;
+import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
+import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
+import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 
@@ -35,6 +38,7 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -123,6 +127,12 @@ class JdbcConnectorMetadataTest {
             public <T> T computeIfAbsent(String key, Supplier<T> loader) {
                 return (T) arena.computeIfAbsent(key, k -> loader.get());
             }
+
+            @Override
+            @SuppressWarnings("unchecked")
+            public <T> T getIfPresent(String key) {
+                return (T) arena.get(key);
+            }
         };
     }
 
@@ -151,6 +161,9 @@ class JdbcConnectorMetadataTest {
 
         @Override
         public ConnectorType jdbcTypeToConnectorType(JdbcFieldInfo fieldInfo) {
+            if ("ts".equals(fieldInfo.getColumnName())) {
+                return ConnectorType.of("TIMESTAMPTZ", 6, 0);
+            }
             return ConnectorType.of("INT");
         }
     }
@@ -250,6 +263,39 @@ class JdbcConnectorMetadataTest {
         Assertions.assertEquals(2, handles.size());
         Assertions.assertTrue(handles.containsKey("id") && handles.containsKey("name"),
                 "the mapping is still applied per call on the shared raw fetch");
+    }
+
+    @Test
+    void clickHouseBoundsRequireColumnsFromTheScanningCatalog() {
+        JdbcCatalogProperties first = JdbcCatalogProperties.of(
+                Collections.singletonMap(JdbcCatalogProperties.JDBC_URL, "jdbc:clickhouse://a:8123/db"));
+        JdbcCatalogProperties next = JdbcCatalogProperties.of(
+                Collections.singletonMap(JdbcCatalogProperties.JDBC_URL, "jdbc:clickhouse://b:8123/db"));
+        ConnectorSession session = sessionWithScope(Collections.emptyMap(), liveScope());
+        JdbcTableHandle table = new JdbcTableHandle("db", "t");
+        CountingJdbcClient client = new CountingJdbcClient(Collections.singletonList(field("ts")));
+        new JdbcConnectorMetadata(client, first).getTableSchema(session, table);
+        ConnectorType instant = ConnectorType.of("TIMESTAMPTZ", 6, 0);
+        ConnectorComparison bound = new ConnectorComparison(ConnectorComparison.Operator.GE,
+                new ConnectorColumnRef("ts", instant),
+                new ConnectorLiteral(instant, LocalDateTime.of(2020, 1, 2, 4, 1)));
+        JdbcScanPlanProvider provider = new JdbcScanPlanProvider(JdbcDbType.CLICKHOUSE, next, 0);
+        for (boolean refreshed : new boolean[] {false, true}) {
+            if (refreshed) {
+                session = sessionWithScope(Collections.emptyMap(), liveScope());
+            }
+            List<ConnectorColumnHandle> columns = new ArrayList<>(
+                    new JdbcConnectorMetadata(client, next).getColumnHandles(session, table).values());
+            ConnectorScanRequest request = ConnectorScanRequest.builder(table, columns)
+                    .filter(Optional.of(bound)).limit(1).build();
+            String sql = provider.planScan(session, request).get(0).getProperties().get("query_sql");
+            String explain = provider.getScanNodeProperties(session, table, columns, Optional.of(bound))
+                    .get(ScanNodePropertyKeys.REMOTE_QUERY);
+            Assertions.assertEquals(refreshed, sql.contains("fromUnixTimestamp64Micro"), sql);
+            Assertions.assertEquals(refreshed, sql.contains("LIMIT 1"), sql);
+            Assertions.assertEquals(refreshed, explain.contains("fromUnixTimestamp64Micro"), explain);
+        }
+        Assertions.assertEquals(2, client.columnsFetches.get());
     }
 
     @Test

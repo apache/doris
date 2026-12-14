@@ -124,6 +124,11 @@ public final class JdbcQueryBuilder {
     public String buildQuery(String remoteDbName, String remoteTableName,
             List<ConnectorColumnHandle> columns,
             Optional<ConnectorExpression> filter, long limit) {
+        return buildQuery(remoteDbName, remoteTableName, columns, filter, limit, true);
+    }
+
+    String buildQuery(String remoteDbName, String remoteTableName, List<ConnectorColumnHandle> columns,
+            Optional<ConnectorExpression> filter, long limit, boolean matchingSource) {
         // Build local→remote column name mapping from column handles
         Map<String, String> colMapping = new HashMap<>();
         for (ConnectorColumnHandle col : columns) {
@@ -136,7 +141,8 @@ public final class JdbcQueryBuilder {
         List<String> filterClauses = new ArrayList<>();
         boolean allFiltersCollected = true;
         if (filter.isPresent()) {
-            allFiltersCollected = collectFilters(filter.get(), filterClauses, colMapping);
+            allFiltersCollected = collectFilters(filter.get(), filterClauses, colMapping,
+                    matchingSource ? columns : Collections.emptyList());
         }
 
         StringBuilder sql = new StringBuilder("SELECT ");
@@ -467,18 +473,18 @@ public final class JdbcQueryBuilder {
      *         false if any sub-expression was dropped (not pushed down)
      */
     private boolean collectFilters(ConnectorExpression expr, List<String> clauses,
-            Map<String, String> colMapping) {
+            Map<String, String> colMapping, List<ConnectorColumnHandle> boundColumns) {
         if (expr instanceof ConnectorAnd) {
             ConnectorAnd and = (ConnectorAnd) expr;
             boolean allCollected = true;
             for (ConnectorExpression child : and.getChildren()) {
-                if (!collectFilters(child, clauses, colMapping)) {
+                if (!collectFilters(child, clauses, colMapping, boundColumns)) {
                     allCollected = false;
                 }
             }
             return allCollected;
         } else {
-            if (!shouldPushDownExpression(expr)) {
+            if (!shouldPushDownExpression(expr, boundColumns)) {
                 return false;
             }
             String sql = expressionToSql(expr, colMapping);
@@ -494,13 +500,22 @@ public final class JdbcQueryBuilder {
      * Determines whether a single conjunct should be pushed down.
      * Mirrors the old JdbcScanNode.shouldPushDownConjunct() guards.
      */
-    private boolean shouldPushDownExpression(ConnectorExpression expr) {
+    private boolean shouldPushDownExpression(ConnectorExpression expr, List<ConnectorColumnHandle> boundColumns) {
         // Stripped CASTs lose the Doris session zone when an instant is compared with wall-clock fields.
         if (hasInstant(expr) && hasWallClockValue(expr)) {
             return false;
         }
         if (clickHouseTimestampRangeMicros(expr) != null) {
-            return true;
+            // The analyzed slot can predate a refresh. Only compare the actual timestamp column remotely.
+            ConnectorComparison comparison = (ConnectorComparison) expr;
+            ConnectorColumnRef ref = (ConnectorColumnRef) (comparison.getLeft() instanceof ConnectorColumnRef
+                    ? comparison.getLeft() : comparison.getRight());
+            for (ConnectorColumnHandle handle : boundColumns) {
+                if (handle instanceof JdbcColumnHandle column && column.getLocalName().equals(ref.getColumnName())) {
+                    return "TIMESTAMPTZ".equals(column.getType().getTypeName());
+                }
+            }
+            return false;
         }
         // Remote NULL handling and calendar operations can differ from decoded Doris instants.
         if ((dbType == JdbcDbType.POSTGRESQL && hasInstant(expr)) || hasInstantLiteral(expr)
