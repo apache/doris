@@ -117,22 +117,34 @@ VMatchPredicate::VMatchPredicate(const TExprNode& node)
     _analyzer_ctx->char_filter_map = std::move(config.char_filter_map);
     _analyzer_ctx->analyzer = _analyzer;
     _analyzer_ctx->analyzer_provider = _analyzer_provider;
+
+    // MATCH children identify the column and text. USING ANALYZER and settings such as
+    // lower_case live in TMatchPredicate and can change which row groups contain matches.
+    ThriftSerializer serializer(false, 256);
+    Status st = serializer.serialize(&node.match_predicate, &_match_predicate_key);
     if (node.match_predicate.__isset.search_analyzer) {
+        // Raw query results and in-flight requests also depend on the override.
+        THROW_IF_ERROR(st);
+        _analyzer_ctx->match_predicate_key = _match_predicate_key;
         _analyzer_ctx->search_analyzer =
                 inverted_index::InvertedIndexAnalyzer::create_search_analyzer(
                         node.match_predicate.search_analyzer);
+    } else if (!st.ok()) {
+        // An incomplete key could let one analyzer prune another's matches.
+        LOG(WARNING) << "Cannot serialize MATCH predicate, condition cache disabled: " << st;
+        _match_predicate_key.clear();
     }
-    ThriftSerializer serializer(false, 256);
-    THROW_IF_ERROR(
-            serializer.serialize(&node.match_predicate, &_analyzer_ctx->match_predicate_key));
 }
 
 VMatchPredicate::~VMatchPredicate() = default;
 
 uint64_t VMatchPredicate::get_digest(uint64_t seed) const {
-    seed = VExpr::get_digest(seed);
-    const auto& key = _analyzer_ctx->match_predicate_key;
-    return seed == 0 ? 0 : HashUtil::hash64(key.data(), key.size(), seed);
+    const auto digest = VExpr::get_digest(seed);
+    // A virtual column can disable caching by returning zero. Preserve that decision.
+    if (digest == 0 || _match_predicate_key.empty()) {
+        return 0;
+    }
+    return HashUtil::hash64(_match_predicate_key.data(), _match_predicate_key.size(), digest);
 }
 
 Status VMatchPredicate::prepare(RuntimeState* state, const RowDescriptor& desc,
