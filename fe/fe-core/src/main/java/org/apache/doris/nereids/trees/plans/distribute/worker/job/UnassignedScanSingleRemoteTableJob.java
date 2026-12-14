@@ -24,8 +24,10 @@ import org.apache.doris.nereids.trees.plans.distribute.worker.DistributedPlanWor
 import org.apache.doris.nereids.trees.plans.distribute.worker.DistributedPlanWorkerManager;
 import org.apache.doris.nereids.trees.plans.distribute.worker.ScanWorkerSelector;
 import org.apache.doris.planner.ExchangeNode;
+import org.apache.doris.planner.GroupCommitScanNode;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.ScanNode;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TFileScanRange;
 import org.apache.doris.thrift.TPushAggOp;
 
@@ -100,9 +102,8 @@ public class UnassignedScanSingleRemoteTableJob extends AbstractUnassignedScanJo
     }
 
     /**
-     * If all file scan ranges have been pruned and the assigned job list is empty,
-     * create a single empty instance on a random worker so the fragment can still
-     * execute (returning an empty result) rather than failing.
+     * A Group Commit scan reads a BE-local queue and has no scan ranges. Other scans
+     * without ranges can run on any available worker.
      *
      * @param assignedJobs the list produced by {@link #insideMachineParallelization}
      * @param workerManager the worker manager to select a fallback worker from
@@ -112,11 +113,19 @@ public class UnassignedScanSingleRemoteTableJob extends AbstractUnassignedScanJo
     @Override
     protected List<AssignedJob> fillUpAssignedJobs(List<AssignedJob> assignedJobs,
             DistributedPlanWorkerManager workerManager, ListMultimap<ExchangeNode, AssignedJob> inputJobs) {
-        if (assignedJobs.isEmpty()) {
-            // the file scan have pruned, so no assignedJobs,
-            // we should allocate an instance of it,
-            assignedJobs = fillUpSingleEmptyInstance(workerManager);
+        if (!assignedJobs.isEmpty()) {
+            return assignedJobs;
         }
-        return assignedJobs;
+        ScanNode scanNode = scanNodes.get(0);
+        ConnectContext context = statementContext.getConnectContext();
+        long backendId = context.getBackendId();
+        if (scanNode instanceof GroupCommitScanNode && backendId > 0) {
+            // The requesting BE executes the returned plan. Adaptive bucket routing uses
+            // the assigned worker to prefer tablets local to that BE.
+            DistributedPlanWorker worker = workerManager.getWorker(scanNode.getCatalogId(), backendId);
+            return ImmutableList.of(assignWorkerAndDataSources(
+                    0, context.nextInstanceId(), worker, DefaultScanSource.empty()));
+        }
+        return fillUpSingleEmptyInstance(workerManager);
     }
 }
