@@ -45,6 +45,7 @@
 #include "common/thread_safety_annotations.h"
 #include "core/arena.h"
 #include "core/block/block.h"
+#include "core/custom_allocator.h"
 #include "core/types.h"
 #include "exec/common/join_op_utils.h"
 #include "exec/operator/data_queue.h"
@@ -52,7 +53,6 @@
 #include "exec/sort/sorter.h"
 #include "exec/spill/spill_file.h"
 #include "exprs/vexpr_fwd.h"
-#include "runtime/runtime_profile_counter_names.h"
 #include "util/stack_util.h"
 #include "util/stopwatch.hpp"
 
@@ -703,7 +703,7 @@ struct HashJoinSharedState : public JoinSharedState {
     // DateTimeV2/TimestampTZ, int64_t for TimestampNs)
     AsofIndexVariant asof_index_groups;
     // Indexed by group ID. Direct mapping has no collisions and needs no links.
-    std::vector<AsofKeyLink> asof_key_links;
+    DorisVector<AsofKeyLink> asof_key_links;
 };
 
 struct PartitionedHashJoinSharedState

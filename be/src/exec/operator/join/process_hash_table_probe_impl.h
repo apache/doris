@@ -465,13 +465,13 @@ Status ProcessHashTableProbe<JoinOpType>::
                           throw Exception(ErrorCode::INTERNAL_ERROR,
                                           "AsofIndexVariant should not be monostate here");
                       },
-                      [&](std::vector<AsofIndexGroup<uint32_t>>& groups) -> uint32_t {
+                      [&](AsofIndexGroups<uint32_t>& groups) -> uint32_t {
                           // DateV2
                           return probe_with_index(
                                   groups, assert_cast<const ColumnDateV2*>(probe_col),
                                   [](const auto& value) { return value.to_date_int_val(); });
                       },
-                      [&](std::vector<AsofIndexGroup<uint64_t>>& groups) -> uint32_t {
+                      [&](AsofIndexGroups<uint64_t>& groups) -> uint32_t {
                           // DateTimeV2 or TimestampTZ
                           if (const auto* c = check_and_get_column<ColumnDateTimeV2>(probe_col)) {
                               return probe_with_index(groups, c, [](const auto& value) {
@@ -482,7 +482,7 @@ Status ProcessHashTableProbe<JoinOpType>::
                                   groups, assert_cast<const ColumnTimeStampTz*>(probe_col),
                                   [](const auto& value) { return value.to_date_int_val(); });
                       },
-                      [&](std::vector<AsofIndexGroup<int64_t>>& groups) -> uint32_t {
+                      [&](AsofIndexGroups<int64_t>& groups) -> uint32_t {
                           return probe_with_index(
                                   groups, assert_cast<const ColumnTimeStampNs*>(probe_col),
                                   [](const auto& value) { return value.to_date_int_val(); });
