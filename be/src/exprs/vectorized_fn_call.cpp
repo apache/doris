@@ -24,10 +24,8 @@
 #include <gen_cpp/Types_types.h>
 
 #include <memory>
-#include <optional>
 #include <ostream>
 #include <set>
-#include <string_view>
 
 #include "common/config.h"
 #include "common/exception.h"
@@ -48,7 +46,6 @@
 #include "core/types.h"
 #include "exec/common/util.hpp"
 #include "exec/pipeline/pipeline_task.h"
-#include "exprs/bound_raw_fixed_comparison.h"
 #include "exprs/function/array/function_array_distance.h"
 #include "exprs/function/function_agg_state.h"
 #include "exprs/function/function_agg_state_finalize.h"
@@ -58,6 +55,7 @@
 #include "exprs/function/function_rpc.h"
 #include "exprs/function/simple_function_factory.h"
 #include "exprs/function_context.h"
+#include "exprs/raw_fixed_comparison.h"
 #include "exprs/varray_literal.h"
 #include "exprs/vcast_expr.h"
 #include "exprs/vexpr_context.h"
@@ -94,42 +92,6 @@ namespace {
 
 using simd::RawComparisonOp;
 
-std::optional<RawComparisonOp> raw_comparison_op(std::string_view function_name, bool reverse) {
-    RawComparisonOp op;
-    if (function_name == "eq" || function_name == "eq_for_null") {
-        op = RawComparisonOp::EQ;
-    } else if (function_name == "ne") {
-        op = RawComparisonOp::NE;
-    } else if (function_name == "lt") {
-        op = RawComparisonOp::LT;
-    } else if (function_name == "le") {
-        op = RawComparisonOp::LE;
-    } else if (function_name == "gt") {
-        op = RawComparisonOp::GT;
-    } else if (function_name == "ge") {
-        op = RawComparisonOp::GE;
-    } else {
-        return std::nullopt;
-    }
-    if (!reverse || op == RawComparisonOp::EQ || op == RawComparisonOp::NE) {
-        return op;
-    }
-    switch (op) {
-    case RawComparisonOp::LT:
-        return RawComparisonOp::GT;
-    case RawComparisonOp::LE:
-        return RawComparisonOp::GE;
-    case RawComparisonOp::GT:
-        return RawComparisonOp::LT;
-    case RawComparisonOp::GE:
-        return RawComparisonOp::LE;
-    case RawComparisonOp::EQ:
-    case RawComparisonOp::NE:
-        break;
-    }
-    __builtin_unreachable();
-}
-
 bool raw_string_comparison_matches(int comparison, RawComparisonOp op) {
     switch (op) {
     case RawComparisonOp::EQ:
@@ -146,78 +108,6 @@ bool raw_string_comparison_matches(int comparison, RawComparisonOp op) {
         return comparison >= 0;
     }
     __builtin_unreachable();
-}
-
-template <typename T, PrimitiveType PT>
-void execute_raw_comparison(const uint8_t* values, size_t num_values, const Field& literal,
-                            RawComparisonOp op, uint8_t* matches) {
-    const T rhs = literal.get<PT>();
-    simd::raw_compare(values, num_values, rhs, op, matches);
-}
-
-template <typename T>
-bool raw_scalar_comparison_matches(const T& lhs, const T& rhs, RawComparisonOp op) {
-    switch (op) {
-    case RawComparisonOp::EQ:
-        return lhs == rhs;
-    case RawComparisonOp::NE:
-        return lhs != rhs;
-    case RawComparisonOp::LT:
-        return lhs < rhs;
-    case RawComparisonOp::LE:
-        return lhs <= rhs;
-    case RawComparisonOp::GT:
-        return lhs > rhs;
-    case RawComparisonOp::GE:
-        return lhs >= rhs;
-    }
-    __builtin_unreachable();
-}
-
-template <PrimitiveType PT>
-void execute_raw_scalar_comparison(const uint8_t* values, size_t num_values, const Field& literal,
-                                   RawComparisonOp op, uint8_t* matches) {
-    using T = typename PrimitiveTypeTraits<PT>::CppType;
-    const T& rhs = literal.get<PT>();
-    for (size_t row = 0; row < num_values; ++row) {
-        T lhs;
-        std::memcpy(&lhs, values + row * sizeof(T), sizeof(T));
-        matches[row] &= raw_scalar_comparison_matches(lhs, rhs, op) ? 1 : 0;
-    }
-}
-
-size_t raw_comparison_value_size(PrimitiveType primitive_type) {
-    switch (primitive_type) {
-#define RETURN_RAW_COMPARISON_SIZE(TYPE) \
-    case TYPE:                           \
-        return sizeof(typename PrimitiveTypeTraits<TYPE>::CppType)
-        RETURN_RAW_COMPARISON_SIZE(TYPE_BOOLEAN);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_TINYINT);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_SMALLINT);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_INT);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_BIGINT);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_LARGEINT);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_FLOAT);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DOUBLE);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DATE);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DATETIME);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DATEV2);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DATETIMEV2);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_TIMESTAMP_NS);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_TIMESTAMPTZ);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_TIMEV2);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DECIMAL32);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DECIMAL64);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DECIMALV2);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DECIMAL128I);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_DECIMAL256);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_IPV4);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_IPV6);
-        RETURN_RAW_COMPARISON_SIZE(TYPE_UUID);
-#undef RETURN_RAW_COMPARISON_SIZE
-    default:
-        return 0;
-    }
 }
 
 Status create_agg_state_finalize_function(const std::string& function_name,
@@ -512,102 +402,23 @@ Status VectorizedFnCall::execute_column_impl(VExprContext* context, const Block*
     return _do_execute(context, block, selector, count, result_column, nullptr);
 }
 
-std::optional<BoundRawFixedComparison> BoundRawFixedComparison::bind(const VectorizedFnCall& expr,
-                                                                     const DataTypePtr& data_type,
-                                                                     int column_id) {
-    // Rejected predicates such as IS NOT NULL should reach the null-map path without a name copy.
-    const std::string_view name = expr._function_name;
-    if (data_type == nullptr || !raw_comparison_op(name, false).has_value()) {
-        return std::nullopt;
-    }
-    auto slot_literal = expr_zonemap::extract_slot_and_literal(expr.children());
-    if (!slot_literal.has_value() || slot_literal->slot_index != column_id ||
-        slot_literal->literal.is_null()) {
-        return std::nullopt;
-    }
-    const auto raw_type = remove_nullable(data_type);
-    if (!remove_nullable(slot_literal->slot_type)->equals(*raw_type) ||
-        !remove_nullable(slot_literal->literal_type)->equals(*raw_type)) {
-        return std::nullopt;
-    }
-    const auto type = raw_type->get_primitive_type();
-    const size_t width = raw_comparison_value_size(type);
-    if (width == 0) {
-        return std::nullopt;
-    }
-    return BoundRawFixedComparison(std::move(slot_literal->literal), type,
-                                   *raw_comparison_op(name, slot_literal->literal_on_left), width);
-}
-
 bool VectorizedFnCall::can_execute_on_raw_fixed_values(const DataTypePtr& data_type,
                                                        int column_id) const {
-    return BoundRawFixedComparison::bind(*this, data_type, column_id).has_value();
+    return extract_raw_fixed_comparison(_function_name, _children, data_type, column_id)
+            .has_value();
 }
 
 Status VectorizedFnCall::execute_on_raw_fixed_values(const uint8_t* values, size_t num_values,
                                                      size_t value_width,
                                                      const DataTypePtr& data_type, int column_id,
                                                      uint8_t* matches) const {
-    const auto bound = BoundRawFixedComparison::bind(*this, data_type, column_id);
-    if (!bound.has_value()) {
+    const auto comparison =
+            extract_raw_fixed_comparison(_function_name, _children, data_type, column_id);
+    if (!comparison.has_value()) {
         return Status::NotSupported("Expression {} cannot evaluate raw fixed-width values",
                                     expr_name());
     }
-    return bound->execute(values, num_values, value_width, matches);
-}
-
-Status BoundRawFixedComparison::execute(const uint8_t* values, size_t num_values,
-                                        size_t value_width, uint8_t* matches) const {
-    DORIS_CHECK(values != nullptr || num_values == 0);
-    DORIS_CHECK(matches != nullptr || num_values == 0);
-    if (value_width != _width) {
-        return Status::Corruption("Raw expression width {} does not match expected {}", value_width,
-                                  _width);
-    }
-    if (num_values == 0) {
-        return Status::OK();
-    }
-    switch (_type) {
-    case TYPE_INT:
-        execute_raw_comparison<int32_t, TYPE_INT>(values, num_values, _literal, _op, matches);
-        break;
-    case TYPE_BIGINT:
-        execute_raw_comparison<int64_t, TYPE_BIGINT>(values, num_values, _literal, _op, matches);
-        break;
-    case TYPE_FLOAT:
-        execute_raw_comparison<float, TYPE_FLOAT>(values, num_values, _literal, _op, matches);
-        break;
-    case TYPE_DOUBLE:
-        execute_raw_comparison<double, TYPE_DOUBLE>(values, num_values, _literal, _op, matches);
-        break;
-#define EXECUTE_RAW_SCALAR_COMPARISON(TYPE)                                              \
-    case TYPE:                                                                           \
-        execute_raw_scalar_comparison<TYPE>(values, num_values, _literal, _op, matches); \
-        break
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_BOOLEAN);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_TINYINT);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_SMALLINT);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_LARGEINT);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DATE);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DATETIME);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DATEV2);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DATETIMEV2);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_TIMESTAMP_NS);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_TIMESTAMPTZ);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_TIMEV2);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DECIMAL32);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DECIMAL64);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DECIMALV2);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DECIMAL128I);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_DECIMAL256);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_IPV4);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_IPV6);
-        EXECUTE_RAW_SCALAR_COMPARISON(TYPE_UUID);
-#undef EXECUTE_RAW_SCALAR_COMPARISON
-    default:
-        __builtin_unreachable();
-    }
-    return Status::OK();
+    return execute_raw_fixed_comparison(*comparison, values, num_values, value_width, matches);
 }
 
 bool VectorizedFnCall::can_execute_on_raw_binary_values(const DataTypePtr& data_type,

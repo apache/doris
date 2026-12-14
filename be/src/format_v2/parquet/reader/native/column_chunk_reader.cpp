@@ -878,7 +878,7 @@ public:
         // A selected page can deliver thousands of short spans. Bind each comparison once for
         // this consumer so all those spans reuse its typed literal and validated column.
         for (size_t i = 0; i < _conjuncts.size(); ++i) {
-            auto bound = bind_raw_fixed_comparison(*_conjuncts[i], _data_type, _column_id);
+            auto bound = BoundRawFixedComparison::bind(*_conjuncts[i], _data_type, _column_id);
             if (bound) {
                 if (_bound_comparisons.empty()) {
                     _bound_comparisons.resize(_conjuncts.size());
