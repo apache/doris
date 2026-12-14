@@ -18,6 +18,7 @@
 #include "exec/operator/nested_loop_join_probe_operator.h"
 
 #include <memory>
+#include <utility>
 
 #include "common/cast_set.h"
 #include "common/exception.h"
@@ -1199,7 +1200,8 @@ Status NestedLoopJoinProbeOperatorX::push(doris::RuntimeState* state, Block* blo
     const auto rows = block->rows();
     if (_join_op == TJoinOp::CROSS_JOIN && !_is_mark_join && _join_conjuncts.empty() &&
         build_blocks.size() == 1 && build_blocks.front().rows() == 1 && rows > 0 &&
-        rows <= state->batch_size() && block->columns() == _num_probe_side_columns &&
+        std::cmp_less_equal(rows, state->batch_size()) &&
+        block->columns() == _num_probe_side_columns &&
         build_blocks.front().columns() == _num_build_side_columns &&
         local_state._join_block.columns() == _num_probe_side_columns + _num_build_side_columns) {
         // One build row preserves the probe order and cardinality, so the output can share
@@ -1210,7 +1212,7 @@ Status NestedLoopJoinProbeOperatorX::push(doris::RuntimeState* state, Block* blo
             // Eager joins also charge scalar expansion to temporary block construction.
             SCOPED_TIMER(_enable_lazy_materialize ? nullptr
                                                   : local_state._output_temp_blocks_timer);
-            local_state._materialize_scalar_cross_join(
+            NestedLoopJoinProbeLocalState::_materialize_scalar_cross_join(
                     local_state._join_block, *block, build_blocks.front(),
                     _enable_lazy_materialize ? &_materialize_column_ids : nullptr);
         }

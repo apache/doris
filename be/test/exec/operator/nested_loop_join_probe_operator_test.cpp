@@ -45,13 +45,15 @@
 
 namespace doris {
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity) -- GTest assertions inflate it.
 TEST(NestedLoopJoinProbeTest, ScalarCrossJoinDrainsFullBatchesBeforeEos) {
     constexpr int operator_id = -1;
     constexpr int batch_size = 8;
     const DataTypePtr int_type = std::make_shared<DataTypeInt32>();
     ObjectPool pool;
     auto descriptor_table =
-            testutil::create_descriptor_table({{TYPE_INT, "probe"}, {TYPE_INT, "build"}});
+            testutil::create_descriptor_table({{.type = TYPE_INT, .column_name = "probe"},
+                                               {.type = TYPE_INT, .column_name = "build"}});
     DescriptorTbl* descriptors = nullptr;
     ASSERT_TRUE(DescriptorTbl::create(&pool, descriptor_table, &descriptors).ok());
     TPlanNode node;
