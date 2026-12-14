@@ -1170,6 +1170,26 @@ public class RuntimeFilterTest extends SSBTestBase {
         }
     }
 
+    @Test
+    public void testRuntimeFilterDoesNotWaitForSiblingCteConsumer() {
+        int oldType = connectContext.getSessionVariable().getRuntimeFilterType();
+        boolean oldMaterialize = connectContext.getSessionVariable().enableCTEMaterialize;
+        connectContext.getSessionVariable().setRuntimeFilterType(TRuntimeFilterType.IN_OR_BLOOM.getValue());
+        connectContext.getSessionVariable().enableCTEMaterialize = true;
+        try {
+            PhysicalPlan plan = planAfterPostProcess(
+                    "with t as (select lo_partkey as k, lo_quantity as q from lineorder)"
+                            + " select p.k from t p join t b on p.k = b.k where b.q < 5");
+            List<RuntimeFilter> filters = runtimeFiltersOnCteConsumers(plan);
+            Assertions.assertFalse(filters.isEmpty(), plan::treeString);
+            Assertions.assertTrue(filters.stream().allMatch(RuntimeFilter::isNonBlocking),
+                    () -> "Sibling CTE consumers must not wait for these filters: " + filters);
+        } finally {
+            connectContext.getSessionVariable().setRuntimeFilterType(oldType);
+            connectContext.getSessionVariable().enableCTEMaterialize = oldMaterialize;
+        }
+    }
+
     /**
      * The filter created on the shared producer replaces the filters of the consumers, so it has to keep the
      * requirement of that group not to be waited for. The producer feeds every consumer, while a filter which
