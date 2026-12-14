@@ -17,6 +17,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string_view>
 #include <vector>
@@ -61,7 +62,8 @@ public:
     static AnalyzerPtr create_analyzer(const InvertedIndexAnalyzerConfig* config);
     static AnalyzerProviderPtr create_analyzer_provider(const InvertedIndexAnalyzerConfig* config,
                                                         std::string* resolved_name = nullptr,
-                                                        std::string* legacy_name = nullptr);
+                                                        std::string* legacy_name = nullptr,
+                                                        int64_t* resolved_policy_id = nullptr);
 
     static std::vector<TermInfo> get_analyse_result(ReaderPtr reader,
                                                     lucene::analysis::Analyzer* analyzer);
