@@ -1114,7 +1114,7 @@ public class SessionVariable implements Serializable, Writable {
             description = {"启用解耦 Runtime Filter：允许 RF 的生产者和条件来源分属不同 join 节点",
                     "Enable decoupled runtime filter: allow RF producer and predicate source "
                     + "to be on different join nodes"})
-    public boolean enableDecoupledRuntimeFilter = true;
+    public boolean enableDecoupledRuntimeFilter = false;
 
     @VariableMgr.VarAttr(name = DECOUPLED_RF_NDV_RATIO_THRESHOLD,
             description = {"解耦 RF 的 NDV 比值阈值。当 probe_ndv/build_ndv < 该值时，"
