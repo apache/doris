@@ -355,29 +355,6 @@ Status HashJoinBuildSinkLocalState::build_asof_index(Block& block) {
         return Status::OK();
     }
 
-    // Get hash table's first and next arrays to traverse buckets
-    uint32_t bucket_size = 0;
-    const uint32_t* first_array = nullptr;
-    const uint32_t* next_array = nullptr;
-    size_t build_rows = 0;
-
-    std::visit(Overload {[&](std::monostate&) {},
-                         [&](auto&& hash_table_ctx) {
-                             auto* hash_table = hash_table_ctx.hash_table.get();
-                             DORIS_CHECK(hash_table);
-                             bucket_size = hash_table->get_bucket_size();
-                             first_array = hash_table->get_first().data();
-                             next_array = hash_table->get_next().data();
-                             build_rows = hash_table->size();
-                         }},
-               _shared_state->hash_table_variant_vector.front()->method_variant);
-
-    if (bucket_size == 0) {
-        return Status::OK();
-    }
-    DORIS_CHECK(first_array);
-    DORIS_CHECK(next_array);
-
     // Set inequality direction from opcode (moved from probe open())
     _shared_state->asof_inequality_is_greater =
             (p._asof_opcode == TExprOpcode::GE || p._asof_opcode == TExprOpcode::GT);
@@ -395,129 +372,38 @@ Status HashJoinBuildSinkLocalState::build_asof_index(Block& block) {
         build_col_nested = nullable_col->get_nested_column_ptr();
     }
 
-    // Initialize reverse mapping (all build rows, including NULL ASOF values)
-    _shared_state->asof_build_row_to_bucket.resize(build_rows + 1, 0);
-
-    auto build_typed_groups = [&](const auto& col_data, auto key_getter) {
-        using IntType = std::remove_cvref_t<decltype(key_getter(col_data[0]))>;
-        auto& groups =
-                _shared_state->asof_index_groups.emplace<std::vector<AsofIndexGroup<IntType>>>();
-
-        std::visit(
-                Overload {
-                        [&](std::monostate&) {},
-                        [&](auto&& hash_table_ctx) {
-                            auto* hash_table = hash_table_ctx.hash_table.get();
-                            DORIS_CHECK(hash_table);
-                            const auto* build_keys = hash_table->get_build_keys();
-                            using KeyType = std::remove_const_t<
-                                    std::remove_pointer_t<decltype(build_keys)>>;
-                            uint32_t next_group_id = 0;
-
-                            // Group rows by equality key within each hash bucket,
-                            // then sort each group by ASOF value only (pure integer compare).
-                            // This avoids the previous approach of sorting by (build_key, asof_value)
-                            // which required memcmp per comparison.
-                            //
-                            // For each bucket: walk the chain, find-or-create a group for
-                            // each distinct build_key, insert rows into the group with their
-                            // inline ASOF value. After all buckets are processed, sort each group.
-
-                            // Map from build_key -> group_id, reused across buckets.
-                            // Within a single hash bucket, the number of distinct keys is
-                            // typically very small (hash collisions are rare), so a flat
-                            // scan is efficient.
-                            struct KeyGroupEntry {
-                                KeyType key;
-                                uint32_t group_id;
-                            };
-                            std::vector<KeyGroupEntry> bucket_key_groups;
-
-                            [&] {
-                                SCOPED_TIMER(_asof_index_group_timer);
-                                using HashTableContext = std::decay_t<decltype(hash_table_ctx)>;
-                                if constexpr (std::is_same_v<
-                                                      HashTableContext,
-                                                      DirectPrimaryTypeHashTableContext<UInt32>>) {
-                                    if (use_dense_asof_grouping(build_rows, bucket_size,
-                                                                hash_table->has_null_key())) {
-                                        const auto* time_nulls =
-                                                nullable_col
-                                                        ? nullable_col->get_null_map_data().data()
-                                                        : nullptr;
-                                        group_dense_asof_rows(
-                                                std::span {build_keys, build_rows},
-                                                hash_table_ctx._min_key,
-                                                std::span {first_array, bucket_size}, time_nulls,
-                                                [&](uint32_t row) {
-                                                    return key_getter(col_data[row]);
-                                                },
-                                                groups, _shared_state->asof_build_row_to_bucket);
-                                        return;
-                                    }
-                                }
-
-                                for (uint32_t bucket = 0; bucket <= bucket_size; ++bucket) {
-                                    uint32_t row_idx = first_array[bucket];
-                                    if (row_idx == 0) {
-                                        continue;
-                                    }
-
-                                    // For each row in this bucket's chain, find-or-create its group
-                                    bucket_key_groups.clear();
-                                    while (row_idx != 0) {
-                                        DCHECK(row_idx <= build_rows);
-                                        const auto& key = build_keys[row_idx];
-
-                                        // Linear scan to find existing group for this key.
-                                        // Bucket chains are short (avg ~1-2 distinct keys per bucket),
-                                        // so this is faster than a hash map.
-                                        uint32_t group_id = UINT32_MAX;
-                                        for (const auto& entry : bucket_key_groups) {
-                                            if (entry.key == key) {
-                                                group_id = entry.group_id;
-                                                break;
-                                            }
-                                        }
-                                        if (group_id == UINT32_MAX) {
-                                            group_id = next_group_id++;
-                                            DCHECK(group_id == groups.size());
-                                            groups.emplace_back();
-                                            bucket_key_groups.push_back({key, group_id});
-                                        }
-
-                                        _shared_state->asof_build_row_to_bucket[row_idx] = group_id;
-                                        if (!(nullable_col && nullable_col->is_null_at(row_idx))) {
-                                            groups[group_id].add_row(key_getter(col_data[row_idx]),
-                                                                     row_idx);
-                                        }
-                                        row_idx = next_array[row_idx];
-                                    }
-                                }
-                            }();
-
-                            // Sort each group by ASOF value only (pure integer comparison).
-                            {
-                                SCOPED_TIMER(_asof_index_sort_timer);
-                                for (auto& group : groups) {
-                                    group.sort_and_finalize();
-                                }
-                            }
-                        }},
-                _shared_state->hash_table_variant_vector.front()->method_variant);
-    };
-
-    // Dispatch on the build column once to use its physical key.
-    // Sub-group by actual key equality within each hash bucket (hash collisions),
-    // extract integer representation of ASOF values, then sort by inline values.
+    const uint8_t* time_nulls = nullable_col ? nullable_col->get_null_map_data().data() : nullptr;
     asof_column_dispatch(build_col_nested.get(), [&](const auto* typed_col) {
         using ColType = std::remove_const_t<std::remove_pointer_t<decltype(typed_col)>>;
         if constexpr (std::is_same_v<ColType, IColumn>) {
             throw Exception(ErrorCode::INTERNAL_ERROR,
                             "Unsupported ASOF column type for inline optimization");
         } else {
-            const auto& col_data = typed_col->get_data();
-            build_typed_groups(col_data, [](const auto& value) { return value.to_date_int_val(); });
+            const auto& data = typed_col->get_data();
+            using IntType = typename AsofColumnIntType<ColType>::type;
+            auto& groups = _shared_state->asof_index_groups
+                                   .emplace<std::vector<AsofIndexGroup<IntType>>>();
+            auto build_groups = [&](auto& ctx) {
+                auto& table = *ctx.hash_table;
+                using Table = std::remove_reference_t<decltype(table)>;
+                SCOPED_TIMER(_asof_index_group_timer);
+                build_asof_groups<Table::is_direct_mapping>(
+                        table.get_build_keys(), ctx.bucket_nums,
+                        std::span {table.asof_bucket_heads().data(), table.get_bucket_size() + 1},
+                        table.keep_null_key(), time_nulls,
+                        [&](uint32_t row) { return data[row].to_date_int_val(); }, groups,
+                        _shared_state->asof_key_links);
+                // Release the per-row scratch space before sorting the groups.
+                ctx.bucket_nums.resize(_state->batch_size());
+                ctx.bucket_nums.shrink_to_fit();
+            };
+            std::visit(
+                    Overload {[](std::monostate&) { DORIS_CHECK(false); }, std::move(build_groups)},
+                    _shared_state->hash_table_variant_vector.front()->method_variant);
+            SCOPED_TIMER(_asof_index_sort_timer);
+            for (auto& group : groups) {
+                group.sort_and_finalize();
+            }
         }
     });
 

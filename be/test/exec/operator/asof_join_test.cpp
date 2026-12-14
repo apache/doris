@@ -149,25 +149,29 @@ TEST_F(AsofIndexGroupFinalizeTest, UInt64GroupsAreSupported) {
 
 TEST(AsofDenseGroupingTest, EligibilityLimits) {
     constexpr uint32_t limit = 1U << 18;
-    EXPECT_TRUE(use_dense_asof_grouping(limit, limit, false));
-    EXPECT_FALSE(use_dense_asof_grouping(limit - 1, limit, false));
-    EXPECT_FALSE(use_dense_asof_grouping(limit, limit + 1, false));
-    EXPECT_FALSE(use_dense_asof_grouping(limit, limit, true));
+    EXPECT_TRUE(use_dense_asof_grouping(limit, limit));
+    EXPECT_FALSE(use_dense_asof_grouping(limit - 1, limit));
+    EXPECT_FALSE(use_dense_asof_grouping(limit, limit + 1));
 }
 
 TEST(AsofDenseGroupingTest, MatchesChainOrderAndRetainsGroupsWithOnlyNullTimes) {
-    const std::array<uint32_t, 8> keys {0, 12, 10, 12, 14, 10, 14, 12};
-    const std::array<uint32_t, 6> bucket_heads {0, 5, 0, 7, 0, 6};
+    // Pad to the counting threshold with NULL equality keys. Bucket 6 is
+    // reserved for NULL, and 0 is the out-of-range probe bucket.
+    constexpr size_t rows = 1U << 18;
+    std::vector<uint32_t> buckets {0, 3, 1, 3, 5, 1, 5, 3};
+    buckets.resize(rows, 6);
+    std::array<uint32_t, 7> heads {};
     const std::array<uint64_t, 8> values {0, 40, 60, 40, 70, 20, 80, 50};
-    const std::array<uint8_t, 8> time_nulls {1, 0, 1, 0, 1, 0, 1, 0};
+    std::vector<uint8_t> time_nulls {1, 0, 1, 0, 1, 0, 1, 0};
+    time_nulls.resize(rows, 0);
     std::vector<AsofIndexGroup<uint64_t>> groups;
-    std::vector<uint32_t> row_to_group(keys.size());
+    std::vector<AsofKeyLink> links;
+    build_asof_groups<true>(
+            static_cast<const uint32_t*>(nullptr), buckets, heads, false, time_nulls.data(),
+            [&](uint32_t row) { return values.at(row); }, groups, links);
 
-    group_dense_asof_rows(
-            keys, 10, bucket_heads, time_nulls.data(), [&](uint32_t row) { return values[row]; },
-            groups, row_to_group);
-
-    EXPECT_EQ(row_to_group, (std::vector<uint32_t> {0, 1, 0, 1, 2, 0, 2, 1}));
+    EXPECT_TRUE(links.empty());
+    EXPECT_EQ(heads, (std::array<uint32_t, 7> {0, 1, 0, 2, 0, 3, 0}));
     ASSERT_EQ(groups.size(), 3);
     ASSERT_EQ(groups[0].entries.size(), 1);
     EXPECT_EQ(groups[0].entries[0].row_index, 5);
@@ -183,24 +187,70 @@ TEST(AsofDenseGroupingTest, MatchesChainOrderAndRetainsGroupsWithOnlyNullTimes) 
 }
 
 TEST(AsofDenseGroupingTest, NonNullableTimesAndHighKeys) {
-    const std::array<uint32_t, 3> keys {0, UINT32_MAX, UINT32_MAX - 2};
-    const std::array<uint32_t, 4> bucket_heads {0, 2, 0, 1};
-    const std::array<int64_t, 3> values {0, -20, 10};
+    const std::array<uint32_t, 4> keys {0, UINT32_MAX, UINT32_MAX - 2, UINT32_MAX};
+    const std::array<uint32_t, 4> buckets {0, 3, 1, 3};
+    std::array<uint32_t, 5> heads {};
+    const std::array<int64_t, 4> values {0, -20, 10, -10};
     std::vector<AsofIndexGroup<int64_t>> groups;
-    std::vector<uint32_t> row_to_group(keys.size());
-
-    group_dense_asof_rows(
-            keys, UINT32_MAX - 2, bucket_heads, nullptr, [&](uint32_t row) { return values[row]; },
-            groups, row_to_group);
-
-    EXPECT_EQ(row_to_group, (std::vector<uint32_t> {0, 1, 0}));
+    std::vector<AsofKeyLink> links;
+    build_asof_groups<true>(
+            keys.data(), buckets, heads, false, nullptr, [&](uint32_t row) { return values[row]; },
+            groups, links);
+    EXPECT_TRUE(links.empty());
+    EXPECT_EQ(heads, (std::array<uint32_t, 5> {0, 2, 0, 1, 0}));
     ASSERT_EQ(groups.size(), 2);
-    ASSERT_EQ(groups[0].entries.size(), 1);
-    EXPECT_EQ(groups[0].entries[0].row_index, 2);
-    EXPECT_EQ(groups[0].entries[0].asof_value, 10);
-    ASSERT_EQ(groups[1].entries.size(), 1);
-    EXPECT_EQ(groups[1].entries[0].row_index, 1);
-    EXPECT_EQ(groups[1].entries[0].asof_value, -20);
+    for (auto& group : groups) {
+        group.sort_and_finalize();
+    }
+    EXPECT_EQ(groups[0].row_indexes, (std::vector<uint32_t> {1, 3}));
+    EXPECT_EQ(groups[0].asof_values, (std::vector<int64_t> {-20, -10}));
+    EXPECT_EQ(groups[1].row_indexes, (std::vector<uint32_t> {2}));
+}
+
+TEST(AsofHashedGroupingTest, DistinctKeyLinksSurviveCollisionsAndNullTimes) {
+    // Bucket zero is a real hash bucket. Even the representative row (5)
+    // can have a NULL time, while other rows for the same key are valid.
+    const std::array<uint32_t, 7> keys {0, 11, 21, 11, 21, 11, 0};
+    const std::array<uint32_t, 7> buckets {0, 0, 0, 0, 0, 0, 2};
+    const std::array<uint8_t, 7> time_nulls {1, 0, 0, 0, 0, 1, 0};
+    const std::array<uint64_t, 7> values {0, 10, 11, 10, 12, 0, 13};
+    std::array<uint32_t, 3> heads {};
+    std::vector<AsofIndexGroup<uint64_t>> groups;
+    std::vector<AsofKeyLink> links;
+    build_asof_groups<false>(
+            keys.data(), buckets, heads, false, time_nulls.data(),
+            [&](uint32_t row) { return values[row]; }, groups, links);
+    ASSERT_EQ(groups.size(), 2);
+    ASSERT_EQ(links.size(), 2);
+    EXPECT_EQ(heads[2], 0);
+    EXPECT_EQ(find_asof_group(heads[0], links, keys.data(), 11U), 1);
+    EXPECT_EQ(find_asof_group(heads[0], links, keys.data(), 21U), 2);
+    EXPECT_EQ(find_asof_group(heads[0], links, keys.data(), 31U), 0);
+    ASSERT_EQ(groups[0].entries.size(), 2);
+    EXPECT_EQ(groups[0].entries[0].row_index, 3);
+    EXPECT_EQ(groups[0].entries[1].row_index, 1);
+    groups[1].sort_and_finalize();
+    EXPECT_EQ((groups[1].find_best_match<true, false>(11)), 2);
+    EXPECT_EQ((groups[1].find_best_match<false, true>(11)), 4);
+}
+
+TEST(AsofHashedGroupingTest, NullSafeBucketIsSeparateFromZero) {
+    const std::array<uint32_t, 4> keys {};
+    const std::array<uint32_t, 4> buckets {0, 0, 2, 2};
+    std::array<uint32_t, 3> heads {};
+    std::vector<AsofIndexGroup<uint32_t>> groups;
+    std::vector<AsofKeyLink> links;
+    build_asof_groups<false>(
+            keys.data(), buckets, heads, true, nullptr, [](uint32_t row) { return row; }, groups,
+            links);
+    ASSERT_EQ(groups.size(), 2);
+    ASSERT_EQ(links.size(), 2);
+    EXPECT_NE(heads[0], heads[2]);
+    EXPECT_EQ(heads[1], 0);
+    EXPECT_EQ(find_asof_group(heads[0], links, keys.data(), 0U), 2);
+    EXPECT_EQ(find_asof_group(heads[2], links, keys.data(), 0U), 1);
+    EXPECT_EQ(groups[0].entries.size(), 2);
+    EXPECT_EQ(groups[1].entries.size(), 1);
 }
 
 class AsofIndexGroupBoundTest : public ::testing::Test {};

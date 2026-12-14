@@ -260,10 +260,15 @@ struct ProcessHashTableBuild {
             keep_null_key = true;
         }
 
-        hash_table_ctx.hash_table->build(hash_table_ctx.keys, hash_table_ctx.bucket_nums.data(),
-                                         _rows, keep_null_key);
-        hash_table_ctx.bucket_nums.resize(_batch_size);
-        hash_table_ctx.bucket_nums.shrink_to_fit();
+        if constexpr (is_asof_join_op_v<JoinOpType>) {
+            // build_asof_index consumes the prepared bucket numbers when inserting groups.
+            hash_table_ctx.hash_table->init_asof_build(hash_table_ctx.keys, keep_null_key);
+        } else {
+            hash_table_ctx.hash_table->build(hash_table_ctx.keys, hash_table_ctx.bucket_nums.data(),
+                                             _rows, keep_null_key);
+            hash_table_ctx.bucket_nums.resize(_batch_size);
+            hash_table_ctx.bucket_nums.shrink_to_fit();
+        }
 
         COUNTER_SET(_parent->_hash_table_memory_usage,
                     (int64_t)hash_table_ctx.hash_table->get_byte_size());
