@@ -24,7 +24,9 @@ suite("test_variant_decimal_compaction", "p0,nonConcurrent") {
     sql """
         CREATE TABLE test_variant_decimal_compaction (
             id INT,
-            v VARIANT<PROPERTIES("variant_max_subcolumns_count" = "8")>
+            v VARIANT<PROPERTIES("variant_max_subcolumns_count" = "8",
+                                 "variant_enable_doc_mode" = "false",
+                                 "variant_doc_materialization_min_rows" = "0")>
         ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES ("replication_num" = "1", "disable_auto_compaction" = "true",
                     "variant_escape_dots_in_keys" = "true")
